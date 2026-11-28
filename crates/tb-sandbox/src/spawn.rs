@@ -144,10 +144,12 @@ pub struct Policy {
     pub stderr: Stderr,
 }
 
-impl Default for Policy {
-    /// Everything on, best effort for what needs kernel support beyond the basics; seccomp
-    /// required (any kernel this runs on has it).
-    fn default() -> Self {
+impl Policy {
+    /// **For tests and development only.** Everything on, but best effort for what needs
+    /// kernel support beyond the basics (the namespaces, Landlock): where the system does not
+    /// offer a layer the child runs without it, with a warning. Only seccomp is required (any
+    /// kernel this runs on has it). A server uses [`StrictPolicy`], which cannot express this.
+    pub fn best_effort() -> Self {
         Self {
             user_ns: Requirement::BestEffort,
             mount_ns: Requirement::BestEffort,
@@ -163,22 +165,6 @@ impl Default for Policy {
             proc: false,
             rlimits: Rlimits::default(),
             stderr: Stderr::Pipe,
-        }
-    }
-}
-
-impl Policy {
-    /// Every namespace and Landlock required.
-    pub fn strict() -> Self {
-        Self {
-            user_ns: Requirement::Required,
-            mount_ns: Requirement::Required,
-            pid_ns: Requirement::Required,
-            net_ns: Requirement::Required,
-            ipc_ns: Requirement::Required,
-            uts_ns: Requirement::Required,
-            landlock: Requirement::Required,
-            ..Self::default()
         }
     }
 
@@ -213,6 +199,134 @@ impl Policy {
         ]
     }
 }
+
+/// The policy of production: every namespace, Landlock and seccomp are required, so a child
+/// either has every layer or is not started (or is killed when its report shows one missing).
+/// The type has no way to lower a requirement: its layers are set by [`StrictPolicy::new`]
+/// and only what the child may see (paths, devices, limits, where its stderr goes) can be
+/// changed. Code that takes a `StrictPolicy` therefore cannot be handed a degraded sandbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StrictPolicy(Policy);
+
+impl StrictPolicy {
+    /// Every layer required; `/nix/store` readable; the default limits; stderr on a pipe.
+    pub fn new() -> Self {
+        Self(Policy {
+            user_ns: Requirement::Required,
+            mount_ns: Requirement::Required,
+            pid_ns: Requirement::Required,
+            net_ns: Requirement::Required,
+            ipc_ns: Requirement::Required,
+            uts_ns: Requirement::Required,
+            landlock: Requirement::Required,
+            seccomp: Requirement::Required,
+            ..Policy::best_effort()
+        })
+    }
+
+    /// The policy, to read (and to pass to [`spawn()`]).
+    pub fn policy(&self) -> &Policy {
+        &self.0
+    }
+
+    /// The paths the child may read and execute.
+    pub fn ro_paths_mut(&mut self) -> &mut Vec<PathBuf> {
+        &mut self.0.ro_paths
+    }
+
+    /// The device nodes the child may open.
+    pub fn devices_mut(&mut self) -> &mut Vec<PathBuf> {
+        &mut self.0.devices
+    }
+
+    /// The resource limits.
+    pub fn rlimits_mut(&mut self) -> &mut Rlimits {
+        &mut self.0.rlimits
+    }
+
+    /// Where the child's stderr goes.
+    pub fn set_stderr(&mut self, stderr: Stderr) {
+        self.0.stderr = stderr;
+    }
+}
+
+impl Default for StrictPolicy {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Whether this system offers what a [`StrictPolicy`] requires, found out without starting
+/// the program: the namespaces by making them once (`clone3` of a child that exits at once),
+/// Landlock by asking the kernel for its ABI. A server calls this at start-up, so that a
+/// system without user namespaces (a kernel setting, a container, a unit with
+/// `RestrictNamespaces=`) fails the start instead of failing each decoder later. It does not
+/// replace the report of each child: the mount set-up and the filter are checked there.
+pub fn preflight(policy: &StrictPolicy) -> Result<(), SpawnError> {
+    let mut flags = libc::CLONE_PIDFD as u64;
+    for (_, _, f) in policy.policy().namespaces() {
+        flags |= f;
+    }
+    let mut pidfd: c_int = -1;
+    let args = CloneArgs {
+        flags,
+        pidfd: (&raw mut pidfd) as u64,
+        exit_signal: libc::SIGCHLD as u64,
+        ..CloneArgs::default()
+    };
+    // SAFETY: clone3 with a valid clone_args of the size given, without CLONE_VM: the child
+    // is a copy of this process (as with fork) that makes one system call, `_exit`.
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_clone3,
+            &raw const args,
+            std::mem::size_of::<CloneArgs>(),
+        )
+    };
+    if r == 0 {
+        // SAFETY: ends the child at once, without running anything of the parent's copy.
+        unsafe { libc::_exit(0) }
+    }
+    if r < 0 {
+        return Err(SpawnError::Unavailable {
+            layer: Layer::UserNs.name(),
+            errno: last_errno(),
+        });
+    }
+    // SAFETY: clone3 succeeded with CLONE_PIDFD, so `pidfd` is a new descriptor this process
+    // owns.
+    let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd) };
+    loop {
+        match rustix::process::waitid(
+            rustix::process::WaitId::PidFd(pidfd.as_fd()),
+            WaitIdOptions::EXITED,
+        ) {
+            Err(Errno::INTR) => {}
+            Err(e) => return Err(sys("waitid")(e)),
+            Ok(_) => break,
+        }
+    }
+    // SAFETY: landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION) creates
+    // nothing and returns the ABI version (or fails): no memory is read or written.
+    let abi = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            std::ptr::null::<libc::c_void>(),
+            0usize,
+            LANDLOCK_CREATE_RULESET_VERSION,
+        )
+    };
+    if abi < 1 {
+        return Err(SpawnError::Unavailable {
+            layer: Layer::Landlock.name(),
+            errno: if abi < 0 { last_errno() } else { Errno::NOSYS },
+        });
+    }
+    Ok(())
+}
+
+/// `LANDLOCK_CREATE_RULESET_VERSION`: ask `landlock_create_ruleset` for the ABI version.
+const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1;
 
 /// A program to run in the sandbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1198,6 +1312,30 @@ mod tests {
 
     /// A failure after `pivot_root` ends a child whose mount namespace is required, as one
     /// before it does; only a best-effort child goes on, and it is reported for what it is.
+    #[test]
+    fn the_strict_policy_requires_every_layer() {
+        let strict = StrictPolicy::new();
+        let required = strict.policy().required();
+        for l in Layer::ALL {
+            // (the death signal and the dumpable flag have no failure mode a policy chooses)
+            if !matches!(l, Layer::DeathSignal | Layer::NotDumpable) {
+                assert!(required.contains(&l), "{l:?} not required");
+            }
+        }
+        // what can be changed does not touch a requirement
+        let mut p = StrictPolicy::new();
+        p.ro_paths_mut().push(PathBuf::from("/run/opengl-driver"));
+        p.devices_mut().push(PathBuf::from("/dev/null"));
+        p.rlimits_mut().address_space = None;
+        p.set_stderr(Stderr::Null);
+        assert_eq!(p.policy().required(), required);
+        // the explicit best-effort policy requires none of the layers a kernel may lack
+        let weak = Policy::best_effort().required();
+        for l in [Layer::UserNs, Layer::MountNs, Layer::PidNs, Layer::Landlock] {
+            assert!(!weak.contains(&l));
+        }
+    }
+
     #[test]
     fn any_mount_failure_is_fatal_when_the_layer_is_required() {
         assert_eq!(mount_failure(true, false), (LayerState::Failed, true));

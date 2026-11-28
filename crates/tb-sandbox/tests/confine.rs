@@ -11,7 +11,7 @@ use std::io::Read;
 use std::os::fd::OwnedFd;
 use std::time::Duration;
 
-use tb_sandbox::{Child, Exit, ExitStatus, Layer, Policy, Requirement, Stderr};
+use tb_sandbox::{Child, Exit, ExitStatus, Layer, Policy, Requirement, Stderr, StrictPolicy};
 
 const PROBE: &str = env!("CARGO_BIN_EXE_tb-sandbox-probe");
 
@@ -90,7 +90,7 @@ fn run(policy: &Policy, args: &[&str]) -> Run {
 fn policy() -> Policy {
     Policy {
         stderr: Stderr::Inherit,
-        ..Policy::default()
+        ..Policy::best_effort()
     }
 }
 
@@ -248,6 +248,40 @@ fn the_filter_limits_tgkill_to_the_process_and_fcntl_to_descriptor_flags() {
     assert_eq!(r.exit.status, ExitStatus::Signaled(libc::SIGSEGV));
     let r = run(&policy(), &["kill", "tgkill"]);
     assert_eq!(r.exit.status, ExitStatus::Signaled(libc::SIGSYS));
+}
+
+/// The strict policy never yields a degraded child: where the system offers its layers (the
+/// preflight says so) the child has every one of them; where it does not, the preflight
+/// fails and so does the spawn, with the layer named. There is no third outcome.
+#[test]
+fn the_strict_policy_gives_every_layer_or_no_child() {
+    let mut strict = StrictPolicy::new();
+    strict.set_stderr(Stderr::Inherit);
+    let (r, w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).unwrap();
+    let cmd = tb_sandbox::Command::new(PROBE);
+    match tb_sandbox::preflight(&strict) {
+        Ok(()) => {
+            let mut child = tb_sandbox::spawn(&cmd, w, strict.policy()).expect("spawn");
+            let mut s = String::new();
+            std::fs::File::from(r).read_to_string(&mut s).unwrap();
+            let exit = child.wait().unwrap();
+            child.finish_reports(Duration::from_secs(1));
+            let c = child.confinement();
+            assert_eq!(exit.status, ExitStatus::Exited(0), "{c}");
+            assert!(c.missing(strict.policy().required()).is_empty(), "{c}");
+            for l in Layer::ALL {
+                assert!(c.satisfied(l), "{l:?}: {c}");
+            }
+        }
+        Err(e) => {
+            eprintln!("SKIPPED: this system does not offer the strict policy's layers: {e}");
+            assert!(matches!(e, tb_sandbox::SpawnError::Unavailable { .. }));
+            if e.to_string().contains("user-ns") {
+                let r = tb_sandbox::spawn(&cmd, w, strict.policy());
+                assert!(matches!(r, Err(tb_sandbox::SpawnError::Unavailable { .. })));
+            }
+        }
+    }
 }
 
 #[test]

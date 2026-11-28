@@ -23,8 +23,11 @@
 //! Every layer reports whether it took effect ([`report::Confinement`]): the namespaces from
 //! `clone3`'s result, the rest from the child over a pipe, as each is put in place, before the
 //! program has read anything untrusted. The parent logs it and refuses a child whose required
-//! layers are missing. Each layer is required, best effort or off ([`report::Requirement`]);
-//! without user namespaces (some containers, some distributions' defaults) the namespace
+//! layers are missing. Each layer is required, best effort or off ([`report::Requirement`]).
+//! A server uses [`StrictPolicy`]: every layer required, with no way to lower one, and
+//! [`preflight`] to find out at start-up whether the system offers them. The best-effort
+//! policy ([`Policy::best_effort`]) is for tests and development: without user namespaces
+//! (some containers, some distributions' defaults, the Nix build sandbox) the namespace
 //! layers are reported unavailable and the rest still applies.
 //!
 //! Supervision primitives: the child's pidfd ([`Child::pidfd`]: readable when it exits, and
@@ -51,5 +54,5 @@ mod spawn;
 pub use report::{Confinement, Layer, LayerReport, LayerState, Requirement};
 pub use spawn::{
     Child, Command, EXE, EXIT_SETUP, Exit, ExitStatus, FD_IPC, FD_REPORT, FD_STATUS, Policy,
-    Rlimits, SpawnError, Stderr, spawn,
+    Rlimits, SpawnError, Stderr, StrictPolicy, preflight, spawn,
 };

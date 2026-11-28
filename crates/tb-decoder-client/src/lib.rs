@@ -1,7 +1,7 @@
 //! The server's side of the sandboxed decoder (`docs/ARCHITECTURE.md` §5.5).
 //!
 //! ```text
-//! let pool = DecoderPool::new(PoolConfig::new(worker_path))?;
+//! let pool = DecoderPool::new(PoolConfig::new(worker_path))?;  // strict sandbox, or an error
 //! let mut dec = pool.spawn("input-1")?;          // starts a sandboxed tb-avworker
 //! loop {                                          // a plain OS thread, no async runtime
 //!     for ev in receiver.events() { let _ = dec.try_send(ev); }   // never blocks
@@ -64,13 +64,77 @@ pub use frames::{AudioFrame, Decoded, VideoFrame};
 /// The protocol crate: specs, exit classes, limits and policies used in this API.
 pub use tb_decoder_proto as proto;
 
+/// A sandbox that may be less than whole: **tests and development only**.
+#[derive(Debug, Clone)]
+pub struct BestEffort {
+    /// The policy: any layer may be best effort or off.
+    pub policy: tb_sandbox::Policy,
+    /// What the system-call filter does to a call outside its list.
+    pub seccomp: SeccompMode,
+}
+
+/// How the workers of a pool are confined.
+#[derive(Debug, Clone)]
+pub enum Sandbox {
+    /// Production: every layer required ([`tb_sandbox::StrictPolicy`], which cannot hold a
+    /// lower requirement) and a filter that kills. A system that does not offer the layers
+    /// fails [`DecoderPool::new`]; a worker whose report shows one missing is killed and no
+    /// other is started ([`Event::Fatal`]).
+    Strict(tb_sandbox::StrictPolicy),
+    /// Tests and development: whatever confinement the system offers, reported and logged.
+    BestEffort(BestEffort),
+}
+
+impl Sandbox {
+    /// The policy workers are started with.
+    pub fn policy(&self) -> &tb_sandbox::Policy {
+        match self {
+            Self::Strict(p) => p.policy(),
+            Self::BestEffort(b) => &b.policy,
+        }
+    }
+
+    /// What the filter does to a call outside its list: always kill when strict.
+    pub fn seccomp(&self) -> SeccompMode {
+        match self {
+            Self::Strict(_) => SeccompMode::Kill,
+            Self::BestEffort(b) => b.seccomp,
+        }
+    }
+
+    /// The resource limits of the workers.
+    pub fn rlimits_mut(&mut self) -> &mut tb_sandbox::Rlimits {
+        match self {
+            Self::Strict(p) => p.rlimits_mut(),
+            Self::BestEffort(b) => &mut b.policy.rlimits,
+        }
+    }
+
+    /// Where the workers' stderr goes (the default, a pipe, is logged line by line).
+    pub fn set_stderr(&mut self, stderr: tb_sandbox::Stderr) {
+        match self {
+            Self::Strict(p) => p.set_stderr(stderr),
+            Self::BestEffort(b) => b.policy.stderr = stderr,
+        }
+    }
+
+    /// The best-effort settings, if this is not the strict sandbox (tests change layers and
+    /// the filter's action through it).
+    pub fn best_effort_mut(&mut self) -> Option<&mut BestEffort> {
+        match self {
+            Self::Strict(_) => None,
+            Self::BestEffort(b) => Some(b),
+        }
+    }
+}
+
 /// Configuration shared by the decoders of a pool.
 #[derive(Debug, Clone)]
 pub struct PoolConfig {
     /// The `tb-avworker` binary.
     pub worker: PathBuf,
-    /// The sandbox.
-    pub policy: tb_sandbox::Policy,
+    /// The sandbox: strict from [`PoolConfig::new`].
+    pub sandbox: Sandbox,
     /// Restarts.
     pub restart: RestartPolicy,
     /// Heartbeats and stalls.
@@ -89,19 +153,35 @@ pub struct PoolConfig {
     pub threads: u8,
     /// Decode video on the GPU (NVDEC) where possible.
     pub gpu: bool,
-    /// What the system-call filter does to a call outside its list.
-    pub seccomp: SeccompMode,
     /// Test modes of the worker.
     #[doc(hidden)]
     pub fault: Fault,
 }
 
 impl PoolConfig {
-    /// Defaults for a worker binary at `worker`.
+    /// The configuration of production for a worker binary at `worker`: the strict sandbox
+    /// ([`Sandbox::Strict`]). A system that cannot confine a worker fully does not get a pool.
     pub fn new(worker: impl Into<PathBuf>) -> Self {
+        Self::with_sandbox(worker, Sandbox::Strict(tb_sandbox::StrictPolicy::new()))
+    }
+
+    /// **Tests and development only**: as [`PoolConfig::new`], but with a best-effort sandbox
+    /// ([`Sandbox::BestEffort`]): where the system lacks a layer (no user namespaces in a
+    /// build sandbox or a container) workers run without it, with a warning.
+    pub fn best_effort(worker: impl Into<PathBuf>) -> Self {
+        Self::with_sandbox(
+            worker,
+            Sandbox::BestEffort(BestEffort {
+                policy: tb_sandbox::Policy::best_effort(),
+                seccomp: SeccompMode::Kill,
+            }),
+        )
+    }
+
+    fn with_sandbox(worker: impl Into<PathBuf>, sandbox: Sandbox) -> Self {
         Self {
             worker: worker.into(),
-            policy: tb_sandbox::Policy::default(),
+            sandbox,
             restart: RestartPolicy::default(),
             watchdog: WatchdogConfig::default(),
             limits: Limits::default(),
@@ -111,7 +191,6 @@ impl PoolConfig {
             slot_wait_ms: 20,
             threads: 1,
             gpu: false,
-            seccomp: SeccompMode::Kill,
             fault: Fault::None,
         }
     }
@@ -123,6 +202,10 @@ pub enum DecoderError {
     /// The configuration cannot work.
     #[error("decoder configuration: {0}")]
     Config(String),
+    /// This system does not offer a layer the strict sandbox requires (user namespaces off
+    /// by a kernel setting, a container or the unit's `RestrictNamespaces=`; no Landlock).
+    #[error("decoder sandbox: {0}; the server does not run workers in a degraded sandbox")]
+    Sandbox(String),
     /// A system call of this process failed.
     #[error("decoder: {what}: {errno}")]
     Sys {
@@ -144,8 +227,13 @@ pub struct DecoderPool {
 }
 
 impl DecoderPool {
-    /// A pool; checks that the worker binary exists.
+    /// A pool; checks that the worker binary exists and, with the strict sandbox, that this
+    /// system offers every layer it requires ([`tb_sandbox::preflight`]): a server that could
+    /// only run its workers degraded fails here, at start-up.
     pub fn new(cfg: PoolConfig) -> Result<Self, DecoderError> {
+        if let Sandbox::Strict(p) = &cfg.sandbox {
+            tb_sandbox::preflight(p).map_err(|e| DecoderError::Sandbox(e.to_string()))?;
+        }
         if !cfg.worker.is_absolute() || !cfg.worker.is_file() {
             return Err(DecoderError::Config(format!(
                 "worker {} is not an absolute path to a file",
@@ -789,7 +877,7 @@ impl Decoder {
             usize::try_from(cfg.input_ring_bytes).map_err(|_| StartError::Sys(Errno::INVAL))?;
         let ring_map = Mapping::map(&ring_fd, len, true).map_err(StartError::Sys)?;
         tb_sandbox::shm::seal(ring_fd.as_fd(), true).map_err(StartError::Sys)?;
-        let mut policy = cfg.policy.clone();
+        let mut policy = cfg.sandbox.policy().clone();
         if cfg.gpu {
             // NVIDIA's device nodes (NVDEC), and the DRM render nodes (VA-API: AMD, Intel); the
             // worker uses CUDA where it opens, else VA-API
@@ -861,7 +949,7 @@ impl Decoder {
             input_ring_len: cfg.input_ring_bytes,
             threads: cfg.threads,
             gpu: cfg.gpu,
-            seccomp: cfg.seccomp,
+            seccomp: cfg.sandbox.seccomp(),
             video_slots: cfg.video_slots,
             audio_slots: cfg.audio_slots,
             slot_wait_ms: cfg.slot_wait_ms,
@@ -959,7 +1047,7 @@ impl Decoder {
                 run.ready = true;
                 run.child.finish_reports(Duration::from_millis(200));
                 let conf = run.child.confinement().clone();
-                let missing = conf.missing(self.cfg.policy.required());
+                let missing = conf.missing(self.cfg.sandbox.policy().required());
                 if !missing.is_empty() {
                     let reason =
                         format!("required confinement missing: {missing:?} (have: {conf})");

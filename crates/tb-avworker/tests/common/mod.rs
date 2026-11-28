@@ -193,8 +193,10 @@ pub fn end() -> InputEvent {
 }
 
 pub fn config() -> PoolConfig {
-    let mut c = PoolConfig::new(WORKER);
-    c.policy.stderr = tb_sandbox::Stderr::Inherit;
+    // best effort: these tests also run where there are no user namespaces (the Nix build
+    // sandbox); the strict configuration has its own test (tests/faults.rs)
+    let mut c = PoolConfig::best_effort(WORKER);
+    c.sandbox.set_stderr(tb_sandbox::Stderr::Inherit);
     // tests take their time with frames
     c.slot_wait_ms = 5_000;
     c.watchdog.stall_ms = 10_000;

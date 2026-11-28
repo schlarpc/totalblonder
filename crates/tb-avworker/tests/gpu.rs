@@ -65,25 +65,26 @@ fn gpu_decode_matches_software() {
     // makes the filter refuse instead of kill
     let relax = std::env::var("TB_GPU_RELAX").unwrap_or_default();
     let off = tb_sandbox::Requirement::Off;
+    let relaxed = c.sandbox.best_effort_mut().unwrap();
     if relax.contains("ns") {
-        c.policy.user_ns = off;
-        c.policy.mount_ns = off;
-        c.policy.pid_ns = off;
-        c.policy.net_ns = off;
-        c.policy.ipc_ns = off;
-        c.policy.uts_ns = off;
+        relaxed.policy.user_ns = off;
+        relaxed.policy.mount_ns = off;
+        relaxed.policy.pid_ns = off;
+        relaxed.policy.net_ns = off;
+        relaxed.policy.ipc_ns = off;
+        relaxed.policy.uts_ns = off;
     }
     if relax.contains("mount") {
-        c.policy.mount_ns = off;
+        relaxed.policy.mount_ns = off;
     }
     if relax.contains("pid") {
-        c.policy.pid_ns = off;
+        relaxed.policy.pid_ns = off;
     }
     if relax.contains("errno") {
-        c.seccomp = tb_decoder_client::proto::wire::SeccompMode::Errno;
+        relaxed.seccomp = tb_decoder_client::proto::wire::SeccompMode::Errno;
     }
     if relax.contains("landlock") {
-        c.policy.landlock = off;
+        relaxed.policy.landlock = off;
     }
     let mut dec = spawn(c);
     eprintln!("confinement: {}", dec.confinement().unwrap());

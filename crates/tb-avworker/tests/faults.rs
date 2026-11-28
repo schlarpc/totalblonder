@@ -128,7 +128,7 @@ fn a_lying_worker_is_killed() {
 #[test]
 fn unbounded_allocation_ends_in_the_address_space_limit() {
     let mut c = faulty(Fault::AllocAfter(3));
-    c.policy.rlimits.address_space = Some(1 << 30);
+    c.sandbox.rlimits_mut().address_space = Some(1 << 30);
     let mut d = spawn(c);
     let evs = feed_until(&mut d, Duration::from_secs(20), |e| {
         matches!(e, Event::Exited { .. })
@@ -158,7 +158,7 @@ fn repeated_crashes_open_the_circuit() {
 
 fn probe(mode: SeccompMode) -> (Vec<Event>, Decoder) {
     let mut c = faulty(Fault::Probe);
-    c.seccomp = mode;
+    c.sandbox.best_effort_mut().unwrap().seccomp = mode;
     let mut d = DecoderPoolSpawn::spawn(c);
     let evs = wait_event(&mut d, Duration::from_secs(10), |e| match mode {
         SeccompMode::Kill => matches!(e, Event::Exited { .. }),
@@ -218,4 +218,36 @@ fn a_forbidden_call_in_kill_mode_is_a_seccomp_violation() {
     let (evs, _d) = probe(SeccompMode::Kill);
     eprintln!("{}", brief(&evs));
     assert_eq!(exited(&evs)[0], ExitClass::SeccompViolation);
+}
+
+/// The configuration the server uses (`PoolConfig::new`) never runs a worker in a degraded
+/// sandbox: either the pool is made and its worker has every layer, with a filter that
+/// kills, or the pool is refused at once with the reason.
+#[test]
+fn the_production_configuration_is_strict_or_refuses_to_start() {
+    let mut c = tb_decoder_client::PoolConfig::new(WORKER);
+    assert!(matches!(c.sandbox, tb_decoder_client::Sandbox::Strict(_)));
+    assert!(c.sandbox.best_effort_mut().is_none());
+    assert_eq!(c.sandbox.seccomp(), SeccompMode::Kill);
+    c.sandbox.set_stderr(tb_sandbox::Stderr::Inherit);
+    match tb_decoder_client::DecoderPool::new(c) {
+        Ok(pool) => {
+            let mut d = pool.spawn("strict").unwrap();
+            assert!(d.wait_ready(Duration::from_secs(10)), "worker not ready");
+            let conf = d.confinement().cloned().unwrap();
+            eprintln!("confinement: {conf}");
+            for l in tb_sandbox::Layer::ALL {
+                assert!(
+                    conf.satisfied(l),
+                    "{l:?} missing under the strict sandbox: {conf}"
+                );
+            }
+            assert_eq!(conf.get(tb_sandbox::Layer::Seccomp).unwrap().detail, 2);
+            d.shutdown(Duration::from_secs(2));
+        }
+        Err(e) => {
+            eprintln!("SKIPPED: the strict sandbox is not available here: {e}");
+            assert!(matches!(e, tb_decoder_client::DecoderError::Sandbox(_)));
+        }
+    }
 }
