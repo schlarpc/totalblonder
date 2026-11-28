@@ -55,7 +55,8 @@
 //! when a decoder is created, after the filter is in place. Landlock is what limits those
 //! opens (device nodes, the read-only paths, the worker's own `/proc/self/task`). Still
 //! refused: `execve`, `ptrace`, processes, `kill`, `connect` (kill); `socket`, `chmod`,
-//! `chown`, `mknod` families (EPERM: the driver tries them and copes).
+//! `chown`, `mknod` families, `setpriority` and `sched_set{scheduler,param,attr}` (EPERM: the
+//! driver tries them and copes; NVIDIA's sets its threads' scheduling when NVDEC decodes).
 
 use std::collections::BTreeMap;
 
@@ -336,7 +337,12 @@ pub fn build(profile: Profile, action: Action) -> Result<Vec<BpfProgram>, Seccom
             libc::SYS_mknod,
             libc::SYS_mknodat,
             libc::SYS_socket,
+            // NVIDIA's driver sets its threads' scheduling when a decoder is created; the
+            // worker runs SCHED_BATCH below the server and stays there
             libc::SYS_setpriority,
+            libc::SYS_sched_setscheduler,
+            libc::SYS_sched_setparam,
+            libc::SYS_sched_setattr,
         ]
     } else {
         &[

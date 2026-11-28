@@ -364,7 +364,7 @@ fn placed(name: &str, seat: &Seat, stats: &LiveStats, from: &'static str) {
     } else {
         tracing::info!(
             input = name,
-            "video decoded on the {}: {kind} ({from})",
+            "video admitted to the {}: {kind} ({from})",
             p.name()
         );
     }
