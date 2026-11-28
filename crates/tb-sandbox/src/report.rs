@@ -41,7 +41,9 @@ pub enum Layer {
     DeathSignal,
     /// Every inherited file descriptor closed but the IPC ones.
     CloseFds,
-    /// Resource limits (`RLIMIT_NOFILE`, `RLIMIT_CORE` = 0, optional `AS`, `CPU`).
+    /// Resource limits (`RLIMIT_NOFILE`, `RLIMIT_CORE` and `RLIMIT_MEMLOCK` = 0, optional
+    /// `AS`, `CPU`, and `NPROC` in a user namespace), scheduling below the parent
+    /// (`SCHED_BATCH`, nice) and `oom_score_adj` 1000: all of them, or the child ends.
     Rlimits,
     /// `PR_SET_DUMPABLE` 0: no core dumps, no `ptrace` or `/proc` access by our own uid.
     NotDumpable,

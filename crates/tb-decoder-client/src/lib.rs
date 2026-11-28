@@ -378,6 +378,12 @@ const BATCH: usize = 256;
 /// Control messages queued while the socket is full, at most; beyond, the worker is stalled.
 const MAX_PENDING: usize = 4096;
 
+/// Tasks of a software worker with one thread per decoder: two in use (the PID namespace's
+/// init, the program's thread), the rest slack.
+const WORKER_TASKS: u64 = 8;
+/// Tasks of a worker that decodes on the GPU (the driver's threads).
+const WORKER_TASKS_GPU: u64 = 64;
+
 /// One running worker.
 struct Running {
     generation: u64,
@@ -878,6 +884,21 @@ impl Decoder {
         let ring_map = Mapping::map(&ring_fd, len, true).map_err(StartError::Sys)?;
         tb_sandbox::shm::seal(ring_fd.as_fd(), true).map_err(StartError::Sys)?;
         let mut policy = cfg.sandbox.policy().clone();
+        // The tasks a worker needs: the namespace's init and its own first thread, and
+        // libav's decoder threads when more than one is asked for (up to four decoders with
+        // threads; at one thread per decoder, the default, a software worker starts none,
+        // as traced under its tests). The rest is slack for the C library. A GPU driver
+        // starts threads of its own (seven with Mesa's VA driver; CUDA more).
+        let threads = match cfg.threads {
+            0 => std::thread::available_parallelism().map_or(8, |n| n.get() as u64),
+            n => u64::from(n),
+        };
+        let need = if cfg.gpu {
+            WORKER_TASKS_GPU
+        } else {
+            WORKER_TASKS + if threads > 1 { 4 * threads } else { 0 }
+        };
+        policy.rlimits.tasks = policy.rlimits.tasks.map(|t| t.max(need));
         if cfg.gpu {
             // NVIDIA's device nodes (NVDEC), and the DRM render nodes (VA-API: AMD, Intel); the
             // worker uses CUDA where it opens, else VA-API

@@ -15,7 +15,7 @@
 //! | IPC, UTS namespaces | `clone3` | System V IPC, POSIX queues; the host name |
 //! | `PR_SET_NO_NEW_PRIVS` | child, before `execve` | gaining privileges by `execve`; required by seccomp and Landlock |
 //! | descriptors | child, before `execve` | everything the parent had open: only 0-2 (`/dev/null`, a stderr pipe), 3 (IPC), 4 (status), 5 (report) |
-//! | rlimits | child, before `execve` | descriptors beyond `NOFILE`, core dumps, memory beyond `AS`, CPU beyond `CPU` |
+//! | rlimits, scheduling | child, before `execve` | descriptors beyond `NOFILE`, core dumps, locked memory (`MEMLOCK` 0), memory beyond `AS`, CPU beyond `CPU`, tasks beyond `NPROC` (counted in the user namespace); preempting the parent's threads (`SCHED_BATCH`, nice); outliving the parent when memory runs out (`oom_score_adj` 1000) |
 //! | death signal, not dumpable | [`child::enter`] | outliving the parent; `ptrace` and `/proc/<pid>` by our uid |
 //! | Landlock | [`child::enter`] | file access beyond read/execute of the listed paths; TCP; abstract sockets and signals outside (ABI 6) |
 //! | seccomp-bpf | [`child::Entered::lock_down`] | every system call outside an allow-list ([`seccomp`]) |
@@ -54,5 +54,5 @@ mod spawn;
 pub use report::{Confinement, Layer, LayerReport, LayerState, Requirement};
 pub use spawn::{
     Child, Command, EXE, EXIT_SETUP, Exit, ExitStatus, FD_IPC, FD_REPORT, FD_STATUS, Policy,
-    Rlimits, SpawnError, Stderr, StrictPolicy, preflight, spawn,
+    Priority, Rlimits, SpawnError, Stderr, StrictPolicy, preflight, spawn,
 };

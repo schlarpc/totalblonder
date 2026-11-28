@@ -70,6 +70,9 @@ fn run(policy: &Policy, args: &[&str]) -> Run {
                 lines.insert(format!("{stage} {op}"), e.parse().unwrap());
             }
             ["landlock", n] => landlock_abi = n.parse().unwrap(),
+            [key, n] => {
+                lines.insert((*key).to_owned(), n.parse().unwrap());
+            }
             ["done"] => done = true,
             [w] => words.push((*w).to_owned()),
             _ => panic!("unexpected line {l:?}"),
@@ -282,6 +285,63 @@ fn the_strict_policy_gives_every_layer_or_no_child() {
             }
         }
     }
+}
+
+/// The child cannot lock memory, runs below its parent, and is the first victim when memory
+/// runs out, whatever the parent's own limits are (a server that pins memory has
+/// `LimitMEMLOCK=infinity`).
+#[test]
+fn the_child_runs_below_its_parent_and_locks_no_memory() {
+    let off = Requirement::Off;
+    // no mount namespace and no Landlock, so that the probe can read its /proc entry
+    let p = Policy {
+        mount_ns: off,
+        landlock: off,
+        ..policy()
+    };
+    let r = run(&p, &[]);
+    assert!(r.done);
+    assert!(r.child.confinement().in_effect(Layer::Rlimits));
+    assert_eq!(r.lines["memlock"], 0);
+    assert_eq!(r.lines["nice"], 10);
+    assert_eq!(r.lines["sched"], libc::SCHED_BATCH);
+    assert_eq!(r.lines["oom"], 1000);
+    // and with every layer on (no /proc there to read the last from)
+    let r = run(&policy(), &[]);
+    assert_eq!(
+        (r.lines["memlock"], r.lines["nice"], r.lines["sched"]),
+        (0, 10, libc::SCHED_BATCH)
+    );
+    // a policy may leave the scheduling alone
+    let mut p = policy();
+    p.rlimits.priority = tb_sandbox::Priority::Inherit;
+    let r = run(&p, &[]);
+    assert_eq!(r.lines["sched"], libc::SCHED_OTHER);
+}
+
+/// In a user namespace the task limit counts the sandbox's own tasks only (the namespace's
+/// init, the program, its threads): this test process and everything else of its uid do not
+/// count, and the program gets exactly the threads the limit leaves.
+#[test]
+fn the_task_limit_bounds_the_threads_of_the_sandbox() {
+    let mut p = policy();
+    p.rlimits.tasks = Some(8);
+    let r = run(&p, &["threads"]);
+    let c = r.child.confinement();
+    if !c.in_effect(Layer::UserNs) {
+        eprintln!("SKIPPED: no user namespaces here; the task limit is not applied without one");
+        assert_eq!(r.lines["threads"], 64);
+        return;
+    }
+    assert!(r.done, "{:?}", r.exit);
+    assert_eq!(r.exit.setup_failed, None, "{c}");
+    // 8 tasks: the init (with a PID namespace), the program's first thread, and the rest
+    let others = if c.in_effect(Layer::PidNs) { 2 } else { 1 };
+    assert_eq!(r.lines["threads"], 8 - others, "{c}");
+    // without the limit the program gets all it asks for
+    p.rlimits.tasks = None;
+    let r = run(&p, &["threads"]);
+    assert_eq!(r.lines["threads"], 64);
 }
 
 #[test]

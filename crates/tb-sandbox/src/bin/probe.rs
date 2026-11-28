@@ -5,7 +5,11 @@
 //! Arguments: `errno` or `kill` (the filter's action); `exec` to also try `execve` after the
 //! filter; `crash` to raise SIGSEGV at the end; `sleep` to sleep a minute at the end;
 //! `exit=N` to exit with code N; `setown` or `tgkill` to make, after the filter, the call it
-//! refuses by its argument (`fcntl(F_SETOWN)`, `tgkill` of the parent).
+//! refuses by its argument (`fcntl(F_SETOWN)`, `tgkill` of the parent); `threads` to start
+//! as many threads as it can (up to 64) and say how many.
+//!
+//! It also writes its resource state before the filter: `nice N`, `sched N` (the policy),
+//! `memlock N` (the soft limit), `oom N` (`oom_score_adj`, where `/proc` can be read).
 #![allow(unsafe_code, reason = "raise(SIGSEGV) for the crash test")]
 
 use std::io::Write;
@@ -33,6 +37,24 @@ fn main() {
         let _ = writeln!(out, "before {op:?} {}", attempt_filtered(op));
     }
     let _ = writeln!(out, "landlock {}", sb.landlock_abi());
+    // SAFETY: getpriority and sched_getscheduler of this process: no memory arguments.
+    let (prio, sched) = unsafe {
+        (
+            libc::syscall(libc::SYS_getpriority, libc::PRIO_PROCESS, 0),
+            libc::sched_getscheduler(0),
+        )
+    };
+    // (the system call returns 20 - nice)
+    let _ = writeln!(out, "nice {}", 20 - prio);
+    let _ = writeln!(out, "sched {sched}");
+    let memlock = rustix::process::getrlimit(rustix::process::Resource::Memlock);
+    let _ = writeln!(out, "memlock {}", memlock.current.map_or(-1, |v| v as i64));
+    if let Some(v) = std::fs::read_to_string("/proc/self/oom_score_adj")
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+    {
+        let _ = writeln!(out, "oom {v}");
+    }
     let action = if args.iter().any(|a| a == "kill") {
         Action::Kill
     } else {
@@ -50,6 +72,32 @@ fn main() {
         }
         if args.iter().any(|a| a == "exec") {
             line(&mut out, "after", Op::Exec, attempt(Op::Exec));
+        }
+    }
+    if args.iter().any(|a| a == "threads") {
+        // as many threads as the sandbox lets it have; they wait until the count is written
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let mut started = Vec::new();
+        for _ in 0..64 {
+            let rx_gate = std::sync::Arc::clone(&gate);
+            let tx = tx.clone();
+            let t = std::thread::Builder::new().spawn(move || {
+                let _keep = rx_gate;
+                // parked until the main thread drops its receiver
+                while tx.send(()).is_ok() {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            });
+            match t {
+                Ok(h) => started.push(h),
+                Err(_) => break,
+            }
+        }
+        let _ = writeln!(out, "threads {}", started.len());
+        drop(rx);
+        for h in started {
+            let _ = h.join();
         }
     }
     let _ = writeln!(out, "done");

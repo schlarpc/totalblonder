@@ -20,7 +20,9 @@
 //!    (default `/nix/store`) are bound in read-only with the source mount's locked flags kept;
 //!    the program is bound at `/exe`; device nodes (GPU) bound read-write; `/proc` only if
 //!    asked; `pivot_root`, the old root detached; the new root remounted read-only.
-//! 4. Host name; resource limits; `PR_SET_NO_NEW_PRIVS`.
+//! 4. Host name; `PR_SET_NO_NEW_PRIVS`; (after the descriptors) scheduling below the parent
+//!    and the resource limits: no locked memory, no core, a bound on tasks in the user
+//!    namespace. `oom_score_adj` 1000 is written before the root changes.
 //! 5. File descriptors: the IPC descriptor to 3, the status pipe to 4, the report pipe to 5,
 //!    `/dev/null` (opened by the parent) to 0 and 1, stderr to 2; everything else closed
 //!    (`close_range`). Signal mask emptied, `SIGPIPE` to default.
@@ -78,7 +80,25 @@ fn pick_base(sources: &[&Path]) -> Option<PathBuf> {
 /// Where the program is bound in the new root.
 pub const EXE: &str = "/exe";
 
-/// Resource limits of the child.
+/// How the child is scheduled against its parent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Priority {
+    /// As the thread that started it.
+    Inherit,
+    /// Below the parent: the `SCHED_BATCH` policy (a waking child does not preempt a running
+    /// thread) and this nice value (0 to 19). An unprivileged process cannot undo either
+    /// (lowering a nice value needs `CAP_SYS_NICE`), and the filter has no `setpriority` or
+    /// `sched_setscheduler`.
+    Background {
+        /// The nice value.
+        nice: u8,
+    },
+}
+
+/// Resource limits and scheduling of the child. Always set, with no knob: `RLIMIT_CORE` 0
+/// and `RLIMIT_MEMLOCK` 0 (the child inherits its parent's limits otherwise, and a server
+/// that pins memory runs with a large one), and the child is the kernel's preferred victim
+/// when memory runs out (`oom_score_adj` 1000), before its parent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rlimits {
     /// `RLIMIT_NOFILE`.
@@ -87,6 +107,16 @@ pub struct Rlimits {
     pub address_space: Option<u64>,
     /// `RLIMIT_CPU` in seconds (soft; `SIGXCPU`, the hard limit 5 s later is `SIGKILL`).
     pub cpu_seconds: Option<u64>,
+    /// `RLIMIT_NPROC`: the most tasks (processes and threads) of the sandbox, the namespace's
+    /// init and the program's first thread included. Applied **only in a user namespace**:
+    /// since Linux 5.14 the kernel counts tasks per user namespace and uid, so there the
+    /// limit counts the sandbox's own tasks and nothing else. Without a user namespace the
+    /// count is that of the parent's uid, the parent's own threads included, and a limit
+    /// small enough to bound the child would stop it from starting: it is not set then
+    /// (a strict policy always has the namespace).
+    pub tasks: Option<u64>,
+    /// Scheduling.
+    pub priority: Priority,
 }
 
 impl Default for Rlimits {
@@ -95,6 +125,8 @@ impl Default for Rlimits {
             nofile: 64,
             address_space: Some(4 << 30),
             cpu_seconds: None,
+            tasks: Some(16),
+            priority: Priority::Background { nice: 10 },
         }
     }
 }
@@ -526,6 +558,8 @@ struct Plan {
     oldroot: CString,
     oldroot_abs: CString,
     rlimits: Vec<(Resource, Rlimit)>,
+    /// The nice value of [`Priority::Background`].
+    nice: Option<c_int>,
     /// `execve` path after `pivot_root`, and without it.
     exec_ns: CString,
     exec_plain: CString,
@@ -678,6 +712,13 @@ pub fn spawn(cmd: &Command, ipc: OwnedFd, policy: &Policy) -> Result<Child, Spaw
                 maximum: Some(0),
             },
         ),
+        (
+            Resource::Memlock,
+            Rlimit {
+                current: Some(0),
+                maximum: Some(0),
+            },
+        ),
     ];
     if let Some(a) = policy.rlimits.address_space {
         rl.push((
@@ -794,7 +835,26 @@ pub fn spawn(cmd: &Command, ipc: OwnedFd, policy: &Policy) -> Result<Child, Spaw
             base: cstr("base", base.as_os_str())?,
             oldroot: cstr("base", base.join(".oldroot").as_os_str())?,
             oldroot_abs: cstr("base", OsStr::new("/.oldroot"))?,
-            rlimits: rl.clone(),
+            rlimits: {
+                let mut rl = rl.clone();
+                // counted per user namespace: only there does it bound the child alone
+                if let Some(n) = policy.rlimits.tasks
+                    && f & libc::CLONE_NEWUSER as u64 != 0
+                {
+                    rl.push((
+                        Resource::Nproc,
+                        Rlimit {
+                            current: Some(n),
+                            maximum: Some(n),
+                        },
+                    ));
+                }
+                rl
+            },
+            nice: match policy.rlimits.priority {
+                Priority::Inherit => None,
+                Priority::Background { nice } => Some(c_int::from(nice.min(19))),
+            },
             exec_ns: cstr("exe", OsStr::new(EXE))?,
             exec_plain: cstr("program", cmd.program.as_os_str())?,
             _argv: argv.clone(),
@@ -1036,6 +1096,11 @@ fn child_main(p: &Plan, in_ns: bool) -> ! {
             );
             fail(st, Stage::IdMaps, e);
         }
+    }
+    // the kernel's first victim when memory runs out, before the parent (raising the value
+    // needs no privilege; /proc is still the parent's here, the root not yet changed)
+    let oom = write_file(c"/proc/self/oom_score_adj", b"1000");
+    if in_ns {
         if p.steps.is_empty() {
             // no mount namespace asked for (or none made)
         } else {
@@ -1111,14 +1176,31 @@ fn child_main(p: &Plan, in_ns: bool) -> ! {
     // parent, and F_DUPFD above needs a free number below RLIMIT_NOFILE, which a parent with
     // more open descriptors than the limit (a server some time into its run) would not have.
     // A limit below descriptors already open is legal; here only 0..=5 are.
-    for (res, lim) in &p.rlimits {
-        if let Err(e) = rustix::process::setrlimit(*res, *lim) {
-            report(
-                FD_REPORT,
-                LayerReport::new(Layer::Rlimits, LayerState::Failed, e.raw_os_error(), 0),
-            );
-            fail(FD_STATUS, Stage::Rlimits, e);
+    let mut limits = oom;
+    if let Some(nice) = p.nice {
+        let param = libc::sched_param { sched_priority: 0 };
+        // SAFETY: sched_setscheduler reads the sched_param on this stack; setpriority has no
+        // memory arguments. Both act on this process (0) only.
+        let r = unsafe {
+            if libc::sched_setscheduler(0, libc::SCHED_BATCH, &raw const param) < 0 {
+                -1
+            } else {
+                libc::syscall(libc::SYS_setpriority, libc::PRIO_PROCESS, 0, nice)
+            }
+        };
+        if r < 0 {
+            limits = limits.and(Err(last_errno()));
         }
+    }
+    for (res, lim) in &p.rlimits {
+        limits = limits.and_then(|()| rustix::process::setrlimit(*res, *lim));
+    }
+    if let Err(e) = limits {
+        report(
+            FD_REPORT,
+            LayerReport::new(Layer::Rlimits, LayerState::Failed, e.raw_os_error(), 0),
+        );
+        fail(FD_STATUS, Stage::Rlimits, e);
     }
     report(FD_REPORT, LayerReport::applied(Layer::Rlimits, 0));
     // SAFETY: plain signal-state calls on a valid empty set; no handlers are installed.
