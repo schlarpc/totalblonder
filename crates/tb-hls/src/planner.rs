@@ -27,7 +27,7 @@ use std::time::Duration;
 use url::Url;
 
 use crate::playlist::MediaPlaylist;
-use crate::units::{PositiveSeconds, Seconds};
+use crate::units::{ByteSpan, Msn, PositiveSeconds, Seconds};
 
 /// How long before its air time a scheduled segment is fetched.
 pub const LOOKAHEAD: f64 = 8.0;
@@ -61,10 +61,10 @@ pub enum Fetch {
 pub struct Media {
     /// The resource.
     pub url: Url,
-    /// `(start, length)`; length `None` up to the end (an open-ended preload hint).
-    pub range: Option<(u64, Option<u64>)>,
+    /// The bytes of it; all of it when `None`.
+    pub range: Option<ByteSpan>,
     /// Its segment.
-    pub msn: u64,
+    pub msn: Msn,
     /// Its part within the segment; `None` for a whole segment.
     pub part: Option<usize>,
     /// A whole segment fetched after some of its parts were: samples already delivered come
@@ -75,7 +75,7 @@ pub struct Media {
 /// Where the next request is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Position {
-    msn: u64,
+    msn: Msn,
     /// The next part of `msn` (0 at a segment start).
     part: usize,
 }
@@ -117,7 +117,7 @@ fn back_from_edge(
     first
 }
 
-fn with_query(url: &Url, msn: u64, part: Option<usize>) -> Url {
+fn with_query(url: &Url, msn: Msn, part: Option<usize>) -> Url {
     let mut u = url.clone();
     {
         let mut q = u.query_pairs_mut();
@@ -220,7 +220,9 @@ impl Planner {
         }
         Fetch::Media(Media {
             url: s.uri.clone(),
-            range: s.range.map(|r| (r.offset.unwrap_or(0), Some(r.len))),
+            range: s
+                .range
+                .map(|r| ByteSpan::new(r.offset.unwrap_or(0), Some(r.len))),
             msn: at.msn,
             part: None,
             overlaps: false,
@@ -244,7 +246,7 @@ impl Planner {
         {
             let hold = pl.part_hold_back.unwrap_or(part_target.times(3.0));
             // Every part, oldest first, with its segment and index.
-            let mut all: Vec<(u64, usize, Seconds, bool)> = Vec::new();
+            let mut all: Vec<(Msn, usize, Seconds, bool)> = Vec::new();
             for s in &pl.segments {
                 for (i, p) in s.parts.iter().enumerate() {
                     all.push((s.msn, i, p.duration, p.independent || i == 0));
@@ -332,7 +334,7 @@ impl Planner {
                                 let start = r.offset.unwrap_or_else(|| {
                                     self.range_end.get(&p.uri).copied().unwrap_or(0)
                                 });
-                                (start, Some(r.len))
+                                ByteSpan::new(start, Some(r.len))
                             });
                             self.at = Some(at);
                             return Fetch::Media(Media {
@@ -351,7 +353,9 @@ impl Planner {
                             self.at = Some(at);
                             return Fetch::Media(Media {
                                 url: s.uri.clone(),
-                                range: s.range.map(|r| (r.offset.unwrap_or(0), Some(r.len))),
+                                range: s
+                                    .range
+                                    .map(|r| ByteSpan::new(r.offset.unwrap_or(0), Some(r.len))),
                                 msn: at.msn,
                                 part: None,
                                 overlaps: at.part > 0,
@@ -359,7 +363,7 @@ impl Planner {
                         }
                         if complete {
                             at = Position {
-                                msn: at.msn + 1,
+                                msn: at.msn.next(),
                                 part: 0,
                             };
                             continue;
@@ -371,7 +375,7 @@ impl Planner {
                         {
                             return Fetch::Media(Media {
                                 url: h.uri.clone(),
-                                range: h.start.map(|s| (s, h.len)),
+                                range: h.start.map(|s| ByteSpan::new(s, h.len)),
                                 msn: at.msn,
                                 part: Some(at.part),
                                 overlaps: false,
@@ -393,7 +397,9 @@ impl Planner {
         match pl.segment(at.msn) {
             Some(s) => Fetch::Media(Media {
                 url: s.uri.clone(),
-                range: s.range.map(|r| (r.offset.unwrap_or(0), Some(r.len))),
+                range: s
+                    .range
+                    .map(|r| ByteSpan::new(r.offset.unwrap_or(0), Some(r.len))),
                 msn: at.msn,
                 part: None,
                 overlaps: false,
@@ -408,16 +414,16 @@ impl Planner {
         match f {
             Fetch::Map(u) => self.map_have = Some(u.clone()),
             Fetch::Media(m) => {
-                if let Some((start, _)) = m.range {
-                    self.range_end.insert(m.url.clone(), start + len);
+                if let Some(span) = m.range {
+                    self.range_end.insert(m.url.clone(), span.end_after(len));
                 }
                 self.at = Some(match m.part {
                     Some(p) => Position {
                         msn: m.msn,
-                        part: p + 1,
+                        part: p.saturating_add(1),
                     },
                     None => Position {
-                        msn: m.msn + 1,
+                        msn: m.msn.next(),
                         part: 0,
                     },
                 });
@@ -453,6 +459,10 @@ mod tests {
 
     fn base() -> Url {
         Url::parse("https://h/live/a.m3u8").unwrap()
+    }
+
+    fn msn(n: u64) -> Msn {
+        Msn::new(n).unwrap()
     }
 
     fn media(text: &str) -> MediaPlaylist {
@@ -566,7 +576,10 @@ mod tests {
         assert_eq!(uri(&f), "p7.0.mp4".replace("mp4", "ts"));
         let mut q = Planner::new(base());
         q.playlist(media(text));
-        q.at = Some(Position { msn: 5, part: 0 });
+        q.at = Some(Position {
+            msn: msn(5),
+            part: 0,
+        });
         let f = q.next_fetch();
         assert_eq!(uri(&f), "s5.ts");
         assert!(matches!(
@@ -656,7 +669,7 @@ mod tests {
         let Fetch::Media(m) = r.next_fetch() else {
             panic!()
         };
-        assert_eq!((m.msn, m.url.path()), (501, "/live/a1.ts"));
+        assert_eq!((m.msn, m.url.path()), (msn(501), "/live/a1.ts"));
         // Far behind (the box was off): from what airs now.
         r.set_now(t0 + 14.0);
         assert_eq!(uri(&r.next_fetch()), "b0.ts");
@@ -735,11 +748,11 @@ mod tests {
         p.playlist(media(text));
         let f = p.next_fetch();
         let Fetch::Media(m) = &f else { panic!() };
-        assert_eq!(m.range, Some((0, Some(100))));
+        assert_eq!(m.range, Some(ByteSpan::new(0, Some(100))));
         p.fetched(&f, 100);
         let Fetch::Media(m) = p.next_fetch() else {
             panic!()
         };
-        assert_eq!(m.range, Some((100, Some(50))));
+        assert_eq!(m.range, Some(ByteSpan::new(100, Some(50))));
     }
 }

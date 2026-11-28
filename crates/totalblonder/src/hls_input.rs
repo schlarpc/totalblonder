@@ -37,6 +37,7 @@ use std::time::{Duration, Instant};
 use tb_hls::fmp4;
 use tb_hls::planner::{Fetch, Planner};
 use tb_hls::playlist::{Playlist, RenditionKind, parse};
+use tb_hls::units::{ByteSpan, Msn};
 use tb_media::{
     AudioHint, EndReason, InputEvent, Packet, Rational, StreamIndex, StreamInfo, VideoHint,
 };
@@ -104,16 +105,12 @@ fn client() -> Result<reqwest::blocking::Client, reqwest::Error> {
 fn get(
     c: &reqwest::blocking::Client,
     url: &Url,
-    range: Option<(u64, Option<u64>)>,
+    range: Option<ByteSpan>,
     timeout: Duration,
 ) -> Result<Vec<u8>, String> {
     let mut rq = c.get(url.clone()).timeout(timeout);
-    if let Some((start, len)) = range {
-        let v = match len {
-            Some(n) if n > 0 => format!("bytes={start}-{}", start + n - 1),
-            _ => format!("bytes={start}-"),
-        };
-        rq = rq.header(reqwest::header::RANGE, v);
+    if let Some(span) = range {
+        rq = rq.header(reqwest::header::RANGE, span.header());
     }
     let r = rq.send().map_err(|e| format!("{url}: {e}"))?;
     if !r.status().is_success() {
@@ -205,7 +202,7 @@ fn fetch_playlist(
     // exactly the media's, and re-anchoring each would nudge every segment); and the last
     // segment fetched.
     let mut anchor: Option<f64> = None;
-    let mut prev_msn: Option<u64> = None;
+    let mut prev_msn: Option<Msn> = None;
     let label = |mut s: StreamInfo| {
         s.index = StreamIndex(base + s.index.0);
         if s.codec.kind() == tb_media::MediaKind::Audio && s.language.is_none() {
@@ -406,7 +403,7 @@ fn fetch_playlist(
                 let t_first = out.iter().map(|(_, t, _)| *t).fold(f64::INFINITY, f64::min);
                 let shift = match seg.and_then(|s| Some((s.pdt?, s.discontinuity))) {
                     Some((pdt, disc)) if t_first.is_finite() => {
-                        let jumped = prev_msn.is_none_or(|p| p + 1 != m.msn);
+                        let jumped = prev_msn.is_none_or(|p| !m.msn.follows(p));
                         if anchor.is_none() || disc || jumped {
                             anchor = Some(pdt - t_first);
                         }
@@ -423,9 +420,17 @@ fn fetch_playlist(
                     // across a discontinuity (a new episode starting again from zero) and the
                     // timeline mapper sees one continuous session.
                     if let Some(shift) = air {
+                        // (a float to an integer saturates; the sums are checked)
                         let units = (shift * f64::from(scale)).round() as i64;
-                        p.dts = p.dts.map(|x| x + units);
-                        p.pts = p.pts.map(|x| x + units);
+                        let moved = |x: Option<i64>| match x {
+                            Some(x) => x.checked_add(units).map(Some),
+                            None => Some(None),
+                        };
+                        let (Some(dts), Some(pts)) = (moved(p.dts), moved(p.pts)) else {
+                            return fail(format!("{}: time stamp out of range", m.url));
+                        };
+                        p.dts = dts;
+                        p.pts = pts;
                         t += shift;
                     }
                     let dts = p.dts.or(p.pts).unwrap_or(i64::MIN);

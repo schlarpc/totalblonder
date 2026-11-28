@@ -437,7 +437,8 @@ impl Demuxer {
             d.flags = be32(tfhd, at)?;
         }
         let mut dts = match child(traf, b"tfdt")? {
-            Some(b) if b.first() == Some(&1) => be64(b, 4)? as i64,
+            Some(b) if b.first() == Some(&1) => i64::try_from(be64(b, 4)?)
+                .map_err(|_| err(format!("track {id}: decode time out of range")))?,
             Some(b) => i64::from(be32(b, 4)?),
             None => 0,
         };
@@ -452,7 +453,9 @@ impl Demuxer {
             let mut at = 8;
             let mut pos = next_data;
             if f & 0x01 != 0 {
-                pos = base.wrapping_add_signed(i64::from(be32(trun, at)? as i32));
+                pos = base
+                    .checked_add_signed(i64::from(be32(trun, at)? as i32))
+                    .ok_or_else(|| err(format!("track {id}: data offset out of range")))?;
                 at += 4;
             }
             let mut first_flags = None;
@@ -492,15 +495,18 @@ impl Demuxer {
                 let data = bytes
                     .get(start..end)
                     .ok_or_else(|| err(format!("track {id}: sample outside the data")))?;
+                let late = || err(format!("track {id}: time stamp out of range"));
                 out.push(Sample {
                     track: id,
                     dts,
-                    pts: dts + cto,
+                    pts: dts.checked_add(cto).ok_or_else(late)?,
                     key: sflags & 0x0001_0000 == 0,
                     data: data.to_vec(),
                 });
-                pos += u64::from(size);
-                dts += i64::from(dur);
+                pos = pos
+                    .checked_add(u64::from(size))
+                    .ok_or_else(|| err(format!("track {id}: data offset out of range")))?;
+                dts = dts.checked_add(i64::from(dur)).ok_or_else(late)?;
             }
             next_data = pos;
         }
@@ -703,6 +709,87 @@ pub(crate) mod tests {
         let mut bad = fragment(1, 0, &[(5, 0, true)], 0);
         bad.truncate(bad.len() - 2);
         assert!(d.fragment(&bad).is_err());
+    }
+
+    /// A fragment of track 1 (no `trex` use: explicit duration and composition offset per
+    /// sample) with a version-`v` `tfdt` of `base`.
+    fn timed(v: u8, base: u64, samples: &[(u32, i32)]) -> Vec<u8> {
+        let mut entries = Vec::new();
+        for (dur, cto) in samples {
+            entries.extend_from_slice(&dur.to_be_bytes());
+            entries.extend_from_slice(&cto.to_be_bytes());
+        }
+        let trun = bx(
+            b"trun",
+            &full(
+                1,
+                0x100 | 0x800,
+                &[&(samples.len() as u32).to_be_bytes()[..], &entries].concat(),
+            ),
+        );
+        let tfdt = if v == 1 {
+            full(1, 0, &base.to_be_bytes())
+        } else {
+            full(0, 0, &(base as u32).to_be_bytes())
+        };
+        let traf = [
+            bx(b"tfhd", &full(0, 0x02_0000, &1u32.to_be_bytes())),
+            bx(b"tfdt", &tfdt),
+            trun,
+        ]
+        .concat();
+        bx(b"moof", &bx(b"traf", &traf))
+    }
+
+    /// Time stamps at the ends of `i64` are an error or a value, never a wrapped sum.
+    #[test]
+    fn extreme_time_stamps_do_not_wrap() {
+        let mut d = Demuxer::new();
+        d.init(&init()).unwrap();
+        let max = i64::MAX as u64;
+        // a decode time that is no i64 (`be64 as i64` made it negative)
+        assert!(d.fragment(&timed(1, u64::MAX, &[(0, 0)])).is_err());
+        assert!(d.fragment(&timed(1, max + 1, &[(0, 0)])).is_err());
+        // dts + cto, dts + duration
+        assert!(d.fragment(&timed(1, max, &[(0, 1)])).is_err());
+        assert!(d.fragment(&timed(1, max, &[(1, 0)])).is_err());
+        assert!(d.fragment(&timed(1, max - 10, &[(8, 0), (8, 0)])).is_err());
+        assert!(d.fragment(&timed(1, 0, &[(0, i32::MIN)])).is_ok());
+        // the audit's sample: the largest decode time there is, by itself, is a value
+        let s = d.fragment(&timed(1, max, &[(0, 0)])).unwrap();
+        assert_eq!((s[0].dts, s[0].pts), (i64::MAX, i64::MAX));
+    }
+
+    /// A data offset that leaves `u64` is an error (it wrapped around to a valid one).
+    #[test]
+    fn data_offsets_do_not_wrap() {
+        let mut d = Demuxer::new();
+        d.init(&init()).unwrap();
+        let frag = |base: u64, off: i32, size: u32| {
+            let tfhd = full(
+                0,
+                0x01 | 0x10,
+                &[
+                    &1u32.to_be_bytes()[..],
+                    &base.to_be_bytes(),
+                    &size.to_be_bytes(),
+                ]
+                .concat(),
+            );
+            let trun = full(
+                0,
+                0x01,
+                &[&2u32.to_be_bytes()[..], &off.to_be_bytes()].concat(),
+            );
+            bx(
+                b"moof",
+                &bx(b"traf", &[bx(b"tfhd", &tfhd), bx(b"trun", &trun)].concat()),
+            )
+        };
+        assert!(d.fragment(&frag(0, -1, 0)).is_err(), "before the start");
+        assert!(d.fragment(&frag(u64::MAX, 1, 0)).is_err(), "past u64");
+        assert!(d.fragment(&frag(u64::MAX - 1, 0, 1)).is_err());
+        assert_eq!(d.fragment(&frag(0, 4, 2)).unwrap().len(), 2);
     }
 
     #[test]

@@ -9,7 +9,13 @@
 //! - [`Seconds`]: finite, from zero to a day. Durations of segments and parts, waits.
 //! - [`PositiveSeconds`]: finite, from a millisecond to an hour. Target durations and
 //!   hold-backs, which are divided by, multiplied and waited for.
+//!
+//! The integers are treated the same way. A media sequence number is a [`Msn`] and a byte
+//! range to request is a [`ByteSpan`]; both keep their values far enough from `u64::MAX`
+//! that the sums made from them (the next segment, the last byte of a range) cannot
+//! overflow, and the arithmetic is theirs alone.
 
+use std::fmt;
 use std::time::Duration;
 
 /// A time span in seconds: finite, `0 ..= `[`Seconds::MAX`].
@@ -100,9 +106,157 @@ impl From<PositiveSeconds> for Seconds {
     }
 }
 
+/// A media sequence number (RFC 8216bis §4.4.3.2): `0 ..= `[`Msn::MAX`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Msn(u64);
+
+impl Msn {
+    /// The largest number: 2⁶². A playlist that numbers a segment beyond it is refused, so
+    /// counting on from any number a playlist gave cannot overflow.
+    pub const MAX: u64 = 1 << 62;
+
+    /// The last number.
+    pub const LAST: Msn = Msn(Self::MAX);
+
+    /// Number `n`; `None` beyond [`Msn::MAX`].
+    pub fn new(n: u64) -> Option<Self> {
+        (n <= Self::MAX).then_some(Msn(n))
+    }
+
+    /// The number.
+    pub fn get(self) -> u64 {
+        self.0
+    }
+
+    /// The number `n` segments later; `None` beyond [`Msn::MAX`].
+    pub fn plus(self, n: usize) -> Option<Self> {
+        Self::new(self.0.checked_add(u64::try_from(n).ok()?)?)
+    }
+
+    /// The number of the next segment. The last number is its own successor.
+    pub fn next(self) -> Self {
+        self.plus(1).unwrap_or(self)
+    }
+
+    /// Whether this is the segment right after `prev`.
+    pub fn follows(self, prev: Msn) -> bool {
+        prev.0.checked_add(1) == Some(self.0)
+    }
+
+    /// How many segments after `first` this one is; `None` when it is before `first`.
+    pub fn index_from(self, first: Msn) -> Option<usize> {
+        usize::try_from(self.0.checked_sub(first.0)?).ok()
+    }
+}
+
+impl fmt::Display for Msn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// The bytes of a resource to request: from `start`, for `len` bytes or to the end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ByteSpan {
+    start: u64,
+    len: Option<std::num::NonZeroU64>,
+}
+
+impl ByteSpan {
+    /// The largest start and the largest length: 2⁶². Their sum fits a `u64`.
+    pub const LIMIT: u64 = 1 << 62;
+
+    /// `len` bytes from `start`; to the end of the resource when `len` is `None` or zero.
+    /// A start or a length beyond [`ByteSpan::LIMIT`] is cut to it.
+    pub fn new(start: u64, len: Option<u64>) -> Self {
+        ByteSpan {
+            start: start.min(Self::LIMIT),
+            len: len.and_then(|n| std::num::NonZeroU64::new(n.min(Self::LIMIT))),
+        }
+    }
+
+    /// The first byte.
+    pub fn start(self) -> u64 {
+        self.start
+    }
+
+    /// The length; `None` to the end of the resource.
+    pub fn length(self) -> Option<u64> {
+        self.len.map(std::num::NonZeroU64::get)
+    }
+
+    /// Whether the span runs to the end of the resource (it is never empty).
+    pub fn is_open(self) -> bool {
+        self.len.is_none()
+    }
+
+    /// The last byte; `None` to the end of the resource.
+    pub fn last(self) -> Option<u64> {
+        // start ≤ 2⁶² and 1 ≤ len ≤ 2⁶²: no overflow, no underflow
+        self.len.map(|n| self.start + (n.get() - 1))
+    }
+
+    /// The byte after `received` bytes from the start, where a range without an offset
+    /// continues (RFC 8216bis §4.4.4.2).
+    pub fn end_after(self, received: u64) -> u64 {
+        self.start.saturating_add(received).min(Self::LIMIT)
+    }
+
+    /// The value of the `Range` request header (RFC 9110 §14.1.2).
+    pub fn header(self) -> String {
+        match self.last() {
+            Some(last) => format!("bytes={}-{last}", self.start),
+            None => format!("bytes={}-", self.start),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_sequence_numbers_do_not_overflow() {
+        assert_eq!(Msn::new(u64::MAX), None);
+        assert_eq!(Msn::new(Msn::MAX + 1), None);
+        let last = Msn::new(Msn::MAX).unwrap();
+        assert_eq!(last.plus(1), None);
+        assert_eq!(last.next(), last);
+        assert_eq!(last.plus(usize::MAX), None);
+        let a = Msn::new(7).unwrap();
+        assert_eq!(a.next().get(), 8);
+        assert!(a.next().follows(a) && !a.follows(a) && !a.follows(a.next()));
+        assert!(!Msn::default().follows(last));
+        assert_eq!(a.plus(3).unwrap().index_from(a), Some(3));
+        assert_eq!(a.index_from(a.next()), None);
+        assert_eq!(a.to_string(), "7");
+    }
+
+    #[test]
+    fn byte_spans_do_not_overflow() {
+        let s = ByteSpan::new(100, Some(50));
+        assert_eq!(
+            (s.start(), s.length(), s.last()),
+            (100, Some(50), Some(149))
+        );
+        assert_eq!(s.header(), "bytes=100-149");
+        assert_eq!(s.end_after(50), 150);
+        assert_eq!(ByteSpan::new(4600, None).header(), "bytes=4600-");
+        assert!(
+            ByteSpan::new(0, Some(0)).is_open(),
+            "no bytes means to the end"
+        );
+        // `start + n - 1` overflowed here
+        let s = ByteSpan::new(u64::MAX, Some(u64::MAX));
+        assert_eq!(s.start(), ByteSpan::LIMIT);
+        assert_eq!(s.last(), Some(2 * ByteSpan::LIMIT - 1));
+        assert_eq!(s.header(), "bytes=4611686018427387904-9223372036854775807");
+        assert_eq!(s.end_after(u64::MAX), ByteSpan::LIMIT);
+        assert_eq!(
+            ByteSpan::new(u64::MAX, Some(2)).last(),
+            Some(ByteSpan::LIMIT + 1)
+        );
+    }
 
     /// What a hostile playlist writes where a number of seconds belongs.
     const HOSTILE: [&str; 9] = [

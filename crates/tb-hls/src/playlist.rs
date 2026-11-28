@@ -17,11 +17,13 @@
 //! Unknown tags are ignored, as the RFC requires of clients.
 //!
 //! Every number of seconds is read into [`Seconds`] or [`PositiveSeconds`], so nothing made
-//! from a playlist holds a NaN, a negative, an infinite or an absurdly large time.
+//! from a playlist holds a NaN, a negative, an infinite or an absurdly large time. Media
+//! sequence numbers are [`Msn`]s, and a playlist that numbers a segment beyond [`Msn::MAX`]
+//! or gives a byte range beyond [`ByteSpan::LIMIT`] is refused.
 
 use url::Url;
 
-use crate::units::{PositiveSeconds, Seconds};
+use crate::units::{ByteSpan, Msn, PositiveSeconds, Seconds};
 
 /// Why a playlist could not be read.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -110,7 +112,8 @@ pub struct Rendition {
 }
 
 /// A byte range: `len` bytes from `offset` (`None`: right after the previous range of the
-/// same resource, RFC 8216bis §4.4.4.2).
+/// same resource, RFC 8216bis §4.4.4.2). Neither is beyond [`ByteSpan::LIMIT`] in a parsed
+/// playlist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ByteRange {
     /// Length.
@@ -138,7 +141,7 @@ pub struct Part {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Segment {
     /// Its media sequence number.
-    pub msn: u64,
+    pub msn: Msn,
     /// The URI line.
     pub uri: Url,
     /// `EXTINF` duration.
@@ -200,7 +203,7 @@ pub struct MediaPlaylist {
     /// `EXT-X-TARGETDURATION`; [`MediaPlaylist::DEFAULT_TARGET`] when the playlist has none.
     pub target_duration: PositiveSeconds,
     /// `EXT-X-MEDIA-SEQUENCE`.
-    pub media_sequence: u64,
+    pub media_sequence: Msn,
     /// Complete segments, oldest first.
     pub segments: Vec<Segment>,
     /// Parts of the segment being made (its MSN is [`MediaPlaylist::next_msn`]).
@@ -228,7 +231,7 @@ impl Default for MediaPlaylist {
         MediaPlaylist {
             target_duration: PositiveSeconds::new(Self::DEFAULT_TARGET)
                 .unwrap_or(PositiveSeconds::ONE),
-            media_sequence: 0,
+            media_sequence: Msn::default(),
             segments: Vec::new(),
             open_parts: Vec::new(),
             map: None,
@@ -248,8 +251,11 @@ impl MediaPlaylist {
     pub const DEFAULT_TARGET: f64 = 6.0;
 
     /// The MSN of the segment after the last complete one.
-    pub fn next_msn(&self) -> u64 {
-        self.media_sequence + self.segments.len() as u64
+    pub fn next_msn(&self) -> Msn {
+        // (a parsed playlist is within range; one built by hand stops at the last number)
+        self.media_sequence
+            .plus(self.segments.len())
+            .unwrap_or(Msn::LAST)
     }
 
     /// Whether the playlist has parts (Low-Latency HLS).
@@ -261,12 +267,11 @@ impl MediaPlaylist {
 
     /// The parts of segment `msn`, and whether that segment is complete; `None` when it is
     /// not listed (gone, or not yet made).
-    pub fn parts_of(&self, msn: u64) -> Option<(&[Part], bool)> {
+    pub fn parts_of(&self, msn: Msn) -> Option<(&[Part], bool)> {
         if msn == self.next_msn() {
             return Some((&self.open_parts, false));
         }
-        let i = usize::try_from(msn.checked_sub(self.media_sequence)?).ok()?;
-        self.segments.get(i).map(|s| (s.parts.as_slice(), true))
+        self.segment(msn).map(|s| (s.parts.as_slice(), true))
     }
 
     /// Whether the segments carry wall-clock times.
@@ -282,9 +287,8 @@ impl MediaPlaylist {
     }
 
     /// Segment `msn`, if listed.
-    pub fn segment(&self, msn: u64) -> Option<&Segment> {
-        let i = usize::try_from(msn.checked_sub(self.media_sequence)?).ok()?;
-        self.segments.get(i)
+    pub fn segment(&self, msn: Msn) -> Option<&Segment> {
+        self.segments.get(msn.index_from(self.media_sequence)?)
     }
 }
 
@@ -346,9 +350,17 @@ fn byte_range(tag: &'static str, v: &str) -> Result<ByteRange, PlaylistError> {
         Some((n, o)) => (n, Some(int(tag, o)?)),
         None => (v, None),
     };
+    let within = |x: u64| {
+        (x <= ByteSpan::LIMIT)
+            .then_some(x)
+            .ok_or_else(|| PlaylistError::Tag {
+                tag,
+                why: format!("byte range {v:?} is out of range"),
+            })
+    };
     Ok(ByteRange {
-        len: int(tag, n)?,
-        offset: o,
+        len: within(int(tag, n)?)?,
+        offset: o.map(within).transpose()?,
     })
 }
 
@@ -460,6 +472,13 @@ fn parse_multivariant(lines: &[&str], base: &Url) -> Result<Multivariant, Playli
     Ok(m)
 }
 
+fn numbered_too_far() -> PlaylistError {
+    PlaylistError::Tag {
+        tag: "EXT-X-MEDIA-SEQUENCE",
+        why: "the segments are numbered out of range".into(),
+    }
+}
+
 fn parse_media(lines: &[&str], base: &Url) -> Result<MediaPlaylist, PlaylistError> {
     let mut p = MediaPlaylist::default();
     let mut parts: Vec<Part> = Vec::new();
@@ -472,7 +491,11 @@ fn parse_media(lines: &[&str], base: &Url) -> Result<MediaPlaylist, PlaylistErro
         if let Some(v) = l.strip_prefix("#EXT-X-TARGETDURATION:") {
             p.target_duration = positive("EXT-X-TARGETDURATION", v)?;
         } else if let Some(v) = l.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
-            p.media_sequence = int("EXT-X-MEDIA-SEQUENCE", v)?;
+            p.media_sequence =
+                Msn::new(int("EXT-X-MEDIA-SEQUENCE", v)?).ok_or_else(|| PlaylistError::Tag {
+                    tag: "EXT-X-MEDIA-SEQUENCE",
+                    why: format!("{v:?} is out of range"),
+                })?;
         } else if let Some(v) = l.strip_prefix("#EXT-X-MAP:") {
             let a = attributes(v);
             p.map = attr(&a, "URI").map(|u| resolve(base, u)).transpose()?;
@@ -562,7 +585,10 @@ fn parse_media(lines: &[&str], base: &Url) -> Result<MediaPlaylist, PlaylistErro
         } else if *l == "#EXT-X-ENDLIST" {
             p.ended = true;
         } else if !l.starts_with('#') {
-            let msn = p.media_sequence + p.segments.len() as u64;
+            let msn = p
+                .media_sequence
+                .plus(p.segments.len())
+                .ok_or_else(numbered_too_far)?;
             let d = duration.unwrap_or(Seconds::ZERO);
             let at = pdt;
             pdt = pdt.map(|t| t + d.get());
@@ -580,6 +606,10 @@ fn parse_media(lines: &[&str], base: &Url) -> Result<MediaPlaylist, PlaylistErro
         }
     }
     p.open_parts = parts;
+    // the open segment and the one after it have numbers too
+    p.media_sequence
+        .plus(p.segments.len().saturating_add(2))
+        .ok_or_else(numbered_too_far)?;
     Ok(p)
 }
 
@@ -589,6 +619,10 @@ mod tests {
 
     fn base() -> Url {
         Url::parse("https://example.com/live/stream.m3u8").unwrap()
+    }
+
+    fn msn(n: u64) -> Msn {
+        Msn::new(n).unwrap()
     }
 
     /// The LL-HLS example of RFC 8216bis Appendix (shortened), with a map and a byte-range
@@ -619,20 +653,20 @@ fileSequence267.mp4
             panic!()
         };
         assert_eq!(p.target_duration.get(), 4.0);
-        assert_eq!(p.media_sequence, 266);
+        assert_eq!(p.media_sequence.get(), 266);
         assert!(p.can_block_reload && p.low_latency());
         assert_eq!(p.part_hold_back.map(|x| x.get()), Some(1.0));
         assert_eq!(p.part_target.map(|x| x.get()), Some(0.33334));
         assert_eq!(p.segments.len(), 2);
-        assert_eq!(p.next_msn(), 268);
-        let s267 = p.segment(267).unwrap();
+        assert_eq!(p.next_msn().get(), 268);
+        let s267 = p.segment(msn(267)).unwrap();
         assert_eq!(s267.parts.len(), 3);
         assert!(s267.parts[0].independent && !s267.parts[1].independent);
         assert_eq!(
             s267.map.as_ref().unwrap().as_str(),
             "https://example.com/live/init.mp4"
         );
-        let (open, complete) = p.parts_of(268).unwrap();
+        let (open, complete) = p.parts_of(msn(268)).unwrap();
         assert!(!complete);
         assert_eq!(open.len(), 2);
         assert_eq!(
@@ -645,7 +679,7 @@ fileSequence267.mp4
         let h = p.preload_hint.as_ref().unwrap();
         assert_eq!(h.uri.as_str(), "https://example.com/live/seg268.mp4");
         assert_eq!((h.start, h.len), (Some(4600), None));
-        assert!(p.parts_of(265).is_none() && p.parts_of(269).is_none());
+        assert!(p.parts_of(msn(265)).is_none() && p.parts_of(msn(269)).is_none());
     }
 
     #[test]
@@ -710,7 +744,7 @@ b0.ts
         assert!(p.dated() && p.ended);
         let pdts: Vec<f64> = p.segments.iter().map(|s| s.pdt.unwrap() - t0).collect();
         assert_eq!(pdts, [0.0, 6.0, 12.5]);
-        assert_eq!(p.segment_at(t0 + 7.0).unwrap().msn, 1);
+        assert_eq!(p.segment_at(t0 + 7.0).unwrap().msn, msn(1));
         assert_eq!(
             p.segment_at(t0 + 12.4),
             None,
@@ -738,7 +772,7 @@ b0.ts
             panic!()
         };
         assert!(!p.low_latency() && p.ended);
-        assert_eq!(p.segments[1].msn, 8);
+        assert_eq!(p.segments[1].msn, msn(8));
         assert!(p.segments[1].discontinuity && !p.segments[0].discontinuity);
         assert!(p.segments[0].map.is_none());
         assert_eq!(parse("hello", &base()), Err(PlaylistError::NotM3u));
@@ -749,6 +783,42 @@ b0.ts
         match parse(text, &base())? {
             Playlist::Media(p) => Ok(p),
             Playlist::Multivariant(_) => panic!("media expected"),
+        }
+    }
+
+    /// Integers near `u64::MAX` are refused where they are read: `media_sequence + len`
+    /// and `start + n - 1` wrapped.
+    #[test]
+    fn hostile_integers_are_refused() {
+        let seq = |n: &str| {
+            media(&format!(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:{n}\n#EXTINF:4,\na.ts\n#EXTINF:4,\nb.ts\n"
+            ))
+        };
+        assert!(seq("18446744073709551615").is_err());
+        assert!(seq("18446744073709551614").is_err());
+        assert!(
+            seq("4611686018427387904").is_err(),
+            "the last number, then two more"
+        );
+        assert!(seq("4611686018427387903").is_err());
+        let p = seq("4611686018427387900").unwrap();
+        assert_eq!(p.next_msn().get(), 4_611_686_018_427_387_902);
+        assert_eq!(p.next_msn().next().get(), 4_611_686_018_427_387_903);
+        for bad in [
+            "18446744073709551615@0",
+            "1@18446744073709551615",
+            "18446744073709551615@18446744073709551615",
+            "4611686018427387905",
+        ] {
+            let t = format!(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-BYTERANGE:{bad}\n#EXTINF:4,\na.ts\n"
+            );
+            assert!(media(&t).is_err(), "EXT-X-BYTERANGE:{bad}");
+            let t = format!(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-PART:DURATION=1,URI=\"a.ts\",BYTERANGE=\"{bad}\"\n"
+            );
+            assert!(media(&t).is_err(), "EXT-X-PART BYTERANGE={bad}");
         }
     }
 
