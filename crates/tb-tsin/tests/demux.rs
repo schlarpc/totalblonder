@@ -279,6 +279,33 @@ fn rtp_input_reorders_and_ends() {
     assert_eq!(kinds, ["S", "T", "S", "C"]);
 }
 
+/// One PES of tiny Opus access units, as large as the demuxer takes, gives a bounded number
+/// of packets (it used to give one per three bytes: millions from 8 MiB).
+#[test]
+fn an_opus_pes_gives_a_bounded_number_of_packets() {
+    for unit in [&[0x7F, 0xE0, 0][..], &[0x7F, 0xE0, 1, 0xF8][..]] {
+        let mut w = Writer::new();
+        w.pat(&[(1, 0x1000)], 0);
+        let opus = Es {
+            stream_type: 6,
+            pid: 0x101,
+            descriptors: [&[5, 4][..], b"Opus"].concat(),
+        };
+        w.pmt(0x1000, 1, 0, 0x101, &[opus]);
+        w.pes(0x101, 0xBD, 90_000, None, &unit.repeat(1 << 20), false);
+        let (ev, _) = demux_all(&w.out, DemuxConfig::default());
+        let n = packets(&ev, 0x101).len();
+        assert_eq!(
+            n,
+            if unit.len() == 3 {
+                0
+            } else {
+                tb_tsin::codec::MAX_OPUS_UNITS
+            }
+        );
+    }
+}
+
 #[test]
 fn raw_udp_input_and_rejects() {
     let bytes = simple_stream(5, 0);

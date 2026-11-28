@@ -152,10 +152,18 @@ pub struct OpusAu<'a> {
     pub duration: Option<i64>,
 }
 
-/// Split a PES payload into Opus access units; stops at the first malformed header.
+/// Most Opus access units read from one PES. ffmpeg writes one access unit per PES, and an
+/// access unit is at least 2.5 ms of sound, so 64 is 160 ms or more in one PES.
+pub const MAX_OPUS_UNITS: usize = 64;
+
+/// Split a PES payload into Opus access units, at most [`MAX_OPUS_UNITS`] of them; stops at
+/// the first malformed header and at an access unit with no data (an Opus packet has at
+/// least its TOC byte). So a PES gives a bounded number of packets however large it is, and
+/// each has payload: without the two rules a PES of three-byte empty units would become one
+/// packet per three bytes.
 pub fn opus_units(mut p: &[u8]) -> Vec<OpusAu<'_>> {
     let mut v = Vec::new();
-    while p.len() >= 2 {
+    while p.len() >= 2 && v.len() < MAX_OPUS_UNITS {
         if p[0] != 0x7F || p[1] & 0xE0 != 0xE0 {
             break;
         }
@@ -180,6 +188,9 @@ pub fn opus_units(mut p: &[u8]) -> Vec<OpusAu<'_>> {
         let Some(data) = p.get(i..i + size) else {
             return v;
         };
+        if data.is_empty() {
+            return v;
+        }
         v.push(OpusAu {
             data,
             duration: opus_duration(data),
@@ -286,6 +297,11 @@ mod tests {
         assert_eq!(u[0].duration, Some(1800));
         assert_eq!(u[1].data.len(), 256);
         assert!(opus_units(&[0x7F, 0xE0, 10, 1]).is_empty());
+        // The audit's input: a PES of empty units, three bytes each, was one packet per unit.
+        assert!(opus_units(&[0x7F, 0xE0, 0].repeat(1 << 20)).is_empty());
+        // Units with data are read up to the cap.
+        let many = [0x7F, 0xE0, 1, 0xF8].repeat(1 << 20);
+        assert_eq!(opus_units(&many).len(), MAX_OPUS_UNITS);
         assert_eq!(opus_head(&[desc(0x7F, &[0x80, 2])]).unwrap().len(), 19);
     }
 }
