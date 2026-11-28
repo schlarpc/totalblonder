@@ -3,6 +3,11 @@
 //! before it reaches [`Http::send`]: this module cannot build a request of its own.
 //!
 //! Mode `report` (the default) never writes; `apply` must be configured explicitly.
+//!
+//! The modulator is not trusted to answer, to answer briefly or to answer in time. A request
+//! has one deadline for everything ([`REQUEST_TIMEOUT`]): the socket is only reachable through
+//! [`Timed`], which gives every read and write the time left and no more. A response longer
+//! than [`MAX_RESPONSE_BYTES`] is an error.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -25,10 +30,70 @@ use crate::time::Clock;
 /// so the device cannot make the server hold megabytes or parse them.
 const MAX_RESPONSE_BYTES: usize = tb_eqam::html::MAX_PAGE_BYTES + (16 << 10);
 
-/// The HTTP transport: one request per connection, HTTP/1.0, 30 s timeout, no redirects.
+/// The time one request may take from connecting to the last byte of the response (30 s;
+/// SPEC §10.1).
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The most of [`REQUEST_TIMEOUT`] that connecting may use.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A connection with a deadline. The socket is private to this type, and its `Read` and
+/// `Write` set the socket timeout to the time left before every call, so no read or write,
+/// and no sequence of them, can last past the deadline: a peer that stalls, or that sends a
+/// byte now and then, gets [`std::io::ErrorKind::TimedOut`] when the deadline comes.
+struct Timed {
+    stream: TcpStream,
+    deadline: Instant,
+}
+
+impl Timed {
+    /// Connects to `addr`, in [`CONNECT_TIMEOUT`] and before `deadline`.
+    fn connect(addr: &SocketAddr, deadline: Instant) -> std::io::Result<Self> {
+        let left = Self::left(deadline)?.min(CONNECT_TIMEOUT);
+        Ok(Timed {
+            stream: TcpStream::connect_timeout(addr, left)?,
+            deadline,
+        })
+    }
+
+    /// The time left before `deadline`: never zero, an error when it has passed.
+    fn left(deadline: Instant) -> std::io::Result<Duration> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            Err(std::io::ErrorKind::TimedOut.into())
+        } else {
+            Ok(left)
+        }
+    }
+}
+
+impl Read for Timed {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = Self::left(self.deadline)?;
+        self.stream.set_read_timeout(Some(left))?;
+        self.stream.read(buf)
+    }
+}
+
+impl Write for Timed {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let left = Self::left(self.deadline)?;
+        self.stream.set_write_timeout(Some(left))?;
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+/// The HTTP transport: one request per connection, HTTP/1.0, 30 s for the whole request, no
+/// redirects.
 pub struct Http {
     addr: SocketAddr,
     host: String,
+    /// The time a whole request may take.
+    timeout: Duration,
 }
 
 impl Http {
@@ -47,10 +112,12 @@ impl Http {
         Ok(Http {
             addr,
             host: hostport.to_owned(),
+            timeout: REQUEST_TIMEOUT,
         })
     }
 
-    /// Sends a screened request.
+    /// Sends a screened request. The call returns within the request timeout, whatever the
+    /// device does.
     pub fn send(&mut self, r: &Request) -> Result<Response, TransportFailure> {
         let fail = |e: std::io::Error| match e.kind() {
             std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
@@ -58,11 +125,7 @@ impl Http {
             }
             _ => TransportFailure::Connection(e.to_string()),
         };
-        let timeout = Duration::from_secs(30);
-        let mut s =
-            TcpStream::connect_timeout(&self.addr, Duration::from_secs(10)).map_err(fail)?;
-        s.set_read_timeout(Some(timeout)).map_err(fail)?;
-        s.set_write_timeout(Some(timeout)).map_err(fail)?;
+        let mut s = Timed::connect(&self.addr, Instant::now() + self.timeout).map_err(fail)?;
         let method = match r.method() {
             Method::Get => "GET",
             Method::Post => "POST",
@@ -86,12 +149,8 @@ impl Http {
             s.write_all(b).map_err(fail)?;
         }
         let mut raw = Vec::new();
-        let deadline = Instant::now() + timeout;
         let mut buf = [0u8; 16 << 10];
         loop {
-            if Instant::now() > deadline {
-                return Err(TransportFailure::Timeout);
-            }
             if raw.len() > MAX_RESPONSE_BYTES {
                 return Err(TransportFailure::Connection(format!(
                     "response longer than {MAX_RESPONSE_BYTES} bytes"
@@ -318,6 +377,54 @@ mod tests {
 
     fn login_page() -> Request {
         tb_eqam::screen(tb_eqam::RequestDraft::login_page()).unwrap()
+    }
+
+    /// The deadline was only looked at before each read, and each read had 30 s of its own:
+    /// a device that went quiet after the first bytes held the request for up to a minute.
+    /// Here the whole request has 300 ms; the old code would wait for the read timeout.
+    #[test]
+    fn a_request_cannot_outlive_its_deadline() {
+        let limit = Duration::from_millis(300);
+        // Far more than the deadline, far less than a read timeout of the old kind.
+        let slack = Duration::from_secs(10);
+
+        // The device answers the first bytes and then says nothing, keeping the connection.
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        let (mut http, server) = serve_once(move |s| {
+            let _ = s.write_all(b"HTTP/1.0 200 OK\r\n\r\n<html>");
+            let _ = held.recv();
+        });
+        http.timeout = limit;
+        let start = Instant::now();
+        assert_eq!(http.send(&login_page()), Err(TransportFailure::Timeout));
+        let took = start.elapsed();
+        assert!(took >= limit && took < slack, "{took:?}");
+        drop(hold);
+        server.join().unwrap();
+
+        // The device sends a byte every 20 ms for as long as anyone listens: every read
+        // succeeds at once, and the request still ends at its deadline.
+        let (mut http, server) = serve_once(|s| {
+            let _ = s.write_all(b"HTTP/1.0 200 OK\r\n\r\n");
+            let end = Instant::now() + Duration::from_secs(30);
+            while Instant::now() < end && s.write_all(b"x").is_ok() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        http.timeout = limit;
+        let start = Instant::now();
+        assert_eq!(http.send(&login_page()), Err(TransportFailure::Timeout));
+        let took = start.elapsed();
+        assert!(took >= limit && took < slack, "{took:?}");
+        server.join().unwrap();
+
+        // A deadline that has passed fails before anything is sent.
+        let (mut http, server) = serve_once(|_| {});
+        http.timeout = Duration::ZERO;
+        assert_eq!(http.send(&login_page()), Err(TransportFailure::Timeout));
+        // Let the server thread go: it is still waiting for a connection.
+        drop(TcpStream::connect(http.addr));
+        server.join().unwrap();
     }
 
     #[test]
