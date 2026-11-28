@@ -7,7 +7,8 @@
 //!    with `CLONE_THREAD`), futexes, signals of its own, time, `read`/`write`/`sendmsg`/
 //!    `recvmsg` on its descriptors, `close`, `fstat`, CPU affinity queries, `getrandom`,
 //!    `prctl` with `PR_SET_NAME`, `PR_GET_NAME` or `PR_GET_AUXV` only (rustix reads the
-//!    auxiliary vector lazily, for the vDSO). With [`Action::Kill`] anything else kills the
+//!    auxiliary vector lazily, for the vDSO), `tgkill` only to the process itself, `fcntl`
+//!    only with the commands of [`FCNTL_COMPUTE`] (below). With [`Action::Kill`] anything else kills the
 //!    process (`SECCOMP_RET_KILL_PROCESS`, seen by the parent as `SIGSYS`); with
 //!    [`Action::Errno`] it fails with `EPERM` (tests use this to observe each denial).
 //! 2. `open`, `openat`, `openat2`, `creat` fail with `EPERM` in both modes. They are on the
@@ -27,6 +28,27 @@
 //! and the counter makes it visible. `EPERM` would let a compromised process probe at
 //! leisure.
 //!
+//! # Arguments
+//!
+//! - **`tgkill`** is how the C library raises a signal in its own process (`raise`, `abort`,
+//!   `pthread_kill`); its first argument is then the process's own thread group. Only that
+//!   value is allowed (compared when the filter is built, in the process that installs it).
+//!   The filter no longer relies on the PID namespace or on Landlock's signal scope to keep
+//!   the worker from signaling the server's threads when those layers are off.
+//! - **`fcntl`**: the commands on descriptor flags only ([`FCNTL_COMPUTE`]: `F_GETFD`,
+//!   `F_SETFD`, `F_GETFL`). Traced under the worker's tests, a software worker makes one
+//!   kind of `fcntl` call after the filter, `F_GETFD` (the standard library checking a
+//!   descriptor it adopts); the other two are what the C library itself may ask of a
+//!   descriptor (`fdopen`, `opendir`), read or set close-on-exec, and change nothing a
+//!   process without `execve` can use. Everything else is outside the list: `F_SETOWN`,
+//!   `F_SETOWN_EX` and `F_SETSIG` (which make the kernel send a signal of the caller's choice
+//!   to a process of its choice on I/O), locks, leases, `F_NOTIFY`, `F_SETPIPE_SZ`, seals,
+//!   duplication. With the GPU ([`FCNTL_GPU`]) the drivers also duplicate descriptors
+//!   (`F_DUPFD`, `F_DUPFD_CLOEXEC`: Mesa and libdrm) and set status flags (`F_SETFL`); a
+//!   command outside that list fails with `EPERM` there instead of killing, like the other
+//!   things a driver tries and copes without: NVIDIA's driver could not be run where this
+//!   was written (VA-API was), and `EPERM` denies the same.
+//!
 //! GPU decode ([`Profile::ComputeGpu`]) is wider by necessity, as found on the card: `ioctl`
 //! (the driver's interface), and opening files (`open*`, `access`, `stat`, `readlink`):
 //! the driver re-probes `/sys/module/nvidia`, `/proc/driver/nvidia` and opens device nodes
@@ -44,6 +66,20 @@ use seccompiler::{
 
 /// `PR_GET_AUXV` (Linux 6.4): the process's own auxiliary vector, read-only.
 const PR_GET_AUXV: u64 = 0x4155_5856;
+
+/// The `fcntl` commands of [`Profile::Compute`]: descriptor flags, nothing else.
+pub const FCNTL_COMPUTE: [i32; 3] = [libc::F_GETFD, libc::F_SETFD, libc::F_GETFL];
+
+/// The `fcntl` commands of [`Profile::ComputeGpu`]: those of [`FCNTL_COMPUTE`], duplication
+/// and status flags (what the drivers' libraries do with their device descriptors).
+pub const FCNTL_GPU: [i32; 6] = [
+    libc::F_GETFD,
+    libc::F_SETFD,
+    libc::F_GETFL,
+    libc::F_SETFL,
+    libc::F_DUPFD,
+    libc::F_DUPFD_CLOEXEC,
+];
 
 /// What a call outside the allow-list does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -96,7 +132,6 @@ fn compute_calls() -> Vec<i64> {
         libc::SYS_newfstatat,
         libc::SYS_statx,
         libc::SYS_lseek,
-        libc::SYS_fcntl,
         libc::SYS_mmap,
         libc::SYS_munmap,
         libc::SYS_mprotect,
@@ -122,7 +157,6 @@ fn compute_calls() -> Vec<i64> {
         libc::SYS_rt_sigprocmask,
         libc::SYS_rt_sigreturn,
         libc::SYS_sigaltstack,
-        libc::SYS_tgkill,
         libc::SYS_restart_syscall,
         libc::SYS_clock_gettime,
         libc::SYS_clock_getres,
@@ -156,6 +190,20 @@ fn rule(conds: Vec<SeccompCondition>) -> Result<SeccompRule, SeccompError> {
 fn cond(arg: u8, op: SeccompCmpOp, v: u64) -> Result<SeccompCondition, SeccompError> {
     SeccompCondition::new(arg, SeccompCmpArgLen::Qword, op, v)
         .map_err(|e| SeccompError(format!("{e:?}")))
+}
+
+/// A condition on a 32-bit argument (`int`, `pid_t`: the upper half of the register is not
+/// part of the value).
+fn cond32(arg: u8, op: SeccompCmpOp, v: u32) -> Result<SeccompCondition, SeccompError> {
+    SeccompCondition::new(arg, SeccompCmpArgLen::Dword, op, u64::from(v))
+        .map_err(|e| SeccompError(format!("{e:?}")))
+}
+
+/// One rule per allowed `fcntl` command (the second argument).
+fn fcntl_rules(cmds: &[i32]) -> Result<Vec<SeccompRule>, SeccompError> {
+    cmds.iter()
+        .map(|c| rule(vec![cond32(1, SeccompCmpOp::Eq, *c as u32)?]))
+        .collect()
 }
 
 fn compile(
@@ -225,6 +273,22 @@ pub fn build(profile: Profile, action: Action) -> Result<Vec<BpfProgram>, Seccom
             rule(vec![cond(0, SeccompCmpOp::Eq, PR_GET_AUXV)?])?,
         ],
     );
+    // signals to this process only: the first argument of tgkill is the caller's own thread
+    // group (as the process sees itself: this runs in the process that installs the filter)
+    let own = rustix::process::getpid().as_raw_nonzero().get() as u32;
+    allow.insert(
+        libc::SYS_tgkill,
+        vec![rule(vec![cond32(0, SeccompCmpOp::Eq, own)?])?],
+    );
+    // descriptor flags only; with the GPU the program below answers for the other commands
+    allow.insert(
+        libc::SYS_fcntl,
+        if profile == Profile::ComputeGpu {
+            vec![]
+        } else {
+            fcntl_rules(&FCNTL_COMPUTE)?
+        },
+    );
     if profile == Profile::ComputeGpu {
         // the driver: its ioctls, and re-probing and opening its device and /proc and /sys
         // files when a decoder is created (Landlock decides which files can be opened)
@@ -286,6 +350,14 @@ pub fn build(profile: Profile, action: Action) -> Result<Vec<BpfProgram>, Seccom
         opens.insert(*n, vec![]);
         // on the allow-list too, so that this program's EPERM is the answer
         allow.entry(*n).or_default();
+    }
+    if profile == Profile::ComputeGpu {
+        // an fcntl command outside the drivers' list: EPERM (one rule: every command differs)
+        let other = FCNTL_GPU
+            .iter()
+            .map(|c| cond32(1, SeccompCmpOp::Ne, *c as u32))
+            .collect::<Result<Vec<_>, _>>()?;
+        opens.insert(libc::SYS_fcntl, vec![rule(other)?]);
     }
     let mut clone3 = BTreeMap::new();
     clone3.insert(libc::SYS_clone3, vec![]);

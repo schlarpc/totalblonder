@@ -17,6 +17,8 @@ const PROBE: &str = env!("CARGO_BIN_EXE_tb-sandbox-probe");
 
 struct Run {
     lines: BTreeMap<String, i32>,
+    /// Single-word lines the probe wrote besides `done` (`alive`, `survived`).
+    words: Vec<String>,
     landlock_abi: u32,
     done: bool,
     exit: Exit,
@@ -60,6 +62,7 @@ fn run(policy: &Policy, args: &[&str]) -> Run {
     let mut lines = BTreeMap::new();
     let mut landlock_abi = 0;
     let mut done = false;
+    let mut words = Vec::new();
     for l in s.lines() {
         let f: Vec<&str> = l.split(' ').collect();
         match f.as_slice() {
@@ -68,6 +71,7 @@ fn run(policy: &Policy, args: &[&str]) -> Run {
             }
             ["landlock", n] => landlock_abi = n.parse().unwrap(),
             ["done"] => done = true,
+            [w] => words.push((*w).to_owned()),
             _ => panic!("unexpected line {l:?}"),
         }
     }
@@ -75,6 +79,7 @@ fn run(policy: &Policy, args: &[&str]) -> Run {
     eprintln!("probe: {lines:?}");
     Run {
         lines,
+        words,
         landlock_abi,
         done,
         exit,
@@ -199,6 +204,49 @@ fn without_namespaces_landlock_and_seccomp_still_hold() {
 fn seccomp_kill_mode_is_sigsys() {
     let r = run(&policy(), &["kill"]);
     assert!(r.done);
+    assert_eq!(r.exit.status, ExitStatus::Signaled(libc::SIGSYS));
+}
+
+/// The filter decides `tgkill` and `fcntl` by their arguments. With no namespace and no
+/// Landlock (so that nothing else denies), the process can signal its parent and set a
+/// descriptor's owner before the filter, and neither after it; signaling itself and reading
+/// descriptor flags stay allowed.
+#[test]
+fn the_filter_limits_tgkill_to_the_process_and_fcntl_to_descriptor_flags() {
+    let off = Requirement::Off;
+    let p = Policy {
+        user_ns: off,
+        mount_ns: off,
+        pid_ns: off,
+        net_ns: off,
+        ipc_ns: off,
+        uts_ns: off,
+        landlock: off,
+        ..policy()
+    };
+    let r = run(&p, &[]);
+    assert!(r.done);
+    assert_eq!(r.exit.status, ExitStatus::Exited(0));
+    // nothing but the filter is in the way: before it, both are possible
+    assert_eq!(r.lines["before TgkillOutside"], 0);
+    assert_eq!(r.lines["before FcntlSetOwn"], 0);
+    assert_eq!(r.lines["after TgkillOutside"], libc::EPERM);
+    assert_eq!(r.lines["after FcntlSetOwn"], libc::EPERM);
+    assert_eq!(r.lines["after TgkillSelf"], 0);
+    assert_eq!(r.lines["after FcntlGetFd"], 0);
+    // in kill mode the allowed forms do not kill, and each refused form does
+    for arg in ["setown", "tgkill"] {
+        let r = run(&p, &["kill", arg]);
+        assert_eq!(r.words, ["alive"], "{arg}");
+        assert_eq!(r.exit.status, ExitStatus::Signaled(libc::SIGSYS), "{arg}");
+    }
+    // raise(3) is tgkill of the process itself: the signal arrives, the filter does not kill
+    let r = run(&p, &["kill", "crash"]);
+    assert_eq!(r.exit.status, ExitStatus::Signaled(libc::SIGSEGV));
+    // the same with every layer the machine offers (in a PID namespace the process is 2)
+    let r = run(&policy(), &["kill", "crash"]);
+    assert_eq!(r.exit.status, ExitStatus::Signaled(libc::SIGSEGV));
+    let r = run(&policy(), &["kill", "tgkill"]);
     assert_eq!(r.exit.status, ExitStatus::Signaled(libc::SIGSYS));
 }
 

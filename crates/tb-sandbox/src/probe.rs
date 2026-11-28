@@ -39,6 +39,59 @@ impl Op {
     ];
 }
 
+/// Calls the system-call filter decides by their arguments: the same call is allowed with
+/// one argument and refused with another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FilterOp {
+    /// `tgkill(own, own, 0)`: the process signals itself (as `raise` does). Must succeed.
+    TgkillSelf,
+    /// `tgkill(parent, parent, 0)`: the thread group of the parent process (the server, or
+    /// the namespace's init). Must fail.
+    TgkillOutside,
+    /// `fcntl(F_GETFD)` on the standard error descriptor. Must succeed.
+    FcntlGetFd,
+    /// `fcntl(F_SETOWN, own)` on the standard error descriptor: the first step of having the
+    /// kernel send signals on I/O. Must fail.
+    FcntlSetOwn,
+}
+
+impl FilterOp {
+    /// Every operation.
+    pub const ALL: [FilterOp; 4] = [
+        FilterOp::TgkillSelf,
+        FilterOp::TgkillOutside,
+        FilterOp::FcntlGetFd,
+        FilterOp::FcntlSetOwn,
+    ];
+}
+
+fn last_os_error() -> i32 {
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+}
+
+/// Tries `op`: 0 if the call succeeded, else its error number.
+pub fn attempt_filtered(op: FilterOp) -> i32 {
+    let own = rustix::process::getpid().as_raw_nonzero().get();
+    let r = match op {
+        FilterOp::TgkillSelf => {
+            // SAFETY: tgkill with signal 0 only checks that the thread can be signaled; no
+            // memory arguments.
+            unsafe { libc::syscall(libc::SYS_tgkill, own, own, 0) }
+        }
+        FilterOp::TgkillOutside => {
+            let parent = rustix::process::getppid().map_or(1, |p| p.as_raw_nonzero().get());
+            // SAFETY: as above.
+            unsafe { libc::syscall(libc::SYS_tgkill, parent, parent, 0) }
+        }
+        // SAFETY: F_GETFD reads the flags of descriptor 2; no memory arguments.
+        FilterOp::FcntlGetFd => i64::from(unsafe { libc::fcntl(2, libc::F_GETFD) }),
+        // SAFETY: F_SETOWN names this process as the receiver of I/O signals of descriptor 2
+        // (it gets none: O_ASYNC is not set); no memory arguments.
+        FilterOp::FcntlSetOwn => i64::from(unsafe { libc::fcntl(2, libc::F_SETOWN, own) }),
+    };
+    if r < 0 { last_os_error() } else { 0 }
+}
+
 fn errno(e: rustix::io::Errno) -> i32 {
     e.raw_os_error()
 }
