@@ -251,7 +251,11 @@ exact even when the mux thread is late; only payload is delayed, and the underru
 The pacer never waits for the mux and the mux never waits for the network.
 
 A send error is counted and logged and the datagram is skipped. The socket is reopened after
-`n` consecutive errors. Time is never made up by bursting.
+`n` consecutive errors. Time is never made up by bursting: a datagram is sent inside a
+window around its own due time (5 ms after it at most) or never. After a stall of the pacer
+thread the datagrams whose windows have closed are skipped and counted
+(`skipped_datagrams_total{carrier}`); to the receiver they are lost datagrams. The socket does
+not block: a datagram it will not take at once is a send error.
 
 ## 5. Clock and timeline
 

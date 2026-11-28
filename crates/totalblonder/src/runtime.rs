@@ -1179,6 +1179,7 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
                     sent = s.sent.load(Relaxed),
                     underruns = s.underruns.load(Relaxed),
                     stale = s.stale.load(Relaxed),
+                    skipped = s.skipped.load(Relaxed),
                     send_errors = s.send_errors.load(Relaxed),
                     late_max_us = s.late_max_ns.load(Relaxed) / 1000,
                     "pacer lateness <50/<100/<250/<500/<1000/<5000/>=5000 us: {h:?}"

@@ -169,6 +169,8 @@ pub struct CarrierGauges {
     pub underruns: Gauge,
     /// Send errors.
     pub send_errors: Gauge,
+    /// Datagrams the pacer never sent: it came to them after their send window had closed.
+    pub skipped_datagrams: Gauge,
     /// Worst pacer lateness, µs.
     pub late_max_us: Gauge,
     /// Per program: video AUs, video dropped, audio AUs, audio dropped, max PCR gap µs.
@@ -197,6 +199,7 @@ impl CarrierGauges {
             table_overruns: reg.gauge("mux_table_overruns_total", l()),
             underruns: reg.gauge("null_datagrams_total", l()),
             send_errors: reg.gauge("send_errors_total", l()),
+            skipped_datagrams: reg.gauge("skipped_datagrams_total", l()),
             late_max_us: reg.gauge("send_lateness_max_microseconds", l()),
             programs: (0..programs)
                 .map(|p| {
@@ -231,6 +234,7 @@ impl CarrierGauges {
         if let Some(tx) = &self.tx {
             self.underruns.set(tx.underruns.load(Relaxed));
             self.send_errors.set(tx.send_errors.load(Relaxed));
+            self.skipped_datagrams.set(tx.skipped.load(Relaxed));
             self.late_max_us.set(tx.late_max_ns.load(Relaxed) / 1000);
         }
         for (i, g) in self.programs.iter().enumerate() {
