@@ -672,6 +672,7 @@ const GUIDE_MIN: f64 = 60.0;
 const GUIDE_BRIDGE: f64 = 300.0;
 
 /// Where an HLS input's date ranges go: the guide of the services it feeds.
+#[derive(Clone)]
 pub struct GuideTarget {
     /// The shared guide events.
     pub feeds: crate::schedule::Feeds,

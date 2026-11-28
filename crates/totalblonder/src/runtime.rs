@@ -163,7 +163,7 @@ fn start_live(
     p0: u64,
     delay: u64,
     epoch: Instant,
-    stop: &Arc<AtomicBool>,
+    (crew, stop): (&Crew, &Arc<AtomicBool>),
     reg: &mut Registry,
 ) -> anyhow::Result<(LiveMap, Vec<std::thread::JoinHandle<()>>)> {
     let mut map = LiveMap::new();
@@ -291,84 +291,55 @@ fn start_live(
         });
         let (service, role_name) = (p.service.clone(), ["live", "standby"][role]);
         let (service2, input_id) = (service.clone(), id.to_owned());
-        threads.push(
-            std::thread::Builder::new()
-                .name(format!("in-{id}"))
-                .spawn(move || {
-                    let _ctx = tracing::info_span!(
-                        "input",
-                        input = %input_id,
-                        "input.kind" = input.kind(),
-                        service = %service,
-                        role = role_name
-                    )
-                    .entered();
-                    match input {
-                        crate::config::InputPlan::Rtmp { bind, app, key, .. } => {
-                            crate::ingest::run_rtmp(
-                                bind,
-                                app,
-                                key,
-                                Box::new(SessionReporter::new(sink)),
-                                ist,
-                                &clock,
-                            )
-                        }
-                        crate::config::InputPlan::TsUdp { bind, .. } => crate::ingest::run_ts_udp(
-                            bind,
-                            Box::new(SessionReporter::new(sink)),
-                            ist,
-                            &clock,
-                        ),
-                        crate::config::InputPlan::Srt {
-                            bind,
-                            passphrase,
-                            latency,
-                            ..
-                        } => crate::ingest::run_srt(
-                            bind,
-                            passphrase,
-                            latency,
-                            Box::new(SessionReporter::new(sink)),
-                            ist,
-                            &clock,
-                        ),
-                        crate::config::InputPlan::Hls {
-                            url, max_bandwidth, ..
-                        } => crate::hls_input::run_hls(
-                            url,
-                            max_bandwidth,
-                            guide,
-                            Box::new(SessionReporter::new(sink)),
-                            ist,
-                            &clock,
-                        ),
-                        crate::config::InputPlan::File { path, .. } => crate::ingest::run_ts_file(
-                            path,
-                            Box::new(SessionReporter::new(sink)),
-                            ist,
-                            &clock,
-                        ),
-                    }
-                })?,
-        );
+        // An input's two threads read what its source sends. Whatever one of them does to
+        // its thread, the thread is started again in place and no other input is touched.
+        threads.push(crew.respawn(format!("in-{id}"), stop, move || {
+            let _ctx = tracing::info_span!(
+                "input",
+                input = %input_id,
+                "input.kind" = input.kind(),
+                service = %service,
+                role = role_name
+            )
+            .entered();
+            let sink = Box::new(SessionReporter::new(sink.clone()));
+            let ist = ist.clone();
+            match input.clone() {
+                crate::config::InputPlan::Rtmp { bind, app, key, .. } => {
+                    crate::ingest::run_rtmp(bind, app, key, sink, ist, &clock)
+                }
+                crate::config::InputPlan::TsUdp { bind, .. } => {
+                    crate::ingest::run_ts_udp(bind, sink, ist, &clock)
+                }
+                crate::config::InputPlan::Srt {
+                    bind,
+                    passphrase,
+                    latency,
+                    ..
+                } => crate::ingest::run_srt(bind, passphrase, latency, sink, ist, &clock),
+                crate::config::InputPlan::Hls {
+                    url, max_bandwidth, ..
+                } => {
+                    crate::hls_input::run_hls(url, max_bandwidth, guide.clone(), sink, ist, &clock)
+                }
+                crate::config::InputPlan::File { path, .. } => {
+                    crate::ingest::run_ts_file(path, sink, ist, &clock)
+                }
+            }
+        })?);
         let clock = RealClock::new(epoch, stop.clone());
         let pool2 = pool.clone();
         let name = id.to_owned();
-        threads.push(
-            std::thread::Builder::new()
-                .name(format!("dec-{id}"))
-                .spawn(move || {
-                    let _ctx = tracing::info_span!(
-                        "decoder",
-                        input = %name,
-                        service = %service2,
-                        role = role_name
-                    )
-                    .entered();
-                    crate::live::run_decoder(&pool2, &name, rx, target, lstats, &clock)
-                })?,
-        );
+        threads.push(crew.respawn(format!("dec-{id}"), stop, move || {
+            let _ctx = tracing::info_span!(
+                "decoder",
+                input = %name,
+                service = %service2,
+                role = role_name
+            )
+            .entered();
+            crate::live::run_decoder(&pool2, &name, &rx, target.clone(), lstats.clone(), &clock)
+        })?);
     }
     Ok((map, threads))
 }
@@ -853,7 +824,7 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
             let mut reg = Registry::default();
             let feeds = crate::schedule::Feeds::default();
             let (mut live, live_threads) =
-                start_live(&plant, &feeds, p0, delay, epoch, &stop, &mut reg)?;
+                start_live(&plant, &feeds, p0, delay, epoch, (&crew, &stop), &mut reg)?;
             let sessions = hub_sessions(&plant, &built, &mut live, p0, delay);
             for s in &sessions {
                 let l = vec![("service", s.plan.service.clone())];

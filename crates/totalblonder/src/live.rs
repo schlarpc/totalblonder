@@ -59,6 +59,7 @@ fn event_bytes(ev: &InputEvent) -> usize {
 
 /// The ingest thread's sink: a queue to the decoder thread bounded in events and in bytes
 /// (full: drop and count).
+#[derive(Clone)]
 pub struct ChannelSink {
     tx: SyncSender<InputEvent>,
     /// Bytes in the queue (shared with the [`InputQueue`], which gives them back).
@@ -110,6 +111,7 @@ pub struct LiveStats {
 }
 
 /// Where a live input's output goes and in what form.
+#[derive(Clone)]
 pub struct LiveTarget {
     /// The program's video queue.
     pub video: SyncSender<LiveEvent>,
@@ -322,7 +324,7 @@ fn to_ticks(pts: i64, tb: Rational) -> i64 {
 pub fn run_decoder(
     pool: &DecoderPool,
     name: &str,
-    rx: InputQueue,
+    rx: &InputQueue,
     target: LiveTarget,
     stats: LiveStats,
     clock: &dyn Clock,
