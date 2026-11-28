@@ -72,6 +72,9 @@ in
     # benches/protocol.rs has no libtest harness, which nextest cannot list.
     bench.runner = breakbulk.testRunners.direct;
   };
+  # The HLS input's HTTP client is built with the system's root certificates, and its tests
+  # build it (against listeners on 127.0.0.1). The sandbox has no /etc/ssl.
+  packages.totalblonder.test.env.SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
   # libav for tb-decode. The -sys crate's build script finds the libraries with pkg-config and
   # runs bindgen on their headers (bindgenHook: libclang and the C include paths). ffmpeg-headless
   # of this nixpkgs is built with nv-codec-headers: `--enable-nvdec --enable-cuvid`, `ffmpeg
