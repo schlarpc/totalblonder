@@ -485,11 +485,7 @@ fn hub_sessions(
                             gop: p.format.gop(),
                             phase,
                             delay,
-                            units: if p.film && p.format.interlaced() {
-                                2
-                            } else {
-                                1
-                            },
+                            units: if p.format.interlaced() { 2 } else { 1 },
                         };
                         Box::new(
                             crate::source::LiveProvider::new(

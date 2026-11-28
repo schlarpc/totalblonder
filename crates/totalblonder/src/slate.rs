@@ -175,30 +175,19 @@ impl Slate {
 pub struct SlateProvider(pub Slate);
 
 impl crate::video::FrameProvider for SlateProvider {
-    fn shot(&mut self, t: u64, len: usize) -> Option<crate::video::Shot> {
-        let sec = t / crate::time::HZ;
-        let mut buf = vec![0u8; len];
-        self.0.invalidate();
-        self.0.render(sec, &mut buf);
-        Some(crate::video::Shot {
-            key: tb_timeline::film::Key::Instant {
-                src: u32::MAX,
-                idx: sec as i64,
-            },
-            data: crate::video::Pixels::Host(std::sync::Arc::new(buf)),
-        })
+    fn scene(&mut self, _t: u64) -> crate::video::Scene {
+        crate::video::Scene::Slate
     }
 
     fn reformat(&mut self, w: u32, h: u32, _cadence: crate::source::Cadence) {
         self.0 = self.0.resized(w, h);
     }
 
-    fn picture(&mut self, t: u64, out: &mut [u8]) -> crate::video::Picture {
-        if self.0.render(t / crate::time::HZ, out) {
-            crate::video::Picture::Fresh
-        } else {
-            crate::video::Picture::Repeat
+    fn slate(&mut self, t: u64, out: &mut [u8], whole: bool) -> bool {
+        if whole {
+            self.0.invalidate();
         }
+        self.0.render(t / crate::time::HZ, out)
     }
 }
 

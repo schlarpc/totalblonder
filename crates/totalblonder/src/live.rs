@@ -49,7 +49,6 @@ use crate::metrics::Counter;
 use crate::source::LiveEvent;
 use crate::surface::{DevicePicture, Grant, Regions};
 use crate::time::Clock;
-use crate::video::Pixels;
 
 /// Events the ingest-to-decoder queue holds at most.
 const INPUT_QUEUE_EVENTS: usize = 4096;
@@ -494,16 +493,16 @@ pub fn run_decoder(
                         Host(VideoFrame),
                         Card(DeviceFrame),
                     }
-                    let (pic, src, pts, stream, interlaced) = match d {
+                    let (pic, src, pts, stream) = match d {
                         Decoded::Video(f) => {
                             let d = &f.desc;
-                            let v = (d.source, d.pts, d.stream, d.interlaced);
-                            (Pic::Host(f), v.0, v.1, v.2, v.3)
+                            let v = (d.source, d.pts, d.stream);
+                            (Pic::Host(f), v.0, v.1, v.2)
                         }
                         Decoded::DeviceVideo(f) => {
                             let d = &f.desc;
-                            let v = (d.source, d.pts, d.stream, d.interlaced);
-                            (Pic::Card(f), v.0, v.1, v.2, v.3)
+                            let v = (d.source, d.pts, d.stream);
+                            (Pic::Card(f), v.0, v.1, v.2)
                         }
                         Decoded::Audio(_) => continue,
                     };
@@ -553,49 +552,28 @@ pub fn run_decoder(
                         stats.sessions.inc();
                     }
                     let Some(at) = m.at() else { continue };
-                    let (data, afd, on_card) = match pic {
-                        // decoded in software: copied out of the worker's shared memory
-                        // as decoded; the hub uploads and converts it
-                        Pic::Host(f) => match DevicePicture::from_host(&f) {
-                            Ok(p) => (
-                                Pixels::Device(Arc::new(p)),
-                                tb_m2v_syntax::afd::ActiveFormat::FULL,
-                                false,
-                            ),
-                            Err(e) => {
-                                if stats.card_refused.get() == 0 {
-                                    tracing::warn!(input = name, "a picture is not used: {e}");
-                                }
-                                stats.card_refused.inc();
-                                continue;
+                    let (made, on_card) = match pic {
+                        // decoded in software: copied out of the worker's shared memory as
+                        // decoded; the hub uploads and converts it
+                        Pic::Host(f) => (DevicePicture::from_host(&f), false),
+                        // on the card, as decoded: the hub converts it where it is
+                        Pic::Card(f) => (DevicePicture::from_frame(f, region_index), true),
+                    };
+                    let pic = match made {
+                        Ok(p) => Arc::new(p),
+                        Err(e) => {
+                            if stats.card_refused.get() == 0 {
+                                tracing::warn!(input = name, "a picture is not used: {e}");
                             }
-                        },
-                        // as decoded, whatever the program's size: the hub converts it
-                        Pic::Card(f) => match DevicePicture::from_frame(f, region_index) {
-                            Ok(p) => (
-                                Pixels::Device(Arc::new(p)),
-                                tb_m2v_syntax::afd::ActiveFormat::FULL,
-                                true,
-                            ),
-                            Err(e) => {
-                                if stats.card_refused.get() == 0 {
-                                    tracing::warn!(
-                                        input = name,
-                                        "a picture on the card is not used: {e}"
-                                    );
-                                }
-                                stats.card_refused.inc();
-                                continue;
-                            }
-                        },
+                            stats.card_refused.inc();
+                            continue;
+                        }
                     };
                     if target
                         .video
                         .try_send(LiveEvent::Frame {
                             at: at.0.max(0) as u64,
-                            data,
-                            interlaced,
-                            afd,
+                            pic,
                         })
                         .is_ok()
                     {

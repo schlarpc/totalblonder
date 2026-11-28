@@ -15,30 +15,22 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
-use tb_timeline::film::Key;
 use tb_timeline::{Fallback, FrameClock, FrameId, Selection, Source, Ticks27};
 
 use crate::metrics::{Counter, Gauge};
 use crate::slate::Slate;
-use crate::video::{FrameProvider, Picture, Pixels, Shot};
+use crate::surface::DevicePicture;
+use crate::video::{Chosen, FrameProvider, Scene};
 
 /// What a live input delivers to its program.
 pub enum LiveEvent {
-    /// A decoded picture, already on the presentation timeline by the input's mapper
-    /// (`live.rs`): at the program's size in host memory (planar 4:2:0), or on the card as
-    /// decoded.
+    /// A decoded picture, as decoded (on the card or in host memory), already on the
+    /// presentation timeline by the input's mapper (`live.rs`).
     Frame {
         /// Presentation time, process ticks.
         at: u64,
         /// The picture.
-        data: Pixels,
-        /// Its two fields are from different instants (an interlaced source): in film mode
-        /// each field is then content of its own, never repeated as a whole frame.
-        interlaced: bool,
-        /// Its Active Format Description (`tb_m2v_syntax::afd`): where in the frame the
-        /// source's picture is. Of a picture in host memory; one on the card is placed by the
-        /// hub's conversion, which describes it.
-        afd: tb_m2v_syntax::afd::ActiveFormat,
+        pic: Arc<DevicePicture>,
     },
     /// The input's session ended (connection closed, decoder restarted).
     Closed,
@@ -100,9 +92,7 @@ pub struct Cadence {
 /// One stored frame.
 struct Stored {
     id: FrameId,
-    data: Pixels,
-    interlaced: bool,
-    afd: tb_m2v_syntax::afd::ActiveFormat,
+    pic: Arc<DevicePicture>,
 }
 
 /// One input feeding the program (live or standby): its queue, frame clock and frames.
@@ -128,22 +118,12 @@ impl Feed {
     fn take_input(&mut self) {
         loop {
             match self.rx.try_recv() {
-                Ok(LiveEvent::Frame {
-                    at,
-                    data,
-                    interlaced,
-                    afd,
-                }) => {
+                Ok(LiveEvent::Frame { at, pic }) => {
                     self.frames_in.inc();
                     let id = FrameId(self.next_id);
                     self.next_id += 1;
                     self.clock.push(id, Ticks27(at as i64));
-                    self.frames.push_back(Stored {
-                        id,
-                        data,
-                        interlaced,
-                        afd,
-                    });
+                    self.frames.push_back(Stored { id, pic });
                     while self.frames.len() > STORE {
                         self.frames.pop_front();
                     }
@@ -179,13 +159,10 @@ pub struct LiveProvider {
     feeds: [Option<Feed>; 2],
     fallback: Fallback,
     slate: Slate,
-    /// The slate rendered for film mode, and the second it shows.
-    slate_shot: Option<(u64, Arc<Vec<u8>>)>,
     cadence: Cadence,
-    /// What was written into the encoder's buffer last: the source and frame.
-    last: Option<(Source, Option<FrameId>)>,
-    /// The Active Format Description of what was handed out last.
-    afd: tb_m2v_syntax::afd::ActiveFormat,
+    /// The picture chosen for the frame period before, and its source: what a progressive
+    /// program's selection compares the next one with.
+    before: Option<(Source, Chosen)>,
     stats: SourceStats,
     /// The program's context, for `source.switch` events.
     ctx: tracing::Span,
@@ -199,9 +176,6 @@ pub struct LiveProvider {
 /// frame, the one about to be shown, was always the one dropped, and its program showed the
 /// slate while its source read as live.
 const STORE: usize = 192;
-
-/// The slate's source number in film keys.
-const SLATE_SRC: u32 = u32::MAX;
 
 fn feed_index(s: Source) -> Option<usize> {
     match s {
@@ -232,10 +206,8 @@ impl LiveProvider {
                 Ticks27(times.promote_after as i64),
             ),
             slate,
-            slate_shot: None,
             cadence,
-            last: None,
-            afd: tb_m2v_syntax::afd::ActiveFormat::FULL,
+            before: None,
             stats,
             ctx: tracing::Span::none(),
             since: 0,
@@ -311,10 +283,34 @@ impl LiveProvider {
         (src, frame)
     }
 
-    fn stored(&self, src: Source, id: FrameId) -> Option<&Stored> {
-        feed_index(src)
-            .and_then(|i| self.feeds[i].as_ref())
-            .and_then(|f| f.frame(id))
+    /// The picture chosen at display time `t`, with its source (`None`: the slate, or a
+    /// frame the store no longer has).
+    fn chosen(&mut self, t: u64) -> Option<(Source, Chosen)> {
+        let (src, id) = self.choose(t);
+        let id = id?;
+        let k = feed_index(src)?;
+        let pic = self.feeds[k]
+            .as_ref()?
+            .frame(id)
+            .map(|f| Arc::clone(&f.pic))?;
+        Some((
+            src,
+            Chosen {
+                // the feed in the index: frames of the live and the standby input never
+                // count as the same one
+                idx: ((k as i64) << 48) | (id.0 as i64 & ((1 << 48) - 1)),
+                pic,
+            },
+        ))
+    }
+}
+
+/// The frame rate selection goes by when a picture's bitstream gives none: a second of frames
+/// is too many to guess from, so the output's own (selection then takes one picture a frame).
+fn rate_of(pic: &DevicePicture, cadence: &Cadence) -> f64 {
+    match pic.rate {
+        Some((n, d)) if n > 0 && d > 0 => f64::from(n) / f64::from(d),
+        _ => crate::time::HZ as f64 / cadence.period.max(1) as f64,
     }
 }
 
@@ -323,104 +319,46 @@ impl FrameProvider for LiveProvider {
         self.stats.source.get() == 3
     }
 
-    fn active_format(&self) -> tb_m2v_syntax::afd::ActiveFormat {
-        self.afd
-    }
-
     fn reformat(&mut self, w: u32, h: u32, cadence: Cadence) {
-        // Frames of the old size are of no use; the decoder thread follows the program's rung
-        // and sends frames of the new size after its worker takes the new spec.
+        // The frame clock starts over on the new format's unit; the frames waiting for the
+        // old one go with it (the new session starts after a gap longer than they cover).
         let unit = cadence.period / u64::from(cadence.units.max(1));
         for f in self.feeds.iter_mut().flatten() {
             f.frames.clear();
             f.clock = FrameClock::new(Ticks27(unit as i64));
         }
         self.slate = self.slate.resized(w, h);
-        self.slate_shot = None;
         self.cadence = cadence;
-        self.last = None;
-        self.afd = tb_m2v_syntax::afd::ActiveFormat::FULL;
+        self.before = None;
     }
 
-    fn picture(&mut self, t: u64, out: &mut [u8]) -> Picture {
-        if let (src, Some(id)) = self.choose(t) {
-            if self.last == Some((src, Some(id))) {
-                return Picture::Repeat;
-            }
-            match self.stored(src, id).map(|f| (&f.data, f.afd)) {
-                Some((Pixels::Host(d), afd)) if d.len() == out.len() => {
-                    out.copy_from_slice(d);
-                    self.afd = afd;
-                    self.last = Some((src, Some(id)));
-                    return Picture::Fresh;
-                }
-                Some((Pixels::Device(p), _)) => {
-                    let p = Arc::clone(p);
-                    self.last = Some((src, Some(id)));
-                    return Picture::Device(p);
-                }
-                // (a picture of another size: the program changed format since)
-                _ => {}
-            }
-        }
-        let switched = self.last.is_none_or(|(s, _)| s != Source::Slate);
-        if switched {
-            self.slate.invalidate();
-        }
-        self.afd = tb_m2v_syntax::afd::ActiveFormat::FULL;
-        self.last = Some((Source::Slate, None));
-        if self.slate.render(t / crate::time::HZ, out) {
-            Picture::Fresh
+    fn scene(&mut self, t: u64) -> Scene {
+        // One choice per display unit: the two fields of an interlaced program's frame, or
+        // the frame of a progressive one.
+        let two = self.cadence.units >= 2;
+        let first = self.chosen(t);
+        let second = if two {
+            self.chosen(t + self.cadence.period / 2)
         } else {
-            Picture::Repeat
-        }
+            first.clone()
+        };
+        let Some((src, now)) = second else {
+            self.before = None;
+            return Scene::Slate;
+        };
+        // the picture one unit earlier, if it is of the same source
+        let earlier = if two { first } else { self.before.take() };
+        let prev = earlier.filter(|(s, _)| *s == src).map(|(_, c)| c);
+        self.before = Some((src, now.clone()));
+        let fps = rate_of(&now.pic, &self.cadence);
+        Scene::Live { now, prev, fps }
     }
 
-    fn shot(&mut self, t: u64, len: usize) -> Option<Shot> {
-        if let (src, Some(id)) = self.choose(t)
-            && let Some(f) = self.stored(src, id)
-            && match &f.data {
-                Pixels::Host(d) => d.len() == len,
-                Pixels::Device(_) => true,
-            }
-        {
-            let n = feed_index(src).unwrap_or(0) as u32;
-            let afd = f.afd;
-            let key = if f.interlaced {
-                Key::Unique
-            } else {
-                Key::Instant {
-                    src: n,
-                    idx: id.0 as i64,
-                }
-            };
-            let shot = Shot {
-                key,
-                data: f.data.clone(),
-            };
-            self.afd = afd;
-            return Some(shot);
-        }
-        let sec = t / crate::time::HZ;
-        self.afd = tb_m2v_syntax::afd::ActiveFormat::FULL;
-        if self
-            .slate_shot
-            .as_ref()
-            .is_none_or(|(s, d)| *s != sec || d.len() != len)
-        {
-            let mut buf = vec![0u8; len];
+    fn slate(&mut self, t: u64, out: &mut [u8], whole: bool) -> bool {
+        if whole {
             self.slate.invalidate();
-            self.slate.render(sec, &mut buf);
-            self.slate_shot = Some((sec, Arc::new(buf)));
         }
-        let (sec, data) = self.slate_shot.clone()?;
-        Some(Shot {
-            key: Key::Instant {
-                src: SLATE_SRC,
-                idx: sec as i64,
-            },
-            data: Pixels::Host(data),
-        })
+        self.slate.render(t / crate::time::HZ, out)
     }
 }
 
@@ -431,10 +369,14 @@ mod tests {
 
     const P: u64 = 900_900;
 
+    fn picture(n: u8) -> Arc<DevicePicture> {
+        let d = crate::surface::tests::nv12(64, 32, 64);
+        Arc::new(DevicePicture::from_bytes(&d, vec![n; 64 * 48]).unwrap())
+    }
+
     #[test]
     fn slate_then_live_then_slate() {
         let (tx, rx) = channel();
-        let (w, h) = (64u32, 32u32);
         let cad = Cadence {
             p0: 0,
             period: P,
@@ -447,21 +389,13 @@ mod tests {
         let mut p = LiveProvider::new(
             Some(rx),
             None,
-            Slate::new(w, h, "T"),
+            Slate::new(64, 32, "T"),
             cad,
             FallbackTimes::default(),
             stats.clone(),
         );
-        let mut out = vec![0u8; (w * h * 3 / 2) as usize];
-        let frame = |n: u8| vec![n; (w * h * 3 / 2) as usize];
-        let pillar = tb_m2v_syntax::afd::ActiveFormat {
-            afd: tb_m2v_syntax::afd::PILLAR_4_3,
-            bars: Some(tb_m2v_syntax::afd::Bars::LeftRight {
-                left_end: 87,
-                right_start: 624,
-            }),
-        };
         let mut live_seen = false;
+        let mut last: Option<i64> = None;
         // 20 s: input from second 2 to second 10 at 29.97, then nothing.
         for k in 0..600u64 {
             let t = k * P;
@@ -472,25 +406,69 @@ mod tests {
                 let at = now + cad.delay + 27_000_000;
                 tx.send(LiveEvent::Frame {
                     at,
-                    data: Pixels::Host(Arc::new(frame((k % 200) as u8 + 20))),
-                    interlaced: false,
-                    afd: pillar,
+                    pic: picture((k % 200) as u8 + 20),
                 })
                 .unwrap();
             }
-            let pic = p.picture(t, &mut out);
-            if stats.source.get() == 1 {
-                live_seen = true;
-                if matches!(pic, Picture::Fresh) {
-                    assert!(out[0] >= 20, "a live frame, not the slate");
-                    assert_eq!(p.active_format(), pillar);
+            match p.scene(t) {
+                Scene::Live { now, prev, fps } => {
+                    assert_eq!(stats.source.get(), 1);
+                    live_seen = true;
+                    assert!((fps - 29.97).abs() < 0.01, "the cadence's rate: {fps}");
+                    // the picture before is the one chosen a frame period earlier
+                    assert_eq!(prev.map(|c| c.idx), last);
+                    assert!(last.is_none_or(|l| now.idx >= l), "frames in order");
+                    last = Some(now.idx);
                 }
+                Scene::Slate => last = None,
             }
         }
         assert!(live_seen, "live was promoted");
         // Back on the slate after the input stopped (hold + one GOP).
         assert_eq!(stats.source.get(), 3);
-        assert_eq!(p.active_format(), tb_m2v_syntax::afd::ActiveFormat::FULL);
         assert!(stats.switches.get() >= 2);
+    }
+
+    /// An interlaced program's frame has a choice per field: of a 59.94 Hz input, two
+    /// pictures one after the other.
+    #[test]
+    fn an_interlaced_program_gets_a_picture_per_field() {
+        let (tx, rx) = channel();
+        let cad = Cadence {
+            p0: 0,
+            period: P,
+            gop: 15,
+            phase: 0,
+            delay: 0,
+            units: 2,
+        };
+        let mut p = LiveProvider::new(
+            Some(rx),
+            None,
+            Slate::new(64, 32, "T"),
+            cad,
+            FallbackTimes {
+                hold: 27_000_000,
+                promote_after: 0,
+            },
+            SourceStats::default(),
+        );
+        let mut pairs = 0;
+        for k in 0..400u64 {
+            // two pictures per frame period, each due at its field's time a second on
+            for f in 0..2 {
+                tx.send(LiveEvent::Frame {
+                    at: k * P + f * P / 2 + 27_000_000,
+                    pic: picture(1),
+                })
+                .unwrap();
+            }
+            if let Scene::Live { now, prev, .. } = p.scene(k * P) {
+                let prev = prev.expect("the first field's picture");
+                assert_eq!(now.idx, prev.idx + 1, "frame period {k}");
+                pairs += 1;
+            }
+        }
+        assert!(pairs > 300, "{pairs}");
     }
 }

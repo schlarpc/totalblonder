@@ -26,59 +26,168 @@ use crate::overload::{Candidate, Governor, Step};
 use crate::surface::{CardMode, DevicePicture, Regions, SurfaceDevice};
 use crate::time::{Clock, HZ};
 
-/// What a provider gave for a tick.
+/// A picture of a live input chosen for a display unit.
 #[derive(Debug, Clone)]
-pub enum Picture {
-    /// A new picture was written into the buffer.
-    Fresh,
-    /// The same picture as last time: the encoder repeats it without an upload.
-    Repeat,
-    /// A new picture that is on the card, as decoded: nothing was written into the buffer;
-    /// the hub converts it into the encoder's planes on the card ([`crate::devconv`]).
-    Device(Arc<DevicePicture>),
+pub struct Chosen {
+    /// The frame's running index in its input: the same picture has the same index, a later
+    /// one a higher index.
+    pub idx: i64,
+    /// The picture, as decoded.
+    pub pic: Arc<DevicePicture>,
 }
 
-/// The source of a program's pictures (the fallback chain's output, SPEC §9.5).
+/// What a program shows in one frame period (the fallback chain's output, SPEC §9.5).
+#[derive(Debug, Clone)]
+pub enum Scene {
+    /// The slate.
+    Slate,
+    /// A live input.
+    Live {
+        /// The picture chosen for the frame period's last display unit (the second field of
+        /// an interlaced program's frame; the frame of a progressive one).
+        now: Chosen,
+        /// The picture chosen one display unit earlier (the first field's; the frame before
+        /// of a progressive program), if that was of the same input.
+        prev: Option<Chosen>,
+        /// The input's frame rate.
+        fps: f64,
+    },
+}
+
+/// The source of a program's pictures.
 pub trait FrameProvider: Send {
-    /// Writes the picture to present at process time `t` into `out` (planar 4:2:0 at the
-    /// program's size), says it is unchanged, or hands out a picture that is on the card.
-    fn picture(&mut self, t: u64, out: &mut [u8]) -> Picture;
+    /// What the program shows in the frame period presented at process time `t`. Which rows
+    /// of which picture make the frame is the hub's to decide ([`tb_timeline::select`]).
+    fn scene(&mut self, t: u64) -> Scene;
+    /// Writes the slate of process time `t` into `out` (planar 4:2:0 at the program's size).
+    /// `whole`: the buffer held something else, write all of it. Returns false when the
+    /// slate is what was written last (the encoder repeats it without an upload).
+    fn slate(&mut self, t: u64, out: &mut [u8], whole: bool) -> bool;
     /// Whether the slate is on air (the statmux pins such a program to its floor).
     fn on_slate(&self) -> bool {
         true
     }
-    /// The Active Format Description of the picture handed out last (`tb_m2v_syntax::afd`;
-    /// the slate fills the frame). Not asked for a picture on the card: where that lies in
-    /// the frame is the hub's conversion's to say.
-    fn active_format(&self) -> tb_m2v_syntax::afd::ActiveFormat {
-        tb_m2v_syntax::afd::ActiveFormat::FULL
-    }
     /// The program moves to another format: pictures of `w`×`h` from now on, at `cadence`.
     fn reformat(&mut self, _w: u32, _h: u32, _cadence: crate::source::Cadence) {}
-    /// Film mode: what is shown at display unit time `t` (a field of an interlaced output, a
-    /// frame period of a progressive one), as a whole picture (of `len` bytes, or on the card)
-    /// and its sameness key. `None`: the provider has no film mode, the program is coded frame
-    /// by frame.
-    fn shot(&mut self, _t: u64, _len: usize) -> Option<Shot> {
-        None
+}
+
+/// What one display unit of a film-mode program shows: a picture of a live input and the
+/// rows of it (all, or one field of an interlaced picture), or the slate.
+#[derive(Debug, Clone)]
+struct FieldSrc {
+    /// The picture (`None`: the slate).
+    pic: Option<Arc<DevicePicture>>,
+    /// Its rows.
+    srows: Rows,
+    /// The vertical low-pass when it is woven with another instant (sources above 40 Hz).
+    lp: bool,
+}
+
+/// The slate's source number in film keys.
+const SLATE_SRC: u32 = u32::MAX;
+
+/// The display units of one frame period of a film-mode program: two fields of an interlaced
+/// program (in display order), one frame of a progressive one. The choices of
+/// [`tb_timeline::select`] (a field per unit from a source at another rate, both fields from
+/// a source at the program's rate, the fields of an interlaced source in their own order,
+/// the slate when the input is away), said per unit for the assembler.
+fn film_units(
+    format: Format,
+    scene: &Scene,
+    sec: u64,
+    out: &mut Vec<tb_timeline::film::Unit<FieldSrc>>,
+) {
+    use tb_timeline::film::{Key, Unit};
+    let il = format.interlaced();
+    let (fps_n, fps_d) = format.fps();
+    let Scene::Live { now, prev, fps } = scene else {
+        for _ in 0..if il { 2 } else { 1 } {
+            out.push(Unit {
+                key: Key::Instant {
+                    src: SLATE_SRC,
+                    idx: sec as i64,
+                },
+                data: FieldSrc {
+                    pic: None,
+                    srows: Rows::All,
+                    lp: false,
+                },
+            });
+        }
+        return;
+    };
+    let whole = |c: &Chosen| Unit {
+        key: Key::Instant { src: 0, idx: c.idx },
+        data: FieldSrc {
+            pic: Some(Arc::clone(&c.pic)),
+            srows: Rows::All,
+            lp: *fps > 40.0,
+        },
+    };
+    // one field of an interlaced picture: the first or the second in its own field order
+    let field = |c: &Chosen, second: bool| Unit {
+        key: Key::Unique,
+        data: FieldSrc {
+            pic: Some(Arc::clone(&c.pic)),
+            srows: if c.pic.top_field_first != second {
+                Rows::Top
+            } else {
+                Rows::Bottom
+            },
+            lp: false,
+        },
+    };
+    let same_rate = (fps * f64::from(fps_d) / f64::from(fps_n) - 1.0).abs() < 0.01;
+    if il {
+        if now.pic.interlaced {
+            out.push(field(now, false));
+            out.push(field(now, true));
+        } else {
+            // a field per unit, except from a source at the program's frame rate
+            let first = match prev {
+                Some(p) if !same_rate && !p.pic.interlaced => p,
+                _ => now,
+            };
+            out.push(whole(first));
+            out.push(whole(now));
+        }
+    } else if now.pic.interlaced {
+        // bob: the fields of a picture in turn (the second when it is chosen again)
+        let again = prev.as_ref().is_some_and(|p| p.idx == now.idx) && fps_n == 60_000;
+        let mut u = field(now, again);
+        u.key = Key::Instant {
+            src: 0x8000_0000,
+            idx: 2 * now.idx + i64::from(again),
+        };
+        out.push(u);
+    } else {
+        out.push(whole(now));
     }
 }
 
-/// One display unit's content in film mode.
-pub struct Shot {
-    /// What it shows, for the assembler's sameness test.
-    pub key: tb_timeline::film::Key,
-    /// The whole picture.
-    pub data: Pixels,
+fn rows(r: tb_timeline::select::Rows) -> Rows {
+    match r {
+        tb_timeline::select::Rows::All => Rows::All,
+        tb_timeline::select::Rows::Top => Rows::Top,
+        tb_timeline::select::Rows::Bottom => Rows::Bottom,
+    }
 }
 
-/// A whole picture, where it is.
-#[derive(Debug, Clone)]
-pub enum Pixels {
-    /// In host memory: planar 4:2:0 at the program's size.
-    Host(Arc<Vec<u8>>),
-    /// On the card, as decoded.
-    Device(Arc<DevicePicture>),
+/// The selection state of a program's session ([`tb_timeline::select`]): one input, on the
+/// device.
+fn channel(format: Format) -> tb_timeline::select::Channel {
+    let (w, h) = format.size();
+    let (fps_n, fps_d) = format.fps();
+    tb_timeline::select::Channel::new(tb_timeline::select::ChannelCfg {
+        w,
+        h,
+        fps_n,
+        fps_d,
+        interlaced: format.interlaced(),
+        mosaic: false,
+        host: false,
+        tiles: 1,
+    })
 }
 
 /// What the hub needs to convert the pictures of live inputs ([`crate::devconv`]) and to take
@@ -131,22 +240,6 @@ fn convert_on_card<D: SurfaceDevice>(
     };
     set_afd(eng, sid, devconv::active_format(&fit, format), afd);
     true
-}
-
-/// Rows of an interlaced picture: the top field's lines from `top`, the bottom field's from
-/// `bottom` (whole pictures of the same size), into `out`.
-fn weave(out: &mut [u8], w: usize, h: usize, top: &[u8], bottom: &[u8]) {
-    let mut at = 0;
-    for (pw, ph) in [(w, h), (w / 2, h / 2), (w / 2, h / 2)] {
-        for row in 0..ph {
-            let src = if row % 2 == 0 { top } else { bottom };
-            let r = at + row * pw..at + (row + 1) * pw;
-            if let (Some(d), Some(s)) = (out.get_mut(r.clone()), src.get(r)) {
-                d.copy_from_slice(s);
-            }
-        }
-        at += pw * ph;
-    }
 }
 
 /// The statmux of the hub: one controller per carrier (SPEC §8.4).
@@ -878,7 +971,7 @@ pub fn run<D: SurfaceDevice>(
     let mut cc: Vec<u8> = Vec::with_capacity(96);
     // Film mode: per session the assembler of display units (fields of an interlaced output,
     // frame periods of a progressive one) into pictures with their display durations.
-    let mut film: Vec<Option<tb_timeline::film::Assembler<Pixels>>> = sessions
+    let mut film: Vec<Option<tb_timeline::film::Assembler<FieldSrc>>> = sessions
         .iter()
         .map(|s| {
             s.plan
@@ -886,6 +979,10 @@ pub fn run<D: SurfaceDevice>(
                 .then(|| tb_timeline::film::Assembler::new(film_cfg(s.plan.format)))
         })
         .collect();
+    // Which rows of which picture make each frame of a program that is not in film mode.
+    let mut chans: Vec<tb_timeline::select::Channel> =
+        sessions.iter().map(|s| channel(s.plan.format)).collect();
+    let mut units: Vec<tb_timeline::film::Unit<FieldSrc>> = Vec::new();
     timing.stats.period_us.set(tick / 27);
     let mut tick_max_us = 0u64;
     let mut k: u64 = 0;
@@ -909,20 +1006,44 @@ pub fn run<D: SurfaceDevice>(
             }
             any = true;
             let sid = ids[i];
+            let format = s.plan.format;
+            let (w, h) = format.size();
+            let il = format.interlaced();
+            let scene = s.provider.scene(t);
+            // The slate into the session's host buffer, for a frame that shows it.
+            let slate = |eng: &mut Engine<D>,
+                         provider: &mut dyn FrameProvider,
+                         afd: &mut Option<tb_m2v_syntax::afd::ActiveFormat>,
+                         whole: bool|
+             -> Result<bool, String> {
+                set_afd(eng, sid, tb_m2v_syntax::afd::ActiveFormat::FULL, afd);
+                let buf = eng.enc().frame_buffer(sid).map_err(|e| e.to_string())?;
+                let out = buf
+                    .of_mut(eng.host_mut())
+                    .ok_or("frame buffer outside the host arena")?;
+                Ok(provider.slate(t, out, whole))
+            };
+            // What to give the encoder when a picture cannot be converted: the frame before
+            // again, or black for a session's first frame, which cannot be a repeat.
+            let instead = |eng: &mut Engine<D>, first: bool| -> Result<FrameSource, String> {
+                if !first {
+                    return Ok(FrameSource::Again);
+                }
+                let buf = eng.enc().frame_buffer(sid).map_err(|e| e.to_string())?;
+                let out = buf
+                    .of_mut(eng.host_mut())
+                    .ok_or("frame buffer outside the host arena")?;
+                black(out, w as usize, h as usize);
+                Ok(FrameSource::Host)
+            };
             if let Some(asm) = film[i].as_mut() {
                 // Film mode: this frame period's units to the assembler; a picture when one
                 // is decided (none in one tick of five with 3:2: nothing is due).
-                let (w, h) = s.plan.format.size();
-                let len = (w * h * 3 / 2) as usize;
-                let per = period(s.plan.format);
-                let upf: u64 = if s.plan.format.interlaced() { 2 } else { 1 };
-                for u in 0..upf {
-                    if let Some(shot) = s.provider.shot(t + u * per / upf, len) {
-                        asm.push(tb_timeline::film::Unit {
-                            key: shot.key,
-                            data: shot.data,
-                        });
-                    }
+                let upf: u64 = if il { 2 } else { 1 };
+                units.clear();
+                film_units(format, &scene, t / HZ, &mut units);
+                for u in units.drain(..) {
+                    asm.push(u);
                 }
                 let Some(pic) = asm.pull() else { continue };
                 let shown = tb_m2v_encoder::Shown {
@@ -930,70 +1051,70 @@ pub fn run<D: SurfaceDevice>(
                     top_first: pic.top_first,
                     progressive: pic.progressive,
                 };
-                let il = s.plan.format.interlaced();
+                let first_unit = &pic.first().data;
+                let second_unit = pic.second().map(|u| &u.data);
                 let src = if pic.again && !first[i] {
                     FrameSource::Again
-                } else if let Pixels::Device(a) = &pic.first().data {
-                    // On the card: one conversion, or one per field when the two fields of an
-                    // interlaced picture are from two pictures that are both on the card (a
-                    // second one in host memory is left out: the first fills the frame).
-                    let (top, bottom) = pic.top_bottom();
-                    let parts = match (&top.data, &bottom.data) {
-                        (Pixels::Device(t), Pixels::Device(b))
-                            if il && pic.second().is_some() && !Arc::ptr_eq(t, b) =>
-                        {
-                            // a field from a picture whose own fields are two instants is
-                            // its field of the same parity; from one instant, all its rows
-                            let field = |p: &Arc<DevicePicture>, rows| Part {
-                                pic: Arc::clone(p),
-                                srows: if p.interlaced { rows } else { Rows::All },
-                                drows: rows,
-                                weave_lp: false,
-                            };
-                            vec![field(t, Rows::Top), field(b, Rows::Bottom)]
-                        }
-                        _ => vec![Part::frame(Arc::clone(a))],
-                    };
-                    let format = s.plan.format;
-                    if convert_on_card(&mut eng, dc.as_mut(), sid, format, &parts, &mut afd[i]) {
-                        FrameSource::Device { progressive: false }
-                    } else if !first[i] {
-                        FrameSource::Again
-                    } else {
-                        let buf = eng.enc().frame_buffer(sid).map_err(|e| e.to_string())?;
-                        let out = buf
-                            .of_mut(eng.host_mut())
-                            .ok_or("frame buffer outside the host arena")?;
-                        black(out, w as usize, h as usize);
-                        FrameSource::Host
-                    }
+                } else if first_unit.pic.is_none() && second_unit.is_none_or(|d| d.pic.is_none()) {
+                    // the slate
+                    slate(&mut eng, s.provider.as_mut(), &mut afd[i], true)?;
+                    FrameSource::Host
                 } else {
-                    set_afd(&mut eng, sid, s.provider.active_format(), &mut afd[i]);
-                    let buf = eng.enc().frame_buffer(sid).map_err(|e| e.to_string())?;
-                    let out = buf
-                        .of_mut(eng.host_mut())
-                        .ok_or("frame buffer outside the host arena")?;
-                    let host = |p: &Pixels| match p {
-                        Pixels::Host(d) => Some(Arc::clone(d)),
-                        Pixels::Device(_) => None,
-                    };
-                    let (top, bottom) = pic.top_bottom();
-                    match (host(&top.data), host(&bottom.data)) {
-                        (Some(t), Some(b)) if il && pic.second().is_some() => {
-                            weave(out, w as usize, h as usize, &t, &b);
+                    // One conversion for a picture of one instant or one field shown as a
+                    // frame; for two fields from two units, each into the rows of its parity
+                    // (a field of the slate is left out: the frame keeps the fill there).
+                    let mut parts: Vec<Part> = Vec::with_capacity(2);
+                    let mut progressive = pic.progressive;
+                    match (second_unit, il) {
+                        (None, _) | (_, false) => {
+                            if let Some(p) = &first_unit.pic {
+                                parts.push(Part {
+                                    pic: Arc::clone(p),
+                                    srows: first_unit.srows,
+                                    drows: Rows::All,
+                                    weave_lp: false,
+                                });
+                            }
                         }
-                        _ => {
-                            if let Some(d) = host(&pic.first().data)
-                                && d.len() == out.len()
-                            {
-                                out.copy_from_slice(&d);
+                        (Some(_), true) => {
+                            progressive = false;
+                            let (top, bot) = pic.top_bottom();
+                            let (top, bot) = (&top.data, &bot.data);
+                            let whole_frame = match (&top.pic, &bot.pic) {
+                                (Some(a), Some(b)) => {
+                                    Arc::ptr_eq(a, b)
+                                        && top.srows == Rows::Top
+                                        && bot.srows == Rows::Bottom
+                                        && (a.width, a.height) == (w, h)
+                                }
+                                _ => false,
+                            };
+                            if let (true, Some(p)) = (whole_frame, &top.pic) {
+                                // both fields of one interlaced picture of the program's
+                                // size, on their own lines: the picture as it is
+                                parts.push(Part::frame(Arc::clone(p)));
+                            } else {
+                                for (d, drows) in [(top, Rows::Top), (bot, Rows::Bottom)] {
+                                    if let Some(p) = &d.pic {
+                                        parts.push(Part {
+                                            pic: Arc::clone(p),
+                                            srows: d.srows,
+                                            drows,
+                                            weave_lp: d.lp && d.srows == Rows::All,
+                                        });
+                                    }
+                                }
                             }
                         }
                     }
-                    FrameSource::Host
+                    if convert_on_card(&mut eng, dc.as_mut(), sid, format, &parts, &mut afd[i]) {
+                        FrameSource::Device { progressive }
+                    } else {
+                        instead(&mut eng, first[i])?
+                    }
                 };
                 first[i] = false;
-                let (fn_, fd) = s.plan.format.fps();
+                let (fn_, fd) = format.fps();
                 let pts90 = (timing.p0 / 300) as i64
                     + (i128::from(pic.start) * 90_000 * i128::from(fd)
                         / (i128::from(fn_) * i128::from(upf as u8))) as i64;
@@ -1002,7 +1123,7 @@ pub fn run<D: SurfaceDevice>(
                     let frc = tb_m2v_syntax::profile::frame_rate_code(fn_, fd).unwrap_or(4);
                     let (count, _) =
                         tb_m2v_syntax::captions::shown_counts(frc, pic.units, upf as u8);
-                    let tf = s.plan.format.interlaced().then_some(pic.top_first);
+                    let tf = il.then_some(pic.top_first);
                     capt.picture((count / 10) as u8, tf, &mut cc);
                 }
                 if let Err(e) = eng.enc_mut().submit_shown(sid, src, pts90, &cc, shown) {
@@ -1010,35 +1131,64 @@ pub fn run<D: SurfaceDevice>(
                 }
                 continue;
             }
-            let buf = eng.enc().frame_buffer(sid).map_err(|e| e.to_string())?;
-            let pic = match buf.of_mut(eng.host_mut()) {
-                Some(out) => s.provider.picture(t, out),
-                None => return Err("frame buffer outside the host arena".into()),
+            // Not film mode: the shared selection says which rows of which picture make the
+            // frame, or that the frame before is shown again.
+            use tb_timeline::select::{Decision, SrcFrame, TileIn};
+            let src_frame = |c: &Chosen| SrcFrame {
+                idx: c.idx,
+                interlaced: c.pic.interlaced,
+                tff: c.pic.top_field_first,
+                w: c.pic.width,
+                h: c.pic.height,
             };
-            let src = match pic {
-                Picture::Device(p) => {
-                    let format = s.plan.format;
-                    let parts = [Part::frame(p)];
-                    if convert_on_card(&mut eng, dc.as_mut(), sid, format, &parts, &mut afd[i]) {
-                        FrameSource::Device { progressive: false }
-                    } else if !first[i] {
-                        FrameSource::Again
+            let tile = match &scene {
+                Scene::Live { now, prev, fps } => TileIn {
+                    now: Some(src_frame(now)),
+                    prev: prev.as_ref().map(src_frame),
+                    fps: *fps,
+                    stale: false,
+                },
+                Scene::Slate => TileIn {
+                    now: None,
+                    prev: None,
+                    fps: 0.0,
+                    stale: false,
+                },
+            };
+            let decision = chans[i].select(&[tile]).decision;
+            let src = match (&scene, decision) {
+                (Scene::Live { now, prev, .. }, Decision::Convert { progressive, jobs }) => {
+                    let parts: Vec<Part> = jobs
+                        .iter()
+                        .filter_map(|j| {
+                            // the picture the job names: this unit's or the one before
+                            let c = match prev {
+                                Some(p) if p.idx == j.frame.idx && now.idx != j.frame.idx => p,
+                                _ => now,
+                            };
+                            (c.idx == j.frame.idx).then(|| Part {
+                                pic: Arc::clone(&c.pic),
+                                srows: rows(j.srows),
+                                drows: rows(j.drows),
+                                weave_lp: j.weave_lp,
+                            })
+                        })
+                        .collect();
+                    if parts.len() == jobs.len()
+                        && convert_on_card(&mut eng, dc.as_mut(), sid, format, &parts, &mut afd[i])
+                    {
+                        FrameSource::Device { progressive }
                     } else {
-                        // the session's first picture cannot be a repeat: black
-                        let (w, h) = format.size();
-                        if let Some(out) = buf.of_mut(eng.host_mut()) {
-                            black(out, w as usize, h as usize);
-                        }
-                        FrameSource::Host
+                        instead(&mut eng, first[i])?
                     }
                 }
-                Picture::Fresh => {
-                    set_afd(&mut eng, sid, s.provider.active_format(), &mut afd[i]);
-                    FrameSource::Host
-                }
-                Picture::Repeat => {
-                    set_afd(&mut eng, sid, s.provider.active_format(), &mut afd[i]);
-                    if first[i] {
+                (Scene::Live { .. }, Decision::Again) if !first[i] => FrameSource::Again,
+                (Scene::Live { .. }, _) => instead(&mut eng, first[i])?,
+                (Scene::Slate, d) => {
+                    // (the selection's own slate is a device copy; this slate is drawn on
+                    // the host, whole when the program has just come to it)
+                    let whole = first[i] || matches!(d, Decision::Slate { copy: true });
+                    if slate(&mut eng, s.provider.as_mut(), &mut afd[i], whole)? || whole {
                         FrameSource::Host
                     } else {
                         FrameSource::Again
@@ -1051,10 +1201,10 @@ pub fn run<D: SurfaceDevice>(
             if let Some(capt) = s.captioner.as_mut()
                 && let Ok(sh) = eng.enc().ordinary(sid)
             {
-                let (n, d) = s.plan.format.fps();
+                let (n, d) = format.fps();
                 let frc = tb_m2v_syntax::profile::frame_rate_code(n, d).unwrap_or(4);
                 let (count, _) = tb_m2v_syntax::captions::shown_counts(frc, sh.units, sh.units);
-                let tf = s.plan.format.interlaced().then_some(sh.top_first);
+                let tf = il.then_some(sh.top_first);
                 capt.picture((count / 10) as u8, tf, &mut cc);
             }
             if let Err(e) = eng.enc_mut().submit(sid, src, pts90, &cc) {
@@ -1286,6 +1436,7 @@ pub fn run<D: SurfaceDevice>(
                         resume[i] = Some((k + after + 1).div_ceil(ev) * ev);
                         every[i] = ev;
                         afd[i] = None;
+                        chans[i] = channel(new_plan.format);
                         film[i] = new_plan
                             .film
                             .then(|| tb_timeline::film::Assembler::new(film_cfg(new_plan.format)));
@@ -1300,11 +1451,7 @@ pub fn run<D: SurfaceDevice>(
                                 gop: new_plan.format.gop(),
                                 phase: phases[i],
                                 delay: timing.delay,
-                                units: if new_plan.film && new_plan.format.interlaced() {
-                                    2
-                                } else {
-                                    1
-                                },
+                                units: if new_plan.format.interlaced() { 2 } else { 1 },
                             },
                         );
                         step_ev.set("start_bps", es);

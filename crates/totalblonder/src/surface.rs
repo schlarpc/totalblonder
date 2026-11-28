@@ -99,6 +99,10 @@ pub struct DevicePicture {
     pub uv: PlaneAt,
     /// Its two fields are from different instants.
     pub interlaced: bool,
+    /// The top field is the earlier one, if interlaced.
+    pub top_field_first: bool,
+    /// The source's frame rate as its bitstream says it, if it does.
+    pub rate: Option<(u32, u32)>,
     /// BT.709 samples (else BT.601): as the stream says, or by the height when it does not.
     pub bt709: bool,
     /// Full-range samples.
@@ -148,6 +152,8 @@ impl DevicePicture {
             y: plane(py, d.height)?,
             uv: plane(puv, d.height.div_ceil(2))?,
             interlaced: d.interlaced,
+            top_field_first: d.top_field_first,
+            rate: d.source.frame_rate.map(|r| (r.num(), r.den())),
             bt709: match d.matrix {
                 Matrix::Bt709 => true,
                 Matrix::Bt601 => false,
