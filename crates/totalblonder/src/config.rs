@@ -181,7 +181,6 @@ struct VideoFile {
     transform_blocks: String,
     decode: String,
     decoder_share: f64,
-    software_decode_cores: f64,
 }
 
 impl Default for VideoFile {
@@ -192,7 +191,6 @@ impl Default for VideoFile {
             transform_blocks: "auto".into(),
             decode: "device".into(),
             decoder_share: tb_timeline::admission::SHARE_ALONE,
-            software_decode_cores: tb_timeline::admission::DEFAULT_CPU_CORES,
         }
     }
 }
@@ -563,8 +561,8 @@ pub enum VideoDevice {
     Ref,
 }
 
-/// Where live inputs' video is decoded (`[video] decode`, `decoder_share`,
-/// `software_decode_cores`).
+/// Where live inputs' video is decoded (`[video] decode`, `decoder_share`). An input is never
+/// refused: what the card's decoder has no room for is decoded in software.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DecodePlan {
     /// Every input in software, in the sandboxed worker (`decode = "host"`, and always with
@@ -574,10 +572,9 @@ pub enum DecodePlan {
     Device {
         /// The decoder: NVDEC with CUDA, VA-API with HIP (AMD).
         hw: tb_decoder_client::proto::wire::HwDecode,
-        /// Fraction of the decoder's measured capacity to admit inputs up to (0 to 1].
+        /// Fraction of the decoder's measured capacity to put inputs on (0 to 1]; the rest are
+        /// decoded in software.
         share: f64,
-        /// Cores that inputs the decoder has no room for may take in software.
-        software_cores: f64,
     },
 }
 
@@ -1166,17 +1163,12 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
             if !(share > 0.0 && share <= 1.0) {
                 return Err(rule("video decoder_share must be in (0, 1]"));
             }
-            let cores = f.video.software_decode_cores;
-            if !(cores.is_finite() && cores >= 0.0) {
-                return Err(rule("video software_decode_cores must be 0 or more"));
-            }
             DecodePlan::Device {
                 hw: match video {
                     VideoDevice::Hip(_) => tb_decoder_client::proto::wire::HwDecode::Vaapi,
                     _ => tb_decoder_client::proto::wire::HwDecode::Cuda,
                 },
                 share,
-                software_cores: cores,
             }
         }
         (x, _) => return Err(rule(format!("video decode {x:?}: device or host"))),

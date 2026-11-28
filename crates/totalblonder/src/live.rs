@@ -118,8 +118,6 @@ pub struct LiveStats {
     /// Pictures decoded in software of an input admitted to the card: libav fell back (the
     /// decoder did not take the stream, or had no session left).
     pub fallback_pictures: Counter,
-    /// Times the input's video was refused by the decoder's admission control.
-    pub refusals: Counter,
 }
 
 /// Where a live input's output goes and in what form.
@@ -180,8 +178,7 @@ fn opens(
         .iter()
         .filter_map(|info| {
             let (output, decode) = match info.codec.kind() {
-                // a refused input's video is not opened (its packets are dropped)
-                MediaKind::Video => (OutputSpec::Video(video), placement.decode_on()?),
+                MediaKind::Video => (OutputSpec::Video(video), placement.decode_on()),
                 MediaKind::Audio => {
                     routes.get(&info.index)?;
                     (
@@ -338,8 +335,8 @@ fn to_ticks(pts: i64, tb: Rational) -> i64 {
     tb.rescale(pts, Rational::MPEG_27M)
 }
 
-/// Logs where an input's video goes, and counts a refusal.
-fn placed(name: &str, seat: &Seat, stats: &LiveStats, from: &'static str) {
+/// Logs where an input's video goes.
+fn placed(name: &str, seat: &Seat, from: &'static str) {
     let p = seat.placement();
     let kind = seat.kind().map_or_else(
         || "unbudgeted codec".to_owned(),
@@ -355,30 +352,19 @@ fn placed(name: &str, seat: &Seat, stats: &LiveStats, from: &'static str) {
             )
         },
     );
-    if p == Placement::Refused {
-        stats.refusals.inc();
-        tracing::warn!(
-            input = name,
-            "video refused by the decoder's admission: {kind}"
-        );
-    } else {
-        tracing::info!(
-            input = name,
-            "video admitted to the {}: {kind} ({from})",
-            p.name()
-        );
-    }
-    let ev = tb_telemetry::wide!(
+    tracing::info!(
+        input = name,
+        "video admitted to the {}: {kind} ({from})",
+        p.name()
+    );
+    tb_telemetry::wide!(
         "decode.admission",
         input = name,
         placement = p.name(),
         kind = kind,
         from = from
-    );
-    if p == Placement::Refused {
-        ev.level(tracing::Level::WARN);
-    }
-    ev.emit();
+    )
+    .emit();
 }
 
 /// The decoder thread of one live input, until the clock stops.
@@ -459,7 +445,7 @@ pub fn run_decoder(
                                 .cloned();
                             seat = video_info.as_ref().map(|i| {
                                 let st = admission.seat(decode::announced(i));
-                                placed(name, &st, &stats, "announced");
+                                placed(name, &st, "announced");
                                 st
                             });
                             let placement = seat.as_ref().map_or(Placement::Host, Seat::placement);
@@ -555,7 +541,7 @@ pub fn run_decoder(
                         if kind.is_some() && kind != st.kind() {
                             let was = st.placement();
                             st.readmit(kind);
-                            placed(name, st, &stats, "decoded");
+                            placed(name, st, "decoded");
                             // announced again after this batch (the worker reopens the
                             // decoder; pictures again from the next key frame)
                             reannounce |= st.placement() != was;

@@ -1,5 +1,5 @@
-//! Where each live input's video is decoded: the card's video decoder, the host's CPU, or
-//! nowhere (refused).
+//! Where each live input's video is decoded: the card's video decoder or the host's CPU. An
+//! input is never refused: one the decoder has no room for is decoded in software.
 //!
 //! Every decoder thread holds a [`Seat`] from the one [`Admission`] of the server. A seat is
 //! taken when an input's streams are announced, from what the demuxer knows of the video (an
@@ -9,9 +9,9 @@
 //! correction that moves the input (to the host, or out) makes the thread announce its streams
 //! again with the new placement. A seat gives its share back when it is dropped.
 //!
-//! - **NVDEC** (CUDA): [`tb_timeline::admission::DecoderBudget`], the decoder's capacity
-//!   measured on the reference card. Over the budget, cheap inputs go to software against a
-//!   CPU budget; the rest is refused.
+//! - **NVDEC** (CUDA): [`tb_timeline::admission::DecoderBudget::place`], the decoder's
+//!   capacity measured on the reference card. Over the share, inputs go to software, whatever
+//!   they cost there.
 //! - **VA-API** (HIP, AMD): no capacity has been measured, so every input goes to the device.
 //! - **Host** (`decode = "host"`, or the reference device): every input in software, without
 //!   a budget, as before admission control.
@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 
 use tb_decoder_client::proto::wire::HwDecode;
 use tb_media::{CodecId, DecodeOn, Rational, SourcePicture, StreamInfo};
-use tb_timeline::admission::{self, Codec, DecoderBudget, Grant, InputKind};
+use tb_timeline::admission::{Codec, DecoderBudget, Grant, InputKind, Route};
 
 use crate::config::DecodePlan;
 use crate::metrics::Gauge;
@@ -41,17 +41,14 @@ pub enum Placement {
     Device,
     /// Software in the worker.
     Host,
-    /// Not decoded: neither the decoder nor the CPU budget has room.
-    Refused,
 }
 
 impl Placement {
-    /// What the worker is asked; `None`: the video stream is not opened.
-    pub fn decode_on(self) -> Option<DecodeOn> {
+    /// What the worker is asked.
+    pub fn decode_on(self) -> DecodeOn {
         match self {
-            Self::Device => Some(DecodeOn::Device),
-            Self::Host => Some(DecodeOn::Host),
-            Self::Refused => None,
+            Self::Device => DecodeOn::Device,
+            Self::Host => DecodeOn::Host,
         }
     }
 
@@ -60,7 +57,6 @@ impl Placement {
         match self {
             Self::Device => "device",
             Self::Host => "host",
-            Self::Refused => "refused",
         }
     }
 }
@@ -70,7 +66,8 @@ impl Placement {
 pub struct AdmissionGauges {
     /// Millionths of the decoder's planned capacity admitted (NVDEC only).
     pub device_ppm: Gauge,
-    /// Thousandths of a core admitted to software decode by the budget (NVDEC only).
+    /// Thousandths of a core the inputs the decoder had no room for take in software (NVDEC
+    /// only; an estimate from the measured table).
     pub host_millicores: Gauge,
 }
 
@@ -101,9 +98,9 @@ impl Admission {
             DecodePlan::Device {
                 hw: HwDecode::Cuda,
                 share,
-                software_cores,
             } => (
-                Policy::Budget(DecoderBudget::new(share, software_cores)),
+                // no CPU budget: `place` never consults it
+                Policy::Budget(DecoderBudget::new(share, 0.0)),
                 HwDecode::Cuda,
             ),
             DecodePlan::Device { hw, .. } => (
@@ -134,11 +131,14 @@ impl Admission {
         let (placement, grant) = match (&mut *p, kind) {
             (Policy::Host, _) => (Placement::Host, None),
             (Policy::Unmeasured, _) | (Policy::Budget(_), None) => (Placement::Device, None),
-            (Policy::Budget(b), Some(k)) => match b.admit(&k) {
-                admission::Admission::Hardware(g) => (Placement::Device, Some(g)),
-                admission::Admission::Software(g) => (Placement::Host, Some(g)),
-                admission::Admission::Refuse => (Placement::Refused, None),
-            },
+            (Policy::Budget(b), Some(k)) => {
+                let g = b.place(&k);
+                let p = match g.route() {
+                    Route::Hardware => Placement::Device,
+                    Route::Software => Placement::Host,
+                };
+                (p, Some(g))
+            }
         };
         self.publish(&p);
         Seat {
@@ -270,12 +270,11 @@ mod tests {
         }
     }
 
-    fn cuda(share: f64, cores: f64) -> Arc<Admission> {
+    fn cuda(share: f64) -> Arc<Admission> {
         Admission::new(
             DecodePlan::Device {
                 hw: HwDecode::Cuda,
                 share,
-                software_cores: cores,
             },
             AdmissionGauges::default(),
         )
@@ -297,18 +296,18 @@ mod tests {
         };
         let k = decoded(&i, &src).unwrap();
         assert_eq!((k.w, k.h, k.interlaced), (704, 480, true));
-        assert!(admission::hardware_cost(&k).unwrap() < 0.01);
+        assert!(tb_timeline::admission::hardware_cost(&k).unwrap() < 0.01);
     }
 
     #[test]
     fn seats_hold_the_budget_until_dropped_and_readmission_does_not_count_twice() {
-        let a = cuda(0.10, 0.0);
+        let a = cuda(0.10);
         let k = InputKind::new(Codec::H264, 1920, 1080, 60000.0 / 1001.0); // 6.4 %
         let mut s1 = a.seat(Some(k));
         assert_eq!(s1.placement(), Placement::Device);
-        // a second one does not fit in 10 %, and nothing goes to the CPU
+        // a second one does not fit in 10 %: it is decoded in software
         let s2 = a.seat(Some(k));
-        assert_eq!(s2.placement(), Placement::Refused);
+        assert_eq!(s2.placement(), Placement::Host);
         drop(s2);
         // the same input again: its own share is not in the way
         s1.readmit(Some(k));
@@ -319,18 +318,18 @@ mod tests {
     }
 
     #[test]
-    fn a_full_decoder_sends_cheap_inputs_to_the_cpu_and_refuses_the_rest() {
-        let a = cuda(0.05, 1.0);
+    fn a_full_decoder_sends_everything_else_to_the_cpu() {
+        let a = cuda(0.05);
         let sd = InputKind::new(Codec::Mpeg2, 704, 480, 30000.0 / 1001.0).interlaced();
-        let big = InputKind::new(Codec::H264, 1920, 1080, 60000.0 / 1001.0);
+        let big = InputKind::new(Codec::Hevc, 3840, 2160, 30000.0 / 1001.0);
         // 0.9 % each: five fit in 5 %
         let on: Vec<Seat> = (0..5).map(|_| a.seat(Some(sd))).collect();
         assert!(on.iter().all(|s| s.placement() == Placement::Device));
-        let host = a.seat(Some(sd));
+        assert_eq!(a.seat(Some(sd)).placement(), Placement::Host);
+        // even 2160p HEVC, a core of software decode: never refused
+        let host = a.seat(Some(big));
         assert_eq!(host.placement(), Placement::Host);
-        assert!(a.gauges.host_millicores.get() > 0);
-        // 1080p H.264 is not for the CPU
-        assert_eq!(a.seat(Some(big)).placement(), Placement::Refused);
+        assert!(a.gauges.host_millicores.get() > 1000);
     }
 
     #[test]
@@ -340,7 +339,6 @@ mod tests {
             DecodePlan::Device {
                 hw: HwDecode::Vaapi,
                 share: 0.01,
-                software_cores: 0.0,
             },
             AdmissionGauges::default(),
         );

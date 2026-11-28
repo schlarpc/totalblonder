@@ -379,6 +379,30 @@ impl DecoderBudget {
         self.cores = budget_units(cpu_cores);
     }
 
+    /// A new input that is never refused: on the card while the share holds, else in software
+    /// whatever it costs there (the CPU budget is not consulted; its use is still counted in
+    /// [`DecoderBudget::software_used`]). For a server that would rather spend cores than show
+    /// a slate in place of an input.
+    pub fn place(&mut self, kind: &InputKind) -> Grant {
+        if let Some(cost) = hardware_cost(kind).and_then(units)
+            && self.hw_used.saturating_add(cost) <= self.share
+        {
+            self.hw_used += cost;
+            self.hw_inputs += 1;
+            return Grant {
+                route: Route::Hardware,
+                cost,
+            };
+        }
+        let cost = software_cost(kind).and_then(units).unwrap_or(0);
+        self.sw_used = self.sw_used.saturating_add(cost);
+        self.sw_inputs += 1;
+        Grant {
+            route: Route::Software,
+            cost,
+        }
+    }
+
     /// A new input: on the card while the share holds; else in software when the kind is cheap
     /// for the CPU ([`software_ok`]) and the CPU budget holds; else refused.
     pub fn admit(&mut self, kind: &InputKind) -> Admission {
@@ -463,6 +487,26 @@ mod tests {
     fn near(a: f64, b: f64, tol: f64) -> bool {
         (a - b).abs() <= tol
     }
+    #[test]
+    fn placing_never_refuses_and_gives_everything_back() {
+        let mut b = DecoderBudget::new(0.05, 0.0);
+        // 6.4 %: over the share, and not for the CPU by admit's rule; placed in software
+        assert_eq!(
+            b.place(&InputKind::new(Codec::H264, 1920, 1080, F60))
+                .route(),
+            Route::Software
+        );
+        let g = b.place(&H264_480I);
+        assert_eq!(g.route(), Route::Hardware);
+        let big = b.place(&HEVC_2160P30);
+        assert_eq!(big.route(), Route::Software);
+        assert!(b.software_used() > 1.0);
+        b.release(big);
+        b.release(g);
+        assert_eq!(b.hardware_used(), 0.0);
+        assert_eq!(b.inputs(), (0, 1));
+    }
+
     fn hw(a: Admission) -> Grant {
         match a {
             Admission::Hardware(g) => g,

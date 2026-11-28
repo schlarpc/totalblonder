@@ -268,7 +268,6 @@ fn start_live(
             ("decoded_device_pictures_total", &lstats.device_pictures),
             ("decoded_host_pictures_total", &lstats.host_pictures),
             ("decode_fallback_pictures_total", &lstats.fallback_pictures),
-            ("decode_refusals_total", &lstats.refusals),
         ] {
             reg.add(metric, l.clone(), Value::Counter(c.clone()));
         }
