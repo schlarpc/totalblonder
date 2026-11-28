@@ -898,6 +898,11 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
                     l.clone(),
                     Value::Counter(t.dropped.clone()),
                 );
+                reg.add(
+                    "audio_input_blocks_shed_total",
+                    l.clone(),
+                    Value::Counter(t.shed.clone()),
+                );
                 reg.add("audio_rate_bps", l, Value::Gauge(t.rate.clone()));
             }
             let aclock = RealClock::new(epoch, stop.clone());
