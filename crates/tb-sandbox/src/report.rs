@@ -103,8 +103,10 @@ impl Layer {
 pub enum LayerState {
     /// In effect.
     Applied,
-    /// In effect in part (Landlock at a lower ABI than asked for; a step of the mount set-up
-    /// after the root was changed).
+    /// In effect in part: Landlock at a lower ABI than asked for; a UTS namespace whose host
+    /// name could not be set; a mount namespace whose set-up failed after the root was
+    /// changed (the old root may still be attached, the new one writable). Whether that is
+    /// enough for a required layer depends on the layer ([`LayerReport::satisfies`]).
     Partial,
     /// The kernel or the system does not offer it (`errno` says why).
     Unavailable,
@@ -125,7 +127,8 @@ impl LayerState {
             _ => return None,
         })
     }
-    /// Whether the layer is (at least partly) in effect.
+    /// Whether the layer is (at least partly) in effect. This describes; it does not decide
+    /// whether a required layer is met: that is [`LayerReport::satisfies`].
     pub fn in_effect(self) -> bool {
         matches!(self, Self::Applied | Self::Partial)
     }
@@ -163,6 +166,20 @@ impl LayerReport {
             state,
             errno,
             detail,
+        }
+    }
+
+    /// Whether this outcome meets a requirement of the layer. `Applied` does. `Partial` does
+    /// only where the part in effect is still the layer's boundary: Landlock at a lower ABI
+    /// (its file system rules hold), a UTS namespace with the host name unset (the namespace
+    /// exists). A mount namespace that is `Partial` is a half-built root (a step after
+    /// `pivot_root` failed: the old root not detached, or the new one not read-only), which
+    /// confines nothing: it does not satisfy.
+    pub fn satisfies(&self) -> bool {
+        match self.state {
+            LayerState::Applied => true,
+            LayerState::Partial => matches!(self.layer, Layer::Landlock | Layer::UtsNs),
+            LayerState::Unavailable | LayerState::Off | LayerState::Failed => false,
         }
     }
 
@@ -377,9 +394,15 @@ impl Confinement {
         self.layers.iter().find(|x| x.layer == layer).copied()
     }
 
-    /// Whether a layer is in effect.
+    /// Whether a layer is in effect, at least in part.
     pub fn in_effect(&self, layer: Layer) -> bool {
         self.get(layer).is_some_and(|r| r.state.in_effect())
+    }
+
+    /// Whether a layer is in effect to the degree a requirement of it asks
+    /// ([`LayerReport::satisfies`]).
+    pub fn satisfied(&self, layer: Layer) -> bool {
+        self.get(layer).is_some_and(|r| r.satisfies())
     }
 
     /// Every report, in layer order.
@@ -387,11 +410,11 @@ impl Confinement {
         &self.layers
     }
 
-    /// The required layers that are not in effect (or have no report).
+    /// The required layers that are not satisfied (or have no report).
     pub fn missing(&self, required: impl IntoIterator<Item = Layer>) -> Vec<Layer> {
         required
             .into_iter()
-            .filter(|l| !self.in_effect(*l))
+            .filter(|l| !self.satisfied(*l))
             .collect()
     }
 }
@@ -479,5 +502,35 @@ mod tests {
             vec![Layer::Seccomp]
         );
         assert_eq!(c.to_string(), "user-ns=on, landlock=on(abi 6)");
+    }
+
+    /// A mount namespace whose set-up failed after `pivot_root` is reported `Partial`. That
+    /// is a half-built root, and a requirement of the layer is not met by it; Landlock at a
+    /// lower ABI and a UTS namespace without its host name still meet theirs.
+    #[test]
+    fn a_half_built_root_does_not_satisfy_a_required_mount_namespace() {
+        let mut c = Confinement::default();
+        c.set(LayerReport::new(
+            Layer::MountNs,
+            LayerState::Partial,
+            16,
+            40,
+        ));
+        c.set(LayerReport::new(Layer::Landlock, LayerState::Partial, 0, 3));
+        c.set(LayerReport::new(Layer::UtsNs, LayerState::Partial, 1, 0));
+        assert!(c.in_effect(Layer::MountNs));
+        assert!(!c.satisfied(Layer::MountNs));
+        assert_eq!(
+            c.missing([Layer::MountNs, Layer::Landlock, Layer::UtsNs]),
+            vec![Layer::MountNs]
+        );
+        c.set(LayerReport::applied(Layer::MountNs, 0));
+        assert!(c.missing([Layer::MountNs]).is_empty());
+        for l in Layer::ALL {
+            for s in [LayerState::Unavailable, LayerState::Off, LayerState::Failed] {
+                assert!(!LayerReport::new(l, s, 0, 0).satisfies());
+            }
+            assert!(LayerReport::applied(l, 0).satisfies());
+        }
     }
 }

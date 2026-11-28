@@ -970,7 +970,7 @@ impl Decoder {
                     self.events.push_back(Event::Fatal { reason });
                     return Ok(());
                 }
-                let weak = Layer::ALL.iter().any(|l| !conf.in_effect(*l));
+                let weak = Layer::ALL.iter().any(|l| !conf.satisfied(*l));
                 if weak {
                     tracing::warn!(decoder = %self.name, generation = run.generation, confinement = %conf, "worker ready with REDUCED confinement");
                 } else {

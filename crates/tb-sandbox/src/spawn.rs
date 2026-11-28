@@ -876,7 +876,9 @@ fn mounts(p: &Plan) -> Result<(), (bool, u32, Errno)> {
     }
     rustix::fs::mkdir(p.oldroot.as_c_str(), Mode::from_raw_mode(0o700)).map_err(at(i))?;
     rustix::process::pivot_root(p.base.as_c_str(), p.oldroot.as_c_str()).map_err(at(i + 1))?;
-    // from here on the root has changed: later failures leave a usable (if less tidy) root
+    // from here on the root has changed. A later failure leaves a root that can run the
+    // program but does not confine it (the old root still attached, or the new one writable):
+    // fatal when the layer is required, `Partial` (which satisfies no requirement) otherwise
     let after = |j: u32| move |e: Errno| (true, j, e);
     rustix::process::chdir(c"/").map_err(after(i + 2))?;
     rustix::mount::unmount(p.oldroot_abs.as_c_str(), UnmountFlags::DETACH).map_err(after(i + 3))?;
@@ -888,6 +890,20 @@ fn mounts(p: &Plan) -> Result<(), (bool, u32, Errno)> {
     )
     .map_err(after(i + 5))?;
     Ok(())
+}
+
+/// What a failed mount set-up is reported as, and whether the child must end. With the layer
+/// required every failure is fatal, before or after `pivot_root`: a root whose old root could
+/// not be detached, or that could not be made read-only, is not the root that was required.
+/// Best effort, the child goes on and the state says what it has (`Partial` after the pivot,
+/// which the parent counts as satisfying nothing).
+const fn mount_failure(required: bool, pivoted: bool) -> (LayerState, bool) {
+    let state = if pivoted {
+        LayerState::Partial
+    } else {
+        LayerState::Failed
+    };
+    (state, required)
 }
 
 fn child_main(p: &Plan, in_ns: bool) -> ! {
@@ -916,16 +932,12 @@ fn child_main(p: &Plan, in_ns: bool) -> ! {
                 }
                 Err((piv, step, e)) => {
                     pivoted = piv;
-                    let state = if piv {
-                        LayerState::Partial
-                    } else {
-                        LayerState::Failed
-                    };
+                    let (state, fatal) = mount_failure(p.mount_required, piv);
                     report(
                         rep,
                         LayerReport::new(Layer::MountNs, state, e.raw_os_error(), step),
                     );
-                    if p.mount_required && !piv {
+                    if fatal {
                         fail(st, Stage::Mounts, e);
                     }
                 }
@@ -1177,5 +1189,20 @@ impl Drop for Child {
             let _ = self.kill();
             let _ = self.wait();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A failure after `pivot_root` ends a child whose mount namespace is required, as one
+    /// before it does; only a best-effort child goes on, and it is reported for what it is.
+    #[test]
+    fn any_mount_failure_is_fatal_when_the_layer_is_required() {
+        assert_eq!(mount_failure(true, false), (LayerState::Failed, true));
+        assert_eq!(mount_failure(true, true), (LayerState::Partial, true));
+        assert_eq!(mount_failure(false, false), (LayerState::Failed, false));
+        assert_eq!(mount_failure(false, true), (LayerState::Partial, false));
     }
 }
