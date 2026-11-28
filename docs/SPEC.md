@@ -508,7 +508,7 @@ pool is what the statmux divides.
 | Nominal rate R | 38,800 | §2 |
 | Null floor, 2 % | 776 | standards-digest §8 recommendation (2–3 %) |
 | PAT every 90 ms | 17 | one packet per cycle |
-| Six PMTs every 300 ms | 30 | one packet each per cycle |
+| Six PMTs every 300 ms | 30 | one packet each per cycle (a PMT may take two: twice this) |
 | PSIP base PID (MGT, CVCT, STT) | 25 | standards-digest §2.3 (Annex G.8 estimate) |
 | EIT and ETT, when enabled | up to 200 | software-survey §5.3 item 1 (estimate) |
 | Six AC-3 streams at 192 kbit/s | 1,410 | §6.2 |

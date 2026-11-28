@@ -36,6 +36,14 @@ corrects PCR but does no rate control: a carrier sent too fast breaks up on the 
 
 totalblonder uses MPTS mode: it sends each carrier's whole transport stream, tables included.
 
+A PMT may take two transport packets. The box reads every PMT (Stream Info lists what it
+found), and the manual asks for a PMT of one packet only under Pro:Idiom, which this box does
+not use. Tried on 2026-11-28: carrier 9 with one program of a video and three named audio
+streams, its PMT 226 bytes in two packets, for several minutes beside an unchanged carrier 1.
+Stream Info listed `48 PMT 1 / 49 MPEG-2 Video / 52, 53, 54 AC3 Audio`; TS sync errors and
+buffer overflows stayed 0 and no alarm was raised. A PMT of three packets was not tried, so
+the server refuses a lineup that could need one (`tb_psip::lineup::PMT_MAX`).
+
 ## Defects that matter
 
 Three defects in the firmware's configuration handling are confirmed in disassembly
@@ -70,3 +78,5 @@ Three defects in the firmware's configuration handling are confirmed in disassem
   (`notes/device.md` §11.3).
 - The EAS trigger packet format on UDP port 5050.
 - How much input jitter the box tolerates.
+- Whether the box reads a PMT of three or more transport packets (two are read: "Input
+  contract").

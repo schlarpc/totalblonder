@@ -203,7 +203,7 @@ pub fn build_with_ratings(
             extension: Some(p.number.get()),
         };
         // The rating is the one part of a PMT that comes from the schedule. The lineup holds
-        // every PMT to one packet for the ratings it was checked with (`Carrier::new`,
+        // every PMT to two packets for the ratings it was checked with (`Carrier::new`,
         // `Carrier::check_ratings`); a rating outside those is left out here.
         let fits = |p: &Program| {
             tables::pmt(p, Version::new(0)).is_ok_and(|s| s.len() <= crate::lineup::PMT_MAX)
@@ -559,9 +559,9 @@ mod tests {
         }
     }
 
-    /// A rating the PMT cannot carry (nine regions), or cannot carry in one packet (seven
+    /// A rating the PMT cannot carry (nine regions), or cannot carry in two packets (seven
     /// regions with descriptions, which the lineup was not checked for), is left out of the
-    /// PMT and counted; the PMT is sent, in one packet.
+    /// PMT and counted; the PMT is sent without it.
     #[test]
     fn a_pmt_is_sent_without_a_rating_it_cannot_carry() {
         use crate::rating::{Advisory, RegionRating};
@@ -576,7 +576,8 @@ mod tests {
                     .map(|region| RegionRating {
                         region,
                         values: vec![],
-                        description: "sixteen letters!".into(),
+                        // sixteen characters of four bytes each
+                        description: "\u{1F4FA}".repeat(16),
                     })
                     .collect(),
             });

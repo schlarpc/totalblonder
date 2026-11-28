@@ -666,13 +666,12 @@ pub(crate) mod tests {
         assert!(Carrier::new(1, vec![p]).is_ok());
     }
 
-    /// A lineup guarantees a one-packet PMT. A program with three audio streams that need
-    /// names does not fit with the longest US rating (TV-14-DLSV) and is refused, though
-    /// its PMT without a rating fits; with short names it is accepted, and then its PMT
-    /// is one packet under every rating its lineup was checked for. Rating systems of our
-    /// own are checked on top: one fits beside one audio stream, and not beside three.
+    /// A lineup guarantees a PMT of at most two packets. A program with three named audio
+    /// streams and the longest US rating (TV-14-DLSV) needs the second packet and is
+    /// accepted; with names long enough to need a third it is refused. Rating systems of our
+    /// own are checked on top: a lineup is refused when their longest advisory does not fit.
     #[test]
-    fn a_lineup_keeps_every_pmt_in_one_packet() {
+    fn a_lineup_keeps_every_pmt_in_two_packets() {
         use crate::rating::{Advisory, UsRating};
         let three = |names: [&str; 3]| {
             let mut p = program(1);
@@ -686,23 +685,24 @@ pub(crate) mod tests {
             }
             p
         };
-        let long = three(["Main", "Commentary", "Descriptive"]);
+        let names = ["n".repeat(70), "o".repeat(70), "p".repeat(70)];
+        let long = three([&names[0], &names[1], &names[2]]);
         let bare = pmt(&long, Version::new(0)).unwrap();
         assert!(bare.len() <= PMT_MAX, "{}", bare.len());
         let e = Carrier::new(1, vec![long]).unwrap_err();
-        assert!(e.to_string().contains("one transport packet"), "{e}");
+        assert!(e.to_string().contains("two transport packets"), "{e}");
 
-        let short = three(["A", "B", "C"]);
-        let c = Carrier::new(1, vec![short.clone()]).unwrap();
+        let named = three(["Main", "Commentary", "Descriptive"]);
+        let c = Carrier::new(1, vec![named.clone()]).unwrap();
         let rated = Program {
             rating: Some(UsRating::LONGEST.into()),
-            ..short
+            ..named
         };
         let s = pmt(&rated, Version::new(0)).unwrap();
-        assert!(s.len() <= PMT_MAX && s.packets() == 1, "{}", s.len());
+        assert!(s.len() <= PMT_MAX && s.packets() == 2, "{}", s.len());
 
         let sys = [crate::rating::tests::cursed()];
-        assert!(c.check_ratings(&sys).is_err());
+        assert!(c.check_ratings(&sys).is_ok());
         assert!(c.check_ratings(&[]).is_ok());
         let one = Carrier::new(1, vec![program(1)]).unwrap();
         one.check_ratings(&sys).unwrap();
