@@ -166,14 +166,32 @@ const _: () = assert!(8 + 1 + 4 + worst_bytes(DESCRIPTION_UNITS) + 4 <= 4096);
 // number_segments fits its 8 bits.
 const _: () = assert!((2 * DESCRIPTION_UNITS).div_ceil(SEGMENT_UTF16) <= 255);
 
-/// The start of `text` that is at most `max` UTF-16 code units, cut between characters.
+/// Whether `c` is not text for a receiver to draw: a C0 or C1 control character (U+0000–U+001F,
+/// U+007F–U+009F), which A/65 Table 6.41 gives no meaning in mode 0x00 or 0x3F, or a Unicode
+/// line or paragraph separator.
+fn is_control(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
+}
+
+/// `text` as one line of plain text, and of that the start that is at most `max` UTF-16 code
+/// units, cut between characters. Each run of spaces and control characters ([`is_control`]:
+/// line breaks, tabs, escapes) becomes one space, and none is kept at either end.
 fn bounded(text: &str, max: usize) -> String {
     let mut out = String::new();
     let mut units = 0;
+    let mut gap = false;
     for c in text.chars() {
-        units += c.len_utf16();
+        if c == ' ' || is_control(c) {
+            gap = !out.is_empty();
+            continue;
+        }
+        units += usize::from(gap) + c.len_utf16();
         if units > max {
             break;
+        }
+        if gap {
+            out.push(' ');
+            gap = false;
         }
         out.push(c);
     }
@@ -190,12 +208,13 @@ fn write_bounded(text: &str, out: &mut Vec<u8>) {
 }
 
 /// An event's title (`title_text`, A/65 §6.5): English text of at most [`TITLE_UNITS`] UTF-16
-/// code units. Every value fits the EIT's `title_length`, so writing one cannot fail.
+/// code units, with no control character. Every value fits the EIT's `title_length`, so writing one cannot fail.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct Title(String);
 
 impl Title {
-    /// The start of `text` that fits, cut between characters.
+    /// `text` on one line without control characters (each run of them and of spaces is one
+    /// space), and of that the start that fits, cut between characters.
     pub fn new(text: &str) -> Title {
         Title(bounded(text, TITLE_UNITS))
     }
@@ -214,13 +233,15 @@ impl Title {
 }
 
 /// An event's description (the `extended_text_message` of its ETM, A/65 §6.6): English text
-/// of at most [`DESCRIPTION_UNITS`] UTF-16 code units. Every value fits one ETT section, so
+/// of at most [`DESCRIPTION_UNITS`] UTF-16 code units, with no control character. Every value
+/// fits one ETT section, so
 /// writing one cannot fail.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct Description(String);
 
 impl Description {
-    /// The start of `text` that fits, cut between characters.
+    /// `text` on one line without control characters (each run of them and of spaces is one
+    /// space), and of that the start that fits, cut between characters.
     pub fn new(text: &str) -> Description {
         Description(bounded(text, DESCRIPTION_UNITS))
     }
@@ -320,6 +341,42 @@ mod tests {
         }
         assert_eq!(Mss::default().to_bytes().unwrap(), vec![0]);
     }
+    /// Guide text from outside with C0 and C1 control characters, in Latin-1 and beside
+    /// characters that need UTF-16: none reaches the bytes of the table. A run of them or of
+    /// spaces is one space, so words on two lines stay two words.
+    #[test]
+    fn guide_text_has_no_control_characters() {
+        let every: String = (0u32..=0x9F)
+            .filter_map(char::from_u32)
+            .filter(|c| c.is_control())
+            .collect();
+        assert_eq!(every.chars().count(), 65);
+        for (text, want) in [
+            ("Late\r\n\tshow", "Late show"),
+            ("\u{1b}[2JLate\u{0}show\u{7f}", "[2JLate show"),
+            ("\u{85}Caf\u{e9}\u{9b}31m \u{9f}", "Caf\u{e9} 31m"),
+            ("\u{65e5}\u{2028}\u{672c}\u{2029}", "\u{65e5} \u{672c}"),
+            ("  two   spaces  ", "two spaces"),
+            (&format!("a{every}b"), "a b"),
+            (&every, ""),
+        ] {
+            let t = Title::new(text);
+            let d = Description::new(text);
+            assert_eq!((t.as_str(), d.as_str()), (want, want));
+            let mut b = t.to_bytes();
+            d.write(&mut b);
+            let (s, used) = parse_mss(&b).unwrap();
+            assert_eq!(s[0].1, want);
+            let (s, _) = parse_mss(&b[used..]).unwrap();
+            assert_eq!(s[0].1, want);
+            assert!(!s[0].1.chars().any(is_control));
+        }
+        // The space that stands for a run counts toward the limit, and none ends the text.
+        let t = Title::new(&"ab\n".repeat(100));
+        assert_eq!(t.as_str().len(), TITLE_UNITS - 1);
+        assert!(t.as_str().ends_with("ab"));
+    }
+
     /// The titles and descriptions of the audit: longer than their fields. Each is cut between
     /// characters to a length that its field carries in either encoding.
     #[test]
@@ -336,6 +393,7 @@ mod tests {
         ] {
             let t = Title::new(&text);
             assert!(text.starts_with(t.as_str()));
+            assert!(!t.as_str().is_empty() || text.is_empty());
             assert!(t.as_str().encode_utf16().count() <= TITLE_UNITS);
             let b = t.to_bytes();
             assert!(b.len() <= 255, "{}", b.len());
