@@ -369,7 +369,7 @@ fn fetch_playlist(
                                 dts: Some(s.dts),
                                 duration: None,
                                 keyframe: s.key,
-                                data: s.data,
+                                data: s.data.to_vec(),
                             },
                             s.dts as f64 / f64::from(ts),
                             ts,

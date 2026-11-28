@@ -13,6 +13,13 @@
 //!   count from the `moof` unless `tfhd` gives a base; a `trun` without one continues after the
 //!   previous run. A sample is a key frame unless its flags say non-sync.
 //!
+//! A fragment comes from the origin, which may be hostile, and what is made from it is no
+//! larger than it is. A [`Sample`] borrows its bytes from the fragment. Every sample takes
+//! them through one [`Claims`] value, which gives each byte of the fragment to at most one
+//! sample (two runs cannot both point at the same `mdat`) and counts the samples
+//! ([`MAX_SAMPLES`] in a fragment, [`MAX_EMPTY_SAMPLES`] of them without bytes). The boxes
+//! are walked in place, not collected.
+//!
 //! Byte layouts follow ISO/IEC 14496-12:2022 §8 (boxes) and ISO/IEC 14496-1 §7.2.6 (ES
 //! descriptors); `dOps` is RFC 7845 §5.1 by way of the Opus-in-ISOBMFF mapping.
 
@@ -59,9 +66,18 @@ struct Defaults {
     flags: u32,
 }
 
-/// One sample of a fragment.
+/// The most samples one call of [`Demuxer::fragment`] gives (a segment of 18 minutes at
+/// 60 frames a second); a fragment with more is refused.
+pub const MAX_SAMPLES: usize = 1 << 16;
+
+/// The most samples without bytes in one call of [`Demuxer::fragment`]. A sample with bytes
+/// is paid for by the fragment's size; one without costs the origin nothing, so only a few
+/// are taken.
+pub const MAX_EMPTY_SAMPLES: usize = 64;
+
+/// One sample of a fragment, its bytes borrowed from the fragment.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Sample {
+pub struct Sample<'a> {
     /// `track_ID`.
     pub track: u32,
     /// Decoding time, in the track's timescale.
@@ -71,7 +87,80 @@ pub struct Sample {
     /// A sync sample.
     pub key: bool,
     /// The bytes (length-prefixed NAL units for AVC/HEVC, as in the init's configuration).
-    pub data: Vec<u8>,
+    pub data: &'a [u8],
+}
+
+/// Hands out the bytes of a fragment to its samples: each byte at most once, and no more
+/// samples than [`MAX_SAMPLES`]. The samples of a fragment therefore hold no more bytes
+/// than the fragment has, whatever its `trun` boxes say.
+#[derive(Debug)]
+pub struct Claims<'a> {
+    bytes: &'a [u8],
+    /// The byte ranges given out, start to end, none touching another (neighbors are
+    /// merged, so runs laid end to end are one entry).
+    taken: BTreeMap<usize, usize>,
+    samples: usize,
+    empty: usize,
+}
+
+impl<'a> Claims<'a> {
+    /// Nothing of `bytes` given out yet.
+    pub fn new(bytes: &'a [u8]) -> Self {
+        Claims {
+            bytes,
+            taken: BTreeMap::new(),
+            samples: 0,
+            empty: 0,
+        }
+    }
+
+    /// The `size` bytes at `start` for one sample. An error when they are not all inside
+    /// the fragment, when a sample has any of them already, or when the fragment has its
+    /// [`MAX_SAMPLES`] (or, for `size` 0, its [`MAX_EMPTY_SAMPLES`]).
+    pub fn claim(&mut self, start: u64, size: u32) -> Result<&'a [u8], Fmp4Error> {
+        if self.samples >= MAX_SAMPLES {
+            return Err(err(format!("more than {MAX_SAMPLES} samples")));
+        }
+        self.samples += 1;
+        if size == 0 {
+            if self.empty >= MAX_EMPTY_SAMPLES {
+                return Err(err(format!("more than {MAX_EMPTY_SAMPLES} empty samples")));
+            }
+            self.empty += 1;
+            return Ok(&[]);
+        }
+        let outside = || err("sample outside the data");
+        let start = usize::try_from(start).map_err(|_| outside())?;
+        let end = usize::try_from(size)
+            .ok()
+            .and_then(|n| start.checked_add(n))
+            .ok_or_else(outside)?;
+        let data = self.bytes.get(start..end).ok_or_else(outside)?;
+        let before = self
+            .taken
+            .range(..=start)
+            .next_back()
+            .map(|(a, b)| (*a, *b));
+        let after = self.taken.range(start..).next().map(|(a, b)| (*a, *b));
+        if before.is_some_and(|(_, b)| b > start) || after.is_some_and(|(a, _)| a < end) {
+            return Err(err("two samples share bytes"));
+        }
+        let (mut from, mut to) = (start, end);
+        if let Some((a, b)) = before
+            && b == start
+        {
+            self.taken.remove(&a);
+            from = a;
+        }
+        if let Some((a, b)) = after
+            && a == end
+        {
+            self.taken.remove(&a);
+            to = b;
+        }
+        self.taken.insert(from, to);
+        Ok(data)
+    }
 }
 
 /// The demuxer of one rendition: tracks from its init segment, then samples.
@@ -83,44 +172,68 @@ pub struct Demuxer {
 /// A box: its type, its payload, and its offset in the buffer.
 type Atom<'a> = ([u8; 4], &'a [u8], usize);
 
+/// The boxes of a buffer, in order, read as they are asked for. After a box that cannot be
+/// read comes its error and then nothing.
+struct Boxes<'a> {
+    b: &'a [u8],
+    at: usize,
+}
+
 /// The boxes of `b`, in order.
-fn boxes(mut b: &[u8]) -> Result<Vec<Atom<'_>>, Fmp4Error> {
-    let mut out = Vec::new();
-    let mut at = 0usize;
-    while !b.is_empty() {
-        if b.len() < 8 {
-            return Err(err("box header truncated"));
+fn boxes(b: &[u8]) -> Boxes<'_> {
+    Boxes { b, at: 0 }
+}
+
+impl<'a> Iterator for Boxes<'a> {
+    type Item = Result<Atom<'a>, Fmp4Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let b = self.b;
+        if b.is_empty() {
+            return None;
         }
-        let size32 = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
-        let kind = [b[4], b[5], b[6], b[7]];
+        // whatever happens below, an error ends the walk
+        self.b = &[];
+        let Some(&[s0, s1, s2, s3, k0, k1, k2, k3]) = b.first_chunk::<8>() else {
+            return Some(Err(err("box header truncated")));
+        };
+        let size32 = u32::from_be_bytes([s0, s1, s2, s3]);
+        let kind = [k0, k1, k2, k3];
         let (size, head) = match size32 {
             0 => (b.len(), 8),
             1 => {
-                let s = b.get(8..16).ok_or(err("largesize truncated"))?;
-                let s = u64::from_be_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
-                (usize::try_from(s).map_err(|_| err("box too large"))?, 16)
+                let Ok(s) = be64(b, 8) else {
+                    return Some(Err(err("largesize truncated")));
+                };
+                let Ok(s) = usize::try_from(s) else {
+                    return Some(Err(err("box too large")));
+                };
+                (s, 16)
             }
             n => (n as usize, 8),
         };
-        if size < head || size > b.len() {
-            return Err(err(format!(
+        let (Some(payload), Some(rest)) = (b.get(head..size), b.get(size..)) else {
+            return Some(Err(err(format!(
                 "box {} of {size} bytes in {} left",
                 String::from_utf8_lossy(&kind),
                 b.len()
-            )));
-        }
-        out.push((kind, &b[head..size], at));
-        at += size;
-        b = &b[size..];
+            ))));
+        };
+        let at = self.at;
+        self.at += size;
+        self.b = rest;
+        Some(Ok((kind, payload, at)))
     }
-    Ok(out)
 }
 
 fn child<'a>(b: &'a [u8], kind: &[u8; 4]) -> Result<Option<&'a [u8]>, Fmp4Error> {
-    Ok(boxes(b)?
-        .into_iter()
-        .find(|(k, _, _)| k == kind)
-        .map(|(_, p, _)| p))
+    for a in boxes(b) {
+        let (k, p, _) = a?;
+        if &k == kind {
+            return Ok(Some(p));
+        }
+    }
+    Ok(None)
 }
 
 fn be16(b: &[u8], at: usize) -> Result<u16, Fmp4Error> {
@@ -302,8 +415,9 @@ fn track(trak: &[u8]) -> Result<Option<Track>, Fmp4Error> {
         .and_then(|m| child(m, b"stbl").ok().flatten())
         .and_then(|s| child(s, b"stsd").ok().flatten())
         .ok_or(err(format!("track {id}: no stsd")))?;
-    let entries = boxes(stsd.get(8..).ok_or(err("stsd truncated"))?)?;
-    let (kind, e, _) = entries.first().ok_or(err("stsd without entries"))?;
+    let (kind, e, _) = boxes(stsd.get(8..).ok_or(err("stsd truncated"))?)
+        .next()
+        .ok_or(err("stsd without entries"))??;
     let mut t = Track {
         id,
         timescale,
@@ -315,7 +429,7 @@ fn track(trak: &[u8]) -> Result<Option<Track>, Fmp4Error> {
         language,
         defaults: Defaults::default(),
     };
-    sample_entry(*kind, e, &mut t)?;
+    sample_entry(kind, e, &mut t)?;
     if t.codec == Some(CodecId::Aac)
         && let Some((rate, ch)) = asc_rate_channels(&t.extradata)
     {
@@ -348,14 +462,10 @@ impl Demuxer {
 
     /// Reads an init segment (`ftyp` + `moov`); the tracks it has, audio and video only.
     pub fn init(&mut self, bytes: &[u8]) -> Result<Vec<Track>, Fmp4Error> {
-        let top = boxes(bytes)?;
-        let moov = top
-            .iter()
-            .find(|(k, _, _)| k == b"moov")
-            .map(|(_, p, _)| *p)
-            .ok_or(err("init segment without moov"))?;
+        let moov = child(bytes, b"moov")?.ok_or(err("init segment without moov"))?;
         let mut tracks = BTreeMap::new();
-        for (k, p, _) in boxes(moov)? {
+        for a in boxes(moov) {
+            let (k, p, _) = a?;
             if &k == b"trak"
                 && let Some(t) = track(p)?
             {
@@ -363,7 +473,8 @@ impl Demuxer {
             }
         }
         if let Some(mvex) = child(moov, b"mvex")? {
-            for (k, p, _) in boxes(mvex)? {
+            for a in boxes(mvex) {
+                let (k, p, _) = a?;
                 if &k == b"trex"
                     && let Some(t) = tracks.get_mut(&be32(p, 4)?)
                 {
@@ -386,28 +497,35 @@ impl Demuxer {
 
     /// The samples of every `moof` + `mdat` in `bytes` (a segment or a part), in order.
     /// Samples of tracks the init segment did not have are skipped.
-    pub fn fragment(&self, bytes: &[u8]) -> Result<Vec<Sample>, Fmp4Error> {
+    ///
+    /// The samples borrow from `bytes` and no two share a byte, so together they are no
+    /// larger than `bytes`; there are at most [`MAX_SAMPLES`]. A fragment that would give
+    /// more of either is an error.
+    pub fn fragment<'a>(&self, bytes: &'a [u8]) -> Result<Vec<Sample<'a>>, Fmp4Error> {
         let mut out = Vec::new();
-        for (k, moof, at) in boxes(bytes)? {
+        let mut claims = Claims::new(bytes);
+        for a in boxes(bytes) {
+            let (k, moof, at) = a?;
             if &k != b"moof" {
                 continue;
             }
-            for (k, traf, _) in boxes(moof)? {
+            for a in boxes(moof) {
+                let (k, traf, _) = a?;
                 if &k != b"traf" {
                     continue;
                 }
-                self.traf(bytes, at, traf, &mut out)?;
+                self.traf(&mut claims, at, traf, &mut out)?;
             }
         }
         Ok(out)
     }
 
-    fn traf(
+    fn traf<'a>(
         &self,
-        bytes: &[u8],
+        claims: &mut Claims<'a>,
         moof_at: usize,
         traf: &[u8],
-        out: &mut Vec<Sample>,
+        out: &mut Vec<Sample<'a>>,
     ) -> Result<(), Fmp4Error> {
         let tfhd = child(traf, b"tfhd")?.ok_or(err("traf without tfhd"))?;
         let flags = be32(tfhd, 0)? & 0x00FF_FFFF;
@@ -443,7 +561,8 @@ impl Demuxer {
             None => 0,
         };
         let mut next_data = base;
-        for (k, trun, _) in boxes(traf)? {
+        for a in boxes(traf) {
+            let (k, trun, _) = a?;
             if &k != b"trun" {
                 continue;
             }
@@ -462,9 +581,6 @@ impl Demuxer {
             if f & 0x04 != 0 {
                 first_flags = Some(be32(trun, at)?);
                 at += 4;
-            }
-            if count > 1 << 20 {
-                return Err(err("trun sample count too large"));
             }
             for i in 0..count {
                 let mut field = |bit: u32| -> Result<Option<u32>, Fmp4Error> {
@@ -488,20 +604,18 @@ impl Demuxer {
                         i64::from(c as i32)
                     }
                 });
-                let start = usize::try_from(pos).map_err(|_| err("data offset"))?;
-                let end = start
-                    .checked_add(size as usize)
-                    .ok_or_else(|| err("sample size"))?;
-                let data = bytes
-                    .get(start..end)
-                    .ok_or_else(|| err(format!("track {id}: sample outside the data")))?;
+                // (the count is the origin's word: the claims end the loop, by the
+                // sample limit or by the fragment's size)
+                let data = claims
+                    .claim(pos, size)
+                    .map_err(|e| err(format!("track {id}: {}", e.0)))?;
                 let late = || err(format!("track {id}: time stamp out of range"));
                 out.push(Sample {
                     track: id,
                     dts,
                     pts: dts.checked_add(cto).ok_or_else(late)?,
                     key: sflags & 0x0001_0000 == 0,
-                    data: data.to_vec(),
+                    data,
                 });
                 pos = pos
                     .checked_add(u64::from(size))
@@ -711,6 +825,178 @@ pub(crate) mod tests {
         assert!(d.fragment(&bad).is_err());
     }
 
+    /// The audit's first fragment: 1000 `trun`s of one 64 KiB sample each, all pointing at
+    /// the same `mdat` (85 KB that became 65 MB of samples). `at` moves each run's data
+    /// offset on from the first by `at(i)` bytes.
+    fn runs_on_one_mdat(truns: usize, size: u32, at: impl Fn(usize) -> usize) -> Vec<u8> {
+        let tfhd = full(
+            0,
+            0x10,
+            &[&1u32.to_be_bytes()[..], &size.to_be_bytes()].concat(),
+        );
+        let moof_len = 8 + 8 + (8 + tfhd.len()) + truns * 20;
+        let mut traf = bx(b"tfhd", &tfhd);
+        for i in 0..truns {
+            let off = (moof_len + 8 + at(i)) as u32;
+            let t = full(
+                0,
+                0x01,
+                &[&1u32.to_be_bytes()[..], &off.to_be_bytes()].concat(),
+            );
+            traf.extend_from_slice(&bx(b"trun", &t));
+        }
+        let mut seg = bx(b"moof", &bx(b"traf", &traf));
+        assert_eq!(seg.len(), moof_len);
+        seg.extend_from_slice(&bx(b"mdat", &vec![0u8; size as usize * truns.min(4)]));
+        seg
+    }
+
+    /// No two samples share a byte, so samples are never larger than their fragment.
+    #[test]
+    fn runs_cannot_share_the_data() {
+        let mut d = Demuxer::new();
+        d.init(&init()).unwrap();
+        // every run at the same place
+        let seg = runs_on_one_mdat(1000, 64 << 10, |_| 0);
+        assert!(seg.len() < 300_000);
+        let e = d.fragment(&seg).unwrap_err();
+        assert!(e.0.contains("share bytes"), "{e}");
+        // overlapping by one byte, from either side
+        let size = 64usize << 10;
+        assert!(
+            d.fragment(&runs_on_one_mdat(2, 64 << 10, |i| i * (size - 1)))
+                .is_err()
+        );
+        assert!(
+            d.fragment(&runs_on_one_mdat(2, 64 << 10, |i| (1 - i) * (size - 1)))
+                .is_err()
+        );
+        // a later run inside the gap between two others, too large for it
+        assert!(
+            d.fragment(&runs_on_one_mdat(3, 64 << 10, |i| [0, 2 * size, size + 1][i]))
+                .is_err()
+        );
+        // end to end, in any order: fine, and no larger than the fragment
+        for order in [[0, 1, 2, 3], [3, 1, 0, 2], [3, 2, 1, 0]] {
+            let seg = runs_on_one_mdat(4, 64 << 10, |i| order[i] * size);
+            let s = d.fragment(&seg).unwrap();
+            assert_eq!(s.len(), 4);
+            let total: usize = s.iter().map(|s| s.data.len()).sum();
+            assert_eq!(total, 4 * size);
+            assert!(total <= seg.len());
+        }
+    }
+
+    /// The audit's second fragment: four `trun`s of 2²⁰ samples without bytes, 96 bytes that
+    /// became 4.19 million samples.
+    #[test]
+    fn samples_are_counted() {
+        let mut d = Demuxer::new();
+        d.init(&init()).unwrap();
+        let empty_runs = |runs: usize, count: u32| {
+            let mut traf = bx(b"tfhd", &full(0, 0, &1u32.to_be_bytes()));
+            for _ in 0..runs {
+                traf.extend_from_slice(&bx(b"trun", &full(0, 0, &count.to_be_bytes())));
+            }
+            bx(b"moof", &bx(b"traf", &traf))
+        };
+        let seg = empty_runs(4, 1 << 20);
+        assert_eq!(seg.len(), 96);
+        let e = d.fragment(&seg).unwrap_err();
+        assert!(e.0.contains("empty samples"), "{e}");
+        assert!(d.fragment(&empty_runs(1, u32::MAX)).is_err());
+        assert!(
+            d.fragment(&empty_runs(1, MAX_EMPTY_SAMPLES as u32 + 1))
+                .is_err()
+        );
+        assert_eq!(
+            d.fragment(&empty_runs(1, MAX_EMPTY_SAMPLES as u32))
+                .unwrap()
+                .len(),
+            MAX_EMPTY_SAMPLES
+        );
+        // samples of one byte each (a default size, so the trun stays 16 bytes): as many
+        // as the limit, not one more
+        let one_byte = |count: usize| {
+            let tfhd = full(
+                0,
+                0x10 | 0x02_0000,
+                &[&1u32.to_be_bytes()[..], &1u32.to_be_bytes()].concat(),
+            );
+            let trun = |off: u32| {
+                full(
+                    0,
+                    0x01,
+                    &[&(count as u32).to_be_bytes()[..], &off.to_be_bytes()].concat(),
+                )
+            };
+            let moof = |off: u32| {
+                bx(
+                    b"moof",
+                    &bx(
+                        b"traf",
+                        &[bx(b"tfhd", &tfhd), bx(b"trun", &trun(off))].concat(),
+                    ),
+                )
+            };
+            let off = moof(0).len() as u32 + 8;
+            [moof(off), bx(b"mdat", &vec![7u8; count])].concat()
+        };
+        assert_eq!(
+            d.fragment(&one_byte(MAX_SAMPLES)).unwrap().len(),
+            MAX_SAMPLES
+        );
+        let e = d.fragment(&one_byte(MAX_SAMPLES + 1)).unwrap_err();
+        assert!(e.0.contains("samples"), "{e}");
+    }
+
+    /// Claims by themselves: inside the data, each byte once, neighbors merged.
+    #[test]
+    fn claims() {
+        let bytes = [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+        let mut c = Claims::new(&bytes);
+        assert_eq!(c.claim(2, 3).unwrap(), [2, 3, 4]);
+        assert_eq!(c.claim(7, 2).unwrap(), [7, 8]);
+        assert!(c.claim(4, 1).is_err() && c.claim(1, 2).is_err() && c.claim(0, 10).is_err());
+        assert!(c.claim(6, 2).is_err() && c.claim(8, 1).is_err() && c.claim(3, 1).is_err());
+        assert_eq!(c.claim(5, 2).unwrap(), [5, 6]);
+        assert_eq!(c.taken.len(), 1, "2..5, 5..7 and 7..9 are one range");
+        assert!(c.claim(9, 2).is_err() && c.claim(10, 1).is_err());
+        assert!(c.claim(u64::MAX, 1).is_err() && c.claim(u64::MAX, u32::MAX).is_err());
+        assert_eq!(c.claim(9, 1).unwrap(), [9]);
+        assert_eq!(c.claim(0, 2).unwrap(), [0, 1]);
+        assert_eq!(c.taken.iter().collect::<Vec<_>>(), [(&0, &10)]);
+        assert_eq!(c.claim(u64::MAX, 0).unwrap(), [0u8; 0]);
+    }
+
+    /// Boxes are read as they are walked: a buffer of nothing but empty boxes is not turned
+    /// into a list of them first.
+    #[test]
+    fn boxes_are_walked_in_place() {
+        let many = bx(b"free", &[]).repeat(100_000);
+        assert_eq!(boxes(&many).count(), 100_000);
+        assert_eq!(child(&many, b"moov"), Ok(None));
+        assert!(Demuxer::new().fragment(&many).unwrap().is_empty());
+        // an error is given once, then the walk is over
+        let mut bad = bx(b"free", &[]);
+        bad.extend_from_slice(&[0, 0, 0, 99, b'm', b'o', b'o', b'f']);
+        let got: Vec<bool> = boxes(&bad).map(|a| a.is_ok()).collect();
+        assert_eq!(got, [true, false]);
+        assert!(boxes(&[0, 0, 0]).next().unwrap().is_err());
+        assert!(
+            boxes(&[0, 0, 0, 1, b'm', b'd', b'a', b't'])
+                .next()
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            boxes(&[0, 0, 0, 4, b'm', b'd', b'a', b't'])
+                .next()
+                .unwrap()
+                .is_err()
+        );
+    }
+
     /// A fragment of track 1 (no `trex` use: explicit duration and composition offset per
     /// sample) with a version-`v` `tfdt` of `base`.
     fn timed(v: u8, base: u64, samples: &[(u32, i32)]) -> Vec<u8> {
@@ -756,7 +1042,8 @@ pub(crate) mod tests {
         assert!(d.fragment(&timed(1, max - 10, &[(8, 0), (8, 0)])).is_err());
         assert!(d.fragment(&timed(1, 0, &[(0, i32::MIN)])).is_ok());
         // the audit's sample: the largest decode time there is, by itself, is a value
-        let s = d.fragment(&timed(1, max, &[(0, 0)])).unwrap();
+        let seg = timed(1, max, &[(0, 0)]);
+        let s = d.fragment(&seg).unwrap();
         assert_eq!((s[0].dts, s[0].pts), (i64::MAX, i64::MAX));
     }
 
