@@ -230,9 +230,9 @@ pub fn run(
                 Action::EventLogLine(l) => {
                     tb_telemetry::wide!(
                         "device.event_log",
-                        time = l.time.clone(),
-                        severity = format!("{:?}", l.severity),
-                        message = l.message.clone(),
+                        time = l.time().to_owned(),
+                        severity = format!("{:?}", l.severity()),
+                        message = l.message().to_owned(),
                     )
                     .emit();
                 }

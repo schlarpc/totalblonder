@@ -18,15 +18,61 @@ pub enum Severity {
     Other,
 }
 
+/// The most lines read from one page: the newest ones. The device shows 1000 by default
+/// (manual p.37); it can be set to show up to 65535, and then the older ones are not read.
+pub const MAX_LINES: usize = 1024;
+
+/// The most characters kept of a line's message. The longest message in the firmware's
+/// strings is about 100 characters.
+pub const MAX_MESSAGE_CHARS: usize = 512;
+
+/// The most characters kept of a line's timestamp (`Thu Jan 1 00:00:20 1970` has 23).
+pub const MAX_TIME_CHARS: usize = 64;
+
 /// One line.
+///
+/// Every line becomes a telemetry event and is remembered by the supervisor, and the device
+/// chooses the text. [`EventLine::new`] is the only constructor and cuts the text to
+/// [`MAX_TIME_CHARS`] and [`MAX_MESSAGE_CHARS`], so a line has a fixed largest size.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EventLine {
+    time: String,
+    message: String,
+    severity: Severity,
+}
+
+/// The first `max` characters of `s`.
+fn cut(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((end, _)) => s[..end].to_owned(),
+        None => s.to_owned(),
+    }
+}
+
+impl EventLine {
+    /// A line. Text past [`MAX_TIME_CHARS`] and [`MAX_MESSAGE_CHARS`] is dropped.
+    pub fn new(time: &str, message: &str, severity: Severity) -> Self {
+        EventLine {
+            time: cut(time, MAX_TIME_CHARS),
+            message: cut(message, MAX_MESSAGE_CHARS),
+            severity,
+        }
+    }
+
     /// Timestamp text, whitespace collapsed (`Thu Jan 1 00:00:20 1970` before NTP).
-    pub time: String,
+    pub fn time(&self) -> &str {
+        &self.time
+    }
+
     /// Message.
-    pub message: String,
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
     /// Severity.
-    pub severity: Severity,
+    pub fn severity(&self) -> Severity {
+        self.severity
+    }
 }
 
 /// Event-log lines the supervisor treats as alarms.
@@ -69,7 +115,7 @@ pub struct EventLogPage {
     pub destination: String,
     /// "Log Destination Port #".
     pub port: String,
-    /// Lines, newest first as shown.
+    /// Lines, newest first as shown: the first [`MAX_LINES`] at most.
     pub lines: Vec<EventLine>,
     /// The page said the log could not be shown ("System low on resources").
     pub unavailable: bool,
@@ -102,6 +148,11 @@ impl EventLogPage {
             {
                 continue;
             }
+            if lines.len() >= MAX_LINES {
+                // The page is newest first: the rest is older. Rows after the log are not
+                // read either, but the fields this parser wants are all above it.
+                break;
+            }
             let td = cells[0];
             let text = td.text();
             if text.is_empty() {
@@ -125,15 +176,8 @@ impl EventLogPage {
                 Some("#0000FF") => Severity::Info,
                 _ => Severity::Other,
             };
-            let (time, message) = match text.split_once(" : ") {
-                Some((t, m)) => (t.to_owned(), m.to_owned()),
-                None => (String::new(), text),
-            };
-            lines.push(EventLine {
-                time,
-                message,
-                severity,
-            });
+            let (time, message) = text.split_once(" : ").unwrap_or(("", &text));
+            lines.push(EventLine::new(time, message, severity));
         }
         if !saw_lines_field {
             return Err(ParseError::structure(
@@ -162,25 +206,62 @@ mod tests {
         assert_eq!(p.port, "514");
         assert!(!p.unavailable);
         assert_eq!(p.lines.len(), 2);
-        assert_eq!(p.lines[0].time, "Thu Jan 1 00:00:20 1970");
+        assert_eq!(p.lines[0].time(), "Thu Jan 1 00:00:20 1970");
         assert_eq!(
-            p.lines[0].message,
+            p.lines[0].message(),
             "ERROR: Difference detected in Config File versus current system settings. Correcting differences."
         );
-        assert_eq!(p.lines[0].severity, Severity::Error);
+        assert_eq!(p.lines[0].severity(), Severity::Error);
         assert_eq!(p.lines[0].alarm(), Some(EventAlarm::ConfigFileReconcile));
-        assert_eq!(p.lines[1].message, "Power Up Started");
-        assert_eq!(p.lines[1].severity, Severity::Info);
+        assert_eq!(p.lines[1].message(), "Power Up Started");
+        assert_eq!(p.lines[1].severity(), Severity::Info);
         assert_eq!(p.lines[1].alarm(), None);
+    }
+
+    /// A page with `lines` log rows, numbered from the newest, each with `message` appended.
+    fn page_with(lines: usize, message: &str) -> Vec<u8> {
+        let mut page = String::from(
+            "<html><head><title>Event Log</title></head><body><table>\
+             <tr><td>Lines to Display:</td><td><input name=x></td></tr>",
+        );
+        for k in 0..lines {
+            page.push_str(&format!(
+                "<tr><td colspan=\"2\"><font color=\"#FF0000\">t{k} : {message}{k}</font></td></tr>"
+            ));
+        }
+        page.push_str("</table></body></html>");
+        page.into_bytes()
+    }
+
+    /// A hostile page: more lines than a page may give, and lines longer than a line may be.
+    #[test]
+    fn lines_and_their_length_are_limited() {
+        let p = EventLogPage::parse(&page_with(MAX_LINES + 500, "m")).unwrap();
+        assert_eq!(p.lines.len(), MAX_LINES);
+        // The newest are kept.
+        assert_eq!((p.lines[0].time(), p.lines[0].message()), ("t0", "m0"));
+        assert_eq!(p.lines[MAX_LINES - 1].time(), format!("t{}", MAX_LINES - 1));
+
+        let long = "\u{e9}".repeat(40_000);
+        let p = EventLogPage::parse(&page_with(3, &long)).unwrap();
+        assert_eq!(p.lines.len(), 3);
+        for l in &p.lines {
+            assert_eq!(l.message().chars().count(), MAX_MESSAGE_CHARS);
+        }
+        let l = EventLine::new(
+            &"T".repeat(1000),
+            &"M".repeat(MAX_MESSAGE_CHARS),
+            Severity::Other,
+        );
+        assert_eq!(l.time().len(), MAX_TIME_CHARS);
+        assert_eq!(l.message().len(), MAX_MESSAGE_CHARS);
+        let l = EventLine::new("", "short", Severity::Other);
+        assert_eq!((l.time(), l.message()), ("", "short"));
     }
 
     #[test]
     fn alarm_catalog() {
-        let l = |m: &str| EventLine {
-            time: String::new(),
-            message: m.into(),
-            severity: Severity::Error,
-        };
+        let l = |m: &str| EventLine::new("", m, Severity::Error);
         assert_eq!(
             l("ERROR: Difference detected in modulator settings. Changing RF output channel. (141)").alarm(),
             Some(EventAlarm::ModulatorRetune)

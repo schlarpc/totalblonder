@@ -14,7 +14,7 @@ use crate::client::{ClientEvent, Job, Observation, ReadError};
 use crate::pages::ParseError;
 use crate::pages::debug::{DebugPage, InputFpga, StreamCounter};
 use crate::pages::diagnostic::DiagnosticPage;
-use crate::pages::eventlog::{EventAlarm, EventLine};
+use crate::pages::eventlog::{self, EventAlarm, EventLine};
 use crate::pages::qamconfig::LockState;
 use crate::pages::status::{InputState, ModuleState, StatusPage};
 use crate::pages::streaminfo::{DetectedProgram, StreamInfoPage, normalized};
@@ -84,6 +84,55 @@ impl Default for SupervisorConfig {
     }
 }
 
+/// The least time between two reactions to a reboot (the alarm, the full comparison and the
+/// event log passed on again). The device says how long it has been up, so a hostile or
+/// broken one can claim a reboot on every page; this bounds what that costs. A real second
+/// reboot inside the gap is handled when the gap ends.
+pub const REBOOT_REACTION_GAP: Duration = Duration::from_secs(600);
+
+/// The event-log lines already passed on. It cannot hold more than
+/// [`SeenLines::CAPACITY`] lines after a page, whatever the pages say, and a line has a fixed
+/// largest size ([`EventLine`]), so its memory is bounded.
+#[derive(Debug, Clone, Default)]
+struct SeenLines {
+    /// Each line with the number of the last page that showed it.
+    last_page: BTreeMap<EventLine, u64>,
+    pages: u64,
+}
+
+impl SeenLines {
+    /// Twice what one page can show, so a line stays known while it is on the page, and for
+    /// a while after it has left (a page cut short in transit leaves lines out).
+    const CAPACITY: usize = 2 * eventlog::MAX_LINES;
+
+    /// Take the lines of one page (newest first, [`eventlog::MAX_LINES`] at most are read)
+    /// and return those not seen before, oldest first.
+    fn admit(&mut self, lines: Vec<EventLine>) -> Vec<EventLine> {
+        self.pages = self.pages.saturating_add(1);
+        let page = self.pages;
+        let mut fresh = Vec::new();
+        for line in lines.into_iter().take(eventlog::MAX_LINES).rev() {
+            if self.last_page.insert(line.clone(), page).is_none() {
+                fresh.push(line);
+            }
+        }
+        if self.last_page.len() > Self::CAPACITY {
+            // Keep what this page shows: at most `MAX_LINES`, which is under the capacity.
+            self.last_page.retain(|_, p| *p == page);
+        }
+        fresh
+    }
+
+    fn clear(&mut self) {
+        self.last_page.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.last_page.len()
+    }
+}
+
 /// Why writes were stopped. Cleared only by [`Supervisor::resume_writes`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HaltReason {
@@ -110,7 +159,8 @@ pub enum Alarm {
     /// Desired and observed differ (raised in report mode, and in apply mode while a write
     /// is held back).
     Drift(Vec<(WriteKind, Mismatch)>),
-    /// The uptime dropped: the box rebooted. A full comparison follows.
+    /// The uptime dropped: the box rebooted. A full comparison follows. Raised at most once
+    /// per [`REBOOT_REACTION_GAP`].
     Rebooted {
         /// Uptime expected from the last reading.
         expected: Duration,
@@ -362,7 +412,9 @@ pub struct Supervisor {
     reconciles: VecDeque<Duration>,
     halted: Option<HaltReason>,
     active: BTreeSet<AlarmKey>,
-    seen_log: BTreeSet<EventLine>,
+    seen_log: SeenLines,
+    /// When the last reboot was reacted to.
+    reboot_reaction_at: Option<Duration>,
     table_reset_at: Option<Duration>,
     status_failures: u32,
     /// Consecutive status polls showing each slot's input absent.
@@ -417,7 +469,8 @@ impl Supervisor {
             reconciles: VecDeque::new(),
             halted: None,
             active: BTreeSet::new(),
-            seen_log: BTreeSet::new(),
+            seen_log: SeenLines::default(),
+            reboot_reaction_at: None,
             table_reset_at: None,
             status_failures: 0,
             absent_polls: [0; 16],
@@ -678,6 +731,16 @@ impl Supervisor {
         if let Some((up, at)) = self.uptime {
             let expected = up.get().saturating_add(now.saturating_sub(at));
             if observed.saturating_add(self.config.reboot_tolerance) < expected {
+                if self
+                    .reboot_reaction_at
+                    .is_some_and(|t| now.saturating_sub(t) < REBOOT_REACTION_GAP)
+                {
+                    // Too soon after the last one. The reading the uptime is compared with
+                    // stays as it is, so the first reading after the gap still shows the
+                    // drop and is reacted to.
+                    return;
+                }
+                self.reboot_reaction_at = Some(now);
                 out.push(Action::Alarm(Alarm::Rebooted { expected, observed }));
                 // The event log lives in RAM; after a boot every line is new.
                 self.seen_log.clear();
@@ -771,16 +834,12 @@ impl Supervisor {
                 self.on_debug(&p);
             }
             Observation::EventLog(p) => {
-                // The page lists the newest line first; pass new lines on oldest first.
-                for line in p.lines.into_iter().rev() {
-                    if self.seen_log.contains(&line) {
-                        continue;
-                    }
+                // The page lists the newest line first; new lines are passed on oldest first.
+                for line in self.seen_log.admit(p.lines) {
                     if let Some(kind) = line.alarm() {
                         out.push(Action::Alarm(Alarm::EventLog(kind, line.clone())));
                     }
-                    out.push(Action::EventLogLine(line.clone()));
-                    self.seen_log.insert(line);
+                    out.push(Action::EventLogLine(line));
                 }
             }
             Observation::StreamInfo(p) => self.on_stream_info(&p, out),
@@ -993,6 +1052,128 @@ mod tests {
             programs: Default::default(),
         };
         Supervisor::new(config, desired, Duration::ZERO)
+    }
+
+    fn line(n: usize) -> EventLine {
+        EventLine::new("t", &format!("line {n}"), eventlog::Severity::Info)
+    }
+
+    fn log_page(lines: Vec<EventLine>) -> ClientEvent {
+        ClientEvent::Observed(Box::new(Observation::EventLog(eventlog::EventLogPage {
+            destination: String::new(),
+            port: String::new(),
+            lines,
+            unavailable: false,
+        })))
+    }
+
+    fn uptime(s: u64) -> Uptime {
+        Uptime::new(Duration::from_secs(s)).unwrap()
+    }
+
+    #[test]
+    fn seen_lines_pass_each_line_on_once() {
+        let mut seen = SeenLines::default();
+        // Newest first on the page, oldest first out.
+        assert_eq!(seen.admit(vec![line(2), line(1)]), [line(1), line(2)]);
+        assert_eq!(seen.admit(vec![line(3), line(2), line(1)]), [line(3)]);
+        assert_eq!(seen.admit(vec![line(3), line(2), line(1)]), []);
+        // A page cut short does not make the missing lines new again.
+        assert_eq!(seen.admit(vec![line(3)]), []);
+        assert_eq!(seen.admit(vec![line(3), line(2), line(1)]), []);
+        seen.clear();
+        assert_eq!(seen.admit(vec![line(2), line(1)]), [line(1), line(2)]);
+    }
+
+    /// A device that shows different lines on every page cannot make the memory grow: the
+    /// set used to keep every line until a reboot.
+    #[test]
+    fn seen_lines_cannot_grow_past_the_capacity() {
+        let mut seen = SeenLines::default();
+        let per_page = eventlog::MAX_LINES;
+        for page in 0..50 {
+            // More lines than a page may have: only `MAX_LINES` are read.
+            let lines: Vec<EventLine> = (0..per_page + 100)
+                .map(|k| line(page * 10_000 + k))
+                .collect();
+            let fresh = seen.admit(lines.clone());
+            assert_eq!(fresh.len(), per_page);
+            assert!(seen.len() <= SeenLines::CAPACITY, "{} lines", seen.len());
+            // The page just shown is still known.
+            assert_eq!(seen.admit(lines), []);
+        }
+        // A log that scrolls by a few lines per poll passes each line on exactly once.
+        let mut seen = SeenLines::default();
+        let mut passed = 0;
+        for poll in 0..2_000usize {
+            let newest = 100 + 7 * poll;
+            let lines: Vec<EventLine> = (0..100).map(|k| line(newest - k)).collect();
+            passed += seen.admit(lines).len();
+            assert!(seen.len() <= SeenLines::CAPACITY);
+        }
+        assert_eq!(passed, 100 + 7 * 1_999);
+    }
+
+    /// A device that claims a reboot on every page (an uptime that only falls) used to get
+    /// an alarm, a full comparison and the whole event log passed on again, every time.
+    #[test]
+    fn a_reboot_claimed_on_every_page_is_reacted_to_once_per_gap() {
+        let mut s = supervisor(SupervisorConfig::default());
+        let secs = Duration::from_secs;
+        let page: Vec<EventLine> = (0..20).map(line).collect();
+        let mut out = Vec::new();
+        s.observe_uptime(secs(0), uptime(1_000_000), &mut out);
+        out.extend(s.on_event(secs(0), log_page(page.clone())));
+        let (mut reboots, mut lines, mut reads) = (0, 0, 0);
+        let hour = 3600;
+        for t in 1..=hour {
+            let mut out = s.tick(secs(t));
+            s.observe_uptime(secs(t), uptime(1_000_000 - 100 * t), &mut out);
+            out.extend(s.on_event(secs(t), log_page(page.clone())));
+            for a in out {
+                match a {
+                    Action::Alarm(Alarm::Rebooted { .. }) => reboots += 1,
+                    Action::EventLogLine(_) => lines += 1,
+                    Action::Job(Job::Read(_)) => reads += 1,
+                    _ => {}
+                }
+            }
+        }
+        let allowed = 1 + hour / REBOOT_REACTION_GAP.as_secs();
+        assert!((1..=allowed).contains(&reboots), "{reboots} reboot alarms");
+        assert!(lines <= 20 * allowed, "{lines} lines passed on again");
+        // Reads stay near the poll schedule: each reaction asks for one full comparison.
+        let pages = all_pages().len() as u64;
+        let scheduled = pages * (hour / 30 + 1);
+        assert!(reads <= scheduled + pages * allowed, "{reads} reads");
+    }
+
+    /// A second reboot inside the gap is not lost: it is reacted to when the gap ends.
+    #[test]
+    fn a_second_reboot_inside_the_gap_is_handled_after_it() {
+        let mut s = supervisor(SupervisorConfig::default());
+        let secs = Duration::from_secs;
+        let rebooted = |out: &[Action]| {
+            out.iter()
+                .filter(|a| matches!(a, Action::Alarm(Alarm::Rebooted { .. })))
+                .count()
+        };
+        let mut out = Vec::new();
+        s.observe_uptime(secs(0), uptime(500_000), &mut out);
+        s.observe_uptime(secs(30), uptime(20), &mut out);
+        assert_eq!(rebooted(&out), 1);
+        s.observe_uptime(secs(60), uptime(50), &mut out);
+        s.observe_uptime(secs(300), uptime(290), &mut out);
+        assert_eq!(rebooted(&out), 1, "no reboot: the uptime went on");
+        // It boots again 5 minutes later.
+        s.observe_uptime(secs(330), uptime(10), &mut out);
+        s.observe_uptime(secs(600), uptime(280), &mut out);
+        assert_eq!(rebooted(&out), 1, "held back inside the gap");
+        s.observe_uptime(secs(630), uptime(310), &mut out);
+        assert_eq!(rebooted(&out), 2);
+        s.observe_uptime(secs(660), uptime(340), &mut out);
+        s.observe_uptime(secs(1400), uptime(1080), &mut out);
+        assert_eq!(rebooted(&out), 2);
     }
 
     /// The audit's panic was "overflow when adding durations" in the uptime sums, which ends
