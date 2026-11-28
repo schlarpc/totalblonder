@@ -532,19 +532,29 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         h.join().unwrap();
         let v = got.lock().unwrap();
-        // 10 Mbit/s = 6649 packets/s = 950 datagrams/s; about 0.295 s of them.
-        assert!(v.len() > 200 && v.len() < 320, "{}", v.len());
-        // Sequence numbers are consecutive, but for the datagrams the pacer skipped (none,
-        // unless the machine held this test's pacer thread for more than `max_late`).
+        // This test runs on the real clock, so a loaded machine can hold the pacer thread for
+        // longer than `max_late`. The pacer then skips, and the counters must say so exactly.
+        let skipped = stats.skipped.load(Ordering::Relaxed);
+        // 10 Mbit/s = 6649 packets/s = 950 datagrams/s; about 0.295 s of them, sent or skipped.
+        let all = v.len() as u64 + skipped;
+        assert!(
+            all > 200 && all < 320,
+            "{} sent, {skipped} skipped",
+            v.len()
+        );
+        // Sequence numbers are consecutive, but for the skipped datagrams.
         let mut gaps = 0u64;
         for w in v.windows(2) {
             gaps += u64::from(rtp_seq(&w[1]).wrapping_sub(rtp_seq(&w[0])).wrapping_sub(1));
         }
-        assert!(gaps <= stats.skipped.load(Ordering::Relaxed));
+        assert!(gaps <= skipped, "{gaps} missing, {skipped} skipped");
         assert_eq!(stats.send_errors.load(Ordering::Relaxed), 0);
         let sent = stats.sent.load(Ordering::Relaxed);
+        let underruns = stats.underruns.load(Ordering::Relaxed);
+        assert_eq!(sent + underruns, v.len() as u64);
+        // With no stall of the pacer, all but a few datagrams hold the mux's content.
         assert!(
-            sent as usize >= v.len() - 5,
+            skipped > 0 || underruns <= 5,
             "only {sent} of {} from the mux",
             v.len()
         );
@@ -573,14 +583,19 @@ mod tests {
         // The pump skipped the mux to where the pacer is (the pacer keeps moving, so only the
         // counter is a stable witness).
         feed.pump(&mut m);
-        for _ in 0..30 {
+        // 50 ms at 950 datagrams/s with a 5 ms lead: tens of datagrams sent as nulls. On a
+        // loaded machine the pacer thread may run late itself, so wait for it (not forever).
+        let give_up = Instant::now() + Duration::from_secs(10);
+        let seen = |m: &Mux| stats.underruns.load(Ordering::Relaxed) > 0 && m.stats().skipped > 0;
+        for i in 0.. {
             feed.pump(&mut m);
             std::thread::sleep(Duration::from_millis(1));
+            if (i >= 30 && seen(&m)) || Instant::now() > give_up {
+                break;
+            }
         }
         stop.store(true, Ordering::Relaxed);
         h.join().unwrap();
-        // 50 ms at 950 datagrams/s with a 5 ms lead: tens of datagrams sent as nulls; at least
-        // one even on a loaded machine.
         assert!(stats.underruns.load(Ordering::Relaxed) > 0);
         assert!(m.stats().skipped > 0);
     }
