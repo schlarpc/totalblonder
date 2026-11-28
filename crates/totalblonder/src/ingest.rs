@@ -3,12 +3,15 @@
 //! `tb_media::InputEvent` to the input's [`EventSink`] (the sandboxed decoder's client).
 //!
 //! One thread per input. An RTMP input serves one publisher at a time (one program per
-//! input, as the producer pushes, SPEC §9.1); a second connection waits in the backlog until the
-//! first ends. Timeouts come from the session (handshake, publish, idle), so a dead publisher
-//! frees the input.
+//! input, as the producer pushes, SPEC §9.1), and beside it a few connections that have not
+//! published yet, so that none of those can keep a publisher out; a new publisher replaces the
+//! current one ([`run_rtmp`]). Timeouts come from the session (handshake, publish, idle), so a
+//! dead publisher frees the input.
 
-use std::io::{ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::collections::VecDeque;
+use std::io::ErrorKind;
+use std::net::{SocketAddr, UdpSocket};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use tb_media::{EndReason, InputEvent};
@@ -143,122 +146,387 @@ impl<S: EventSink> EventSink for SessionReporter<S> {
     }
 }
 
-fn serve_rtmp(
-    mut s: TcpStream,
+/// What bounds the RTMP listener's loop (see [`run_rtmp`]).
+#[derive(Debug, Clone, Copy)]
+struct RtmpLimits {
+    /// The longest the loop waits for a socket before it runs every session's timers and
+    /// looks at the clock again.
+    tick: Duration,
+    /// A connection whose queued output has not moved for this long is closed.
+    write_stall: Duration,
+    /// Most connections that have not published yet; one more displaces the oldest.
+    max_waiting: usize,
+    /// The sessions' own limits and timeouts.
+    session: ServerConfig,
+}
+
+impl Default for RtmpLimits {
+    fn default() -> Self {
+        Self {
+            tick: Duration::from_millis(50),
+            write_stall: Duration::from_secs(5),
+            max_waiting: 8,
+            // A publisher is through the handshake and its publish within milliseconds.
+            session: ServerConfig {
+                handshake_timeout: Duration::from_secs(5),
+                publish_timeout: Duration::from_secs(5),
+                ..ServerConfig::default()
+            },
+        }
+    }
+}
+
+/// Most reads from one connection in one turn of the loop, so that a fast peer cannot keep
+/// the loop from the other connections and from the clock.
+const RTMP_READS_PER_TURN: usize = 16;
+/// Most writes to one connection in one turn.
+const RTMP_WRITES_PER_TURN: usize = 16;
+/// The read size for a connection that has not published: the session's budget for such a
+/// peer is checked after each read, so this is how far one read can pass it.
+const RTMP_WAITING_READ: usize = 4 << 10;
+
+/// The two socket calls the RTMP loop makes. Neither can block: each returns `WouldBlock`
+/// instead. The loop has no other way to a socket, so no connection can hold it.
+trait NonBlocking {
+    /// Reads what is there, `Ok(0)` at end of file.
+    fn try_read(&self, buf: &mut [u8]) -> std::io::Result<usize>;
+    /// Writes what the socket takes now.
+    fn try_write(&self, buf: &[u8]) -> std::io::Result<usize>;
+}
+
+impl NonBlocking for tokio::net::TcpStream {
+    fn try_read(&self, buf: &mut [u8]) -> std::io::Result<usize> {
+        tokio::net::TcpStream::try_read(self, buf)
+    }
+    fn try_write(&self, buf: &[u8]) -> std::io::Result<usize> {
+        tokio::net::TcpStream::try_write(self, buf)
+    }
+}
+
+/// One RTMP connection: a socket that cannot block and its session.
+struct RtmpConn<S> {
+    stream: S,
+    peer: SocketAddr,
+    sess: ServerSession<AllowList>,
+    /// Since when queued output has not moved, if it has not.
+    stalled: Option<Duration>,
+}
+
+impl<S: NonBlocking> RtmpConn<S> {
+    fn new(stream: S, peer: SocketAddr, sess: ServerSession<AllowList>) -> Self {
+        Self {
+            stream,
+            peer,
+            sess,
+            stalled: None,
+        }
+    }
+
+    /// One turn: reads what is there (a bounded amount), runs the session's timers whether or
+    /// not anything was read, and writes what the socket takes. Returns the session's events.
+    /// When the session wants to close afterwards, the caller drops the connection.
+    fn turn(
+        &mut self,
+        now: Duration,
+        buf: &mut [u8],
+        write_stall: Duration,
+        st: &InputStats,
+    ) -> Vec<InputEvent> {
+        let mut ev = Vec::new();
+        for _ in 0..RTMP_READS_PER_TURN {
+            if self.sess.wants_close() {
+                break;
+            }
+            match self.stream.try_read(buf) {
+                Ok(0) => ev.extend(self.sess.on_eof(now)),
+                Ok(n) => {
+                    st.bytes.add(n as u64);
+                    ev.extend(self.sess.on_bytes(now, &buf[..n]));
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) => ev.extend(self.sess.on_transport_error(now, &e.to_string())),
+            }
+        }
+        ev.extend(self.sess.on_tick(now));
+        // Also after the session closed: its last reply (a refusal) goes out if the socket
+        // takes it now, and is not waited for.
+        for _ in 0..RTMP_WRITES_PER_TURN {
+            if self.sess.pending_output().is_empty() {
+                break;
+            }
+            match self.stream.try_write(self.sess.pending_output()) {
+                Ok(0) => break,
+                Ok(n) => {
+                    self.sess.consume_output(n);
+                    self.stalled = None;
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) => {
+                    ev.extend(self.sess.on_transport_error(now, &e.to_string()));
+                    break;
+                }
+            }
+        }
+        if self.sess.pending_output().is_empty() {
+            self.stalled = None;
+        } else {
+            let since = *self.stalled.get_or_insert(now);
+            if now.saturating_sub(since) >= write_stall {
+                let why = format!("peer has not read for {write_stall:?}");
+                ev.extend(self.sess.on_transport_error(now, &why));
+            }
+        }
+        ev
+    }
+}
+
+/// Resolves when one of the connections may be readable, or writable while it has output
+/// queued. A turn of the loop then reads or writes it until `WouldBlock`, or closes it.
+async fn any_ready(conns: Vec<&RtmpConn<tokio::net::TcpStream>>) {
+    std::future::poll_fn(|cx| {
+        for c in &conns {
+            if c.stream.poll_read_ready(cx).is_ready() {
+                return Poll::Ready(());
+            }
+            if !c.sess.pending_output().is_empty() && c.stream.poll_write_ready(cx).is_ready() {
+                return Poll::Ready(());
+            }
+        }
+        Poll::Pending
+    })
+    .await;
+}
+
+/// Log lines about connections that never published: at most one a second, so that whoever
+/// can reach the port cannot write the log at the rate it connects.
+#[derive(Debug, Default)]
+struct Quiet {
+    next: Duration,
+    held: u64,
+}
+
+impl Quiet {
+    fn closed(&mut self, now: Duration, peer: SocketAddr, app: &str, why: &dyn std::fmt::Debug) {
+        if now < self.next {
+            self.held += 1;
+            return;
+        }
+        let others = std::mem::take(&mut self.held);
+        tracing::info!(%peer, app, others, "RTMP connection closed before publishing: {why:?}");
+        self.next = now + Duration::from_secs(1);
+    }
+}
+
+/// Hands a session's events to the sink and counts them.
+fn emit(evs: Vec<InputEvent>, sink: &mut dyn EventSink, st: &InputStats) {
+    for e in evs {
+        match &e {
+            InputEvent::Packet(_) => st.packets.inc(),
+            InputEvent::End(EndReason::Protocol(_) | EndReason::Transport(_)) => st.errors.inc(),
+            _ => {}
+        }
+        sink.event(e);
+    }
+}
+
+/// The publisher's connection ended: says why, in the log and on the connection's event.
+fn publisher_closed<S>(c: &RtmpConn<S>, wide: &tb_telemetry::Wide, app: &str) {
+    if let Some(r) = c.sess.close_reason() {
+        let _in = wide.enter();
+        tracing::info!(peer = %c.peer, app, "RTMP session closed: {r:?}");
+        wide.set("rtmp.close", format!("{r:?}"));
+    }
+}
+
+async fn rtmp_listener(
+    listener: std::net::TcpListener,
     app: &str,
     key: &StreamKey,
     sink: &mut dyn EventSink,
     st: &InputStats,
     clock: &dyn Clock,
+    limits: RtmpLimits,
 ) {
-    let t0 = Instant::now();
-    let now = || t0.elapsed();
-    let _ = s.set_read_timeout(Some(Duration::from_millis(100)));
-    let _ = s.set_nodelay(true);
-    let mut sess = ServerSession::new(
-        ServerConfig::default(),
-        AllowList::new().allow(app, key.clone()),
-        now(),
-    );
-    let mut buf = vec![0u8; 64 << 10];
-    let emit = |evs: Vec<InputEvent>, sink: &mut dyn EventSink| {
-        for e in evs {
-            match &e {
-                InputEvent::Packet(_) => st.packets.inc(),
-                InputEvent::End(EndReason::Protocol(_) | EndReason::Transport(_)) => {
-                    st.errors.inc()
-                }
-                _ => {}
-            }
-            sink.event(e);
+    type Conn = RtmpConn<tokio::net::TcpStream>;
+    let listener = match listener
+        .set_nonblocking(true)
+        .and_then(|()| tokio::net::TcpListener::from_std(listener))
+    {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::error!(app, "RTMP listener: {e}");
+            return;
         }
     };
-    loop {
-        if clock.stopping() {
-            emit(sess.on_transport_error(now(), "server stopping"), sink);
-            return;
-        }
-        match s.read(&mut buf) {
-            Ok(0) => {
-                emit(sess.on_eof(now()), sink);
-                return;
-            }
-            Ok(n) => {
-                st.bytes.add(n as u64);
-                emit(sess.on_bytes(now(), &buf[..n]), sink);
-            }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                ) =>
-            {
-                emit(sess.on_tick(now()), sink);
-            }
-            Err(e) => {
-                emit(sess.on_transport_error(now(), &e.to_string()), sink);
-                return;
-            }
-        }
-        while !sess.pending_output().is_empty() {
-            match s.write(sess.pending_output()) {
-                Ok(n) => sess.consume_output(n),
-                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                Err(e) => {
-                    emit(sess.on_transport_error(now(), &e.to_string()), sink);
-                    return;
+    let bind = listener.local_addr().ok();
+    tracing::info!(?bind, app, "RTMP listening");
+    let t0 = Instant::now();
+    let policy = AllowList::new().allow(app, key.clone());
+    // Connections that have not published, oldest first, and the one that has.
+    let mut waiting: VecDeque<Conn> = VecDeque::new();
+    let mut publisher: Option<(Conn, tb_telemetry::Wide)> = None;
+    let mut buf = vec![0u8; 64 << 10];
+    let mut quiet = Quiet::default();
+    let mut accept_after = Duration::ZERO;
+    while !clock.stopping() {
+        // The loop's one wait. It ends when a socket is ready, and after `tick` whatever the
+        // sockets do; everything below it returns without waiting.
+        let conns: Vec<&Conn> = waiting
+            .iter()
+            .chain(publisher.iter().map(|(c, _)| c))
+            .collect();
+        let accepted = tokio::select! {
+            biased;
+            r = listener.accept(), if t0.elapsed() >= accept_after => Some(r),
+            () = any_ready(conns) => None,
+            () = tokio::time::sleep(limits.tick) => None,
+        };
+        let now = t0.elapsed();
+        match accepted {
+            Some(Ok((stream, peer))) => {
+                st.connections.inc();
+                let _ = stream.set_nodelay(true);
+                tracing::debug!(%peer, app, "RTMP connection");
+                if waiting.len() >= limits.max_waiting
+                    && let Some(old) = waiting.pop_front()
+                {
+                    quiet.closed(now, old.peer, app, &"displaced by a newer connection");
                 }
+                let sess = ServerSession::new(limits.session, policy.clone(), now);
+                waiting.push_back(RtmpConn::new(stream, peer, sess));
+            }
+            Some(Err(e)) => {
+                // Out of descriptors, say: the same error would come back at once.
+                tracing::warn!(?bind, "accept: {e}");
+                accept_after = now + Duration::from_millis(200);
+            }
+            None => {}
+        }
+        let mut i = 0;
+        while let Some(c) = waiting.get_mut(i) {
+            let ev = c.turn(now, &mut buf[..RTMP_WAITING_READ], limits.write_stall, st);
+            // A session emits events only once its publish was accepted.
+            if !ev.is_empty() || c.sess.published().is_some() {
+                let Some(c) = waiting.remove(i) else { break };
+                if let Some((mut old, wide)) = publisher.take() {
+                    let end = old.sess.close_local(now, "replaced by a new publisher");
+                    {
+                        let _in = wide.enter();
+                        emit(end, sink, st);
+                    }
+                    publisher_closed(&old, &wide, app);
+                }
+                // The connection's wide event; the session's (input.session) is inside it.
+                let wide = tb_telemetry::wide!("rtmp.connection", peer = c.peer, "rtmp.app" = app);
+                {
+                    let _in = wide.enter();
+                    tracing::info!(peer = %c.peer, app, "RTMP publisher connected");
+                    emit(ev, sink, st);
+                }
+                publisher = Some((c, wide));
+            } else if c.sess.wants_close() {
+                let Some(c) = waiting.remove(i) else { break };
+                quiet.closed(now, c.peer, app, &c.sess.close_reason());
+            } else {
+                i += 1;
             }
         }
-        if sess.wants_close() {
-            if let Some(r) = sess.close_reason() {
-                tracing::info!(app, "RTMP session closed: {r:?}");
-                tb_telemetry::annotate(&tracing::Span::current(), "rtmp.close", format!("{r:?}"));
-            }
-            return;
+        let mut done = false;
+        if let Some((c, wide)) = &mut publisher {
+            let _in = wide.enter();
+            let ev = c.turn(now, &mut buf, limits.write_stall, st);
+            emit(ev, sink, st);
+            done = c.sess.wants_close();
         }
+        if done && let Some((c, wide)) = publisher.take() {
+            publisher_closed(&c, &wide, app);
+        }
+    }
+    if let Some((mut c, wide)) = publisher.take() {
+        let _in = wide.enter();
+        emit(
+            c.sess.on_transport_error(t0.elapsed(), "server stopping"),
+            sink,
+            st,
+        );
     }
 }
 
 /// Serves RTMP publishers on `bind` for application `app` and stream key `key` until the
 /// clock stops.
+///
+/// One thread serves every connection, and nothing in it waits on a connection: the sockets
+/// are read and written only through calls that return `WouldBlock`, the one wait of the loop
+/// ends after 50 ms at the latest, and each turn runs every session's timers and looks at the
+/// clock. So a peer that stops reading, stops sending, or sends without end can only get its
+/// own connection closed (by the session's timeouts and budgets, or after 5 s in which its
+/// queued output did not move).
+///
+/// A connection that has not published does not hold the input: up to 8 of them are served
+/// side by side while the publisher's goes on, each with 5 s to publish and the session's
+/// budget for an unauthenticated peer; a ninth displaces the oldest. A connection becomes the
+/// publisher when its `publish` is accepted (the right application and key). If there is a
+/// publisher already, the new one replaces it: the old session ends with
+/// `End(Local("replaced by a new publisher"))` and its connection is closed. A publisher that
+/// reconnects after a network fault therefore does not wait for its dead connection to time
+/// out. Anyone who replaces a publisher knows the key.
 pub fn run_rtmp(
     bind: SocketAddr,
     app: String,
     key: StreamKey,
-    mut sink: Box<dyn EventSink>,
+    sink: Box<dyn EventSink>,
     st: InputStats,
     clock: &dyn Clock,
 ) {
-    let l = match TcpListener::bind(bind) {
+    let listener = match std::net::TcpListener::bind(bind) {
         Ok(l) => l,
         Err(e) => {
             tracing::error!(%bind, "RTMP listener: {e}");
             return;
         }
     };
-    let _ = l.set_nonblocking(true);
-    tracing::info!(%bind, app, "RTMP listening");
-    while !clock.stopping() {
-        match l.accept() {
-            Ok((s, peer)) => {
-                let _ = s.set_nonblocking(false);
-                st.connections.inc();
-                tracing::info!(%peer, app, "RTMP publisher connected");
-                // The connection's wide event; the session's (input.session) is inside it.
-                let conn = tb_telemetry::wide!("rtmp.connection", peer = peer, "rtmp.app" = &app);
-                let _in = conn.enter();
-                serve_rtmp(s, &app, &key, sink.as_mut(), &st, clock);
-            }
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(50))
-            }
-            Err(e) => {
-                tracing::warn!(%bind, "accept: {e}");
-                std::thread::sleep(Duration::from_millis(200));
-            }
+    run_rtmp_with(
+        RtmpLimits::default(),
+        listener,
+        &app,
+        &key,
+        sink,
+        &st,
+        clock,
+    );
+}
+
+/// [`run_rtmp`] on a listener that is already bound, with the loop's limits given.
+fn run_rtmp_with(
+    limits: RtmpLimits,
+    listener: std::net::TcpListener,
+    app: &str,
+    key: &StreamKey,
+    mut sink: Box<dyn EventSink>,
+    st: &InputStats,
+    clock: &dyn Clock,
+) {
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            tracing::error!(app, "RTMP listener: {e}");
+            return;
         }
-    }
+    };
+    rt.block_on(rtmp_listener(
+        listener,
+        app,
+        key,
+        sink.as_mut(),
+        st,
+        clock,
+        limits,
+    ));
 }
 
 /// Receives MPEG-TS over UDP or RTP on `bind` until the clock stops.
@@ -465,7 +733,17 @@ pub fn run_ts_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
+
+    use tb_rtmp::amf0::Amf0Value;
+    use tb_rtmp::chunk::ChunkEncoder;
+    use tb_rtmp::handshake::{ClientHandshake, PACKET_SIZE};
+    use tb_rtmp::message::{Command, UserControl};
+    use tb_rtmp::{ChunkStreamId, Message, MessageStreamId, MessageType, RtmpTime};
 
     struct Collect(Arc<Mutex<Vec<InputEvent>>>);
     impl EventSink for Collect {
@@ -474,6 +752,405 @@ mod tests {
                 v.push(ev);
             }
         }
+    }
+
+    /// An RTMP listener on a free port of 127.0.0.1, application "live", key "k".
+    struct Server {
+        addr: SocketAddr,
+        got: Arc<Mutex<Vec<InputEvent>>>,
+        stop: Arc<AtomicBool>,
+        thread: std::thread::JoinHandle<()>,
+    }
+
+    impl Server {
+        fn start(limits: RtmpLimits) -> Self {
+            let stop = Arc::new(AtomicBool::new(false));
+            let clock = crate::time::RealClock::new(Instant::now(), stop.clone());
+            let got = Arc::new(Mutex::new(Vec::new()));
+            // Bound here, so the port is the listener's from the start.
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let sink = Box::new(Collect(got.clone()));
+            let thread = std::thread::spawn(move || {
+                let st = InputStats::default();
+                run_rtmp_with(limits, listener, "live", &"k".into(), sink, &st, &clock)
+            });
+            Server {
+                addr,
+                got,
+                stop,
+                thread,
+            }
+        }
+
+        fn connect(&self) -> TcpStream {
+            TcpStream::connect(self.addr).unwrap()
+        }
+
+        fn events(&self) -> Vec<InputEvent> {
+            self.got.lock().unwrap().clone()
+        }
+
+        /// Waits until the events satisfy `f`, at most `within`.
+        fn wait_for(&self, what: &str, within: Duration, f: impl Fn(&[InputEvent]) -> bool) {
+            let t = Instant::now();
+            while !f(&self.events()) {
+                assert!(t.elapsed() < within, "{what}: {:?}", kinds(&self.events()));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        /// Stops the listener, which has a second to notice: its loop is not held by anything.
+        fn stop(self) {
+            self.stop.store(true, Ordering::Relaxed);
+            let t = Instant::now();
+            while !self.thread.is_finished() {
+                assert!(
+                    t.elapsed() < Duration::from_secs(1),
+                    "the listener is stuck"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.thread.join().unwrap();
+        }
+    }
+
+    /// The events as letters: S(treams), P(acket), and the End reasons.
+    fn kinds(ev: &[InputEvent]) -> String {
+        ev.iter()
+            .map(|e| match e {
+                InputEvent::Streams(_) => 'S',
+                InputEvent::Packet(_) => 'P',
+                InputEvent::End(EndReason::Closed) => 'C',
+                InputEvent::End(EndReason::Local(_)) => 'L',
+                InputEvent::End(EndReason::Transport(_)) => 'T',
+                InputEvent::End(EndReason::Protocol(_)) => 'X',
+            })
+            .collect()
+    }
+
+    /// What a publisher sends, built without reading the replies (the server needs none).
+    struct Client {
+        enc: ChunkEncoder,
+    }
+
+    impl Client {
+        /// C0, C1 and C2.
+        fn handshake() -> Vec<u8> {
+            let (_, mut b) = ClientHandshake::start(1, 0);
+            b.extend_from_slice(&[0x5A; PACKET_SIZE]);
+            b
+        }
+
+        fn message(&mut self, m: &Message) -> Vec<u8> {
+            let mut b = Vec::new();
+            self.enc.write(m, &mut b).unwrap();
+            b
+        }
+
+        fn command(
+            &mut self,
+            stream: u32,
+            name: &str,
+            object: Amf0Value,
+            arg: Amf0Value,
+        ) -> Vec<u8> {
+            let c = Command {
+                name: name.into(),
+                transaction: 1.0,
+                object,
+                args: vec![arg],
+            };
+            let csid = ChunkStreamId::new(if stream == 0 { 3 } else { 8 }).unwrap();
+            self.message(&c.to_message(csid, MessageStreamId(stream)))
+        }
+
+        /// The handshake, `connect` to "live", `createStream`, and `publish` of `key`.
+        fn publish(key: &str) -> (Self, Vec<u8>) {
+            let mut c = Client {
+                enc: ChunkEncoder::new(),
+            };
+            let mut b = Self::handshake();
+            let app = Amf0Value::object([("app", Amf0Value::string("live"))]);
+            b.extend(c.command(0, "connect", app, Amf0Value::Null));
+            b.extend(c.command(0, "createStream", Amf0Value::Null, Amf0Value::Null));
+            b.extend(c.command(1, "publish", Amf0Value::Null, Amf0Value::string(key)));
+            (c, b)
+        }
+
+        fn media(&mut self, video: bool, ts: u32, payload: &[u8]) -> Vec<u8> {
+            self.message(&Message {
+                csid: ChunkStreamId::new(if video { 6 } else { 4 }).unwrap(),
+                timestamp: RtmpTime(ts),
+                type_id: if video {
+                    MessageType::VIDEO
+                } else {
+                    MessageType::AUDIO
+                },
+                stream: MessageStreamId(1),
+                payload: payload.to_vec(),
+            })
+        }
+
+        /// AVC and AAC sequence headers: both tracks known, so `Streams` follows at once.
+        fn headers(&mut self) -> Vec<u8> {
+            let mut b = self.media(true, 0, &[0x17, 0, 0, 0, 0, 1, 0x64, 0, 0x1F]);
+            b.extend(self.media(false, 0, &[0xAF, 0, 0x12, 0x10]));
+            b
+        }
+
+        fn frame(&mut self, ts: u32) -> Vec<u8> {
+            self.media(true, ts, &[0x17, 1, 0, 0, 0, 0, 0, 0, 1, 0x65])
+        }
+
+        fn ping(&mut self, n: u32) -> Vec<u8> {
+            self.message(&UserControl::PingRequest(n).to_message())
+        }
+    }
+
+    /// Reads until the server closes the connection; panics if it has not within `within`.
+    fn expect_closed(s: &mut TcpStream, within: Duration) {
+        s.set_read_timeout(Some(within)).unwrap();
+        let mut buf = [0u8; 4096];
+        loop {
+            match s.read(&mut buf) {
+                Ok(0) => return,
+                Ok(_) => {}
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    panic!("the server did not close the connection")
+                }
+                Err(_) => return, // reset
+            }
+        }
+    }
+
+    /// Writes pings without ever reading until the server closes the connection; `false` if
+    /// it has not after `within`.
+    fn flood_pings(mut s: TcpStream, mut c: Client, within: Duration) -> bool {
+        s.set_write_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let t = Instant::now();
+        let mut n = 0;
+        while t.elapsed() < within {
+            let mut b = Vec::new();
+            for _ in 0..1000 {
+                n += 1;
+                b.extend(c.ping(n));
+            }
+            match s.write_all(&b) {
+                Ok(()) => {}
+                // Its buffers are full and the server takes no more: still open.
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                Err(_) => return true,
+            }
+        }
+        false
+    }
+
+    /// The audit's first finding. A client completes the handshake, then sends ping requests
+    /// without end and never reads. The old loop answered each one with a blocking write and
+    /// was stuck in it for good once the client's buffers were full: the input was dead and
+    /// did not see the server stopping. Now the client is closed (it has an unauthenticated
+    /// peer's budget), a real publisher is served meanwhile, and the listener stops.
+    #[test]
+    fn rtmp_peer_that_never_reads_cannot_hold_the_listener() {
+        let srv = Server::start(RtmpLimits::default());
+        let mut hostile = srv.connect();
+        hostile.write_all(&Client::handshake()).unwrap();
+        let client = Client {
+            enc: ChunkEncoder::new(),
+        };
+        let flood =
+            std::thread::spawn(move || flood_pings(hostile, client, Duration::from_secs(10)));
+        let mut real = srv.connect();
+        let (mut c, bytes) = Client::publish("k");
+        real.write_all(&bytes).unwrap();
+        real.write_all(&c.headers()).unwrap();
+        real.write_all(&c.frame(0)).unwrap();
+        srv.wait_for("the real publisher", Duration::from_secs(3), |e| {
+            kinds(e) == "SP"
+        });
+        assert!(flood.join().unwrap(), "the flooding client was not closed");
+        srv.stop();
+    }
+
+    /// The same client with the key: it publishes, then floods and never reads. No budget
+    /// applies to a publisher, so this is the write that used to block forever. The session's
+    /// output queue fills and the session ends; the listener goes on and stops when asked.
+    #[test]
+    fn rtmp_publisher_that_never_reads_is_closed() {
+        let srv = Server::start(RtmpLimits::default());
+        let mut hostile = srv.connect();
+        let (mut c, bytes) = Client::publish("k");
+        hostile.write_all(&bytes).unwrap();
+        hostile.write_all(&c.headers()).unwrap();
+        srv.wait_for("publish", Duration::from_secs(3), |e| kinds(e) == "S");
+        let flood = std::thread::spawn(move || flood_pings(hostile, c, Duration::from_secs(20)));
+        srv.wait_for("the end of its session", Duration::from_secs(20), |e| {
+            kinds(e) == "SL"
+        });
+        assert!(
+            flood.join().unwrap(),
+            "the flooding publisher was not closed"
+        );
+        // The input is free: the next publisher is served.
+        let mut next = srv.connect();
+        let (mut c, bytes) = Client::publish("k");
+        next.write_all(&bytes).unwrap();
+        next.write_all(&c.headers()).unwrap();
+        srv.wait_for("the next publisher", Duration::from_secs(3), |e| {
+            kinds(e) == "SLS"
+        });
+        srv.stop();
+    }
+
+    /// A socket that takes no output, and gives `input` once.
+    struct Stuck {
+        input: RefCell<Vec<u8>>,
+        writable: Cell<bool>,
+    }
+
+    impl NonBlocking for Stuck {
+        fn try_read(&self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let mut input = self.input.borrow_mut();
+            if input.is_empty() {
+                return Err(ErrorKind::WouldBlock.into());
+            }
+            let n = input.len().min(buf.len());
+            buf[..n].copy_from_slice(&input[..n]);
+            input.drain(..n);
+            Ok(n)
+        }
+        fn try_write(&self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.writable.get() {
+                Ok(buf.len())
+            } else {
+                Err(ErrorKind::WouldBlock.into())
+            }
+        }
+    }
+
+    fn stuck_conn(input: Vec<u8>, writable: bool) -> RtmpConn<Stuck> {
+        let limits = RtmpLimits::default();
+        let stream = Stuck {
+            input: RefCell::new(input),
+            writable: Cell::new(writable),
+        };
+        let policy = AllowList::new().allow("live", "k");
+        let sess = ServerSession::new(limits.session, policy, Duration::ZERO);
+        RtmpConn::new(stream, "127.0.0.1:1".parse().unwrap(), sess)
+    }
+
+    /// One connection's turn, with the socket stood in for: output that does not move for the
+    /// stall time closes the connection, and the session's timers run on a turn in which the
+    /// socket gave nothing and took nothing.
+    #[test]
+    fn rtmp_turn_enforces_the_write_stall_and_runs_the_timers() {
+        let st = InputStats::default();
+        let stall = Duration::from_secs(2);
+        let mut buf = vec![0u8; 4096];
+        let ms = Duration::from_millis;
+        // The handshake's reply is queued and the peer takes none of it.
+        let mut c = stuck_conn(Client::handshake(), false);
+        c.turn(ms(100), &mut buf, stall, &st);
+        assert!(!c.sess.pending_output().is_empty() && !c.sess.wants_close());
+        c.turn(ms(2099), &mut buf, stall, &st);
+        assert!(!c.sess.wants_close());
+        c.turn(ms(2100), &mut buf, stall, &st);
+        assert_eq!(
+            c.sess.close_reason(),
+            Some(&tb_rtmp::CloseReason::Transport(
+                "peer has not read for 2s".into()
+            ))
+        );
+        // Output that moves again is not a stall.
+        let mut c = stuck_conn(Client::handshake(), false);
+        c.turn(ms(0), &mut buf, stall, &st);
+        c.stream.writable.set(true);
+        c.turn(ms(1900), &mut buf, stall, &st);
+        assert!(c.sess.pending_output().is_empty() && c.stalled.is_none());
+        c.turn(ms(4000), &mut buf, stall, &st);
+        assert!(!c.sess.wants_close());
+        // A silent peer: nothing to read, nothing to write, and the timeout still fires.
+        let mut c = stuck_conn(Vec::new(), true);
+        c.turn(ms(4999), &mut buf, stall, &st);
+        assert!(!c.sess.wants_close());
+        c.turn(ms(5000), &mut buf, stall, &st);
+        assert_eq!(
+            c.sess.close_reason(),
+            Some(&tb_rtmp::CloseReason::Timeout("handshake"))
+        );
+    }
+
+    /// The audit's second finding. Connections that send nothing used to be served one at a
+    /// time, each holding the input for the 15 s publish timeout. Now they wait side by side:
+    /// with more of them open than there are places, a publisher is served at once, and the
+    /// oldest idle connections were displaced.
+    #[test]
+    fn rtmp_idle_connections_do_not_keep_a_publisher_out() {
+        let limits = RtmpLimits::default();
+        let srv = Server::start(limits);
+        let mut idle: Vec<TcpStream> = (0..limits.max_waiting + 4).map(|_| srv.connect()).collect();
+        let t = Instant::now();
+        let mut real = srv.connect();
+        let (mut c, bytes) = Client::publish("k");
+        real.write_all(&bytes).unwrap();
+        real.write_all(&c.headers()).unwrap();
+        srv.wait_for("the publisher", Duration::from_secs(2), |e| kinds(e) == "S");
+        assert!(t.elapsed() < limits.session.publish_timeout);
+        // The first four gave way to later ones; the rest are closed by their publish timeout.
+        for s in &mut idle[..4] {
+            expect_closed(s, Duration::from_secs(1));
+        }
+        // More idle connections do not displace the publisher.
+        let _more: Vec<TcpStream> = (0..limits.max_waiting + 4).map(|_| srv.connect()).collect();
+        real.write_all(&c.frame(0)).unwrap();
+        srv.wait_for("its frame", Duration::from_secs(2), |e| kinds(e) == "SP");
+        srv.stop();
+    }
+
+    /// Only a connection that presents the key takes the publisher's place: a wrong key is
+    /// refused and the publisher goes on; the right key replaces it, and the old session ends
+    /// with `End(Local)` before the new one's `Streams`.
+    #[test]
+    fn rtmp_new_publisher_replaces_the_old_and_a_wrong_key_does_not() {
+        let srv = Server::start(RtmpLimits::default());
+        let mut first = srv.connect();
+        let (mut c1, bytes) = Client::publish("k");
+        first.write_all(&bytes).unwrap();
+        first.write_all(&c1.headers()).unwrap();
+        srv.wait_for("the first publisher", Duration::from_secs(3), |e| {
+            kinds(e) == "S"
+        });
+        let mut wrong = srv.connect();
+        let (mut cw, bytes) = Client::publish("K");
+        wrong.write_all(&bytes).unwrap();
+        // It may already be refused when its media is written.
+        let _ = wrong.write_all(&cw.headers());
+        expect_closed(&mut wrong, Duration::from_secs(3));
+        first.write_all(&c1.frame(0)).unwrap();
+        srv.wait_for("the first publisher's frame", Duration::from_secs(3), |e| {
+            kinds(e) == "SP"
+        });
+        let mut second = srv.connect();
+        let (mut c2, bytes) = Client::publish("k");
+        second.write_all(&bytes).unwrap();
+        second.write_all(&c2.headers()).unwrap();
+        srv.wait_for("the replacement", Duration::from_secs(3), |e| {
+            kinds(e) == "SPLS"
+        });
+        assert_eq!(
+            srv.events()[2],
+            InputEvent::End(EndReason::Local("replaced by a new publisher".into()))
+        );
+        expect_closed(&mut first, Duration::from_secs(3));
+        second.write_all(&c2.frame(0)).unwrap();
+        srv.wait_for(
+            "the second publisher's frame",
+            Duration::from_secs(3),
+            |e| kinds(e) == "SPLSP",
+        );
+        srv.stop();
     }
 
     /// A real ffmpeg publishes to the listener (skipped when ffmpeg is absent).
