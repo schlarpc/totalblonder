@@ -259,6 +259,12 @@ enum DeviceMem {
     },
 }
 
+/// How long after a denied device pool the worker asks again: the parent holds about a second
+/// of pictures, and a pool's range is free when the last of them is released.
+const DEVICE_RETRY: Duration = Duration::from_secs(2);
+/// Times a device pool that came out smaller than the region is asked for anew.
+const DEVICE_GROWS: u8 = 3;
+
 /// A device pool as the worker sees it.
 struct DevicePool {
     id: u32,
@@ -278,9 +284,15 @@ struct Stream {
     device_frames: bool,
     /// The device pool, beside the host pool.
     dpool: Option<DevicePool>,
-    /// No device frames for this stream any more: the pool was denied, or its surfaces
-    /// cannot be handed over.
+    /// No device frames for this stream any more: its surfaces cannot be handed over.
     no_device: bool,
+    /// No device pool is asked for before this time: the last request was denied (the
+    /// parent's region was still full of the pictures of a pool before).
+    device_retry: Option<Instant>,
+    /// The pool has fewer slots than the region could hold, because pictures of the pool
+    /// before it were still held when it was made: when to ask anew, and how often that was
+    /// done.
+    device_grow: Option<(Instant, u8)>,
     state: StreamState,
     dec: Option<av::Decoder>,
     parser: Option<av::Parser>,
@@ -495,7 +507,27 @@ impl Worker {
     }
 
     fn handle_streams(&mut self, list: Vec<StreamOpen>) {
-        for s in std::mem::take(&mut self.streams) {
+        // A pool in the parent's region goes on to the stream of the same index in the new
+        // set (a session that starts over, a reconfiguration): its memory is the parent's and
+        // does not depend on the decoder. Retiring it would leave the new session without a
+        // pool for as long as the parent holds the old one's pictures (about a second), since
+        // both do not fit the region. A pool of the decoder's own surfaces goes with the
+        // decoder.
+        let mut kept: Vec<(StreamIndex, DevicePool)> = Vec::new();
+        for mut s in std::mem::take(&mut self.streams) {
+            let stays = |p: &DevicePool| {
+                matches!(p.mem, DeviceMem::Region { .. })
+                    && list.iter().any(|o| {
+                        o.info.index == s.info.index
+                            && o.info.codec.kind() == MediaKind::Video
+                            && o.device_frames
+                    })
+            };
+            if s.dpool.as_ref().is_some_and(stays)
+                && let Some(p) = s.dpool.take()
+            {
+                kept.push((s.info.index, p));
+            }
             for id in [
                 s.pool.as_ref().map(|p| p.id),
                 s.dpool.as_ref().map(|p| p.id),
@@ -517,8 +549,13 @@ impl Worker {
                 output,
                 decode,
                 device_frames,
-                dpool: None,
+                dpool: kept
+                    .iter()
+                    .position(|(k, _)| *k == info.index)
+                    .map(|k| kept.swap_remove(k).1),
                 no_device: false,
+                device_retry: None,
+                device_grow: None,
                 state: StreamState::Accepted,
                 dec: None,
                 parser: None,
@@ -946,14 +983,30 @@ impl Worker {
         let (planes, need) = pack_planes(format, w, h, 64);
         let fits =
             |p: &DevicePool| matches!(p.mem, DeviceMem::Region { .. }) && p.slot_size >= need;
-        if !self.streams[i].dpool.as_ref().is_some_and(fits) {
+        let now = Instant::now();
+        if self.streams[i].device_retry.is_some_and(|t| now < t) {
+            return None;
+        }
+        let grow = self.streams[i].device_grow.is_some_and(|(t, _)| now >= t);
+        if grow || !self.streams[i].dpool.as_ref().is_some_and(fits) {
+            let grown = match (grow, self.streams[i].device_grow) {
+                (true, Some((_, n))) => n + 1,
+                _ => 0,
+            };
+            self.streams[i].device_grow = None;
             self.retire_device(i);
             let slots = self.cfg.device_slots;
             let Some((g, _)) = self.request_pool(i, PoolClass::Device, need, slots) else {
-                self.streams[i].no_device = true;
-                self.error(4, "device pool denied: pictures go through host memory");
+                // the region is still full of the pictures of the pool before: asked again
+                // when the parent has had time to show them
+                self.streams[i].device_retry = Some(now + DEVICE_RETRY);
+                self.error(
+                    4,
+                    "device pool denied: pictures go through host memory for now",
+                );
                 return None;
             };
+            self.streams[i].device_retry = None;
             let PoolMemory::Cuda {
                 handle,
                 region_len,
@@ -987,6 +1040,13 @@ impl Worker {
                         return None;
                     }
                 }
+            }
+            // Fewer slots than the region holds when it is empty: pictures of the pool before
+            // were in the way. Asked anew later, a few times at most (each new pool starts
+            // beside what is left of the one before it).
+            let room = u16::try_from(region_len / g.slot_size.max(1)).unwrap_or(u16::MAX);
+            if g.slots < slots.min(room) && grown < DEVICE_GROWS {
+                self.streams[i].device_grow = Some((now + DEVICE_RETRY * 2, grown));
             }
             self.streams[i].dpool = Some(DevicePool {
                 id: g.pool,
@@ -1886,6 +1946,8 @@ fn placeholder() -> Stream {
         device_frames: false,
         dpool: None,
         no_device: true,
+        device_retry: None,
+        device_grow: None,
         info: StreamInfo {
             index: StreamIndex(u16::MAX),
             codec: CodecId::Text,
