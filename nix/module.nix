@@ -129,6 +129,33 @@ in
       default = packages.${system}.tb-avworker or null;
       description = "The sandboxed decoder worker (`tb-avworker`); `null` for none (no live inputs).";
     };
+    tasksMax = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 1024;
+      description = ''
+        `TasksMax=` of the unit: the most threads and processes of the server and its decoder
+        workers together. The server's own threads (docs/SERVER.md §4) are four, one per
+        carrier, one per interface and two per live input (its socket and its decoder), plus
+        those of the GPU driver and of telemetry; a decoder worker has at most 8 tasks (64
+        when it decodes on the GPU), by its own limit. Sixteen carriers, eight interfaces and
+        twenty-four inputs come to about 500. systemd's default is 15 % of the kernel's
+        limit of process ids, which bounds nothing.
+      '';
+    };
+    memoryMax = lib.mkOption {
+      type = lib.types.str;
+      default = "75%";
+      description = ''
+        `MemoryMax=` of the unit (the server, its decoder workers and their shared memory):
+        an absolute size, or a share of the machine's memory. Past it the kernel kills inside
+        the unit, a decoder worker first (workers mark themselves as the preferred victim),
+        instead of the whole machine running out. Each software worker is also held to 4 GiB
+        of address space and 1 GiB of frame memory by the server. The default is a share of
+        the machine, not a multiple of the server's size, because the documentation has no
+        measured size of the server: read `process_resident_bytes` on the host
+        (docs/SERVER.md, the metrics queries) and set a size with headroom above it.
+      '';
+    };
     telemetry = {
       logs = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
@@ -185,8 +212,14 @@ in
         DynamicUser = true;
         StateDirectory = "totalblonder";
         LoadCredential = lib.optional (cfg.deviceCredentialsFile != null) "eqam:${cfg.deviceCredentialsFile}";
-        # The CUDA adapter pins its host arena.
+        # The CUDA adapter pins its host arena. (The decoder workers do not inherit this: the
+        # sandbox sets their RLIMIT_MEMLOCK to 0.)
         LimitMEMLOCK = "infinity";
+        # The unit as a whole: threads and memory of the server and its workers. Inside it
+        # each worker has its own limits (tasks, address space, scheduling below the server),
+        # set by the sandbox; there is no cgroup per worker.
+        TasksMax = cfg.tasksMax;
+        MemoryMax = cfg.memoryMax;
         # Hardening.
         NoNewPrivileges = true;
         CapabilityBoundingSet = "";
