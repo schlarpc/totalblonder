@@ -62,8 +62,8 @@ fn worker(output: OutputSpec, threads: u8) -> (f64, f64, f64) {
     evs.push(end());
     let mut on = |f: Decoded| {
         let Decoded::Video(v) = f else { panic!() };
-        // touch the picture as a consumer would (one read of each row)
-        std::hint::black_box(v.slot_bytes()[0]);
+        // take the picture as a consumer does (one copy out of the slot)
+        std::hint::black_box(v.planes().first().copied());
         n += 1;
     };
     send_all(&mut dec, evs, &mut on);

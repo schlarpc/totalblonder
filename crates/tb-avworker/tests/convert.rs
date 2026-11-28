@@ -48,8 +48,8 @@ fn run_video(file: &std::path::Path, spec: VideoSpec) -> Vec<(Option<i64>, Vec<u
         assert_eq!(v.desc.matrix, spec.matrix());
         // no padding: Y, then U, then V
         let n = (spec.width * spec.height) as usize;
-        assert_eq!(v.slot_bytes().len(), n * 3 / 2);
-        out.push((v.desc.pts, v.slot_bytes().to_vec()));
+        assert_eq!(v.slot_len() as usize, n * 3 / 2);
+        out.push((v.desc.pts, v.slot_bytes()));
     };
     send_all(&mut dec, evs, &mut on);
     drain(&mut dec, &mut on, Duration::from_secs(60));

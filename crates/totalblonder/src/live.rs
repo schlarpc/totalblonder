@@ -362,16 +362,14 @@ pub fn run_decoder(
                         stats.sessions.inc();
                     }
                     let Some(at) = m.at() else { continue };
-                    let mut data = Vec::with_capacity(f.slot_bytes().len());
-                    for i in 0..3 {
-                        if let Some(p) = f.plane(i) {
-                            data.extend_from_slice(p);
-                        }
-                    }
-                    // a frame converted under the old spec is not the program's size: dropped
+                    // a frame converted under the old spec is not the program's size: dropped,
+                    // before anything is copied
                     if f.desc.width != spec.width || f.desc.height != spec.height {
                         continue;
                     }
+                    // the one copy out of the worker's shared memory (never a borrowed view:
+                    // a misbehaving worker can still write the slot)
+                    let data = f.planes();
                     let il = target.interlaced.get(rung).copied().unwrap_or(true);
                     let afd = active_format(&spec, il, f.desc.active);
                     if target

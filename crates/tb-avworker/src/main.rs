@@ -539,13 +539,18 @@ impl Worker {
             Ok(r) => r,
             Err(_) => exit(EXIT_PROTOCOL),
         };
-        let Some(data) = self.ring.slice(range.start, range.len()) else {
-            exit(EXIT_PROTOCOL)
-        };
         let si = self.streams.iter().position(|s| s.info.index == p.stream);
         let accepted = si.is_some_and(|i| self.streams[i].state == StreamState::Accepted);
-        // an owned copy: the ring's space goes back at once
-        let pkt_bytes = if accepted { Some(data.to_vec()) } else { None };
+        // an owned copy (the only way to read shared memory): the ring's space goes back at
+        // once
+        let pkt_bytes = if accepted {
+            match self.ring.copy_to_vec(range.start, range.len()) {
+                Some(b) => Some(b),
+                None => exit(EXIT_PROTOCOL),
+            }
+        } else {
+            None
+        };
         self.stats.packets += 1;
         self.send(&FromWorker::Consumed {
             upto: p.pos + u64::from(p.len),

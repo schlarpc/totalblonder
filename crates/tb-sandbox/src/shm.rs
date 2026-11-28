@@ -9,10 +9,22 @@
 //!
 //! [`Mapping`] is a `MAP_SHARED` mapping. Bytes in it may change at any time if the other
 //! process writes them: the parent reads frames the child wrote and handed over, and a
-//! misbehaving child could keep writing. Such changes can only change byte values (never the
-//! mapping's size, which is sealed, or anything the parent validated, which it copied out);
-//! consumers treat the bytes as pixel or sample values and take no decision on them that
-//! memory safety depends on. Reads go through raw pointers or [`Mapping::copy_out`].
+//! misbehaving child could keep writing (an output pool has no write seal: the child must
+//! write it). A `&[u8]` over such memory would be undefined behavior, because a shared
+//! reference promises the bytes do not change while it lives. So a mapping never hands one
+//! out: **the only way to read is to copy** ([`Mapping::copy_out`], [`Mapping::copy_append`],
+//! [`Mapping::copy_to_vec`]), a `memcpy` from a raw pointer into memory this process owns.
+//! A racing writer can then only make the copy a mix of old and new byte values (never
+//! change the mapping's size, which is sealed, or anything the parent validated, which it
+//! copied out of a message); consumers treat the bytes as pixel or sample values. No region
+//! is sealed against all writes (`F_SEAL_FUTURE_WRITE` keeps the writable mapping its maker
+//! already has), so there is no mapping for which a slice would be sound, and none has one:
+//!
+//! ```compile_fail,E0599
+//! fn racing(m: &tb_sandbox::shm::Mapping) -> Option<&[u8]> {
+//!     m.slice(0, 16) // no such method: copy out instead
+//! }
+//! ```
 
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::ptr::NonNull;
@@ -64,8 +76,8 @@ pub struct Mapping {
 // SAFETY: the mapping is plain memory owned by this object; access goes through raw pointers
 // or methods that take `&mut self` for writing; it may be used and unmapped from any thread.
 unsafe impl Send for Mapping {}
-// SAFETY: shared access only reads through raw pointers (`copy_out`, `as_ptr`); writes need
-// `&mut self`.
+// SAFETY: shared access only reads by copying through a raw pointer (`copy_out` and its
+// kin); writes need `&mut self`.
 unsafe impl Sync for Mapping {}
 
 impl Mapping {
@@ -106,11 +118,6 @@ impl Mapping {
         self.len == 0
     }
 
-    /// The first byte. Reading through it is reading memory another process may write.
-    pub fn as_ptr(&self) -> *const u8 {
-        self.ptr.as_ptr()
-    }
-
     fn in_bounds(&self, off: usize, n: usize) -> bool {
         off.checked_add(n).is_some_and(|e| e <= self.len)
     }
@@ -121,11 +128,39 @@ impl Mapping {
             return false;
         }
         // SAFETY: the source range lies in the mapping (checked), which is readable; the
-        // destination is a distinct slice of this process.
+        // destination is a distinct slice of this process. No reference to the source is
+        // made: if another process writes it meanwhile, the copy holds some mix of the byte
+        // values, and every byte value is a valid `u8`.
         unsafe {
             std::ptr::copy_nonoverlapping(self.ptr.as_ptr().add(off), dst.as_mut_ptr(), dst.len())
         };
         true
+    }
+
+    /// Appends the `n` bytes at `off` to `dst` (false, and nothing appended, if out of
+    /// bounds). The bytes are written once, into `dst`'s spare capacity.
+    pub fn copy_append(&self, off: usize, n: usize, dst: &mut Vec<u8>) -> bool {
+        if !self.in_bounds(off, n) {
+            return false;
+        }
+        dst.reserve(n);
+        let len = dst.len();
+        // SAFETY: the source range lies in the mapping (checked), read through a raw pointer
+        // as in `copy_out`. The destination is the `n` bytes of spare capacity just reserved,
+        // in an allocation of this process distinct from the mapping; after the copy they are
+        // initialized (any byte value is a valid `u8`), so the new length is sound.
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.ptr.as_ptr().add(off), dst.as_mut_ptr().add(len), n);
+            dst.set_len(len + n);
+        }
+        true
+    }
+
+    /// The `n` bytes at `off`, copied (`None` if out of bounds; `n` is then at most the
+    /// mapping's length, so the allocation is bounded by it).
+    pub fn copy_to_vec(&self, off: usize, n: usize) -> Option<Vec<u8>> {
+        let mut v = Vec::new();
+        self.copy_append(off, n, &mut v).then_some(v)
     }
 
     /// Copies `src` to `off` (false if out of bounds or read-only).
@@ -141,27 +176,18 @@ impl Mapping {
         true
     }
 
-    /// A mutable view of `n` bytes at `off`, for a writer that owns that range by protocol
-    /// (the worker writing a slot it holds).
+    /// A mutable view of `n` bytes at `off`, for the one writer of that range: the process
+    /// that owns it by protocol (the worker writing a slot it holds), when no other process
+    /// can write it (the parent maps output pools read-only and reads them by copying; the
+    /// child can map the input ring only read-only, by its seal).
     pub fn slice_mut(&mut self, off: usize, n: usize) -> Option<&mut [u8]> {
         if !self.writable || !self.in_bounds(off, n) {
             return None;
         }
         // SAFETY: the range lies in the writable mapping; `&mut self` makes it the only view
-        // of it in this process for the borrow's life.
+        // of it in this process for the borrow's life, and nothing in this process holds a
+        // shared reference into a mapping (there is no method that makes one).
         Some(unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr().add(off), n) })
-    }
-
-    /// A view of `n` bytes at `off`, for a reader the protocol gives the range to (the worker
-    /// reading a packet the parent wrote and will not touch until it is consumed; the parent
-    /// reading a frame the worker handed over). Another process could still write the range
-    /// if it broke the protocol; see the module's documentation.
-    pub fn slice(&self, off: usize, n: usize) -> Option<&[u8]> {
-        if !self.in_bounds(off, n) {
-            return None;
-        }
-        // SAFETY: the range lies in the readable mapping, which lives as long as `self`.
-        Some(unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().add(off), n) })
     }
 }
 
@@ -191,9 +217,39 @@ mod tests {
         let mut b = [0u8; 5];
         assert!(r.copy_out(100, &mut b));
         assert_eq!(&b, b"hello");
-        assert_eq!(r.slice(100, 5), Some(&b"hello"[..]));
-        assert!(r.slice(8190, 5).is_none());
+        assert_eq!(r.copy_to_vec(100, 5).as_deref(), Some(&b"hello"[..]));
+        assert!(r.copy_to_vec(8190, 5).is_none());
+        assert!(r.copy_to_vec(usize::MAX, 2).is_none());
         check(fd.as_fd(), 8192).unwrap();
         assert!(check(fd.as_fd(), 8193).is_err());
+    }
+
+    /// What a reader gets from memory the other side can still write is a copy it owns: a
+    /// later write to the shared memory (here through the writable mapping, as a misbehaving
+    /// worker would) does not reach it. There is no borrowed view to compare with: the type
+    /// has none (see the module's `compile_fail` example).
+    #[test]
+    fn reads_of_writable_shared_memory_are_owned_copies() {
+        let fd = create(c"t", 4096).unwrap();
+        let mut w = Mapping::map(&fd, 4096, true).unwrap();
+        seal(fd.as_fd(), false).unwrap();
+        let r = Mapping::map(&fd, 4096, false).unwrap();
+        assert!(w.copy_in(0, &[1; 64]));
+        let mut out = vec![9u8; 3];
+        assert!(r.copy_append(0, 64, &mut out));
+        let snapshot = r.copy_to_vec(0, 64).unwrap();
+        // the writer goes on writing the range it handed over
+        assert!(w.copy_in(0, &[2; 64]));
+        w.slice_mut(32, 32).unwrap().fill(3);
+        assert_eq!(out.len(), 67);
+        assert_eq!(&out[..3], &[9, 9, 9]);
+        assert!(out[3..].iter().all(|b| *b == 1));
+        assert!(snapshot.iter().all(|b| *b == 1));
+        // a new copy sees the new bytes
+        let again = r.copy_to_vec(0, 64).unwrap();
+        assert!(again[..32].iter().all(|b| *b == 2) && again[32..].iter().all(|b| *b == 3));
+        // out of bounds: refused, and nothing appended
+        assert!(!r.copy_append(4090, 16, &mut out));
+        assert_eq!(out.len(), 67);
     }
 }

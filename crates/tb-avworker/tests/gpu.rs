@@ -105,7 +105,7 @@ fn gpu_decode_matches_software() {
         );
         let mut y = Vec::new();
         for r in 0..h {
-            y.extend_from_slice(v.row(0, r).unwrap());
+            y.extend_from_slice(&v.row(0, r).unwrap());
         }
         assert!(
             y == want[n * fb..n * fb + w * h],

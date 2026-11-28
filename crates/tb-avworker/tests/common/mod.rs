@@ -278,7 +278,7 @@ pub fn packed_yuv(f: &tb_decoder_client::VideoFrame) -> Vec<u8> {
     for i in 0..f.desc.planes.len() {
         let mut r = 0;
         while let Some(row) = f.row(i, r) {
-            v.extend_from_slice(row);
+            v.extend_from_slice(&row);
             r += 1;
         }
     }

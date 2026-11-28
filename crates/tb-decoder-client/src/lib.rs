@@ -5,7 +5,7 @@
 //! let mut dec = pool.spawn("input-1")?;          // starts a sandboxed tb-avworker
 //! loop {                                          // a plain OS thread, no async runtime
 //!     for ev in receiver.events() { let _ = dec.try_send(ev); }   // never blocks
-//!     while let Some(frame) = dec.poll(Some(deadline)) { ... }    // zero-copy frames
+//!     while let Some(frame) = dec.poll(Some(deadline)) { ... }    // frames in shared memory
 //!     for e in dec.events() { ... }               // crashes, restarts, refusals
 //! }
 //! ```
@@ -21,8 +21,10 @@
 //!   and sends a 40-byte message with `MSG_DONTWAIT`; a full ring or socket is
 //!   [`SendError::Full`], the packet is dropped and counted. Control messages (`Streams`,
 //!   `End`) are queued if the socket is full and go first when it drains.
-//! - **Zero copy out.** A frame is a validated descriptor plus a guard on its slot of shared
-//!   memory; dropping the frame gives the slot back (from any thread).
+//! - **No copy between the processes.** A frame is a validated descriptor plus a guard on
+//!   its slot of shared memory; dropping the frame gives the slot back (from any thread). The
+//!   caller reads the slot by copying out of it, once, to where the pixels go: a worker that
+//!   breaks the protocol can still write the slot, so no `&[u8]` into it is ever handed out.
 //! - **Nothing the worker says is believed unchecked** ([`tb_decoder_proto::pool`]): a
 //!   message that does not validate is a violation, the worker is killed, and the restart
 //!   policy applies.
