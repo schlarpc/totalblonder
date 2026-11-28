@@ -19,7 +19,13 @@
 //! - its codec is one this crate does not carry;
 //! - or the wait is over: the held packets span [`MediaConfig::absent_after_ms`] of media time
 //!   (1 s by default), or [`MediaConfig::absent_after`] of wall time has passed since the
-//!   first media message (2 s), or the held packets reach [`MediaConfig::max_pending_bytes`].
+//!   first media message (2 s), or the held packets reach [`MediaConfig::max_pending_bytes`]
+//!   or [`MediaConfig::max_pending_packets`].
+//!
+//! Once the wait is over, `Streams` goes out with whatever is known, whichever tracks those are
+//! (a publisher with audio on track 1 only is announced with that track). The held packets
+//! live in a store that refuses a packet over its caps, so nothing a publisher sends can make
+//! the wait hold more than the caps: a refused packet ends the wait.
 //!
 //! A video-only producer that sends `onMetaData` (as the first producer does) therefore gets `Streams` at its
 //! sequence header, with no wait; one without metadata waits one second of its own media.
@@ -67,6 +73,9 @@ pub struct MediaConfig {
     /// Most bytes held while waiting: payloads plus [`PACKET_OVERHEAD`] per packet, so that a
     /// flood of empty frames is bounded too.
     pub max_pending_bytes: usize,
+    /// Most packets held while waiting. Two seconds of video and eight audio tracks are under
+    /// two thousand.
+    pub max_pending_packets: usize,
 }
 
 impl Default for MediaConfig {
@@ -75,6 +84,7 @@ impl Default for MediaConfig {
             absent_after_ms: 1000,
             absent_after: Duration::from_secs(2),
             max_pending_bytes: 8 << 20,
+            max_pending_packets: 4096,
         }
     }
 }
@@ -92,6 +102,10 @@ pub struct MediaStats {
     pub repeated_config: u64,
     /// Times `Streams` was emitted.
     pub announcements: u64,
+    /// Packets dropped because the held packets were at their cap and no track was known to
+    /// announce (cannot happen while only packets of known tracks are held; counted, not
+    /// trusted).
+    pub dropped_over_cap: u64,
 }
 
 /// What `onMetaData` said, as far as it matters here.
@@ -172,6 +186,57 @@ struct Track {
     unsupported: bool,
 }
 
+/// The packets held until `Streams` goes out. It cannot hold more than its caps (bytes, with
+/// [`PACKET_OVERHEAD`] per packet, and a count): [`Held::push`] gives the packet back instead,
+/// and the caller has to announce or drop it. There is no other way in.
+#[derive(Debug, Clone)]
+struct Held {
+    packets: VecDeque<Packet>,
+    bytes: usize,
+    max_bytes: usize,
+    max_packets: usize,
+}
+
+impl Held {
+    fn new(max_bytes: usize, max_packets: usize) -> Self {
+        Self {
+            packets: VecDeque::new(),
+            bytes: 0,
+            max_bytes,
+            max_packets,
+        }
+    }
+
+    fn cost(p: &Packet) -> usize {
+        p.data.len().saturating_add(PACKET_OVERHEAD)
+    }
+
+    /// Hold `p`, or give it back when it does not fit.
+    fn push(&mut self, p: Packet) -> Result<(), Packet> {
+        let bytes = self.bytes.saturating_add(Self::cost(&p));
+        if self.packets.len() >= self.max_packets || bytes > self.max_bytes {
+            return Err(p);
+        }
+        self.bytes = bytes;
+        self.packets.push_back(p);
+        Ok(())
+    }
+
+    /// Drop the packets of `stream`; returns how many.
+    fn drop_stream(&mut self, stream: StreamIndex) -> usize {
+        let before = self.packets.len();
+        self.packets.retain(|p| p.stream != stream);
+        self.bytes = self.packets.iter().map(Self::cost).sum();
+        before - self.packets.len()
+    }
+
+    /// Everything held, in order; the store is empty afterwards.
+    fn take(&mut self) -> VecDeque<Packet> {
+        self.bytes = 0;
+        std::mem::take(&mut self.packets)
+    }
+}
+
 /// Assembles one connection's media into events.
 #[derive(Debug, Clone)]
 pub struct Assembler {
@@ -182,8 +247,7 @@ pub struct Assembler {
     meta: Metadata,
     announced: bool,
     gave_up_waiting: bool,
-    pending: VecDeque<Packet>,
-    pending_bytes: usize,
+    held: Held,
     first_dts: Option<i64>,
     first_wall: Option<Duration>,
     unwrap: MsUnwrapper,
@@ -200,8 +264,7 @@ impl Assembler {
             meta: Metadata::default(),
             announced: false,
             gave_up_waiting: false,
-            pending: VecDeque::new(),
-            pending_bytes: 0,
+            held: Held::new(config.max_pending_bytes, config.max_pending_packets),
             first_dts: None,
             first_wall: None,
             unwrap: MsUnwrapper::new(),
@@ -374,11 +437,14 @@ impl Assembler {
     /// The session is ending: announce whatever is known and release held packets, so that
     /// nothing received is lost before `End`.
     pub fn finish(&mut self, out: &mut Vec<InputEvent>) {
-        if !self.announced
-            && (self.video.config.is_some() || self.audio.values().any(|t| t.config.is_some()))
-        {
+        if !self.announced && self.any_known() {
             self.announce(out);
         }
+    }
+
+    /// Some track's configuration is known, so there is something to announce.
+    fn any_known(&self) -> bool {
+        self.video.config.is_some() || self.audio.values().any(|t| t.config.is_some())
     }
 
     fn track(&mut self, index: StreamIndex) -> &mut Track {
@@ -402,14 +468,7 @@ impl Assembler {
             self.announce(out);
         } else if had {
             // Held packets of the old configuration would be misdescribed: drop them.
-            let before = self.pending.len();
-            self.pending.retain(|p| p.stream != index);
-            self.pending_bytes = self
-                .pending
-                .iter()
-                .map(|p| p.data.len() + PACKET_OVERHEAD)
-                .sum();
-            self.stats.dropped_before_config += (before - self.pending.len()) as u64;
+            self.stats.dropped_before_config += self.held.drop_stream(index) as u64;
         }
     }
 
@@ -422,10 +481,15 @@ impl Assembler {
         if dts.saturating_sub(first) >= i64::from(self.config.absent_after_ms) {
             self.gave_up_waiting = true;
         }
-        self.pending_bytes += p.data.len() + PACKET_OVERHEAD;
-        self.pending.push_back(p);
-        if self.pending_bytes >= self.config.max_pending_bytes {
-            self.gave_up_waiting = true;
+        let Err(p) = self.held.push(p) else { return };
+        // The store is full: the wait is over. A held packet's track is known, so there is
+        // something to announce, and the packet that did not fit follows the held ones.
+        self.gave_up_waiting = true;
+        if self.any_known() {
+            self.announce(out);
+            out.push(InputEvent::Packet(p));
+        } else {
+            self.stats.dropped_over_cap += 1;
         }
     }
 
@@ -442,17 +506,21 @@ impl Assembler {
         {
             self.gave_up_waiting = true;
         }
-        let v = &self.video;
-        let Some(a) = self.audio.get(&0) else {
-            return;
-        };
-        if v.config.is_none() && a.config.is_none() {
+        if !self.any_known() {
+            // Nothing to announce, and nothing is held either (only packets of known tracks
+            // are).
             return;
         }
         let (nv, na) = (self.meta.names_video, self.meta.names_audio);
+        let v = &self.video;
         let v_ok = v.config.is_some() || self.absent(v, na, nv);
-        let a_ok = a.config.is_some() || self.absent(a, nv, na);
-        if v_ok && a_ok {
+        // Track 0 is the default audio track; when the map does not have it, it is not known.
+        let a_ok = self
+            .audio
+            .get(&0)
+            .is_some_and(|a| a.config.is_some() || self.absent(a, nv, na));
+        // Once the wait is over, whatever is known is announced, whichever tracks those are.
+        if self.gave_up_waiting || (v_ok && a_ok) {
             self.announce(out);
         }
     }
@@ -494,8 +562,7 @@ impl Assembler {
         out.push(InputEvent::Streams(streams));
         self.stats.announcements += 1;
         self.announced = true;
-        out.extend(self.pending.drain(..).map(InputEvent::Packet));
-        self.pending_bytes = 0;
+        out.extend(self.held.take().into_iter().map(InputEvent::Packet));
     }
 }
 
@@ -609,6 +676,97 @@ mod tests {
         bad.truncate(bad.len() - 1);
         a.on_audio(t, RtmpTime(42), &bad, &mut ev);
         assert_eq!(a.stats().malformed, 1);
+    }
+
+    fn packet(stream: StreamIndex, size: usize) -> Packet {
+        Packet {
+            stream,
+            pts: None,
+            dts: None,
+            duration: None,
+            keyframe: true,
+            data: vec![0; size],
+        }
+    }
+
+    /// The store refuses what does not fit, by bytes (with the overhead) and by count, and
+    /// holds exactly what it accepted.
+    #[test]
+    fn held_store_refuses_over_its_caps() {
+        let mut h = Held::new(3 * (100 + PACKET_OVERHEAD), 1000);
+        for _ in 0..3 {
+            assert!(h.push(packet(AUDIO, 100)).is_ok());
+        }
+        assert!(h.push(packet(AUDIO, 0)).is_err(), "even an empty packet");
+        assert_eq!((h.packets.len(), h.bytes), (3, 3 * (100 + PACKET_OVERHEAD)));
+        assert_eq!(h.drop_stream(AUDIO), 3);
+        assert_eq!(h.bytes, 0);
+        let mut h = Held::new(usize::MAX, 2);
+        assert!(h.push(packet(VIDEO, 1)).is_ok());
+        assert!(h.push(packet(VIDEO, 1)).is_ok());
+        assert!(h.push(packet(VIDEO, 1)).is_err());
+        assert_eq!(h.take().len(), 2);
+        assert!(h.push(packet(VIDEO, 1)).is_ok());
+    }
+
+    /// The audit's input: Enhanced RTMP multitrack audio on track 1 only, with video and audio
+    /// track 0 never configured. It used to be held without limit (40 MB against the 8 MiB
+    /// cap); now the wait ends like any other and the track is announced.
+    #[test]
+    fn audio_on_track_1_only_is_announced_not_held_forever() {
+        let frame = multitrack(1, b".mp3", &[(1, &[0u8; 1000])]);
+        // By media time: the second frame is a second after the first.
+        let mut a = Assembler::new(MediaConfig::default());
+        let mut ev = Vec::new();
+        let mut most = 0;
+        for i in 0..40_000u32 {
+            a.on_audio(Duration::ZERO, RtmpTime(i * 1000), &frame, &mut ev);
+            most = most.max(a.held.bytes);
+        }
+        assert!(a.announced());
+        assert_eq!(streams(&ev), [vec![CodecId::MpegAudio]]);
+        assert_eq!(ev.len(), 40_001, "every frame was passed on");
+        assert!(most <= 2 * (1000 + PACKET_OVERHEAD), "held {most} bytes");
+        // By wall time.
+        let mut a = Assembler::new(MediaConfig::default());
+        let mut ev = Vec::new();
+        a.on_audio(Duration::ZERO, RtmpTime(0), &frame, &mut ev);
+        assert!(ev.is_empty());
+        a.on_tick(Duration::from_secs(2), &mut ev);
+        assert_eq!(streams(&ev), [vec![CodecId::MpegAudio]]);
+        assert_eq!(ev.len(), 2);
+        // By the caps alone: time stands still (neither timeout can fire), and the store is
+        // never over its cap. The frame that does not fit ends the wait.
+        let config = MediaConfig::default();
+        let mut a = Assembler::new(config);
+        let mut ev = Vec::new();
+        let mut most = (0, 0);
+        for _ in 0..40_000u32 {
+            a.on_audio(Duration::ZERO, RtmpTime(0), &frame, &mut ev);
+            most = (most.0.max(a.held.bytes), most.1.max(a.held.packets.len()));
+        }
+        assert!(most.0 <= config.max_pending_bytes && most.1 <= config.max_pending_packets);
+        assert_eq!(
+            most.1, config.max_pending_packets,
+            "the count cap was the one reached"
+        );
+        assert!(a.announced());
+        assert_eq!(ev.len(), 40_001);
+        assert_eq!((a.held.bytes, a.held.packets.len()), (0, 0));
+        // The byte cap, with a count cap out of reach.
+        let config = MediaConfig {
+            max_pending_packets: usize::MAX,
+            ..MediaConfig::default()
+        };
+        let mut a = Assembler::new(config);
+        let mut ev = Vec::new();
+        let mut most = 0;
+        for _ in 0..40_000u32 {
+            a.on_audio(Duration::ZERO, RtmpTime(0), &frame, &mut ev);
+            most = most.max(a.held.bytes);
+        }
+        assert!(most <= config.max_pending_bytes && most > config.max_pending_bytes - 2000);
+        assert_eq!(ev.len(), 40_001);
     }
 
     #[test]
