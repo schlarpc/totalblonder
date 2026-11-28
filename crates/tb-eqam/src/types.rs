@@ -633,8 +633,34 @@ impl fmt::Debug for Credentials {
 }
 
 /// Device uptime as printed in page headers: `6d 17h 50m 6s`.
+///
+/// An `Uptime` is at most [`Uptime::MAX`]: the device prints the number, and a number near
+/// `u64::MAX` seconds would overflow the first sum it takes part in. Both constructors refuse
+/// more, so code that holds an `Uptime` can add any realistic time to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Uptime(pub Duration);
+pub struct Uptime(Duration);
+
+impl Uptime {
+    /// The longest uptime accepted: 100 years. No device has run that long.
+    pub const MAX: Duration = Duration::from_secs(100 * 365 * 86_400);
+
+    /// An uptime of `d`, which must be at most [`Uptime::MAX`].
+    pub fn new(d: Duration) -> Result<Self, ValueError> {
+        if d > Self::MAX {
+            return Err(ValueError::Invalid {
+                what: "uptime",
+                reason: "more than 100 years",
+                text: format!("{} s", d.as_secs()),
+            });
+        }
+        Ok(Uptime(d))
+    }
+
+    /// The uptime as a duration, at most [`Uptime::MAX`].
+    pub fn get(self) -> Duration {
+        self.0
+    }
+}
 
 impl FromStr for Uptime {
     type Err = ValueError;
@@ -663,7 +689,7 @@ impl FromStr for Uptime {
                 .checked_add(n.checked_mul(mult).ok_or_else(bad)?)
                 .ok_or_else(bad)?;
         }
-        Ok(Uptime(Duration::from_secs(total)))
+        Uptime::new(Duration::from_secs(total))
     }
 }
 
@@ -799,6 +825,18 @@ mod tests {
         assert_eq!(u.0.as_secs(), 6 * 86400 + 17 * 3600 + 50 * 60 + 6);
         assert!("6d 17h 50m".parse::<Uptime>().is_err());
         assert!("6d 17h 50m 6x".parse::<Uptime>().is_err());
+        assert_eq!(u.get().as_secs(), 6 * 86_400 + 17 * 3600 + 50 * 60 + 6);
+        // The audit's input: an uptime that fits in u64 seconds and overflows the first
+        // `Duration` sum it meets.
+        let hostile = format!("{}d 0h 0m 0s", u64::MAX / 86_400);
+        assert!(hostile.parse::<Uptime>().is_err());
+        assert!("0d 0h 0m 18446744073709551615s".parse::<Uptime>().is_err());
+        assert!("36501d 0h 0m 0s".parse::<Uptime>().is_err());
+        assert!("36500d 0h 0m 1s".parse::<Uptime>().is_err());
+        let max: Uptime = "36500d 0h 0m 0s".parse().unwrap();
+        assert_eq!(max.get(), Uptime::MAX);
+        assert!(Uptime::new(Uptime::MAX + Duration::from_nanos(1)).is_err());
+        assert!(Uptime::new(Duration::MAX).is_err());
         assert_eq!(parse_decimal("8.4", 1_000_000), Some(8_400_000));
         assert_eq!(parse_decimal("12", 1_000_000), Some(12_000_000));
         assert_eq!(parse_decimal("-", 1), None);

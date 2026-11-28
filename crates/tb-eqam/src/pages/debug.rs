@@ -230,7 +230,7 @@ mod tests {
     fn golden_saved_debug_page() {
         let p = DebugPage::parse(fixtures::DEBUG).unwrap();
         assert_eq!(p.system_time, "Wed Nov 25 01:14:14 2026");
-        assert_eq!(p.uptime.0.as_secs(), 6 * 86400 + 18 * 3600 + 24 * 60);
+        assert_eq!(p.uptime.get().as_secs(), 6 * 86400 + 18 * 3600 + 24 * 60);
         assert_eq!(p.temperature, Some(TemperatureF { tenths: 800 }));
         assert_eq!(p.software_version(), Some("1.1.13.0"));
         assert_eq!(p.value("", "FPGA2A Version"), Some("81030000"));

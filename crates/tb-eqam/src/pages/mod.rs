@@ -299,7 +299,10 @@ mod tests {
         let h = PageHeader::parse(&Document::parse(fixtures::STATUS).unwrap(), "status").unwrap();
         assert_eq!(h.esn, "2013090274");
         assert_eq!(h.temperature, Some(TemperatureF { tenths: 808 }));
-        assert_eq!(h.uptime.0.as_secs(), 6 * 86400 + 17 * 3600 + 50 * 60 + 6);
+        assert_eq!(
+            h.uptime.get().as_secs(),
+            6 * 86400 + 17 * 3600 + 50 * 60 + 6
+        );
         assert_eq!(h.headend_name, "Ball Holdings");
         assert_eq!(h.mode, TsMode::Mpts);
         assert_eq!(h.location, "");

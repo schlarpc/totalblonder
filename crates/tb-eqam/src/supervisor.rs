@@ -2,6 +2,10 @@
 //! state. It decides what to read and when, detects drift, applies it in `apply` mode within
 //! the write limits, raises alarms, and keeps the device metrics (SPEC §11.3). Its outputs are
 //! [`Action`]s; it does no I/O.
+//!
+//! Times are `Duration`s since the adapter's start. Every sum of two of them here saturates:
+//! an uptime from the device is bounded by its type ([`Uptime`]), but intervals come from the
+//! configuration and `now` from the caller, and no value of either may panic the thread.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
@@ -17,7 +21,7 @@ use crate::pages::streaminfo::{DetectedProgram, StreamInfoPage, normalized};
 use crate::plan::DesiredState;
 use crate::request::ReadPage;
 use crate::session::SessionEvent;
-use crate::types::{RfModule, Slot, TsMode};
+use crate::types::{RfModule, Slot, TsMode, Uptime};
 use crate::write::{
     Mismatch, WriteError, WriteKind, WriteOutcome, WriteReport, module_mismatches,
     rf_status_mismatches, stream_mismatches,
@@ -345,7 +349,7 @@ pub struct Supervisor {
     outstanding: BTreeSet<ReadPage>,
     paused_until: Option<Duration>,
     /// Last uptime reading and when it was taken.
-    uptime: Option<(Duration, Duration)>,
+    uptime: Option<(Uptime, Duration)>,
     mode_seen: Option<TsMode>,
     stream_drift: Vec<Mismatch>,
     rf_status_drift: Vec<Mismatch>,
@@ -545,7 +549,7 @@ impl Supervisor {
         let Some((uptime, at)) = self.uptime else {
             return;
         };
-        let up_now = uptime + now.saturating_sub(at);
+        let up_now = uptime.get().saturating_add(now.saturating_sub(at));
         let since = match self.table_reset_at {
             Some(r) => up_now.min(now.saturating_sub(r)),
             None => up_now,
@@ -629,11 +633,11 @@ impl Supervisor {
             let until = if !day_ok {
                 self.reconciles
                     .front()
-                    .map_or(now, |t| *t + Duration::from_secs(86_400))
+                    .map_or(now, |t| t.saturating_add(Duration::from_secs(86_400)))
             } else {
                 self.reconciles
                     .back()
-                    .map_or(now, |t| *t + self.config.min_reconcile_gap)
+                    .map_or(now, |t| t.saturating_add(self.config.min_reconcile_gap))
             };
             if !self.rate_limited_noted {
                 self.rate_limited_noted = true;
@@ -668,11 +672,12 @@ impl Supervisor {
         *c = if has_drift { c.saturating_add(1) } else { 0 };
     }
 
-    fn observe_uptime(&mut self, now: Duration, observed: Duration, out: &mut Vec<Action>) {
+    fn observe_uptime(&mut self, now: Duration, uptime: Uptime, out: &mut Vec<Action>) {
+        let observed = uptime.get();
         self.metrics.uptime_seconds = Some(observed.as_secs());
         if let Some((up, at)) = self.uptime {
-            let expected = up + now.saturating_sub(at);
-            if observed + self.config.reboot_tolerance < expected {
+            let expected = up.get().saturating_add(now.saturating_sub(at));
+            if observed.saturating_add(self.config.reboot_tolerance) < expected {
                 out.push(Action::Alarm(Alarm::Rebooted { expected, observed }));
                 // The event log lives in RAM; after a boot every line is new.
                 self.seen_log.clear();
@@ -681,7 +686,7 @@ impl Supervisor {
                 self.compare_now(now);
             }
         }
-        self.uptime = Some((observed, now));
+        self.uptime = Some((uptime, now));
     }
 
     /// Feed a client event.
@@ -696,7 +701,7 @@ impl Supervisor {
                     _ => self.config.slow_interval,
                 };
                 if pages_for(&self.config).contains(&page) {
-                    self.due.insert(page, now + retry);
+                    self.due.insert(page, now.saturating_add(retry));
                 }
                 if page == ReadPage::Status {
                     let transient_parse = matches!(
@@ -743,12 +748,12 @@ impl Supervisor {
         };
         // A reboot detected below may pull this forward again.
         if pages_for(&self.config).contains(&page) {
-            self.due.insert(page, now + interval);
+            self.due.insert(page, now.saturating_add(interval));
         }
         match o {
             Observation::Status(p) => self.on_status(now, &p, out),
             Observation::QamConfig(p) => {
-                self.observe_uptime(now, p.header.uptime.0, out);
+                self.observe_uptime(now, p.header.uptime, out);
                 let m = p.module;
                 self.rf_module_drift[m.index()] = module_mismatches(&self.desired.rf, &p);
                 let any = !self.rf_drift().is_empty();
@@ -762,7 +767,7 @@ impl Supervisor {
                 }
             }
             Observation::Debug(p) => {
-                self.observe_uptime(now, p.uptime.0, out);
+                self.observe_uptime(now, p.uptime, out);
                 self.on_debug(&p);
             }
             Observation::EventLog(p) => {
@@ -800,7 +805,7 @@ impl Supervisor {
         self.status_failures = 0;
         self.metrics.reachable = true;
         out.extend(self.clear(AlarmKey::Unreachable));
-        self.observe_uptime(now, p.header.uptime.0, out);
+        self.observe_uptime(now, p.header.uptime, out);
         self.metrics.temperature_tenths_f = p.header.temperature.map(|t| t.tenths);
         self.mode_seen = Some(p.header.mode);
         if p.header.mode == TsMode::Mpts {
@@ -930,13 +935,15 @@ impl Supervisor {
         let fixed = self.writing.remove(&kind).unwrap_or_default();
         out.push(Action::WriteLogged(report.clone()));
         if report.posts > 0 {
-            *self.metrics.writes_total.entry(kind).or_insert(0) += 1;
+            let n = self.metrics.writes_total.entry(kind).or_insert(0);
+            *n = n.saturating_add(1);
         }
         // Drift must be seen afresh before anything is written again.
         self.confirmations.insert(kind, 0);
         match &report.outcome {
             WriteOutcome::Verified | WriteOutcome::AlreadyInPlace => {
-                *self.applies.entry((kind, fixed)).or_insert(0) += 1;
+                let n = self.applies.entry((kind, fixed)).or_insert(0);
+                *n = n.saturating_add(1);
                 self.due.insert(ReadPage::Status, now);
                 if kind == WriteKind::RfPlan {
                     // The write read all four pages back; stale per-module drift must not
@@ -973,4 +980,57 @@ fn transient(e: &WriteError) -> bool {
             | WriteError::Parse(ParseError::ModulatorError)
             | WriteError::ModuleCommunication(_)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn supervisor(config: SupervisorConfig) -> Supervisor {
+        let desired = DesiredState {
+            rf: crate::plan::testing::live_plan(),
+            streams: crate::plan::StreamTable::empty(),
+            programs: Default::default(),
+        };
+        Supervisor::new(config, desired, Duration::ZERO)
+    }
+
+    /// The audit's panic was "overflow when adding durations" in the uptime sums, which ends
+    /// the device thread. No uptime the type allows, no configured interval and no `now` can
+    /// overflow a sum now.
+    #[test]
+    fn no_time_overflows_a_sum() {
+        let extreme = SupervisorConfig {
+            status_interval: Duration::MAX,
+            slow_interval: Duration::MAX,
+            min_reconcile_gap: Duration::MAX,
+            reboot_tolerance: Duration::MAX,
+            defect_d_limit: Some(Duration::MAX),
+            ..SupervisorConfig::default()
+        };
+        let longest = Uptime::new(Uptime::MAX).unwrap();
+        let short = Uptime::new(Duration::from_secs(1)).unwrap();
+        for config in [SupervisorConfig::default(), extreme] {
+            for now in [Duration::ZERO, Duration::from_secs(600), Duration::MAX] {
+                let mut s = supervisor(config.clone());
+                let mut out = Vec::new();
+                s.observe_uptime(Duration::ZERO, longest, &mut out);
+                s.observe_uptime(now, longest, &mut out);
+                s.tick(now);
+                s.observe_uptime(now, short, &mut out);
+                s.tick(now);
+                s.tick(Duration::MAX);
+                for page in pages_for(&config) {
+                    s.on_event(
+                        now,
+                        ClientEvent::ReadFailed {
+                            page,
+                            error: ReadError::Parse(ParseError::ModulatorError),
+                        },
+                    );
+                }
+                s.tick(Duration::MAX);
+            }
+        }
+    }
 }

@@ -40,7 +40,10 @@ impl Pacer {
         if self.in_flight {
             None
         } else {
-            Some(self.last_done.map_or(Duration::ZERO, |t| t + self.min_gap))
+            Some(
+                self.last_done
+                    .map_or(Duration::ZERO, |t| t.saturating_add(self.min_gap)),
+            )
         }
     }
 
@@ -188,7 +191,9 @@ impl Session {
     /// been idle for longer than the device keeps it.
     pub fn need(&mut self, now: Duration) -> Result<SessionNeed, Refusal> {
         if let State::Active { last_activity, .. } = self.state
-            && now.saturating_sub(last_activity) + self.config.idle_margin
+            && now
+                .saturating_sub(last_activity)
+                .saturating_add(self.config.idle_margin)
                 >= self.config.idle_timeout
         {
             // The device has dropped it (or is about to): start over without a wasted request.
@@ -216,7 +221,7 @@ impl Session {
             .backoff_initial
             .saturating_mul(1u32 << exp)
             .min(self.config.backoff_max);
-        now + d
+        now.saturating_add(d)
     }
 
     /// Feed the response to the login request that [`Session::need`] handed out. Returns the
@@ -261,7 +266,7 @@ impl Session {
                 if admin_present && self.lost_live_session {
                     // Someone took the session over: let them work.
                     self.lost_live_session = false;
-                    let until = now + self.config.yield_to_other_admin;
+                    let until = now.saturating_add(self.config.yield_to_other_admin);
                     self.state = State::Idle { not_before: until };
                     events.push(SessionEvent::YieldingToOtherAdmin { until });
                     return (None, events);
@@ -296,7 +301,7 @@ impl Session {
             (State::AwaitLoginPost { .. }, PageClass::LoginForm { failed: true, .. }) => {
                 self.failures = self.failures.saturating_add(1);
                 self.state = State::Idle {
-                    not_before: now + self.config.rejected_delay,
+                    not_before: now.saturating_add(self.config.rejected_delay),
                 };
                 events.push(SessionEvent::LoginRejected);
                 (None, events)
