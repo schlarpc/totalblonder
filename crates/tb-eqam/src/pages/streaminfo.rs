@@ -85,7 +85,7 @@ fn pid(s: &str) -> Result<u16, ParseError> {
 impl StreamInfoPage {
     /// Parse the page body.
     pub fn parse(body: &[u8]) -> Result<Self, ParseError> {
-        let doc = Document::parse(body);
+        let doc = Document::parse(body)?;
         expect_page(&doc, "Stream Information")?;
         if !doc.text().contains("Streams Detected") {
             return Err(ParseError::structure(
@@ -96,7 +96,7 @@ impl StreamInfoPage {
         let mut streams: Vec<DetectedStream> = Vec::new();
         for td in doc.find_all("td") {
             // Leaf cells only: a cell holding a nested table repeats its descendants' text.
-            if !td.find_all("td").is_empty() {
+            if td.has_descendant("td") {
                 continue;
             }
             let t = td.text();

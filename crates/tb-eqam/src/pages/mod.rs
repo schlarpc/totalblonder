@@ -12,7 +12,7 @@ pub mod status;
 pub mod statusedit;
 pub mod streaminfo;
 
-use crate::html::{Document, collapse_ws};
+use crate::html::{Document, HtmlError, collapse_ws};
 use crate::types::{SessionId, TemperatureF, TsMode, Uptime, ValueError, parse_tenths};
 
 /// A page that could not be read as what was asked for.
@@ -40,6 +40,10 @@ pub enum ParseError {
         /// What was missing or odd.
         what: String,
     },
+    /// The body is not a page this crate reads: nested too deep or too large
+    /// ([`HtmlError`]). The device's own pages are far inside the limits.
+    #[error("the page cannot be read: {0}")]
+    Unreadable(#[from] HtmlError),
     /// The account may not read this page (a Guest asking for `admin.cgi`).
     #[error("the account may not read this page")]
     Unauthorized,
@@ -187,7 +191,7 @@ impl PageHeader {
         let cells: Vec<String> = doc
             .find_all("td")
             .into_iter()
-            .filter(|td| td.find_all("td").is_empty())
+            .filter(|td| !td.has_descendant("td"))
             .map(|td| td.text())
             .collect();
         let field = |label: &str| {
@@ -257,7 +261,7 @@ mod tests {
 
     #[test]
     fn classifies_saved_pages() {
-        let login = Document::parse(fixtures::LOGIN);
+        let login = Document::parse(fixtures::LOGIN).unwrap();
         match classify(&login) {
             PageClass::LoginForm {
                 session,
@@ -271,43 +275,44 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(
-            classify(&Document::parse(fixtures::LOGIN_POST)),
+            classify(&Document::parse(fixtures::LOGIN_POST).unwrap()),
             PageClass::Welcome {
                 session: Some(SessionId::parse("123456789").unwrap())
             }
         );
         assert_eq!(
-            classify(&Document::parse(fixtures::LOGGED_OUT)),
+            classify(&Document::parse(fixtures::LOGGED_OUT).unwrap()),
             PageClass::LoggedOut
         );
         assert_eq!(
-            classify(&Document::parse(fixtures::MODULATOR_ERROR)),
+            classify(&Document::parse(fixtures::MODULATOR_ERROR).unwrap()),
             PageClass::ModulatorError
         );
         assert_eq!(
-            classify(&Document::parse(fixtures::STATUS)),
+            classify(&Document::parse(fixtures::STATUS).unwrap()),
             PageClass::Titled(String::from("Status - Ball Holdings"))
         );
     }
 
     #[test]
     fn header_of_saved_status_page() {
-        let h = PageHeader::parse(&Document::parse(fixtures::STATUS), "status").unwrap();
+        let h = PageHeader::parse(&Document::parse(fixtures::STATUS).unwrap(), "status").unwrap();
         assert_eq!(h.esn, "2013090274");
         assert_eq!(h.temperature, Some(TemperatureF { tenths: 808 }));
         assert_eq!(h.uptime.0.as_secs(), 6 * 86400 + 17 * 3600 + 50 * 60 + 6);
         assert_eq!(h.headend_name, "Ball Holdings");
         assert_eq!(h.mode, TsMode::Mpts);
         assert_eq!(h.location, "");
-        let h2 = PageHeader::parse(&Document::parse(fixtures::STATUS_BOX2), "status").unwrap();
+        let h2 =
+            PageHeader::parse(&Document::parse(fixtures::STATUS_BOX2).unwrap(), "status").unwrap();
         assert_eq!(h2.temperature, Some(TemperatureF { tenths: 812 }));
     }
 
     #[test]
     fn logged_out_is_an_error_not_an_empty_page() {
-        let d = Document::parse(fixtures::LOGGED_OUT);
+        let d = Document::parse(fixtures::LOGGED_OUT).unwrap();
         assert_eq!(expect_page(&d, "Status"), Err(ParseError::LoggedOut));
-        let d = Document::parse(fixtures::STATUS_EDIT);
+        let d = Document::parse(fixtures::STATUS_EDIT).unwrap();
         assert!(matches!(
             expect_page(&d, "Status"),
             Err(ParseError::WrongPage { .. })

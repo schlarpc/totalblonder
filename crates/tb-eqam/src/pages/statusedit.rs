@@ -124,7 +124,7 @@ pub(crate) fn check_field_set(
 impl StatusEditPage {
     /// Parse the page body.
     pub fn parse(body: &[u8]) -> Result<Self, ParseError> {
-        let doc = Document::parse(body);
+        let doc = Document::parse(body)?;
         expect_page(&doc, "Status Edit")?;
         let form = doc
             .forms()

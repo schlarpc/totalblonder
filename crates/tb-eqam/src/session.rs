@@ -238,7 +238,16 @@ impl Session {
                 return (None, events);
             }
         };
-        let doc = crate::html::Document::parse(&resp.body);
+        let doc = match crate::html::Document::parse(&resp.body) {
+            Ok(d) => d,
+            Err(e) => {
+                self.state = State::Idle {
+                    not_before: self.backoff(now),
+                };
+                events.push(SessionEvent::LoginUnexpected(e.to_string()));
+                return (None, events);
+            }
+        };
         let class = classify(&doc);
         match (state, class) {
             (

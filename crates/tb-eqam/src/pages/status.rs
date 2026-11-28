@@ -106,7 +106,7 @@ pub struct StatusPage {
 impl StatusPage {
     /// Parse the page body.
     pub fn parse(body: &[u8]) -> Result<Self, ParseError> {
-        let doc = Document::parse(body);
+        let doc = Document::parse(body)?;
         expect_page(&doc, "Status")?;
         let header = PageHeader::parse(&doc, PAGE)?;
         let output_level = doc.find_all("td").into_iter().find_map(|td| {
@@ -187,7 +187,7 @@ impl StatusPage {
         // Second source line: the row right after each carrier row has one cell.
         let trs = doc.find_all("tr");
         for (k, tr) in trs.iter().enumerate() {
-            let cells = row_cells(tr);
+            let cells = row_cells(*tr);
             if cells.len() < 8 || cells[0].attr("rowspan") != Some("2") {
                 continue;
             }
@@ -197,7 +197,7 @@ impl StatusPage {
             if let (Some(next), Some(row)) =
                 (trs.get(k + 1), rows.iter_mut().find(|r| r.slot.get() == n))
             {
-                let nc = row_cells(next);
+                let nc = row_cells(*next);
                 if nc.len() == 1 {
                     let t = nc[0].text();
                     row.sources[1] = if t == "-" || t.is_empty() {

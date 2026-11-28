@@ -78,7 +78,7 @@ pub struct EventLogPage {
 impl EventLogPage {
     /// Parse the page body.
     pub fn parse(body: &[u8]) -> Result<Self, ParseError> {
-        let doc = Document::parse(body);
+        let doc = Document::parse(body)?;
         expect_page(&doc, "Event Log")?;
         let mut destination = String::new();
         let mut port = String::new();
@@ -98,7 +98,7 @@ impl EventLogPage {
             }
             if cells.len() != 1
                 || cells[0].attr("colspan") != Some("2")
-                || !cells[0].find_all("hr").is_empty()
+                || cells[0].has_descendant("hr")
             {
                 continue;
             }

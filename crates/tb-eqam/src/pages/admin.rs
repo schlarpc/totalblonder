@@ -35,7 +35,7 @@ pub struct AdminPage {
 impl AdminPage {
     /// Parse the page body.
     pub fn parse(body: &[u8]) -> Result<Self, ParseError> {
-        let doc = Document::parse(body);
+        let doc = Document::parse(body)?;
         if matches!(classify(&doc), PageClass::Titled(t) if t == "Unauthorized Access") {
             return Err(ParseError::Unauthorized);
         }

@@ -374,7 +374,10 @@ impl Client {
         };
         let mut events = std::mem::take(&mut self.deferred);
         let logged_out = match &result {
-            Ok(r) => r.status == 200 && classify(&Document::parse(&r.body)) == PageClass::LoggedOut,
+            Ok(r) => {
+                r.status == 200
+                    && Document::parse(&r.body).is_ok_and(|d| classify(&d) == PageClass::LoggedOut)
+            }
             Err(_) => false,
         };
         match flight {

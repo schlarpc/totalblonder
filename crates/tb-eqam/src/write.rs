@@ -375,7 +375,11 @@ impl StreamTableWrite {
                 }
             }
             TablePhase::Post => {
-                let doc = crate::html::Document::parse(body);
+                // A response that cannot be read leaves the write unverified: stop.
+                let doc = match crate::html::Document::parse(body) {
+                    Ok(d) => d,
+                    Err(e) => return self.stop(WriteError::Parse(e.into())),
+                };
                 let class = crate::pages::classify(&doc);
                 self.report.post_responses.push(format!("{class:?}"));
                 match class {
@@ -769,7 +773,11 @@ impl RfPlanWrite {
                 }
             }
             PlanPhase::PostModule(m) => {
-                let doc = crate::html::Document::parse(body);
+                // A response that cannot be read leaves the write unverified: stop.
+                let doc = match crate::html::Document::parse(body) {
+                    Ok(d) => d,
+                    Err(e) => return self.stop(WriteError::Parse(e.into())),
+                };
                 let class = crate::pages::classify(&doc);
                 self.report
                     .post_responses

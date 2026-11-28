@@ -83,7 +83,7 @@ pub struct DebugPage {
 impl DebugPage {
     /// Parse the page body.
     pub fn parse(body: &[u8]) -> Result<Self, ParseError> {
-        let doc = Document::parse(body);
+        let doc = Document::parse(body)?;
         expect_page(&doc, "Debug")?;
         let mut system_time = None;
         let mut uptime = None;
@@ -108,14 +108,14 @@ impl DebugPage {
         let mut section = String::new();
         let mut temperature = None;
         for td in doc.find_all("td") {
-            if !td.find_all("td").is_empty() {
+            if td.has_descendant("td") {
                 continue;
             }
             let t = td.text();
             if t.is_empty() {
                 continue;
             }
-            if !td.find_all("b").is_empty() && !t.contains(": ") {
+            if td.has_descendant("b") && !t.contains(": ") {
                 section = t;
                 continue;
             }

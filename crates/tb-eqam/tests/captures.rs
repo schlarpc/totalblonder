@@ -59,14 +59,14 @@ fn captures() {
             }
             None if stem.starts_with("logged_out") => {
                 assert_eq!(
-                    classify(&Document::parse(&body)),
+                    classify(&Document::parse(&body).unwrap()),
                     PageClass::LoggedOut,
                     "{name}"
                 );
                 eprintln!("{name}: Logged Out page recognized");
             }
             None if stem.starts_with("login") => {
-                eprintln!("{name}: {:?}", classify(&Document::parse(&body)));
+                eprintln!("{name}: {:?}", classify(&Document::parse(&body).unwrap()));
             }
             None => {
                 eprintln!("{name}: skipped (unknown prefix)");

@@ -8,31 +8,126 @@
 //! It is not an HTML5 parser and does not try to be one; a general parser (`html5ever`) would
 //! bring a large dependency tree for pages whose whole grammar is visible in the CGI binaries'
 //! format strings.
+//!
+//! # A hostile page cannot exhaust the stack or the processor
+//!
+//! The modulator is not trusted: whatever it sends must not crash or stall the server. The
+//! tree is therefore built so that the dangerous shapes do not exist:
+//!
+//! * The tree is one flat vector of nodes in document order. Each node records where its
+//!   subtree ends. The descendants of an element are a contiguous range of the vector, so
+//!   every traversal is a loop over a slice, and dropping a [`Document`] drops a vector.
+//!   Nothing in this module recurses.
+//! * The builder is the only constructor of a [`Document`], and it refuses a page nested
+//!   deeper than [`MAX_DEPTH`] or holding more than [`MAX_NODES`] nodes ([`HtmlError`]). The
+//!   builder scans its stack of open elements once per tag, so the depth limit also bounds the
+//!   work per tag.
+//!
+//! One traversal costs at most the size of the subtree, and an element is in the subtree of
+//! at most [`MAX_DEPTH`] ancestors. A page parser that walks the subtree of every cell
+//! therefore does at most `MAX_DEPTH * MAX_NODES` node visits, whatever the page says.
 
-/// One element or text node.
+/// The deepest nesting of elements a page may have. The saved pages nest 22 deep at most.
+pub const MAX_DEPTH: usize = 128;
+
+/// The most nodes (elements and runs of text) a page may have. The largest saved page has
+/// about 3,100.
+pub const MAX_NODES: usize = 32_768;
+
+/// A page the reader refuses to build a tree for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum HtmlError {
+    /// Elements nest deeper than [`MAX_DEPTH`].
+    #[error("the page nests elements deeper than {}", MAX_DEPTH)]
+    TooDeep,
+    /// The page has more than [`MAX_NODES`] nodes.
+    #[error("the page has more than {} nodes", MAX_NODES)]
+    TooManyNodes,
+}
+
+/// What a node is.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Node {
-    /// An element with its lower-cased name, attributes and children.
-    Element(Element),
+enum Kind {
+    /// An element: lower-cased name, and attributes in source order (names lower-cased; a
+    /// bare attribute has `None`).
+    Element {
+        name: String,
+        attrs: Vec<(String, Option<String>)>,
+    },
     /// Text with entities decoded (whitespace kept as it was).
     Text(String),
 }
 
-/// An element.
+/// One node of the flat tree. Nodes are stored in document order (an element before its
+/// children), so the subtree of the node at index `i` is the range `i + 1..end`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Element {
-    /// Lower-cased tag name.
-    pub name: String,
-    /// Attributes in source order; names lower-cased; a bare attribute has `None`.
-    pub attrs: Vec<(String, Option<String>)>,
-    /// Children in source order.
-    pub children: Vec<Node>,
+struct Node {
+    kind: Kind,
+    /// One past the index of the last descendant.
+    end: usize,
 }
 
-impl Element {
+/// An element of a [`Document`]: a cheap handle that borrows the document.
+#[derive(Clone, Copy)]
+pub struct Element<'a> {
+    nodes: &'a [Node],
+    index: usize,
+}
+
+impl std::fmt::Debug for Element<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (name, attrs) = self.parts();
+        f.debug_struct("Element")
+            .field("name", &name)
+            .field("attrs", &attrs)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Elements whose start separates words in [`Element::text`].
+fn breaks_before(name: &str) -> bool {
+    matches!(name, "br" | "td" | "th" | "tr" | "p" | "option")
+}
+
+/// Elements whose end separates words in [`Element::text`].
+fn breaks_after(name: &str) -> bool {
+    matches!(name, "td" | "th" | "tr" | "p" | "option")
+}
+
+impl<'a> Element<'a> {
+    fn parts(&self) -> (&'a str, &'a [(String, Option<String>)]) {
+        match self.nodes.get(self.index).map(|n| &n.kind) {
+            Some(Kind::Element { name, attrs }) => (name, attrs),
+            // A handle is only made for an element node.
+            _ => ("", &[]),
+        }
+    }
+
+    /// The indexes of this element's descendants: a contiguous range, in document order.
+    fn subtree(&self) -> std::ops::Range<usize> {
+        let end = self.nodes.get(self.index).map_or(self.index, |n| n.end);
+        (self.index + 1).min(end)..end
+    }
+
+    fn element_at(&self, index: usize) -> Option<Element<'a>> {
+        match self.nodes.get(index)?.kind {
+            Kind::Element { .. } => Some(Element {
+                nodes: self.nodes,
+                index,
+            }),
+            Kind::Text(_) => None,
+        }
+    }
+
+    /// The lower-cased tag name (empty for the synthetic root).
+    pub fn name(&self) -> &'a str {
+        self.parts().0
+    }
+
     /// The value of attribute `name` (lower-case). A bare attribute gives `Some("")`.
-    pub fn attr(&self, name: &str) -> Option<&str> {
-        self.attrs
+    pub fn attr(&self, name: &str) -> Option<&'a str> {
+        self.parts()
+            .1
             .iter()
             .find(|(n, _)| n == name)
             .map(|(_, v)| v.as_deref().unwrap_or(""))
@@ -40,67 +135,74 @@ impl Element {
 
     /// Whether attribute `name` is present at all.
     pub fn has_attr(&self, name: &str) -> bool {
-        self.attrs.iter().any(|(n, _)| n == name)
+        self.parts().1.iter().any(|(n, _)| n == name)
     }
 
     /// All text below this element, whitespace runs collapsed to one space and trimmed.
     pub fn text(&self) -> String {
         let mut raw = String::new();
-        collect_text(&self.children, &mut raw);
+        // Where the open word-separating elements end. At most `MAX_DEPTH` entries.
+        let mut open: Vec<usize> = Vec::new();
+        for i in self.subtree() {
+            while open.last().is_some_and(|&end| end <= i) {
+                open.pop();
+                raw.push(' ');
+            }
+            let Some(node) = self.nodes.get(i) else { break };
+            match &node.kind {
+                Kind::Text(t) => raw.push_str(t),
+                Kind::Element { name, .. } => {
+                    // A line break or cell boundary separates words.
+                    if breaks_before(name) {
+                        raw.push(' ');
+                    }
+                    if breaks_after(name) {
+                        open.push(node.end);
+                    }
+                }
+            }
+        }
+        // The elements still open end here; text is trimmed, so their spaces add nothing.
         collapse_ws(&raw)
     }
 
     /// Every descendant element (depth first, document order), not including `self`.
-    pub fn descendants(&self) -> Vec<&Element> {
-        let mut out = Vec::new();
-        walk(&self.children, &mut out);
-        out
+    pub fn descendants(&self) -> impl Iterator<Item = Element<'a>> + use<'a> {
+        let this = *self;
+        self.subtree().filter_map(move |i| this.element_at(i))
     }
 
     /// Descendant elements named `name`, in document order.
-    pub fn find_all(&self, name: &str) -> Vec<&Element> {
-        self.descendants()
-            .into_iter()
-            .filter(|e| e.name == name)
-            .collect()
+    pub fn find_all(&self, name: &str) -> Vec<Element<'a>> {
+        self.descendants().filter(|e| e.name() == name).collect()
+    }
+
+    /// Whether any descendant element is named `name`.
+    pub fn has_descendant(&self, name: &str) -> bool {
+        self.descendants().any(|e| e.name() == name)
+    }
+
+    /// Direct element children, in document order.
+    pub fn children(&self) -> impl Iterator<Item = Element<'a>> + use<'a> {
+        let this = *self;
+        let range = self.subtree();
+        let mut next = range.start;
+        std::iter::from_fn(move || {
+            while next < range.end {
+                let i = next;
+                // A node's subtree ends after the node, so this always advances.
+                next = this.nodes.get(i).map_or(range.end, |n| n.end.max(i + 1));
+                if let Some(e) = this.element_at(i) {
+                    return Some(e);
+                }
+            }
+            None
+        })
     }
 
     /// Direct element children named `name`.
-    pub fn children_named(&self, name: &str) -> Vec<&Element> {
-        self.children
-            .iter()
-            .filter_map(|n| match n {
-                Node::Element(e) if e.name == name => Some(e),
-                _ => None,
-            })
-            .collect()
-    }
-}
-
-fn walk<'a>(nodes: &'a [Node], out: &mut Vec<&'a Element>) {
-    for n in nodes {
-        if let Node::Element(e) = n {
-            out.push(e);
-            walk(&e.children, out);
-        }
-    }
-}
-
-fn collect_text(nodes: &[Node], out: &mut String) {
-    for n in nodes {
-        match n {
-            Node::Text(t) => out.push_str(t),
-            Node::Element(e) => {
-                // A line break or cell boundary separates words.
-                if matches!(e.name.as_str(), "br" | "td" | "th" | "tr" | "p" | "option") {
-                    out.push(' ');
-                }
-                collect_text(&e.children, out);
-                if matches!(e.name.as_str(), "td" | "th" | "tr" | "p" | "option") {
-                    out.push(' ');
-                }
-            }
-        }
+    pub fn children_named(&self, name: &str) -> Vec<Element<'a>> {
+        self.children().filter(|e| e.name() == name).collect()
     }
 }
 
@@ -115,43 +217,50 @@ pub fn decode_latin1(bytes: &[u8]) -> String {
 }
 
 /// A parsed page: a synthetic root element holding the top-level nodes.
+///
+/// The only way to make one is to parse a page, and the parser enforces [`MAX_DEPTH`] and
+/// [`MAX_NODES`]: every `Document` is within them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Document {
-    root: Element,
+    /// The tree in document order; the first node is the synthetic root.
+    nodes: Vec<Node>,
 }
 
 impl Document {
     /// Parse Latin-1 bytes.
-    pub fn parse(bytes: &[u8]) -> Self {
+    pub fn parse(bytes: &[u8]) -> Result<Self, HtmlError> {
         Self::parse_str(&decode_latin1(bytes))
     }
 
     /// Parse already-decoded text.
-    pub fn parse_str(src: &str) -> Self {
-        let tokens = tokenize(src);
-        Document {
-            root: build(tokens),
-        }
+    pub fn parse_str(src: &str) -> Result<Self, HtmlError> {
+        build(tokenize(src))
     }
 
     /// The synthetic root.
-    pub fn root(&self) -> &Element {
-        &self.root
+    pub fn root(&self) -> Element<'_> {
+        Element {
+            nodes: &self.nodes,
+            index: 0,
+        }
     }
 
     /// The text of the first `<title>`, collapsed.
     pub fn title(&self) -> Option<String> {
-        self.root.find_all("title").first().map(|t| t.text())
+        self.root()
+            .descendants()
+            .find(|e| e.name() == "title")
+            .map(|t| t.text())
     }
 
     /// All elements named `name`.
-    pub fn find_all(&self, name: &str) -> Vec<&Element> {
-        self.root.find_all(name)
+    pub fn find_all(&self, name: &str) -> Vec<Element<'_>> {
+        self.root().find_all(name)
     }
 
     /// The whole document's text, collapsed.
     pub fn text(&self) -> String {
-        self.root.text()
+        self.root().text()
     }
 }
 
@@ -378,108 +487,145 @@ pub fn decode_entities(s: &str) -> String {
     out
 }
 
-/// Build the tree. Rules: void elements never have children; a start `td`/`th` closes an
-/// open `td`/`th` of the same row; a start `tr` closes an open cell and row of the same table;
-/// a start `option` closes an open `option`; an end tag closes up to the nearest open element
-/// of that name, or is ignored when there is none.
-fn build(tokens: Vec<Token>) -> Element {
-    let mut stack: Vec<Element> = vec![Element {
-        name: String::new(),
-        attrs: vec![],
-        children: vec![],
-    }];
-    fn close_top(stack: &mut Vec<Element>) {
-        if stack.len() > 1
-            && let Some(e) = stack.pop()
-            && let Some(parent) = stack.last_mut()
-        {
-            parent.children.push(Node::Element(e));
+/// The tree under construction: the nodes so far and the stack of open elements.
+struct Builder {
+    nodes: Vec<Node>,
+    /// Indexes of the open elements, the synthetic root first. Never empty, and never longer
+    /// than `MAX_DEPTH + 1`.
+    open: Vec<usize>,
+}
+
+impl Builder {
+    fn new() -> Self {
+        Builder {
+            nodes: vec![Node {
+                kind: Kind::Element {
+                    name: String::new(),
+                    attrs: vec![],
+                },
+                end: 1,
+            }],
+            open: vec![0],
         }
     }
-    fn open_index(stack: &[Element], name: &str, stop_at: &[&str]) -> Option<usize> {
-        for (k, e) in stack.iter().enumerate().rev() {
-            if e.name == name {
+
+    /// Append a node with no descendants (yet). The root does not count toward the limit.
+    fn push(&mut self, kind: Kind) -> Result<usize, HtmlError> {
+        if self.nodes.len() > MAX_NODES {
+            return Err(HtmlError::TooManyNodes);
+        }
+        let index = self.nodes.len();
+        self.nodes.push(Node {
+            kind,
+            end: index + 1,
+        });
+        Ok(index)
+    }
+
+    /// Append an element and leave it open for children.
+    fn push_open(&mut self, kind: Kind) -> Result<(), HtmlError> {
+        // `open` holds the root too, so its length is the depth of the new element.
+        if self.open.len() > MAX_DEPTH {
+            return Err(HtmlError::TooDeep);
+        }
+        let index = self.push(kind)?;
+        self.open.push(index);
+        Ok(())
+    }
+
+    /// Close open elements until `depth` remain. The root stays open.
+    fn close_to(&mut self, depth: usize) {
+        let end = self.nodes.len();
+        while self.open.len() > depth.max(1) {
+            if let Some(node) = self.open.pop().and_then(|k| self.nodes.get_mut(k)) {
+                node.end = end;
+            }
+        }
+    }
+
+    fn open_name(&self, k: usize) -> &str {
+        match self.open.get(k).and_then(|&i| self.nodes.get(i)) {
+            Some(Node {
+                kind: Kind::Element { name, .. },
+                ..
+            }) => name,
+            _ => "",
+        }
+    }
+
+    /// The innermost open element named `name` (as an index into `open`), not looking past
+    /// an element named in `stop_at`. Scans at most `MAX_DEPTH + 1` entries.
+    fn open_index(&self, name: &str, stop_at: &[&str]) -> Option<usize> {
+        for k in (0..self.open.len()).rev() {
+            let open = self.open_name(k);
+            if open == name {
                 return Some(k);
             }
-            if stop_at.contains(&e.name.as_str()) {
+            if stop_at.contains(&open) {
                 return None;
             }
         }
         None
     }
+
+    fn finish(mut self) -> Document {
+        let end = self.nodes.len();
+        for k in self.open.drain(..) {
+            if let Some(node) = self.nodes.get_mut(k) {
+                node.end = end;
+            }
+        }
+        Document { nodes: self.nodes }
+    }
+}
+
+/// Build the tree. Rules: void elements never have children; a start `td`/`th` closes an
+/// open `td`/`th` of the same row; a start `tr` closes an open cell and row of the same table;
+/// a start `option` closes an open `option`; an end tag closes up to the nearest open element
+/// of that name, or is ignored when there is none.
+fn build(tokens: Vec<Token>) -> Result<Document, HtmlError> {
+    let mut b = Builder::new();
     for tok in tokens {
         match tok {
             Token::Text(t) => {
-                if let Some(top) = stack.last_mut() {
-                    top.children.push(Node::Text(t));
-                }
+                b.push(Kind::Text(t))?;
             }
             Token::Start {
                 name,
                 attrs,
                 self_closing,
             } => {
-                match name.as_str() {
-                    "td" | "th" => {
-                        let cell = open_index(&stack, "td", &["tr", "table"])
-                            .or_else(|| open_index(&stack, "th", &["tr", "table"]));
-                        if let Some(k) = cell {
-                            while stack.len() > k {
-                                close_top(&mut stack);
-                            }
-                        }
-                    }
-                    "tr" => {
-                        if let Some(k) = open_index(&stack, "tr", &["table"]) {
-                            while stack.len() > k {
-                                close_top(&mut stack);
-                            }
-                        }
-                    }
-                    "option" => {
-                        if let Some(k) = open_index(&stack, "option", &["select"]) {
-                            while stack.len() > k {
-                                close_top(&mut stack);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-                let el = Element {
-                    name: name.clone(),
-                    attrs,
-                    children: vec![],
+                let implied_end = match name.as_str() {
+                    "td" | "th" => b
+                        .open_index("td", &["tr", "table"])
+                        .or_else(|| b.open_index("th", &["tr", "table"])),
+                    "tr" => b.open_index("tr", &["table"]),
+                    "option" => b.open_index("option", &["select"]),
+                    _ => None,
                 };
-                if self_closing || VOID.contains(&name.as_str()) {
-                    if let Some(top) = stack.last_mut() {
-                        top.children.push(Node::Element(el));
-                    }
+                if let Some(k) = implied_end {
+                    b.close_to(k);
+                }
+                let childless = self_closing || VOID.contains(&name.as_str());
+                let kind = Kind::Element { name, attrs };
+                if childless {
+                    b.push(kind)?;
                 } else {
-                    stack.push(el);
+                    b.push_open(kind)?;
                 }
             }
             Token::End { name } => {
                 if VOID.contains(&name.as_str()) {
                     continue;
                 }
-                if let Some(k) = stack.iter().rposition(|e| e.name == name)
-                    && k > 0
-                {
-                    while stack.len() > k {
-                        close_top(&mut stack);
-                    }
+                // The root's name is empty and a tag's name is not: the root never matches.
+                if let Some(k) = b.open_index(&name, &[]) {
+                    b.close_to(k);
                 }
             }
         }
     }
-    while stack.len() > 1 {
-        close_top(&mut stack);
-    }
-    stack.pop().unwrap_or(Element {
-        name: String::new(),
-        attrs: vec![],
-        children: vec![],
-    })
+    Ok(b.finish())
 }
 
 /// The kind of a form control.
@@ -636,16 +782,16 @@ impl Document {
                 name: f.attr("name").map(str::to_owned),
                 action: f.attr("action").map(str::to_owned),
                 method: f.attr("method").map(str::to_ascii_lowercase),
-                controls: f.descendants().into_iter().filter_map(control_of).collect(),
+                controls: f.descendants().filter_map(control_of).collect(),
             })
             .collect()
     }
 }
 
-fn control_of(e: &Element) -> Option<Control> {
+fn control_of(e: Element<'_>) -> Option<Control> {
     let name = e.attr("name")?.to_owned();
     let disabled = e.has_attr("disabled");
-    let kind = match e.name.as_str() {
+    let kind = match e.name() {
         "input" => {
             let ty = e.attr("type").unwrap_or("text").to_ascii_lowercase();
             let value = e.attr("value").unwrap_or("").to_owned();
@@ -694,13 +840,9 @@ fn control_of(e: &Element) -> Option<Control> {
 }
 
 /// A table row as the list of its direct cells.
-pub fn row_cells(tr: &Element) -> Vec<&Element> {
-    tr.children
-        .iter()
-        .filter_map(|n| match n {
-            Node::Element(e) if e.name == "td" || e.name == "th" => Some(e),
-            _ => None,
-        })
+pub fn row_cells(tr: Element<'_>) -> Vec<Element<'_>> {
+    tr.children()
+        .filter(|e| matches!(e.name(), "td" | "th"))
         .collect()
 }
 
@@ -708,13 +850,42 @@ pub fn row_cells(tr: &Element) -> Vec<&Element> {
 mod tests {
     use super::*;
 
+    /// Run `f` on a thread whose stack is far smaller than the 2 MiB of the server's `device`
+    /// thread: code that recursed once per nesting level of a hostile page would overflow it.
+    fn on_small_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        std::thread::Builder::new()
+            .stack_size(128 << 10)
+            .spawn(f)
+            .unwrap()
+            .join()
+            .unwrap()
+    }
+
+    /// The deepest nesting in `d` (the root's children are at depth 1) and its node count
+    /// without the root.
+    fn shape(d: &Document) -> (usize, usize) {
+        let mut open: Vec<usize> = Vec::new();
+        let mut deepest = 0;
+        for (i, n) in d.nodes.iter().enumerate().skip(1) {
+            while open.last().is_some_and(|&end| end <= i) {
+                open.pop();
+            }
+            if matches!(n.kind, Kind::Element { .. }) {
+                open.push(n.end);
+                deepest = deepest.max(open.len());
+            }
+        }
+        (deepest, d.nodes.len() - 1)
+    }
+
     #[test]
     fn tokenizes_quirks() {
         let d = Document::parse_str(
             "<html><head><title> A  b </title><script>if (a < b) { x = '<td>'; }</script></head>\
              <body><!-- c <td> --><table><tr><td>one<td bgcolor=\"#C0C0C0\">two &amp; 3\
              <tr><td>Pro:Idiom Enable 0\n </tr></tr></table></body></html>",
-        );
+        )
+        .unwrap();
         assert_eq!(d.title().as_deref(), Some("A b"));
         let rows = d.find_all("tr");
         assert_eq!(rows.len(), 2);
@@ -727,6 +898,111 @@ mod tests {
     }
 
     #[test]
+    fn tree_shape_and_text() {
+        let d = Document::parse_str(
+            "<div id=a>x<p>one<br>two</p><span>y<b>z</b></span><table><tr><td>c1<td>c2</table>\
+             tail</div><div id=b></div>",
+        )
+        .unwrap();
+        let top = d.root().children_named("div");
+        assert_eq!(top.len(), 2);
+        let a = top[0];
+        assert_eq!(a.attr("id"), Some("a"));
+        fn names<'a>(v: impl Iterator<Item = Element<'a>>) -> Vec<&'a str> {
+            v.map(|e| e.name()).collect()
+        }
+        assert_eq!(
+            names(a.descendants()),
+            ["p", "br", "span", "b", "table", "tr", "td", "td"]
+        );
+        assert_eq!(names(a.children()), ["p", "span", "table"]);
+        assert_eq!(a.text(), "x one two yz c1 c2 tail");
+        assert!(a.has_descendant("b") && !a.has_descendant("div"));
+        assert_eq!(top[1].descendants().count(), 0);
+        assert_eq!(top[1].text(), "");
+        assert_eq!(d.text(), "x one two yz c1 c2 tail");
+    }
+
+    /// The audit's input: 300 KB of `<a>`, 100,000 deep. It used to build a tree that deep
+    /// and overflow the stack walking or dropping it.
+    #[test]
+    fn hostile_nesting_is_refused() {
+        let r = on_small_stack(|| Document::parse(&b"<a>".repeat(100_000)));
+        assert_eq!(r, Err(HtmlError::TooDeep));
+        // Closing tags that match nothing, and implied ends, do not hide the depth.
+        let r = on_small_stack(|| {
+            Document::parse_str(&format!("{}x", "<table><tr><td></b>".repeat(100_000)))
+        });
+        assert_eq!(r, Err(HtmlError::TooDeep));
+    }
+
+    #[test]
+    fn deepest_allowed_page_is_read_on_a_small_stack() {
+        let at_limit = format!(
+            "{}leaf{}",
+            "<p>".repeat(MAX_DEPTH),
+            "</p>".repeat(MAX_DEPTH)
+        );
+        let (seen, text, count) = on_small_stack(move || {
+            let d = Document::parse_str(&at_limit).unwrap();
+            let copy = d.clone();
+            drop(d);
+            (shape(&copy), copy.text(), copy.find_all("p").len())
+        });
+        assert_eq!(seen, (MAX_DEPTH, MAX_DEPTH + 1));
+        assert_eq!(text, "leaf");
+        assert_eq!(count, MAX_DEPTH);
+        let over = "<p>".repeat(MAX_DEPTH + 1);
+        assert_eq!(Document::parse_str(&over), Err(HtmlError::TooDeep));
+        // Elements that are closed do not add up: a long flat page is fine.
+        let flat = Document::parse_str(&"<p>x</p>".repeat(1000)).unwrap();
+        assert_eq!(shape(&flat), (1, 2000));
+    }
+
+    #[test]
+    fn node_count_is_limited() {
+        let d = Document::parse_str(&"<br>".repeat(MAX_NODES)).unwrap();
+        assert_eq!(shape(&d), (1, MAX_NODES));
+        assert_eq!(
+            Document::parse_str(&"<br>".repeat(MAX_NODES + 1)),
+            Err(HtmlError::TooManyNodes)
+        );
+        assert_eq!(
+            Document::parse_str(&"a<!---->".repeat(MAX_NODES + 1)),
+            Err(HtmlError::TooManyNodes)
+        );
+    }
+
+    /// The limits leave the real pages a wide margin: at most a quarter of each.
+    #[test]
+    fn saved_pages_are_far_inside_the_limits() {
+        use crate::pages::fixtures as f;
+        let mut pages = vec![
+            f::LOGIN,
+            f::LOGIN_POST,
+            f::STATUS,
+            f::STATUS_BOX2,
+            f::STATUS_EDIT,
+            f::STREAM_INFO,
+            f::DIAGNOSTIC,
+            f::DEBUG,
+            f::EVENT_LOG,
+        ];
+        pages.extend(f::QAM);
+        let mut most = (0, 0);
+        for p in pages {
+            let (depth, nodes) = shape(&Document::parse(p).unwrap());
+            most = (most.0.max(depth), most.1.max(nodes));
+        }
+        eprintln!(
+            "saved pages: depth {} at most, {} nodes at most",
+            most.0, most.1
+        );
+        assert!(most.0 * 4 <= MAX_DEPTH, "depth {}", most.0);
+        assert!(most.1 * 4 <= MAX_NODES, "{} nodes", most.1);
+    }
+
+    #[test]
     fn forms_and_controls() {
         let d = Document::parse_str(
             "<form name=f action=x.cgi method=POST><input disabled  type=\"text\" name=\"a\" \
@@ -734,7 +1010,8 @@ mod tests {
              value=2>Two</select><input name=c type=checkbox><input type=checkbox name=d \
              checked=\"true\"><input type=button name=b><input type=submit name=go value=Save>\
              </form>",
-        );
+        )
+        .unwrap();
         let f = &d.forms()[0];
         assert_eq!(f.method.as_deref(), Some("post"));
         let a = f.control("a").unwrap();

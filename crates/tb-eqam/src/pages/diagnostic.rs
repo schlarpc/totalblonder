@@ -47,7 +47,7 @@ pub struct DiagnosticPage {
 impl DiagnosticPage {
     /// Parse the page body.
     pub fn parse(body: &[u8]) -> Result<Self, ParseError> {
-        let doc = Document::parse(body);
+        let doc = Document::parse(body)?;
         expect_page(&doc, "Diagnostics")?;
         if !doc.text().contains("TS Sync Errors") {
             return Err(ParseError::structure(
@@ -58,7 +58,7 @@ impl DiagnosticPage {
         let mut rows = Vec::new();
         for tr in doc.find_all("tr") {
             let cells = row_cells(tr);
-            if cells.len() < 5 || cells.iter().any(|c| !c.find_all("td").is_empty()) {
+            if cells.len() < 5 || cells.iter().any(|c| c.has_descendant("td")) {
                 continue;
             }
             let Ok(index) = cells[0].text().parse::<u8>() else {

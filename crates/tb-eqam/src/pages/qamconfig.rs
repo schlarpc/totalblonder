@@ -90,7 +90,7 @@ pub fn expected_fields(module: RfModule) -> BTreeSet<(String, &'static str, Opti
 impl QamConfigPage {
     /// Parse the page body.
     pub fn parse(body: &[u8]) -> Result<Self, ParseError> {
-        let doc = Document::parse(body);
+        let doc = Document::parse(body)?;
         expect_page(&doc, "QAM Config")?;
         let header = PageHeader::parse(&doc, PAGE)?;
         let title = doc.title().unwrap_or_default();
@@ -221,7 +221,7 @@ impl QamConfigPage {
 
 /// The `cable_channel_table_after` array in the page's script (for checking our copy).
 pub fn script_channel_table(body: &[u8]) -> Option<Vec<u8>> {
-    let doc = Document::parse(body);
+    let doc = Document::parse(body).ok()?;
     doc.find_all("script").into_iter().find_map(|s| {
         let t = s.text();
         let start = t.find("cable_channel_table_after = new Array(")?
