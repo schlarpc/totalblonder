@@ -193,8 +193,12 @@ pub struct LiveProvider {
     since: u64,
 }
 
-/// Frames kept for the frame clock (beyond this the oldest are dropped by the store).
-const STORE: usize = 64;
+/// Frames kept for the frame clock (beyond this the oldest are dropped by the store). The
+/// frames of about a second wait here (the timeline mapper's buffer, and what a file or HLS
+/// input hands over ahead of time): 80 of a 59.94 Hz input. With 64, such an input's oldest
+/// frame, the one about to be shown, was always the one dropped, and its program showed the
+/// slate while its source read as live.
+const STORE: usize = 192;
 
 /// The slate's source number in film keys.
 const SLATE_SRC: u32 = u32::MAX;

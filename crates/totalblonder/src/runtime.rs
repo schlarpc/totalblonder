@@ -143,10 +143,10 @@ type LiveMap = std::collections::HashMap<(usize, usize), LiveProg>;
 
 /// Slots a decoder worker asks for in its pool of pictures on the card. The server holds
 /// about a second of an input's pictures (the timeline mapper's buffer) and those on their
-/// way: seventy of a 59.94 Hz input. A worker without a free slot hands the picture over
+/// way: eighty of a 59.94 Hz input. A worker without a free slot hands the picture over
 /// through host memory instead, so a smaller pool (a region too small for this many pictures
 /// of the input's size) costs CPU time, never pictures.
-const CARD_SLOTS: u16 = 80;
+const CARD_SLOTS: u16 = 96;
 
 /// What the live inputs and the hub share for pictures on the card.
 struct CardLink {
