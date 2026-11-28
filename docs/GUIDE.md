@@ -338,6 +338,9 @@ the last good version and logs why.
 - `ratings` rates the event in a rating system of your own (`[[rating_system]]`); see the
   comments in `src/schedule.rs`.
 - Events must not overlap, and two events may not start in the same minute.
+- The server cuts a title to 96 characters, a description to 1,000 characters and an event to
+  a little over 12 days. These are limits of the guide's tables. They apply to the events of
+  an HLS playlist (§7.2) too.
 
 ### 7.2 From an HLS playlist
 

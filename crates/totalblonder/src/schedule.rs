@@ -8,6 +8,9 @@
 //! ```
 //!
 //! - `start` is RFC 3339 in UTC (`Z`) or with an offset; `minutes` or `seconds` gives the length.
+//!   A length past what the EIT's 20-bit field holds (a little over 12 days) is cut to that.
+//! - `title` and `description` are cut to what a guide carries
+//!   (`tb_psip::text::TITLE_UNITS`, `DESCRIPTION_UNITS`).
 //! - `rating` is a US rating (`TV-G`, `TV-14-DLSV`, `TV-MA-LS`, `TV-Y7-FV`, `MPAA-PG-13`, …) and
 //!   must be one CTA-766 permits; anything else is refused with the event.
 //! - `ratings` rates the event in rating systems of our own (`[[rating_system]]` of the
@@ -19,17 +22,21 @@
 //!   event's life and unique within a channel's window, since events do not overlap.
 //!
 //! A malformed file is reported and the last good one is kept.
+//!
+//! Every event, from the file or from an input, is made by [`event`], whose result holds only
+//! what the tables can carry (`tb_psip::guide`): no text or length from outside can make a
+//! table that does not build.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 
 use tb_psip::descriptor::Descriptor;
 use tb_psip::gps::{GpsSeconds, LeapSeconds};
-use tb_psip::guide::{Event, Schedule};
+use tb_psip::guide::{Event, Schedule, Trimmed};
 use tb_psip::lineup::SourceId;
 use tb_psip::rating::{Advisory, Dlsv, Lsv, Mpaa, RatingSystem, RegionRating, UsRating};
-use tb_psip::tables::EventId;
-use tb_psip::text::Mss;
+use tb_psip::tables::{EventId, EventLength};
+use tb_psip::text::{Description, Title};
 
 /// Parses a US rating label into a permitted message (CTA-766-D Table 3).
 pub fn parse_rating(s: &str) -> Option<UsRating> {
@@ -117,9 +124,6 @@ pub fn entry(
     leap: LeapSeconds,
 ) -> Result<Entry, String> {
     let gps = GpsSeconds::from_unix(start_unix, leap).ok_or("start out of range")?;
-    if seconds == 0 || seconds >= 1 << 20 {
-        return Err("length must be 1 s to 12 days".into());
-    }
     let us = match rating {
         Some(r) => Some(
             parse_rating(r).ok_or_else(|| format!("rating {r:?} is not a permitted US rating"))?,
@@ -130,6 +134,24 @@ pub fn entry(
         us,
         regions: Vec::new(),
     };
+    event(gps, u64::from(seconds), title, description, advisory)
+}
+
+/// The one place a guide event is made, for the file and for the inputs. The title and the
+/// description are cut to what a guide carries, and a length past the EIT's 20-bit field to
+/// that field's largest value (`tb_psip`'s `Title`, `Description`, `EventLength`); a length of
+/// zero and an advisory that cannot be written are refused.
+fn event(
+    start: GpsSeconds,
+    seconds: u64,
+    title: &str,
+    description: Option<&str>,
+    advisory: Advisory,
+) -> Result<Entry, String> {
+    if seconds == 0 {
+        return Err("length must be at least 1 s".into());
+    }
+    let length = EventLength::clamped(u32::try_from(seconds).unwrap_or(u32::MAX));
     advisory.check().map_err(|e| e.to_string())?;
     let rating = (!advisory.is_empty()).then_some(advisory);
     let mut descriptors = Vec::new();
@@ -138,11 +160,11 @@ pub fn entry(
     }
     Ok(Entry {
         event: Event {
-            id: EventId::wrapping(gps.0 / 60),
-            start: gps,
-            length: seconds,
-            title: Mss::eng(title),
-            description: description.map(Mss::eng),
+            id: EventId::wrapping(start.0 / 60),
+            start,
+            length,
+            title: Title::new(title),
+            description: description.map(Description::new),
             descriptors,
         },
         rating,
@@ -255,23 +277,31 @@ impl ScheduleFile {
         self.last.len() + fed
     }
 
-    /// The schedules of `services` (service id, source id, name).
-    pub fn schedules(&self, services: &[(String, SourceId, String)]) -> Vec<Schedule> {
-        services
+    /// The schedules of `services` (service id, source id, name), and what they left out of
+    /// the events (`tb_psip::guide::Schedule::new`). `leap` places the guide's windows.
+    pub fn schedules(
+        &self,
+        services: &[(String, SourceId, String)],
+        leap: LeapSeconds,
+    ) -> (Vec<Schedule>, Trimmed) {
+        let mut all = Trimmed::default();
+        let schedules = services
             .iter()
-            .map(|(id, src, name)| Schedule {
-                source: *src,
-                name: name.clone(),
-                events: self.events(id).into_iter().map(|e| e.event).collect(),
+            .map(|(id, src, name)| {
+                let events = self.events(id).into_iter().map(|e| e.event).collect();
+                let (s, t) = Schedule::new(*src, name, events, leap);
+                all.events += t.events;
+                s
             })
-            .collect()
+            .collect();
+        (schedules, all)
     }
 
     /// The rating of the event of `service` airing at `now`, if any.
     pub fn current_rating(&self, service: &str, now: GpsSeconds) -> Option<Advisory> {
         self.events(service).iter().find_map(|e| {
             let s = e.event.start.0;
-            (s <= now.0 && now.0 < s.saturating_add(e.event.length))
+            (s <= now.0 && u64::from(now.0) < e.event.end())
                 .then(|| e.rating.clone())
                 .flatten()
         })
@@ -371,9 +401,6 @@ pub fn parse_with(
                         .map(|m| m * 60)
                 })
                 .ok_or_else(|| at("minutes or seconds"))?;
-            if secs == 0 || secs >= 1 << 20 {
-                return Err(at("length must be 1 s to 12 days"));
-            }
             let title = e
                 .get("title")
                 .and_then(|x| x.as_str())
@@ -389,28 +416,13 @@ pub fn parse_with(
                 Some(v) => region_ratings(v, systems).map_err(|m| at(&m))?,
                 None => Vec::new(),
             };
+            let description = e.get("description").and_then(|x| x.as_str());
             let advisory = Advisory { us, regions };
-            advisory.check().map_err(|m| at(&m.to_string()))?;
-            let rating = (!advisory.is_empty()).then_some(advisory);
-            let mut descriptors = Vec::new();
-            if let Some(r) = &rating {
-                descriptors.push(Descriptor::ContentAdvisory(r.clone()));
-            }
-            list.push(Entry {
-                event: Event {
-                    id: EventId::wrapping(gps.0 / 60),
-                    start: gps,
-                    length: secs as u32,
-                    title: Mss::eng(title),
-                    description: e.get("description").and_then(|x| x.as_str()).map(Mss::eng),
-                    descriptors,
-                },
-                rating,
-            });
+            list.push(event(gps, secs, title, description, advisory).map_err(|m| at(&m))?);
         }
         list.sort_by_key(|e| e.event.start);
         for w in list.windows(2) {
-            if w[1].event.start.0 < w[0].event.start.0 + w[0].event.length {
+            if u64::from(w[1].event.start.0) < w[0].event.end() {
                 return Err(format!(
                     "{service}: events overlap at {}",
                     w[1].event.start.0
@@ -471,7 +483,7 @@ mod tests {
         .unwrap();
         let w = &m["wall"];
         assert_eq!(w.len(), 2);
-        assert_eq!(w[0].event.title, Mss::eng("A"));
+        assert_eq!(w[0].event.title, Title::new("A"));
         assert_ne!(w[0].event.id, w[1].event.id);
         assert!(parse(r#"{"x":[{"start":"2026-11-26T20:00:00Z","minutes":90,"title":"A"},{"start":"2026-11-26T21:00:00Z","minutes":60,"title":"B"}]}"#, leap).is_err());
         assert!(parse(r#"{"x":[{"start":"2026-11-26T20:00:00Z","minutes":9,"title":"A","rating":"TV-MA-D"}]}"#, leap).is_err());
@@ -489,6 +501,74 @@ mod tests {
                 .into()
             )
         );
+    }
+
+    /// The events of the audit through both ways in, an input's [`entry`] and the file: a
+    /// title of 248 Latin-1 characters, one of 124 others, a description of 5,000 bytes and a
+    /// length past the EIT's 20-bit field. Each becomes an event, cut to what the tables
+    /// carry, and the carrier's whole table set builds from them with nothing left out.
+    #[test]
+    fn hostile_text_and_lengths_are_cut_and_the_tables_build() {
+        use tb_psip::build::{GuideConfig, Skipped, TableKind, build};
+        use tb_psip::text::{DESCRIPTION_UNITS, TITLE_UNITS};
+        let leap = LeapSeconds(18);
+        let t0 = parse_time("2026-11-26T20:00:00Z").unwrap();
+        let latin = "x".repeat(248);
+        let wide = "\u{65e5}".repeat(124);
+        let long = "d".repeat(5000);
+        let fed = vec![
+            entry(t0, 600, &latin, Some(&long), Some("TV-14-DLSV"), leap).unwrap(),
+            entry(t0 + 600, 600, &wide, Some(&wide.repeat(40)), None, leap).unwrap(),
+            entry(t0 + 1200, u32::MAX, "forever", None, None, leap).unwrap(),
+        ];
+        assert!(entry(t0, 0, "nothing", None, None, leap).is_err());
+        let file = parse(
+            &format!(
+                r#"{{"file":[{{"start":"2026-11-26T20:00:00Z","minutes":10,"title":"{latin}","description":"{long}"}},
+                             {{"start":"2026-11-26T20:10:00Z","minutes":10,"title":"{wide}"}},
+                             {{"start":"2026-11-26T20:20:00Z","seconds":99999999999,"title":"forever"}}]}}"#
+            ),
+            leap,
+        )
+        .unwrap();
+        for list in [&fed, &file["file"]] {
+            assert_eq!(list[0].event.title.as_str(), "x".repeat(TITLE_UNITS));
+            assert_eq!(list[1].event.title.as_str(), "\u{65e5}".repeat(TITLE_UNITS));
+            assert_eq!(list[2].event.length, EventLength::MAX);
+        }
+        let d = fed[0].event.description.as_ref().unwrap();
+        assert_eq!(d.units(), DESCRIPTION_UNITS);
+
+        let feeds = Feeds::default();
+        feeds.lock().unwrap().insert("fed".into(), fed);
+        let mut f = ScheduleFile::feeds_only(feeds);
+        f.last = file;
+        let plant = crate::config::load(crate::config::tests::EXAMPLE).unwrap();
+        let lineup = plant.carriers[0].lineup.clone();
+        let p = lineup.programs();
+        let services = [
+            ("fed".to_owned(), p[0].channel.source_id, "FED".to_owned()),
+            ("file".to_owned(), p[1].channel.source_id, "FILE".to_owned()),
+        ];
+        let (schedules, trimmed) = f.schedules(&services, leap);
+        assert_eq!(trimmed, Trimmed::default());
+        let now = GpsSeconds::from_unix(t0 + 60, leap).unwrap();
+        let mut v = tb_psip::version::Versions::new();
+        let set = build(
+            &lineup,
+            &schedules,
+            &GuideConfig::default(),
+            now,
+            leap,
+            &mut v,
+        )
+        .unwrap();
+        assert_eq!(set.skipped, Skipped::default());
+        let has = |k: TableKind| set.tables.iter().any(|t| t.kind == k);
+        assert!(has(TableKind::Pat) && has(TableKind::Mgt) && has(TableKind::Cvct));
+        assert!(p.iter().all(|p| has(TableKind::Pmt(p.number))));
+        assert!((0..8).all(|k| has(TableKind::Eit(k))));
+        assert!(has(TableKind::EventEtt(0)));
     }
 
     fn systems() -> Vec<RatingSystem> {

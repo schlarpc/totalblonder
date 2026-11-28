@@ -6,7 +6,7 @@ use std::sync::mpsc::SyncSender;
 
 use tb_psip::build::{GuideConfig, build_with_ratings};
 use tb_psip::gps::{GpsSeconds, LeapSeconds};
-use tb_psip::guide::Schedule;
+use tb_psip::guide::{Schedule, Trimmed};
 use tb_psip::lineup::Carrier;
 use tb_psip::version::{Key, Stored, Versions};
 use tb_ts::section::Version;
@@ -99,6 +99,28 @@ impl VersionFile {
     }
 }
 
+/// Reports what a build left out of the tables of carrier `tsid` (`tb_psip::build::Skipped`):
+/// counted on the cycle's event, which is then a warning.
+fn report_skipped(cycle: &tb_telemetry::Wide, tsid: u16, s: tb_psip::build::Skipped) {
+    if !s.any() {
+        return;
+    }
+    tracing::warn!(
+        tsid,
+        events = s.events,
+        descriptions = s.descriptions,
+        tables = s.tables,
+        pmt_ratings = s.pmt_ratings,
+        "tables: guide content that cannot be written was left out"
+    );
+    cycle
+        .add("guide.events_skipped", u64::from(s.events))
+        .add("guide.descriptions_skipped", u64::from(s.descriptions))
+        .add("guide.tables_skipped", u64::from(s.tables))
+        .add("guide.pmt_ratings_skipped", u64::from(s.pmt_ratings))
+        .level(tracing::Level::WARN);
+}
+
 /// Rebuilds every `period` of process time until the clock stops, saving versions to `file`
 /// whenever one changed.
 #[allow(clippy::too_many_arguments, reason = "the table thread's whole setup")]
@@ -128,7 +150,7 @@ pub fn run(
         }
         if let Some(now) = GpsSeconds::from_unix(unix, leap) {
             for c in &mut targets {
-                let (lineup, schedules) = match &schedule {
+                let (lineup, (schedules, trimmed)) = match &schedule {
                     Some(s) => {
                         let svc: Vec<(String, tb_psip::lineup::SourceId, String)> = c
                             .services
@@ -150,10 +172,16 @@ pub fn run(
                             .collect();
                         let lineup = tb_psip::lineup::Carrier::new(c.lineup.tsid(), programs)
                             .unwrap_or_else(|_| c.lineup.clone());
-                        (lineup, s.schedules(&svc))
+                        (lineup, s.schedules(&svc, leap))
                     }
-                    None => (c.lineup.clone(), Vec::<Schedule>::new()),
+                    None => (
+                        c.lineup.clone(),
+                        (Vec::<Schedule>::new(), Trimmed::default()),
+                    ),
                 };
+                if trimmed.events > 0 {
+                    cycle.add("guide.events_trimmed", u64::from(trimmed.events));
+                }
                 match build_with_ratings(
                     &lineup,
                     &schedules,
@@ -164,6 +192,7 @@ pub fn run(
                     &mut c.versions,
                 ) {
                     Ok(set) => {
+                        report_skipped(&cycle, c.lineup.tsid(), set.skipped);
                         if c.tx.try_send(CarrierMsg::Tables(set)).is_err() {
                             tracing::warn!(
                                 tsid = c.lineup.tsid(),

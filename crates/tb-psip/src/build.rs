@@ -2,6 +2,12 @@
 //! MGT that describes them (computed last, from the sections actually built, so its PIDs,
 //! versions and byte counts are right by construction). The STT is not here: its content
 //! depends on the moment it is sent, so the mux makes it ([`crate::tables::stt`]).
+//!
+//! The guide cannot stop the set. Its text and times are bounded by their types
+//! ([`crate::guide`]); what can still fail for one event (its descriptors) costs that event,
+//! and what can fail for one table costs that table, each counted in [`Skipped`]. The PAT, the
+//! PMTs, the CVCT and the MGT depend on the lineup alone, except for the rating of the current
+//! event in a PMT, which is left out if the PMT cannot carry it.
 
 use tb_ts::Pid;
 use tb_ts::section::{Section, TableId, Version};
@@ -9,9 +15,10 @@ use tb_ts::section::{Section, TableId, Version};
 use crate::Error;
 use crate::descriptor::Descriptor;
 use crate::gps::{GpsSeconds, LeapSeconds};
-use crate::guide::{Schedule, Window, etms, events_in};
+use crate::guide::{Schedule, Window, events_in};
 use crate::lineup::{Carrier, Program, ProgramNumber};
-use crate::tables::{self, MgtEntry, TableType};
+use crate::tables::{self, EtmId, MgtEntry, TableType};
+use crate::text::Description;
 use crate::version::{Key, Versions};
 
 type SectionsFn = Box<dyn Fn(Version) -> Result<Vec<Section>, Error>>;
@@ -82,11 +89,36 @@ impl Table {
     }
 }
 
+/// What a build left out because it could not be written. All zero in a healthy plant; the
+/// caller reports anything else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Skipped {
+    /// Events left out of an EIT instance (their descriptors do not fit or are not valid), once
+    /// per window they are in.
+    pub events: u32,
+    /// Event descriptions left out of an ETT, once per window; the event stays in the EIT
+    /// without one.
+    pub descriptions: u32,
+    /// EIT instances sent empty and whole EIT-k or ETT-k tables left out.
+    pub tables: u32,
+    /// PMTs sent without the current event's rating.
+    pub pmt_ratings: u32,
+}
+
+impl Skipped {
+    /// Whether anything was left out.
+    pub fn any(&self) -> bool {
+        *self != Skipped::default()
+    }
+}
+
 /// A carrier's tables.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TableSet {
     /// Every table but the STT.
     pub tables: Vec<Table>,
+    /// What could not be written and was left out.
+    pub skipped: Skipped,
 }
 
 /// The descriptors every EIT event of a program carries when the EIT is present on cable
@@ -128,6 +160,9 @@ pub fn build(
 /// [`build`], and the RRT of each rating system of our own in `ratings`, listed in the MGT.
 /// A/65 §6.4 asks for the RRT of every region an advisory in use refers to; sending one for a
 /// region nothing refers to is allowed.
+///
+/// An error is a fault of the lineup, of `guide` or of `ratings` (the configuration); no
+/// schedule causes one.
 pub fn build_with_ratings(
     carrier: &Carrier,
     schedules: &[Schedule],
@@ -141,6 +176,7 @@ pub fn build_with_ratings(
         return Err(Error::Invalid("guide windows must be 1..=128"));
     }
     let mut out = Vec::new();
+    let mut skipped = Skipped::default();
     let tsid = carrier.tsid();
     let one = |s: Section| vec![s];
 
@@ -165,6 +201,18 @@ pub fn build_with_ratings(
             pid: pid.get(),
             table_id: 0x02,
             extension: Some(p.number.get()),
+        };
+        // The rating is the one part of a PMT that comes from the schedule.
+        let bare;
+        let p = if p.rating.is_some() && tables::pmt(p, Version::new(0)).is_err() {
+            skipped.pmt_ratings += 1;
+            bare = Program {
+                rating: None,
+                ..p.clone()
+            };
+            &bare
+        } else {
+            p
         };
         let (v, s) = versions.stamp(key, |v| tables::pmt(p, v).map(one))?;
         out.push(Table {
@@ -200,28 +248,49 @@ pub fn build_with_ratings(
     for k in 0..guide.windows {
         let w = w0.plus(u32::from(k));
         let mut eit_sections: Vec<SectionsFn> = Vec::new();
-        let mut all_etms = Vec::new();
+        let mut all_etms: Vec<(EtmId, Description)> = Vec::new();
         for p in carrier.programs() {
             let src = p.channel.source_id;
             let empty;
-            let sched = match schedules.iter().find(|s| s.source == src) {
+            let sched = match schedules.iter().find(|s| s.source() == src) {
                 Some(s) => s,
                 None => {
-                    empty = Schedule {
-                        source: src,
-                        name: short_name_text(p),
-                        events: vec![],
-                    };
+                    empty = Schedule::empty(src, &short_name_text(p));
                     &empty
                 }
             };
             let defaults = event_defaults(p);
-            let mut evs = events_in(sched, w, leap, guide.placeholders, &defaults)?;
+            let mut evs = events_in(sched, w, leap, guide.placeholders, &defaults);
             for (e, _) in &mut evs {
                 e.descriptors = with_defaults(std::mem::take(&mut e.descriptors), &defaults);
             }
-            all_etms.extend(etms(src, &evs));
-            let evs: Vec<_> = evs.into_iter().map(|(e, _)| e).collect();
+            // An event whose record cannot be written (its descriptors) is left out alone.
+            let before = evs.len();
+            evs.retain(|(e, _)| tables::eit_event(e).is_ok());
+            skipped.events += (before - evs.len()) as u32;
+            // A description that cannot be written leaves its event without one.
+            let mut etms = Vec::new();
+            for (e, d) in &mut evs {
+                let Some(text) = d.take() else {
+                    continue;
+                };
+                let id = EtmId::Event(src, e.id);
+                if tables::ett(0, Version::new(0), id, &text).is_ok() {
+                    etms.push((id, text));
+                } else {
+                    e.etm = crate::lineup::EtmLocation::None;
+                    skipped.descriptions += 1;
+                }
+            }
+            let mut evs: Vec<_> = evs.into_iter().map(|(e, _)| e).collect();
+            // An instance that cannot be written is sent with no events (A/65 §6.5, p.40:
+            // every channel has an instance in every EIT).
+            if tables::eit(src, Version::new(0), &evs).is_err() {
+                evs.clear();
+                etms.clear();
+                skipped.tables += 1;
+            }
+            all_etms.extend(etms);
             eit_sections.push(Box::new(move |v| tables::eit(src, v, &evs)));
         }
         let pid = w.eit_pid();
@@ -230,13 +299,19 @@ pub fn build_with_ratings(
             table_id: TableId::EIT.get(),
             extension: None,
         };
-        let (v, s) = versions.stamp(key, |v| {
+        let stamped = versions.stamp(key, |v| {
             let mut all = Vec::new();
             for f in &eit_sections {
                 all.extend(f(v)?);
             }
             Ok(all)
-        })?;
+        });
+        // Not reached: every instance was written once above. A table that fails is left out
+        // of the set and of the MGT, with its ETT.
+        let Ok((v, s)) = stamped else {
+            skipped.tables += 1;
+            continue;
+        };
         let t = Table {
             pid,
             kind: TableKind::Eit(k),
@@ -259,7 +334,7 @@ pub fn build_with_ratings(
                 extension: None,
             };
             let unique = guide.ett_unique_extension;
-            let (v, s) = versions.stamp(key, |v| {
+            let stamped = versions.stamp(key, |v| {
                 all_etms
                     .iter()
                     .enumerate()
@@ -268,7 +343,11 @@ pub fn build_with_ratings(
                         tables::ett(ext, v, *id, text)
                     })
                     .collect()
-            })?;
+            });
+            let Ok((v, s)) = stamped else {
+                skipped.tables += 1;
+                continue;
+            };
             let t = Table {
                 pid,
                 kind: TableKind::EventEtt(k),
@@ -321,7 +400,10 @@ pub fn build_with_ratings(
         sections: s,
     });
     out.extend(psip);
-    Ok(TableSet { tables: out })
+    Ok(TableSet {
+        tables: out,
+        skipped,
+    })
 }
 
 fn short_name_text(p: &Program) -> String {
@@ -388,6 +470,112 @@ mod tests {
             i += 11 + usize::from(u16::from_be_bytes([e[9], e[10]]) & 0x0FFF);
         }
         assert!(found, "the MGT lists the RRT");
+    }
+
+    /// The guide of the audit: titles and descriptions longer than their fields, a length
+    /// past the 20-bit field, overlapping events, and an event whose descriptors cannot be
+    /// written. The set is built; the base tables are the ones a build with no guide makes;
+    /// the one bad event is left out and counted, and the others are in the EIT.
+    #[test]
+    fn a_hostile_guide_does_not_stop_the_set() {
+        use crate::descriptor::Descriptor;
+        use crate::guide::Event;
+        use crate::rating::{Advisory, RegionRating};
+        use crate::tables::{EventId, EventLength};
+        use crate::text::{Description, Title};
+
+        let c = carrier();
+        let cfg = GuideConfig::default();
+        let base = build(&c, &[], &cfg, now(), LEAP, &mut Versions::new()).unwrap();
+        let t = now().0;
+        let ev = |id: u16, start: u32, length: u32, text: &str| Event {
+            id: EventId::new(id).unwrap(),
+            start: GpsSeconds(start),
+            length: EventLength::clamped(length),
+            title: Title::new(text),
+            description: Some(Description::new(text)),
+            descriptors: vec![],
+        };
+        // Nine rating regions: more than a content advisory descriptor carries.
+        let unwritable = Descriptor::ContentAdvisory(Advisory {
+            us: None,
+            regions: (3..12)
+                .map(|region| RegionRating {
+                    region,
+                    values: vec![],
+                    description: "x".into(),
+                })
+                .collect(),
+        });
+        let mut bad = ev(5, t + 1500, 60, "bad");
+        bad.descriptors.push(unwritable);
+        let (hostile, trimmed) = Schedule::new(
+            c.programs()[0].channel.source_id,
+            "TB1",
+            vec![
+                ev(1, t - 600, 900, &"x".repeat(248)),
+                ev(2, t + 300, 600, &"\u{65e5}".repeat(124)),
+                ev(3, t + 900, 600, &"d".repeat(5000)),
+                bad,
+                // Overlaps event 3.
+                ev(4, t + 1000, 60, "overlap"),
+                // Longer than the 20-bit field holds.
+                ev(6, t + 1600, u32::MAX, "forever"),
+            ],
+            LEAP,
+        );
+        assert_eq!(trimmed.events, 1);
+        let set = build(&c, &[hostile], &cfg, now(), LEAP, &mut Versions::new()).unwrap();
+        // The bad event is in EIT-0 only; nothing else was left out.
+        assert_eq!(
+            set.skipped,
+            Skipped {
+                events: 1,
+                ..Skipped::default()
+            }
+        );
+        let table = |s: &TableSet, k: TableKind| s.tables.iter().find(|t| t.kind == k).cloned();
+        let mut kinds = vec![TableKind::Pat, TableKind::Cvct];
+        kinds.extend(c.programs().iter().map(|p| TableKind::Pmt(p.number)));
+        for k in kinds {
+            assert_eq!(table(&set, k), table(&base, k), "{k:?}");
+            assert!(table(&set, k).is_some(), "{k:?}");
+        }
+        assert!(table(&set, TableKind::Mgt).is_some());
+        // EIT-0 of the hostile service lists the four good events, the last to the field's end.
+        let eit0 = table(&set, TableKind::Eit(0)).unwrap();
+        let p = Parsed::parse(eit0.sections[0].bytes()).unwrap();
+        assert_eq!(p.header.extension, 1);
+        assert_eq!(p.body[1], 4);
+        for k in 0..cfg.windows {
+            let eit = table(&set, TableKind::Eit(k)).unwrap();
+            assert_eq!(eit.sections.len(), 6);
+            assert!(table(&set, TableKind::EventEtt(k)).is_some());
+        }
+    }
+
+    /// A rating the PMT cannot carry is left out of the PMT and counted; the PMT is sent.
+    #[test]
+    fn a_pmt_is_sent_without_a_rating_it_cannot_carry() {
+        use crate::rating::{Advisory, RegionRating};
+        let c = carrier();
+        let mut ps = c.programs().to_vec();
+        ps[0].rating = Some(Advisory {
+            us: None,
+            regions: (3..12)
+                .map(|region| RegionRating {
+                    region,
+                    values: vec![],
+                    description: "x".into(),
+                })
+                .collect(),
+        });
+        let rated = Carrier::new(c.tsid(), ps).unwrap();
+        let cfg = GuideConfig::default();
+        let base = build(&c, &[], &cfg, now(), LEAP, &mut Versions::new()).unwrap();
+        let set = build(&rated, &[], &cfg, now(), LEAP, &mut Versions::new()).unwrap();
+        assert_eq!(set.skipped.pmt_ratings, 1);
+        assert_eq!(set.tables, base.tables);
     }
 
     #[test]

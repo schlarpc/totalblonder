@@ -11,8 +11,8 @@ use tb_psip::gps::{DstRule, GpsSeconds, LeapSeconds};
 use tb_psip::guide::{Event, Schedule};
 use tb_psip::lineup::*;
 use tb_psip::rating::{Dlsv, UsRating};
-use tb_psip::tables::{EventId, stt};
-use tb_psip::text::{Lang, Mss, ShortName};
+use tb_psip::tables::{EventId, EventLength, stt};
+use tb_psip::text::{Description, Lang, Mss, ShortName, Title};
 use tb_psip::version::Versions;
 use tb_ts::Cc;
 use tb_ts::section::Cursor;
@@ -92,20 +92,21 @@ fn main() {
     let unix = 1_795_660_000i64; // 2026-11-26
     let now = GpsSeconds::from_unix(unix, leap).unwrap();
     let carrier = Carrier::new(0x0101, (1..=3).map(program).collect()).unwrap();
-    let sched = Schedule {
-        source: SourceId::new(1).unwrap(),
-        name: "TB-1".into(),
-        events: vec![Event {
+    let (sched, _) = Schedule::new(
+        SourceId::new(1).unwrap(),
+        "TB-1",
+        vec![Event {
             id: EventId::new(42).unwrap(),
             start: GpsSeconds(now.0 - 600),
-            length: 3600,
-            title: Mss::eng("The test pattern hour"),
-            description: Some(Mss::eng("Color bars and a tone, with captions.")),
+            length: EventLength::clamped(3600),
+            title: Title::new("The test pattern hour"),
+            description: Some(Description::new("Color bars and a tone, with captions.")),
             descriptors: vec![tb_psip::descriptor::Descriptor::ContentAdvisory(
                 UsRating::TvG.into(),
             )],
         }],
-    };
+        leap,
+    );
     let mut v = Versions::new();
     let set = build(
         &carrier,

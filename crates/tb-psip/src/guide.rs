@@ -7,15 +7,21 @@
 //!   event ETT PID `0x1E00 + (w mod 128)`: at a boundary only the MGT changes, which is how
 //!   the standard expects the roll (A/65 Annex D.9); version numbers are kept per PID.
 //! - An event that spans windows appears in each with the same `event_id` (A/65 §6.5, p.40).
+//! - An [`Event`] holds only what its fields of the EIT and the ETT can carry ([`Title`],
+//!   [`Description`], [`EventLength`]), and a [`Schedule`] only events that an EIT can list:
+//!   in start order, not overlapping, each `event_id` once in a window. So the guide's text and
+//!   times, which come from outside (an HLS input's date ranges, the schedule file), cannot
+//!   make a table that does not build.
+
+use std::collections::BTreeMap;
 
 use tb_ts::Pid;
 
-use crate::Error;
 use crate::descriptor::Descriptor;
 use crate::gps::{GpsSeconds, LeapSeconds};
 use crate::lineup::{EtmLocation, SourceId};
-use crate::tables::{EitEvent, EtmId, EventId};
-use crate::text::Mss;
+use crate::tables::{EitEvent, EtmId, EventId, EventLength};
+use crate::text::{Description, Title};
 
 /// Seconds in a guide window.
 pub const WINDOW: u32 = 3 * 3600;
@@ -64,31 +70,110 @@ pub struct Event {
     pub id: EventId,
     /// Start.
     pub start: GpsSeconds,
-    /// Duration, seconds.
-    pub length: u32,
+    /// Duration.
+    pub length: EventLength,
     /// Title.
-    pub title: Mss,
+    pub title: Title,
     /// Description (sent as an event ETM), if any.
-    pub description: Option<Mss>,
+    pub description: Option<Description>,
     /// Event descriptors (caption service, AC-3, rating).
     pub descriptors: Vec<Descriptor>,
 }
 
 impl Event {
-    fn end(&self) -> u64 {
-        u64::from(self.start.0) + u64::from(self.length)
+    /// Its end, GPS seconds (past 32 bits for an event at the end of time).
+    pub fn end(&self) -> u64 {
+        u64::from(self.start.0) + u64::from(self.length.get())
+    }
+
+    /// The windows it overlaps, first and last.
+    fn windows(&self, leap: LeapSeconds) -> (u32, u32) {
+        let leap = u64::from(leap.0);
+        let w = |t: u64| (t.saturating_sub(leap) / u64::from(WINDOW)) as u32;
+        // The length is at least one second, so the last second is not before the start.
+        (w(u64::from(self.start.0)), w(self.end() - 1))
     }
 }
 
-/// A service's schedule.
+/// What [`Schedule::new`] left out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Trimmed {
+    /// Events left out: overlapping an earlier one, or with the `event_id` of another event
+    /// of a window they share.
+    pub events: u32,
+}
+
+/// A service's schedule: events in start order that do not overlap, and no two events of one
+/// window with the same `event_id` (A/65 §6.5, p.40–43). Valid by construction: every window
+/// of it makes an EIT instance.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Schedule {
+    source: SourceId,
+    name: String,
+    events: Vec<Event>,
+}
+
+impl Schedule {
+    /// The schedule of `source` (named `name`, for placeholder events) from `events` in any
+    /// order. Events are taken in start order, the longer first of two that start together;
+    /// one that breaks a rule against the events already taken is left out and counted. `leap`
+    /// places the windows.
+    pub fn new(
+        source: SourceId,
+        name: &str,
+        mut events: Vec<Event>,
+        leap: LeapSeconds,
+    ) -> (Schedule, Trimmed) {
+        events.sort_by_key(|e| (e.start, std::cmp::Reverse(e.length)));
+        let mut trimmed = Trimmed::default();
+        let mut kept: Vec<Event> = Vec::with_capacity(events.len());
+        // The event_ids in use, by window.
+        let mut used: BTreeMap<u32, Vec<EventId>> = BTreeMap::new();
+        for e in events {
+            let (first, last) = e.windows(leap);
+            let overlaps = kept.last().is_some_and(|k| u64::from(e.start.0) < k.end());
+            let id_taken =
+                (first..=last).any(|w| used.get(&w).is_some_and(|ids| ids.contains(&e.id)));
+            if overlaps || id_taken {
+                trimmed.events += 1;
+                continue;
+            }
+            for w in first..=last {
+                used.entry(w).or_default().push(e.id);
+            }
+            kept.push(e);
+        }
+        let schedule = Schedule {
+            source,
+            name: name.to_owned(),
+            events: kept,
+        };
+        (schedule, trimmed)
+    }
+
+    /// A schedule with no events.
+    pub fn empty(source: SourceId, name: &str) -> Schedule {
+        Schedule {
+            source,
+            name: name.to_owned(),
+            events: Vec::new(),
+        }
+    }
+
     /// The service.
-    pub source: SourceId,
-    /// Name, for placeholder events.
-    pub name: String,
-    /// Events, in any order (sorted and checked here).
-    pub events: Vec<Event>,
+    pub fn source(&self) -> SourceId {
+        self.source
+    }
+
+    /// The service's name, for placeholder events.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The events, in start order.
+    pub fn events(&self) -> &[Event] {
+        &self.events
+    }
 }
 
 /// Placeholder event for a window with no scheduled event (SPEC §7.5: the guide is never
@@ -102,22 +187,22 @@ pub fn placeholder(
     Event {
         id: EventId::wrapping(w.0),
         start: w.start(leap),
-        length: WINDOW,
-        title: Mss::eng(name),
+        length: EventLength::clamped(WINDOW),
+        title: Title::new(name),
         description: None,
         descriptors,
     }
 }
 
 /// The EIT events of `schedule` that overlap window `w` (or a placeholder when none does and
-/// `fill` is set), sorted and checked for overlap.
+/// `fill` is set), in start order.
 pub fn events_in(
     schedule: &Schedule,
     w: Window,
     leap: LeapSeconds,
     fill: bool,
     placeholder_descriptors: &[Descriptor],
-) -> Result<Vec<(EitEvent, Option<Mss>)>, Error> {
+) -> Vec<(EitEvent, Option<Description>)> {
     let ws = u64::from(w.start(leap).0);
     let we = ws + u64::from(WINDOW);
     let mut ev: Vec<&Event> = schedule
@@ -125,19 +210,12 @@ pub fn events_in(
         .iter()
         .filter(|e| u64::from(e.start.0) < we && e.end() > ws)
         .collect();
-    ev.sort_by_key(|e| e.start);
-    for p in ev.windows(2) {
-        if p[1].start.0 < p[0].start.0.saturating_add(p[0].length) {
-            return Err(Error::Invalid("schedule events overlap"));
-        }
-    }
     let owned;
     if ev.is_empty() && fill {
         owned = placeholder(w, &schedule.name, leap, placeholder_descriptors.to_vec());
         ev.push(&owned);
     }
-    Ok(ev
-        .into_iter()
+    ev.into_iter()
         .map(|e| {
             (
                 EitEvent {
@@ -155,11 +233,14 @@ pub fn events_in(
                 e.description.clone(),
             )
         })
-        .collect())
+        .collect()
 }
 
 /// The event ETMs of a window: (ETM id, text).
-pub fn etms(source: SourceId, events: &[(EitEvent, Option<Mss>)]) -> Vec<(EtmId, Mss)> {
+pub fn etms(
+    source: SourceId,
+    events: &[(EitEvent, Option<Description>)],
+) -> Vec<(EtmId, Description)> {
     events
         .iter()
         .filter_map(|(e, d)| d.as_ref().map(|t| (EtmId::Event(source, e.id), t.clone())))
@@ -185,34 +266,79 @@ mod tests {
         assert_eq!(w.plus(128).eit_pid(), w.eit_pid());
     }
 
+    fn event(id: u16, start: u32, length: u32) -> Event {
+        Event {
+            id: EventId::new(id).unwrap(),
+            start: GpsSeconds(start),
+            length: EventLength::clamped(length),
+            title: Title::new("Late show"),
+            description: Some(Description::new("Text")),
+            descriptors: vec![],
+        }
+    }
+
     #[test]
     fn spanning_event_in_both_windows_and_placeholders() {
         let w = Window(100_000);
-        let s = Schedule {
-            source: SourceId::new(1).unwrap(),
-            name: "WALL".into(),
-            events: vec![Event {
-                id: EventId::new(7).unwrap(),
-                start: GpsSeconds(w.start(LEAP).0 + WINDOW - 600),
-                length: 1200,
-                title: Mss::eng("Late show"),
-                description: Some(Mss::eng("Text")),
-                descriptors: vec![],
-            }],
-        };
-        let a = events_in(&s, w, LEAP, true, &[]).unwrap();
-        let b = events_in(&s, w.plus(1), LEAP, true, &[]).unwrap();
+        let (s, trimmed) = Schedule::new(
+            SourceId::new(1).unwrap(),
+            "WALL",
+            vec![event(7, w.start(LEAP).0 + WINDOW - 600, 1200)],
+            LEAP,
+        );
+        assert_eq!(trimmed, Trimmed::default());
+        let a = events_in(&s, w, LEAP, true, &[]);
+        let b = events_in(&s, w.plus(1), LEAP, true, &[]);
         assert_eq!(a.len(), 1);
         assert_eq!(b.len(), 1);
         assert_eq!(a[0].0.id, b[0].0.id);
-        assert_eq!(etms(s.source, &a).len(), 1);
-        let c = events_in(&s, w.plus(2), LEAP, true, &[]).unwrap();
-        assert_eq!(c[0].0.title, Mss::eng("WALL"));
-        assert_eq!(c[0].0.length, WINDOW);
-        assert!(
-            events_in(&s, w.plus(2), LEAP, false, &[])
-                .unwrap()
-                .is_empty()
+        assert_eq!(etms(s.source(), &a).len(), 1);
+        let c = events_in(&s, w.plus(2), LEAP, true, &[]);
+        assert_eq!(c[0].0.title, Title::new("WALL"));
+        assert_eq!(c[0].0.length.get(), WINDOW);
+        assert!(events_in(&s, w.plus(2), LEAP, false, &[]).is_empty());
+    }
+
+    /// A schedule holds only what an EIT can list: an event that overlaps an earlier one, or
+    /// that has the id of another event of a window it is in, is left out and counted.
+    #[test]
+    fn a_schedule_takes_only_events_an_eit_can_list() {
+        let t = Window(100_000).start(LEAP).0;
+        let (s, trimmed) = Schedule::new(
+            SourceId::new(1).unwrap(),
+            "WALL",
+            vec![
+                event(3, t + 3600, 600),
+                event(1, t, 1800),
+                // Starts inside event 1.
+                event(2, t + 1799, 600),
+                // Starts with event 1 and is shorter.
+                event(9, t, 60),
+                // The id of event 3, in its window.
+                event(3, t + 7200, 600),
+                // The id of event 3 again, two windows later: allowed.
+                event(3, t + 2 * WINDOW, 600),
+                // Twelve days past the 20-bit field: clamped, and it ends where it says.
+                event(4, t + 3 * WINDOW, u32::MAX),
+            ],
+            LEAP,
         );
+        assert_eq!(trimmed.events, 3);
+        let got: Vec<(u16, u32)> = s
+            .events()
+            .iter()
+            .map(|e| (e.id.get(), e.start.0 - t))
+            .collect();
+        assert_eq!(got, [(1, 0), (3, 3600), (3, 2 * WINDOW), (4, 3 * WINDOW)]);
+        assert_eq!(s.events()[3].length, EventLength::MAX);
+        for k in 0..110 {
+            let evs = events_in(&s, Window(100_000 + k), LEAP, false, &[]);
+            let evs: Vec<EitEvent> = evs.into_iter().map(|(e, _)| e).collect();
+            let src = s.source();
+            crate::tables::eit(src, tb_ts::section::Version::new(0), &evs).unwrap();
+        }
+        // An event at the end of GPS time does not wrap.
+        let (s, _) = Schedule::new(s.source(), "WALL", vec![event(5, u32::MAX, u32::MAX)], LEAP);
+        assert_eq!(s.events()[0].end(), u64::from(u32::MAX) + (1 << 20) - 1);
     }
 }

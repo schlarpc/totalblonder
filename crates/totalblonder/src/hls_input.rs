@@ -529,9 +529,7 @@ impl GuideTarget {
         }
         entries.sort_by_key(|e| e.event.start.0);
         // Overlaps are not allowed in a guide: a later event starts after the earlier ends.
-        entries.dedup_by(|b, a| {
-            u64::from(b.event.start.0) < u64::from(a.event.start.0) + u64::from(a.event.length)
-        });
+        entries.dedup_by(|b, a| u64::from(b.event.start.0) < a.event.end());
         // Event ids come from the start minute (`schedule`), so two events may not start in
         // the same minute (a bumper next to an episode): the longer one stays.
         let mut kept: Vec<crate::schedule::Entry> = Vec::with_capacity(entries.len());
@@ -549,9 +547,10 @@ impl GuideTarget {
         for i in 1..kept.len() {
             let next = kept[i].event.start.0;
             let prev = &mut kept[i - 1].event;
-            let end = prev.start.0.saturating_add(prev.length);
-            if end < next && f64::from(next - end) <= GUIDE_BRIDGE {
-                prev.length = next - prev.start.0;
+            let end = prev.end();
+            if end < u64::from(next) && (u64::from(next) - end) as f64 <= GUIDE_BRIDGE {
+                // Through the bounded type: a stretched event cannot leave the EIT's field.
+                prev.length = tb_psip::tables::EventLength::clamped(next - prev.start.0);
             }
         }
         let entries = kept;
@@ -810,16 +809,46 @@ mod tests {
         }
         let ev = &f["toonami"];
         assert!(ev[0].rating.is_some());
-        assert_eq!(ev[0].event.length, 1320);
+        assert_eq!(ev[0].event.length.get(), 1320);
         // the bumper's 20 s and the promo's 90 s are bridged by the episode before them
-        assert_eq!(ev[1].event.length, 1340);
-        assert_eq!(ev[2].event.length, 1410);
+        assert_eq!(ev[1].event.length.get(), 1340);
+        assert_eq!(ev[2].event.length.get(), 1410);
         // the ten-minute hole is left
-        assert_eq!(ev[3].event.length, 1320);
+        assert_eq!(ev[3].event.length.get(), 1320);
         assert_eq!(f["toonami-hd"].len(), 5);
         let mut minutes: Vec<u32> = ev.iter().map(|e| e.event.start.0 / 60).collect();
         minutes.dedup();
         assert_eq!(minutes.len(), 5, "one event per start minute");
+    }
+
+    /// An event almost as long as the EIT's 20-bit length field holds, with a short gap
+    /// after it: bridging the gap would take it past the field. It stops at the field's end.
+    #[test]
+    fn a_bridged_event_stays_in_the_length_field() {
+        use tb_hls::playlist::DateRange;
+        use tb_psip::tables::EventLength;
+        let now = unix_now().floor();
+        let r = |id: &str, start: f64, d: f64| DateRange {
+            id: id.into(),
+            class: Some(GUIDE_CLASS.into()),
+            start,
+            duration: Some(d),
+            attributes: vec![("X-TITLE".into(), id.into())],
+        };
+        let g = GuideTarget {
+            feeds: crate::schedule::Feeds::default(),
+            services: vec!["s".into()],
+            leap: tb_psip::gps::LeapSeconds(18),
+        };
+        let long = f64::from(EventLength::MAX.get() - 100);
+        g.publish(&[
+            r("long", now - 3600.0, long),
+            r("next", now - 3600.0 + long + 250.0, 600.0),
+        ]);
+        let f = g.feeds.lock().unwrap();
+        assert_eq!(f["s"].len(), 2);
+        assert_eq!(f["s"][0].event.length, EventLength::MAX);
+        assert!(f["s"][0].event.end() < u64::from(f["s"][1].event.start.0));
     }
 
     #[test]

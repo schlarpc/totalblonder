@@ -91,35 +91,10 @@ impl Mss {
         out.push(n);
         for s in &self.0 {
             out.extend_from_slice(&s.lang.bytes());
-            let (mode, bytes, unit) = if s.text.chars().all(|c| u32::from(c) <= 0xFF) {
-                (
-                    0x00u8,
-                    s.text
-                        .chars()
-                        .map(|c| u32::from(c) as u8)
-                        .collect::<Vec<u8>>(),
-                    1,
-                )
-            } else {
-                let b: Vec<u8> = s.text.encode_utf16().flat_map(u16::to_be_bytes).collect();
-                (0x3Fu8, b, 2)
-            };
-            // Segments of at most 255 bytes, never splitting a UTF-16 code unit (or, by keeping
-            // an even segment length, a surrogate pair's halves across a unit boundary).
-            let seg = if unit == 2 { 254 } else { 255 };
-            let chunks: Vec<&[u8]> = if bytes.is_empty() {
-                vec![]
-            } else {
-                bytes.chunks(seg).collect()
-            };
-            let ns = u8::try_from(chunks.len()).map_err(|_| Error::TooLong("number_segments"))?;
-            out.push(ns);
-            for c in chunks {
-                out.push(0x00); // compression_type: none
-                out.push(mode);
-                out.push(c.len() as u8);
-                out.extend_from_slice(c);
-            }
+            let (mode, bytes, seg) = encode(&s.text);
+            let ns = u8::try_from(bytes.len().div_ceil(seg))
+                .map_err(|_| Error::TooLong("number_segments"))?;
+            write_segments(mode, &bytes, seg, ns, out);
         }
         Ok(())
     }
@@ -129,6 +104,140 @@ impl Mss {
         let mut v = Vec::new();
         self.write(&mut v)?;
         Ok(v)
+    }
+}
+
+/// The mode, the bytes and the segment size of `text`: `mode` 0x00 with one byte per character
+/// when every character is in U+0000–U+00FF, otherwise `mode` 0x3F with UTF-16 code units.
+fn encode(text: &str) -> (u8, Vec<u8>, usize) {
+    if text.chars().all(|c| u32::from(c) <= 0xFF) {
+        let b = text.chars().map(|c| u32::from(c) as u8).collect();
+        (0x00, b, SEGMENT_LATIN1)
+    } else {
+        let b = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        (0x3F, b, SEGMENT_UTF16)
+    }
+}
+
+/// Bytes in a Latin-1 segment: `number_bytes` is 8 bits (A/65 Table 6.39).
+const SEGMENT_LATIN1: usize = 255;
+/// Bytes in a UTF-16 segment: even, so a segment never splits a code unit.
+const SEGMENT_UTF16: usize = 254;
+/// Bytes around the text of a one-string structure: `number_strings`, the language and
+/// `number_segments`.
+const STRING_OVERHEAD: usize = 1 + 3 + 1;
+/// Bytes before the text of each segment: `compression_type`, `mode`, `number_bytes`.
+const SEGMENT_OVERHEAD: usize = 3;
+
+/// `number_segments` (the caller's `ns`, the count of `seg`-byte chunks of `bytes`) and the
+/// segments, uncompressed.
+fn write_segments(mode: u8, bytes: &[u8], seg: usize, ns: u8, out: &mut Vec<u8>) {
+    out.push(ns);
+    for c in bytes.chunks(seg) {
+        out.push(0x00); // compression_type: none
+        out.push(mode);
+        out.push(c.len() as u8);
+        out.extend_from_slice(c);
+    }
+}
+
+/// The most bytes a one-string structure of `units` UTF-16 code units can take: every unit two
+/// bytes, in segments of [`SEGMENT_UTF16`].
+const fn worst_bytes(units: usize) -> usize {
+    let text = 2 * units;
+    STRING_OVERHEAD + text.div_ceil(SEGMENT_UTF16) * SEGMENT_OVERHEAD + text
+}
+
+/// The longest event title, in UTF-16 code units (one per Latin-1 character). The field limit
+/// is `title_length`, 8 bits (A/65 §6.5 Table 6.11), which a title of this length cannot reach
+/// in either encoding; the figure itself is what a guide shows: a series name with an episode
+/// name runs to some 90 characters.
+pub const TITLE_UNITS: usize = 96;
+
+/// The longest event description, in UTF-16 code units. The field limit is the one ETT section
+/// an ETM has (4,096 bytes, A/65 §6.6 Table 6.13), which a description of this length cannot
+/// reach; the figure itself is the long synopsis of a listings service.
+pub const DESCRIPTION_UNITS: usize = 1000;
+
+// title_text fits title_length.
+const _: () = assert!(worst_bytes(TITLE_UNITS) <= 255);
+// An ETM fits its section: header 8, protocol_version 1, ETM_id 4, CRC 4.
+const _: () = assert!(8 + 1 + 4 + worst_bytes(DESCRIPTION_UNITS) + 4 <= 4096);
+// number_segments fits its 8 bits.
+const _: () = assert!((2 * DESCRIPTION_UNITS).div_ceil(SEGMENT_UTF16) <= 255);
+
+/// The start of `text` that is at most `max` UTF-16 code units, cut between characters.
+fn bounded(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    let mut units = 0;
+    for c in text.chars() {
+        units += c.len_utf16();
+        if units > max {
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// English guide text of a bounded length, written as a one-string structure. Writing cannot
+/// fail: the length checks are the constant assertions above.
+fn write_bounded(text: &str, out: &mut Vec<u8>) {
+    out.push(1); // number_strings
+    out.extend_from_slice(&Lang::ENG.bytes());
+    let (mode, bytes, seg) = encode(text);
+    write_segments(mode, &bytes, seg, bytes.len().div_ceil(seg) as u8, out);
+}
+
+/// An event's title (`title_text`, A/65 §6.5): English text of at most [`TITLE_UNITS`] UTF-16
+/// code units. Every value fits the EIT's `title_length`, so writing one cannot fail.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct Title(String);
+
+impl Title {
+    /// The start of `text` that fits, cut between characters.
+    pub fn new(text: &str) -> Title {
+        Title(bounded(text, TITLE_UNITS))
+    }
+
+    /// The text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The multiple-string structure, at most 255 bytes.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut v = Vec::new();
+        write_bounded(&self.0, &mut v);
+        v
+    }
+}
+
+/// An event's description (the `extended_text_message` of its ETM, A/65 §6.6): English text
+/// of at most [`DESCRIPTION_UNITS`] UTF-16 code units. Every value fits one ETT section, so
+/// writing one cannot fail.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct Description(String);
+
+impl Description {
+    /// The start of `text` that fits, cut between characters.
+    pub fn new(text: &str) -> Description {
+        Description(bounded(text, DESCRIPTION_UNITS))
+    }
+
+    /// The text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Its length in UTF-16 code units.
+    pub fn units(&self) -> usize {
+        self.0.encode_utf16().count()
+    }
+
+    /// Appends the multiple-string structure to `out`.
+    pub fn write(&self, out: &mut Vec<u8>) {
+        write_bounded(&self.0, out);
     }
 }
 
@@ -210,5 +319,50 @@ mod tests {
             assert_eq!(s, vec![(Lang::ENG, text.to_owned())]);
         }
         assert_eq!(Mss::default().to_bytes().unwrap(), vec![0]);
+    }
+    /// The titles and descriptions of the audit: longer than their fields. Each is cut between
+    /// characters to a length that its field carries in either encoding.
+    #[test]
+    fn guide_text_always_fits_its_field() {
+        let astral = "\u{1F4FA}".repeat(5000);
+        for text in [
+            "x".repeat(248),
+            "\u{65e5}".repeat(124),
+            "\u{e9}".repeat(5000),
+            "\u{65e5}".repeat(5000),
+            astral.clone(),
+            format!("x{astral}"),
+            String::new(),
+        ] {
+            let t = Title::new(&text);
+            assert!(text.starts_with(t.as_str()));
+            assert!(t.as_str().encode_utf16().count() <= TITLE_UNITS);
+            let b = t.to_bytes();
+            assert!(b.len() <= 255, "{}", b.len());
+            let (s, used) = parse_mss(&b).unwrap();
+            assert_eq!((used, s[0].1.as_str()), (b.len(), t.as_str()));
+
+            let d = Description::new(&text);
+            assert!(text.starts_with(d.as_str()));
+            assert!(d.units() <= DESCRIPTION_UNITS);
+            let mut b = Vec::new();
+            d.write(&mut b);
+            assert!(8 + 1 + 4 + b.len() + 4 <= 4096);
+            let (s, used) = parse_mss(&b).unwrap();
+            assert_eq!((used, s[0].1.as_str()), (b.len(), d.as_str()));
+        }
+        // A short text is kept whole, and the bounded writer agrees with the general one.
+        assert_eq!(Title::new("Late show").as_str(), "Late show");
+        assert_eq!(
+            Title::new("Late show").to_bytes(),
+            Mss::eng("Late show").to_bytes().unwrap()
+        );
+        assert_eq!(Title::new("").to_bytes(), Mss::eng("").to_bytes().unwrap());
+        // A cut never splits a surrogate pair: 96 units hold 48 astral characters.
+        assert_eq!(Title::new(&astral).as_str().chars().count(), 48);
+        assert_eq!(
+            Title::new(&format!("x{astral}")).as_str().chars().count(),
+            48
+        );
     }
 }

@@ -8,7 +8,7 @@ use crate::Error;
 use crate::descriptor::{self, Descriptor};
 use crate::gps::{DaylightSaving, GpsSeconds};
 use crate::lineup::{Carrier, EtmLocation, Program, SourceId, audio_lang};
-use crate::text::Mss;
+use crate::text::{Description, Title};
 
 fn pid13(top3: u8, p: Pid) -> [u8; 2] {
     let v = p.get();
@@ -345,6 +345,33 @@ impl EventId {
     }
 }
 
+/// An event's `length_in_seconds`: 1 to 2^20 − 1, the range of the 20-bit field (A/65 §6.5
+/// Table 6.11). Every value fits the field, so writing one cannot fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct EventLength(u32);
+
+impl EventLength {
+    /// The longest event: 2^20 − 1 seconds, a little over 12 days.
+    pub const MAX: EventLength = EventLength((1 << 20) - 1);
+
+    /// `seconds`, or the nearest length the field holds: 0 becomes 1 and anything longer than
+    /// [`EventLength::MAX`] becomes that.
+    pub const fn clamped(seconds: u32) -> Self {
+        if seconds == 0 {
+            Self(1)
+        } else if seconds > Self::MAX.0 {
+            Self::MAX
+        } else {
+            Self(seconds)
+        }
+    }
+
+    /// The seconds.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
 /// One event of an EIT instance.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct EitEvent {
@@ -352,27 +379,26 @@ pub struct EitEvent {
     pub id: EventId,
     /// start_time.
     pub start: GpsSeconds,
-    /// length_in_seconds (below 2^20).
-    pub length: u32,
+    /// length_in_seconds.
+    pub length: EventLength,
     /// Where its ETM is.
     pub etm: EtmLocation,
     /// title_text.
-    pub title: Mss,
+    pub title: Title,
     /// Event descriptors: AC-3, caption service, content advisory (A/65 Table 6.25b).
     pub descriptors: Vec<Descriptor>,
 }
 
-fn eit_event(e: &EitEvent) -> Result<Vec<u8>, Error> {
-    if e.length >= 1 << 20 {
-        return Err(Error::Invalid("length_in_seconds"));
-    }
+/// One event's record. The title and the length cannot fail ([`Title`], [`EventLength`]); the
+/// descriptors can.
+pub(crate) fn eit_event(e: &EitEvent) -> Result<Vec<u8>, Error> {
     let mut b = Vec::new();
     b.extend_from_slice(&(0xC000 | e.id.get()).to_be_bytes());
     b.extend_from_slice(&e.start.0.to_be_bytes());
     // reserved '11', ETM_location (2), length_in_seconds (20).
-    let w = (0b11u32 << 22) | (u32::from(e.etm.code()) << 20) | e.length;
+    let w = (0b11u32 << 22) | (u32::from(e.etm.code()) << 20) | e.length.get();
     b.extend_from_slice(&w.to_be_bytes()[1..]);
-    let t = e.title.to_bytes()?;
+    let t = e.title.to_bytes();
     b.push(u8::try_from(t.len()).map_err(|_| Error::TooLong("title_length"))?);
     b.extend_from_slice(&t);
     let d = descriptor::write_all(&e.descriptors)?;
@@ -386,7 +412,7 @@ fn eit_event(e: &EitEvent) -> Result<Vec<u8>, Error> {
 /// one section with `num_events_in_section` 0 (p.40).
 pub fn eit(source: SourceId, version: Version, events: &[EitEvent]) -> Result<Vec<Section>, Error> {
     for w in events.windows(2) {
-        if u64::from(w[1].start.0) < u64::from(w[0].start.0) + u64::from(w[0].length) {
+        if u64::from(w[1].start.0) < u64::from(w[0].start.0) + u64::from(w[0].length.get()) {
             return Err(Error::Invalid("EIT events overlap or are out of order"));
         }
     }
@@ -444,11 +470,17 @@ impl EtmId {
     }
 }
 
-/// One ETT instance (A/65 §6.6 Table 6.13, p.44): one section.
-pub fn ett(extension: u16, version: Version, id: EtmId, text: &Mss) -> Result<Section, Error> {
+/// One ETT instance (A/65 §6.6 Table 6.13, p.44): one section, which every [`Description`]
+/// fits.
+pub fn ett(
+    extension: u16,
+    version: Version,
+    id: EtmId,
+    text: &Description,
+) -> Result<Section, Error> {
     let mut b = vec![0u8];
     b.extend_from_slice(&id.value().to_be_bytes());
-    text.write(&mut b)?;
+    text.write(&mut b);
     Ok(Section::long(
         Kind::Private,
         one(TableId::ETT, extension, version),
@@ -513,7 +545,7 @@ pub(crate) mod tests {
     }
     use crate::descriptor::{Ac3Descriptor, CaptionKind, CaptionService, ServiceNumber};
     use crate::lineup::*;
-    use crate::text::{Lang, ShortName};
+    use crate::text::{Lang, Mss, ShortName};
     use tb_ts::section::Parsed;
 
     pub(crate) fn program(n: u16) -> Program {
@@ -640,9 +672,9 @@ pub(crate) mod tests {
         let ev = |id: u16, start: u32, len: u32| EitEvent {
             id: EventId::new(id).unwrap(),
             start: GpsSeconds(start),
-            length: len,
+            length: EventLength::clamped(len),
             etm: EtmLocation::None,
-            title: Mss::eng("Show"),
+            title: Title::new("Show"),
             descriptors: vec![],
         };
         let s = eit(src, Version::new(0), &[]).unwrap();
@@ -658,6 +690,34 @@ pub(crate) mod tests {
         let s = eit(src, Version::new(0), &many).unwrap();
         assert!(s.len() > 1);
         assert!(s.iter().all(|x| x.len() <= 4096));
+    }
+
+    /// The hostile events of the audit, as the types hold them: a title and a description
+    /// longer than their fields and a length past 20 bits. Each still makes a section.
+    #[test]
+    fn hostile_event_text_and_length_still_make_sections() {
+        let src = SourceId::new(1).unwrap();
+        for text in ["x".repeat(5000), "\u{65e5}".repeat(5000)] {
+            let e = EitEvent {
+                id: EventId::new(1).unwrap(),
+                start: GpsSeconds(100),
+                length: EventLength::clamped(u32::MAX),
+                etm: EtmLocation::Here,
+                title: Title::new(&text),
+                descriptors: vec![],
+            };
+            assert_eq!(e.length, EventLength::MAX);
+            let s = eit(src, Version::new(0), std::slice::from_ref(&e)).unwrap();
+            let p = Parsed::parse(s[0].bytes()).unwrap();
+            // reserved '11', ETM_location 1, length_in_seconds all ones.
+            assert_eq!(&p.body[8..11], &[0xDF, 0xFF, 0xFF]);
+            let text = Description::new(&text);
+            let etm = ett(1, Version::new(0), EtmId::Event(src, e.id), &text).unwrap();
+            assert!(etm.len() <= 4096);
+        }
+        assert_eq!(EventLength::clamped(0).get(), 1);
+        assert_eq!(EventLength::clamped(1 << 20), EventLength::MAX);
+        assert_eq!(EventLength::clamped(3600).get(), 3600);
     }
 
     #[test]
