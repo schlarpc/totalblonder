@@ -193,13 +193,32 @@ in
         authentication.
       '';
     };
+    firewallInterfaces = lib.mkOption {
+      type = lib.types.nullOr (lib.types.listOf lib.types.str);
+      default = null;
+      example = [ "lan" ];
+      description = ''
+        With `openFirewall`: the interfaces the input ports are opened on. `null` opens them on
+        every interface, and that includes the ones that face the modulator: a `ts_udp` input
+        takes datagrams from any sender, so a machine on those networks could then be an input.
+        Name the interfaces the encoders are on.
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable {
-    networking.firewall = lib.mkIf cfg.openFirewall {
-      allowedTCPPorts = portsOf "rtmp";
-      allowedUDPPorts = portsOf "ts_udp" ++ portsOf "srt";
-    };
+    networking.firewall = lib.mkIf cfg.openFirewall (
+      let
+        ports = {
+          allowedTCPPorts = portsOf "rtmp";
+          allowedUDPPorts = portsOf "ts_udp" ++ portsOf "srt";
+        };
+      in
+      if cfg.firewallInterfaces == null then
+        ports
+      else
+        { interfaces = lib.genAttrs cfg.firewallInterfaces (_: ports); }
+    );
     systemd.services.totalblonder = {
       description = "totalblonder MPTS server";
       wantedBy = [ "multi-user.target" ];

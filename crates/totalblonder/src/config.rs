@@ -419,6 +419,8 @@ struct InputFile {
     id: String,
     kind: String,
     bind: Option<std::net::SocketAddr>,
+    /// TS over UDP: the only address datagrams are taken from; none: any sender.
+    source: Option<std::net::IpAddr>,
     app: Option<String>,
     key: Option<String>,
     path: Option<PathBuf>,
@@ -780,6 +782,8 @@ pub enum InputPlan {
         id: String,
         /// Where to listen.
         bind: std::net::SocketAddr,
+        /// The only address datagrams are taken from (`None`: any sender).
+        source: Option<std::net::IpAddr>,
     },
     /// MPEG-TS over SRT, as a listener serving one caller at a time.
     Srt {
@@ -1158,6 +1162,12 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
             i.bind
                 .ok_or_else(|| rule(format!("input {:?} needs bind", i.id)))
         };
+        if i.source.is_some() && i.kind != "ts_udp" {
+            return Err(rule(format!(
+                "input {:?}: source is for ts_udp inputs (the address datagrams are taken from)",
+                i.id
+            )));
+        }
         inputs.push(match i.kind.as_str() {
             "rtmp" => InputPlan::Rtmp {
                 id: i.id.clone(),
@@ -1172,6 +1182,7 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
             "ts_udp" => InputPlan::TsUdp {
                 id: i.id.clone(),
                 bind: need_bind()?,
+                source: i.source,
             },
             "file" => InputPlan::File {
                 id: i.id.clone(),

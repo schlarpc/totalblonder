@@ -308,8 +308,8 @@ fn start_live(
                 crate::config::InputPlan::Rtmp { bind, app, key, .. } => {
                     crate::ingest::run_rtmp(bind, app, key, sink, ist, &clock)
                 }
-                crate::config::InputPlan::TsUdp { bind, .. } => {
-                    crate::ingest::run_ts_udp(bind, sink, ist, &clock)
+                crate::config::InputPlan::TsUdp { bind, source, .. } => {
+                    crate::ingest::run_ts_udp(bind, source, sink, ist, &clock)
                 }
                 crate::config::InputPlan::Srt {
                     bind,

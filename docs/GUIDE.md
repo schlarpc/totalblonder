@@ -193,9 +193,13 @@ Use `-map 0` so that ffmpeg sends every audio stream, not only the first.
 id = "encoder"
 kind = "ts_udp"
 bind = "0.0.0.0:5000"
+source = "192.0.2.10"         # optional: take datagrams from this address only
 ```
 
 The input accepts raw MPEG-TS datagrams and RTP, and reorders RTP. It has no loss recovery.
+UDP has no connection to refuse: without `source`, whoever can reach the port is the input.
+Set it, or bind to an address only the encoder's network reaches, when other machines (the
+modulator's networks among them) can reach this one.
 
 ### HLS and Low-Latency HLS (pull)
 
@@ -519,3 +523,5 @@ The flake provides a NixOS module:
 module runs the server as a confined systemd service with access to the GPU's device nodes,
 and sets `TB_AVWORKER`. `openFirewall` opens the ports of the configured RTMP, SRT and
 MPEG-TS inputs; the control API is never opened, as it has no authentication.
+`firewallInterfaces` names the interfaces those ports are opened on: set it, so that they are
+not open toward the modulator's networks.

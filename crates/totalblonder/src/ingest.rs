@@ -529,9 +529,19 @@ fn run_rtmp_with(
     ));
 }
 
-/// Receives MPEG-TS over UDP or RTP on `bind` until the clock stops.
+/// Whether a datagram from `from` is the input's: any sender without a configured `source`,
+/// else that address only (an IPv4 sender seen on a dual-stack socket is its IPv4 address).
+fn from_source(source: Option<std::net::IpAddr>, from: SocketAddr) -> bool {
+    source.is_none_or(|a| a.to_canonical() == from.ip().to_canonical())
+}
+
+/// Receives MPEG-TS over UDP or RTP on `bind` until the clock stops. With `source`, only
+/// datagrams from that address are read; the others are counted as errors and dropped
+/// unparsed. UDP has no session to accept or refuse, so without it whoever can reach the port
+/// is the input (on a network that is not trusted, set it or use SRT with a passphrase).
 pub fn run_ts_udp(
     bind: SocketAddr,
+    source: Option<std::net::IpAddr>,
     mut sink: Box<dyn EventSink>,
     st: InputStats,
     clock: &dyn Clock,
@@ -549,8 +559,12 @@ pub fn run_ts_udp(
     let mut buf = vec![0u8; 65_536];
     tracing::info!(%bind, "TS input listening");
     while !clock.stopping() {
-        let evs = match s.recv(&mut buf) {
-            Ok(n) => {
+        let evs = match s.recv_from(&mut buf) {
+            Ok((_, from)) if !from_source(source, from) => {
+                st.errors.inc();
+                input.on_tick(t0.elapsed())
+            }
+            Ok((n, _)) => {
                 st.bytes.add(n as u64);
                 input.on_datagram(t0.elapsed(), &buf[..n])
             }
@@ -1229,5 +1243,16 @@ mod tests {
                 >= 50
         );
         assert!(matches!(v.last(), Some(InputEvent::End(_))));
+    }
+
+    #[test]
+    fn a_ts_udp_source_admits_that_address_only() {
+        let from = |s: &str| s.parse::<SocketAddr>().unwrap();
+        assert!(from_source(None, from("203.0.113.9:4000")));
+        let only = Some("192.0.2.10".parse().unwrap());
+        assert!(from_source(only, from("192.0.2.10:5000")));
+        assert!(from_source(only, from("[::ffff:192.0.2.10]:5000")));
+        assert!(!from_source(only, from("192.0.2.11:5000")));
+        assert!(!from_source(only, from("10.42.20.2:5000")));
     }
 }
