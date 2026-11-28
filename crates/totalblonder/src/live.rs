@@ -20,6 +20,8 @@
 //! channel count is announced to the tracks again (`auto` tracks follow it).
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 use std::time::{Duration, Instant};
 
@@ -38,18 +40,59 @@ use crate::metrics::Counter;
 use crate::source::LiveEvent;
 use crate::time::Clock;
 
-/// The ingest thread's sink: a bounded queue to the decoder thread (full: drop and count).
+/// Events the ingest-to-decoder queue holds at most.
+const INPUT_QUEUE_EVENTS: usize = 4096;
+/// Bytes the ingest-to-decoder queue holds at most: two input rings' worth. The decoder
+/// thread empties the queue into the worker's ring (8 MiB) every few milliseconds without
+/// blocking, so what waits here is what arrived since; the count alone would allow 4096
+/// packets of megabytes each.
+const INPUT_QUEUE_BYTES: usize = 16 << 20;
+
+/// What an event weighs in the queue: its payload and a little for itself.
+fn event_bytes(ev: &InputEvent) -> usize {
+    64 + match ev {
+        InputEvent::Packet(p) => p.data.len(),
+        InputEvent::Streams(s) => s.iter().map(|i| 256 + i.extradata.len()).sum(),
+        InputEvent::End(_) => 0,
+    }
+}
+
+/// The ingest thread's sink: a queue to the decoder thread bounded in events and in bytes
+/// (full: drop and count).
 pub struct ChannelSink {
     tx: SyncSender<InputEvent>,
+    /// Bytes in the queue (shared with the [`InputQueue`], which gives them back).
+    bytes: Arc<AtomicUsize>,
     /// Events dropped because the decoder thread was behind.
     pub dropped: Counter,
 }
 
 impl EventSink for ChannelSink {
     fn event(&mut self, ev: InputEvent) {
-        if self.tx.try_send(ev).is_err() {
+        let n = event_bytes(&ev);
+        // reserve the bytes first: the receiver can only give back what was added
+        if self.bytes.fetch_add(n, Ordering::AcqRel) + n > INPUT_QUEUE_BYTES
+            || self.tx.try_send(ev).is_err()
+        {
+            self.bytes.fetch_sub(n, Ordering::AcqRel);
             self.dropped.inc();
         }
+    }
+}
+
+/// The decoder thread's end of the queue. Taking an event is the only way to receive one,
+/// and it gives the event's bytes back to the sink's budget.
+pub struct InputQueue {
+    rx: Receiver<InputEvent>,
+    bytes: Arc<AtomicUsize>,
+}
+
+impl InputQueue {
+    /// The next event, if one waits.
+    pub fn try_recv(&self) -> Result<InputEvent, TryRecvError> {
+        let ev = self.rx.try_recv()?;
+        self.bytes.fetch_sub(event_bytes(&ev), Ordering::AcqRel);
+        Ok(ev)
     }
 }
 
@@ -179,14 +222,16 @@ pub fn active_format(
 }
 
 /// The queue an ingest thread feeds and the decoder thread drains.
-pub fn input_queue() -> (ChannelSink, Receiver<InputEvent>) {
-    let (tx, rx) = sync_channel(4096);
+pub fn input_queue() -> (ChannelSink, InputQueue) {
+    let (tx, rx) = sync_channel(INPUT_QUEUE_EVENTS);
+    let bytes = Arc::new(AtomicUsize::new(0));
     (
         ChannelSink {
             tx,
+            bytes: Arc::clone(&bytes),
             dropped: Counter::default(),
         },
-        rx,
+        InputQueue { rx, bytes },
     )
 }
 
@@ -277,7 +322,7 @@ fn to_ticks(pts: i64, tb: Rational) -> i64 {
 pub fn run_decoder(
     pool: &DecoderPool,
     name: &str,
-    rx: Receiver<InputEvent>,
+    rx: InputQueue,
     target: LiveTarget,
     stats: LiveStats,
     clock: &dyn Clock,
@@ -611,6 +656,55 @@ mod tests {
         assert!(told.knows(2));
         told.forget();
         assert!(!told.knows(2));
+    }
+
+    /// The queue to the decoder thread is bounded in bytes, not only in events: large packets
+    /// are dropped and counted once the budget is spent, and taking events gives it back.
+    #[test]
+    fn the_input_queue_is_bounded_in_bytes() {
+        use tb_media::{Packet, StreamIndex};
+        let packet = |n: usize| {
+            InputEvent::Packet(Packet {
+                stream: StreamIndex(0),
+                pts: None,
+                dts: None,
+                duration: None,
+                keyframe: false,
+                data: vec![0; n],
+            })
+        };
+        let (mut sink, rx) = input_queue();
+        // 4096 packets of 1 MiB would be 4 GiB: the queue takes 16 MiB of them
+        for _ in 0..INPUT_QUEUE_EVENTS {
+            sink.event(packet(1 << 20));
+        }
+        let held = sink.bytes.load(Ordering::Acquire);
+        assert!(held <= INPUT_QUEUE_BYTES, "{held}");
+        assert_eq!(held, 15 * ((1 << 20) + 64));
+        assert_eq!(sink.dropped.get(), INPUT_QUEUE_EVENTS as u64 - 15);
+        // a small event still fits beside them; one that does not is dropped whole
+        sink.event(InputEvent::End(tb_media::EndReason::Closed));
+        sink.event(packet(2 << 20));
+        assert_eq!(sink.dropped.get(), INPUT_QUEUE_EVENTS as u64 - 15 + 1);
+        // the decoder thread takes them: the bytes come back
+        let mut n = 0;
+        while rx.try_recv().is_ok() {
+            n += 1;
+        }
+        assert_eq!(n, 16);
+        assert_eq!(sink.bytes.load(Ordering::Acquire), 0);
+        sink.event(packet(8 << 20));
+        assert!(rx.try_recv().is_ok());
+        // small packets are bounded by the count as before
+        for _ in 0..2 * INPUT_QUEUE_EVENTS {
+            sink.event(packet(100));
+        }
+        let mut n = 0;
+        while rx.try_recv().is_ok() {
+            n += 1;
+        }
+        assert_eq!(n, INPUT_QUEUE_EVENTS);
+        assert_eq!(sink.bytes.load(Ordering::Acquire), 0);
     }
 
     #[test]
