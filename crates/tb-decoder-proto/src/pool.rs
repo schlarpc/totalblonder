@@ -298,51 +298,67 @@ impl Streams {
         true
     }
 
-    fn find(&self, stream: StreamIndex, kind: MediaKind) -> Option<&Announced> {
+    /// Every announced entry of `stream` with `kind`: of the current set, then of the previous
+    /// one (until the worker shows it has taken the new set, a frame may belong to either).
+    fn entries(&self, stream: StreamIndex, kind: MediaKind) -> impl Iterator<Item = &Announced> {
         self.current
             .iter()
             .chain(&self.previous)
-            .find(|a| a.index == stream && a.kind == kind)
+            .filter(move |a| a.index == stream && a.kind == kind)
     }
 
-    /// A converted picture is what its stream's spec asked for: planar 4:2:0 of the target
-    /// size, rows without padding, limited range, the target's matrix.
+    /// A converted picture is what a spec of its stream asked for: planar 4:2:0 of the target
+    /// size, rows without padding, limited range, the target's matrix. The spec is that of the
+    /// current set or of the previous one: when the output changes (the program steps to
+    /// another format), pictures converted under the old spec are still in flight, and they
+    /// are as valid as their timestamps are ([`Streams::check_pts`]).
     fn check_video_spec(&self, d: &VideoFrameDesc) -> Result<(), Violation> {
-        let a = self
-            .find(d.stream, MediaKind::Video)
-            .ok_or(Violation::Stream(d.stream.0))?;
-        let OutputSpec::Video(v) = a.output else {
-            return Ok(());
-        };
-        let (planes, _) = pack_planes(PixelFormat::Yuv420p, v.width, v.height, 1);
-        if d.format != PixelFormat::Yuv420p
-            || d.width != v.width
-            || d.height != v.height
-            || d.planes != planes
-            || d.range != tb_media::Range::Limited
-            || d.matrix != v.matrix()
-        {
-            return Err(Violation::Spec(d.stream.0));
+        let mut any = false;
+        for a in self.entries(d.stream, MediaKind::Video) {
+            any = true;
+            let OutputSpec::Video(v) = a.output else {
+                return Ok(());
+            };
+            let (planes, _) = pack_planes(PixelFormat::Yuv420p, v.width, v.height, 1);
+            if d.format == PixelFormat::Yuv420p
+                && d.width == v.width
+                && d.height == v.height
+                && d.planes == planes
+                && d.range == tb_media::Range::Limited
+                && d.matrix == v.matrix()
+            {
+                return Ok(());
+            }
         }
-        Ok(())
+        Err(if any {
+            Violation::Spec(d.stream.0)
+        } else {
+            Violation::Stream(d.stream.0)
+        })
     }
 
-    /// Resampled audio is 48 kHz with the spec's channel count (`Source`: 1, 2 or 6).
+    /// Resampled audio is 48 kHz with the spec's channel count (`Source`: 1, 2 or 6), for the
+    /// spec of the current set or of the previous one.
     fn check_audio_spec(&self, d: &AudioFrameDesc) -> Result<(), Violation> {
-        let a = self
-            .find(d.stream, MediaKind::Audio)
-            .ok_or(Violation::Stream(d.stream.0))?;
-        let OutputSpec::Audio(s) = a.output else {
-            return Ok(());
-        };
-        let channels_ok = match s.layout {
-            crate::wire::AudioLayout::Source => matches!(d.channels, 1 | 2 | 6),
-            l => d.channels == l.channels(),
-        };
-        if d.sample_rate != RESAMPLED_RATE || !channels_ok {
-            return Err(Violation::Spec(d.stream.0));
+        let mut any = false;
+        for a in self.entries(d.stream, MediaKind::Audio) {
+            any = true;
+            let OutputSpec::Audio(s) = a.output else {
+                return Ok(());
+            };
+            let channels_ok = match s.layout {
+                crate::wire::AudioLayout::Source => matches!(d.channels, 1 | 2 | 6),
+                l => d.channels == l.channels(),
+            };
+            if d.sample_rate == RESAMPLED_RATE && channels_ok {
+                return Ok(());
+            }
         }
-        Ok(())
+        Err(if any {
+            Violation::Spec(d.stream.0)
+        } else {
+            Violation::Stream(d.stream.0)
+        })
     }
 
     /// A frame's timestamp is plausible: none if no packet carried one, else within the
@@ -358,25 +374,22 @@ impl Streams {
             stream: stream.0,
             pts,
         };
-        self.find(stream, kind).ok_or(Violation::Stream(stream.0))?;
+        if self.entries(stream, kind).next().is_none() {
+            return Err(Violation::Stream(stream.0));
+        }
         let Some(t) = pts else { return Ok(()) };
         // In the range of the current set or of the previous one: until the worker takes the
         // new set, a frame may belong to either session, and both may use the same index (an
         // input that starts over, a looping file, with timestamps from the start again).
-        let fits = self
-            .current
-            .iter()
-            .chain(&self.previous)
-            .filter(|a| a.index == stream && a.kind == kind)
-            .any(|a| {
-                let (Some(lo), Some(hi)) = (a.lo, a.hi) else {
-                    return false;
-                };
-                let slack = Rational::new(1, 1)
-                    .map(|one| one.rescale(i64::from(slack_secs), a.time_base))
-                    .unwrap_or(0);
-                t >= lo.saturating_sub(slack) && t <= hi.saturating_add(slack)
-            });
+        let fits = self.entries(stream, kind).any(|a| {
+            let (Some(lo), Some(hi)) = (a.lo, a.hi) else {
+                return false;
+            };
+            let slack = Rational::new(1, 1)
+                .map(|one| one.rescale(i64::from(slack_secs), a.time_base))
+                .unwrap_or(0);
+            t >= lo.saturating_sub(slack) && t <= hi.saturating_add(slack)
+        });
         if fits { Ok(()) } else { Err(bad) }
     }
 }
@@ -1104,6 +1117,64 @@ mod tests {
                 let _ = t.release(s);
             }
         }
+    }
+
+    /// A ladder step announces the same streams again with another output size. Pictures the
+    /// worker converted under the old spec are still in flight: they are valid until the
+    /// worker answers for the new set, and so are pictures of the new size.
+    #[test]
+    fn pictures_of_the_previous_spec_are_valid_until_acknowledged() {
+        use crate::wire::{Aspect, Deinterlace, VideoSpec};
+        let spec = |width, height| VideoSpec {
+            width,
+            height,
+            display_aspect: Rational::new(16, 9).unwrap(),
+            aspect: Aspect::Fit,
+            deinterlace: Deinterlace::Off,
+        };
+        let announce = |s: &mut Streams, v: VideoSpec| {
+            s.replace(&[StreamOpen {
+                info: info(0, CodecId::H264),
+                output: OutputSpec::Video(v),
+            }]);
+        };
+        let converted = |pool, slot, w: u32, h: u32| {
+            let mut out = picture(pool, slot);
+            out.desc.width = w;
+            out.desc.height = h;
+            out.desc.planes = pack_planes(PixelFormat::Yuv420p, w, h, 1).0;
+            out.desc.pts = Some(0);
+            out
+        };
+        let mut s = Streams::default();
+        announce(&mut s, spec(1920, 1080));
+        s.note_packet(StreamIndex(0), Some(0), None);
+        let l = Limits::default();
+        let mut t = PoolTable::default();
+        let v = t
+            .request(&s, StreamIndex(0), 1920 * 1080 * 3 / 2, 4, &l)
+            .unwrap()
+            .unwrap();
+        // the program steps down: the same stream, another size
+        announce(&mut s, spec(1280, 720));
+        s.note_packet(StreamIndex(0), Some(3000), None);
+        let old = t.accept_video(&converted(v.pool, 0, 1920, 1080), &s, &l);
+        let _ = t.release(old.expect("a picture of the old spec, still in flight"));
+        let new = t.accept_video(&converted(v.pool, 1, 1280, 720), &s, &l);
+        let _ = t.release(new.expect("a picture of the new spec"));
+        // a size neither set asked for is still refused
+        assert_eq!(
+            t.accept_video(&converted(v.pool, 2, 704, 480), &s, &l),
+            Err(Violation::Spec(0))
+        );
+        // once the worker has the new set, only the new spec is valid
+        s.acknowledged();
+        assert_eq!(
+            t.accept_video(&converted(v.pool, 2, 1920, 1080), &s, &l),
+            Err(Violation::Spec(0))
+        );
+        let new = t.accept_video(&converted(v.pool, 3, 1280, 720), &s, &l);
+        let _ = t.release(new.unwrap());
     }
 
     #[test]
