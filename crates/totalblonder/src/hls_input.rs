@@ -17,7 +17,14 @@
 //! their time stamps, like a file input: a segment arrives in one burst but leaves over its
 //! duration, so the timeline mapper sees a live source. A playlist that fails, ends or meets a
 //! discontinuity ends the session (`End`); the input starts again from the top after two
-//! seconds.
+//! seconds, once the session's fetch threads have ended.
+//!
+//! What a session holds is bounded, whatever the origin lists and however fast it answers.
+//! Each playlist has a lane of bounded bytes to the merger ([`lanes`]), and its fetch thread
+//! waits while the lane is full. The merger takes from a lane only what is due within two
+//! seconds, up to a budget of bytes ([`pace`]), so the fetching follows the playout. A packet
+//! due more than a minute ahead is a jump in the time stamps and ends the session; no
+//! arithmetic on a time stamp can panic.
 //!
 //! A fetch thread is a loop of turns, and it rests after every turn in which the planner
 //! did not move on: a short rest when there was nothing new, a growing one (a quarter of a
@@ -44,7 +51,6 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use tb_hls::fmp4;
@@ -61,9 +67,13 @@ use crate::time::Clock;
 
 mod http;
 mod index;
+mod lanes;
+mod pace;
 
 use http::{Http, Limits};
 use index::{Local, PLAYLISTS, Slot};
+use lanes::{LaneTx, LanesRx, Weigh, lanes};
+use pace::{Due, Held, Timeline};
 
 /// A media playlist to fetch, and the language its audio is in.
 type MediaList = (Url, Option<[u8; 3]>);
@@ -79,6 +89,26 @@ enum FromFetch {
     Guide(Vec<tb_hls::playlist::DateRange>),
     /// The playlist cannot go on (the reason).
     Stop(String),
+}
+
+impl Weigh for FromFetch {
+    fn weight(&self) -> usize {
+        // (what the item holds, and something for the item itself)
+        match self {
+            FromFetch::Streams(_, v) => {
+                256 + v.iter().map(|s| 128 + s.extradata.len()).sum::<usize>()
+            }
+            FromFetch::Packet(p, _, _) => 128 + p.data.len(),
+            FromFetch::Guide(v) => {
+                let text = |r: &tb_hls::playlist::DateRange| {
+                    let x = r.attributes.iter().map(|(k, v)| 48 + k.len() + v.len());
+                    r.id.len() + r.class.as_ref().map_or(0, String::len) + x.sum::<usize>()
+                };
+                128 + v.iter().map(|r| 96 + text(r)).sum::<usize>()
+            }
+            FromFetch::Stop(why) => 64 + why.len(),
+        }
+    }
 }
 
 /// ISO 639-1 (two letters, as RFC 5646 language tags usually start) to ISO 639-2 for the
@@ -223,7 +253,7 @@ struct Fetcher {
     url: Url,
     lang: Option<[u8; 3]>,
     c: Http,
-    tx: Sender<FromFetch>,
+    tx: LaneTx<FromFetch>,
     stop: Arc<AtomicBool>,
     st: InputStats,
     planner: Planner,
@@ -246,7 +276,7 @@ impl Fetcher {
         slot: Slot,
         (url, lang): MediaList,
         c: Http,
-        tx: Sender<FromFetch>,
+        tx: LaneTx<FromFetch>,
         stop: Arc<AtomicBool>,
         st: InputStats,
     ) -> Self {
@@ -293,9 +323,11 @@ impl Fetcher {
         }
     }
 
-    /// Hands `m` to the merger; `false` when the session is over.
+    /// Hands `m` to the merger, waiting while this playlist's lane is full: the fetching
+    /// goes no faster than the merger takes what was fetched. `false` when the session is
+    /// over.
     fn send(&self, m: FromFetch) -> bool {
-        self.tx.send(m).is_ok()
+        self.tx.push(m, &self.stop)
     }
 
     /// A stream of this playlist, numbered `k` in it, as a stream of the session; `None` for
@@ -602,25 +634,28 @@ impl Fetcher {
     }
 }
 
-/// A packet waiting for its time.
-struct Held {
+/// A packet the merger holds until it is due.
+struct Pending {
     due: Instant,
     seq: u64,
+    /// The lane it came by, and what it counts against that lane's held budget.
+    lane: usize,
+    weight: usize,
     packet: Packet,
 }
 
-impl PartialEq for Held {
+impl PartialEq for Pending {
     fn eq(&self, o: &Self) -> bool {
         (self.due, self.seq) == (o.due, o.seq)
     }
 }
-impl Eq for Held {}
-impl PartialOrd for Held {
+impl Eq for Pending {}
+impl PartialOrd for Pending {
     fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(o))
     }
 }
-impl Ord for Held {
+impl Ord for Pending {
     fn cmp(&self, o: &Self) -> std::cmp::Ordering {
         (self.due, self.seq).cmp(&(o.due, o.seq))
     }
@@ -717,6 +752,43 @@ impl GuideTarget {
     }
 }
 
+/// The bytes that may wait in a playlist's lane between its fetch thread and the merger.
+const LANE_BUDGET: usize = 8 << 20;
+
+/// Packets go out this far ahead of their time (the mapper absorbs it as arrival jitter).
+const LEAD: Duration = Duration::from_millis(300);
+
+/// Packets held this long past their time with no streams announced end the session.
+const STUCK: Duration = Duration::from_secs(30);
+
+/// The most items the merger takes from one lane before it looks at the others and at the
+/// clock again.
+const TAKE: usize = 256;
+
+/// The fetch threads of a session.
+struct Crew(Vec<std::thread::JoinHandle<()>>);
+
+impl Crew {
+    /// Waits until every thread has ended, or the server is stopping. A session's threads
+    /// end soon after its stop flag is set: at their next look at it, at the latest when
+    /// the request they are in reaches its deadline. Waiting for that before the next
+    /// session starts means there is one session's worth of fetch threads, not one more
+    /// for every restart.
+    fn wait(self, clock: &dyn Clock) {
+        for h in self.0 {
+            while !h.is_finished() {
+                if clock.stopping() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if h.join().is_err() {
+                tracing::error!("HLS input: a fetch thread panicked");
+            }
+        }
+    }
+}
+
 /// One session: fetch threads for every playlist, merged and paced, until one stops or the
 /// clock does. Returns whether to go on.
 fn session(
@@ -728,28 +800,62 @@ fn session(
     clock: &dyn Clock,
 ) -> bool {
     let stop = Arc::new(AtomicBool::new(false));
-    let (tx, rx): (Sender<FromFetch>, Receiver<FromFetch>) = channel();
     // A playlist for each slot, as far as the slots go: no more threads than slots.
     let n = lists.len().min(PLAYLISTS);
-    for (slot, list) in Slot::all().zip(lists) {
-        let fetcher = Fetcher::new(slot, list, c.clone(), tx.clone(), stop.clone(), st.clone());
+    let (txs, mut rx) = lanes::<FromFetch>(n, LANE_BUDGET);
+    let mut crew = Crew(Vec::new());
+    let mut reason = None;
+    for ((slot, list), tx) in Slot::all().zip(lists).zip(txs) {
+        let fetcher = Fetcher::new(slot, list, c.clone(), tx, stop.clone(), st.clone());
         let spawned = std::thread::Builder::new()
             .name(format!("hls-{}", slot.index()))
             .spawn(move || fetcher.run());
-        if let Err(e) = spawned {
-            tracing::error!("HLS input: {e}");
-            stop.store(true, Ordering::Relaxed);
-            return true;
+        match spawned {
+            Ok(h) => crew.0.push(h),
+            Err(e) => {
+                tracing::error!("HLS input: {e}");
+                reason = Some("no thread for a playlist".to_owned());
+                break;
+            }
         }
     }
-    drop(tx);
-    // Packets go out this far ahead of their time (the mapper absorbs it as arrival jitter).
-    let lead = Duration::from_millis(300);
+    if reason.is_none() {
+        reason = merge(&mut rx, n, guide, sink, st, clock);
+    }
+    stop.store(true, Ordering::Relaxed);
+    // (a fetch thread waiting to put something in its lane is let go)
+    drop(rx);
+    crew.wait(clock);
+    match reason {
+        Some(why) => {
+            tracing::warn!("HLS input: session ended: {why}");
+            true
+        }
+        None => false,
+    }
+}
+
+/// The merger of a session: takes what the fetch threads put in their `n` lanes, announces
+/// the streams, and hands each packet on when it is due. Returns why the session ended;
+/// `None` when the server is stopping.
+///
+/// It holds a bounded amount ([`Held`]): a lane is taken from only while the last packet
+/// taken from it is due within the window and its held packets are within the budget. A
+/// packet due beyond the horizon is not held at all; it ends the session.
+fn merge(
+    rx: &mut LanesRx<FromFetch>,
+    n: usize,
+    guide: Option<&GuideTarget>,
+    sink: &mut dyn EventSink,
+    st: &InputStats,
+    clock: &dyn Clock,
+) -> Option<String> {
     let t0 = Instant::now();
     let mut streams: Vec<Option<Vec<StreamInfo>>> = vec![None; n];
     let mut announced = false;
-    let mut origin: Option<(Instant, f64)> = None;
-    let mut heap: BinaryHeap<Reverse<Held>> = BinaryHeap::new();
+    let mut timeline = Timeline::default();
+    let mut held = Held::new(n);
+    let mut heap: BinaryHeap<Reverse<Pending>> = BinaryHeap::new();
     let mut seq = 0u64;
     let mut need_key: std::collections::HashSet<StreamIndex> = Default::default();
     let announce = |streams: &[Option<Vec<StreamInfo>>], sink: &mut dyn EventSink| {
@@ -758,69 +864,91 @@ fn session(
             sink.event(InputEvent::Streams(all));
         }
     };
-    let reason = loop {
+    let reason = 'session: loop {
         if clock.stopping() {
             break None;
         }
-        match rx.recv_timeout(Duration::from_millis(20)) {
-            Ok(FromFetch::Streams(slot, s)) => {
-                if let Some(mine) = streams.get_mut(slot.index())
-                    && mine.as_ref() != Some(&s)
-                {
-                    *mine = Some(s);
-                    if announced {
-                        announce(&streams, sink);
-                    }
+        let now = Instant::now();
+        // whether a lane was left with more to take at once
+        let mut more = false;
+        for lane in 0..n {
+            let mut taken = 0;
+            while held.takes(lane, now) {
+                if taken == TAKE {
+                    more = true;
+                    break;
                 }
-            }
-            Ok(FromFetch::Packet(p, t, air)) => {
-                let video =
-                    streams.iter().flatten().flatten().any(|s| {
-                        s.index == p.stream && s.codec.kind() == tb_media::MediaKind::Video
-                    });
-                let due = match air {
-                    // scheduled: its air time; one already past is not shown late, and a
-                    // video stream joined that way starts again at its next key frame
-                    Some(a) => {
-                        let ahead = a - unix_now();
-                        if ahead < -0.5 {
-                            st.late.inc();
-                            if video {
-                                need_key.insert(p.stream);
+                let Some(m) = rx.pop(lane) else { break };
+                taken += 1;
+                let weight = m.weight();
+                match m {
+                    FromFetch::Streams(slot, s) => {
+                        if let Some(mine) = streams.get_mut(slot.index())
+                            && mine.as_ref() != Some(&s)
+                        {
+                            *mine = Some(s);
+                            if announced {
+                                announce(&streams, sink);
                             }
-                            continue;
                         }
-                        if need_key.contains(&p.stream) {
-                            if !p.keyframe {
-                                st.late.inc();
-                                continue;
+                    }
+                    FromFetch::Packet(p, t, air) => {
+                        let due = match air {
+                            // scheduled: its air time; one already past is not shown late,
+                            // and a video stream joined that way starts again at its next
+                            // key frame
+                            Some(a) => match Timeline::scheduled(now, a, unix_now()) {
+                                Due::Late => {
+                                    st.late.inc();
+                                    let video = streams.iter().flatten().flatten().any(|s| {
+                                        s.index == p.stream
+                                            && s.codec.kind() == tb_media::MediaKind::Video
+                                    });
+                                    if video {
+                                        need_key.insert(p.stream);
+                                    }
+                                    continue;
+                                }
+                                due => {
+                                    if need_key.contains(&p.stream) {
+                                        if !p.keyframe {
+                                            st.late.inc();
+                                            continue;
+                                        }
+                                        need_key.remove(&p.stream);
+                                    }
+                                    due
+                                }
+                            },
+                            None => timeline.live(now, t),
+                        };
+                        match due {
+                            Due::At(due) => {
+                                seq += 1;
+                                held.add(lane, weight, due);
+                                heap.push(Reverse(Pending {
+                                    due,
+                                    seq,
+                                    lane,
+                                    weight,
+                                    packet: p,
+                                }));
                             }
-                            need_key.remove(&p.stream);
+                            Due::Beyond(secs) => {
+                                break 'session Some(format!(
+                                    "a packet due {secs:.0} s from now: the time stamps jumped"
+                                ));
+                            }
+                            Due::Late => {}
                         }
-                        Instant::now() + Duration::from_secs_f64(ahead.max(0.0))
                     }
-                    None => {
-                        let (w, t_0) =
-                            *origin.get_or_insert((Instant::now() + Duration::from_millis(500), t));
-                        w + Duration::from_secs_f64((t - t_0).max(0.0))
+                    FromFetch::Guide(ranges) => {
+                        if let Some(g) = guide {
+                            g.publish(&ranges);
+                        }
                     }
-                };
-                seq += 1;
-                heap.push(Reverse(Held {
-                    due,
-                    seq,
-                    packet: p,
-                }));
-            }
-            Ok(FromFetch::Guide(ranges)) => {
-                if let Some(g) = guide {
-                    g.publish(&ranges);
+                    FromFetch::Stop(why) => break 'session Some(why),
                 }
-            }
-            Ok(FromFetch::Stop(why)) => break Some(why),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                break Some("every playlist stopped".into());
             }
         }
         if !announced
@@ -831,25 +959,29 @@ fn session(
             announced = true;
         }
         if announced {
-            let now = Instant::now();
-            while heap.peek().is_some_and(|h| h.0.due <= now + lead) {
+            while heap.peek().is_some_and(|h| h.0.due <= now + LEAD) {
                 let Some(Reverse(h)) = heap.pop() else { break };
+                held.remove(h.lane, h.weight);
                 st.packets.inc();
                 sink.event(InputEvent::Packet(h.packet));
             }
+        } else if heap
+            .peek()
+            .is_some_and(|h| now.saturating_duration_since(h.0.due) > STUCK)
+        {
+            break Some("packets, and no streams to announce them with".into());
+        }
+        if rx.finished() {
+            break Some("every playlist stopped".into());
+        }
+        if !more {
+            rx.wait(Duration::from_millis(20));
         }
     };
-    stop.store(true, Ordering::Relaxed);
     if announced {
         sink.event(InputEvent::End(EndReason::Closed));
     }
-    match reason {
-        Some(why) => {
-            tracing::warn!("HLS input: session ended: {why}");
-            true
-        }
-        None => false,
-    }
+    reason
 }
 
 /// Pulls `url` (a multivariant or media playlist, HLS or LL-HLS) until the clock stops.
