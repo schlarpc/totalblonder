@@ -4,13 +4,47 @@
 //! and is made at that time minus Δ. Samples come from `tb-audio`'s track pipeline (sample
 //! clock, loudness, limiter; silence with fades when no source plays) and are encoded by
 //! `tb-ac3`. Audio is cheap (about 0.3 % of a core per stereo track), so one thread serves all.
+//!
+//! # The work one input can ask for
+//!
+//! One thread serves all tracks, so a track that takes long makes every track of every carrier
+//! late. What a live input sends is not trusted: its content is the sender's, and its decoder
+//! worker may be compromised. So the work done for one feed (the live or the standby audio of
+//! a track) in one 32 ms step does not depend on what the feed sends. It is bounded by
+//! constants that follow from real time, in `Feed::step`:
+//!
+//! - at most [`DRAIN_MAX`] messages are taken from the feed's queue, each in constant time
+//!   (a block is moved, not copied; one given up is freed);
+//! - at most [`STEP_BLOCKS`] blocks are given to the pipeline, and the pipeline runs its
+//!   stages only on blocks the sample clock can keep (`tb_audio::pipeline`);
+//! - the blocks whose samples are processed hold less than [`STEP_REAL_TIME`] steps of audio
+//!   plus one block: under [`STEP_SAMPLES_MAX`] samples per channel at any rate, and over any
+//!   `k` steps no more than `k` such allowances plus one block (the allowance is not saved up);
+//! - at most one format change takes effect, and it costs microseconds, because the
+//!   resampler's kernel table comes from the thread's cache ([`Kernels`]);
+//! - a kernel table is built (1 to 5 ms) for at most one feed of the whole thread per step,
+//!   and for one feed at most once in [`BUILD_EVERY`] steps.
+//!
+//! What a feed sends beyond that waits in its backlog, which holds at most the audio the
+//! sample clock's buffer can (2.5 s) in at most [`BACKLOG_BLOCKS`] blocks. Beyond the backlog
+//! the oldest blocks are given up unprocessed and counted ([`Track::shed`]); the queue is
+//! emptied in every step, so it never holds stale audio.
+//!
+//! An input on time never meets these bounds. Its blocks carry stamps inside the clock's
+//! buffer, so a burst of them (after a stall of the network) holds at most the buffer's 2.5 s,
+//! which the backlog takes whole; and the backlog is worked off in order at
+//! [`STEP_REAL_TIME`] times real time, so a block stamped `x` after the play head is processed
+//! within `x / 4`, before it is due.
 
+use std::collections::VecDeque;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
 
 use tb_ac3::{AudioCodingMode, BitRate, ConfigBuilder, Encoder};
-use tb_audio::clock::AudioFrame;
+use tb_audio::clock::{AudioFrame, Placement};
 use tb_audio::layout::{Mixer, OutputLayout};
 use tb_audio::pipeline::{InputFormat, TrackConfig, TrackPipeline};
+use tb_audio::resample::{InputRate, KernelCache, KernelTable};
 use tb_mux::AudioAu;
 use tb_timeline::{Source, Ticks27};
 use tb_ts::Stc;
@@ -22,6 +56,36 @@ use crate::time::Clock;
 
 /// 27 MHz ticks per AC-3 frame.
 pub const FRAME_TICKS: u64 = 864_000;
+
+/// Messages taken from a feed's queue in one step, at most. It is the capacity `runtime.rs`
+/// gives the queue, so a step empties what was queued when it began; a sender that refills the
+/// queue while it is read cannot hold the step longer than this.
+pub const DRAIN_MAX: usize = 1024;
+
+/// Blocks of one feed given to the pipeline in one step, at most. A source on time sends 6
+/// (E-AC-3's 256-sample blocks) to 32 (1 ms PCM packets) per step; this is four times that.
+pub const STEP_BLOCKS: usize = 128;
+
+/// The audio of one feed whose samples are processed in one step, in steps of real time: the
+/// allowance a step adds. A source sends one step's audio per step; four lets a burst after a
+/// stall be worked off before any of it is due (module documentation).
+pub const STEP_REAL_TIME: u64 = 4;
+
+/// The longest block taken, samples per channel (the decoder worker's limit). Longer blocks
+/// are given up.
+pub const BLOCK_MAX: usize = 16_384;
+
+/// Samples per channel of one feed that the pipeline's stages process in one step, at most, at
+/// the highest input rate (192 kHz): less than [`STEP_REAL_TIME`] steps of audio (24 576
+/// samples), plus the block that uses up the allowance ([`BLOCK_MAX`]). At 48 kHz it is 22 527.
+pub const STEP_SAMPLES_MAX: u64 = STEP_REAL_TIME * 192_000 * FRAME_TICKS / 27_000_000 + 16_383;
+
+/// Blocks a feed's backlog holds, at most (as many as its queue).
+pub const BACKLOG_BLOCKS: usize = 1024;
+
+/// Steps between two kernel tables built for one feed (about a second). A source changes its
+/// sampling rate with its program, not with its blocks.
+pub const BUILD_EVERY: u32 = 32;
 
 /// Decoded audio of a live input for one track: f32 planar at the input's rate, with the
 /// output (presentation) time of its first sample.
@@ -58,9 +122,8 @@ pub struct Track {
     /// gap in their overlap), and the one matching the source on air is sent.
     narrow: Option<Narrow>,
     frame: AudioFrame,
-    /// Live (index 0) and standby (index 1) audio, and whether each is open in the pipeline.
-    feeds: [Option<Receiver<LiveAudio>>; 2],
-    open: [bool; 2],
+    /// Live (index 0) and standby (index 1) audio.
+    feeds: [Option<Feed>; 2],
     /// The program's source decision (`SourceStats::source`: 1 live): the track follows it,
     /// so sound and picture cut together.
     follow: Option<crate::metrics::Gauge>,
@@ -72,6 +135,238 @@ pub struct Track {
     pub rate: crate::metrics::Gauge,
     /// Frames refused by a full carrier queue.
     pub dropped: Counter,
+    /// Decoded blocks of the track's inputs given up unprocessed: malformed ones, and the
+    /// oldest of what an input sent beyond its backlog (module documentation). An input on
+    /// time has none.
+    pub shed: Counter,
+}
+
+/// The resampler kernel tables of the audio thread (one table per input rate serves every
+/// track), and the thread's allowance to build one: one per step.
+#[derive(Debug, Default)]
+pub struct Kernels {
+    cache: KernelCache,
+    built: bool,
+}
+
+impl Kernels {
+    /// No table yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A new step: one table may be built in it.
+    pub fn begin_step(&mut self) {
+        self.built = false;
+    }
+
+    /// Tables built so far.
+    pub fn builds(&self) -> u64 {
+        self.cache.builds()
+    }
+
+    /// The table for `rate`: from the cache, or built now if none was built in this step and
+    /// the asking feed's `wait` is over (it then waits [`BUILD_EVERY`] steps for its next).
+    fn table(&mut self, rate: InputRate, wait: &mut u32) -> Option<Arc<KernelTable>> {
+        if !self.cache.contains(rate) {
+            if self.built || *wait > 0 {
+                return None;
+            }
+            self.built = true;
+            *wait = BUILD_EVERY;
+        }
+        Some(self.cache.get(rate))
+    }
+}
+
+/// What one step did for one feed: the quantities its cost is made of. Every field has a bound
+/// that no input can exceed (module documentation); the tests assert them under floods.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Work {
+    /// Messages taken from the queue (at most [`DRAIN_MAX`]).
+    pub received: usize,
+    /// Blocks given to the pipeline (at most [`STEP_BLOCKS`]).
+    pub blocks: usize,
+    /// Samples per channel in the blocks the pipeline processed (at most
+    /// [`STEP_SAMPLES_MAX`]); blocks it dropped as late or early cost none.
+    pub samples: u64,
+    /// Format changes applied (at most one).
+    pub opens: usize,
+    /// Blocks given up unprocessed.
+    pub shed: u64,
+}
+
+/// A block waiting in a feed's backlog, with what the feed said before it.
+struct Pending {
+    /// The format announced since the block before: the source is (re)opened with it first.
+    open: Option<InputFormat>,
+    /// The session ended since the block before.
+    ended: bool,
+    at: u64,
+    /// The block's length in 27 MHz ticks at its rate.
+    ticks: u64,
+    planes: Vec<Vec<f32>>,
+}
+
+/// One input of a track: its queue, and the bounded work a step does for it.
+struct Feed {
+    rx: Receiver<LiveAudio>,
+    /// The format of the blocks arriving now (the last announced).
+    format: Option<InputFormat>,
+    /// What was announced after the newest block of the backlog: a format, the session's end.
+    open: Option<InputFormat>,
+    ended: bool,
+    backlog: VecDeque<Pending>,
+    /// The audio in the backlog, 27 MHz ticks.
+    backlog_ticks: u64,
+    /// The audio that may still be processed, 27 MHz ticks; negative after the block that used
+    /// up a step's allowance, until later steps have paid for it.
+    credit: i64,
+    /// Steps until a kernel table may be built for this feed again.
+    build_wait: u32,
+    /// The source is open in the pipeline.
+    is_open: bool,
+}
+
+/// One step's allowance of audio, 27 MHz ticks.
+const STEP_TICKS: i64 = (STEP_REAL_TIME * FRAME_TICKS) as i64;
+
+impl Feed {
+    fn new(rx: Receiver<LiveAudio>) -> Self {
+        Feed {
+            rx,
+            format: None,
+            open: None,
+            ended: false,
+            backlog: VecDeque::new(),
+            backlog_ticks: 0,
+            credit: 0,
+            build_wait: 0,
+            is_open: false,
+        }
+    }
+
+    /// One step for this feed, as source `src` of `pipeline`. The work is bounded whatever
+    /// the queue holds and however fast it is refilled (module documentation); each bound is
+    /// a loop count or an allowance checked here before the work is done.
+    fn step(&mut self, src: Source, pipeline: &mut TrackPipeline, kernels: &mut Kernels) -> Work {
+        let mut work = Work::default();
+        // The backlog holds what the clock's buffer can: more could not be played.
+        let window = pipeline.config().clock.capacity as u64 * 1125 / 2;
+        // Empty the queue: a count, not "until empty", so a fast sender cannot hold the loop.
+        for _ in 0..DRAIN_MAX {
+            let msg = match self.rx.try_recv() {
+                Ok(msg) => msg,
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            };
+            work.received += 1;
+            match msg {
+                LiveAudio::Format(f) => {
+                    // Formats with no block between them: the last one counts.
+                    self.format = Some(f);
+                    self.open = Some(f);
+                }
+                LiveAudio::Closed => self.ended = true,
+                LiveAudio::Block { at, planes } => {
+                    let n = planes.first().map_or(0, Vec::len);
+                    let Some(f) = self.format.filter(|f| {
+                        (1..=BLOCK_MAX).contains(&n)
+                            && planes.len() == f.layout.channels()
+                            && planes.iter().all(|p| p.len() == n)
+                    }) else {
+                        // No format yet, or not a block of it.
+                        work.shed += 1;
+                        continue;
+                    };
+                    // Rounded up, so the samples processed never exceed the allowance.
+                    let ticks = (n as u64 * 27_000_000).div_ceil(u64::from(f.rate.hz()));
+                    self.backlog.push_back(Pending {
+                        open: self.open.take(),
+                        ended: std::mem::take(&mut self.ended),
+                        at,
+                        ticks,
+                        planes,
+                    });
+                    self.backlog_ticks += ticks;
+                    while self.backlog.len() > 1
+                        && (self.backlog.len() > BACKLOG_BLOCKS || self.backlog_ticks > window)
+                    {
+                        self.shed_oldest();
+                        work.shed += 1;
+                    }
+                }
+            }
+        }
+        self.build_wait = self.build_wait.saturating_sub(1);
+        // The allowance is per step: none of it is saved, a block's excess is carried.
+        self.credit = (self.credit + STEP_TICKS).min(STEP_TICKS);
+        loop {
+            // What was said before the next block; or, with no block waiting, last.
+            let (open, ended) = match self.backlog.front_mut() {
+                Some(b) => (&mut b.open, &mut b.ended),
+                None => (&mut self.open, &mut self.ended),
+            };
+            if std::mem::take(ended) {
+                pipeline.end_session(src);
+            }
+            if let Some(f) = *open {
+                if work.opens > 0 {
+                    break;
+                }
+                let Some(kernel) = kernels.table(f.rate, &mut self.build_wait) else {
+                    break;
+                };
+                if let Err(e) = pipeline.open_with(src, f, kernel) {
+                    tracing::debug!("audio open: {e}");
+                } else {
+                    self.is_open = true;
+                }
+                *open = None;
+                work.opens += 1;
+            }
+            if work.blocks >= STEP_BLOCKS || self.credit <= 0 {
+                break;
+            }
+            let Some(b) = self.backlog.pop_front() else {
+                break;
+            };
+            self.backlog_ticks -= b.ticks;
+            work.blocks += 1;
+            if !self.is_open {
+                continue;
+            }
+            let mut refs = [&[][..]; tb_audio::layout::MAX_INPUT_CHANNELS];
+            for (r, p) in refs.iter_mut().zip(&b.planes) {
+                *r = p;
+            }
+            let refs = &refs[..b.planes.len().min(refs.len())];
+            match pipeline.push(src, Ticks27(b.at as i64), refs) {
+                Ok(Placement::Inside) => {
+                    self.credit -= b.ticks as i64;
+                    work.samples += refs.first().map_or(0, |p| p.len()) as u64;
+                }
+                // Late or early: no stage ran.
+                Ok(_) => {}
+                Err(e) => tracing::debug!("audio push: {e}"),
+            }
+        }
+        work
+    }
+
+    /// Give up the oldest block of the backlog. What was announced before it holds for the
+    /// block after it, unless that one has its own.
+    fn shed_oldest(&mut self) {
+        let Some(old) = self.backlog.pop_front() else {
+            return;
+        };
+        self.backlog_ticks -= old.ticks;
+        let (open, ended) = match self.backlog.front_mut() {
+            Some(b) => (&mut b.open, &mut b.ended),
+            None => (&mut self.open, &mut self.ended),
+        };
+        *open = open.or(old.open);
+        *ended |= old.ended;
+    }
 }
 
 /// The rates of a carrier's auto tracks, shared between the audio thread and the statmux
@@ -251,8 +546,7 @@ impl Track {
             encoder: Encoder::new(cfg),
             narrow,
             frame: AudioFrame::new(layout),
-            feeds,
-            open: [false; 2],
+            feeds: feeds.map(|f| f.map(Feed::new)),
             follow,
             on: Source::Slate,
             next_pts: p0,
@@ -269,41 +563,34 @@ impl Track {
                 g
             },
             dropped: Counter::default(),
+            shed: Counter::default(),
         })
     }
 
-    fn take_live(&mut self) {
-        for (i, src) in [(0, Source::Live), (1, Source::Standby)] {
-            let Some(rx) = &self.feeds[i] else { continue };
-            loop {
-                match rx.try_recv() {
-                    Ok(LiveAudio::Format(f)) => {
-                        if self.pipeline.open(src, f).is_ok() {
-                            self.open[i] = true;
-                        }
-                    }
-                    Ok(LiveAudio::Block { at, planes }) => {
-                        if self.open[i] {
-                            let refs: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
-                            if let Err(e) = self.pipeline.push(src, Ticks27(at as i64), &refs) {
-                                tracing::debug!("audio push: {e}");
-                            }
-                        }
-                    }
-                    Ok(LiveAudio::Closed) => self.pipeline.end_session(src),
-                    Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+    /// Takes what the inputs sent: a bounded amount of work for each ([`Feed::step`]).
+    fn take_live(&mut self, kernels: &mut Kernels) {
+        for (feed, src) in self.feeds.iter_mut().zip([Source::Live, Source::Standby]) {
+            if let Some(feed) = feed {
+                let work = feed.step(src, &mut self.pipeline, kernels);
+                if work.shed > 0 {
+                    self.shed.add(work.shed);
                 }
             }
         }
     }
 
-    /// Makes the next frame and queues it for the mux.
-    pub fn step(&mut self) {
-        self.take_live();
+    fn is_open(&self, i: usize) -> bool {
+        self.feeds[i].as_ref().is_some_and(|f| f.is_open)
+    }
+
+    /// Makes the next frame and queues it for the mux. `kernels` is the thread's (one for all
+    /// its tracks).
+    pub fn step(&mut self, kernels: &mut Kernels) {
+        self.take_live(kernels);
         if let Some(g) = &self.follow {
             let to = match g.get() {
-                1 if self.open[0] => Source::Live,
-                2 if self.open[1] => Source::Standby,
+                1 if self.is_open(0) => Source::Live,
+                2 if self.is_open(1) => Source::Standby,
                 _ => Source::Slate,
             };
             if to != self.on {
@@ -384,14 +671,364 @@ impl Track {
 /// frame `j` of all tracks is made at `p0 + j · FRAME_TICKS − delay`.
 pub fn run(mut tracks: Vec<Track>, p0: u64, delay: u64, end: Option<u64>, clock: &dyn Clock) {
     let mut j: u64 = 0;
+    let mut kernels = Kernels::new();
     loop {
         let pts = p0 + j * FRAME_TICKS;
         if end.is_some_and(|e| pts >= e) || !clock.sleep_until(pts.saturating_sub(delay)) {
             return;
         }
+        kernels.begin_step();
         for t in &mut tracks {
-            t.step();
+            t.step(&mut kernels);
         }
         j += 1;
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::sync_channel;
+    use tb_audio::layout::InputLayout;
+
+    const P0: u64 = 270_000_000;
+
+    fn pipeline() -> TrackPipeline {
+        TrackPipeline::new(TrackConfig::new(Ticks27(P0 as i64), OutputLayout::Stereo)).unwrap()
+    }
+
+    fn format(hz: u32, channels: usize) -> InputFormat {
+        InputFormat {
+            rate: InputRate::new(hz).unwrap(),
+            layout: InputLayout::default_for(channels).unwrap(),
+        }
+    }
+
+    fn block(at: u64, n: usize, channels: usize) -> LiveAudio {
+        LiveAudio::Block {
+            at,
+            planes: vec![vec![0.125; n]; channels],
+        }
+    }
+
+    /// The bounds of the module documentation, for the work of one step at `hz`.
+    fn assert_bounded(work: Work, hz: u32, n: usize) {
+        assert!(work.received <= DRAIN_MAX, "{work:?}");
+        assert!(work.blocks <= STEP_BLOCKS, "{work:?}");
+        assert!(work.opens <= 1, "{work:?}");
+        assert!(work.samples <= STEP_SAMPLES_MAX, "{work:?}");
+        // Less than four steps of audio at the rate, and the block that used the allowance up.
+        let allowance = STEP_REAL_TIME * u64::from(hz) * FRAME_TICKS / 27_000_000;
+        assert!(work.samples < allowance + n as u64, "{hz} Hz: {work:?}");
+    }
+
+    /// A feed that fills its queue in every step, with blocks of 1 to 16 384 samples stamped
+    /// inside the clock's buffer, far ahead and back in turn, or stale: the stages process
+    /// what the allowance says and no more, in one step and over many; the queue is emptied;
+    /// what is not processed is counted. The pipeline's own count of the samples its stages
+    /// were given is the witness.
+    #[test]
+    fn a_flood_is_worked_at_the_allowance() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Stamps {
+            Inside,
+            FarAndBack,
+            Stale,
+        }
+        const STEPS: u64 = 40;
+        for (hz, n) in [
+            (48_000, 1),
+            (48_000, 256),
+            (48_000, 16_384),
+            (8_000, 16_384),
+            (192_000, 1024),
+            (192_000, 16_384),
+        ] {
+            for stamps in [Stamps::Inside, Stamps::FarAndBack, Stamps::Stale] {
+                let what = format!("{hz} Hz, {n} samples, {stamps:?}");
+                let (tx, rx) = sync_channel(DRAIN_MAX);
+                let mut feed = Feed::new(rx);
+                let mut p = pipeline();
+                let mut kernels = Kernels::new();
+                let mut frame = AudioFrame::new(OutputLayout::Stereo);
+                tx.try_send(LiveAudio::Format(format(hz, 2))).unwrap();
+                let (mut sent, mut shed, mut blocks, mut most) = (0u64, 0u64, 0u64, 0u64);
+                for j in 0..STEPS {
+                    let head = P0 + j * FRAME_TICKS;
+                    let mut k = 0u64;
+                    loop {
+                        let at = match stamps {
+                            Stamps::Inside => head + 13_500_000,
+                            Stamps::FarAndBack => head + (k % 2) * 64_800_000,
+                            Stamps::Stale => head.saturating_sub(81_000_000 + k),
+                        };
+                        if tx.try_send(block(at, n, 2)).is_err() {
+                            break;
+                        }
+                        k += 1;
+                    }
+                    sent += k;
+                    let before = p.processed(Source::Live);
+                    kernels.begin_step();
+                    let work = feed.step(Source::Live, &mut p, &mut kernels);
+                    assert_bounded(work, hz, n);
+                    assert_eq!(p.processed(Source::Live) - before, work.samples, "{what}");
+                    // The queue was emptied, and the backlog holds what the clock could.
+                    assert!(feed.rx.try_recv().is_err(), "{what}");
+                    assert!(feed.backlog.len() <= BACKLOG_BLOCKS, "{what}");
+                    assert!(feed.backlog.len() == 1 || feed.backlog_ticks <= 67_500_000);
+                    shed += work.shed;
+                    blocks += work.blocks as u64;
+                    most = most.max(work.samples);
+                    p.next_frame(&mut frame);
+                }
+                // Every block is processed, waiting, or counted.
+                assert_eq!(sent, blocks + feed.backlog.len() as u64 + shed, "{what}");
+                assert!(shed > 0, "{what}");
+                assert!(
+                    feed.is_open,
+                    "{what}: the format outlives the blocks given up"
+                );
+                // Over many steps: the allowance of each, and one block.
+                let done = p.processed(Source::Live);
+                let allowance = STEP_REAL_TIME * u64::from(hz) * FRAME_TICKS / 27_000_000;
+                assert!(done < STEPS * allowance + n as u64, "{what}: {done}");
+                if stamps == Stamps::Stale {
+                    assert_eq!(done, 0, "{what}: stale blocks reach no stage");
+                } else if n > 1 {
+                    // The allowance is used: the bound is not kept by doing nothing.
+                    assert!(done > (STEPS - 1) * allowance / 2, "{what}: {done}");
+                    assert!(most >= allowance.min(n as u64), "{what}: {most}");
+                }
+            }
+        }
+    }
+
+    /// A source that changes its channel count with every block (the audit's trigger) and
+    /// repeats its announcements: one format change takes effect per step, and the kernel
+    /// table of its rate is built once for all of them.
+    #[test]
+    fn format_flips_open_once_a_step() {
+        let (tx, rx) = sync_channel(DRAIN_MAX);
+        let mut feed = Feed::new(rx);
+        let mut p = pipeline();
+        let mut kernels = Kernels::new();
+        let mut frame = AudioFrame::new(OutputLayout::Stereo);
+        let mut opens = 0;
+        for j in 0..100u64 {
+            let at = P0 + j * FRAME_TICKS + 13_500_000;
+            for k in 0..250 {
+                let ch = 1 + k % 2;
+                // Announced three times: only the last before a block counts.
+                tx.try_send(LiveAudio::Format(format(48_000, 3 - ch)))
+                    .unwrap();
+                tx.try_send(LiveAudio::Format(format(48_000, ch))).unwrap();
+                tx.try_send(LiveAudio::Format(format(48_000, ch))).unwrap();
+                tx.try_send(block(at, 256, ch)).unwrap();
+            }
+            kernels.begin_step();
+            let work = feed.step(Source::Live, &mut p, &mut kernels);
+            assert_bounded(work, 48_000, 256);
+            // One open, then the blocks of that format: here one, the next has another.
+            assert_eq!((work.opens, work.blocks), (1, 1), "step {j}");
+            opens += work.opens;
+            p.next_frame(&mut frame);
+        }
+        assert_eq!(opens, 100);
+        assert_eq!(kernels.builds(), 1);
+    }
+
+    /// Sources that change their sampling rate with every block: a kernel table is built at
+    /// most once per step for the whole thread, and for one feed once in `BUILD_EVERY` steps.
+    #[test]
+    fn rate_changes_build_one_table_a_second() {
+        let mut kernels = Kernels::new();
+        let mut frame = AudioFrame::new(OutputLayout::Stereo);
+        let mut tracks: Vec<_> = (0..3)
+            .map(|_| {
+                let (tx, rx) = sync_channel(DRAIN_MAX);
+                (tx, Feed::new(rx), pipeline())
+            })
+            .collect();
+        let steps = 2 * u64::from(BUILD_EVERY) + 1;
+        for j in 0..steps {
+            let at = P0 + j * FRAME_TICKS + 13_500_000;
+            let before = kernels.builds();
+            kernels.begin_step();
+            for (i, (tx, feed, p)) in tracks.iter_mut().enumerate() {
+                for k in 0..8 {
+                    let hz = 8_000 + 1_000 * ((j * 8 + k) % 150) as u32 + i as u32;
+                    tx.try_send(LiveAudio::Format(format(hz, 2))).unwrap();
+                    tx.try_send(block(at, 64, 2)).unwrap();
+                }
+                let work = feed.step(Source::Standby, p, &mut kernels);
+                assert_bounded(work, 192_000, 64);
+                p.next_frame(&mut frame);
+            }
+            assert!(kernels.builds() - before <= 1, "step {j}");
+        }
+        // One per step while feeds wait for the thread's allowance (steps 0, 1, 2), and for
+        // each feed 32 steps after its last (32, 33, 34; 64).
+        assert_eq!(kernels.builds(), 7);
+    }
+
+    /// A sender that refills the queue as fast as it is read: every step returns, having taken
+    /// no more than the queue's capacity.
+    #[test]
+    fn a_sender_that_never_stops_does_not_hold_the_step() {
+        let (tx, rx) = sync_channel(DRAIN_MAX);
+        let mut feed = Feed::new(rx);
+        let mut p = pipeline();
+        let mut kernels = Kernels::new();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sender = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let _ = tx.send(LiveAudio::Format(format(48_000, 1)));
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = tx.try_send(block(P0 + 13_500_000, 1, 1));
+                }
+            })
+        };
+        let (mut received, mut steps) = (0, 0);
+        while received < 20 * DRAIN_MAX {
+            kernels.begin_step();
+            let work = feed.step(Source::Live, &mut p, &mut kernels);
+            assert_bounded(work, 48_000, 1);
+            received += work.received;
+            steps += 1;
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        sender.join().unwrap();
+        assert!(steps >= 20);
+    }
+
+    /// Blocks that are not of the announced format, or come before any, are given up and
+    /// counted; none reaches the pipeline.
+    #[test]
+    fn malformed_blocks_are_given_up() {
+        let (tx, rx) = sync_channel(DRAIN_MAX);
+        let mut feed = Feed::new(rx);
+        let mut p = pipeline();
+        let mut kernels = Kernels::new();
+        let at = P0 + 13_500_000;
+        tx.try_send(block(at, 256, 2)).unwrap();
+        tx.try_send(LiveAudio::Format(format(48_000, 2))).unwrap();
+        tx.try_send(block(at, 256, 1)).unwrap();
+        tx.try_send(block(at, 0, 2)).unwrap();
+        tx.try_send(block(at, BLOCK_MAX + 1, 2)).unwrap();
+        tx.try_send(LiveAudio::Block {
+            at,
+            planes: vec![vec![0.0; 256], vec![0.0; 255]],
+        })
+        .unwrap();
+        tx.try_send(LiveAudio::Block { at, planes: vec![] })
+            .unwrap();
+        kernels.begin_step();
+        let work = feed.step(Source::Live, &mut p, &mut kernels);
+        assert_eq!((work.received, work.shed, work.blocks), (7, 6, 0));
+        // The format was announced, so the source is open; nothing was processed.
+        assert!(feed.is_open);
+        assert_eq!(p.processed(Source::Live), 0);
+        tx.try_send(block(at, BLOCK_MAX, 2)).unwrap();
+        let work = feed.step(Source::Live, &mut p, &mut kernels);
+        assert_eq!((work.shed, work.blocks, work.samples), (0, 1, 16_384));
+    }
+
+    /// An input on time is heard exactly as before the budget: the frames of a track fed
+    /// through [`Feed::step`] are, bit for bit, those of a track given every message at once
+    /// as the audio thread did. The input stalls for half a second and then sends what it
+    /// held back in one burst (more than a step's allowance: the backlog works it off before
+    /// any of it is due), ends a session, reopens, and changes its format.
+    #[test]
+    fn an_input_on_time_is_heard_as_before() {
+        let (tx, rx) = sync_channel(DRAIN_MAX);
+        let mut feed = Feed::new(rx);
+        let mut kernels = Kernels::new();
+        let mut p = pipeline();
+        let mut old = pipeline();
+        let mut old_open = false;
+        p.switch(Source::Live, Ticks27(P0 as i64));
+        old.switch(Source::Live, Ticks27(P0 as i64));
+        let (mut f, mut g) = (
+            AudioFrame::new(OutputLayout::Stereo),
+            AudioFrame::new(OutputLayout::Stereo),
+        );
+        // The producer: 1024-sample blocks, stamped a second ahead in whole milliseconds.
+        let mut fmt = format(44_100, 2);
+        let mut made = 0u64; // samples of the current format's run
+        let mut origin = P0 + 27_000_000;
+        let mut rng = tb_audio::signal::Rng(9);
+        let (mut deferred, mut shed, mut loud) = (0, 0, 0);
+        let mut msgs = vec![LiveAudio::Format(fmt)];
+        for j in 0..420u64 {
+            let head = P0 + j * FRAME_TICKS;
+            match j {
+                200 => {
+                    msgs.push(LiveAudio::Closed);
+                    msgs.push(LiveAudio::Format(fmt));
+                }
+                300 => {
+                    fmt = format(48_000, 1);
+                    origin += made * 27_000_000 / 44_100;
+                    made = 0;
+                    msgs.push(LiveAudio::Format(format(48_000, 6)));
+                    msgs.push(LiveAudio::Format(fmt));
+                }
+                400 => msgs.push(LiveAudio::Closed),
+                _ => {}
+            }
+            let hz = u64::from(fmt.rate.hz());
+            while j < 400 && origin + made * 27_000_000 / hz < head + 27_000_000 {
+                let at = origin + made * 27_000_000 / hz;
+                let planes = (0..fmt.layout.channels())
+                    .map(|_| (0..1024).map(|_| rng.uniform() as f32 - 0.5).collect())
+                    .collect();
+                msgs.push(LiveAudio::Block {
+                    at: at / 27_000 * 27_000,
+                    planes,
+                });
+                made += 1024;
+            }
+            // The stall: nothing arrives for 16 steps, then all of it at once.
+            if !(100..116).contains(&j) {
+                for m in msgs.drain(..) {
+                    // As the audio thread took its queue before the budget.
+                    match &m {
+                        LiveAudio::Format(f) => old_open = old.open(Source::Live, *f).is_ok(),
+                        LiveAudio::Block { at, planes } if old_open => {
+                            let refs: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
+                            old.push(Source::Live, Ticks27(*at as i64), &refs).unwrap();
+                        }
+                        LiveAudio::Block { .. } => {}
+                        LiveAudio::Closed => old.end_session(Source::Live),
+                    }
+                    tx.try_send(m).ok().unwrap();
+                }
+            }
+            kernels.begin_step();
+            let work = feed.step(Source::Live, &mut p, &mut kernels);
+            assert_bounded(work, fmt.rate.hz(), 1024);
+            deferred += feed.backlog.len();
+            shed += work.shed;
+            let (a, b) = (p.next_frame(&mut f), old.next_frame(&mut g));
+            assert_eq!(a, b, "frame {j}");
+            assert!(f == g, "frame {j} differs");
+            loud += usize::from(!a.silent);
+        }
+        assert!(
+            deferred > 20,
+            "the burst was worked off over several steps: {deferred}"
+        );
+        assert_eq!(shed, 0);
+        assert!(loud > 350, "{loud}");
+        assert_eq!(p.processed(Source::Live), old.processed(Source::Live));
+        assert_eq!(p.counters(), old.counters());
+        assert_eq!(
+            p.source_counters(Source::Live),
+            old.source_counters(Source::Live)
+        );
+        assert_eq!(p.source_counters(Source::Live).late, 0);
     }
 }
