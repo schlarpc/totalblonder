@@ -18,7 +18,9 @@
 //! seconds.
 //!
 //! Every request goes through [`http::Http::get`], which bounds the bytes and the time of
-//! each response whatever the origin sends.
+//! each response whatever the origin sends, and lets no URL of the origin's (a segment, a
+//! map, a variant, a redirect) lead to an address further in than the configured URL's own:
+//! an origin on the Internet cannot make the server request from its LAN or from itself.
 //!
 //! **Scheduled VOD** (a VOD playlist whose segments carry `EXT-X-PROGRAM-DATE-TIME`, as a
 //! generated channel's does): the planner plays what airs now, and each packet is due at its
@@ -687,13 +689,22 @@ pub fn run_hls(
     st: InputStats,
     clock: &dyn Clock,
 ) {
-    let c = match Http::new() {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::error!(%url, "HLS input: {e}");
+    // The client is made once: where its requests may go is settled by where the
+    // configured URL is now, not by what its name resolves to later.
+    let c = loop {
+        if clock.stopping() {
             return;
         }
+        match Http::new(&url) {
+            Ok(c) => break c,
+            Err(e) => {
+                tracing::warn!("HLS input: {e}");
+                st.errors.inc();
+                pause(Duration::from_secs(2), clock);
+            }
+        }
     };
+    tracing::info!(%url, reach = ?c.ceiling().zone(), "HLS input: client made");
     while !clock.stopping() {
         match playlists(&c, &url, max_bandwidth, &|| clock.stopping()) {
             Ok(lists) => {
@@ -707,10 +718,15 @@ pub fn run_hls(
                 st.errors.inc();
             }
         }
-        let until = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < until && !clock.stopping() {
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        pause(Duration::from_secs(2), clock);
+    }
+}
+
+/// Sleeps `d`, or until the server is stopping.
+fn pause(d: Duration, clock: &dyn Clock) {
+    let until = Instant::now() + d;
+    while Instant::now() < until && !clock.stopping() {
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 

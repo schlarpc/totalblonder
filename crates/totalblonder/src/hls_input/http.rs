@@ -13,12 +13,29 @@
 //!   three target durations and five seconds (a blocking playlist reload may be held that
 //!   long), never less than [`TIME_MIN`] or more than [`TIME_MAX`] whatever the playlist
 //!   says. A body that arrives a byte at a time ends at the deadline like any other.
+//! - **Destination.** The rule of [`tb_hls::dest`]: no request goes to an address further in
+//!   (private, link-local, loopback) than the playlist URL the operator configured, and
+//!   none to a special address or by a scheme other than `http` and `https`. The client is
+//!   made for one configured URL and holds its [`Ceiling`]. The rule is applied in the three
+//!   places an address can come from, so that none of them is a way around the others: an
+//!   address written in a URL is checked before the request and at every redirect (the
+//!   client connects to a literal address without asking a resolver); a name is resolved
+//!   by the client's own resolver, which gives the client only the addresses the rule
+//!   allows; and a redirect is followed only to a URL that passes, at most
+//!   [`MAX_REDIRECTS`] times. Proxies from the environment are not used: behind one, the
+//!   address resolved and checked would be the proxy's.
 
 use std::io::Read;
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use tb_hls::dest::{Ceiling, Target};
 use tb_hls::units::{ByteSpan, PositiveSeconds, Seconds};
 use url::Url;
+
+/// The most redirects one request follows.
+pub(super) const MAX_REDIRECTS: usize = 5;
 
 /// The most bytes of a playlist.
 pub(super) const PLAYLIST_MAX: usize = 4 << 20;
@@ -114,23 +131,114 @@ impl Limits {
     }
 }
 
+/// An error and what caused it, in one line.
+fn chain(e: &dyn std::error::Error) -> String {
+    let mut out = e.to_string();
+    let mut at = e.source();
+    while let Some(e) = at {
+        let s = e.to_string();
+        if !out.contains(&s) {
+            out = format!("{out}: {s}");
+        }
+        at = e.source();
+    }
+    out
+}
+
+/// Of the addresses `name` resolved to, those a request may go to; an error when there are
+/// none.
+fn admit(ceiling: Ceiling, name: &str, found: Vec<SocketAddr>) -> Result<Vec<SocketAddr>, String> {
+    let n = found.len();
+    let mut refused = None;
+    let ok: Vec<SocketAddr> = found
+        .into_iter()
+        .filter(|a| ceiling.check(a.ip()).map_err(|e| refused = Some(e)).is_ok())
+        .collect();
+    match (ok.is_empty(), refused) {
+        (false, _) => Ok(ok),
+        (true, Some(e)) => Err(format!("{name}: {e}")),
+        (true, None) => Err(format!("{name}: no address ({n} found)")),
+    }
+}
+
+/// The client's resolver: the system's, less the addresses the rule refuses.
+struct Resolver {
+    ceiling: Ceiling,
+}
+
+impl reqwest::dns::Resolve for Resolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let ceiling = self.ceiling;
+        Box::pin(async move {
+            let found: Vec<SocketAddr> =
+                tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
+            let ok = admit(ceiling, name.as_str(), found)?;
+            Ok(Box::new(ok.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+/// Whether a redirect to `to` is followed, after `before` requests of the chain.
+fn hop(ceiling: Ceiling, to: &Url, before: usize) -> Result<(), String> {
+    if before > MAX_REDIRECTS {
+        return Err(format!("more than {MAX_REDIRECTS} redirects"));
+    }
+    ceiling
+        .check_url(to)
+        .map(|_| ())
+        .map_err(|e| format!("redirect to {to}: {e}"))
+}
+
 /// The HTTP client of one HLS input: blocking, rustls on ring (no other TLS stack in the
 /// process). It can do one thing, [`Http::get`].
 #[derive(Clone)]
 pub(super) struct Http {
     client: reqwest::blocking::Client,
+    ceiling: Ceiling,
 }
 
 impl Http {
-    /// A client.
-    pub(super) fn new() -> Result<Self, String> {
+    /// A client for the playlist the operator configured at `configured`: its requests go
+    /// no further in than that URL's own address (the address in it, or the addresses its
+    /// name resolves to now). An error when the URL has no address a request may go to.
+    pub(super) fn new(configured: &Url) -> Result<Self, String> {
+        let bad = |e: &dyn std::fmt::Display| format!("{configured}: {e}");
+        let ceiling = match tb_hls::dest::target(configured).map_err(|e| bad(&e))? {
+            Target::Literal(a) => Ceiling::of([a]),
+            Target::Name(name) => {
+                let port = configured.port_or_known_default().unwrap_or(80);
+                let found = (name.as_str(), port)
+                    .to_socket_addrs()
+                    .map_err(|e| bad(&e))?;
+                Ceiling::of(found.map(|a| a.ip()))
+            }
+        };
+        Self::within(ceiling.ok_or_else(|| bad(&"no address to request from"))?)
+    }
+
+    /// A client whose requests go no further in than `ceiling`.
+    pub(super) fn within(ceiling: Ceiling) -> Result<Self, String> {
         let _ = rustls::crypto::ring::default_provider().install_default();
+        let policy = reqwest::redirect::Policy::custom(move |a| {
+            match hop(ceiling, a.url(), a.previous().len()) {
+                Ok(()) => a.follow(),
+                Err(e) => a.error(e),
+            }
+        });
         let client = reqwest::blocking::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .user_agent(concat!("totalblonder/", env!("CARGO_PKG_VERSION")))
+            .no_proxy()
+            .dns_resolver(Arc::new(Resolver { ceiling }))
+            .redirect(policy)
             .build()
             .map_err(|e| e.to_string())?;
-        Ok(Http { client })
+        Ok(Http { client, ceiling })
+    }
+
+    /// The furthest in a request of this client goes.
+    pub(super) fn ceiling(&self) -> Ceiling {
+        self.ceiling
     }
 
     /// The body of `url` (its bytes `range`, when given), within `limits`. `stop` is asked
@@ -142,6 +250,9 @@ impl Http {
         limits: Limits,
         stop: &dyn Fn() -> bool,
     ) -> Result<Vec<u8>, String> {
+        self.ceiling
+            .check_url(url)
+            .map_err(|e| format!("{url}: {e}"))?;
         let end = Instant::now() + limits.time;
         // (reqwest applies this to the request as a whole and again to each read of the
         // body; the loop below holds the whole body to the one deadline)
@@ -149,7 +260,11 @@ impl Http {
         if let Some(span) = range {
             rq = rq.header(reqwest::header::RANGE, span.header());
         }
-        let mut r = rq.send().map_err(|e| format!("{url}: {e}"))?;
+        let mut r = rq.send().map_err(|e| format!("{url}: {}", chain(&e)))?;
+        // (what answered, whichever way the connection was made)
+        if let Some(Err(e)) = r.remote_addr().map(|a| self.ceiling.check(a.ip())) {
+            return Err(format!("{url}: {e}"));
+        }
         if !r.status().is_success() {
             return Err(format!("{url}: HTTP {}", r.status()));
         }
@@ -177,7 +292,7 @@ impl Http {
                     body.extend_from_slice(piece.get(..n).unwrap_or(&[]));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(format!("{url}: {e}")),
+                Err(e) => return Err(format!("{url}: {}", chain(&e))),
             }
         }
     }
@@ -237,6 +352,211 @@ pub(super) mod tests {
         false
     }
 
+    /// A client as for a playlist configured on this host.
+    fn local() -> Http {
+        Http::new(&Url::parse("http://127.0.0.1:1/live.m3u8").unwrap()).unwrap()
+    }
+
+    /// A client as for a playlist configured at `addr`.
+    fn configured_at(addr: &str) -> Http {
+        Http::within(Ceiling::of([addr.parse().unwrap()]).unwrap()).unwrap()
+    }
+
+    fn redirect(s: &mut TcpStream, to: &str) {
+        let _ = write!(
+            s,
+            "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+    }
+
+    const LIM: Limits = Limits {
+        bytes: 1 << 16,
+        time: Duration::from_secs(5),
+    };
+
+    /// The ceiling comes from the configured URL, and a URL with no address to request
+    /// from makes no client.
+    #[test]
+    fn the_ceiling_is_the_configured_urls() {
+        use tb_hls::dest::Zone;
+        let zone = |u: &str| Http::new(&Url::parse(u).unwrap()).map(|c| c.ceiling().zone());
+        assert_eq!(zone("http://127.0.0.1:8080/a.m3u8"), Ok(Zone::Loopback));
+        assert_eq!(zone("http://[::1]/a.m3u8"), Ok(Zone::Loopback));
+        assert_eq!(zone("http://localhost/a.m3u8"), Ok(Zone::Loopback));
+        assert_eq!(zone("https://192.168.7.20/a.m3u8"), Ok(Zone::Private));
+        assert_eq!(zone("https://10.42.20.2/a.m3u8"), Ok(Zone::Private));
+        assert_eq!(zone("http://169.254.1.1/a.m3u8"), Ok(Zone::LinkLocal));
+        assert_eq!(zone("https://93.184.216.34/a.m3u8"), Ok(Zone::Public));
+        for bad in [
+            "http://0.0.0.0/a.m3u8",
+            "http://224.0.0.1/a.m3u8",
+            "http://[ff02::1]/a.m3u8",
+            "file:///srv/a.m3u8",
+            "ftp://127.0.0.1/a.m3u8",
+        ] {
+            assert!(zone(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// An address written in a URL is refused before any connection: the client would
+    /// connect to it without asking the resolver. A name is refused by the resolver.
+    #[test]
+    fn requests_do_not_go_further_in_than_the_ceiling() {
+        let (url, hits) = serve(|_, s| ok(s, b"secret"));
+        let port = url.port().unwrap();
+        let forms = [
+            format!("http://127.0.0.1:{port}/"),
+            format!("http://[::ffff:127.0.0.1]:{port}/"),
+            format!("http://2130706433:{port}/"),
+            format!("http://0x7f.1:{port}/"),
+            format!("http://0.0.0.0:{port}/"),
+            format!("http://localhost:{port}/"),
+            format!("http://LOCALHOST.:{port}/"),
+        ];
+        for origin in ["93.184.216.34", "192.168.7.20", "10.42.20.9", "169.254.3.3"] {
+            let c = configured_at(origin);
+            for u in &forms {
+                let e = c.get(&Url::parse(u).unwrap(), None, LIM, &never);
+                assert!(e.is_err(), "{origin} -> {u}");
+            }
+        }
+        // a public origin: the LAN, the modulator, the metadata address
+        let c = configured_at("93.184.216.34");
+        for u in [
+            "http://10.42.20.2/",
+            "http://10.42.21.2/cgi-bin/x?reboot=1",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://192.168.1.1/",
+            "http://[fd00::1]/",
+            "http://[fe80::1]/",
+            "file:///etc/passwd",
+        ] {
+            let t = Instant::now();
+            let e = c
+                .get(&Url::parse(u).unwrap(), None, LIM, &never)
+                .unwrap_err();
+            assert!(
+                e.contains("playlist URL is a Public one") || e.contains("scheme"),
+                "{u}: {e}"
+            );
+            assert!(
+                t.elapsed() < Duration::from_millis(500),
+                "refused, not tried"
+            );
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "nothing was requested");
+        // the same listener from an origin on this host
+        assert_eq!(local().get(&url, None, LIM, &never).unwrap(), b"secret");
+        let by_name = Url::parse(&format!("http://localhost:{port}/")).unwrap();
+        assert_eq!(local().get(&by_name, None, LIM, &never).unwrap(), b"secret");
+    }
+
+    /// Redirects: followed to an address the rule allows, refused to a special address or
+    /// another scheme, and only so many in a row.
+    #[test]
+    fn redirects_are_checked_at_every_hop() {
+        let (target, target_hits) = serve(|_, s| ok(s, b"moved here"));
+        let port = target.port().unwrap();
+        let to = Arc::new(std::sync::Mutex::new(target.to_string()));
+        let next = to.clone();
+        let (url, _) = serve(move |_, s| redirect(s, &next.lock().unwrap()));
+        let c = local();
+        assert_eq!(c.get(&url, None, LIM, &never).unwrap(), b"moved here");
+        assert_eq!(target_hits.load(Ordering::SeqCst), 1);
+        for bad in [
+            // (Linux connects 0.0.0.0 to this host: without the check this reaches it)
+            format!("http://0.0.0.0:{port}/"),
+            format!("http://[::]:{port}/"),
+            "http://224.0.0.1/".to_owned(),
+            "file:///etc/passwd".to_owned(),
+            format!("ftp://127.0.0.1:{port}/"),
+        ] {
+            *to.lock().unwrap() = bad.clone();
+            let e = c.get(&url, None, LIM, &never).unwrap_err();
+            // (a redirect to a scheme without a host is not followed by the client at all:
+            // the answer is then the redirect itself, which is no success)
+            assert!(
+                e.contains("not an address to request from")
+                    || e.contains("is not http or https")
+                    || e.contains("HTTP 302"),
+                "{bad}: {e}"
+            );
+        }
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            1,
+            "no refused hop was requested"
+        );
+        // a redirect to itself, forever
+        let own = Arc::new(std::sync::Mutex::new(String::new()));
+        let me = own.clone();
+        let (url, hits) = serve(move |_, s| redirect(s, &me.lock().unwrap()));
+        *own.lock().unwrap() = url.to_string();
+        let e = c.get(&url, None, LIM, &never).unwrap_err();
+        assert!(e.contains("redirects"), "{e}");
+        assert_eq!(hits.load(Ordering::SeqCst), MAX_REDIRECTS + 1);
+    }
+
+    /// The rule for a hop and for a resolved name, for the origins the tests cannot be:
+    /// a public origin's redirect or name leads only to public addresses, a LAN origin's
+    /// not to this host.
+    #[test]
+    fn hops_and_names_from_outer_origins() {
+        let ceiling = |a: &str| Ceiling::of([a.parse().unwrap()]).unwrap();
+        let public = ceiling("93.184.216.34");
+        for bad in [
+            "http://127.0.0.1:9000/x",
+            "http://10.42.20.2/cgi",
+            "http://169.254.169.254/latest",
+            "http://[::1]/",
+            "http://[::ffff:10.42.21.2]/",
+            "http://0.0.0.0/",
+            "file:///etc/passwd",
+        ] {
+            assert!(hop(public, &Url::parse(bad).unwrap(), 1).is_err(), "{bad}");
+        }
+        assert!(hop(public, &Url::parse("https://8.8.8.8/a").unwrap(), 1).is_ok());
+        assert!(hop(public, &Url::parse("https://cdn.example.net/a").unwrap(), 5).is_ok());
+        assert!(hop(public, &Url::parse("https://cdn.example.net/a").unwrap(), 6).is_err());
+        let lan = ceiling("192.168.7.20");
+        assert!(hop(lan, &Url::parse("http://10.42.20.2/").unwrap(), 1).is_ok());
+        assert!(hop(lan, &Url::parse("http://127.0.0.1/").unwrap(), 1).is_err());
+        assert!(hop(lan, &Url::parse("http://169.254.169.254/").unwrap(), 1).is_err());
+        // a name that resolves to addresses in several zones: only the allowed ones
+        let found = |v: &[&str]| -> Vec<SocketAddr> {
+            v.iter()
+                .map(|a| SocketAddr::new(a.parse().unwrap(), 0))
+                .collect()
+        };
+        let mixed = found(&[
+            "127.0.0.1",
+            "93.184.216.35",
+            "10.42.20.2",
+            "::1",
+            "2606:4700::1",
+        ]);
+        assert_eq!(
+            admit(public, "rebind.example", mixed.clone()),
+            Ok(found(&["93.184.216.35", "2606:4700::1"]))
+        );
+        assert_eq!(
+            admit(lan, "rebind.example", mixed),
+            Ok(found(&["93.184.216.35", "10.42.20.2", "2606:4700::1"]))
+        );
+        for inner in [
+            &["127.0.0.1"][..],
+            &["10.42.20.2", "::1"],
+            &["169.254.169.254"],
+            &[],
+        ] {
+            assert!(
+                admit(public, "rebind.example", found(inner)).is_err(),
+                "{inner:?}"
+            );
+        }
+        assert!(admit(lan, "x.example", found(&["::ffff:127.0.0.1", "0.0.0.0"])).is_err());
+    }
+
     #[test]
     fn limits_follow_the_target_within_bounds() {
         let t = |s: &str| PositiveSeconds::parse(s);
@@ -282,7 +602,7 @@ pub(super) mod tests {
                 .unwrap_or("none");
             ok(s, range.as_bytes());
         });
-        let c = Http::new().unwrap();
+        let c = local();
         let lim = Limits::of(64, Duration::from_secs(5));
         assert_eq!(c.get(&url, None, lim, &never).unwrap(), b"none");
         let span = ByteSpan::new(100, Some(50));
@@ -311,7 +631,7 @@ pub(super) mod tests {
     /// read, and when there is no length (or a false one) at the byte that passes the limit.
     #[test]
     fn a_body_beyond_the_limit_is_refused() {
-        let c = Http::new().unwrap();
+        let c = local();
         let lim = Limits::of(1 << 20, Duration::from_secs(20));
         // announced: 1 TiB that is never sent
         let (url, _) = serve(|_, s| {
@@ -354,7 +674,7 @@ pub(super) mod tests {
     /// and so is one that never answers.
     #[test]
     fn a_slow_body_ends_at_the_deadline() {
-        let c = Http::new().unwrap();
+        let c = local();
         let lim = Limits::of(1 << 20, Duration::from_millis(1200));
         let (url, _) = serve(|_, s| {
             let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n");
@@ -382,7 +702,7 @@ pub(super) mod tests {
     /// A stop is seen between the pieces of the body.
     #[test]
     fn a_stop_ends_the_read() {
-        let c = Http::new().unwrap();
+        let c = local();
         let lim = Limits::of(1 << 20, Duration::from_secs(20));
         let (url, _) = serve(|_, s| {
             let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n");
