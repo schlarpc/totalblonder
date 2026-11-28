@@ -37,6 +37,7 @@
 //! latency is `K` input samples (`K` is [`Design::half_taps`]).
 
 use crate::fir::{Kernel, kaiser_beta, kaiser_length};
+use std::sync::Arc;
 
 /// The output sampling rate of every track (A/53 Part 5 §5.1: AC-3 at 48 kHz).
 pub const OUTPUT_RATE: u32 = 48_000;
@@ -203,11 +204,13 @@ impl Design {
     }
 }
 
-/// A streaming resampler from one [`InputRate`] to 48 kHz for a fixed number of channels, with
-/// per-channel history. After construction it does not allocate, except to grow the caller's
-/// output vectors.
-#[derive(Clone, Debug)]
-pub struct Resampler {
+/// The tabulated kernel of the [`Design`] for one input rate: the coefficients a [`Resampler`]
+/// reads. It depends on the rate pair only, not on the channel count, and building it is the
+/// whole cost of making a resampler (`513 · 2K` kernel evaluations: about a millisecond at
+/// 48 kHz, more at the rates with long filters). So it is built once and shared: resamplers
+/// hold it by [`Arc`], and a [`KernelCache`] keeps the tables of the rates in use.
+#[derive(Debug, PartialEq)]
+pub struct KernelTable {
     design: Design,
     taps: usize,
     /// `(PHASES + 1) · taps` coefficients: row `r` is the kernel at fractional position
@@ -215,24 +218,11 @@ pub struct Resampler {
     table: Vec<f32>,
     /// `PHASES · taps`: row `r + 1` minus row `r`.
     delta: Vec<f32>,
-    coef: Vec<f32>,
-    /// Per channel: history and pending input, `len` valid samples.
-    bufs: Vec<Vec<f32>>,
-    len: usize,
-    /// Absolute input index of `bufs[_][0]` (negative while the zero prefill is in the buffer).
-    base: i64,
-    /// Integer part of the position, as an index into the buffers.
-    pos: usize,
-    /// Fractional part of the position, 2^-64 units.
-    frac: u64,
-    step_int: usize,
-    step_frac: u64,
-    trim: Trim,
 }
 
-impl Resampler {
-    /// A resampler from `rate` to 48 kHz for `channels` channels (at least one).
-    pub fn new(rate: InputRate, channels: usize) -> Self {
+impl KernelTable {
+    /// Tabulate the kernel for `rate`.
+    pub fn build(rate: InputRate) -> Self {
         let design = Design::for_rate(rate);
         let k = design.half_taps;
         let taps = 2 * k;
@@ -251,12 +241,139 @@ impl Resampler {
         let delta = (0..PHASES * taps)
             .map(|i| table[i + taps] - table[i])
             .collect();
-        let channels = channels.max(1);
-        let mut s = Self {
+        Self {
             design,
             taps,
             table,
             delta,
+        }
+    }
+
+    /// The input rate the table is for.
+    pub fn rate(&self) -> InputRate {
+        self.design.input_rate
+    }
+
+    /// The filter tabulated.
+    pub fn design(&self) -> &Design {
+        &self.design
+    }
+}
+
+/// The kernel tables of the input rates in use, so that a resampler for a rate seen before
+/// costs no kernel evaluation (a change of channel count at the same rate, a source reopened).
+///
+/// The cache is bounded: it holds at most `capacity` tables. When it is full, a new rate
+/// replaces the least recently used table that no resampler holds, or the least recently used
+/// of all if every one is held (its resamplers keep their own reference). It is plain data, to
+/// be owned by whoever opens the sources (one for a thread serves all its tracks).
+#[derive(Clone, Debug)]
+pub struct KernelCache {
+    /// Least recently used first.
+    tables: Vec<Arc<KernelTable>>,
+    capacity: usize,
+    builds: u64,
+}
+
+impl Default for KernelCache {
+    fn default() -> Self {
+        Self::new(Self::DEFAULT_CAPACITY)
+    }
+}
+
+impl KernelCache {
+    /// Tables kept by default: the usual rates (48, 44.1, 32 kHz and their multiples) with room
+    /// to spare.
+    pub const DEFAULT_CAPACITY: usize = 8;
+
+    /// An empty cache for at most `capacity` tables (at least one).
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            tables: Vec::new(),
+            capacity: capacity.max(1),
+            builds: 0,
+        }
+    }
+
+    /// Whether the table for `rate` is here, so that [`KernelCache::get`] is cheap.
+    pub fn contains(&self, rate: InputRate) -> bool {
+        self.tables.iter().any(|t| t.rate() == rate)
+    }
+
+    /// The table for `rate`, built now if it is not here.
+    pub fn get(&mut self, rate: InputRate) -> Arc<KernelTable> {
+        let t = match self.tables.iter().position(|t| t.rate() == rate) {
+            Some(i) => self.tables.remove(i),
+            None => {
+                if self.tables.len() >= self.capacity {
+                    let i = self
+                        .tables
+                        .iter()
+                        .position(|t| Arc::strong_count(t) == 1)
+                        .unwrap_or(0);
+                    self.tables.remove(i);
+                }
+                self.builds += 1;
+                Arc::new(KernelTable::build(rate))
+            }
+        };
+        self.tables.push(Arc::clone(&t));
+        t
+    }
+
+    /// Tables built since the cache was made (each a miss of [`KernelCache::get`]).
+    pub fn builds(&self) -> u64 {
+        self.builds
+    }
+
+    /// Tables held now.
+    pub fn len(&self) -> usize {
+        self.tables.len()
+    }
+
+    /// Whether no table is held.
+    pub fn is_empty(&self) -> bool {
+        self.tables.is_empty()
+    }
+}
+
+/// A streaming resampler from one [`InputRate`] to 48 kHz for a fixed number of channels, with
+/// per-channel history. After construction it does not allocate, except to grow the caller's
+/// output vectors.
+#[derive(Clone, Debug)]
+pub struct Resampler {
+    /// The coefficients, shared between the resamplers of a rate.
+    kernel: Arc<KernelTable>,
+    coef: Vec<f32>,
+    /// Per channel: history and pending input, `len` valid samples.
+    bufs: Vec<Vec<f32>>,
+    len: usize,
+    /// Absolute input index of `bufs[_][0]` (negative while the zero prefill is in the buffer).
+    base: i64,
+    /// Integer part of the position, as an index into the buffers.
+    pos: usize,
+    /// Fractional part of the position, 2^-64 units.
+    frac: u64,
+    step_int: usize,
+    step_frac: u64,
+    trim: Trim,
+}
+
+impl Resampler {
+    /// A resampler from `rate` to 48 kHz for `channels` channels (at least one). This builds
+    /// the rate's [`KernelTable`] (milliseconds); where that matters, share one with
+    /// [`Resampler::with_kernel`].
+    pub fn new(rate: InputRate, channels: usize) -> Self {
+        Self::with_kernel(Arc::new(KernelTable::build(rate)), channels)
+    }
+
+    /// A resampler from the rate of `kernel` to 48 kHz for `channels` channels (at least one).
+    /// Its cost is clearing the history: microseconds.
+    pub fn with_kernel(kernel: Arc<KernelTable>, channels: usize) -> Self {
+        let taps = kernel.taps;
+        let channels = channels.max(1);
+        let mut s = Self {
+            kernel,
             coef: vec![0.0; taps],
             bufs: vec![vec![0.0; taps + CHUNK + 8]; channels],
             len: 0,
@@ -274,7 +391,7 @@ impl Resampler {
     /// Forget all input: the next input sample is position 0 again, preceded by silence. The
     /// trim is set to zero.
     pub fn reset(&mut self) {
-        let k = self.design.half_taps;
+        let k = self.kernel.design.half_taps;
         for b in &mut self.bufs {
             b.fill(0.0);
         }
@@ -287,7 +404,7 @@ impl Resampler {
 
     /// The filter in use.
     pub fn design(&self) -> &Design {
-        &self.design
+        &self.kernel.design
     }
 
     /// The channel count.
@@ -303,7 +420,7 @@ impl Resampler {
     /// Set the trim; it applies from the next output sample.
     pub fn set_trim(&mut self, trim: Trim) {
         self.trim = trim;
-        let fs = u128::from(self.design.input_rate.hz());
+        let fs = u128::from(self.kernel.design.input_rate.hz());
         // ppb in -5e5..=5e5, so 1e9 + ppb is positive.
         let scale = u128::try_from(1_000_000_000i64 + i64::from(trim.ppb())).unwrap_or(0);
         let q = ((fs * scale) << 64) / (u128::from(OUTPUT_RATE) * 1_000_000_000);
@@ -362,15 +479,15 @@ impl Resampler {
     }
 
     fn run(&mut self, output: &mut [Vec<f32>]) -> usize {
-        let k = self.design.half_taps;
-        let taps = self.taps;
+        let k = self.kernel.design.half_taps;
+        let taps = self.kernel.taps;
         let mut produced = 0;
         while self.pos + k < self.len {
             let phase = (self.frac >> (64 - PHASE_BITS)) as usize;
             // The next 24 bits of the fraction, as the interpolation weight between rows.
             let t = ((self.frac << PHASE_BITS) >> 40) as f32 * (1.0 / 16_777_216.0);
-            let row = &self.table[phase * taps..][..taps];
-            let d = &self.delta[phase * taps..][..taps];
+            let row = &self.kernel.table[phase * taps..][..taps];
+            let d = &self.kernel.delta[phase * taps..][..taps];
             for ((c, &r), &d) in self.coef.iter_mut().zip(row).zip(d) {
                 *c = r + t * d;
             }
@@ -388,7 +505,7 @@ impl Resampler {
 
     /// Drop history no longer needed: keep `K − 1` samples before the position.
     fn compact(&mut self) {
-        let k = self.design.half_taps;
+        let k = self.kernel.design.half_taps;
         let shift = (self.pos + 1).saturating_sub(k).min(self.len);
         if shift == 0 {
             return;
@@ -554,6 +671,55 @@ mod tests {
             p += step;
         }
         assert!(worst < 1e-5, "{worst}");
+    }
+
+    /// The table is a function of the rate alone: a resampler given a shared table produces
+    /// what one that built its own does, bit for bit, for any channel count.
+    #[test]
+    fn shared_kernel_is_bit_identical() {
+        let mut cache = KernelCache::default();
+        for rate in [44_100, 48_000, 32_000] {
+            let rate = InputRate::new(rate).unwrap();
+            assert_eq!(*cache.get(rate), KernelTable::build(rate));
+            let x = sine(997.0, 0.7, rate.hz(), 9_000, 0.2);
+            for ch in [1, 2, 6] {
+                let mut own = Resampler::new(rate, ch);
+                let mut shared = Resampler::with_kernel(cache.get(rate), ch);
+                own.set_trim(Trim::new(250_000).unwrap());
+                shared.set_trim(Trim::new(250_000).unwrap());
+                let planes = vec![&x[..]; ch];
+                let (mut a, mut b) = (vec![Vec::new(); ch], vec![Vec::new(); ch]);
+                own.process(&planes, &mut a).unwrap();
+                shared.process(&planes, &mut b).unwrap();
+                assert!(!a[0].is_empty());
+                assert_eq!(a, b);
+            }
+        }
+        // One build per rate, however many resamplers and channel counts.
+        assert_eq!(cache.builds(), 3);
+    }
+
+    /// The cache is bounded, and a table a resampler holds outlives its eviction.
+    #[test]
+    fn kernel_cache_is_bounded() {
+        let mut cache = KernelCache::new(2);
+        let r = |hz| InputRate::new(hz).unwrap();
+        let held = Resampler::with_kernel(cache.get(r(48_000)), 2);
+        cache.get(r(44_100));
+        // Full: the table nobody holds goes, not the one in use.
+        cache.get(r(32_000));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.contains(r(48_000)) && cache.contains(r(32_000)));
+        assert!(!cache.contains(r(44_100)));
+        for hz in 8_000..8_020 {
+            cache.get(r(hz));
+        }
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.builds(), 23);
+        assert_eq!(held.design().input_rate, r(48_000));
+        // A rate in the cache costs no build.
+        cache.get(r(8_019));
+        assert_eq!(cache.builds(), 23);
     }
 
     /// The designed kernel: passband ripple and stopband rejection (continuous response).

@@ -29,7 +29,8 @@ use crate::layout::{
 use crate::limiter::{Limiter, LimiterConfig, LimiterConfigError, LimiterError};
 use crate::loudness::MeterError;
 use crate::normalize::{Normalizer, NormalizerConfig, NormalizerConfigError};
-use crate::resample::{InputRate, ResampleError, Resampler, Trim};
+use crate::resample::{InputRate, KernelTable, ResampleError, Resampler, Trim};
+use std::sync::Arc;
 use tb_timeline::{Source, Ticks27};
 
 /// The configuration of a track.
@@ -105,6 +106,14 @@ pub enum PipelineError {
     /// The source has not been opened.
     #[error("source {0:?} is not open")]
     NotOpen(Source),
+    /// The kernel table given is for another rate than the format's.
+    #[error("kernel table for {} Hz given for a format at {} Hz", kernel.hz(), format.hz())]
+    Kernel {
+        /// The format's rate.
+        format: InputRate,
+        /// The table's rate.
+        kernel: InputRate,
+    },
     /// The resampler refused the planes.
     #[error(transparent)]
     Resample(#[from] ResampleError),
@@ -232,9 +241,34 @@ impl TrackPipeline {
     /// use and measures afresh from it ([`Normalizer::restart`]), so the input does not play at
     /// its own level until the normalizer has caught up again.
     ///
+    ///
+    /// This builds the resampler's kernel table for the format's rate, which takes
+    /// milliseconds; a caller with a deadline uses [`TrackPipeline::open_with`].
+    ///
     /// [`Normalizer::restart`]: crate::normalize::Normalizer::restart
     pub fn open(&mut self, s: Source, format: InputFormat) -> Result<(), PipelineError> {
+        slot(s)?;
+        self.open_with(s, format, Arc::new(KernelTable::build(format.rate)))
+    }
+
+    /// [`TrackPipeline::open`] with the kernel table of the format's rate given (from a
+    /// [`KernelCache`]), so that it costs microseconds: no kernel is evaluated. A table for
+    /// another rate is refused.
+    ///
+    /// [`KernelCache`]: crate::resample::KernelCache
+    pub fn open_with(
+        &mut self,
+        s: Source,
+        format: InputFormat,
+        kernel: Arc<KernelTable>,
+    ) -> Result<(), PipelineError> {
         let i = slot(s)?;
+        if kernel.rate() != format.rate {
+            return Err(PipelineError::Kernel {
+                format: format.rate,
+                kernel: kernel.rate(),
+            });
+        }
         let normalizer = match self.fronts[i].take() {
             Some(old) => {
                 let mut n = old.normalizer;
@@ -252,7 +286,7 @@ impl TrackPipeline {
         };
         self.fronts[i] = Some(Front {
             format,
-            resampler: Resampler::new(format.rate, rs_ch),
+            resampler: Resampler::with_kernel(kernel, rs_ch),
             mixer: Mixer::new(format.layout, out, self.cfg.downmix),
             mix_first,
             normalizer,
