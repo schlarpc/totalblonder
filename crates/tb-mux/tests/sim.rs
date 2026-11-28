@@ -9,7 +9,18 @@ use tb_mux::{AudioAu, PushError};
 use tb_ts::Stc;
 
 fn run(programs: u16, es_bps: u64, seconds: u64, dump: Option<&str>) -> (tb_mux::Mux, Report) {
-    let mut m = mux(programs, es_bps);
+    let (m, r, _) = run_mux(mux(programs, es_bps), programs, es_bps, seconds, dump);
+    (m, r)
+}
+
+/// Feeds `m` synthetic encoders for `seconds` and checks its output, which is returned too.
+fn run_mux(
+    mut m: tb_mux::Mux,
+    programs: u16,
+    es_bps: u64,
+    seconds: u64,
+    dump: Option<&str>,
+) -> (tb_mux::Mux, Report, Vec<(u64, tb_ts::Packet)>) {
     let t0 = m.clock().stc(0).0 + 600 * MS;
     let mut vids: Vec<FakeVideo> = (0..programs)
         .map(|_| FakeVideo {
@@ -61,7 +72,126 @@ fn run(programs: u16, es_bps: u64, seconds: u64, dump: Option<&str>) -> (tb_mux:
     let video: Vec<u16> = (1..=programs).map(|i| 0x30 + 0x10 * (i - 1) + 1).collect();
     let audio: Vec<u16> = (1..=programs).map(|i| 0x30 + 0x10 * (i - 1) + 4).collect();
     let r = check(m.clock(), &out, &video, &audio);
-    (m, r)
+    (m, r, out)
+}
+
+/// The guide flood of the security audit on a carrier near capacity. The tables want about
+/// twice their share of the carrier; the carousel gives them the share and no more in any
+/// second, the base tables keep their periods (SPEC §7.2: PAT 100 ms, PMT 400 ms, MGT 150 ms,
+/// CVCT 400 ms; STT 1 s), audio and video lose nothing, and the guide is still sent, more
+/// slowly, with the lost repetitions counted.
+#[test]
+fn a_guide_flood_stays_inside_the_table_budget() {
+    use tb_psip::build::TableKind;
+    let programs = 6;
+    let flood = flood_tables(programs);
+    let (calm_bytes, flood_bytes) = (table_bytes(&tables(programs)), table_bytes(&flood));
+    assert!(flood_bytes > 20 * calm_bytes, "{calm_bytes} {flood_bytes}");
+    // What the flood asks for at the carousel's periods, bit/s of packets.
+    let periods = tb_mux::Periods::default();
+    let wanted: u64 = flood
+        .tables
+        .iter()
+        .map(|t| {
+            let packets: u64 = t.sections.iter().map(|s| s.packets() as u64).sum();
+            let period = match t.kind {
+                TableKind::Pat => periods.pat,
+                TableKind::Pmt(_) => periods.pmt,
+                TableKind::Mgt => periods.mgt,
+                TableKind::Cvct => periods.cvct,
+                TableKind::Eit(0) => periods.eit0,
+                TableKind::Eit(k) if k < 4 => periods.eit_near,
+                TableKind::Eit(_) => periods.eit_far,
+                TableKind::EventEtt(k) if k < 4 => periods.ett_near,
+                TableKind::EventEtt(_) => periods.ett_far,
+                TableKind::Rrt(_) => periods.rrt,
+            };
+            packets * 1504 * 27_000_000 / period
+        })
+        .sum();
+    assert!(wanted > 2 * tb_mux::TABLE_BUDGET_BPS, "{wanted}");
+
+    let mut m = mux(programs, 5_400_000);
+    m.set_tables(&flood);
+    let (m, r, out) = run_mux(m, programs, 5_400_000, 12, None);
+    assert_eq!(
+        (
+            r.cc_errors,
+            r.crc_errors,
+            r.pcr_wrong,
+            r.pes_late,
+            r.pes_early
+        ),
+        (0, 0, 0, 0, 0),
+        "{r:?}"
+    );
+    for i in 0..usize::from(programs) {
+        let s = m.program_stats(i).unwrap();
+        assert_eq!((s.video_dropped, s.audio_dropped), (0, 0), "{s:?}");
+    }
+    for (pid, g) in &r.pcr_max_gap {
+        assert!(*g <= 31 * MS, "PCR gap {} ms on {pid:#x}", g / MS);
+    }
+
+    // No second of the output, wherever it starts, has more table packets than the budget.
+    let table = |pid: u16| {
+        pid == 0 || pid == 0x1FFB || (0x1D00..=0x1E80).contains(&pid) || (pid & 0xF == 0)
+    };
+    let times: Vec<u64> = out
+        .iter()
+        .filter(|(_, p)| table(p.view().unwrap().pid().get()))
+        .map(|(n, _)| m.clock().stc(*n).0)
+        .collect();
+    assert_eq!(times.len() as u64, m.stats().table_packets);
+    let mut most = 0;
+    let mut end = 0;
+    for (i, t) in times.iter().enumerate() {
+        while end < times.len() && times[end] - t < tb_ts::STC_HZ {
+            end += 1;
+        }
+        most = most.max(end - i);
+    }
+    assert!(
+        most as u64 * 1504 <= tb_mux::TABLE_BUDGET_BPS,
+        "{most} table packets in one second"
+    );
+    // The budget was what held the tables: they used nearly all of it, and repetitions of the
+    // guide were lost to it.
+    assert!(times.len() as u64 * 1504 > 12 * tb_mux::TABLE_BUDGET_BPS * 85 / 100);
+    assert!(m.table_deferrals() > 0);
+
+    // The base tables kept their periods.
+    let mut base = 0;
+    for ((tid, pid), g) in &r.table_max_gap {
+        let max = match tid {
+            0x00 => 100,
+            0x02 => 400,
+            0xC7 => 150,
+            0xC9 => 400,
+            0xCD => 1000,
+            _ => continue,
+        };
+        base += 1;
+        assert!(*g <= max * MS, "table {tid:#x} on {pid:#x}: {} ms", g / MS);
+    }
+    assert_eq!(base, 1 + usize::from(programs) + 3);
+    // The guide is sent all the same: every instance of EIT-0 came round more than once, and
+    // an event description arrived.
+    let eit0 = flood.tables.iter().find(|t| t.kind == TableKind::Eit(0));
+    let eit0_pid = eit0.unwrap().pid.get();
+    assert!(r.table_max_gap.contains_key(&(0xCB, eit0_pid)), "{r:?}");
+    assert!(r.table_max_gap.keys().any(|(tid, _)| *tid == 0xCC));
+}
+
+fn table_bytes(set: &tb_psip::build::TableSet) -> u32 {
+    set.tables.iter().map(tb_psip::build::Table::bytes).sum()
+}
+
+/// With an ordinary guide the budget holds nothing back.
+#[test]
+fn an_ordinary_guide_is_not_deferred() {
+    let (m, _) = run(6, 5_400_000, 6, None);
+    assert_eq!((m.table_overruns(), m.table_deferrals()), (0, 0));
 }
 
 #[test]

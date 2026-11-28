@@ -75,6 +75,45 @@ pub fn tables(n: u16) -> TableSet {
     .unwrap()
 }
 
+/// The tables of `n` programs whose guide is the flood of the security audit: every service
+/// has one event a minute for 24 hours, each with a 247-character title and a 4,000-character
+/// description. What the guide's types keep of it (`tb_psip::guide`) still asks for about
+/// twice the tables' share of the carrier.
+pub fn flood_tables(n: u16) -> TableSet {
+    use tb_psip::guide::{Event, Schedule};
+    use tb_psip::tables::{EventId, EventLength};
+    use tb_psip::text::{Description, Title};
+    let carrier = Carrier::new(0x0101, (1..=n).map(program).collect()).unwrap();
+    let leap = LeapSeconds(18);
+    let now = GpsSeconds::from_unix(UNIX0, leap).unwrap();
+    let schedules: Vec<Schedule> = carrier
+        .programs()
+        .iter()
+        .map(|p| {
+            let events = (0..24 * 60u32)
+                .map(|i| Event {
+                    id: EventId::wrapping(i),
+                    start: GpsSeconds(now.0 - 3 * 3600 + i * 60),
+                    length: EventLength::clamped(60),
+                    title: Title::new(&"T".repeat(247)),
+                    description: Some(Description::new(&"D".repeat(4000))),
+                    descriptors: vec![],
+                })
+                .collect();
+            Schedule::new(p.channel.source_id, "FLOOD", events, leap).0
+        })
+        .collect();
+    build(
+        &carrier,
+        &schedules,
+        &GuideConfig::default(),
+        now,
+        leap,
+        &mut Versions::new(),
+    )
+    .unwrap()
+}
+
 pub fn mux(n: u16, es_bps: u64) -> Mux {
     let programs = (1..=n)
         .map(|i| {

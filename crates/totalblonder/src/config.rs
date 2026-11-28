@@ -1487,8 +1487,9 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
             };
             programs.push(plan);
         }
-        // Tables: PAT, PMTs, PSIP base and the guide, generously (SPEC §6.5 table).
-        budget += 300_000;
+        // Tables: PAT, PMTs, PSIP base and the guide, generously (SPEC §6.5 table). The mux's
+        // carousel never sends more, whatever the guide holds.
+        budget += tb_mux::TABLE_BUDGET_BPS;
         let usable = (rate.bps() as f64 * (1.0 - o.null_floor)) as u64;
         let video_pool_ts = usable.saturating_sub(budget);
         budget += video_budget;

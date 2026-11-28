@@ -583,6 +583,12 @@ because the box may shift packets. The loopback run of the spike pipeline measur
 to 170 ms and CVCT gaps up to 440 ms with injection periods set at the limits
 (software-survey §2.6), which is why ours are set well inside them.
 
+All tables of a carrier together get at most the 300 kbit/s of §6.5 in any one second. The
+carousel enforces this with one token bucket over every table PID. The base tables (PAT, PMT,
+MGT, CVCT, STT, RRT) go first; the guide (EIT, ETT) takes what they leave. So a guide that is
+too large repeats more slowly, and cannot take rate from audio, video or the base tables. The
+mux counts the repetitions lost this way (`Mux::table_deferrals`).
+
 **[decided]** The minimum set (PAT, PMT, MGT, CVCT, STT) comes first. EIT and ETT, ratings,
 captions and multi-audio follow as independent increments, each of which only adds sections
 or descriptors.

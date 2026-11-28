@@ -377,6 +377,12 @@ impl Mux {
         self.carousel.overruns
     }
 
+    /// Of those, the instances the tables' share of the carrier had no room for
+    /// ([`crate::carousel::TABLE_BUDGET_BPS`]): a guide too large for it repeats more slowly.
+    pub fn table_deferrals(&self) -> u64 {
+        self.carousel.deferred
+    }
+
     /// Replaces the tables (atomically at section boundaries).
     pub fn set_tables(&mut self, set: &TableSet) {
         let now = self.clock.stc(self.slot).0;

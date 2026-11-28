@@ -9,6 +9,15 @@
 //! - PAT and PMT: the system buffer Bsys of each program, 1,536 bytes at 80 kbit/s, fed by
 //!   the PAT and that program's PMT.
 //!
+//! The budget of all tables together ([`TABLE_BUDGET_BPS`]): the carrier's plan gives the
+//! tables a fixed share and the rest to audio and video, and the mux sends a table packet
+//! ahead of both. So the carousel never sends more than that share in any one second,
+//! whatever the tables hold: a token bucket over every table PID. The base tables (PAT, PMT,
+//! and the PSIP base PID with MGT, CVCT, STT and RRT) are sent first and may spend any credit;
+//! the guide (EIT and ETT PIDs) is sent only when the bucket is full, so it takes what the
+//! base tables leave and never the burst they need to keep their periods. A guide larger than
+//! its share repeats more slowly; [`Carousel::deferred`] counts the instances that cost.
+//!
 //! Sections on one PID are sent whole and in order; a new table set replaces the old one for
 //! everything not yet started, so a section in flight finishes with the content it began with.
 
@@ -19,9 +28,48 @@ use tb_psip::gps::{DstRule, GpsSeconds, LeapSeconds};
 use tb_ts::section::{Cursor, Section};
 use tb_ts::{Cc, Packet, Pid, STC_HZ};
 
-use crate::bucket::Leaky;
+use crate::bucket::{Leaky, Tokens};
 
 const MS: u64 = STC_HZ / 1000;
+
+/// What the tables of one carrier may take of it, bit/s of transport packets: the figure the
+/// carrier's plan sets aside (SPEC §6.5: PAT 17, PMTs 30, PSIP base 25 and the guide up to 200
+/// kbit/s, rounded up). In any one second the carousel sends at most this.
+pub const TABLE_BUDGET_BPS: u64 = 300_000;
+
+/// Table packets that may go back to back from a full bucket: more than the base tables of a
+/// six-program carrier need when all fall due together (PAT 1, PMTs 6, MGT 2, CVCT 3, STT 1).
+const BURST: u64 = 16;
+
+/// The rate credit accrues at. A second can take a full bucket and a second's credit, so the
+/// burst is taken off the budget: [`BURST`] packets and this rate for one second are
+/// [`TABLE_BUDGET_BPS`].
+const FILL_BPS: u64 = TABLE_BUDGET_BPS - BURST * 188 * 8;
+
+/// Who goes first inside the budget. PAT and PMT have the least margin to their limits (90 of
+/// 100 ms; SPEC §7.2), the PAT the least.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Class {
+    /// The PAT.
+    Pat,
+    /// PMTs and the PSIP base PID: MGT, CVCT, STT, RRT.
+    Base,
+    /// EIT and ETT PIDs.
+    Guide,
+}
+
+impl Class {
+    fn of(k: EntryKind) -> Class {
+        match k {
+            EntryKind::Table(TableKind::Pat) => Class::Pat,
+            EntryKind::Table(TableKind::Eit(_) | TableKind::EventEtt(_)) => Class::Guide,
+            EntryKind::Table(
+                TableKind::Pmt(_) | TableKind::Mgt | TableKind::Cvct | TableKind::Rrt(_),
+            )
+            | EntryKind::Stt => Class::Base,
+        }
+    }
+}
 
 /// Repetition periods, 27 MHz ticks (defaults from SPEC §7.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +197,10 @@ struct PidQueue {
     smoothing: Option<Leaky>,
     /// Program indices whose Bsys this PID feeds (all for the PAT, one for a PMT).
     bsys: Vec<usize>,
+    /// The first class of the tables on it.
+    class: Class,
+    /// Since its last packet, the budget refused a packet its buffers admitted.
+    held: bool,
     pending: VecDeque<Pending>,
 }
 
@@ -171,8 +223,13 @@ pub struct Carousel {
     pids: Vec<PidQueue>,
     bsys: Vec<Leaky>,
     stt: Option<SttConfig>,
+    /// The budget of every table PID together.
+    budget: Tokens,
     /// Instances skipped because the previous one had not started yet.
     pub overruns: u64,
+    /// Of those, the instances on a PID that the budget was holding back: repetitions that
+    /// the tables' share of the carrier had no room for.
+    pub deferred: u64,
     /// STT instances skipped for want of a wall clock.
     pub stt_without_clock: u64,
 }
@@ -190,13 +247,16 @@ impl Carousel {
             pids: Vec::new(),
             bsys: (0..programs).map(|_| Leaky::new(1536, 80_000, 0)).collect(),
             stt,
+            budget: Tokens::new(FILL_BPS, BURST, 0),
             overruns: 0,
+            deferred: 0,
             stt_without_clock: 0,
         }
     }
 
-    fn pid_queue(&mut self, pid: Pid, bsys: Vec<usize>) -> usize {
+    fn pid_queue(&mut self, pid: Pid, bsys: Vec<usize>, class: Class) -> usize {
         if let Some(i) = self.pids.iter().position(|q| q.pid == pid) {
+            self.pids[i].class = self.pids[i].class.min(class);
             return i;
         }
         self.pids.push(PidQueue {
@@ -205,6 +265,8 @@ impl Carousel {
             tb: Leaky::new(512, 1_000_000, 0),
             smoothing: is_psip(pid).then(|| Leaky::new(1024, 250_000, 0)),
             bsys,
+            class,
+            held: false,
             pending: VecDeque::new(),
         });
         self.pids.len() - 1
@@ -222,7 +284,7 @@ impl Carousel {
                 TableKind::Pmt(p) => pmt_program(p.get()).into_iter().collect(),
                 _ => Vec::new(),
             };
-            self.pid_queue(t.pid, bsys);
+            self.pid_queue(t.pid, bsys, Class::of(kind));
             let period = self.periods.of(t.kind);
             let old = self
                 .entries
@@ -242,7 +304,7 @@ impl Carousel {
             });
         }
         if self.stt.is_some() {
-            self.pid_queue(Pid::PSIP_BASE, Vec::new());
+            self.pid_queue(Pid::PSIP_BASE, Vec::new(), Class::of(EntryKind::Stt));
             let old = self.entries.iter().find(|e| e.kind == EntryKind::Stt);
             entries.push(Entry {
                 pid: Pid::PSIP_BASE,
@@ -302,6 +364,10 @@ impl Carousel {
             e.next_due = (due + e.period).max(now.saturating_sub(e.period / 2));
             if e.queued {
                 self.overruns += 1;
+                let pid = e.pid;
+                if self.pids.iter().any(|q| q.pid == pid && q.held) {
+                    self.deferred += 1;
+                }
                 continue;
             }
             let sections = match e.kind {
@@ -346,15 +412,19 @@ impl Carousel {
         }
     }
 
-    /// The table packet for the slot at STC `now`, if one is due and admitted.
+    /// The table packet for the slot at STC `now`, if one is due and admitted: of the PIDs
+    /// whose buffers and the budget admit a packet, the first class, and in it the most overdue.
     pub fn next_packet(&mut self, now: u64, wall: Option<&WallClock>) -> Option<Packet> {
         self.enqueue_due(now, wall);
-        let mut best: Option<(u64, usize)> = None;
+        let any = self.budget.ready(now);
+        let full = self.budget.full(now);
+        let mut best: Option<((Class, u64), usize)> = None;
         for (i, q) in self.pids.iter_mut().enumerate() {
             let Some(head) = q.pending.front() else {
                 continue;
             };
-            if best.is_some_and(|(d, _)| d <= head.due) {
+            let key = (q.class, head.due);
+            if best.is_some_and(|(k, _)| k <= key) {
                 continue;
             }
             if !q.tb.admits(now, 188) {
@@ -372,7 +442,13 @@ impl Carousel {
             {
                 continue;
             }
-            best = Some((head.due, i));
+            // The guide spends only what the base tables have left in a full bucket.
+            let allowed = if q.class == Class::Guide { full } else { any };
+            if !allowed {
+                q.held = true;
+                continue;
+            }
+            best = Some((key, i));
         }
         let (_, i) = best?;
         let q = &mut self.pids[i];
@@ -387,6 +463,8 @@ impl Carousel {
             }
         }
         let pkt = head.cursor.next_packet(q.pid, &mut q.cc)?;
+        self.budget.spend(now);
+        q.held = false;
         q.tb.add(now, 188);
         if let Some(sb) = &mut q.smoothing {
             sb.add(now, 184);

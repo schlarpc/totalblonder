@@ -103,6 +103,12 @@ impl Tokens {
         self.credit >= PACKET
     }
 
+    /// Whether the bucket holds all the credit it can at `now`.
+    pub fn full(&mut self, now: u64) -> bool {
+        self.advance(now);
+        self.credit >= self.cap
+    }
+
     /// Spends one packet at `now` (the caller checked [`Tokens::ready`]).
     pub fn spend(&mut self, now: u64) {
         self.advance(now);
