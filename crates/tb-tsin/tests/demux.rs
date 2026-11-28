@@ -287,15 +287,67 @@ fn raw_udp_input_and_rejects() {
     for c in bytes.chunks(7 * 188) {
         ev.extend(input.on_datagram(Duration::ZERO, c));
     }
-    ev.extend(input.on_datagram(Duration::ZERO, &rtp(0, 1, &bytes[..188])));
-    ev.extend(input.finish(Duration::ZERO));
     assert_eq!(input.transport(), Transport::RawUdp);
+    ev.extend(input.on_datagram(Duration::ZERO, b"neither"));
+    ev.extend(input.finish(Duration::ZERO));
     assert_eq!(input.stats().rejected, 1);
     assert_eq!(packets(&ev, 0x100).len(), 5);
     assert!(matches!(
         ev.last().unwrap().event,
         InputEvent::End(EndReason::Closed)
     ));
+    // Configured raw: RTP is not taken.
+    let mut input = TsInput::new(TsInputConfig {
+        transport: Transport::RawUdp,
+        ..TsInputConfig::default()
+    });
+    assert!(
+        input
+            .on_datagram(Duration::ZERO, &rtp(0, 1, &bytes[..188]))
+            .is_empty()
+    );
+    assert_eq!(input.stats().rejected, 1);
+}
+
+/// The audit's input: with the transport detected, one RTP-looking datagram before the real
+/// source starts used to decide for the life of the process, and every raw TS datagram after
+/// it was rejected. Each datagram is read as what it is, so the raw source comes through,
+/// whenever the forged datagrams arrive.
+#[test]
+fn a_forged_first_datagram_does_not_pin_the_transport() {
+    let bytes = simple_stream(5, 0);
+    let forged = rtp(7, 0xBAD, &[0x47; 188]);
+    let expected = {
+        let mut input = TsInput::new(TsInputConfig::default());
+        let mut ev = Vec::new();
+        for c in bytes.chunks(7 * 188) {
+            ev.extend(input.on_datagram(Duration::ZERO, c));
+        }
+        ev.extend(input.finish(Duration::ZERO));
+        packets(&ev, 0x100)
+    };
+    assert_eq!(expected.len(), 5);
+    // Forged once before the source starts, then also before every datagram of it.
+    for every in [false, true] {
+        let mut input = TsInput::new(TsInputConfig::default());
+        let mut ev = input.on_datagram(Duration::ZERO, &forged);
+        assert_eq!(input.transport(), Transport::Rtp);
+        for (i, c) in bytes.chunks(7 * 188).enumerate() {
+            let now = Duration::from_millis(i as u64);
+            if every {
+                ev.extend(input.on_datagram(now, &rtp(8 + i as u16, 0xBAD, &[0x47; 188])));
+            }
+            ev.extend(input.on_datagram(now, c));
+            assert_eq!(input.transport(), Transport::RawUdp);
+        }
+        ev.extend(input.finish(Duration::from_secs(1)));
+        assert_eq!(input.stats().rejected, 0);
+        assert_eq!(
+            packets(&ev, 0x100),
+            expected,
+            "forged before every one: {every}"
+        );
+    }
 }
 
 struct Rng(u64);
