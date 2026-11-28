@@ -17,6 +17,9 @@
 //! discontinuity ends the session (`End`); the input starts again from the top after two
 //! seconds.
 //!
+//! Every request goes through [`http::Http::get`], which bounds the bytes and the time of
+//! each response whatever the origin sends.
+//!
 //! **Scheduled VOD** (a VOD playlist whose segments carry `EXT-X-PROGRAM-DATE-TIME`, as a
 //! generated channel's does): the planner plays what airs now, and each packet is due at its
 //! segment's air time plus its offset into the segment, so the channel runs on the playlist's
@@ -37,7 +40,7 @@ use std::time::{Duration, Instant};
 use tb_hls::fmp4;
 use tb_hls::planner::{Fetch, Planner};
 use tb_hls::playlist::{Playlist, RenditionKind, parse};
-use tb_hls::units::{ByteSpan, Msn};
+use tb_hls::units::Msn;
 use tb_media::{
     AudioHint, EndReason, InputEvent, Packet, Rational, StreamIndex, StreamInfo, VideoHint,
 };
@@ -45,6 +48,10 @@ use url::Url;
 
 use crate::ingest::{EventSink, InputStats};
 use crate::time::Clock;
+
+mod http;
+
+use http::{Http, Limits};
 
 /// Streams of playlist `r` start at this index times `r`.
 const STRIDE: u16 = 0x2000;
@@ -93,41 +100,14 @@ fn language(tag: &str) -> Option<[u8; 3]> {
     Some([b[0], b[1], b[2]])
 }
 
-/// The HTTP client: blocking, rustls on ring (no other TLS stack in the process).
-fn client() -> Result<reqwest::blocking::Client, reqwest::Error> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .user_agent(concat!("totalblonder/", env!("CARGO_PKG_VERSION")))
-        .build()
-}
-
-fn get(
-    c: &reqwest::blocking::Client,
-    url: &Url,
-    range: Option<ByteSpan>,
-    timeout: Duration,
-) -> Result<Vec<u8>, String> {
-    let mut rq = c.get(url.clone()).timeout(timeout);
-    if let Some(span) = range {
-        rq = rq.header(reqwest::header::RANGE, span.header());
-    }
-    let r = rq.send().map_err(|e| format!("{url}: {e}"))?;
-    if !r.status().is_success() {
-        return Err(format!("{url}: HTTP {}", r.status()));
-    }
-    r.bytes()
-        .map(|b| b.to_vec())
-        .map_err(|e| format!("{url}: {e}"))
-}
-
 /// The playlists of a session: the media playlist URLs and the language of each.
 fn playlists(
-    c: &reqwest::blocking::Client,
+    c: &Http,
     url: &Url,
     max_bandwidth: Option<u64>,
+    stop: &dyn Fn() -> bool,
 ) -> Result<Vec<MediaList>, String> {
-    let text = get(c, url, None, Duration::from_secs(10))?;
+    let text = c.get(url, None, Limits::playlist(None), stop)?;
     let text = String::from_utf8_lossy(&text);
     match parse(&text, url).map_err(|e| format!("{url}: {e}"))? {
         Playlist::Media(_) => Ok(vec![(url.clone(), None)]),
@@ -186,7 +166,7 @@ fn fetch_playlist(
     r: usize,
     url: Url,
     lang: Option<[u8; 3]>,
-    c: reqwest::blocking::Client,
+    c: Http,
     tx: Sender<FromFetch>,
     stop: Arc<AtomicBool>,
     st: InputStats,
@@ -216,10 +196,8 @@ fn fetch_playlist(
     while !stop.load(Ordering::Relaxed) {
         planner.set_now(unix_now());
         let f = planner.next_fetch();
-        let target = planner
-            .current()
-            .map_or(6.0, |p| p.target_duration.get().max(1.0));
-        let timeout = Duration::from_secs_f64(target * 3.0 + 5.0);
+        let target = planner.current().map(|p| p.target_duration);
+        let stopped = || stop.load(Ordering::Relaxed);
         match &f {
             Fetch::Wait(d) => {
                 if !nap(*d, &stop) {
@@ -231,7 +209,7 @@ fn fetch_playlist(
                     return;
                 }
                 let waited_for = u.query().is_some_and(|q| q.contains("_HLS_msn"));
-                let text = match get(&c, u, None, timeout) {
+                let text = match c.get(u, None, Limits::playlist(target), &stopped) {
                     Ok(t) => t,
                     Err(e) => {
                         tracing::warn!("HLS playlist: {e}");
@@ -271,7 +249,7 @@ fn fetch_playlist(
                     }
                 }
             }
-            Fetch::Map(u) => match get(&c, u, None, timeout) {
+            Fetch::Map(u) => match c.get(u, None, Limits::init(target), &stopped) {
                 Ok(b) => {
                     st.bytes.add(b.len() as u64);
                     match mp4.init(&b) {
@@ -333,7 +311,8 @@ fn fetch_playlist(
                 {
                     return fail(format!("{url}: discontinuity at segment {}", m.msn));
                 }
-                let bytes = match get(&c, &m.url, m.range, timeout) {
+                let limits = Limits::media(target, r > 0);
+                let bytes = match c.get(&m.url, m.range, limits, &stopped) {
                     Ok(b) => b,
                     Err(e) => {
                         tracing::debug!("HLS media: {e}");
@@ -570,7 +549,7 @@ impl GuideTarget {
 /// One session: fetch threads for every playlist, merged and paced, until one stops or the
 /// clock does. Returns whether to go on.
 fn session(
-    c: &reqwest::blocking::Client,
+    c: &Http,
     guide: Option<&GuideTarget>,
     lists: Vec<MediaList>,
     sink: &mut dyn EventSink,
@@ -708,7 +687,7 @@ pub fn run_hls(
     st: InputStats,
     clock: &dyn Clock,
 ) {
-    let c = match client() {
+    let c = match Http::new() {
         Ok(c) => c,
         Err(e) => {
             tracing::error!(%url, "HLS input: {e}");
@@ -716,7 +695,7 @@ pub fn run_hls(
         }
     };
     while !clock.stopping() {
-        match playlists(&c, &url, max_bandwidth) {
+        match playlists(&c, &url, max_bandwidth, &|| clock.stopping()) {
             Ok(lists) => {
                 st.connections.inc();
                 if !session(&c, guide.as_ref(), lists, sink.as_mut(), &st, clock) {
