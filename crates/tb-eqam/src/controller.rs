@@ -84,6 +84,12 @@ impl Controller {
         out
     }
 
+    /// Gives the device session up at `now`, when the adapter stops: the logout request to
+    /// send, if a session was held ([`Client::end`]).
+    pub fn end(&mut self, now: Duration) -> Option<crate::refusal::Request> {
+        self.client.end(now)
+    }
+
     /// The client (refusal counts, session).
     pub fn client(&self) -> &Client {
         &self.client

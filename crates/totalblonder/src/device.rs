@@ -236,7 +236,35 @@ impl DeviceGauges {
     }
 }
 
-/// Runs the controller until the clock stops.
+/// The time a logout may take when the thread stops: a stop must not wait for a device that
+/// does not answer.
+const LOGOUT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The transport and the controller of one run. Dropping it logs the session out: the device
+/// admits four logins of the read-only account at a time and keeps each for its idle timeout
+/// (15 min), so a server that only went away would use one up at every start, and the fifth
+/// start in a quarter of an hour would find none (docs/EQAM-420B.md). The drop runs when the
+/// thread is told to stop, when it returns early and when it panics.
+struct Link {
+    http: Http,
+    ctl: Controller,
+    t0: Instant,
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        let Some(req) = self.ctl.end(self.t0.elapsed()) else {
+            return;
+        };
+        self.http.timeout = LOGOUT_TIMEOUT;
+        match self.http.send(&req) {
+            Ok(_) => tracing::info!("device: logged out"),
+            Err(e) => tracing::warn!("device: logout not sent: {e:?}"),
+        }
+    }
+}
+
+/// Runs the controller until the clock stops, then logs out.
 pub fn run(
     base: String,
     credentials: Credentials,
@@ -245,7 +273,7 @@ pub fn run(
     gauges: DeviceGauges,
     clock: &dyn Clock,
 ) {
-    let mut http = match Http::new(&base) {
+    let http = match Http::new(&base) {
         Ok(h) => h,
         Err(e) => {
             tracing::error!(base, "device: {e}");
@@ -253,13 +281,17 @@ pub fn run(
         }
     };
     let t0 = Instant::now();
-    let mut ctl = Controller::new(
+    let ctl = Controller::new(
         credentials,
         ClientConfig::default(),
         supervisor,
         desired,
         t0.elapsed(),
     );
+    // From here the transport and the controller are reached through the link, which logs
+    // out when this function ends, however it ends.
+    let mut link = Link { http, ctl, t0 };
+    let Link { http, ctl, .. } = &mut link;
     let mut alarms = 0u64;
     let mut log = |actions: Vec<Action>| {
         for a in actions {
@@ -455,6 +487,97 @@ mod tests {
             other => panic!("{other:?}"),
         }
         server.join().unwrap();
+    }
+
+    /// The supervisor's thread logs out when it is told to stop: a device that admits a few
+    /// logins at a time gets the place back. The fake device here logs every request line.
+    #[test]
+    fn the_session_is_logged_out_when_the_thread_stops() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        const LOGIN: &str = "<html><head><title>Login</title></head><body><form>\
+            <input type=\"hidden\" name=\"session_id\" value=\"123456789\"></form></body></html>";
+        const WELCOME: &str = "<html><head><title>Welcome</title><meta http-equiv=\"refresh\" \
+            content=\"1;url=status.cgi?session_id=123456789\"></head><body></body></html>";
+        const OTHER: &str = "<html><head><title>Logged Out</title></head><body></body></html>";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (stop, done) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (seen, over) = (lines.clone(), done.clone());
+        let server = std::thread::spawn(move || {
+            while !over.load(Ordering::Relaxed) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut head = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut buf) {
+                        Ok(n) if n > 0 => head.extend_from_slice(&buf[..n]),
+                        _ => break,
+                    }
+                }
+                let line = String::from_utf8_lossy(&head)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_owned();
+                let page = if line.starts_with("GET /cgi-bin/login.cgi") {
+                    LOGIN
+                } else if line.starts_with("POST /cgi-bin/login.cgi") {
+                    WELCOME
+                } else {
+                    OTHER
+                };
+                seen.lock().unwrap().push(line);
+                let _ = s.write_all(format!("HTTP/1.0 200 OK\r\n\r\n{page}").as_bytes());
+            }
+        });
+        let d = crate::config::load(crate::config::tests::EXAMPLE)
+            .unwrap()
+            .device
+            .unwrap();
+        let clock = crate::time::RealClock::new(Instant::now(), stop.clone());
+        let creds = Credentials::new("Guest", "pw").unwrap();
+        let runner = std::thread::spawn(move || {
+            run(
+                base,
+                creds,
+                d.supervisor,
+                d.desired,
+                DeviceGauges::default(),
+                &clock,
+            )
+        });
+        let posted = |l: &Mutex<Vec<String>>| {
+            l.lock()
+                .unwrap()
+                .iter()
+                .any(|x| x.starts_with("POST /cgi-bin/login.cgi"))
+        };
+        let until = Instant::now() + Duration::from_secs(20);
+        while !posted(&lines) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(posted(&lines), "no login: {:?}", lines.lock().unwrap());
+        stop.store(true, Ordering::Relaxed);
+        runner.join().unwrap();
+        done.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        let lines = lines.lock().unwrap();
+        assert_eq!(
+            lines.last().map(String::as_str),
+            Some("GET /cgi-bin/status.cgi?logout=1&session_id=123456789 HTTP/1.0"),
+            "{lines:?}"
+        );
     }
 
     #[test]

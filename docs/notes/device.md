@@ -39,9 +39,9 @@ Network interfaces (Linux view) [V]:
 - Login: `POST /cgi-bin/login.cgi` with `txtUserName`, `txtPassword` (both maxlength 10), `session_id=<the id from the form>` and `btnSubmit=Submit`. Success gives "Welcome Admin!" and a meta refresh to `status.cgi?session_id=<id>`.
 - **Authentication uses only the `?session_id=` query parameter.** The cookie is used only by the page JS to fill the hidden field. Without the parameter, or with a bogus or not-logged-in id, the server returns a "Logged Out" page that redirects to login.
 - Server-side session table: `/tmp/user_info.dat`. It has 5 lines of `user,client_ip,session_id,last_activity_uptime_seconds` (unused lines are `none,0.0.0.0,0,0`). The client IP is recorded. IP binding is not tested, but it is likely [I].
-- **Single session per user:** a second login invalidates the first session id immediately.
+- **Single session per user:** a second login invalidates the first session id immediately. Seen for Admin. The Guest account is different [V, 2026-11-28]: up to four Guest logins are held at once, and a fifth gets an "Error" page, "Maximum number of guest users (4) reached. Please try again later." A login keeps its place until it is logged out or idles out.
 - Idle timeout: "Login Timeout" on network.cgi (5/15/30/60 min). The current value is 15 (`Web Timeout=15` in the config).
-- Logout is `<page>.cgi?logout=1&session_id=…` (never fetched).
+- Logout is `<page>.cgi?logout=1&session_id=…` [V, 2026-11-28, `status.cgi`, Guest]: the reply is the "Logged Out" page, the id is dead at once, and the login's place is free again (six logins in a row, each logged out, beside the supervisor's own; without the logout the fourth is refused).
 - Navigation passes extra query params: `slotNumber=` (qamconfig) and `boxNumber=`. The `gobox()` helper exists on every page but no page in MPTS mode uses it. `status.cgi?boxNumber=2` is ignored in MPTS mode. Pagination is probably for SPTS mode [I].
 - One GET to `statusedit.cgi` timed out once after 30 s and then worked on retry in under 1 s.
 - **Side effect of a GET:** `GET config.cgi` regenerates `/home/httpd/config_file.dat` (its mtime changes to the request time). It writes only to RAM (rootfs), not to flash.
@@ -173,7 +173,7 @@ Safety net: we hold the web export, the raw `/mnt` files, and the full `/home/ht
 
 ## 9. Not visited / dangerous (deliberately untouched)
 
-- Any `*.cgi?logout=1`.
+- `*.cgi?logout=1` on any page but `status.cgi` (that one was tried later: section 2).
 - All POST forms: every Save button, `config.cgi` upload (restore), `errorlog.cgi` Clear Log, `diagnostic.cgi` Clear Errors, and all EAS Test / Force On / Force Off actions.
 - Unlinked CGIs: `admin.cgi`, `license.cgi`, `debug.cgi` and `streamconfig.cgi` were later fetched with a bare GET (section 11). `cgi_demo`, `admin_redir.cgi` and `license_redir.cgi` were never fetched.
 - **Dangerous GET URLs (actions keyed on query parameters, never fetch):** `admin.cgi?…&btnReboot=reboot` (reboot), `admin.cgi?…&btnFlush=Flush` (deletes all stream addresses), `admin.cgi?…&btnDeleteConfig=Flush` (deletes the config file), and `admin.cgi` `commitConfig` (copies `/tmp/config_file.dat` to `/mnt`). The CGIs read action fields from the query string as well as the POST body, so **any GET that carries a `btn*` parameter must be treated as an action**. `tools/eqam_get.sh` refuses `*btn*`.

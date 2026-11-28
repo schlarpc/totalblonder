@@ -47,10 +47,13 @@ output offered the three audio tracks of channel 51.1 (English, Spanish, French,
 The server holds a PMT to the standard's 1,024-byte section (`tb_psip::lineup::PMT_MAX`); the
 121 bytes between the longest PMT tried and that were not tried.
 
-The box admits four Guest logins at a time ("Maximum number of guest users (4) reached") and
-a login is never given back before its 15 minutes of idle time: each start of the server is
-one, so is each read with the helper scripts. Five in 15 minutes leave the supervisor without
-a session until the oldest idles out.
+The box admits four Guest logins at a time ("Maximum number of guest users (4) reached"). A
+login keeps its place until it is logged out or has been idle for 15 minutes. Each start of
+the server is a login, and so is each read with the helper scripts. The server logs out when
+its supervisor stops (`status.cgi?logout=1`, tried on the box), and raises the alarm
+`NoLoginLeft` when it finds no place; log out after the helper scripts too
+(`tools/eqam_logout.sh`). A server that is killed cannot log out: five such starts within 15
+minutes still leave the supervisor without a session until the oldest idles out.
 
 ## Defects that matter
 

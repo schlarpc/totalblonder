@@ -242,6 +242,21 @@ impl Client {
         &self.session
     }
 
+    /// Gives the session up at `now` (the adapter is stopping): what was prepared or out is
+    /// forgotten, since it names the session, and the logout request is returned if a session
+    /// was held. The adapter sends it and needs no answer.
+    pub fn end(&mut self, now: Duration) -> Option<Request> {
+        self.prepared = None;
+        self.in_flight = None;
+        match self.session.end(now) {
+            Ok(r) => r,
+            Err(e) => {
+                self.note_refusal(&e);
+                None
+            }
+        }
+    }
+
     fn note_refusal(&mut self, r: &Refusal) {
         *self.refused.entry(r.rule).or_insert(0) += 1;
     }

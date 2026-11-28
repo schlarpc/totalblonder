@@ -2,6 +2,7 @@
 # Log in to the EQAM-420B web UI. Read-only helper.
 # Usage: source tools/eqam_login.sh   (sets EQAM_HOST, EQAM_SID, EQAM_JAR)
 # Creds are fetched from rbw at runtime; never stored.
+# Log out when done (tools/eqam_logout.sh): the box admits few logins at a time.
 EQAM_HOST=${EQAM_HOST:-10.42.0.184}
 EQAM_JAR=${EQAM_JAR:-$(mktemp)}
 _eqam_pw=$(rbw get "$EQAM_HOST" | head -n1)

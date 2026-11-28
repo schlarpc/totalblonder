@@ -28,6 +28,7 @@
 //! | `POST login.cgi` | body `txtUserName`, `txtPassword`, `session_id`, `btnSubmit=Submit`, nothing else |
 //! | `GET status.cgi`, `statusedit.cgi`, `streaminfo.cgi`, `diagnostic.cgi`, `debug.cgi`, `errorlog.cgi` | query `session_id=<digits>` only |
 //! | `GET qamconfig.cgi` | query `session_id=<digits>&slotNumber=<1..4>` only |
+//! | `GET status.cgi` | query `logout=1&session_id=<digits>` only, in that order, no body: the logout link of the page (it ends that session and nothing else; tried on the device, device §2). The session layer sends it when it gives a session up |
 //! | `GET admin.cgi` | spelled exactly `admin.cgi` or `/cgi-bin/admin.cgi`, query `session_id=<digits>` only, no body: the one read of the admin page (a bare GET applies nothing, firmware §4.1; it was done safely during the survey, device §11.3) |
 //! | `POST statusedit.cgi` | write authority; all 16 rows' `streamGroupAddress<n>` and `streamName<n>` (valid URL and name, or both empty), optional `proIdiomEnable<n>=on`, `session_id`, `btnSave=Save` |
 //! | `POST qamconfig.cgi` | write authority for that module; `slotNumber`, `outputChannelA`, `outputChannelControlA..D`, `QAMModeA`, `QAMMap`, `qam_saved=1`, `session_id`, and `outputLevel` exactly when the module is 1 |
@@ -52,7 +53,7 @@ pub enum RefusalRule {
     /// A query parameter whose name starts with `btn`: the CGIs act on `btnReboot`,
     /// `btnFlush`, `btnDeleteConfig`, `btnClear` … in a GET query.
     ButtonInQuery,
-    /// `logout=` anywhere: ends the session.
+    /// `logout=` anywhere but in the one logout request: ends the session.
     Logout,
     /// `config.cgi` (GET regenerates the export; POST is the restore with parser bugs) or the
     /// export file itself.
@@ -127,6 +128,8 @@ pub enum RequestKind {
     LoginPost,
     /// A read.
     Read(ReadPage),
+    /// `GET status.cgi?logout=1&session_id=…`: ends that session.
+    Logout,
     /// The stream-table form post.
     StatusEditPost,
     /// One module's QAM form post (a step of the four-module sequence).
@@ -318,13 +321,16 @@ pub fn screen(draft: RequestDraft) -> Result<Request, Refusal> {
     {
         return refuse(RefusalRule::ButtonInQuery, format!("query parameter {n:?}"));
     }
-    // 3. Logout.
+    // 3. Logout, except the one request that is the logout.
     if query_names
         .iter()
         .chain(body_names.iter())
         .any(|n| n.trim() == "logout")
     {
-        return refuse(RefusalRule::Logout, "logout parameter");
+        return match logout_request(&draft) {
+            Some(r) => Ok(r),
+            None => refuse(RefusalRule::Logout, "logout parameter"),
+        };
     }
     let base = path_part.rsplit('/').next().unwrap_or("").trim().to_owned();
     // 4. The config export / restore page and the export file.
@@ -445,6 +451,31 @@ fn admin_read(draft: &RequestDraft) -> Option<Request> {
         kind: RequestKind::Read(ReadPage::Admin),
         method: Method::Get,
         cgi: "admin.cgi",
+        query: draft.query.clone(),
+        body: vec![],
+    })
+}
+
+/// The logout: `GET status.cgi?logout=1&session_id=<digits>`, spelled exactly so, with no
+/// other parameter and no body. It ends the session it names and changes nothing else.
+fn logout_request(draft: &RequestDraft) -> Option<Request> {
+    if draft.method != Method::Get
+        || !matches!(draft.path.as_str(), "status.cgi" | "/cgi-bin/status.cgi")
+        || !draft.body.is_empty()
+        || draft.authority().is_some()
+    {
+        return None;
+    }
+    let [(k0, v0), (k1, v1)] = draft.query.as_slice() else {
+        return None;
+    };
+    if k0 != "logout" || v0 != "1" || k1 != "session_id" || session_value(v1).is_err() {
+        return None;
+    }
+    Some(Request {
+        kind: RequestKind::Logout,
+        method: Method::Get,
+        cgi: "status.cgi",
         query: draft.query.clone(),
         body: vec![],
     })
@@ -900,15 +931,44 @@ mod tests {
         assert_eq!(rule(d), RefusalRule::ButtonInQuery);
     }
 
+    /// The logout is one request, spelled one way; `logout` anywhere else is refused.
     #[test]
-    fn logout_is_refused() {
+    fn logout_is_one_request() {
+        let sid = SessionId::parse(SID).unwrap();
+        let r = screen(RequestDraft::logout(&sid)).unwrap();
+        assert_eq!(r.kind(), RequestKind::Logout);
+        assert_eq!(r.method(), Method::Get);
         assert_eq!(
-            rule(get("status.cgi", &[("logout", "1"), ("session_id", SID)])),
-            RefusalRule::Logout
+            r.target().wire(),
+            format!("/cgi-bin/status.cgi?logout=1&session_id={SID}")
         );
+        for d in [
+            get("status.cgi", &[("session_id", SID), ("logout", "1")]),
+            get("status.cgi", &[("logout", "1")]),
+            get("status.cgi", &[("logout", "0"), ("session_id", SID)]),
+            get("status.cgi", &[("logout", "1"), ("session_id", "x")]),
+            get(
+                "status.cgi",
+                &[("logout", "1"), ("session_id", SID), ("boxNumber", "2")],
+            ),
+            get("statusedit.cgi", &[("logout", "1"), ("session_id", SID)]),
+            get("status.cgi?logout=1", &[("session_id", SID)]),
+            post("status.cgi", &[("logout", "1")]),
+            post("status.cgi", &[("logout", "1"), ("session_id", SID)]),
+        ] {
+            assert_eq!(rule(d), RefusalRule::Logout);
+        }
+        // (admin.cgi with logout is refused by the admin rule, and a button by the button's)
         assert_eq!(
-            rule(post("status.cgi", &[("logout", "1")])),
-            RefusalRule::Logout
+            rule(get(
+                "status.cgi",
+                &[
+                    ("logout", "1"),
+                    ("session_id", SID),
+                    ("btnReboot", "reboot")
+                ]
+            )),
+            RefusalRule::ButtonInQuery
         );
     }
 
@@ -1361,6 +1421,8 @@ mod tests {
                                 }
                                 RequestKind::Read(_) => assert_eq!(set, [("session_id", SID)]),
                                 RequestKind::LoginPage => assert!(set.is_empty()),
+                                // (the logout's parameters in the other order: a subset is
+                                // taken in the order of `params`, so it is never built here)
                                 k => panic!("{k:?} accepted from {path} {set:?}"),
                             }
                         }

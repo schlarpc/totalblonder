@@ -1003,7 +1003,10 @@ A typed client: one Rust type per form, parsed from the page and serialized back
   `?session_id=` on every request. A second Admin login invalidates the first, and the idle
   timeout is 15 minutes (device §2). The client detects the "Logged Out" page and logs in
   again with backoff. `POST /api/device/pause` (§13.1) stops the supervisor so a person can use
-  the web UI without being logged out.
+  the web UI without being logged out. The box holds four Guest logins at a time, each until
+  it is logged out or idle for 15 minutes: the supervisor logs out when it stops
+  (`GET status.cgi?logout=1&session_id=…`, the one logout the refusal list lets through), and
+  a login refused for want of a place raises the alarm `NoLoginLeft`.
 - One request at a time, at least 1 s apart, with a 30 s timeout and one retry for reads. The
   box has a 125 MHz soft CPU, and one page fetch was seen to time out once (device §1, §2).
 - Writes are whole forms. The client fetches the form, checks that its set of field names is

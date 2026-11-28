@@ -349,6 +349,18 @@ impl Session {
         }
     }
 
+    /// Gives the session up at `now`: the logout request to send if one was held, and the
+    /// state is as before any login. The device admits a few logins at a time and keeps each
+    /// for its idle timeout, so a session that is merely abandoned keeps its place; this is
+    /// the only way one is given back. Taking the request is what forgets the id, so a
+    /// session cannot be both given up and used.
+    pub fn end(&mut self, now: Duration) -> Result<Option<Request>, Refusal> {
+        match std::mem::replace(&mut self.state, State::Idle { not_before: now }) {
+            State::Active { id, .. } => screen(RequestDraft::logout(&id)).map(Some),
+            _ => Ok(None),
+        }
+    }
+
     /// Consecutive login failures so far.
     pub fn failures(&self) -> u32 {
         self.failures
@@ -407,6 +419,25 @@ mod tests {
         login(&mut s, secs(0));
         assert_eq!(s.id(), Some(&SessionId::parse("123456789").unwrap()));
         assert!(matches!(s.need(secs(1)).unwrap(), SessionNeed::Ready(_)));
+    }
+
+    /// Giving a session up yields its logout exactly once and forgets the id; with no
+    /// session there is nothing to send.
+    #[test]
+    fn ending_a_session_logs_it_out_once() {
+        let mut s = session();
+        assert!(s.end(secs(0)).unwrap().is_none());
+        login(&mut s, secs(1));
+        let r = s.end(secs(2)).unwrap().unwrap();
+        assert_eq!(r.kind(), crate::refusal::RequestKind::Logout);
+        assert_eq!(
+            r.target().wire(),
+            "/cgi-bin/status.cgi?logout=1&session_id=123456789"
+        );
+        assert_eq!(s.id(), None);
+        assert!(s.end(secs(3)).unwrap().is_none());
+        // and the next request starts a login
+        assert!(matches!(s.need(secs(3)).unwrap(), SessionNeed::Send(_)));
     }
 
     #[test]

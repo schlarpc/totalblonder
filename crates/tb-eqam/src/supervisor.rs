@@ -212,6 +212,10 @@ pub enum Alarm {
     LoginRejected,
     /// Another Administrator holds the session; the supervisor waits.
     YieldingToOtherAdmin,
+    /// The device has no login left for this account ("Maximum number of ... users reached":
+    /// it admits a few at a time and keeps each for its idle timeout). Nothing is read until
+    /// one is free; cleared by the next login.
+    NoLoginLeft,
 }
 
 /// Identity of a persistent alarm, for clearing.
@@ -237,6 +241,8 @@ pub enum AlarmKey {
     InputAbsent(Slot),
     /// [`Alarm::NotManualMode`].
     NotManualMode,
+    /// [`Alarm::NoLoginLeft`].
+    NoLoginLeft,
 }
 
 /// Something the supervisor wants done or known.
@@ -787,6 +793,14 @@ impl Supervisor {
             ClientEvent::Session(SessionEvent::YieldingToOtherAdmin { .. }) => {
                 out.push(Action::Alarm(Alarm::YieldingToOtherAdmin));
             }
+            ClientEvent::Session(SessionEvent::TooManyUsers) => {
+                // Without a session nothing is read: what the metrics hold is not the device.
+                self.metrics.reachable = false;
+                out.extend(self.raise(AlarmKey::NoLoginLeft, Alarm::NoLoginLeft));
+            }
+            ClientEvent::Session(SessionEvent::LoggedIn) => {
+                out.extend(self.clear(AlarmKey::NoLoginLeft));
+            }
             ClientEvent::Session(_) => {}
         }
         out
@@ -1069,6 +1083,26 @@ mod tests {
 
     fn uptime(s: u64) -> Uptime {
         Uptime::new(Duration::from_secs(s)).unwrap()
+    }
+
+    /// A login the device has no place for is an alarm, raised once however often the login
+    /// is tried, and the device no longer counts as reachable; the next login clears it.
+    #[test]
+    fn no_login_left_is_an_alarm_until_a_login() {
+        let mut s = supervisor(SupervisorConfig::default());
+        s.metrics.reachable = true;
+        let full = || ClientEvent::Session(SessionEvent::TooManyUsers);
+        let a = s.on_event(Duration::from_secs(1), full());
+        assert_eq!(a, vec![Action::Alarm(Alarm::NoLoginLeft)]);
+        assert!(!s.metrics().reachable);
+        assert_eq!(s.metrics().alarms_active, 1);
+        assert!(s.on_event(Duration::from_secs(9), full()).is_empty());
+        let a = s.on_event(
+            Duration::from_secs(20),
+            ClientEvent::Session(SessionEvent::LoggedIn),
+        );
+        assert_eq!(a, vec![Action::Clear(AlarmKey::NoLoginLeft)]);
+        assert_eq!(s.metrics().alarms_active, 0);
     }
 
     #[test]

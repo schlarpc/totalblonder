@@ -172,6 +172,21 @@ impl RequestDraft {
         RequestDraft::new(Method::Get, "login.cgi", &[], &[])
     }
 
+    /// The logout link of every page, as the page's script builds it (device §2): it ends
+    /// `session` and gives its place among the device's logins back.
+    pub fn logout(session: &SessionId) -> Self {
+        RequestDraft {
+            method: Method::Get,
+            path: String::from("status.cgi"),
+            query: vec![
+                (String::from("logout"), String::from("1")),
+                (String::from("session_id"), session.wire()),
+            ],
+            body: vec![],
+            authority: None,
+        }
+    }
+
     /// The login form post, exactly as the browser sends it (device §2).
     pub fn login_post(credentials: &Credentials, session: &SessionId) -> Self {
         RequestDraft {
