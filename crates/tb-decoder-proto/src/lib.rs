@@ -21,10 +21,15 @@
 //!   watchdog (heartbeats, stalls with work pending, start-up) and the classification of a
 //!   worker's exit. Time is an argument ([`supervise::Millis`]).
 //!
+//! - [`flood`]: what a worker can make the parent do by talking: every message is paid for
+//!   by something the parent sent, or draws on a token bucket; the worker's log lines and
+//!   stderr have budgets of their own.
+//!
 //! The worker is not trusted: anything it says that does not validate is a
 //! [`pool::Violation`], and the client kills a worker that commits one.
 #![forbid(unsafe_code)]
 
+pub mod flood;
 pub mod pool;
 pub mod ring;
 pub mod supervise;

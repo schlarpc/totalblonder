@@ -5,7 +5,7 @@
 //! let mut dec = pool.spawn("input-1")?;          // starts a sandboxed tb-avworker
 //! loop {                                          // a plain OS thread, no async runtime
 //!     for ev in receiver.events() { let _ = dec.try_send(ev); }   // never blocks
-//!     while let Some(frame) = dec.poll(Some(deadline)) { ... }    // frames in shared memory
+//!     for frame in dec.frames(deadline) { ... }   // frames in shared memory; a bounded batch
 //!     for e in dec.events() { ... }               // crashes, restarts, refusals
 //! }
 //! ```
@@ -28,6 +28,11 @@
 //! - **Nothing the worker says is believed unchecked** ([`tb_decoder_proto::pool`]): a
 //!   message that does not validate is a violation, the worker is killed, and the restart
 //!   policy applies.
+//! - **A worker cannot make work without end.** Every message is paid for by something the
+//!   caller sent or draws on a token bucket ([`tb_decoder_proto::flood`]); the events a
+//!   worker can cause are bounded by what was announced, and the queue of events is bounded;
+//!   its log lines are rate limited and counted. [`Decoder::frames`] hands out a bounded
+//!   batch, so a caller's loop comes round whatever the worker sends.
 //! - **A crash is an event**, never a panic or an error of the caller's next call:
 //!   [`Event::Exited`] with its [`ExitClass`], then [`Event::Restarting`] or
 //!   [`Event::CircuitOpen`]. Frames the caller holds stay valid. After a restart the last
@@ -45,6 +50,7 @@ use std::time::{Duration, Instant};
 use rustix::event::epoll;
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::io::Errno;
+use tb_decoder_proto::flood::{Cost, FloodLimits, LogLimiter, MessageBudget, StderrBudget};
 use tb_decoder_proto::pool::{Limits, PoolTable, Released, Streams, Violation};
 use tb_decoder_proto::ring::InputRing;
 use tb_decoder_proto::supervise::{
@@ -141,6 +147,8 @@ pub struct PoolConfig {
     pub watchdog: WatchdogConfig,
     /// What a worker may say.
     pub limits: Limits,
+    /// How much a worker may say, and write to its stderr.
+    pub flood: FloodLimits,
     /// Bytes of each worker's input ring (packets: twice the largest).
     pub input_ring_bytes: u64,
     /// Slots of a video pool.
@@ -185,6 +193,7 @@ impl PoolConfig {
             restart: RestartPolicy::default(),
             watchdog: WatchdogConfig::default(),
             limits: Limits::default(),
+            flood: FloodLimits::default(),
             input_ring_bytes: 8 << 20,
             video_slots: 8,
             audio_slots: 32,
@@ -361,6 +370,10 @@ pub struct Stats {
     pub violations: u64,
     /// Pool requests denied.
     pub pools_denied: u64,
+    /// Log lines of workers (notes, stderr) not logged: beyond the rate limit.
+    pub log_lines_suppressed: u64,
+    /// Events dropped because the caller did not take them (the oldest go first).
+    pub events_lost: u64,
     /// The latest counters of the current worker.
     pub worker: WorkerStats,
     /// The supervisor's counters.
@@ -375,6 +388,44 @@ const KEY_WAKE: u64 = 5;
 
 /// Messages read per call at most (a flood cannot hold the caller).
 const BATCH: usize = 256;
+/// Events kept for the caller at most.
+const MAX_EVENTS: usize = 256;
+
+/// The events the caller has not taken yet: never more than [`MAX_EVENTS`]. The two ways in
+/// are the two kinds of event. One a worker's message causes is refused when the queue is
+/// full, and that is the worker's violation (what a worker can cause is bounded by what the
+/// caller announced, so a full queue means a caller that never looks, or a flood). One of
+/// the decoder's own (a start, an exit, a restart) is never refused: the oldest event makes
+/// room and is counted lost.
+#[derive(Debug, Default)]
+struct EventQueue {
+    q: VecDeque<Event>,
+    /// Events ever queued (for [`Decoder::poll`]'s early return).
+    pushed: u64,
+    lost: u64,
+}
+
+impl EventQueue {
+    /// An event caused by a message of the worker.
+    fn push_worker(&mut self, e: Event) -> Result<(), Violation> {
+        if self.q.len() >= MAX_EVENTS {
+            return Err(Violation::Flood("events"));
+        }
+        self.q.push_back(e);
+        self.pushed += 1;
+        Ok(())
+    }
+
+    /// An event of the decoder's own.
+    fn push(&mut self, e: Event) {
+        if self.q.len() >= MAX_EVENTS {
+            self.q.pop_front();
+            self.lost += 1;
+        }
+        self.q.push_back(e);
+        self.pushed += 1;
+    }
+}
 /// Control messages queued while the socket is full, at most; beyond, the worker is stalled.
 const MAX_PENDING: usize = 4096;
 
@@ -403,6 +454,13 @@ struct Running {
     wait_key: BTreeSet<StreamIndex>,
     sock_closed: bool,
     stderr_buf: Vec<u8>,
+    /// The token bucket of the messages nothing else pays for.
+    budget: MessageBudget,
+    stderr_budget: StderrBudget,
+    /// Which of the worker's lines reach the log.
+    log: LogLimiter,
+    /// The probe stages reported (test mode): each once.
+    probes: u8,
 }
 
 /// A decoder: a supervised sandboxed worker and the state to feed it.
@@ -416,8 +474,10 @@ pub struct Decoder {
     session: Option<Vec<StreamOpen>>,
     video_spec: Option<VideoSpec>,
     audio_spec: Option<AudioSpec>,
+    /// Frames validated and not yet taken: each holds a slot, so never more than the pools'
+    /// slots.
     out: VecDeque<Decoded>,
-    events: VecDeque<Event>,
+    events: EventQueue,
     releases: Arc<frames::ReleaseQueue>,
     epoll: OwnedFd,
     timer: OwnedFd,
@@ -484,7 +544,7 @@ impl Decoder {
             video_spec: None,
             audio_spec: None,
             out: VecDeque::new(),
-            events: VecDeque::new(),
+            events: EventQueue::default(),
             releases,
             epoll: ep,
             timer,
@@ -494,7 +554,7 @@ impl Decoder {
             msg: Vec::with_capacity(MAX_MESSAGE),
         };
         d.service();
-        if let Some(Event::Fatal { reason }) = d.events.back() {
+        if let Some(Event::Fatal { reason }) = d.events.q.back() {
             return Err(DecoderError::Config(reason.clone()));
         }
         Ok(d)
@@ -562,6 +622,8 @@ impl Decoder {
         self.session = Some(opens.clone());
         if let Some(run) = self.run.as_mut() {
             run.streams.replace(&opens);
+            let now = self.epoch.elapsed().as_millis() as Millis;
+            run.budget.set_streams(run.streams.len(), now);
             run.wait_key.clear();
             self.ctrl(&ToWorker::Streams(opens), None);
         }
@@ -656,14 +718,18 @@ impl Decoder {
 
     /// The next decoded frame, waiting until `deadline` (`None`: do not wait). Returns `None`
     /// at the deadline, or early when an event was queued ([`Decoder::events`]).
+    ///
+    /// A loop on this alone (`while let Some(f) = dec.poll(..)`) ends only when the worker
+    /// stops sending: use [`Decoder::frames`], which is bounded, for the loop of a thread
+    /// that has other things to do.
     pub fn poll(&mut self, deadline: Option<Instant>) -> Option<Decoded> {
-        let events_before = self.events.len();
+        let events_before = self.events.pushed;
         loop {
             self.service();
             if let Some(f) = self.out.pop_front() {
                 return Some(f);
             }
-            if self.events.len() > events_before {
+            if self.events.pushed != events_before {
                 return None;
             }
             let left = deadline?.saturating_duration_since(Instant::now());
@@ -683,15 +749,36 @@ impl Decoder {
         }
     }
 
+    /// The frames of one turn of the caller's loop: those ready now and those that arrive
+    /// until `deadline`, and at most [`Decoder::frame_budget`] of them. The iterator ends at
+    /// the deadline, at the budget, or when an event was queued, whichever comes first, so
+    /// the loop around it comes round to its other work (its input, its events, its stop
+    /// flag) however fast a worker sends. What it did not hand out waits for the next turn.
+    pub fn frames(&mut self, deadline: Instant) -> Frames<'_> {
+        Frames {
+            left: self.frame_budget(),
+            taken: false,
+            deadline,
+            dec: self,
+        }
+    }
+
+    /// Frames one [`Decoder::frames`] hands out at most: the slots of a video pool and of an
+    /// audio pool, what a worker with one stream of each can have ready at once.
+    pub fn frame_budget(&self) -> usize {
+        usize::from(self.cfg.video_slots) + usize::from(self.cfg.audio_slots)
+    }
+
     /// Events since the last call.
     pub fn events(&mut self) -> impl Iterator<Item = Event> + '_ {
-        self.events.drain(..)
+        self.events.q.drain(..)
     }
 
     /// The counters.
     pub fn stats(&self) -> Stats {
         Stats {
             supervisor: self.sup.counters(),
+            events_lost: self.events.lost,
             ..self.stats
         }
     }
@@ -782,7 +869,9 @@ impl Decoder {
             self.ctrl(&ToWorker::Release { pool, slots }, None);
         }
         self.read_messages(now);
-        self.drain_stderr();
+        if let Err(v) = self.drain_stderr(now) {
+            self.violation(v);
+        }
         if let Some(run) = self.run.as_mut() {
             flush(run);
             if run.ready {
@@ -802,7 +891,7 @@ impl Decoder {
         self.check_exit(now);
         match self.sup.poll(now) {
             Some(Action::Spawn) if !self.stopped => self.start(now),
-            Some(Action::Healthy) => self.events.push_back(Event::Healthy),
+            Some(Action::Healthy) => self.events.push(Event::Healthy),
             _ => {}
         }
         self.arm_timer(now);
@@ -850,6 +939,7 @@ impl Decoder {
                 {
                     // the session goes on: video resumes at a key frame
                     run.streams.replace(&opens);
+                    run.budget.set_streams(run.streams.len(), now);
                     run.wait_key = opens
                         .iter()
                         .filter(|o| o.info.codec.kind() == MediaKind::Video)
@@ -864,7 +954,7 @@ impl Decoder {
                 if matches!(e, StartError::Fatal(_)) {
                     self.sup.stop();
                     self.stopped = true;
-                    self.events.push_back(Event::Fatal {
+                    self.events.push(Event::Fatal {
                         reason: e.to_string(),
                     });
                 }
@@ -965,6 +1055,10 @@ impl Decoder {
             wait_key: BTreeSet::new(),
             sock_closed: false,
             stderr_buf: Vec::new(),
+            budget: MessageBudget::new(cfg.flood.clone(), now),
+            stderr_budget: StderrBudget::new(&cfg.flood, now),
+            log: LogLimiter::new(&cfg.flood, now),
+            probes: 0,
         };
         let configure = ToWorker::Configure(Configure {
             input_ring_len: cfg.input_ring_bytes,
@@ -1003,7 +1097,8 @@ impl Decoder {
     fn read_messages(&mut self, now: Millis) {
         for _ in 0..BATCH {
             let Some(run) = self.run.as_mut() else { return };
-            if run.sock_closed {
+            // (a worker being killed is not listened to any more)
+            if run.sock_closed || run.killed.is_some() {
                 return;
             }
             let r = tb_sandbox::ipc::recv(run.sock.as_fd(), &mut self.buf, true);
@@ -1032,7 +1127,7 @@ impl Decoder {
     fn violation(&mut self, v: Violation) {
         tracing::error!(decoder = %self.name, violation = %v, "worker protocol violation");
         self.stats.violations += 1;
-        self.events.push_back(Event::Violation {
+        self.events.push(Event::Violation {
             what: v.to_string(),
         });
         if let Some(run) = self.run.as_mut() {
@@ -1054,6 +1149,24 @@ impl Decoder {
             return Err(Violation::Unexpected("message before Ready"));
         }
         let limits = &self.cfg.limits;
+        // What nothing the caller sent pays for draws on the worker's token bucket; the rest
+        // is accounted where it is validated (`tb_decoder_proto::flood`).
+        let cost = match &msg {
+            FromWorker::Video(_) | FromWorker::Audio(_) => Some(Cost::Frame),
+            FromWorker::NeedPool { .. } => Some(Cost::PoolRequest),
+            FromWorker::RetirePool { .. } => Some(Cost::PoolRetire),
+            FromWorker::Error { .. } => Some(Cost::Note),
+            FromWorker::Hello { .. }
+            | FromWorker::Ready
+            | FromWorker::StreamStatus { .. }
+            | FromWorker::Consumed { .. }
+            | FromWorker::Pong { .. }
+            | FromWorker::Ended
+            | FromWorker::Probe { .. } => None,
+        };
+        if let Some(cost) = cost {
+            run.budget.charge(cost, now)?;
+        }
         match msg {
             FromWorker::Hello { .. } => {
                 if run.hello {
@@ -1076,7 +1189,7 @@ impl Decoder {
                     self.sup.stop();
                     self.stopped = true;
                     kill(run, KillReason::Startup);
-                    self.events.push_back(Event::Fatal { reason });
+                    self.events.push(Event::Fatal { reason });
                     return Ok(());
                 }
                 let weak = Layer::ALL.iter().any(|l| !conf.satisfied(*l));
@@ -1087,16 +1200,18 @@ impl Decoder {
                 }
                 run.wd.ready(now);
                 self.sup.ready(now);
-                self.events.push_back(Event::Started {
+                self.events.push(Event::Started {
                     generation: run.generation,
                     confinement: conf,
                 });
             }
             FromWorker::StreamStatus { stream, state } => {
-                run.streams.acknowledged();
+                // owed by an announcement, or a violation: at most one refusal per announced
+                // stream, so at most as many of these events
+                run.streams.status(stream, state)?;
                 if let StreamState::Refused(reason) = state {
                     self.events
-                        .push_back(Event::StreamRefused { stream, reason });
+                        .push_worker(Event::StreamRefused { stream, reason })?;
                 }
             }
             FromWorker::NeedPool {
@@ -1185,38 +1300,69 @@ impl Decoder {
             }
             FromWorker::Ended => {
                 run.wd.ended(now)?;
-                self.events.push_back(Event::Drained);
+                self.events.push_worker(Event::Drained)?;
             }
-            FromWorker::Error { code, text } => {
-                tracing::warn!(decoder = %self.name, code, text = %sanitize(&text), "worker");
-            }
+            FromWorker::Error { code, text } => match run.log.line(now) {
+                Some(suppressed) => {
+                    tracing::warn!(decoder = %self.name, code, text = %sanitize(&text), suppressed, "worker");
+                }
+                None => self.stats.log_lines_suppressed += 1,
+            },
             FromWorker::Probe { stage, results } => {
-                self.events.push_back(Event::Probe { stage, results });
+                // a test mode: each stage once, and only when the probe was asked for
+                let bit = match stage {
+                    ProbeStage::BeforeSeccomp => 1,
+                    ProbeStage::AfterSeccomp => 2,
+                };
+                if self.cfg.fault != Fault::Probe || run.probes & bit != 0 {
+                    return Err(Violation::Unexpected("Probe"));
+                }
+                run.probes |= bit;
+                self.events.push_worker(Event::Probe { stage, results })?;
             }
         }
         Ok(())
     }
 
-    fn drain_stderr(&mut self) {
-        let Some(run) = self.run.as_mut() else { return };
-        let Some(fd) = run.child.stderr() else { return };
+    /// Reads the worker's stderr (a bounded amount per call) and logs its lines, as many as
+    /// the rate limit lets through; the rest are counted. More bytes than the worker's
+    /// stderr budget is a violation.
+    fn drain_stderr(&mut self, now: Millis) -> Result<(), Violation> {
+        let Some(run) = self.run.as_mut() else {
+            return Ok(());
+        };
+        let Some(fd) = run.child.stderr() else {
+            return Ok(());
+        };
         let mut b = [0u8; 4096];
+        let mut read = 0usize;
         for _ in 0..4 {
             match rustix::io::read(fd, &mut b) {
                 Ok(0) | Err(_) => break,
-                Ok(n) => run
-                    .stderr_buf
-                    .extend_from_slice(b.get(..n).unwrap_or_default()),
+                Ok(n) => {
+                    read += n;
+                    run.stderr_buf
+                        .extend_from_slice(b.get(..n).unwrap_or_default());
+                }
             }
         }
+        let mut suppressed_now = 0u64;
+        let mut line = |text: &[u8], log: &mut LogLimiter| match log.line(now) {
+            Some(suppressed) => {
+                tracing::warn!(decoder = %self.name, generation = run.generation, suppressed, "worker stderr: {}", sanitize(text));
+            }
+            None => suppressed_now += 1,
+        };
         while let Some(i) = run.stderr_buf.iter().position(|c| *c == b'\n') {
-            let line: Vec<u8> = run.stderr_buf.drain(..=i).collect();
-            tracing::warn!(decoder = %self.name, generation = run.generation, "worker stderr: {}", sanitize(&line));
+            let text: Vec<u8> = run.stderr_buf.drain(..=i).collect();
+            line(&text, &mut run.log);
         }
         if run.stderr_buf.len() > 1024 {
-            tracing::warn!(decoder = %self.name, "worker stderr: {}", sanitize(&run.stderr_buf));
+            line(&run.stderr_buf, &mut run.log);
             run.stderr_buf.clear();
         }
+        self.stats.log_lines_suppressed += suppressed_now;
+        run.stderr_budget.charge(read, now)
     }
 
     fn check_exit(&mut self, now: Millis) {
@@ -1252,25 +1398,34 @@ impl Decoder {
         {
             let _ = epoll::delete(&self.epoll, fd);
         }
-        self.drain_stderr();
+        // its last words (it is dead: a flood of them is no violation any more)
+        let _ = self.drain_stderr(now);
+        if let Some(n) = self
+            .run
+            .as_mut()
+            .map(|r| r.log.take_suppressed())
+            .filter(|n| *n > 0)
+        {
+            tracing::warn!(decoder = %self.name, generation, suppressed = n, "worker log lines suppressed (rate limit)");
+        }
         self.run = None;
         match class {
             ExitClass::Clean => tracing::info!(decoder = %self.name, generation, "worker exited"),
             c => tracing::warn!(decoder = %self.name, generation, class = ?c, "worker ended"),
         }
-        self.events.push_back(Event::Exited { generation, class });
+        self.events.push(Event::Exited { generation, class });
         let o = self.sup.exited(now, class);
         self.outcome(now, o);
     }
 
     fn outcome(&mut self, now: Millis, o: Outcome) {
         match o {
-            Outcome::RestartAt(t) => self.events.push_back(Event::Restarting {
+            Outcome::RestartAt(t) => self.events.push(Event::Restarting {
                 after: Duration::from_millis(t.saturating_sub(now)),
             }),
             Outcome::CircuitOpen(t) => {
                 tracing::error!(decoder = %self.name, "circuit open: no decoding for {} ms", t.saturating_sub(now));
-                self.events.push_back(Event::CircuitOpen {
+                self.events.push(Event::CircuitOpen {
                     for_: Duration::from_millis(t.saturating_sub(now)),
                 });
             }
@@ -1283,6 +1438,31 @@ impl Drop for Decoder {
     fn drop(&mut self) {
         // the Child's own drop kills and reaps the worker
         self.run = None;
+    }
+}
+
+/// A bounded batch of frames ([`Decoder::frames`]).
+#[derive(Debug)]
+pub struct Frames<'a> {
+    dec: &'a mut Decoder,
+    deadline: Instant,
+    left: usize,
+    taken: bool,
+}
+
+impl Iterator for Frames<'_> {
+    type Item = Decoded;
+
+    fn next(&mut self) -> Option<Decoded> {
+        // The budget, and the deadline even while frames are ready (after the first, so that
+        // a caller whose own work takes longer than its deadline still gets one each turn).
+        if self.left == 0 || (self.taken && Instant::now() >= self.deadline) {
+            return None;
+        }
+        let f = self.dec.poll(Some(self.deadline))?;
+        self.left -= 1;
+        self.taken = true;
+        Some(f)
     }
 }
 
@@ -1326,4 +1506,40 @@ fn _assert_send() {
     fn is_send<T: Send>() {}
     is_send::<Decoder>();
     is_send::<Decoded>();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The queue of events never holds more than its bound: a worker's event beyond it is
+    /// the worker's violation, an event of the decoder's own displaces the oldest.
+    #[test]
+    fn the_event_queue_is_bounded() {
+        let mut q = EventQueue::default();
+        let refused = |i: u16| Event::StreamRefused {
+            stream: StreamIndex(i),
+            reason: Refusal::NoDecoder,
+        };
+        for i in 0..MAX_EVENTS as u16 {
+            q.push_worker(refused(i)).unwrap();
+        }
+        for _ in 0..10_000 {
+            assert_eq!(
+                q.push_worker(Event::Drained),
+                Err(Violation::Flood("events"))
+            );
+        }
+        assert_eq!((q.q.len(), q.lost), (MAX_EVENTS, 0));
+        // the decoder's own events always get in: the oldest go
+        for _ in 0..10_000 {
+            q.push(Event::Healthy);
+        }
+        assert_eq!((q.q.len(), q.lost), (MAX_EVENTS, 10_000));
+        assert_eq!(q.pushed, MAX_EVENTS as u64 + 10_000);
+        assert!(q.q.iter().all(|e| *e == Event::Healthy));
+        // taken by the caller: room again
+        q.q.clear();
+        q.push_worker(Event::Drained).unwrap();
+    }
 }

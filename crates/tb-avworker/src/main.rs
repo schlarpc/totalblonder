@@ -497,6 +497,58 @@ impl Worker {
                     std::hint::black_box(&keep);
                 }
             }
+            Fault::StatusFloodAfter(k) if n == k => {
+                let stream = self
+                    .streams
+                    .first()
+                    .map_or(StreamIndex(0), |s| s.info.index);
+                loop {
+                    self.send(&FromWorker::StreamStatus {
+                        stream,
+                        state: StreamState::Refused(Refusal::OpenFailed),
+                    });
+                }
+            }
+            Fault::FrameFloodAfter(k) if n == k => {
+                let (planes, need) = pack_planes(PixelFormat::Yuv420p, 64, 64, 64);
+                let slots = self.cfg.video_slots;
+                if self.streams.is_empty() || !self.ensure_pool(0, need, need, slots) {
+                    exit(EXIT_PROTOCOL);
+                }
+                let stream = self.streams[0].info.index;
+                loop {
+                    let Some(slot) = self.acquire(0) else {
+                        continue;
+                    };
+                    let Some(pool) = self.streams[0].pool.as_mut() else {
+                        exit(EXIT_PROTOCOL)
+                    };
+                    if let Some(f) = pool.free.get_mut(usize::from(slot)) {
+                        *f = false;
+                    }
+                    let pool = pool.id;
+                    self.send(&FromWorker::Video(VideoOut {
+                        pool,
+                        slot,
+                        desc: VideoFrameDesc {
+                            stream,
+                            pts: None,
+                            width: 64,
+                            height: 64,
+                            format: PixelFormat::Yuv420p,
+                            planes: planes.clone(),
+                            interlaced: false,
+                            top_field_first: false,
+                            matrix: Matrix::Unspecified,
+                            range: Range::Unspecified,
+                            sample_aspect: None,
+                            cc_data: vec![],
+                            corrupt: false,
+                            active: None,
+                        },
+                    }));
+                }
+            }
             Fault::BadDescriptorAfter(k) if n == k => {
                 let pool = self
                     .streams

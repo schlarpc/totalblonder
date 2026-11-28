@@ -14,13 +14,15 @@
 //! anything the parent sent is a [`Violation`]. The only way to obtain a [`ValidSlot`] is that
 //! validation, and the only way to give a slot back is to consume the `ValidSlot`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use tb_media::{
     AudioFrameDesc, MediaKind, PixelFormat, Plane, Rational, StreamIndex, VideoFrameDesc,
 };
 
-use crate::wire::{AudioOut, OutputSpec, PoolGrant, RESAMPLED_RATE, StreamOpen, VideoOut};
+use crate::wire::{
+    AudioOut, OutputSpec, PoolGrant, RESAMPLED_RATE, StreamOpen, StreamState, VideoOut,
+};
 
 /// What the parent accepts from a worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,6 +186,13 @@ pub enum Violation {
     /// A pong for a ping never sent.
     #[error("pong {0} for no ping")]
     Pong(u64),
+    /// A status for a stream that is owed none: not announced, or already answered (a stream
+    /// gets one answer per announcement, and one refusal after an acceptance).
+    #[error("stream {0}: a status that no announcement asked for")]
+    Status(u16),
+    /// More of something than the worker's budget allows ([`crate::flood`]).
+    #[error("flood: more {0} than the limits allow")]
+    Flood(&'static str),
 }
 
 /// Why a pool request is refused (not a violation: the stream's frames are dropped).
@@ -229,6 +238,28 @@ pub fn audio_bytes(channels: u8, samples: u32) -> u64 {
     u64::from(channels) * u64::from(samples) * 4
 }
 
+/// What the worker has said about an announced stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    /// Nothing yet: an acceptance or a refusal may come.
+    None,
+    /// Accepted: one refusal may still come (a decoder that fails at its first packet).
+    Accepted,
+    /// Refused: nothing more may come.
+    Refused,
+}
+
+impl Answer {
+    /// How many more statuses the stream is owed.
+    fn owed(self) -> u32 {
+        match self {
+            Self::None => 2,
+            Self::Accepted => 1,
+            Self::Refused => 0,
+        }
+    }
+}
+
 /// One stream the parent announced, and the range of timestamps it has sent on it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Announced {
@@ -238,18 +269,31 @@ struct Announced {
     output: OutputSpec,
     lo: Option<i64>,
     hi: Option<i64>,
+    answer: Answer,
 }
 
-/// The streams the parent has announced (the current set, and the previous one until the
-/// worker shows it has taken the new one: frames of the old session may still be in flight).
+/// Announced sets kept at most: the current one and those before it that the worker has not
+/// yet moved past. A worker eight announcements behind loses the oldest.
+const MAX_SETS: usize = 8;
+
+/// The streams the parent has announced: the current set, and the sets before it until the
+/// worker shows it has taken a later one (frames of an old session may still be in flight).
+///
+/// It is also the account of the `StreamStatus` messages the worker is owed: each announced
+/// stream is answered once (accepted or refused), and an accepted one may be refused once
+/// more. Nothing else is a valid status, so a worker cannot send more of them than the
+/// parent announced streams ([`Streams::status`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Streams {
-    current: Vec<Announced>,
-    previous: Vec<Announced>,
+    /// Oldest first; the last is the current set.
+    sets: VecDeque<Vec<Announced>>,
+    /// Statuses still owed for sets dropped unanswered (beyond [`MAX_SETS`]).
+    spare: u32,
 }
 
 impl Streams {
-    /// Announces a new set; the old one stays valid until [`Streams::acknowledged`].
+    /// Announces a new set; the older ones stay valid until the worker answers for a later
+    /// one ([`Streams::status`]).
     pub fn replace(&mut self, opens: &[StreamOpen]) {
         let new = opens
             .iter()
@@ -260,27 +304,82 @@ impl Streams {
                 output: o.output,
                 lo: None,
                 hi: None,
+                answer: Answer::None,
             })
             .collect();
-        self.previous = std::mem::replace(&mut self.current, new);
+        self.sets.push_back(new);
+        while self.sets.len() > MAX_SETS {
+            if let Some(old) = self.sets.pop_front() {
+                let owed: u32 = old.iter().map(|a| a.answer.owed()).sum();
+                self.spare = self.spare.saturating_add(owed);
+            }
+        }
     }
 
-    /// The worker has answered for the new set: frames of the old one are no longer valid.
-    pub fn acknowledged(&mut self) {
-        self.previous.clear();
+    /// The worker's status for a stream. It must be owed: the stream is in an announced set
+    /// and has not had this answer (an acceptance needs a stream with no answer yet; a
+    /// refusal one that is not refused yet). It is booked on the oldest set that owes it; the
+    /// sets before that one are forgotten (the worker has moved past them: their frames are
+    /// no longer valid, and what they were still owed is forfeited).
+    ///
+    /// A worker answers the sets in order, so its status is never older than the set it is
+    /// booked on, and the booking never uses up an answer a later status of an honest worker
+    /// needs. A status no set owes is a [`Violation::Status`]: over a worker's life there are
+    /// at most two statuses per announced stream, one of them a refusal.
+    pub fn status(&mut self, stream: StreamIndex, state: StreamState) -> Result<(), Violation> {
+        let refused = matches!(state, StreamState::Refused(_));
+        let takes = |a: &Announced| {
+            a.index == stream
+                && match a.answer {
+                    Answer::None => true,
+                    Answer::Accepted => refused,
+                    Answer::Refused => false,
+                }
+        };
+        let Some(i) = self.sets.iter().position(|set| set.iter().any(takes)) else {
+            if self.spare == 0 {
+                return Err(Violation::Status(stream.0));
+            }
+            self.spare -= 1;
+            return Ok(());
+        };
+        if let Some(a) = self
+            .sets
+            .get_mut(i)
+            .and_then(|set| set.iter_mut().find(|a| takes(a)))
+        {
+            a.answer = if refused {
+                Answer::Refused
+            } else {
+                Answer::Accepted
+            };
+        }
+        self.sets.drain(..i);
+        Ok(())
+    }
+
+    /// Streams of the current set.
+    pub fn len(&self) -> usize {
+        self.sets.back().map_or(0, Vec::len)
+    }
+
+    /// Whether the current set has no stream.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     /// Forgets everything (a new worker).
     pub fn clear(&mut self) {
-        self.current.clear();
-        self.previous.clear();
+        self.sets.clear();
+        self.spare = 0;
     }
 
-    /// The kind of an announced stream (of the current set, else of the previous one).
+    /// The kind of an announced stream (of the current set, else of an older one).
     pub fn kind(&self, stream: StreamIndex) -> Option<MediaKind> {
-        self.current
+        self.sets
             .iter()
-            .chain(&self.previous)
+            .rev()
+            .flatten()
             .find(|a| a.index == stream)
             .map(|a| a.kind)
     }
@@ -288,7 +387,11 @@ impl Streams {
     /// Records the timestamps of a packet about to be sent; false if the stream is not in the
     /// current set.
     pub fn note_packet(&mut self, stream: StreamIndex, pts: Option<i64>, dts: Option<i64>) -> bool {
-        let Some(a) = self.current.iter_mut().find(|a| a.index == stream) else {
+        let Some(a) = self
+            .sets
+            .back_mut()
+            .and_then(|set| set.iter_mut().find(|a| a.index == stream))
+        else {
             return false;
         };
         for t in [pts, dts].into_iter().flatten() {
@@ -298,12 +401,13 @@ impl Streams {
         true
     }
 
-    /// Every announced entry of `stream` with `kind`: of the current set, then of the previous
-    /// one (until the worker shows it has taken the new set, a frame may belong to either).
+    /// Every announced entry of `stream` with `kind`: of the current set, then of the older
+    /// ones (until the worker shows it has taken a later set, a frame may belong to any).
     fn entries(&self, stream: StreamIndex, kind: MediaKind) -> impl Iterator<Item = &Announced> {
-        self.current
+        self.sets
             .iter()
-            .chain(&self.previous)
+            .rev()
+            .flatten()
             .filter(move |a| a.index == stream && a.kind == kind)
     }
 
@@ -746,6 +850,9 @@ mod tests {
     use super::*;
     use tb_media::{AudioHint, CodecId, Matrix, Range, StreamInfo, VideoHint};
 
+    const ACCEPTED: StreamState = StreamState::Accepted;
+    const REFUSED: StreamState = StreamState::Refused(crate::wire::Refusal::NoDecoder);
+
     fn open(i: u16, codec: CodecId) -> StreamOpen {
         StreamOpen {
             info: info(i, codec),
@@ -770,6 +877,9 @@ mod tests {
         streams.replace(&[open(0, CodecId::H264), open(1, CodecId::Aac)]);
         streams.note_packet(StreamIndex(0), Some(90_000), Some(87_000));
         streams.note_packet(StreamIndex(1), Some(90_000), None);
+        // the worker answers for the set, as it does on every announcement
+        streams.status(StreamIndex(0), ACCEPTED).unwrap();
+        streams.status(StreamIndex(1), ACCEPTED).unwrap();
         let limits = Limits::default();
         let mut t = PoolTable::default();
         let (_, size) = pack_planes(PixelFormat::Yuv420p, 1920, 1080, 64);
@@ -993,8 +1103,97 @@ mod tests {
         s.replace(&[open(5, CodecId::Hevc)]);
         let ok = t.accept_video(&picture(v.pool, 0), &s, &l).unwrap();
         let _ = t.release(ok);
-        s.acknowledged();
+        s.status(StreamIndex(5), ACCEPTED).unwrap();
         assert!(t.accept_video(&picture(v.pool, 0), &s, &l).is_err());
+    }
+
+    /// The worker is owed one answer per announced stream and one refusal after an
+    /// acceptance; any other status is a violation, so the statuses of a worker's life are
+    /// bounded by what the parent announced.
+    #[test]
+    fn statuses_are_owed_by_announcements() {
+        let mut s = Streams::default();
+        // nothing announced: nothing owed
+        assert_eq!(s.status(StreamIndex(0), REFUSED), Err(Violation::Status(0)));
+        s.replace(&[open(0, CodecId::H264), open(1, CodecId::MpegAudio)]);
+        assert_eq!(s.len(), 2);
+        assert_eq!(
+            s.status(StreamIndex(7), ACCEPTED),
+            Err(Violation::Status(7))
+        );
+        s.status(StreamIndex(0), ACCEPTED).unwrap();
+        s.status(StreamIndex(1), ACCEPTED).unwrap();
+        // accepted twice: not owed
+        assert_eq!(
+            s.status(StreamIndex(0), ACCEPTED),
+            Err(Violation::Status(0))
+        );
+        // a decoder that fails at its first packet: one refusal after the acceptance
+        s.status(StreamIndex(1), REFUSED).unwrap();
+        assert_eq!(s.status(StreamIndex(1), REFUSED), Err(Violation::Status(1)));
+        assert_eq!(
+            s.status(StreamIndex(1), ACCEPTED),
+            Err(Violation::Status(1))
+        );
+        // a flood of refusals for the stream still accepted: one, then violations
+        s.status(StreamIndex(0), REFUSED).unwrap();
+        for _ in 0..3 {
+            assert_eq!(s.status(StreamIndex(0), REFUSED), Err(Violation::Status(0)));
+        }
+        // a new announcement owes its own answers
+        s.replace(&[open(0, CodecId::H264)]);
+        s.status(StreamIndex(0), REFUSED).unwrap();
+        assert_eq!(s.status(StreamIndex(0), REFUSED), Err(Violation::Status(0)));
+    }
+
+    /// Two announcements in flight: the worker answers the first, refuses a stream of it late,
+    /// then answers the second. Every status of this honest order is owed, the first set
+    /// stays valid until the second is answered, and no status is left over afterwards.
+    #[test]
+    fn statuses_of_sets_in_flight_are_booked_in_order() {
+        let (mut t, mut s, l, v, _) = setup();
+        let both = [open(0, CodecId::H264), open(1, CodecId::MpegAudio)];
+        s.replace(&both);
+        s.note_packet(StreamIndex(0), Some(90_000), None);
+        s.replace(&both);
+        s.note_packet(StreamIndex(0), Some(90_000), None);
+        // answers for the first of the two
+        s.status(StreamIndex(0), ACCEPTED).unwrap();
+        s.status(StreamIndex(1), ACCEPTED).unwrap();
+        // a late refusal of its audio stream, and a frame of it still in flight
+        s.status(StreamIndex(1), REFUSED).unwrap();
+        let ok = t.accept_video(&picture(v.pool, 0), &s, &l).unwrap();
+        let _ = t.release(ok);
+        // answers for the second: the audio is refused at once this time
+        s.status(StreamIndex(0), ACCEPTED).unwrap();
+        s.status(StreamIndex(1), REFUSED).unwrap();
+        // all that is still owed is one refusal of the video stream
+        assert_eq!(s.status(StreamIndex(1), REFUSED), Err(Violation::Status(1)));
+        assert_eq!(
+            s.status(StreamIndex(0), ACCEPTED),
+            Err(Violation::Status(0))
+        );
+        s.status(StreamIndex(0), REFUSED).unwrap();
+        assert_eq!(s.status(StreamIndex(0), REFUSED), Err(Violation::Status(0)));
+    }
+
+    /// More announcements than are kept while the worker answers none: the oldest sets are
+    /// dropped, and what they were owed can still be answered, no more.
+    #[test]
+    fn statuses_of_dropped_sets_stay_owed_and_bounded() {
+        let mut s = Streams::default();
+        let n = MAX_SETS + 3;
+        for _ in 0..n {
+            s.replace(&[open(0, CodecId::H264)]);
+        }
+        // every set is owed two statuses: an acceptance and a refusal
+        let mut taken = 0;
+        while s.status(StreamIndex(0), REFUSED).is_ok() {
+            taken += 1;
+            assert!(taken <= 2 * n, "unbounded");
+        }
+        // (a refusal uses up a whole set that is kept; a dropped one keeps both its statuses)
+        assert_eq!(taken, MAX_SETS + 2 * 3);
     }
 
     /// An input that starts over with the same stream index and timestamps from the start (a
@@ -1026,7 +1225,7 @@ mod tests {
             Err(Violation::Timestamp { .. })
         ));
         // once the worker has the new set, the old range is gone
-        s.acknowledged();
+        s.status(StreamIndex(0), ACCEPTED).unwrap();
         assert!(matches!(
             t.accept_video(&late(3), &s, &l),
             Err(Violation::Timestamp { .. })
@@ -1148,6 +1347,7 @@ mod tests {
         };
         let mut s = Streams::default();
         announce(&mut s, spec(1920, 1080));
+        s.status(StreamIndex(0), ACCEPTED).unwrap();
         s.note_packet(StreamIndex(0), Some(0), None);
         let l = Limits::default();
         let mut t = PoolTable::default();
@@ -1168,7 +1368,7 @@ mod tests {
             Err(Violation::Spec(0))
         );
         // once the worker has the new set, only the new spec is valid
-        s.acknowledged();
+        s.status(StreamIndex(0), ACCEPTED).unwrap();
         assert_eq!(
             t.accept_video(&converted(v.pool, 2, 1920, 1080), &s, &l),
             Err(Violation::Spec(0))

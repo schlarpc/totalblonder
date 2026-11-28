@@ -108,6 +108,11 @@ pub enum Fault {
     AllocAfter(u32),
     /// At this packet, spin on the CPU without reading.
     SpinAfter(u32),
+    /// At this packet, start sending well-formed frames without a timestamp, as fast as
+    /// slots come back, for ever (frames a consumer drops at once).
+    FrameFloodAfter(u32),
+    /// At this packet, start sending `StreamStatus` refusals of the first stream, for ever.
+    StatusFloodAfter(u32),
     /// Before and after the system-call filter, try what the sandbox must deny and report
     /// each outcome in a `Probe` message; with [`SeccompMode::Kill`], also try `socket(2)`
     /// once more after reporting (and die of it).
@@ -834,6 +839,8 @@ fn fault_code(f: Fault) -> (u8, u32) {
         Fault::AllocAfter(n) => (4, n),
         Fault::SpinAfter(n) => (5, n),
         Fault::Probe => (6, 0),
+        Fault::FrameFloodAfter(n) => (7, n),
+        Fault::StatusFloodAfter(n) => (8, n),
     }
 }
 
@@ -846,6 +853,8 @@ fn fault_from(k: u8, n: u32) -> Result<Fault, WireError> {
         4 => Fault::AllocAfter(n),
         5 => Fault::SpinAfter(n),
         6 => Fault::Probe,
+        7 => Fault::FrameFloodAfter(n),
+        8 => Fault::StatusFloodAfter(n),
         _ => return Err(bad("fault", k)),
     })
 }

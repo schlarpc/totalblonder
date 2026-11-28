@@ -28,6 +28,12 @@ pub enum RingError {
         /// Written so far.
         write: u64,
     },
+    /// More `Consumed` messages than packets sent: a worker answers each packet once.
+    #[error("consumed position {upto} with no packet outstanding")]
+    NoPacket {
+        /// Claimed.
+        upto: u64,
+    },
     /// A packet reference does not lie inside the ring.
     #[error("packet at {pos} of {len} bytes does not lie in a ring of {cap}")]
     Span {
@@ -76,6 +82,8 @@ pub struct InputRing {
     cap: u64,
     write: u64,
     release: u64,
+    /// Packets reserved and not yet answered by a `Consumed`: the credit for those messages.
+    outstanding: u64,
 }
 
 impl InputRing {
@@ -88,6 +96,7 @@ impl InputRing {
             cap,
             write: 0,
             release: 0,
+            outstanding: 0,
         })
     }
 
@@ -131,6 +140,7 @@ impl InputRing {
         }
         let prev = self.write;
         self.write = end;
+        self.outstanding += 1;
         Some(Span {
             pos,
             offset: (pos % self.cap) as usize,
@@ -146,6 +156,7 @@ impl InputRing {
             return false;
         }
         self.write = span.prev;
+        self.outstanding = self.outstanding.saturating_sub(1);
         true
     }
 
@@ -154,6 +165,10 @@ impl InputRing {
     /// `Consumed` of an honest worker returns space. One that returns none (or goes backwards,
     /// or beyond what was written) is an error, and so there is no way to obtain an
     /// [`Advanced`] without an advance.
+    ///
+    /// Each `Consumed` also uses up one packet: the parent takes at most as many of these
+    /// messages as it sent packets, however the worker cuts the bytes up
+    /// ([`RingError::NoPacket`] beyond).
     pub fn consumed(&mut self, upto: u64) -> Result<Advanced, RingError> {
         if upto <= self.release || upto > self.write {
             return Err(RingError::Consumed {
@@ -162,15 +177,30 @@ impl InputRing {
                 write: self.write,
             });
         }
+        if self.outstanding == 0 {
+            return Err(RingError::NoPacket { upto });
+        }
+        // everything returned: no packet is left to answer for
+        self.outstanding = if upto == self.write {
+            0
+        } else {
+            self.outstanding - 1
+        };
         let bytes = upto - self.release;
         self.release = upto;
         Ok(Advanced { bytes })
+    }
+
+    /// Packets sent and not yet answered by a `Consumed`.
+    pub fn outstanding(&self) -> u64 {
+        self.outstanding
     }
 
     /// Forgets everything in flight (a new worker starts with an empty ring).
     pub fn reset(&mut self) {
         self.write = 0;
         self.release = 0;
+        self.outstanding = 0;
     }
 }
 
@@ -249,10 +279,11 @@ mod tests {
     fn consumed_is_checked() {
         let mut r = InputRing::new(100).unwrap();
         let _ = r.reserve(10).unwrap();
-        assert!(r.consumed(11).is_err());
+        let _ = r.reserve(10).unwrap();
+        assert!(r.consumed(21).is_err());
         assert_eq!(r.consumed(5).unwrap().bytes(), 5);
         assert!(r.consumed(4).is_err());
-        assert_eq!(r.consumed(10).unwrap().bytes(), 5);
+        assert_eq!(r.consumed(20).unwrap().bytes(), 15);
     }
 
     /// A `Consumed` that returns no space is not an advance: there is no proof of progress to
@@ -276,6 +307,35 @@ mod tests {
             );
         }
         assert_eq!(r.pending(), 0);
+    }
+
+    /// A worker cannot turn one packet into many messages by returning its bytes one at a
+    /// time: each `Consumed` uses up a packet, and there are no more of them than packets.
+    #[test]
+    fn no_more_consumed_than_packets() {
+        let mut r = InputRing::new(1000).unwrap();
+        let _ = r.reserve(100).unwrap();
+        let _ = r.reserve(100).unwrap();
+        let last = r.reserve(100).unwrap();
+        assert_eq!(r.outstanding(), 3);
+        // a packet whose message could not be sent is not owed an answer
+        assert!(r.unreserve(last));
+        assert_eq!(r.outstanding(), 2);
+        let _ = r.consumed(1).unwrap();
+        let _ = r.consumed(2).unwrap();
+        assert_eq!(r.consumed(3), Err(RingError::NoPacket { upto: 3 }));
+        assert_eq!(r.pending(), 198);
+        // an honest worker: one message per packet, at its end; skipping ahead is fine
+        let mut r = InputRing::new(1000).unwrap();
+        for _ in 0..4 {
+            let _ = r.reserve(100).unwrap();
+        }
+        let _ = r.consumed(100).unwrap();
+        let _ = r.consumed(400).unwrap();
+        assert_eq!((r.outstanding(), r.pending()), (0, 0));
+        assert!(r.consumed(400).is_err());
+        let _ = r.reserve(50).unwrap();
+        assert_eq!(r.consumed(450).unwrap().bytes(), 50);
     }
 
     #[test]

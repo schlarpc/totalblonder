@@ -426,9 +426,11 @@ pub fn run_decoder(
                 announce(&mut dec, list, spec, &mut routes, &mut opened);
             }
         }
-        // What the worker made.
+        // What the worker made: a bounded batch (until the deadline, and no more frames than
+        // the decoder's budget), so that this loop comes round to the input queue, the
+        // events and the stop flag whatever the worker sends.
         let deadline = Instant::now() + Duration::from_millis(5);
-        while let Some(d) = dec.poll(Some(deadline)) {
+        for d in dec.frames(deadline) {
             let now = clock.now();
             let arrival = Ticks27((now + delay) as i64);
             let Some(&(tb, _)) = bases.get(&d.stream()) else {

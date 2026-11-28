@@ -251,3 +251,91 @@ fn the_production_configuration_is_strict_or_refuses_to_start() {
         }
     }
 }
+
+/// The decoder thread's loop as the server runs it (`live.rs`): its input, a bounded batch
+/// of frames, its events. Returns the events once `pred` holds, and the largest batch seen.
+fn serve_until(
+    d: &mut Decoder,
+    timeout: Duration,
+    pred: impl Fn(&Event) -> bool,
+) -> (Vec<Event>, usize, u32) {
+    let end = Instant::now() + timeout;
+    let _ = d.try_send(InputEvent::Streams(vec![video_stream(0, CodecId::H264)]));
+    let (mut evs, mut largest, mut turns) = (Vec::new(), 0usize, 0u32);
+    let mut i = 0i64;
+    loop {
+        turns += 1;
+        let _ = d.try_send(packet(
+            0,
+            i * 3000,
+            3000,
+            i % 10 == 0,
+            vec![0, 0, 0, 1, 9, 0xf0, 1, 2, 3],
+        ));
+        i += 1;
+        let deadline = Instant::now() + Duration::from_millis(5);
+        // frames without a timestamp are dropped at once, as the server does
+        let batch = d.frames(deadline).count();
+        largest = largest.max(batch);
+        let new: Vec<Event> = d.events().collect();
+        let hit = new.iter().any(&pred);
+        evs.extend(new);
+        if hit {
+            return (evs, largest, turns);
+        }
+        assert!(Instant::now() < end, "event not seen: {}", brief(&evs));
+    }
+}
+
+/// A worker that sends frames the server drops at once, as fast as their slots come back,
+/// used to keep the decoder thread in its frame loop for ever. Now each turn of the loop
+/// hands out a bounded batch and comes round, and the flood empties the worker's message
+/// budget: a violation, and the worker is killed.
+#[test]
+fn a_flood_of_frames_neither_holds_the_loop_nor_lasts() {
+    let mut d = spawn(faulty(Fault::FrameFloodAfter(3)));
+    let budget = d.frame_budget();
+    let t0 = Instant::now();
+    let (evs, largest, turns) = serve_until(&mut d, Duration::from_secs(20), |e| {
+        matches!(e, Event::Exited { .. })
+    });
+    eprintln!(
+        "{}; largest batch {largest} of {budget}; {turns} turns in {:?}; {} frames",
+        brief(&evs),
+        t0.elapsed(),
+        d.stats().video_frames
+    );
+    assert!(largest <= budget);
+    // the loop came round many times while the flood ran
+    assert!(turns > 10, "{turns}");
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, Event::Violation { what } if what.contains("flood")))
+    );
+    assert_eq!(exited(&evs)[0], ExitClass::Killed(KillReason::Violation));
+    // what the worker got through is its burst and what the bucket refilled meanwhile
+    let frames = d.stats().video_frames;
+    assert!((1000..20_000).contains(&frames), "{frames}");
+}
+
+/// A worker that repeats a stream's refusal for ever queued an event for each. Now a stream
+/// is owed one refusal: the second is a violation, and one event is all the caller gets.
+#[test]
+fn a_flood_of_stream_statuses_is_a_violation() {
+    let mut d = spawn(faulty(Fault::StatusFloodAfter(3)));
+    let (evs, _, _) = serve_until(&mut d, Duration::from_secs(20), |e| {
+        matches!(e, Event::Exited { .. })
+    });
+    eprintln!("{}", brief(&evs));
+    let refusals = evs
+        .iter()
+        .filter(|e| matches!(e, Event::StreamRefused { .. }))
+        .count();
+    assert_eq!(refusals, 1);
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, Event::Violation { what } if what.contains("status")))
+    );
+    assert_eq!(exited(&evs)[0], ExitClass::Killed(KillReason::Violation));
+    assert_eq!(d.stats().events_lost, 0);
+}
