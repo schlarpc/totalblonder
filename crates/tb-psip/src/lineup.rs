@@ -9,7 +9,7 @@
 //! - at most three audio streams per program (the modulator's MPTS limit, manual §4.2) and at
 //!   most one stream labeled primary; audio streams that share language and bsmod carry a
 //!   component name (A/65 §6.9.7, p.74);
-//! - every PMT at most two transport packets ([`PMT_MAX`]) with the longest rating its program can
+//! - every PMT one section of at most 1,024 bytes ([`PMT_MAX`]) with the longest rating its program can
 //!   have: the longest US rating always, and the rating systems of our own through
 //!   [`Carrier::check_ratings`].
 
@@ -240,16 +240,16 @@ pub struct Program {
     pub channel: Channel,
 }
 
-/// The longest PMT section: what two transport packets carry (183 bytes after the
-/// `pointer_field` in the first, 184 in the second). A PMT may span packets up to 1,024 bytes
-/// (Rec. §2.4.4), but the modulator reads every PMT, and what it does with one is known only as
-/// far as it was tried: a PMT of 226 bytes in two packets was read whole (2026-11-28, Stream
-/// Info listed its video and three audio streams; `docs/EQAM-420B.md`). Three packets were not
-/// tried, so a lineup guarantees that no PMT needs a third.
-pub const PMT_MAX: usize = 183 + 184;
+/// The longest PMT section: 1,024 bytes (Rec. §2.4.4.9, `section_length` at most 1,021),
+/// over as many transport packets as it takes. The modulator reads every PMT, and was seen to
+/// read whole ones of two, three and five packets (226, 522 and 903 bytes; 2026-11-28,
+/// `docs/EQAM-420B.md`). A lineup guarantees that no PMT is longer whatever its events are
+/// rated, so that the limit is met when the configuration is read and not when a rating
+/// arrives.
+pub const PMT_MAX: usize = 1024;
 
 /// A carrier's transport stream: its id and programs. Valid by construction: the rules of
-/// [`Carrier::new`] hold, and every PMT is at most two transport packets whatever US rating the current
+/// [`Carrier::new`] hold, and every PMT fits its section whatever US rating the current
 /// event has.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Carrier {
@@ -327,7 +327,7 @@ impl Carrier {
         Ok(c)
     }
 
-    /// Whether the PMT of every program is at most two transport packets when it carries `rating`.
+    /// Whether the PMT of every program fits its section when it carries `rating`.
     fn check_pmts(&self, rating: &Advisory) -> Result<(), Error> {
         for p in &self.programs {
             let rated = Program {
@@ -339,8 +339,8 @@ impl Carrier {
                 .map_err(|e| Error::Lineup(format!("program {n}: its PMT with a rating: {e}")))?;
             if pmt.len() > PMT_MAX {
                 return Err(Error::Lineup(format!(
-                    "program {n}: its PMT with the longest rating is {} bytes, and two transport \
-                     packets carry {PMT_MAX}: fewer audio streams or captions, shorter audio \
+                    "program {n}: its PMT with the longest rating is {} bytes, and a PMT section \
+                     holds {PMT_MAX}: fewer audio streams or captions, shorter audio \
                      names, or fewer rating systems",
                     pmt.len()
                 )));
@@ -349,7 +349,7 @@ impl Carrier {
         Ok(())
     }
 
-    /// Whether every PMT stays within two transport packets when events are rated in `systems`, the
+    /// Whether every PMT still fits its section when events are rated in `systems`, the
     /// rating systems of our own, as well as with a US rating: tried with the longest advisory
     /// they allow ([`Advisory::longest`]). The configuration calls this once; a schedule rated
     /// in the same systems then cannot make a longer PMT.

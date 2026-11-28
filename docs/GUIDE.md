@@ -375,9 +375,10 @@ The PMT and the guide carry each event's rating, so a TV's parental controls wor
 are limited to the combinations CTA-766 permits. `[[rating_system]]` adds a system of your own
 (sent as a Rating Region Table). See the comments in the example configuration.
 
-A program's PMT must fit two transport packets (367 bytes) with the longest rating an event
-can have: the modulator was seen to read a two-packet PMT whole, and a longer one was not tried. The server checks this when it reads the configuration, and refuses a lineup that
-does not fit. The longest US rating takes 16 bytes. Each rating system of your own takes up to
+A program's PMT must fit one section (1,024 bytes, over several transport packets) with the
+longest rating an event can have. The server checks this when it reads the configuration, and
+refuses a lineup that does not fit; only a lineup with long track names and rating systems of
+your own comes near it. The longest US rating takes 16 bytes. Each rating system of your own takes up to
 75 bytes plus 2 for each dimension. An audio track takes 29 bytes, and 10 more plus its name
 if it has one; captions take 9 bytes for the first service. If the server refuses a lineup,
 use fewer audio tracks, shorter track names or fewer rating systems.

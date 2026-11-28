@@ -36,14 +36,21 @@ corrects PCR but does no rate control: a carrier sent too fast breaks up on the 
 
 totalblonder uses MPTS mode: it sends each carrier's whole transport stream, tables included.
 
-A PMT may take two transport packets. The box reads every PMT (Stream Info lists what it
+A PMT may take several transport packets. The box reads every PMT (Stream Info lists what it
 found), and the manual asks for a PMT of one packet only under Pro:Idiom, which this box does
 not use. Tried on 2026-11-28: carrier 9 with one program of a video and three named audio
-streams, its PMT 226 bytes in two packets, for several minutes beside an unchanged carrier 1.
-Stream Info listed `48 PMT 1 / 49 MPEG-2 Video / 52, 53, 54 AC3 Audio`; TS sync errors and
-buffer overflows stayed 0 and no alarm was raised. A TV on the RF output offered the three
-audio tracks of channel 51.1 (English, Spanish, French, each Dolby). A PMT of three packets was not tried, so
-the server refuses a lineup that could need one (`tb_psip::lineup::PMT_MAX`).
+streams, beside an unchanged carrier 1, with its PMT at 226 bytes in two packets, 522 bytes in
+three and 903 bytes in five (the longest track names the server accepts, and captions). Each
+time Stream Info listed `48 PMT 1 / 49 MPEG-2 Video / 52, 53, 54 AC3 Audio`; TS sync errors
+and buffer overflows stayed 0 and no alarm was raised. With the two-packet PMT a TV on the RF
+output offered the three audio tracks of channel 51.1 (English, Spanish, French, each Dolby).
+The server holds a PMT to the standard's 1,024-byte section (`tb_psip::lineup::PMT_MAX`); the
+121 bytes between the longest PMT tried and that were not tried.
+
+The box admits four Guest logins at a time ("Maximum number of guest users (4) reached") and
+a login is never given back before its 15 minutes of idle time: each start of the server is
+one, so is each read with the helper scripts. Five in 15 minutes leave the supervisor without
+a session until the oldest idles out.
 
 ## Defects that matter
 
@@ -79,5 +86,4 @@ Three defects in the firmware's configuration handling are confirmed in disassem
   (`notes/device.md` §11.3).
 - The EAS trigger packet format on UDP port 5050.
 - How much input jitter the box tolerates.
-- Whether the box reads a PMT of three or more transport packets (two are read: "Input
-  contract").
+- Whether the box reads a PMT longer than 903 bytes (up to that it does: "Input contract").

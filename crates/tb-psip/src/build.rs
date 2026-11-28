@@ -203,7 +203,7 @@ pub fn build_with_ratings(
             extension: Some(p.number.get()),
         };
         // The rating is the one part of a PMT that comes from the schedule. The lineup holds
-        // every PMT to two packets for the ratings it was checked with (`Carrier::new`,
+        // every PMT to its section for the ratings it was checked with (`Carrier::new`,
         // `Carrier::check_ratings`); a rating outside those is left out here.
         let fits = |p: &Program| {
             tables::pmt(p, Version::new(0)).is_ok_and(|s| s.len() <= crate::lineup::PMT_MAX)
@@ -559,7 +559,7 @@ mod tests {
         }
     }
 
-    /// A rating the PMT cannot carry (nine regions), or cannot carry in two packets (seven
+    /// A rating the PMT cannot carry (nine regions), or cannot carry in its section (seven
     /// regions with descriptions, which the lineup was not checked for), is left out of the
     /// PMT and counted; the PMT is sent without it.
     #[test]

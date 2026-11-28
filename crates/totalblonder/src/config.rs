@@ -1589,7 +1589,7 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
         }
         ratings.push(sys);
     }
-    // Every PMT stays within two transport packets under any rating these systems allow.
+    // Every PMT still fits its section under any rating these systems allow.
     for c in &carriers {
         c.lineup
             .check_ratings(&ratings)
@@ -1737,12 +1737,12 @@ pub(crate) mod tests {
         );
     }
 
-    /// A lineup whose PMT could need a third transport packet is refused when the
-    /// configuration is read: three audio tracks with very long names beside the longest US
-    /// rating. So is one whose longest rating cannot be written at all: four systems of our
-    /// own. Each fits when the names are ordinary or one system goes.
+    /// A lineup whose PMT could outgrow its 1,024-byte section is refused when the
+    /// configuration is read: three audio tracks with the longest names beside the longest
+    /// rating of three systems of our own. So is one whose longest rating cannot be written at
+    /// all: four systems. Each fits when the names are ordinary or one system goes.
     #[test]
-    fn a_pmt_that_could_leave_two_packets_is_refused() {
+    fn a_pmt_that_could_outgrow_its_section_is_refused() {
         let plant = |audio: &str, systems: &str| {
             format!(
                 "[[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n[[carrier.program]]\nnumber = 1\nservice = \"s\"\nvideo = {{ format = \"480i\", max_kbps = 4000 }}\naudio = [ {audio} ]\n[[service]]\nid = \"s\"\nname = \"S\"\nchannel = \"20.1\"\nsource_id = 1\n{systems}"
@@ -1760,10 +1760,13 @@ pub(crate) mod tests {
         };
         let one = "{ kbps = 96, layout = \"mono\" }";
         load(&plant(&tracks(["Main", "Commentary", "Descriptive"]), "")).unwrap();
-        let long = ["n".repeat(70), "o".repeat(70), "p".repeat(70)];
-        let e = load(&plant(&tracks([&long[0], &long[1], &long[2]]), "")).unwrap_err();
-        assert!(e.to_string().contains("two transport packets"), "{e}");
-        load(&plant(one, &(sys(16) + &sys(17) + &sys(18)))).unwrap();
+        let long = ["n".repeat(247), "o".repeat(247), "p".repeat(247)];
+        let long = tracks([&long[0], &long[1], &long[2]]);
+        load(&plant(&long, "")).unwrap();
+        let three = sys(16) + &sys(17) + &sys(18);
+        let e = load(&plant(&long, &three)).unwrap_err();
+        assert!(e.to_string().contains("its PMT with a rating"), "{e}");
+        load(&plant(one, &three)).unwrap();
         let e = load(&plant(one, &(sys(16) + &sys(17) + &sys(18) + &sys(19)))).unwrap_err();
         // (the longest advisory of four systems is more than one descriptor holds)
         let e = e.to_string();
