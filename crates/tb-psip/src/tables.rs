@@ -666,6 +666,56 @@ pub(crate) mod tests {
         assert!(Carrier::new(1, vec![p]).is_ok());
     }
 
+    /// A lineup guarantees a one-packet PMT. A program with three audio streams that need
+    /// names does not fit with the longest US rating (TV-14-DLSV) and is refused, though
+    /// its PMT without a rating fits; with short names it is accepted, and then its PMT
+    /// is one packet under every rating its lineup was checked for. Rating systems of our
+    /// own are checked on top: one fits beside one audio stream, and not beside three.
+    #[test]
+    fn a_lineup_keeps_every_pmt_in_one_packet() {
+        use crate::rating::{Advisory, UsRating};
+        let three = |names: [&str; 3]| {
+            let mut p = program(1);
+            for (k, name) in names.iter().enumerate() {
+                if k > 0 {
+                    p.audio.push(p.audio[0].clone());
+                    p.audio[k].pid = EsPid::new(0x34 + k as u16).unwrap();
+                    p.audio[k].ac3.priority = 2;
+                }
+                p.audio[k].component_name = Some(Mss::eng(name));
+            }
+            p
+        };
+        let long = three(["Main", "Commentary", "Descriptive"]);
+        let bare = pmt(&long, Version::new(0)).unwrap();
+        assert!(bare.len() <= PMT_MAX, "{}", bare.len());
+        let e = Carrier::new(1, vec![long]).unwrap_err();
+        assert!(e.to_string().contains("one transport packet"), "{e}");
+
+        let short = three(["A", "B", "C"]);
+        let c = Carrier::new(1, vec![short.clone()]).unwrap();
+        let rated = Program {
+            rating: Some(UsRating::LONGEST.into()),
+            ..short
+        };
+        let s = pmt(&rated, Version::new(0)).unwrap();
+        assert!(s.len() <= PMT_MAX && s.packets() == 1, "{}", s.len());
+
+        let sys = [crate::rating::tests::cursed()];
+        assert!(c.check_ratings(&sys).is_err());
+        assert!(c.check_ratings(&[]).is_ok());
+        let one = Carrier::new(1, vec![program(1)]).unwrap();
+        one.check_ratings(&sys).unwrap();
+        let worst = Program {
+            rating: Some(Advisory::longest(&sys)),
+            ..program(1)
+        };
+        assert_eq!(pmt(&worst, Version::new(0)).unwrap().packets(), 1);
+        // Two such systems are more than a PMT holds beside anything.
+        let two = [sys[0].clone(), sys[0].clone()];
+        assert!(one.check_ratings(&two).is_err());
+    }
+
     #[test]
     fn eit_rules() {
         let src = SourceId::new(1).unwrap();

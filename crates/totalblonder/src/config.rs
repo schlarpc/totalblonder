@@ -1577,6 +1577,12 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
         }
         ratings.push(sys);
     }
+    // Every PMT stays one transport packet under any rating these systems allow.
+    for c in &carriers {
+        c.lineup
+            .check_ratings(&ratings)
+            .map_err(|e| rule(format!("carrier {}: {e}", c.id)))?;
+    }
 
     Ok(Plant {
         output: OutputPlan {
@@ -1716,6 +1722,40 @@ pub(crate) mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("rating system 16")
+        );
+    }
+
+    /// A lineup whose PMT could need a second transport packet is refused when the
+    /// configuration is read: three named audio tracks beside the longest US rating, and one
+    /// audio track beside the longest rating of two systems of our own. Each fits when the
+    /// names are short or one system goes.
+    #[test]
+    fn a_pmt_that_could_leave_one_packet_is_refused() {
+        let plant = |audio: &str, systems: &str| {
+            format!(
+                "[[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n[[carrier.program]]\nnumber = 1\nservice = \"s\"\nvideo = {{ format = \"480i\", max_kbps = 4000 }}\naudio = [ {audio} ]\n[[service]]\nid = \"s\"\nname = \"S\"\nchannel = \"20.1\"\nsource_id = 1\n{systems}"
+            )
+        };
+        let tracks = |names: [&str; 3]| {
+            names
+                .map(|n| format!("{{ kbps = 96, layout = \"mono\", name = \"{n}\" }}"))
+                .join(", ")
+        };
+        let sys = |region: u8| {
+            format!(
+                "[[rating_system]]\nregion = {region}\nname = \"R{region}\"\n[[rating_system.dimension]]\nname = \"D\"\nvalues = [ {{ abbrev = \"A\" }} ]\n"
+            )
+        };
+        let one = "{ kbps = 96, layout = \"mono\" }";
+        load(&plant(&tracks(["A", "B", "C"]), "")).unwrap();
+        let e = load(&plant(&tracks(["Main", "Commentary", "Descriptive"]), "")).unwrap_err();
+        assert!(e.to_string().contains("one transport packet"), "{e}");
+        load(&plant(one, &sys(16))).unwrap();
+        let e = load(&plant(one, &(sys(16) + &sys(17)))).unwrap_err();
+        let e = e.to_string();
+        assert!(
+            e.contains("carrier 1") && e.contains("one transport packet"),
+            "{e}"
         );
     }
 

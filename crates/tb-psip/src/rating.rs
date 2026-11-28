@@ -75,6 +75,16 @@ pub enum UsRating {
 }
 
 impl UsRating {
+    /// A rating with the most dimensions a US rating has (five: TV-14 with D, L, S and V), so
+    /// the longest in a content advisory descriptor: no value of this type is written longer
+    /// (the test `no_us_rating_is_longer_than_the_longest` tries them all).
+    pub const LONGEST: UsRating = UsRating::Tv14(Dlsv {
+        d: true,
+        l: true,
+        s: true,
+        v: true,
+    });
+
     /// The (rating_dimension, rating_value) pairs, dimensions strictly increasing.
     pub fn dimensions(self) -> Vec<(u8, u8)> {
         let flags = |d: bool, l: bool, s: bool, v: bool| {
@@ -313,6 +323,30 @@ impl RatingSystem {
 }
 
 impl Advisory {
+    /// An advisory that no advisory rated in `systems` is written longer than: the longest US
+    /// rating, and in each system every dimension rated with a description of
+    /// [`DESCRIPTION_MAX`] characters that take four bytes each in a multiple-string structure.
+    /// A descriptor carries eight regions (A/65 §6.9.3), so of more than seven systems the
+    /// seven with the most dimensions are taken. For sizing what carries an advisory (a PMT).
+    pub fn longest(systems: &[RatingSystem]) -> Advisory {
+        let mut by_size: Vec<&RatingSystem> = systems.iter().collect();
+        by_size.sort_by_key(|s| std::cmp::Reverse(s.dimensions.len()));
+        Advisory {
+            us: Some(UsRating::LONGEST),
+            regions: by_size
+                .into_iter()
+                .take(7)
+                .map(|s| RegionRating {
+                    region: s.region,
+                    values: (0..s.dimensions.len().min(255))
+                        .map(|d| (d as u8, 1))
+                        .collect(),
+                    description: "\u{1F4FA}".repeat(DESCRIPTION_MAX),
+                })
+                .collect(),
+        }
+    }
+
     /// Whether the descriptor can be written: at most 8 regions, each once, none of them 1
     /// in `regions` (the US rating has its own field).
     pub fn check(&self) -> Result<(), crate::Error> {
@@ -451,6 +485,82 @@ pub(crate) mod tests {
             vec![(5, 2), (6, 1)]
         );
         assert_eq!(UsRating::Mpaa(Mpaa::NotRated).dimensions(), vec![(7, 8)]);
+    }
+
+    /// Every value of [`UsRating`], written as a descriptor: none is longer than
+    /// [`UsRating::LONGEST`], which is 16 bytes.
+    #[test]
+    fn no_us_rating_is_longer_than_the_longest() {
+        use crate::descriptor::Descriptor;
+        let len = |r: UsRating| {
+            let mut b = Vec::new();
+            Descriptor::ContentAdvisory(r.into()).write(&mut b).unwrap();
+            b.len()
+        };
+        let bits = |n: u8, k: u8| n >> k & 1 == 1;
+        let mut all = vec![
+            UsRating::TvNone,
+            UsRating::TvY,
+            UsRating::TvY7 { fv: false },
+            UsRating::TvY7 { fv: true },
+            UsRating::TvG,
+        ];
+        for n in 0..16 {
+            let f = Dlsv {
+                d: bits(n, 0),
+                l: bits(n, 1),
+                s: bits(n, 2),
+                v: bits(n, 3),
+            };
+            all.extend([UsRating::TvPg(f), UsRating::Tv14(f)]);
+            all.push(UsRating::TvMa(Lsv {
+                l: f.l,
+                s: f.s,
+                v: f.v,
+            }));
+        }
+        all.extend(
+            [
+                Mpaa::NotApplicable,
+                Mpaa::G,
+                Mpaa::Pg,
+                Mpaa::Pg13,
+                Mpaa::R,
+                Mpaa::Nc17,
+                Mpaa::X,
+                Mpaa::NotRated,
+            ]
+            .map(UsRating::Mpaa),
+        );
+        assert_eq!(len(UsRating::LONGEST), 16);
+        assert!(all.iter().all(|r| len(*r) <= 16));
+    }
+
+    /// The longest advisory of a set of systems is at least as long as a rating that uses
+    /// every one of them in full.
+    #[test]
+    fn the_longest_advisory_bounds_a_full_rating() {
+        use crate::descriptor::Descriptor;
+        let len = |a: Advisory| {
+            let mut b = Vec::new();
+            Descriptor::ContentAdvisory(a).write(&mut b).unwrap();
+            b.len()
+        };
+        let s = cursed();
+        let full = Advisory {
+            us: Some(UsRating::Tv14(Dlsv::default())),
+            regions: vec![RegionRating {
+                region: 0x10,
+                values: vec![(0, 2), (1, 4)],
+                description: "\u{65e5}".repeat(16),
+            }],
+        };
+        let longest = Advisory::longest(std::slice::from_ref(&s));
+        assert!(s.check(&longest.regions[0]).is_ok());
+        // tag, length, count; US 13; region, count, two pairs, length, 72 of text.
+        assert_eq!(len(longest), 3 + 13 + 2 + 4 + 1 + 72);
+        assert!(len(full) < 3 + 13 + 2 + 4 + 1 + 72);
+        assert_eq!(Advisory::longest(&[]), UsRating::LONGEST.into());
     }
 
     #[test]

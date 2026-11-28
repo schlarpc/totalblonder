@@ -202,9 +202,14 @@ pub fn build_with_ratings(
             table_id: 0x02,
             extension: Some(p.number.get()),
         };
-        // The rating is the one part of a PMT that comes from the schedule.
+        // The rating is the one part of a PMT that comes from the schedule. The lineup holds
+        // every PMT to one packet for the ratings it was checked with (`Carrier::new`,
+        // `Carrier::check_ratings`); a rating outside those is left out here.
+        let fits = |p: &Program| {
+            tables::pmt(p, Version::new(0)).is_ok_and(|s| s.len() <= crate::lineup::PMT_MAX)
+        };
         let bare;
-        let p = if p.rating.is_some() && tables::pmt(p, Version::new(0)).is_err() {
+        let p = if p.rating.is_some() && !fits(p) {
             skipped.pmt_ratings += 1;
             bare = Program {
                 rating: None,
@@ -554,28 +559,47 @@ mod tests {
         }
     }
 
-    /// A rating the PMT cannot carry is left out of the PMT and counted; the PMT is sent.
+    /// A rating the PMT cannot carry (nine regions), or cannot carry in one packet (seven
+    /// regions with descriptions, which the lineup was not checked for), is left out of the
+    /// PMT and counted; the PMT is sent, in one packet.
     #[test]
     fn a_pmt_is_sent_without_a_rating_it_cannot_carry() {
         use crate::rating::{Advisory, RegionRating};
         let c = carrier();
-        let mut ps = c.programs().to_vec();
-        ps[0].rating = Some(Advisory {
-            us: None,
-            regions: (3..12)
-                .map(|region| RegionRating {
-                    region,
-                    values: vec![],
-                    description: "x".into(),
-                })
-                .collect(),
-        });
-        let rated = Carrier::new(c.tsid(), ps).unwrap();
         let cfg = GuideConfig::default();
         let base = build(&c, &[], &cfg, now(), LEAP, &mut Versions::new()).unwrap();
+        for regions in [9, 7] {
+            let mut ps = c.programs().to_vec();
+            ps[0].rating = Some(Advisory {
+                us: None,
+                regions: (3..3 + regions)
+                    .map(|region| RegionRating {
+                        region,
+                        values: vec![],
+                        description: "sixteen letters!".into(),
+                    })
+                    .collect(),
+            });
+            let rated = Carrier::new(c.tsid(), ps).unwrap();
+            let set = build(&rated, &[], &cfg, now(), LEAP, &mut Versions::new()).unwrap();
+            assert_eq!(set.skipped.pmt_ratings, 1);
+            assert_eq!(set.tables, base.tables);
+        }
+        // The longest US rating is carried: the lineup made room for it.
+        let mut ps = c.programs().to_vec();
+        ps[0].rating = Some(crate::rating::UsRating::LONGEST.into());
+        let rated = Carrier::new(c.tsid(), ps).unwrap();
         let set = build(&rated, &[], &cfg, now(), LEAP, &mut Versions::new()).unwrap();
-        assert_eq!(set.skipped.pmt_ratings, 1);
-        assert_eq!(set.tables, base.tables);
+        assert_eq!(set.skipped.pmt_ratings, 0);
+        let pmts = set
+            .tables
+            .iter()
+            .filter(|t| matches!(t.kind, TableKind::Pmt(_)));
+        assert!(
+            pmts.clone()
+                .all(|t| t.sections.len() == 1 && t.sections[0].packets() == 1)
+        );
+        assert_eq!(pmts.count(), 6);
     }
 
     #[test]

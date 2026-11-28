@@ -8,15 +8,19 @@
 //! - source ids 0x0001–0x0FFF and distinct (A/65 §6.3.2, p.37);
 //! - at most three audio streams per program (the modulator's MPTS limit, manual §4.2) and at
 //!   most one stream labeled primary; audio streams that share language and bsmod carry a
-//!   component name (A/65 §6.9.7, p.74).
+//!   component name (A/65 §6.9.7, p.74);
+//! - every PMT one transport packet ([`PMT_MAX`]) with the longest rating its program can
+//!   have: the longest US rating always, and the rating systems of our own through
+//!   [`Carrier::check_ratings`].
 
 use std::collections::HashSet;
 
 use tb_ts::Pid;
+use tb_ts::section::Version;
 
 use crate::Error;
 use crate::descriptor::{Ac3Descriptor, CaptionService};
-use crate::rating::Advisory;
+use crate::rating::{Advisory, RatingSystem, UsRating};
 use crate::text::{Lang, Mss, ShortName};
 
 /// A `program_number`, never 0.
@@ -236,7 +240,14 @@ pub struct Program {
     pub channel: Channel,
 }
 
-/// A carrier's transport stream: its id and programs. Valid by construction.
+/// The longest PMT section: what one transport packet carries after the `pointer_field` (184
+/// bytes of payload less one). A PMT may span packets (Rec. §2.4.4), but what the modulator does
+/// with one that does is not known, so a lineup guarantees that none does.
+pub const PMT_MAX: usize = 183;
+
+/// A carrier's transport stream: its id and programs. Valid by construction: the rules of
+/// [`Carrier::new`] hold, and every PMT is one transport packet whatever US rating the current
+/// event has.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Carrier {
     tsid: u16,
@@ -244,7 +255,11 @@ pub struct Carrier {
 }
 
 impl Carrier {
-    /// Validates and builds the lineup.
+    /// Validates and builds the lineup: numbers, channels, source ids and PIDs used once, at
+    /// most three audio streams with one primary, names where streams share a language, and a
+    /// PMT of at most [`PMT_MAX`] bytes for every program when it carries the longest US rating
+    /// ([`UsRating::LONGEST`]; `rating` of a program is not looked at, since it changes with
+    /// the current event).
     pub fn new(tsid: u16, programs: Vec<Program>) -> Result<Carrier, Error> {
         let mut pids = HashSet::new();
         let mut numbers = HashSet::new();
@@ -304,7 +319,39 @@ impl Carrier {
                 }
             }
         }
-        Ok(Carrier { tsid, programs })
+        let c = Carrier { tsid, programs };
+        c.check_pmts(&Advisory::from(UsRating::LONGEST))?;
+        Ok(c)
+    }
+
+    /// Whether the PMT of every program is one transport packet when it carries `rating`.
+    fn check_pmts(&self, rating: &Advisory) -> Result<(), Error> {
+        for p in &self.programs {
+            let rated = Program {
+                rating: Some(rating.clone()),
+                ..p.clone()
+            };
+            let n = p.number.get();
+            let pmt = crate::tables::pmt(&rated, Version::new(0))
+                .map_err(|e| Error::Lineup(format!("program {n}: its PMT with a rating: {e}")))?;
+            if pmt.len() > PMT_MAX {
+                return Err(Error::Lineup(format!(
+                    "program {n}: its PMT with the longest rating is {} bytes, and one transport \
+                     packet carries {PMT_MAX}: fewer audio streams or captions, shorter audio \
+                     names, or fewer rating systems",
+                    pmt.len()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether every PMT stays one transport packet when events are rated in `systems`, the
+    /// rating systems of our own, as well as with a US rating: tried with the longest advisory
+    /// they allow ([`Advisory::longest`]). The configuration calls this once; a schedule rated
+    /// in the same systems then cannot make a longer PMT.
+    pub fn check_ratings(&self, systems: &[RatingSystem]) -> Result<(), Error> {
+        self.check_pmts(&Advisory::longest(systems))
     }
 
     /// transport_stream_id.
