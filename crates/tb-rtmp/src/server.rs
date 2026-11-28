@@ -15,6 +15,12 @@
 //! queue ([`ServerSession::pending_output`], [`ServerSession::consume_output`]). Once
 //! [`ServerSession::wants_close`] is true, the driver sends what is queued and closes.
 //!
+//! **Before a publish is accepted** the peer is anyone who can reach the port, so what it can
+//! make the session do is small and fixed: at most [`ServerConfig::max_pre_publish_messages`]
+//! messages are handled (each ping answered is one of them) and at most
+//! [`ServerConfig::max_pre_publish_bytes`] bytes are taken, and then the session closes. A real
+//! publisher sends about ten messages and under 4 kB (3 kB of it the handshake) by then.
+//!
 //! **Events.** Nothing is emitted before a publish is accepted. From then on the events are
 //! one input session in the sense of `tb_media`: `Streams`, packets (and further `Streams` on a
 //! reconfiguration), and exactly one `End`. A connection that never publishes (rejected,
@@ -76,6 +82,11 @@ pub struct ServerConfig {
     pub handshake_timeout: Duration,
     /// From the start of the session to an accepted publish.
     pub publish_timeout: Duration,
+    /// Most messages handled before a publish is accepted.
+    pub max_pre_publish_messages: u32,
+    /// Most bytes taken before a publish is accepted (the handshake is 3073 of them). Checked
+    /// after each [`ServerSession::on_bytes`], so one call's bytes may pass it.
+    pub max_pre_publish_bytes: u64,
     /// Longest time with no bytes from the peer.
     pub idle_timeout: Duration,
     /// Seed of the handshake's filler bytes.
@@ -96,6 +107,8 @@ impl Default for ServerConfig {
             max_streams: 8,
             handshake_timeout: Duration::from_secs(10),
             publish_timeout: Duration::from_secs(15),
+            max_pre_publish_messages: 64,
+            max_pre_publish_bytes: 32 << 10,
             idle_timeout: Duration::from_secs(10),
             seed: 0x7462_726d_7470,
         }
@@ -281,6 +294,8 @@ pub struct ServerSession<P> {
     peer_window: Option<u32>,
     acked: u64,
     stats: SessionStats,
+    /// Messages handled before a publish was accepted.
+    pre_publish_messages: u32,
     /// Messages decoded but not yet handled (reused buffer).
     messages: Vec<Message>,
 }
@@ -317,6 +332,7 @@ impl<P: PublishPolicy> ServerSession<P> {
             peer_window: None,
             acked: 0,
             stats: SessionStats::default(),
+            pre_publish_messages: 0,
             messages: Vec::new(),
         }
     }
@@ -393,6 +409,15 @@ impl<P: PublishPolicy> ServerSession<P> {
                     break;
                 }
                 self.stats.messages += 1;
+                if self.pre_publish() {
+                    self.pre_publish_messages += 1;
+                    let max = self.config.max_pre_publish_messages;
+                    if self.pre_publish_messages > max {
+                        let e = format!("more than {max} messages before publish");
+                        self.close(CloseReason::Protocol(e), &mut ev);
+                        break;
+                    }
+                }
                 self.on_message(now, m, &mut ev);
                 self.check_output(&mut ev);
             }
@@ -402,8 +427,31 @@ impl<P: PublishPolicy> ServerSession<P> {
                 self.close(CloseReason::Protocol(e.to_string()), &mut ev);
             }
         }
+        if self.pre_publish() && self.stats.bytes_in > self.config.max_pre_publish_bytes {
+            let e = format!(
+                "more than {} bytes before publish",
+                self.config.max_pre_publish_bytes
+            );
+            self.close(CloseReason::Protocol(e), &mut ev);
+        }
         self.check_timers(now, &mut ev);
         self.check_output(&mut ev);
+        ev
+    }
+
+    /// No publish has been accepted yet: the peer has not shown that it knows a stream key.
+    pub fn pre_publish(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Handshake(_) | Phase::AwaitConnect(_) | Phase::Connected(_)
+        )
+    }
+
+    /// The driver ends the session for a reason of its own (`End(Local(why))` if a publish
+    /// was open), for example when another connection takes its place.
+    pub fn close_local(&mut self, _now: Duration, why: &str) -> Vec<InputEvent> {
+        let mut ev = Vec::new();
+        self.close(CloseReason::Local(why.to_owned()), &mut ev);
         ev
     }
 

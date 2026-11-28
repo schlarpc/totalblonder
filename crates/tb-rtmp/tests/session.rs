@@ -336,14 +336,104 @@ fn timeouts() {
 #[test]
 fn output_queue_is_bounded() {
     let mut p = Publisher::new();
-    p.connect("live");
+    p.start("live", "key");
     for _ in 0..60_000 {
         p.msg(UserControl::PingRequest(1).to_message());
     }
     let (ev, out, s) = run_keep_output(AllowAll, &p.bytes);
-    assert!(ev.is_empty());
+    assert!(matches!(ev[..], [InputEvent::End(EndReason::Local(_))]));
     assert!(matches!(s.close_reason(), Some(CloseReason::Local(_))));
     assert!(out.len() <= ServerConfig::default().max_output + 64);
+}
+
+/// Before a publish is accepted the peer is unauthenticated: it gets a fixed number of
+/// messages and bytes. The audit's client (handshake, then ping requests without end, each
+/// one answered) is closed after a few tens of them.
+#[test]
+fn before_publish_a_peer_gets_a_fixed_budget() {
+    let cfg = ServerConfig::default();
+    let ping = |n: u32| {
+        let mut b = Vec::new();
+        tb_rtmp::chunk::ChunkEncoder::new()
+            .write(&UserControl::PingRequest(n).to_message(), &mut b)
+            .unwrap();
+        b
+    };
+    // Pings after the handshake alone, and after connect, one read each.
+    for connect in [false, true] {
+        let mut p = Publisher::new();
+        if connect {
+            p.connect("live");
+        }
+        let mut s = ServerSession::new(cfg, AllowAll, Duration::ZERO);
+        s.on_bytes(Duration::ZERO, &p.bytes);
+        let mut sent = 0;
+        while !s.wants_close() {
+            assert!(sent <= cfg.max_pre_publish_messages, "still open");
+            assert!(s.on_bytes(Duration::ZERO, &ping(sent)).is_empty());
+            sent += 1;
+        }
+        assert_eq!(
+            s.close_reason(),
+            Some(&CloseReason::Protocol(
+                "more than 64 messages before publish".into()
+            ))
+        );
+        assert!(s.stats().pings <= u64::from(cfg.max_pre_publish_messages));
+        assert!(s.pending_output().len() < 8 << 10, "what was queued for it");
+    }
+    // A message that never completes: the bytes are counted, whatever they are.
+    let mut p = Publisher::new();
+    p.chunk_size(1 << 20);
+    let mut s = ServerSession::new(cfg, AllowAll, Duration::ZERO);
+    s.on_bytes(Duration::ZERO, &p.bytes);
+    // A format 0 header of a 4 MiB command on chunk stream 3, then its body, piece by piece.
+    s.on_bytes(Duration::ZERO, &[0x03, 0, 0, 0, 0x40, 0, 0, 20, 0, 0, 0, 0]);
+    let mut sent = 0u64;
+    while !s.wants_close() {
+        assert!(sent <= cfg.max_pre_publish_bytes, "still open");
+        s.on_bytes(Duration::ZERO, &[0u8; 1024]);
+        sent += 1024;
+    }
+    assert_eq!(
+        s.close_reason(),
+        Some(&CloseReason::Protocol(
+            "more than 32768 bytes before publish".into()
+        ))
+    );
+    // A publisher is not held to it: the whole synthetic session in one read, and byte by
+    // byte, is far over both and publishes.
+    let bytes = synthetic_session(0);
+    assert!(bytes.len() as u64 > cfg.max_pre_publish_bytes);
+    let (ev, _) = run(cfg, AllowAll, [bytes.clone()]);
+    assert!(matches!(
+        ev.last(),
+        Some(InputEvent::End(EndReason::Closed))
+    ));
+    let (ev, _) = run(cfg, AllowAll, bytes.iter().map(|b| vec![*b]));
+    assert!(matches!(
+        ev.last(),
+        Some(InputEvent::End(EndReason::Closed))
+    ));
+}
+
+/// The driver can end a session for its own reason.
+#[test]
+fn close_local_ends_a_publish() {
+    let mut p = Publisher::new();
+    p.start("live", "key");
+    let mut s = ServerSession::new(ServerConfig::default(), AllowAll, Duration::ZERO);
+    assert!(s.pre_publish());
+    s.on_bytes(Duration::ZERO, &p.bytes);
+    assert!(!s.pre_publish());
+    let ev = s.close_local(Duration::ZERO, "replaced by a new publisher");
+    assert_eq!(
+        ev,
+        [InputEvent::End(EndReason::Local(
+            "replaced by a new publisher".into()
+        ))]
+    );
+    assert!(s.wants_close());
 }
 
 /// An aggregate message of tiny tags is read up to the cap, not turned into one packet per
