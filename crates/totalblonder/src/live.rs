@@ -544,6 +544,13 @@ pub fn run_decoder(
                     }
                     let Some(pts) = pts else { continue };
                     let mut ticks = to_ticks(pts, tb);
+                    // A demuxer that knows no frame rate (MPEG-TS, HLS) announced none: the
+                    // rate the bitstream itself gives makes the grid then.
+                    if !grids.contains_key(&stream)
+                        && let Some(r) = src.frame_rate
+                    {
+                        grids.insert(stream, GridSnap::new(r));
+                    }
                     if let Some(g) = grids.get_mut(&stream) {
                         ticks = g.snap(ticks);
                     }
