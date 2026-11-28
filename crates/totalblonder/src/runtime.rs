@@ -28,6 +28,7 @@ use crate::carrier::CarrierGauges;
 use crate::carrier::{self, CarrierMsg, CarrierState};
 use crate::config::{Destination, Plant, VideoDevice};
 use crate::control::{Registry, Value};
+use crate::crew::Crew;
 use crate::metrics::Counter;
 use crate::slate::{Slate, SlateProvider};
 use crate::tables::{self, TableTarget};
@@ -606,6 +607,7 @@ fn start_video(
     sessions: Vec<HubSession>,
     timing: HubTiming,
     clock: Box<dyn Clock>,
+    (crew, stop): (&Crew, &Arc<AtomicBool>),
 ) -> anyhow::Result<std::thread::JoinHandle<()>> {
     let plans: Vec<_> = sessions.iter().map(|s| &s.plan).collect();
     let mut cfgs = video::session_configs(&plans);
@@ -640,55 +642,53 @@ fn start_video(
         pcr_ms: plant.output.pcr_interval_ms,
     });
     let (tx, rx) = std::sync::mpsc::channel();
-    let h = std::thread::Builder::new()
-        .name("video-hub".into())
-        .spawn(move || match kind {
-            VideoDevice::Ref => match tb_device_ref::RefDevice::new(arenas) {
-                Ok(d) => hub(
-                    Guarded::new(d),
-                    xf_blocks,
-                    sessions,
-                    timing,
-                    statmux,
-                    overload,
-                    clock.as_ref(),
-                    tx,
-                ),
-                Err(e) => {
-                    let _ = tx.send(Err(format!("reference device: {e}")));
-                }
-            },
-            VideoDevice::Cuda(gpu) => match CudaDevice::new(gpu as i32, arenas, &Cuda::IMAGE) {
-                Ok(d) => hub(
-                    Guarded::new(d),
-                    xf_blocks,
-                    sessions,
-                    timing,
-                    statmux,
-                    overload,
-                    clock.as_ref(),
-                    tx,
-                ),
-                Err(e) => {
-                    let _ = tx.send(Err(format!("CUDA device {gpu}: {e}")));
-                }
-            },
-            VideoDevice::Hip(gpu) => match HipDevice::new(gpu as i32, arenas, &Hip::IMAGE) {
-                Ok(d) => hub(
-                    Guarded::new(d),
-                    xf_blocks,
-                    sessions,
-                    timing,
-                    statmux,
-                    overload,
-                    clock.as_ref(),
-                    tx,
-                ),
-                Err(e) => {
-                    let _ = tx.send(Err(format!("HIP device {gpu}: {e}")));
-                }
-            },
-        })?;
+    let h = crew.spawn("video-hub".into(), stop, move || match kind {
+        VideoDevice::Ref => match tb_device_ref::RefDevice::new(arenas) {
+            Ok(d) => hub(
+                Guarded::new(d),
+                xf_blocks,
+                sessions,
+                timing,
+                statmux,
+                overload,
+                clock.as_ref(),
+                tx,
+            ),
+            Err(e) => {
+                let _ = tx.send(Err(format!("reference device: {e}")));
+            }
+        },
+        VideoDevice::Cuda(gpu) => match CudaDevice::new(gpu as i32, arenas, &Cuda::IMAGE) {
+            Ok(d) => hub(
+                Guarded::new(d),
+                xf_blocks,
+                sessions,
+                timing,
+                statmux,
+                overload,
+                clock.as_ref(),
+                tx,
+            ),
+            Err(e) => {
+                let _ = tx.send(Err(format!("CUDA device {gpu}: {e}")));
+            }
+        },
+        VideoDevice::Hip(gpu) => match HipDevice::new(gpu as i32, arenas, &Hip::IMAGE) {
+            Ok(d) => hub(
+                Guarded::new(d),
+                xf_blocks,
+                sessions,
+                timing,
+                statmux,
+                overload,
+                clock.as_ref(),
+                tx,
+            ),
+            Err(e) => {
+                let _ = tx.send(Err(format!("HIP device {gpu}: {e}")));
+            }
+        },
+    })?;
     match rx.recv() {
         Ok(Ok(())) => Ok(h),
         Ok(Err(e)) => bail!(e),
@@ -748,6 +748,8 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
                     stats: video::HubStats::default(),
                 },
                 Box::new(vworker),
+                // An offline hub ends by itself at `end`: that is not a fall.
+                (&Crew::default(), &Arc::new(AtomicBool::new(true))),
             )?;
             let targets: Vec<TableTarget> = plant
                 .carriers
@@ -842,6 +844,8 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
         }
         Mode::Realtime { duration } => {
             let stop = Arc::new(AtomicBool::new(false));
+            // Every thread below is started through the crew: none ends unnoticed.
+            let crew = Crew::default();
             let xf_blocks = transform_blocks(&plant);
             let epoch = Instant::now() + Duration::from_millis(200);
             let unix0 = RealClock::new(epoch, stop.clone()).unix_nanos_at(0);
@@ -897,12 +901,10 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
                 reg.add("audio_rate_bps", l, Value::Gauge(t.rate.clone()));
             }
             let aclock = RealClock::new(epoch, stop.clone());
-            let audio = std::thread::Builder::new()
-                .name("audio".into())
-                .spawn(move || {
-                    let _ctx = tracing::info_span!("audio").entered();
-                    crate::audio::run(tracks, p0, delay, None, &aclock)
-                })?;
+            let audio = crew.spawn("audio".into(), &stop, move || {
+                let _ctx = tracing::info_span!("audio").entered();
+                crate::audio::run(tracks, p0, delay, None, &aclock)
+            })?;
             let gauges: Vec<CarrierGauges> = plant
                 .carriers
                 .iter()
@@ -921,6 +923,7 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
                     stats: hub_stats,
                 },
                 Box::new(RealClock::new(epoch, stop.clone())),
+                (&crew, &stop),
             )?;
             let targets: Vec<TableTarget> = plant
                 .carriers
@@ -954,21 +957,19 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
                 None => None,
             };
             let tclock = RealClock::new(epoch, stop.clone());
-            let tables = std::thread::Builder::new()
-                .name("tables".into())
-                .spawn(move || {
-                    let _ctx = tracing::info_span!("tables").entered();
-                    tables::run(
-                        targets,
-                        guide,
-                        &ratings,
-                        leap,
-                        10 * HZ,
-                        &tclock,
-                        vfile,
-                        sfile,
-                    )
-                })?;
+            let tables = crew.spawn("tables".into(), &stop, move || {
+                let _ctx = tracing::info_span!("tables").entered();
+                tables::run(
+                    targets,
+                    guide,
+                    &ratings,
+                    leap,
+                    10 * HZ,
+                    &tclock,
+                    vfile,
+                    sfile,
+                )
+            })?;
 
             // Pacers: one per interface, plus one for carriers on none.
             let mut groups: Vec<Vec<pacer::CarrierTx>> = (0..=plant.output.interfaces.len())
@@ -1043,15 +1044,10 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
                     .output
                     .self_check
                     .then(|| carrier::self_checker(plant.output.rate.bps(), tsid));
-                mux_threads.push(
-                    std::thread::Builder::new()
-                        .name(format!("mux-{}", c.id))
-                        .spawn(move || {
-                            let _ctx =
-                                tracing::info_span!("carrier", carrier = c.id, tsid).entered();
-                            carrier::run_realtime(c, feeder, &clock, g, checker, &stop2, &drained2)
-                        })?,
-                );
+                mux_threads.push(crew.spawn(format!("mux-{}", c.id), &stop_out, move || {
+                    let _ctx = tracing::info_span!("carrier", carrier = c.id, tsid).entered();
+                    carrier::run_realtime(c, feeder, &clock, g, checker, &stop2, &drained2)
+                })?);
             }
             if let Some(d) = plant.device.clone() {
                 let g = crate::device::DeviceGauges::register(&mut reg, &d.desired);
@@ -1061,19 +1057,19 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
                         let mut d = d;
                         d.supervisor.admin_reads = admin;
                         let clock = RealClock::new(epoch, stop.clone());
-                        threads.push(std::thread::Builder::new().name("device".into()).spawn(
-                            move || {
-                                let _ctx = tracing::info_span!("device").entered();
-                                crate::device::run(
-                                    d.base_url,
-                                    creds,
-                                    d.supervisor,
-                                    d.desired,
-                                    g,
-                                    &clock,
-                                )
-                            },
-                        )?);
+                        // The modulator's pages are read here: what one of them does to this
+                        // thread must not reach the streams, so it is started again in place.
+                        threads.push(crew.respawn("device".into(), &stop, move || {
+                            let _ctx = tracing::info_span!("device").entered();
+                            crate::device::run(
+                                d.base_url.clone(),
+                                creds.clone(),
+                                d.supervisor.clone(),
+                                d.desired.clone(),
+                                g.clone(),
+                                &clock,
+                            )
+                        })?);
                     }
                     Err(e) => tracing::error!("device supervisor not started: {e}"),
                 }
@@ -1091,11 +1087,7 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
                     services: service_infos(&plant),
                 };
                 let stop = stop_out.clone();
-                threads.push(
-                    std::thread::Builder::new()
-                        .name("summaries".into())
-                        .spawn(move || s.run(&stop))?,
-                );
+                threads.push(crew.spawn("summaries".into(), &stop_out, move || s.run(&stop))?);
             }
             if let Some(addr) = plant.control {
                 match crate::control::serve(addr, reg.clone()) {
@@ -1108,14 +1100,10 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
                     continue;
                 }
                 let s = stop_out.clone();
-                threads.push(
-                    std::thread::Builder::new()
-                        .name(format!("pacer-{i}"))
-                        .spawn(move || {
-                            let _ctx = tracing::info_span!("pacer", pacer = i).entered();
-                            pacer::run(g, epoch, PacerTiming::default(), &s)
-                        })?,
-                );
+                threads.push(crew.spawn(format!("pacer-{i}"), &stop_out, move || {
+                    let _ctx = tracing::info_span!("pacer", pacer = i).entered();
+                    pacer::run(g, epoch, PacerTiming::default(), &s)
+                })?);
             }
             tracing::info!(carriers = plant.carriers.len(), "running");
             // SIGTERM (systemd) and SIGINT stop the server cleanly: sinks flushed, statistics
@@ -1127,12 +1115,30 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
                 }
             }
             let end = duration.map(|d| Instant::now() + d);
+            let mut fallen = None;
             while !signaled.load(std::sync::atomic::Ordering::Relaxed)
                 && end.is_none_or(|e| Instant::now() < e)
             {
+                fallen = crew.fallen();
+                if fallen.is_some() {
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(100));
             }
-            let why = if signaled.load(std::sync::atomic::Ordering::Relaxed) {
+            let why = if fallen.is_some() {
+                // The stop below waits for threads; one of them is gone and another may be
+                // stuck on it. The service manager restarts a process that has exited, so
+                // the exit must not depend on them.
+                let limit = Duration::from_nanos(delay * 1000 / 27) + Duration::from_secs(10);
+                std::thread::Builder::new()
+                    .name("exit".into())
+                    .spawn(move || {
+                        std::thread::sleep(limit);
+                        tracing::error!("the stop did not finish; exiting");
+                        std::process::exit(1);
+                    })?;
+                "thread"
+            } else if signaled.load(std::sync::atomic::Ordering::Relaxed) {
                 "signal"
             } else {
                 "duration"
@@ -1179,7 +1185,10 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
                 );
             }
             let _ = tables.join();
-            Ok(())
+            match fallen {
+                Some(name) => bail!("thread {name} ended while the server was running"),
+                None => Ok(()),
+            }
         }
     }
 }
