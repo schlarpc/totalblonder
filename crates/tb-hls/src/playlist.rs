@@ -20,6 +20,11 @@
 //! from a playlist holds a NaN, a negative, an infinite or an absurdly large time. Media
 //! sequence numbers are [`Msn`]s, and a playlist that numbers a segment beyond [`Msn::MAX`]
 //! or gives a byte range beyond [`ByteSpan::LIMIT`] is refused.
+//!
+//! What a playlist makes is bounded however it is written ([`limits`]). A URI line of two
+//! bytes becomes a resolved URL of the base's length, so the text's size alone does not
+//! bound the result: the entries are counted and the bytes of every URL made are budgeted,
+//! and a playlist beyond a limit is refused ([`PlaylistError::TooLarge`]).
 
 use url::Url;
 
@@ -34,6 +39,14 @@ pub enum PlaylistError {
     /// A URI did not resolve against the playlist URL.
     #[error("bad URI {0:?}")]
     Uri(String),
+    /// The playlist is beyond one of the [`limits`].
+    #[error("too large: more than {max} {what}")]
+    TooLarge {
+        /// What there is too much of.
+        what: &'static str,
+        /// The limit.
+        max: usize,
+    },
     /// A tag's value did not parse.
     #[error("{tag}: {why}")]
     Tag {
@@ -42,6 +55,26 @@ pub enum PlaylistError {
         /// What was wrong.
         why: String,
     },
+}
+
+/// The most a playlist may hold. A playlist beyond one of these is refused, except where
+/// noted.
+pub mod limits {
+    /// Segments of a media playlist (4.5 days of 6 s segments).
+    pub const SEGMENTS: usize = 1 << 16;
+    /// Parts of a media playlist, all segments together.
+    pub const PARTS: usize = 1 << 16;
+    /// Variants of a multivariant playlist, and renditions.
+    pub const VARIANTS: usize = 1024;
+    /// Date ranges (distinct `ID`s). Ranges after these are left out.
+    pub const DATERANGES: usize = 1 << 14;
+    /// Client attributes (`X-…`) of one date range. Attributes after these are left out.
+    pub const RANGE_ATTRIBUTES: usize = 64;
+    /// Bytes of one resolved URL.
+    pub const URL: usize = 2048;
+    /// Bytes of all resolved URLs of a playlist together, each segment's copy of its map
+    /// included.
+    pub const URL_BYTES: usize = 8 << 20;
 }
 
 /// A playlist of either kind.
@@ -408,9 +441,63 @@ pub fn parse_date(s: &str) -> Option<f64> {
     Some((days * 86_400 + h * 3600 + mi * 60 + se - off) as f64 + frac)
 }
 
-fn resolve(base: &Url, uri: &str) -> Result<Url, PlaylistError> {
-    base.join(uri.trim())
-        .map_err(|_| PlaylistError::Uri(uri.to_owned()))
+/// Makes the URLs of one playlist, within [`limits::URL`] each and [`limits::URL_BYTES`]
+/// together. Every URL a playlist holds comes from here.
+struct Urls<'a> {
+    base: &'a Url,
+    left: usize,
+}
+
+impl<'a> Urls<'a> {
+    fn new(base: &'a Url) -> Self {
+        Urls {
+            base,
+            left: limits::URL_BYTES,
+        }
+    }
+
+    fn charge(&mut self, u: &Url) -> Result<(), PlaylistError> {
+        self.left = self
+            .left
+            .checked_sub(u.as_str().len())
+            .ok_or(PlaylistError::TooLarge {
+                what: "bytes of URLs",
+                max: limits::URL_BYTES,
+            })?;
+        Ok(())
+    }
+
+    /// `uri` against the playlist's URL.
+    fn resolve(&mut self, uri: &str) -> Result<Url, PlaylistError> {
+        let uri = uri.trim();
+        let bad = || PlaylistError::Uri(uri.chars().take(200).collect());
+        // (a relative reference can only grow by the base, which is itself within the limit
+        // or the result is refused below)
+        if uri.len() > limits::URL {
+            return Err(bad());
+        }
+        let u = self.base.join(uri).map_err(|_| bad())?;
+        if u.as_str().len() > limits::URL {
+            return Err(bad());
+        }
+        self.charge(&u)?;
+        Ok(u)
+    }
+
+    /// Another copy of a URL made before.
+    fn again(&mut self, u: &Url) -> Result<Url, PlaylistError> {
+        self.charge(u)?;
+        Ok(u.clone())
+    }
+}
+
+/// `v` with `x` added, unless it has `max` items.
+fn push<T>(v: &mut Vec<T>, x: T, what: &'static str, max: usize) -> Result<(), PlaylistError> {
+    if v.len() >= max {
+        return Err(PlaylistError::TooLarge { what, max });
+    }
+    v.push(x);
+    Ok(())
 }
 
 /// Parses `text`, fetched from `base`.
@@ -429,6 +516,7 @@ pub fn parse(text: &str, base: &Url) -> Result<Playlist, PlaylistError> {
 
 fn parse_multivariant(lines: &[&str], base: &Url) -> Result<Multivariant, PlaylistError> {
     let mut m = Multivariant::default();
+    let mut urls = Urls::new(base);
     let mut pending: Option<Vec<(String, String)>> = None;
     for l in lines {
         if let Some(v) = l.strip_prefix("#EXT-X-STREAM-INF:") {
@@ -442,14 +530,15 @@ fn parse_multivariant(lines: &[&str], base: &Url) -> Result<Multivariant, Playli
                 Some("CLOSED-CAPTIONS") => RenditionKind::ClosedCaptions,
                 _ => continue,
             };
-            m.renditions.push(Rendition {
+            let r = Rendition {
                 kind,
                 group: attr(&a, "GROUP-ID").unwrap_or("").to_owned(),
                 language: attr(&a, "LANGUAGE").map(str::to_owned),
                 name: attr(&a, "NAME").unwrap_or("").to_owned(),
                 default: attr(&a, "DEFAULT") == Some("YES"),
-                uri: attr(&a, "URI").map(|u| resolve(base, u)).transpose()?,
-            });
+                uri: attr(&a, "URI").map(|u| urls.resolve(u)).transpose()?,
+            };
+            push(&mut m.renditions, r, "renditions", limits::VARIANTS)?;
         } else if !l.starts_with('#')
             && let Some(a) = pending.take()
         {
@@ -457,7 +546,7 @@ fn parse_multivariant(lines: &[&str], base: &Url) -> Result<Multivariant, Playli
                 let (w, h) = r.split_once('x')?;
                 Some((w.parse().ok()?, h.parse().ok()?))
             });
-            m.variants.push(Variant {
+            let v = Variant {
                 bandwidth: attr(&a, "BANDWIDTH")
                     .map(|b| int("EXT-X-STREAM-INF", b))
                     .transpose()?
@@ -465,8 +554,9 @@ fn parse_multivariant(lines: &[&str], base: &Url) -> Result<Multivariant, Playli
                 codecs: attr(&a, "CODECS").map(str::to_owned),
                 resolution,
                 audio: attr(&a, "AUDIO").map(str::to_owned),
-                uri: resolve(base, l)?,
-            });
+                uri: urls.resolve(l)?,
+            };
+            push(&mut m.variants, v, "variants", limits::VARIANTS)?;
         }
     }
     Ok(m)
@@ -481,6 +571,11 @@ fn numbered_too_far() -> PlaylistError {
 
 fn parse_media(lines: &[&str], base: &Url) -> Result<MediaPlaylist, PlaylistError> {
     let mut p = MediaPlaylist::default();
+    let mut urls = Urls::new(base);
+    // where each date range is in `p.dateranges`, by `ID`
+    let mut ranges: std::collections::HashMap<String, usize> = Default::default();
+    // parts of complete segments
+    let mut parts_before = 0usize;
     let mut parts: Vec<Part> = Vec::new();
     let mut duration: Option<Seconds> = None;
     let mut range: Option<ByteRange> = None;
@@ -498,7 +593,7 @@ fn parse_media(lines: &[&str], base: &Url) -> Result<MediaPlaylist, PlaylistErro
                 })?;
         } else if let Some(v) = l.strip_prefix("#EXT-X-MAP:") {
             let a = attributes(v);
-            p.map = attr(&a, "URI").map(|u| resolve(base, u)).transpose()?;
+            p.map = attr(&a, "URI").map(|u| urls.resolve(u)).transpose()?;
         } else if let Some(v) = l.strip_prefix("#EXTINF:") {
             let d = v.split(',').next().unwrap_or("");
             duration = Some(num("EXTINF", d)?);
@@ -523,28 +618,35 @@ fn parse_media(lines: &[&str], base: &Url) -> Result<MediaPlaylist, PlaylistErro
             let duration = secs("DURATION")
                 .or_else(|| date("END-DATE").and_then(|e| span(e - start)))
                 .or_else(|| secs("PLANNED-DURATION"));
-            let x: Vec<(String, String)> = a
-                .iter()
-                .filter(|(k, _)| k.starts_with("X-"))
-                .cloned()
-                .collect();
-            match p.dateranges.iter_mut().find(|d| d.id == id) {
-                Some(d) => {
-                    d.duration = duration.or(d.duration);
-                    for (k, v) in x {
-                        match d.attributes.iter_mut().find(|(n, _)| *n == k) {
-                            Some(slot) => slot.1 = v,
-                            None => d.attributes.push((k, v)),
-                        }
+            // At most RANGE_ATTRIBUTES a range, so the search for a name below is short
+            // however many tags repeat the ID.
+            let x = a.iter().filter(|(k, _)| k.starts_with("X-")).cloned();
+            let known = ranges.get(id).copied();
+            let i = match known {
+                Some(i) => Some(i),
+                None if p.dateranges.len() < limits::DATERANGES => {
+                    ranges.insert(id.to_owned(), p.dateranges.len());
+                    p.dateranges.push(DateRange {
+                        id: id.to_owned(),
+                        class: attr(&a, "CLASS").map(str::to_owned),
+                        start,
+                        duration: None,
+                        attributes: Vec::new(),
+                    });
+                    Some(p.dateranges.len() - 1)
+                }
+                None => None,
+            };
+            if let Some(d) = i.and_then(|i| p.dateranges.get_mut(i)) {
+                d.duration = duration.or(d.duration);
+                for (k, v) in x {
+                    let at = d.attributes.iter().position(|(n, _)| *n == k);
+                    if let Some(slot) = at.and_then(|i| d.attributes.get_mut(i)) {
+                        slot.1 = v;
+                    } else if d.attributes.len() < limits::RANGE_ATTRIBUTES {
+                        d.attributes.push((k, v));
                     }
                 }
-                None => p.dateranges.push(DateRange {
-                    id: id.to_owned(),
-                    class: attr(&a, "CLASS").map(str::to_owned),
-                    start,
-                    duration,
-                    attributes: x,
-                }),
             }
         } else if let Some(v) = l.strip_prefix("#EXT-X-PART:") {
             let a = attributes(v);
@@ -554,22 +656,28 @@ fn parse_media(lines: &[&str], base: &Url) -> Result<MediaPlaylist, PlaylistErro
                     why: "no URI".into(),
                 });
             };
-            parts.push(Part {
-                uri: resolve(base, uri)?,
+            let part = Part {
+                uri: urls.resolve(uri)?,
                 duration: num("EXT-X-PART", attr(&a, "DURATION").unwrap_or("0"))?,
                 independent: attr(&a, "INDEPENDENT") == Some("YES"),
                 range: attr(&a, "BYTERANGE")
                     .map(|r| byte_range("EXT-X-PART", r))
                     .transpose()?,
                 gap: attr(&a, "GAP") == Some("YES"),
-            });
+            };
+            push(
+                &mut parts,
+                part,
+                "parts",
+                limits::PARTS.saturating_sub(parts_before),
+            )?;
         } else if let Some(v) = l.strip_prefix("#EXT-X-PRELOAD-HINT:") {
             let a = attributes(v);
             if attr(&a, "TYPE") == Some("PART")
                 && let Some(uri) = attr(&a, "URI")
             {
                 p.preload_hint = Some(PreloadHint {
-                    uri: resolve(base, uri)?,
+                    uri: urls.resolve(uri)?,
                     start: attr(&a, "BYTERANGE-START").and_then(|v| v.parse().ok()),
                     len: attr(&a, "BYTERANGE-LENGTH").and_then(|v| v.parse().ok()),
                 });
@@ -592,16 +700,18 @@ fn parse_media(lines: &[&str], base: &Url) -> Result<MediaPlaylist, PlaylistErro
             let d = duration.unwrap_or(Seconds::ZERO);
             let at = pdt;
             pdt = pdt.map(|t| t + d.get());
-            p.segments.push(Segment {
+            parts_before += parts.len();
+            let segment = Segment {
                 msn,
-                uri: resolve(base, l)?,
+                uri: urls.resolve(l)?,
                 duration: d,
                 range: range.take(),
                 discontinuity: std::mem::take(&mut discontinuity),
-                map: p.map.clone(),
+                map: p.map.as_ref().map(|m| urls.again(m)).transpose()?,
                 parts: std::mem::take(&mut parts),
                 pdt: at,
-            });
+            };
+            push(&mut p.segments, segment, "segments", limits::SEGMENTS)?;
             duration = None;
         }
     }
@@ -784,6 +894,72 @@ b0.ts
             Playlist::Media(p) => Ok(p),
             Playlist::Multivariant(_) => panic!("media expected"),
         }
+    }
+
+    /// A playlist cannot be made to hold more than the limits, however small its text.
+    #[test]
+    fn a_playlist_is_bounded() {
+        let too_large = |r: Result<MediaPlaylist, PlaylistError>| {
+            matches!(r, Err(PlaylistError::TooLarge { .. }))
+        };
+        // two bytes a line, each a URL of the base's length
+        let head = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n";
+        let p = media(&format!("{head}{}", "a\n".repeat(limits::SEGMENTS))).unwrap();
+        assert_eq!(p.segments.len(), limits::SEGMENTS);
+        assert!(too_large(media(&format!(
+            "{head}{}",
+            "a\n".repeat(limits::SEGMENTS + 1)
+        ))));
+        // a long map is copied into every segment: the copies are budgeted
+        let map = format!("#EXT-X-MAP:URI=\"{}\"\n", "m".repeat(1900));
+        let n = limits::URL_BYTES / 1900;
+        assert!(too_large(media(&format!("{head}{map}{}", "a\n".repeat(n)))));
+        assert!(media(&format!("{head}{map}{}", "a\n".repeat(100))).is_ok());
+        // a URL longer than the limit
+        let long = format!("{head}{}\n", "a".repeat(limits::URL + 1));
+        assert!(matches!(media(&long), Err(PlaylistError::Uri(_))));
+        // parts, in complete segments and in the open one together
+        let part = "#EXT-X-PART:DURATION=1,URI=\"p\"\n";
+        let t = format!(
+            "{head}{}a\n{}",
+            part.repeat(limits::PARTS - 1),
+            part.repeat(2)
+        );
+        assert!(too_large(media(&t)));
+        // variants
+        let v = "#EXT-X-STREAM-INF:BANDWIDTH=1\nv\n";
+        let t = format!("#EXTM3U\n{}", v.repeat(limits::VARIANTS + 1));
+        assert!(matches!(
+            parse(&t, &base()),
+            Err(PlaylistError::TooLarge { .. })
+        ));
+    }
+
+    /// Date ranges: many IDs, one ID repeated with ever new attributes, and one tag with
+    /// very many attributes all stay within the limits (and take linear time: the merge by
+    /// ID searched every range, and every attribute of the range, for each one added).
+    #[test]
+    fn date_ranges_are_bounded() {
+        let head = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n";
+        let tag = |id: usize, x: usize| {
+            format!(
+                "#EXT-X-DATERANGE:ID=\"{id}\",START-DATE=\"2026-11-28T03:00:00Z\",X-A{x}=\"v\"\n"
+            )
+        };
+        let many: String = (0..limits::DATERANGES + 500).map(|i| tag(i, 0)).collect();
+        let p = media(&format!("{head}{many}")).unwrap();
+        assert_eq!(p.dateranges.len(), limits::DATERANGES);
+        assert_eq!(p.dateranges[limits::DATERANGES - 1].id, "16383");
+        let same: String = (0..40_000).map(|x| tag(7, x)).collect();
+        let p = media(&format!("{head}{same}")).unwrap();
+        assert_eq!(p.dateranges.len(), 1);
+        assert_eq!(p.dateranges[0].attributes.len(), limits::RANGE_ATTRIBUTES);
+        assert_eq!(p.dateranges[0].attr("X-A0"), Some("v"));
+        let wide: String = (0..40_000).map(|x| format!(",X-B{x}=1")).collect();
+        let t =
+            format!("{head}#EXT-X-DATERANGE:ID=\"w\",START-DATE=\"2026-11-28T03:00:00Z\"{wide}\n");
+        let p = media(&t).unwrap();
+        assert_eq!(p.dateranges[0].attributes.len(), limits::RANGE_ATTRIBUTES);
     }
 
     /// Integers near `u64::MAX` are refused where they are read: `media_sequence + len`

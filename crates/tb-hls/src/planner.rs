@@ -87,8 +87,10 @@ pub struct Planner {
     pl: Option<MediaPlaylist>,
     at: Option<Position>,
     map_have: Option<Url>,
-    /// End of the last byte range per resource, for ranges without an offset.
-    range_end: std::collections::HashMap<Url, u64>,
+    /// The resource of the last byte range fetched and the byte after it, where a range
+    /// without an offset continues (RFC 8216bis §4.4.4.2: only when it follows a range of
+    /// the same resource, so one resource is all there is to remember).
+    range_end: Option<(Url, u64)>,
     /// The last request was a reload that came back without what it waited for.
     stalled: bool,
     /// The wall clock, seconds since the Unix epoch (scheduled playlists).
@@ -137,7 +139,7 @@ impl Planner {
             pl: None,
             at: None,
             map_have: None,
-            range_end: Default::default(),
+            range_end: None,
             stalled: false,
             now: None,
             loaded_at: None,
@@ -331,8 +333,9 @@ impl Planner {
                     Some((parts, complete)) => {
                         if let Some(p) = parts.get(at.part) {
                             let range = p.range.map(|r| {
-                                let start = r.offset.unwrap_or_else(|| {
-                                    self.range_end.get(&p.uri).copied().unwrap_or(0)
+                                let start = r.offset.unwrap_or_else(|| match &self.range_end {
+                                    Some((u, end)) if *u == p.uri => *end,
+                                    _ => 0,
                                 });
                                 ByteSpan::new(start, Some(r.len))
                             });
@@ -415,7 +418,7 @@ impl Planner {
             Fetch::Map(u) => self.map_have = Some(u.clone()),
             Fetch::Media(m) => {
                 if let Some(span) = m.range {
-                    self.range_end.insert(m.url.clone(), span.end_after(len));
+                    self.range_end = Some((m.url.clone(), span.end_after(len)));
                 }
                 self.at = Some(match m.part {
                     Some(p) => Position {
@@ -754,5 +757,29 @@ mod tests {
             panic!()
         };
         assert_eq!(m.range, Some(ByteSpan::new(100, Some(50))));
+    }
+
+    /// The planner remembers the end of one byte range, not of every resource it ever
+    /// fetched a range of (a map that gained an entry per URL and was never pruned).
+    #[test]
+    fn one_range_end_is_remembered() {
+        let mut p = Planner::new(base());
+        for k in 0..1000u64 {
+            let text = format!(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-PART-INF:PART-TARGET=1\n#EXT-X-SERVER-CONTROL:PART-HOLD-BACK=1\n#EXT-X-MEDIA-SEQUENCE:{k}\n#EXT-X-PART:DURATION=1,URI=\"r{k}.mp4\",BYTERANGE=\"10@0\",INDEPENDENT=YES\n#EXT-X-PART:DURATION=1,URI=\"r{k}.mp4\",BYTERANGE=\"5\"\n"
+            );
+            p.playlist(media(&text));
+            p.restart();
+            let f = p.next_fetch();
+            p.fetched(&f, 10);
+            let f = p.next_fetch();
+            let Fetch::Media(m) = &f else { panic!("{f:?}") };
+            assert_eq!(m.range, Some(ByteSpan::new(10, Some(5))), "after part 0");
+            p.fetched(&f, 5);
+            assert_eq!(
+                p.range_end.as_ref().map(|(u, e)| (u.path().to_owned(), *e)),
+                Some((format!("/live/r{k}.mp4"), 15))
+            );
+        }
     }
 }
