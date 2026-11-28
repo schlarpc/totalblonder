@@ -15,8 +15,13 @@
 //! are kept with their client attributes (`X-…`); tags with the same `ID` merge (§4.4.5.1).
 //!
 //! Unknown tags are ignored, as the RFC requires of clients.
+//!
+//! Every number of seconds is read into [`Seconds`] or [`PositiveSeconds`], so nothing made
+//! from a playlist holds a NaN, a negative, an infinite or an absurdly large time.
 
 use url::Url;
+
+use crate::units::{PositiveSeconds, Seconds};
 
 /// Why a playlist could not be read.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -119,8 +124,8 @@ pub struct ByteRange {
 pub struct Part {
     /// `URI`.
     pub uri: Url,
-    /// `DURATION`, seconds.
-    pub duration: f64,
+    /// `DURATION`.
+    pub duration: Seconds,
     /// `INDEPENDENT=YES`: it starts with a key frame.
     pub independent: bool,
     /// `BYTERANGE`.
@@ -136,8 +141,8 @@ pub struct Segment {
     pub msn: u64,
     /// The URI line.
     pub uri: Url,
-    /// `EXTINF` duration, seconds.
-    pub duration: f64,
+    /// `EXTINF` duration.
+    pub duration: Seconds,
     /// `EXT-X-BYTERANGE`.
     pub range: Option<ByteRange>,
     /// `EXT-X-DISCONTINUITY` before it.
@@ -160,7 +165,9 @@ pub struct DateRange {
     pub class: Option<String>,
     /// `START-DATE`, seconds since the Unix epoch.
     pub start: f64,
-    /// Its length: `DURATION`, else `END-DATE` − `START-DATE`, else `PLANNED-DURATION`.
+    /// Its length, seconds: `DURATION`, else `END-DATE` − `START-DATE`, else
+    /// `PLANNED-DURATION`. Finite and not negative (a value that is neither counts as not
+    /// given).
     pub duration: Option<f64>,
     /// The client attributes (`X-…`), names as written.
     pub attributes: Vec<(String, String)>,
@@ -188,10 +195,10 @@ pub struct PreloadHint {
 }
 
 /// A media playlist.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MediaPlaylist {
-    /// `EXT-X-TARGETDURATION`, seconds.
-    pub target_duration: f64,
+    /// `EXT-X-TARGETDURATION`; [`MediaPlaylist::DEFAULT_TARGET`] when the playlist has none.
+    pub target_duration: PositiveSeconds,
     /// `EXT-X-MEDIA-SEQUENCE`.
     pub media_sequence: u64,
     /// Complete segments, oldest first.
@@ -204,19 +211,42 @@ pub struct MediaPlaylist {
     pub preload_hint: Option<PreloadHint>,
     /// `CAN-BLOCK-RELOAD=YES`.
     pub can_block_reload: bool,
-    /// `PART-HOLD-BACK`, seconds.
-    pub part_hold_back: Option<f64>,
-    /// `HOLD-BACK`, seconds.
-    pub hold_back: Option<f64>,
-    /// `PART-TARGET`, seconds.
-    pub part_target: Option<f64>,
+    /// `PART-HOLD-BACK`; a value that is not a positive number counts as not given.
+    pub part_hold_back: Option<PositiveSeconds>,
+    /// `HOLD-BACK`; likewise.
+    pub hold_back: Option<PositiveSeconds>,
+    /// `PART-TARGET`; likewise.
+    pub part_target: Option<PositiveSeconds>,
     /// `EXT-X-ENDLIST`.
     pub ended: bool,
     /// `EXT-X-DATERANGE` spans, by `ID`, in order of first appearance.
     pub dateranges: Vec<DateRange>,
 }
 
+impl Default for MediaPlaylist {
+    fn default() -> Self {
+        MediaPlaylist {
+            target_duration: PositiveSeconds::new(Self::DEFAULT_TARGET)
+                .unwrap_or(PositiveSeconds::ONE),
+            media_sequence: 0,
+            segments: Vec::new(),
+            open_parts: Vec::new(),
+            map: None,
+            preload_hint: None,
+            can_block_reload: false,
+            part_hold_back: None,
+            hold_back: None,
+            part_target: None,
+            ended: false,
+            dateranges: Vec::new(),
+        }
+    }
+}
+
 impl MediaPlaylist {
+    /// The target duration of a playlist that gives none, seconds.
+    pub const DEFAULT_TARGET: f64 = 6.0;
+
     /// The MSN of the segment after the last complete one.
     pub fn next_msn(&self) -> u64 {
         self.media_sequence + self.segments.len() as u64
@@ -248,7 +278,7 @@ impl MediaPlaylist {
     pub fn segment_at(&self, t: f64) -> Option<&Segment> {
         self.segments
             .iter()
-            .find(|s| s.pdt.is_some_and(|p| p <= t && t < p + s.duration))
+            .find(|s| s.pdt.is_some_and(|p| p <= t && t < p + s.duration.get()))
     }
 
     /// Segment `msn`, if listed.
@@ -287,15 +317,20 @@ fn attr<'a>(a: &'a [(String, String)], k: &str) -> Option<&'a str> {
     a.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str())
 }
 
-fn num(tag: &'static str, v: &str) -> Result<f64, PlaylistError> {
-    v.trim()
-        .parse::<f64>()
-        .ok()
-        .filter(|x| x.is_finite() && *x >= 0.0)
-        .ok_or_else(|| PlaylistError::Tag {
-            tag,
-            why: format!("{v:?} is not a number"),
-        })
+/// A span a tag must have.
+fn num(tag: &'static str, v: &str) -> Result<Seconds, PlaylistError> {
+    Seconds::parse(v).ok_or_else(|| PlaylistError::Tag {
+        tag,
+        why: format!("{v:?} is not a number of seconds"),
+    })
+}
+
+/// A positive span a tag must have.
+fn positive(tag: &'static str, v: &str) -> Result<PositiveSeconds, PlaylistError> {
+    PositiveSeconds::parse(v).ok_or_else(|| PlaylistError::Tag {
+        tag,
+        why: format!("{v:?} is not a positive number of seconds"),
+    })
 }
 
 fn int(tag: &'static str, v: &str) -> Result<u64, PlaylistError> {
@@ -428,14 +463,14 @@ fn parse_multivariant(lines: &[&str], base: &Url) -> Result<Multivariant, Playli
 fn parse_media(lines: &[&str], base: &Url) -> Result<MediaPlaylist, PlaylistError> {
     let mut p = MediaPlaylist::default();
     let mut parts: Vec<Part> = Vec::new();
-    let mut duration: Option<f64> = None;
+    let mut duration: Option<Seconds> = None;
     let mut range: Option<ByteRange> = None;
     let mut discontinuity = false;
     // the wall-clock time of the next segment
     let mut pdt: Option<f64> = None;
     for l in lines {
         if let Some(v) = l.strip_prefix("#EXT-X-TARGETDURATION:") {
-            p.target_duration = num("EXT-X-TARGETDURATION", v)?;
+            p.target_duration = positive("EXT-X-TARGETDURATION", v)?;
         } else if let Some(v) = l.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
             p.media_sequence = int("EXT-X-MEDIA-SEQUENCE", v)?;
         } else if let Some(v) = l.strip_prefix("#EXT-X-MAP:") {
@@ -459,9 +494,11 @@ fn parse_media(lines: &[&str], base: &Url) -> Result<MediaPlaylist, PlaylistErro
             let (Some(id), Some(start)) = (attr(&a, "ID"), date("START-DATE")) else {
                 continue;
             };
-            let secs = |k: &str| attr(&a, k).and_then(|x| x.parse::<f64>().ok());
+            // (not cut to a day as `Seconds` is: a range may be a festival or a season)
+            let span = |x: f64| (x.is_finite() && x >= 0.0).then_some(x);
+            let secs = |k: &str| attr(&a, k).and_then(|x| span(x.trim().parse().ok()?));
             let duration = secs("DURATION")
-                .or_else(|| date("END-DATE").map(|e| e - start))
+                .or_else(|| date("END-DATE").and_then(|e| span(e - start)))
                 .or_else(|| secs("PLANNED-DURATION"));
             let x: Vec<(String, String)> = a
                 .iter()
@@ -517,18 +554,18 @@ fn parse_media(lines: &[&str], base: &Url) -> Result<MediaPlaylist, PlaylistErro
         } else if let Some(v) = l.strip_prefix("#EXT-X-SERVER-CONTROL:") {
             let a = attributes(v);
             p.can_block_reload = attr(&a, "CAN-BLOCK-RELOAD") == Some("YES");
-            p.part_hold_back = attr(&a, "PART-HOLD-BACK").and_then(|v| v.parse().ok());
-            p.hold_back = attr(&a, "HOLD-BACK").and_then(|v| v.parse().ok());
+            p.part_hold_back = attr(&a, "PART-HOLD-BACK").and_then(PositiveSeconds::parse);
+            p.hold_back = attr(&a, "HOLD-BACK").and_then(PositiveSeconds::parse);
         } else if let Some(v) = l.strip_prefix("#EXT-X-PART-INF:") {
             let a = attributes(v);
-            p.part_target = attr(&a, "PART-TARGET").and_then(|v| v.parse().ok());
+            p.part_target = attr(&a, "PART-TARGET").and_then(PositiveSeconds::parse);
         } else if *l == "#EXT-X-ENDLIST" {
             p.ended = true;
         } else if !l.starts_with('#') {
             let msn = p.media_sequence + p.segments.len() as u64;
-            let d = duration.unwrap_or(0.0);
+            let d = duration.unwrap_or(Seconds::ZERO);
             let at = pdt;
-            pdt = pdt.map(|t| t + d);
+            pdt = pdt.map(|t| t + d.get());
             p.segments.push(Segment {
                 msn,
                 uri: resolve(base, l)?,
@@ -581,11 +618,11 @@ fileSequence267.mp4
         let Playlist::Media(p) = parse(LL, &base()).unwrap() else {
             panic!()
         };
-        assert_eq!(p.target_duration, 4.0);
+        assert_eq!(p.target_duration.get(), 4.0);
         assert_eq!(p.media_sequence, 266);
         assert!(p.can_block_reload && p.low_latency());
-        assert_eq!(p.part_hold_back, Some(1.0));
-        assert_eq!(p.part_target, Some(0.33334));
+        assert_eq!(p.part_hold_back.map(|x| x.get()), Some(1.0));
+        assert_eq!(p.part_target.map(|x| x.get()), Some(0.33334));
         assert_eq!(p.segments.len(), 2);
         assert_eq!(p.next_msn(), 268);
         let s267 = p.segment(267).unwrap();
@@ -706,5 +743,69 @@ b0.ts
         assert!(p.segments[0].map.is_none());
         assert_eq!(parse("hello", &base()), Err(PlaylistError::NotM3u));
         assert!(parse("#EXTM3U\n#EXTINF:abc,\nx.ts\n", &base()).is_err());
+    }
+
+    fn media(text: &str) -> Result<MediaPlaylist, PlaylistError> {
+        match parse(text, &base())? {
+            Playlist::Media(p) => Ok(p),
+            Playlist::Multivariant(_) => panic!("media expected"),
+        }
+    }
+
+    /// Hostile numbers never reach a field: a tag that must have a time is refused, an
+    /// optional attribute counts as not given, and an absurdly large value is cut.
+    #[test]
+    fn hostile_numbers_do_not_reach_the_fields() {
+        for bad in ["NaN", "inf", "-1", "0", "-inf"] {
+            let t = format!("#EXTM3U\n#EXT-X-TARGETDURATION:{bad}\n#EXTINF:4,\ns0.ts\n");
+            assert!(media(&t).is_err(), "TARGETDURATION:{bad}");
+        }
+        for bad in ["NaN", "inf", "-1"] {
+            let t = format!("#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:{bad},\ns0.ts\n");
+            assert!(media(&t).is_err(), "EXTINF:{bad}");
+            let t = format!(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-PART:DURATION={bad},URI=\"p.ts\"\n"
+            );
+            assert!(media(&t).is_err(), "PART DURATION={bad}");
+        }
+        for big in ["1e300", "1000000"] {
+            let t = format!("#EXTM3U\n#EXT-X-TARGETDURATION:{big}\n#EXTINF:{big},\ns0.ts\n");
+            let p = media(&t).unwrap();
+            assert_eq!(p.target_duration.get(), PositiveSeconds::MAX, "{big}");
+            assert_eq!(p.segments[0].duration.get(), Seconds::MAX, "{big}");
+        }
+        for bad in ["NaN", "0", "-3", "inf", "x"] {
+            let t = format!(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-PART-INF:PART-TARGET={bad}\n#EXT-X-SERVER-CONTROL:PART-HOLD-BACK={bad},HOLD-BACK={bad}\n#EXTINF:4,\ns0.ts\n"
+            );
+            let p = media(&t).unwrap();
+            assert_eq!(
+                (p.part_target, p.part_hold_back, p.hold_back),
+                (None, None, None),
+                "{bad}"
+            );
+        }
+        let p = media(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-SERVER-CONTROL:HOLD-BACK=1e12\n#EXTINF:4,\ns0.ts\n",
+        )
+        .unwrap();
+        assert_eq!(p.hold_back.map(|x| x.get()), Some(PositiveSeconds::MAX));
+        // a date range's length is finite and not negative, or not there
+        for (attrs, want) in [
+            ("DURATION=NaN", None),
+            ("DURATION=-5", None),
+            ("DURATION=inf", None),
+            ("END-DATE=\"2026-11-27T00:00:00Z\"", None),
+            ("DURATION=NaN,PLANNED-DURATION=30", Some(30.0)),
+            ("DURATION=1320", Some(1320.0)),
+        ] {
+            let t = format!(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-DATERANGE:ID=\"a\",START-DATE=\"2026-11-28T03:00:00Z\",{attrs}\n#EXTINF:4,\ns0.ts\n"
+            );
+            assert_eq!(media(&t).unwrap().dateranges[0].duration, want, "{attrs}");
+        }
+        // no EXT-X-TARGETDURATION at all: a default, not zero
+        let p = media("#EXTM3U\n#EXTINF:4,\ns0.ts\n").unwrap();
+        assert_eq!(p.target_duration.get(), MediaPlaylist::DEFAULT_TARGET);
     }
 }

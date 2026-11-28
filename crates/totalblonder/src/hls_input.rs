@@ -221,7 +221,7 @@ fn fetch_playlist(
         let f = planner.next_fetch();
         let target = planner
             .current()
-            .map_or(6.0, |p| p.target_duration.max(1.0));
+            .map_or(6.0, |p| p.target_duration.get().max(1.0));
         let timeout = Duration::from_secs_f64(target * 3.0 + 5.0);
         match &f {
             Fetch::Wait(d) => {

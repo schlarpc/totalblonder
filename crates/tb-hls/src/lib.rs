@@ -7,6 +7,8 @@
 //!   configurations, and each fragment's samples.
 //! - [`planner`]: which part, segment or playlist to request next, from where to start at the
 //!   live edge, and when to fall back from parts to whole segments.
+//! - [`units`]: the validated numbers the three share. Everything here reads what an origin
+//!   sent, and the origin may be hostile.
 //!
 //! MPEG-TS segments are left to `tb-tsin`. Decoding stays in the sandboxed worker: nothing
 //! here touches libav.
@@ -15,3 +17,4 @@
 pub mod fmp4;
 pub mod planner;
 pub mod playlist;
+pub mod units;

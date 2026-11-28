@@ -27,6 +27,7 @@ use std::time::Duration;
 use url::Url;
 
 use crate::playlist::MediaPlaylist;
+use crate::units::{PositiveSeconds, Seconds};
 
 /// How long before its air time a scheduled segment is fetched.
 pub const LOOKAHEAD: f64 = 8.0;
@@ -96,6 +97,26 @@ pub struct Planner {
     loaded_at: Option<f64>,
 }
 
+/// The index of the item (a part or a segment; `durations` oldest first) to start from so
+/// that at least `hold` of media lies between it and the live edge: the newest item when
+/// that one alone is enough, the oldest when all of them together are not. `None` only when
+/// there are no items; an index it gives is always one of theirs.
+fn back_from_edge(
+    durations: impl DoubleEndedIterator<Item = Seconds> + ExactSizeIterator,
+    hold: PositiveSeconds,
+) -> Option<usize> {
+    let mut acc = 0.0;
+    let mut first = None;
+    for (k, d) in durations.enumerate().rev() {
+        first = Some(k);
+        acc += d.get();
+        if acc >= hold.get() {
+            break;
+        }
+    }
+    first
+}
+
 fn with_query(url: &Url, msn: u64, part: Option<usize>) -> Url {
     let mut u = url.clone();
     {
@@ -158,7 +179,7 @@ impl Planner {
     fn next_scheduled(&mut self, now: f64) -> Fetch {
         let reload = |wait: f64| Fetch::Playlist {
             url: self.url.clone(),
-            wait: Duration::from_secs_f64(wait.max(0.0)),
+            wait: Seconds::clamped(wait).to_duration(),
         };
         if self.loaded_at.is_none_or(|t| now - t >= VOD_RELOAD) {
             return reload(0.0);
@@ -169,7 +190,7 @@ impl Planner {
         // Behind by more than the segment, or no position: from what airs now.
         let stale = self.at.is_some_and(|a| {
             pl.segment(a.msn)
-                .and_then(|s| Some(s.pdt? + s.duration))
+                .and_then(|s| Some(s.pdt? + s.duration.get()))
                 .is_some_and(|end| end < now - 1.0)
         });
         if self.at.is_none() || stale {
@@ -195,7 +216,7 @@ impl Planner {
         }
         let early = s.pdt.map_or(0.0, |p| p - now - LOOKAHEAD);
         if early > 0.0 {
-            return Fetch::Wait(Duration::from_secs_f64(early.min(1.0)));
+            return Fetch::Wait(Seconds::clamped(early.min(1.0)).to_duration());
         }
         Fetch::Media(Media {
             url: s.uri.clone(),
@@ -218,12 +239,12 @@ impl Planner {
 
     /// The start position at the live edge.
     fn start(pl: &MediaPlaylist) -> Option<Position> {
-        if pl.low_latency() && pl.part_target.is_some() {
-            let hold = pl
-                .part_hold_back
-                .unwrap_or(3.0 * pl.part_target.unwrap_or(1.0));
-            // Parts from the newest back, with their segment and index.
-            let mut all: Vec<(u64, usize, f64, bool)> = Vec::new();
+        if let Some(part_target) = pl.part_target
+            && pl.low_latency()
+        {
+            let hold = pl.part_hold_back.unwrap_or(part_target.times(3.0));
+            // Every part, oldest first, with its segment and index.
+            let mut all: Vec<(u64, usize, Seconds, bool)> = Vec::new();
             for s in &pl.segments {
                 for (i, p) in s.parts.iter().enumerate() {
                     all.push((s.msn, i, p.duration, p.independent || i == 0));
@@ -232,29 +253,18 @@ impl Planner {
             for (i, p) in pl.open_parts.iter().enumerate() {
                 all.push((pl.next_msn(), i, p.duration, p.independent || i == 0));
             }
-            if !all.is_empty() {
-                let mut acc = 0.0;
-                let mut k = all.len();
-                while k > 0 && acc < hold {
-                    k -= 1;
-                    acc += all[k].2;
-                }
-                while k > 0 && !all[k].3 {
+            if let Some(mut k) = back_from_edge(all.iter().map(|p| p.2), hold) {
+                while k > 0 && !all.get(k).is_some_and(|p| p.3) {
                     k -= 1;
                 }
-                return Some(Position {
-                    msn: all[k].0,
-                    part: all[k].1,
+                return all.get(k).map(|p| Position {
+                    msn: p.0,
+                    part: p.1,
                 });
             }
         }
-        let hold = pl.hold_back.unwrap_or(3.0 * pl.target_duration);
-        let mut acc = 0.0;
-        let mut k = pl.segments.len();
-        while k > 0 && acc < hold {
-            k -= 1;
-            acc += pl.segments[k].duration;
-        }
+        let hold = pl.hold_back.unwrap_or(pl.target_duration.times(3.0));
+        let k = back_from_edge(pl.segments.iter().map(|s| s.duration), hold)?;
         pl.segments.get(k).map(|s| Position {
             msn: s.msn,
             part: 0,
@@ -262,20 +272,17 @@ impl Planner {
     }
 
     fn reload(&self, at: Option<Position>, pl: &MediaPlaylist) -> Fetch {
-        let half = |s: f64| Duration::from_secs_f64((s / 2.0).clamp(0.05, 5.0));
+        let half = |s: PositiveSeconds| Seconds::clamped((s.get() / 2.0).clamp(0.05, 5.0));
+        let half = half(pl.part_target.unwrap_or(pl.target_duration)).to_duration();
         match at {
             Some(p) if pl.can_block_reload => Fetch::Playlist {
                 url: with_query(&self.url, p.msn, pl.low_latency().then_some(p.part)),
                 // a held request that came back early is not repeated at once
-                wait: if self.stalled {
-                    half(pl.part_target.unwrap_or(pl.target_duration))
-                } else {
-                    Duration::ZERO
-                },
+                wait: if self.stalled { half } else { Duration::ZERO },
             },
             _ => Fetch::Playlist {
                 url: self.url.clone(),
-                wait: half(pl.part_target.unwrap_or(pl.target_duration)),
+                wait: half,
             },
         }
     }
@@ -653,6 +660,71 @@ mod tests {
         // Far behind (the box was off): from what airs now.
         r.set_now(t0 + 14.0);
         assert_eq!(uri(&r.next_fetch()), "b0.ts");
+    }
+
+    /// The hostile values of the audit: none of them panics, indexes past the parts or
+    /// makes a wait that is not a time.
+    #[test]
+    fn hostile_hold_backs_and_targets() {
+        let walk = |text: &str| {
+            let mut p = Planner::new(base());
+            p.playlist(media(text));
+            let mut out = Vec::new();
+            for _ in 0..4 {
+                let f = p.next_fetch();
+                p.fetched(&f, 100);
+                out.push(f);
+            }
+            out
+        };
+        // PART-HOLD-BACK=0 indexed one past the last part
+        for bad in ["0", "-1", "NaN", "1e-300", "1e300", "inf"] {
+            let got = walk(&format!(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-PART-INF:PART-TARGET=1\n#EXT-X-SERVER-CONTROL:PART-HOLD-BACK={bad}\n#EXT-X-PART:DURATION=1,URI=\"p0.ts\"\n"
+            ));
+            assert_eq!(uri(&got[0]), "p0.ts", "PART-HOLD-BACK={bad}");
+        }
+        // PART-TARGET=NaN went through `clamp` into `Duration::from_secs_f64`
+        for bad in ["NaN", "0", "-1", "1e300", "inf"] {
+            let got = walk(&format!(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-PART-INF:PART-TARGET={bad}\n#EXTINF:4,\ns0.ts\n"
+            ));
+            assert_eq!(uri(&got[0]), "s0.ts", "PART-TARGET={bad}");
+            for f in &got[1..] {
+                let Fetch::Playlist { wait, .. } = f else {
+                    panic!("{f:?}")
+                };
+                assert!(
+                    (Duration::from_millis(50)..=Duration::from_secs(5)).contains(wait),
+                    "PART-TARGET={bad}: {wait:?}"
+                );
+            }
+        }
+        // HOLD-BACK beyond everything listed starts at the oldest segment, not past it
+        for bad in ["1e12", "1e300"] {
+            let got = walk(&format!(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-SERVER-CONTROL:HOLD-BACK={bad}\n#EXTINF:4,\ns0.ts\n#EXTINF:4,\ns1.ts\n"
+            ));
+            assert_eq!(uri(&got[0]), "s0.ts", "HOLD-BACK={bad}");
+        }
+        // zero-length items never reach the hold-back: the oldest, not an index before it
+        let got = walk("#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:0,\ns0.ts\n#EXTINF:0,\ns1.ts\n");
+        assert_eq!(uri(&got[0]), "s0.ts");
+    }
+
+    /// The start index is always one of the items.
+    #[test]
+    fn back_from_edge_stays_inside() {
+        let from = |v: &[f64], hold: f64| {
+            let d: Vec<Seconds> = v.iter().map(|x| Seconds::clamped(*x)).collect();
+            back_from_edge(d.into_iter(), PositiveSeconds::new(hold).unwrap())
+        };
+        assert_eq!(from(&[], 1.0), None);
+        assert_eq!(from(&[2.0, 2.0, 2.0], 0.001), Some(2));
+        assert_eq!(from(&[2.0, 2.0, 2.0], 2.0), Some(2));
+        assert_eq!(from(&[2.0, 2.0, 2.0], 2.5), Some(1));
+        assert_eq!(from(&[2.0, 2.0, 2.0], 3600.0), Some(0));
+        assert_eq!(from(&[0.0, 0.0], 1.0), Some(0));
     }
 
     /// Byte ranges without an offset continue after the previous range of the resource.
