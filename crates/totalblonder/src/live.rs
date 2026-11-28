@@ -230,6 +230,45 @@ impl GridSnap {
     }
 }
 
+/// What an audio track was last told of its input: the channel count of the last `Format`
+/// its queue took. Only [`TrackFormat::tell`] records one, and only when the queue took the
+/// message, so a `Format` lost to a full queue is sent again with the next block (recording
+/// it regardless left the track silent until the source's next change).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct TrackFormat(Option<u8>);
+
+impl TrackFormat {
+    /// Whether the track has been told of a source with this many channels.
+    fn knows(self, channels: u8) -> bool {
+        self.0 == Some(channels)
+    }
+
+    /// Makes sure the track knows the format before a block of it: sends `Format` if it does
+    /// not. Returns whether it knows now (false: the queue is full, and the block must not be
+    /// sent either: it would be mixed as the old format).
+    fn tell(
+        &mut self,
+        tx: &SyncSender<LiveAudio>,
+        channels: u8,
+        format: Option<tb_audio::pipeline::InputFormat>,
+    ) -> bool {
+        if self.knows(channels) {
+            return true;
+        }
+        let Some(format) = format else { return false };
+        if tx.try_send(LiveAudio::Format(format)).is_err() {
+            return false;
+        }
+        self.0 = Some(channels);
+        true
+    }
+
+    /// The source went away: the next block's format is told again.
+    fn forget(&mut self) {
+        self.0 = None;
+    }
+}
+
 fn to_ticks(pts: i64, tb: Rational) -> i64 {
     tb.rescale(pts, Rational::MPEG_27M)
 }
@@ -287,7 +326,7 @@ pub fn run_decoder(
     let mut bases: HashMap<StreamIndex, (Rational, MediaKind)> = HashMap::new();
     let mut grids: HashMap<StreamIndex, GridSnap> = HashMap::new();
     // the channel count each track was last told of
-    let mut format_sent: Vec<Option<u8>> = vec![None; target.audio.len()];
+    let mut format_sent = vec![TrackFormat::default(); target.audio.len()];
     let delay = target.delay;
     while !clock.stopping() {
         // Everything the socket delivered goes to the worker (never blocking).
@@ -315,7 +354,7 @@ pub fn run_decoder(
                             for a in &target.audio {
                                 let _ = a.try_send(LiveAudio::Closed);
                             }
-                            format_sent.iter_mut().for_each(|f| *f = None);
+                            format_sent.iter_mut().for_each(TrackFormat::forget);
                         }
                         // a stream no track takes is not decoded
                         InputEvent::Packet(p) if !opened.contains(&p.stream) => continue,
@@ -398,7 +437,11 @@ pub fn run_decoder(
                         continue;
                     };
                     let mut fmt = None;
-                    if ks.iter().any(|&k| format_sent[k] != Some(a.desc.channels)) {
+                    if ks.iter().any(|&k| {
+                        format_sent
+                            .get(k)
+                            .is_some_and(|f| !f.knows(a.desc.channels))
+                    }) {
                         use tb_audio::layout::{InputLayout, Speaker};
                         // The worker resamples to mono, stereo or 5.1 (A/52 order).
                         let layout = match a.desc.channels {
@@ -424,13 +467,12 @@ pub fn run_decoder(
                         .filter_map(|c| a.channel(c))
                         .collect();
                     for &k in ks {
-                        let Some(tx) = target.audio.get(k) else {
+                        let (Some(tx), Some(told)) = (target.audio.get(k), format_sent.get_mut(k))
+                        else {
                             continue;
                         };
-                        if format_sent[k] != Some(a.desc.channels) {
-                            let Some(f) = fmt else { continue };
-                            let _ = tx.try_send(LiveAudio::Format(f));
-                            format_sent[k] = Some(a.desc.channels);
+                        if !told.tell(tx, a.desc.channels, fmt) {
+                            continue;
                         }
                         if tx
                             .try_send(LiveAudio::Block {
@@ -537,6 +579,38 @@ mod tests {
         let t = out[199] + 1000 * p + p / 2;
         assert_eq!(g.snap(t), t);
         assert_eq!(g.snap(t + p + 13_000), t + p);
+    }
+
+    /// A `Format` that a full queue refused is not recorded: the track is told again with the
+    /// next block, and no block goes out before its format.
+    #[test]
+    fn a_format_lost_to_a_full_queue_is_sent_again() {
+        use tb_audio::layout::InputLayout;
+        use tb_audio::pipeline::InputFormat;
+        use tb_audio::resample::InputRate;
+        let format = Some(InputFormat {
+            rate: InputRate::new(48_000).unwrap(),
+            layout: InputLayout::default_for(2).unwrap(),
+        });
+        let (tx, rx) = sync_channel(1);
+        tx.try_send(LiveAudio::Closed).unwrap();
+        let mut told = TrackFormat::default();
+        // the queue is full: nothing is recorded, and the caller sends no block
+        assert!(!told.tell(&tx, 2, format));
+        assert_eq!(told, TrackFormat(None));
+        assert!(matches!(rx.try_recv(), Ok(LiveAudio::Closed)));
+        // room again: the format goes out with the next block and is recorded
+        assert!(told.tell(&tx, 2, format));
+        assert!(told.knows(2));
+        assert!(matches!(rx.try_recv(), Ok(LiveAudio::Format(f)) if Some(f) == format));
+        // known: nothing more is sent
+        assert!(told.tell(&tx, 2, format));
+        assert!(rx.try_recv().is_err());
+        // another channel count is another format; without one to send, the block waits
+        assert!(!told.tell(&tx, 6, None));
+        assert!(told.knows(2));
+        told.forget();
+        assert!(!told.knows(2));
     }
 
     #[test]
