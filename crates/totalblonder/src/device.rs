@@ -20,6 +20,11 @@ use crate::control::Registry;
 use crate::metrics::Gauge;
 use crate::time::Clock;
 
+/// The most bytes of a response that are read: the largest body the page reader accepts
+/// (`tb_eqam::html::MAX_PAGE_BYTES`) and room for the headers. A longer response is an error,
+/// so the device cannot make the server hold megabytes or parse them.
+const MAX_RESPONSE_BYTES: usize = tb_eqam::html::MAX_PAGE_BYTES + (16 << 10);
+
 /// The HTTP transport: one request per connection, HTTP/1.0, 30 s timeout, no redirects.
 pub struct Http {
     addr: SocketAddr,
@@ -83,8 +88,13 @@ impl Http {
         let deadline = Instant::now() + timeout;
         let mut buf = [0u8; 16 << 10];
         loop {
-            if Instant::now() > deadline || raw.len() > 4 << 20 {
+            if Instant::now() > deadline {
                 return Err(TransportFailure::Timeout);
+            }
+            if raw.len() > MAX_RESPONSE_BYTES {
+                return Err(TransportFailure::Connection(format!(
+                    "response longer than {MAX_RESPONSE_BYTES} bytes"
+                )));
             }
             match s.read(&mut buf) {
                 Ok(0) => break,
@@ -279,7 +289,64 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
     use tb_eqam::types::Slot;
+
+    /// A transport to a server on a local socket that takes one connection, reads the request
+    /// and then runs `answer` on the connection.
+    fn serve_once(
+        answer: impl FnOnce(&mut TcpStream) + Send + 'static,
+    ) -> (Http, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                match s.read(&mut buf) {
+                    Ok(n) if n > 0 => seen.extend_from_slice(&buf[..n]),
+                    _ => break,
+                }
+            }
+            answer(&mut s);
+        });
+        (Http::new(&base).unwrap(), server)
+    }
+
+    fn login_page() -> Request {
+        tb_eqam::screen(tb_eqam::RequestDraft::login_page()).unwrap()
+    }
+
+    #[test]
+    fn a_response_longer_than_a_page_is_refused() {
+        // The longest page the reader accepts comes through whole.
+        let (mut http, server) = serve_once(|s| {
+            let _ = s.write_all(b"HTTP/1.0 200 OK\r\nServer: Boa\r\n\r\n");
+            let _ = s.write_all(&vec![b'x'; tb_eqam::html::MAX_PAGE_BYTES]);
+        });
+        let r = http.send(&login_page()).unwrap();
+        assert_eq!(
+            (r.status, r.body.len()),
+            (200, tb_eqam::html::MAX_PAGE_BYTES)
+        );
+        server.join().unwrap();
+        // More than that is an error, however much the device goes on to send.
+        let (mut http, server) = serve_once(|s| {
+            let _ = s.write_all(b"HTTP/1.0 200 OK\r\n\r\n");
+            let chunk = vec![b'x'; 64 << 10];
+            for _ in 0..64 {
+                if s.write_all(&chunk).is_err() {
+                    break;
+                }
+            }
+        });
+        match http.send(&login_page()) {
+            Err(TransportFailure::Connection(e)) => assert!(e.contains("longer than"), "{e}"),
+            other => panic!("{other:?}"),
+        }
+        server.join().unwrap();
+    }
 
     #[test]
     fn example_plan_exports_every_device_series() {

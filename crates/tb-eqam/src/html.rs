@@ -18,6 +18,9 @@
 //!   subtree ends. The descendants of an element are a contiguous range of the vector, so
 //!   every traversal is a loop over a slice, and dropping a [`Document`] drops a vector.
 //!   Nothing in this module recurses.
+//! * A body longer than [`MAX_PAGE_BYTES`] is refused before it is read. The tokenizer makes
+//!   one pass over the text and never looks at a character more than a constant number of
+//!   times.
 //! * The builder is the only constructor of a [`Document`], and it refuses a page nested
 //!   deeper than [`MAX_DEPTH`] or holding more than [`MAX_NODES`] nodes ([`HtmlError`]). The
 //!   builder scans its stack of open elements once per tag, so the depth limit also bounds the
@@ -25,7 +28,11 @@
 //!
 //! One traversal costs at most the size of the subtree, and an element is in the subtree of
 //! at most [`MAX_DEPTH`] ancestors. A page parser that walks the subtree of every cell
-//! therefore does at most `MAX_DEPTH * MAX_NODES` node visits, whatever the page says.
+//! therefore does at most `MAX_DEPTH * MAX_NODES` node visits, whatever the page says. The
+//! tests count this work (`work` below) on the worst pages the limits allow.
+
+/// The longest body a page may have, in bytes. The largest saved page is 72 KB.
+pub const MAX_PAGE_BYTES: usize = 512 << 10;
 
 /// The deepest nesting of elements a page may have. The saved pages nest 22 deep at most.
 pub const MAX_DEPTH: usize = 128;
@@ -37,12 +44,42 @@ pub const MAX_NODES: usize = 32_768;
 /// A page the reader refuses to build a tree for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum HtmlError {
+    /// The body is longer than [`MAX_PAGE_BYTES`].
+    #[error("the page is {len} bytes, more than {}", MAX_PAGE_BYTES)]
+    TooLong {
+        /// The length of the body in bytes.
+        len: usize,
+    },
     /// Elements nest deeper than [`MAX_DEPTH`].
     #[error("the page nests elements deeper than {}", MAX_DEPTH)]
     TooDeep,
     /// The page has more than [`MAX_NODES`] nodes.
     #[error("the page has more than {} nodes", MAX_NODES)]
     TooManyNodes,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Steps of tree work done on this thread: see [`count_work`].
+    static WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Count `n` steps of work that depends on the shape of the tree: an entry of the builder's
+/// stack looked at, or a node of a subtree a traversal is about to visit. Only the tests
+/// keep the count, to assert that no page makes a parser do more than a fixed amount.
+fn count_work(n: usize) {
+    #[cfg(test)]
+    WORK.with(|w| w.set(w.get() + n as u64));
+    #[cfg(not(test))]
+    let _ = n;
+}
+
+/// Run `f` and return its result with the tree work it did ([`count_work`]).
+#[cfg(test)]
+pub(crate) fn work<T>(f: impl FnOnce() -> T) -> (T, u64) {
+    let before = WORK.with(std::cell::Cell::get);
+    let out = f();
+    (out, WORK.with(std::cell::Cell::get) - before)
 }
 
 /// What a node is.
@@ -106,7 +143,9 @@ impl<'a> Element<'a> {
     /// The indexes of this element's descendants: a contiguous range, in document order.
     fn subtree(&self) -> std::ops::Range<usize> {
         let end = self.nodes.get(self.index).map_or(self.index, |n| n.end);
-        (self.index + 1).min(end)..end
+        let range = (self.index + 1).min(end)..end;
+        count_work(range.len());
+        range
     }
 
     fn element_at(&self, index: usize) -> Option<Element<'a>> {
@@ -218,8 +257,8 @@ pub fn decode_latin1(bytes: &[u8]) -> String {
 
 /// A parsed page: a synthetic root element holding the top-level nodes.
 ///
-/// The only way to make one is to parse a page, and the parser enforces [`MAX_DEPTH`] and
-/// [`MAX_NODES`]: every `Document` is within them.
+/// The only way to make one is to parse a page, and the parser enforces [`MAX_PAGE_BYTES`],
+/// [`MAX_DEPTH`] and [`MAX_NODES`]: every `Document` is within them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Document {
     /// The tree in document order; the first node is the synthetic root.
@@ -227,13 +266,19 @@ pub struct Document {
 }
 
 impl Document {
-    /// Parse Latin-1 bytes.
+    /// Parse Latin-1 bytes: at most [`MAX_PAGE_BYTES`] of them.
     pub fn parse(bytes: &[u8]) -> Result<Self, HtmlError> {
-        Self::parse_str(&decode_latin1(bytes))
+        if bytes.len() > MAX_PAGE_BYTES {
+            return Err(HtmlError::TooLong { len: bytes.len() });
+        }
+        build(tokenize(&decode_latin1(bytes)))
     }
 
-    /// Parse already-decoded text.
+    /// Parse already-decoded text: at most [`MAX_PAGE_BYTES`] bytes of UTF-8.
     pub fn parse_str(src: &str) -> Result<Self, HtmlError> {
+        if src.len() > MAX_PAGE_BYTES {
+            return Err(HtmlError::TooLong { len: src.len() });
+        }
         build(tokenize(src))
     }
 
@@ -452,7 +497,10 @@ pub fn decode_entities(s: &str) -> String {
     while let Some(pos) = rest.find('&') {
         out.push_str(&rest[..pos]);
         let tail = &rest[pos..];
-        let end = tail.find(';').filter(|&e| e <= 10);
+        // Look for the `;` in the next few bytes only: searching the whole rest for every
+        // `&` would make a run of `&` cost the square of its length. `;` is ASCII, so the
+        // position found is a character boundary.
+        let end = tail.bytes().take(11).position(|b| b == b';');
         let decoded = end.and_then(|e| {
             let ent = &tail[1..e];
             let c = match ent {
@@ -557,6 +605,7 @@ impl Builder {
     /// an element named in `stop_at`. Scans at most `MAX_DEPTH + 1` entries.
     fn open_index(&self, name: &str, stop_at: &[&str]) -> Option<usize> {
         for k in (0..self.open.len()).rev() {
+            count_work(1);
             let open = self.open_name(k);
             if open == name {
                 return Some(k);
@@ -931,7 +980,10 @@ mod tests {
         assert_eq!(r, Err(HtmlError::TooDeep));
         // Closing tags that match nothing, and implied ends, do not hide the depth.
         let r = on_small_stack(|| {
-            Document::parse_str(&format!("{}x", "<table><tr><td></b>".repeat(100_000)))
+            Document::parse_str(&format!(
+                "{}x",
+                "<table><tr><td></b>".repeat(MAX_PAGE_BYTES / 19 - 1)
+            ))
         });
         assert_eq!(r, Err(HtmlError::TooDeep));
     }
@@ -973,6 +1025,73 @@ mod tests {
         );
     }
 
+    #[test]
+    fn body_length_is_limited() {
+        let at_limit = vec![b'x'; MAX_PAGE_BYTES];
+        assert_eq!(
+            Document::parse(&at_limit).unwrap().text().len(),
+            MAX_PAGE_BYTES
+        );
+        let over = vec![b'x'; MAX_PAGE_BYTES + 1];
+        let len = MAX_PAGE_BYTES + 1;
+        assert_eq!(Document::parse(&over), Err(HtmlError::TooLong { len }));
+        let over = "x".repeat(len);
+        assert_eq!(Document::parse_str(&over), Err(HtmlError::TooLong { len }));
+        // Latin-1 bytes above 0x7f take two bytes once decoded; the limit is on the body.
+        assert!(Document::parse(&vec![0xba; MAX_PAGE_BYTES]).is_ok());
+    }
+
+    /// The audit's input: N `<a>` then M `</b>`. Each end tag scanned the whole stack of open
+    /// elements (15 s at 560 KB). The same bytes are now refused for their depth, and the
+    /// worst page that is accepted costs at most the depth limit per tag.
+    #[test]
+    fn stack_scans_are_bounded_by_the_depth_limit() {
+        let n = MAX_PAGE_BYTES / 7;
+        let audit = format!("{}{}", "<a>".repeat(n), "</b>".repeat(n));
+        assert!(audit.len() <= MAX_PAGE_BYTES);
+        let (r, steps) = work(|| Document::parse_str(&audit));
+        assert_eq!(r, Err(HtmlError::TooDeep));
+        assert!(steps <= 2 * MAX_DEPTH as u64, "{steps} steps");
+
+        // As deep as allowed, then as many unmatched end tags as fit: no node is added, so
+        // only the body length limits them.
+        let open = "<a>".repeat(MAX_DEPTH);
+        let ends = (MAX_PAGE_BYTES - open.len()) / 4;
+        for end in ["</b>", "<td>", "<tr>"] {
+            let page = format!("{open}{}", end.repeat(ends.min(MAX_NODES - MAX_DEPTH)));
+            let (r, steps) = work(|| Document::parse_str(&page));
+            assert!(r.is_ok() || end != "</b>", "{end}: {r:?}");
+            // At most two scans of the stack (root included) per tag.
+            let bound = 2 * (MAX_DEPTH as u64 + 1) * (MAX_DEPTH + ends) as u64;
+            assert!(steps <= bound, "{end}: {steps} steps, bound {bound}");
+        }
+        let page = format!("{open}{}", "</b>".repeat(ends));
+        let (r, steps) = work(|| Document::parse_str(&page));
+        assert!(r.is_ok());
+        assert!(steps <= (MAX_DEPTH as u64 + 1) * (MAX_DEPTH + ends) as u64);
+    }
+
+    /// A run of `&` with no `;` made the entity decoder search the rest of the text once per
+    /// `&`. It now looks at the next 11 bytes only.
+    #[test]
+    fn entities_decode_in_one_pass() {
+        let amps = "&".repeat(MAX_PAGE_BYTES - 1);
+        assert_eq!(decode_entities(&format!("{amps};")), format!("{amps};"));
+        let d = Document::parse_str(&amps).unwrap();
+        assert_eq!(d.text().len(), amps.len());
+        // The longest entities still decode, and one too long stays as it is.
+        assert_eq!(
+            decode_entities("&#x10FFFF;&#1114111;"),
+            "\u{10ffff}\u{10ffff}"
+        );
+        assert_eq!(decode_entities("&#00000065;x"), "Ax");
+        assert_eq!(decode_entities("&#000000065;x"), "&#000000065;x");
+        assert_eq!(
+            decode_entities("&\u{e9}\u{e9}\u{e9}\u{e9}\u{e9};"),
+            "&\u{e9}\u{e9}\u{e9}\u{e9}\u{e9};"
+        );
+    }
+
     /// The limits leave the real pages a wide margin: at most a quarter of each.
     #[test]
     fn saved_pages_are_far_inside_the_limits() {
@@ -991,6 +1110,7 @@ mod tests {
         pages.extend(f::QAM);
         let mut most = (0, 0);
         for p in pages {
+            assert!(p.len() * 4 <= MAX_PAGE_BYTES, "{} bytes", p.len());
             let (depth, nodes) = shape(&Document::parse(p).unwrap());
             most = (most.0.max(depth), most.1.max(nodes));
         }

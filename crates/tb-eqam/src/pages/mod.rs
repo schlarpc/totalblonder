@@ -308,6 +308,86 @@ mod tests {
         assert_eq!(h2.temperature, Some(TemperatureF { tenths: 812 }));
     }
 
+    /// The worst page the reader's limits allow for the parsers that walk the subtree of
+    /// every cell: cells nested as deep as the depth limit lets them be (a table in a cell in
+    /// a table ...), then as many leaf cells as the node limit lets in. `title` and `text`
+    /// get the page past the checks a parser makes first.
+    fn hostile_cells(title: &str, text: &str) -> Vec<u8> {
+        use crate::html::{MAX_DEPTH, MAX_NODES, MAX_PAGE_BYTES};
+        let head = format!("<title>{title}</title>");
+        let levels = (MAX_DEPTH - 4) / 2;
+        let nest = "<table><td>".repeat(levels);
+        // Three nodes per leaf row: the row, its cell, the text.
+        let leaves = (MAX_NODES - 2 * levels - 16) / 3;
+        let page = format!(
+            "{head}{nest}<tr><td colspan=2><b>{text}</b>{}",
+            "<tr><td>Uptime:".repeat(leaves - 1)
+        );
+        assert!(page.len() <= MAX_PAGE_BYTES);
+        let doc = Document::parse_str(&page).unwrap();
+        assert!(doc.find_all("td").len() >= levels + leaves - 1);
+        page.into_bytes()
+    }
+
+    /// No page makes a parser do more tree work than a fixed multiple of the reader's limits
+    /// (the audit found parsers that walked the page once per cell). The count is of steps,
+    /// not of time, so the test does not depend on the machine.
+    #[test]
+    fn hostile_pages_cost_a_bounded_amount_of_work() {
+        use crate::html::{MAX_DEPTH, MAX_NODES, work};
+        type Parser = fn(&[u8]) -> bool;
+        let parsers: [(&str, &str, Parser); 9] = [
+            ("Status", "", |b| status::StatusPage::parse(b).is_ok()),
+            ("Status Edit", "", |b| {
+                statusedit::StatusEditPage::parse(b).is_ok()
+            }),
+            ("QAM Config - RF Module 1", "", |b| {
+                qamconfig::QamConfigPage::parse(b).is_ok()
+            }),
+            ("Stream Information", "Streams Detected", |b| {
+                streaminfo::StreamInfoPage::parse(b).is_ok()
+            }),
+            ("Diagnostics", "TS Sync Errors", |b| {
+                diagnostic::DiagnosticPage::parse(b).is_ok()
+            }),
+            ("Debug", "", |b| debug::DebugPage::parse(b).is_ok()),
+            ("Event Log", "", |b| {
+                eventlog::EventLogPage::parse(b).is_ok()
+            }),
+            ("Admin", "", |b| admin::AdminPage::parse(b).is_ok()),
+            ("Login", "", |b| {
+                Document::parse(b).is_ok_and(|d| classify(&d) != PageClass::Untitled)
+            }),
+        ];
+        // Building the tree, and a handful of passes that each visit a node once per
+        // ancestor at most.
+        let bound = 8 * (MAX_DEPTH * MAX_NODES) as u64;
+        for (title, text, parse) in parsers {
+            let page = hostile_cells(title, text);
+            let (_, steps) = work(|| parse(&page));
+            eprintln!("{title}: {steps} steps of {bound}");
+            assert!(steps <= bound, "{title}: {steps} steps, bound {bound}");
+            // The page was read, not refused.
+            assert!(steps >= MAX_NODES as u64, "{title}: {steps} steps");
+        }
+    }
+
+    #[test]
+    fn unreadable_pages_are_parse_errors() {
+        use crate::html::HtmlError;
+        let deep = b"<a>".repeat(100_000);
+        assert_eq!(
+            status::StatusPage::parse(&deep),
+            Err(ParseError::Unreadable(HtmlError::TooDeep))
+        );
+        let long = vec![b' '; crate::html::MAX_PAGE_BYTES + 1];
+        assert!(matches!(
+            eventlog::EventLogPage::parse(&long),
+            Err(ParseError::Unreadable(HtmlError::TooLong { .. }))
+        ));
+        assert_eq!(qamconfig::script_channel_table(&deep), None);
+    }
+
     #[test]
     fn logged_out_is_an_error_not_an_empty_page() {
         let d = Document::parse(fixtures::LOGGED_OUT).unwrap();
