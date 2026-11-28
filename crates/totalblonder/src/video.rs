@@ -629,6 +629,23 @@ fn statmux_setup(setup: &StatmuxSetup, sessions: &[HubSession]) -> Result<Statmu
     Ok(sm)
 }
 
+/// The film assembler's settings for a format. Pictures shown for other than one frame period
+/// carry repeat_first_field, which only some sequences may use (H.262 §8.2.1, Table 8-7): an
+/// interlaced one from 25 Hz, a progressive one at 59.94 or 60 Hz. For any other format
+/// (1080p at 29.97) film mode makes one-period pictures, which the encoder always accepts;
+/// a longer one would be refused there and its display time lost to the session's clock.
+fn film_cfg(format: crate::config::Format) -> tb_timeline::film::FilmCfg {
+    let (fn_, fd) = format.fps();
+    let three = tb_m2v_syntax::profile::frame_rate_code(fn_, fd).is_some_and(|frc| {
+        tb_m2v_syntax::profile::repeat_first_field_allowed(frc, !format.interlaced())
+    });
+    tb_timeline::film::FilmCfg {
+        interlaced: format.interlaced(),
+        top_first: format.interlaced(),
+        three,
+    }
+}
+
 /// Gives a session the Active Format Description `af` for the frames submitted from now on,
 /// if it is not what it has.
 fn set_afd<D: TickDevice>(
@@ -740,13 +757,9 @@ pub fn run<D: TickDevice>(
     let mut film: Vec<Option<tb_timeline::film::Assembler<std::sync::Arc<Vec<u8>>>>> = sessions
         .iter()
         .map(|s| {
-            s.plan.film.then(|| {
-                tb_timeline::film::Assembler::new(tb_timeline::film::FilmCfg {
-                    interlaced: s.plan.format.interlaced(),
-                    top_first: s.plan.format.interlaced(),
-                    three: true,
-                })
-            })
+            s.plan
+                .film
+                .then(|| tb_timeline::film::Assembler::new(film_cfg(s.plan.format)))
         })
         .collect();
     timing.stats.period_us.set(tick / 27);
@@ -1080,13 +1093,9 @@ pub fn run<D: TickDevice>(
                         resume[i] = Some((k + after + 1).div_ceil(ev) * ev);
                         every[i] = ev;
                         afd[i] = None;
-                        film[i] = new_plan.film.then(|| {
-                            tb_timeline::film::Assembler::new(tb_timeline::film::FilmCfg {
-                                interlaced: new_plan.format.interlaced(),
-                                top_first: new_plan.format.interlaced(),
-                                three: true,
-                            })
-                        });
+                        film[i] = new_plan
+                            .film
+                            .then(|| tb_timeline::film::Assembler::new(film_cfg(new_plan.format)));
                         let (w, h) = new_plan.format.size();
                         let (fn_, fd) = new_plan.format.fps();
                         s.provider.reformat(
@@ -1202,5 +1211,21 @@ mod flex_tests {
         f.step(&mut ctl, HZ / 2 + FLEX_RELEASE);
         assert_eq!(t.granted_ts.load(Relaxed), STEREO);
         assert!(ctl.pool() > small);
+    }
+}
+
+#[cfg(test)]
+mod film_tests {
+    use super::film_cfg;
+    use crate::config::Format;
+
+    /// Film mode asks for pictures longer than a frame period only where the sequence may
+    /// carry repeat_first_field (H.262 Table 8-7): not at 1080p29.97.
+    #[test]
+    fn long_pictures_only_where_the_sequence_may_repeat_a_field() {
+        assert!(film_cfg(Format::F1080i).three);
+        assert!(film_cfg(Format::F480i).three);
+        assert!(film_cfg(Format::F720p).three);
+        assert!(!film_cfg(Format::F1080p).three);
     }
 }
