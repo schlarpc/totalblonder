@@ -8,6 +8,12 @@
 //!            (tb-rtmp, tb-tsin)          (Decoder, Mapper) └─ audio (48 kHz, A/52 order) ─► audio Track
 //! ```
 //!
+//! Pictures of a stream decoded on the card's video decoder do not come to the host: the
+//! worker leaves them in device memory as decoded ([`crate::surface`]), the decoder thread
+//! passes them on as they are, and the hub converts them on the card. Pictures the worker
+//! decoded in software (the placement, or libav's own fallback), and pictures it had no
+//! device slot for, come converted to the program's size in host memory, as before.
+//!
 //! One `tb_timeline::Mapper` per input maps both media, so audio and video keep the producer's
 //! relative timing (SPEC §5.4). Frames are handed to the mapper as if they had arrived `Δ` later
 //! than they did, so its jitter buffer `J` sits on the presentation timeline. A decoded picture
@@ -28,7 +34,9 @@ use std::time::{Duration, Instant};
 use tb_decoder_client::proto::wire::{
     Aspect, AudioLayout, AudioSpec, Deinterlace, OutputSpec, StreamOpen, VideoSpec,
 };
-use tb_decoder_client::{Decoded, Decoder, DecoderPool, Event};
+use tb_decoder_client::{
+    Decoded, Decoder, DecoderPool, DeviceFrame, DeviceRegion, Event, VideoFrame,
+};
 use tb_media::DecodeOn;
 
 use crate::decode::{self, Admission, Placement, Seat};
@@ -41,7 +49,9 @@ use crate::config::{AudioPlan, ProgramPlan};
 use crate::ingest::{EventSink, InputStats};
 use crate::metrics::Counter;
 use crate::source::LiveEvent;
+use crate::surface::{DevicePicture, Grant, Regions};
 use crate::time::Clock;
+use crate::video::Pixels;
 
 /// Events the ingest-to-decoder queue holds at most.
 const INPUT_QUEUE_EVENTS: usize = 4096;
@@ -118,6 +128,12 @@ pub struct LiveStats {
     /// Pictures decoded in software of an input admitted to the card: libav fell back (the
     /// decoder did not take the stream, or had no session left).
     pub fallback_pictures: Counter,
+    /// Pictures handed to the program on the card, as decoded (the rest of `pictures` came
+    /// converted through host memory).
+    pub card_pictures: Counter,
+    /// Pictures on the card that were not used: the worker described planes the hub's
+    /// kernels could not read wholly inside the picture's memory.
+    pub card_refused: Counter,
 }
 
 /// Where a live input's output goes and in what form.
@@ -139,6 +155,10 @@ pub struct LiveTarget {
     pub rung: crate::config::Rung,
     /// Δ.
     pub delay: u64,
+    /// Pictures decoded on the card stay there: where the hub's answer comes (how, and this
+    /// decoder's exported region if the device works with regions), and this decoder's index.
+    /// `None`: every picture comes through host memory.
+    pub card: Option<(Arc<Regions>, usize)>,
 }
 
 /// What each of a program's tracks asks of a live input.
@@ -159,6 +179,7 @@ fn opens(
     video: VideoSpec,
     tracks: &[TrackWant],
     placement: Placement,
+    keep: bool,
 ) -> (Vec<StreamOpen>, HashMap<StreamIndex, Vec<usize>>) {
     let audio: Vec<InputAudio> = list
         .iter()
@@ -177,7 +198,8 @@ fn opens(
     let opens = list
         .iter()
         .filter_map(|info| {
-            let (output, decode) = match info.codec.kind() {
+            let kind = info.codec.kind();
+            let (output, decode) = match kind {
                 MediaKind::Video => (OutputSpec::Video(video), placement.decode_on()),
                 MediaKind::Audio => {
                     routes.get(&info.index)?;
@@ -194,7 +216,8 @@ fn opens(
                 info: info.clone(),
                 output,
                 decode,
-                device_frames: false,
+                // decoded on the card, a picture stays there; `output` is for the rest
+                device_frames: keep && kind == MediaKind::Video && decode == DecodeOn::Device,
             })
         })
         .collect();
@@ -378,7 +401,28 @@ pub fn run_decoder(
     stats: LiveStats,
     clock: &dyn Clock,
 ) {
-    let mut dec: Decoder = match pool.spawn(name) {
+    // How pictures stay on the card is the hub's to say, once its device is up.
+    let (region, keep) = match &target.card {
+        None => (None, false),
+        Some((regions, index)) => loop {
+            match regions.get(*index, Duration::from_millis(50)) {
+                Some(Grant::Host) => break (None, false),
+                Some(Grant::Surfaces) => break (None, true),
+                Some(Grant::Region(r)) => break (Some((r, *index)), true),
+                None if clock.stopping() => return,
+                None => {}
+            }
+        },
+    };
+    let region_index = region.map(|(_, i)| i);
+    let spawned = pool.spawn_on(
+        name,
+        region.map(|(r, _)| DeviceRegion {
+            handle: r.handle,
+            len: r.len,
+        }),
+    );
+    let mut dec: Decoder = match spawned {
         Ok(d) => d,
         Err(e) => {
             tracing::error!(input = name, "decoder: {e}");
@@ -407,7 +451,7 @@ pub fn run_decoder(
                     placement: Placement,
                     routes: &mut HashMap<StreamIndex, Vec<usize>>,
                     opened: &mut std::collections::HashSet<StreamIndex>| {
-        let (o, r) = opens(list, spec, &target.audio_tracks, placement);
+        let (o, r) = opens(list, spec, &target.audio_tracks, placement, keep);
         *opened = o.iter().map(|s| s.info.index).collect();
         if r != *routes {
             let mut desc: Vec<String> = r
@@ -510,8 +554,25 @@ pub fn run_decoder(
                 continue;
             };
             match d {
-                Decoded::Video(f) => {
-                    let src = f.desc.source;
+                Decoded::Video(_) | Decoded::DeviceVideo(_) => {
+                    // in host memory, converted to the program's size; or on the card
+                    enum Pic {
+                        Host(VideoFrame),
+                        Card(DeviceFrame),
+                    }
+                    let (pic, src, pts, stream, interlaced) = match d {
+                        Decoded::Video(f) => {
+                            let d = &f.desc;
+                            let v = (d.source, d.pts, d.stream, d.interlaced);
+                            (Pic::Host(f), v.0, v.1, v.2, v.3)
+                        }
+                        Decoded::DeviceVideo(f) => {
+                            let d = &f.desc;
+                            let v = (d.source, d.pts, d.stream, d.interlaced);
+                            (Pic::Card(f), v.0, v.1, v.2, v.3)
+                        }
+                        Decoded::Audio(_) => continue,
+                    };
                     match src.decoded_on {
                         DecodeOn::Device => stats.device_pictures.inc(),
                         DecodeOn::Host => stats.host_pictures.inc(),
@@ -548,9 +609,9 @@ pub fn run_decoder(
                             reannounce |= st.placement() != was;
                         }
                     }
-                    let Some(pts) = f.desc.pts else { continue };
+                    let Some(pts) = pts else { continue };
                     let mut ticks = to_ticks(pts, tb);
-                    if let Some(g) = grids.get_mut(&f.desc.stream) {
+                    if let Some(g) = grids.get_mut(&stream) {
                         ticks = g.snap(ticks);
                     }
                     let m = mapper.frame(Ticks27(ticks), arrival, true);
@@ -558,34 +619,57 @@ pub fn run_decoder(
                         stats.sessions.inc();
                     }
                     let Some(at) = m.at() else { continue };
-                    // a frame converted under the old spec is not the program's size: dropped,
-                    // before anything is copied
-                    if f.desc.width != spec.width || f.desc.height != spec.height {
-                        continue;
-                    }
-                    // the one copy out of the worker's shared memory (never a borrowed view:
-                    // a misbehaving worker can still write the slot)
-                    let data = f.planes();
-                    let il = target.interlaced.get(rung).copied().unwrap_or(true);
-                    let afd = active_format(&spec, il, f.desc.active);
+                    let (data, afd, on_card) = match pic {
+                        Pic::Host(f) => {
+                            // a frame converted under the old spec is not the program's
+                            // size: dropped, before anything is copied
+                            if f.desc.width != spec.width || f.desc.height != spec.height {
+                                continue;
+                            }
+                            // the one copy out of the worker's shared memory (never a
+                            // borrowed view: a misbehaving worker can still write the slot)
+                            let il = target.interlaced.get(rung).copied().unwrap_or(true);
+                            let afd = active_format(&spec, il, f.desc.active);
+                            (Pixels::Host(Arc::new(f.planes())), afd, false)
+                        }
+                        // as decoded, whatever the program's size: the hub converts it
+                        Pic::Card(f) => match DevicePicture::from_frame(f, region_index) {
+                            Ok(p) => (
+                                Pixels::Device(Arc::new(p)),
+                                tb_m2v_syntax::afd::ActiveFormat::FULL,
+                                true,
+                            ),
+                            Err(e) => {
+                                if stats.card_refused.get() == 0 {
+                                    tracing::warn!(
+                                        input = name,
+                                        "a picture on the card is not used: {e}"
+                                    );
+                                }
+                                stats.card_refused.inc();
+                                continue;
+                            }
+                        },
+                    };
                     if target
                         .video
                         .try_send(LiveEvent::Frame {
                             at: at.0.max(0) as u64,
                             data,
-                            interlaced: f.desc.interlaced,
+                            interlaced,
                             afd,
                         })
                         .is_ok()
                     {
                         stats.pictures.inc();
+                        if on_card {
+                            stats.card_pictures.inc();
+                        }
                         if let Some(w) = worker.as_mut() {
                             w.1 += 1;
                         }
                     }
                 }
-                // (device_slots is 0 in the server: no picture arrives in device memory)
-                Decoded::DeviceVideo(_) => {}
                 Decoded::Audio(a) => {
                     let Some(ks) = routes.get(&a.desc.stream) else {
                         continue;

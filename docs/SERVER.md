@@ -35,6 +35,15 @@ the untrusted parts are isolated.
                                                                            at their slot times
 ```
 
+Pictures of an input decoded on the card's video decoder (NVDEC, VA-API) take a shorter way
+than the arrow from the worker suggests: they never come to host memory. The worker leaves
+each one on the card as decoded, the decoder thread passes on a handle, the program source
+keeps handles in its frame store, and the hub converts the chosen picture into the encoder's
+input planes with a kernel plan that runs ahead of the tick's own kernels (`surface.rs`,
+`devconv.rs`; ARCHITECTURE §5.5). Size, aspect (bars and the Active Format Description), color
+matrix and bit depth are converted there. Pictures decoded in software come converted to the
+program's size through shared host memory, and the hub uploads them, as the slate is.
+
 ## 2. Crates of the stream path
 
 | Crate | Kind | What |

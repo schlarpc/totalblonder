@@ -7,49 +7,58 @@
 //! (process time) and is submitted at `T_k − Δ`. The encoder's own clock is the 90 kHz value of
 //! `T_k`, so an access unit's PTS and DTS map to the carrier's STC as `stc0 + 300 · t`.
 
+use std::sync::Arc;
 use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant};
 
+use tb_convert::Rows;
 use tb_device::ArenaSizes;
-use tb_engine::{Engine, TickDevice};
+use tb_engine::Engine;
 use tb_m2v_encoder::{Encoder, EncoderOptions, FrameSource, SessionConfig, SessionId};
 use tb_mux::{VideoAu, VideoReconfig};
 use tb_ts::Stc;
 
 use crate::carrier::CarrierMsg;
 use crate::config::{Format, ProgramPlan};
+use crate::devconv::{self, ConvStats, DevConv};
 use crate::metrics::{Counter, Gauge};
 use crate::overload::{Candidate, Governor, Step};
+use crate::surface::{CardMode, DevicePicture, Regions, SurfaceDevice};
 use crate::time::{Clock, HZ};
 
 /// What a provider gave for a tick.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum Picture {
     /// A new picture was written into the buffer.
     Fresh,
     /// The same picture as last time: the encoder repeats it without an upload.
     Repeat,
+    /// A new picture that is on the card, as decoded: nothing was written into the buffer;
+    /// the hub converts it into the encoder's planes on the card ([`crate::devconv`]).
+    Device(Arc<DevicePicture>),
 }
 
 /// The source of a program's pictures (the fallback chain's output, SPEC §9.5).
 pub trait FrameProvider: Send {
     /// Writes the picture to present at process time `t` into `out` (planar 4:2:0 at the
-    /// program's size), or says it is unchanged.
+    /// program's size), says it is unchanged, or hands out a picture that is on the card.
     fn picture(&mut self, t: u64, out: &mut [u8]) -> Picture;
     /// Whether the slate is on air (the statmux pins such a program to its floor).
     fn on_slate(&self) -> bool {
         true
     }
     /// The Active Format Description of the picture handed out last (`tb_m2v_syntax::afd`;
-    /// the slate fills the frame).
+    /// the slate fills the frame). Not asked for a picture on the card: where that lies in
+    /// the frame is the hub's conversion's to say.
     fn active_format(&self) -> tb_m2v_syntax::afd::ActiveFormat {
         tb_m2v_syntax::afd::ActiveFormat::FULL
     }
     /// The program moves to another format: pictures of `w`×`h` from now on, at `cadence`.
     fn reformat(&mut self, _w: u32, _h: u32, _cadence: crate::source::Cadence) {}
     /// Film mode: what is shown at display unit time `t` (a field of an interlaced output, a
-    /// frame period of a progressive one), as a whole picture of `len` bytes and its sameness
-    /// key. `None`: the provider has no film mode, the program is coded frame by frame.
+    /// frame period of a progressive one), as a whole picture (of `len` bytes, or on the card)
+    /// and its sameness key. `None`: the provider has no film mode, the program is coded frame
+    /// by frame.
     fn shot(&mut self, _t: u64, _len: usize) -> Option<Shot> {
         None
     }
@@ -59,8 +68,62 @@ pub trait FrameProvider: Send {
 pub struct Shot {
     /// What it shows, for the assembler's sameness test.
     pub key: tb_timeline::film::Key,
-    /// The whole picture (planar 4:2:0 at the program's size).
-    pub data: std::sync::Arc<Vec<u8>>,
+    /// The whole picture.
+    pub data: Pixels,
+}
+
+/// A whole picture, where it is.
+#[derive(Debug, Clone)]
+pub enum Pixels {
+    /// In host memory: planar 4:2:0 at the program's size.
+    Host(Arc<Vec<u8>>),
+    /// On the card, as decoded.
+    Device(Arc<DevicePicture>),
+}
+
+/// What the hub needs to take pictures on the card ([`crate::surface`]).
+pub struct CardSetup {
+    /// Where the decoder threads wait for the hub's answer.
+    pub regions: Arc<Regions>,
+    /// Decoder threads: one exported region each, on a device that exports.
+    pub decoders: usize,
+    /// Bytes of each region.
+    pub region_bytes: u64,
+    /// Bytes of the conversion path's part of the device arena
+    /// ([`crate::devconv::device_bytes`], counted in the arena's size by [`arena_sizes`]).
+    pub conv_bytes: u64,
+    /// The conversion path's counters.
+    pub stats: ConvStats,
+}
+
+/// A black picture (Y 16, chroma 128) in `out`, planar 4:2:0 of `w` x `h`.
+fn black(out: &mut [u8], w: usize, h: usize) {
+    let y = (w * h).min(out.len());
+    out[..y].fill(16);
+    out[y..].fill(128);
+}
+
+/// Queues the conversion of pictures on the card into the session's next input frame, and
+/// gives the session the Active Format Description of where the picture lies. False: the
+/// pictures cannot be converted (no conversion path, the session's batch is not set up, a
+/// geometry the converter refuses, memory the device cannot read), and nothing was queued.
+fn convert_on_card<D: SurfaceDevice>(
+    eng: &mut Engine<D>,
+    dc: Option<&mut DevConv>,
+    sid: SessionId,
+    format: Format,
+    parts: &[(Arc<DevicePicture>, Rows)],
+    afd: &mut Option<tb_m2v_syntax::afd::ActiveFormat>,
+) -> bool {
+    let Some(dc) = dc else { return false };
+    let Ok((planes, pitch)) = eng.enc().frame_target(sid) else {
+        return false;
+    };
+    let Some(fit) = dc.add_picture(eng.dev_mut(), format, &planes, pitch, parts) else {
+        return false;
+    };
+    set_afd(eng, sid, devconv::active_format(&fit, format), afd);
+    true
 }
 
 /// Rows of an interlaced picture: the top field's lines from `top`, the bottom field's from
@@ -286,8 +349,12 @@ pub fn session_configs(plans: &[&ProgramPlan]) -> Vec<SessionConfig> {
 }
 
 /// The arenas a set of sessions needs, measured by opening them in a probe encoder, with a
-/// quarter more for batches made at run time.
-pub fn arena_sizes(cfgs: &[SessionConfig]) -> Result<ArenaSizes, tb_m2v_encoder::EncoderError> {
+/// quarter more for batches made at run time, and `conv_bytes` of the device arena (and the
+/// scratch that goes with them) for the conversion of pictures on the card, if any.
+pub fn arena_sizes(
+    cfgs: &[SessionConfig],
+    conv_bytes: u64,
+) -> Result<ArenaSizes, tb_m2v_encoder::EncoderError> {
     const HUGE: u64 = 1 << 56;
     let mut e = Encoder::new(
         encoder_options(),
@@ -301,9 +368,13 @@ pub fn arena_sizes(cfgs: &[SessionConfig]) -> Result<ArenaSizes, tb_m2v_encoder:
     }
     let (d, h) = e.free_bytes();
     let pad = |x: u64| x + x / 4 + (64 << 20);
+    let (conv_dev, conv_host) = match conv_bytes {
+        0 => (0, 0),
+        n => (n + (1 << 20), devconv::SCRATCH + (1 << 20)),
+    };
     Ok(ArenaSizes {
-        device: pad(HUGE - d),
-        host: pad(HUGE - h),
+        device: pad(HUGE - d) + conv_dev,
+        host: pad(HUGE - h) + conv_host,
     })
 }
 
@@ -368,7 +439,7 @@ pub struct HubTiming {
 /// H.262 §6.2.2: `sequence_end_code`.
 const SEQUENCE_END: [u8; 4] = [0, 0, 1, 0xB7];
 
-fn finish<D: TickDevice>(
+fn finish<D: SurfaceDevice>(
     eng: &mut Engine<D>,
     sessions: &mut [HubSession],
     ids: &[SessionId],
@@ -648,7 +719,7 @@ fn film_cfg(format: crate::config::Format) -> tb_timeline::film::FilmCfg {
 
 /// Gives a session the Active Format Description `af` for the frames submitted from now on,
 /// if it is not what it has.
-fn set_afd<D: TickDevice>(
+fn set_afd<D: SurfaceDevice>(
     eng: &mut Engine<D>,
     sid: SessionId,
     af: tb_m2v_syntax::afd::ActiveFormat,
@@ -664,12 +735,13 @@ fn set_afd<D: TickDevice>(
 }
 
 /// Runs the hub until the clock stops. Returns why it ended.
-pub fn run<D: TickDevice>(
+pub fn run<D: SurfaceDevice>(
     mut eng: Engine<D>,
     mut sessions: Vec<HubSession>,
     timing: HubTiming,
     statmux: Option<StatmuxSetup>,
     overload: Option<OverloadSetup>,
+    card: Option<CardSetup>,
     clock: &dyn Clock,
 ) -> Result<(), String> {
     let plans: Vec<&ProgramPlan> = sessions.iter().map(|s| &s.plan).collect();
@@ -681,6 +753,45 @@ pub fn run<D: TickDevice>(
                 .open(c)
                 .map_err(|e| format!("open session: {e}"))?,
         );
+    }
+    // Pictures on the card: the conversion path's memory, and the hub's answer to the decoder
+    // threads, which wait for it before they start their workers. The batches are set up on
+    // the device first: a picture converted into a batch's planes before that would be wiped.
+    let mut dc: Option<DevConv> = None;
+    if let Some(c) = card {
+        let mode = match eng.settle() {
+            Ok(()) => {
+                dc = DevConv::new(&mut eng, c.conv_bytes, c.stats);
+                match dc.as_mut() {
+                    Some(d) => {
+                        d.shares_mut()
+                            .export_regions(eng.dev_mut(), c.decoders, c.region_bytes)
+                    }
+                    None => {
+                        tracing::error!(
+                            "the arenas have no room for the picture converter: decoded \
+                             pictures come through host memory"
+                        );
+                        CardMode::Off
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::error!("settle: {e}: decoded pictures come through host memory");
+                CardMode::Off
+            }
+        };
+        tracing::info!(
+            mode = match &mode {
+                CardMode::Off => "off",
+                CardMode::Regions(_) => "regions",
+                CardMode::Surfaces => "surfaces",
+            },
+            decoders = c.decoders,
+            region_bytes = c.region_bytes,
+            "decoded pictures on the card"
+        );
+        c.regions.publish(mode);
     }
     // The tick is the shortest frame period; slower programs are due every `every` ticks.
     let period = |f: Format| {
@@ -754,7 +865,7 @@ pub fn run<D: TickDevice>(
     let mut cc: Vec<u8> = Vec::with_capacity(96);
     // Film mode: per session the assembler of display units (fields of an interlaced output,
     // frame periods of a progressive one) into pictures with their display durations.
-    let mut film: Vec<Option<tb_timeline::film::Assembler<std::sync::Arc<Vec<u8>>>>> = sessions
+    let mut film: Vec<Option<tb_timeline::film::Assembler<Pixels>>> = sessions
         .iter()
         .map(|s| {
             s.plan
@@ -801,28 +912,60 @@ pub fn run<D: TickDevice>(
                     }
                 }
                 let Some(pic) = asm.pull() else { continue };
-                set_afd(&mut eng, sid, s.provider.active_format(), &mut afd[i]);
                 let shown = tb_m2v_encoder::Shown {
                     units: pic.units,
                     top_first: pic.top_first,
                     progressive: pic.progressive,
                 };
+                let il = s.plan.format.interlaced();
                 let src = if pic.again && !first[i] {
                     FrameSource::Again
+                } else if let Pixels::Device(a) = &pic.first().data {
+                    // On the card: one conversion, or one per field when the two fields of an
+                    // interlaced picture are from two pictures that are both on the card (a
+                    // second one in host memory is left out: the first fills the frame).
+                    let (top, bottom) = pic.top_bottom();
+                    let parts = match (&top.data, &bottom.data) {
+                        (Pixels::Device(t), Pixels::Device(b))
+                            if il && pic.second().is_some() && !Arc::ptr_eq(t, b) =>
+                        {
+                            vec![(Arc::clone(t), Rows::Top), (Arc::clone(b), Rows::Bottom)]
+                        }
+                        _ => vec![(Arc::clone(a), Rows::All)],
+                    };
+                    let format = s.plan.format;
+                    if convert_on_card(&mut eng, dc.as_mut(), sid, format, &parts, &mut afd[i]) {
+                        FrameSource::Device { progressive: false }
+                    } else if !first[i] {
+                        FrameSource::Again
+                    } else {
+                        let buf = eng.enc().frame_buffer(sid).map_err(|e| e.to_string())?;
+                        let out = buf
+                            .of_mut(eng.host_mut())
+                            .ok_or("frame buffer outside the host arena")?;
+                        black(out, w as usize, h as usize);
+                        FrameSource::Host
+                    }
                 } else {
+                    set_afd(&mut eng, sid, s.provider.active_format(), &mut afd[i]);
                     let buf = eng.enc().frame_buffer(sid).map_err(|e| e.to_string())?;
                     let out = buf
                         .of_mut(eng.host_mut())
                         .ok_or("frame buffer outside the host arena")?;
-                    match pic.second() {
-                        Some(_) if s.plan.format.interlaced() => {
-                            let (top, bottom) = pic.top_bottom();
-                            weave(out, w as usize, h as usize, &top.data, &bottom.data);
+                    let host = |p: &Pixels| match p {
+                        Pixels::Host(d) => Some(Arc::clone(d)),
+                        Pixels::Device(_) => None,
+                    };
+                    let (top, bottom) = pic.top_bottom();
+                    match (host(&top.data), host(&bottom.data)) {
+                        (Some(t), Some(b)) if il && pic.second().is_some() => {
+                            weave(out, w as usize, h as usize, &t, &b);
                         }
                         _ => {
-                            let d = &pic.first().data;
-                            if d.len() == out.len() {
-                                out.copy_from_slice(d);
+                            if let Some(d) = host(&pic.first().data)
+                                && d.len() == out.len()
+                            {
+                                out.copy_from_slice(&d);
                             }
                         }
                     }
@@ -851,11 +994,35 @@ pub fn run<D: TickDevice>(
                 Some(out) => s.provider.picture(t, out),
                 None => return Err("frame buffer outside the host arena".into()),
             };
-            set_afd(&mut eng, sid, s.provider.active_format(), &mut afd[i]);
-            let src = if pic == Picture::Fresh || first[i] {
-                FrameSource::Host
-            } else {
-                FrameSource::Again
+            let src = match pic {
+                Picture::Device(p) => {
+                    let format = s.plan.format;
+                    let parts = [(p, Rows::All)];
+                    if convert_on_card(&mut eng, dc.as_mut(), sid, format, &parts, &mut afd[i]) {
+                        FrameSource::Device { progressive: false }
+                    } else if !first[i] {
+                        FrameSource::Again
+                    } else {
+                        // the session's first picture cannot be a repeat: black
+                        let (w, h) = format.size();
+                        if let Some(out) = buf.of_mut(eng.host_mut()) {
+                            black(out, w as usize, h as usize);
+                        }
+                        FrameSource::Host
+                    }
+                }
+                Picture::Fresh => {
+                    set_afd(&mut eng, sid, s.provider.active_format(), &mut afd[i]);
+                    FrameSource::Host
+                }
+                Picture::Repeat => {
+                    set_afd(&mut eng, sid, s.provider.active_format(), &mut afd[i]);
+                    if first[i] {
+                        FrameSource::Host
+                    } else {
+                        FrameSource::Again
+                    }
+                }
             };
             first[i] = false;
             let pts90 = (t / 300) as i64;
@@ -881,8 +1048,13 @@ pub fn run<D: TickDevice>(
                 )
             });
             let began = Instant::now();
+            // the conversions of pictures on the card run ahead of the tick's kernels
+            let conv = dc.as_mut().and_then(|d| d.submit(&mut eng));
             if let Err(e) = eng.tick(deadline) {
                 tracing::error!("video tick: {e}");
+            }
+            if let Some(d) = dc.as_mut() {
+                d.finish(&mut eng, conv);
             }
             let ended = Instant::now();
             let us = ended.duration_since(began).as_micros() as u64;

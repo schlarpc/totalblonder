@@ -185,7 +185,7 @@ impl crate::video::FrameProvider for SlateProvider {
                 src: u32::MAX,
                 idx: sec as i64,
             },
-            data: std::sync::Arc::new(buf),
+            data: crate::video::Pixels::Host(std::sync::Arc::new(buf)),
         })
     }
 

@@ -20,22 +20,24 @@ use tb_timeline::{Fallback, FrameClock, FrameId, Selection, Source, Ticks27};
 
 use crate::metrics::{Counter, Gauge};
 use crate::slate::Slate;
-use crate::video::{FrameProvider, Picture, Shot};
+use crate::video::{FrameProvider, Picture, Pixels, Shot};
 
 /// What a live input delivers to its program.
 pub enum LiveEvent {
-    /// A decoded picture at the program's size (planar 4:2:0), already on the
-    /// presentation timeline by the input's mapper (`live.rs`).
+    /// A decoded picture, already on the presentation timeline by the input's mapper
+    /// (`live.rs`): at the program's size in host memory (planar 4:2:0), or on the card as
+    /// decoded.
     Frame {
         /// Presentation time, process ticks.
         at: u64,
         /// The picture.
-        data: Vec<u8>,
+        data: Pixels,
         /// Its two fields are from different instants (an interlaced source): in film mode
         /// each field is then content of its own, never repeated as a whole frame.
         interlaced: bool,
         /// Its Active Format Description (`tb_m2v_syntax::afd`): where in the frame the
-        /// source's picture is.
+        /// source's picture is. Of a picture in host memory; one on the card is placed by the
+        /// hub's conversion, which describes it.
         afd: tb_m2v_syntax::afd::ActiveFormat,
     },
     /// The input's session ended (connection closed, decoder restarted).
@@ -98,7 +100,7 @@ pub struct Cadence {
 /// One stored frame.
 struct Stored {
     id: FrameId,
-    data: Arc<Vec<u8>>,
+    data: Pixels,
     interlaced: bool,
     afd: tb_m2v_syntax::afd::ActiveFormat,
 }
@@ -138,7 +140,7 @@ impl Feed {
                     self.clock.push(id, Ticks27(at as i64));
                     self.frames.push_back(Stored {
                         id,
-                        data: Arc::new(data),
+                        data,
                         interlaced,
                         afd,
                     });
@@ -341,13 +343,20 @@ impl FrameProvider for LiveProvider {
             if self.last == Some((src, Some(id))) {
                 return Picture::Repeat;
             }
-            if let Some(f) = self.stored(src, id)
-                && f.data.len() == out.len()
-            {
-                out.copy_from_slice(&f.data);
-                self.afd = f.afd;
-                self.last = Some((src, Some(id)));
-                return Picture::Fresh;
+            match self.stored(src, id).map(|f| (&f.data, f.afd)) {
+                Some((Pixels::Host(d), afd)) if d.len() == out.len() => {
+                    out.copy_from_slice(d);
+                    self.afd = afd;
+                    self.last = Some((src, Some(id)));
+                    return Picture::Fresh;
+                }
+                Some((Pixels::Device(p), _)) => {
+                    let p = Arc::clone(p);
+                    self.last = Some((src, Some(id)));
+                    return Picture::Device(p);
+                }
+                // (a picture of another size: the program changed format since)
+                _ => {}
             }
         }
         let switched = self.last.is_none_or(|(s, _)| s != Source::Slate);
@@ -366,7 +375,10 @@ impl FrameProvider for LiveProvider {
     fn shot(&mut self, t: u64, len: usize) -> Option<Shot> {
         if let (src, Some(id)) = self.choose(t)
             && let Some(f) = self.stored(src, id)
-            && f.data.len() == len
+            && match &f.data {
+                Pixels::Host(d) => d.len() == len,
+                Pixels::Device(_) => true,
+            }
         {
             let n = feed_index(src).unwrap_or(0) as u32;
             let afd = f.afd;
@@ -403,7 +415,7 @@ impl FrameProvider for LiveProvider {
                 src: SLATE_SRC,
                 idx: sec as i64,
             },
-            data,
+            data: Pixels::Host(data),
         })
     }
 }
@@ -456,7 +468,7 @@ mod tests {
                 let at = now + cad.delay + 27_000_000;
                 tx.send(LiveEvent::Frame {
                     at,
-                    data: frame((k % 200) as u8 + 20),
+                    data: Pixels::Host(Arc::new(frame((k % 200) as u8 + 20))),
                     interlaced: false,
                     afd: pillar,
                 })
@@ -465,7 +477,7 @@ mod tests {
             let pic = p.picture(t, &mut out);
             if stats.source.get() == 1 {
                 live_seen = true;
-                if pic == Picture::Fresh {
+                if matches!(pic, Picture::Fresh) {
                     assert!(out[0] >= 20, "a live frame, not the slate");
                     assert_eq!(p.active_format(), pillar);
                 }

@@ -2255,6 +2255,7 @@ dependencies = [
  "tb-ac3",
  "tb-audio",
  "tb-captions",
+ "tb-convert",
  "tb-decoder-client",
  "tb-device",
  "tb-device-gpu",

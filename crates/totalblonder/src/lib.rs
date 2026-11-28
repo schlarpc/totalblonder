@@ -18,6 +18,8 @@
 //! | [`control`] | Health, Prometheus metrics and state over HTTP |
 //! | [`crew`] | Supervised threads: one that ends unexpectedly stops the server or is started again |
 //! | [`decode`] | Where each live input's video is decoded: admission to the card's decoder |
+//! | [`surface`] | Decoded pictures that stay on the card: shared device memory, the hand-over to the hub |
+//! | [`devconv`] | The hub's conversion of pictures on the card into the encoder's planes |
 //! | [`runtime`] | Threads, queues and clocks from a plant, real-time or offline |
 //! | [`telemetry`] | Metrics over OpenTelemetry, interval summaries, process statistics |
 #![forbid(unsafe_code)]
@@ -29,6 +31,7 @@ pub mod config;
 pub mod control;
 pub mod crew;
 pub mod decode;
+pub mod devconv;
 pub mod device;
 pub mod hls_input;
 pub mod ingest;
@@ -39,6 +42,7 @@ pub mod runtime;
 pub mod schedule;
 pub mod slate;
 pub mod source;
+pub mod surface;
 pub mod tables;
 pub mod telemetry;
 pub mod time;

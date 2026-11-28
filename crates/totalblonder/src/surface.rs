@@ -1,0 +1,582 @@
+//! Decoded pictures that stay on the card (SPEC §9; ARCHITECTURE §5.5).
+//!
+//! A live input decoded on the card's video decoder does not come to the host. The decoder
+//! worker leaves each picture in device memory as decoded (NV12 or P010, at the source's
+//! size), and the video hub converts it into the encoder's input planes with its own kernels
+//! (`crate::devconv`). Two kinds of device memory, by vendor:
+//!
+//! - **NVIDIA** (CUDA): the hub allocates one *region* per input decoder when it starts and
+//!   exports it (CUDA IPC). The worker opens it and copies each decoded surface into a slot
+//!   of it, on the card. The memory is the server's: it stays valid whatever the worker does.
+//! - **AMD** (HIP): each VA-API surface of the worker is a DMA-BUF; the worker passes its
+//!   descriptor once, and the hub maps it (`hipImportExternalMemory`). The mapping keeps the
+//!   memory alive; its contents are the worker's to change, as with the shared host memory.
+//!
+//! Either way a picture is a [`DevicePicture`]: a guard of its slot (given back to the worker
+//! when the last reference is dropped) and the geometry the worker declared, which the decoder
+//! client validated against the slot and [`DevicePicture::from_frame`] validates against what
+//! the kernels read. The worker is not trusted: a picture whose planes do not lie wholly in
+//! its memory is never bound, so a kernel never reads outside memory the hub mapped.
+//!
+//! [`SurfaceDevice`] is what the hub needs of its adapter for this, [`Shares`] the hub's table
+//! of mapped memory, and [`Regions`] the hand-over of the hub's answer ([`CardMode`]: exported
+//! regions, surfaces, or nothing) from the hub's thread, where the device lives, to the decoder
+//! threads.
+
+use std::os::fd::AsFd;
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+use std::time::Duration;
+
+use tb_decoder_client::{DeviceFrame, Place, Surface};
+use tb_device_gpu::{GpuDevice, IPC_HANDLE_BYTES, Runtime, ShareId};
+use tb_device_ref::RefDevice;
+use tb_engine::device::{Guarded, TickDevice};
+use tb_media::{Matrix, PixelFormat, Range, VideoFrameDesc};
+
+/// Where a picture's samples are.
+#[derive(Debug)]
+enum Mem {
+    /// A slot of the decoder worker's device pool; dropping it gives the slot back.
+    Frame(DeviceFrame),
+    /// Host bytes standing in for device memory: what the reference device binds (tests).
+    Bytes(Vec<u8>),
+}
+
+/// One plane of a picture: where it starts in the picture's memory, the bytes from one row to
+/// the next, and its rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlaneAt {
+    /// Byte offset in the picture's memory (the decoder's region, or the surface).
+    pub off: u64,
+    /// Bytes from one row to the next (a multiple of four).
+    pub pitch: u32,
+    /// Rows.
+    pub rows: u32,
+}
+
+impl PlaneAt {
+    /// Bytes a kernel may read of the plane: every row at its full pitch.
+    pub fn len(&self) -> u64 {
+        u64::from(self.pitch) * u64::from(self.rows)
+    }
+
+    /// Whether the plane has no bytes.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Why a device frame is not used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum Unusable {
+    /// Not NV12 or P010, or not two planes.
+    #[error("not an NV12 or P010 picture")]
+    Format,
+    /// Narrower or lower than two samples.
+    #[error("picture too small")]
+    Size,
+    /// A plane offset or pitch that is not a multiple of four bytes (the kernels load words).
+    #[error("planes not aligned to four bytes")]
+    Unaligned,
+    /// A plane's rows at their full pitch do not lie in the picture's memory.
+    #[error("planes outside the picture's memory")]
+    Bounds,
+}
+
+/// A decoded picture in device memory.
+#[derive(Debug)]
+pub struct DevicePicture {
+    /// Width in samples.
+    pub width: u32,
+    /// Height in samples.
+    pub height: u32,
+    /// Bytes per sample: 1 (NV12) or 2 (P010).
+    pub bps: u32,
+    /// The luma plane.
+    pub y: PlaneAt,
+    /// The interleaved chroma plane.
+    pub uv: PlaneAt,
+    /// Its two fields are from different instants.
+    pub interlaced: bool,
+    /// BT.709 samples (else BT.601): as the stream says, or by the height when it does not.
+    pub bt709: bool,
+    /// Full-range samples.
+    pub full_range: bool,
+    /// Sample aspect ratio, if the stream gave one.
+    pub sar: Option<(u32, u32)>,
+    /// The exported region its decoder writes into (CUDA), by index.
+    region: Option<usize>,
+    mem: Mem,
+}
+
+impl DevicePicture {
+    fn build(d: &VideoFrameDesc, base: u64, avail: u64) -> Result<Self, Unusable> {
+        let bps = match d.format {
+            PixelFormat::Nv12 => 1,
+            PixelFormat::P010 => 2,
+            PixelFormat::Yuv420p => return Err(Unusable::Format),
+        };
+        let [py, puv] = d.planes[..] else {
+            return Err(Unusable::Format);
+        };
+        if d.width < 2 || d.height < 2 {
+            return Err(Unusable::Size);
+        }
+        let plane = |p: tb_media::Plane, rows: u32| -> Result<PlaneAt, Unusable> {
+            if !p.offset.is_multiple_of(4) || !p.stride.is_multiple_of(4) {
+                return Err(Unusable::Unaligned);
+            }
+            let at = PlaneAt {
+                off: base + u64::from(p.offset),
+                pitch: p.stride,
+                rows,
+            };
+            // The kernels load whole words and may read a row to the end of its pitch: the
+            // last row's pitch must lie in the memory too, not only its samples.
+            if p.stride < d.width.next_multiple_of(2) * bps
+                || u64::from(p.offset) + at.len() > avail
+            {
+                return Err(Unusable::Bounds);
+            }
+            Ok(at)
+        };
+        Ok(Self {
+            width: d.width,
+            height: d.height,
+            bps,
+            y: plane(py, d.height)?,
+            uv: plane(puv, d.height.div_ceil(2))?,
+            interlaced: d.interlaced,
+            bt709: match d.matrix {
+                Matrix::Bt709 => true,
+                Matrix::Bt601 => false,
+                Matrix::Bt2020 | Matrix::Unspecified => d.height >= 720,
+            },
+            full_range: d.range == Range::Full,
+            sar: d.sample_aspect.map(|r| (r.num(), r.den())),
+            region: None,
+            mem: Mem::Bytes(Vec::new()),
+        })
+    }
+
+    /// The picture of a frame the decoder client handed over, written into exported region
+    /// `region` if its decoder has one. The frame (and with it the worker's slot) is dropped
+    /// when the picture is refused.
+    pub fn from_frame(frame: DeviceFrame, region: Option<usize>) -> Result<Self, Unusable> {
+        let (base, avail) = match frame.place() {
+            Place::Region { offset, len } => (offset, len),
+            Place::Surface(s) => (0, s.len()),
+        };
+        let mut p = Self::build(&frame.desc, base, avail)?;
+        p.region = region;
+        p.mem = Mem::Frame(frame);
+        Ok(p)
+    }
+
+    /// A picture whose "device" memory is `bytes`, laid out as `desc` says: for the reference
+    /// device, which binds a copy of the bytes (tests of the hub's device path without a
+    /// card).
+    pub fn from_bytes(desc: &VideoFrameDesc, bytes: Vec<u8>) -> Result<Self, Unusable> {
+        let mut p = Self::build(desc, 0, bytes.len() as u64)?;
+        p.mem = Mem::Bytes(bytes);
+        Ok(p)
+    }
+}
+
+/// What the video hub needs of its device to read pictures another process left on the card.
+/// The defaults are those of a device that cannot (the answer is "no", never an error).
+pub trait SurfaceDevice: TickDevice {
+    /// Device memory of `len` bytes outside the arena, exported for one decoder worker to
+    /// write: the share and the handle the worker opens it with. `None`: this device does not
+    /// export (then pictures come as surfaces of the worker, or not on the card at all).
+    fn export(&mut self, _len: u64) -> Option<Result<(ShareId, [u8; IPC_HANDLE_BYTES]), String>> {
+        None
+    }
+    /// Maps a surface of a decoder worker.
+    fn import(&mut self, _surface: &Surface) -> Result<ShareId, String> {
+        Err("this device maps no surfaces".to_owned())
+    }
+    /// Binds `len` bytes at `off` of a share to foreign slot `slot`.
+    fn bind_share(&mut self, _slot: u16, _share: ShareId, _off: u64, _len: u64) -> bool {
+        false
+    }
+    /// Binds a copy of `bytes` to foreign slot `slot` (the reference device).
+    fn bind_bytes(&mut self, _slot: u16, _bytes: &[u8]) -> bool {
+        false
+    }
+    /// Gives a share up (the device frees it when no plan can read it any more).
+    fn release(&mut self, _share: ShareId) {}
+    /// Unbinds every foreign slot.
+    fn unbind(&mut self) {}
+}
+
+impl<R: Runtime> SurfaceDevice for GpuDevice<R> {
+    fn export(&mut self, len: u64) -> Option<Result<(ShareId, [u8; IPC_HANDLE_BYTES]), String>> {
+        match self.share_export(len) {
+            Ok(x) => Some(Ok(x)),
+            // the runtime's "not supported" (HIP): this device takes surfaces instead
+            Err(tb_device_gpu::ShareError::Call { status: 801, .. }) => None,
+            Err(e) => Some(Err(e.to_string())),
+        }
+    }
+    fn import(&mut self, surface: &Surface) -> Result<ShareId, String> {
+        self.share_import(surface.as_fd(), surface.len())
+            .map_err(|e| e.to_string())
+    }
+    fn bind_share(&mut self, slot: u16, share: ShareId, off: u64, len: u64) -> bool {
+        self.bind_shared(slot, share, off, len).is_ok()
+    }
+    fn release(&mut self, share: ShareId) {
+        self.share_release(share);
+    }
+    fn unbind(&mut self) {
+        self.unbind_foreign();
+    }
+}
+
+impl SurfaceDevice for RefDevice {
+    fn bind_bytes(&mut self, slot: u16, bytes: &[u8]) -> bool {
+        self.bind_foreign(slot, bytes.len()).copy_from_slice(bytes);
+        true
+    }
+    fn unbind(&mut self) {
+        self.unbind_foreign();
+    }
+}
+
+impl<D: SurfaceDevice> SurfaceDevice for Guarded<D> {
+    fn export(&mut self, len: u64) -> Option<Result<(ShareId, [u8; IPC_HANDLE_BYTES]), String>> {
+        self.inner_mut().export(len)
+    }
+    fn import(&mut self, surface: &Surface) -> Result<ShareId, String> {
+        self.inner_mut().import(surface)
+    }
+    fn bind_share(&mut self, slot: u16, share: ShareId, off: u64, len: u64) -> bool {
+        self.inner_mut().bind_share(slot, share, off, len)
+    }
+    fn bind_bytes(&mut self, slot: u16, bytes: &[u8]) -> bool {
+        self.inner_mut().bind_bytes(slot, bytes)
+    }
+    fn release(&mut self, share: ShareId) {
+        self.inner_mut().release(share);
+    }
+    fn unbind(&mut self) {
+        self.inner_mut().unbind();
+    }
+}
+
+/// Surfaces the hub keeps mapped at most. Past this the least recently made mapping of a
+/// surface no picture holds any more goes first; a decoder has at most its pool's slots.
+const MAX_IMPORTS: usize = 1024;
+
+/// The hub's table of device memory shared with the decoder workers: the regions it exported
+/// and the surfaces it mapped.
+#[derive(Debug, Default)]
+pub struct Shares {
+    regions: Vec<Option<ShareId>>,
+    /// Mapped surfaces, by the identity of the client's `Surface`. A mapping goes when its
+    /// surface has gone (the worker's pool was retired and every picture of it dropped).
+    imports: Vec<(Weak<Surface>, ShareId)>,
+    /// Imports refused by the device, for the log (once per run of failures).
+    import_failed: bool,
+}
+
+impl Shares {
+    /// Exports `count` regions of `len` bytes each, one per decoder, on a device that
+    /// exports; says how the decoders' pictures reach this device otherwise.
+    pub fn export_regions<D: SurfaceDevice>(
+        &mut self,
+        dev: &mut D,
+        count: usize,
+        len: u64,
+    ) -> CardMode {
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let made = match dev.export(len) {
+                // no export on this device: it maps the workers' own surfaces
+                None => return CardMode::Surfaces,
+                Some(Ok((share, handle))) => Some((share, RegionHandle { handle, len })),
+                Some(Err(e)) => {
+                    tracing::error!(
+                        region = i,
+                        bytes = len,
+                        "no device memory for a decoder's pictures ({e}): its pictures come \
+                         through host memory"
+                    );
+                    None
+                }
+            };
+            self.regions.push(made.as_ref().map(|m| m.0));
+            out.push(made.map(|m| m.1));
+        }
+        CardMode::Regions(out)
+    }
+
+    fn share_of<D: SurfaceDevice>(&mut self, dev: &mut D, pic: &DevicePicture) -> Option<ShareId> {
+        let Mem::Frame(frame) = &pic.mem else {
+            return None;
+        };
+        match frame.place() {
+            Place::Region { .. } => self.regions.get(pic.region?).copied().flatten(),
+            Place::Surface(s) => {
+                let key = Arc::as_ptr(s);
+                if let Some((_, share)) = self.imports.iter().find(|(w, _)| w.as_ptr() == key) {
+                    return Some(*share);
+                }
+                if self.imports.len() >= MAX_IMPORTS {
+                    self.prune(dev);
+                }
+                if self.imports.len() >= MAX_IMPORTS {
+                    return None;
+                }
+                match dev.import(s) {
+                    Ok(share) => {
+                        self.import_failed = false;
+                        self.imports.push((Arc::downgrade(s), share));
+                        Some(share)
+                    }
+                    Err(e) => {
+                        if !std::mem::replace(&mut self.import_failed, true) {
+                            tracing::error!("a decoder surface could not be mapped: {e}");
+                        }
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    /// Binds the picture's luma plane to foreign slot `slot` and its chroma plane to
+    /// `slot + 1`. False: the picture cannot be read on this device (nothing is bound that a
+    /// plan may use).
+    pub fn bind<D: SurfaceDevice>(&mut self, dev: &mut D, pic: &DevicePicture, slot: u16) -> bool {
+        let Some(slot_uv) = slot.checked_add(1) else {
+            return false;
+        };
+        match &pic.mem {
+            Mem::Bytes(b) => [(slot, pic.y), (slot_uv, pic.uv)]
+                .into_iter()
+                .all(|(s, p)| {
+                    usize::try_from(p.off)
+                        .ok()
+                        .zip(usize::try_from(p.len()).ok())
+                        .and_then(|(o, n)| b.get(o..o.checked_add(n)?))
+                        .is_some_and(|bytes| dev.bind_bytes(s, bytes))
+                }),
+            Mem::Frame(_) => {
+                let Some(share) = self.share_of(dev, pic) else {
+                    return false;
+                };
+                dev.bind_share(slot, share, pic.y.off, pic.y.len())
+                    && dev.bind_share(slot_uv, share, pic.uv.off, pic.uv.len())
+            }
+        }
+    }
+
+    /// Unmaps the surfaces that have gone, all at once (spread over ticks, each unmapping
+    /// stalled the device anew: measured on an RX 7900 XTX). Call when no plan is in flight
+    /// that could read them (the device defers the unmapping itself if one is).
+    pub fn prune<D: SurfaceDevice>(&mut self, dev: &mut D) {
+        self.imports.retain(|(w, share)| {
+            let alive = w.strong_count() > 0;
+            if !alive {
+                dev.release(*share);
+            }
+            alive
+        });
+    }
+
+    /// Surfaces mapped now.
+    pub fn imports(&self) -> usize {
+        self.imports.len()
+    }
+}
+
+/// An exported region as a decoder thread needs it: what its worker opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegionHandle {
+    /// The CUDA IPC handle.
+    pub handle: [u8; IPC_HANDLE_BYTES],
+    /// Bytes of the region.
+    pub len: u64,
+}
+
+/// How the decoders' pictures stay on the hub's card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CardMode {
+    /// They do not: every picture comes through host memory.
+    Off,
+    /// Each decoder's worker writes into the region the hub exported for it, by decoder index
+    /// (`None`: no region could be made for that one).
+    Regions(Vec<Option<RegionHandle>>),
+    /// The hub maps the workers' own surfaces.
+    Surfaces,
+}
+
+/// What one decoder thread is told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Grant {
+    /// Pictures through host memory.
+    Host,
+    /// Pictures in this region.
+    Region(RegionHandle),
+    /// Pictures in the worker's surfaces.
+    Surfaces,
+}
+
+/// The hub's answer on its way from the hub's thread, which knows it when its device is up,
+/// to the decoder threads, which start their workers with it. A decoder thread asks for its
+/// own by index and waits until the hub has published.
+#[derive(Debug, Default)]
+pub struct Regions {
+    published: Mutex<Option<CardMode>>,
+    ready: Condvar,
+}
+
+impl Regions {
+    /// Nothing published yet.
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// The hub's answer.
+    pub fn publish(&self, mode: CardMode) {
+        *self
+            .published
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(mode);
+        self.ready.notify_all();
+    }
+
+    /// What decoder `index` gets, waiting up to `timeout` for the hub to publish. `None`: not
+    /// published yet (ask again).
+    pub fn get(&self, index: usize, timeout: Duration) -> Option<Grant> {
+        let guard = self
+            .published
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (guard, _) = self
+            .ready
+            .wait_timeout_while(guard, timeout, |p| p.is_none())
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.as_ref().map(|mode| match mode {
+            CardMode::Off => Grant::Host,
+            CardMode::Surfaces => Grant::Surfaces,
+            CardMode::Regions(v) => v
+                .get(index)
+                .copied()
+                .flatten()
+                .map_or(Grant::Host, Grant::Region),
+        })
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use tb_media::{DecodeOn, Plane, SourcePicture, StreamIndex};
+
+    /// The descriptor of an NV12 picture of `w` x `h` with rows `pitch` bytes apart, luma at
+    /// the start of its memory and chroma right after it.
+    pub(crate) fn nv12(w: u32, h: u32, pitch: u32) -> VideoFrameDesc {
+        VideoFrameDesc {
+            stream: StreamIndex(0),
+            pts: Some(0),
+            width: w,
+            height: h,
+            format: PixelFormat::Nv12,
+            planes: vec![
+                Plane {
+                    offset: 0,
+                    stride: pitch,
+                },
+                Plane {
+                    offset: pitch * h,
+                    stride: pitch,
+                },
+            ],
+            interlaced: false,
+            top_field_first: false,
+            matrix: Matrix::Unspecified,
+            range: Range::Limited,
+            sample_aspect: None,
+            cc_data: Vec::new(),
+            corrupt: false,
+            active: None,
+            source: SourcePicture {
+                width: w,
+                height: h,
+                interlaced: false,
+                ten_bit: false,
+                frame_rate: None,
+                decoded_on: DecodeOn::Device,
+            },
+        }
+    }
+
+    #[test]
+    fn a_picture_is_refused_unless_its_whole_pitch_lies_in_its_memory() {
+        let d = nv12(64, 32, 64);
+        let need = 64 * 32 + 64 * 16;
+        let p = DevicePicture::from_bytes(&d, vec![0; need]).unwrap();
+        assert_eq!((p.y.off, p.y.len()), (0, 64 * 32));
+        assert_eq!((p.uv.off, p.uv.len()), (64 * 32, 64 * 16));
+        assert!(!p.bt709, "32 lines without a matrix: BT.601");
+        // one byte short: the last chroma row's pitch is not all there
+        assert_eq!(
+            DevicePicture::from_bytes(&d, vec![0; need - 1]).unwrap_err(),
+            Unusable::Bounds
+        );
+        // a pitch wider than the rows, with memory only for the samples of the last row: the
+        // kernels read whole words up to the pitch, so this is refused
+        let wide = nv12(60, 32, 64);
+        let samples = 64 * 31 + 60 + 64 * 15 + 60;
+        assert_eq!(
+            DevicePicture::from_bytes(&wide, vec![0; samples]).unwrap_err(),
+            Unusable::Bounds
+        );
+        // unaligned planes and pitches
+        let mut odd = nv12(64, 32, 64);
+        odd.planes[1].offset += 2;
+        assert_eq!(
+            DevicePicture::from_bytes(&odd, vec![0; need + 4]).unwrap_err(),
+            Unusable::Unaligned
+        );
+        assert_eq!(
+            DevicePicture::from_bytes(&nv12(64, 32, 66), vec![0; 1 << 16]).unwrap_err(),
+            Unusable::Unaligned
+        );
+        // a pitch shorter than a row
+        assert_eq!(
+            DevicePicture::from_bytes(&nv12(64, 32, 60), vec![0; 1 << 16]).unwrap_err(),
+            Unusable::Bounds
+        );
+        let mut planar = nv12(64, 32, 64);
+        planar.format = PixelFormat::Yuv420p;
+        assert_eq!(
+            DevicePicture::from_bytes(&planar, vec![0; need]).unwrap_err(),
+            Unusable::Format
+        );
+    }
+
+    #[test]
+    fn the_hubs_answer_reaches_a_waiting_decoder_thread() {
+        let r = Regions::new();
+        assert_eq!(r.get(0, Duration::from_millis(1)), None);
+        let r2 = Arc::clone(&r);
+        let t = std::thread::spawn(move || r2.get(1, Duration::from_secs(10)));
+        let h = RegionHandle {
+            handle: [7; IPC_HANDLE_BYTES],
+            len: 1 << 20,
+        };
+        r.publish(CardMode::Regions(vec![None, Some(h)]));
+        assert_eq!(t.join().unwrap(), Some(Grant::Region(h)));
+        // a decoder whose region could not be made, and one the hub made nothing for
+        assert_eq!(r.get(0, Duration::ZERO), Some(Grant::Host));
+        assert_eq!(r.get(9, Duration::ZERO), Some(Grant::Host));
+        r.publish(CardMode::Surfaces);
+        assert_eq!(r.get(9, Duration::ZERO), Some(Grant::Surfaces));
+        r.publish(CardMode::Off);
+        assert_eq!(r.get(0, Duration::ZERO), Some(Grant::Host));
+    }
+}

@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use tb_device_gpu::{Cuda, CudaDevice, Hip, HipDevice, Runtime};
-use tb_engine::{Engine, Guarded, TickDevice};
+use tb_engine::{Engine, Guarded};
 use tb_mux::Mux;
 use tb_output::frame::Framing;
 use tb_output::pacer::{self, PacerTiming};
@@ -141,6 +141,22 @@ struct LiveProg {
 
 type LiveMap = std::collections::HashMap<(usize, usize), LiveProg>;
 
+/// Slots a decoder worker asks for in its pool of pictures on the card. The server holds
+/// about a second of an input's pictures (the timeline mapper's buffer) and those on their
+/// way: seventy of a 59.94 Hz input. A worker without a free slot hands the picture over
+/// through host memory instead, so a smaller pool (a region too small for this many pictures
+/// of the input's size) costs CPU time, never pictures.
+const CARD_SLOTS: u16 = 80;
+
+/// What the live inputs and the hub share for pictures on the card.
+struct CardLink {
+    regions: Arc<crate::surface::Regions>,
+    /// Decoder threads (one exported region each on NVIDIA).
+    decoders: usize,
+    /// Programs with a live input (for the size of the conversion path).
+    programs: usize,
+}
+
 /// The decoder worker binary: `TB_AVWORKER`, else `tb-avworker` beside this program.
 fn worker_path() -> anyhow::Result<PathBuf> {
     if let Some(p) = std::env::var_os("TB_AVWORKER") {
@@ -165,7 +181,7 @@ fn start_live(
     epoch: Instant,
     (crew, stop): (&Crew, &Arc<AtomicBool>),
     reg: &mut Registry,
-) -> anyhow::Result<(LiveMap, Vec<std::thread::JoinHandle<()>>)> {
+) -> anyhow::Result<(LiveMap, Vec<std::thread::JoinHandle<()>>, Option<CardLink>)> {
     let mut map = LiveMap::new();
     let mut threads = Vec::new();
     // (carrier, program, role 0 live / 1 standby, input id)
@@ -182,8 +198,18 @@ fn start_live(
         })
         .collect();
     if users.is_empty() {
-        return Ok((map, threads));
+        return Ok((map, threads, None));
     }
+    let card = plant.card.map(|_| CardLink {
+        regions: crate::surface::Regions::new(),
+        decoders: users.len(),
+        programs: {
+            let mut p: Vec<(usize, usize)> = users.iter().map(|u| (u.0, u.1.index)).collect();
+            p.sort_unstable();
+            p.dedup();
+            p.len()
+        },
+    });
     let gauges = crate::decode::AdmissionGauges::default();
     reg.add(
         "decoder_admitted_device_ppm",
@@ -198,13 +224,24 @@ fn start_live(
     let admission = crate::decode::Admission::new(plant.decode, gauges);
     let mut pcfg = tb_decoder_client::PoolConfig::new(worker_path()?);
     pcfg.hw = admission.hw();
-    tracing::info!("live video decoding: {:?}", plant.decode);
+    if card.is_some() {
+        pcfg.device_slots = CARD_SLOTS;
+    }
+    tracing::info!(
+        "live video decoding: {:?}; pictures decoded on the card {}",
+        plant.decode,
+        if card.is_some() {
+            "stay on it"
+        } else {
+            "come through host memory"
+        }
+    );
     let pool = Arc::new(
         tb_decoder_client::DecoderPool::new(pcfg)
             .map_err(|e| anyhow::anyhow!("decoder pool: {e}"))?,
     );
     let _ = p0;
-    for (ci, p, role, id) in users {
+    for (decoder, (ci, p, role, id)) in users.into_iter().enumerate() {
         let Some(input) = plant.inputs.iter().find(|i| i.id() == id) else {
             continue;
         };
@@ -247,6 +284,7 @@ fn start_live(
             interlaced: p.ladder.iter().map(|f| f.interlaced()).collect(),
             rung: p.rung.clone(),
             delay,
+            card: card.as_ref().map(|c| (Arc::clone(&c.regions), decoder)),
         };
         let lstats = crate::live::LiveStats::default();
         reg.add(
@@ -268,6 +306,8 @@ fn start_live(
             ("decoded_device_pictures_total", &lstats.device_pictures),
             ("decoded_host_pictures_total", &lstats.host_pictures),
             ("decode_fallback_pictures_total", &lstats.fallback_pictures),
+            ("decoded_card_pictures_total", &lstats.card_pictures),
+            ("decoded_card_refused_total", &lstats.card_refused),
         ] {
             reg.add(metric, l.clone(), Value::Counter(c.clone()));
         }
@@ -372,7 +412,7 @@ fn start_live(
             )
         })?);
     }
-    Ok((map, threads))
+    Ok((map, threads, card))
 }
 
 fn audio_tracks(
@@ -527,13 +567,14 @@ fn service_infos(plant: &Plant) -> Vec<crate::telemetry::ServiceInfo> {
 }
 
 #[allow(clippy::too_many_arguments, reason = "the hub thread's whole setup")]
-fn hub<D: TickDevice>(
+fn hub<D: crate::surface::SurfaceDevice>(
     dev: D,
     xf_blocks: Option<u32>,
     sessions: Vec<HubSession>,
     timing: HubTiming,
     statmux: Option<video::StatmuxSetup>,
     overload: Option<video::OverloadSetup>,
+    card: Option<video::CardSetup>,
     clock: &dyn Clock,
     ready: std::sync::mpsc::Sender<Result<(), String>>,
 ) {
@@ -541,7 +582,7 @@ fn hub<D: TickDevice>(
     let _ctx = tracing::info_span!("video").entered();
     let blocks = xf_blocks.unwrap_or_else(|| dev.xf_blocks());
     let eng = Engine::with_xf_blocks(dev, video::encoder_options(), 5.0, blocks);
-    if let Err(e) = video::run(eng, sessions, timing, statmux, overload, clock) {
+    if let Err(e) = video::run(eng, sessions, timing, statmux, overload, card, clock) {
         tracing::error!("video hub stopped: {e}");
     }
 }
@@ -567,7 +608,7 @@ fn transform_blocks(plant: &Plant) -> Option<u32> {
         .flat_map(|c| c.programs.iter())
         .collect();
     let cfgs = video::session_configs(&plans);
-    let arenas = video::arena_sizes(&cfgs).ok()?;
+    let arenas = video::arena_sizes(&cfgs, 0).ok()?;
     let kind = plant.video;
     let timed = std::thread::Builder::new()
         .name("video-calibrate".into())
@@ -602,12 +643,14 @@ fn transform_blocks(plant: &Plant) -> Option<u32> {
     Some(timed.chosen)
 }
 
+#[allow(clippy::too_many_arguments, reason = "the hub thread's whole setup")]
 fn start_video(
     plant: &Plant,
     xf_blocks: Option<u32>,
     flex: &[std::sync::Arc<crate::audio::CarrierFlex>],
     sessions: Vec<HubSession>,
     timing: HubTiming,
+    card: Option<video::CardSetup>,
     clock: Box<dyn Clock>,
     (crew, stop): (&Crew, &Arc<AtomicBool>),
 ) -> anyhow::Result<std::thread::JoinHandle<()>> {
@@ -625,7 +668,9 @@ fn start_video(
             cfgs.push(video::session_config(p, cfgs[i].gop_phase, n));
         }
     }
-    let arenas = video::arena_sizes(&cfgs).map_err(|e| anyhow::anyhow!("sessions: {e}"))?;
+    let conv_bytes = card.as_ref().map_or(0, |c| c.conv_bytes);
+    let arenas =
+        video::arena_sizes(&cfgs, conv_bytes).map_err(|e| anyhow::anyhow!("sessions: {e}"))?;
     tracing::info!(
         device = arenas.device,
         host = arenas.host,
@@ -653,6 +698,7 @@ fn start_video(
                 timing,
                 statmux,
                 overload,
+                card,
                 clock.as_ref(),
                 tx,
             ),
@@ -668,6 +714,7 @@ fn start_video(
                 timing,
                 statmux,
                 overload,
+                card,
                 clock.as_ref(),
                 tx,
             ),
@@ -683,6 +730,7 @@ fn start_video(
                 timing,
                 statmux,
                 overload,
+                card,
                 clock.as_ref(),
                 tx,
             ),
@@ -749,6 +797,7 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
                     end: Some(end),
                     stats: video::HubStats::default(),
                 },
+                None,
                 Box::new(vworker),
                 // An offline hub ends by itself at `end`: that is not a fall.
                 (&Crew::default(), &Arc::new(AtomicBool::new(true))),
@@ -854,7 +903,7 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
             let built = build_carriers(&plant, unix0)?;
             let mut reg = Registry::default();
             let feeds = crate::schedule::Feeds::default();
-            let (mut live, live_threads) =
+            let (mut live, live_threads, card_link) =
                 start_live(&plant, &feeds, p0, delay, epoch, (&crew, &stop), &mut reg)?;
             let sessions = hub_sessions(&plant, &built, &mut live, p0, delay);
             for s in &sessions {
@@ -883,6 +932,19 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
             }
             let hub_stats = video::HubStats::default();
             hub_stats.register(&mut reg);
+            // Pictures on the card: the hub's conversion path and the regions it exports,
+            // one per decoder thread, which wait for them.
+            let card = card_link.zip(plant.card).map(|(link, plan)| {
+                let stats = crate::devconv::ConvStats::default();
+                stats.register(&mut reg);
+                video::CardSetup {
+                    regions: link.regions,
+                    decoders: link.decoders,
+                    region_bytes: plan.region_bytes,
+                    conv_bytes: crate::devconv::device_bytes(link.programs),
+                    stats,
+                }
+            });
             let tracks = audio_tracks(&plant, &built, p0, &mut live)?;
             for t in &tracks {
                 let l = vec![
@@ -929,6 +991,7 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
                     end: None,
                     stats: hub_stats,
                 },
+                card,
                 Box::new(RealClock::new(epoch, stop.clone())),
                 (&crew, &stop),
             )?;

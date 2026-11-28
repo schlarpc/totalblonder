@@ -248,7 +248,11 @@ adapter does not own. The protocol names it without holding an address:
 - Binding is the adapter's own interface, not the protocol's: `GpuDevice::bind_foreign(slot,
   base, len)` is `unsafe` with one rule, which is the lifetime rule of the design: the memory
   stays valid until the slot is bound anew or unbound **and** every plan submitted meanwhile
-  has completed. `RefDevice::bind_foreign(slot, len)` owns stand-in memory, so the whole path
+  has completed. Memory the adapter owns itself needs no such promise from the caller:
+  `share_export` (device memory allocated outside the arena and exported to another process)
+  and `share_import` (a DMA-BUF of another process, mapped) give a `ShareId`, `bind_shared`
+  binds a range of it and is safe, and the adapter unbinds a released share's slots and frees
+  it only when no plan is in flight. This is what the server uses (§5.5). `RefDevice::bind_foreign(slot, len)` owns stand-in memory, so the whole path
   is tested in the sandbox (`tb-device-ref/tests/convert.rs`).
 - The pipeline's use (`tb_pipe::dev::PipeDevice::bind_surfaces`): the planes of the frames a
   tick's conversions read are bound for that tick, slot by slot, and the frames are held until
@@ -558,47 +562,47 @@ by `tb-sandbox` and takes decoded frames back from shared memory.
   from and where (`SourcePicture`): libav decodes in software when the device does not take a
   stream, and the server counts that. The server admits each input to NVDEC against its
   measured capacity (`tb_timeline::admission`, in `totalblonder::decode`); AMD has no
-  measured table, so every input goes to VA-API. Frames
-  copied to host (`av_hwframe_transfer_data`); a wider seccomp profile and Landlock rules for
-  the driver (NVIDIA's device nodes, the render nodes); passing on nixark (NVDEC) and bagel
-  (VA-API, the same profile, seccomp in kill mode).
-- **Pictures that stay on the card** (protocol version 4; built in the protocol, the worker
-  and the client; the server does not use it yet and asks for no device slots). A video
-  stream announced with `device_frames` has a second pool, a *device pool*, beside its host
-  pool. A picture decoded on the device is handed over in a slot of it, NV12 or P010 as
-  decoded, and arrives as `Decoded::DeviceVideo`: a descriptor and a place in device memory.
-  Who owns the memory differs by vendor, because of what was measured:
-  - NVIDIA: a CUDA IPC handle made outside the sandbox opens inside it; the reverse fails
-    (the handle carries the exporter's PID as seen in its own namespace). So the server
-    owns the memory. It exports one region per decoder (`GpuDevice::share_export`,
-    `DecoderPool::spawn_on`); the client carves device pools out of it
-    (`tb_decoder_proto::pool::Region`); the worker opens the handle in libav's CUDA context
-    and copies each picture into its slot with one `cuMemcpy2D` on the card. The decoder
-    returns its own surfaces for that (`AV_HWACCEL_FLAG_UNSAFE_OUTPUT`), so there is one
-    copy, not two. [built; not yet run on the NVIDIA card]
-  - AMD: a VA-API surface exported as a DMA-BUF imports into HIP
-    (`GpuDevice::share_import`) and reads back exactly, if the surface is linear. The
-    worker makes the decoder's surfaces linear (surface attribute
-    `VASurfaceAttribDRMFormatModifiers`), binds each surface to a slot once (`SurfaceBind`
-    with the descriptor), and keeps a reference to the decoded frame until the slot is
-    released, so that the decoder does not reuse the surface. [built; passing on bagel with
-    seccomp in kill mode: every picture read back from the card equals the software decode]
+  measured table, so every input goes to VA-API. A wider seccomp profile and Landlock rules
+  for the driver (NVIDIA's device nodes, the render nodes); passing on nixark (NVDEC) and
+  bagel (VA-API, the same profile, seccomp in kill mode).
+- **Pictures stay on the card** [built]: a picture decoded on the device is not copied to the
+  host. The worker hands it over in device memory as decoded (NV12 or P010, the source's
+  size), in a *device pool* beside the stream's host pool, and the server's video hub converts
+  it into the encoder's input planes with the conversion kernels (§4.2 "Device memory outside
+  the arena"; `totalblonder::surface`, `totalblonder::devconv`). The two vendors share memory
+  across processes in opposite directions:
+  - NVIDIA: the hub allocates one region per input decoder and exports it (CUDA IPC,
+    `GpuDevice::share_export`); the worker opens it (`cuda::IpcImport`) and copies each
+    decoded surface into a slot of it, one copy on the card (libavcodec's nvdec is opened with
+    `AV_HWACCEL_FLAG_UNSAFE_OUTPUT`, so that its own copy into a pool frame does not come
+    first). The memory is the server's and outlives the worker. The direction is forced: a
+    handle exported inside the worker's PID namespace does not open outside it (the handle
+    carries the exporter's PID as its namespace sees it), and cuvid's surfaces cannot be
+    exported at all.
+  - AMD: the worker's VA-API surfaces are DMA-BUFs. The worker creates them linear
+    (`VASurfaceAttribDRMFormatModifiers`: Mesa's default for decode surfaces is a tiled
+    layout, which reads as noise through HIP), passes each surface's descriptor once
+    (`SurfaceBind`), and the hub maps it (`hipImportExternalMemory`,
+    `GpuDevice::share_import`). No copy at all; the worker holds its reference to a surface
+    until the server releases the slot.
 
-  A picture goes through host memory, as before, when it was decoded in software, when the
-  device pool was denied, when no device slot is free (the worker does not wait for one),
-  or when the surface cannot be described. With VA-API a slot is a surface: the pool needs
-  as many slots as the consumer holds pictures plus the decoder's reference pictures. The
-  parent validates a device frame like any other, and in addition: NV12 or P010, decoded on
-  the device, a stream asked for device frames, offsets and strides multiples of 4.
+  The worker is as little trusted as before. The client validates every descriptor against
+  its slot or surface (whose real size it reads from the descriptor), and the hub binds a
+  picture only if every row of every plane lies in that memory at its full pitch, because the
+  kernels load whole words: a kernel never reads outside memory the hub allocated or mapped.
+  What the worker can still do is write a picture's memory while the hub reads it, which
+  changes pixels and nothing else, as with the host pools. Pictures decoded in software, and
+  pictures the worker has no free device slot for, come converted through host memory as
+  before, picture by picture.
 - **Cost** (bagel, 1080p30 H.264, software): 0.105 cores per stream in the worker against
   0.099-0.103 in-process (`tb-decode`), plus 0.002 in the server; start-up 9 ms.
 
-`tb-pipe` on an AMD card (`--device hip`) decodes in software: NVDEC's surfaces in the adapter's
-own context have no counterpart there yet (VA-API surfaces would have to be exported as DMA-BUFs
-and imported into HIP) [open].
+`tb-pipe` on an AMD card (`--device hip`) decodes in software: its in-process decoder
+(`tb-decode`) knows NVDEC only [open]. The server does not have that limit: its workers'
+VA-API surfaces reach HIP as described above.
 
-`tb-decode` (§5.4) stays as the in-process path of the test harnesses (`tb-pipe`) and of the
-device-resident pipeline until the CUDA-IPC variant exists.
+`tb-decode` (§5.4) stays as the in-process path of the test harnesses (`tb-pipe`). The server
+never used it; its device-resident path is the one above.
 
 ## 6. Nix and breakbulk
 

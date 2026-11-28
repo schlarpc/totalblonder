@@ -181,6 +181,8 @@ struct VideoFile {
     transform_blocks: String,
     decode: String,
     decoder_share: f64,
+    decode_pictures: String,
+    decode_pool_mb: u64,
 }
 
 impl Default for VideoFile {
@@ -191,6 +193,8 @@ impl Default for VideoFile {
             transform_blocks: "auto".into(),
             decode: "device".into(),
             decoder_share: tb_timeline::admission::SHARE_ALONE,
+            decode_pictures: "device".into(),
+            decode_pool_mb: 256,
         }
     }
 }
@@ -561,6 +565,18 @@ pub enum VideoDevice {
     Ref,
 }
 
+/// Pictures decoded on the card stay on the card (`[video] decode_pictures = "device"`, the
+/// default with `decode = "device"`): the hub converts them there. `"host"` brings every
+/// picture through host memory, converted in the worker, as software decoding does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CardPlan {
+    /// Bytes of the device memory each input's decoder writes its pictures into
+    /// (`decode_pool_mb`; NVIDIA: allocated by the server at start, one region per input of
+    /// a program). The server holds about a second of an input's pictures (the timeline's
+    /// buffer); pictures the region has no room for come through host memory.
+    pub region_bytes: u64,
+}
+
 /// Where live inputs' video is decoded (`[video] decode`, `decoder_share`). An input is never
 /// refused: what the card's decoder has no room for is decoded in software.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -876,6 +892,8 @@ pub struct Plant {
     pub transform_blocks: TransformBlocks,
     /// Where live inputs' video is decoded.
     pub decode: DecodePlan,
+    /// Pictures decoded on the card stay there (`None`: all come through host memory).
+    pub card: Option<CardPlan>,
     /// Control API address.
     pub control: Option<std::net::SocketAddr>,
     /// The table version file.
@@ -1172,6 +1190,20 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
             }
         }
         (x, _) => return Err(rule(format!("video decode {x:?}: device or host"))),
+    };
+    let card = match (f.video.decode_pictures.as_str(), decode) {
+        ("host", _) | ("device", DecodePlan::Host) => None,
+        ("device", DecodePlan::Device { .. }) => {
+            if !(16..=4096).contains(&f.video.decode_pool_mb) {
+                return Err(rule("video decode_pool_mb must be 16 to 4096"));
+            }
+            Some(CardPlan {
+                region_bytes: f.video.decode_pool_mb << 20,
+            })
+        }
+        (x, _) => {
+            return Err(rule(format!("video decode_pictures {x:?}: device or host")));
+        }
     };
     let transform_blocks = match f.video.transform_blocks.as_str() {
         "auto" => TransformBlocks::Auto,
@@ -1653,6 +1685,7 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
         video,
         transform_blocks,
         decode,
+        card,
         control: f.control.bind,
         versions: f.persistence.versions.clone(),
         schedule: f.psip.schedule.clone(),

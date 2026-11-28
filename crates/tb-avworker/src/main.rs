@@ -496,9 +496,12 @@ impl Worker {
 
     fn handle_streams(&mut self, list: Vec<StreamOpen>) {
         for s in std::mem::take(&mut self.streams) {
-            for id in [s.pool.map(|p| p.id), s.dpool.map(|p| p.id)]
-                .into_iter()
-                .flatten()
+            for id in [
+                s.pool.as_ref().map(|p| p.id),
+                s.dpool.as_ref().map(|p| p.id),
+            ]
+            .into_iter()
+            .flatten()
             {
                 self.send(&FromWorker::RetirePool { pool: id });
             }
