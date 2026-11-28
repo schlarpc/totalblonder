@@ -22,7 +22,9 @@
 //!   bits, never Multitrack), then the FourCC unless each track has its own; per track (its
 //!   FourCC for ManyTracksManyCodecs), `audioTrackId` (UI8) and, unless OneTrack, the track's
 //!   size (UI24); the message holds tracks until it is used up. Track 0 is the default track.
-//!   The tracks carry no language: they are told apart by id only.
+//!   The tracks carry no language: they are told apart by id only. A message with more than
+//!   [`MAX_AUDIO_TRACKS`] tracks is malformed (a track costs four bytes, so without the cap a
+//!   large message would become one tag per four bytes).
 //!
 //! Everything else (Sorenson, VP6, Speex, Nellymoser, G.711, multitrack video) is reported as
 //! [`VideoTag::Unsupported`] / [`AudioTag::Unsupported`] so the session can ignore the track.
@@ -30,6 +32,10 @@
 use tb_media::CodecId;
 
 use crate::chunk::be24;
+
+/// Most audio tracks one connection carries, and so most tracks one Multitrack message may
+/// hold: `audioTrackId` 0 to 7. A program takes a handful of audio tracks from its input.
+pub const MAX_AUDIO_TRACKS: usize = 8;
 
 /// A parsed video message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -317,8 +323,9 @@ pub fn parse_audio(p: &[u8]) -> Result<AudioTag, FlvError> {
     }
 }
 
-/// Parse an audio message body into its tracks: `(audioTrackId, tag)`. Everything that is not
-/// Enhanced RTMP multitrack is one tag of track 0.
+/// Parse an audio message body into its tracks: `(audioTrackId, tag)`, at most
+/// [`MAX_AUDIO_TRACKS`] of them. Everything that is not Enhanced RTMP multitrack is one tag of
+/// track 0.
 pub fn parse_audio_tracks(p: &[u8]) -> Result<Vec<(u8, AudioTag)>, FlvError> {
     if p.first().is_some_and(|b| b >> 4 == 9) {
         let (packet_type, rest) = skip_mod_ex(p[0] & 0x0F, &p[1..], aerr)?;
@@ -348,6 +355,9 @@ fn parse_audio_multitrack(rest: &[u8]) -> Result<Vec<(u8, AudioTag)>, FlvError> 
     }
     let mut out = Vec::new();
     while !rest.is_empty() {
+        if out.len() >= MAX_AUDIO_TRACKS {
+            return Err(aerr("more tracks than a connection carries"));
+        }
         let fourcc = match shared {
             Some(f) => f,
             None => {

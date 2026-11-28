@@ -1,7 +1,8 @@
 //! From FLV tags to [`InputEvent`]s: which streams a publisher has, and its packets.
 //!
 //! An RTMP publisher has one video track and one or more audio tracks (Enhanced RTMP v2
-//! multitrack audio: `audioTrackId` 0, the default, and others). Their stream indices are
+//! multitrack audio: `audioTrackId` 0, the default, and others up to
+//! [`MAX_AUDIO_TRACKS`]` - 1`; a track with a higher id is not carried). Their stream indices are
 //! fixed: video is [`VIDEO`] (0), audio track `k` is `1 + k` ([`audio_index`]; track 0 is
 //! [`AUDIO`]), whether or not the others exist, so an index never changes meaning within a
 //! connection. Only video and audio track 0 are waited for before `Streams`; another audio
@@ -34,6 +35,13 @@
 //! track that becomes known after `Streams`, emits `Streams` again with every known track (a
 //! reconfiguration for the decoder). An identical repeated sequence header is ignored.
 //!
+//! **Bounds.** The tracks are a fixed array, and a configuration record can only be stored
+//! through `TrackConfig::new`, which refuses one over [`MAX_VIDEO_CONFIG`] or
+//! [`MAX_AUDIO_CONFIG`] (the track is then treated as one this crate does not carry). So the
+//! configurations a connection can make the assembler keep, and copy into each `Streams`, are
+//! at most `MAX_VIDEO_CONFIG + MAX_AUDIO_TRACKS * MAX_AUDIO_CONFIG` bytes (96 KiB). A frame
+//! with no data is dropped: a packet always costs the publisher at least a byte of payload.
+//!
 //! **Timestamps.** RTMP timestamps are milliseconds modulo 2^32; one [`MsUnwrapper`] per
 //! connection (shared by both tracks, so they stay on one clock) makes them continuous. Video
 //! `pts = dts + CompositionTime`. The time base is [`Rational::MILLIS`].
@@ -46,6 +54,7 @@ use tb_media::{
 };
 
 use crate::amf0::Amf0Value;
+pub use crate::flv::MAX_AUDIO_TRACKS;
 use crate::flv::{self, AudioTag, VideoTag};
 use crate::types::RtmpTime;
 use crate::unwrap::MsUnwrapper;
@@ -59,6 +68,50 @@ pub const AUDIO: StreamIndex = StreamIndex(1);
 pub fn audio_index(id: u8) -> StreamIndex {
     StreamIndex(1 + u16::from(id))
 }
+
+/// Largest video configuration record carried (an `AVCDecoderConfigurationRecord`, `hvcC`,
+/// `av1C` or `vpcC`: parameter sets, a few hundred bytes from real encoders).
+pub const MAX_VIDEO_CONFIG: usize = 64 << 10;
+/// Largest audio configuration record carried (an AudioSpecificConfig or an OpusHead: tens of
+/// bytes).
+pub const MAX_AUDIO_CONFIG: usize = 4 << 10;
+
+mod slot {
+    use super::{MAX_AUDIO_TRACKS, StreamIndex, audio_index};
+
+    /// A track of the connection: the video track, or an audio track the assembler has a slot
+    /// for. An audio one is made only by [`Which::audio`], so its id indexes the track array.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Which {
+        Video,
+        Audio(AudioSlot),
+    }
+
+    /// An `audioTrackId` below [`MAX_AUDIO_TRACKS`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct AudioSlot(u8);
+
+    impl AudioSlot {
+        pub(super) fn get(self) -> usize {
+            usize::from(self.0)
+        }
+    }
+
+    impl Which {
+        /// Audio track `id`, if the assembler carries it.
+        pub(super) fn audio(id: u8) -> Option<Self> {
+            (usize::from(id) < MAX_AUDIO_TRACKS).then_some(Self::Audio(AudioSlot(id)))
+        }
+
+        pub(super) fn index(self) -> StreamIndex {
+            match self {
+                Self::Video => super::VIDEO,
+                Self::Audio(s) => audio_index(s.0),
+            }
+        }
+    }
+}
+use slot::Which;
 
 /// What a held packet counts beyond its payload (its struct and queue slot, rounded up).
 pub const PACKET_OVERHEAD: usize = 128;
@@ -102,6 +155,12 @@ pub struct MediaStats {
     pub repeated_config: u64,
     /// Times `Streams` was emitted.
     pub announcements: u64,
+    /// Audio tags of a track whose id is [`MAX_AUDIO_TRACKS`] or more (dropped).
+    pub tracks_over_cap: u64,
+    /// Configuration records over [`MAX_VIDEO_CONFIG`] or [`MAX_AUDIO_CONFIG`] (refused).
+    pub oversized_config: u64,
+    /// Frames with no data (dropped).
+    pub empty_frames: u64,
     /// Packets dropped because the held packets were at their cap and no track was known to
     /// announce (cannot happen while only packets of known tracks are held; counted, not
     /// trusted).
@@ -180,6 +239,22 @@ struct TrackConfig {
     audio: AudioHint,
 }
 
+impl TrackConfig {
+    /// A configuration, unless its record is larger than a real one can be. The only way to
+    /// make one, so no track holds a larger record.
+    fn new(codec: CodecId, extradata: Vec<u8>, audio: AudioHint) -> Option<Self> {
+        let max = match codec.kind() {
+            tb_media::MediaKind::Video => MAX_VIDEO_CONFIG,
+            _ => MAX_AUDIO_CONFIG,
+        };
+        (extradata.len() <= max).then_some(Self {
+            codec,
+            extradata,
+            audio,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct Track {
     config: Option<TrackConfig>,
@@ -242,8 +317,8 @@ impl Held {
 pub struct Assembler {
     config: MediaConfig,
     video: Track,
-    /// By `audioTrackId`; track 0 is always there.
-    audio: std::collections::BTreeMap<u8, Track>,
+    /// By `audioTrackId`.
+    audio: [Track; MAX_AUDIO_TRACKS],
     meta: Metadata,
     announced: bool,
     gave_up_waiting: bool,
@@ -260,7 +335,7 @@ impl Assembler {
         Self {
             config,
             video: Track::default(),
-            audio: [(0, Track::default())].into(),
+            audio: Default::default(),
             meta: Metadata::default(),
             announced: false,
             gave_up_waiting: false,
@@ -308,13 +383,10 @@ impl Assembler {
             }
             Ok(VideoTag::Info | VideoTag::SequenceEnd { .. }) => {}
             Ok(VideoTag::SequenceStart { codec, config }) => {
-                let c = TrackConfig {
-                    codec,
-                    extradata: config,
-                    audio: AudioHint::default(),
-                };
-                self.set_config(VIDEO, c, out);
+                let c = TrackConfig::new(codec, config, AudioHint::default());
+                self.set_config(Which::Video, c, out);
             }
+            Ok(VideoTag::Frame { data, .. }) if data.is_empty() => self.stats.empty_frames += 1,
             Ok(VideoTag::Frame {
                 codec,
                 key,
@@ -361,11 +433,16 @@ impl Assembler {
     }
 
     fn on_audio_tag(&mut self, id: u8, dts: i64, tag: AudioTag, out: &mut Vec<InputEvent>) {
-        let index = audio_index(id);
-        let track = self.audio.entry(id).or_default();
+        let Some(which) = Which::audio(id) else {
+            // More tracks than a program can take.
+            self.stats.tracks_over_cap += 1;
+            return;
+        };
+        let index = which.index();
         match tag {
             AudioTag::Unsupported { .. } => {
                 self.stats.unsupported += 1;
+                let track = self.track(which);
                 if track.config.is_none() {
                     track.unsupported = true;
                 }
@@ -378,23 +455,21 @@ impl Assembler {
                     _ => None,
                 }
                 .unwrap_or_default();
-                let c = TrackConfig {
-                    codec,
-                    extradata: config,
-                    audio: AudioHint {
-                        sample_rate: (rate > 0).then_some(rate),
-                        channels: (ch > 0).then_some(ch),
-                    },
+                let hint = AudioHint {
+                    sample_rate: (rate > 0).then_some(rate),
+                    channels: (ch > 0).then_some(ch),
                 };
-                self.set_config(index, c, out);
+                let c = TrackConfig::new(codec, config, hint);
+                self.set_config(which, c, out);
             }
+            AudioTag::Frame { data, .. } if data.is_empty() => self.stats.empty_frames += 1,
             AudioTag::Frame {
                 codec,
                 header,
                 data,
             } => {
                 let needs_config = matches!(codec, CodecId::Aac | CodecId::Opus);
-                let current = track.config.as_ref().map(|c| c.codec);
+                let current = self.track(which).config.as_ref().map(|c| c.codec);
                 if current != Some(codec) && !needs_config {
                     // Codecs with no sequence header are configured by their first frame.
                     let hint = if header.rate > 0 {
@@ -405,14 +480,10 @@ impl Assembler {
                     } else {
                         AudioHint::default()
                     };
-                    let c = TrackConfig {
-                        codec,
-                        extradata: Vec::new(),
-                        audio: hint,
-                    };
-                    self.set_config(index, c, out);
+                    let c = TrackConfig::new(codec, Vec::new(), hint);
+                    self.set_config(which, c, out);
                 }
-                if self.track(index).config.as_ref().map(|c| c.codec) != Some(codec) {
+                if self.track(which).config.as_ref().map(|c| c.codec) != Some(codec) {
                     self.stats.dropped_before_config += 1;
                 } else {
                     let p = Packet {
@@ -444,20 +515,28 @@ impl Assembler {
 
     /// Some track's configuration is known, so there is something to announce.
     fn any_known(&self) -> bool {
-        self.video.config.is_some() || self.audio.values().any(|t| t.config.is_some())
+        self.video.config.is_some() || self.audio.iter().any(|t| t.config.is_some())
     }
 
-    fn track(&mut self, index: StreamIndex) -> &mut Track {
-        if index == VIDEO {
-            &mut self.video
-        } else {
-            let id = u8::try_from(index.0.saturating_sub(1)).unwrap_or(u8::MAX);
-            self.audio.entry(id).or_default()
+    fn track(&mut self, which: Which) -> &mut Track {
+        match which {
+            Which::Video => &mut self.video,
+            Which::Audio(slot) => &mut self.audio[slot.get()],
         }
     }
 
-    fn set_config(&mut self, index: StreamIndex, c: TrackConfig, out: &mut Vec<InputEvent>) {
-        let t = self.track(index);
+    /// A track's configuration arrived: `None` when its record was refused as too large.
+    fn set_config(&mut self, which: Which, c: Option<TrackConfig>, out: &mut Vec<InputEvent>) {
+        let Some(c) = c else {
+            // Like a codec that is not carried: the track is not waited for.
+            let t = self.track(which);
+            if t.config.is_none() {
+                t.unsupported = true;
+            }
+            self.stats.oversized_config += 1;
+            return;
+        };
+        let t = self.track(which);
         if t.config.as_ref() == Some(&c) {
             self.stats.repeated_config += 1;
             return;
@@ -468,7 +547,7 @@ impl Assembler {
             self.announce(out);
         } else if had {
             // Held packets of the old configuration would be misdescribed: drop them.
-            self.stats.dropped_before_config += self.held.drop_stream(index) as u64;
+            self.stats.dropped_before_config += self.held.drop_stream(which.index()) as u64;
         }
     }
 
@@ -514,11 +593,9 @@ impl Assembler {
         let (nv, na) = (self.meta.names_video, self.meta.names_audio);
         let v = &self.video;
         let v_ok = v.config.is_some() || self.absent(v, na, nv);
-        // Track 0 is the default audio track; when the map does not have it, it is not known.
-        let a_ok = self
-            .audio
-            .get(&0)
-            .is_some_and(|a| a.config.is_some() || self.absent(a, nv, na));
+        // Track 0 is the default audio track: the one waited for.
+        let a = &self.audio[0];
+        let a_ok = a.config.is_some() || self.absent(a, nv, na);
         // Once the wait is over, whatever is known is announced, whichever tracks those are.
         if self.gave_up_waiting || (v_ok && a_ok) {
             self.announce(out);
@@ -538,7 +615,7 @@ impl Assembler {
                 language: None,
             });
         }
-        for (&id, t) in &self.audio {
+        for (id, t) in (0u8..).zip(&self.audio) {
             let Some(c) = &t.config else { continue };
             // onMetaData's audio fields describe the default track (Enhanced RTMP v2).
             let audio = if id == 0 {
@@ -767,6 +844,105 @@ mod tests {
         }
         assert!(most <= config.max_pending_bytes && most > config.max_pending_bytes - 2000);
         assert_eq!(ev.len(), 40_001);
+    }
+
+    /// The audit's amplification input: a megabyte of four-byte empty tracks used to become
+    /// 250,000 tags a message. A message holds at most `MAX_AUDIO_TRACKS` tracks now.
+    #[test]
+    fn a_message_of_tiny_tracks_is_malformed_not_amplified() {
+        let mut m = vec![0x95, 0x11];
+        m.extend_from_slice(b".mp3");
+        for _ in 0..250_000 {
+            m.extend_from_slice(&[0, 0, 0, 0]); // track 0, size 0
+        }
+        assert!(flv::parse_audio_tracks(&m).is_err());
+        let mut a = Assembler::new(MediaConfig::default());
+        let mut ev = Vec::new();
+        a.on_audio(Duration::ZERO, RtmpTime(0), &m, &mut ev);
+        a.on_audio(Duration::from_secs(10), RtmpTime(5000), &m, &mut ev);
+        assert!(ev.is_empty(), "{} events", ev.len());
+        assert_eq!(a.stats().malformed, 2);
+        // The most a message can hold: every track with a frame, and one event each.
+        let body = [0xFFu8, 0xFB];
+        let tracks: Vec<(u8, &[u8])> = (0..MAX_AUDIO_TRACKS as u8)
+            .map(|i| (i, &body[..]))
+            .collect();
+        let full = multitrack(1, b".mp3", &tracks);
+        assert_eq!(
+            flv::parse_audio_tracks(&full).map(|t| t.len()),
+            Ok(MAX_AUDIO_TRACKS)
+        );
+        let mut over = tracks.clone();
+        over.push((0, &body[..]));
+        assert!(flv::parse_audio_tracks(&multitrack(1, b".mp3", &over)).is_err());
+        // Empty frames cost nothing to send and make no packets (and do not configure MP3).
+        let mut a = Assembler::new(MediaConfig::default());
+        let mut ev = Vec::new();
+        let empty: Vec<(u8, &[u8])> = (0..MAX_AUDIO_TRACKS as u8).map(|i| (i, &[][..])).collect();
+        a.on_audio(
+            Duration::ZERO,
+            RtmpTime(0),
+            &multitrack(1, b".mp3", &empty),
+            &mut ev,
+        );
+        a.on_audio(Duration::from_secs(10), RtmpTime(5000), &[0x2F], &mut ev);
+        assert!(ev.is_empty() && !a.any_known());
+        assert_eq!(a.stats().empty_frames, MAX_AUDIO_TRACKS as u64 + 1);
+    }
+
+    /// The audit's configuration input: 256 audio tracks, each with a large configuration, all
+    /// copied into every `Streams`. Tracks at or over the cap have no slot, a record over its
+    /// cap is refused, and what `Streams` carries is bounded by the two.
+    #[test]
+    fn tracks_and_configuration_records_are_capped() {
+        let mut a = Assembler::new(MediaConfig::default());
+        let mut ev = Vec::new();
+        let t = Duration::ZERO;
+        let big = vec![0x12u8; 100_000];
+        for id in 0..=255u8 {
+            a.on_audio(
+                t,
+                RtmpTime(0),
+                &multitrack(0, b"mp4a", &[(id, &big)]),
+                &mut ev,
+            );
+        }
+        let mut video = vec![0x17, 0, 0, 0, 0];
+        video.extend_from_slice(&big);
+        a.on_video(t, RtmpTime(0), &video, &mut ev);
+        assert!(ev.is_empty() && !a.any_known());
+        assert_eq!(a.stats().oversized_config, MAX_AUDIO_TRACKS as u64 + 1);
+        assert_eq!(a.stats().tracks_over_cap, 256 - MAX_AUDIO_TRACKS as u64);
+        // Records at their caps are carried, on the tracks that exist.
+        let audio = vec![0x12u8; MAX_AUDIO_CONFIG];
+        for id in 0..=255u8 {
+            a.on_audio(
+                t,
+                RtmpTime(0),
+                &multitrack(0, b"mp4a", &[(id, &audio)]),
+                &mut ev,
+            );
+        }
+        video.truncate(5 + MAX_VIDEO_CONFIG);
+        a.on_video(t, RtmpTime(0), &video, &mut ev);
+        let Some(InputEvent::Streams(s)) = ev.last() else {
+            panic!("no Streams")
+        };
+        assert_eq!(s.len(), 1 + MAX_AUDIO_TRACKS);
+        let carried: usize = s.iter().map(|s| s.extradata.len()).sum();
+        assert_eq!(
+            carried,
+            MAX_VIDEO_CONFIG + MAX_AUDIO_TRACKS * MAX_AUDIO_CONFIG
+        );
+        // A frame of a track with no slot is dropped, whatever its codec.
+        ev.clear();
+        a.on_audio(
+            t,
+            RtmpTime(0),
+            &multitrack(1, b".mp3", &[(200, &[1, 2, 3])]),
+            &mut ev,
+        );
+        assert!(ev.is_empty());
     }
 
     #[test]

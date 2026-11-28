@@ -519,7 +519,10 @@ impl<P: PublishPolicy> ServerSession<P> {
             MessageType::AUDIO | MessageType::VIDEO | MessageType::AGGREGATE => {
                 match &mut self.phase {
                     Phase::Publishing(p) if p.stream == m.stream => {
-                        media_message(&mut p.media, now, &m, ev);
+                        if !media_message(&mut p.media, now, &m, ev) {
+                            // The tags of an aggregate beyond the cap.
+                            self.stats.ignored += 1;
+                        }
                     }
                     _ => self.stats.ignored += 1,
                 }
@@ -762,21 +765,39 @@ impl<P: PublishPolicy> ServerSession<P> {
     }
 }
 
-/// Audio, video and aggregate messages into the assembler.
-fn media_message(media: &mut Assembler, now: Duration, m: &Message, ev: &mut Vec<InputEvent>) {
+/// Most FLV tags read from one aggregate message. A tag costs 15 bytes, so without a cap one
+/// large message would become hundreds of thousands of tags; the servers that send aggregates
+/// put a few tens in one.
+pub const MAX_AGGREGATE_TAGS: usize = 256;
+
+/// Audio, video and aggregate messages into the assembler. `false` when part of the message
+/// was left unread (an aggregate with more than [`MAX_AGGREGATE_TAGS`] tags).
+fn media_message(
+    media: &mut Assembler,
+    now: Duration,
+    m: &Message,
+    ev: &mut Vec<InputEvent>,
+) -> bool {
     match m.type_id {
         MessageType::AUDIO => media.on_audio(now, m.timestamp, &m.payload, ev),
         MessageType::VIDEO => media.on_video(now, m.timestamp, &m.payload, ev),
-        _ => aggregate(media, now, m, ev),
+        _ => return aggregate(media, now, m, ev),
     }
+    true
 }
 
 /// An aggregate message (§7.1.6): FLV tags (11-byte header, body, 4-byte back pointer); each
-/// sub-message's time is the aggregate's plus its offset from the first tag's.
-fn aggregate(media: &mut Assembler, now: Duration, m: &Message, ev: &mut Vec<InputEvent>) {
+/// sub-message's time is the aggregate's plus its offset from the first tag's. Reads at most
+/// [`MAX_AGGREGATE_TAGS`] tags; `false` when the message had more.
+fn aggregate(media: &mut Assembler, now: Duration, m: &Message, ev: &mut Vec<InputEvent>) -> bool {
     let mut p = m.payload.as_slice();
     let mut first: Option<u32> = None;
+    let mut tags = 0;
     while p.len() >= 11 {
+        if tags == MAX_AGGREGATE_TAGS {
+            return false;
+        }
+        tags += 1;
         let size = chunk::be24(&p[1..4]) as usize;
         let ts = chunk::be24(&p[4..7]) | (u32::from(p[7]) << 24);
         let Some(body) = p.get(11..11 + size) else {
@@ -791,4 +812,5 @@ fn aggregate(media: &mut Assembler, now: Duration, m: &Message, ev: &mut Vec<Inp
         }
         p = p.get(11 + size + 4..).unwrap_or_default();
     }
+    true
 }

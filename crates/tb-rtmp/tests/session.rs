@@ -317,6 +317,37 @@ fn output_queue_is_bounded() {
     assert!(out.len() <= ServerConfig::default().max_output + 64);
 }
 
+/// An aggregate message of tiny tags is read up to the cap, not turned into one packet per
+/// 17 bytes of an 8 MiB message.
+#[test]
+fn aggregate_tags_are_capped() {
+    let mut p = Publisher::new();
+    p.start("live", "key");
+    p.metadata(vec![("audiocodecid", Amf0Value::Number(2.0))]);
+    let mut payload = Vec::new();
+    for _ in 0..100_000 {
+        // An audio tag: type 8, size 2, time 0, stream 0; an MP3 frame byte; back pointer.
+        payload.extend_from_slice(&[8, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0x2F, 0xFF, 0, 0, 0, 13]);
+    }
+    p.chunk_size(1 << 20);
+    p.msg(Message {
+        csid: cs(4),
+        timestamp: tb_rtmp::RtmpTime(0),
+        type_id: MessageType::AGGREGATE,
+        stream: tb_rtmp::MessageStreamId(1),
+        payload,
+    });
+    let (ev, _, s) = run_keep_output(AllowAll, &p.bytes);
+    let packets = ev
+        .iter()
+        .filter(|e| matches!(e, InputEvent::Packet(_)))
+        .count();
+    assert_eq!(packets, tb_rtmp::server::MAX_AGGREGATE_TAGS);
+    assert!(matches!(ev[0], InputEvent::Streams(_)));
+    assert_eq!(s.stats().ignored, 1);
+    assert!(!s.wants_close());
+}
+
 #[test]
 fn protocol_violations_end_cleanly() {
     // A declared message longer than the limit, while publishing.
