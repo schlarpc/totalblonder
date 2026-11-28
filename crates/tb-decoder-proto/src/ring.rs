@@ -18,8 +18,8 @@ pub enum RingError {
     /// The ring's capacity is zero or not representable.
     #[error("ring capacity {0} is not usable")]
     Capacity(u64),
-    /// The worker returned space it was never given, or went backwards.
-    #[error("consumed position {upto} outside [{release}, {write}]")]
+    /// The worker returned space it was never given, went backwards, or returned nothing.
+    #[error("consumed position {upto} outside ({release}, {write}]")]
     Consumed {
         /// Claimed.
         upto: u64,
@@ -52,6 +52,22 @@ pub struct Span {
     pub len: u32,
     /// The write position before this reservation (for [`InputRing::unreserve`]).
     prev: u64,
+}
+
+/// Proof that the worker returned ring space: only [`InputRing::consumed`] makes one, and only
+/// when the release position moved forward. The watchdog takes it as evidence of progress
+/// ([`crate::supervise::Progress`]), so a `Consumed` that returns nothing cannot feed it.
+#[derive(Debug, PartialEq, Eq)]
+#[must_use = "an advance is the proof of progress the watchdog takes"]
+pub struct Advanced {
+    bytes: u64,
+}
+
+impl Advanced {
+    /// Bytes returned (at least one).
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
 }
 
 /// The parent's accounting of the input ring.
@@ -133,17 +149,22 @@ impl InputRing {
         true
     }
 
-    /// The worker has consumed everything before `upto`.
-    pub fn consumed(&mut self, upto: u64) -> Result<(), RingError> {
-        if upto < self.release || upto > self.write {
+    /// The worker has consumed everything before `upto`, which must lie beyond what it had
+    /// consumed before: a worker answers each packet with the position of its end, so every
+    /// `Consumed` of an honest worker returns space. One that returns none (or goes backwards,
+    /// or beyond what was written) is an error, and so there is no way to obtain an
+    /// [`Advanced`] without an advance.
+    pub fn consumed(&mut self, upto: u64) -> Result<Advanced, RingError> {
+        if upto <= self.release || upto > self.write {
             return Err(RingError::Consumed {
                 upto,
                 release: self.release,
                 write: self.write,
             });
         }
+        let bytes = upto - self.release;
         self.release = upto;
-        Ok(())
+        Ok(Advanced { bytes })
     }
 
     /// Forgets everything in flight (a new worker starts with an empty ring).
@@ -183,7 +204,7 @@ mod tests {
         assert_eq!((b.pos, b.offset), (40, 40));
         // 20 left at the end, 0 free at the start: no room
         assert!(r.reserve(30).is_none());
-        r.consumed(40).unwrap();
+        assert_eq!(r.consumed(40).unwrap().bytes(), 40);
         // the tail (80..100) is skipped; the packet goes to offset 0
         let c = r.reserve(30).unwrap();
         assert_eq!((c.pos, c.offset), (100, 0));
@@ -208,7 +229,7 @@ mod tests {
                 for _ in 0..3 {
                     let s = r.reserve(len).unwrap();
                     assert!(locate(cap, s.pos, s.len).is_ok());
-                    r.consumed(r.write_pos()).unwrap();
+                    let _ = r.consumed(r.write_pos()).unwrap();
                 }
             }
         }
@@ -229,9 +250,32 @@ mod tests {
         let mut r = InputRing::new(100).unwrap();
         let _ = r.reserve(10).unwrap();
         assert!(r.consumed(11).is_err());
-        r.consumed(5).unwrap();
+        assert_eq!(r.consumed(5).unwrap().bytes(), 5);
         assert!(r.consumed(4).is_err());
-        r.consumed(10).unwrap();
+        assert_eq!(r.consumed(10).unwrap().bytes(), 5);
+    }
+
+    /// A `Consumed` that returns no space is not an advance: there is no proof of progress to
+    /// hand to the watchdog, however often it is repeated.
+    #[test]
+    fn a_consumed_that_returns_nothing_is_refused() {
+        let mut r = InputRing::new(100).unwrap();
+        // nothing written yet
+        assert!(r.consumed(0).is_err());
+        let _ = r.reserve(10).unwrap();
+        assert!(r.consumed(0).is_err());
+        let _ = r.consumed(10).unwrap();
+        for _ in 0..3 {
+            assert_eq!(
+                r.consumed(10),
+                Err(RingError::Consumed {
+                    upto: 10,
+                    release: 10,
+                    write: 10
+                })
+            );
+        }
+        assert_eq!(r.pending(), 0);
     }
 
     #[test]

@@ -46,8 +46,8 @@ use rustix::io::Errno;
 use tb_decoder_proto::pool::{Limits, PoolTable, Released, Streams, Violation};
 use tb_decoder_proto::ring::InputRing;
 use tb_decoder_proto::supervise::{
-    Action, Counters, ExitClass, KillReason, Millis, Outcome, RawExit, RestartPolicy, Supervisor,
-    Verdict, Watchdog, WatchdogConfig, classify,
+    Action, Counters, ExitClass, KillReason, Millis, Outcome, Progress, RawExit, RestartPolicy,
+    Supervisor, Verdict, Watchdog, WatchdogConfig, classify,
 };
 use tb_decoder_proto::wire::{
     AudioSpec, Configure, Fault, FromWorker, MAX_MESSAGE, OutputSpec, PacketRef, ProbeResult,
@@ -305,7 +305,6 @@ struct Running {
     shutdown: bool,
     pending: VecDeque<(Vec<u8>, Option<OwnedFd>)>,
     wait_key: BTreeSet<StreamIndex>,
-    end_pending: bool,
     sock_closed: bool,
     stderr_buf: Vec<u8>,
 }
@@ -446,9 +445,8 @@ impl Decoder {
             InputEvent::End(_) => {
                 self.session = None;
                 if let Some(run) = self.run.as_mut() {
-                    run.end_pending = true;
                     let now = self.epoch.elapsed().as_millis() as Millis;
-                    run.wd.set_pending(true, now);
+                    run.wd.end_sent(now);
                     self.ctrl(&ToWorker::End, None);
                 }
                 Ok(())
@@ -692,8 +690,7 @@ impl Decoder {
         if let Some(run) = self.run.as_mut() {
             flush(run);
             if run.ready {
-                let pending = run.ring.pending() > 0 || run.end_pending;
-                run.wd.set_pending(pending, now);
+                run.wd.set_pending(run.ring.pending() > 0, now);
             }
             match run.wd.check(now) {
                 Verdict::Ok => {}
@@ -855,7 +852,6 @@ impl Decoder {
             shutdown: false,
             pending: VecDeque::new(),
             wait_key: BTreeSet::new(),
-            end_pending: false,
             sock_closed: false,
             stderr_buf: Vec::new(),
         };
@@ -1040,7 +1036,7 @@ impl Decoder {
                     .get(&v.pool)
                     .cloned()
                     .ok_or(Violation::UnknownPool(v.pool))?;
-                run.wd.progress(now);
+                run.wd.progress(Progress::frame(&slot), now);
                 self.stats.video_frames += 1;
                 self.out.push_back(frames::video(
                     v.desc,
@@ -1057,7 +1053,7 @@ impl Decoder {
                     .get(&a.pool)
                     .cloned()
                     .ok_or(Violation::UnknownPool(a.pool))?;
-                run.wd.progress(now);
+                run.wd.progress(Progress::frame(&slot), now);
                 self.stats.audio_frames += 1;
                 self.out.push_back(frames::audio(
                     a.desc,
@@ -1068,19 +1064,16 @@ impl Decoder {
                 ));
             }
             FromWorker::Consumed { upto } => {
-                run.ring.consumed(upto)?;
-                run.wd.progress(now);
+                // only an advance of the ring is progress: the proof comes from the ring
+                let advanced = run.ring.consumed(upto)?;
+                run.wd.progress(advanced.into(), now);
             }
             FromWorker::Pong { seq, stats } => {
                 run.wd.pong(seq)?;
                 self.stats.worker = stats;
             }
             FromWorker::Ended => {
-                if !run.end_pending {
-                    return Err(Violation::Unexpected("Ended without End"));
-                }
-                run.end_pending = false;
-                run.wd.progress(now);
+                run.wd.ended(now)?;
                 self.events.push_back(Event::Drained);
             }
             FromWorker::Error { code, text } => {

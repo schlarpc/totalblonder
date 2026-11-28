@@ -431,6 +431,29 @@ pub enum Verdict {
     Kill(KillReason),
 }
 
+/// Evidence that the worker did something useful, the only thing that resets the stall
+/// clock ([`Watchdog::progress`]). It cannot be made from a message alone: it takes the
+/// advance of the input ring ([`crate::ring::Advanced`]: space really came back) or a frame
+/// that passed validation and holds its slot ([`crate::pool::ValidSlot`]). The end of a drain
+/// is credited by [`Watchdog::ended`], which checks that an `End` was outstanding.
+#[derive(Debug)]
+#[must_use = "progress is evidence for Watchdog::progress"]
+pub struct Progress(());
+
+impl From<crate::ring::Advanced> for Progress {
+    /// The worker consumed input: the ring's release position moved.
+    fn from(_: crate::ring::Advanced) -> Self {
+        Self(())
+    }
+}
+
+impl Progress {
+    /// The worker returned a frame: the slot was taken by validating the frame in it.
+    pub fn frame(_: &crate::pool::ValidSlot) -> Self {
+        Self(())
+    }
+}
+
 /// Heartbeats, stalls and the start-up deadline of one running worker.
 #[derive(Debug, Clone)]
 pub struct Watchdog {
@@ -438,6 +461,7 @@ pub struct Watchdog {
     started: Millis,
     ready: bool,
     pending: bool,
+    end: bool,
     last_progress: Millis,
     next_ping: Millis,
     outstanding: Option<(u64, Millis)>,
@@ -452,6 +476,7 @@ impl Watchdog {
             started: now,
             ready: false,
             pending: false,
+            end: false,
             last_progress: now,
             next_ping: now,
             outstanding: None,
@@ -466,14 +491,39 @@ impl Watchdog {
         self.next_ping = now.saturating_add(self.cfg.heartbeat_interval_ms);
     }
 
-    /// The worker did something useful (consumed input, returned a frame, finished a drain).
-    pub fn progress(&mut self, now: Millis) {
+    /// The worker did something useful, as `proof` shows (input consumed, a frame returned).
+    pub fn progress(&mut self, proof: Progress, now: Millis) {
+        let Progress(()) = proof;
         self.last_progress = now;
     }
 
-    /// Whether the worker has work: packets in the ring, or an `End` not yet answered. Work
-    /// that appears after idleness starts the stall clock afresh.
-    pub fn set_pending(&mut self, pending: bool, now: Millis) {
+    /// An `End` was sent: the worker has a drain to finish, which is work pending until its
+    /// `Ended`.
+    pub fn end_sent(&mut self, now: Millis) {
+        self.end = true;
+        self.set_pending(true, now);
+    }
+
+    /// Whether an `End` is not yet answered.
+    pub fn end_pending(&self) -> bool {
+        self.end
+    }
+
+    /// The worker's `Ended`. It finishes the outstanding `End` and counts as progress; with no
+    /// `End` outstanding it is a violation (and credits nothing).
+    pub fn ended(&mut self, now: Millis) -> Result<(), crate::pool::Violation> {
+        if !self.end {
+            return Err(crate::pool::Violation::Unexpected("Ended without End"));
+        }
+        self.end = false;
+        self.last_progress = now;
+        Ok(())
+    }
+
+    /// Whether the worker has work: packets in the ring (`ring_pending`), or an `End` not yet
+    /// answered. Work that appears after idleness starts the stall clock afresh.
+    pub fn set_pending(&mut self, ring_pending: bool, now: Millis) {
+        let pending = ring_pending || self.end;
         if pending && !self.pending {
             self.last_progress = now;
         }
@@ -760,7 +810,7 @@ mod tests {
             }
             now += 50;
         }
-        w.progress(now);
+        w.progress(Progress(()), now);
         let p = now;
         loop {
             match w.check(now) {
@@ -774,5 +824,44 @@ mod tests {
             }
             now += 50;
         }
+    }
+
+    /// Only an advance of the ring makes the proof `progress` takes: a worker that repeats a
+    /// `Consumed` returning nothing is refused by the ring each time, the stall clock runs on,
+    /// and the worker is killed for the stall. An `Ended` counts once, for an `End` sent.
+    #[test]
+    fn a_consumed_without_advance_does_not_feed_the_stall_clock() {
+        use crate::ring::InputRing;
+        let mut ring = InputRing::new(1000).unwrap();
+        let mut w = wd();
+        w.ready(0);
+        let _ = ring.reserve(100).unwrap();
+        let _ = ring.reserve(100).unwrap();
+        w.set_pending(ring.pending() > 0, 0);
+        // a real advance at 100 ms is progress
+        w.progress(ring.consumed(100).unwrap().into(), 100);
+        let mut now = 100;
+        let killed = loop {
+            // the worker repeats the same position: no advance, no proof, no credit
+            assert!(ring.consumed(100).is_err());
+            match w.check(now) {
+                Verdict::Ping(s) => w.pong(s).unwrap(),
+                Verdict::Kill(r) => break (r, now),
+                Verdict::Ok => {}
+            }
+            now += 50;
+        };
+        assert_eq!(killed, (KillReason::Stall, 600));
+
+        let mut w = wd();
+        w.ready(0);
+        assert!(w.ended(10).is_err());
+        w.end_sent(10);
+        assert!(w.end_pending());
+        w.ended(400).unwrap();
+        assert!(w.ended(450).is_err());
+        // the drain is finished: nothing is pending, so no stall however long it idles
+        w.set_pending(false, 450);
+        assert_eq!(w.check(5_000), Verdict::Ping(1));
     }
 }
