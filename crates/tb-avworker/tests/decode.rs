@@ -49,6 +49,7 @@ fn h264_and_aac_match_ffmpeg() {
             assert!(got == want, "picture {video} differs from ffmpeg's");
             video += 1;
         }
+        Decoded::DeviceVideo(_) => panic!("a device frame from a software decoder"),
         Decoded::Audio(a) => {
             assert_eq!((a.desc.sample_rate, a.desc.channels), (48_000, 2));
             if let (Some(p), Some(q)) = (last_audio_pts, a.desc.pts) {

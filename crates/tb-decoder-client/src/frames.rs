@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use rustix::fd::{AsFd, OwnedFd};
+use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use tb_decoder_proto::pool::{ValidSlot, plane_shapes};
 use tb_media::{AudioFrameDesc, VideoFrameDesc};
 use tb_sandbox::shm::Mapping;
@@ -199,11 +199,111 @@ impl AudioFrame {
     }
 }
 
+/// A decoder surface of the worker, as the buffer it was bound to a slot with: a DMA-BUF
+/// descriptor and the bytes of it that frames may use. Every frame in that slot hands out the
+/// same `Arc<Surface>`, so a consumer that maps the buffer into its device context can keep
+/// the mapping keyed by the `Arc`'s identity ([`Arc::as_ptr`]) for as long as it holds a clone.
+#[derive(Debug)]
+pub struct Surface {
+    fd: OwnedFd,
+    len: u64,
+}
+
+impl Surface {
+    pub(crate) fn new(fd: OwnedFd, len: u64) -> Self {
+        Self { fd, len }
+    }
+
+    /// Bytes of the buffer that frames may use. The descriptor was checked to be at least
+    /// this long.
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Whether the buffer has no bytes (never: a surface is bound with a length above 0).
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl AsFd for Surface {
+    /// The buffer's descriptor, to import into a device context. It came from the worker:
+    /// the importer decides whether it is device memory at all.
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+}
+
+/// Where the pixels of a [`DeviceFrame`] are.
+#[derive(Debug, Clone, Copy)]
+pub enum Place<'a> {
+    /// In the decoder's device region ([`crate::DeviceRegion`]): `len` bytes at `offset`.
+    /// Plane offsets of the frame's descriptor are relative to `offset`.
+    Region {
+        /// The slot's start in the region.
+        offset: u64,
+        /// Bytes of the slot.
+        len: u64,
+    },
+    /// In a decoder surface of the worker. Plane offsets of the frame's descriptor are
+    /// relative to the start of the buffer.
+    Surface(&'a Arc<Surface>),
+}
+
+/// The memory of a device frame, owned.
+#[derive(Debug)]
+pub(crate) enum DeviceMem {
+    Region { offset: u64, len: u64 },
+    Surface(Arc<Surface>),
+}
+
+/// A decoded picture that stayed on the card: NV12 or P010 as decoded, at the source's size,
+/// in device memory that is this frame's until it is dropped (dropping it gives the slot back,
+/// from any thread). The worker does not write the slot while the frame is held; one that
+/// breaks the protocol can, as with host frames, and what a consumer then reads is some mix of
+/// pixel values.
+///
+/// There is no accessor that copies the pixels to the host: they are read on the card, where
+/// [`DeviceFrame::place`] says.
+#[derive(Debug)]
+pub struct DeviceFrame {
+    /// The validated descriptor (a copy in this process). Plane offsets and strides are
+    /// multiples of 4.
+    pub desc: VideoFrameDesc,
+    mem: DeviceMem,
+    slot: Option<ValidSlot>,
+    generation: u64,
+    queue: Arc<ReleaseQueue>,
+}
+
+impl DeviceFrame {
+    /// Where the picture is.
+    pub fn place(&self) -> Place<'_> {
+        match &self.mem {
+            DeviceMem::Region { offset, len } => Place::Region {
+                offset: *offset,
+                len: *len,
+            },
+            DeviceMem::Surface(s) => Place::Surface(s),
+        }
+    }
+}
+
+impl Drop for DeviceFrame {
+    fn drop(&mut self) {
+        if let Some(s) = self.slot.take() {
+            self.queue.push(self.generation, s);
+        }
+    }
+}
+
 /// A decoded frame.
 #[derive(Debug)]
 pub enum Decoded {
-    /// A picture.
+    /// A picture in host memory.
     Video(VideoFrame),
+    /// A picture in device memory (a stream announced with `device_frames`).
+    DeviceVideo(DeviceFrame),
     /// A block of audio.
     Audio(AudioFrame),
 }
@@ -213,6 +313,7 @@ impl Decoded {
     pub fn stream(&self) -> tb_media::StreamIndex {
         match self {
             Self::Video(v) => v.desc.stream,
+            Self::DeviceVideo(v) => v.desc.stream,
             Self::Audio(a) => a.desc.stream,
         }
     }
@@ -233,6 +334,22 @@ pub(crate) fn video(
             generation,
             queue,
         },
+    })
+}
+
+pub(crate) fn device_video(
+    desc: VideoFrameDesc,
+    mem: DeviceMem,
+    slot: ValidSlot,
+    generation: u64,
+    queue: Arc<ReleaseQueue>,
+) -> Decoded {
+    Decoded::DeviceVideo(DeviceFrame {
+        desc,
+        mem,
+        slot: Some(slot),
+        generation,
+        queue,
     })
 }
 

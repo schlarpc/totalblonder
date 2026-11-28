@@ -12,7 +12,8 @@
 //! | `Ended` | an `End` | [`crate::supervise::Watchdog::ended`] |
 //!
 //! or it **draws on a token bucket** ([`MessageBudget`]): frames, pool requests and
-//! retirements, notes for the log. A frame also needs a slot the worker owns, so frames come
+//! retirements, surfaces bound to slots, notes for the log. (A surface is also bound at most
+//! once per slot of a pool, so their number is bounded by the pools.) A frame also needs a slot the worker owns, so frames come
 //! no faster than the parent gives slots back; the bucket bounds how fast that loop can be
 //! driven with frames the parent only drops. An empty bucket is a
 //! [`Violation::Flood`]: the worker is killed, and what it wanted done is not done.
@@ -94,6 +95,10 @@ pub struct FloodLimits {
     /// Tokens for a pool request (it costs the parent a memfd, a mapping and a descriptor
     /// passed). A stream needs one pool, and another when its frames change size.
     pub pool_request_cost: u32,
+    /// Tokens for a surface bound to a slot (`SurfaceBind`: it costs the parent a descriptor
+    /// received, checked and kept). A device pool has up to 128 slots, each bound once, in
+    /// the first seconds of a stream: they must fit the bucket beside the frames.
+    pub surface_bind_cost: u32,
     /// Tokens for a note to the log (`Error`).
     pub note_cost: u32,
     /// Bytes of stderr per second, sustained.
@@ -112,6 +117,7 @@ impl Default for FloodLimits {
             tokens_per_stream_per_sec: 500,
             burst_secs: 8,
             pool_request_cost: 256,
+            surface_bind_cost: 4,
             note_cost: 16,
             stderr_bytes_per_sec: 16 << 10,
             stderr_burst_bytes: 256 << 10,
@@ -130,6 +136,8 @@ pub enum Cost {
     PoolRequest,
     /// `RetirePool`.
     PoolRetire,
+    /// `SurfaceBind`.
+    SurfaceBind,
     /// `Error`: a note for the log.
     Note,
 }
@@ -167,6 +175,7 @@ impl MessageBudget {
         let n = match cost {
             Cost::Frame | Cost::PoolRetire => 1,
             Cost::PoolRequest => self.limits.pool_request_cost,
+            Cost::SurfaceBind => self.limits.surface_bind_cost,
             Cost::Note => self.limits.note_cost,
         };
         if self.bucket.take(u64::from(n), now) {
@@ -317,6 +326,27 @@ mod tests {
             .take_while(|_| m.charge(Cost::Note, 0).is_ok())
             .count();
         assert_eq!(more, 4000 / 16 - 32);
+    }
+
+    /// A whole device pool of surfaces is bound beside a backlog of frames; binding without
+    /// end is a violation.
+    #[test]
+    fn surface_binds_fit_beside_frames_and_are_bounded() {
+        let mut m = MessageBudget::new(FloodLimits::default(), 0);
+        m.charge(Cost::PoolRequest, 0).unwrap();
+        m.charge(Cost::PoolRequest, 0).unwrap();
+        for _ in 0..128 {
+            m.charge(Cost::SurfaceBind, 0).unwrap();
+            m.charge(Cost::Frame, 0).unwrap();
+        }
+        let more = (0..10_000)
+            .take_while(|_| m.charge(Cost::SurfaceBind, 0).is_ok())
+            .count();
+        assert_eq!(more, (4000 - 2 * 256 - 128 * 5) / 4);
+        assert_eq!(
+            m.charge(Cost::SurfaceBind, 0),
+            Err(Violation::Flood("messages"))
+        );
     }
 
     #[test]

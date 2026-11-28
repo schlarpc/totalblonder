@@ -23,6 +23,9 @@ ffmpeg-sys-the-third = { version = "6.0.0", default-features = false, features =
 libc.workspace = true
 rustix.workspace = true
 tb-decoder-proto.workspace = true
+# cuda::IpcImport only: the parent's device memory opened in libav's CUDA context, for the
+# pictures that stay on the card (the driver library is loaded by name at run time)
+tb-device-gpu.workspace = true
 tb-media.workspace = true
 tb-sandbox.workspace = true
 
@@ -30,6 +33,8 @@ tb-sandbox.workspace = true
 tb-decoder-client.workspace = true
 # the in-process decoder, for the overhead comparison of tests/bench.rs
 tb-decode.workspace = true
+# tests/gpu.rs reads device frames back from the card with the server's adapter
+tb-device.workspace = true
 
 [lints]
 workspace = true

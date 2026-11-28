@@ -1729,6 +1729,8 @@ dependencies = [
  "tb-decode",
  "tb-decoder-client",
  "tb-decoder-proto",
+ "tb-device",
+ "tb-device-gpu",
  "tb-media",
  "tb-sandbox",
 ]

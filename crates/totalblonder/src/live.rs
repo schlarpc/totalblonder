@@ -194,6 +194,7 @@ fn opens(
                 info: info.clone(),
                 output,
                 decode,
+                device_frames: false,
             })
         })
         .collect();
@@ -583,6 +584,8 @@ pub fn run_decoder(
                         }
                     }
                 }
+                // (device_slots is 0 in the server: no picture arrives in device memory)
+                Decoded::DeviceVideo(_) => {}
                 Decoded::Audio(a) => {
                     let Some(ks) = routes.get(&a.desc.stream) else {
                         continue;

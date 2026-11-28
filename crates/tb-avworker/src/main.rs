@@ -23,6 +23,26 @@
 //! hwaccel (AMD: Mesa's radeonsi VA driver on the card's DRM render node), with
 //! `av_hwframe_transfer_data` to host memory (NV12 or P010) before the copy into the slot.
 //!
+//! # Pictures that stay on the card (`StreamOpen::device_frames`)
+//!
+//! A picture decoded on the device is handed over in a slot of the stream's device pool,
+//! NV12 or P010 as decoded, without passing through host memory:
+//!
+//! - **NVDEC**: the parent owns the memory (a region it exported with CUDA IPC, which the
+//!   worker opens in libav's CUDA context). The decoder returns its own surfaces
+//!   (`AV_HWACCEL_FLAG_UNSAFE_OUTPUT`), and the worker copies each picture into its slot on
+//!   the card (`cuMemcpy2D`, done when the call returns), rows aligned to 64 bytes.
+//! - **VA-API**: the decoder's surfaces are made linear and exported as DMA-BUFs. A slot is a
+//!   surface: the first time a surface comes out of the decoder the worker binds it to a slot
+//!   (`SurfaceBind`, with the descriptor), and it keeps a reference to the decoded frame
+//!   until the parent releases the slot, so that the decoder does not reuse the surface.
+//!
+//! A picture goes the usual way through host memory instead when it was decoded in software,
+//! when the device pool was denied, when no device slot is free at that moment (the worker
+//! does not wait for one), when the surface is not a linear two-plane one, or when more
+//! surfaces are in use than the pool has slots. Device slots are used again as soon as the
+//! parent's releases arrive.
+//!
 //! # Output per stream (`StreamOpen::output`)
 //!
 //! - **Native** (the default): pictures as decoded, in planar 8-bit 4:2:0 (also from 4:2:2,
@@ -56,7 +76,7 @@ mod convert;
 
 use std::collections::VecDeque;
 use std::ffi::CStr;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -65,9 +85,9 @@ use tb_decoder_proto::ring;
 use tb_decoder_proto::supervise::{EXIT_OOM, EXIT_PROTOCOL, EXIT_SETUP};
 use tb_decoder_proto::wire::{
     Aspect, AudioLayout, AudioOut, AudioSpec, Configure, Deinterlace, Fault, FromWorker, HwDecode,
-    MAX_MESSAGE, OutputSpec, PacketRef, PoolGrant, ProbeOp, ProbeResult, ProbeStage,
-    RESAMPLED_RATE, Refusal, SeccompMode, StreamOpen, StreamState, ToWorker, VideoOut, VideoSpec,
-    WorkerStats,
+    MAX_MESSAGE, OutputSpec, PacketRef, PoolClass, PoolGrant, PoolMemory, ProbeOp, ProbeResult,
+    ProbeStage, RESAMPLED_RATE, Refusal, SeccompMode, StreamOpen, StreamState, ToWorker, VideoOut,
+    VideoSpec, WorkerStats,
 };
 use tb_media::{
     AudioFrameDesc, CodecId, DecodeOn, Matrix, MediaKind, PixelFormat, Range, Rational,
@@ -161,11 +181,16 @@ struct Chan {
 
 impl Chan {
     fn send(&mut self, m: &FromWorker) {
+        self.send_with(m, None);
+    }
+
+    /// Sends a message, with a descriptor (`SurfaceBind` only).
+    fn send_with(&mut self, m: &FromWorker, fd: Option<BorrowedFd<'_>>) {
         if m.encode(&mut self.out).is_err() {
             // a message this worker built does not encode: a bug here
             exit(EXIT_PROTOCOL);
         }
-        if tb_sandbox::ipc::send(self.sock.as_fd(), &self.out, None, false).is_err() {
+        if tb_sandbox::ipc::send(self.sock.as_fd(), &self.out, fd, false).is_err() {
             // the parent is gone
             exit(0);
         }
@@ -216,6 +241,32 @@ struct Pool {
     free: Vec<bool>,
 }
 
+/// The memory of a device pool.
+enum DeviceMem {
+    /// A range of the parent's region, from `base`.
+    Region { base: u64 },
+    /// The decoder's own surfaces, one bound to each slot in use.
+    Surfaces {
+        /// The frames context the surfaces are of.
+        ctx: av::FramesRef,
+        /// The surface bound to each slot (`VASurfaceID`), in the order they were bound.
+        ids: Vec<u32>,
+        /// Pictures in a row that came on a surface with no slot while every slot was bound.
+        misses: usize,
+        /// Per slot, a reference to the decoded frame while the parent holds the slot: the
+        /// decoder does not write a surface that is referenced.
+        held: Vec<av::Frame>,
+    },
+}
+
+/// A device pool as the worker sees it.
+struct DevicePool {
+    id: u32,
+    slot_size: u64,
+    free: Vec<bool>,
+    mem: DeviceMem,
+}
+
 /// One announced stream.
 struct Stream {
     info: StreamInfo,
@@ -223,6 +274,13 @@ struct Stream {
     output: OutputSpec,
     /// Where the parent asked for it to be decoded.
     decode: DecodeOn,
+    /// Pictures decoded on the device are handed over on the card.
+    device_frames: bool,
+    /// The device pool, beside the host pool.
+    dpool: Option<DevicePool>,
+    /// No device frames for this stream any more: the pool was denied, or its surfaces
+    /// cannot be handed over.
+    no_device: bool,
     state: StreamState,
     dec: Option<av::Decoder>,
     parser: Option<av::Parser>,
@@ -251,6 +309,9 @@ struct Worker {
     deferred: VecDeque<(ToWorker, Option<OwnedFd>)>,
     frame: av::Frame,
     sw: av::Frame,
+    /// The parent's device memory, once a pool in it was granted. Declared before `hw`: it
+    /// is dropped first (it lives in the device's context).
+    region: Option<av::CudaRegion>,
     hw: Option<av::HwDevice>,
     stats: WorkerStats,
     packets_seen: u32,
@@ -387,38 +448,74 @@ impl Worker {
     }
 
     fn release(&mut self, pool: u32, slots: &[u16]) {
-        let Some(p) = self
+        let host = self
             .streams
             .iter_mut()
             .filter_map(|s| s.pool.as_mut())
+            .find(|p| p.id == pool);
+        if let Some(p) = host {
+            for s in slots {
+                match p.free.get_mut(usize::from(*s)) {
+                    Some(f) => *f = true,
+                    None => exit(EXIT_PROTOCOL),
+                }
+            }
+            return;
+        }
+        let Some(p) = self
+            .streams
+            .iter_mut()
+            .filter_map(|s| s.dpool.as_mut())
             .find(|p| p.id == pool)
         else {
             // a pool retired since: nothing to do
             return;
         };
         for s in slots {
-            match p.free.get_mut(usize::from(*s)) {
+            let k = usize::from(*s);
+            match p.free.get_mut(k) {
                 Some(f) => *f = true,
                 None => exit(EXIT_PROTOCOL),
             }
+            // the decoder may have the surface again
+            if let DeviceMem::Surfaces { held, .. } = &mut p.mem
+                && let Some(h) = held.get_mut(k)
+            {
+                h.unref();
+            }
+        }
+    }
+
+    /// Retires stream `i`'s device pool, if it has one: the references the worker holds for
+    /// it go with it (slots the parent holds stay the parent's to read).
+    fn retire_device(&mut self, i: usize) {
+        if let Some(old) = self.streams[i].dpool.take() {
+            self.send(&FromWorker::RetirePool { pool: old.id });
         }
     }
 
     fn handle_streams(&mut self, list: Vec<StreamOpen>) {
         for s in std::mem::take(&mut self.streams) {
-            if let Some(p) = s.pool {
-                self.send(&FromWorker::RetirePool { pool: p.id });
+            for id in [s.pool.map(|p| p.id), s.dpool.map(|p| p.id)]
+                .into_iter()
+                .flatten()
+            {
+                self.send(&FromWorker::RetirePool { pool: id });
             }
         }
         for StreamOpen {
             info,
             output,
             decode,
+            device_frames,
         } in list
         {
             let mut s = Stream {
                 output,
                 decode,
+                device_frames,
+                dpool: None,
+                no_device: false,
                 state: StreamState::Accepted,
                 dec: None,
                 parser: None,
@@ -482,6 +579,8 @@ impl Worker {
                 _ => None,
             },
             hw: if gpu { self.hw.as_ref() } else { None },
+            device_frames: gpu && s.device_frames && self.cfg.device_slots > 0,
+            held_frames: self.cfg.device_slots,
         };
         let dec = av::Decoder::open(codec, &p).map_err(|e| {
             if e.0 == av::ENOMEM {
@@ -750,10 +849,30 @@ impl Worker {
         if let Some(old) = self.streams[i].pool.take() {
             self.send(&FromWorker::RetirePool { pool: old.id });
         }
+        match self.request_pool(i, PoolClass::Host, ask, slots) {
+            Some((g, fd)) => self.take_grant(i, g, fd),
+            None => {
+                self.streams[i].denied = true;
+                self.error(2, "output pool denied");
+                false
+            }
+        }
+    }
+
+    /// Asks for a pool of `class` for stream `i` and waits for the answer: the grant (of the
+    /// class asked for, for this stream, with at least one slot), or `None` if it was denied.
+    fn request_pool(
+        &mut self,
+        i: usize,
+        class: PoolClass,
+        slot_size: u64,
+        slots: u16,
+    ) -> Option<(PoolGrant, Option<OwnedFd>)> {
         let stream = self.streams[i].info.index;
         self.send(&FromWorker::NeedPool {
             stream,
-            slot_size: ask,
+            class,
+            slot_size,
             slots,
         });
         // the parent answers at once; a parent that does not is the parent's watchdog's
@@ -761,16 +880,278 @@ impl Worker {
         let until = Instant::now() + Duration::from_secs(3600);
         loop {
             match self.wait_aside(until) {
-                Some((ToWorker::PoolGrant(g), fd)) => return self.take_grant(i, g, fd),
-                Some((ToWorker::PoolDenied { stream: s }, _)) if s == stream => {
-                    self.streams[i].denied = true;
-                    self.error(2, "output pool denied");
-                    return false;
+                Some((ToWorker::PoolGrant(g), fd)) => {
+                    if g.stream != stream || g.slots == 0 || g.memory.class() != class {
+                        exit(EXIT_PROTOCOL);
+                    }
+                    return Some((g, fd));
                 }
+                Some((ToWorker::PoolDenied { stream: s }, _)) if s == stream => return None,
                 Some((ToWorker::Release { .. }, _)) => {}
                 Some(_) | None => exit(EXIT_PROTOCOL),
             }
         }
+    }
+
+    /// Hands the picture in `self.frame` over on the card, if it is a device frame of a
+    /// stream asked for device frames and a device slot can be had now. False: it was not
+    /// handed over, and goes through host memory.
+    fn emit_device(&mut self, i: usize) -> bool {
+        let s = &self.streams[i];
+        if !s.device_frames || s.no_device || self.cfg.device_slots == 0 {
+            return false;
+        }
+        let Some((kind, pix)) = self.frame.device() else {
+            return false;
+        };
+        let format = match pix {
+            av::Pix::Nv12 => PixelFormat::Nv12,
+            av::Pix::P010 => PixelFormat::P010,
+            _ => return false,
+        };
+        let (w, h) = self.frame.size();
+        if w == 0 || h == 0 || w > 16384 || h > 16384 {
+            return false;
+        }
+        let placed = match kind {
+            av::DeviceKind::Cuda => self.place_in_region(i, format, w, h),
+            av::DeviceKind::Vaapi => self.place_surface(i, pix),
+        };
+        let Some((pool, slot, planes)) = placed else {
+            return false;
+        };
+        let mut source = self.source_of(i, &self.frame, true);
+        source.ten_bit = format == PixelFormat::P010;
+        let stream = self.streams[i].info.index;
+        let desc = picture_desc(stream, &self.frame, format, (w, h), planes, source);
+        self.stats.frames += 1;
+        self.send(&FromWorker::Video(VideoOut { pool, slot, desc }));
+        true
+    }
+
+    /// NVDEC: copies the picture in `self.frame` into a free slot of stream `i`'s pool in
+    /// the parent's region, on the card. Returns the pool, the slot (taken) and the planes.
+    fn place_in_region(
+        &mut self,
+        i: usize,
+        format: PixelFormat,
+        w: u32,
+        h: u32,
+    ) -> Option<(u32, u16, Vec<tb_media::Plane>)> {
+        // rows aligned to 64 bytes: the parent's kernels need offsets and pitches that are
+        // multiples of 4
+        let (planes, need) = pack_planes(format, w, h, 64);
+        let fits =
+            |p: &DevicePool| matches!(p.mem, DeviceMem::Region { .. }) && p.slot_size >= need;
+        if !self.streams[i].dpool.as_ref().is_some_and(fits) {
+            self.retire_device(i);
+            let slots = self.cfg.device_slots;
+            let Some((g, _)) = self.request_pool(i, PoolClass::Device, need, slots) else {
+                self.streams[i].no_device = true;
+                self.error(4, "device pool denied: pictures go through host memory");
+                return None;
+            };
+            let PoolMemory::Cuda {
+                handle,
+                region_len,
+                offset,
+            } = g.memory
+            else {
+                exit(EXIT_PROTOCOL)
+            };
+            if g.slot_size < need {
+                exit(EXIT_PROTOCOL);
+            }
+            // the region is the decoder's, the same for every pool: opened once
+            if !self
+                .region
+                .as_ref()
+                .is_some_and(|r| r.is(&handle, region_len))
+            {
+                self.region = None;
+                let opened = self
+                    .hw
+                    .as_ref()
+                    .ok_or_else(|| "no device".to_owned())
+                    .and_then(|hw| av::CudaRegion::open(hw, &handle, region_len));
+                match opened {
+                    Ok(r) => self.region = Some(r),
+                    Err(e) => {
+                        self.send(&FromWorker::RetirePool { pool: g.pool });
+                        self.streams[i].no_device = true;
+                        let t = format!("device region: {e}: pictures go through host memory");
+                        self.error(4, &t);
+                        return None;
+                    }
+                }
+            }
+            self.streams[i].dpool = Some(DevicePool {
+                id: g.pool,
+                slot_size: g.slot_size,
+                free: vec![true; usize::from(g.slots)],
+                mem: DeviceMem::Region { base: offset },
+            });
+        }
+        let pool = self.streams[i].dpool.as_mut()?;
+        let DeviceMem::Region { base } = pool.mem else {
+            return None;
+        };
+        // no waiting for a device slot: the host path takes the picture
+        let k = pool.free.iter().position(|f| *f)?;
+        let slot = u16::try_from(k).ok()?;
+        let at = base + u64::from(slot) * pool.slot_size;
+        let shapes = plane_shapes(format, w, h);
+        if !self
+            .region
+            .as_ref()?
+            .write(&self.frame, at, &planes, &shapes)
+        {
+            self.stats.decode_errors += 1;
+            return None;
+        }
+        *pool.free.get_mut(k)? = false;
+        Some((pool.id, slot, planes))
+    }
+
+    /// VA-API: the surface of the picture in `self.frame` as a slot of stream `i`'s pool of
+    /// surfaces, bound if it is new. Returns the pool, the slot (taken, with a reference to
+    /// the frame held for it) and the planes.
+    fn place_surface(
+        &mut self,
+        i: usize,
+        pix: av::Pix,
+    ) -> Option<(u32, u16, Vec<tb_media::Plane>)> {
+        let id = self.frame.va_surface()?;
+        // a frame of another frames context than the pool's: the decoder was configured
+        // again (another size), its surfaces are new ones
+        let stale = |p: &DevicePool| match &p.mem {
+            DeviceMem::Surfaces { ctx, .. } => !ctx.owns(&self.frame),
+            DeviceMem::Region { .. } => true,
+        };
+        if self.streams[i].dpool.as_ref().is_some_and(stale) {
+            self.retire_device(i);
+        }
+        // before the export: is there a slot for this surface at all?
+        let mut renew = false;
+        if let Some(DevicePool {
+            free,
+            mem: DeviceMem::Surfaces { ids, misses, .. },
+            ..
+        }) = &mut self.streams[i].dpool
+        {
+            match ids.iter().position(|s| *s == id) {
+                Some(k) if !free.get(k).copied().unwrap_or(false) => return None,
+                Some(_) => *misses = 0,
+                None if ids.len() >= free.len() => {
+                    // Every slot is bound, to other surfaces. A slot is bound once, so the
+                    // pool cannot take this one. If that goes on while the parent holds
+                    // nothing (the decoder has moved on to other surfaces, as after a long
+                    // time with every slot held), a new pool starts with the surfaces in
+                    // use now.
+                    *misses += 1;
+                    if *misses < free.len() || !free.iter().all(|f| *f) {
+                        return None;
+                    }
+                    renew = true;
+                }
+                None => {}
+            }
+        }
+        if renew {
+            self.retire_device(i);
+        }
+        // the export waits for the decoder to finish the picture
+        let Ok(map) = self.frame.map_drm() else {
+            self.stats.decode_errors += 1;
+            return None;
+        };
+        let plane = |(offset, pitch): (u64, u64)| {
+            let p = tb_media::Plane {
+                offset: u32::try_from(offset).ok()?,
+                stride: u32::try_from(pitch).ok()?,
+            };
+            (p.offset.is_multiple_of(4) && p.stride.is_multiple_of(4)).then_some(p)
+        };
+        let layout = map.layout(pix).and_then(|l| {
+            let planes = vec![plane(l.planes[0])?, plane(l.planes[1])?];
+            (l.size > 0).then_some((l.fd, l.size, planes))
+        });
+        let Some((fd, size, planes)) = layout else {
+            self.retire_device(i);
+            self.streams[i].no_device = true;
+            self.error(
+                4,
+                "decoder surfaces are not linear two-plane buffers: pictures go through host memory",
+            );
+            return None;
+        };
+        if self.streams[i].dpool.is_none() {
+            let slots = self.cfg.device_slots;
+            // (the parent wants slot sizes that are multiples of 4)
+            let ask = size.div_ceil(4) * 4;
+            let Some((g, _)) = self.request_pool(i, PoolClass::Device, ask, slots) else {
+                self.streams[i].no_device = true;
+                self.error(4, "device pool denied: pictures go through host memory");
+                return None;
+            };
+            if g.memory != PoolMemory::Surfaces {
+                exit(EXIT_PROTOCOL);
+            }
+            let Some(ctx) = self.frame.frames_ref() else {
+                exit(EXIT_OOM)
+            };
+            let held = (0..g.slots)
+                .map(|_| av::Frame::new().unwrap_or_else(|_| exit(EXIT_OOM)))
+                .collect();
+            self.streams[i].dpool = Some(DevicePool {
+                id: g.pool,
+                slot_size: g.slot_size,
+                free: vec![true; usize::from(g.slots)],
+                mem: DeviceMem::Surfaces {
+                    ctx,
+                    ids: Vec::new(),
+                    misses: 0,
+                    held,
+                },
+            });
+        }
+        let pool = self.streams[i].dpool.as_mut()?;
+        let pool_id = pool.id;
+        let DeviceMem::Surfaces { ids, held, .. } = &mut pool.mem else {
+            return None;
+        };
+        if size > pool.slot_size {
+            return None;
+        }
+        let k = match ids.iter().position(|s| *s == id) {
+            Some(k) => k,
+            None if ids.len() < pool.free.len() => {
+                // a surface seen for the first time: the next slot is bound to it
+                let k = ids.len();
+                self.chan.send_with(
+                    &FromWorker::SurfaceBind {
+                        pool: pool_id,
+                        slot: u16::try_from(k).ok()?,
+                        len: size,
+                    },
+                    Some(fd),
+                );
+                ids.push(id);
+                k
+            }
+            None => return None,
+        };
+        if !pool.free.get(k).copied().unwrap_or(false) {
+            return None;
+        }
+        // the surface is the worker's until the parent gives the slot back
+        match held.get_mut(k)?.ref_from(&self.frame) {
+            Ok(()) => {}
+            Err(e) if e.0 == av::ENOMEM => exit(EXIT_OOM),
+            Err(_) => return None,
+        }
+        *pool.free.get_mut(k)? = false;
+        Some((pool_id, u16::try_from(k).ok()?, planes))
     }
 
     fn take_grant(&mut self, i: usize, g: PoolGrant, fd: Option<OwnedFd>) -> bool {
@@ -778,9 +1159,6 @@ impl Worker {
         let (Some(fd), Some(bytes)) = (fd, bytes) else {
             exit(EXIT_PROTOCOL)
         };
-        if g.stream != self.streams[i].info.index || g.slots == 0 {
-            exit(EXIT_PROTOCOL);
-        }
         if tb_sandbox::shm::check(fd.as_fd(), bytes).is_err() {
             exit(EXIT_PROTOCOL);
         }
@@ -846,6 +1224,9 @@ impl Worker {
     }
 
     fn emit_video(&mut self, i: usize) {
+        if self.emit_device(i) {
+            return;
+        }
         if let OutputSpec::Video(spec) = self.streams[i].output {
             self.emit_converted(i, spec);
             return;
@@ -898,38 +1279,7 @@ impl Worker {
             self.stats.unsupported_frames += 1;
             return;
         }
-        let (interlaced, tff) = f.interlace();
-        let desc = VideoFrameDesc {
-            stream: s.info.index,
-            pts: f.pts(),
-            width: w,
-            height: h,
-            format,
-            planes,
-            interlaced,
-            top_field_first: interlaced && tff,
-            matrix: match f.matrix() {
-                1 => Matrix::Bt709,
-                2 => Matrix::Bt601,
-                3 => Matrix::Bt2020,
-                _ => Matrix::Unspecified,
-            },
-            range: match f.full_range() {
-                Some(true) => Range::Full,
-                Some(false) => Range::Limited,
-                None => Range::Unspecified,
-            },
-            sample_aspect: f.sar().and_then(|(n, d)| Rational::new(n, d).ok()),
-            cc_data: {
-                let mut cc = f.a53_cc();
-                cc.truncate(tb_decoder_proto::wire::MAX_CC / 3 * 3);
-                cc.truncate(cc.len() / 3 * 3);
-                cc
-            },
-            corrupt: f.corrupt(),
-            active: None,
-            source,
-        };
+        let desc = picture_desc(s.info.index, f, format, (w, h), planes, source);
         let pool_id = pool.id;
         if let Some(fr) = pool.free.get_mut(usize::from(slot)) {
             *fr = false;
@@ -1400,6 +1750,50 @@ impl Worker {
     }
 }
 
+/// The descriptor of a picture as decoded: `f` carries its time, flags, color and captions
+/// (for a device frame too), `format`, `size` and `planes` say where its pixels are.
+fn picture_desc(
+    stream: StreamIndex,
+    f: &av::Frame,
+    format: PixelFormat,
+    (width, height): (u32, u32),
+    planes: Vec<tb_media::Plane>,
+    source: SourcePicture,
+) -> VideoFrameDesc {
+    let (interlaced, tff) = f.interlace();
+    VideoFrameDesc {
+        stream,
+        pts: f.pts(),
+        width,
+        height,
+        format,
+        planes,
+        interlaced,
+        top_field_first: interlaced && tff,
+        matrix: match f.matrix() {
+            1 => Matrix::Bt709,
+            2 => Matrix::Bt601,
+            3 => Matrix::Bt2020,
+            _ => Matrix::Unspecified,
+        },
+        range: match f.full_range() {
+            Some(true) => Range::Full,
+            Some(false) => Range::Limited,
+            None => Range::Unspecified,
+        },
+        sample_aspect: f.sar().and_then(|(n, d)| Rational::new(n, d).ok()),
+        cc_data: {
+            let mut cc = f.a53_cc();
+            cc.truncate(tb_decoder_proto::wire::MAX_CC / 3 * 3);
+            cc.truncate(cc.len() / 3 * 3);
+            cc
+        },
+        corrupt: f.corrupt(),
+        active: None,
+        source,
+    }
+}
+
 /// Copies or converts the picture in `f` into `dst` laid out as `planes`.
 fn write_picture(
     dst: &mut [u8],
@@ -1486,6 +1880,9 @@ fn placeholder() -> Stream {
     Stream {
         output: OutputSpec::Native,
         decode: DecodeOn::Host,
+        device_frames: false,
+        dpool: None,
+        no_device: true,
         info: StreamInfo {
             index: StreamIndex(u16::MAX),
             codec: CodecId::Text,
@@ -1637,6 +2034,7 @@ fn main() -> ExitCode {
         deferred: VecDeque::new(),
         frame,
         sw,
+        region: None,
         hw,
         stats: WorkerStats::default(),
         packets_seen: 0,
@@ -1645,7 +2043,7 @@ fn main() -> ExitCode {
     loop {
         let (m, fd) = w.next();
         if fd.is_some() {
-            // descriptors come only with Configure and PoolGrant
+            // descriptors come only with Configure and the grant of a host pool
             exit(EXIT_PROTOCOL);
         }
         match m {

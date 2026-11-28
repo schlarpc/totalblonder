@@ -25,6 +25,13 @@
 //!   its slot of shared memory; dropping the frame gives the slot back (from any thread). The
 //!   caller reads the slot by copying out of it, once, to where the pixels go: a worker that
 //!   breaks the protocol can still write the slot, so no `&[u8]` into it is ever handed out.
+//! - **Pictures can stay on the card.** With [`PoolConfig::device_slots`] and a stream
+//!   announced with `device_frames`, a picture decoded on the device arrives as
+//!   [`Decoded::DeviceVideo`]: a descriptor and a place in device memory ([`Place`]), never
+//!   copied to the host. On NVIDIA the memory is the caller's ([`DeviceRegion`]: allocated and
+//!   exported by the caller, one region per decoder, and the worker copies each picture into
+//!   it on the card); with VA-API it is the worker's decoder surface, handed over as a
+//!   DMA-BUF ([`Surface`]). Any picture that cannot go that way comes as a host frame.
 //! - **Nothing the worker says is believed unchecked** ([`tb_decoder_proto::pool`]): a
 //!   message that does not validate is a violation, the worker is killed, and the restart
 //!   policy applies.
@@ -51,22 +58,24 @@ use rustix::event::epoll;
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::io::Errno;
 use tb_decoder_proto::flood::{Cost, FloodLimits, LogLimiter, MessageBudget, StderrBudget};
-use tb_decoder_proto::pool::{Limits, PoolTable, Released, Streams, Violation};
+use tb_decoder_proto::pool::{
+    DeviceMemory, Limits, PoolTable, Region, Released, SlotMemory, Streams, Violation,
+};
 use tb_decoder_proto::ring::InputRing;
 use tb_decoder_proto::supervise::{
     Action, Counters, ExitClass, KillReason, Millis, Outcome, Progress, RawExit, RestartPolicy,
     Supervisor, Verdict, Watchdog, WatchdogConfig, classify,
 };
 use tb_decoder_proto::wire::{
-    AudioSpec, Configure, Fault, FromWorker, HwDecode, MAX_MESSAGE, OutputSpec, PacketRef,
-    ProbeResult, ProbeStage, Refusal, SeccompMode, StreamOpen, StreamState, ToWorker, VideoSpec,
-    WorkerStats, codec_supported, sanitize,
+    AudioSpec, Configure, DEVICE_HANDLE_BYTES, Fault, FromWorker, HwDecode, MAX_MESSAGE,
+    OutputSpec, PacketRef, PoolClass, ProbeResult, ProbeStage, Refusal, SeccompMode, StreamOpen,
+    StreamState, ToWorker, VideoSpec, WorkerStats, codec_supported, sanitize,
 };
 use tb_media::{DecodeOn, InputEvent, MediaKind, StreamIndex};
 use tb_sandbox::shm::Mapping;
 use tb_sandbox::{Confinement, Layer};
 
-pub use frames::{AudioFrame, Decoded, VideoFrame};
+pub use frames::{AudioFrame, Decoded, DeviceFrame, Place, Surface, VideoFrame};
 /// The protocol crate: specs, exit classes, limits and policies used in this API.
 pub use tb_decoder_proto as proto;
 
@@ -155,6 +164,13 @@ pub struct PoolConfig {
     pub video_slots: u16,
     /// Slots of an audio pool.
     pub audio_slots: u16,
+    /// Slots a worker asks for in a device pool: the pictures of a stream that can be
+    /// outstanding on the card at once (the caller holds each until it has used it). 0 (the
+    /// default): no device pools, every picture comes through host memory. It takes effect
+    /// with [`HwDecode::Vaapi`] (the worker's surfaces), and with [`HwDecode::Cuda`] for a
+    /// decoder that has a region ([`DecoderPool::spawn_on`]). A pool can be granted fewer
+    /// slots: what fits the region and [`Limits`].
+    pub device_slots: u16,
     /// Milliseconds a worker waits for a free slot before it drops a frame.
     pub slot_wait_ms: u32,
     /// Threads per software decoder (0: libav's choice).
@@ -199,6 +215,7 @@ impl PoolConfig {
             input_ring_bytes: 8 << 20,
             video_slots: 8,
             audio_slots: 32,
+            device_slots: 0,
             slot_wait_ms: 20,
             threads: 1,
             hw: HwDecode::Off,
@@ -231,6 +248,22 @@ fn sys(what: &'static str) -> impl FnOnce(Errno) -> DecoderError {
     move |errno| DecoderError::Sys { what, errno }
 }
 
+/// Device memory of the caller for the pictures of one decoder that stay on an NVIDIA card:
+/// the caller allocated `len` bytes in its CUDA context and exported them
+/// (`tb_device_gpu::GpuDevice::share_export`); `handle` is what the export returned.
+///
+/// The region belongs to the decoder it is given to for that decoder's whole life: every
+/// worker of the decoder opens the handle, and the decoder carves its device pools out of
+/// `[0, len)`. The caller keeps the memory allocated until the decoder and every
+/// [`DeviceFrame`] of it are dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceRegion {
+    /// The handle of the exported memory (`CUipcMemHandle`).
+    pub handle: [u8; DEVICE_HANDLE_BYTES],
+    /// Bytes of the memory.
+    pub len: u64,
+}
+
 /// Makes decoders that share a configuration.
 #[derive(Debug, Clone)]
 pub struct DecoderPool {
@@ -260,7 +293,22 @@ impl DecoderPool {
     /// A decoder; its first worker starts now (it is ready a few milliseconds later; packets
     /// sent meanwhile wait in the ring).
     pub fn spawn(&self, name: &str) -> Result<Decoder, DecoderError> {
-        Decoder::new(Arc::clone(&self.cfg), name)
+        self.spawn_on(name, None)
+    }
+
+    /// As [`DecoderPool::spawn`], with device memory for the decoder's pictures that stay on
+    /// an NVIDIA card ([`DeviceRegion`]). `None`: no region. Without one a worker that decodes
+    /// with [`HwDecode::Cuda`] gets no device pool, and its pictures come through the host;
+    /// VA-API needs none (the memory is the worker's surfaces).
+    pub fn spawn_on(
+        &self,
+        name: &str,
+        region: Option<DeviceRegion>,
+    ) -> Result<Decoder, DecoderError> {
+        if region.is_some_and(|r| r.len == 0) {
+            return Err(DecoderError::Config("an empty device region".into()));
+        }
+        Decoder::new(Arc::clone(&self.cfg), name, region)
     }
 }
 
@@ -364,8 +412,10 @@ pub struct Stats {
     pub dropped_unknown: u64,
     /// Dropped: waiting for a key frame.
     pub dropped_awaiting_key: u64,
-    /// Pictures delivered.
+    /// Pictures delivered, in host memory and in device memory.
     pub video_frames: u64,
+    /// Of those, the pictures delivered in device memory ([`Decoded::DeviceVideo`]).
+    pub device_frames: u64,
     /// Audio blocks delivered.
     pub audio_frames: u64,
     /// Protocol violations by workers.
@@ -446,6 +496,8 @@ struct Running {
     ring_map: Mapping,
     pools: PoolTable,
     maps: BTreeMap<u32, Arc<Mapping>>,
+    /// The surfaces bound to the slots of each pool of surfaces.
+    surfaces: BTreeMap<u32, Vec<Option<Arc<Surface>>>>,
     streams: Streams,
     wd: Watchdog,
     hello: bool,
@@ -474,6 +526,8 @@ pub struct Decoder {
     run: Option<Running>,
     generation: u64,
     session: Option<Vec<StreamOpen>>,
+    /// The caller's device memory and which of it the workers' pools use (it outlives them).
+    region: Option<Region>,
     video_spec: Option<VideoSpec>,
     audio_spec: Option<AudioSpec>,
     /// Frames validated and not yet taken: each holds a slot, so never more than the pools'
@@ -507,7 +561,11 @@ impl AsFd for Decoder {
 }
 
 impl Decoder {
-    fn new(cfg: Arc<PoolConfig>, name: &str) -> Result<Self, DecoderError> {
+    fn new(
+        cfg: Arc<PoolConfig>,
+        name: &str,
+        region: Option<DeviceRegion>,
+    ) -> Result<Self, DecoderError> {
         let ep = epoll::create(epoll::CreateFlags::CLOEXEC).map_err(sys("epoll_create"))?;
         let timer = rustix::time::timerfd_create(
             rustix::time::TimerfdClockId::Monotonic,
@@ -543,6 +601,7 @@ impl Decoder {
             run: None,
             generation: 0,
             session: None,
+            region: region.map(|r| Region::new(r.handle, r.len)),
             video_spec: None,
             audio_spec: None,
             out: VecDeque::new(),
@@ -577,7 +636,9 @@ impl Decoder {
         self.audio_spec = spec;
     }
 
-    /// Sends one event of a receiver. Never blocks.
+    /// Sends one event of a receiver. Never blocks. Video streams are announced to decode on
+    /// the device when the pool has a hardware decoder ([`PoolConfig::hw`]), and with
+    /// `device_frames` when it also has device slots ([`PoolConfig::device_slots`]).
     pub fn try_send(&mut self, ev: InputEvent) -> Result<(), SendError> {
         self.service();
         match ev {
@@ -605,6 +666,7 @@ impl Decoder {
                             info,
                             output,
                             decode,
+                            device_frames: decode == DecodeOn::Device && self.cfg.device_slots > 0,
                         }
                     })
                     .collect();
@@ -776,10 +838,13 @@ impl Decoder {
         }
     }
 
-    /// Frames one [`Decoder::frames`] hands out at most: the slots of a video pool and of an
-    /// audio pool, what a worker with one stream of each can have ready at once.
+    /// Frames one [`Decoder::frames`] hands out at most: the slots of a video pool, of a
+    /// device pool and of an audio pool, what a worker with one stream of each can have ready
+    /// at once.
     pub fn frame_budget(&self) -> usize {
-        usize::from(self.cfg.video_slots) + usize::from(self.cfg.audio_slots)
+        usize::from(self.cfg.video_slots)
+            + usize::from(self.cfg.device_slots)
+            + usize::from(self.cfg.audio_slots)
     }
 
     /// Events since the last call.
@@ -862,20 +927,21 @@ impl Decoder {
         // slots given back by dropped frames
         let released = self.releases.drain();
         let mut by_pool: BTreeMap<u32, Vec<u16>> = BTreeMap::new();
-        if let Some(run) = self.run.as_mut() {
-            for (g, slot) in released {
-                if g != run.generation {
-                    continue;
-                }
-                match run.pools.release(slot) {
-                    Released::ToWorker { pool, slot } => {
-                        by_pool.entry(pool).or_default().push(slot)
-                    }
-                    Released::PoolGone(p) => {
-                        run.maps.remove(&p);
-                    }
-                    Released::Nothing => {}
-                }
+        for (g, slot) in released {
+            // a frame in the region, of this worker or of one before it: its range can go
+            // once the pool is gone and no frame of it is held
+            if slot.memory() == SlotMemory::Region
+                && let Some(region) = self.region.as_mut()
+            {
+                region.unhold(g, slot.pool());
+            }
+            let Some(run) = self.run.as_mut().filter(|r| r.generation == g) else {
+                continue;
+            };
+            match run.pools.release(slot) {
+                Released::ToWorker { pool, slot } => by_pool.entry(pool).or_default().push(slot),
+                Released::PoolGone(p) => forget_pool(run, self.region.as_mut(), p),
+                Released::Nothing => {}
             }
         }
         for (pool, slots) in by_pool {
@@ -1060,6 +1126,7 @@ impl Decoder {
             ring_map,
             pools: PoolTable::default(),
             maps: BTreeMap::new(),
+            surfaces: BTreeMap::new(),
             streams: Streams::default(),
             wd: Watchdog::new(cfg.watchdog.clone(), now),
             hello: false,
@@ -1082,6 +1149,12 @@ impl Decoder {
             seccomp: cfg.sandbox.seccomp(),
             video_slots: cfg.video_slots,
             audio_slots: cfg.audio_slots,
+            // only what this decoder can grant: a worker told 0 asks for no device pool
+            device_slots: match cfg.hw {
+                HwDecode::Vaapi => cfg.device_slots,
+                HwDecode::Cuda if self.region.is_some() => cfg.device_slots,
+                HwDecode::Cuda | HwDecode::Off => 0,
+            },
             slot_wait_ms: cfg.slot_wait_ms,
             max_frame_bytes: cfg.limits.max_frame_bytes,
             fault: cfg.fault,
@@ -1125,12 +1198,20 @@ impl Decoder {
                 }
                 Err(_) => return,
             };
-            let res = if m.truncated || m.fd.is_some() || m.extra_fds {
-                Err(Violation::Unexpected("oversized message or descriptor"))
+            let res = if m.truncated || m.extra_fds {
+                Err(Violation::Unexpected("oversized message or descriptors"))
             } else {
                 FromWorker::decode(self.buf.get(..m.len).unwrap_or_default())
                     .map_err(Violation::from)
-                    .and_then(|msg| self.handle(msg, now))
+                    .and_then(|msg| {
+                        // a descriptor comes with SurfaceBind, and with nothing else
+                        if m.fd.is_some() != matches!(msg, FromWorker::SurfaceBind { .. }) {
+                            return Err(Violation::Unexpected(
+                                "descriptor, or SurfaceBind without one",
+                            ));
+                        }
+                        self.handle(msg, m.fd, now)
+                    })
             };
             if let Err(v) = res {
                 self.violation(v);
@@ -1150,7 +1231,12 @@ impl Decoder {
         }
     }
 
-    fn handle(&mut self, msg: FromWorker, now: Millis) -> Result<(), Violation> {
+    fn handle(
+        &mut self,
+        msg: FromWorker,
+        fd: Option<OwnedFd>,
+        now: Millis,
+    ) -> Result<(), Violation> {
         let Some(run) = self.run.as_mut() else {
             return Ok(());
         };
@@ -1170,6 +1256,7 @@ impl Decoder {
             FromWorker::Video(_) | FromWorker::Audio(_) => Some(Cost::Frame),
             FromWorker::NeedPool { .. } => Some(Cost::PoolRequest),
             FromWorker::RetirePool { .. } => Some(Cost::PoolRetire),
+            FromWorker::SurfaceBind { .. } => Some(Cost::SurfaceBind),
             FromWorker::Error { .. } => Some(Cost::Note),
             FromWorker::Hello { .. }
             | FromWorker::Ready
@@ -1229,8 +1316,69 @@ impl Decoder {
                         .push_worker(Event::StreamRefused { stream, reason })?;
                 }
             }
+            // A device pool: surfaces of the worker with VA-API, a range of the caller's
+            // region with CUDA. Where the configuration offers neither (no hardware decoder,
+            // no device slots, CUDA without a region) the request is denied, not a violation:
+            // the worker was told to ask for no device slots, and one that asks all the same
+            // gets nothing by it.
             FromWorker::NeedPool {
                 stream,
+                class: PoolClass::Device,
+                slot_size,
+                slots,
+            } => {
+                let memory = match (self.cfg.hw, self.region.as_mut()) {
+                    _ if self.cfg.device_slots == 0 => DeviceMemory::None,
+                    (HwDecode::Vaapi, _) => DeviceMemory::Surfaces,
+                    (HwDecode::Cuda, Some(region)) => DeviceMemory::Region {
+                        region,
+                        generation: run.generation,
+                    },
+                    (HwDecode::Cuda | HwDecode::Off, _) => DeviceMemory::None,
+                };
+                match run.pools.request_device(
+                    &run.streams,
+                    stream,
+                    slot_size,
+                    slots,
+                    limits,
+                    memory,
+                )? {
+                    Ok(g) => {
+                        if g.memory == tb_decoder_proto::wire::PoolMemory::Surfaces {
+                            run.surfaces
+                                .insert(g.pool, vec![None; usize::from(g.slots)]);
+                        }
+                        self.ctrl(&ToWorker::PoolGrant(g), None);
+                    }
+                    Err(deny) => {
+                        tracing::warn!(decoder = %self.name, stream = stream.0, %deny, "device pool denied");
+                        self.stats.pools_denied += 1;
+                        self.ctrl(&ToWorker::PoolDenied { stream }, None);
+                    }
+                }
+            }
+            FromWorker::SurfaceBind { pool, slot, len } => {
+                let Some(fd) = fd else {
+                    return Err(Violation::Unexpected("SurfaceBind without a descriptor"));
+                };
+                // the descriptor's real size (a DMA-BUF reports it at a seek to its end;
+                // what cannot seek is no buffer)
+                let size = rustix::fs::seek(&fd, rustix::fs::SeekFrom::End(0)).unwrap_or(0);
+                if size < len {
+                    return Err(Violation::Bind { pool, slot, len });
+                }
+                run.pools.bind(pool, slot, len)?;
+                let place = run
+                    .surfaces
+                    .get_mut(&pool)
+                    .and_then(|s| s.get_mut(usize::from(slot)))
+                    .ok_or(Violation::UnknownPool(pool))?;
+                *place = Some(Arc::new(Surface::new(fd, len)));
+            }
+            FromWorker::NeedPool {
+                stream,
+                class: PoolClass::Host,
                 slot_size,
                 slots,
             } => match run
@@ -1267,25 +1415,46 @@ impl Decoder {
             },
             FromWorker::RetirePool { pool } => {
                 if run.pools.retire(pool)? {
-                    run.maps.remove(&pool);
+                    forget_pool(run, self.region.as_mut(), pool);
                 }
             }
             FromWorker::Video(v) => {
                 let slot = run.pools.accept_video(&v, &run.streams, limits)?;
-                let map = run
-                    .maps
-                    .get(&v.pool)
-                    .cloned()
-                    .ok_or(Violation::UnknownPool(v.pool))?;
+                let unknown = Violation::UnknownPool(v.pool);
+                let mem = match slot.memory() {
+                    SlotMemory::Host => None,
+                    SlotMemory::Region => {
+                        self.region
+                            .as_mut()
+                            .ok_or(unknown.clone())?
+                            .hold(run.generation, v.pool);
+                        Some(frames::DeviceMem::Region {
+                            offset: slot.offset(),
+                            len: slot.len(),
+                        })
+                    }
+                    SlotMemory::Surface => Some(frames::DeviceMem::Surface(
+                        run.surfaces
+                            .get(&v.pool)
+                            .and_then(|s| s.get(usize::from(slot.slot())))
+                            .cloned()
+                            .flatten()
+                            .ok_or(unknown.clone())?,
+                    )),
+                };
                 run.wd.progress(Progress::frame(&slot), now);
                 self.stats.video_frames += 1;
-                self.out.push_back(frames::video(
-                    v.desc,
-                    map,
-                    slot,
-                    run.generation,
-                    Arc::clone(&self.releases),
-                ));
+                let queue = Arc::clone(&self.releases);
+                self.out.push_back(match mem {
+                    Some(mem) => {
+                        self.stats.device_frames += 1;
+                        frames::device_video(v.desc, mem, slot, run.generation, queue)
+                    }
+                    None => {
+                        let map = run.maps.get(&v.pool).cloned().ok_or(unknown)?;
+                        frames::video(v.desc, map, slot, run.generation, queue)
+                    }
+                });
             }
             FromWorker::Audio(a) => {
                 let slot = run.pools.accept_audio(&a, &run.streams, limits)?;
@@ -1424,6 +1593,10 @@ impl Decoder {
             tracing::warn!(decoder = %self.name, generation, suppressed = n, "worker log lines suppressed (rate limit)");
         }
         self.run = None;
+        // its device pools are gone; ranges with frames the caller holds stay taken
+        if let Some(region) = self.region.as_mut() {
+            region.worker_gone(generation);
+        }
         match class {
             ExitClass::Clean => tracing::info!(decoder = %self.name, generation, "worker exited"),
             c => tracing::warn!(decoder = %self.name, generation, class = ?c, "worker ended"),
@@ -1506,6 +1679,16 @@ fn flush(run: &mut Running) {
                 return;
             }
         }
+    }
+}
+
+/// A pool left the worker's table: its mapping, its surfaces and its range of the region go
+/// (frames the caller holds keep their own mapping or surface).
+fn forget_pool(run: &mut Running, region: Option<&mut Region>, pool: u32) {
+    run.maps.remove(&pool);
+    run.surfaces.remove(&pool);
+    if let Some(region) = region {
+        region.pool_gone(run.generation, pool);
     }
 }
 

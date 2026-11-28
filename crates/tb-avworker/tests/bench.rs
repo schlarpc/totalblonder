@@ -48,6 +48,7 @@ fn worker(output: OutputSpec, threads: u8) -> (f64, f64, f64) {
     let mut dec = spawn(c);
     dec.try_send_streams(vec![StreamOpen {
         decode: tb_media::DecodeOn::Host,
+        device_frames: false,
         info: video_stream(0, CodecId::H264),
         output,
     }])

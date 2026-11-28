@@ -104,6 +104,26 @@ in
         $CC -std=c11 -Wall -Werror -fsyntax-only $src
         touch $out
       '';
+  # tb-avworker declares more of the same kind for the pictures that stay on the card:
+  # AVCUDADeviceContext again, AVVAAPIFramesContext (libavutil/hwcontext_vaapi.h needs libva's
+  # headers) and the libva records it sets a surface attribute with. Static assertions against
+  # the headers of this ffmpeg and of the libva it was built with.
+  checks."tb-avworker/hw-layout" =
+    pkgs.runCommandCC "tb-avworker-hw-layout"
+      {
+        src = root + "/crates/tb-avworker/shim/hw_layout.c";
+        buildInputs = [
+          ffmpeg
+        ]
+        ++ builtins.filter (
+          i:
+          pkgs.lib.hasPrefix "nv-codec-headers" (i.pname or "") || pkgs.lib.hasPrefix "libva" (i.pname or "")
+        ) ffmpeg.buildInputs;
+      }
+      ''
+        $CC -std=c11 -Wall -Werror -fsyntax-only $src
+        touch $out
+      '';
   # The CUDA kernels live in this crate's directory but are built by nix/kernels.nix, not by
   # Cargo: keep them out of the crate's source view so a kernel edit does not rebuild every
   # crate that depends on the ABI.

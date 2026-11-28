@@ -9,7 +9,8 @@
 //! ones (`Packet`, `Video`, `Audio`, `Consumed`, `Release`) are a few dozen bytes, and every
 //! field is range-checked as it is read. Bulk data never travels here: packet bytes are in the
 //! input ring, pixels and samples in output pools; file descriptors of those travel as
-//! `SCM_RIGHTS` next to `Configure` and `PoolGrant`.
+//! `SCM_RIGHTS` next to `Configure` and `PoolGrant` (to the worker) and next to `SurfaceBind`
+//! (from the worker: the DMA-BUF of a decoder surface).
 
 use tb_media::{
     AudioFrameDesc, AudioHint, CodecId, DecodeOn, Matrix, PixelFormat, Plane, Range, Rational,
@@ -19,7 +20,7 @@ use tb_media::{
 /// First four bytes of every message.
 pub const MAGIC: [u8; 4] = *b"TBAV";
 /// Protocol version. Both sides refuse any other.
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 4;
 /// Bytes of the header.
 pub const HEADER_LEN: usize = 12;
 /// Largest message, header included.
@@ -39,6 +40,8 @@ pub const MAX_CC: usize = 1024;
 pub const MAX_TEXT: usize = 256;
 /// Most results in a `Probe` report.
 pub const MAX_PROBE: usize = 32;
+/// Bytes of the handle that names exported device memory (CUDA's `CUipcMemHandle`).
+pub const DEVICE_HANDLE_BYTES: usize = 64;
 
 /// Why a message could not be encoded or decoded.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -136,6 +139,9 @@ pub struct Configure {
     pub video_slots: u16,
     /// Slots the worker asks for in an audio pool.
     pub audio_slots: u16,
+    /// Slots the worker asks for in a device pool ([`PoolClass::Device`]); 0: it asks for
+    /// none, and every picture goes through host memory.
+    pub device_slots: u16,
     /// Milliseconds the worker waits for a free slot before it drops a decoded frame.
     pub slot_wait_ms: u32,
     /// Largest slot the parent will grant.
@@ -175,17 +181,61 @@ pub struct PacketRef {
     pub len: u32,
 }
 
-/// An output pool given to the worker (its memfd is attached).
+/// The two classes of output pool. A stream has at most one active pool of each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PoolClass {
+    /// Slots in host memory (a memfd): audio, and every picture that goes through the host.
+    Host,
+    /// Slots in device memory: pictures decoded on the card that stay there
+    /// ([`StreamOpen::device_frames`]).
+    Device,
+}
+
+/// What the memory of a granted pool is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoolMemory {
+    /// Host memory: a memfd of `slots * slot_size` bytes is attached to the grant.
+    Host,
+    /// Device memory the parent allocated and exported (CUDA IPC). Nothing is attached: the
+    /// worker opens `handle` and copies each picture into its slot on the card.
+    Cuda {
+        /// The handle of the parent's region (`cuIpcGetMemHandle`).
+        handle: [u8; DEVICE_HANDLE_BYTES],
+        /// Bytes the handle names.
+        region_len: u64,
+        /// Where the pool starts in the region: slot `i` is at `offset + i * slot_size`.
+        offset: u64,
+    },
+    /// The worker's own decoder surfaces. Nothing is attached: the worker binds a surface to
+    /// each slot it uses ([`FromWorker::SurfaceBind`], with the surface's DMA-BUF).
+    Surfaces,
+}
+
+impl PoolMemory {
+    /// The class of a pool with this memory.
+    pub fn class(&self) -> PoolClass {
+        match self {
+            Self::Host => PoolClass::Host,
+            Self::Cuda { .. } | Self::Surfaces => PoolClass::Device,
+        }
+    }
+}
+
+/// An output pool given to the worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PoolGrant {
     /// The pool's identifier (chosen by the parent).
     pub pool: u32,
     /// The stream it serves.
     pub stream: StreamIndex,
-    /// Bytes per slot; slot `i` starts at `i * slot_size`.
+    /// Bytes per slot; slot `i` starts at `i * slot_size` of the pool's memory. For
+    /// [`PoolMemory::Surfaces`]: the most bytes a surface bound to a slot may have.
     pub slot_size: u64,
-    /// Number of slots.
+    /// Number of slots. For a device pool it can be lower than the worker asked for (the
+    /// parent grants what fits).
     pub slots: u16,
+    /// What the memory is, and what travels with the grant.
+    pub memory: PoolMemory,
 }
 
 /// How a converted picture fills its target.
@@ -298,6 +348,16 @@ pub struct StreamOpen {
     /// Where to decode a video stream: [`DecodeOn::Device`] only takes effect when the worker
     /// has a hardware decoder ([`Configure::hw`]); audio is always decoded on the host.
     pub decode: DecodeOn,
+    /// Pictures of this video stream that were decoded on the device stay on the card: the
+    /// worker hands them over in a device pool, as decoded (NV12 or P010, the source's size),
+    /// and `output` does not apply to them. Every other picture of the stream goes the way of
+    /// `output`: one libav decoded on the host, and one for which there is no device pool, no
+    /// free device slot or a surface layout the worker cannot describe. Only meaningful with
+    /// `decode` [`DecodeOn::Device`].
+    ///
+    /// Plane offsets and strides of a device frame are multiples of 4 (the consumer's kernels
+    /// load 32-bit words); the parent refuses any other.
+    pub device_frames: bool,
 }
 
 /// Messages from the parent to the worker.
@@ -311,7 +371,7 @@ pub enum ToWorker {
     Packet(PacketRef),
     /// The session ended: drain the decoders, answer `Ended`.
     End,
-    /// An output pool; its memfd is attached.
+    /// An output pool; for [`PoolMemory::Host`] its memfd is attached.
     PoolGrant(PoolGrant),
     /// The pool asked for cannot be granted (too large); the stream's frames are dropped.
     PoolDenied {
@@ -382,7 +442,8 @@ pub struct VideoOut {
     pub pool: u32,
     /// The slot.
     pub slot: u16,
-    /// The picture; plane offsets are relative to the slot's start.
+    /// The picture; plane offsets are relative to the slot's start (in a
+    /// [`PoolMemory::Surfaces`] pool: to the start of the buffer bound to the slot).
     pub desc: VideoFrameDesc,
 }
 
@@ -460,10 +521,25 @@ pub enum FromWorker {
     NeedPool {
         /// The stream.
         stream: StreamIndex,
+        /// Host or device memory.
+        class: PoolClass,
         /// Bytes per slot.
         slot_size: u64,
         /// Slots.
         slots: u16,
+    },
+    /// Binds a slot of a [`PoolMemory::Surfaces`] pool to a decoder surface. Exactly one
+    /// descriptor is attached: the surface's DMA-BUF, of at least `len` bytes. A slot is bound
+    /// at most once in the life of its pool. Plane offsets of frames in the slot are relative
+    /// to the start of the buffer and must lie within `len`.
+    SurfaceBind {
+        /// The pool.
+        pool: u32,
+        /// The slot.
+        slot: u16,
+        /// Bytes of the buffer the frames in this slot may use (at most the pool's
+        /// `slot_size`).
+        len: u64,
     },
     /// The worker no longer writes to a pool (a new one replaces it); slots the parent holds
     /// stay valid until released.
@@ -847,6 +923,21 @@ fn hw_from(v: u8) -> Result<HwDecode, WireError> {
     })
 }
 
+fn class_code(c: PoolClass) -> u8 {
+    match c {
+        PoolClass::Host => 0,
+        PoolClass::Device => 1,
+    }
+}
+
+fn class_from(v: u8) -> Result<PoolClass, WireError> {
+    Ok(match v {
+        0 => PoolClass::Host,
+        1 => PoolClass::Device,
+        _ => return Err(bad("pool class", v)),
+    })
+}
+
 fn decode_code(d: DecodeOn) -> u8 {
     match d {
         DecodeOn::Host => 0,
@@ -1192,6 +1283,7 @@ mod kind {
     pub const ENDED: u16 = 73;
     pub const ERROR: u16 = 74;
     pub const PROBE: u16 = 75;
+    pub const SURFACE_BIND: u16 = 76;
 }
 
 impl ToWorker {
@@ -1205,6 +1297,7 @@ impl ToWorker {
                 w.u8(seccomp_code(c.seccomp));
                 w.u16(c.video_slots);
                 w.u16(c.audio_slots);
+                w.u16(c.device_slots);
                 w.u32(c.slot_wait_ms);
                 w.u64(c.max_frame_bytes);
                 let (k, n) = fault_code(c.fault);
@@ -1221,6 +1314,7 @@ impl ToWorker {
                     put_stream(w, &s.info)?;
                     put_output(w, &s.output)?;
                     w.u8(decode_code(s.decode));
+                    w.bool(s.device_frames);
                     Ok(())
                 })
             }),
@@ -1240,6 +1334,20 @@ impl ToWorker {
                 w.u16(g.stream.0);
                 w.u64(g.slot_size);
                 w.u16(g.slots);
+                match &g.memory {
+                    PoolMemory::Host => w.u8(0),
+                    PoolMemory::Cuda {
+                        handle,
+                        region_len,
+                        offset,
+                    } => {
+                        w.u8(1);
+                        w.b.extend_from_slice(handle);
+                        w.u64(*region_len);
+                        w.u64(*offset);
+                    }
+                    PoolMemory::Surfaces => w.u8(2),
+                }
                 Ok(())
             }),
             Self::PoolDenied { stream } => frame(out, kind::POOL_DENIED, |w| {
@@ -1274,6 +1382,7 @@ impl ToWorker {
                 seccomp: seccomp_from(r.u8()?)?,
                 video_slots: r.u16()?,
                 audio_slots: r.u16()?,
+                device_slots: r.u16()?,
                 slot_wait_ms: r.u32()?,
                 max_frame_bytes: r.u64()?,
                 fault: {
@@ -1288,10 +1397,12 @@ impl ToWorker {
                     let info = get_stream(&mut r)?;
                     let output = get_output(&mut r)?;
                     let decode = decode_from(r.u8()?, "decode on")?;
+                    let device_frames = r.bool("device frames")?;
                     v.push(StreamOpen {
                         info,
                         output,
                         decode,
+                        device_frames,
                     });
                 }
                 Self::Streams(v)
@@ -1306,12 +1417,41 @@ impl ToWorker {
                 len: r.u32()?,
             }),
             kind::END => Self::End,
-            kind::POOL_GRANT => Self::PoolGrant(PoolGrant {
-                pool: r.u32()?,
-                stream: StreamIndex(r.u16()?),
-                slot_size: r.u64()?,
-                slots: r.u16()?,
-            }),
+            kind::POOL_GRANT => {
+                let pool = r.u32()?;
+                let stream = StreamIndex(r.u16()?);
+                let slot_size = r.u64()?;
+                let slots = r.u16()?;
+                let memory = match r.u8()? {
+                    0 => PoolMemory::Host,
+                    1 => {
+                        let handle = r.arr::<DEVICE_HANDLE_BYTES>()?;
+                        let region_len = r.u64()?;
+                        let offset = r.u64()?;
+                        // the pool lies in the region the handle names
+                        let end = slot_size
+                            .checked_mul(u64::from(slots))
+                            .and_then(|n| n.checked_add(offset));
+                        if end.is_none_or(|e| e > region_len) {
+                            return Err(bad("pool offset", offset));
+                        }
+                        PoolMemory::Cuda {
+                            handle,
+                            region_len,
+                            offset,
+                        }
+                    }
+                    2 => PoolMemory::Surfaces,
+                    v => return Err(bad("pool memory", v)),
+                };
+                Self::PoolGrant(PoolGrant {
+                    pool,
+                    stream,
+                    slot_size,
+                    slots,
+                    memory,
+                })
+            }
             kind::POOL_DENIED => Self::PoolDenied {
                 stream: StreamIndex(r.u16()?),
             },
@@ -1359,12 +1499,20 @@ impl FromWorker {
             }),
             Self::NeedPool {
                 stream,
+                class,
                 slot_size,
                 slots,
             } => frame(out, kind::NEED_POOL, |w| {
                 w.u16(stream.0);
+                w.u8(class_code(*class));
                 w.u64(*slot_size);
                 w.u16(*slots);
+                Ok(())
+            }),
+            Self::SurfaceBind { pool, slot, len } => frame(out, kind::SURFACE_BIND, |w| {
+                w.u32(*pool);
+                w.u16(*slot);
+                w.u64(*len);
                 Ok(())
             }),
             Self::RetirePool { pool } => frame(out, kind::RETIRE_POOL, |w| {
@@ -1444,8 +1592,14 @@ impl FromWorker {
             },
             kind::NEED_POOL => Self::NeedPool {
                 stream: StreamIndex(r.u16()?),
+                class: class_from(r.u8()?)?,
                 slot_size: r.u64()?,
                 slots: r.u16()?,
+            },
+            kind::SURFACE_BIND => Self::SurfaceBind {
+                pool: r.u32()?,
+                slot: r.u16()?,
+                len: r.u64()?,
             },
             kind::RETIRE_POOL => Self::RetirePool { pool: r.u32()? },
             kind::VIDEO => Self::Video(VideoOut {
@@ -1520,6 +1674,7 @@ impl FromWorker {
             Self::Ready => "Ready",
             Self::StreamStatus { .. } => "StreamStatus",
             Self::NeedPool { .. } => "NeedPool",
+            Self::SurfaceBind { .. } => "SurfaceBind",
             Self::RetirePool { .. } => "RetirePool",
             Self::Video(_) => "Video",
             Self::Audio(_) => "Audio",
@@ -1619,6 +1774,7 @@ mod tests {
                 seccomp: SeccompMode::Kill,
                 video_slots: 8,
                 audio_slots: 16,
+                device_slots: 12,
                 slot_wait_ms: 20,
                 max_frame_bytes: 1 << 26,
                 fault: Fault::CrashAfter(7),
@@ -1626,11 +1782,13 @@ mod tests {
             ToWorker::Streams(vec![
                 StreamOpen {
                     decode: tb_media::DecodeOn::Host,
+                    device_frames: false,
                     info: stream(),
                     output: OutputSpec::Native,
                 },
                 StreamOpen {
                     decode: tb_media::DecodeOn::Host,
+                    device_frames: false,
                     info: stream(),
                     output: OutputSpec::Video(VideoSpec {
                         width: 1920,
@@ -1642,6 +1800,7 @@ mod tests {
                 },
                 StreamOpen {
                     decode: tb_media::DecodeOn::Host,
+                    device_frames: false,
                     info: stream(),
                     output: OutputSpec::Audio(AudioSpec {
                         layout: AudioLayout::Surround51,
@@ -1663,6 +1822,25 @@ mod tests {
                 stream: StreamIndex(0),
                 slot_size: 3_110_400,
                 slots: 8,
+                memory: PoolMemory::Host,
+            }),
+            ToWorker::PoolGrant(PoolGrant {
+                pool: 4,
+                stream: StreamIndex(0),
+                slot_size: 3_110_400,
+                slots: 8,
+                memory: PoolMemory::Cuda {
+                    handle: std::array::from_fn(|i| i as u8),
+                    region_len: 64 << 20,
+                    offset: 4096,
+                },
+            }),
+            ToWorker::PoolGrant(PoolGrant {
+                pool: 5,
+                stream: StreamIndex(0),
+                slot_size: 3_133_440,
+                slots: 80,
+                memory: PoolMemory::Surfaces,
             }),
             ToWorker::PoolDenied {
                 stream: StreamIndex(4),
@@ -1693,8 +1871,20 @@ mod tests {
             },
             FromWorker::NeedPool {
                 stream: StreamIndex(0),
+                class: PoolClass::Host,
                 slot_size: 1 << 22,
                 slots: 8,
+            },
+            FromWorker::NeedPool {
+                stream: StreamIndex(0),
+                class: PoolClass::Device,
+                slot_size: 1 << 22,
+                slots: 80,
+            },
+            FromWorker::SurfaceBind {
+                pool: 5,
+                slot: 79,
+                len: 3_133_440,
             },
             FromWorker::RetirePool { pool: 1 },
             FromWorker::Video(VideoOut {
@@ -1832,6 +2022,7 @@ mod tests {
         s.video.frame_rate = None;
         ToWorker::Streams(vec![StreamOpen {
             decode: tb_media::DecodeOn::Host,
+            device_frames: false,
             info: s,
             output: OutputSpec::Native,
         }])
@@ -1848,6 +2039,93 @@ mod tests {
         ));
     }
 
+    /// The new fields of the device pools are range-checked like the rest.
+    #[test]
+    fn device_pool_fields_are_checked() {
+        let mut buf = Vec::new();
+        // a pool class that does not exist
+        let need = FromWorker::NeedPool {
+            stream: StreamIndex(0),
+            class: PoolClass::Device,
+            slot_size: 64,
+            slots: 2,
+        };
+        need.encode(&mut buf).unwrap();
+        buf[HEADER_LEN + 2] = 2;
+        assert!(matches!(
+            FromWorker::decode(&buf),
+            Err(WireError::Value {
+                field: "pool class",
+                ..
+            })
+        ));
+        // a kind of memory that does not exist
+        let grant = |memory| {
+            ToWorker::PoolGrant(PoolGrant {
+                pool: 1,
+                stream: StreamIndex(0),
+                slot_size: 1000,
+                slots: 4,
+                memory,
+            })
+        };
+        grant(PoolMemory::Surfaces).encode(&mut buf).unwrap();
+        let memory_at = HEADER_LEN + 4 + 2 + 8 + 2;
+        buf[memory_at] = 3;
+        assert!(matches!(
+            ToWorker::decode(&buf),
+            Err(WireError::Value {
+                field: "pool memory",
+                ..
+            })
+        ));
+        // a CUDA grant must have its handle and its region
+        grant(PoolMemory::Surfaces).encode(&mut buf).unwrap();
+        buf[memory_at] = 1;
+        assert!(matches!(
+            ToWorker::decode(&buf),
+            Err(WireError::Short { .. })
+        ));
+        // a pool that reaches beyond the region its handle names, or whose size overflows
+        let cuda = |region_len, offset| PoolMemory::Cuda {
+            handle: [7; DEVICE_HANDLE_BYTES],
+            region_len,
+            offset,
+        };
+        for (region_len, offset, ok) in [
+            (4000, 0, true),
+            (4096, 96, true),
+            (4096, 97, false),
+            (3999, 0, false),
+            (u64::MAX, u64::MAX - 3999, false),
+        ] {
+            grant(cuda(region_len, offset)).encode(&mut buf).unwrap();
+            assert_eq!(ToWorker::decode(&buf).is_ok(), ok, "{region_len} {offset}");
+        }
+        // a flag that is neither 0 nor 1
+        ToWorker::Streams(vec![StreamOpen {
+            decode: tb_media::DecodeOn::Device,
+            device_frames: true,
+            info: stream(),
+            output: OutputSpec::Native,
+        }])
+        .encode(&mut buf)
+        .unwrap();
+        let last = buf.len() - 1;
+        assert_eq!(buf[last], 1);
+        buf[last] = 2;
+        assert!(matches!(
+            ToWorker::decode(&buf),
+            Err(WireError::Value {
+                field: "device frames",
+                ..
+            })
+        ));
+        assert_eq!(PoolMemory::Host.class(), PoolClass::Host);
+        assert_eq!(PoolMemory::Surfaces.class(), PoolClass::Device);
+        assert_eq!(cuda(1, 0).class(), PoolClass::Device);
+    }
+
     #[test]
     fn oversize_messages_are_refused_at_encoding() {
         let mut s = stream();
@@ -1857,6 +2135,7 @@ mod tests {
             ToWorker::Streams(vec![
                 StreamOpen {
                     decode: tb_media::DecodeOn::Host,
+                    device_frames: false,
                     info: s,
                     output: OutputSpec::Native
                 };

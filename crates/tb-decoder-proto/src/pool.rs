@@ -13,6 +13,27 @@
 //! row, a size beyond the limits, captions that are not whole triplets or a timestamp far from
 //! anything the parent sent is a [`Violation`]. The only way to obtain a [`ValidSlot`] is that
 //! validation, and the only way to give a slot back is to consume the `ValidSlot`.
+//!
+//! # Device pools
+//!
+//! A video stream announced with `device_frames` can have a second pool, of the device class
+//! ([`PoolClass::Device`]), beside its host pool: its slots are device memory, and a picture
+//! decoded on the card is handed over in one without passing through the host. There are two
+//! kinds, by who owns the memory:
+//!
+//! - **A region of the parent** ([`PoolMemory::Cuda`]): the parent allocated device memory and
+//!   exported it; the pool is a range of it ([`Region`] keeps the ranges), slot `i` at a fixed
+//!   offset. The worker copies each picture into its slot on the card.
+//! - **Surfaces of the worker** ([`PoolMemory::Surfaces`]): the worker binds one of its
+//!   decoder surfaces to a slot, once, with the surface's DMA-BUF
+//!   ([`PoolTable::bind`]); every later frame in that slot is in that buffer.
+//!
+//! A frame in a device pool is NV12 or P010, says it was decoded on the device, belongs to a
+//! stream asked for device frames, and its plane offsets and strides are multiples of 4 (the
+//! consumer's kernels load 32-bit words). The checks of size, planes, captions and timestamps
+//! are those of every picture; the check against a converted output's spec is not made (the
+//! picture is as decoded). A device pool may be granted with fewer slots than asked for:
+//! what fits the region and the limits.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -21,7 +42,8 @@ use tb_media::{
 };
 
 use crate::wire::{
-    AudioOut, OutputSpec, PoolGrant, RESAMPLED_RATE, StreamOpen, StreamState, VideoOut,
+    AudioOut, DEVICE_HANDLE_BYTES, OutputSpec, PoolClass, PoolGrant, PoolMemory, RESAMPLED_RATE,
+    StreamOpen, StreamState, VideoOut,
 };
 
 /// What the parent accepts from a worker.
@@ -35,8 +57,15 @@ pub struct Limits {
     pub max_frame_bytes: u64,
     /// Most slots in one pool.
     pub max_slots: u16,
-    /// Most bytes in all pools of one worker (retired ones included until emptied).
+    /// Most bytes in all host pools of one worker (retired ones included until emptied).
     pub max_total_bytes: u64,
+    /// Most slots in one device pool (a request for more is granted this many).
+    pub max_device_slots: u16,
+    /// Largest slot of a device pool, and largest surface bound to one.
+    pub max_device_frame_bytes: u64,
+    /// Most bytes in all device pools of one worker (retired ones included until emptied);
+    /// for a pool of surfaces, its slots at the size the worker declared.
+    pub max_device_total_bytes: u64,
     /// Most audio channels.
     pub max_channels: u8,
     /// Most samples per channel in one audio frame.
@@ -55,6 +84,11 @@ impl Default for Limits {
             max_frame_bytes: 4096 * 2304 * 3,
             max_slots: 32,
             max_total_bytes: 1 << 30,
+            // an input holds about a second of pictures in the server: 60 and more at 60 fps
+            max_device_slots: 128,
+            // a 4096 x 2304 P010 surface as a decoder allocates it: rows and height aligned
+            max_device_frame_bytes: (4096 + 256) * (2304 + 64) * 3,
+            max_device_total_bytes: 2 << 30,
             max_channels: 16,
             max_samples: 16_384,
             pts_slack_secs: 10,
@@ -191,6 +225,42 @@ pub enum Violation {
     /// gets one answer per announcement, and one refusal after an acceptance).
     #[error("stream {0}: a status that no announcement asked for")]
     Status(u16),
+    /// A device pool or a frame in one for a stream that was not asked for device frames.
+    #[error("stream {0}: not asked for device frames")]
+    NotDevice(u16),
+    /// A frame in a device pool that is not NV12 or P010, or does not say it was decoded on
+    /// the device.
+    #[error("stream {0}: a device frame that is not NV12 or P010 decoded on the device")]
+    DeviceFrame(u16),
+    /// A plane of a device frame whose offset or stride is not a multiple of 4.
+    #[error("plane {plane} of a device frame: offset {offset}, stride {stride}")]
+    Alignment {
+        /// Plane.
+        plane: usize,
+        /// Offset.
+        offset: u32,
+        /// Stride.
+        stride: u32,
+    },
+    /// A surface bound to a slot that cannot take one: the pool is not one of surfaces, the
+    /// slot is bound already, or the length is zero or beyond the pool's slot size.
+    #[error("slot {slot} of pool {pool} cannot be bound to a surface of {len} bytes")]
+    Bind {
+        /// Pool.
+        pool: u32,
+        /// Slot.
+        slot: u16,
+        /// Bytes of the surface.
+        len: u64,
+    },
+    /// A frame in a slot of a pool of surfaces that has no surface bound.
+    #[error("slot {slot} of pool {pool} has no surface")]
+    Unbound {
+        /// Pool.
+        pool: u32,
+        /// Slot.
+        slot: u16,
+    },
     /// More of something than the worker's budget allows ([`crate::flood`]).
     #[error("flood: more {0} than the limits allow")]
     Flood(&'static str),
@@ -205,6 +275,177 @@ pub enum Deny {
     /// The worker's pools would exceed the total.
     #[error("total pool memory exceeded")]
     Total,
+    /// A device pool, and the parent has no device memory to offer.
+    #[error("no device memory offered")]
+    NoDevice,
+    /// Not one slot fits the free part of the parent's device region.
+    #[error("the device region has no room for one slot")]
+    Region,
+}
+
+/// Start of every range of a [`Region`]: a multiple of this (and so of 4, which the
+/// consumer's kernels need).
+pub const REGION_ALIGN: u64 = 4096;
+
+/// One range of a [`Region`]: the slots of one device pool of one worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Range {
+    offset: u64,
+    len: u64,
+    generation: u64,
+    pool: u32,
+    /// Frames the caller holds in it.
+    held: u32,
+    /// The worker's pool still exists.
+    live: bool,
+}
+
+/// Device memory of the parent that it exported for one decoder's workers, and which of it
+/// is in use. The region outlives the workers: every worker of the decoder opens the same
+/// handle, and a frame the caller holds keeps its pool's range from the next worker.
+///
+/// A range is taken when a pool is granted ([`PoolTable::request_device`]) and becomes free
+/// when its pool is gone ([`Region::pool_gone`], [`Region::worker_gone`]) and no frame in it
+/// is held any more ([`Region::hold`], [`Region::unhold`]). First fit; a pool that does not
+/// fit whole gets the slots that do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Region {
+    handle: [u8; DEVICE_HANDLE_BYTES],
+    len: u64,
+    /// In order of offset.
+    ranges: Vec<Range>,
+}
+
+impl Region {
+    /// A region of `len` bytes named by `handle`, all free.
+    pub fn new(handle: [u8; DEVICE_HANDLE_BYTES], len: u64) -> Self {
+        Self {
+            handle,
+            len,
+            ranges: Vec::new(),
+        }
+    }
+
+    /// The handle.
+    pub fn handle(&self) -> [u8; DEVICE_HANDLE_BYTES] {
+        self.handle
+    }
+
+    /// Bytes of the region.
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Whether the region has no bytes.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Bytes in ranges that are taken.
+    pub fn used(&self) -> u64 {
+        self.ranges.iter().map(|r| r.len).sum()
+    }
+
+    /// Where `slots` slots of `slot_size` bytes fit: the first gap that takes them all, else
+    /// the gap that takes the most (at least one). Returns the offset and the slots.
+    fn fit(&self, slot_size: u64, slots: u16) -> Option<(u64, u16)> {
+        let mut best: Option<(u64, u16)> = None;
+        let mut at = 0u64;
+        let ends = self
+            .ranges
+            .iter()
+            .map(|r| (r.offset, r.offset + r.len))
+            .chain([(self.len, self.len)]);
+        for (start, end) in ends {
+            let from = at.div_ceil(REGION_ALIGN) * REGION_ALIGN;
+            let n = start.saturating_sub(from) / slot_size;
+            let n = u16::try_from(n).unwrap_or(u16::MAX).min(slots);
+            if n == slots {
+                return Some((from, n));
+            }
+            if n > best.map_or(0, |b| b.1) {
+                best = Some((from, n));
+            }
+            at = end;
+        }
+        best
+    }
+
+    fn take(&mut self, generation: u64, pool: u32, offset: u64, len: u64) {
+        let i = self.ranges.partition_point(|r| r.offset < offset);
+        self.ranges.insert(
+            i,
+            Range {
+                offset,
+                len,
+                generation,
+                pool,
+                held: 0,
+                live: true,
+            },
+        );
+    }
+
+    fn range(&mut self, generation: u64, pool: u32) -> Option<&mut Range> {
+        self.ranges
+            .iter_mut()
+            .find(|r| r.generation == generation && r.pool == pool)
+    }
+
+    fn sweep(&mut self) {
+        self.ranges.retain(|r| r.live || r.held > 0);
+    }
+
+    /// The caller took a frame in pool `pool` of worker `generation`.
+    pub fn hold(&mut self, generation: u64, pool: u32) {
+        if let Some(r) = self.range(generation, pool) {
+            r.held += 1;
+        }
+    }
+
+    /// The caller dropped a frame in pool `pool` of worker `generation` (a pool that is not
+    /// of this region is ignored).
+    pub fn unhold(&mut self, generation: u64, pool: u32) {
+        if let Some(r) = self.range(generation, pool) {
+            r.held = r.held.saturating_sub(1);
+        }
+        self.sweep();
+    }
+
+    /// The pool left the worker's [`PoolTable`] (retired, and no slot of it held).
+    pub fn pool_gone(&mut self, generation: u64, pool: u32) {
+        if let Some(r) = self.range(generation, pool) {
+            r.live = false;
+        }
+        self.sweep();
+    }
+
+    /// Worker `generation` ended: its pools are gone. Ranges with frames the caller still
+    /// holds stay taken until those are dropped.
+    pub fn worker_gone(&mut self, generation: u64) {
+        for r in &mut self.ranges {
+            if r.generation == generation {
+                r.live = false;
+            }
+        }
+        self.sweep();
+    }
+}
+
+/// The device memory a parent offers a worker's device pools.
+#[derive(Debug)]
+pub enum DeviceMemory<'a> {
+    /// None: a device pool is denied ([`Deny::NoDevice`]).
+    None,
+    /// The worker's own surfaces ([`PoolMemory::Surfaces`]).
+    Surfaces,
+    /// A range of the parent's region ([`PoolMemory::Cuda`]).
+    Region {
+        /// The region.
+        region: &'a mut Region,
+        /// The worker's number, which the range is booked under.
+        generation: u64,
+    },
 }
 
 /// Bytes of one row and number of rows of each plane of a format.
@@ -269,6 +510,7 @@ struct Announced {
     time_base: Rational,
     output: OutputSpec,
     decode: tb_media::DecodeOn,
+    device_frames: bool,
     lo: Option<i64>,
     hi: Option<i64>,
     answer: Answer,
@@ -305,6 +547,7 @@ impl Streams {
                 time_base: o.info.time_base,
                 output: o.output,
                 decode: o.decode,
+                device_frames: o.device_frames,
                 lo: None,
                 hi: None,
                 answer: Answer::None,
@@ -450,6 +693,40 @@ impl Streams {
         })
     }
 
+    /// A frame in a device pool: its stream was asked for device frames, decoded on the
+    /// device (in the current set, or an older one still kept), and the frame is what such a
+    /// frame is: NV12 or P010, decoded on the device, planes on 4-byte boundaries.
+    fn check_device(&self, d: &VideoFrameDesc) -> Result<(), Violation> {
+        let mut entries = self.entries(d.stream, MediaKind::Video).peekable();
+        if entries.peek().is_none() {
+            return Err(Violation::Stream(d.stream.0));
+        }
+        if !entries.any(|a| a.device_frames && a.decode == tb_media::DecodeOn::Device) {
+            return Err(Violation::NotDevice(d.stream.0));
+        }
+        if !matches!(d.format, PixelFormat::Nv12 | PixelFormat::P010)
+            || d.source.decoded_on != tb_media::DecodeOn::Device
+        {
+            return Err(Violation::DeviceFrame(d.stream.0));
+        }
+        for (plane, p) in d.planes.iter().enumerate() {
+            if !p.offset.is_multiple_of(4) || !p.stride.is_multiple_of(4) {
+                return Err(Violation::Alignment {
+                    plane,
+                    offset: p.offset,
+                    stride: p.stride,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a video stream was asked for device frames (in any set still kept).
+    fn wants_device(&self, stream: StreamIndex) -> bool {
+        self.entries(stream, MediaKind::Video)
+            .any(|a| a.device_frames && a.decode == tb_media::DecodeOn::Device)
+    }
+
     /// Resampled audio is 48 kHz with the spec's channel count (`Source`: 1, 2 or 6), for the
     /// spec of the current set or of the previous one.
     fn check_audio_spec(&self, d: &AudioFrameDesc) -> Result<(), Violation> {
@@ -516,6 +793,18 @@ pub struct ValidSlot {
     slot: u16,
     offset: u64,
     len: u64,
+    memory: SlotMemory,
+}
+
+/// What the memory of a held slot is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotMemory {
+    /// The pool's memfd.
+    Host,
+    /// The parent's device region.
+    Region,
+    /// The surface bound to the slot.
+    Surface,
 }
 
 impl ValidSlot {
@@ -527,13 +816,18 @@ impl ValidSlot {
     pub fn slot(&self) -> u16 {
         self.slot
     }
-    /// Byte offset of the slot in the pool's mapping.
+    /// Byte offset of the slot: in the pool's mapping, in the parent's device region, or 0
+    /// for a surface (the slot is the whole buffer).
     pub fn offset(&self) -> u64 {
         self.offset
     }
-    /// Bytes of the slot.
+    /// Bytes of the slot (of a surface: the length it was bound with).
     pub fn len(&self) -> u64 {
         self.len
+    }
+    /// What its memory is.
+    pub fn memory(&self) -> SlotMemory {
+        self.memory
     }
     /// Whether the slot has no bytes (never: pools have non-empty slots).
     pub fn is_empty(&self) -> bool {
@@ -557,6 +851,20 @@ pub enum Released {
     Nothing,
 }
 
+/// The memory of a pool, as the table needs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Mem {
+    Host,
+    /// A range of the parent's region starting at `base`.
+    Region {
+        base: u64,
+    },
+    /// The length each slot was bound with, if it was.
+    Surfaces {
+        bound: Vec<Option<u64>>,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Pool {
     stream: StreamIndex,
@@ -564,11 +872,19 @@ struct Pool {
     slot_size: u64,
     held: Vec<bool>,
     retired: bool,
+    mem: Mem,
 }
 
 impl Pool {
     fn bytes(&self) -> u64 {
         self.slot_size * self.held.len() as u64
+    }
+
+    fn class(&self) -> PoolClass {
+        match self.mem {
+            Mem::Host => PoolClass::Host,
+            Mem::Region { .. } | Mem::Surfaces { .. } => PoolClass::Device,
+        }
     }
 }
 
@@ -578,12 +894,24 @@ pub struct PoolTable {
     pools: BTreeMap<u32, Pool>,
     next: u32,
     total: u64,
+    device_total: u64,
 }
 
 impl PoolTable {
-    /// Bytes in all pools.
+    /// Bytes in all host pools.
     pub fn total_bytes(&self) -> u64 {
         self.total
+    }
+
+    /// Bytes in all device pools.
+    pub fn device_bytes(&self) -> u64 {
+        self.device_total
+    }
+
+    fn active(&self, stream: StreamIndex, class: PoolClass) -> bool {
+        self.pools
+            .values()
+            .any(|p| p.stream == stream && !p.retired && p.class() == class)
     }
 
     /// Slots the parent holds, in all pools.
@@ -594,9 +922,9 @@ impl PoolTable {
             .sum()
     }
 
-    /// Validates a request for a pool. `Ok` is the grant to send (with a memfd of
+    /// Validates a request for a host pool. `Ok` is the grant to send (with a memfd of
     /// `slots * slot_size` bytes); `Err(Deny)` is answered with `PoolDenied`; a request for a
-    /// stream that is not announced or already has an active pool is a violation.
+    /// stream that is not announced or already has an active host pool is a violation.
     pub fn request(
         &mut self,
         streams: &Streams,
@@ -609,11 +937,7 @@ impl PoolTable {
         if kind == MediaKind::Data {
             return Err(Violation::Stream(stream.0));
         }
-        if self
-            .pools
-            .values()
-            .any(|p| p.stream == stream && !p.retired)
-        {
+        if self.active(stream, PoolClass::Host) {
             return Err(Violation::SecondPool(stream.0));
         }
         if slot_size == 0
@@ -638,6 +962,7 @@ impl PoolTable {
                 slot_size,
                 held: vec![false; usize::from(slots)],
                 retired: false,
+                mem: Mem::Host,
             },
         );
         Ok(Ok(PoolGrant {
@@ -645,7 +970,124 @@ impl PoolTable {
             stream,
             slot_size,
             slots,
+            memory: PoolMemory::Host,
         }))
+    }
+
+    /// Validates a request for a device pool, out of the memory the parent offers. `Ok` is
+    /// the grant to send, with as many of the slots asked for as the limits and the region
+    /// have room for (at least one); `Err(Deny)` is answered with `PoolDenied`, and the
+    /// stream's pictures go through the host. A request for a stream that was not asked for
+    /// device frames, or that already has an active device pool, is a violation.
+    ///
+    /// The slot size is a multiple of 4 (or the request is denied): every slot of a region
+    /// then starts on a 4-byte boundary.
+    pub fn request_device(
+        &mut self,
+        streams: &Streams,
+        stream: StreamIndex,
+        slot_size: u64,
+        slots: u16,
+        limits: &Limits,
+        memory: DeviceMemory<'_>,
+    ) -> Result<Result<PoolGrant, Deny>, Violation> {
+        if streams.kind(stream) != Some(MediaKind::Video) {
+            return Err(Violation::Stream(stream.0));
+        }
+        if !streams.wants_device(stream) {
+            return Err(Violation::NotDevice(stream.0));
+        }
+        if self.active(stream, PoolClass::Device) {
+            return Err(Violation::SecondPool(stream.0));
+        }
+        if slot_size == 0
+            || slot_size > limits.max_device_frame_bytes
+            || !slot_size.is_multiple_of(4)
+            || slots == 0
+        {
+            return Ok(Err(Deny::Size));
+        }
+        let room = limits
+            .max_device_total_bytes
+            .saturating_sub(self.device_total)
+            / slot_size;
+        let slots = slots
+            .min(limits.max_device_slots)
+            .min(u16::try_from(room).unwrap_or(u16::MAX));
+        if slots == 0 {
+            return Ok(Err(Deny::Total));
+        }
+        let pool = self.next;
+        let (slots, mem, memory) = match memory {
+            DeviceMemory::None => return Ok(Err(Deny::NoDevice)),
+            DeviceMemory::Surfaces => (
+                slots,
+                Mem::Surfaces {
+                    bound: vec![None; usize::from(slots)],
+                },
+                PoolMemory::Surfaces,
+            ),
+            DeviceMemory::Region { region, generation } => {
+                let Some((offset, slots)) = region.fit(slot_size, slots) else {
+                    return Ok(Err(Deny::Region));
+                };
+                region.take(generation, pool, offset, slot_size * u64::from(slots));
+                (
+                    slots,
+                    Mem::Region { base: offset },
+                    PoolMemory::Cuda {
+                        handle: region.handle(),
+                        region_len: region.len(),
+                        offset,
+                    },
+                )
+            }
+        };
+        self.next = self.next.wrapping_add(1);
+        self.device_total += slot_size * u64::from(slots);
+        self.pools.insert(
+            pool,
+            Pool {
+                stream,
+                kind: MediaKind::Video,
+                slot_size,
+                held: vec![false; usize::from(slots)],
+                retired: false,
+                mem,
+            },
+        );
+        Ok(Ok(PoolGrant {
+            pool,
+            stream,
+            slot_size,
+            slots,
+            memory,
+        }))
+    }
+
+    /// The worker binds a surface of `len` bytes to a slot of a pool of surfaces (the caller
+    /// has checked that the descriptor that came with the message has at least `len` bytes).
+    /// Once per slot; `len` at most the pool's slot size.
+    pub fn bind(&mut self, pool: u32, slot: u16, len: u64) -> Result<(), Violation> {
+        let p = self
+            .pools
+            .get_mut(&pool)
+            .ok_or(Violation::UnknownPool(pool))?;
+        if p.retired {
+            return Err(Violation::RetiredPool(pool));
+        }
+        let slots = p.held.len() as u16;
+        let Mem::Surfaces { bound } = &mut p.mem else {
+            return Err(Violation::Bind { pool, slot, len });
+        };
+        let b = bound
+            .get_mut(usize::from(slot))
+            .ok_or(Violation::SlotRange { pool, slot, slots })?;
+        if b.is_some() || len == 0 || len > p.slot_size {
+            return Err(Violation::Bind { pool, slot, len });
+        }
+        *b = Some(len);
+        Ok(())
     }
 
     /// The worker retires a pool. Returns true if it is empty now (unmap it).
@@ -667,7 +1109,10 @@ impl PoolTable {
             .get(&pool)
             .is_some_and(|p| p.retired && !p.held.iter().any(|h| *h));
         if done && let Some(p) = self.pools.remove(&pool) {
-            self.total -= p.bytes();
+            match p.class() {
+                PoolClass::Host => self.total -= p.bytes(),
+                PoolClass::Device => self.device_total -= p.bytes(),
+            }
         }
         done
     }
@@ -679,7 +1124,7 @@ impl PoolTable {
         slot: u16,
         stream: StreamIndex,
         kind: MediaKind,
-    ) -> Result<(u64, ValidSlot), Violation> {
+    ) -> Result<ValidSlot, Violation> {
         let p = self
             .pools
             .get_mut(&pool)
@@ -691,26 +1136,35 @@ impl PoolTable {
             return Err(Violation::Stream(stream.0));
         }
         let slots = p.held.len() as u16;
-        let h = p
-            .held
-            .get_mut(usize::from(slot))
-            .ok_or(Violation::SlotRange { pool, slot, slots })?;
+        let range = Violation::SlotRange { pool, slot, slots };
+        let at = u64::from(slot) * p.slot_size;
+        let (offset, len, memory) = match &p.mem {
+            Mem::Host => (at, p.slot_size, SlotMemory::Host),
+            Mem::Region { base } => (base + at, p.slot_size, SlotMemory::Region),
+            Mem::Surfaces { bound } => match bound.get(usize::from(slot)) {
+                Some(Some(len)) => (0, *len, SlotMemory::Surface),
+                Some(None) => return Err(Violation::Unbound { pool, slot }),
+                None => return Err(range),
+            },
+        };
+        let h = p.held.get_mut(usize::from(slot)).ok_or(range)?;
         if *h {
             return Err(Violation::SlotNotOwned { pool, slot });
         }
         *h = true;
-        Ok((
-            p.slot_size,
-            ValidSlot {
-                pool,
-                slot,
-                offset: u64::from(slot) * p.slot_size,
-                len: p.slot_size,
-            },
-        ))
+        Ok(ValidSlot {
+            pool,
+            slot,
+            offset,
+            len,
+            memory,
+        })
     }
 
-    /// Validates a decoded picture and takes its slot.
+    /// Validates a decoded picture and takes its slot. A picture in a host pool is checked
+    /// against its stream's output spec; one in a device pool against what a device frame is
+    /// (see the module's documentation), and its planes against the slot of the region or the
+    /// surface bound to the slot.
     pub fn accept_video(
         &mut self,
         out: &VideoOut,
@@ -720,16 +1174,32 @@ impl PoolTable {
         let d = &out.desc;
         check_video(d, limits)?;
         streams.check_pts(d.stream, MediaKind::Video, d.pts, limits.pts_slack_secs)?;
-        streams.check_video_spec(d)?;
         // the slot size is known only from the pool; check geometry before taking the slot
-        let slot_size = self
+        let p = self
             .pools
             .get(&out.pool)
-            .map(|p| p.slot_size)
             .ok_or(Violation::UnknownPool(out.pool))?;
-        check_planes(d, slot_size)?;
-        let (_, v) = self.take(out.pool, out.slot, d.stream, MediaKind::Video)?;
-        Ok(v)
+        let slot_len = match &p.mem {
+            Mem::Host => {
+                streams.check_video_spec(d)?;
+                p.slot_size
+            }
+            Mem::Region { .. } => {
+                streams.check_device(d)?;
+                p.slot_size
+            }
+            Mem::Surfaces { bound } => {
+                streams.check_device(d)?;
+                // (a slot beyond the pool or without a surface is refused by `take`)
+                bound
+                    .get(usize::from(out.slot))
+                    .copied()
+                    .flatten()
+                    .unwrap_or(p.slot_size)
+            }
+        };
+        check_planes(d, slot_len)?;
+        self.take(out.pool, out.slot, d.stream, MediaKind::Video)
     }
 
     /// Validates decoded audio and takes its slot.
@@ -752,8 +1222,7 @@ impl PoolTable {
         if bytes > slot_size {
             return Err(Violation::AudioBounds { bytes, slot_size });
         }
-        let (_, v) = self.take(out.pool, out.slot, d.stream, MediaKind::Audio)?;
-        Ok(v)
+        self.take(out.pool, out.slot, d.stream, MediaKind::Audio)
     }
 
     /// Gives a slot back.
@@ -865,6 +1334,7 @@ mod tests {
     fn open(i: u16, codec: CodecId) -> StreamOpen {
         StreamOpen {
             decode: tb_media::DecodeOn::Host,
+            device_frames: false,
             info: info(i, codec),
             output: OutputSpec::Native,
         }
@@ -1282,11 +1752,13 @@ mod tests {
         streams.replace(&[
             StreamOpen {
                 decode: tb_media::DecodeOn::Host,
+                device_frames: false,
                 info: info(0, CodecId::H264),
                 output: OutputSpec::Video(spec),
             },
             StreamOpen {
                 decode: tb_media::DecodeOn::Host,
+                device_frames: false,
                 info: info(1, CodecId::Aac),
                 output: OutputSpec::Audio(AudioSpec {
                     layout: AudioLayout::Surround51,
@@ -1341,6 +1813,7 @@ mod tests {
         // `Source`: mono, stereo or 5.1, and nothing else.
         streams.replace(&[StreamOpen {
             decode: tb_media::DecodeOn::Host,
+            device_frames: false,
             info: info(1, CodecId::Aac),
             output: OutputSpec::Audio(AudioSpec {
                 layout: AudioLayout::Source,
@@ -1373,6 +1846,7 @@ mod tests {
         let announce = |s: &mut Streams, v: VideoSpec| {
             s.replace(&[StreamOpen {
                 decode: tb_media::DecodeOn::Host,
+                device_frames: false,
                 info: info(0, CodecId::H264),
                 output: OutputSpec::Video(v),
             }]);
@@ -1415,6 +1889,414 @@ mod tests {
         );
         let new = t.accept_video(&converted(v.pool, 3, 1280, 720), &s, &l);
         let _ = t.release(new.unwrap());
+    }
+
+    /// A video stream asked for device frames, with a packet sent.
+    fn device_setup() -> (PoolTable, Streams, Limits) {
+        let mut streams = Streams::default();
+        let mut o = open(0, CodecId::H264);
+        o.decode = tb_media::DecodeOn::Device;
+        o.device_frames = true;
+        streams.replace(&[o, open(1, CodecId::Aac), open(2, CodecId::H264)]);
+        streams.note_packet(StreamIndex(0), Some(90_000), None);
+        streams.note_packet(StreamIndex(2), Some(90_000), None);
+        for i in 0..3 {
+            streams.status(StreamIndex(i), ACCEPTED).unwrap();
+        }
+        (PoolTable::default(), streams, Limits::default())
+    }
+
+    /// A 1920x1080 NV12 picture decoded on the device, packed as the worker packs it.
+    fn device_picture(pool: u32, slot: u16) -> VideoOut {
+        let mut p = picture(pool, slot);
+        p.desc.format = PixelFormat::Nv12;
+        p.desc.planes = pack_planes(PixelFormat::Nv12, 1920, 1080, 64).0;
+        p.desc.source.decoded_on = tb_media::DecodeOn::Device;
+        p
+    }
+
+    const HANDLE: [u8; DEVICE_HANDLE_BYTES] = [9; DEVICE_HANDLE_BYTES];
+
+    #[test]
+    fn a_device_pool_is_a_range_of_the_region() {
+        let (mut t, s, l) = device_setup();
+        let (_, size) = pack_planes(PixelFormat::Nv12, 1920, 1080, 64);
+        let mut region = Region::new(HANDLE, 64 << 20);
+        fn mem(region: &mut Region) -> DeviceMemory<'_> {
+            DeviceMemory::Region {
+                region,
+                generation: 1,
+            }
+        }
+        let g = t
+            .request_device(&s, StreamIndex(0), size, 8, &l, mem(&mut region))
+            .unwrap()
+            .unwrap();
+        assert_eq!(g.slots, 8);
+        assert_eq!(
+            g.memory,
+            PoolMemory::Cuda {
+                handle: HANDLE,
+                region_len: 64 << 20,
+                offset: 0
+            }
+        );
+        assert_eq!(t.device_bytes(), size * 8);
+        assert_eq!(t.total_bytes(), 0);
+        assert_eq!(region.used(), size * 8);
+        // the host pool of the same stream is another class: both are active together
+        let h = t.request(&s, StreamIndex(0), size, 4, &l).unwrap().unwrap();
+        assert_eq!(h.memory, PoolMemory::Host);
+        // a second device pool is not
+        assert_eq!(
+            t.request_device(&s, StreamIndex(0), size, 8, &l, mem(&mut region)),
+            Err(Violation::SecondPool(0))
+        );
+        // a frame in slot 3: its place in the region
+        let v = t.accept_video(&device_picture(g.pool, 3), &s, &l).unwrap();
+        assert_eq!(
+            (v.offset(), v.len(), v.memory()),
+            (3 * size, size, SlotMemory::Region)
+        );
+        region.hold(1, g.pool);
+        // a device frame in the host pool is only a picture that says where it was decoded;
+        // its layout is the host's business
+        let v2 = t.accept_video(&device_picture(h.pool, 0), &s, &l).unwrap();
+        assert_eq!(v2.memory(), SlotMemory::Host);
+        let _ = t.release(v2);
+        // retired with a slot out: the range stays until the slot is back
+        assert_eq!(t.retire(g.pool), Ok(false));
+        let g2 = t
+            .request_device(&s, StreamIndex(0), size, 8, &l, mem(&mut region))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            g2.memory,
+            PoolMemory::Cuda {
+                handle: HANDLE,
+                region_len: 64 << 20,
+                offset: (size * 8).div_ceil(REGION_ALIGN) * REGION_ALIGN
+            }
+        );
+        region.unhold(1, g.pool);
+        assert_eq!(t.release(v), Released::PoolGone(g.pool));
+        region.pool_gone(1, g.pool);
+        assert_eq!(region.used(), size * 8);
+        assert_eq!(t.device_bytes(), size * 8);
+    }
+
+    /// A region or a total too small for the slots asked for: fewer slots, not a denial; a
+    /// denial only when not one fits.
+    #[test]
+    fn a_device_pool_gets_the_slots_that_fit() {
+        let (mut t, s, l) = device_setup();
+        let (_, size) = pack_planes(PixelFormat::Nv12, 1920, 1080, 64);
+        let mut region = Region::new(HANDLE, 5 * size + 100);
+        let g = t
+            .request_device(
+                &s,
+                StreamIndex(0),
+                size,
+                80,
+                &l,
+                DeviceMemory::Region {
+                    region: &mut region,
+                    generation: 1,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(g.slots, 5);
+        assert!(matches!(
+            t.accept_video(&device_picture(g.pool, 5), &s, &l),
+            Err(Violation::SlotRange { slots: 5, .. })
+        ));
+        // the region is full: the next worker's pool has no room while this one lives
+        let mut t2 = PoolTable::default();
+        let again = |t2: &mut PoolTable, region: &mut Region| {
+            t2.request_device(
+                &s,
+                StreamIndex(0),
+                size,
+                80,
+                &l,
+                DeviceMemory::Region {
+                    region,
+                    generation: 2,
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(again(&mut t2, &mut region), Err(Deny::Region));
+        // the first worker ends while the caller holds one of its frames: the range stays
+        region.hold(1, g.pool);
+        region.worker_gone(1);
+        assert_eq!(again(&mut t2, &mut region), Err(Deny::Region));
+        region.unhold(1, g.pool);
+        assert_eq!(region.used(), 0);
+        assert_eq!(again(&mut t2, &mut region).unwrap().slots, 5);
+        // more slots than the limit, more bytes than the total: what is allowed
+        let (mut t, s, l) = device_setup();
+        let g = t
+            .request_device(&s, StreamIndex(0), 4096, 1000, &l, DeviceMemory::Surfaces)
+            .unwrap()
+            .unwrap();
+        assert_eq!(g.slots, l.max_device_slots);
+        let tight = Limits {
+            max_device_total_bytes: 4096 * 3 + 1,
+            ..l.clone()
+        };
+        let mut t = PoolTable::default();
+        let g = t
+            .request_device(&s, StreamIndex(0), 4096, 80, &tight, DeviceMemory::Surfaces)
+            .unwrap()
+            .unwrap();
+        assert_eq!(g.slots, 3);
+        assert_eq!(t.retire(g.pool), Ok(true));
+        assert_eq!(t.device_bytes(), 0);
+        let none = Limits {
+            max_device_total_bytes: 4095,
+            ..l.clone()
+        };
+        let req = |t: &mut PoolTable, size, l: &Limits, m| {
+            t.request_device(&s, StreamIndex(0), size, 8, l, m).unwrap()
+        };
+        assert_eq!(
+            req(&mut t, 4096, &none, DeviceMemory::Surfaces),
+            Err(Deny::Total)
+        );
+        assert_eq!(
+            req(&mut t, 4096, &l, DeviceMemory::None),
+            Err(Deny::NoDevice)
+        );
+        // a slot size that is zero, too large, or not a multiple of 4
+        for size in [0, l.max_device_frame_bytes + 4, 4098] {
+            assert_eq!(
+                req(&mut t, size, &l, DeviceMemory::Surfaces),
+                Err(Deny::Size)
+            );
+        }
+        assert_eq!(t.device_bytes(), 0);
+    }
+
+    #[test]
+    fn only_streams_asked_for_device_frames_get_device_pools() {
+        let (mut t, mut s, l) = device_setup();
+        let req = |t: &mut PoolTable, s: &Streams, i| {
+            t.request_device(s, StreamIndex(i), 4096, 8, &l, DeviceMemory::Surfaces)
+        };
+        // audio, an unknown stream, a video stream without device frames
+        assert_eq!(req(&mut t, &s, 1), Err(Violation::Stream(1)));
+        assert_eq!(req(&mut t, &s, 7), Err(Violation::Stream(7)));
+        assert_eq!(req(&mut t, &s, 2), Err(Violation::NotDevice(2)));
+        // device frames without device decode mean nothing
+        let mut o = open(3, CodecId::H264);
+        o.device_frames = true;
+        s.replace(&[o]);
+        s.status(StreamIndex(3), ACCEPTED).unwrap();
+        assert_eq!(req(&mut t, &s, 3), Err(Violation::NotDevice(3)));
+    }
+
+    #[test]
+    fn surfaces_are_bound_once_and_bound_frames() {
+        let (mut t, s, l) = device_setup();
+        let g = t
+            .request_device(&s, StreamIndex(0), 4 << 20, 4, &l, DeviceMemory::Surfaces)
+            .unwrap()
+            .unwrap();
+        assert_eq!(g.memory, PoolMemory::Surfaces);
+        let h = t
+            .request(&s, StreamIndex(0), 4 << 20, 4, &l)
+            .unwrap()
+            .unwrap();
+        // a frame in a slot without a surface
+        assert_eq!(
+            t.accept_video(&device_picture(g.pool, 0), &s, &l),
+            Err(Violation::Unbound {
+                pool: g.pool,
+                slot: 0
+            })
+        );
+        // a surface as radeonsi exports it: 1920 x 1088, the chroma after the aligned luma
+        let len = 1920 * 1088 * 3 / 2;
+        t.bind(g.pool, 0, len).unwrap();
+        let bad = |pool, slot, len| Err(Violation::Bind { pool, slot, len });
+        assert_eq!(t.bind(g.pool, 0, len), bad(g.pool, 0, len));
+        assert_eq!(t.bind(g.pool, 1, 0), bad(g.pool, 1, 0));
+        assert_eq!(
+            t.bind(g.pool, 1, (4 << 20) + 1),
+            bad(g.pool, 1, (4 << 20) + 1)
+        );
+        assert_eq!(t.bind(h.pool, 1, len), bad(h.pool, 1, len));
+        assert!(matches!(
+            t.bind(g.pool, 4, len),
+            Err(Violation::SlotRange { .. })
+        ));
+        assert_eq!(t.bind(99, 0, len), Err(Violation::UnknownPool(99)));
+        let mut p = device_picture(g.pool, 0);
+        p.desc.planes = vec![
+            Plane {
+                offset: 0,
+                stride: 1920,
+            },
+            Plane {
+                offset: 1920 * 1088,
+                stride: 1920,
+            },
+        ];
+        let v = t.accept_video(&p, &s, &l).unwrap();
+        assert_eq!(
+            (v.offset(), v.len(), v.memory()),
+            (0, len, SlotMemory::Surface)
+        );
+        assert_eq!(
+            t.release(v),
+            Released::ToWorker {
+                pool: g.pool,
+                slot: 0
+            }
+        );
+        // planes are held to the length bound, not to the pool's slot size
+        t.bind(g.pool, 1, 1920 * 1088 + 1920 * 539).unwrap();
+        p.slot = 1;
+        assert!(matches!(
+            t.accept_video(&p, &s, &l),
+            Err(Violation::PlaneBounds { plane: 1, .. })
+        ));
+        assert_eq!(t.retire(g.pool), Ok(true));
+        assert_eq!(t.bind(g.pool, 2, len), Err(Violation::UnknownPool(g.pool)));
+    }
+
+    #[test]
+    fn a_device_frame_is_nv12_or_p010_decoded_on_the_device_and_aligned() {
+        let (mut t, mut s, l) = device_setup();
+        let g = t
+            .request_device(&s, StreamIndex(0), 8 << 20, 4, &l, DeviceMemory::Surfaces)
+            .unwrap()
+            .unwrap();
+        t.bind(g.pool, 0, 8 << 20).unwrap();
+        let ok = |t: &mut PoolTable, s: &Streams, p: &VideoOut| {
+            t.accept_video(p, s, &l).map(|v| {
+                let _ = t.release(v);
+            })
+        };
+        ok(&mut t, &s, &device_picture(g.pool, 0)).unwrap();
+        let mut p = device_picture(g.pool, 0);
+        p.desc.format = PixelFormat::P010;
+        p.desc.planes = pack_planes(PixelFormat::P010, 1920, 1080, 64).0;
+        ok(&mut t, &s, &p).unwrap();
+        // planar 4:2:0 is not what a decoder surface is
+        let mut p = device_picture(g.pool, 0);
+        p.desc.format = PixelFormat::Yuv420p;
+        p.desc.planes = pack_planes(PixelFormat::Yuv420p, 1920, 1080, 64).0;
+        assert_eq!(ok(&mut t, &s, &p), Err(Violation::DeviceFrame(0)));
+        // decoded on the host: it has no business in device memory
+        let mut p = device_picture(g.pool, 0);
+        p.desc.source.decoded_on = tb_media::DecodeOn::Host;
+        assert_eq!(ok(&mut t, &s, &p), Err(Violation::DeviceFrame(0)));
+        // offsets and strides on 4-byte boundaries
+        let mut p = device_picture(g.pool, 0);
+        p.desc.planes[1].offset += 2;
+        assert!(matches!(
+            ok(&mut t, &s, &p),
+            Err(Violation::Alignment { plane: 1, .. })
+        ));
+        let mut p = device_picture(g.pool, 0);
+        p.desc.planes[0].stride = 1922;
+        assert!(matches!(
+            ok(&mut t, &s, &p),
+            Err(Violation::Alignment { plane: 0, .. })
+        ));
+        // the checks of every picture still hold
+        let mut p = device_picture(g.pool, 0);
+        p.desc.pts = Some(90_000 * 3600);
+        assert!(matches!(
+            ok(&mut t, &s, &p),
+            Err(Violation::Timestamp { .. })
+        ));
+        let mut p = device_picture(g.pool, 0);
+        p.desc.width = 8192;
+        assert!(matches!(
+            ok(&mut t, &s, &p),
+            Err(Violation::Dimensions { .. })
+        ));
+        // another stream's frame in this pool
+        let mut p = device_picture(g.pool, 0);
+        p.desc.stream = StreamIndex(2);
+        assert_eq!(ok(&mut t, &s, &p), Err(Violation::NotDevice(2)));
+        assert_eq!(t.held(), 0);
+        // the stream is announced again without device frames: frames in flight stay valid
+        // until the worker answers for the new set, then they are not
+        let mut o = open(0, CodecId::H264);
+        o.decode = tb_media::DecodeOn::Device;
+        s.replace(&[o]);
+        ok(&mut t, &s, &device_picture(g.pool, 0)).unwrap();
+        s.status(StreamIndex(0), ACCEPTED).unwrap();
+        assert!(ok(&mut t, &s, &device_picture(g.pool, 0)).is_err());
+    }
+
+    /// A stream with a converted output and device frames: the spec binds the pictures that
+    /// went through the host, not those on the card.
+    #[test]
+    fn the_output_spec_does_not_apply_to_device_frames() {
+        use crate::wire::{Aspect, Deinterlace, VideoSpec};
+        let mut s = Streams::default();
+        s.replace(&[StreamOpen {
+            decode: tb_media::DecodeOn::Device,
+            device_frames: true,
+            info: info(0, CodecId::H264),
+            output: OutputSpec::Video(VideoSpec {
+                width: 1280,
+                height: 720,
+                display_aspect: Rational::new(16, 9).unwrap(),
+                aspect: Aspect::Fit,
+                deinterlace: Deinterlace::Off,
+            }),
+        }]);
+        s.note_packet(StreamIndex(0), Some(90_000), None);
+        let l = Limits::default();
+        let mut t = PoolTable::default();
+        let d = t
+            .request_device(&s, StreamIndex(0), 4 << 20, 4, &l, DeviceMemory::Surfaces)
+            .unwrap()
+            .unwrap();
+        let h = t
+            .request(&s, StreamIndex(0), 4 << 20, 4, &l)
+            .unwrap()
+            .unwrap();
+        t.bind(d.pool, 0, 4 << 20).unwrap();
+        let v = t.accept_video(&device_picture(d.pool, 0), &s, &l).unwrap();
+        let _ = t.release(v);
+        // the same picture through the host must be what the spec asked for
+        assert_eq!(
+            t.accept_video(&device_picture(h.pool, 0), &s, &l),
+            Err(Violation::Spec(0))
+        );
+    }
+
+    #[test]
+    fn region_ranges_are_first_fit_and_aligned() {
+        let mut r = Region::new(HANDLE, 10 * REGION_ALIGN);
+        assert!(!r.is_empty());
+        let take = |r: &mut Region, pool, size, slots| {
+            let (off, n) = r.fit(size, slots)?;
+            r.take(1, pool, off, size * u64::from(n));
+            Some((off, n))
+        };
+        assert_eq!(take(&mut r, 0, 5000, 1), Some((0, 1)));
+        assert_eq!(take(&mut r, 1, 4096, 2), Some((2 * REGION_ALIGN, 2)));
+        assert_eq!(take(&mut r, 2, 4096, 1), Some((4 * REGION_ALIGN, 1)));
+        // the first range goes: its gap is used first, by what fits it
+        r.pool_gone(1, 0);
+        assert_eq!(take(&mut r, 3, 4096, 2), Some((0, 2)));
+        // five pages are left at the end: a request for eight gets five
+        assert_eq!(take(&mut r, 4, 4096, 8), Some((5 * REGION_ALIGN, 5)));
+        assert_eq!(r.fit(4096, 1), None);
+        assert_eq!(r.used(), 10 * REGION_ALIGN);
+        r.worker_gone(1);
+        assert_eq!(r.used(), 0);
+        // a slot larger than the region never fits
+        assert_eq!(r.fit(11 * REGION_ALIGN, 1), None);
     }
 
     #[test]

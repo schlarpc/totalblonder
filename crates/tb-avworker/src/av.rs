@@ -1,9 +1,15 @@
 //! Thin owners of the libav objects the worker uses: decoder contexts, frames, packets,
 //! parsers, a hardware decoding device (CUDA or VAAPI). Every `unsafe` block of the worker that
 //! touches libav is here.
+//!
+//! The last part is for pictures that stay on the card (`StreamOpen::device_frames`): the
+//! CUDA context of the device, VA-API surfaces made linear and exported as DMA-BUFs, and the
+//! C layouts those need that the generated bindings do not have.
 
 use std::ffi::{CStr, c_int, c_void};
+use std::os::fd::BorrowedFd;
 use std::ptr;
+use std::sync::OnceLock;
 
 use ffmpeg_sys_the_third as ffi;
 
@@ -147,6 +153,22 @@ impl HwDevice {
         }
         Ok(Self { buf: p, kind })
     }
+
+    /// The CUDA context libav decodes in (`CUcontext`), for a [`HwKind::Cuda`] device. It
+    /// lives as long as this device.
+    pub fn cuda_context(&self) -> Option<*mut c_void> {
+        if self.kind != HwKind::Cuda {
+            return None;
+        }
+        // SAFETY: `buf` is a hardware device context this object owns; for the CUDA type its
+        // `hwctx` points to an AVCUDADeviceContext (declared below, held to the header by the
+        // flake check `tb-avworker/hw-layout`).
+        let ctx = unsafe {
+            let dev = (*self.buf).data.cast::<ffi::AVHWDeviceContext>();
+            (*(*dev).hwctx.cast::<AvCudaDeviceContext>()).cuda_ctx
+        };
+        (!ctx.is_null()).then_some(ctx)
+    }
 }
 
 impl Drop for HwDevice {
@@ -193,6 +215,12 @@ pub struct OpenParams<'a> {
     pub video: Option<(i32, i32)>,
     /// Decode on this device.
     pub hw: Option<&'a HwDevice>,
+    /// With `hw`: pictures will be handed over on the card. NVDEC then returns its own
+    /// surfaces instead of copies of them; VA-API makes its surfaces linear.
+    pub device_frames: bool,
+    /// With `device_frames`: pictures held outside the decoder at once (added to a surface
+    /// pool of fixed size).
+    pub held_frames: u16,
 }
 
 /// An open decoder.
@@ -242,10 +270,22 @@ impl Decoder {
                 if c.hw_device_ctx.is_null() {
                     return Err(AvErr(ENOMEM));
                 }
-                c.get_format = Some(match hw.kind {
-                    HwKind::Cuda => pick_hw::<{ ffi::AVPixelFormat::CUDA.0 }>,
-                    HwKind::Vaapi => pick_hw::<{ ffi::AVPixelFormat::VAAPI.0 }>,
+                c.get_format = Some(match (hw.kind, p.device_frames) {
+                    (HwKind::Cuda, _) => pick_hw::<{ ffi::AVPixelFormat::CUDA.0 }>,
+                    (HwKind::Vaapi, false) => pick_hw::<{ ffi::AVPixelFormat::VAAPI.0 }>,
+                    (HwKind::Vaapi, true) => pick_vaapi_linear,
                 });
+                if p.device_frames {
+                    // (read by `pick_vaapi_linear`; libavcodec does not touch `opaque`)
+                    c.opaque = ptr::without_provenance_mut(usize::from(p.held_frames));
+                    if hw.kind == HwKind::Cuda {
+                        // The output frame is the mapped decoder surface itself, not a copy
+                        // of it in a pool frame: the worker makes the one copy, into the
+                        // parent's memory, and releases the frame at once. (Without the flag
+                        // libavcodec copies every surface on the card first.)
+                        c.hwaccel_flags |= ffi::AV_HWACCEL_FLAG_UNSAFE_OUTPUT;
+                    }
+                }
             }
         }
         // SAFETY: the context was allocated for `codec`; no options dictionary.
@@ -930,5 +970,395 @@ impl Drop for Resampler {
     fn drop(&mut self) {
         // SAFETY: the context this object owns; free sets the pointer to null.
         unsafe { ffi::swr_free(&raw mut self.swr) };
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pictures that stay on the card
+
+/// `AVCUDADeviceContext` of `libavutil/hwcontext_cuda.h`: what `AVHWDeviceContext.hwctx`
+/// points to for `AV_HWDEVICE_TYPE_CUDA`. Not in the generated bindings (the header needs
+/// NVIDIA's). `shim/hw_layout.c` holds the declarations of this part to the headers (flake
+/// check `tb-avworker/hw-layout`).
+#[repr(C)]
+struct AvCudaDeviceContext {
+    cuda_ctx: *mut c_void,
+    stream: *mut c_void,
+    internal: *mut c_void,
+}
+
+/// `AVVAAPIFramesContext` of `libavutil/hwcontext_vaapi.h`: what `AVHWFramesContext.hwctx`
+/// points to for `AV_PIX_FMT_VAAPI`. Not in the generated bindings (the header needs libva's).
+#[repr(C)]
+struct AvVaapiFramesContext {
+    attributes: *mut VaSurfaceAttrib,
+    nb_attributes: c_int,
+    surface_ids: *mut u32,
+    nb_surfaces: c_int,
+}
+
+/// The value union of `VAGenericValue` (`va/va.h`).
+#[repr(C)]
+union VaGenericValueUnion {
+    i: i32,
+    f: f32,
+    p: *mut c_void,
+    func: Option<unsafe extern "C" fn()>,
+}
+
+/// `VAGenericValue` of `va/va.h`.
+#[repr(C)]
+struct VaGenericValue {
+    kind: c_int,
+    value: VaGenericValueUnion,
+}
+
+/// `VASurfaceAttrib` of `va/va.h`.
+#[repr(C)]
+struct VaSurfaceAttrib {
+    kind: c_int,
+    flags: u32,
+    value: VaGenericValue,
+}
+
+/// `VADRMFormatModifierList` of `va/va_drmcommon.h`.
+#[repr(C)]
+struct VaDrmFormatModifierList {
+    num_modifiers: u32,
+    modifiers: *mut u64,
+}
+
+/// `VASurfaceAttribDRMFormatModifiers` (`va/va.h`).
+const VA_SURFACE_ATTRIB_DRM_FORMAT_MODIFIERS: c_int = 9;
+/// `VA_SURFACE_ATTRIB_SETTABLE`.
+const VA_SURFACE_ATTRIB_SETTABLE: u32 = 2;
+/// `VAGenericValueTypePointer`.
+const VA_GENERIC_VALUE_TYPE_POINTER: c_int = 3;
+/// `DRM_FORMAT_MOD_LINEAR` (`drm_fourcc.h`): rows of pixels one after the other.
+const DRM_FORMAT_MOD_LINEAR: u64 = 0;
+
+/// DRM formats (`drm_fourcc.h`, four characters little-endian) of the layers a decoder surface
+/// is exported with.
+const fn fourcc(c: &[u8; 4]) -> u32 {
+    u32::from_le_bytes(*c)
+}
+const DRM_NV12: u32 = fourcc(b"NV12");
+const DRM_P010: u32 = fourcc(b"P010");
+const DRM_R8: u32 = fourcc(b"R8  ");
+const DRM_GR88: u32 = fourcc(b"GR88");
+const DRM_R16: u32 = fourcc(b"R16 ");
+const DRM_GR1616: u32 = fourcc(b"GR32");
+
+/// The surface attribute that asks a VA driver for linear surfaces: a list with the one
+/// modifier `DRM_FORMAT_MOD_LINEAR`. Mesa's radeonsi makes decode surfaces tiled by default,
+/// which nothing outside the driver can read. libav keeps the pointers for the life of the
+/// frames context (its surface pool grows on demand), so the three records are allocated once
+/// and never freed.
+fn linear_attribute() -> *mut VaSurfaceAttrib {
+    static ATTRIBUTE: OnceLock<usize> = OnceLock::new();
+    let p = *ATTRIBUTE.get_or_init(|| {
+        let modifier = Box::leak(Box::new(DRM_FORMAT_MOD_LINEAR));
+        let list = Box::leak(Box::new(VaDrmFormatModifierList {
+            num_modifiers: 1,
+            modifiers: modifier,
+        }));
+        let attribute = Box::leak(Box::new(VaSurfaceAttrib {
+            kind: VA_SURFACE_ATTRIB_DRM_FORMAT_MODIFIERS,
+            flags: VA_SURFACE_ATTRIB_SETTABLE,
+            value: VaGenericValue {
+                kind: VA_GENERIC_VALUE_TYPE_POINTER,
+                value: VaGenericValueUnion {
+                    p: ptr::from_mut(list).cast(),
+                },
+            },
+        }));
+        ptr::from_mut(attribute).expose_provenance()
+    });
+    ptr::with_exposed_provenance_mut(p)
+}
+
+/// `get_format` for VA-API with pictures that stay on the card: as [`pick_hw`], and when
+/// VA-API is taken, the decoder's frames context is made here with linear surfaces
+/// ([`linear_attribute`]). If that fails, libavcodec makes its default frames context: the
+/// stream still decodes on the device, its surfaces do not pass [`DrmMap::layout`], and
+/// every picture goes through the host.
+unsafe extern "C" fn pick_vaapi_linear(
+    ctx: *mut ffi::AVCodecContext,
+    list: *const ffi::AVPixelFormat,
+) -> ffi::AVPixelFormat {
+    // SAFETY: the arguments are libavcodec's, handed on unchanged.
+    let f = unsafe { pick_hw::<{ ffi::AVPixelFormat::VAAPI.0 }>(ctx, list) };
+    if f != ffi::AVPixelFormat::VAAPI {
+        return f;
+    }
+    let mut frames: *mut ffi::AVBufferRef = ptr::null_mut();
+    // SAFETY: `ctx` is the decoder context libavcodec called this for, with the VA-API device
+    // `Decoder::open` gave it. `avcodec_get_hw_frames_parameters` returns a frames context
+    // that is allocated and filled in but not initialized: its `hwctx` is an
+    // AVVAAPIFramesContext whose attributes the user sets before `av_hwframe_ctx_init`. The
+    // attribute lives for ever. The context is owned here until it is given to `ctx` (whose
+    // previous one, if any, is released first) or released on failure.
+    unsafe {
+        let r =
+            ffi::avcodec_get_hw_frames_parameters(ctx, (*ctx).hw_device_ctx, f, &raw mut frames);
+        if r < 0 || frames.is_null() {
+            return f;
+        }
+        let fc = (*frames).data.cast::<ffi::AVHWFramesContext>();
+        let va = (*fc).hwctx.cast::<AvVaapiFramesContext>();
+        (*va).attributes = linear_attribute();
+        (*va).nb_attributes = 1;
+        if (*fc).initial_pool_size > 0 {
+            // a pool of fixed size: room for the pictures the parent holds
+            let held = (*ctx).opaque.addr().min(usize::from(u16::MAX)) as c_int;
+            (*fc).initial_pool_size += held;
+        }
+        if ffi::av_hwframe_ctx_init(frames) < 0 {
+            ffi::av_buffer_unref(&raw mut frames);
+            return f;
+        }
+        ffi::av_buffer_unref(&raw mut (*ctx).hw_frames_ctx);
+        (*ctx).hw_frames_ctx = frames;
+    }
+    f
+}
+
+/// A reference to a decoder's frames context: keeps it (and its address) alive, to tell the
+/// frames of one context from those of the next.
+pub struct FramesRef(*mut ffi::AVBufferRef);
+
+impl FramesRef {
+    /// Whether `f` is a frame of this context.
+    pub fn owns(&self, f: &Frame) -> bool {
+        let theirs = f.f().hw_frames_ctx;
+        // SAFETY: both are valid buffer references (ours is owned; theirs was checked).
+        !theirs.is_null() && unsafe { (*theirs).data == (*self.0).data }
+    }
+}
+
+impl Drop for FramesRef {
+    fn drop(&mut self) {
+        // SAFETY: a reference this object owns; unref sets the pointer to null.
+        unsafe { ffi::av_buffer_unref(&raw mut self.0) };
+    }
+}
+
+/// Which hardware a device frame is of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceKind {
+    /// A CUDA frame (NVDEC).
+    Cuda,
+    /// A VA-API surface.
+    Vaapi,
+}
+
+/// The two planes of a picture in CUDA device memory: address and pitch of Y, then of UV.
+pub type CudaPlanes = [(u64, usize); 2];
+
+impl Frame {
+    /// Of a device frame: which hardware, and the layout of the pixels in device memory
+    /// (`Pix::Nv12` or `Pix::P010`; anything else as `Pix::Other`).
+    pub fn device(&self) -> Option<(DeviceKind, Pix)> {
+        let f = self.f();
+        let kind = match ffi::AVPixelFormat(f.format) {
+            ffi::AVPixelFormat::CUDA => DeviceKind::Cuda,
+            ffi::AVPixelFormat::VAAPI => DeviceKind::Vaapi,
+            _ => return None,
+        };
+        if f.hw_frames_ctx.is_null() {
+            return None;
+        }
+        // SAFETY: a hardware frame's `hw_frames_ctx` is a reference to its AVHWFramesContext.
+        let sw = unsafe { (*(*f.hw_frames_ctx).data.cast::<ffi::AVHWFramesContext>()).sw_format };
+        let pix = match sw {
+            ffi::AVPixelFormat::NV12 => Pix::Nv12,
+            ffi::AVPixelFormat::P010LE => Pix::P010,
+            other => Pix::Other(other.0),
+        };
+        Some((kind, pix))
+    }
+
+    /// A reference of its own to the frames context of a device frame.
+    pub fn frames_ref(&self) -> Option<FramesRef> {
+        let theirs = self.f().hw_frames_ctx;
+        if theirs.is_null() {
+            return None;
+        }
+        // SAFETY: a valid buffer reference of the frame; returns a new reference or null.
+        let p = unsafe { ffi::av_buffer_ref(theirs) };
+        (!p.is_null()).then_some(FramesRef(p))
+    }
+
+    /// Of a CUDA frame: where its Y and UV planes are in device memory. The addresses are
+    /// valid in the device's context while this frame is referenced.
+    pub fn cuda_planes(&self) -> Option<CudaPlanes> {
+        let f = self.f();
+        if ffi::AVPixelFormat(f.format) != ffi::AVPixelFormat::CUDA {
+            return None;
+        }
+        let plane = |i: usize| {
+            let (p, pitch) = (f.data[i], f.linesize[i]);
+            // (for a CUDA frame `data` holds device addresses, CUdeviceptr, not pointers)
+            (!p.is_null() && pitch > 0).then_some((p.addr() as u64, pitch as usize))
+        };
+        Some([plane(0)?, plane(1)?])
+    }
+
+    /// Of a VA-API frame: its surface's identifier (`VASurfaceID`, in `data[3]`).
+    pub fn va_surface(&self) -> Option<u32> {
+        let f = self.f();
+        (ffi::AVPixelFormat(f.format) == ffi::AVPixelFormat::VAAPI).then(|| f.data[3].addr() as u32)
+    }
+
+    /// Makes this frame a second reference to what `src` refers to (a decoder surface stays
+    /// untouched by the decoder while a reference to it exists).
+    pub fn ref_from(&mut self, src: &Frame) -> Result<(), AvErr> {
+        self.unref();
+        // SAFETY: two valid frames; the destination is blank after `unref`.
+        let r = unsafe { ffi::av_frame_ref(self.0, src.0) };
+        if r < 0 { Err(AvErr(r)) } else { Ok(()) }
+    }
+
+    /// Exports a VA-API surface as DRM PRIME (DMA-BUF descriptors and where the planes are
+    /// in them), after waiting for the decoder to finish the picture (`vaSyncSurface`). The
+    /// descriptors belong to the mapping and are closed with it.
+    pub fn map_drm(&self) -> Result<DrmMap, AvErr> {
+        let m = Frame::new()?;
+        // SAFETY: `m` is a blank frame given the format to map to; `self` is a VA-API frame
+        // with a frames context (the caller checked `device`).
+        let r = unsafe {
+            (*m.0).format = ffi::AVPixelFormat::DRM_PRIME.0;
+            ffi::av_hwframe_map(m.0, self.0, ffi::AV_HWFRAME_MAP_READ.0 as c_int)
+        };
+        if r < 0 || m.f().data[0].is_null() {
+            return Err(AvErr(if r < 0 { r } else { -libc::EINVAL }));
+        }
+        Ok(DrmMap(m))
+    }
+}
+
+/// A VA-API surface mapped to DRM PRIME ([`Frame::map_drm`]).
+pub struct DrmMap(Frame);
+
+/// A linear two-plane picture in one DMA-BUF.
+#[derive(Debug)]
+pub struct DrmLayout<'a> {
+    /// The buffer (the mapping's descriptor: valid while the [`DrmMap`] lives).
+    pub fd: BorrowedFd<'a>,
+    /// Bytes of the buffer.
+    pub size: u64,
+    /// Offset in the buffer and pitch of the Y plane, then of the UV plane.
+    pub planes: [(u64, u64); 2],
+}
+
+impl DrmMap {
+    /// The picture's layout, if it is one the parent can read: one buffer, linear
+    /// (`DRM_FORMAT_MOD_LINEAR`), a Y plane and an interleaved UV plane of the sample size of
+    /// `pix` (`Pix::Nv12` or `Pix::P010`), given as one layer of two planes or as two layers
+    /// of one plane each (Mesa's export). `None` for anything else: a tiled surface, several
+    /// buffers, other formats.
+    pub fn layout(&self, pix: Pix) -> Option<DrmLayout<'_>> {
+        // SAFETY: for AV_PIX_FMT_DRM_PRIME, `data[0]` of a mapped frame points to its
+        // AVDRMFrameDescriptor, which lives as long as the frame.
+        let d = unsafe { &*self.0.f().data[0].cast::<ffi::AVDRMFrameDescriptor>() };
+        let object = d.objects[0];
+        if d.nb_objects != 1 || object.format_modifier != DRM_FORMAT_MOD_LINEAR || object.fd < 0 {
+            return None;
+        }
+        let (whole, luma, chroma) = match pix {
+            Pix::Nv12 => (DRM_NV12, DRM_R8, DRM_GR88),
+            Pix::P010 => (DRM_P010, DRM_R16, DRM_GR1616),
+            _ => return None,
+        };
+        let (l0, l1) = (d.layers[0], d.layers[1]);
+        let (y, uv) = match (d.nb_layers, l0.nb_planes, l1.nb_planes) {
+            (1, 2, _) if l0.format == whole => (l0.planes[0], l0.planes[1]),
+            (2, 1, 1) if l0.format == luma && l1.format == chroma => (l0.planes[0], l1.planes[0]),
+            _ => return None,
+        };
+        let plane = |p: ffi::AVDRMPlaneDescriptor| {
+            (p.object_index == 0)
+                .then_some((u64::try_from(p.offset).ok()?, u64::try_from(p.pitch).ok()?))
+        };
+        Some(DrmLayout {
+            // SAFETY: an open descriptor that the mapped frame owns and closes when it is
+            // freed; the borrow is tied to `self`.
+            fd: unsafe { BorrowedFd::borrow_raw(object.fd) },
+            size: object.size as u64,
+            planes: [plane(y)?, plane(uv)?],
+        })
+    }
+}
+
+/// The parent's device memory (CUDA IPC), opened in the decoder's CUDA context: where the
+/// worker copies the pictures that stay on the card.
+///
+/// It must be dropped before the [`HwDevice`] it was opened on (the context is the device's).
+pub struct CudaRegion {
+    import: tb_device_gpu::cuda::IpcImport,
+    handle: [u8; tb_device_gpu::IPC_HANDLE_BYTES],
+}
+
+impl CudaRegion {
+    /// Opens the memory `handle` names, `len` bytes, in the context of `hw`.
+    pub fn open(
+        hw: &HwDevice,
+        handle: &[u8; tb_device_gpu::IPC_HANDLE_BYTES],
+        len: u64,
+    ) -> Result<Self, String> {
+        let ctx = hw.cuda_context().ok_or("not a CUDA device")?;
+        // SAFETY: `ctx` is the context of `hw`, which the owner of this value keeps alive
+        // longer than it (the contract in this type's documentation).
+        let import = unsafe { tb_device_gpu::cuda::IpcImport::open(ctx, handle, len) }?;
+        Ok(Self {
+            import,
+            handle: *handle,
+        })
+    }
+
+    /// Whether this is the memory `handle` names with `len` bytes.
+    pub fn is(&self, handle: &[u8; tb_device_gpu::IPC_HANDLE_BYTES], len: u64) -> bool {
+        self.handle == *handle && self.import.len() == len
+    }
+
+    /// Copies the two planes of the CUDA frame `f` to `at` of the memory, laid out as
+    /// `planes` (offset and stride of each) with rows of `shapes` (bytes per row, rows), on
+    /// the card, and returns when the copy is done. False if `f` is not a CUDA frame, a plane
+    /// does not fit its pitch or the memory, or the driver refuses.
+    pub fn write(
+        &self,
+        f: &Frame,
+        at: u64,
+        planes: &[tb_media::Plane],
+        shapes: &[(u64, u64)],
+    ) -> bool {
+        let Some(src) = f.cuda_planes() else {
+            return false;
+        };
+        if planes.len() != src.len() || shapes.len() != src.len() {
+            return false;
+        }
+        src.iter().zip(planes).zip(shapes).all(|((s, p), sh)| {
+            let (Ok(row), Ok(rows)) = (usize::try_from(sh.0), usize::try_from(sh.1)) else {
+                return false;
+            };
+            // SAFETY: `s` is a plane of a decoded CUDA frame that `f` references: device
+            // memory of the context the region was opened in, with at least `rows` rows of
+            // pitch `s.1` (the rows of the plane of a picture of the frame's own size and
+            // format, which the caller computed `shapes` from). `write_rows` refuses a row
+            // longer than the pitch and a destination outside the region.
+            unsafe {
+                self.import
+                    .write_rows(
+                        at + u64::from(p.offset),
+                        p.stride as usize,
+                        s.0,
+                        s.1,
+                        row,
+                        rows,
+                    )
+                    .is_ok()
+            }
+        })
     }
 }

@@ -561,8 +561,35 @@ by `tb-sandbox` and takes decoded frames back from shared memory.
   measured table, so every input goes to VA-API. Frames
   copied to host (`av_hwframe_transfer_data`); a wider seccomp profile and Landlock rules for
   the driver (NVIDIA's device nodes, the render nodes); passing on nixark (NVDEC) and bagel
-  (VA-API, the same profile, seccomp in kill mode). Keeping pictures on the card across processes (CUDA IPC into foreign
-  slots, §4.2) is designed in the log, not built.
+  (VA-API, the same profile, seccomp in kill mode).
+- **Pictures that stay on the card** (protocol version 4; built in the protocol, the worker
+  and the client; the server does not use it yet and asks for no device slots). A video
+  stream announced with `device_frames` has a second pool, a *device pool*, beside its host
+  pool. A picture decoded on the device is handed over in a slot of it, NV12 or P010 as
+  decoded, and arrives as `Decoded::DeviceVideo`: a descriptor and a place in device memory.
+  Who owns the memory differs by vendor, because of what was measured:
+  - NVIDIA: a CUDA IPC handle made outside the sandbox opens inside it; the reverse fails
+    (the handle carries the exporter's PID as seen in its own namespace). So the server
+    owns the memory. It exports one region per decoder (`GpuDevice::share_export`,
+    `DecoderPool::spawn_on`); the client carves device pools out of it
+    (`tb_decoder_proto::pool::Region`); the worker opens the handle in libav's CUDA context
+    and copies each picture into its slot with one `cuMemcpy2D` on the card. The decoder
+    returns its own surfaces for that (`AV_HWACCEL_FLAG_UNSAFE_OUTPUT`), so there is one
+    copy, not two. [built; not yet run on the NVIDIA card]
+  - AMD: a VA-API surface exported as a DMA-BUF imports into HIP
+    (`GpuDevice::share_import`) and reads back exactly, if the surface is linear. The
+    worker makes the decoder's surfaces linear (surface attribute
+    `VASurfaceAttribDRMFormatModifiers`), binds each surface to a slot once (`SurfaceBind`
+    with the descriptor), and keeps a reference to the decoded frame until the slot is
+    released, so that the decoder does not reuse the surface. [built; passing on bagel with
+    seccomp in kill mode: every picture read back from the card equals the software decode]
+
+  A picture goes through host memory, as before, when it was decoded in software, when the
+  device pool was denied, when no device slot is free (the worker does not wait for one),
+  or when the surface cannot be described. With VA-API a slot is a surface: the pool needs
+  as many slots as the consumer holds pictures plus the decoder's reference pictures. The
+  parent validates a device frame like any other, and in addition: NV12 or P010, decoded on
+  the device, a stream asked for device frames, offsets and strides multiples of 4.
 - **Cost** (bagel, 1080p30 H.264, software): 0.105 cores per stream in the worker against
   0.099-0.103 in-process (`tb-decode`), plus 0.002 in the server; start-up 9 ms.
 

@@ -16,7 +16,8 @@
 //!   (the worker's `Consumed`) as the only way space comes back.
 //! - [`pool`]: the output pools of fixed slots and who owns each slot; the validation of every
 //!   frame descriptor the worker sends against the slot it names. A [`pool::ValidSlot`] can only
-//!   be obtained by that validation and is consumed when the slot is given back.
+//!   be obtained by that validation and is consumed when the slot is given back. A video
+//!   stream can have a second pool in device memory, for pictures that stay on the card.
 //! - [`supervise`]: the restart policy (exponential backoff with jitter, circuit breaker), the
 //!   watchdog (heartbeats, stalls with work pending, start-up) and the classification of a
 //!   worker's exit. Time is an argument ([`supervise::Millis`]).
