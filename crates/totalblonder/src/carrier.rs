@@ -165,6 +165,8 @@ pub struct CarrierGauges {
     pub tables: Gauge,
     /// Table instances that overran their period.
     pub table_overruns: Gauge,
+    /// Table instances the tables' share of the carrier had no room for.
+    pub table_deferrals: Gauge,
     /// Datagrams the pacer sent as nulls because the mux was late.
     pub underruns: Gauge,
     /// Send errors.
@@ -197,6 +199,7 @@ impl CarrierGauges {
             skipped: reg.gauge("mux_underrun_slots_total", l()),
             tables: reg.gauge("mux_table_packets_total", l()),
             table_overruns: reg.gauge("mux_table_overruns_total", l()),
+            table_deferrals: reg.gauge("mux_table_deferrals_total", l()),
             underruns: reg.gauge("null_datagrams_total", l()),
             send_errors: reg.gauge("send_errors_total", l()),
             skipped_datagrams: reg.gauge("skipped_datagrams_total", l()),
@@ -231,6 +234,7 @@ impl CarrierGauges {
         self.skipped.set(s.skipped);
         self.tables.set(s.table_packets);
         self.table_overruns.set(c.mux.table_overruns());
+        self.table_deferrals.set(c.mux.table_deferrals());
         if let Some(tx) = &self.tx {
             self.underruns.set(tx.underruns.load(Relaxed));
             self.send_errors.set(tx.send_errors.load(Relaxed));
@@ -326,6 +330,7 @@ pub fn log_stats(c: &CarrierState, programs: usize) {
         nulls = s.null_packets,
         tables = s.table_packets,
         table_overruns = c.mux.table_overruns(),
+        table_deferrals = c.mux.table_deferrals(),
         refused = c.refused.get(),
         "carrier"
     );
