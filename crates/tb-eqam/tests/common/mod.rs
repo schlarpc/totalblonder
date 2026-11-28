@@ -147,7 +147,7 @@ impl FakeDevice {
     }
 
     pub fn handle(&mut self, req: &Request) -> Result<Response, TransportFailure> {
-        let target = req.target();
+        let target = req.target().wire().to_owned();
         let fields: Vec<(String, String)> = req.fields().to_vec();
         self.log.push(Logged {
             method: req.method(),

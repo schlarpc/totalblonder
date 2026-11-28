@@ -375,7 +375,7 @@ mod tests {
         let SessionNeed::Send(r) = s.need(now).unwrap() else {
             panic!()
         };
-        assert_eq!(r.target(), "/cgi-bin/login.cgi");
+        assert_eq!(r.target().wire(), "/cgi-bin/login.cgi");
         let (post, ev) = s.on_login_response(now, Ok(&Response::ok(fixtures::LOGIN)));
         assert!(ev.is_empty());
         let post = post.unwrap();

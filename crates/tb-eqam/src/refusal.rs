@@ -143,6 +143,54 @@ impl RequestKind {
     }
 }
 
+/// The path and query of a [`Request`], e.g. `/cgi-bin/status.cgi?session_id=123`.
+///
+/// The query carries the session id, which authenticates as the Administrator. `Display` and
+/// `Debug` therefore print the target with that value replaced, so a log line that names a
+/// target cannot leak the session. Only [`Target::wire`] gives the text to send, and only a
+/// transport should call it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Target {
+    wire: String,
+    shown: String,
+}
+
+impl Target {
+    fn new(cgi: &str, query: &[(String, String)]) -> Self {
+        let path = format!("/cgi-bin/{cgi}");
+        if query.is_empty() {
+            return Target {
+                wire: path.clone(),
+                shown: path,
+            };
+        }
+        // `redact` replaces the secret values by `<redacted>`, which the encoding escapes.
+        let shown = form_encode(&redact(query)).replace("%3Credacted%3E", "<redacted>");
+        Target {
+            wire: format!("{path}?{}", form_encode(query)),
+            shown: format!("{path}?{shown}"),
+        }
+    }
+
+    /// The exact text for the request line: append it to the base URL. It contains the
+    /// session id: do not log it.
+    pub fn wire(&self) -> &str {
+        &self.wire
+    }
+}
+
+impl fmt::Display for Target {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.shown)
+    }
+}
+
+impl fmt::Debug for Target {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Target({:?})", self.shown)
+    }
+}
+
 /// A request that passed [`screen`]. The only thing a transport sends.
 pub struct Request {
     kind: RequestKind,
@@ -175,13 +223,10 @@ impl Request {
         self.method
     }
 
-    /// Path and query, e.g. `/cgi-bin/status.cgi?session_id=123`. Append to the base URL.
-    pub fn target(&self) -> String {
-        if self.query.is_empty() {
-            format!("/cgi-bin/{}", self.cgi)
-        } else {
-            format!("/cgi-bin/{}?{}", self.cgi, form_encode(&self.query))
-        }
+    /// Path and query, e.g. `/cgi-bin/status.cgi?session_id=123`. It prints with the session
+    /// id replaced; a transport sends [`Target::wire`].
+    pub fn target(&self) -> Target {
+        Target::new(self.cgi, &self.query)
     }
 
     /// The POST body, `application/x-www-form-urlencoded`; `None` for a GET.
@@ -754,7 +799,10 @@ mod tests {
         for p in ["admin.cgi", "/cgi-bin/admin.cgi"] {
             let r = screen(get(p, &s)).unwrap();
             assert_eq!(r.kind(), RequestKind::Read(ReadPage::Admin));
-            assert_eq!(r.target(), format!("/cgi-bin/admin.cgi?session_id={SID}"));
+            assert_eq!(
+                r.target().wire(),
+                format!("/cgi-bin/admin.cgi?session_id={SID}")
+            );
             // anything more, anything less, or another method: refused
             assert_eq!(rule(get(p, &[])), RefusalRule::AdminPage, "{p}");
             assert_eq!(
@@ -1148,6 +1196,42 @@ mod tests {
         assert_eq!(rule(d), RefusalRule::Malformed);
     }
 
+    /// The debug log printed the target, and with it the Administrator's session id. A
+    /// target now prints without it, however it is formatted.
+    #[test]
+    fn a_printed_target_does_not_show_the_session_id() {
+        let s = sid();
+        let mut pages = vec![ReadPage::Status, ReadPage::Admin];
+        pages.extend(RfModule::all().map(ReadPage::QamConfig));
+        for page in pages {
+            let r = screen(RequestDraft::read(page, &s)).unwrap();
+            let t = r.target();
+            assert!(t.wire().contains(SID));
+            for printed in [
+                t.to_string(),
+                format!("{t:?}"),
+                format!("{t:#?}"),
+                format!("{r:?}"),
+            ] {
+                assert!(!printed.contains(SID), "{printed}");
+                assert!(printed.contains(page.cgi()), "{printed}");
+                assert!(printed.contains("<redacted>"), "{printed}");
+            }
+        }
+        let r = screen(RequestDraft::read(
+            ReadPage::QamConfig(RfModule::new(3).unwrap()),
+            &s,
+        ))
+        .unwrap();
+        assert_eq!(
+            r.target().to_string(),
+            "/cgi-bin/qamconfig.cgi?session_id=<redacted>&slotNumber=3"
+        );
+        let login = screen(RequestDraft::login_page()).unwrap().target();
+        assert_eq!(login.to_string(), "/cgi-bin/login.cgi");
+        assert_eq!(login.wire(), "/cgi-bin/login.cgi");
+    }
+
     #[test]
     fn the_allow_list_passes() {
         let s = sid();
@@ -1162,7 +1246,7 @@ mod tests {
             let r = screen(RequestDraft::read(page, &s)).unwrap();
             assert_eq!(r.kind(), RequestKind::Read(page));
             assert_eq!(
-                r.target(),
+                r.target().wire(),
                 format!("/cgi-bin/{}?session_id={SID}", page.cgi())
             );
             assert!(r.body().is_none());
@@ -1171,12 +1255,12 @@ mod tests {
         for m in RfModule::all() {
             let r = screen(RequestDraft::read(ReadPage::QamConfig(m), &s)).unwrap();
             assert_eq!(
-                r.target(),
+                r.target().wire(),
                 format!("/cgi-bin/qamconfig.cgi?session_id={SID}&slotNumber={m}")
             );
         }
         let r = screen(RequestDraft::login_page()).unwrap();
-        assert_eq!(r.target(), "/cgi-bin/login.cgi");
+        assert_eq!(r.target().wire(), "/cgi-bin/login.cgi");
         let c = Credentials::new("Admin", "pass").unwrap();
         let r = screen(RequestDraft::login_post(&c, &s)).unwrap();
         assert_eq!(r.kind(), RequestKind::LoginPost);
@@ -1194,7 +1278,7 @@ mod tests {
         .unwrap();
         assert!(r.kind().is_write());
         assert!(!r.retryable());
-        assert_eq!(r.target(), "/cgi-bin/statusedit.cgi");
+        assert_eq!(r.target().wire(), "/cgi-bin/statusedit.cgi");
         for m in RfModule::all() {
             let r = screen(RequestDraft::write_post(
                 "qamconfig.cgi",

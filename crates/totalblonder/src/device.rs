@@ -69,7 +69,8 @@ impl Http {
         };
         let mut head = format!(
             "{method} {} HTTP/1.0\r\nHost: {}\r\n",
-            r.target(),
+            // The one place the session id is written out: the request line.
+            r.target().wire(),
             self.host
         );
         let body = r.body();
@@ -251,11 +252,12 @@ pub fn run(
         gauges.alarms.set(n);
         let wait = match step.next {
             Next::Send(req) => {
-                tracing::debug!(target = %req.target(), "device request");
+                // The kind, not the target: the target's query carries the session id
+                // (and a `Target` would print it redacted anyway).
+                tracing::debug!(kind = ?req.kind(), "device request");
                 let ev = tb_telemetry::wide!(
                     "device.request",
                     method = format!("{:?}", req.method()),
-                    // the kind, not the target: its query carries the session id
                     kind = format!("{:?}", req.kind()),
                 );
                 let res = http.send(req);

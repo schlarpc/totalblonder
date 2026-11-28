@@ -41,7 +41,7 @@ pub mod supervisor;
 pub mod types;
 pub mod write;
 
-pub use refusal::{Refusal, RefusalRule, Request, RequestKind, screen};
+pub use refusal::{Refusal, RefusalRule, Request, RequestKind, Target, screen};
 pub use request::{
     Method, ReadPage, RequestDraft, Response, Transport, TransportFailure, WriteAuthority,
 };
