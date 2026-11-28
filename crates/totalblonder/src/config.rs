@@ -771,8 +771,8 @@ pub enum InputPlan {
         bind: std::net::SocketAddr,
         /// Application name.
         app: String,
-        /// Stream key.
-        key: String,
+        /// Stream key (a type that formats as its length only, so the plan can be printed).
+        key: tb_rtmp::StreamKey,
     },
     /// MPEG-TS over UDP or RTP.
     TsUdp {
@@ -1166,6 +1166,7 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
                 key: i
                     .key
                     .clone()
+                    .map(tb_rtmp::StreamKey::from)
                     .ok_or_else(|| rule(format!("rtmp input {:?} needs key", i.id)))?,
             },
             "ts_udp" => InputPlan::TsUdp {

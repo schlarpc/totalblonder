@@ -47,7 +47,7 @@ use crate::chunk::{self, ChunkDecoder, ChunkEncoder};
 use crate::handshake::{HandshakeError, ServerHandshake};
 use crate::media::{Assembler, MediaConfig, MediaStats, Metadata};
 use crate::message::{self, Command, LimitType, UserControl, status};
-use crate::types::{ChunkStreamId, Message, MessageStreamId, MessageType, RtmpTime};
+use crate::types::{ChunkStreamId, Message, MessageStreamId, MessageType, RtmpTime, StreamKey};
 
 /// Settings of a server session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,7 +117,7 @@ pub enum Request<'a> {
         /// The application connected to.
         app: &'a str,
         /// The stream name (the "key") before any '?'.
-        key: &'a str,
+        key: &'a StreamKey,
         /// What follows '?' in the stream name, if anything.
         query: Option<&'a str>,
     },
@@ -148,7 +148,7 @@ impl PublishPolicy for AllowAll {
 /// Accepts listed applications, and in them listed stream keys (or any key).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AllowList {
-    entries: Vec<(String, Option<String>)>,
+    entries: Vec<(String, Option<StreamKey>)>,
 }
 
 impl AllowList {
@@ -157,8 +157,8 @@ impl AllowList {
         Self::default()
     }
     /// Accept `key` in `app`.
-    pub fn allow(mut self, app: &str, key: &str) -> Self {
-        self.entries.push((app.to_owned(), Some(key.to_owned())));
+    pub fn allow(mut self, app: &str, key: impl Into<StreamKey>) -> Self {
+        self.entries.push((app.to_owned(), Some(key.into())));
         self
     }
     /// Accept any key in `app`.
@@ -175,7 +175,7 @@ impl PublishPolicy for AllowList {
             Request::Publish { app, key, .. } => self
                 .entries
                 .iter()
-                .any(|(a, k)| a == app && k.as_deref().is_none_or(|k| k == key)),
+                .any(|(a, k)| a == app && k.as_ref().is_none_or(|k| k == key)),
         }
     }
 }
@@ -193,7 +193,9 @@ pub enum CloseReason {
     Protocol(String),
     /// A timeout (which one).
     Timeout(&'static str),
-    /// The policy refused the application or stream.
+    /// The policy refused the application or stream. The text never holds the stream key that
+    /// was presented (a near miss of the real one is as good as the real one to a reader of
+    /// the logs): only its length.
     Rejected(String),
     /// A local limit (output queue).
     Local(String),
@@ -244,7 +246,7 @@ struct Connected {
 #[derive(Debug, Clone)]
 struct Publishing {
     app: String,
-    key: String,
+    key: StreamKey,
     stream: MessageStreamId,
     media: Assembler,
 }
@@ -266,7 +268,7 @@ enum Phase {
 }
 
 /// An RTMP server session for one connection.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ServerSession<P> {
     config: ServerConfig,
     policy: P,
@@ -281,6 +283,18 @@ pub struct ServerSession<P> {
     stats: SessionStats,
     /// Messages decoded but not yet handled (reused buffer).
     messages: Vec<Message>,
+}
+
+/// The phase and the counters, not the buffers: the bytes queued for the publisher hold the
+/// stream key it presented (in the reply to `publish`).
+impl<P> std::fmt::Debug for ServerSession<P> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerSession")
+            .field("phase", &self.phase)
+            .field("stats", &self.stats)
+            .field("pending_output", &self.output.len())
+            .finish_non_exhaustive()
+    }
 }
 
 const STREAM_CSID: ChunkStreamId = match ChunkStreamId::new(5) {
@@ -331,7 +345,7 @@ impl<P: PublishPolicy> ServerSession<P> {
     }
 
     /// The application and stream key being published, if publishing.
-    pub fn published(&self) -> Option<(&str, &str)> {
+    pub fn published(&self) -> Option<(&str, &StreamKey)> {
         match &self.phase {
             Phase::Publishing(p) => Some((&p.app, &p.key)),
             _ => None,
@@ -652,7 +666,9 @@ impl<P: PublishPolicy> ServerSession<P> {
                 )],
             };
             self.send_command(ChunkStreamId::COMMAND, MessageStreamId::CONTROL, cmd);
-            self.close(CloseReason::Rejected(format!("application {app:?}")), ev);
+            // The name is the peer's: show a bounded part of it.
+            let shown: String = app.chars().take(64).collect();
+            self.close(CloseReason::Rejected(format!("application {shown:?}")), ev);
             return;
         }
         let was = message::window_ack_size(self.config.window_ack_size);
@@ -704,13 +720,13 @@ impl<P: PublishPolicy> ServerSession<P> {
             return;
         };
         let (key, query) = match name.split_once('?') {
-            Some((k, q)) => (k, Some(q)),
-            None => (name, None),
+            Some((k, q)) => (StreamKey::from(k), Some(q)),
+            None => (StreamKey::from(name), None),
         };
         let app = s.app.clone();
         let ok = self.policy.check(&Request::Publish {
             app: &app,
-            key,
+            key: &key,
             query,
         });
         if !ok {
@@ -725,7 +741,8 @@ impl<P: PublishPolicy> ServerSession<P> {
                 )],
             };
             self.send_command(STREAM_CSID, stream, cmd);
-            let r = CloseReason::Rejected(format!("stream {key:?} in {app:?}"));
+            // `key` formats as its length only.
+            let r = CloseReason::Rejected(format!("{key} in application {app:?}"));
             self.close(r, ev);
             return;
         }
@@ -734,10 +751,11 @@ impl<P: PublishPolicy> ServerSession<P> {
         let mut info = status(
             "status",
             "NetStream.Publish.Start",
-            &format!("{key} is now published."),
+            // To the publisher that presented it.
+            &format!("{} is now published.", key.expose()),
         );
         if let Amf0Value::Object(p) = &mut info {
-            p.push(("details".into(), Amf0Value::string(key)));
+            p.push(("details".into(), Amf0Value::string(key.expose())));
         }
         let cmd = Command {
             name: "onStatus".into(),
@@ -748,7 +766,7 @@ impl<P: PublishPolicy> ServerSession<P> {
         self.send_command(STREAM_CSID, stream, cmd);
         self.phase = Phase::Publishing(Box::new(Publishing {
             app,
-            key: key.to_owned(),
+            key,
             stream,
             media: Assembler::new(self.config.media),
         }));

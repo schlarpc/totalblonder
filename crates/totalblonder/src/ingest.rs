@@ -12,7 +12,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
 
 use tb_media::{EndReason, InputEvent};
-use tb_rtmp::{AllowList, ServerConfig, ServerSession};
+use tb_rtmp::{AllowList, ServerConfig, ServerSession, StreamKey};
 use tb_tsin::{TsInput, TsInputConfig};
 
 use crate::metrics::Counter;
@@ -146,7 +146,7 @@ impl<S: EventSink> EventSink for SessionReporter<S> {
 fn serve_rtmp(
     mut s: TcpStream,
     app: &str,
-    key: &str,
+    key: &StreamKey,
     sink: &mut dyn EventSink,
     st: &InputStats,
     clock: &dyn Clock,
@@ -157,7 +157,7 @@ fn serve_rtmp(
     let _ = s.set_nodelay(true);
     let mut sess = ServerSession::new(
         ServerConfig::default(),
-        AllowList::new().allow(app, key),
+        AllowList::new().allow(app, key.clone()),
         now(),
     );
     let mut buf = vec![0u8; 64 << 10];
@@ -225,7 +225,7 @@ fn serve_rtmp(
 pub fn run_rtmp(
     bind: SocketAddr,
     app: String,
-    key: String,
+    key: StreamKey,
     mut sink: Box<dyn EventSink>,
     st: InputStats,
     clock: &dyn Clock,

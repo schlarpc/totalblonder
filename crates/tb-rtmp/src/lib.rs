@@ -38,6 +38,6 @@ pub use server::{
     SessionStats,
 };
 pub use types::{
-    ChunkStreamId, InvalidChunkStreamId, Message, MessageStreamId, MessageType, RtmpTime,
+    ChunkStreamId, InvalidChunkStreamId, Message, MessageStreamId, MessageType, RtmpTime, StreamKey,
 };
 pub use unwrap::MsUnwrapper;

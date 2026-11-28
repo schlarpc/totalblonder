@@ -197,6 +197,26 @@ fn rejection_by_allow_list_and_closure() {
     let (ev, out, s) = run_keep_output(list, &bytes);
     assert!(ev.is_empty());
     assert!(matches!(s.close_reason(), Some(CloseReason::Rejected(_))));
+    // Neither the key that was presented ("key") nor the real one can be read from the
+    // reason, nor from anything else the session formats.
+    assert_eq!(
+        s.close_reason(),
+        Some(&CloseReason::Rejected(
+            "stream key of 3 bytes in application \"live\"".into()
+        ))
+    );
+    let mut near = Publisher::new();
+    near.start("live", "secreT-near-miss?token=hunter2");
+    let list = AllowList::new().allow("live", "secret-near-miss");
+    let (_, _, s) = run_keep_output(list, &near.bytes);
+    let shown = format!("{:?} {s:?}", s.close_reason());
+    assert!(
+        shown.contains("Rejected(\"stream key of 16 bytes"),
+        "{shown}"
+    );
+    for secret in ["secreT", "near-miss", "hunter2"] {
+        assert!(!shown.contains(secret), "{shown}");
+    }
     let cmds = commands(&server_messages(&out));
     let last = cmds.last().unwrap();
     assert_eq!(last.name, "onStatus");
@@ -228,12 +248,21 @@ fn rejection_by_allow_list_and_closure() {
     p.start("live", "key?token=abc");
     let policy = |r: &Request<'_>| {
         if let Request::Publish { key, query, .. } = r {
-            seen.push((key.to_string(), query.map(str::to_string)));
+            seen.push((key.expose().to_string(), query.map(str::to_string)));
         }
         true
     };
     let (_, _, s) = run_keep_output(policy, &p.bytes);
-    assert_eq!(s.published(), Some(("live", "key")));
+    assert_eq!(
+        s.published().map(|(a, k)| (a, k.expose())),
+        Some(("live", "key"))
+    );
+    // A session that is publishing does not format its key either.
+    let mut p = Publisher::new();
+    p.start("live", "sesame-open");
+    let (_, _, s) = run_keep_output(AllowList::new().allow("live", "sesame-open"), &p.bytes);
+    assert!(s.published().is_some());
+    assert!(!format!("{s:?}").contains("sesame"));
     drop(s);
     assert_eq!(seen, [("key".to_string(), Some("token=abc".to_string()))]);
 }

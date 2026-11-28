@@ -1,4 +1,5 @@
-//! Identifiers and timestamps of the chunk layer (Adobe RTMP 1.0 §5.3), as newtypes.
+//! Identifiers and timestamps of the chunk layer (Adobe RTMP 1.0 §5.3), as newtypes, and the
+//! stream key, a secret that does not format.
 
 use std::fmt;
 
@@ -119,9 +120,73 @@ pub struct Message {
     pub payload: Vec<u8>,
 }
 
+/// A stream key: the secret a publisher presents as the name of the stream it publishes.
+///
+/// `Debug` and `Display` print only its length, so a key cannot reach a log line, an error
+/// text or a telemetry field by being formatted, whether it is the configured key or one a
+/// peer presented (a near miss of the real key tells a reader of the logs most of it).
+/// [`StreamKey::expose`] is the one way to its text. Two keys compare in time that depends on
+/// their lengths only.
+#[derive(Clone, Default)]
+pub struct StreamKey(String);
+
+impl StreamKey {
+    /// The key's text: for the reply to the publisher that presented it, and for nothing that
+    /// is logged.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for StreamKey {
+    fn from(s: String) -> Self {
+        Self(s)
+    }
+}
+
+impl From<&str> for StreamKey {
+    fn from(s: &str) -> Self {
+        Self(s.to_owned())
+    }
+}
+
+impl PartialEq for StreamKey {
+    fn eq(&self, other: &Self) -> bool {
+        let (a, b) = (self.0.as_bytes(), other.0.as_bytes());
+        // Every byte is looked at, so the time does not tell where two keys first differ.
+        a.len() == b.len() && a.iter().zip(b).fold(0, |d, (x, y)| d | (x ^ y)) == 0
+    }
+}
+
+impl Eq for StreamKey {}
+
+impl fmt::Display for StreamKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "stream key of {} bytes", self.0.len())
+    }
+}
+
+impl fmt::Debug for StreamKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "StreamKey(<{} bytes>)", self.0.len())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stream_key_does_not_format() {
+        let k = StreamKey::from("hunter2-secret");
+        for s in [format!("{k}"), format!("{k:?}"), format!("{:#?}", Some(&k))] {
+            assert!(!s.contains("hunter2") && s.contains("14 bytes"), "{s}");
+        }
+        assert_eq!(k.expose(), "hunter2-secret");
+        assert_eq!(k, StreamKey::from("hunter2-secret".to_owned()));
+        assert_ne!(k, StreamKey::from("hunter2-secreT"));
+        assert_ne!(k, StreamKey::from("hunter2"));
+    }
 
     #[test]
     fn ids_validate() {
