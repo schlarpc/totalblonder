@@ -174,6 +174,9 @@ struct Buffer {
     /// Planar: channel `c` at `c·cap ..`.
     data: Vec<f32>,
     state: Vec<u8>,
+    /// One bit per slot, set where `state` is not `EMPTY`: a range is cleared and its samples
+    /// counted a word (64 slots) at a time, touching `state` only where there is something.
+    occupied: Vec<u64>,
     /// Expected position of the next contiguous sample.
     next: Option<i64>,
     /// Smoothed drift, samples.
@@ -191,6 +194,7 @@ impl Buffer {
         Self {
             data: vec![0.0; channels * cap],
             state: vec![EMPTY; cap],
+            occupied: vec![0; cap.div_ceil(64)],
             next: None,
             drift: 0.0,
             drift_seen: false,
@@ -199,6 +203,64 @@ impl Buffer {
             counters: SourceCounters::default(),
         }
     }
+}
+
+impl Buffer {
+    /// Fill slot `k` (`v` is `VALID` or `START`); returns whether it held a sample.
+    fn fill(&mut self, k: usize, v: u8) -> bool {
+        let was = self.state[k] != EMPTY;
+        self.state[k] = v;
+        self.occupied[k / 64] |= 1 << (k % 64);
+        was
+    }
+
+    /// Empty the slots of positions `from..to` (at most the ring's length of them) and return
+    /// how many held a sample.
+    ///
+    /// The cost does not follow the range's length in samples: it is one word of `occupied`
+    /// per 64 slots (1875 words for the default 2.5 s; a block stamped far ahead and then one
+    /// stamped back clear 2.4 s of nothing at that price), plus 64 bytes of `state` for each
+    /// word that held a sample, and every such sample was written by an earlier block.
+    fn clear(&mut self, from: i64, to: i64) -> u64 {
+        let cap = self.state.len();
+        if to <= from || cap == 0 {
+            return 0;
+        }
+        let len = usize::try_from(to - from).unwrap_or(cap).min(cap);
+        let lo = from.rem_euclid(cap as i64) as usize;
+        let first = len.min(cap - lo);
+        self.clear_slots(lo, lo + first) + self.clear_slots(0, len - first)
+    }
+
+    /// [`Buffer::clear`] for the ring indices `lo..hi`.
+    fn clear_slots(&mut self, lo: usize, hi: usize) -> u64 {
+        let mut n = 0;
+        let mut base = lo - lo % 64;
+        while base < hi {
+            let a = lo.max(base) - base;
+            let b = hi.min(base + 64) - base;
+            let mask = (u64::MAX >> (64 - (b - a))) << a;
+            let w = &mut self.occupied[base / 64];
+            if *w & mask != 0 {
+                n += u64::from((*w & mask).count_ones());
+                *w &= !mask;
+                self.state[base + a..base + b].fill(EMPTY);
+            }
+            base += 64;
+        }
+        n
+    }
+}
+
+/// Where a block falls against the buffer of a source ([`SampleClock::placement`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placement {
+    /// Every sample of it is before the output position: all of it would be dropped as late.
+    Late,
+    /// Some of it may land in the buffer.
+    Inside,
+    /// Every sample of it is beyond the buffer: all of it would be dropped as early.
+    Early,
 }
 
 /// One frame of output: 1536 samples per channel, A/52 channel order.
@@ -399,8 +461,51 @@ impl SampleClock {
         }
     }
 
+    /// Where a block of at most `n` samples stamped within `slack` samples of `at` would fall:
+    /// whether [`SampleClock::push`] could keep any of it. The answer is the same for both
+    /// sources and costs nothing, so a caller asks before it spends work on the block's
+    /// samples. It is conservative: a block is [`Placement::Late`] or [`Placement::Early`] only
+    /// if no sample of it could be kept wherever the tolerance places it; push such a block and
+    /// every sample is counted late or early.
+    pub fn placement(&self, at: Ticks27, n: usize, slack: usize) -> Placement {
+        let stamp = i128::from(sample_at(self.cfg.p0, at));
+        // A contiguous block is placed up to the tolerance away from its stamp.
+        let off = (self.cfg.tolerance + slack) as i128;
+        let read = i128::from(self.read);
+        // Strictly before: a block ending at the output position still marks the sample there
+        // as the start of a segment.
+        if stamp + off + (n as i128) < read {
+            Placement::Late
+        } else if stamp - off >= read + self.cfg.capacity as i128 {
+            Placement::Early
+        } else {
+            Placement::Inside
+        }
+    }
+
+    /// A block of about `n` samples of `s` was not pushed because [`SampleClock::placement`]
+    /// put it outside the buffer: count its samples as received and as late or early, and end
+    /// the source's continuity as [`SampleClock::end`] does (what comes next was not preceded
+    /// by this block's samples, so it starts a new segment at its own stamp). Nothing buffered
+    /// is touched: a block that is not played replaces nothing.
+    pub fn refuse(&mut self, s: Source, n: usize, why: Placement) {
+        let Some(i) = slot(s) else { return };
+        let c = &mut self.bufs[i].counters;
+        match why {
+            Placement::Late => c.late += n as u64,
+            Placement::Early => c.early += n as u64,
+            Placement::Inside => return,
+        }
+        c.received += n as u64;
+        self.end(s);
+    }
+
     /// Give a block of `s`'s samples (one plane per output channel, A/52 order, 48 kHz) whose
     /// first sample is due at `at`.
+    ///
+    /// The cost is bounded by the block: one pass over its samples, and for a stamp that goes
+    /// back, the emptying of what was buffered after it, a word per 64 slots of the buffer
+    /// (`Buffer::clear`).
     pub fn push(&mut self, s: Source, at: Ticks27, planes: &[&[f32]]) -> Result<(), PushError> {
         let i = slot(s).ok_or(PushError::Slate)?;
         if planes.len() != self.channels {
@@ -440,13 +545,7 @@ impl SampleClock {
                 if stamp < e {
                     let from = stamp.saturating_add(n as i64).max(read);
                     let to = e.min(read + cap as i64);
-                    for p in from..to {
-                        let k = p.rem_euclid(cap as i64) as usize;
-                        if b.state[k] != EMPTY {
-                            b.state[k] = EMPTY;
-                            b.counters.replaced += 1;
-                        }
-                    }
+                    b.counters.replaced += b.clear(from, to);
                 }
                 b.drift_seen = false;
                 (stamp, true)
@@ -465,10 +564,9 @@ impl SampleClock {
                 break;
             }
             let at = p.rem_euclid(cap as i64) as usize;
-            if b.state[at] != EMPTY {
+            if b.fill(at, if first { START } else { VALID }) {
                 b.counters.replaced += 1;
             }
-            b.state[at] = if first { START } else { VALID };
             first = false;
             for (c, plane) in planes.iter().enumerate() {
                 let v = plane[k];
@@ -591,9 +689,7 @@ impl SampleClock {
         for b in &mut self.bufs {
             let last = (read + FRAME as i64 - 1).rem_euclid(cap as i64) as usize;
             b.was_valid = b.state[last] != EMPTY;
-            for k in 0..FRAME {
-                b.state[(read + k as i64).rem_euclid(cap as i64) as usize] = EMPTY;
-            }
+            b.clear(read, read + FRAME as i64);
         }
         self.counters.clipped += clipped;
         self.counters.frames += 1;
@@ -876,6 +972,180 @@ mod tests {
         assert_eq!(out[6000], -0.5);
         assert!(out[7000..].iter().all(|&v| v == 0.0));
         assert_eq!(c.source_counters(Source::Live).replaced, 5000);
+    }
+
+    /// The slots as the clock before the occupancy words emptied them: one at a time.
+    fn clear_naive(state: &mut [u8], from: i64, to: i64) -> u64 {
+        let cap = state.len() as i64;
+        let mut n = 0;
+        for p in from..to {
+            let k = p.rem_euclid(cap) as usize;
+            if state[k] != EMPTY {
+                state[k] = EMPTY;
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Emptying a range by words is emptying it slot by slot: the same slots, the same count,
+    /// for ranges at every alignment and across the ring's end (a ring that is not a multiple
+    /// of 64 long).
+    #[test]
+    fn clear_by_words_is_clear_by_slots() {
+        let cap = 3_557;
+        let mut r = crate::signal::Rng(11);
+        let mut b = Buffer::new(1, cap);
+        for round in 0..2_000 {
+            for _ in 0..r.below(40) {
+                let k = r.below(cap as u64) as usize;
+                let n = 1 + r.below(if round % 3 == 0 { 300 } else { 3 }) as usize;
+                for k in k..(k + n).min(cap) {
+                    b.fill(k, if r.below(9) == 0 { START } else { VALID });
+                }
+            }
+            let from = r.below(1 << 40) as i64 - (1 << 39);
+            let len = match r.below(4) {
+                0 => r.below(70),
+                1 => cap as u64 - r.below(70),
+                _ => r.below(cap as u64 + 1),
+            } as i64;
+            let mut want = b.state.clone();
+            let n = clear_naive(&mut want, from, from + len);
+            assert_eq!(b.clear(from, from + len), n, "round {round}");
+            assert_eq!(b.state, want, "round {round}");
+            for (k, &s) in b.state.iter().enumerate() {
+                assert_eq!(b.occupied[k / 64] >> (k % 64) & 1 == 1, s != EMPTY);
+            }
+        }
+        assert_eq!(b.clear(5, 5), 0);
+        assert_eq!(b.clear(9, 2), 0);
+    }
+
+    /// Hostile stamps (far ahead, then back; over and over) against the slot-by-slot clock:
+    /// the occupancy words agree with the slots after every block and every frame, and the
+    /// count of replaced samples is what the walk over the slots counted.
+    #[test]
+    fn backward_stamps_clear_what_the_walk_cleared() {
+        let mut c = clock();
+        c.switch(Source::Live, Ticks27(0));
+        let mut r = crate::signal::Rng(5);
+        let mut f = AudioFrame::new(OutputLayout::Stereo);
+        let cap = c.cfg.capacity as i64;
+        for round in 0..3_000 {
+            let n = 1 + r.below(if round % 7 == 0 { 16_384 } else { 600 }) as usize;
+            let stamp = c.read + r.below(130_000) as i64 - 4_000;
+            let x = block(0.25, n);
+            // What the walk would do to the slots for this block.
+            let b = &c.bufs[0];
+            let mut want = b.state.clone();
+            let mut replaced = b.counters.replaced;
+            let tol = c.cfg.tolerance as i64;
+            let start = match b.next {
+                Some(e) if (stamp - e).abs() <= tol => e,
+                Some(e) => {
+                    if stamp < e {
+                        let from = (stamp + n as i64).max(c.read);
+                        replaced += clear_naive(&mut want, from, e.min(c.read + cap));
+                    }
+                    stamp
+                }
+                None => stamp,
+            };
+            let mut first = b.next != Some(start);
+            for k in 0..n as i64 {
+                let p = start + k;
+                if p >= c.read && p < c.read + cap {
+                    let at = p.rem_euclid(cap) as usize;
+                    replaced += u64::from(want[at] != EMPTY);
+                    want[at] = if first { START } else { VALID };
+                    first = false;
+                }
+            }
+            let after = start + n as i64;
+            if after >= c.read && after < c.read + cap {
+                let k = after.rem_euclid(cap) as usize;
+                if want[k] != EMPTY {
+                    want[k] = START;
+                }
+            }
+            let at = t(&c, stamp);
+            c.push(Source::Live, at, &[&x, &x]).unwrap();
+            let b = &c.bufs[0];
+            assert_eq!(b.state, want, "round {round}");
+            assert_eq!(b.counters.replaced, replaced, "round {round}");
+            if round % 5 == 0 {
+                c.next_frame(&mut f);
+            }
+            let b = &c.bufs[0];
+            for (k, &s) in b.state.iter().enumerate() {
+                assert_eq!(b.occupied[k / 64] >> (k % 64) & 1 == 1, s != EMPTY);
+            }
+        }
+        let k = c.source_counters(Source::Live);
+        assert!(k.discontinuities > 1_000 && k.replaced > 100_000, "{k:?}");
+    }
+
+    /// A block stamped far ahead and then one stamped back, the audit's pair: the backward
+    /// stamp empties 2.4 s of buffer in which one block lies. The words say where it is, so
+    /// the slots written are the block's, not the ring's.
+    #[test]
+    fn far_then_back_touches_only_what_is_there() {
+        let mut c = clock();
+        let x = block(0.25, 256);
+        c.push(Source::Live, t(&c, 115_200), &[&x, &x]).unwrap();
+        // Poison the slots the walk would have visited and the words must skip: none of them
+        // is occupied, so none may be written.
+        for k in 257..115_200 {
+            c.bufs[0].state[k] = 0xEE;
+        }
+        c.push(Source::Live, t(&c, 0), &[&x, &x]).unwrap();
+        let b = &c.bufs[0];
+        assert_eq!(b.counters.replaced, 256);
+        assert!(b.state[257..115_200].iter().all(|&s| s == 0xEE));
+        assert!(b.state[115_200..115_456].iter().all(|&s| s == EMPTY));
+        assert_eq!(b.occupied.iter().map(|w| w.count_ones()).sum::<u32>(), 256);
+    }
+
+    /// `placement` says late or early only when `push` would keep nothing, and the refused
+    /// block is counted as the pushed one would be.
+    #[test]
+    fn placement_agrees_with_push() {
+        let mut r = crate::signal::Rng(3);
+        for round in 0..4_000 {
+            let mut c = clock();
+            let mut f = AudioFrame::new(OutputLayout::Stereo);
+            for _ in 0..r.below(4) {
+                c.next_frame(&mut f);
+            }
+            // Something to be contiguous with, near the play head or near the buffer's end.
+            let x = block(0.25, 1 + r.below(2_000) as usize);
+            let near = c.read + [-3_000, 0, 117_000, 121_000][round % 4] + r.below(2_000) as i64;
+            c.push(Source::Live, t(&c, near), &[&x, &x]).unwrap();
+            let before = c.source_counters(Source::Live);
+            let n = 1 + r.below(2_500) as usize;
+            let stamp = near + x.len() as i64 + r.below(4_000) as i64 - 2_000;
+            let y = block(0.5, n);
+            let place = c.placement(t(&c, stamp), n, 0);
+            let mut d = c.clone();
+            c.push(Source::Live, t(&c, stamp), &[&y, &y]).unwrap();
+            let k = c.source_counters(Source::Live);
+            let (late, early) = (k.late - before.late, k.early - before.early);
+            match place {
+                Placement::Late => assert_eq!(late, n as u64, "round {round}"),
+                Placement::Early => assert_eq!(early, n as u64, "round {round}"),
+                Placement::Inside => {}
+            }
+            if place != Placement::Inside {
+                d.refuse(Source::Live, n, place);
+                let kd = d.source_counters(Source::Live);
+                assert_eq!(
+                    (kd.late, kd.early, kd.received),
+                    (k.late, k.early, k.received)
+                );
+                assert_eq!(d.depth(Source::Live), None);
+            }
+        }
     }
 
     /// A source change crossfades over 20 ms with gains summing to one.
