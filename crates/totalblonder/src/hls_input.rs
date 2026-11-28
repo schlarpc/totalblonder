@@ -6,7 +6,9 @@
 //! has a fetch thread with its own [`tb_hls::planner::Planner`] and demuxer: fragmented MP4
 //! when the playlist has an `EXT-X-MAP` ([`tb_hls::fmp4`]), MPEG-TS otherwise (`tb-tsin`).
 //! Stream `k` of playlist `r` is index `r · 0x2000 + k` (`k` the track_ID or the PID), so
-//! indices never collide or change meaning in a session. A rendition's `LANGUAGE` labels its
+//! indices never collide or change meaning in a session ([`index`]): a session has at most
+//! eight playlists (renditions after the seventh are left out) and a stream numbered 0x2000
+//! or more is not carried. A rendition's `LANGUAGE` labels its
 //! audio streams that carry none of their own, so the program's tracks take them by language
 //! (`crate::audio_routes`).
 //!
@@ -41,7 +43,7 @@ use std::time::{Duration, Instant};
 
 use tb_hls::fmp4;
 use tb_hls::planner::{Fetch, Planner};
-use tb_hls::playlist::{Playlist, RenditionKind, parse};
+use tb_hls::playlist::{Multivariant, Playlist, RenditionKind, parse};
 use tb_hls::units::Msn;
 use tb_media::{
     AudioHint, EndReason, InputEvent, Packet, Rational, StreamIndex, StreamInfo, VideoHint,
@@ -52,11 +54,10 @@ use crate::ingest::{EventSink, InputStats};
 use crate::time::Clock;
 
 mod http;
+mod index;
 
 use http::{Http, Limits};
-
-/// Streams of playlist `r` start at this index times `r`.
-const STRIDE: u16 = 0x2000;
+use index::{Local, PLAYLISTS, Slot};
 
 /// A media playlist to fetch, and the language its audio is in.
 type MediaList = (Url, Option<[u8; 3]>);
@@ -64,7 +65,7 @@ type MediaList = (Url, Option<[u8; 3]>);
 /// What a fetch thread tells the merger.
 enum FromFetch {
     /// Playlist `.0`'s streams (again, when they change).
-    Streams(usize, Vec<StreamInfo>),
+    Streams(Slot, Vec<StreamInfo>),
     /// A packet, its time in seconds, and (scheduled) its air time, seconds since the Unix
     /// epoch.
     Packet(Packet, f64, Option<f64>),
@@ -114,34 +115,58 @@ fn playlists(
     match parse(&text, url).map_err(|e| format!("{url}: {e}"))? {
         Playlist::Media(_) => Ok(vec![(url.clone(), None)]),
         Playlist::Multivariant(m) => {
-            let v = m
-                .variants
-                .iter()
-                .filter(|v| max_bandwidth.is_none_or(|b| v.bandwidth <= b))
-                .max_by_key(|v| v.bandwidth)
-                .or_else(|| m.variants.iter().min_by_key(|v| v.bandwidth))
-                .ok_or_else(|| format!("{url}: no variants"))?;
-            let mut out = vec![(v.uri.clone(), None)];
-            if let Some(g) = &v.audio {
-                for r in &m.renditions {
-                    if r.kind == RenditionKind::Audio
-                        && &r.group == g
-                        && let Some(u) = &r.uri
-                    {
-                        out.push((u.clone(), r.language.as_deref().and_then(language)));
-                    }
-                }
-            }
+            let c = chosen(&m, max_bandwidth).ok_or_else(|| format!("{url}: no variants"))?;
             tracing::info!(
                 %url,
-                variant = %v.uri,
-                bandwidth = v.bandwidth,
-                audio_renditions = out.len() - 1,
+                variant = %c.lists.first().map_or("", |l| l.0.as_str()),
+                bandwidth = c.bandwidth,
+                audio_renditions = c.lists.len().saturating_sub(1),
                 "HLS input: variant chosen"
             );
-            Ok(out)
+            if c.left_out > 0 {
+                tracing::warn!(
+                    %url,
+                    left_out = c.left_out,
+                    "HLS input: more audio renditions than a session carries"
+                );
+            }
+            Ok(c.lists)
         }
     }
+}
+
+/// What a session plays of a multivariant playlist.
+struct Chosen {
+    /// The variant's playlist, then its audio renditions': at most [`PLAYLISTS`].
+    lists: Vec<MediaList>,
+    /// The variant's `BANDWIDTH`.
+    bandwidth: u64,
+    /// Audio renditions of the group beyond those taken.
+    left_out: usize,
+}
+
+/// The variant with the highest bandwidth within `max_bandwidth` (the lowest of all when
+/// none is within it) and the first audio renditions of its group that have a playlist of
+/// their own, as many as there are slots for.
+fn chosen(m: &Multivariant, max_bandwidth: Option<u64>) -> Option<Chosen> {
+    let v = m
+        .variants
+        .iter()
+        .filter(|v| max_bandwidth.is_none_or(|b| v.bandwidth <= b))
+        .max_by_key(|v| v.bandwidth)
+        .or_else(|| m.variants.iter().min_by_key(|v| v.bandwidth))?;
+    let mut renditions = m.renditions.iter().filter_map(|r| {
+        (r.kind == RenditionKind::Audio && v.audio.as_ref() == Some(&r.group))
+            .then_some(r.uri.as_ref()?)
+            .map(|u| (u.clone(), r.language.as_deref().and_then(language)))
+    });
+    let mut lists = vec![(v.uri.clone(), None)];
+    lists.extend(renditions.by_ref().take(PLAYLISTS - 1));
+    Some(Chosen {
+        lists,
+        bandwidth: v.bandwidth,
+        left_out: renditions.count(),
+    })
 }
 
 /// The wall clock, seconds since the Unix epoch.
@@ -165,7 +190,7 @@ fn nap(d: Duration, stop: &AtomicBool) -> bool {
 
 /// One playlist's fetch loop.
 fn fetch_playlist(
-    r: usize,
+    slot: Slot,
     url: Url,
     lang: Option<[u8; 3]>,
     c: Http,
@@ -173,7 +198,6 @@ fn fetch_playlist(
     stop: Arc<AtomicBool>,
     st: InputStats,
 ) {
-    let base = STRIDE * r as u16;
     let mut planner = Planner::new(url.clone());
     let mut mp4 = fmp4::Demuxer::new();
     let mut ts: Option<tb_tsin::Demuxer> = None;
@@ -185,12 +209,14 @@ fn fetch_playlist(
     // segment fetched.
     let mut anchor: Option<f64> = None;
     let mut prev_msn: Option<Msn> = None;
-    let label = |mut s: StreamInfo| {
-        s.index = StreamIndex(base + s.index.0);
+    // A stream of this playlist, numbered `k` in it, as a stream of the session; `None` for
+    // a number the session has no index for.
+    let label = |k: u32, mut s: StreamInfo| {
+        s.index = slot.stream(Local::new(k)?);
         if s.codec.kind() == tb_media::MediaKind::Audio && s.language.is_none() {
             s.language = lang;
         }
-        s
+        Some(s)
     };
     let fail = |why: String| {
         let _ = tx.send(FromFetch::Stop(why));
@@ -228,7 +254,7 @@ fn fetch_playlist(
                         let before = planner
                             .current()
                             .map(|q| (q.next_msn(), q.open_parts.len()));
-                        if r == 0 && !p.dateranges.is_empty() {
+                        if !slot.is_rendition() && !p.dateranges.is_empty() {
                             let _ = tx.send(FromFetch::Guide(p.dateranges.clone()));
                         }
                         planner.playlist(p);
@@ -267,25 +293,34 @@ fn fetch_playlist(
                                         );
                                         return None;
                                     };
-                                    Some(label(StreamInfo {
-                                        index: StreamIndex(t.id as u16),
-                                        codec,
-                                        time_base: Rational::new(1, t.timescale).ok()?,
-                                        extradata: t.extradata.clone(),
-                                        video: VideoHint {
-                                            width: t.size.map(|s| s.0),
-                                            height: t.size.map(|s| s.1),
-                                            frame_rate: None,
+                                    if Local::new(t.id).is_none() {
+                                        tracing::warn!(
+                                            track = t.id,
+                                            "HLS input: track not carried: its ID is too large"
+                                        );
+                                    }
+                                    label(
+                                        t.id,
+                                        StreamInfo {
+                                            index: StreamIndex(0),
+                                            codec,
+                                            time_base: Rational::new(1, t.timescale).ok()?,
+                                            extradata: t.extradata.clone(),
+                                            video: VideoHint {
+                                                width: t.size.map(|s| s.0),
+                                                height: t.size.map(|s| s.1),
+                                                frame_rate: None,
+                                            },
+                                            audio: AudioHint {
+                                                sample_rate: t.audio.map(|a| a.1),
+                                                channels: t.audio.map(|a| a.0),
+                                            },
+                                            language: t.language,
                                         },
-                                        audio: AudioHint {
-                                            sample_rate: t.audio.map(|a| a.1),
-                                            channels: t.audio.map(|a| a.0),
-                                        },
-                                        language: t.language,
-                                    }))
+                                    )
                                 })
                                 .collect();
-                            let _ = tx.send(FromFetch::Streams(r, streams));
+                            let _ = tx.send(FromFetch::Streams(slot, streams));
                             planner.fetched(&f, b.len() as u64);
                         }
                         Err(e) => return fail(format!("{u}: {e}")),
@@ -313,7 +348,7 @@ fn fetch_playlist(
                 {
                     return fail(format!("{url}: discontinuity at segment {}", m.msn));
                 }
-                let limits = Limits::media(target, r > 0);
+                let limits = Limits::media(target, slot.is_rendition());
                 let bytes = match c.get(&m.url, m.range, limits, &stopped) {
                     Ok(b) => b,
                     Err(e) => {
@@ -340,12 +375,13 @@ fn fetch_playlist(
                     let scale: HashMap<u32, u32> =
                         mp4.tracks().map(|t| (t.id, t.timescale)).collect();
                     for s in samples {
-                        let Some(&ts) = scale.get(&s.track) else {
+                        let (Some(&ts), Some(k)) = (scale.get(&s.track), Local::new(s.track))
+                        else {
                             continue;
                         };
                         out.push((
                             Packet {
-                                stream: StreamIndex(base + s.track as u16),
+                                stream: slot.stream(k),
                                 pts: Some(s.pts),
                                 dts: Some(s.dts),
                                 duration: None,
@@ -364,11 +400,17 @@ fn fetch_playlist(
                     for e in d.take_events() {
                         match e.event {
                             InputEvent::Streams(list) => {
-                                let streams = list.into_iter().map(label).collect();
-                                let _ = tx.send(FromFetch::Streams(r, streams));
+                                let streams = list
+                                    .into_iter()
+                                    .filter_map(|s| label(u32::from(s.index.0), s))
+                                    .collect();
+                                let _ = tx.send(FromFetch::Streams(slot, streams));
                             }
                             InputEvent::Packet(mut p) => {
-                                p.stream = StreamIndex(base + p.stream.0);
+                                let Some(k) = Local::new(u32::from(p.stream.0)) else {
+                                    continue;
+                                };
+                                p.stream = slot.stream(k);
                                 let t = p.dts.or(p.pts).unwrap_or(0) as f64 / 90_000.0;
                                 out.push((p, t, 90_000));
                             }
@@ -560,12 +602,13 @@ fn session(
 ) -> bool {
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx): (Sender<FromFetch>, Receiver<FromFetch>) = channel();
-    let n = lists.len();
-    for (r, (u, lang)) in lists.into_iter().enumerate() {
+    // A playlist for each slot, as far as the slots go: no more threads than slots.
+    let n = lists.len().min(PLAYLISTS);
+    for (slot, (u, lang)) in Slot::all().zip(lists) {
         let (c, tx, halt, st) = (c.clone(), tx.clone(), stop.clone(), st.clone());
         let spawned = std::thread::Builder::new()
-            .name(format!("hls-{r}"))
-            .spawn(move || fetch_playlist(r, u, lang, c, tx, halt, st));
+            .name(format!("hls-{}", slot.index()))
+            .spawn(move || fetch_playlist(slot, u, lang, c, tx, halt, st));
         if let Err(e) = spawned {
             tracing::error!("HLS input: {e}");
             stop.store(true, Ordering::Relaxed);
@@ -593,9 +636,11 @@ fn session(
             break None;
         }
         match rx.recv_timeout(Duration::from_millis(20)) {
-            Ok(FromFetch::Streams(r, s)) => {
-                if streams[r].as_ref() != Some(&s) {
-                    streams[r] = Some(s);
+            Ok(FromFetch::Streams(slot, s)) => {
+                if let Some(mine) = streams.get_mut(slot.index())
+                    && mine.as_ref() != Some(&s)
+                {
+                    *mine = Some(s);
                     if announced {
                         announce(&streams, sink);
                     }
@@ -849,6 +894,33 @@ mod tests {
         assert_eq!(f["s"].len(), 2);
         assert_eq!(f["s"][0].event.length, EventLength::MAX);
         assert!(f["s"][0].event.end() < u64::from(f["s"][1].event.start.0));
+    }
+
+    /// A multivariant playlist with hundreds of audio renditions (a thread each, and
+    /// `0x2000 * r as u16` wrapping at the ninth): a session takes the variant and seven.
+    #[test]
+    fn renditions_are_capped_at_selection() {
+        let mut text = String::from("#EXTM3U\n");
+        for i in 0..300 {
+            text += &format!(
+                "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",LANGUAGE=\"en\",NAME=\"a{i}\",URI=\"a{i}.m3u8\"\n"
+            );
+        }
+        text += "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"other\",NAME=\"o\",URI=\"o.m3u8\"\n";
+        text += "#EXT-X-STREAM-INF:BANDWIDTH=2500000,AUDIO=\"aud\"\nv.m3u8\n";
+        let base = Url::parse("https://example.com/live/master.m3u8").unwrap();
+        let Playlist::Multivariant(m) = parse(&text, &base).unwrap() else {
+            panic!()
+        };
+        let c = chosen(&m, None).unwrap();
+        assert_eq!(c.lists.len(), PLAYLISTS);
+        assert_eq!(c.left_out, 293);
+        assert_eq!(c.lists[0].0.path(), "/live/v.m3u8");
+        assert_eq!(c.lists[7].0.path(), "/live/a6.m3u8");
+        assert_eq!(c.lists[7].1, Some(*b"eng"));
+        // and a session gives a slot to no more playlists than there are slots
+        let more: Vec<MediaList> = (0..20).map(|_| (base.clone(), None)).collect();
+        assert_eq!(Slot::all().zip(more).count(), PLAYLISTS);
     }
 
     #[test]
