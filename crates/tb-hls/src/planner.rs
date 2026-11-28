@@ -19,8 +19,18 @@
 //!   time across reloads. Past the last segment the playlist is read again after
 //!   [`VOD_RELOAD`] instead of ending. Needs [`Planner::set_now`].
 //!
+//! - **Failures.** After a request fails the playlist is read again before anything else.
+//!   The same part or segment is tried [`MAX_TRIES`] times, then passed over for the next
+//!   segment. An init segment that fails as often, or a playlist that fails
+//!   [`MAX_PLAYLIST_TRIES`] times in a row, cannot be passed over: [`Failure::GiveUp`].
+//!
 //! The caller fetches what [`Planner::next_fetch`] says and reports back with [`Planner::fetched`]
 //! (or [`Planner::failed`]); playlists it receives go to [`Planner::playlist`].
+//!
+//! The caller is a loop, and the planner tells it when the loop may go straight on: only
+//! [`Planner::fetched`] and [`Planner::playlist`] make an [`Advanced`], and only when the
+//! position or the playlist moved. A caller that rests after every turn without one (and
+//! longer after each failure in a row, [`Backoff`]) cannot spin, whatever the origin sends.
 
 use std::time::Duration;
 
@@ -34,6 +44,65 @@ pub const LOOKAHEAD: f64 = 8.0;
 
 /// How often a scheduled (VOD) playlist is read again.
 pub const VOD_RELOAD: f64 = 60.0;
+
+/// How often the same part, segment or init segment is requested before it is given up.
+pub const MAX_TRIES: u32 = 3;
+
+/// How many failures of the playlist in a row end the session.
+pub const MAX_PLAYLIST_TRIES: u32 = 8;
+
+/// Proof that the planner moved on: a request was answered and the position is past it, or a
+/// playlist arrived that lists something the last one did not. Only the planner makes one.
+#[derive(Debug)]
+pub struct Advanced(());
+
+/// What to do about a failed request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum Failure {
+    /// It will be asked for again, after the playlist was read again.
+    Retry,
+    /// It failed [`MAX_TRIES`] times: the planner goes on with the next segment.
+    Skipped,
+    /// It failed too often and there is no going on without it.
+    GiveUp,
+}
+
+/// The rests between failures in a row: [`Backoff::FIRST`], then twice as long each time, up
+/// to [`Backoff::MAX`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Backoff {
+    failures: u32,
+}
+
+impl Backoff {
+    /// The rest after the first failure.
+    pub const FIRST: Duration = Duration::from_millis(250);
+
+    /// The longest rest.
+    pub const MAX: Duration = Duration::from_secs(8);
+
+    /// Another failure: how long to rest before the next request.
+    pub fn rest(&mut self) -> Duration {
+        let rest = Self::FIRST
+            .saturating_mul(1u32.checked_shl(self.failures).unwrap_or(u32::MAX))
+            .min(Self::MAX);
+        self.failures = self.failures.saturating_add(1);
+        rest
+    }
+
+    /// Something worked: the next failure is a first one again.
+    pub fn reset(&mut self) {
+        self.failures = 0;
+    }
+}
+
+/// What a failure count is of.
+#[derive(Debug, Clone, PartialEq)]
+enum Item {
+    Map(Url),
+    Media(Msn, Option<usize>),
+}
 
 /// A request to make.
 #[derive(Debug, Clone, PartialEq)]
@@ -93,6 +162,12 @@ pub struct Planner {
     range_end: Option<(Url, u64)>,
     /// The last request was a reload that came back without what it waited for.
     stalled: bool,
+    /// A request failed: the playlist is read again before anything else is asked for.
+    reload_first: bool,
+    /// The part, segment or init segment that last failed, and how often in a row.
+    item_fails: Option<(Item, u32)>,
+    /// Failures of the playlist in a row.
+    playlist_fails: u32,
     /// The wall clock, seconds since the Unix epoch (scheduled playlists).
     now: Option<f64>,
     /// When the playlist was last read.
@@ -141,6 +216,9 @@ impl Planner {
             map_have: None,
             range_end: None,
             stalled: false,
+            reload_first: false,
+            item_fails: None,
+            playlist_fails: 0,
             now: None,
             loaded_at: None,
         }
@@ -157,8 +235,12 @@ impl Planner {
         self.pl.as_ref().is_some_and(|p| p.ended && p.dated()) && self.now.is_some()
     }
 
-    /// A new copy of the playlist arrived.
-    pub fn playlist(&mut self, pl: MediaPlaylist) {
+    /// A new copy of the playlist arrived. [`Advanced`] when it is the first, or when it
+    /// lists a segment or a part the last one did not, or has ended.
+    pub fn playlist(&mut self, pl: MediaPlaylist) -> Option<Advanced> {
+        let edge =
+            |p: &MediaPlaylist| (p.media_sequence, p.next_msn(), p.open_parts.len(), p.ended);
+        let moved = self.pl.as_ref().map(edge) != Some(edge(&pl));
         // Scheduled: keep the position by air time (a regenerated playlist may number its
         // segments differently).
         let air = self.at.and_then(|a| self.pl.as_ref()?.segment(a.msn)?.pdt);
@@ -173,8 +255,12 @@ impl Planner {
                 });
         }
         self.pl = Some(pl);
-        self.stalled = false;
+        // a held request that came back with nothing new is not repeated at once
+        self.stalled = !moved;
+        self.reload_first = false;
+        self.playlist_fails = 0;
         self.loaded_at = self.now;
+        moved.then_some(Advanced(()))
     }
 
     /// The next step of a scheduled playlist.
@@ -183,7 +269,7 @@ impl Planner {
             url: self.url.clone(),
             wait: Seconds::clamped(wait).to_duration(),
         };
-        if self.loaded_at.is_none_or(|t| now - t >= VOD_RELOAD) {
+        if self.reload_first || self.loaded_at.is_none_or(|t| now - t >= VOD_RELOAD) {
             return reload(0.0);
         }
         let Some(pl) = self.pl.as_ref() else {
@@ -304,6 +390,9 @@ impl Planner {
                 wait: Duration::ZERO,
             };
         };
+        if self.reload_first {
+            return self.reload(None, pl);
+        }
         if self.at.is_none() {
             self.at = Self::start(pl);
         }
@@ -412,8 +501,9 @@ impl Planner {
         }
     }
 
-    /// `f` (from [`Planner::next_fetch`]) arrived: `len` bytes.
-    pub fn fetched(&mut self, f: &Fetch, len: u64) {
+    /// `f` (from [`Planner::next_fetch`]) arrived: `len` bytes. [`Advanced`] for an init
+    /// segment or media: the position is past it.
+    pub fn fetched(&mut self, f: &Fetch, len: u64) -> Option<Advanced> {
         match f {
             Fetch::Map(u) => self.map_have = Some(u.clone()),
             Fetch::Media(m) => {
@@ -431,27 +521,60 @@ impl Planner {
                     },
                 });
             }
-            Fetch::Playlist { .. } | Fetch::Ended | Fetch::Wait(_) => {}
+            Fetch::Playlist { .. } | Fetch::Ended | Fetch::Wait(_) => return None,
         }
+        self.item_fails = None;
+        Some(Advanced(()))
     }
 
-    /// `f` failed (an HTTP error, a hinted part that never came): reload the playlist before
-    /// trying again; an init segment is fetched again.
-    pub fn failed(&mut self, f: &Fetch) {
-        if let Fetch::Map(_) = f {
-            self.map_have = None;
-        }
+    /// `f` failed (an HTTP error, a hinted part that never came, a playlist that does not
+    /// parse). The playlist is read again before anything else is asked for; the caller
+    /// rests first ([`Backoff`]). What becomes of `f` is the [`Failure`].
+    pub fn failed(&mut self, f: &Fetch) -> Failure {
         self.stalled = true;
+        self.reload_first = true;
         if let Some(pl) = self.pl.as_mut() {
             // forget the hint: it is what failed, or it is stale
             pl.preload_hint = None;
         }
-    }
-
-    /// A reload came back without the part it waited for (the server held it as long as it
-    /// would): the next reload waits a little first.
-    pub fn stalled(&mut self) {
-        self.stalled = true;
+        let item = match f {
+            Fetch::Playlist { .. } => {
+                self.playlist_fails = self.playlist_fails.saturating_add(1);
+                return if self.playlist_fails >= MAX_PLAYLIST_TRIES {
+                    Failure::GiveUp
+                } else {
+                    Failure::Retry
+                };
+            }
+            Fetch::Map(u) => Item::Map(u.clone()),
+            Fetch::Media(m) => Item::Media(m.msn, m.part),
+            Fetch::Wait(_) | Fetch::Ended => return Failure::Retry,
+        };
+        let tries = match &self.item_fails {
+            Some((last, n)) if *last == item => n.saturating_add(1),
+            _ => 1,
+        };
+        if tries < MAX_TRIES {
+            if let Item::Map(_) = item {
+                self.map_have = None;
+            }
+            self.item_fails = Some((item, tries));
+            return Failure::Retry;
+        }
+        self.item_fails = None;
+        match item {
+            Item::Map(_) => Failure::GiveUp,
+            Item::Media(msn, _) => {
+                // on with the next segment: the rest of this one's parts may depend on
+                // the part that is missing
+                self.at = Some(Position {
+                    msn: msn.next(),
+                    part: 0,
+                });
+                self.range_end = None;
+                Failure::Skipped
+            }
+        }
     }
 }
 
@@ -519,17 +642,17 @@ mod tests {
     fn low_latency_walk() {
         let mut p = Planner::new(base());
         assert_eq!(uri(&p.next_fetch()), "playlist?");
-        p.playlist(media(&ll(10, 2, true)));
+        let _ = p.playlist(media(&ll(10, 2, true)));
         let f = p.next_fetch();
         assert_eq!(uri(&f), "map:init.mp4");
-        p.fetched(&f, 100);
+        let _ = p.fetched(&f, 100);
         // Edge after p12.1; 1.5 s back is p11.3, back to independent p11.0.
         let mut got = Vec::new();
         for _ in 0..7 {
             let f = p.next_fetch();
             got.push(uri(&f));
             if matches!(f, Fetch::Media(_)) {
-                p.fetched(&f, 10);
+                let _ = p.fetched(&f, 10);
             } else {
                 break;
             }
@@ -549,7 +672,7 @@ mod tests {
         );
         // Nothing more listed and no hint for p12.3: a blocking reload for it.
         assert_eq!(uri(&p.next_fetch()), "playlist?_HLS_msn=12&_HLS_part=3");
-        p.playlist(media(&ll(10, 4, false)));
+        let _ = p.playlist(media(&ll(10, 4, false)));
         assert_eq!(uri(&p.next_fetch()), "p12.3.mp4");
     }
 
@@ -557,12 +680,12 @@ mod tests {
     #[test]
     fn fallen_behind_restarts_at_the_edge() {
         let mut p = Planner::new(base());
-        p.playlist(media(&ll(10, 2, false)));
+        let _ = p.playlist(media(&ll(10, 2, false)));
         let f = p.next_fetch();
-        p.fetched(&f, 1);
+        let _ = p.fetched(&f, 1);
         let f = p.next_fetch();
         assert_eq!(uri(&f), "p11.0.mp4");
-        p.playlist(media(&ll(20, 1, false)));
+        let _ = p.playlist(media(&ll(20, 1, false)));
         let f = p.next_fetch();
         assert_eq!(uri(&f), "p21.0.mp4", "{f:?}");
     }
@@ -572,13 +695,13 @@ mod tests {
     fn whole_segment_when_parts_are_gone() {
         let text = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-PART-INF:PART-TARGET=0.5\n#EXT-X-SERVER-CONTROL:PART-HOLD-BACK=10\n#EXT-X-MEDIA-SEQUENCE:5\n#EXTINF:2,\ns5.ts\n#EXTINF:2,\ns6.ts\n#EXT-X-PART:DURATION=0.5,URI=\"p7.0.ts\",INDEPENDENT=YES\n";
         let mut p = Planner::new(base());
-        p.playlist(media(text));
+        let _ = p.playlist(media(text));
         // Hold-back 10 s reaches back past everything: the first part listed is p7.0, the
         // only one; segments 5 and 6 have no parts listed and come whole once reached.
         let f = p.next_fetch();
         assert_eq!(uri(&f), "p7.0.mp4".replace("mp4", "ts"));
         let mut q = Planner::new(base());
-        q.playlist(media(text));
+        let _ = q.playlist(media(text));
         q.at = Some(Position {
             msn: msn(5),
             part: 0,
@@ -593,7 +716,7 @@ mod tests {
                 ..
             })
         ));
-        q.fetched(&f, 1);
+        let _ = q.fetched(&f, 1);
         assert_eq!(uri(&q.next_fetch()), "s6.ts");
     }
 
@@ -605,13 +728,15 @@ mod tests {
             s += &format!("#EXTINF:6,\n{m}.ts\n");
         }
         let mut p = Planner::new(base());
-        p.playlist(media(&s));
+        let _ = p.playlist(media(&s));
         let mut got = Vec::new();
         loop {
             let f = p.next_fetch();
             got.push(uri(&f));
             match f {
-                Fetch::Media(_) => p.fetched(&f, 1),
+                Fetch::Media(_) => {
+                    let _ = p.fetched(&f, 1);
+                }
                 _ => break,
             }
         }
@@ -620,7 +745,7 @@ mod tests {
             panic!()
         };
         assert_eq!(wait, Duration::from_secs(3));
-        p.playlist(media(&(s + "#EXT-X-ENDLIST\n")));
+        let _ = p.playlist(media(&(s + "#EXT-X-ENDLIST\n")));
         assert_eq!(uri(&p.next_fetch()), "ended");
     }
 
@@ -638,14 +763,14 @@ mod tests {
         let t0 = crate::playlist::parse_date("2026-11-28T03:00:00Z").unwrap();
         let mut p = Planner::new(base());
         p.set_now(t0 + 7.0);
-        p.playlist(vod(0));
+        let _ = p.playlist(vod(0));
         assert!(p.scheduled());
         let f = p.next_fetch();
         assert_eq!(uri(&f), "a1.ts", "airing now");
-        p.fetched(&f, 1);
+        let _ = p.fetched(&f, 1);
         let f = p.next_fetch();
         assert_eq!(uri(&f), "b0.ts", "within the lookahead");
-        p.fetched(&f, 1);
+        let _ = p.fetched(&f, 1);
         let Fetch::Playlist { wait, .. } = p.next_fetch() else {
             panic!("past the end: read again later")
         };
@@ -653,7 +778,7 @@ mod tests {
         // Before the first segment airs: wait until it is within the lookahead.
         let mut q = Planner::new(base());
         q.set_now(t0 - 20.0);
-        q.playlist(vod(0));
+        let _ = q.playlist(vod(0));
         assert_eq!(q.next_fetch(), Fetch::Wait(Duration::from_secs(1)));
         q.set_now(t0 - 7.0);
         assert_eq!(uri(&q.next_fetch()), "a0.ts");
@@ -661,13 +786,13 @@ mod tests {
         // position follows the air time.
         let mut r = Planner::new(base());
         r.set_now(t0 + 1.0);
-        r.playlist(vod(0));
+        let _ = r.playlist(vod(0));
         let f = r.next_fetch();
         assert_eq!(uri(&f), "a0.ts");
-        r.fetched(&f, 1);
+        let _ = r.fetched(&f, 1);
         r.set_now(t0 + 1.0 + VOD_RELOAD);
         assert!(matches!(r.next_fetch(), Fetch::Playlist { .. }));
-        r.playlist(vod(500));
+        let _ = r.playlist(vod(500));
         r.set_now(t0 + 3.0);
         let Fetch::Media(m) = r.next_fetch() else {
             panic!()
@@ -684,11 +809,11 @@ mod tests {
     fn hostile_hold_backs_and_targets() {
         let walk = |text: &str| {
             let mut p = Planner::new(base());
-            p.playlist(media(text));
+            let _ = p.playlist(media(text));
             let mut out = Vec::new();
             for _ in 0..4 {
                 let f = p.next_fetch();
-                p.fetched(&f, 100);
+                let _ = p.fetched(&f, 100);
                 out.push(f);
             }
             out
@@ -748,15 +873,168 @@ mod tests {
     fn byte_ranges_continue() {
         let text = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-PART-INF:PART-TARGET=1\n#EXT-X-SERVER-CONTROL:PART-HOLD-BACK=3\n#EXT-X-MEDIA-SEQUENCE:1\n#EXT-X-PART:DURATION=1,URI=\"s1.mp4\",BYTERANGE=\"100@0\",INDEPENDENT=YES\n#EXT-X-PART:DURATION=1,URI=\"s1.mp4\",BYTERANGE=\"50\"\n#EXTINF:2,\ns1.mp4\n#EXT-X-PART:DURATION=1,URI=\"s2.mp4\",BYTERANGE=\"70@0\",INDEPENDENT=YES\n";
         let mut p = Planner::new(base());
-        p.playlist(media(text));
+        let _ = p.playlist(media(text));
         let f = p.next_fetch();
         let Fetch::Media(m) = &f else { panic!() };
         assert_eq!(m.range, Some(ByteSpan::new(0, Some(100))));
-        p.fetched(&f, 100);
+        let _ = p.fetched(&f, 100);
         let Fetch::Media(m) = p.next_fetch() else {
             panic!()
         };
         assert_eq!(m.range, Some(ByteSpan::new(100, Some(50))));
+    }
+
+    /// The audit's loop: a media request that fails was asked for again at once, forever.
+    /// Now the playlist is read first, the request is made three times, and then the
+    /// planner is past it.
+    #[test]
+    fn a_failing_request_is_retried_a_few_times_then_passed_over() {
+        let text = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-SERVER-CONTROL:HOLD-BACK=100\n#EXTINF:4,\ns0.ts\n#EXTINF:4,\ns1.ts\n";
+        let mut p = Planner::new(base());
+        assert!(p.playlist(media(text)).is_some());
+        let first = p.next_fetch();
+        assert_eq!(uri(&first), "s0.ts");
+        let mut asked = 1;
+        let mut verdicts = Vec::new();
+        for _ in 0..1000 {
+            verdicts.push(p.failed(&first));
+            // nothing but the playlist until it has been read again
+            for _ in 0..3 {
+                let f = p.next_fetch();
+                let Fetch::Playlist { url, wait } = &f else {
+                    panic!("{f:?}")
+                };
+                assert_eq!(url.query(), None);
+                assert!(*wait >= Duration::from_millis(50));
+            }
+            assert!(p.playlist(media(text)).is_none(), "nothing new in it");
+            let f = p.next_fetch();
+            if f != first {
+                assert_eq!(uri(&f), "s1.ts");
+                break;
+            }
+            asked += 1;
+        }
+        assert_eq!(asked, MAX_TRIES);
+        assert_eq!(verdicts, [Failure::Retry, Failure::Retry, Failure::Skipped]);
+        // a success between failures starts the count again
+        let mut p = Planner::new(base());
+        let _ = p.playlist(media(text));
+        let s0 = p.next_fetch();
+        assert_eq!(p.failed(&s0), Failure::Retry);
+        assert_eq!(p.failed(&s0), Failure::Retry);
+        let _ = p.playlist(media(text));
+        assert!(p.fetched(&s0, 1).is_some());
+        let s1 = p.next_fetch();
+        assert_eq!(uri(&s1), "s1.ts");
+        assert_eq!(p.failed(&s1), Failure::Retry);
+        assert_eq!(p.failed(&s1), Failure::Retry);
+        assert_eq!(p.failed(&s1), Failure::Skipped);
+    }
+
+    /// A part that fails: the playlist first, and after three tries the next segment.
+    #[test]
+    fn a_failing_part_is_passed_over_with_its_segment() {
+        let mut p = Planner::new(base());
+        let _ = p.playlist(media(&ll(10, 2, true)));
+        let f = p.next_fetch();
+        let _ = p.fetched(&f, 100);
+        let part = p.next_fetch();
+        assert_eq!(uri(&part), "p11.0.mp4");
+        assert_eq!(p.failed(&part), Failure::Retry);
+        assert_eq!(
+            uri(&p.next_fetch()),
+            "playlist?",
+            "a plain reload, not a held one"
+        );
+        let _ = p.playlist(media(&ll(10, 2, true)));
+        assert_eq!(p.next_fetch(), part);
+        assert_eq!(p.failed(&part), Failure::Retry);
+        assert_eq!(p.failed(&part), Failure::Skipped);
+        let _ = p.playlist(media(&ll(10, 2, true)));
+        assert_eq!(uri(&p.next_fetch()), "p12.0.mp4");
+    }
+
+    /// A playlist or an init segment that keeps failing cannot be passed over.
+    #[test]
+    fn a_failing_playlist_or_init_gives_up() {
+        let mut p = Planner::new(base());
+        let reload = p.next_fetch();
+        assert!(matches!(reload, Fetch::Playlist { .. }));
+        for _ in 1..MAX_PLAYLIST_TRIES {
+            assert_eq!(p.failed(&reload), Failure::Retry);
+            assert_eq!(p.next_fetch(), reload);
+        }
+        assert_eq!(p.failed(&reload), Failure::GiveUp);
+        // one that arrives starts the count again
+        let _ = p.playlist(media(&ll(10, 2, true)));
+        assert_eq!(p.failed(&reload), Failure::Retry);
+        let _ = p.playlist(media(&ll(10, 2, true)));
+        let map = p.next_fetch();
+        assert_eq!(uri(&map), "map:init.mp4");
+        assert_eq!(p.failed(&map), Failure::Retry);
+        assert_eq!(uri(&p.next_fetch()), "playlist?");
+        let _ = p.playlist(media(&ll(10, 2, true)));
+        assert_eq!(p.next_fetch(), map);
+        assert_eq!(p.failed(&map), Failure::Retry);
+        assert_eq!(p.failed(&map), Failure::GiveUp);
+        // scheduled: the playlist is read again first there too
+        let t0 = crate::playlist::parse_date("2026-11-28T03:00:00Z").unwrap();
+        let mut q = Planner::new(base());
+        q.set_now(t0 + 1.0);
+        let _ = q.playlist(vod(0));
+        let f = q.next_fetch();
+        assert_eq!(uri(&f), "a0.ts");
+        assert_eq!(q.failed(&f), Failure::Retry);
+        assert!(matches!(q.next_fetch(), Fetch::Playlist { .. }));
+        let _ = q.playlist(vod(0));
+        assert_eq!(q.next_fetch(), f);
+        assert_eq!(q.failed(&f), Failure::Retry);
+        assert_eq!(q.failed(&f), Failure::Skipped);
+        let _ = q.playlist(vod(0));
+        assert_eq!(uri(&q.next_fetch()), "a1.ts");
+    }
+
+    /// Only a playlist that lists something new is an advance.
+    #[test]
+    fn an_unchanged_playlist_is_no_advance() {
+        let mut p = Planner::new(base());
+        assert!(p.playlist(media(&ll(10, 2, true))).is_some(), "the first");
+        assert!(p.playlist(media(&ll(10, 2, true))).is_none());
+        assert!(
+            p.playlist(media(&ll(10, 2, false))).is_none(),
+            "only the hint differs"
+        );
+        assert!(
+            p.playlist(media(&ll(10, 3, false))).is_some(),
+            "a part more"
+        );
+        assert!(
+            p.playlist(media(&ll(11, 0, false))).is_some(),
+            "a segment more"
+        );
+        assert!(p.playlist(media(&ll(11, 0, false))).is_none());
+        let ended = ll(11, 0, false) + "#EXT-X-ENDLIST\n";
+        assert!(p.playlist(media(&ended)).is_some());
+        assert!(p.playlist(media(&ended)).is_none());
+        assert!(p.fetched(&Fetch::Ended, 0).is_none());
+        assert!(p.fetched(&Fetch::Wait(Duration::ZERO), 0).is_none());
+    }
+
+    #[test]
+    fn backoff_doubles_up_to_its_limit() {
+        let mut b = Backoff::default();
+        let ms: Vec<u128> = (0..8).map(|_| b.rest().as_millis()).collect();
+        assert_eq!(ms, [250, 500, 1000, 2000, 4000, 8000, 8000, 8000]);
+        for _ in 0..100 {
+            assert_eq!(
+                b.rest(),
+                Backoff::MAX,
+                "no overflow however long it goes on"
+            );
+        }
+        b.reset();
+        assert_eq!(b.rest(), Backoff::FIRST);
     }
 
     /// The planner remembers the end of one byte range, not of every resource it ever
@@ -768,14 +1046,14 @@ mod tests {
             let text = format!(
                 "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-PART-INF:PART-TARGET=1\n#EXT-X-SERVER-CONTROL:PART-HOLD-BACK=1\n#EXT-X-MEDIA-SEQUENCE:{k}\n#EXT-X-PART:DURATION=1,URI=\"r{k}.mp4\",BYTERANGE=\"10@0\",INDEPENDENT=YES\n#EXT-X-PART:DURATION=1,URI=\"r{k}.mp4\",BYTERANGE=\"5\"\n"
             );
-            p.playlist(media(&text));
+            let _ = p.playlist(media(&text));
             p.restart();
             let f = p.next_fetch();
-            p.fetched(&f, 10);
+            let _ = p.fetched(&f, 10);
             let f = p.next_fetch();
             let Fetch::Media(m) = &f else { panic!("{f:?}") };
             assert_eq!(m.range, Some(ByteSpan::new(10, Some(5))), "after part 0");
-            p.fetched(&f, 5);
+            let _ = p.fetched(&f, 5);
             assert_eq!(
                 p.range_end.as_ref().map(|(u, e)| (u.path().to_owned(), *e)),
                 Some((format!("/live/r{k}.mp4"), 15))

@@ -19,6 +19,12 @@
 //! discontinuity ends the session (`End`); the input starts again from the top after two
 //! seconds.
 //!
+//! A fetch thread is a loop of turns, and it rests after every turn in which the planner
+//! did not move on: a short rest when there was nothing new, a growing one (a quarter of a
+//! second to eight seconds) after each failure in a row. A part or a segment that fails
+//! three times is passed over; a playlist or an init segment that keeps failing ends the
+//! session.
+//!
 //! Every request goes through [`http::Http::get`], which bounds the bytes and the time of
 //! each response whatever the origin sends, and lets no URL of the origin's (a segment, a
 //! map, a variant, a redirect) lead to an address further in than the configured URL's own:
@@ -42,9 +48,9 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use tb_hls::fmp4;
-use tb_hls::planner::{Fetch, Planner};
+use tb_hls::planner::{Advanced, Backoff, Failure, Fetch, Media, Planner};
 use tb_hls::playlist::{Multivariant, Playlist, RenditionKind, parse};
-use tb_hls::units::Msn;
+use tb_hls::units::{Msn, PositiveSeconds};
 use tb_media::{
     AudioHint, EndReason, InputEvent, Packet, Rational, StreamIndex, StreamInfo, VideoHint,
 };
@@ -188,8 +194,31 @@ fn nap(d: Duration, stop: &AtomicBool) -> bool {
     !stop.load(Ordering::Relaxed)
 }
 
-/// One playlist's fetch loop.
-fn fetch_playlist(
+/// The rest after a turn of a fetch loop that was neither an advance nor a failure.
+const IDLE: Duration = Duration::from_millis(20);
+
+/// The least time between two requests for a playlist, however fast it changes.
+const RELOAD_FLOOR: Duration = Duration::from_millis(50);
+
+/// What one turn of a fetch loop came to. Every path through [`Fetcher::turn`] ends in one
+/// of these, and [`Fetcher::run`] rests after each except [`Turn::Advanced`], which needs an
+/// [`Advanced`] and so cannot be made unless the planner moved. No turn can therefore
+/// follow another at once without something having been done.
+enum Turn {
+    /// The planner moved on and the turn had something to show for it.
+    Advanced(Advanced),
+    /// Nothing wrong and nothing new (a wait, a playlist without news, media without
+    /// packets): a short rest.
+    Idle,
+    /// A request failed or what it returned was bad: a rest that grows with each failure
+    /// in a row.
+    Failed,
+    /// The loop ends, and with a reason the session does.
+    End(Option<String>),
+}
+
+/// The fetch loop of one playlist: its planner, its demuxers and what they remember.
+struct Fetcher {
     slot: Slot,
     url: Url,
     lang: Option<[u8; 3]>,
@@ -197,280 +226,378 @@ fn fetch_playlist(
     tx: Sender<FromFetch>,
     stop: Arc<AtomicBool>,
     st: InputStats,
-) {
-    let mut planner = Planner::new(url.clone());
-    let mut mp4 = fmp4::Demuxer::new();
-    let mut ts: Option<tb_tsin::Demuxer> = None;
-    let mut last_dts: HashMap<StreamIndex, i64> = HashMap::new();
-    let mut fetched_media = false;
-    // Scheduled: seconds added to media time to make it air time, set at the first segment
-    // and again after a discontinuity or a jump (not per segment: EXTINF durations are not
-    // exactly the media's, and re-anchoring each would nudge every segment); and the last
-    // segment fetched.
-    let mut anchor: Option<f64> = None;
-    let mut prev_msn: Option<Msn> = None;
-    // A stream of this playlist, numbered `k` in it, as a stream of the session; `None` for
-    // a number the session has no index for.
-    let label = |k: u32, mut s: StreamInfo| {
-        s.index = slot.stream(Local::new(k)?);
+    planner: Planner,
+    mp4: fmp4::Demuxer,
+    ts: Option<tb_tsin::Demuxer>,
+    last_dts: HashMap<StreamIndex, i64>,
+    fetched_media: bool,
+    /// Scheduled: seconds added to media time to make it air time, set at the first segment
+    /// and again after a discontinuity or a jump (not per segment: EXTINF durations are not
+    /// exactly the media's, and re-anchoring each would nudge every segment).
+    anchor: Option<f64>,
+    /// Scheduled: the last segment fetched.
+    prev_msn: Option<Msn>,
+    /// When the playlist was last asked for.
+    asked: Option<Instant>,
+}
+
+impl Fetcher {
+    fn new(
+        slot: Slot,
+        (url, lang): MediaList,
+        c: Http,
+        tx: Sender<FromFetch>,
+        stop: Arc<AtomicBool>,
+        st: InputStats,
+    ) -> Self {
+        Fetcher {
+            slot,
+            planner: Planner::new(url.clone()),
+            url,
+            lang,
+            c,
+            tx,
+            stop,
+            st,
+            mp4: fmp4::Demuxer::new(),
+            ts: None,
+            last_dts: HashMap::new(),
+            fetched_media: false,
+            anchor: None,
+            prev_msn: None,
+            asked: None,
+        }
+    }
+
+    /// Turn after turn until the session stops or this playlist cannot go on.
+    fn run(mut self) {
+        let mut backoff = Backoff::default();
+        while !self.stop.load(Ordering::Relaxed) {
+            let rest = match self.turn() {
+                Turn::Advanced(_) => {
+                    backoff.reset();
+                    continue;
+                }
+                Turn::Idle => IDLE,
+                Turn::Failed => backoff.rest(),
+                Turn::End(why) => {
+                    if let Some(why) = why {
+                        self.send(FromFetch::Stop(why));
+                    }
+                    return;
+                }
+            };
+            if !nap(rest, &self.stop) {
+                return;
+            }
+        }
+    }
+
+    /// Hands `m` to the merger; `false` when the session is over.
+    fn send(&self, m: FromFetch) -> bool {
+        self.tx.send(m).is_ok()
+    }
+
+    /// A stream of this playlist, numbered `k` in it, as a stream of the session; `None` for
+    /// a number the session has no index for.
+    fn label(&self, k: u32, mut s: StreamInfo) -> Option<StreamInfo> {
+        s.index = self.slot.stream(Local::new(k)?);
         if s.codec.kind() == tb_media::MediaKind::Audio && s.language.is_none() {
-            s.language = lang;
+            s.language = self.lang;
         }
         Some(s)
-    };
-    let fail = |why: String| {
-        let _ = tx.send(FromFetch::Stop(why));
-    };
-    while !stop.load(Ordering::Relaxed) {
-        planner.set_now(unix_now());
-        let f = planner.next_fetch();
-        let target = planner.current().map(|p| p.target_duration);
-        let stopped = || stop.load(Ordering::Relaxed);
+    }
+
+    /// `f` failed (it is counted and logged by the caller).
+    fn failed(&mut self, f: &Fetch) -> Turn {
+        self.st.errors.inc();
+        match self.planner.failed(f) {
+            Failure::Retry => Turn::Failed,
+            Failure::Skipped => {
+                tracing::warn!(
+                    "HLS input: {}: a request failed too often, passed over",
+                    self.url
+                );
+                Turn::Failed
+            }
+            Failure::GiveUp => Turn::End(Some(format!("{}: a request failed too often", self.url))),
+        }
+    }
+
+    /// What the planner asks for next, done.
+    fn turn(&mut self) -> Turn {
+        self.planner.set_now(unix_now());
+        let f = self.planner.next_fetch();
+        let target = self.planner.current().map(|p| p.target_duration);
         match &f {
             Fetch::Wait(d) => {
-                if !nap(*d, &stop) {
-                    return;
-                }
-            }
-            Fetch::Playlist { url: u, wait } => {
-                if !nap(*wait, &stop) {
-                    return;
-                }
-                let waited_for = u.query().is_some_and(|q| q.contains("_HLS_msn"));
-                let text = match c.get(u, None, Limits::playlist(target), &stopped) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        tracing::warn!("HLS playlist: {e}");
-                        st.errors.inc();
-                        planner.failed(&f);
-                        if !nap(Duration::from_secs(1), &stop) {
-                            return;
-                        }
-                        continue;
-                    }
-                };
-                match parse(&String::from_utf8_lossy(&text), &url) {
-                    Ok(Playlist::Media(p)) => {
-                        let before = planner
-                            .current()
-                            .map(|q| (q.next_msn(), q.open_parts.len()));
-                        if !slot.is_rendition() && !p.dateranges.is_empty() {
-                            let _ = tx.send(FromFetch::Guide(p.dateranges.clone()));
-                        }
-                        planner.playlist(p);
-                        let after = planner
-                            .current()
-                            .map(|q| (q.next_msn(), q.open_parts.len()));
-                        if waited_for && before == after {
-                            planner.stalled();
-                        }
-                    }
-                    Ok(Playlist::Multivariant(_)) => {
-                        return fail(format!(
-                            "{url}: a multivariant playlist where media was expected"
-                        ));
-                    }
-                    Err(e) => {
-                        tracing::warn!("HLS playlist {url}: {e}");
-                        st.errors.inc();
-                        planner.failed(&f);
-                    }
-                }
-            }
-            Fetch::Map(u) => match c.get(u, None, Limits::init(target), &stopped) {
-                Ok(b) => {
-                    st.bytes.add(b.len() as u64);
-                    match mp4.init(&b) {
-                        Ok(tracks) => {
-                            let streams: Vec<StreamInfo> = tracks
-                                .iter()
-                                .filter_map(|t| {
-                                    let Some(codec) = t.codec else {
-                                        tracing::warn!(
-                                            track = t.id,
-                                            "HLS input: track not carried: {}",
-                                            t.unsupported.as_deref().unwrap_or("?")
-                                        );
-                                        return None;
-                                    };
-                                    if Local::new(t.id).is_none() {
-                                        tracing::warn!(
-                                            track = t.id,
-                                            "HLS input: track not carried: its ID is too large"
-                                        );
-                                    }
-                                    label(
-                                        t.id,
-                                        StreamInfo {
-                                            index: StreamIndex(0),
-                                            codec,
-                                            time_base: Rational::new(1, t.timescale).ok()?,
-                                            extradata: t.extradata.clone(),
-                                            video: VideoHint {
-                                                width: t.size.map(|s| s.0),
-                                                height: t.size.map(|s| s.1),
-                                                frame_rate: None,
-                                            },
-                                            audio: AudioHint {
-                                                sample_rate: t.audio.map(|a| a.1),
-                                                channels: t.audio.map(|a| a.0),
-                                            },
-                                            language: t.language,
-                                        },
-                                    )
-                                })
-                                .collect();
-                            let _ = tx.send(FromFetch::Streams(slot, streams));
-                            planner.fetched(&f, b.len() as u64);
-                        }
-                        Err(e) => return fail(format!("{u}: {e}")),
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!("HLS init: {e}");
-                    st.errors.inc();
-                    planner.failed(&f);
-                    if !nap(Duration::from_secs(1), &stop) {
-                        return;
-                    }
-                }
-            },
-            Fetch::Media(m) => {
-                // A discontinuity after the start: the time stamps start over.
-                let starts_segment = m.part.is_none_or(|p| p == 0);
-                if fetched_media
-                    && starts_segment
-                    && !planner.scheduled()
-                    && planner
-                        .current()
-                        .and_then(|p| p.segment(m.msn))
-                        .is_some_and(|s| s.discontinuity)
-                {
-                    return fail(format!("{url}: discontinuity at segment {}", m.msn));
-                }
-                let limits = Limits::media(target, slot.is_rendition());
-                let bytes = match c.get(&m.url, m.range, limits, &stopped) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        tracing::debug!("HLS media: {e}");
-                        st.errors.inc();
-                        planner.failed(&f);
-                        continue;
-                    }
-                };
-                st.bytes.add(bytes.len() as u64);
-                fetched_media = true;
-                // (packet, time in seconds, ticks per second of its stream)
-                let mut out: Vec<(Packet, f64, u32)> = Vec::new();
-                if mp4.tracks().next().is_some() {
-                    let samples = match mp4.fragment(&bytes) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            tracing::warn!("HLS {}: {e}", m.url);
-                            st.errors.inc();
-                            planner.fetched(&f, bytes.len() as u64);
-                            continue;
-                        }
-                    };
-                    let scale: HashMap<u32, u32> =
-                        mp4.tracks().map(|t| (t.id, t.timescale)).collect();
-                    for s in samples {
-                        let (Some(&ts), Some(k)) = (scale.get(&s.track), Local::new(s.track))
-                        else {
-                            continue;
-                        };
-                        out.push((
-                            Packet {
-                                stream: slot.stream(k),
-                                pts: Some(s.pts),
-                                dts: Some(s.dts),
-                                duration: None,
-                                keyframe: s.key,
-                                data: s.data.to_vec(),
-                            },
-                            s.dts as f64 / f64::from(ts),
-                            ts,
-                        ));
-                    }
+                if nap(*d, &self.stop) {
+                    Turn::Idle
                 } else {
-                    let d = ts.get_or_insert_with(|| {
-                        tb_tsin::Demuxer::new(tb_tsin::DemuxConfig::default())
-                    });
-                    d.push_bytes(&bytes);
-                    for e in d.take_events() {
-                        match e.event {
-                            InputEvent::Streams(list) => {
-                                let streams = list
-                                    .into_iter()
-                                    .filter_map(|s| label(u32::from(s.index.0), s))
-                                    .collect();
-                                let _ = tx.send(FromFetch::Streams(slot, streams));
-                            }
-                            InputEvent::Packet(mut p) => {
-                                let Some(k) = Local::new(u32::from(p.stream.0)) else {
-                                    continue;
-                                };
-                                p.stream = slot.stream(k);
-                                let t = p.dts.or(p.pts).unwrap_or(0) as f64 / 90_000.0;
-                                out.push((p, t, 90_000));
-                            }
-                            InputEvent::End(_) => {}
-                        }
-                    }
+                    Turn::End(None)
                 }
-                // Scheduled: media time to air time.
-                let seg = planner
-                    .scheduled()
-                    .then(|| planner.current()?.segment(m.msn))
-                    .flatten();
-                let t_first = out.iter().map(|(_, t, _)| *t).fold(f64::INFINITY, f64::min);
-                let shift = match seg.and_then(|s| Some((s.pdt?, s.discontinuity))) {
-                    Some((pdt, disc)) if t_first.is_finite() => {
-                        let jumped = prev_msn.is_none_or(|p| !m.msn.follows(p));
-                        if anchor.is_none() || disc || jumped {
-                            anchor = Some(pdt - t_first);
-                        }
-                        anchor
-                    }
-                    _ => None,
-                };
-                if m.part.is_none() {
-                    prev_msn = Some(m.msn);
-                }
-                let air = shift;
-                for (mut p, mut t, scale) in out {
-                    // Scheduled: restamped onto the air-time clock, so that time stamps run on
-                    // across a discontinuity (a new episode starting again from zero) and the
-                    // timeline mapper sees one continuous session.
-                    if let Some(shift) = air {
-                        // (a float to an integer saturates; the sums are checked)
-                        let units = (shift * f64::from(scale)).round() as i64;
-                        let moved = |x: Option<i64>| match x {
-                            Some(x) => x.checked_add(units).map(Some),
-                            None => Some(None),
-                        };
-                        let (Some(dts), Some(pts)) = (moved(p.dts), moved(p.pts)) else {
-                            return fail(format!("{}: time stamp out of range", m.url));
-                        };
-                        p.dts = dts;
-                        p.pts = pts;
-                        t += shift;
-                    }
-                    let dts = p.dts.or(p.pts).unwrap_or(i64::MIN);
-                    // a whole segment after some of its parts: what came already is skipped
-                    if m.overlaps && last_dts.get(&p.stream).is_some_and(|&l| dts <= l) {
-                        continue;
-                    }
-                    last_dts.insert(p.stream, dts);
-                    // (restamped, the time is the air time itself)
-                    let due = air.map(|_| t);
-                    if tx.send(FromFetch::Packet(p, t, due)).is_err() {
-                        return;
-                    }
-                }
-                planner.fetched(&f, bytes.len() as u64);
             }
-            Fetch::Ended => return fail(format!("{url}: playlist ended")),
+            Fetch::Playlist { url, wait } => self.reload(&f, url, *wait, target),
+            Fetch::Map(u) => self.init(&f, u, target),
+            Fetch::Media(m) => self.media(&f, m, target),
+            Fetch::Ended => Turn::End(Some(format!("{}: playlist ended", self.url))),
+        }
+    }
+
+    /// Reads the playlist again.
+    fn reload(
+        &mut self,
+        f: &Fetch,
+        u: &Url,
+        wait: Duration,
+        target: Option<PositiveSeconds>,
+    ) -> Turn {
+        let since = self.asked.map_or(RELOAD_FLOOR, |t| t.elapsed());
+        if !nap(wait.max(RELOAD_FLOOR.saturating_sub(since)), &self.stop) {
+            return Turn::End(None);
+        }
+        self.asked = Some(Instant::now());
+        let stop = self.stop.clone();
+        let stopped = || stop.load(Ordering::Relaxed);
+        let text = match self.c.get(u, None, Limits::playlist(target), &stopped) {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!("HLS playlist: {e}");
+                return self.failed(f);
+            }
+        };
+        match parse(&String::from_utf8_lossy(&text), &self.url) {
+            Ok(Playlist::Media(p)) => {
+                if !self.slot.is_rendition()
+                    && !p.dateranges.is_empty()
+                    && !self.send(FromFetch::Guide(p.dateranges.clone()))
+                {
+                    return Turn::End(None);
+                }
+                match self.planner.playlist(p) {
+                    Some(a) => Turn::Advanced(a),
+                    None => Turn::Idle,
+                }
+            }
+            Ok(Playlist::Multivariant(_)) => Turn::End(Some(format!(
+                "{}: a multivariant playlist where media was expected",
+                self.url
+            ))),
+            Err(e) => {
+                tracing::warn!("HLS playlist {}: {e}", self.url);
+                self.failed(f)
+            }
+        }
+    }
+
+    /// Fetches an init segment and announces its tracks.
+    fn init(&mut self, f: &Fetch, u: &Url, target: Option<PositiveSeconds>) -> Turn {
+        let stop = self.stop.clone();
+        let stopped = || stop.load(Ordering::Relaxed);
+        let b = match self.c.get(u, None, Limits::init(target), &stopped) {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!("HLS init: {e}");
+                return self.failed(f);
+            }
+        };
+        self.st.bytes.add(b.len() as u64);
+        let tracks = match self.mp4.init(&b) {
+            Ok(t) => t,
+            Err(e) => return Turn::End(Some(format!("{u}: {e}"))),
+        };
+        let streams: Vec<StreamInfo> = tracks
+            .iter()
+            .filter_map(|t| {
+                let Some(codec) = t.codec else {
+                    tracing::warn!(
+                        track = t.id,
+                        "HLS input: track not carried: {}",
+                        t.unsupported.as_deref().unwrap_or("?")
+                    );
+                    return None;
+                };
+                if Local::new(t.id).is_none() {
+                    tracing::warn!(
+                        track = t.id,
+                        "HLS input: track not carried: its ID is too large"
+                    );
+                }
+                self.label(
+                    t.id,
+                    StreamInfo {
+                        index: StreamIndex(0),
+                        codec,
+                        time_base: Rational::new(1, t.timescale).ok()?,
+                        extradata: t.extradata.clone(),
+                        video: VideoHint {
+                            width: t.size.map(|s| s.0),
+                            height: t.size.map(|s| s.1),
+                            frame_rate: None,
+                        },
+                        audio: AudioHint {
+                            sample_rate: t.audio.map(|a| a.1),
+                            channels: t.audio.map(|a| a.0),
+                        },
+                        language: t.language,
+                    },
+                )
+            })
+            .collect();
+        if !self.send(FromFetch::Streams(self.slot, streams)) {
+            return Turn::End(None);
+        }
+        match self.planner.fetched(f, b.len() as u64) {
+            Some(a) => Turn::Advanced(a),
+            None => Turn::Idle,
+        }
+    }
+
+    /// Fetches a part or a segment and hands on its packets.
+    fn media(&mut self, f: &Fetch, m: &Media, target: Option<PositiveSeconds>) -> Turn {
+        // A discontinuity after the start: the time stamps start over.
+        let starts_segment = m.part.is_none_or(|p| p == 0);
+        if self.fetched_media
+            && starts_segment
+            && !self.planner.scheduled()
+            && self
+                .planner
+                .current()
+                .and_then(|p| p.segment(m.msn))
+                .is_some_and(|s| s.discontinuity)
+        {
+            return Turn::End(Some(format!(
+                "{}: discontinuity at segment {}",
+                self.url, m.msn
+            )));
+        }
+        let stop = self.stop.clone();
+        let stopped = || stop.load(Ordering::Relaxed);
+        let limits = Limits::media(target, self.slot.is_rendition());
+        let bytes = match self.c.get(&m.url, m.range, limits, &stopped) {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::debug!("HLS media: {e}");
+                return self.failed(f);
+            }
+        };
+        self.st.bytes.add(bytes.len() as u64);
+        self.fetched_media = true;
+        // (packet, time in seconds, ticks per second of its stream)
+        let mut out: Vec<(Packet, f64, u32)> = Vec::new();
+        if self.mp4.tracks().next().is_some() {
+            let samples = match self.mp4.fragment(&bytes) {
+                Ok(s) => s,
+                Err(e) => {
+                    // not asked for again: on with what follows it, after a rest
+                    tracing::warn!("HLS {}: {e}", m.url);
+                    self.st.errors.inc();
+                    let _ = self.planner.fetched(f, bytes.len() as u64);
+                    return Turn::Failed;
+                }
+            };
+            let scale: HashMap<u32, u32> = self.mp4.tracks().map(|t| (t.id, t.timescale)).collect();
+            for s in samples {
+                let (Some(&ts), Some(k)) = (scale.get(&s.track), Local::new(s.track)) else {
+                    continue;
+                };
+                out.push((
+                    Packet {
+                        stream: self.slot.stream(k),
+                        pts: Some(s.pts),
+                        dts: Some(s.dts),
+                        duration: None,
+                        keyframe: s.key,
+                        data: s.data.to_vec(),
+                    },
+                    s.dts as f64 / f64::from(ts),
+                    ts,
+                ));
+            }
+        } else {
+            let d = self
+                .ts
+                .get_or_insert_with(|| tb_tsin::Demuxer::new(tb_tsin::DemuxConfig::default()));
+            d.push_bytes(&bytes);
+            for e in d.take_events() {
+                match e.event {
+                    InputEvent::Streams(list) => {
+                        let streams = list
+                            .into_iter()
+                            .filter_map(|s| self.label(u32::from(s.index.0), s))
+                            .collect();
+                        if !self.send(FromFetch::Streams(self.slot, streams)) {
+                            return Turn::End(None);
+                        }
+                    }
+                    InputEvent::Packet(mut p) => {
+                        let Some(k) = Local::new(u32::from(p.stream.0)) else {
+                            continue;
+                        };
+                        p.stream = self.slot.stream(k);
+                        let t = p.dts.or(p.pts).unwrap_or(0) as f64 / 90_000.0;
+                        out.push((p, t, 90_000));
+                    }
+                    InputEvent::End(_) => {}
+                }
+            }
+        }
+        // Scheduled: media time to air time.
+        let seg = self
+            .planner
+            .scheduled()
+            .then(|| self.planner.current()?.segment(m.msn))
+            .flatten();
+        let t_first = out.iter().map(|(_, t, _)| *t).fold(f64::INFINITY, f64::min);
+        let air = match seg.and_then(|s| Some((s.pdt?, s.discontinuity))) {
+            Some((pdt, disc)) if t_first.is_finite() => {
+                let jumped = self.prev_msn.is_none_or(|p| !m.msn.follows(p));
+                if self.anchor.is_none() || disc || jumped {
+                    self.anchor = Some(pdt - t_first);
+                }
+                self.anchor
+            }
+            _ => None,
+        };
+        if m.part.is_none() {
+            self.prev_msn = Some(m.msn);
+        }
+        let mut sent = 0usize;
+        for (mut p, mut t, scale) in out {
+            // Scheduled: restamped onto the air-time clock, so that time stamps run on
+            // across a discontinuity (a new episode starting again from zero) and the
+            // timeline mapper sees one continuous session.
+            if let Some(shift) = air {
+                // (a float to an integer saturates; the sums are checked)
+                let units = (shift * f64::from(scale)).round() as i64;
+                let moved = |x: Option<i64>| match x {
+                    Some(x) => x.checked_add(units).map(Some),
+                    None => Some(None),
+                };
+                let (Some(dts), Some(pts)) = (moved(p.dts), moved(p.pts)) else {
+                    return Turn::End(Some(format!("{}: time stamp out of range", m.url)));
+                };
+                p.dts = dts;
+                p.pts = pts;
+                t += shift;
+            }
+            let dts = p.dts.or(p.pts).unwrap_or(i64::MIN);
+            // a whole segment after some of its parts: what came already is skipped
+            if m.overlaps && self.last_dts.get(&p.stream).is_some_and(|&l| dts <= l) {
+                continue;
+            }
+            self.last_dts.insert(p.stream, dts);
+            // (restamped, the time is the air time itself)
+            let due = air.map(|_| t);
+            if !self.send(FromFetch::Packet(p, t, due)) {
+                return Turn::End(None);
+            }
+            sent += 1;
+        }
+        match self.planner.fetched(f, bytes.len() as u64) {
+            // media without a packet is not worth going straight on for
+            Some(a) if sent > 0 => Turn::Advanced(a),
+            _ => Turn::Idle,
         }
     }
 }
@@ -604,11 +731,11 @@ fn session(
     let (tx, rx): (Sender<FromFetch>, Receiver<FromFetch>) = channel();
     // A playlist for each slot, as far as the slots go: no more threads than slots.
     let n = lists.len().min(PLAYLISTS);
-    for (slot, (u, lang)) in Slot::all().zip(lists) {
-        let (c, tx, halt, st) = (c.clone(), tx.clone(), stop.clone(), st.clone());
+    for (slot, list) in Slot::all().zip(lists) {
+        let fetcher = Fetcher::new(slot, list, c.clone(), tx.clone(), stop.clone(), st.clone());
         let spawned = std::thread::Builder::new()
             .name(format!("hls-{}", slot.index()))
-            .spawn(move || fetch_playlist(slot, u, lang, c, tx, halt, st));
+            .spawn(move || fetcher.run());
         if let Err(e) = spawned {
             tracing::error!("HLS input: {e}");
             stop.store(true, Ordering::Relaxed);
@@ -774,6 +901,9 @@ fn pause(d: Duration, clock: &dyn Clock) {
         std::thread::sleep(Duration::from_millis(100));
     }
 }
+
+#[cfg(test)]
+mod session_tests;
 
 #[cfg(test)]
 mod tests {
