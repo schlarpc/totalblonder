@@ -191,6 +191,16 @@ event.name:input.session -outcome:closed | fields _time, input, peer, outcome, r
   0 dropped access units; ffmpeg decodes the file without an error; **`tb-ts-verify` finds
   nothing at any severity** (PCR accuracy 19 ns, rate exactly 38.8 Mbit/s, every table interval,
   the T-STD buffers).
+- Pictures on the card on nixark (2026-11-28), next to the live server: six programs (720p,
+  1080i, 480i) from six looping files (H.264 1080p30, 1080i, 720p59.94 and 480p 4:3, 10-bit
+  HEVC 1080p30, MPEG-2 480i), each session starting over every 20 s. With the pictures on
+  the card (the default) over 56 s: no picture shed, no late tick, ticks of 1.51 ms on
+  average, 7.6 s of CPU in the six workers and 10.8 s in the server. With
+  `decode_pictures = "host"`: 16 pictures shed, 23 late ticks, ticks of 1.87 ms, 39.4 s in the
+  workers and 17.1 s in the server. Frames of every program look alike in both (bars, colors,
+  the 4:3 input pillarboxed). The 10-bit input's region (256 MiB) holds 41 pictures of
+  1080p, so a few of its pictures a second still come through the host; `decode_pool_mb`
+  sizes that.
 - Film mode on nixark: a 23.976 fps RTMP source into a 1080i program with `film = "auto"`
   is coded as pictures of three and two fields in strict alternation (`repeat_first_field`);
   both video streams pass `tb-m2v-verify`, `tb-ts-verify` finds nothing, ffmpeg decodes

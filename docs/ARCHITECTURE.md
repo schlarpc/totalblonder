@@ -584,7 +584,16 @@ by `tb-sandbox` and takes decoded frames back from shared memory.
     layout, which reads as noise through HIP), passes each surface's descriptor once
     (`SurfaceBind`), and the hub maps it (`hipImportExternalMemory`,
     `GpuDevice::share_import`). No copy at all; the worker holds its reference to a surface
-    until the server releases the slot.
+    until the server releases the slot. A retired pool's surfaces stay alive in the worker
+    until the server has unmapped every one of them (`PoolGone`, sent when the last
+    `Surface` of the pool is dropped in the server), so that no surface is destroyed while
+    the hub's context maps it.
+
+  The server holds about a second of each input's pictures (the timeline mapper's buffer),
+  so a pool has 80 slots: 250 MiB of a 1080p input on NVIDIA, which is why a region is
+  256 MiB by default (`[video] decode_pool_mb`). A region pool outlives the session it was
+  made for (an input that starts over keeps it); a pool that does not fit is asked for again
+  later. Measured on both cards: `docs/SERVER.md` §7, `docs/STATUS.md`.
 
   The worker is as little trusted as before. The client validates every descriptor against
   its slot or surface (whose real size it reads from the descriptor), and the hub binds a
