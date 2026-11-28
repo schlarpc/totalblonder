@@ -18,10 +18,16 @@
 //! clock then places the samples (contiguously while the stamps agree with the count) and
 //! measures the drift, which the [`TrimController`] turns into the resampler's trim together
 //! with the mapper's skew.
+//!
+//! Work: the stages cost time per sample, and the clock keeps only the samples that fall in its
+//! buffer. So [`TrackPipeline::push`] asks the clock first ([`SampleClock::placement`], from the
+//! block's stamp and length alone) and runs no stage on a block of which nothing could be kept:
+//! the samples a source can make the stages process are bounded by what the buffer can hold,
+//! not by what the source sends.
 
 use crate::clock::{
-    AudioFrame, ClockConfig, ClockConfigError, ClockCounters, FrameInfo, PushError, SampleClock,
-    SourceCounters, TrimController,
+    AudioFrame, ClockConfig, ClockConfigError, ClockCounters, FrameInfo, Placement, PushError,
+    SampleClock, SourceCounters, TrimController,
 };
 use crate::layout::{
     DownmixScaling, InputLayout, MAX_INPUT_CHANNELS, MixError, Mixer, OutputLayout,
@@ -143,6 +149,9 @@ struct Front {
     a: Vec<Vec<f32>>,
     b: Vec<Vec<f32>>,
     skew_ppb: i64,
+    /// A block was dropped unprocessed since the last one processed: the resampler's history
+    /// and the limiter's look-ahead are not what precedes the next block.
+    broken: bool,
 }
 
 impl Front {
@@ -200,6 +209,8 @@ pub struct TrackPipeline {
     /// A fresh normalizer and limiter (validated once), cloned for each source opened.
     normalizer: Normalizer,
     limiter: Limiter,
+    /// Per source, the input samples given to the stages.
+    processed: [u64; 2],
 }
 
 fn slot(s: Source) -> Result<usize, PipelineError> {
@@ -228,6 +239,7 @@ impl TrackPipeline {
             limiter: Limiter::new(cfg.layout().count(), cfg.limiter)?,
             cfg,
             fronts: [None, None],
+            processed: [0; 2],
         })
     }
 
@@ -294,6 +306,7 @@ impl TrackPipeline {
             a: vec![Vec::new(); rs_ch],
             b: vec![Vec::new(); out.count()],
             skew_ppb: 0,
+            broken: false,
         });
         self.clock.end(s);
         Ok(())
@@ -336,9 +349,46 @@ impl TrackPipeline {
 
     /// Give a block of decoded audio of source `s` (one plane per input channel), whose first
     /// sample is due at output time `at`.
-    pub fn push(&mut self, s: Source, at: Ticks27, planes: &[&[f32]]) -> Result<(), PipelineError> {
+    ///
+    /// The block is processed only if the clock could keep some of it: the answer is
+    /// [`Placement::Inside`] then. A block that lies wholly before the output position or
+    /// wholly beyond the buffer is counted by the clock (received, and late or early) and
+    /// dropped before any stage runs, at no cost per sample. It breaks the source's continuity
+    /// as a lost block does: the next block processed starts from a silent history (resampler,
+    /// limiter) in a new segment at its own stamp.
+    pub fn push(
+        &mut self,
+        s: Source,
+        at: Ticks27,
+        planes: &[&[f32]],
+    ) -> Result<Placement, PipelineError> {
         let i = slot(s)?;
         let f = self.fronts[i].as_mut().ok_or(PipelineError::NotOpen(s))?;
+        let n_in = planes.first().map_or(0, |p| p.len());
+        if n_in > 0 {
+            // The block's place before it is processed. Its first output sample is stamped up
+            // to the resampler's look-ahead (K input samples) and the limiter's delay before
+            // `at`, and never after it; the block and the K samples pending from before give
+            // at most `(n + K) · 48000/fs · (1 + 500 ppm)` output samples.
+            let fs = u64::from(f.format.rate.hz());
+            let k = f.resampler.design().half_taps as u64;
+            let out = |n: u64| {
+                usize::try_from(n.saturating_mul(48_024).div_ceil(fs) + 2).unwrap_or(usize::MAX)
+            };
+            let slack = out(k) + f.limiter.latency();
+            let place = self.clock.placement(at, out(n_in as u64 + k), slack);
+            if place != Placement::Inside {
+                self.clock.refuse(s, out(n_in as u64), place);
+                f.broken = true;
+                return Ok(place);
+            }
+        }
+        if f.broken {
+            f.resampler.reset();
+            f.limiter.reset();
+            f.broken = false;
+        }
+        self.processed[i] += n_in as u64;
         let offset = f.run(planes)?;
         if f.b.first().is_some_and(|p| !p.is_empty()) {
             let mut buf = [&[][..]; MAX_INPUT_CHANNELS];
@@ -350,7 +400,7 @@ impl TrackPipeline {
         }
         let trim = self.cfg.trim.trim(f.skew_ppb, self.clock.drift(s));
         f.resampler.set_trim(trim);
-        Ok(())
+        Ok(Placement::Inside)
     }
 
     /// Change to source `to` at output time `at` with the 20 ms crossfade (SPEC §9.5).
@@ -376,6 +426,13 @@ impl TrackPipeline {
     /// A source's counters.
     pub fn source_counters(&self, s: Source) -> SourceCounters {
         self.clock.source_counters(s)
+    }
+
+    /// The work done for a source: input samples (per channel) its stages have processed since
+    /// the pipeline was made, over every format it was opened with. Blocks dropped unprocessed
+    /// are not in it (they are in [`SourceCounters::received`]).
+    pub fn processed(&self, s: Source) -> u64 {
+        slot(s).map_or(0, |i| self.processed[i])
     }
 
     /// The resampler trim of a source now.

@@ -7,7 +7,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
 
-use tb_audio::clock::{AudioFrame, FRAME};
+use tb_audio::clock::{AudioFrame, FRAME, Placement};
 use tb_audio::layout::{InputLayout, OutputLayout};
 use tb_audio::loudness::{LoudnessMeter, TruePeak};
 use tb_audio::pipeline::{InputFormat, TrackConfig, TrackPipeline};
@@ -79,7 +79,8 @@ fn run_stamped(
             due
         };
         let at = Ticks27(P0.0 + J + due as i64);
-        t.push(Source::Live, at, &refs).unwrap();
+        // A producer on time is never dropped unprocessed: every block goes through the stages.
+        assert_eq!(t.push(Source::Live, at, &refs).unwrap(), Placement::Inside);
         sent += k;
         // Pull the frames that are due once this block has "arrived" (J before it is due).
         while P0.0 + (j + 1) * 864_000 + J <= at.0 {
@@ -90,6 +91,7 @@ fn run_stamped(
             j += 1;
         }
     }
+    assert_eq!(t.processed(Source::Live), n as u64);
     Run { out, track: t }
 }
 
@@ -359,4 +361,101 @@ fn trim_loop_follows_a_fast_producer() {
         );
         assert_eq!(r.out[0].len() % FRAME, 0);
     }
+}
+
+/// Blocks that lie wholly outside the clock's buffer (stale, or stamped beyond it) reach no
+/// stage: the work done for the source is the samples of the blocks that could be kept,
+/// whatever else is sent. They are counted, late or early.
+#[test]
+fn blocks_outside_the_buffer_are_not_processed() {
+    for rate in [8_000u32, 44_100, 48_000, 192_000] {
+        let mut t = TrackPipeline::new(TrackConfig::new(P0, OutputLayout::Stereo)).unwrap();
+        t.open(
+            Source::Live,
+            InputFormat {
+                rate: InputRate::new(rate).unwrap(),
+                layout: InputLayout::default_for(2).unwrap(),
+            },
+        )
+        .unwrap();
+        let mut f = AudioFrame::new(OutputLayout::Stereo);
+        for _ in 0..100 {
+            t.next_frame(&mut f);
+        }
+        let now = P0.0 + 100 * 864_000;
+        let x = vec![0.25f32; 16_384];
+        let secs = |n: usize| (n as i64 * 27_000_000) / i64::from(rate);
+        let mut sent = 0u64;
+        for i in 0..2_000usize {
+            let n = [1, 256, 1024, 16_384][i % 4];
+            // Ending 50 ms before the play head or earlier; starting 50 ms past the buffer's
+            // end (2.5 s) or later.
+            let (at, want) = if i % 2 == 0 {
+                let back = 1_350_000 + (i as i64 % 97) * 27_000_000;
+                (now - secs(n) - back, Placement::Late)
+            } else {
+                let ahead = 67_500_000 + 1_350_000 + (i as i64 % 89) * 27_000_000;
+                (now + ahead, Placement::Early)
+            };
+            let got = t.push(Source::Live, Ticks27(at), &[&x[..n], &x[..n]]);
+            assert_eq!(got.unwrap(), want, "{rate} Hz, block {i}");
+            sent += n as u64;
+        }
+        assert_eq!(t.processed(Source::Live), 0, "{rate} Hz");
+        let c = t.source_counters(Source::Live);
+        assert!(c.late > 0 && c.early > 0);
+        // Counted in output samples: the input's count at 48 kHz, to the rounding of a block.
+        let want = sent * 48_000 / u64::from(rate);
+        assert_eq!(c.late + c.early, c.received);
+        assert!(
+            c.received >= want && c.received <= want + want / 1000 + 4 * 2_000,
+            "{rate} Hz"
+        );
+        // A block that straddles the play head is kept in part, so it is processed.
+        let at = Ticks27(now - secs(512));
+        let got = t.push(Source::Live, at, &[&x[..1024], &x[..1024]]);
+        assert_eq!(got.unwrap(), Placement::Inside);
+        assert_eq!(t.processed(Source::Live), 1024);
+    }
+}
+
+/// A block dropped unprocessed is a lost block: what follows starts a new segment at its own
+/// stamp, from a silent history, and fades in. Nothing of the audio before the drop is played
+/// at the new place.
+#[test]
+fn a_dropped_block_breaks_continuity() {
+    let mut t = TrackPipeline::new(TrackConfig::new(P0, OutputLayout::Stereo)).unwrap();
+    t.open(
+        Source::Live,
+        InputFormat {
+            rate: InputRate::HZ_48000,
+            layout: InputLayout::default_for(2).unwrap(),
+        },
+    )
+    .unwrap();
+    t.switch(Source::Live, P0);
+    let loud = vec![0.5f32; 4_800];
+    let quiet = vec![-0.01f32; 4_800];
+    let at = |s: i64| Ticks27(P0.0 + s * 1125 / 2);
+    let mut f = AudioFrame::new(OutputLayout::Stereo);
+    for _ in 0..2 {
+        t.next_frame(&mut f);
+    }
+    // Loud audio at 0.1 s; a stale block; then quiet audio at 1 s.
+    t.push(Source::Live, at(4_800), &[&loud, &loud]).unwrap();
+    let stale = t.push(Source::Live, at(-48_000), &[&loud, &loud]).unwrap();
+    assert_eq!(stale, Placement::Late);
+    assert_eq!(t.clock().depth(Source::Live), None);
+    t.push(Source::Live, at(48_000), &[&quiet, &quiet]).unwrap();
+    assert_eq!(t.processed(Source::Live), 9_600);
+    let mut out = Vec::new();
+    for _ in 2..40 {
+        t.next_frame(&mut f);
+        out.extend_from_slice(f.plane(0));
+    }
+    // The quiet segment holds only quiet audio: no tail of the loud block from the limiter's
+    // look-ahead or the resampler's history is played in front of it.
+    let seg = &out[47_000 - 2 * FRAME..][..6_000];
+    assert!(seg.iter().any(|&v| v != 0.0));
+    assert!(seg.iter().all(|&v| v <= 0.0 && v > -0.2), "loud tail");
 }
