@@ -291,6 +291,7 @@ impl ScheduleFile {
                 let events = self.events(id).into_iter().map(|e| e.event).collect();
                 let (s, t) = Schedule::new(*src, name, events, leap);
                 all.events += t.events;
+                all.descriptions += t.descriptions;
                 s
             })
             .collect();

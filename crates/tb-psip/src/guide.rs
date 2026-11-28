@@ -12,6 +12,10 @@
 //!   in start order, not overlapping, each `event_id` once in a window. So the guide's text and
 //!   times, which come from outside (an HLS input's date ranges, the schedule file), cannot
 //!   make a table that does not build.
+//! - A [`Schedule`] also holds no more per window than a guide needs
+//!   ([`EVENTS_PER_WINDOW`], [`DESCRIPTION_UNITS_PER_WINDOW`]), so one service's events cannot
+//!   grow the tables without limit. The limit on what the tables may take of the carrier is the
+//!   mux's (`tb_mux::carousel`); these keep a guide inside it.
 
 use std::collections::BTreeMap;
 
@@ -25,6 +29,15 @@ use crate::text::{Description, Title};
 
 /// Seconds in a guide window.
 pub const WINDOW: u32 = 3 * 3600;
+
+/// The most events of one service in one window: an average of five minutes each, which
+/// covers a block of short programs. A guide of half-hour programs has six.
+pub const EVENTS_PER_WINDOW: usize = 36;
+
+/// The most description text of one service in one window, in UTF-16 code units: four
+/// descriptions of the greatest length ([`crate::text::DESCRIPTION_UNITS`]), or one of 110
+/// characters for each of [`EVENTS_PER_WINDOW`] events.
+pub const DESCRIPTION_UNITS_PER_WINDOW: usize = 4000;
 
 /// A three-hour window, counted from the GPS epoch in UTC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -98,14 +111,25 @@ impl Event {
 /// What [`Schedule::new`] left out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Trimmed {
-    /// Events left out: overlapping an earlier one, or with the `event_id` of another event
-    /// of a window they share.
+    /// Events left out: overlapping an earlier one, with the `event_id` of another event of a
+    /// window they share, or in a window that has [`EVENTS_PER_WINDOW`] events.
     pub events: u32,
+    /// Descriptions left out, the event kept: a window the event is in has
+    /// [`DESCRIPTION_UNITS_PER_WINDOW`] of text.
+    pub descriptions: u32,
+}
+
+/// What the events taken so far use of one window.
+#[derive(Default)]
+struct WindowUse {
+    ids: Vec<EventId>,
+    description_units: usize,
 }
 
 /// A service's schedule: events in start order that do not overlap, and no two events of one
-/// window with the same `event_id` (A/65 §6.5, p.40–43). Valid by construction: every window
-/// of it makes an EIT instance.
+/// window with the same `event_id` (A/65 §6.5, p.40–43); in every window at most
+/// [`EVENTS_PER_WINDOW`] events and [`DESCRIPTION_UNITS_PER_WINDOW`] of description text.
+/// Valid by construction: every window of it makes an EIT instance, of a bounded size.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Schedule {
     source: SourceId,
@@ -116,30 +140,45 @@ pub struct Schedule {
 impl Schedule {
     /// The schedule of `source` (named `name`, for placeholder events) from `events` in any
     /// order. Events are taken in start order, the longer first of two that start together;
-    /// one that breaks a rule against the events already taken is left out and counted. `leap`
-    /// places the windows.
+    /// one that breaks a rule against the events already taken, or is in a window that is
+    /// full, is left out and counted. An event keeps its description if every window it is in
+    /// has room for the text; an event is in or out of every window alike, and so is its
+    /// description (A/65 §6.5: an event that spans windows is in each). `leap` places the
+    /// windows.
     pub fn new(
         source: SourceId,
         name: &str,
         mut events: Vec<Event>,
         leap: LeapSeconds,
     ) -> (Schedule, Trimmed) {
+        let room = |u: Option<&WindowUse>, units: usize| {
+            u.is_none_or(|u| u.description_units + units <= DESCRIPTION_UNITS_PER_WINDOW)
+        };
         events.sort_by_key(|e| (e.start, std::cmp::Reverse(e.length)));
         let mut trimmed = Trimmed::default();
         let mut kept: Vec<Event> = Vec::with_capacity(events.len());
-        // The event_ids in use, by window.
-        let mut used: BTreeMap<u32, Vec<EventId>> = BTreeMap::new();
-        for e in events {
+        let mut used: BTreeMap<u32, WindowUse> = BTreeMap::new();
+        for mut e in events {
             let (first, last) = e.windows(leap);
             let overlaps = kept.last().is_some_and(|k| u64::from(e.start.0) < k.end());
-            let id_taken =
-                (first..=last).any(|w| used.get(&w).is_some_and(|ids| ids.contains(&e.id)));
-            if overlaps || id_taken {
+            let refused = (first..=last).any(|w| {
+                used.get(&w)
+                    .is_some_and(|u| u.ids.contains(&e.id) || u.ids.len() >= EVENTS_PER_WINDOW)
+            });
+            if overlaps || refused {
                 trimmed.events += 1;
                 continue;
             }
+            let mut units = e.description.as_ref().map_or(0, Description::units);
+            if !(first..=last).all(|w| room(used.get(&w), units)) {
+                e.description = None;
+                trimmed.descriptions += 1;
+                units = 0;
+            }
             for w in first..=last {
-                used.entry(w).or_default().push(e.id);
+                let u = used.entry(w).or_default();
+                u.ids.push(e.id);
+                u.description_units += units;
             }
             kept.push(e);
         }
@@ -297,6 +336,91 @@ mod tests {
         assert_eq!(c[0].0.title, Title::new("WALL"));
         assert_eq!(c[0].0.length.get(), WINDOW);
         assert!(events_in(&s, w.plus(2), LEAP, false, &[]).is_empty());
+    }
+
+    /// The flood of the audit: one event a minute for two days, each with the longest title
+    /// and description. No window of the schedule has more than [`EVENTS_PER_WINDOW`] events
+    /// or [`DESCRIPTION_UNITS_PER_WINDOW`] of text, so the EIT instance and the ETMs of a
+    /// window have a size that does not depend on how many events were sent.
+    #[test]
+    fn a_flood_of_events_is_cut_to_what_a_window_holds() {
+        use crate::text::{DESCRIPTION_UNITS, TITLE_UNITS};
+        let w0 = Window(100_000);
+        let t = w0.start(LEAP).0;
+        let flood: Vec<Event> = (0..2 * 24 * 60u32)
+            .map(|i| Event {
+                id: EventId::wrapping(i),
+                start: GpsSeconds(t + i * 60),
+                length: EventLength::clamped(60),
+                title: Title::new(&"T".repeat(247)),
+                description: Some(Description::new(&"D".repeat(4000))),
+                descriptors: vec![],
+            })
+            .collect();
+        let n = flood.len();
+        let src = SourceId::new(1).unwrap();
+        let (s, trimmed) = Schedule::new(src, "WALL", flood, LEAP);
+        assert_eq!(s.events().len(), 16 * EVENTS_PER_WINDOW);
+        assert_eq!(trimmed.events as usize, n - s.events().len());
+        let with_text = DESCRIPTION_UNITS_PER_WINDOW / DESCRIPTION_UNITS;
+        assert_eq!(
+            trimmed.descriptions as usize,
+            16 * (EVENTS_PER_WINDOW - with_text)
+        );
+        let v = tb_ts::section::Version::new(0);
+        let mut most = (0, 0);
+        for k in 0..16 {
+            let evs = events_in(&s, w0.plus(k), LEAP, false, &[]);
+            assert_eq!(evs.len(), EVENTS_PER_WINDOW);
+            let etms = etms(src, &evs);
+            assert_eq!(etms.len(), with_text);
+            let evs: Vec<EitEvent> = evs.into_iter().map(|(e, _)| e).collect();
+            let eit: usize = crate::tables::eit(src, v, &evs)
+                .unwrap()
+                .iter()
+                .map(tb_ts::section::Section::len)
+                .sum();
+            let ett: usize = etms
+                .iter()
+                .map(|(id, text)| crate::tables::ett(0, v, *id, text).unwrap().len())
+                .sum();
+            most = (most.0.max(eit), most.1.max(ett));
+        }
+        // 36 events of 12 + 8 + 96 bytes in two sections of 14; four ETMs of 1,000 bytes of
+        // text, 5 + 4 × 3 of structure and 17 of section.
+        assert_eq!(
+            most,
+            (2 * 14 + 36 * (12 + 8 + TITLE_UNITS), 4 * (17 + 17 + 1000))
+        );
+        // A long event with a description counts in every window it is in.
+        let long = |id: u16, start: u32, length: u32| Event {
+            description: Some(Description::new(&"D".repeat(1000))),
+            ..event(id, start, length)
+        };
+        let (s, trimmed) = Schedule::new(
+            src,
+            "WALL",
+            vec![
+                long(1, t, 2 * WINDOW),
+                long(2, t + 2 * WINDOW, 600),
+                long(3, t + 2 * WINDOW + 600, 600),
+                long(4, t + 2 * WINDOW + 1200, 600),
+                long(5, t + 2 * WINDOW + 1800, 600),
+                // The fifth description of its window: the event stays, without it.
+                long(6, t + 2 * WINDOW + 2400, 600),
+                // Window 1 holds only event 1's text, so this spanning event keeps its own.
+                long(7, t + 3 * WINDOW - 600, 1200),
+            ],
+            LEAP,
+        );
+        assert_eq!((trimmed.events, trimmed.descriptions), (0, 2));
+        let kept: Vec<u16> = s
+            .events()
+            .iter()
+            .filter(|e| e.description.is_some())
+            .map(|e| e.id.get())
+            .collect();
+        assert_eq!(kept, [1, 2, 3, 4, 5]);
     }
 
     /// A schedule holds only what an EIT can list: an event that overlaps an earlier one, or

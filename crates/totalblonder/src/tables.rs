@@ -179,8 +179,13 @@ pub fn run(
                         (Vec::<Schedule>::new(), Trimmed::default()),
                     ),
                 };
-                if trimmed.events > 0 {
-                    cycle.add("guide.events_trimmed", u64::from(trimmed.events));
+                if trimmed != Trimmed::default() {
+                    cycle
+                        .add("guide.events_trimmed", u64::from(trimmed.events))
+                        .add(
+                            "guide.descriptions_trimmed",
+                            u64::from(trimmed.descriptions),
+                        );
                 }
                 match build_with_ratings(
                     &lineup,

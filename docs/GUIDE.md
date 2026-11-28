@@ -341,6 +341,10 @@ the last good version and logs why.
 - The server cuts a title to 96 characters, a description to 1,000 characters and an event to
   a little over 12 days. These are limits of the guide's tables. They apply to the events of
   an HLS playlist (§7.2) too.
+- A service's guide has at most 36 events in a three-hour window, and at most 4,000 characters
+  of descriptions in a window. The server leaves out the events after the 36th, and the
+  descriptions that do not fit. It counts both in the `tables.cycle` event
+  (`guide.events_trimmed`, `guide.descriptions_trimmed`).
 - A title or a description is one line of text. The server replaces each line break, tab or
   other control character with a space.
 
