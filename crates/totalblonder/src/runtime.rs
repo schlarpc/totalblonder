@@ -200,7 +200,7 @@ fn start_live(
     if users.is_empty() {
         return Ok((map, threads, None));
     }
-    let card = plant.card.map(|_| CardLink {
+    let card = Some(CardLink {
         regions: crate::surface::Regions::new(),
         decoders: users.len(),
         programs: {
@@ -224,13 +224,13 @@ fn start_live(
     let admission = crate::decode::Admission::new(plant.decode, gauges);
     let mut pcfg = tb_decoder_client::PoolConfig::new(worker_path()?);
     pcfg.hw = admission.hw();
-    if card.is_some() {
+    if plant.card.is_some() {
         pcfg.device_slots = CARD_SLOTS;
     }
     tracing::info!(
         "live video decoding: {:?}; pictures decoded on the card {}",
         plant.decode,
-        if card.is_some() {
+        if plant.card.is_some() {
             "stay on it"
         } else {
             "come through host memory"
@@ -275,14 +275,6 @@ fn start_live(
             video: vtx,
             audio: atx,
             audio_tracks: crate::live::audio_tracks(p),
-            video_spec: crate::live::specs(p),
-            specs: p
-                .ladder
-                .iter()
-                .map(|&f| crate::live::specs(&p.at(f)))
-                .collect(),
-            interlaced: p.ladder.iter().map(|f| f.interlaced()).collect(),
-            rung: p.rung.clone(),
             delay,
             card: card.as_ref().map(|c| (Arc::clone(&c.regions), decoder)),
         };
@@ -608,7 +600,7 @@ fn transform_blocks(plant: &Plant) -> Option<u32> {
         .flat_map(|c| c.programs.iter())
         .collect();
     let cfgs = video::session_configs(&plans);
-    let arenas = video::arena_sizes(&cfgs, 0).ok()?;
+    let arenas = video::arena_sizes(&cfgs, 0, 0).ok()?;
     let kind = plant.video;
     let timed = std::thread::Builder::new()
         .name("video-calibrate".into())
@@ -668,9 +660,11 @@ fn start_video(
             cfgs.push(video::session_config(p, cfgs[i].gop_phase, n));
         }
     }
-    let conv_bytes = card.as_ref().map_or(0, |c| c.conv_bytes);
-    let arenas =
-        video::arena_sizes(&cfgs, conv_bytes).map_err(|e| anyhow::anyhow!("sessions: {e}"))?;
+    let (conv_bytes, stage_bytes) = card
+        .as_ref()
+        .map_or((0, 0), |c| (c.conv_bytes, c.stage_bytes));
+    let arenas = video::arena_sizes(&cfgs, conv_bytes, stage_bytes)
+        .map_err(|e| anyhow::anyhow!("sessions: {e}"))?;
     tracing::info!(
         device = arenas.device,
         host = arenas.host,
@@ -932,16 +926,19 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
             }
             let hub_stats = video::HubStats::default();
             hub_stats.register(&mut reg);
-            // Pictures on the card: the hub's conversion path and the regions it exports,
-            // one per decoder thread, which wait for them.
-            let card = card_link.zip(plant.card).map(|(link, plan)| {
+            // The pictures of live inputs: the hub's conversion path, and for those that stay
+            // on the card the regions it exports, one per decoder thread (the threads wait
+            // for the hub's answer either way).
+            let card = card_link.map(|link| {
                 let stats = crate::devconv::ConvStats::default();
                 stats.register(&mut reg);
                 video::CardSetup {
                     regions: link.regions,
                     decoders: link.decoders,
-                    region_bytes: plan.region_bytes,
+                    region_bytes: plant.card.map_or(0, |c| c.region_bytes),
                     conv_bytes: crate::devconv::device_bytes(link.programs),
+                    stage_bytes: crate::devconv::stage_bytes(link.programs),
+                    keep: plant.card.is_some(),
                     stats,
                 }
             });

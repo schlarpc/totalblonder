@@ -20,7 +20,7 @@ use tb_ts::Stc;
 
 use crate::carrier::CarrierMsg;
 use crate::config::{Format, ProgramPlan};
-use crate::devconv::{self, ConvStats, DevConv};
+use crate::devconv::{self, ConvStats, DevConv, Part};
 use crate::metrics::{Counter, Gauge};
 use crate::overload::{Candidate, Governor, Step};
 use crate::surface::{CardMode, DevicePicture, Regions, SurfaceDevice};
@@ -81,7 +81,8 @@ pub enum Pixels {
     Device(Arc<DevicePicture>),
 }
 
-/// What the hub needs to take pictures on the card ([`crate::surface`]).
+/// What the hub needs to convert the pictures of live inputs ([`crate::devconv`]) and to take
+/// those that are on the card ([`crate::surface`]).
 pub struct CardSetup {
     /// Where the decoder threads wait for the hub's answer.
     pub regions: Arc<Regions>,
@@ -92,6 +93,12 @@ pub struct CardSetup {
     /// Bytes of the conversion path's part of the device arena
     /// ([`crate::devconv::device_bytes`], counted in the arena's size by [`arena_sizes`]).
     pub conv_bytes: u64,
+    /// Bytes of its staging area for pictures in host memory
+    /// ([`crate::devconv::stage_bytes`], counted likewise).
+    pub stage_bytes: u64,
+    /// Pictures decoded on the card stay there (`[video] decode_pictures`); else the hub
+    /// tells every decoder thread to send its pictures through host memory.
+    pub keep: bool,
     /// The conversion path's counters.
     pub stats: ConvStats,
 }
@@ -112,14 +119,14 @@ fn convert_on_card<D: SurfaceDevice>(
     dc: Option<&mut DevConv>,
     sid: SessionId,
     format: Format,
-    parts: &[(Arc<DevicePicture>, Rows)],
+    parts: &[Part],
     afd: &mut Option<tb_m2v_syntax::afd::ActiveFormat>,
 ) -> bool {
     let Some(dc) = dc else { return false };
     let Ok((planes, pitch)) = eng.enc().frame_target(sid) else {
         return false;
     };
-    let Some(fit) = dc.add_picture(eng.dev_mut(), format, &planes, pitch, parts) else {
+    let Some(fit) = dc.add_picture(eng, format, &planes, pitch, parts) else {
         return false;
     };
     set_afd(eng, sid, devconv::active_format(&fit, format), afd);
@@ -349,11 +356,13 @@ pub fn session_configs(plans: &[&ProgramPlan]) -> Vec<SessionConfig> {
 }
 
 /// The arenas a set of sessions needs, measured by opening them in a probe encoder, with a
-/// quarter more for batches made at run time, and `conv_bytes` of the device arena (and the
-/// scratch that goes with them) for the conversion of pictures on the card, if any.
+/// quarter more for batches made at run time, and for the conversion of live inputs'
+/// pictures, if any, `conv_bytes` of the device arena, the scratch that goes with them, and
+/// `stage_bytes` of both arenas.
 pub fn arena_sizes(
     cfgs: &[SessionConfig],
     conv_bytes: u64,
+    stage_bytes: u64,
 ) -> Result<ArenaSizes, tb_m2v_encoder::EncoderError> {
     const HUGE: u64 = 1 << 56;
     let mut e = Encoder::new(
@@ -370,7 +379,10 @@ pub fn arena_sizes(
     let pad = |x: u64| x + x / 4 + (64 << 20);
     let (conv_dev, conv_host) = match conv_bytes {
         0 => (0, 0),
-        n => (n + (1 << 20), devconv::SCRATCH + (1 << 20)),
+        n => (
+            n + stage_bytes + (1 << 20),
+            devconv::SCRATCH + stage_bytes + (1 << 20),
+        ),
     };
     Ok(ArenaSizes {
         device: pad(HUGE - d) + conv_dev,
@@ -761,23 +773,24 @@ pub fn run<D: SurfaceDevice>(
     if let Some(c) = card {
         let mode = match eng.settle() {
             Ok(()) => {
-                dc = DevConv::new(&mut eng, c.conv_bytes, c.stats);
+                dc = DevConv::new(&mut eng, c.conv_bytes, c.stage_bytes, c.stats);
                 match dc.as_mut() {
-                    Some(d) => {
+                    Some(d) if c.keep => {
                         d.shares_mut()
                             .export_regions(eng.dev_mut(), c.decoders, c.region_bytes)
                     }
+                    Some(_) => CardMode::Off,
                     None => {
                         tracing::error!(
-                            "the arenas have no room for the picture converter: decoded \
-                             pictures come through host memory"
+                            "the arenas have no room for the picture converter: live inputs \
+                             cannot be shown"
                         );
                         CardMode::Off
                     }
                 }
             }
             Err(e) => {
-                tracing::error!("settle: {e}: decoded pictures come through host memory");
+                tracing::error!("settle: {e}: live inputs cannot be shown");
                 CardMode::Off
             }
         };
@@ -929,9 +942,17 @@ pub fn run<D: SurfaceDevice>(
                         (Pixels::Device(t), Pixels::Device(b))
                             if il && pic.second().is_some() && !Arc::ptr_eq(t, b) =>
                         {
-                            vec![(Arc::clone(t), Rows::Top), (Arc::clone(b), Rows::Bottom)]
+                            // a field from a picture whose own fields are two instants is
+                            // its field of the same parity; from one instant, all its rows
+                            let field = |p: &Arc<DevicePicture>, rows| Part {
+                                pic: Arc::clone(p),
+                                srows: if p.interlaced { rows } else { Rows::All },
+                                drows: rows,
+                                weave_lp: false,
+                            };
+                            vec![field(t, Rows::Top), field(b, Rows::Bottom)]
                         }
-                        _ => vec![(Arc::clone(a), Rows::All)],
+                        _ => vec![Part::frame(Arc::clone(a))],
                     };
                     let format = s.plan.format;
                     if convert_on_card(&mut eng, dc.as_mut(), sid, format, &parts, &mut afd[i]) {
@@ -997,7 +1018,7 @@ pub fn run<D: SurfaceDevice>(
             let src = match pic {
                 Picture::Device(p) => {
                     let format = s.plan.format;
-                    let parts = [(p, Rows::All)];
+                    let parts = [Part::frame(p)];
                     if convert_on_card(&mut eng, dc.as_mut(), sid, format, &parts, &mut afd[i]) {
                         FrameSource::Device { progressive: false }
                     } else if !first[i] {

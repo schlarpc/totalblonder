@@ -41,6 +41,40 @@ pub fn device_bytes(programs: usize) -> u64 {
     (64 << 20) + programs as u64 * (32 << 20)
 }
 
+/// Bytes of the staging area, in the device arena and again in the host arena, for a line-up
+/// in which `programs` programs have a live input: where pictures in host memory (decoded in
+/// software) are uploaded for the tick that converts them. Two pictures of 2160 lines for
+/// each program; a picture that does not fit is not converted in that tick.
+pub fn stage_bytes(programs: usize) -> u64 {
+    programs.max(2) as u64 * (32 << 20)
+}
+
+/// One conversion of a picture into a frame.
+#[derive(Debug, Clone)]
+pub struct Part {
+    /// The picture.
+    pub pic: Arc<DevicePicture>,
+    /// Its rows that are read: all, or one field of an interlaced picture.
+    pub srows: Rows,
+    /// The frame's rows that are written: all, or one field.
+    pub drows: Rows,
+    /// The [1 2 1]/4 low-pass across the frame's lines (a picture of a 50 or 60 Hz source
+    /// woven into one field, against twitter).
+    pub weave_lp: bool,
+}
+
+impl Part {
+    /// The whole picture into the whole frame.
+    pub fn frame(pic: Arc<DevicePicture>) -> Self {
+        Self {
+            pic,
+            srows: Rows::All,
+            drows: Rows::All,
+            weave_lp: false,
+        }
+    }
+}
+
 /// The hub's counters of the conversion path.
 #[derive(Debug, Clone, Default)]
 pub struct ConvStats {
@@ -157,19 +191,28 @@ pub struct DevConv {
     held: Vec<Arc<DevicePicture>>,
     next_slot: u16,
     shares: Shares,
+    /// The staging area: the same number of bytes of the device arena and of the host arena.
+    stage_dev: DevBuf,
+    stage_host: HostBuf,
+    /// Bytes of it used this tick.
+    staged: u64,
     stats: ConvStats,
 }
 
 impl DevConv {
-    /// Takes the conversion path's memory out of the encoder's arenas (`device_bytes` of the
-    /// device arena, [`SCRATCH`] of the host arena). `None`: the arenas were not sized for it.
+    /// Takes the conversion path's memory out of the encoder's arenas (`device_bytes` and
+    /// `stage_bytes` of the device arena, [`SCRATCH`] and `stage_bytes` of the host arena).
+    /// `None`: the arenas were not sized for it.
     pub fn new<D: SurfaceDevice>(
         eng: &mut Engine<D>,
         device_bytes: u64,
+        stage_bytes: u64,
         stats: ConvStats,
     ) -> Option<Self> {
         let dev = eng.enc_mut().reserve_device(device_bytes)?;
         let scratch = eng.enc_mut().reserve_host(SCRATCH)?;
+        let stage_dev = eng.enc_mut().reserve_device(stage_bytes)?;
+        let stage_host = eng.enc_mut().reserve_host(stage_bytes)?;
         Some(Self {
             conv: Converter::new(),
             low: Lowerer::new(dev, scratch),
@@ -183,6 +226,9 @@ impl DevConv {
             held: Vec::new(),
             next_slot: 0,
             shares: Shares::default(),
+            stage_dev,
+            stage_host,
+            staged: 0,
             stats,
         })
     }
@@ -193,19 +239,19 @@ impl DevConv {
     }
 
     /// Queues the conversion of a picture into the frame at `planes` (the session's
-    /// `frame_target`): each part into the rows given (`All`: the whole frame from one
-    /// picture, scaled as a frame as the worker's software path scales it; `Top` and
-    /// `Bottom`: the two fields of an interlaced frame from two pictures).
+    /// `frame_target`), part by part: one part for a whole frame from one picture, two for
+    /// the two fields of an interlaced frame. A picture in host memory is copied into the
+    /// staging area and uploaded with the tick's plan; one on the card is bound where it is.
     /// Returns where the first part's picture lies in the frame, or `None` when the picture
     /// cannot be converted: nothing is queued then, and the caller gives the encoder
     /// something else.
     pub fn add_picture<D: SurfaceDevice>(
         &mut self,
-        dev: &mut D,
+        eng: &mut Engine<D>,
         format: Format,
         planes: &[DevBuf; 3],
         pitch: u32,
-        parts: &[(Arc<DevicePicture>, Rows)],
+        parts: &[Part],
     ) -> Option<Fit> {
         let (w, h) = format.size();
         if parts.is_empty() {
@@ -218,7 +264,8 @@ impl DevConv {
         // The classes first: a geometry the converter refuses is found before anything is
         // bound or queued.
         let mut made = Vec::with_capacity(parts.len());
-        for (pic, drows) in parts {
+        for part in parts {
+            let pic = &part.pic;
             let ft = fit(pic, format);
             let key = ConvKey {
                 sw: pic.width & !1,
@@ -230,42 +277,57 @@ impl DevConv {
                 ch: ft.ch as u32,
                 dw: ft.rw as u32,
                 dh: ft.rh as u32,
-                // A field of the frame from a picture whose own fields are two instants: its
-                // field of the same parity. From a picture of one instant: all of its rows.
-                srows: if pic.interlaced { *drows } else { Rows::All },
-                drows: *drows,
+                srows: part.srows,
+                drows: part.drows,
                 filter: Filter::Lanczos3,
-                weave_lp: false,
+                weave_lp: part.weave_lp,
             };
             if let Err(e) = self.conv.get(key, &mut self.ops) {
-                tracing::debug!("a picture on the card is not converted: {e}");
+                tracing::debug!("a picture is not converted: {e}");
                 self.stats.failed.inc();
                 return None;
             }
             made.push((ft, key));
         }
-        for (k, (pic, _)) in parts.iter().enumerate() {
-            if !self.shares.bind(dev, pic, self.next_slot + 2 * k as u16) {
-                self.stats.failed.inc();
-                return None;
-            }
-        }
-        let mut full = true;
-        for (k, ((pic, drows), (ft, key))) in parts.iter().zip(&made).enumerate() {
+        // Where each part's planes are: bound where they lie on the card, or staged.
+        let staged_before = self.staged;
+        let mut sources = Vec::with_capacity(parts.len());
+        for (k, part) in parts.iter().enumerate() {
+            let pic = &part.pic;
             let slot = self.next_slot + 2 * k as u16;
-            let job = Job {
-                key: *key,
-                src: Source {
+            let src = match pic.host_bytes() {
+                None if self.shares.bind(eng.dev_mut(), pic, slot) => Some(Source {
                     y: DevRef::foreign(slot, 0),
                     sp_y: pic.y.pitch,
                     uv: DevRef::foreign(slot + 1, 0),
                     sp_uv: pic.uv.pitch,
-                },
+                }),
+                None => None,
+                Some(bytes) => self.stage(eng.host_mut(), bytes).map(|at| Source {
+                    y: DevRef::arena(at + pic.y.off),
+                    sp_y: pic.y.pitch,
+                    uv: DevRef::arena(at + pic.uv.off),
+                    sp_uv: pic.uv.pitch,
+                }),
+            };
+            let Some(src) = src else {
+                self.staged = staged_before;
+                self.stats.failed.inc();
+                return None;
+            };
+            sources.push(src);
+        }
+        let mut full = true;
+        for ((part, (ft, key)), src) in parts.iter().zip(&made).zip(sources) {
+            let pic = &part.pic;
+            let job = Job {
+                key: *key,
+                src,
                 dst: rect(planes, pitch, ft.rx as u32, ft.ry as u32),
             };
             if let Err(e) = self.conv.add(job.key, job.src, job.dst, &mut self.ops) {
                 // (the planes' alignment was checked when the picture was made)
-                tracing::debug!("a picture on the card is not converted: {e}");
+                tracing::debug!("a picture is not converted: {e}");
                 self.stats.failed.inc();
                 return None;
             }
@@ -274,7 +336,7 @@ impl DevConv {
             // Color: once for the rectangle (with the first field of two: both fields of a
             // frame are of one source).
             let to_709 = h >= 720;
-            if (pic.bt709 != to_709 || pic.full_range) && *drows != Rows::Bottom {
+            if (pic.bt709 != to_709 || pic.full_range) && part.drows != Rows::Bottom {
                 self.cscs.push((
                     RectJob {
                         dst: job.dst,
@@ -304,6 +366,20 @@ impl DevConv {
         made.first().map(|m| m.0)
     }
 
+    /// Copies a picture's bytes into the staging area of the host arena, for this tick's
+    /// upload. Returns where they will be in the device arena, or `None` when the area is
+    /// full.
+    fn stage(&mut self, host: &mut [u8], bytes: &[u8]) -> Option<u64> {
+        let len = (bytes.len() as u64).next_multiple_of(64);
+        let dst = self.stage_host.slice(self.staged, bytes.len() as u64)?;
+        // (the device side has the same size: checked once here)
+        self.stage_dev.slice(self.staged, len)?;
+        dst.of_mut(host)?.copy_from_slice(bytes);
+        let at = self.stage_dev.off + self.staged;
+        self.staged += len;
+        Some(at)
+    }
+
     /// Starts over with an empty converter: its classes' tables are no longer known to be on
     /// the device. Nothing of the old one may be in a plan in flight.
     fn reset(&mut self) {
@@ -321,6 +397,14 @@ impl DevConv {
         if self.jobs.is_empty() && self.ops.is_empty() {
             return None;
         }
+        // what was staged this tick, in one upload ahead of the conversions that read it
+        let upload = (self.staged > 0)
+            .then(|| {
+                self.stage_dev
+                    .slice(0, self.staged)
+                    .zip(self.stage_host.slice(0, self.staged))
+            })
+            .flatten();
         for attempt in 0..2 {
             for f in &self.fills {
                 self.conv.fill(*f, &mut self.ops);
@@ -330,6 +414,9 @@ impl DevConv {
                 self.conv.csc(*j, *m, *il, &mut self.ops);
             }
             self.plan.clear();
+            if let Some((dst, src)) = upload {
+                self.plan.main(tb_device::Op::Upload { dst, src });
+            }
             self.low.begin();
             match self
                 .low
@@ -385,6 +472,7 @@ impl DevConv {
         self.fills.clear();
         self.cscs.clear();
         self.next_slot = 0;
+        self.staged = 0;
         eng.dev_mut().unbind();
         // the worker gets the slots back now; surfaces whose pool has gone are unmapped
         self.held.clear();
@@ -446,6 +534,19 @@ mod tests {
         // 16:9 into the 4:3 frame of 480i (samples 10:11): letterbox, rows in fours
         let f = fit(&pic(1920, 1080, None), Format::F480i);
         assert_eq!((f.rx, f.rw, f.ry, f.rh), (0, 704, 60, 360));
+        // 2.4:1 in 1080i: 800 lines, the bars of ST 2016-1 Table B.3
+        let f = fit(&pic(1920, 800, None), Format::F1080i);
+        assert_eq!((f.ry, f.rh), (140, 800));
+        assert_eq!(
+            active_format(&f, Format::F1080i),
+            ActiveFormat {
+                afd: tb_m2v_syntax::afd::WIDER,
+                bars: Some(Bars::TopBottom {
+                    top_end: 653,
+                    bottom_start: 491
+                })
+            }
+        );
         // anamorphic SD (720x480 with 32:27 samples is 16:9) fills an HD frame
         let f = fit(&pic(720, 480, Some((32, 27))), Format::F720p);
         assert_eq!((f.rx, f.ry, f.rw, f.rh), (0, 0, 1280, 720));
@@ -472,12 +573,13 @@ mod tests {
             ..SessionConfig::default()
         };
         let bytes = device_bytes(1);
-        let arenas = crate::video::arena_sizes(std::slice::from_ref(&cfg), bytes).unwrap();
+        let arenas =
+            crate::video::arena_sizes(std::slice::from_ref(&cfg), bytes, stage_bytes(1)).unwrap();
         let dev = RefDevice::new(arenas).unwrap();
         let mut eng = Engine::new(dev, crate::video::encoder_options(), 5.0);
         let sid = eng.enc_mut().open(&cfg).unwrap();
         eng.settle().unwrap();
-        let dc = DevConv::new(&mut eng, bytes, ConvStats::default()).unwrap();
+        let dc = DevConv::new(&mut eng, bytes, stage_bytes(1), ConvStats::default()).unwrap();
         (eng, sid, dc)
     }
 
@@ -496,17 +598,24 @@ mod tests {
     }
 
     /// Converts `parts` into the session's frame and reads the frame back.
-    fn convert(
-        format: Format,
-        parts: &[(Arc<DevicePicture>, Rows)],
-    ) -> (Option<Fit>, [Vec<u8>; 3], usize) {
+    fn convert(format: Format, parts: &[Part]) -> (Option<Fit>, [Vec<u8>; 3], usize) {
         let (mut eng, sid, mut dc) = engine(format);
         let (planes, pitch) = eng.enc().frame_target(sid).unwrap();
-        let fit = dc.add_picture(eng.dev_mut(), format, &planes, pitch, parts);
+        let fit = dc.add_picture(&mut eng, format, &planes, pitch, parts);
         let ticket = dc.submit(&mut eng);
         dc.finish(&mut eng, ticket);
         let (got, pitch) = target(&mut eng, sid);
         (fit, got, pitch)
+    }
+
+    /// A whole picture of one instant into one field of the frame.
+    fn field(pic: Arc<DevicePicture>, drows: Rows) -> Part {
+        Part {
+            pic,
+            srows: Rows::All,
+            drows,
+            weave_lp: false,
+        }
     }
 
     fn near(a: u8, b: u8) -> bool {
@@ -519,7 +628,7 @@ mod tests {
     fn a_picture_on_the_card_fills_the_encoders_planes() {
         let (fit, [y, u, v], pitch) = convert(
             Format::F720p,
-            &[(flat(640, 360, None, [90, 100, 160]), Rows::All)],
+            &[Part::frame(flat(640, 360, None, [90, 100, 160]))],
         );
         let fit = fit.unwrap();
         assert_eq!((fit.rw, fit.rh), (1280, 720));
@@ -549,7 +658,7 @@ mod tests {
     fn a_narrower_picture_gets_black_bars() {
         let (fit, [y, u, _], pitch) = convert(
             Format::F720p,
-            &[(flat(640, 480, None, [200, 128, 128]), Rows::All)],
+            &[Part::frame(flat(640, 480, None, [200, 128, 128]))],
         );
         let fit = fit.unwrap();
         assert_eq!((fit.rx, fit.rw, fit.rh), (160, 960, 720));
@@ -569,8 +678,8 @@ mod tests {
         let (fit, [y, ..], pitch) = convert(
             Format::F480i,
             &[
-                (flat(640, 480, None, [60, 128, 128]), Rows::Top),
-                (flat(640, 480, None, [200, 128, 128]), Rows::Bottom),
+                field(flat(640, 480, None, [60, 128, 128]), Rows::Top),
+                field(flat(640, 480, None, [200, 128, 128]), Rows::Bottom),
             ],
         );
         assert_eq!(fit.map(|f| (f.rw, f.rh)), Some((704, 480)));
@@ -596,9 +705,12 @@ mod tests {
         let good = flat(640, 480, None, [77, 128, 128]);
         // two samples wide: smaller than the filter
         let tiny = flat(2, 2, None, [50, 128, 128]);
-        let parts = [(Arc::clone(&good), Rows::Top), (tiny, Rows::Bottom)];
+        let parts = [
+            field(Arc::clone(&good), Rows::Top),
+            field(tiny, Rows::Bottom),
+        ];
         assert!(
-            dc.add_picture(eng.dev_mut(), format, &planes, pitch, &parts)
+            dc.add_picture(&mut eng, format, &planes, pitch, &parts)
                 .is_none()
         );
         assert_eq!(dc.stats.failed.get(), 1);
@@ -607,9 +719,9 @@ mod tests {
         // nothing was written into the frame
         let (before, _) = target(&mut eng, sid);
         assert!(before[0].iter().all(|&s| s == 0));
-        let parts = [(good, Rows::All)];
+        let parts = [Part::frame(good)];
         assert!(
-            dc.add_picture(eng.dev_mut(), format, &planes, pitch, &parts)
+            dc.add_picture(&mut eng, format, &planes, pitch, &parts)
                 .is_some()
         );
         let ticket = dc.submit(&mut eng);
@@ -638,9 +750,9 @@ mod tests {
                 None,
                 [99, 128, 128],
             );
-            let parts = [(p, Rows::All)];
+            let parts = [Part::frame(p)];
             assert!(
-                dc.add_picture(eng.dev_mut(), format, &planes, pitch, &parts)
+                dc.add_picture(&mut eng, format, &planes, pitch, &parts)
                     .is_some()
             );
             let ticket = dc.submit(&mut eng);

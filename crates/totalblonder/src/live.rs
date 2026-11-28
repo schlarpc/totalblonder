@@ -31,9 +31,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 use std::time::{Duration, Instant};
 
-use tb_decoder_client::proto::wire::{
-    Aspect, AudioLayout, AudioSpec, Deinterlace, OutputSpec, StreamOpen, VideoSpec,
-};
+use tb_decoder_client::proto::wire::{AudioLayout, AudioSpec, OutputSpec, StreamOpen};
 use tb_decoder_client::{
     Decoded, Decoder, DecoderPool, DeviceFrame, DeviceRegion, Event, VideoFrame,
 };
@@ -145,14 +143,6 @@ pub struct LiveTarget {
     pub audio: Vec<SyncSender<LiveAudio>>,
     /// What each track asks of the input.
     pub audio_tracks: Vec<TrackWant>,
-    /// Pictures at the program's size.
-    pub video_spec: VideoSpec,
-    /// Pictures at each rung of the program's ladder (`video_spec` is rung 0).
-    pub specs: Vec<VideoSpec>,
-    /// Whether each rung's format is interlaced (for the bar data's line numbers).
-    pub interlaced: Vec<bool>,
-    /// The program's rung now: the thread follows it.
-    pub rung: crate::config::Rung,
     /// Δ.
     pub delay: u64,
     /// Pictures decoded on the card stay there: where the hub's answer comes (how, and this
@@ -176,7 +166,6 @@ pub fn audio_tracks(p: &ProgramPlan) -> Vec<TrackWant> {
 /// feeds. Audio streams no track takes are left out (their packets are not sent).
 fn opens(
     list: &[tb_media::StreamInfo],
-    video: VideoSpec,
     tracks: &[TrackWant],
     placement: Placement,
     keep: bool,
@@ -200,7 +189,8 @@ fn opens(
         .filter_map(|info| {
             let kind = info.codec.kind();
             let (output, decode) = match kind {
-                MediaKind::Video => (OutputSpec::Video(video), placement.decode_on()),
+                // pictures as decoded: the hub converts them, whatever the program's format
+                MediaKind::Video => (OutputSpec::Native, placement.decode_on()),
                 MediaKind::Audio => {
                     routes.get(&info.index)?;
                     (
@@ -216,50 +206,12 @@ fn opens(
                 info: info.clone(),
                 output,
                 decode,
-                // decoded on the card, a picture stays there; `output` is for the rest
+                // decoded on the card, a picture stays there; the rest come in host memory
                 device_frames: keep && kind == MediaKind::Video && decode == DecodeOn::Device,
             })
         })
         .collect();
     (opens, routes)
-}
-
-/// The worker's video output spec for a program.
-pub fn specs(p: &ProgramPlan) -> VideoSpec {
-    let (w, h) = p.format.size();
-    let (an, ad) = p.format.display_aspect();
-    VideoSpec {
-        width: w,
-        height: h,
-        // the coded frame's aspect: the source is fitted into what the TV will show
-        display_aspect: Rational::new(an, ad).unwrap_or(Rational::MILLIS),
-        aspect: Aspect::Fit,
-        // Interlaced outputs take frames as they come; the encoder codes them as frames.
-        deinterlace: Deinterlace::Off,
-    }
-}
-
-/// The Active Format Description and bar data of a converted picture: the rectangle its source
-/// fills in a frame of `spec`, interlaced or not (the whole frame when the worker does not
-/// say). The worker centers the rectangle on even coordinates (`tb-avworker`, its fit:
-/// `x = (w − aw) / 4 · 2`, likewise `y`).
-pub fn active_format(
-    spec: &VideoSpec,
-    interlaced: bool,
-    active: Option<(u32, u32)>,
-) -> tb_m2v_syntax::afd::ActiveFormat {
-    use tb_m2v_syntax::afd::{ActiveFormat, Raster, describe};
-    let (w, h) = (spec.width, spec.height);
-    let (aw, ah) = active.unwrap_or((w, h));
-    let Some(raster) = Raster::of(w, h, interlaced) else {
-        return ActiveFormat::FULL;
-    };
-    let wide = spec.display_aspect.num() * 3 > spec.display_aspect.den() * 4;
-    let (x, y) = (
-        (w.saturating_sub(aw)) / 4 * 2,
-        (h.saturating_sub(ah)) / 4 * 2,
-    );
-    describe(raster, wide, w, h, x, y, aw, ah)
 }
 
 /// The queue an ingest thread feeds and the decoder thread drains.
@@ -432,10 +384,7 @@ pub fn run_decoder(
     // The worker running now: one `decoder.worker` wide event per worker, from ready to exit,
     // with what it decoded.
     let mut worker: Option<(tb_telemetry::Wide, u64, u64)> = None;
-    let mut rung = target.rung.get();
-    let mut spec = target.specs.get(rung).copied().unwrap_or(target.video_spec);
-    dec.set_video_output(Some(spec));
-    // the session's streams, announced again with the new spec when the program changes format
+    // the session's streams, announced again when its video moves to the other decoder
     let mut streams: Option<Vec<tb_media::StreamInfo>> = None;
     // audio stream -> the tracks it feeds; the streams the worker has open
     let mut routes: HashMap<StreamIndex, Vec<usize>> = HashMap::new();
@@ -447,11 +396,10 @@ pub fn run_decoder(
     let mut fell_back = false;
     let announce = |dec: &mut Decoder,
                     list: &[tb_media::StreamInfo],
-                    spec: VideoSpec,
                     placement: Placement,
                     routes: &mut HashMap<StreamIndex, Vec<usize>>,
                     opened: &mut std::collections::HashSet<StreamIndex>| {
-        let (o, r) = opens(list, spec, &target.audio_tracks, placement, keep);
+        let (o, r) = opens(list, &target.audio_tracks, placement, keep);
         *opened = o.iter().map(|s| s.info.index).collect();
         if r != *routes {
             let mut desc: Vec<String> = r
@@ -494,7 +442,7 @@ pub fn run_decoder(
                                 st
                             });
                             let placement = seat.as_ref().map_or(Placement::Host, Seat::placement);
-                            announce(&mut dec, s, spec, placement, &mut routes, &mut opened);
+                            announce(&mut dec, s, placement, &mut routes, &mut opened);
                             streams = Some(s.clone());
                             bases = s
                                 .iter()
@@ -526,20 +474,6 @@ pub fn run_decoder(
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return,
-            }
-        }
-        // The program stepped to another format: the worker converts to the new size from the
-        // next key frame of the streams announced again.
-        let r = target.rung.get();
-        if r != rung
-            && let Some(&s) = target.specs.get(r)
-        {
-            rung = r;
-            spec = s;
-            dec.set_video_output(Some(spec));
-            if let Some(list) = &streams {
-                let placement = seat.as_ref().map_or(Placement::Host, Seat::placement);
-                announce(&mut dec, list, spec, placement, &mut routes, &mut opened);
             }
         }
         // What the worker made: a bounded batch (until the deadline, and no more frames than
@@ -620,18 +554,22 @@ pub fn run_decoder(
                     }
                     let Some(at) = m.at() else { continue };
                     let (data, afd, on_card) = match pic {
-                        Pic::Host(f) => {
-                            // a frame converted under the old spec is not the program's
-                            // size: dropped, before anything is copied
-                            if f.desc.width != spec.width || f.desc.height != spec.height {
+                        // decoded in software: copied out of the worker's shared memory
+                        // as decoded; the hub uploads and converts it
+                        Pic::Host(f) => match DevicePicture::from_host(&f) {
+                            Ok(p) => (
+                                Pixels::Device(Arc::new(p)),
+                                tb_m2v_syntax::afd::ActiveFormat::FULL,
+                                false,
+                            ),
+                            Err(e) => {
+                                if stats.card_refused.get() == 0 {
+                                    tracing::warn!(input = name, "a picture is not used: {e}");
+                                }
+                                stats.card_refused.inc();
                                 continue;
                             }
-                            // the one copy out of the worker's shared memory (never a
-                            // borrowed view: a misbehaving worker can still write the slot)
-                            let il = target.interlaced.get(rung).copied().unwrap_or(true);
-                            let afd = active_format(&spec, il, f.desc.active);
-                            (Pixels::Host(Arc::new(f.planes())), afd, false)
-                        }
+                        },
                         // as decoded, whatever the program's size: the hub converts it
                         Pic::Card(f) => match DevicePicture::from_frame(f, region_index) {
                             Ok(p) => (
@@ -734,14 +672,7 @@ pub fn run_decoder(
             }
         }
         if reannounce && let (Some(list), Some(st)) = (&streams, &seat) {
-            announce(
-                &mut dec,
-                list,
-                spec,
-                st.placement(),
-                &mut routes,
-                &mut opened,
-            );
+            announce(&mut dec, list, st.placement(), &mut routes, &mut opened);
         }
         let _ = mapper.poll(Ticks27((clock.now() + delay) as i64));
         for e in dec.events() {
@@ -913,50 +844,5 @@ mod tests {
         }
         assert_eq!(n, INPUT_QUEUE_EVENTS);
         assert_eq!(sink.bytes.load(Ordering::Acquire), 0);
-    }
-
-    #[test]
-    fn active_format_of_the_fitted_rectangle() {
-        use tb_m2v_syntax::afd::{ActiveFormat, Bars, LETTER_16_9, PILLAR_4_3, WIDER};
-        let spec = |w, h, an, ad| VideoSpec {
-            width: w,
-            height: h,
-            display_aspect: Rational::new(an, ad).unwrap(),
-            aspect: Aspect::Fit,
-            deinterlace: Deinterlace::Off,
-        };
-        let hd = spec(1920, 1080, 16, 9);
-        assert_eq!(
-            active_format(&hd, true, Some((1440, 1080))),
-            ActiveFormat {
-                afd: PILLAR_4_3,
-                bars: Some(Bars::LeftRight {
-                    left_end: 239,
-                    right_start: 1680
-                })
-            }
-        );
-        assert_eq!(
-            active_format(&hd, true, Some((1920, 1080))),
-            ActiveFormat::FULL
-        );
-        assert_eq!(active_format(&hd, true, None), ActiveFormat::FULL);
-        // 2.4:1 in 1080i: 800 lines, the bars of ST 2016-1 Table B.3
-        assert_eq!(
-            active_format(&hd, true, Some((1920, 800))),
-            ActiveFormat {
-                afd: WIDER,
-                bars: Some(Bars::TopBottom {
-                    top_end: 653,
-                    bottom_start: 491
-                })
-            }
-        );
-        let sd = spec(704, 480, 4, 3);
-        assert_eq!(active_format(&sd, true, Some((704, 360))).afd, LETTER_16_9);
-        assert_eq!(
-            active_format(&sd, true, Some((704, 480))),
-            ActiveFormat::FULL
-        );
     }
 }

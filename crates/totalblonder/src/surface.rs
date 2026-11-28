@@ -27,7 +27,7 @@ use std::os::fd::AsFd;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
-use tb_decoder_client::{DeviceFrame, Place, Surface};
+use tb_decoder_client::{DeviceFrame, Place, Surface, VideoFrame};
 use tb_device_gpu::{GpuDevice, IPC_HANDLE_BYTES, Runtime, ShareId};
 use tb_device_ref::RefDevice;
 use tb_engine::device::{Guarded, TickDevice};
@@ -38,7 +38,8 @@ use tb_media::{Matrix, PixelFormat, Range, VideoFrameDesc};
 enum Mem {
     /// A slot of the decoder worker's device pool; dropping it gives the slot back.
     Frame(DeviceFrame),
-    /// Host bytes standing in for device memory: what the reference device binds (tests).
+    /// Host memory: a picture decoded in software. The hub uploads it into its staging area
+    /// on the device for the tick that converts it.
     Bytes(Vec<u8>),
 }
 
@@ -173,13 +174,83 @@ impl DevicePicture {
         Ok(p)
     }
 
-    /// A picture whose "device" memory is `bytes`, laid out as `desc` says: for the reference
-    /// device, which binds a copy of the bytes (tests of the hub's device path without a
-    /// card).
+    /// A picture in host memory: `bytes` laid out as `desc` says (NV12 or P010).
     pub fn from_bytes(desc: &VideoFrameDesc, bytes: Vec<u8>) -> Result<Self, Unusable> {
         let mut p = Self::build(desc, 0, bytes.len() as u64)?;
         p.mem = Mem::Bytes(bytes);
         Ok(p)
+    }
+
+    /// The picture of a frame decoded in software, copied out of the worker's shared memory
+    /// (the one copy: a misbehaving worker can still write its slot) as NV12 or P010 with
+    /// every row at its full pitch. Planar 4:2:0 is interleaved on the way.
+    pub fn from_host(frame: &VideoFrame) -> Result<Self, Unusable> {
+        let d = &frame.desc;
+        let Some(&first) = d.planes.first() else {
+            return Err(Unusable::Format);
+        };
+        let pitch = first.stride as usize;
+        let (h, ch) = (d.height as usize, (d.height as usize).div_ceil(2));
+        let mut bytes = Vec::with_capacity(pitch * (h + ch));
+        if !frame.append_plane(0, &mut bytes) {
+            return Err(Unusable::Format);
+        }
+        bytes.resize(pitch * h, 0);
+        match d.format {
+            PixelFormat::Nv12 | PixelFormat::P010 => {
+                if d.planes.get(1).map(|p| p.stride as usize) != Some(pitch)
+                    || !frame.append_plane(1, &mut bytes)
+                {
+                    return Err(Unusable::Format);
+                }
+            }
+            PixelFormat::Yuv420p => {
+                let (Some(u), Some(v), Some(pu)) =
+                    (frame.plane(1), frame.plane(2), d.planes.get(1))
+                else {
+                    return Err(Unusable::Format);
+                };
+                let (su, cw) = (pu.stride as usize, (d.width as usize).div_ceil(2));
+                if pitch < 2 * cw {
+                    return Err(Unusable::Bounds);
+                }
+                for row in 0..ch {
+                    let at = bytes.len();
+                    let (Some(ur), Some(vr)) = (
+                        u.get(row * su..row * su + cw),
+                        v.get(row * su..row * su + cw),
+                    ) else {
+                        return Err(Unusable::Bounds);
+                    };
+                    bytes.extend(ur.iter().zip(vr).flat_map(|(a, b)| [*a, *b]));
+                    bytes.resize(at + pitch, 0);
+                }
+            }
+        }
+        bytes.resize(pitch * (h + ch), 0);
+        let mut nv = d.clone();
+        if d.format == PixelFormat::Yuv420p {
+            nv.format = PixelFormat::Nv12;
+        }
+        nv.planes = vec![
+            tb_media::Plane {
+                offset: 0,
+                stride: first.stride,
+            },
+            tb_media::Plane {
+                offset: u32::try_from(pitch * h).map_err(|_| Unusable::Bounds)?,
+                stride: first.stride,
+            },
+        ];
+        Self::from_bytes(&nv, bytes)
+    }
+
+    /// The picture's bytes, if it is in host memory.
+    pub fn host_bytes(&self) -> Option<&[u8]> {
+        match &self.mem {
+            Mem::Bytes(b) => Some(b),
+            Mem::Frame(_) => None,
+        }
     }
 }
 
@@ -198,10 +269,6 @@ pub trait SurfaceDevice: TickDevice {
     }
     /// Binds `len` bytes at `off` of a share to foreign slot `slot`.
     fn bind_share(&mut self, _slot: u16, _share: ShareId, _off: u64, _len: u64) -> bool {
-        false
-    }
-    /// Binds a copy of `bytes` to foreign slot `slot` (the reference device).
-    fn bind_bytes(&mut self, _slot: u16, _bytes: &[u8]) -> bool {
         false
     }
     /// Gives a share up (the device frees it when no plan can read it any more).
@@ -235,10 +302,6 @@ impl<R: Runtime> SurfaceDevice for GpuDevice<R> {
 }
 
 impl SurfaceDevice for RefDevice {
-    fn bind_bytes(&mut self, slot: u16, bytes: &[u8]) -> bool {
-        self.bind_foreign(slot, bytes.len()).copy_from_slice(bytes);
-        true
-    }
     fn unbind(&mut self) {
         self.unbind_foreign();
     }
@@ -253,9 +316,6 @@ impl<D: SurfaceDevice> SurfaceDevice for Guarded<D> {
     }
     fn bind_share(&mut self, slot: u16, share: ShareId, off: u64, len: u64) -> bool {
         self.inner_mut().bind_share(slot, share, off, len)
-    }
-    fn bind_bytes(&mut self, slot: u16, bytes: &[u8]) -> bool {
-        self.inner_mut().bind_bytes(slot, bytes)
     }
     fn release(&mut self, share: ShareId) {
         self.inner_mut().release(share);
@@ -349,31 +409,18 @@ impl Shares {
         }
     }
 
-    /// Binds the picture's luma plane to foreign slot `slot` and its chroma plane to
-    /// `slot + 1`. False: the picture cannot be read on this device (nothing is bound that a
-    /// plan may use).
+    /// Binds the luma plane of a picture that is on the card to foreign slot `slot` and its
+    /// chroma plane to `slot + 1`. False: the picture cannot be read on this device, or is
+    /// in host memory (nothing is bound that a plan may use).
     pub fn bind<D: SurfaceDevice>(&mut self, dev: &mut D, pic: &DevicePicture, slot: u16) -> bool {
         let Some(slot_uv) = slot.checked_add(1) else {
             return false;
         };
-        match &pic.mem {
-            Mem::Bytes(b) => [(slot, pic.y), (slot_uv, pic.uv)]
-                .into_iter()
-                .all(|(s, p)| {
-                    usize::try_from(p.off)
-                        .ok()
-                        .zip(usize::try_from(p.len()).ok())
-                        .and_then(|(o, n)| b.get(o..o.checked_add(n)?))
-                        .is_some_and(|bytes| dev.bind_bytes(s, bytes))
-                }),
-            Mem::Frame(_) => {
-                let Some(share) = self.share_of(dev, pic) else {
-                    return false;
-                };
-                dev.bind_share(slot, share, pic.y.off, pic.y.len())
-                    && dev.bind_share(slot_uv, share, pic.uv.off, pic.uv.len())
-            }
-        }
+        let Some(share) = self.share_of(dev, pic) else {
+            return false;
+        };
+        dev.bind_share(slot, share, pic.y.off, pic.y.len())
+            && dev.bind_share(slot_uv, share, pic.uv.off, pic.uv.len())
     }
 
     /// Unmaps the surfaces that have gone, all at once (spread over ticks, each unmapping
