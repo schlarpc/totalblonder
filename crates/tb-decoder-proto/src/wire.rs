@@ -392,6 +392,17 @@ pub enum ToWorker {
     },
     /// Exit cleanly.
     Shutdown,
+    /// The parent is done with a pool of the worker's own surfaces that the worker retired:
+    /// every slot is released and no surface of it is mapped in the parent any more. Until
+    /// then the worker keeps the surfaces alive, so that no surface is destroyed while the
+    /// parent's device context maps it. (Measured on an RX 7900 XTX with the other order,
+    /// six inputs ending together: with carriers written to files, the parent's mux threads
+    /// stood still for 0.4 s while it unmapped the destroyed surfaces; with carriers sent
+    /// over UDP no stall was seen in either order.)
+    PoolGone {
+        /// The pool.
+        pool: u32,
+    },
 }
 
 /// Why the worker does not decode a stream.
@@ -1270,6 +1281,7 @@ mod kind {
     pub const RELEASE: u16 = 7;
     pub const PING: u16 = 8;
     pub const SHUTDOWN: u16 = 9;
+    pub const POOL_GONE: u16 = 10;
 
     pub const HELLO: u16 = 64;
     pub const READY: u16 = 65;
@@ -1368,6 +1380,10 @@ impl ToWorker {
                 Ok(())
             }),
             Self::Shutdown => frame(out, kind::SHUTDOWN, |_| Ok(())),
+            Self::PoolGone { pool } => frame(out, kind::POOL_GONE, |w| {
+                w.u32(*pool);
+                Ok(())
+            }),
         }
     }
 
@@ -1466,6 +1482,7 @@ impl ToWorker {
             }
             kind::PING => Self::Ping { seq: r.u64()? },
             kind::SHUTDOWN => Self::Shutdown,
+            kind::POOL_GONE => Self::PoolGone { pool: r.u32()? },
             k => return Err(WireError::Kind(k)),
         };
         r.finish()?;
@@ -1851,6 +1868,7 @@ mod tests {
             },
             ToWorker::Ping { seq: 42 },
             ToWorker::Shutdown,
+            ToWorker::PoolGone { pool: 9 },
         ]
     }
 

@@ -265,6 +265,9 @@ const DEVICE_RETRY: Duration = Duration::from_secs(2);
 /// Times a device pool that came out smaller than the region is asked for anew.
 const DEVICE_GROWS: u8 = 3;
 
+/// Retired pools of surfaces kept at most while the parent has not said it is done with them.
+const KEPT_POOLS: usize = 8;
+
 /// A device pool as the worker sees it.
 struct DevicePool {
     id: u32,
@@ -324,6 +327,10 @@ struct Worker {
     /// The parent's device memory, once a pool in it was granted. Declared before `hw`: it
     /// is dropped first (it lives in the device's context).
     region: Option<av::CudaRegion>,
+    /// Retired pools of the decoder's own surfaces, kept (the frames context, and with it
+    /// every surface, and the frames the parent still shows) until the parent says it has
+    /// unmapped them (`PoolGone`). Declared before `hw`: dropped first.
+    kept: VecDeque<(u32, DeviceMem)>,
     hw: Option<av::HwDevice>,
     stats: WorkerStats,
     packets_seen: u32,
@@ -453,6 +460,7 @@ impl Worker {
                     ));
                 }
                 ToWorker::Shutdown => exit(0),
+                ToWorker::PoolGone { pool } => self.pool_gone(pool),
                 m @ (ToWorker::PoolGrant(_) | ToWorker::PoolDenied { .. }) => return Some((m, fd)),
                 m => self.deferred.push_back((m, fd)),
             }
@@ -503,7 +511,25 @@ impl Worker {
     fn retire_device(&mut self, i: usize) {
         if let Some(old) = self.streams[i].dpool.take() {
             self.send(&FromWorker::RetirePool { pool: old.id });
+            self.keep(old);
         }
+    }
+
+    /// A retired pool of the decoder's own surfaces stays alive until the parent has unmapped
+    /// it (`PoolGone`); a parent that never says so loses the oldest when more than
+    /// [`KEPT_POOLS`] wait.
+    fn keep(&mut self, pool: DevicePool) {
+        if matches!(pool.mem, DeviceMem::Surfaces { .. }) {
+            self.kept.push_back((pool.id, pool.mem));
+            while self.kept.len() > KEPT_POOLS {
+                self.kept.pop_front();
+            }
+        }
+    }
+
+    /// The parent no longer maps a retired pool's surfaces: they may go.
+    fn pool_gone(&mut self, pool: u32) {
+        self.kept.retain(|(id, _)| *id != pool);
     }
 
     fn handle_streams(&mut self, list: Vec<StreamOpen>) {
@@ -536,6 +562,9 @@ impl Worker {
             .flatten()
             {
                 self.send(&FromWorker::RetirePool { pool: id });
+            }
+            if let Some(p) = s.dpool.take() {
+                self.keep(p);
             }
         }
         for StreamOpen {
@@ -2100,6 +2129,7 @@ fn main() -> ExitCode {
         frame,
         sw,
         region: None,
+        kept: VecDeque::new(),
         hw,
         stats: WorkerStats::default(),
         packets_seen: 0,
@@ -2121,6 +2151,7 @@ fn main() -> ExitCode {
                 w.send(&FromWorker::Pong { seq, stats });
             }
             ToWorker::Shutdown => return ExitCode::SUCCESS,
+            ToWorker::PoolGone { pool } => w.pool_gone(pool),
             ToWorker::Configure(_) | ToWorker::PoolGrant(_) | ToWorker::PoolDenied { .. } => {
                 return ExitCode::from(EXIT_PROTOCOL as u8);
             }

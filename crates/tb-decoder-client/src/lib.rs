@@ -498,6 +498,9 @@ struct Running {
     maps: BTreeMap<u32, Arc<Mapping>>,
     /// The surfaces bound to the slots of each pool of surfaces.
     surfaces: BTreeMap<u32, Vec<Option<Arc<Surface>>>>,
+    /// Per pool of surfaces, the token its surfaces share: when the last holder drops it, the
+    /// worker is told that the pool has gone ([`frames::PoolToken`]).
+    tokens: BTreeMap<u32, Arc<frames::PoolToken>>,
     streams: Streams,
     wd: Watchdog,
     hello: bool,
@@ -947,6 +950,12 @@ impl Decoder {
         for (pool, slots) in by_pool {
             self.ctrl(&ToWorker::Release { pool, slots }, None);
         }
+        // pools of surfaces nothing here can map any more: the worker may destroy them
+        for (g, pool) in self.releases.drain_gone() {
+            if self.run.as_ref().is_some_and(|r| r.generation == g) {
+                self.ctrl(&ToWorker::PoolGone { pool }, None);
+            }
+        }
         self.read_messages(now);
         if let Err(v) = self.drain_stderr(now) {
             self.violation(v);
@@ -1127,6 +1136,7 @@ impl Decoder {
             pools: PoolTable::default(),
             maps: BTreeMap::new(),
             surfaces: BTreeMap::new(),
+            tokens: BTreeMap::new(),
             streams: Streams::default(),
             wd: Watchdog::new(cfg.watchdog.clone(), now),
             hello: false,
@@ -1348,6 +1358,14 @@ impl Decoder {
                         if g.memory == tb_decoder_proto::wire::PoolMemory::Surfaces {
                             run.surfaces
                                 .insert(g.pool, vec![None; usize::from(g.slots)]);
+                            run.tokens.insert(
+                                g.pool,
+                                frames::PoolToken::new(
+                                    Arc::clone(&self.releases),
+                                    run.generation,
+                                    g.pool,
+                                ),
+                            );
                         }
                         self.ctrl(&ToWorker::PoolGrant(g), None);
                     }
@@ -1369,12 +1387,17 @@ impl Decoder {
                     return Err(Violation::Bind { pool, slot, len });
                 }
                 run.pools.bind(pool, slot, len)?;
+                let token = run
+                    .tokens
+                    .get(&pool)
+                    .cloned()
+                    .ok_or(Violation::UnknownPool(pool))?;
                 let place = run
                     .surfaces
                     .get_mut(&pool)
                     .and_then(|s| s.get_mut(usize::from(slot)))
                     .ok_or(Violation::UnknownPool(pool))?;
-                *place = Some(Arc::new(Surface::new(fd, len)));
+                *place = Some(Arc::new(Surface::new(fd, len, token)));
             }
             FromWorker::NeedPool {
                 stream,
@@ -1687,6 +1710,8 @@ fn flush(run: &mut Running) {
 fn forget_pool(run: &mut Running, region: Option<&mut Region>, pool: u32) {
     run.maps.remove(&pool);
     run.surfaces.remove(&pool);
+    // (the surfaces' holders elsewhere keep the token; the worker hears when the last goes)
+    run.tokens.remove(&pool);
     if let Some(region) = region {
         region.pool_gone(run.generation, pool);
     }

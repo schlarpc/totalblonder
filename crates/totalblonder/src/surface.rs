@@ -24,7 +24,7 @@
 //! threads.
 
 use std::os::fd::AsFd;
-use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 use tb_decoder_client::{DeviceFrame, Place, Surface};
@@ -274,9 +274,12 @@ const MAX_IMPORTS: usize = 1024;
 #[derive(Debug, Default)]
 pub struct Shares {
     regions: Vec<Option<ShareId>>,
-    /// Mapped surfaces, by the identity of the client's `Surface`. A mapping goes when its
-    /// surface has gone (the worker's pool was retired and every picture of it dropped).
-    imports: Vec<(Weak<Surface>, ShareId)>,
+    /// Mapped surfaces, by the identity of the client's `Surface`. A mapping goes when nothing
+    /// else holds its surface (the worker's pool was retired and every picture of it
+    /// dropped). The table's own reference is dropped only after the unmapping: the worker
+    /// keeps a pool's surfaces alive until the last `Surface` of it has gone here, so no
+    /// surface is destroyed while this device still maps it.
+    imports: Vec<(Arc<Surface>, ShareId)>,
     /// Imports refused by the device, for the log (once per run of failures).
     import_failed: bool,
 }
@@ -320,7 +323,7 @@ impl Shares {
             Place::Region { .. } => self.regions.get(pic.region?).copied().flatten(),
             Place::Surface(s) => {
                 let key = Arc::as_ptr(s);
-                if let Some((_, share)) = self.imports.iter().find(|(w, _)| w.as_ptr() == key) {
+                if let Some((_, share)) = self.imports.iter().find(|(w, _)| Arc::as_ptr(w) == key) {
                     return Some(*share);
                 }
                 if self.imports.len() >= MAX_IMPORTS {
@@ -332,7 +335,7 @@ impl Shares {
                 match dev.import(s) {
                     Ok(share) => {
                         self.import_failed = false;
-                        self.imports.push((Arc::downgrade(s), share));
+                        self.imports.push((Arc::clone(s), share));
                         Some(share)
                     }
                     Err(e) => {
@@ -377,8 +380,8 @@ impl Shares {
     /// stalled the device anew: measured on an RX 7900 XTX). Call when no plan is in flight
     /// that could read them (the device defers the unmapping itself if one is).
     pub fn prune<D: SurfaceDevice>(&mut self, dev: &mut D) {
-        self.imports.retain(|(w, share)| {
-            let alive = w.strong_count() > 0;
+        self.imports.retain(|(s, share)| {
+            let alive = Arc::strong_count(s) > 1;
             if !alive {
                 dev.release(*share);
             }

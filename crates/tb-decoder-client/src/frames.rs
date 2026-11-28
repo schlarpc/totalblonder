@@ -13,13 +13,48 @@ use tb_sandbox::shm::Mapping;
 #[derive(Debug)]
 pub(crate) struct ReleaseQueue {
     slots: Mutex<Vec<(u64, ValidSlot)>>,
+    /// Pools of surfaces whose last surface has gone: worker generation and pool.
+    gone: Mutex<Vec<(u64, u32)>>,
     wake: OwnedFd,
+}
+
+/// Held by the decoder's record of a pool of surfaces and by every [`Surface`] of the pool.
+/// When the last of them is dropped, nothing in this process can map a surface of the pool
+/// any more, and the decoder tells the worker (`ToWorker::PoolGone`), which may then destroy
+/// its surfaces.
+#[derive(Debug)]
+pub(crate) struct PoolToken {
+    queue: Arc<ReleaseQueue>,
+    generation: u64,
+    pool: u32,
+}
+
+impl PoolToken {
+    pub(crate) fn new(queue: Arc<ReleaseQueue>, generation: u64, pool: u32) -> Arc<Self> {
+        Arc::new(Self {
+            queue,
+            generation,
+            pool,
+        })
+    }
+}
+
+impl Drop for PoolToken {
+    fn drop(&mut self) {
+        self.queue
+            .gone
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((self.generation, self.pool));
+        let _ = rustix::io::write(&self.queue.wake, &1u64.to_ne_bytes());
+    }
 }
 
 impl ReleaseQueue {
     pub(crate) fn new(wake: OwnedFd) -> Arc<Self> {
         Arc::new(Self {
             slots: Mutex::new(Vec::new()),
+            gone: Mutex::new(Vec::new()),
             wake,
         })
     }
@@ -40,6 +75,12 @@ impl ReleaseQueue {
         let mut b = [0u8; 8];
         let _ = rustix::io::read(&self.wake, &mut b);
         std::mem::take(&mut *self.slots.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// The pools of surfaces that have gone since the last call (after [`Self::drain`], which
+    /// clears the wake-up).
+    pub(crate) fn drain_gone(&self) -> Vec<(u64, u32)> {
+        std::mem::take(&mut *self.gone.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
 
@@ -203,15 +244,25 @@ impl AudioFrame {
 /// descriptor and the bytes of it that frames may use. Every frame in that slot hands out the
 /// same `Arc<Surface>`, so a consumer that maps the buffer into its device context can keep
 /// the mapping keyed by the `Arc`'s identity ([`Arc::as_ptr`]) for as long as it holds a clone.
+///
+/// **A consumer that maps the buffer holds a clone until it has unmapped it.** The worker
+/// keeps the surfaces of a pool alive until the last `Surface` of the pool is dropped in this
+/// process, and destroys them then, so that no surface is destroyed while a device context
+/// still maps it (`ToWorker::PoolGone` says what was measured with the other order).
 #[derive(Debug)]
 pub struct Surface {
     fd: OwnedFd,
     len: u64,
+    _pool: Arc<PoolToken>,
 }
 
 impl Surface {
-    pub(crate) fn new(fd: OwnedFd, len: u64) -> Self {
-        Self { fd, len }
+    pub(crate) fn new(fd: OwnedFd, len: u64, pool: Arc<PoolToken>) -> Self {
+        Self {
+            fd,
+            len,
+            _pool: pool,
+        }
     }
 
     /// Bytes of the buffer that frames may use. The descriptor was checked to be at least
