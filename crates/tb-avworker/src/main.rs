@@ -18,10 +18,10 @@
 //!
 //! Linked: libavcodec, libavutil, libswscale, libswresample. No demuxers, no protocols, no
 //! device or filter libraries; the worker gets packets, nothing else. Software decode is the
-//! default; with `Configure::gpu`, NVDEC through the `cuda` hwaccel where an NVIDIA card is,
-//! else VA-API through the `vaapi` hwaccel (AMD: Mesa's radeonsi VA driver on the card's DRM
-//! render node), with `av_hwframe_transfer_data` to host memory (NV12 or P010) before the copy
-//! into the slot.
+//! default; with `Configure::hw`, the streams the parent asks to decode on the device
+//! (`StreamOpen::decode`) use NVDEC through the `cuda` hwaccel, or VA-API through the `vaapi`
+//! hwaccel (AMD: Mesa's radeonsi VA driver on the card's DRM render node), with
+//! `av_hwframe_transfer_data` to host memory (NV12 or P010) before the copy into the slot.
 //!
 //! # Output per stream (`StreamOpen::output`)
 //!
@@ -64,14 +64,24 @@ use tb_decoder_proto::pool::{audio_bytes, pack_planes, plane_shapes};
 use tb_decoder_proto::ring;
 use tb_decoder_proto::supervise::{EXIT_OOM, EXIT_PROTOCOL, EXIT_SETUP};
 use tb_decoder_proto::wire::{
-    Aspect, AudioLayout, AudioOut, AudioSpec, Configure, Deinterlace, Fault, FromWorker,
+    Aspect, AudioLayout, AudioOut, AudioSpec, Configure, Deinterlace, Fault, FromWorker, HwDecode,
     MAX_MESSAGE, OutputSpec, PacketRef, PoolGrant, ProbeOp, ProbeResult, ProbeStage,
     RESAMPLED_RATE, Refusal, SeccompMode, StreamOpen, StreamState, ToWorker, VideoOut, VideoSpec,
     WorkerStats,
 };
 use tb_media::{
-    AudioFrameDesc, CodecId, Matrix, MediaKind, PixelFormat, Range, Rational, StreamIndex,
-    StreamInfo, VideoFrameDesc,
+    AudioFrameDesc, CodecId, DecodeOn, Matrix, MediaKind, PixelFormat, Range, Rational,
+    SourcePicture, StreamIndex, StreamInfo, VideoFrameDesc,
+};
+
+/// What the test modes' made-up pictures say of their source.
+const FAULT_SOURCE: SourcePicture = SourcePicture {
+    width: 64,
+    height: 64,
+    interlaced: false,
+    ten_bit: false,
+    frame_rate: None,
+    decoded_on: DecodeOn::Host,
 };
 use tb_sandbox::seccomp::{Action, Profile};
 use tb_sandbox::shm::Mapping;
@@ -211,6 +221,8 @@ struct Stream {
     info: StreamInfo,
     /// Native or converted frames.
     output: OutputSpec,
+    /// Where the parent asked for it to be decoded.
+    decode: DecodeOn,
     state: StreamState,
     dec: Option<av::Decoder>,
     parser: Option<av::Parser>,
@@ -398,9 +410,15 @@ impl Worker {
                 self.send(&FromWorker::RetirePool { pool: p.id });
             }
         }
-        for StreamOpen { info, output } in list {
+        for StreamOpen {
+            info,
+            output,
+            decode,
+        } in list
+        {
             let mut s = Stream {
                 output,
+                decode,
                 state: StreamState::Accepted,
                 dec: None,
                 parser: None,
@@ -445,7 +463,9 @@ impl Worker {
     }
 
     fn open(&mut self, s: &mut Stream, first: &[u8]) -> Result<(), Refusal> {
-        let gpu = self.hw.is_some() && s.info.codec.kind() == MediaKind::Video;
+        let gpu = self.hw.is_some()
+            && s.info.codec.kind() == MediaKind::Video
+            && s.decode == DecodeOn::Device;
         let codec = decoder_for(s.info.codec, first, gpu)?;
         let p = av::OpenParams {
             extradata: &s.info.extradata,
@@ -545,6 +565,7 @@ impl Worker {
                             cc_data: vec![],
                             corrupt: false,
                             active: None,
+                            source: FAULT_SOURCE,
                         },
                     }));
                 }
@@ -578,6 +599,7 @@ impl Worker {
                         cc_data: vec![],
                         corrupt: false,
                         active: None,
+                        source: FAULT_SOURCE,
                     },
                 }));
             }
@@ -799,6 +821,30 @@ impl Worker {
         }
     }
 
+    /// The picture as decoded (`f`, in host memory), and where: what the parent's admission
+    /// control learns the input's real cost from.
+    fn source_of(&self, i: usize, f: &av::Frame, on_device: bool) -> SourcePicture {
+        let s = &self.streams[i];
+        let (width, height) = f.size();
+        SourcePicture {
+            width,
+            height,
+            interlaced: f.interlace().0,
+            ten_bit: matches!(f.pix(), av::Pix::Yuv420p10 | av::Pix::P010),
+            frame_rate: s
+                .dec
+                .as_ref()
+                .and_then(av::Decoder::frame_rate)
+                .and_then(|(n, d)| Rational::new(n, d).ok())
+                .or(s.info.video.frame_rate),
+            decoded_on: if on_device {
+                DecodeOn::Device
+            } else {
+                DecodeOn::Host
+            },
+        }
+    }
+
     fn emit_video(&mut self, i: usize) {
         if let OutputSpec::Video(spec) = self.streams[i].output {
             self.emit_converted(i, spec);
@@ -810,6 +856,7 @@ impl Worker {
             return;
         }
         let f = if on_device { &self.sw } else { &self.frame };
+        let source = self.source_of(i, f, on_device);
         let pix = f.pix();
         let (w, h) = f.size();
         let format = match pix {
@@ -881,6 +928,7 @@ impl Worker {
             },
             corrupt: f.corrupt(),
             active: None,
+            source,
         };
         let pool_id = pool.id;
         if let Some(fr) = pool.free.get_mut(usize::from(slot)) {
@@ -1046,7 +1094,8 @@ impl Worker {
             },
             blank,
         );
-        self.convert_picture(i, spec, &f);
+        let source = self.source_of(i, &f, on_device);
+        self.convert_picture(i, spec, &f, source);
         *(if on_device {
             &mut self.sw
         } else {
@@ -1054,7 +1103,7 @@ impl Worker {
         }) = f;
     }
 
-    fn convert_picture(&mut self, i: usize, spec: VideoSpec, f: &av::Frame) {
+    fn convert_picture(&mut self, i: usize, spec: VideoSpec, f: &av::Frame, source: SourcePicture) {
         let (w, h) = f.size();
         if w < 2 || h < 2 || w > 16384 || h > 16384 {
             self.stats.unsupported_frames += 1;
@@ -1191,6 +1240,7 @@ impl Worker {
                 cc_data: if k == 0 { cc.clone() } else { Vec::new() },
                 corrupt,
                 active: Some((rw, rh)),
+                source,
             };
             self.stats.frames += 1;
             self.send(&FromWorker::Video(VideoOut {
@@ -1435,6 +1485,7 @@ fn write_picture(
 fn placeholder() -> Stream {
     Stream {
         output: OutputSpec::Native,
+        decode: DecodeOn::Host,
         info: StreamInfo {
             index: StreamIndex(u16::MAX),
             codec: CodecId::Text,
@@ -1513,33 +1564,31 @@ fn main() -> ExitCode {
 
     // libav: everything that may need files happens now
     av::quiet();
-    let hw = if cfg.gpu {
-        // NVDEC's library is loaded by libavcodec when a decoder opens, which is after the
-        // system-call filter (no more opening of files): load it now (where there is none,
-        // nothing is loaded; VA-API's driver is loaded when its device opens, below)
-        av::preload(&[
-            c"/run/opengl-driver/lib/libnvcuvid.so.1",
-            c"libnvcuvid.so.1",
-        ]);
-        // CUDA first (an NVIDIA machine may have a VA-API driver too), then VA-API
-        match av::HwDevice::open(av::HwKind::Cuda)
-            .or_else(|_| av::HwDevice::open(av::HwKind::Vaapi))
-        {
-            Ok(d) => {
-                eprintln!("tb-avworker: hardware decoder {:?}", d.kind());
-                Some(d)
-            }
-            Err(e) => {
-                eprintln!(
-                    "tb-avworker: no hardware decoder (CUDA nor VA-API; {}): software decode",
-                    e.0
-                );
-                None
-            }
+    let kind = match cfg.hw {
+        HwDecode::Off => None,
+        HwDecode::Cuda => {
+            // NVDEC's library is loaded by libavcodec when a decoder opens, which is after
+            // the system-call filter (no more opening of files): load it now. VA-API's driver
+            // is loaded when its device opens, below.
+            av::preload(&[
+                c"/run/opengl-driver/lib/libnvcuvid.so.1",
+                c"libnvcuvid.so.1",
+            ]);
+            Some(av::HwKind::Cuda)
         }
-    } else {
-        None
+        HwDecode::Vaapi => Some(av::HwKind::Vaapi),
     };
+    let hw = kind.and_then(|k| match av::HwDevice::open(k) {
+        Ok(d) => {
+            eprintln!("tb-avworker: hardware decoder {k:?}");
+            Some(d)
+        }
+        Err(e) => {
+            // every picture then says it was decoded on the host, which the parent counts
+            eprintln!("tb-avworker: no {k:?} decoder ({}): software decode", e.0);
+            None
+        }
+    });
     let (Ok(frame), Ok(sw)) = (av::Frame::new(), av::Frame::new()) else {
         return ExitCode::from(EXIT_OOM as u8);
     };

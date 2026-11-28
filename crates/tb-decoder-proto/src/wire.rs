@@ -12,18 +12,20 @@
 //! `SCM_RIGHTS` next to `Configure` and `PoolGrant`.
 
 use tb_media::{
-    AudioFrameDesc, AudioHint, CodecId, Matrix, PixelFormat, Plane, Range, Rational, StreamIndex,
-    StreamInfo, VideoFrameDesc, VideoHint,
+    AudioFrameDesc, AudioHint, CodecId, DecodeOn, Matrix, PixelFormat, Plane, Range, Rational,
+    SourcePicture, StreamIndex, StreamInfo, VideoFrameDesc, VideoHint,
 };
 
 /// First four bytes of every message.
 pub const MAGIC: [u8; 4] = *b"TBAV";
 /// Protocol version. Both sides refuse any other.
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 /// Bytes of the header.
 pub const HEADER_LEN: usize = 12;
 /// Largest message, header included.
 pub const MAX_MESSAGE: usize = 64 * 1024;
+/// Largest width or height of a decoded picture.
+pub const MAX_SOURCE: u32 = 16_384;
 /// Most streams in one `Streams` message.
 pub const MAX_STREAMS: usize = 64;
 /// Most bytes of a stream's extradata.
@@ -126,8 +128,8 @@ pub struct Configure {
     pub input_ring_len: u64,
     /// Threads per software decoder (0: libav's choice).
     pub threads: u8,
-    /// Decode on the GPU (NVDEC through the `cuda` hwaccel) where the codec allows it.
-    pub gpu: bool,
+    /// The GPU video decoder the worker opens, for the streams asked to decode on the device.
+    pub hw: HwDecode,
     /// The system-call filter the worker installs after libav's initialization.
     pub seccomp: SeccompMode,
     /// Slots the worker asks for in a video pool.
@@ -140,6 +142,18 @@ pub struct Configure {
     pub max_frame_bytes: u64,
     /// Test mode.
     pub fault: Fault,
+}
+
+/// The GPU video decoder a worker opens at start-up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum HwDecode {
+    /// None: every stream is decoded in software.
+    #[default]
+    Off,
+    /// NVDEC through libavcodec's `cuda` hwaccel (NVIDIA).
+    Cuda,
+    /// VA-API through libavcodec's `vaapi` hwaccel (AMD with Mesa's radeonsi, Intel).
+    Vaapi,
 }
 
 /// Where a packet's bytes are in the input ring.
@@ -281,6 +295,9 @@ pub struct StreamOpen {
     pub info: StreamInfo,
     /// Native or converted frames.
     pub output: OutputSpec,
+    /// Where to decode a video stream: [`DecodeOn::Device`] only takes effect when the worker
+    /// has a hardware decoder ([`Configure::hw`]); audio is always decoded on the host.
+    pub decode: DecodeOn,
 }
 
 /// Messages from the parent to the worker.
@@ -813,6 +830,38 @@ fn range_from(v: u8) -> Result<Range, WireError> {
     })
 }
 
+fn hw_code(h: HwDecode) -> u8 {
+    match h {
+        HwDecode::Off => 0,
+        HwDecode::Cuda => 1,
+        HwDecode::Vaapi => 2,
+    }
+}
+
+fn hw_from(v: u8) -> Result<HwDecode, WireError> {
+    Ok(match v {
+        0 => HwDecode::Off,
+        1 => HwDecode::Cuda,
+        2 => HwDecode::Vaapi,
+        _ => return Err(bad("hardware decoder", v)),
+    })
+}
+
+fn decode_code(d: DecodeOn) -> u8 {
+    match d {
+        DecodeOn::Host => 0,
+        DecodeOn::Device => 1,
+    }
+}
+
+fn decode_from(v: u8, field: &'static str) -> Result<DecodeOn, WireError> {
+    Ok(match v {
+        0 => DecodeOn::Host,
+        1 => DecodeOn::Device,
+        _ => return Err(bad(field, v)),
+    })
+}
+
 fn seccomp_code(m: SeccompMode) -> u8 {
     match m {
         SeccompMode::Off => 0,
@@ -1046,6 +1095,13 @@ fn put_video(w: &mut Writer<'_>, d: &VideoFrameDesc) -> Result<(), WireError> {
     let (aw, ah) = d.active.unwrap_or((0, 0));
     w.u32(aw);
     w.u32(ah);
+    let src = &d.source;
+    w.u32(src.width);
+    w.u32(src.height);
+    w.bool(src.interlaced);
+    w.bool(src.ten_bit);
+    w.opt_rational(src.frame_rate);
+    w.u8(decode_code(src.decoded_on));
     Ok(())
 }
 
@@ -1077,6 +1133,20 @@ fn get_video(r: &mut Reader<'_>) -> Result<VideoFrameDesc, WireError> {
     let has_active = r.bool("active")?;
     let (aw, ah) = (r.u32()?, r.u32()?);
     let active = has_active.then_some((aw, ah));
+    let (sw, sh) = (r.u32()?, r.u32()?);
+    for (f, v) in [("source width", sw), ("source height", sh)] {
+        if v == 0 || v > MAX_SOURCE {
+            return Err(bad(f, v));
+        }
+    }
+    let source = SourcePicture {
+        width: sw,
+        height: sh,
+        interlaced: r.bool("source interlaced")?,
+        ten_bit: r.bool("source ten bit")?,
+        frame_rate: r.opt_rational("source frame rate")?,
+        decoded_on: decode_from(r.u8()?, "decoded on")?,
+    };
     Ok(VideoFrameDesc {
         stream,
         pts,
@@ -1092,6 +1162,7 @@ fn get_video(r: &mut Reader<'_>) -> Result<VideoFrameDesc, WireError> {
         cc_data,
         corrupt,
         active,
+        source,
     })
 }
 
@@ -1130,7 +1201,7 @@ impl ToWorker {
             Self::Configure(c) => frame(out, kind::CONFIGURE, |w| {
                 w.u64(c.input_ring_len);
                 w.u8(c.threads);
-                w.bool(c.gpu);
+                w.u8(hw_code(c.hw));
                 w.u8(seccomp_code(c.seccomp));
                 w.u16(c.video_slots);
                 w.u16(c.audio_slots);
@@ -1148,7 +1219,9 @@ impl ToWorker {
                 w.u16(list.len() as u16);
                 list.iter().try_for_each(|s| {
                     put_stream(w, &s.info)?;
-                    put_output(w, &s.output)
+                    put_output(w, &s.output)?;
+                    w.u8(decode_code(s.decode));
+                    Ok(())
                 })
             }),
             Self::Packet(p) => frame(out, kind::PACKET, |w| {
@@ -1197,7 +1270,7 @@ impl ToWorker {
             kind::CONFIGURE => Self::Configure(Configure {
                 input_ring_len: r.u64()?,
                 threads: r.u8()?,
-                gpu: r.bool("gpu")?,
+                hw: hw_from(r.u8()?)?,
                 seccomp: seccomp_from(r.u8()?)?,
                 video_slots: r.u16()?,
                 audio_slots: r.u16()?,
@@ -1214,7 +1287,12 @@ impl ToWorker {
                 for _ in 0..n {
                     let info = get_stream(&mut r)?;
                     let output = get_output(&mut r)?;
-                    v.push(StreamOpen { info, output });
+                    let decode = decode_from(r.u8()?, "decode on")?;
+                    v.push(StreamOpen {
+                        info,
+                        output,
+                        decode,
+                    });
                 }
                 Self::Streams(v)
             }
@@ -1494,6 +1572,14 @@ mod tests {
 
     fn video() -> VideoFrameDesc {
         VideoFrameDesc {
+            source: tb_media::SourcePicture {
+                width: 1920,
+                height: 1080,
+                interlaced: false,
+                ten_bit: false,
+                frame_rate: None,
+                decoded_on: tb_media::DecodeOn::Host,
+            },
             stream: StreamIndex(0),
             pts: Some(-3),
             width: 1920,
@@ -1529,7 +1615,7 @@ mod tests {
             ToWorker::Configure(Configure {
                 input_ring_len: 1 << 23,
                 threads: 2,
-                gpu: false,
+                hw: HwDecode::Vaapi,
                 seccomp: SeccompMode::Kill,
                 video_slots: 8,
                 audio_slots: 16,
@@ -1539,10 +1625,12 @@ mod tests {
             }),
             ToWorker::Streams(vec![
                 StreamOpen {
+                    decode: tb_media::DecodeOn::Host,
                     info: stream(),
                     output: OutputSpec::Native,
                 },
                 StreamOpen {
+                    decode: tb_media::DecodeOn::Host,
                     info: stream(),
                     output: OutputSpec::Video(VideoSpec {
                         width: 1920,
@@ -1553,6 +1641,7 @@ mod tests {
                     }),
                 },
                 StreamOpen {
+                    decode: tb_media::DecodeOn::Host,
                     info: stream(),
                     output: OutputSpec::Audio(AudioSpec {
                         layout: AudioLayout::Surround51,
@@ -1742,6 +1831,7 @@ mod tests {
         let mut s = stream();
         s.video.frame_rate = None;
         ToWorker::Streams(vec![StreamOpen {
+            decode: tb_media::DecodeOn::Host,
             info: s,
             output: OutputSpec::Native,
         }])
@@ -1766,6 +1856,7 @@ mod tests {
         assert!(matches!(
             ToWorker::Streams(vec![
                 StreamOpen {
+                    decode: tb_media::DecodeOn::Host,
                     info: s,
                     output: OutputSpec::Native
                 };

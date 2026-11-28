@@ -184,8 +184,23 @@ fn start_live(
     if users.is_empty() {
         return Ok((map, threads));
     }
+    let gauges = crate::decode::AdmissionGauges::default();
+    reg.add(
+        "decoder_admitted_device_ppm",
+        vec![],
+        Value::Gauge(gauges.device_ppm.clone()),
+    );
+    reg.add(
+        "decoder_admitted_host_millicores",
+        vec![],
+        Value::Gauge(gauges.host_millicores.clone()),
+    );
+    let admission = crate::decode::Admission::new(plant.decode, gauges);
+    let mut pcfg = tb_decoder_client::PoolConfig::new(worker_path()?);
+    pcfg.hw = admission.hw();
+    tracing::info!("live video decoding: {:?}", plant.decode);
     let pool = Arc::new(
-        tb_decoder_client::DecoderPool::new(tb_decoder_client::PoolConfig::new(worker_path()?))
+        tb_decoder_client::DecoderPool::new(pcfg)
             .map_err(|e| anyhow::anyhow!("decoder pool: {e}"))?,
     );
     let _ = p0;
@@ -249,6 +264,14 @@ fn start_live(
             l.clone(),
             Value::Counter(lstats.sessions.clone()),
         );
+        for (metric, c) in [
+            ("decoded_device_pictures_total", &lstats.device_pictures),
+            ("decoded_host_pictures_total", &lstats.host_pictures),
+            ("decode_fallback_pictures_total", &lstats.fallback_pictures),
+            ("decode_refusals_total", &lstats.refusals),
+        ] {
+            reg.add(metric, l.clone(), Value::Counter(c.clone()));
+        }
         let (sink, rx) = crate::live::input_queue();
         use crate::ingest::SessionReporter;
         reg.add(
@@ -329,6 +352,7 @@ fn start_live(
         })?);
         let clock = RealClock::new(epoch, stop.clone());
         let pool2 = pool.clone();
+        let admission2 = admission.clone();
         let name = id.to_owned();
         threads.push(crew.respawn(format!("dec-{id}"), stop, move || {
             let _ctx = tracing::info_span!(
@@ -338,7 +362,15 @@ fn start_live(
                 role = role_name
             )
             .entered();
-            crate::live::run_decoder(&pool2, &name, &rx, target.clone(), lstats.clone(), &clock)
+            crate::live::run_decoder(
+                &pool2,
+                &admission2,
+                &name,
+                &rx,
+                target.clone(),
+                lstats.clone(),
+                &clock,
+            )
         })?);
     }
     Ok((map, threads))

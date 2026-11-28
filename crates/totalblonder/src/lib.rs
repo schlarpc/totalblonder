@@ -17,6 +17,7 @@
 //! | [`live`] | A live input's decoder thread: sandboxed decoder, mapper, to the program |
 //! | [`control`] | Health, Prometheus metrics and state over HTTP |
 //! | [`crew`] | Supervised threads: one that ends unexpectedly stops the server or is started again |
+//! | [`decode`] | Where each live input's video is decoded: admission to the card's decoder |
 //! | [`runtime`] | Threads, queues and clocks from a plant, real-time or offline |
 //! | [`telemetry`] | Metrics over OpenTelemetry, interval summaries, process statistics |
 #![forbid(unsafe_code)]
@@ -27,6 +28,7 @@ pub mod carrier;
 pub mod config;
 pub mod control;
 pub mod crew;
+pub mod decode;
 pub mod device;
 pub mod hls_input;
 pub mod ingest;

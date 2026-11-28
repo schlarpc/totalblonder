@@ -35,6 +35,7 @@ fn run_video(file: &std::path::Path, spec: VideoSpec) -> Vec<(Option<i64>, Vec<u
     evs.push(end());
     let mut dec = spawn(config());
     dec.try_send_streams(vec![StreamOpen {
+        decode: tb_media::DecodeOn::Host,
         info: video_stream(0, CodecId::H264),
         output: OutputSpec::Video(spec),
     }])
@@ -198,6 +199,7 @@ fn run_audio(
     evs.push(end());
     let mut dec = spawn(config());
     dec.try_send_streams(vec![StreamOpen {
+        decode: tb_media::DecodeOn::Host,
         info,
         output: OutputSpec::Audio(AudioSpec { layout }),
     }])

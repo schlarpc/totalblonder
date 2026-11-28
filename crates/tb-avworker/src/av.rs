@@ -147,11 +147,6 @@ impl HwDevice {
         }
         Ok(Self { buf: p, kind })
     }
-
-    /// Which decoder this is.
-    pub fn kind(&self) -> HwKind {
-        self.kind
-    }
 }
 
 impl Drop for HwDevice {
@@ -278,6 +273,15 @@ impl Decoder {
             EAGAIN | EOF => Ok(false),
             e => Err(AvErr(e)),
         }
+    }
+
+    /// The frame rate the bitstream signals (H.264 and HEVC VUI timing, the MPEG-2 sequence
+    /// header), once the decoder has seen it; `None` while unknown or nonsensical.
+    pub fn frame_rate(&self) -> Option<(u32, u32)> {
+        // SAFETY: an open context this object owns; a plain field read.
+        let r = unsafe { (*self.ctx).framerate };
+        let (n, d) = (u32::try_from(r.num).ok()?, u32::try_from(r.den).ok()?);
+        (n > 0 && d > 0 && n / d <= 1000).then_some((n, d))
     }
 
     /// Resets the decoder (after a drain, before new input).

@@ -29,6 +29,9 @@ use tb_decoder_client::proto::wire::{
     Aspect, AudioLayout, AudioSpec, Deinterlace, OutputSpec, StreamOpen, VideoSpec,
 };
 use tb_decoder_client::{Decoded, Decoder, DecoderPool, Event};
+use tb_media::DecodeOn;
+
+use crate::decode::{self, Admission, Placement, Seat};
 use tb_media::{InputEvent, MediaKind, Rational, StreamIndex};
 use tb_timeline::{Mapper, MapperConfig, Ticks27};
 
@@ -108,6 +111,15 @@ pub struct LiveStats {
     pub worker_exits: Counter,
     /// Mapper sessions started.
     pub sessions: Counter,
+    /// Pictures decoded on the card's video decoder.
+    pub device_pictures: Counter,
+    /// Pictures decoded in software.
+    pub host_pictures: Counter,
+    /// Pictures decoded in software of an input admitted to the card: libav fell back (the
+    /// decoder did not take the stream, or had no session left).
+    pub fallback_pictures: Counter,
+    /// Times the input's video was refused by the decoder's admission control.
+    pub refusals: Counter,
 }
 
 /// Where a live input's output goes and in what form.
@@ -148,6 +160,7 @@ fn opens(
     list: &[tb_media::StreamInfo],
     video: VideoSpec,
     tracks: &[TrackWant],
+    placement: Placement,
 ) -> (Vec<StreamOpen>, HashMap<StreamIndex, Vec<usize>>) {
     let audio: Vec<InputAudio> = list
         .iter()
@@ -166,19 +179,24 @@ fn opens(
     let opens = list
         .iter()
         .filter_map(|info| {
-            let output = match info.codec.kind() {
-                MediaKind::Video => OutputSpec::Video(video),
+            let (output, decode) = match info.codec.kind() {
+                // a refused input's video is not opened (its packets are dropped)
+                MediaKind::Video => (OutputSpec::Video(video), placement.decode_on()?),
                 MediaKind::Audio => {
                     routes.get(&info.index)?;
-                    OutputSpec::Audio(AudioSpec {
-                        layout: AudioLayout::Source,
-                    })
+                    (
+                        OutputSpec::Audio(AudioSpec {
+                            layout: AudioLayout::Source,
+                        }),
+                        DecodeOn::Host,
+                    )
                 }
-                MediaKind::Data => OutputSpec::Native,
+                MediaKind::Data => (OutputSpec::Native, DecodeOn::Host),
             };
             Some(StreamOpen {
                 info: info.clone(),
                 output,
+                decode,
             })
         })
         .collect();
@@ -320,9 +338,53 @@ fn to_ticks(pts: i64, tb: Rational) -> i64 {
     tb.rescale(pts, Rational::MPEG_27M)
 }
 
+/// Logs where an input's video goes, and counts a refusal.
+fn placed(name: &str, seat: &Seat, stats: &LiveStats, from: &'static str) {
+    let p = seat.placement();
+    let kind = seat.kind().map_or_else(
+        || "unbudgeted codec".to_owned(),
+        |k| {
+            format!(
+                "{:?} {}x{}{} {:.2} fps{}",
+                k.codec,
+                k.w,
+                k.h,
+                if k.interlaced { "i" } else { "p" },
+                k.fps,
+                if k.bits > 8 { " 10-bit" } else { "" }
+            )
+        },
+    );
+    if p == Placement::Refused {
+        stats.refusals.inc();
+        tracing::warn!(
+            input = name,
+            "video refused by the decoder's admission: {kind}"
+        );
+    } else {
+        tracing::info!(
+            input = name,
+            "video decoded on the {}: {kind} ({from})",
+            p.name()
+        );
+    }
+    let ev = tb_telemetry::wide!(
+        "decode.admission",
+        input = name,
+        placement = p.name(),
+        kind = kind,
+        from = from
+    );
+    if p == Placement::Refused {
+        ev.level(tracing::Level::WARN);
+    }
+    ev.emit();
+}
+
 /// The decoder thread of one live input, until the clock stops.
 pub fn run_decoder(
     pool: &DecoderPool,
+    admission: &Arc<Admission>,
     name: &str,
     rx: &InputQueue,
     target: LiveTarget,
@@ -347,12 +409,18 @@ pub fn run_decoder(
     // audio stream -> the tracks it feeds; the streams the worker has open
     let mut routes: HashMap<StreamIndex, Vec<usize>> = HashMap::new();
     let mut opened: std::collections::HashSet<StreamIndex> = Default::default();
+    // where the session's video is decoded, and the stream that decides it
+    let mut seat: Option<Seat> = None;
+    let mut video_info: Option<tb_media::StreamInfo> = None;
+    // the session's fallback has been logged
+    let mut fell_back = false;
     let announce = |dec: &mut Decoder,
                     list: &[tb_media::StreamInfo],
                     spec: VideoSpec,
+                    placement: Placement,
                     routes: &mut HashMap<StreamIndex, Vec<usize>>,
                     opened: &mut std::collections::HashSet<StreamIndex>| {
-        let (o, r) = opens(list, spec, &target.audio_tracks);
+        let (o, r) = opens(list, spec, &target.audio_tracks, placement);
         *opened = o.iter().map(|s| s.info.index).collect();
         if r != *routes {
             let mut desc: Vec<String> = r
@@ -382,7 +450,20 @@ pub fn run_decoder(
                 Ok(ev) => {
                     match &ev {
                         InputEvent::Streams(s) => {
-                            announce(&mut dec, s, spec, &mut routes, &mut opened);
+                            // the previous session's share first, so it is not in the way
+                            drop(seat.take());
+                            fell_back = false;
+                            video_info = s
+                                .iter()
+                                .find(|i| i.codec.kind() == MediaKind::Video)
+                                .cloned();
+                            seat = video_info.as_ref().map(|i| {
+                                let st = admission.seat(decode::announced(i));
+                                placed(name, &st, &stats, "announced");
+                                st
+                            });
+                            let placement = seat.as_ref().map_or(Placement::Host, Seat::placement);
+                            announce(&mut dec, s, spec, placement, &mut routes, &mut opened);
                             streams = Some(s.clone());
                             bases = s
                                 .iter()
@@ -396,6 +477,7 @@ pub fn run_decoder(
                                 .collect();
                         }
                         InputEvent::End(_) => {
+                            seat = None;
                             let _ = mapper.closed();
                             let _ = target.video.try_send(LiveEvent::Closed);
                             for a in &target.audio {
@@ -425,13 +507,15 @@ pub fn run_decoder(
             spec = s;
             dec.set_video_output(Some(spec));
             if let Some(list) = &streams {
-                announce(&mut dec, list, spec, &mut routes, &mut opened);
+                let placement = seat.as_ref().map_or(Placement::Host, Seat::placement);
+                announce(&mut dec, list, spec, placement, &mut routes, &mut opened);
             }
         }
         // What the worker made: a bounded batch (until the deadline, and no more frames than
         // the decoder's budget), so that this loop comes round to the input queue, the
         // events and the stop flag whatever the worker sends.
         let deadline = Instant::now() + Duration::from_millis(5);
+        let mut reannounce = false;
         for d in dec.frames(deadline) {
             let now = clock.now();
             let arrival = Ticks27((now + delay) as i64);
@@ -440,6 +524,43 @@ pub fn run_decoder(
             };
             match d {
                 Decoded::Video(f) => {
+                    let src = f.desc.source;
+                    match src.decoded_on {
+                        DecodeOn::Device => stats.device_pictures.inc(),
+                        DecodeOn::Host => stats.host_pictures.inc(),
+                    }
+                    if let Some(st) = seat.as_mut() {
+                        if st.placement() == Placement::Device && src.decoded_on == DecodeOn::Host {
+                            stats.fallback_pictures.inc();
+                            if !fell_back {
+                                fell_back = true;
+                                tracing::warn!(
+                                    input = name,
+                                    "admitted to the video decoder, decoded in software: the \
+                                     decoder did not take the stream"
+                                );
+                                let ev = tb_telemetry::wide!(
+                                    "decode.fallback",
+                                    input = name,
+                                    width = src.width,
+                                    height = src.height
+                                );
+                                ev.level(tracing::Level::WARN);
+                                ev.emit();
+                            }
+                        }
+                        // the input as it really is: admitted again when it is not the kind
+                        // it was admitted as (an estimate, or the source changed)
+                        let kind = video_info.as_ref().and_then(|i| decode::decoded(i, &src));
+                        if kind.is_some() && kind != st.kind() {
+                            let was = st.placement();
+                            st.readmit(kind);
+                            placed(name, st, &stats, "decoded");
+                            // announced again after this batch (the worker reopens the
+                            // decoder; pictures again from the next key frame)
+                            reannounce |= st.placement() != was;
+                        }
+                    }
                     let Some(pts) = f.desc.pts else { continue };
                     let mut ticks = to_ticks(pts, tb);
                     if let Some(g) = grids.get_mut(&f.desc.stream) {
@@ -538,6 +659,16 @@ pub fn run_decoder(
                     }
                 }
             }
+        }
+        if reannounce && let (Some(list), Some(st)) = (&streams, &seat) {
+            announce(
+                &mut dec,
+                list,
+                spec,
+                st.placement(),
+                &mut routes,
+                &mut opened,
+            );
         }
         let _ = mapper.poll(Ticks27((clock.now() + delay) as i64));
         for e in dec.events() {

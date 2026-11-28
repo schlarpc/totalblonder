@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use common::*;
 use tb_decoder_client::Decoded;
+use tb_decoder_client::proto::wire::HwDecode;
 use tb_media::{CodecId, InputEvent, PixelFormat};
 
 #[test]
@@ -22,7 +23,7 @@ fn nvdec_in_the_sandbox_matches_software() {
         std::path::Path::new("/dev/nvidia0").exists(),
         "no /dev/nvidia0 here"
     );
-    gpu_decode_matches_software();
+    gpu_decode_matches_software(HwDecode::Cuda);
 }
 
 #[test]
@@ -32,17 +33,12 @@ fn vaapi_in_the_sandbox_matches_software() {
         std::path::Path::new("/dev/dri/renderD128").exists(),
         "no /dev/dri/renderD128 here"
     );
-    // the worker prefers CUDA: this test is for a machine without it
-    assert!(
-        !std::path::Path::new("/dev/nvidia0").exists(),
-        "an NVIDIA card is here: the worker would use NVDEC"
-    );
-    gpu_decode_matches_software();
+    gpu_decode_matches_software(HwDecode::Vaapi);
 }
 
 /// A clip decoded in the sandboxed worker on the machine's hardware decoder equals the
 /// software decode, picture for picture.
-fn gpu_decode_matches_software() {
+fn gpu_decode_matches_software(hw: HwDecode) {
     let (clip, want) = match std::env::var_os("TB_GPU_CLIP") {
         Some(p) => {
             let p = PathBuf::from(p);
@@ -60,7 +56,7 @@ fn gpu_decode_matches_software() {
     };
     let aus = split_aud(&std::fs::read(&clip).unwrap());
     let mut c = config();
-    c.gpu = true;
+    c.hw = hw;
     // bisecting aids: TB_GPU_RELAX=ns,mount,pid,landlock turns those layers off, errno
     // makes the filter refuse instead of kill
     let relax = std::env::var("TB_GPU_RELAX").unwrap_or_default();
@@ -104,6 +100,8 @@ fn gpu_decode_matches_software() {
             PixelFormat::Nv12,
             "not decoded on the device"
         );
+        assert_eq!(v.desc.source.decoded_on, tb_media::DecodeOn::Device);
+        assert_eq!((v.desc.source.width, v.desc.source.height), (320, 240));
         let mut y = Vec::new();
         for r in 0..h {
             y.extend_from_slice(&v.row(0, r).unwrap());

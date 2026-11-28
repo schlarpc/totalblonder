@@ -177,7 +177,8 @@ pub enum Violation {
         /// Timestamp.
         pts: Option<i64>,
     },
-    /// Converted output that is not what the stream's spec asked for.
+    /// Converted output that is not what the stream's spec asked for, or a picture decoded
+    /// on the device for a stream asked to decode on the host.
     #[error("stream {0}: frame does not match the requested output")]
     Spec(u16),
     /// Ring credit for bytes never sent, or going backwards.
@@ -267,6 +268,7 @@ struct Announced {
     kind: MediaKind,
     time_base: Rational,
     output: OutputSpec,
+    decode: tb_media::DecodeOn,
     lo: Option<i64>,
     hi: Option<i64>,
     answer: Answer,
@@ -302,6 +304,7 @@ impl Streams {
                 kind: o.info.codec.kind(),
                 time_base: o.info.time_base,
                 output: o.output,
+                decode: o.decode,
                 lo: None,
                 hi: None,
                 answer: Answer::None,
@@ -420,6 +423,12 @@ impl Streams {
         let mut any = false;
         for a in self.entries(d.stream, MediaKind::Video) {
             any = true;
+            // a stream asked to decode on the host never says it was decoded on the device
+            if d.source.decoded_on == tb_media::DecodeOn::Device
+                && a.decode != tb_media::DecodeOn::Device
+            {
+                continue;
+            }
             let OutputSpec::Video(v) = a.output else {
                 return Ok(());
             };
@@ -855,6 +864,7 @@ mod tests {
 
     fn open(i: u16, codec: CodecId) -> StreamOpen {
         StreamOpen {
+            decode: tb_media::DecodeOn::Host,
             info: info(i, codec),
             output: OutputSpec::Native,
         }
@@ -900,6 +910,14 @@ mod tests {
             pool,
             slot,
             desc: VideoFrameDesc {
+                source: tb_media::SourcePicture {
+                    width: 1920,
+                    height: 1080,
+                    interlaced: false,
+                    ten_bit: false,
+                    frame_rate: None,
+                    decoded_on: tb_media::DecodeOn::Host,
+                },
                 stream: StreamIndex(0),
                 pts: Some(90_000),
                 width: 1920,
@@ -916,6 +934,24 @@ mod tests {
                 active: None,
             },
         }
+    }
+
+    /// The parent counts where pictures were decoded: a stream asked to decode on the host
+    /// cannot claim the device.
+    #[test]
+    fn a_host_stream_cannot_claim_the_device() {
+        let (mut t, mut s, l, v, _) = setup();
+        let mut p = picture(v.pool, 1);
+        p.desc.source.decoded_on = tb_media::DecodeOn::Device;
+        assert_eq!(t.accept_video(&p, &s, &l), Err(Violation::Spec(0)));
+        // asked to decode on the device: either answer is valid (libav may fall back)
+        let mut o = open(0, CodecId::H264);
+        o.decode = tb_media::DecodeOn::Device;
+        s.replace(&[o, open(1, CodecId::Aac)]);
+        let a = t.accept_video(&p, &s, &l).unwrap();
+        let _ = t.release(a);
+        p.desc.source.decoded_on = tb_media::DecodeOn::Host;
+        assert!(t.accept_video(&p, &s, &l).is_ok());
     }
 
     #[test]
@@ -1245,10 +1281,12 @@ mod tests {
         };
         streams.replace(&[
             StreamOpen {
+                decode: tb_media::DecodeOn::Host,
                 info: info(0, CodecId::H264),
                 output: OutputSpec::Video(spec),
             },
             StreamOpen {
+                decode: tb_media::DecodeOn::Host,
                 info: info(1, CodecId::Aac),
                 output: OutputSpec::Audio(AudioSpec {
                     layout: AudioLayout::Surround51,
@@ -1302,6 +1340,7 @@ mod tests {
         assert_eq!(t.accept_audio(&au, &streams, &l), Err(Violation::Spec(1)));
         // `Source`: mono, stereo or 5.1, and nothing else.
         streams.replace(&[StreamOpen {
+            decode: tb_media::DecodeOn::Host,
             info: info(1, CodecId::Aac),
             output: OutputSpec::Audio(AudioSpec {
                 layout: AudioLayout::Source,
@@ -1333,6 +1372,7 @@ mod tests {
         };
         let announce = |s: &mut Streams, v: VideoSpec| {
             s.replace(&[StreamOpen {
+                decode: tb_media::DecodeOn::Host,
                 info: info(0, CodecId::H264),
                 output: OutputSpec::Video(v),
             }]);

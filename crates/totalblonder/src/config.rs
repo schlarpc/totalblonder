@@ -179,6 +179,9 @@ struct VideoFile {
     device: String,
     gpu: u32,
     transform_blocks: String,
+    decode: String,
+    decoder_share: f64,
+    software_decode_cores: f64,
 }
 
 impl Default for VideoFile {
@@ -187,6 +190,9 @@ impl Default for VideoFile {
             device: "cuda".into(),
             gpu: 0,
             transform_blocks: "auto".into(),
+            decode: "device".into(),
+            decoder_share: tb_timeline::admission::SHARE_ALONE,
+            software_decode_cores: tb_timeline::admission::DEFAULT_CPU_CORES,
         }
     }
 }
@@ -557,6 +563,24 @@ pub enum VideoDevice {
     Ref,
 }
 
+/// Where live inputs' video is decoded (`[video] decode`, `decoder_share`,
+/// `software_decode_cores`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DecodePlan {
+    /// Every input in software, in the sandboxed worker (`decode = "host"`, and always with
+    /// the reference device).
+    Host,
+    /// On the card's video decoder (`decode = "device"`, the default).
+    Device {
+        /// The decoder: NVDEC with CUDA, VA-API with HIP (AMD).
+        hw: tb_decoder_client::proto::wire::HwDecode,
+        /// Fraction of the decoder's measured capacity to admit inputs up to (0 to 1].
+        share: f64,
+        /// Cores that inputs the decoder has no room for may take in software.
+        software_cores: f64,
+    },
+}
+
 /// Where a carrier goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Destination {
@@ -853,6 +877,8 @@ pub struct Plant {
     pub video: VideoDevice,
     /// The transform kernel's thread blocks.
     pub transform_blocks: TransformBlocks,
+    /// Where live inputs' video is decoded.
+    pub decode: DecodePlan,
     /// Control API address.
     pub control: Option<std::net::SocketAddr>,
     /// The table version file.
@@ -1132,6 +1158,28 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
         "hip" => VideoDevice::Hip(f.video.gpu),
         "ref" => VideoDevice::Ref,
         x => return Err(rule(format!("video device {x:?}: cuda, hip or ref"))),
+    };
+    let decode = match (f.video.decode.as_str(), video) {
+        ("host", _) | ("device", VideoDevice::Ref) => DecodePlan::Host,
+        ("device", VideoDevice::Cuda(_) | VideoDevice::Hip(_)) => {
+            let share = f.video.decoder_share;
+            if !(share > 0.0 && share <= 1.0) {
+                return Err(rule("video decoder_share must be in (0, 1]"));
+            }
+            let cores = f.video.software_decode_cores;
+            if !(cores.is_finite() && cores >= 0.0) {
+                return Err(rule("video software_decode_cores must be 0 or more"));
+            }
+            DecodePlan::Device {
+                hw: match video {
+                    VideoDevice::Hip(_) => tb_decoder_client::proto::wire::HwDecode::Vaapi,
+                    _ => tb_decoder_client::proto::wire::HwDecode::Cuda,
+                },
+                share,
+                software_cores: cores,
+            }
+        }
+        (x, _) => return Err(rule(format!("video decode {x:?}: device or host"))),
     };
     let transform_blocks = match f.video.transform_blocks.as_str() {
         "auto" => TransformBlocks::Auto,
@@ -1612,6 +1660,7 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
         guide,
         video,
         transform_blocks,
+        decode,
         control: f.control.bind,
         versions: f.persistence.versions.clone(),
         schedule: f.psip.schedule.clone(),

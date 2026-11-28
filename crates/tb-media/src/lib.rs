@@ -285,6 +285,36 @@ pub struct Plane {
     pub stride: u32,
 }
 
+/// Where a video stream is decoded: asked of the worker per stream, and reported per picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum DecodeOn {
+    /// In software, on the host's CPU.
+    #[default]
+    Host,
+    /// On the GPU's video decoder (NVDEC, or VA-API on AMD and Intel).
+    Device,
+}
+
+/// A decoded picture as the decoder made it, before any conversion: what decoding it costs
+/// depends on this, and the demuxer may not have known it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourcePicture {
+    /// Coded width in pixels.
+    pub width: u32,
+    /// Coded height in pixels.
+    pub height: u32,
+    /// Interlaced coding.
+    pub interlaced: bool,
+    /// More than 8 bits per sample.
+    pub ten_bit: bool,
+    /// Frame rate the bitstream signals, if any.
+    pub frame_rate: Option<Rational>,
+    /// Where it was decoded. A stream asked to decode on the device can still be decoded on
+    /// the host: libav falls back to software when the hardware does not take the stream
+    /// (profile, size, or no decoder session left).
+    pub decoded_on: DecodeOn,
+}
+
 /// A decoded picture as the worker describes it. The buffer it refers to is the transport's
 /// business (a slot of a shared-memory ring).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -318,6 +348,8 @@ pub struct VideoFrameDesc {
     /// A converted picture: the width and height of the rectangle the source fills, centered
     /// in the frame (the rest is bars). `None`: not known (a picture as decoded).
     pub active: Option<(u32, u32)>,
+    /// The picture as decoded, before conversion, and where it was decoded.
+    pub source: SourcePicture,
 }
 
 /// A block of decoded audio as the worker describes it: 32-bit float, planar, one plane of

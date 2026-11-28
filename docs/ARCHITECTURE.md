@@ -552,8 +552,13 @@ by `tb-sandbox` and takes decoded frames back from shared memory.
   converted in the worker: video by libswscale to the program's size in the encoder's host
   layout (Lanczos, fit or stretch, bob, BT.601/BT.709), audio by libswresample to 48 kHz
   mono, stereo or 5.1 in A/52 order, or the source's own of those (`Source`).
-- **GPU**: NVDEC through the `cuda` hwaccel in the worker where an NVIDIA card is, else VA-API
-  through the `vaapi` hwaccel (AMD: Mesa's radeonsi VA driver on the DRM render node), frames
+- **GPU**: the parent names the decoder (`Configure::hw`): NVDEC through the `cuda` hwaccel,
+  or VA-API through the `vaapi` hwaccel (AMD: Mesa's radeonsi VA driver on the DRM render
+  node), and asks per stream (`StreamOpen::decode`). Every picture says what it was decoded
+  from and where (`SourcePicture`): libav decodes in software when the device does not take a
+  stream, and the server counts that. The server admits each input to NVDEC against its
+  measured capacity (`tb_timeline::admission`, in `totalblonder::decode`); AMD has no
+  measured table, so every input goes to VA-API. Frames
   copied to host (`av_hwframe_transfer_data`); a wider seccomp profile and Landlock rules for
   the driver (NVIDIA's device nodes, the render nodes); passing on nixark (NVDEC) and bagel
   (VA-API, the same profile, seccomp in kill mode). Keeping pictures on the card across processes (CUDA IPC into foreign

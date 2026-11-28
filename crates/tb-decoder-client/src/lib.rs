@@ -58,11 +58,11 @@ use tb_decoder_proto::supervise::{
     Supervisor, Verdict, Watchdog, WatchdogConfig, classify,
 };
 use tb_decoder_proto::wire::{
-    AudioSpec, Configure, Fault, FromWorker, MAX_MESSAGE, OutputSpec, PacketRef, ProbeResult,
-    ProbeStage, Refusal, SeccompMode, StreamOpen, StreamState, ToWorker, VideoSpec, WorkerStats,
-    codec_supported, sanitize,
+    AudioSpec, Configure, Fault, FromWorker, HwDecode, MAX_MESSAGE, OutputSpec, PacketRef,
+    ProbeResult, ProbeStage, Refusal, SeccompMode, StreamOpen, StreamState, ToWorker, VideoSpec,
+    WorkerStats, codec_supported, sanitize,
 };
-use tb_media::{InputEvent, MediaKind, StreamIndex};
+use tb_media::{DecodeOn, InputEvent, MediaKind, StreamIndex};
 use tb_sandbox::shm::Mapping;
 use tb_sandbox::{Confinement, Layer};
 
@@ -159,8 +159,10 @@ pub struct PoolConfig {
     pub slot_wait_ms: u32,
     /// Threads per software decoder (0: libav's choice).
     pub threads: u8,
-    /// Decode video on the GPU (NVDEC) where possible.
-    pub gpu: bool,
+    /// The GPU video decoder workers open; video streams announced through
+    /// [`Decoder::try_send`] then decode on it ([`Decoder::try_send_streams`] chooses per
+    /// stream).
+    pub hw: HwDecode,
     /// Test modes of the worker.
     #[doc(hidden)]
     pub fault: Fault,
@@ -199,7 +201,7 @@ impl PoolConfig {
             audio_slots: 32,
             slot_wait_ms: 20,
             threads: 1,
-            gpu: false,
+            hw: HwDecode::Off,
             fault: Fault::None,
         }
     }
@@ -592,7 +594,18 @@ impl Decoder {
                                 .map_or(OutputSpec::Native, OutputSpec::Audio),
                             MediaKind::Data => OutputSpec::Native,
                         };
-                        StreamOpen { info, output }
+                        let decode = if self.cfg.hw != HwDecode::Off
+                            && info.codec.kind() == MediaKind::Video
+                        {
+                            DecodeOn::Device
+                        } else {
+                            DecodeOn::Host
+                        };
+                        StreamOpen {
+                            info,
+                            output,
+                            decode,
+                        }
                     })
                     .collect();
                 self.try_send_streams(opens)
@@ -983,26 +996,28 @@ impl Decoder {
             0 => std::thread::available_parallelism().map_or(8, |n| n.get() as u64),
             n => u64::from(n),
         };
-        let need = if cfg.gpu {
+        let need = if cfg.hw != HwDecode::Off {
             WORKER_TASKS_GPU
         } else {
             WORKER_TASKS + if threads > 1 { 4 * threads } else { 0 }
         };
         policy.rlimits.tasks = policy.rlimits.tasks.map(|t| t.max(need));
-        if cfg.gpu {
-            // NVIDIA's device nodes (NVDEC), and the DRM render nodes (VA-API: AMD, Intel); the
-            // worker uses CUDA where it opens, else VA-API
-            let render = (128..136).map(|n| format!("/dev/dri/renderD{n}"));
-            for d in [
-                "/dev/nvidiactl",
-                "/dev/nvidia0",
-                "/dev/nvidia-uvm",
-                "/dev/nvidia-uvm-tools",
-            ]
-            .map(String::from)
-            .into_iter()
-            .chain(render)
-            {
+        if cfg.hw != HwDecode::Off {
+            // the decoder's device nodes only: NVIDIA's for NVDEC, the DRM render nodes for
+            // VA-API (AMD, Intel)
+            let nodes: Vec<String> = match cfg.hw {
+                HwDecode::Cuda => [
+                    "/dev/nvidiactl",
+                    "/dev/nvidia0",
+                    "/dev/nvidia-uvm",
+                    "/dev/nvidia-uvm-tools",
+                ]
+                .map(String::from)
+                .into(),
+                HwDecode::Vaapi => (128..136).map(|n| format!("/dev/dri/renderD{n}")).collect(),
+                HwDecode::Off => Vec::new(),
+            };
+            for d in nodes {
                 let p = PathBuf::from(d);
                 if p.exists() && !policy.devices.contains(&p) {
                     policy.devices.push(p);
@@ -1063,7 +1078,7 @@ impl Decoder {
         let configure = ToWorker::Configure(Configure {
             input_ring_len: cfg.input_ring_bytes,
             threads: cfg.threads,
-            gpu: cfg.gpu,
+            hw: cfg.hw,
             seccomp: cfg.sandbox.seccomp(),
             video_slots: cfg.video_slots,
             audio_slots: cfg.audio_slots,
