@@ -102,6 +102,9 @@ struct Feed {
     frames: VecDeque<Stored>,
     next_id: u64,
     frames_in: Counter,
+    /// Caption data of the frames received and not yet handed on, by frame, in order: of
+    /// every frame, also of those the frame clock never shows.
+    cc: VecDeque<(u64, Vec<u8>)>,
 }
 
 impl Feed {
@@ -112,6 +115,7 @@ impl Feed {
             frames: VecDeque::new(),
             next_id: 0,
             frames_in,
+            cc: VecDeque::new(),
         }
     }
 
@@ -123,6 +127,12 @@ impl Feed {
                     let id = FrameId(self.next_id);
                     self.next_id += 1;
                     self.clock.push(id, Ticks27(at as i64));
+                    if !pic.cc.is_empty() {
+                        self.cc.push_back((id.0, pic.cc.clone()));
+                        while self.cc.len() > CC_QUEUE {
+                            self.cc.pop_front();
+                        }
+                    }
                     self.frames.push_back(Stored { id, pic });
                     while self.frames.len() > STORE {
                         self.frames.pop_front();
@@ -169,6 +179,10 @@ pub struct LiveProvider {
     /// When the source on air was cut to (process time).
     since: u64,
 }
+
+/// Frames whose caption data waits at most for the hub to take it (a second's worth and
+/// more; the hub takes it every frame period while the feed is on air).
+const CC_QUEUE: usize = 256;
 
 /// Frames kept for the frame clock (beyond this the oldest are dropped by the store). The
 /// frames of about a second wait here (the timeline mapper's buffer, and what a file or HLS
@@ -296,13 +310,17 @@ impl LiveProvider {
         Some((
             src,
             Chosen {
-                // the feed in the index: frames of the live and the standby input never
-                // count as the same one
-                idx: ((k as i64) << 48) | (id.0 as i64 & ((1 << 48) - 1)),
+                idx: index(k, id.0),
                 pic,
             },
         ))
     }
+}
+
+/// A frame's index as the hub sees it, with the feed in it: frames of the live and the standby
+/// input never count as the same one.
+fn index(feed: usize, id: u64) -> i64 {
+    ((feed as i64) << 48) | (id as i64 & ((1 << 48) - 1))
 }
 
 /// The frame rate selection goes by when a picture's bitstream gives none: a second of frames
@@ -351,7 +369,18 @@ impl FrameProvider for LiveProvider {
         let prev = earlier.filter(|(s, _)| *s == src).map(|(_, c)| c);
         self.before = Some((src, now.clone()));
         let fps = rate_of(&now.pic, &self.cadence);
-        Scene::Live { now, prev, fps }
+        // The captions of the feed on air, of every frame since the last frame period; what
+        // the other feed queued meanwhile is of no program.
+        let mut cc = Vec::new();
+        for (k, feed) in self.feeds.iter_mut().enumerate() {
+            let Some(feed) = feed else { continue };
+            if feed_index(src) == Some(k) {
+                cc.extend(feed.cc.drain(..).map(|(id, bytes)| (index(k, id), bytes)));
+            } else {
+                feed.cc.clear();
+            }
+        }
+        Scene::Live { now, prev, fps, cc }
     }
 
     fn slate(&mut self, t: u64, out: &mut [u8], whole: bool) -> bool {
@@ -411,7 +440,7 @@ mod tests {
                 .unwrap();
             }
             match p.scene(t) {
-                Scene::Live { now, prev, fps } => {
+                Scene::Live { now, prev, fps, .. } => {
                     assert_eq!(stats.source.get(), 1);
                     live_seen = true;
                     assert!((fps - 29.97).abs() < 0.01, "the cadence's rate: {fps}");

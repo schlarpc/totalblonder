@@ -663,6 +663,9 @@ pub struct ProgramPlan {
     pub live: Option<String>,
     /// Timed text to caption, if any.
     pub subtitles: Option<PathBuf>,
+    /// The live input's own captions are carried into the program (`captions = true`
+    /// without a subtitle file, whose captions would take their place).
+    pub source_captions: bool,
     /// Film mode (`film = "auto"`).
     pub film: bool,
     /// The standby input, if any.
@@ -1550,6 +1553,7 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
                 audio,
                 live: p.live.clone(),
                 subtitles: p.subtitles.clone(),
+                source_captions: p.captions && p.subtitles.is_none(),
                 standby: p.standby.clone(),
                 ladder,
                 rung: Rung::default(),

@@ -109,6 +109,8 @@ pub struct DevicePicture {
     pub full_range: bool,
     /// Sample aspect ratio, if the stream gave one.
     pub sar: Option<(u32, u32)>,
+    /// The caption data the picture came with (A/53 `cc_data` triplets).
+    pub cc: Vec<u8>,
     /// The exported region its decoder writes into (CUDA), by index.
     region: Option<usize>,
     mem: Mem,
@@ -161,6 +163,7 @@ impl DevicePicture {
             },
             full_range: d.range == Range::Full,
             sar: d.sample_aspect.map(|r| (r.num(), r.den())),
+            cc: d.cc_data.clone(),
             region: None,
             mem: Mem::Bytes(Vec::new()),
         })

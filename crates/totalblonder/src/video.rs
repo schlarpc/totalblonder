@@ -51,6 +51,9 @@ pub enum Scene {
         prev: Option<Chosen>,
         /// The input's frame rate.
         fps: f64,
+        /// The caption data of the input's frames since the frame period before, by frame
+        /// index, in order: of every frame, also of those that are never shown.
+        cc: Vec<(i64, Vec<u8>)>,
     },
 }
 
@@ -77,6 +80,8 @@ pub trait FrameProvider: Send {
 struct FieldSrc {
     /// The picture (`None`: the slate).
     pic: Option<Arc<DevicePicture>>,
+    /// Its frame index (−1: the slate).
+    idx: i64,
     /// Its rows.
     srows: Rows,
     /// The vertical low-pass when it is woven with another instant (sources above 40 Hz).
@@ -100,7 +105,7 @@ fn film_units(
     use tb_timeline::film::{Key, Unit};
     let il = format.interlaced();
     let (fps_n, fps_d) = format.fps();
-    let Scene::Live { now, prev, fps } = scene else {
+    let Scene::Live { now, prev, fps, .. } = scene else {
         for _ in 0..if il { 2 } else { 1 } {
             out.push(Unit {
                 key: Key::Instant {
@@ -109,6 +114,7 @@ fn film_units(
                 },
                 data: FieldSrc {
                     pic: None,
+                    idx: -1,
                     srows: Rows::All,
                     lp: false,
                 },
@@ -120,6 +126,7 @@ fn film_units(
         key: Key::Instant { src: 0, idx: c.idx },
         data: FieldSrc {
             pic: Some(Arc::clone(&c.pic)),
+            idx: c.idx,
             srows: Rows::All,
             lp: *fps > 40.0,
         },
@@ -129,6 +136,7 @@ fn film_units(
         key: Key::Unique,
         data: FieldSrc {
             pic: Some(Arc::clone(&c.pic)),
+            idx: c.idx,
             srows: if c.pic.top_field_first != second {
                 Rows::Top
             } else {
@@ -171,6 +179,23 @@ fn rows(r: tb_timeline::select::Rows) -> Rows {
         tb_timeline::select::Rows::Top => Rows::Top,
         tb_timeline::select::Rows::Bottom => Rows::Bottom,
     }
+}
+
+/// A carrier of the input's own captions into a program of `format`
+/// ([`tb_timeline::captions`]).
+fn caption_carrier(format: Format) -> tb_timeline::captions::CaptionCarrier {
+    use tb_timeline::captions::{CaptionCarrier, CaptionCfg, CcRate};
+    let rate = if format.fps().0 == 60_000 {
+        CcRate::F5994
+    } else {
+        CcRate::F2997
+    };
+    // (an interlaced program's frames begin with the top field: field 2 first)
+    CaptionCarrier::new(if format.interlaced() {
+        CaptionCfg::top_first(rate)
+    } else {
+        CaptionCfg::new(rate)
+    })
 }
 
 /// The selection state of a program's session ([`tb_timeline::select`]): one input, on the
@@ -983,6 +1008,10 @@ pub fn run<D: SurfaceDevice>(
     let mut chans: Vec<tb_timeline::select::Channel> =
         sessions.iter().map(|s| channel(s.plan.format)).collect();
     let mut units: Vec<tb_timeline::film::Unit<FieldSrc>> = Vec::new();
+    // The live input's own captions on their way into each program that carries them
+    // (`captions = true`, no subtitle file), and the feed they are of.
+    let mut carried: Vec<Option<(tb_timeline::captions::CaptionCarrier, i64)>> =
+        sessions.iter().map(|_| None).collect();
     timing.stats.period_us.set(tick / 27);
     let mut tick_max_us = 0u64;
     let mut k: u64 = 0;
@@ -1010,6 +1039,22 @@ pub fn run<D: SurfaceDevice>(
             let (w, h) = format.size();
             let il = format.interlaced();
             let scene = s.provider.scene(t);
+            // The input's captions of every frame since the last frame period go to the
+            // carrier, which hands them out at the program's rate. A carrier is of one feed:
+            // another feed's frame indices start anew.
+            if s.plan.source_captions
+                && let Scene::Live { now, cc: fresh, .. } = &scene
+            {
+                let feed = now.idx >> 48;
+                if carried[i].as_ref().is_none_or(|(_, f)| *f != feed) {
+                    carried[i] = Some((caption_carrier(format), feed));
+                }
+                if let Some((carrier, _)) = carried[i].as_mut() {
+                    for (idx, bytes) in fresh {
+                        carrier.push(*idx, bytes);
+                    }
+                }
+            }
             // The slate into the session's host buffer, for a frame that shows it.
             let slate = |eng: &mut Engine<D>,
                          provider: &mut dyn FrameProvider,
@@ -1125,9 +1170,22 @@ pub fn run<D: SurfaceDevice>(
                         tb_m2v_syntax::captions::shown_counts(frc, pic.units, upf as u8);
                     let tf = il.then_some(pic.top_first);
                     capt.picture((count / 10) as u8, tf, &mut cc);
+                } else if let Some((carrier, _)) = carried[i].as_mut() {
+                    // up to the newest frame the picture shows (the slate: whatever waits)
+                    let newest = first_unit.idx.max(second_unit.map_or(-1, |d| d.idx));
+                    let up_to = if newest >= 0 { newest } else { i64::MAX };
+                    carrier.take_shown(up_to, pic.units, il.then_some(pic.top_first), &mut cc);
                 }
                 if let Err(e) = eng.enc_mut().submit_shown(sid, src, pts90, &cc, shown) {
-                    tracing::warn!(program = s.plan.service, "film submit: {e}");
+                    // (captions the encoder refuses must not cost the picture)
+                    if cc.is_empty()
+                        || eng
+                            .enc_mut()
+                            .submit_shown(sid, src, pts90, &[], shown)
+                            .is_err()
+                    {
+                        tracing::warn!(program = s.plan.service, "film submit: {e}");
+                    }
                 }
                 continue;
             }
@@ -1142,7 +1200,7 @@ pub fn run<D: SurfaceDevice>(
                 h: c.pic.height,
             };
             let tile = match &scene {
-                Scene::Live { now, prev, fps } => TileIn {
+                Scene::Live { now, prev, fps, .. } => TileIn {
                     now: Some(src_frame(now)),
                     prev: prev.as_ref().map(src_frame),
                     fps: *fps,
@@ -1156,8 +1214,14 @@ pub fn run<D: SurfaceDevice>(
                 },
             };
             let decision = chans[i].select(&[tile]).decision;
+            // the newest frame of the input this frame shows or has shown, for its captions
+            let mut shown_idx = match &scene {
+                Scene::Live { now, .. } => now.idx,
+                Scene::Slate => i64::MAX,
+            };
             let src = match (&scene, decision) {
                 (Scene::Live { now, prev, .. }, Decision::Convert { progressive, jobs }) => {
+                    shown_idx = now.idx;
                     let parts: Vec<Part> = jobs
                         .iter()
                         .filter_map(|j| {
@@ -1206,9 +1270,14 @@ pub fn run<D: SurfaceDevice>(
                 let (count, _) = tb_m2v_syntax::captions::shown_counts(frc, sh.units, sh.units);
                 let tf = il.then_some(sh.top_first);
                 capt.picture((count / 10) as u8, tf, &mut cc);
+            } else if let Some((carrier, _)) = carried[i].as_mut() {
+                carrier.take(shown_idx, &mut cc);
             }
             if let Err(e) = eng.enc_mut().submit(sid, src, pts90, &cc) {
-                tracing::warn!(program = s.plan.service, "submit: {e}");
+                // (captions the encoder refuses must not cost the picture)
+                if cc.is_empty() || eng.enc_mut().submit(sid, src, pts90, &[]).is_err() {
+                    tracing::warn!(program = s.plan.service, "submit: {e}");
+                }
             }
         }
         if any {
@@ -1437,6 +1506,7 @@ pub fn run<D: SurfaceDevice>(
                         every[i] = ev;
                         afd[i] = None;
                         chans[i] = channel(new_plan.format);
+                        carried[i] = None;
                         film[i] = new_plan
                             .film
                             .then(|| tb_timeline::film::Assembler::new(film_cfg(new_plan.format)));
