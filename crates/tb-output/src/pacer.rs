@@ -9,9 +9,55 @@
 //!   missed. Every PCR therefore stays exact even when the mux is late; only payload is
 //!   delayed, and the event is counted.
 //! - The pacer never waits for the mux and the mux never waits for the network. A send error
-//!   is counted and the datagram is lost; time is never made up by bursting.
-//! - Sleeping: until `wake_early` before the earliest deadline, then everything due within
-//!   `batch` is sent. Lateness is measured and kept as a histogram.
+//!   is counted and the datagram is lost; it is never sent again.
+//! - Sleeping: until `wake_early` before the earliest deadline. Lateness is measured and kept
+//!   as a histogram.
+//!
+//! # Time is never made up by bursting
+//!
+//! Every datagram has a *send window* around its own due time `d`: from `d − batch` to
+//! `d + max_late` ([`PacerTiming`]). A datagram is sent inside its window or not at all.
+//! When the pacer thread comes back from a stall (no CPU, a slow send), the datagrams whose
+//! windows have closed are *skipped*: they are counted in [`TxStats::skipped`], their content
+//! is lost, and the carrier resumes at the first datagram whose window is still open. For the
+//! receiver a skipped datagram is a lost datagram (a continuity gap in the transport stream),
+//! which it must handle anyway. A burst is what the modulator must never see.
+//!
+//! The invariant: of one carrier, the datagrams sent in any interval of length `T` number at
+//! most
+//!
+//! ```text
+//! rate × (T + max_late + batch) + 2
+//! ```
+//!
+//! with `rate` in datagrams per second. This is the nominal count `rate × T` plus a constant
+//! (under 21 datagrams at 38.8 Mbit/s with the default timing), however long the stall was.
+//! The reason: a datagram is released by a clock reading `r` inside its window, so its due
+//! time is between `r − max_late` and `r + batch`. The thread reads the clock, then sends, in
+//! turn; so all sends in the interval but the first have their reading inside the interval
+//! too. Their due times lie in a span of `T + max_late + batch`, and due times are one
+//! datagram period apart.
+//!
+//! The code makes this hold by construction, not by a check at a call site:
+//!
+//! - The only way to send is `CarrierTx::emit`, which takes a `Release`. The only source of a
+//!   `Release` is `Schedule::turn`, which takes the clock reading and gives out the next
+//!   datagram only when the reading is inside that datagram's window, after it has moved past
+//!   every datagram whose window has closed. One `turn` gives out at most one datagram.
+//! - The loop (`pass`) reads the clock anew for every datagram and visits the carriers in
+//!   turn, one datagram each. So a carrier that catches up (at most `rate × (max_late +
+//!   batch) + 1` datagrams) cannot hold back the others for longer than one send per pass.
+//!
+//! RTP: the sequence number is a function of the datagram's index (`k` minus the first index,
+//! modulo 2¹⁶), so it advances over skipped datagrams and the receiver sees the loss as a gap.
+//! The timestamp is the STC of the datagram's first slot, as always (RFC 2250 §2); a skip
+//! shows there as the jump it is.
+//!
+//! Counters after a stall of the pacer: the datagrams never sent are in `skipped`. Blocks the
+//! mux had queued for them are dropped at the skip and are part of `skipped`, not of `stale`.
+//! `stale` keeps its meaning: a block that came out of the queue after the pacer had passed
+//! its slot. The mux reads [`Position`], which jumps with the skip, and skips its own slots to
+//! there; until its next blocks arrive the pacer sends nulls and counts `underruns` as usual.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -56,8 +102,12 @@ pub struct TxStats {
     pub underruns: AtomicU64,
     /// Blocks that arrived after their time and were discarded.
     pub stale: AtomicU64,
-    /// Send errors.
+    /// Send errors, including datagrams the socket would not take without blocking. The
+    /// datagram is lost; it is never sent again.
     pub send_errors: AtomicU64,
+    /// Datagrams never sent because the pacer thread came to them after their send window
+    /// had closed (it was stalled for longer than [`PacerTiming::max_late`]). Lost content.
+    pub skipped: AtomicU64,
     /// Lateness histogram: < 50 µs, < 100, < 250, < 500, < 1000, < 5000, ≥ 5000.
     pub late_hist: [AtomicU64; 7],
     /// Largest lateness seen, ns.
@@ -90,9 +140,7 @@ pub struct CarrierTx {
     sink: Box<dyn Sink>,
     framing: Framing,
     per: usize,
-    clock: SlotClock,
-    next: u64,
-    seq: u16,
+    schedule: Schedule,
     pos: Arc<Position>,
     /// Counters.
     pub stats: Arc<TxStats>,
@@ -133,9 +181,12 @@ pub fn carrier_output(
             sink,
             framing,
             per,
-            clock,
-            next: start,
-            seq: 0,
+            schedule: Schedule {
+                clock,
+                per: per as u64,
+                start,
+                next: start,
+            },
             pos,
             stats,
             null: [Packet::null().0; 7],
@@ -185,17 +236,143 @@ impl Feeder {
     }
 }
 
-impl CarrierTx {
-    fn deadline(&self, epoch: Instant) -> Instant {
-        let ns = self.clock.nanos(self.next);
+/// Timing of the pacer loop.
+#[derive(Debug, Clone, Copy)]
+pub struct PacerTiming {
+    /// Wake this long before the earliest deadline.
+    pub wake_early: Duration,
+    /// A datagram may be sent at most this long before its due time.
+    pub batch: Duration,
+    /// A datagram may be sent at most this long after its due time. One that is later is
+    /// never sent: it is skipped and counted ([`TxStats::skipped`]). This bounds the burst
+    /// after a stall of the pacer thread to the datagrams of `max_late + batch`.
+    pub max_late: Duration,
+}
+
+impl Default for PacerTiming {
+    /// `max_late` is 5 ms: above the worst lateness measured on air (3.6 ms,
+    /// `docs/notes/first-air-log.md`), so ordinary scheduling jitter loses nothing, and the
+    /// last edge of the lateness histogram. At 38.8 Mbit/s it is 18 datagrams.
+    fn default() -> Self {
+        PacerTiming {
+            wake_early: Duration::from_micros(60),
+            batch: Duration::from_micros(100),
+            max_late: Duration::from_millis(5),
+        }
+    }
+}
+
+/// One datagram that may be sent now. Only [`Schedule::turn`] makes one, and only when the
+/// clock reading it was given is inside the datagram's send window; `CarrierTx::emit` consumes
+/// it. So nothing is sent outside its window, and nothing twice.
+struct Release {
+    /// The datagram's first slot.
+    first: u64,
+    /// Its RTP sequence number.
+    seq: u16,
+    /// How long after its due time the clock was read.
+    late: Duration,
+}
+
+/// What a carrier does at one clock reading.
+enum Turn {
+    /// Send this datagram.
+    Send(Release),
+    /// Nothing may be sent before `batch` ahead of this instant, the next datagram's due time.
+    Wait(Instant),
+}
+
+/// The send times of one carrier's datagrams: which datagram is next, and whether it may be
+/// sent at a given clock reading. Pure; the clock reading is an argument.
+struct Schedule {
+    clock: SlotClock,
+    /// Slots per datagram.
+    per: u64,
+    /// The first slot of the first datagram (sequence number 0).
+    start: u64,
+    /// The first slot of the next datagram. Always `start` plus a multiple of `per`.
+    next: u64,
+}
+
+impl Schedule {
+    /// The due time of the datagram that starts at slot `first`.
+    fn due(&self, epoch: Instant, first: u64) -> Instant {
+        let ns = self.clock.nanos(first);
         epoch + Duration::from_nanos(u64::try_from(ns).unwrap_or(u64::MAX))
     }
 
-    fn send_one(&mut self, epoch: Instant, now: Instant) {
-        let due = self.deadline(epoch);
-        self.stats
-            .late(now.saturating_duration_since(due).as_nanos() as u64);
-        // Discard blocks for slots already gone; find this datagram's block.
+    /// The first slot of the earliest datagram, not before `next`, that is due `ns` after the
+    /// epoch or later.
+    fn first_due_at_or_after(&self, ns: u128) -> u64 {
+        // `clock.nanos(n)` is ⌊n·B·10⁹/R⌋ with B the bits of a slot, and it is ≥ ns exactly
+        // when n ≥ ns·R/(B·10⁹).
+        let den = PACKET_LEN as u128 * 8 * 1_000_000_000;
+        let n = (ns * u128::from(self.clock.rate().bps())).div_ceil(den);
+        let n = u64::try_from(n).unwrap_or(u64::MAX).max(self.next);
+        // Up to the datagram boundary.
+        let k = (n - self.start).div_ceil(self.per);
+        self.start.saturating_add(k.saturating_mul(self.per))
+    }
+
+    /// One step at clock reading `now`. First moves past every datagram whose send window has
+    /// closed (due more than `max_late` ago) and returns their number. Then gives out the
+    /// next datagram if `now` is inside its window (not more than `batch` before its due
+    /// time), at most one per call.
+    fn turn(&mut self, epoch: Instant, now: Instant, timing: PacerTiming) -> (u64, Turn) {
+        let mut skipped = 0;
+        let oldest = now
+            .checked_sub(timing.max_late)
+            .and_then(|t| t.checked_duration_since(epoch));
+        if let Some(oldest) = oldest {
+            let first = self.first_due_at_or_after(oldest.as_nanos());
+            skipped = (first - self.next) / self.per;
+            self.next = first;
+        }
+        // Here due ≥ now − max_late.
+        let due = self.due(epoch, self.next);
+        if due > now + timing.batch {
+            return (skipped, Turn::Wait(due));
+        }
+        let release = Release {
+            first: self.next,
+            // The index of the datagram modulo 2¹⁶: skipped datagrams leave a gap.
+            seq: ((self.next - self.start) / self.per) as u16,
+            late: now.saturating_duration_since(due),
+        };
+        self.next += self.per;
+        (skipped, Turn::Send(release))
+    }
+}
+
+impl CarrierTx {
+    /// One step of this carrier at clock reading `now`: counts and forgets what can no longer
+    /// be sent, then sends at most one datagram. Returns the due time of the next datagram if
+    /// nothing was sent.
+    fn turn(&mut self, epoch: Instant, now: Instant, timing: PacerTiming) -> Option<Instant> {
+        let (skipped, turn) = self.schedule.turn(epoch, now, timing);
+        self.pos.set(self.schedule.next);
+        if skipped > 0 {
+            self.stats.skipped.fetch_add(skipped, Ordering::Relaxed);
+            // The blocks queued for the skipped datagrams go with them. They were on time;
+            // the pacer was not. So they are not `stale`.
+            let resume = match &turn {
+                Turn::Send(r) => r.first,
+                Turn::Wait(_) => self.schedule.next,
+            };
+            self.discard_before(resume, false);
+        }
+        match turn {
+            Turn::Send(r) => {
+                self.emit(r);
+                None
+            }
+            Turn::Wait(due) => Some(due),
+        }
+    }
+
+    /// Drops queued blocks for slots before `first`, so that `pending` is the block of `first`
+    /// or a later one, or nothing.
+    fn discard_before(&mut self, first: u64, count_stale: bool) {
         loop {
             if self.pending.is_none() {
                 match self.rx.try_recv() {
@@ -204,88 +381,92 @@ impl CarrierTx {
                 }
             }
             match &self.pending {
-                Some(b) if b.first < self.next => {
+                Some(b) if b.first < first => {
                     self.pending = None;
-                    self.stats.stale.fetch_add(1, Ordering::Relaxed);
+                    if count_stale {
+                        self.stats.stale.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 _ => break,
             }
         }
-        let use_block = self.pending.as_ref().is_some_and(|b| b.first == self.next);
-        let ts90k = (self.clock.stc(self.next).0 / 300) as u32;
-        let mut out = [0u8; MAX_DATAGRAM];
-        let n = if use_block {
-            let b = self.pending.take();
-            let packets = b.as_ref().map_or(&self.null, |b| &b.packets);
-            datagram(
-                self.framing,
-                self.seq,
-                ts90k,
-                &packets[..self.per],
-                &mut out,
-            )
-        } else {
+    }
+
+    /// Sends the released datagram: the mux's block for it, or nulls if the block is not here.
+    fn emit(&mut self, r: Release) {
+        self.stats.late(r.late.as_nanos() as u64);
+        // Blocks that arrived after their slot had gone are stale.
+        self.discard_before(r.first, true);
+        let block = self.pending.take_if(|b| b.first == r.first);
+        let use_block = block.is_some();
+        if !use_block {
             self.stats.underruns.fetch_add(1, Ordering::Relaxed);
-            datagram(
-                self.framing,
-                self.seq,
-                ts90k,
-                &self.null[..self.per],
-                &mut out,
-            )
-        };
+        }
+        let packets = block.as_ref().map_or(&self.null, |b| &b.packets);
+        let ts90k = (self.schedule.clock.stc(r.first).0 / 300) as u32;
+        let mut out = [0u8; MAX_DATAGRAM];
+        let n = datagram(self.framing, r.seq, ts90k, &packets[..self.per], &mut out);
         match self.sink.send(&out[..n]) {
             Ok(()) => {
                 if use_block {
                     self.stats.sent.fetch_add(1, Ordering::Relaxed);
                 }
             }
+            // Lost. The schedule has moved on, so it is not sent again.
             Err(_) => {
                 self.stats.send_errors.fetch_add(1, Ordering::Relaxed);
             }
         }
-        self.seq = self.seq.wrapping_add(1);
-        self.next += self.per as u64;
-        self.pos.set(self.next);
     }
 }
 
-/// Timing of the pacer loop.
-#[derive(Debug, Clone, Copy)]
-pub struct PacerTiming {
-    /// Wake this long before the earliest deadline.
-    pub wake_early: Duration,
-    /// Send everything due within this window of now.
-    pub batch: Duration,
+/// What one pass over the carriers did.
+enum Pass {
+    /// At least one datagram was sent; more may be due.
+    Sent,
+    /// Nothing was due. The earliest due time of a next datagram, if there is a carrier.
+    Idle(Option<Instant>),
 }
 
-impl Default for PacerTiming {
-    fn default() -> Self {
-        PacerTiming {
-            wake_early: Duration::from_micros(60),
-            batch: Duration::from_micros(100),
+/// One pass: every carrier in turn sends at most one datagram, each on its own reading of
+/// `clock`. A carrier with several datagrams inside their windows therefore takes one send per
+/// pass, between the sends of the others.
+fn pass(
+    carriers: &mut [CarrierTx],
+    epoch: Instant,
+    timing: PacerTiming,
+    clock: &mut dyn FnMut() -> Instant,
+) -> Pass {
+    let mut sent = false;
+    let mut wake: Option<Instant> = None;
+    for c in carriers {
+        match c.turn(epoch, clock(), timing) {
+            None => sent = true,
+            Some(due) => wake = Some(wake.map_or(due, |w| w.min(due))),
         }
     }
+    if sent { Pass::Sent } else { Pass::Idle(wake) }
 }
 
 /// Runs the pacer for `carriers` until `stop` is set. `epoch` is the instant of slot 0 of every
 /// carrier. Flushes the sinks on return.
+///
+/// Datagrams that the thread could not send within [`PacerTiming::max_late`] of their due time
+/// are skipped, never sent late in a burst; see the module documentation for the bound.
 pub fn run(mut carriers: Vec<CarrierTx>, epoch: Instant, timing: PacerTiming, stop: &AtomicBool) {
     while !stop.load(Ordering::Relaxed) {
-        let Some(earliest) = carriers.iter().map(|c| c.deadline(epoch)).min() else {
-            return;
-        };
-        let now = Instant::now();
-        if earliest > now + timing.wake_early {
-            // Never sleep long, so `stop` is seen promptly.
-            let d = (earliest - now - timing.wake_early).min(Duration::from_millis(5));
-            std::thread::sleep(d);
-            continue;
-        }
-        let horizon = Instant::now() + timing.batch;
-        for c in &mut carriers {
-            while c.deadline(epoch) <= horizon {
-                c.send_one(epoch, Instant::now());
+        match pass(&mut carriers, epoch, timing, &mut Instant::now) {
+            Pass::Sent => {}
+            Pass::Idle(None) => break,
+            Pass::Idle(Some(earliest)) => {
+                let now = Instant::now();
+                if earliest > now + timing.wake_early {
+                    // Never sleep long, so `stop` is seen promptly.
+                    let d = (earliest - now - timing.wake_early).min(Duration::from_millis(5));
+                    std::thread::sleep(d);
+                } else {
+                    std::hint::spin_loop();
+                }
             }
         }
     }
@@ -310,8 +491,12 @@ mod tests {
     }
 
     fn mux() -> Mux {
+        mux_at(tb_mux::TsRate::new(10_000_000).unwrap())
+    }
+
+    fn mux_at(rate: tb_mux::TsRate) -> Mux {
         Mux::new(tb_mux::MuxConfig {
-            rate: tb_mux::TsRate::new(10_000_000).unwrap(),
+            rate,
             stc0: tb_ts::Stc(0),
             programs: vec![],
             periods: tb_mux::Periods::default(),
@@ -349,12 +534,13 @@ mod tests {
         let v = got.lock().unwrap();
         // 10 Mbit/s = 6649 packets/s = 950 datagrams/s; about 0.295 s of them.
         assert!(v.len() > 200 && v.len() < 320, "{}", v.len());
-        // Sequence numbers consecutive; RTP timestamps increase.
+        // Sequence numbers are consecutive, but for the datagrams the pacer skipped (none,
+        // unless the machine held this test's pacer thread for more than `max_late`).
+        let mut gaps = 0u64;
         for w in v.windows(2) {
-            let s0 = u16::from_be_bytes([w[0][2], w[0][3]]);
-            let s1 = u16::from_be_bytes([w[1][2], w[1][3]]);
-            assert_eq!(s1, s0.wrapping_add(1));
+            gaps += u64::from(rtp_seq(&w[1]).wrapping_sub(rtp_seq(&w[0])).wrapping_sub(1));
         }
+        assert!(gaps <= stats.skipped.load(Ordering::Relaxed));
         assert_eq!(stats.send_errors.load(Ordering::Relaxed), 0);
         let sent = stats.sent.load(Ordering::Relaxed);
         assert!(
@@ -397,5 +583,309 @@ mod tests {
         // one even on a loaded machine.
         assert!(stats.underruns.load(Ordering::Relaxed) > 0);
         assert!(m.stats().skipped > 0);
+    }
+
+    fn rtp_seq(d: &[u8]) -> u16 {
+        u16::from_be_bytes([d[2], d[3]])
+    }
+
+    fn rtp_ts(d: &[u8]) -> u32 {
+        u32::from_be_bytes([d[4], d[5], d[6], d[7]])
+    }
+
+    /// One send seen by a [`Timed`] sink: the carrier, the simulated time in ns, the bytes.
+    type Sends = Arc<Mutex<Vec<(usize, u64, Vec<u8>)>>>;
+
+    /// A sink that notes the simulated time of every send, and refuses those `refuse` picks.
+    struct Timed {
+        carrier: usize,
+        now: Arc<AtomicU64>,
+        log: Sends,
+        calls: u64,
+        refuse: fn(u64) -> bool,
+    }
+
+    impl Sink for Timed {
+        fn send(&mut self, d: &[u8]) -> std::io::Result<()> {
+            let t = self.now.load(Ordering::Relaxed);
+            self.log.lock().unwrap().push((self.carrier, t, d.to_vec()));
+            self.calls += 1;
+            if (self.refuse)(self.calls) {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            Ok(())
+        }
+    }
+
+    /// A pacer thread on simulated time: the loop of [`run`] with a clock that the test owns.
+    /// Every reading of the clock costs 1 µs, a sleep ends exactly when asked, and the thread
+    /// loses the CPU for `len` at each `(at, len)` of `stalls` (ns since the start).
+    struct Sim {
+        base: Instant,
+        epoch: Instant,
+        now: Arc<AtomicU64>,
+        log: Sends,
+        carriers: Vec<CarrierTx>,
+        feeds: Vec<(Feeder, Mux)>,
+        clock: SlotClock,
+    }
+
+    const MS: u64 = 1_000_000;
+
+    impl Sim {
+        fn new(carriers: usize, refuse: fn(u64) -> bool) -> Sim {
+            let base = Instant::now();
+            let now = Arc::new(AtomicU64::new(0));
+            let log: Sends = Arc::default();
+            let mut sim = Sim {
+                base,
+                epoch: base + Duration::from_millis(1),
+                now: now.clone(),
+                log: log.clone(),
+                carriers: vec![],
+                feeds: vec![],
+                clock: *mux_at(tb_mux::TsRate::DEFAULT).clock(),
+            };
+            for carrier in 0..carriers {
+                let m = mux_at(tb_mux::TsRate::DEFAULT);
+                let (feed, tx) = carrier_output(
+                    *m.clock(),
+                    Framing::Rtp { ssrc: 1 },
+                    PerDatagram::SEVEN,
+                    Duration::from_millis(20),
+                    Box::new(Timed {
+                        carrier,
+                        now: now.clone(),
+                        log: log.clone(),
+                        calls: 0,
+                        refuse,
+                    }),
+                    0,
+                );
+                sim.carriers.push(tx);
+                sim.feeds.push((feed, m));
+            }
+            sim
+        }
+
+        fn run(&mut self, timing: PacerTiming, until: u64, stalls: &[(u64, u64)]) {
+            let (base, now) = (self.base, self.now.clone());
+            let mut clock = || base + Duration::from_nanos(now.fetch_add(1_000, Ordering::Relaxed));
+            let mut stalls = stalls.iter().peekable();
+            while self.now.load(Ordering::Relaxed) < until {
+                if let Some(&(_, len)) =
+                    stalls.next_if(|&&(at, _)| self.now.load(Ordering::Relaxed) >= at)
+                {
+                    self.now.fetch_add(len, Ordering::Relaxed);
+                }
+                // The mux threads are never late here.
+                for (f, m) in &mut self.feeds {
+                    f.pump(m);
+                }
+                match pass(&mut self.carriers, self.epoch, timing, &mut clock) {
+                    Pass::Sent => {}
+                    Pass::Idle(None) => break,
+                    Pass::Idle(Some(due)) => {
+                        let wake = (due - timing.wake_early - base).as_nanos() as u64;
+                        self.now.fetch_max(wake, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+
+        /// The sends of one carrier: time in ns and datagram.
+        fn sends(&self, carrier: usize) -> Vec<(u64, Vec<u8>)> {
+            let log = self.log.lock().unwrap();
+            log.iter()
+                .filter(|s| s.0 == carrier)
+                .map(|s| (s.1, s.2.clone()))
+                .collect()
+        }
+
+        /// The due time, in ns of simulated time, of the datagram with RTP sequence number
+        /// `seq` (no wrap: the tests send fewer than 2¹⁶).
+        fn due(&self, seq: u16) -> u64 {
+            let since_epoch = self.clock.nanos(u64::from(seq) * 7) as u64;
+            (self.epoch - self.base).as_nanos() as u64 + since_epoch
+        }
+    }
+
+    /// The bound of the module documentation: the most datagrams of one carrier at
+    /// 38.8 Mbit/s, seven packets each, that may be sent in any interval of `t` ns.
+    fn bound(t: u64, timing: PacerTiming) -> u64 {
+        let span = u128::from(t) + (timing.max_late + timing.batch).as_nanos();
+        let period_bits = 7 * PACKET_LEN as u128 * 8 * 1_000_000_000;
+        (span * u128::from(tb_mux::TsRate::DEFAULT.bps()) / period_bits) as u64 + 2
+    }
+
+    #[test]
+    fn a_stalled_pacer_skips_and_never_bursts() {
+        let timing = PacerTiming::default();
+        let mut sim = Sim::new(2, |_| false);
+        // 500 ms without the CPU (the audit's case), then 3 ms (inside `max_late`: nothing is
+        // lost), then 7 ms.
+        let stalls = [(200 * MS, 500 * MS), (800 * MS, 3 * MS), (900 * MS, 7 * MS)];
+        sim.run(timing, 1000 * MS, &stalls);
+
+        for carrier in 0..2 {
+            let sends = sim.sends(carrier);
+            let stats = &sim.carriers[carrier].stats;
+            // About 0.49 s of 3,685 datagrams/s were sent, the rest skipped.
+            assert!(sends.len() > 1700 && sends.len() < 1900, "{}", sends.len());
+
+            // The invariant, for every interval that starts and ends at a send: no more than
+            // rate × (T + max_late + batch) + 2 datagrams.
+            for (i, a) in sends.iter().enumerate() {
+                for (j, b) in sends.iter().enumerate().skip(i) {
+                    let n = (j - i + 1) as u64;
+                    let t = b.0 - a.0;
+                    assert!(
+                        n <= bound(t, timing),
+                        "{n} datagrams in {t} ns, sends {i}..={j} of carrier {carrier}"
+                    );
+                }
+            }
+            // The audit's measure: the 10 ms after the long stall. Nominal 37; it was 1,880.
+            let after = |t: u64| {
+                sends
+                    .iter()
+                    .filter(|s| s.0 >= t && s.0 < t + 10 * MS)
+                    .count()
+            };
+            let burst = after(700 * MS);
+            assert!(
+                burst as u64 <= bound(10 * MS, timing) && burst < 60,
+                "{burst}"
+            );
+
+            // Every datagram was sent inside its own window, with its own timestamp.
+            let (early, late) = (
+                timing.batch.as_nanos() as u64,
+                timing.max_late.as_nanos() as u64,
+            );
+            for (t, d) in &sends {
+                let due = sim.due(rtp_seq(d));
+                assert!(*t + early >= due && *t <= due + late, "sent {t}, due {due}");
+                let stc = sim.clock.stc(u64::from(rtp_seq(d)) * 7).0;
+                assert_eq!(rtp_ts(d), (stc / 300) as u32);
+            }
+
+            // The sequence numbers leave a gap exactly where datagrams were skipped, and the
+            // counter says how many. The 3 ms stall lost nothing.
+            let mut gaps = 0u64;
+            for w in sends.windows(2) {
+                let gap = u64::from(rtp_seq(&w[1].1) - rtp_seq(&w[0].1) - 1);
+                assert!(gap == 0 || w[1].0 < 800 * MS || w[1].0 >= 900 * MS);
+                gaps += gap;
+            }
+            let skipped = stats.skipped.load(Ordering::Relaxed);
+            assert_eq!(gaps, skipped);
+            // (500 + 7 − 2 × 5) ms of datagrams, less the catch-up: about 1,830.
+            assert!(skipped > 1800 && skipped < 1900, "{skipped}");
+
+            // The blocks dropped with the skipped datagrams are not stale; after a skip the
+            // mux is at most a few datagrams behind (nulls), and all else is its content.
+            assert_eq!(stats.stale.load(Ordering::Relaxed), 0);
+            let underruns = stats.underruns.load(Ordering::Relaxed);
+            assert!(underruns <= 2 * 21, "{underruns}");
+            assert_eq!(
+                stats.sent.load(Ordering::Relaxed) + underruns,
+                sends.len() as u64
+            );
+            assert_eq!(stats.send_errors.load(Ordering::Relaxed), 0);
+        }
+
+        // The carriers take turns, also while both catch up: neither sends two in a row.
+        let log = sim.log.lock().unwrap();
+        assert!(log.windows(2).all(|w| w[0].0 != w[1].0));
+    }
+
+    #[test]
+    fn without_the_send_window_the_same_stall_is_a_burst() {
+        // The check of the test above: with the window opened wide (the pacer as it was), the
+        // backlog of the stall goes out at once.
+        let timing = PacerTiming {
+            max_late: Duration::from_secs(3600),
+            ..PacerTiming::default()
+        };
+        let mut sim = Sim::new(1, |_| false);
+        sim.run(timing, 800 * MS, &[(200 * MS, 500 * MS)]);
+        let sends = sim.sends(0);
+        let burst = sends.iter().filter(|s| s.0 >= 700 * MS && s.0 < 710 * MS);
+        assert!(burst.count() > 1800);
+        assert_eq!(sim.carriers[0].stats.skipped.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_refused_send_is_counted_and_not_sent_again() {
+        // The socket refuses every third datagram (a full transmit queue).
+        let mut sim = Sim::new(1, |call| call % 3 == 0);
+        sim.run(PacerTiming::default(), 100 * MS, &[]);
+        let sends = sim.sends(0);
+        assert!(sends.len() > 300, "{}", sends.len());
+        // Every datagram was offered to the sink once, in order: none came back later.
+        for w in sends.windows(2) {
+            assert_eq!(rtp_seq(&w[1].1), rtp_seq(&w[0].1) + 1);
+        }
+        let stats = &sim.carriers[0].stats;
+        assert_eq!(
+            stats.send_errors.load(Ordering::Relaxed),
+            sends.len() as u64 / 3
+        );
+        assert_eq!(stats.skipped.load(Ordering::Relaxed), 0);
+        // And the pace is the nominal one.
+        assert!(sends.len() as u64 <= bound(100 * MS, PacerTiming::default()));
+    }
+
+    #[test]
+    fn the_schedule_releases_a_datagram_only_inside_its_window() {
+        let timing = PacerTiming::default();
+        let epoch = Instant::now();
+        let mut s = Schedule {
+            clock: *mux_at(tb_mux::TsRate::DEFAULT).clock(),
+            per: 7,
+            start: 14,
+            next: 14,
+        };
+        // Clock readings that move on by 0 to 12 ms in steps of pseudo-random length.
+        let (mut now, mut x) = (epoch, 1u64);
+        let (mut released, mut skipped_total, mut last) = (0u64, 0u64, None);
+        for _ in 0..200_000 {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let step = if x >> 60 == 0 {
+                (x >> 20) % 12_000_000
+            } else {
+                (x >> 20) % 300_000
+            };
+            now += Duration::from_nanos(step);
+            let before = s.next;
+            let (skipped, turn) = s.turn(epoch, now, timing);
+            skipped_total += skipped;
+            let resumed = before + skipped * 7;
+            if skipped > 0 {
+                // The last one skipped was really too late; nothing was skipped needlessly.
+                assert!(s.due(epoch, resumed - 7) + timing.max_late < now);
+            }
+            match turn {
+                Turn::Send(r) => {
+                    assert_eq!(r.first, resumed);
+                    let due = s.due(epoch, r.first);
+                    assert!(due <= now + timing.batch && now <= due + timing.max_late);
+                    assert_eq!(u64::from(r.seq), ((r.first - 14) / 7) & 0xFFFF);
+                    assert!(last.is_none_or(|l| l < r.first));
+                    last = Some(r.first);
+                    released += 1;
+                }
+                Turn::Wait(due) => {
+                    assert_eq!(due, s.due(epoch, s.next));
+                    assert!(due > now + timing.batch);
+                }
+            }
+        }
+        // Each datagram was released or skipped, never both.
+        assert_eq!(released + skipped_total, (s.next - 14) / 7);
+        assert!(released > 10_000 && skipped_total > 1_000);
     }
 }
