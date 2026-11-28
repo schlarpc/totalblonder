@@ -31,6 +31,10 @@ static_assert(tb_eq(TB_STR(cuDevicePrimaryCtxReset), "cuDevicePrimaryCtxReset_v2
 static_assert(std::is_same<decltype(static_cast<CUresult (*)(CUdevice)>(&cuDevicePrimaryCtxReset)), CUresult (*)(CUdevice)>::value, "type of cuDevicePrimaryCtxReset_v2");
 static_assert(tb_eq(TB_STR(cuCtxSetCurrent), "cuCtxSetCurrent"), "cuCtxSetCurrent is not cuCtxSetCurrent in cuda.h");
 static_assert(std::is_same<decltype(static_cast<CUresult (*)(CUcontext)>(&cuCtxSetCurrent)), CUresult (*)(CUcontext)>::value, "type of cuCtxSetCurrent");
+static_assert(tb_eq(TB_STR(cuCtxPushCurrent), "cuCtxPushCurrent_v2"), "cuCtxPushCurrent is not cuCtxPushCurrent_v2 in cuda.h");
+static_assert(std::is_same<decltype(static_cast<CUresult (*)(CUcontext)>(&cuCtxPushCurrent)), CUresult (*)(CUcontext)>::value, "type of cuCtxPushCurrent_v2");
+static_assert(tb_eq(TB_STR(cuCtxPopCurrent), "cuCtxPopCurrent_v2"), "cuCtxPopCurrent is not cuCtxPopCurrent_v2 in cuda.h");
+static_assert(std::is_same<decltype(static_cast<CUresult (*)(CUcontext*)>(&cuCtxPopCurrent)), CUresult (*)(CUcontext*)>::value, "type of cuCtxPopCurrent_v2");
 static_assert(tb_eq(TB_STR(cuModuleLoadData), "cuModuleLoadData"), "cuModuleLoadData is not cuModuleLoadData in cuda.h");
 static_assert(std::is_same<decltype(static_cast<CUresult (*)(CUmodule*, const void*)>(&cuModuleLoadData)), CUresult (*)(CUmodule*, const void*)>::value, "type of cuModuleLoadData");
 static_assert(tb_eq(TB_STR(cuModuleUnload), "cuModuleUnload"), "cuModuleUnload is not cuModuleUnload in cuda.h");
@@ -55,6 +59,14 @@ static_assert(tb_eq(TB_STR(cuMemcpyDtoDAsync), "cuMemcpyDtoDAsync_v2"), "cuMemcp
 static_assert(std::is_same<decltype(static_cast<CUresult (*)(CUdeviceptr, CUdeviceptr, size_t, CUstream)>(&cuMemcpyDtoDAsync)), CUresult (*)(CUdeviceptr, CUdeviceptr, size_t, CUstream)>::value, "type of cuMemcpyDtoDAsync_v2");
 static_assert(tb_eq(TB_STR(cuMemcpy2DAsync), "cuMemcpy2DAsync_v2"), "cuMemcpy2DAsync is not cuMemcpy2DAsync_v2 in cuda.h");
 static_assert(std::is_same<decltype(static_cast<CUresult (*)(const CUDA_MEMCPY2D*, CUstream)>(&cuMemcpy2DAsync)), CUresult (*)(const CUDA_MEMCPY2D*, CUstream)>::value, "type of cuMemcpy2DAsync_v2");
+static_assert(tb_eq(TB_STR(cuMemcpy2D), "cuMemcpy2D_v2"), "cuMemcpy2D is not cuMemcpy2D_v2 in cuda.h");
+static_assert(std::is_same<decltype(static_cast<CUresult (*)(const CUDA_MEMCPY2D*)>(&cuMemcpy2D)), CUresult (*)(const CUDA_MEMCPY2D*)>::value, "type of cuMemcpy2D_v2");
+static_assert(tb_eq(TB_STR(cuIpcGetMemHandle), "cuIpcGetMemHandle"), "cuIpcGetMemHandle is not cuIpcGetMemHandle in cuda.h");
+static_assert(std::is_same<decltype(static_cast<CUresult (*)(CUipcMemHandle*, CUdeviceptr)>(&cuIpcGetMemHandle)), CUresult (*)(CUipcMemHandle*, CUdeviceptr)>::value, "type of cuIpcGetMemHandle");
+static_assert(tb_eq(TB_STR(cuIpcOpenMemHandle), "cuIpcOpenMemHandle_v2"), "cuIpcOpenMemHandle is not cuIpcOpenMemHandle_v2 in cuda.h");
+static_assert(std::is_same<decltype(static_cast<CUresult (*)(CUdeviceptr*, CUipcMemHandle, unsigned int)>(&cuIpcOpenMemHandle)), CUresult (*)(CUdeviceptr*, CUipcMemHandle, unsigned int)>::value, "type of cuIpcOpenMemHandle_v2");
+static_assert(tb_eq(TB_STR(cuIpcCloseMemHandle), "cuIpcCloseMemHandle"), "cuIpcCloseMemHandle is not cuIpcCloseMemHandle in cuda.h");
+static_assert(std::is_same<decltype(static_cast<CUresult (*)(CUdeviceptr)>(&cuIpcCloseMemHandle)), CUresult (*)(CUdeviceptr)>::value, "type of cuIpcCloseMemHandle");
 static_assert(tb_eq(TB_STR(cuMemsetD8Async), "cuMemsetD8Async"), "cuMemsetD8Async is not cuMemsetD8Async in cuda.h");
 static_assert(std::is_same<decltype(static_cast<CUresult (*)(CUdeviceptr, unsigned char, size_t, CUstream)>(&cuMemsetD8Async)), CUresult (*)(CUdeviceptr, unsigned char, size_t, CUstream)>::value, "type of cuMemsetD8Async");
 static_assert(tb_eq(TB_STR(cuLaunchKernel), "cuLaunchKernel"), "cuLaunchKernel is not cuLaunchKernel in cuda.h");
@@ -111,6 +123,8 @@ static_assert((long long)CU_EVENT_BLOCKING_SYNC == 1LL, "CU_EVENT_BLOCKING_SYNC"
 static_assert((long long)CU_EVENT_DISABLE_TIMING == 2LL, "CU_EVENT_DISABLE_TIMING");
 static_assert((long long)CU_MEMORYTYPE_HOST == 1LL, "CU_MEMORYTYPE_HOST");
 static_assert((long long)CU_MEMORYTYPE_DEVICE == 2LL, "CU_MEMORYTYPE_DEVICE");
+static_assert((long long)CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS == 1LL, "CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS");
+static_assert((long long)CUDA_ERROR_NOT_SUPPORTED == 801LL, "CUDA_ERROR_NOT_SUPPORTED");
 static_assert(sizeof(CUmemorytype) == 4, "CUmemorytype");
 static_assert(sizeof(CUresult) == 4, "CUresult");
 
@@ -132,3 +146,5 @@ static_assert(offsetof(CUDA_MEMCPY2D, dstArray) == 96 && sizeof(((CUDA_MEMCPY2D 
 static_assert(offsetof(CUDA_MEMCPY2D, dstPitch) == 104 && sizeof(((CUDA_MEMCPY2D *)0)->dstPitch) == 8, "CUDA_MEMCPY2D.dstPitch");
 static_assert(offsetof(CUDA_MEMCPY2D, WidthInBytes) == 112 && sizeof(((CUDA_MEMCPY2D *)0)->WidthInBytes) == 8, "CUDA_MEMCPY2D.WidthInBytes");
 static_assert(offsetof(CUDA_MEMCPY2D, Height) == 120 && sizeof(((CUDA_MEMCPY2D *)0)->Height) == 8, "CUDA_MEMCPY2D.Height");
+static_assert(sizeof(CUipcMemHandle) == 64, "CUipcMemHandle");
+static_assert(offsetof(CUipcMemHandle, reserved) == 0 && sizeof(((CUipcMemHandle *)0)->reserved) == 64, "CUipcMemHandle.reserved");

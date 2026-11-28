@@ -158,8 +158,23 @@ pub(crate) mod sys {
         unsafe fn event_query(&self, event: Handle) -> Status;
         unsafe fn event_sync(&self, event: Handle) -> Status;
         unsafe fn event_elapsed(&self, ms: &mut f32, start: Handle, end: Handle) -> Status;
+        /// A handle by which another process opens the device allocation at `ptr` (CUDA IPC).
+        /// A runtime without one returns its "not supported" status (801).
+        unsafe fn ipc_export(&self, ptr: u64, handle: &mut [u8; super::IPC_HANDLE_BYTES])
+        -> Status;
+        /// Map the `len` bytes of device memory behind a descriptor (a DMA-BUF of this card)
+        /// into the context: the object to release and the device address. The descriptor
+        /// stays the caller's. A runtime without it returns its "not supported" status (801).
+        unsafe fn fd_import(&self, fd: i32, len: u64, object: &mut Handle, ptr: &mut u64)
+        -> Status;
+        /// Release what `fd_import` made.
+        unsafe fn fd_release(&self, object: Handle) -> Status;
     }
 }
+
+/// Bytes of the handle by which a device allocation is opened in another process
+/// (`CUipcMemHandle`).
+pub const IPC_HANDLE_BYTES: usize = 64;
 
 /// Constants written with the runtime header's names: `pub const`s, and for the generated check
 /// the list of all of them.
@@ -359,6 +374,8 @@ pub fn check_source(spec: &CheckSpec<'_>) -> String {
     for (c, size, fields) in spec.records {
         let _ = writeln!(w, "static_assert(sizeof({c}) == {size}, \"{c}\");");
         for (f, off, size) in *fields {
+            // (a field whose C name is a Rust keyword is written as a raw identifier)
+            let f = f.trim_start_matches("r#");
             let _ = writeln!(
                 w,
                 "static_assert(offsetof({c}, {f}) == {off} && sizeof((({c} *)0)->{f}) == {size}, \"{c}.{f}\");"

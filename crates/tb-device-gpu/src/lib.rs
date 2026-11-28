@@ -57,8 +57,8 @@ use std::time::{Duration, Instant};
 
 pub use cuda::Cuda;
 pub use hip::Hip;
-pub use runtime::Runtime;
 use runtime::{Handle, Status};
+pub use runtime::{IPC_HANDLE_BYTES, Runtime};
 use tb_device::plan::{EventId, Op, Plan, StreamId};
 use tb_device::{ArenaSizes, Completion, Device, DeviceError, Kernel, Nanos, Ticket};
 pub use wait::WaitMode;
@@ -123,6 +123,53 @@ pub enum GpuError {
     },
 }
 
+/// Device memory outside the arena that this adapter shares with another process: memory it
+/// allocated and exported ([`GpuDevice::share_export`]) or memory of the other process it
+/// mapped ([`GpuDevice::share_import`]). The adapter owns it until
+/// [`GpuDevice::share_release`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ShareId(u32);
+
+/// Why shared memory could not be made, bound or read.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ShareError {
+    /// The runtime has no such operation (export on HIP, import on CUDA), or refused it.
+    #[error("{call} failed with status {status} ({name})")]
+    Call {
+        /// The runtime function.
+        call: &'static str,
+        /// Its status.
+        status: i32,
+        /// The status's name as the runtime gives it, or "unknown".
+        name: String,
+    },
+    /// No such share (released, or of a context that was made again).
+    #[error("unknown shared memory")]
+    Unknown,
+    /// A range outside the share, or empty.
+    #[error("range {off}+{len} outside the shared memory of {size} bytes")]
+    Range {
+        /// Offset asked for.
+        off: u64,
+        /// Length asked for.
+        len: u64,
+        /// Bytes of the share.
+        size: u64,
+    },
+    /// The context is lost.
+    #[error("the device context is lost")]
+    Lost,
+}
+
+/// One share: where it is, and what to free it with.
+struct Share {
+    id: u32,
+    base: u64,
+    len: u64,
+    /// The runtime's object of an import; null for an allocation of this adapter.
+    object: Handle,
+}
+
 /// Completion and timing events of one plan in flight. Made when first needed and kept for the
 /// adapter's life, so that the steady state makes no driver objects.
 #[derive(Clone, Copy)]
@@ -182,6 +229,13 @@ pub struct GpuDevice<R: Runtime> {
     in_flight: Vec<InFlight>,
     /// Foreign device regions by slot: base address and length (length 0: not bound).
     foreign: Vec<(u64, u64)>,
+    /// The share each foreign slot points into, if it was bound with `bind_shared`.
+    foreign_share: Vec<Option<u32>>,
+    /// Shared memory alive.
+    shares: Vec<Share>,
+    /// Shared memory released while plans were in flight: freed when none is.
+    retired: Vec<Share>,
+    next_share: u32,
     /// The context is unusable since this status; cleared by a successful `restore`.
     lost: Option<i32>,
     mode: WaitMode,
@@ -244,6 +298,10 @@ impl<R: Runtime> GpuDevice<R> {
             host_base: std::ptr::null_mut(),
             in_flight: Vec::with_capacity(MAX_IN_FLIGHT),
             foreign: Vec::new(),
+            foreign_share: Vec::new(),
+            shares: Vec::new(),
+            retired: Vec::new(),
+            next_share: 0,
             lost: None,
             mode: WaitMode::default(),
             stats: WaitStats::default(),
@@ -329,16 +387,234 @@ impl<R: Runtime> GpuDevice<R> {
     /// kernels, and must stay so until the slot is bound to something else or unbound **and**
     /// every plan submitted while it was bound has completed.
     pub unsafe fn bind_foreign(&mut self, slot: u16, base: u64, len: u64) {
+        self.set_foreign(slot, base, len, None);
+    }
+
+    fn set_foreign(&mut self, slot: u16, base: u64, len: u64, share: Option<u32>) {
         let i = usize::from(slot);
         if self.foreign.len() <= i {
             self.foreign.resize(i + 1, (0, 0));
+            self.foreign_share.resize(i + 1, None);
         }
         self.foreign[i] = (base, len);
+        self.foreign_share[i] = share;
     }
 
     /// Unbind every foreign slot. Plans already submitted keep the addresses they were given.
     pub fn unbind_foreign(&mut self) {
         self.foreign.clear();
+        self.foreign_share.clear();
+    }
+
+    fn share_error(&self, call: &'static str, status: Status) -> ShareError {
+        ShareError::Call {
+            call,
+            status,
+            name: self.status_name(status),
+        }
+    }
+
+    fn new_share(&mut self, base: u64, len: u64, object: Handle) -> ShareId {
+        let id = self.next_share;
+        self.next_share = self.next_share.wrapping_add(1);
+        self.shares.push(Share {
+            id,
+            base,
+            len,
+            object,
+        });
+        ShareId(id)
+    }
+
+    /// Allocates `len` bytes of device memory outside the arena, cleared, and exports them:
+    /// another process opens the memory with the handle returned (CUDA IPC:
+    /// [`cuda::IpcImport`]) and writes into it; this adapter's kernels read it through a
+    /// foreign slot ([`GpuDevice::bind_shared`]). The memory is this adapter's: it stays valid
+    /// whatever the other process does, until [`GpuDevice::share_release`].
+    ///
+    /// A driver allocation (milliseconds): made when the adapter is set up, not in a tick.
+    /// Only CUDA exports; HIP returns [`ShareError::Call`] with status 801.
+    pub fn share_export(
+        &mut self,
+        len: u64,
+    ) -> Result<(ShareId, [u8; IPC_HANDLE_BYTES]), ShareError> {
+        if self.lost.is_some() {
+            return Err(ShareError::Lost);
+        }
+        let n = usize::try_from(len.max(1)).map_err(|_| ShareError::Range {
+            off: 0,
+            len,
+            size: 0,
+        })?;
+        let mut base = 0u64;
+        let mut handle = [0u8; IPC_HANDLE_BYTES];
+        // SAFETY: out-pointers to locals; the context is current on this thread; `base` is the
+        // start of the allocation just made when it is cleared, exported and, on a failure,
+        // freed. Stream 0 is synchronized so that the fill has run before anyone reads.
+        unsafe {
+            let s = self.api.mem_alloc(&mut base, n);
+            if s != SUCCESS {
+                return Err(self.share_error("device alloc", s));
+            }
+            let mut s = self.api.memset_d8(base, 0, n, self.streams[0]);
+            if s == SUCCESS {
+                s = self.api.stream_sync(self.streams[0]);
+            }
+            let call = if s == SUCCESS {
+                s = self.api.ipc_export(base, &mut handle);
+                "export of device memory"
+            } else {
+                "memset"
+            };
+            if s != SUCCESS {
+                let _ = self.api.mem_free(base);
+                return Err(self.share_error(call, s));
+            }
+        }
+        Ok((self.new_share(base, len, std::ptr::null_mut()), handle))
+    }
+
+    /// Maps `len` bytes of device memory of this card that another process made, named by a
+    /// descriptor (a DMA-BUF: a VA-API decoder surface), into this adapter's context. The
+    /// descriptor stays the caller's and may be closed after the call. The mapping holds the
+    /// memory until [`GpuDevice::share_release`], whatever the other process does with it
+    /// (its contents are the other process's to change, as with any shared memory).
+    ///
+    /// The caller has checked `len` against the descriptor's real size. Only HIP imports;
+    /// CUDA returns [`ShareError::Call`] with status 801.
+    pub fn share_import(
+        &mut self,
+        fd: std::os::fd::BorrowedFd<'_>,
+        len: u64,
+    ) -> Result<ShareId, ShareError> {
+        use std::os::fd::AsRawFd;
+        if self.lost.is_some() {
+            return Err(ShareError::Lost);
+        }
+        if len == 0 {
+            return Err(ShareError::Range {
+                off: 0,
+                len,
+                size: 0,
+            });
+        }
+        let (mut object, mut base) = (std::ptr::null_mut(), 0u64);
+        // SAFETY: an open descriptor (borrowed for the call); out-pointers to locals; the
+        // context is current on this thread.
+        let s = unsafe {
+            self.api
+                .fd_import(fd.as_raw_fd(), len, &mut object, &mut base)
+        };
+        if s != SUCCESS {
+            return Err(self.share_error("import of device memory", s));
+        }
+        Ok(self.new_share(base, len, object))
+    }
+
+    /// Bind `len` bytes at `off` of shared memory to foreign slot `slot`, so that handle
+    /// records of a plan can name them (`tb_device::kernel::DevRef::foreign`). Safe where
+    /// [`GpuDevice::bind_foreign`] is not: the adapter owns the memory and frees it only when
+    /// no plan is in flight and no slot names it.
+    pub fn bind_shared(
+        &mut self,
+        slot: u16,
+        id: ShareId,
+        off: u64,
+        len: u64,
+    ) -> Result<(), ShareError> {
+        let sh = self
+            .shares
+            .iter()
+            .find(|s| s.id == id.0)
+            .ok_or(ShareError::Unknown)?;
+        let (base, size) = (sh.base, sh.len);
+        if len == 0 || off.checked_add(len).is_none_or(|e| e > size) {
+            return Err(ShareError::Range { off, len, size });
+        }
+        self.set_foreign(slot, base + off, len, Some(id.0));
+        Ok(())
+    }
+
+    /// Gives shared memory up: its foreign slots are unbound now; the memory is freed (an
+    /// export) or unmapped (an import) as soon as no plan is in flight. An unknown share is
+    /// ignored.
+    pub fn share_release(&mut self, id: ShareId) {
+        let Some(i) = self.shares.iter().position(|s| s.id == id.0) else {
+            return;
+        };
+        let sh = self.shares.swap_remove(i);
+        for (f, s) in self.foreign.iter_mut().zip(&mut self.foreign_share) {
+            if *s == Some(id.0) {
+                *f = (0, 0);
+                *s = None;
+            }
+        }
+        self.retired.push(sh);
+        self.reap();
+    }
+
+    /// Frees released shares once nothing queued can still read them.
+    fn reap(&mut self) {
+        if !self.in_flight.is_empty() || self.retired.is_empty() {
+            return;
+        }
+        for sh in std::mem::take(&mut self.retired) {
+            self.free_share(&sh);
+        }
+    }
+
+    fn free_share(&self, sh: &Share) {
+        // SAFETY: `sh` is a share this adapter made and has not freed (it is removed from the
+        // lists before this call); no plan in flight reads it (`reap`), or the streams were
+        // synchronized or the context is lost (`teardown`). Statuses are ignored: on a lost
+        // context the calls fail and the reset frees the memory.
+        unsafe {
+            if sh.object.is_null() {
+                let _ = self.api.mem_free(sh.base);
+            } else {
+                let _ = self.api.fd_release(sh.object);
+            }
+        }
+    }
+
+    /// Copies `dst.len()` bytes at `off` of shared memory to the host, waiting for it (and for
+    /// everything queued on the kernel stream before). For tests and diagnostics: the hot
+    /// path reads shared memory with kernels.
+    pub fn share_read(&mut self, id: ShareId, off: u64, dst: &mut [u8]) -> Result<(), ShareError> {
+        if self.lost.is_some() {
+            return Err(ShareError::Lost);
+        }
+        let sh = self
+            .shares
+            .iter()
+            .find(|s| s.id == id.0)
+            .ok_or(ShareError::Unknown)?;
+        let (base, size, len) = (sh.base, sh.len, dst.len() as u64);
+        if len == 0 || off.checked_add(len).is_none_or(|e| e > size) {
+            return Err(ShareError::Range { off, len, size });
+        }
+        // SAFETY: the source range lies inside the share (checked above); the destination is
+        // the caller's slice, which outlives the copy because the stream is synchronized
+        // before this returns.
+        let s = unsafe {
+            let s = self.api.dtoh(
+                dst.as_mut_ptr().cast(),
+                base + off,
+                dst.len(),
+                self.streams[0],
+            );
+            if s == SUCCESS {
+                self.api.stream_sync(self.streams[0])
+            } else {
+                // (still drain the stream: nothing may read `dst` after this returns)
+                let _ = self.api.stream_sync(self.streams[0]);
+                s
+            }
+        };
+        if s != SUCCESS {
+            return Err(self.share_error("read of shared memory", s));
+        }
+        Ok(())
     }
 
     /// Whether the context was lost and [`GpuDevice::restore`] is needed.
@@ -489,6 +765,13 @@ impl<R: Runtime> GpuDevice<R> {
                 let _ = api.mem_free(self.dev_base);
                 self.dev_base = 0;
             }
+            for sh in self.shares.drain(..).chain(self.retired.drain(..)) {
+                if sh.object.is_null() {
+                    let _ = api.mem_free(sh.base);
+                } else {
+                    let _ = api.fd_release(sh.object);
+                }
+            }
             for slot in &self.slots {
                 for e in [slot.done, slot.start, slot.end] {
                     if !e.is_null() {
@@ -525,6 +808,7 @@ impl<R: Runtime> GpuDevice<R> {
         self.functions.clear();
         self.in_flight.clear();
         self.foreign.clear();
+        self.foreign_share.clear();
     }
 
     /// A free slot with the events a plan needs, made if there is none yet.
@@ -920,6 +1204,7 @@ impl<R: Runtime> Device for GpuDevice<R> {
         if let Some(s) = self.slots.get_mut(slot) {
             s.busy = false;
         }
+        self.reap();
         let status = match (f.failed, status) {
             (Some(e), _) => Err(e),
             (None, SUCCESS) => Ok(()),

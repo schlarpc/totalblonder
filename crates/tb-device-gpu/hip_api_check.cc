@@ -78,6 +78,12 @@ static_assert(tb_eq(TB_STR(hipEventSynchronize), "hipEventSynchronize"), "hipEve
 static_assert(std::is_same<decltype(static_cast<hipError_t (*)(hipEvent_t)>(&hipEventSynchronize)), hipError_t (*)(hipEvent_t)>::value, "type of hipEventSynchronize");
 static_assert(tb_eq(TB_STR(hipEventElapsedTime), "hipEventElapsedTime"), "hipEventElapsedTime is not hipEventElapsedTime in hip/hip_runtime_api.h");
 static_assert(std::is_same<decltype(static_cast<hipError_t (*)(float*, hipEvent_t, hipEvent_t)>(&hipEventElapsedTime)), hipError_t (*)(float*, hipEvent_t, hipEvent_t)>::value, "type of hipEventElapsedTime");
+static_assert(tb_eq(TB_STR(hipImportExternalMemory), "hipImportExternalMemory"), "hipImportExternalMemory is not hipImportExternalMemory in hip/hip_runtime_api.h");
+static_assert(std::is_same<decltype(static_cast<hipError_t (*)(hipExternalMemory_t*, const hipExternalMemoryHandleDesc*)>(&hipImportExternalMemory)), hipError_t (*)(hipExternalMemory_t*, const hipExternalMemoryHandleDesc*)>::value, "type of hipImportExternalMemory");
+static_assert(tb_eq(TB_STR(hipExternalMemoryGetMappedBuffer), "hipExternalMemoryGetMappedBuffer"), "hipExternalMemoryGetMappedBuffer is not hipExternalMemoryGetMappedBuffer in hip/hip_runtime_api.h");
+static_assert(std::is_same<decltype(static_cast<hipError_t (*)(void**, hipExternalMemory_t, const hipExternalMemoryBufferDesc*)>(&hipExternalMemoryGetMappedBuffer)), hipError_t (*)(void**, hipExternalMemory_t, const hipExternalMemoryBufferDesc*)>::value, "type of hipExternalMemoryGetMappedBuffer");
+static_assert(tb_eq(TB_STR(hipDestroyExternalMemory), "hipDestroyExternalMemory"), "hipDestroyExternalMemory is not hipDestroyExternalMemory in hip/hip_runtime_api.h");
+static_assert(std::is_same<decltype(static_cast<hipError_t (*)(hipExternalMemory_t)>(&hipDestroyExternalMemory)), hipError_t (*)(hipExternalMemory_t)>::value, "type of hipDestroyExternalMemory");
 
 // Constants.
 static_assert((long long)hipSuccess == 0LL, "hipSuccess");
@@ -99,6 +105,22 @@ static_assert((long long)hipEventBlockingSync == 1LL, "hipEventBlockingSync");
 static_assert((long long)hipEventDisableTiming == 2LL, "hipEventDisableTiming");
 static_assert((long long)hipHostMallocDefault == 0LL, "hipHostMallocDefault");
 static_assert((long long)hipMemcpyHostToDevice == 1LL, "hipMemcpyHostToDevice");
+static_assert((long long)hipExternalMemoryHandleTypeOpaqueFd == 1LL, "hipExternalMemoryHandleTypeOpaqueFd");
+static_assert((long long)hipErrorNotSupported == 801LL, "hipErrorNotSupported");
 static_assert(sizeof(hipMemcpyKind) == 4, "hipMemcpyKind");
 static_assert(sizeof(hipError_t) == 4, "hipError_t");
 static_assert(sizeof(hipDeviceptr_t) == 8, "hipDeviceptr_t");
+static_assert(sizeof(hipExternalMemoryHandleType) == 4, "hipExternalMemoryHandleType");
+
+// Records.
+static_assert(sizeof(hipExternalMemoryHandleDesc) == 104, "hipExternalMemoryHandleDesc");
+static_assert(offsetof(hipExternalMemoryHandleDesc, type) == 0 && sizeof(((hipExternalMemoryHandleDesc *)0)->type) == 4, "hipExternalMemoryHandleDesc.type");
+static_assert(offsetof(hipExternalMemoryHandleDesc, handle) == 8 && sizeof(((hipExternalMemoryHandleDesc *)0)->handle) == 16, "hipExternalMemoryHandleDesc.handle");
+static_assert(offsetof(hipExternalMemoryHandleDesc, size) == 24 && sizeof(((hipExternalMemoryHandleDesc *)0)->size) == 8, "hipExternalMemoryHandleDesc.size");
+static_assert(offsetof(hipExternalMemoryHandleDesc, flags) == 32 && sizeof(((hipExternalMemoryHandleDesc *)0)->flags) == 4, "hipExternalMemoryHandleDesc.flags");
+static_assert(offsetof(hipExternalMemoryHandleDesc, reserved) == 36 && sizeof(((hipExternalMemoryHandleDesc *)0)->reserved) == 64, "hipExternalMemoryHandleDesc.reserved");
+static_assert(sizeof(hipExternalMemoryBufferDesc) == 88, "hipExternalMemoryBufferDesc");
+static_assert(offsetof(hipExternalMemoryBufferDesc, offset) == 0 && sizeof(((hipExternalMemoryBufferDesc *)0)->offset) == 8, "hipExternalMemoryBufferDesc.offset");
+static_assert(offsetof(hipExternalMemoryBufferDesc, size) == 8 && sizeof(((hipExternalMemoryBufferDesc *)0)->size) == 8, "hipExternalMemoryBufferDesc.size");
+static_assert(offsetof(hipExternalMemoryBufferDesc, flags) == 16 && sizeof(((hipExternalMemoryBufferDesc *)0)->flags) == 4, "hipExternalMemoryBufferDesc.flags");
+static_assert(offsetof(hipExternalMemoryBufferDesc, reserved) == 20 && sizeof(((hipExternalMemoryBufferDesc *)0)->reserved) == 64, "hipExternalMemoryBufferDesc.reserved");

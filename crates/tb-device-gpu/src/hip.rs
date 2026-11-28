@@ -26,7 +26,9 @@
 use std::ffi::{CStr, c_char, c_float, c_int, c_uint, c_void};
 
 use crate::KernelImage;
-use crate::runtime::{Call, Handle, Runtime, Status, bindings, call, consts, sys};
+use crate::runtime::{
+    Call, Handle, IPC_HANDLE_BYTES, Runtime, Status, bindings, call, consts, record, sys,
+};
 
 /// `hipError_t`: 0 is success. A plain integer: every value is valid (the header's enum is
 /// `int`-sized; the check asserts the size).
@@ -86,6 +88,40 @@ consts! {
     hipHostMallocDefault: c_uint = 0;
     /// `hipMemcpyHostToDevice`.
     hipMemcpyHostToDevice: hipMemcpyKind = 1;
+    /// `hipExternalMemoryHandleTypeOpaqueFd`: memory behind a file descriptor (a DMA-BUF).
+    hipExternalMemoryHandleTypeOpaqueFd: hipExternalMemoryHandleType = 1;
+    /// An operation the runtime does not have.
+    hipErrorNotSupported: hipError_t = 801;
+}
+
+/// `hipExternalMemory_t`.
+pub type hipExternalMemory_t = *mut c_void;
+/// `hipExternalMemoryHandleType` (a C enum: `int`-sized; the check asserts the size).
+pub type hipExternalMemoryHandleType = c_uint;
+
+record! {
+    /// `hipExternalMemoryHandleDesc`. `handle` is the header's union (a descriptor, a pair of
+    /// Windows pointers, or one pointer): two pointers wide, the descriptor in its first four
+    /// bytes.
+    #[allow(missing_docs, reason = "the fields of hipExternalMemoryHandleDesc")]
+    pub struct ExternalMemoryHandleDesc as "hipExternalMemoryHandleDesc" {
+        r#type: hipExternalMemoryHandleType,
+        handle: [usize; 2],
+        size: u64,
+        flags: c_uint,
+        reserved: [c_uint; 16],
+    }
+}
+
+record! {
+    /// `hipExternalMemoryBufferDesc`.
+    #[allow(missing_docs, reason = "the fields of hipExternalMemoryBufferDesc")]
+    pub struct ExternalMemoryBufferDesc as "hipExternalMemoryBufferDesc" {
+        offset: u64,
+        size: u64,
+        flags: c_uint,
+        reserved: [c_uint; 16],
+    }
 }
 
 /// Statuses after which the device's context cannot be used any more: those of
@@ -160,6 +196,11 @@ bindings! {
     fn hipEventQuery(hipEvent_t);
     fn hipEventSynchronize(hipEvent_t);
     fn hipEventElapsedTime(*mut c_float, hipEvent_t, hipEvent_t);
+    fn hipImportExternalMemory(*mut hipExternalMemory_t, *const ExternalMemoryHandleDesc);
+    fn hipExternalMemoryGetMappedBuffer(
+        *mut *mut c_void, hipExternalMemory_t, *const ExternalMemoryBufferDesc,
+    );
+    fn hipDestroyExternalMemory(hipExternalMemory_t);
 }
 
 /// A device address as HIP's pointer type.
@@ -448,6 +489,50 @@ impl sys::Api for Hip {
         // SAFETY: the caller's contract (`sys::Api`).
         unsafe { (self.0.hipEventElapsedTime)(ms, start, end) }
     }
+    unsafe fn ipc_export(&self, _: u64, _: &mut [u8; IPC_HANDLE_BYTES]) -> Status {
+        // (HIP has hipIpcGetMemHandle; a VA-API decoder cannot write into what it names)
+        hipErrorNotSupported
+    }
+    unsafe fn fd_import(&self, fd: i32, len: u64, object: &mut Handle, ptr: &mut u64) -> Status {
+        let hd = ExternalMemoryHandleDesc {
+            r#type: hipExternalMemoryHandleTypeOpaqueFd,
+            // the union's `int fd`: its first four bytes (little-endian targets only, as is
+            // every card this runs on)
+            handle: [fd as u32 as usize, 0],
+            size: len,
+            flags: 0,
+            reserved: [0; 16],
+        };
+        let bd = ExternalMemoryBufferDesc {
+            offset: 0,
+            size: len,
+            flags: 0,
+            reserved: [0; 16],
+        };
+        let mut p: *mut c_void = std::ptr::null_mut();
+        // SAFETY: the caller's contract (`sys::Api`): `fd` is an open descriptor of device
+        // memory of at least `len` bytes. The runtime reads the descriptors during the calls
+        // only and does not take the file descriptor (measured on ROCm 7.2: it is still open
+        // after the import and after the release).
+        unsafe {
+            let s = (self.0.hipImportExternalMemory)(object, &hd);
+            if s != hipSuccess {
+                return s;
+            }
+            let s = (self.0.hipExternalMemoryGetMappedBuffer)(&mut p, *object, &bd);
+            if s != hipSuccess || p.is_null() {
+                let _ = (self.0.hipDestroyExternalMemory)(*object);
+                *object = std::ptr::null_mut();
+                return if s == hipSuccess { hipErrorUnknown } else { s };
+            }
+        }
+        *ptr = p.expose_provenance() as u64;
+        hipSuccess
+    }
+    unsafe fn fd_release(&self, object: Handle) -> Status {
+        // SAFETY: the caller's contract (`sys::Api`).
+        unsafe { (self.0.hipDestroyExternalMemory)(object) }
+    }
 }
 
 #[cfg(test)]
@@ -471,9 +556,27 @@ mod tests {
                 ("hipMemcpyKind", size_of::<hipMemcpyKind>()),
                 ("hipError_t", size_of::<hipError_t>()),
                 ("hipDeviceptr_t", size_of::<hipDeviceptr_t>()),
+                (
+                    "hipExternalMemoryHandleType",
+                    size_of::<hipExternalMemoryHandleType>(),
+                ),
             ],
-            records: &[],
-            types: &[],
+            records: &[
+                (
+                    ExternalMemoryHandleDesc::C_NAME,
+                    size_of::<ExternalMemoryHandleDesc>(),
+                    ExternalMemoryHandleDesc::FIELDS,
+                ),
+                (
+                    ExternalMemoryBufferDesc::C_NAME,
+                    size_of::<ExternalMemoryBufferDesc>(),
+                    ExternalMemoryBufferDesc::FIELDS,
+                ),
+            ],
+            types: &[
+                ("ExternalMemoryHandleDesc", "hipExternalMemoryHandleDesc"),
+                ("ExternalMemoryBufferDesc", "hipExternalMemoryBufferDesc"),
+            ],
         })
     }
 

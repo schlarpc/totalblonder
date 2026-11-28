@@ -35,7 +35,9 @@
 use std::ffi::{CStr, c_char, c_float, c_int, c_uint, c_void};
 
 use crate::KernelImage;
-use crate::runtime::{Call, Handle, Runtime, Status, bindings, call, consts, record, sys};
+use crate::runtime::{
+    Call, Handle, IPC_HANDLE_BYTES, Runtime, Status, bindings, call, consts, record, sys,
+};
 
 /// `CUresult`: 0 is success. A plain integer: every value is valid.
 pub type CUresult = c_int;
@@ -116,6 +118,10 @@ consts! {
     CU_MEMORYTYPE_HOST: CUmemorytype = 1;
     /// `CU_MEMORYTYPE_DEVICE`.
     CU_MEMORYTYPE_DEVICE: CUmemorytype = 2;
+    /// `CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS`: the one flag `cuIpcOpenMemHandle` takes.
+    CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS: c_uint = 1;
+    /// An operation the driver does not have on this system.
+    CUDA_ERROR_NOT_SUPPORTED: CUresult = 801;
 }
 
 /// Statuses after which the context cannot be used any more: `cuda.h` says for each of them
@@ -192,6 +198,15 @@ record! {
     }
 }
 
+record! {
+    /// `CUipcMemHandle`: what another process opens an allocation by.
+    #[allow(missing_docs, reason = "the field of CUipcMemHandle")]
+    #[derive(Clone, Copy)]
+    pub struct IpcMemHandle as "CUipcMemHandle" {
+        reserved: [c_char; 64],
+    }
+}
+
 bindings! {
     status = CUresult;
     libraries = ["libcuda.so.1", "/run/opengl-driver/lib/libcuda.so.1"];
@@ -204,6 +219,8 @@ bindings! {
     fn cuDevicePrimaryCtxRelease_v2(CUdevice);
     fn cuDevicePrimaryCtxReset_v2(CUdevice);
     fn cuCtxSetCurrent(CUcontext);
+    fn cuCtxPushCurrent_v2(CUcontext);
+    fn cuCtxPopCurrent_v2(*mut CUcontext);
     fn cuModuleLoadData(*mut CUmodule, *const c_void);
     fn cuModuleUnload(CUmodule);
     fn cuModuleGetFunction(*mut CUfunction, CUmodule, *const c_char);
@@ -216,6 +233,10 @@ bindings! {
     fn cuMemcpyDtoHAsync_v2(*mut c_void, CUdeviceptr, usize, CUstream);
     fn cuMemcpyDtoDAsync_v2(CUdeviceptr, CUdeviceptr, usize, CUstream);
     fn cuMemcpy2DAsync_v2(*const Memcpy2d, CUstream);
+    fn cuMemcpy2D_v2(*const Memcpy2d);
+    fn cuIpcGetMemHandle(*mut IpcMemHandle, CUdeviceptr);
+    fn cuIpcOpenMemHandle_v2(*mut CUdeviceptr, IpcMemHandle, c_uint);
+    fn cuIpcCloseMemHandle(CUdeviceptr);
     fn cuMemsetD8Async(CUdeviceptr, u8, usize, CUstream);
     fn cuLaunchKernel(
         CUfunction, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, CUstream,
@@ -495,6 +516,164 @@ impl sys::Api for Cuda {
         // SAFETY: the caller's contract (`sys::Api`).
         unsafe { (self.0.cuEventElapsedTime_v2)(ms, start, end) }
     }
+    unsafe fn ipc_export(&self, ptr: u64, handle: &mut [u8; IPC_HANDLE_BYTES]) -> Status {
+        let mut h = IpcMemHandle { reserved: [0; 64] };
+        // SAFETY: the caller's contract (`sys::Api`): `ptr` is the start of an allocation of
+        // the current context; the out-pointer is to a local.
+        let s = unsafe { (self.0.cuIpcGetMemHandle)(&mut h, ptr) };
+        *handle = h.reserved.map(|c| c as u8);
+        s
+    }
+    unsafe fn fd_import(&self, _: i32, _: u64, _: &mut Handle, _: &mut u64) -> Status {
+        // (the driver has cuImportExternalMemory; nothing here shares memory with it that way)
+        CUDA_ERROR_NOT_SUPPORTED
+    }
+    unsafe fn fd_release(&self, _: Handle) -> Status {
+        CUDA_ERROR_NOT_SUPPORTED
+    }
+}
+
+/// Memory a [`crate::CudaDevice`] of another process exported ([`crate::GpuDevice::share_export`]),
+/// opened in a CUDA context of this process for writing pictures into: the decoder worker's
+/// end of the pictures that stay on the card.
+///
+/// The context is not this crate's (libavcodec's `cuda` device owns it), so every call pushes
+/// it and pops it again.
+pub struct IpcImport {
+    lib: Lib,
+    ctx: CUcontext,
+    base: CUdeviceptr,
+    len: u64,
+}
+
+impl std::fmt::Debug for IpcImport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IpcImport").field("len", &self.len).finish()
+    }
+}
+
+impl IpcImport {
+    /// Opens `handle`, which names `len` bytes, in context `ctx`.
+    ///
+    /// # Safety
+    /// `ctx` is a CUDA context of this process that stays alive as long as the value returned.
+    pub unsafe fn open(
+        ctx: *mut c_void,
+        handle: &[u8; IPC_HANDLE_BYTES],
+        len: u64,
+    ) -> Result<Self, String> {
+        let lib = Lib::load()?;
+        let h = IpcMemHandle {
+            reserved: handle.map(|b| b as c_char),
+        };
+        let mut base: CUdeviceptr = 0;
+        // SAFETY: `ctx` is a live context (the caller's contract); the out-pointers are to
+        // locals; the handle is passed by value as `cuda.h` declares it.
+        let s = unsafe {
+            let s = (lib.cuCtxPushCurrent_v2)(ctx);
+            if s != CUDA_SUCCESS {
+                return Err(format!("cuCtxPushCurrent: {s}"));
+            }
+            let s = (lib.cuIpcOpenMemHandle_v2)(&mut base, h, CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS);
+            let mut popped = std::ptr::null_mut();
+            let _ = (lib.cuCtxPopCurrent_v2)(&mut popped);
+            s
+        };
+        if s != CUDA_SUCCESS || base == 0 {
+            return Err(format!("cuIpcOpenMemHandle: {s}"));
+        }
+        Ok(Self {
+            lib,
+            ctx,
+            base,
+            len,
+        })
+    }
+
+    /// Bytes of the memory.
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Whether the memory has no bytes.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Copies `rows` rows of `width` bytes from device memory of the same context at `src`
+    /// (rows `src_pitch` bytes apart) to offset `dst` of this memory (rows `dst_pitch` apart),
+    /// and returns when the copy is done. A destination outside the memory is refused with
+    /// `Err(1)` (`CUDA_ERROR_INVALID_VALUE`).
+    ///
+    /// # Safety
+    /// `src` is device memory of the context this was opened in, readable for
+    /// `src_pitch * (rows - 1) + width` bytes.
+    pub unsafe fn write_rows(
+        &self,
+        dst: u64,
+        dst_pitch: usize,
+        src: u64,
+        src_pitch: usize,
+        width: usize,
+        rows: usize,
+    ) -> Result<(), CUresult> {
+        if rows == 0 || width == 0 {
+            return Ok(());
+        }
+        let end = (dst_pitch as u64)
+            .checked_mul(rows as u64 - 1)
+            .and_then(|n| n.checked_add(width as u64))
+            .and_then(|n| n.checked_add(dst));
+        if width > dst_pitch || width > src_pitch || end.is_none_or(|e| e > self.len) {
+            return Err(1);
+        }
+        let c = Memcpy2d {
+            srcXInBytes: 0,
+            srcY: 0,
+            srcMemoryType: CU_MEMORYTYPE_DEVICE,
+            srcHost: std::ptr::null(),
+            srcDevice: src,
+            srcArray: std::ptr::null_mut(),
+            srcPitch: src_pitch,
+            dstXInBytes: 0,
+            dstY: 0,
+            dstMemoryType: CU_MEMORYTYPE_DEVICE,
+            dstHost: std::ptr::null_mut(),
+            dstDevice: self.base + dst,
+            dstArray: std::ptr::null_mut(),
+            dstPitch: dst_pitch,
+            WidthInBytes: width,
+            Height: rows,
+        };
+        // SAFETY: the context is alive (the contract of `open`); the source is the caller's
+        // contract; the destination lies inside the opened memory (checked above). The driver
+        // reads the descriptor during the call only.
+        let s = unsafe {
+            let s = (self.lib.cuCtxPushCurrent_v2)(self.ctx);
+            if s != CUDA_SUCCESS {
+                return Err(s);
+            }
+            let s = (self.lib.cuMemcpy2D_v2)(&c);
+            let mut popped = std::ptr::null_mut();
+            let _ = (self.lib.cuCtxPopCurrent_v2)(&mut popped);
+            s
+        };
+        if s == CUDA_SUCCESS { Ok(()) } else { Err(s) }
+    }
+}
+
+impl Drop for IpcImport {
+    fn drop(&mut self) {
+        // SAFETY: the context is alive (the contract of `open`); `base` is what
+        // `cuIpcOpenMemHandle` returned and has not been closed.
+        unsafe {
+            if (self.lib.cuCtxPushCurrent_v2)(self.ctx) == CUDA_SUCCESS {
+                let _ = (self.lib.cuIpcCloseMemHandle)(self.base);
+                let mut popped = std::ptr::null_mut();
+                let _ = (self.lib.cuCtxPopCurrent_v2)(&mut popped);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -517,8 +696,18 @@ mod tests {
                 ("CUmemorytype", size_of::<CUmemorytype>()),
                 ("CUresult", size_of::<CUresult>()),
             ],
-            records: &[(Memcpy2d::C_NAME, size_of::<Memcpy2d>(), Memcpy2d::FIELDS)],
-            types: &[("Memcpy2d", "CUDA_MEMCPY2D")],
+            records: &[
+                (Memcpy2d::C_NAME, size_of::<Memcpy2d>(), Memcpy2d::FIELDS),
+                (
+                    IpcMemHandle::C_NAME,
+                    size_of::<IpcMemHandle>(),
+                    IpcMemHandle::FIELDS,
+                ),
+            ],
+            types: &[
+                ("Memcpy2d", "CUDA_MEMCPY2D"),
+                ("IpcMemHandle", "CUipcMemHandle"),
+            ],
         })
     }
 
