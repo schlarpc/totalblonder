@@ -400,6 +400,16 @@ pub fn run_decoder(
                     opened: &mut std::collections::HashSet<StreamIndex>| {
         let (o, r) = opens(list, &target.audio_tracks, placement, keep);
         *opened = o.iter().map(|s| s.info.index).collect();
+        if r.is_empty() && !target.audio_tracks.is_empty() {
+            // (an input in a codec the server does not read, DTS for one, comes without its
+            // audio streams: say so, the program is silent)
+            tracing::warn!(
+                input = name,
+                tracks = target.audio_tracks.len(),
+                "the input has no audio stream the server can decode: the program's audio \
+                 is silent (AC-3, E-AC-3, AAC, MPEG audio and Opus are read)"
+            );
+        }
         if r != *routes {
             let mut desc: Vec<String> = r
                 .iter()

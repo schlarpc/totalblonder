@@ -144,6 +144,10 @@ CEA-708 captions. `captions = true` announces captions that the source itself ca
 Every input decodes in a sandboxed worker process (§5.1). Each input feeds one program at a
 time, as its live input or its standby.
 
+Video may be H.264, HEVC, MPEG-2, AV1 or VP9; audio AC-3, E-AC-3, AAC, MPEG audio or Opus. A
+stream in another codec (DTS, TrueHD, AAC in LATM) is left out. An input with no audio the
+server can decode gives a silent program, and the server logs a warning that says so.
+
 ### RTMP (push)
 
 ```toml
