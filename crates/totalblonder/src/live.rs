@@ -153,6 +153,9 @@ pub struct LiveTarget {
     pub audio_tracks: Vec<TrackWant>,
     /// Δ.
     pub delay: u64,
+    /// The presentation time of an output frame and the frame period of 29.97 Hz: the grid
+    /// a session's first picture is put on (`MapperConfig::grid`).
+    pub grid: (u64, u64),
     /// The program's priority: of two inputs that cannot both be decoded whole, the one with
     /// the lower goes to key frames first ([`crate::placement`]).
     pub priority: i32,
@@ -471,7 +474,10 @@ pub fn run_decoder(
         *routes = r;
         let _ = dec.try_send_streams(o);
     };
-    let mut mapper = Mapper::new(MapperConfig::default());
+    let mut mapper = Mapper::new(MapperConfig {
+        grid: Some((Ticks27(target.grid.0 as i64), Ticks27(target.grid.1 as i64))),
+        ..MapperConfig::default()
+    });
     let mut bases: HashMap<StreamIndex, (Rational, MediaKind)> = HashMap::new();
     let mut grids: HashMap<StreamIndex, GridSnap> = HashMap::new();
     // the channel count each track was last told of

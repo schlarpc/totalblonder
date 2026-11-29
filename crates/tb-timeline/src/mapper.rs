@@ -60,6 +60,16 @@ pub struct MapperConfig {
     /// Clamp of the depth term alone, parts per million (default 50): it stays weak beside
     /// the estimate, and the sum is clamped to `skew_max_ppm`.
     pub depth_max_ppm: f64,
+    /// The output's frame grid, if the session's first frame is to be put on it: a time on
+    /// the grid and the grid's period. The frame is then due at the first grid time `J` or
+    /// more after its arrival (default: none, due exactly `J` after).
+    ///
+    /// The frame clock shows a picture at an output tick, up to a tick's time from where the
+    /// mapper put it, and the sound stays where the mapper put it: an input at the output's
+    /// rate whose session starts off the grid has its pictures that much off its sound for as
+    /// long as the session lasts. Started on the grid, its pictures are shown at their own
+    /// times, and the sound, which the same map moves, is with them.
+    pub grid: Option<(Ticks27, Ticks27)>,
 }
 
 impl Default for MapperConfig {
@@ -72,6 +82,7 @@ impl Default for MapperConfig {
             resync_after: Ticks27::from_secs(5),
             live_timeout: Ticks27::from_secs(2),
             jump_packets: 3,
+            grid: None,
             depth_tau: Ticks27::from_secs(600),
             depth_max_ppm: 50.0,
         }
@@ -134,7 +145,16 @@ struct Session {
 
 impl Session {
     fn start(cfg: &MapperConfig, pts: i64, arrival: i64) -> (Self, i64) {
-        let out = arrival.saturating_add(cfg.jitter.0);
+        let mut out = arrival.saturating_add(cfg.jitter.0);
+        if let Some((origin, period)) = cfg.grid
+            && period.0 > 0
+        {
+            // up to the next grid time (never earlier: the buffer keeps its depth)
+            let past = (i128::from(out) - i128::from(origin.0)).rem_euclid(i128::from(period.0));
+            if past != 0 {
+                out = sat(i128::from(out) + i128::from(period.0) - past);
+            }
+        }
         let mut skew = SkewEstimator::new(cfg.skew_window.0, cfg.skew_max_ppm);
         skew.sample(pts, arrival);
         (
@@ -376,6 +396,35 @@ mod tests {
         for k in k0..k0 + n {
             let r = m.frame(Ticks27(pts0 + k * F30), Ticks27(arr0 + k * F30), false);
             assert!(matches!(r, Mapped::At(_)), "frame {k}: {r:?}");
+        }
+    }
+
+    /// A session of a mapper with a grid starts on it: at the first grid time `J` or more
+    /// after the arrival, and exactly `J` after for an arrival that is on the grid.
+    #[test]
+    fn a_session_starts_on_the_output_grid() {
+        let cfg = MapperConfig {
+            grid: Some((Ticks27(1_000), Ticks27(900_900))),
+            ..MapperConfig::default()
+        };
+        let j = cfg.jitter.0;
+        for arrival in [0i64, 1, 5_000_000, 123_456_789, 1_000 + 7 * 900_900 - j] {
+            let mut m = Mapper::new(cfg);
+            let Mapped::Started { at, .. } = m.frame(Ticks27(42), Ticks27(arrival), true) else {
+                panic!("no session");
+            };
+            assert_eq!((at.0 - 1_000).rem_euclid(900_900), 0, "{arrival}");
+            assert!(
+                (arrival + j..arrival + j + 900_900).contains(&at.0),
+                "{arrival}"
+            );
+            // and the frames after it keep their own spacing
+            let Mapped::At(next) =
+                m.frame(Ticks27(42 + 900_900), Ticks27(arrival + 900_900), false)
+            else {
+                panic!("not mapped");
+            };
+            assert_eq!(next.0 - at.0, 900_900);
         }
     }
 

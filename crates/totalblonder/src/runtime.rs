@@ -291,7 +291,6 @@ fn start_live(
         tb_decoder_client::DecoderPool::new(pcfg)
             .map_err(|e| anyhow::anyhow!("decoder pool: {e}"))?,
     );
-    let _ = p0;
     for (decoder, (ci, p, role, id)) in users.into_iter().enumerate() {
         let Some(input) = plant.inputs.iter().find(|i| i.id() == id) else {
             continue;
@@ -327,6 +326,8 @@ fn start_live(
             audio: atx,
             audio_tracks: crate::live::audio_tracks(p),
             delay,
+            // 30000/1001 Hz: the frame of every program format, two of a 720p program's
+            grid: (p0, 900_900),
             priority: p.priority,
             card: card.as_ref().map(|c| (Arc::clone(&c.regions), decoder)),
         };
