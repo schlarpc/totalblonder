@@ -38,8 +38,12 @@ def shown(f):
         if i<0 or pts is None: continue
         c=e[i+9]&0x1f; cc=e[i+11:i+11+3*c]
         if any(len(cc[3*k:3*k+3])==3 and cc[3*k]&7==4 and cc[3*k+1]&0x7f==0x14 and cc[3*k+2]&0x7f==0x2f for k in range(c)):
-            if not out or abs(pts/90000-out[-1])>0.5: out.append(pts/90000)
-    return sorted(out)
+            out.append(pts/90000)
+    # (the command is sent twice, and the pictures are in coding order: the earliest counts)
+    first=[]
+    for t in sorted(out):
+        if not first or t-first[-1]>0.5: first.append(t)
+    return first
 v=run(['ffprobe','-v','error','-f','lavfi','movie=%s,signalstats'%f,'-show_entries','frame=pts_time:frame_tags=lavfi.signalstats.YAVG','-of','csv=p=0'])
 fl=[];prev=0
 for l in v.splitlines():
