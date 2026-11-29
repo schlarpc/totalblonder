@@ -1214,10 +1214,12 @@ its sound whole; an input is never taken off the air):
   that comes down again soon is held down twice as long the next time (to half an hour).
 
 Measured on nixark, 50 inputs on looping clips (a third of 1080 lines), eight to a worker: all
-start on the card, whose decoder is at 100 %; after 90 s and 20 moves 36 are on the card, 7
-in software and 7 at key frames, the decoder at 75 %, and no picture is decoded late after
-that (27,770 were in the first 90 s). The hub's own tick is then what is left: 8 ms on
-average of 16.7, late for one tick in five, and 5 % of pictures not coded.
+start on the card, whose decoder is at 100 %; after 90 s and 15 moves 36 are on the card and
+14 in software, none at key frames, the decoder at 75 %, and no picture is decoded late after
+that (19,237 were in the first 90 s). An input that has just moved is not counted for ten
+seconds: the first version judged it at the next step, by the pictures of its own move, and
+sent half of the moved inputs on to key frames as "late in software", though every one of
+the clips decodes in software at five times real time or more on one thread.
 
 ## 11. Monitoring
 Three layers watch the output, from nearest to furthest: a checker on each mux's own output

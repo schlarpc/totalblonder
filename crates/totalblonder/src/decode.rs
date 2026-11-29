@@ -207,7 +207,8 @@ impl Admission {
             admission: self.clone(),
             name: name.to_owned(),
             priority,
-            card,
+            // (a server told to decode on the host has no card to move inputs to)
+            card: card && self.hw != HwDecode::Off,
             id: None,
             level: None,
             pictures: 0,

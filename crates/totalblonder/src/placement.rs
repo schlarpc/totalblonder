@@ -72,6 +72,13 @@ pub struct Policy {
     pub clean: Duration,
     /// The longest an input is held down.
     pub hold_max: Duration,
+    /// How long after its move an input's pictures are not counted. A move makes the worker
+    /// open the decoder anew in the other place: pictures stop until the next key frame, and
+    /// the first ones after it may be late. Those are the move's doing, not the new place's.
+    /// (Seen on nixark: every input moved to software while the card was overloaded was
+    /// found "late in software" at the very next step, four seconds later, and sent on to key
+    /// frames, though each of them decodes in software at five times real time or more.)
+    pub grace: Duration,
 }
 
 impl Policy {
@@ -85,6 +92,7 @@ impl Policy {
             settle: Duration::from_secs(4),
             clean: Duration::from_secs(60),
             hold_max: Duration::from_secs(1800),
+            grace: Duration::from_secs(10),
         }
     }
 }
@@ -110,6 +118,8 @@ struct Entry {
     hold: Duration,
     /// It was late in software by itself: not tried there again.
     too_much_for_software: bool,
+    /// Its pictures are not counted before this ([`Policy::grace`]).
+    counted_from: Instant,
 }
 
 /// A move the governor made.
@@ -172,6 +182,7 @@ impl Governor {
             hold_until: now,
             hold: self.policy.clean,
             too_much_for_software: false,
+            counted_from: now,
         };
         match self.inputs.iter().position(Option::is_none) {
             Some(i) => {
@@ -263,11 +274,10 @@ impl Governor {
                 e.seen.pop_front();
             }
         }
-        self.inputs
-            .get_mut(id)?
-            .as_mut()?
-            .seen
-            .push_back((now, pictures, late));
+        let e = self.inputs.get_mut(id)?.as_mut()?;
+        if now >= e.counted_from {
+            e.seen.push_back((now, pictures, late));
+        }
         self.step(now);
         self.level(id)
     }
@@ -374,6 +384,7 @@ impl Governor {
         };
         e.hold_until = now + e.hold;
         e.seen.clear();
+        e.counted_from = now + self.policy.grace;
         self.moves.push(Move {
             input: e.name.clone(),
             from: e.level,
@@ -418,6 +429,7 @@ impl Governor {
             e.level = to;
             e.raised = Some(now);
             e.seen.clear();
+            e.counted_from = now + self.policy.grace;
             self.next_move = now + self.policy.settle;
             self.clean_since = now;
         }
@@ -559,5 +571,36 @@ mod tests {
         });
         assert_eq!(g.level(a), Some(Level::Software));
         assert_eq!(g.level(b), Some(Level::KeyFrames));
+    }
+
+    #[test]
+    fn the_pictures_of_a_move_are_not_held_against_the_new_place() {
+        let t0 = Instant::now();
+        let mut g = Governor::new(Policy::new(2.0), t0);
+        g.set_idle(12.0);
+        let ids = [
+            g.enter("a", 0, Level::Card, Level::Card, 0.5, t0),
+            g.enter("b", 0, Level::Card, Level::Card, 0.6, t0),
+        ];
+        // the card keeps up with one; an input that has just moved is late for six seconds
+        // (its decoder opened anew), then on time
+        let moved_at = std::cell::Cell::new(None::<u32>);
+        for s in 0..40u32 {
+            for &id in &ids {
+                let level = g.level(id);
+                let on_card = g.counts().0[Level::Card as usize];
+                if level == Some(Level::Software) && moved_at.get().is_none() {
+                    moved_at.set(Some(s));
+                }
+                let late = match level {
+                    Some(Level::Card) => on_card > 1,
+                    Some(Level::Software) => moved_at.get().is_some_and(|m| s < m + 6),
+                    _ => false,
+                };
+                g.report(id, 30, if late { 30 } else { 0 }, secs(t0, f64::from(s)));
+            }
+        }
+        // it stays in software: nothing went to key frames
+        assert_eq!(g.counts().0, [0, 1, 1], "{:?}", g.take_moves());
     }
 }
