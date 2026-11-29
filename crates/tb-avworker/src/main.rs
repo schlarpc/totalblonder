@@ -850,6 +850,30 @@ impl Worker {
             }
         }
         self.decode(i, &bytes, p);
+        if p.alone {
+            self.hand_out_now(i);
+        }
+    }
+
+    /// Everything stream `i`'s parser and decoder hold comes out now, and the decoder starts
+    /// anew (`PacketRef::alone`). A decoder hands out a picture when the ones after it have
+    /// pushed it through its delay (reordering, its threads): a key frame with nothing sent
+    /// after it would come out when later key frames have, seconds late.
+    fn hand_out_now(&mut self, i: usize) {
+        let mut units = Vec::new();
+        {
+            let s = &mut self.streams[i];
+            if let (Some(parser), Some(dec)) = (s.parser.as_mut(), s.dec.as_mut()) {
+                let _ = parser.parse(dec, &[], (None, None), s.last_dur, |u| units.push(u.packet));
+            }
+        }
+        for u in units {
+            self.send_unit(i, Some(&u));
+        }
+        self.send_unit(i, None);
+        if let Some(dec) = self.streams[i].dec.as_mut() {
+            dec.flush();
+        }
     }
 
     fn decode(&mut self, i: usize, bytes: &[u8], p: PacketRef) {

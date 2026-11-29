@@ -136,6 +136,8 @@ pub struct LiveStats {
     pub late_pictures: Counter,
     /// How long before the hub needs it the last picture came, ms (0 for a late one).
     pub slack_ms: crate::metrics::Gauge,
+    /// Video packets not given to the decoder because it was behind (`decode::Place::slack`).
+    pub behind_packets: Counter,
 }
 
 /// Where a live input's output goes and in what form.
@@ -543,12 +545,21 @@ pub fn run_decoder(
                         }
                         // a stream no track takes is not decoded
                         InputEvent::Packet(p) if !opened.contains(&p.stream) => continue,
-                        // an input the governor has at key frames only
+                        // an input decoded by its key frames only: the governor has it
+                        // there, or its decoder is behind
                         InputEvent::Packet(p)
-                            if video_info.as_ref().is_some_and(|i| i.index == p.stream)
-                                && !load.pass(p.keyframe) =>
+                            if video_info.as_ref().is_some_and(|i| i.index == p.stream) =>
                         {
-                            continue;
+                            match load.pass(p.keyframe) {
+                                decode::Pass::No => continue,
+                                decode::Pass::Yes => {}
+                                decode::Pass::Alone => {
+                                    if let InputEvent::Packet(p) = ev {
+                                        let _ = dec.try_send_alone(p);
+                                    }
+                                    continue;
+                                }
+                            }
                         }
                         InputEvent::Packet(_) => {}
                     }
@@ -684,6 +695,7 @@ pub fn run_decoder(
                         stats.late_pictures.inc();
                     }
                     load.picture(slack == 0);
+                    load.slack(slack);
                     if target
                         .video
                         .try_send(LiveEvent::Frame {
@@ -766,6 +778,7 @@ pub fn run_decoder(
         }
         // Where the governor has the input now: a move makes the worker open its decoder
         // anew in the other place (pictures again from the next key frame).
+        stats.behind_packets.add(load.take_skipped());
         if let Some(level) = load.poll(Instant::now())
             && let Some(st) = seat.as_mut()
         {

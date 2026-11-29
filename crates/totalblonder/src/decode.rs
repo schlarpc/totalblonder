@@ -215,6 +215,8 @@ impl Admission {
             late: 0,
             last: Instant::now(),
             need_key: false,
+            behind: false,
+            skipped: 0,
         }
     }
 
@@ -301,6 +303,12 @@ pub struct Place {
     last: Instant,
     /// Leaving key frames only: the decoder gets nothing until the next key frame.
     need_key: bool,
+    /// The decoder delivers with no time to spare: video packets are not given to it
+    /// ([`Place::slack`]).
+    behind: bool,
+    /// Video packets not given to the decoder while it was behind, since the last
+    /// [`Place::take_skipped`].
+    skipped: u64,
 }
 
 /// The placement of a level: key frames are decoded in software (two pictures a second cost
@@ -310,6 +318,24 @@ pub fn placement_of(level: Level) -> Placement {
         Level::Card => Placement::Device,
         Level::Software | Level::KeyFrames => Placement::Host,
     }
+}
+
+/// With less than this to spare, a decoder is behind ([`Place::slack`]): 60 ms.
+pub const BEHIND_BELOW: u64 = 60 * 27_000;
+/// With this much to spare, it is ahead again: 150 ms. (Decoded at once, a packet comes out
+/// 400 ms before it is needed: `live::HOLD`.)
+pub const AHEAD_FROM: u64 = 150 * 27_000;
+
+/// What becomes of a video packet ([`Place::pass`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pass {
+    /// Not decoded.
+    No,
+    /// Decoded.
+    Yes,
+    /// Decoded, and the packets after it will not be: its picture is wanted at once
+    /// (`Decoder::try_send_alone`).
+    Alone,
 }
 
 impl Place {
@@ -401,13 +427,64 @@ impl Place {
         level
     }
 
-    /// Whether a video packet goes to the decoder: every one, or key frames only.
-    pub fn pass(&mut self, keyframe: bool) -> bool {
-        if keyframe {
-            self.need_key = false;
-            return true;
+    /// The picture the decoder just delivered came this long before it is needed, 27 MHz
+    /// ticks. (Pictures only: an input's audio is sent later than its video and has less to
+    /// spare by nature.)
+    ///
+    /// An input's packets are decoded in their order, by one thread of the worker: when the
+    /// video's decoder cannot keep up, the audio behind it waits too, and what waits is
+    /// decoded even when its time has passed (the worker's input ring holds seconds). So a
+    /// decoder that delivers with less than [`BEHIND_BELOW`] to spare gets no more video
+    /// until it is ahead again by [`AHEAD_FROM`], and then from the next key frame: the
+    /// pictures it is spared would have come too late to be shown, and the audio stays on
+    /// time. The packets not decoded count as late pictures for the governor, which finds
+    /// the input a place it can be decoded in.
+    pub fn slack(&mut self, ticks: u64) {
+        if ticks < BEHIND_BELOW {
+            if !self.behind {
+                tracing::info!(
+                    input = %self.name,
+                    level = ?self.level,
+                    spare_ms = ticks / 27_000,
+                    "the decoder delivers with no time to spare: key frames only until it is ahead"
+                );
+            }
+            self.behind = true;
+            self.need_key = true;
+        } else if ticks >= AHEAD_FROM {
+            self.behind = false;
         }
-        self.level != Some(Level::KeyFrames) && !self.need_key
+    }
+
+    /// Video packets not given to the decoder while it was behind, since the last call.
+    pub fn take_skipped(&mut self) -> u64 {
+        std::mem::take(&mut self.skipped)
+    }
+
+    /// Whether a video packet goes to the decoder: every one, key frames only (the
+    /// governor's lowest place, and a decoder that is behind), or from the next key frame
+    /// (after a move, and a decoder that was behind).
+    pub fn pass(&mut self, keyframe: bool) -> Pass {
+        if keyframe {
+            // (a decoder that is behind still gets key frames: by them it shows that it
+            // is ahead again)
+            if self.behind || self.level == Some(Level::KeyFrames) {
+                return Pass::Alone;
+            }
+            self.need_key = false;
+            return Pass::Yes;
+        }
+        if self.behind {
+            self.skipped += 1;
+            self.pictures += 1;
+            self.late += 1;
+            return Pass::No;
+        }
+        if self.level != Some(Level::KeyFrames) && !self.need_key {
+            Pass::Yes
+        } else {
+            Pass::No
+        }
     }
 }
 
@@ -529,6 +606,30 @@ mod tests {
             4.0,
             false,
         )
+    }
+
+    #[test]
+    fn a_decoder_with_no_time_to_spare_gets_key_frames_until_it_is_ahead() {
+        let mut p = cuda(1.0).enter("a", 0, true);
+        let ms = |v: u64| v * 27_000;
+        // on time: every packet
+        p.slack(ms(400));
+        assert_eq!((p.pass(true), p.pass(false)), (Pass::Yes, Pass::Yes));
+        // behind: key frames, each handed out at once; the rest are not decoded and counted
+        p.slack(ms(20));
+        assert_eq!(
+            (p.pass(false), p.pass(true), p.pass(false)),
+            (Pass::No, Pass::Alone, Pass::No)
+        );
+        assert_eq!(p.take_skipped(), 2);
+        // not ahead yet at 100 ms
+        p.slack(ms(100));
+        assert_eq!(p.pass(true), Pass::Alone);
+        // ahead again: from the next key frame
+        p.slack(ms(200));
+        assert_eq!(p.pass(false), Pass::No);
+        assert_eq!(p.take_skipped(), 0);
+        assert_eq!((p.pass(true), p.pass(false)), (Pass::Yes, Pass::Yes));
     }
 
     #[test]

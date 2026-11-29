@@ -175,6 +175,10 @@ pub struct PacketRef {
     pub duration: Option<i64>,
     /// A random access point.
     pub keyframe: bool,
+    /// The packets after it are not sent (a key frame of an input decoded by its key frames
+    /// only): the worker hands out its picture now, not when the pictures after it have
+    /// pushed it through the decoder's delay, and starts the decoder anew.
+    pub alone: bool,
     /// Absolute ring position of the first byte (see [`crate::ring`]).
     pub pos: u64,
     /// Bytes.
@@ -1343,6 +1347,7 @@ impl ToWorker {
                 w.opt_i64(p.dts);
                 w.opt_i64(p.duration);
                 w.bool(p.keyframe);
+                w.bool(p.alone);
                 w.u64(p.pos);
                 w.u32(p.len);
                 Ok(())
@@ -1437,6 +1442,7 @@ impl ToWorker {
                 dts: r.opt_i64("dts")?,
                 duration: r.opt_i64("duration")?,
                 keyframe: r.bool("keyframe")?,
+                alone: r.bool("alone")?,
                 pos: r.u64()?,
                 len: r.u32()?,
             }),
@@ -1839,6 +1845,7 @@ mod tests {
                 dts: None,
                 duration: Some(33),
                 keyframe: true,
+                alone: true,
                 pos: u64::MAX - 5,
                 len: 99,
             }),

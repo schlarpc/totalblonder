@@ -348,9 +348,15 @@ fn start_live(
             ("decoded_card_pictures_total", &lstats.card_pictures),
             ("decoded_card_refused_total", &lstats.card_refused),
             ("decoded_late_pictures_total", &lstats.late_pictures),
+            ("decoder_behind_packets_total", &lstats.behind_packets),
         ] {
             reg.add(metric, l.clone(), Value::Counter(c.clone()));
         }
+        reg.add(
+            "decoded_picture_spare_ms",
+            l.clone(),
+            Value::Gauge(lstats.slack_ms.clone()),
+        );
         let (sink, rx) = crate::live::input_queue();
         use crate::ingest::SessionReporter;
         reg.add(
@@ -1008,6 +1014,16 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
                     "audio_input_blocks_shed_total",
                     l.clone(),
                     Value::Counter(t.shed.clone()),
+                );
+                reg.add(
+                    "audio_underruns_total",
+                    l.clone(),
+                    Value::Counter(t.underruns.clone()),
+                );
+                reg.add(
+                    "audio_fill_samples_total",
+                    l.clone(),
+                    Value::Counter(t.filled.clone()),
                 );
                 reg.add("audio_rate_bps", l, Value::Gauge(t.rate.clone()));
             }

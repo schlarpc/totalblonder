@@ -1180,7 +1180,7 @@ impl Decoder {
                     .collect();
                 self.try_send_streams(opens)
             }
-            InputEvent::Packet(p) => self.send_packet(p),
+            InputEvent::Packet(p) => self.send_packet(p, false),
             InputEvent::End(_) => {
                 self.session = None;
                 if let Some(run) = self.run.as_mut() {
@@ -1213,7 +1213,14 @@ impl Decoder {
         Ok(())
     }
 
-    fn send_packet(&mut self, p: tb_media::Packet) -> Result<(), SendError> {
+    /// Sends a key frame whose following packets will not be sent (`PacketRef::alone`): the
+    /// worker hands out its picture at once. Never blocks.
+    pub fn try_send_alone(&mut self, p: tb_media::Packet) -> Result<(), SendError> {
+        self.service();
+        self.send_packet(p, true)
+    }
+
+    fn send_packet(&mut self, p: tb_media::Packet, alone: bool) -> Result<(), SendError> {
         let stats = &mut self.stats;
         let Some(run) = self
             .run
@@ -1261,6 +1268,7 @@ impl Decoder {
             dts: p.dts,
             duration: p.duration,
             keyframe: p.keyframe,
+            alone,
             pos: span.pos,
             len,
         });

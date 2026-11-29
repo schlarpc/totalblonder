@@ -139,6 +139,12 @@ pub struct Track {
     /// oldest of what an input sent beyond its backlog (module documentation). An input on
     /// time has none.
     pub shed: Counter,
+    /// Times the source on air ran dry (the sample clock's count): a gap in the sound.
+    pub underruns: Counter,
+    /// Samples (per channel) sent as fill because the source on air had none.
+    pub filled: Counter,
+    /// The clock's counts when they were last added to the two above.
+    seen: (u64, u64),
 }
 
 /// The resampler kernel tables of the audio thread (one table per input rate serves every
@@ -194,6 +200,10 @@ pub struct Work {
     pub opens: usize,
     /// Blocks given up unprocessed.
     pub shed: u64,
+    /// Of those, the ones that came with no format, or were not blocks of it.
+    pub shed_unformatted: u64,
+    /// The backlog when the last block was given up from it, 27 MHz ticks.
+    pub shed_backlog_ticks: u64,
 }
 
 /// A block waiting in a feed's backlog, with what the feed said before it.
@@ -276,6 +286,7 @@ impl Feed {
                     }) else {
                         // No format yet, or not a block of it.
                         work.shed += 1;
+                        work.shed_unformatted += 1;
                         continue;
                     };
                     // Rounded up, so the samples processed never exceed the allowance.
@@ -291,6 +302,7 @@ impl Feed {
                     while self.backlog.len() > 1
                         && (self.backlog.len() > BACKLOG_BLOCKS || self.backlog_ticks > window)
                     {
+                        work.shed_backlog_ticks = self.backlog_ticks;
                         self.shed_oldest();
                         work.shed += 1;
                     }
@@ -564,6 +576,9 @@ impl Track {
             },
             dropped: Counter::default(),
             shed: Counter::default(),
+            underruns: Counter::default(),
+            filled: Counter::default(),
+            seen: (0, 0),
         })
     }
 
@@ -574,6 +589,15 @@ impl Track {
                 let work = feed.step(src, &mut self.pipeline, kernels);
                 if work.shed > 0 {
                     self.shed.add(work.shed);
+                    tracing::warn!(
+                        source = ?src,
+                        blocks = work.shed,
+                        unformatted = work.shed_unformatted,
+                        backlog_ms = work.shed_backlog_ticks / 27_000,
+                        backlog_blocks = feed.backlog.len(),
+                        open = feed.is_open,
+                        "audio blocks of an input were given up"
+                    );
                 }
             }
         }
@@ -600,6 +624,10 @@ impl Track {
         }
         self.next_pts += FRAME_TICKS;
         let info = self.pipeline.next_frame(&mut self.frame);
+        let c = self.pipeline.counters();
+        self.underruns.add(c.underruns.saturating_sub(self.seen.0));
+        self.filled.add(c.filled.saturating_sub(self.seen.1));
+        self.seen = (c.underruns, c.filled);
         let planes = self.frame.planes();
         // The source on air decides an auto track's mode; the slate is stereo.
         let source_wants = match (&self.narrow, info.source) {

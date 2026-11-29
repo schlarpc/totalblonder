@@ -1232,6 +1232,26 @@ before and 1 of 3,598 after; pictures not coded 2.74 % before and 0.04 % after; 
 that waited a tick for upload room 14,306 before and none after; the hub's own work before
 the tick's kernels 2.7 ms before and 0.4 ms after.
 
+An input's packets are decoded in their order by one thread of the worker, and its time line
+is that of its decoded pictures: a decoder that cannot keep up takes the input's sound with
+it. So a decoder that delivers a picture with less than 60 ms to spare gets key frames only
+until one comes with 150 ms to spare, and then every packet from the next key frame; the
+packets it is spared count as late pictures for the governor
+(`decoder_behind_packets_total`). A key frame sent with nothing after it (this, and the
+governor's lowest place) is handed out at once (`PacketRef::alone`: the worker drains the
+decoder and starts it anew); left to the decoder's delay it came out seconds late, which
+moved the input's time line and left its sound outside the sample clock's buffer: an input at
+key frames had no sound for as long as it stayed there.
+
+The sound that is missing is counted: `audio_underruns_total` and `audio_fill_samples_total`
+(samples sent as fill because the source on air had none). Measured on nixark with the 50
+inputs, 240 s from the start, next to Plex transcodes: fill 48.9 M samples before (20 s a
+track, most of it in the first 90 s while the card's decoder is overloaded and inputs are
+moved off it) and 4.9 M after (2 s a track); pictures decoded late 22,223 before and 2,746
+after; audio blocks given up from a backlog 166 before and none after. In the 100 s after
+settling the fill is 0.9 M before and 0.8 M after; what that remainder is has not been
+found (the clips loop every 20 s, and a new session's sound waits for its first picture).
+
 ## 11. Monitoring
 Three layers watch the output, from nearest to furthest: a checker on each mux's own output
 before it is sent, the modulator's status pages (§10.2), and a tuner on the RF output. A
