@@ -372,6 +372,32 @@ impl Captioner {
         })
     }
 
+    /// Clears what receivers show of every pop-on service, from the next picture on: `EDM`
+    /// in CEA-608, `DeleteWindows` of every window in CEA-708. For a captioner that takes
+    /// over from another one in the same stream: the screen that one left is not this one's
+    /// to end. Call it before the cues are added, so they are placed around it.
+    pub fn erase(&mut self) {
+        for f in 0..2 {
+            let at = self.fslot[f];
+            if let Some(p) = self.f608[f].as_mut()
+                && p.cfg.presentation == Presentation::PopOn
+            {
+                p.fixed(at, Code::Misc(Misc::Edm));
+            }
+        }
+        let services: Vec<ServiceNumber> = self
+            .s708
+            .iter()
+            .filter(|p| p.cfg.presentation == Presentation::PopOn)
+            .map(|p| p.cfg.service)
+            .collect();
+        for svc in services {
+            if let Some(k) = Self::single_packet(svc, &[Command::DeleteWindows(WindowMap(0xFF))]) {
+                self.place_fixed(self.dslot, k);
+            }
+        }
+    }
+
     /// The configuration.
     pub fn cfg(&self) -> &CaptionerCfg {
         &self.cfg

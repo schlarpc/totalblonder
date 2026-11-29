@@ -297,7 +297,7 @@ pub struct HubSession {
     /// Access units delivered.
     pub delivered: Counter,
     /// Captions to write into the pictures, if any.
-    pub captioner: Option<tb_captions::Captioner>,
+    pub captioner: Option<Subtitles>,
     /// The program at each rung of its ladder (`plan` is the one it is on).
     pub ladder: Vec<ProgramPlan>,
     /// Its rung now (metric).
@@ -385,10 +385,99 @@ pub struct OverloadSetup {
     pub pcr_ms: u64,
 }
 
-/// The captioner of a program with a subtitle file: its cues on CC1 and CEA-708 service 1,
-/// pop-on, times from the program's start. Parse errors and cues that cannot be sent in time
-/// are logged.
-pub fn captioner(p: &ProgramPlan) -> Option<tb_captions::Captioner> {
+/// A program's subtitle file as captions, and the clock its cue times are on.
+///
+/// With a live input the times are the input's own: a cue at 10 s is shown with the picture
+/// 10 s after the first one of the input's run ([`crate::surface::MediaAt`]), so the text
+/// stays with the pictures it was written for when the input starts late, stalls, or is a
+/// file that plays from its start again. Nothing is shown over the standby input or the
+/// slate. A program without a live input counts the times from its own start.
+pub struct Subtitles {
+    cues: Vec<tb_captions::cue::Cue>,
+    cfg: tb_captions::schedule::CaptionerCfg,
+    capt: tb_captions::Captioner,
+    /// The cue times are the live input's.
+    follow: bool,
+    /// The run of the live input the captioner is on.
+    run: Option<u32>,
+    /// The time on the cues' clock of the captioner's first picture, ms.
+    base: i64,
+    /// The program's service, for the log.
+    service: String,
+}
+
+impl Subtitles {
+    /// How far the captioner's time may be from the picture's before it is set again, ms: more
+    /// than the frames a frame clock repeats or drops, less than a viewer would notice.
+    const SLACK_MS: i64 = 250;
+
+    /// The `cc_data()` of the next picture, which shows the input's picture at `media` (none:
+    /// the slate or the standby input) for `fields` field periods.
+    pub fn picture(
+        &mut self,
+        media: Option<crate::surface::MediaAt>,
+        fields: u8,
+        top_first: Option<bool>,
+        out: &mut Vec<u8>,
+    ) {
+        if self.follow {
+            match media {
+                Some(m) => {
+                    let off = self.base + self.capt.position().0 - m.ms;
+                    if self.run != Some(m.run) || off.abs() > Self::SLACK_MS {
+                        tracing::info!(
+                            program = self.service,
+                            run = m.run,
+                            at_ms = m.ms,
+                            off_ms = off,
+                            new_run = self.run != Some(m.run),
+                            "subtitles: set to the input's time"
+                        );
+                        self.restart(Some(m.ms));
+                        self.run = Some(m.run);
+                    }
+                }
+                None => {
+                    if self.run.take().is_some() {
+                        self.restart(None);
+                    }
+                }
+            }
+        }
+        self.capt.picture(fields, top_first, out);
+    }
+
+    /// A new captioner whose first picture is at `at` of the cues' clock (none: no cues),
+    /// after a clear of what the one before left on the screen.
+    fn restart(&mut self, at: Option<i64>) {
+        use tb_captions::cue::Millis;
+        let Ok(mut c) = tb_captions::Captioner::new(self.cfg.clone()) else {
+            return;
+        };
+        c.erase();
+        if let Some(t0) = at {
+            let cues: Vec<tb_captions::cue::Cue> = self
+                .cues
+                .iter()
+                .filter(|c| c.end.0 > t0)
+                .map(|c| {
+                    let mut c = c.clone();
+                    c.start = Millis((c.start.0 - t0).max(0));
+                    c.end = Millis(c.end.0 - t0);
+                    c
+                })
+                .collect();
+            let _ = c.add_cues(0, &cues);
+        }
+        self.base = at.unwrap_or(0);
+        self.capt = c;
+    }
+}
+
+/// The captions of a program with a subtitle file: its cues on CC1 and CEA-708 service 1,
+/// pop-on ([`Subtitles`] says on which clock). Parse errors and cues that cannot be sent in
+/// time are logged.
+pub fn captioner(p: &ProgramPlan) -> Option<Subtitles> {
     use tb_captions::schedule::{Aspect, CaptionerCfg, Presentation, Track};
     let path = p.subtitles.as_ref()?;
     let (n, d) = p.format.fps();
@@ -415,7 +504,7 @@ pub fn captioner(p: &ProgramPlan) -> Option<tb_captions::Captioner> {
     }
     let mut cfg = CaptionerCfg::new(vec![track]);
     cfg.rate = rate;
-    let mut c = tb_captions::Captioner::new(cfg).ok()?;
+    let mut c = tb_captions::Captioner::new(cfg.clone()).ok()?;
     let rep = c.add_cues(0, &parsed.cues);
     for e in &parsed.errors {
         tracing::warn!(path = %path.display(), "subtitles: {e}");
@@ -424,7 +513,21 @@ pub fn captioner(p: &ProgramPlan) -> Option<tb_captions::Captioner> {
         tracing::warn!(path = %path.display(), "subtitle cue late: {l:?}");
     }
     tracing::info!(path = %path.display(), cues = parsed.cues.len(), "subtitles loaded");
-    Some(c)
+    let follow = p.live.is_some();
+    Some(Subtitles {
+        // with a live input: nothing until its first picture
+        capt: if follow {
+            tb_captions::Captioner::new(cfg.clone()).ok()?
+        } else {
+            c
+        },
+        cues: parsed.cues,
+        cfg,
+        follow,
+        run: None,
+        base: 0,
+        service: p.service.clone(),
+    })
 }
 
 /// The encoder session of a program (SPEC §8.2): closed GOPs of 0.5 s, two B pictures, the
@@ -1169,7 +1272,13 @@ pub fn run<D: SurfaceDevice>(
                     let (count, _) =
                         tb_m2v_syntax::captions::shown_counts(frc, pic.units, upf as u8);
                     let tf = il.then_some(pic.top_first);
-                    capt.picture((count / 10) as u8, tf, &mut cc);
+                    // (feed 0 is the live input; the standby's pictures have no cues)
+                    let media = first_unit
+                        .pic
+                        .as_ref()
+                        .filter(|_| first_unit.idx >> 48 == 0)
+                        .and_then(|p| p.media);
+                    capt.picture(media, (count / 10) as u8, tf, &mut cc);
                 } else if let Some((carrier, _)) = carried[i].as_mut() {
                     // up to the newest frame the picture shows (the slate: whatever waits)
                     let newest = first_unit.idx.max(second_unit.map_or(-1, |d| d.idx));
@@ -1269,7 +1378,11 @@ pub fn run<D: SurfaceDevice>(
                 let frc = tb_m2v_syntax::profile::frame_rate_code(n, d).unwrap_or(4);
                 let (count, _) = tb_m2v_syntax::captions::shown_counts(frc, sh.units, sh.units);
                 let tf = il.then_some(sh.top_first);
-                capt.picture((count / 10) as u8, tf, &mut cc);
+                let media = match &scene {
+                    Scene::Live { now, .. } if now.idx >> 48 == 0 => now.pic.media,
+                    _ => None,
+                };
+                capt.picture(media, (count / 10) as u8, tf, &mut cc);
             } else if let Some((carrier, _)) = carried[i].as_mut() {
                 carrier.take(shown_idx, &mut cc);
             }

@@ -567,3 +567,27 @@ fn arbitrary_input_never_panics() {
         assert_eq!(out.len(), ours.len());
     }
 }
+
+/// A captioner that takes over in a running stream clears the screen first; its cues are
+/// shown as without the clear.
+#[test]
+fn erase_then_cues() {
+    for cadence in [Cadence::Interlaced, Cadence::Film, Cadence::P60] {
+        let mut c =
+            Captioner::new(CaptionerCfg::new(vec![Track::primary(Presentation::PopOn)])).unwrap();
+        c.erase();
+        let rep = c.add_cues(0, &cues());
+        assert!(rep.late.is_empty(), "{rep:?}");
+        let r = run(&mut c, cadence, fp(8000));
+        // the clear is the first thing sent, and changes nothing on an empty screen
+        assert!(
+            r.field1[..4]
+                .iter()
+                .any(|p| (p[0] & 0x7F, p[1] & 0x7F) == (0x14, 0x2C)),
+            "{:?}",
+            &r.field1[..4]
+        );
+        check(&r.e608, &want(), 2, &format!("608 {cadence:?}"));
+        check(&r.e708, &want(), 3, &format!("708 {cadence:?}"));
+    }
+}

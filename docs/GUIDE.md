@@ -139,6 +139,12 @@ source_id = 1            # 1..=4095; unique and never reused (the guide is keyed
 **Captions.** `subtitles = "file.srt"` (SubRip or WebVTT) sends the text as CEA-608 and
 CEA-708 captions. `captions = true` announces captions that the source itself carries.
 
+The times in a subtitle file are the live input's own: a cue at 10 s appears with the picture
+10 s after the input's first one, and again each time a file input plays from its start. So
+the text stays with its pictures when the input starts late or stalls. Nothing is shown over
+the standby input or the slate. A program without a live input counts the times from its own
+start.
+
 ## 5. Inputs
 
 Every input decodes in a sandboxed worker process (§5.1). Each input feeds one program at a

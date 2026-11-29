@@ -393,6 +393,13 @@ pub fn run_decoder(
     let mut video_info: Option<tb_media::StreamInfo> = None;
     // the session's fallback has been logged
     let mut fell_back = false;
+    // The run of the input (one for each time the input announces its streams: a connection,
+    // a file from its start) and the time of its first picture. The decoder may still hold
+    // pictures of the run before when the streams are announced, so a run starts at the first
+    // picture after that whose time is not the next in line.
+    let mut run: (u32, i64) = (0, 0);
+    let mut run_due = false;
+    let mut last_ticks: Option<i64> = None;
     let announce = |dec: &mut Decoder,
                     list: &[tb_media::StreamInfo],
                     placement: Placement,
@@ -440,6 +447,7 @@ pub fn run_decoder(
                         InputEvent::Streams(s) => {
                             // the previous session's share first, so it is not in the way
                             drop(seat.take());
+                            run_due = true;
                             fell_back = false;
                             video_info = s
                                 .iter()
@@ -577,7 +585,19 @@ pub fn run_decoder(
                         Pic::Card(f) => (DevicePicture::from_frame(f, region_index), true),
                     };
                     let pic = match made {
-                        Ok(p) => Arc::new(p),
+                        Ok(mut p) => {
+                            if run_due && last_ticks.is_none_or(|l| (ticks - l).abs() > 27_000_000)
+                            {
+                                run = (run.0 + 1, ticks);
+                                run_due = false;
+                            }
+                            last_ticks = Some(ticks);
+                            p.media = (run.0 > 0).then_some(crate::surface::MediaAt {
+                                run: run.0,
+                                ms: (ticks - run.1) / 27_000,
+                            });
+                            Arc::new(p)
+                        }
                         Err(e) => {
                             if stats.card_refused.get() == 0 {
                                 tracing::warn!(input = name, "a picture is not used: {e}");

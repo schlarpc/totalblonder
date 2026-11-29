@@ -84,6 +84,17 @@ pub enum Unusable {
     Bounds,
 }
 
+/// A picture's place in its input: which run of the input it is of, and its time in it. A run
+/// starts each time the input announces its streams: a new connection, or a file played from
+/// its start again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MediaAt {
+    /// The run, counted from 1.
+    pub run: u32,
+    /// Milliseconds from the run's first picture.
+    pub ms: i64,
+}
+
 /// A decoded picture in device memory.
 #[derive(Debug)]
 pub struct DevicePicture {
@@ -111,6 +122,8 @@ pub struct DevicePicture {
     pub sar: Option<(u32, u32)>,
     /// The caption data the picture came with (A/53 `cc_data` triplets).
     pub cc: Vec<u8>,
+    /// Where the picture is in its input, if the input said (`live.rs`).
+    pub media: Option<MediaAt>,
     /// The exported region its decoder writes into (CUDA), by index.
     region: Option<usize>,
     mem: Mem,
@@ -164,6 +177,7 @@ impl DevicePicture {
             full_range: d.range == Range::Full,
             sar: d.sample_aspect.map(|r| (r.num(), r.den())),
             cc: d.cc_data.clone(),
+            media: None,
             region: None,
             mem: Mem::Bytes(Vec::new()),
         })
