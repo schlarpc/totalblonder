@@ -41,6 +41,13 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
 
 use tb_ac3::{AudioCodingMode, BitRate, ConfigBuilder, Encoder};
+
+/// What the AC-3 encoder delays its input by ([`Encoder::DELAY_SAMPLES`] at 48 kHz, 562.5
+/// ticks a sample: 5.3 ms): a frame's decoded samples are the ones it was given, that much
+/// later than the frame's time stamp says. An input's blocks are put that much earlier on the
+/// track's time line, so that its sound is heard at its time. (Measured with the sync clip:
+/// the beep came 4 to 5 ms after its flash on every program before this, with it on after.)
+const ENCODER_DELAY: i64 = Encoder::DELAY_SAMPLES as i64 * 1125 / 2;
 use tb_audio::clock::{AudioFrame, Placement};
 use tb_audio::layout::{Mixer, OutputLayout};
 use tb_audio::pipeline::{InputFormat, TrackConfig, TrackPipeline};
@@ -352,7 +359,7 @@ impl Feed {
                 *r = p;
             }
             let refs = &refs[..b.planes.len().min(refs.len())];
-            match pipeline.push(src, Ticks27(b.at as i64), refs) {
+            match pipeline.push(src, Ticks27(b.at as i64 - ENCODER_DELAY), refs) {
                 Ok(Placement::Inside) => {
                     self.credit -= b.ticks as i64;
                     work.samples += refs.first().map_or(0, |p| p.len()) as u64;
@@ -1027,7 +1034,9 @@ mod tests {
                         LiveAudio::Format(f) => old_open = old.open(Source::Live, *f).is_ok(),
                         LiveAudio::Block { at, planes } if old_open => {
                             let refs: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
-                            old.push(Source::Live, Ticks27(*at as i64), &refs).unwrap();
+                            // (where the feed puts it: earlier by the encoder's delay)
+                            let at = Ticks27(*at as i64 - ENCODER_DELAY);
+                            old.push(Source::Live, at, &refs).unwrap();
                         }
                         LiveAudio::Block { .. } => {}
                         LiveAudio::Closed => old.end_session(Source::Live),
