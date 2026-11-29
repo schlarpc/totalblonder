@@ -1211,7 +1211,11 @@ its sound whole; an input is never taken off the air):
   input of the lowest `priority` goes to key frames;
 - a software input late by itself: to key frames, and not to software again;
 - one move every 4 s; after a minute without late pictures one input goes back up, and one
-  that comes down again soon is held down twice as long the next time (to half an hour).
+  that comes down again soon is held down twice as long the next time (to half an hour);
+- the wait before an input goes up is the governor's own as well: it doubles (to half an
+  hour) each time a place falls behind after an input went up, and is a minute again when
+  an input leaves. The input that comes down is seldom the one that went up, so the hold of
+  each input did not stop a full card from being tried every minute.
 
 Measured on nixark, 50 inputs on looping clips (a third of 1080 lines), eight to a worker: all
 start on the card, whose decoder is at 100 %; after 90 s and 15 moves 36 are on the card and

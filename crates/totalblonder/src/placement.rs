@@ -25,6 +25,14 @@
 //! did. After a minute without late pictures one input goes back up a place; one that had to
 //! come down again soon after is held down for twice as long the next time, up to half an
 //! hour, so that a plant at its limit settles instead of trying for ever.
+//!
+//! Going up is a trial of the place, not of the input: the one that comes down when the trial
+//! fails is the one that frees the most, seldom the one that went up. So the wait before the
+//! next input goes up is the governor's own, and it doubles (to the same half hour) each time
+//! a place falls behind after an input went up. An input that leaves makes room: the wait
+//! starts again from a minute. (Seen on nixark, 50 inputs with the card's decoder at its
+//! limit: an input went up every minute, the third one was too much, three came down, and so
+//! on for ever, each round with late pictures and three programs on their slates.)
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -142,6 +150,11 @@ pub struct Governor {
     inputs: Vec<Option<Entry>>,
     next_move: Instant,
     clean_since: Instant,
+    /// How long no place may be behind before an input goes up: [`Policy::clean`], doubled
+    /// each time going up was followed by a place behind.
+    wait: Duration,
+    /// When an input last went up, until a place is found behind.
+    tried: Option<Instant>,
     moves: Vec<Move>,
     /// Cores idle over the last second, as last told ([`Governor::set_idle`]).
     idle_cores: f64,
@@ -151,12 +164,14 @@ impl Governor {
     /// A governor without inputs.
     pub fn new(policy: Policy, now: Instant) -> Self {
         Self {
-            policy,
             inputs: Vec::new(),
             next_move: now,
             clean_since: now,
+            wait: policy.clean,
+            tried: None,
             moves: Vec::new(),
             idle_cores: f64::INFINITY,
+            policy,
         }
     }
 
@@ -208,8 +223,11 @@ impl Governor {
 
     /// The input has gone.
     pub fn leave(&mut self, id: usize) {
-        if let Some(e) = self.inputs.get_mut(id) {
-            *e = None;
+        if let Some(e) = self.inputs.get_mut(id)
+            && e.take().is_some()
+        {
+            // room that was not there when going up last failed
+            self.wait = self.policy.clean;
         }
     }
 
@@ -309,6 +327,13 @@ impl Governor {
         let soft_late = self.late_in_software();
         if card_behind || soft_late.is_some() {
             self.clean_since = now;
+            // behind soon after an input went up: the places are full, and the next trial
+            // waits twice as long
+            if let Some(t) = self.tried.take()
+                && now.duration_since(t) < self.wait * 2
+            {
+                self.wait = (self.wait * 2).min(self.policy.hold_max);
+            }
         }
         if let Some(i) = soft_late {
             if let Some(e) = self.inputs[i].as_mut() {
@@ -357,7 +382,7 @@ impl Governor {
                     }
                 }
             }
-        } else if now.duration_since(self.clean_since) >= self.policy.clean {
+        } else if now.duration_since(self.clean_since) >= self.wait {
             self.raise(now);
         }
     }
@@ -428,6 +453,7 @@ impl Governor {
             });
             e.level = to;
             e.raised = Some(now);
+            self.tried = Some(now);
             e.seen.clear();
             e.counted_from = now + self.policy.grace;
             self.next_move = now + self.policy.settle;
@@ -545,6 +571,51 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn a_full_card_is_tried_less_and_less_often() {
+        let t0 = Instant::now();
+        let mut g = Governor::new(Policy::new(2.0), t0);
+        g.set_idle(8.0);
+        // three small inputs on the card, three in software; the card keeps up with five
+        let mut ids: Vec<usize> = ["x", "y", "z"]
+            .iter()
+            .map(|n| g.enter(n, 0, Level::Card, Level::Card, 0.1, t0))
+            .collect();
+        for (n, p, c) in [("a", 9, 0.9), ("b", 8, 0.5), ("c", 7, 0.2)] {
+            ids.push(g.enter(n, p, Level::Software, Level::Card, c, t0));
+        }
+        let late = |g: &Governor, id: usize| {
+            g.level(id) == Some(Level::Card) && g.counts().0[Level::Card as usize] > 5
+        };
+        let ups = |g: &mut Governor| {
+            let m = g.take_moves();
+            m.iter().filter(|m| m.to == Level::Card).count()
+        };
+        // one goes up each minute; the third is one too many, and the largest comes down
+        // (not the one that went up last)
+        run(&mut g, &ids, t0, 0, 200, late);
+        assert_eq!(ups(&mut g), 3);
+        assert_eq!(g.counts().0, [0, 1, 5]);
+        assert_eq!(g.level(ids[3]), Some(Level::Software));
+        // the next one goes up after two minutes clean, not one
+        run(&mut g, &ids, t0, 200, 100, late);
+        assert_eq!(ups(&mut g), 0);
+        run(&mut g, &ids, t0, 300, 30, late);
+        assert_eq!(ups(&mut g), 1);
+        // it comes down again: four minutes now
+        run(&mut g, &ids, t0, 330, 200, late);
+        assert_eq!(ups(&mut g), 0);
+        run(&mut g, &ids, t0, 530, 60, late);
+        assert_eq!(ups(&mut g), 1);
+        // it comes down once more (eight minutes), then an input leaves: there may be room,
+        // the wait is a minute again, and the one in software goes up when its own hold
+        // (four minutes) is over
+        run(&mut g, &ids, t0, 590, 20, late);
+        g.leave(ids[0]);
+        run(&mut g, &ids[1..], t0, 610, 210, late);
+        assert_eq!(ups(&mut g), 1);
     }
 
     #[test]
