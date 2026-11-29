@@ -356,6 +356,9 @@ struct Worker {
     region: Option<av::CudaRegion>,
     /// A picture decoded in software, laid out as the card takes it, on its way there.
     upload: Vec<u8>,
+    /// The luma of that picture is not in `upload`: it goes to the card from the decoder's
+    /// frame, where it lies as the card takes it (8-bit planar sources).
+    upload_luma_in_frame: bool,
     /// Retired pools of the decoder's own surfaces, kept (the frames context, and with it
     /// every surface, and the frames the parent still shows) until the parent says it has
     /// unmapped them (`PoolGone`). Declared before `hw`: dropped first.
@@ -1096,13 +1099,8 @@ impl Worker {
                 let ((yrow, yrows), (crow, crows)) = (*shapes.first()?, *shapes.get(1)?);
                 let (yrow, yrows, crows) = (yrow as usize, yrows as usize, crows as usize);
                 let n = crow as usize / 2;
-                let luma = convert::copy_plane(
-                    dst.get_mut(y.offset as usize..)?,
-                    y.stride as usize,
-                    yrows,
-                    yrow,
-                    |r| f.row(0, r, yrow),
-                );
+                // the luma is uploaded from the frame (`place_in_region`)
+                let luma = y.offset == 0 && f.plane(0, yrows, yrow).is_some();
                 let cd = dst.get_mut(c.offset as usize..)?;
                 let chroma = if pix == av::Pix::Yuv420p {
                     convert::interleave(
@@ -1133,6 +1131,7 @@ impl Worker {
             }
             _ => write_picture(dst, f, pix, &planes, &shapes, h),
         };
+        self.upload_luma_in_frame = matches!(pix, av::Pix::Yuv420p | av::Pix::Yuv422p);
         ok.then_some(format)
     }
 
@@ -1239,7 +1238,12 @@ impl Worker {
         let shapes = plane_shapes(format, w, h);
         let region = self.region.as_ref()?;
         let written = if host {
-            region.upload(&self.upload, at, &planes, &shapes)
+            let luma = match (self.upload_luma_in_frame, shapes.first()) {
+                (true, Some(&(row, rows))) => self.frame.plane(0, rows as usize, row as usize),
+                _ => None,
+            };
+            (luma.is_some() || !self.upload_luma_in_frame)
+                && region.upload(&self.upload, luma, at, &planes, &shapes)
         } else {
             region.write(&self.frame, at, &planes, &shapes)
         };
@@ -2250,6 +2254,7 @@ fn serve(chan: Chan, cfg: Configure, ring: Mapping, ring_len: usize, hw: Option<
         sw,
         region: None,
         upload: Vec::new(),
+        upload_luma_in_frame: false,
         kept: VecDeque::new(),
         hw,
         stats: WorkerStats::default(),

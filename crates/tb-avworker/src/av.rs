@@ -677,6 +677,24 @@ impl Frame {
         Some(unsafe { std::slice::from_raw_parts(base.add(r * pitch as usize), bytes) })
     }
 
+    /// Plane `i` as it lies in the frame: `rows` rows of `bytes`, with its pitch. `None` if
+    /// the plane does not exist, its pitch is negative or shorter than `bytes`.
+    pub fn plane(&self, i: usize, rows: usize, bytes: usize) -> Option<(&[u8], usize)> {
+        let f = self.f();
+        let base = *f.data.get(i)?;
+        let pitch = usize::try_from(*f.linesize.get(i)?).ok()?;
+        if base.is_null() || pitch < bytes || rows == 0 {
+            return None;
+        }
+        // SAFETY: as for `row`: libavcodec returned this frame with plane `i` of at least
+        // `rows` rows of `pitch` bytes (callers ask for the rows of the frame's own size and
+        // format); the last row is taken for `bytes` only.
+        Some((
+            unsafe { std::slice::from_raw_parts(base, pitch * (rows - 1) + bytes) },
+            pitch,
+        ))
+    }
+
     /// Samples per channel, rate, channels.
     pub fn audio(&self) -> (u32, u32, u32) {
         let f = self.f();
@@ -1346,17 +1364,20 @@ impl CudaRegion {
 
     /// Uploads the planes of a picture in host memory, `src` laid out as `planes` (offset
     /// and stride of each) with rows of `shapes` (bytes per row, rows), to `at` of the memory
-    /// with the same layout, and returns when the copy is done. False if a plane does not
-    /// lie in `src` or in the memory, or the driver refuses.
+    /// with the same layout, and returns when the copy is done. With `first`, the first
+    /// plane is read from there instead (its bytes and its pitch): a plane that lies in the
+    /// decoder's frame as the card takes it is not copied on the way. False if a plane does
+    /// not lie in its source or in the memory, or the driver refuses.
     pub fn upload(
         &self,
         src: &[u8],
+        first: Option<(&[u8], usize)>,
         at: u64,
         planes: &[tb_media::Plane],
         shapes: &[(u64, u64)],
     ) -> bool {
         planes.len() == shapes.len()
-            && planes.iter().zip(shapes).all(|(p, sh)| {
+            && planes.iter().zip(shapes).enumerate().all(|(k, (p, sh))| {
                 let (Ok(row), Ok(rows), Ok(off)) = (
                     usize::try_from(sh.0),
                     usize::try_from(sh.1),
@@ -1364,13 +1385,17 @@ impl CudaRegion {
                 ) else {
                     return false;
                 };
-                src.get(off..).is_some_and(|s| {
+                let from = match first {
+                    Some(f) if k == 0 => Some(f),
+                    _ => src.get(off..).map(|s| (s, p.stride as usize)),
+                };
+                from.is_some_and(|(s, pitch)| {
                     self.import
                         .write_rows_from_host(
                             at + u64::from(p.offset),
                             p.stride as usize,
                             s,
-                            p.stride as usize,
+                            pitch,
                             row,
                             rows,
                         )
