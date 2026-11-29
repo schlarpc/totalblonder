@@ -127,8 +127,16 @@ impl Admission {
     /// A seat for an input's video of this kind (`None`: a codec the decoder was not measured
     /// with, which decodes on the device unbudgeted where there is one).
     pub fn seat(self: &Arc<Self>, kind: Option<InputKind>) -> Seat {
+        self.seat_with(kind, true)
+    }
+
+    /// [`Admission::seat`] for an input that may (`card`) or may not use the card's decoder
+    /// at all: one the card has no memory for (`surface::card_plan`) is decoded in software
+    /// whatever the decoder's own capacity says.
+    pub fn seat_with(self: &Arc<Self>, kind: Option<InputKind>, card: bool) -> Seat {
         let mut p = self.policy.lock().unwrap_or_else(|e| e.into_inner());
         let (placement, grant) = match (&mut *p, kind) {
+            _ if !card => (Placement::Host, None),
             (Policy::Host, _) => (Placement::Host, None),
             (Policy::Unmeasured, _) | (Policy::Budget(_), None) => (Placement::Device, None),
             (Policy::Budget(b), Some(k)) => {
@@ -146,6 +154,7 @@ impl Admission {
             kind,
             placement,
             grant,
+            card,
         }
     }
 
@@ -176,6 +185,8 @@ pub struct Seat {
     kind: Option<InputKind>,
     placement: Placement,
     grant: Option<Grant>,
+    /// The input may use the card's decoder.
+    card: bool,
 }
 
 impl Seat {
@@ -195,7 +206,7 @@ impl Seat {
         if let Some(g) = self.grant.take() {
             self.admission.release(g);
         }
-        let new = self.admission.seat(kind);
+        let new = self.admission.seat_with(kind, self.card);
         *self = new;
     }
 }

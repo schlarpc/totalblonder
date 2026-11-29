@@ -1074,7 +1074,20 @@ pub fn run<D: SurfaceDevice>(
                 CardMode::Surfaces => "surfaces",
             },
             decoders = c.decoders,
-            region_bytes = c.region_bytes,
+            on_card = match &mode {
+                CardMode::Regions(v) => v
+                    .iter()
+                    .filter(|s| matches!(s, crate::surface::RegionSlot::Region(_)))
+                    .count(),
+                _ => 0,
+            },
+            region_bytes = match &mode {
+                CardMode::Regions(v) => v.iter().find_map(|s| match s {
+                    crate::surface::RegionSlot::Region(r) => Some(r.len),
+                    _ => None,
+                }),
+                _ => None,
+            },
             "decoded pictures on the card"
         );
         c.regions.publish(mode);
@@ -1191,7 +1204,11 @@ pub fn run<D: SurfaceDevice>(
             }
         }
         let mut any = !closing.is_empty();
-        for (i, s) in sessions.iter_mut().enumerate() {
+        // The programs take turns at being first: what a tick has only so much of (the upload
+        // of pictures in host memory) does not always run out for the same ones.
+        let turn = (k % sessions.len().max(1) as u64) as usize;
+        for i in (turn..sessions.len()).chain(0..turn) {
+            let s = &mut sessions[i];
             if let Some(r) = resume[i] {
                 if k < r {
                     continue;

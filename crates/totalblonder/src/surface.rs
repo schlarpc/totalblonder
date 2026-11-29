@@ -296,11 +296,18 @@ pub trait SurfaceDevice: TickDevice {
     }
     /// Gives a share up (the device frees it when no plan can read it any more).
     fn release(&mut self, _share: ShareId) {}
+    /// Device memory free now, if the device can say.
+    fn free_bytes(&self) -> Option<u64> {
+        None
+    }
     /// Unbinds every foreign slot.
     fn unbind(&mut self) {}
 }
 
 impl<R: Runtime> SurfaceDevice for GpuDevice<R> {
+    fn free_bytes(&self) -> Option<u64> {
+        self.mem_info().map(|(free, _)| free)
+    }
     fn export(&mut self, len: u64) -> Option<Result<(ShareId, [u8; IPC_HANDLE_BYTES]), String>> {
         match self.share_export(len) {
             Ok(x) => Some(Ok(x)),
@@ -331,6 +338,9 @@ impl SurfaceDevice for RefDevice {
 }
 
 impl<D: SurfaceDevice> SurfaceDevice for Guarded<D> {
+    fn free_bytes(&self) -> Option<u64> {
+        self.inner().free_bytes()
+    }
     fn export(&mut self, len: u64) -> Option<Result<(ShareId, [u8; IPC_HANDLE_BYTES]), String>> {
         self.inner_mut().export(len)
     }
@@ -376,8 +386,29 @@ impl Shares {
         count: usize,
         len: u64,
     ) -> CardMode {
+        // What the card's free memory holds: every decoder on it also has a worker with a
+        // context and a decoder of its own there.
+        let (on_card, len) = match dev.free_bytes() {
+            Some(free) => card_plan(free, count, len),
+            None => (count, len),
+        };
+        if on_card < count {
+            tracing::warn!(
+                inputs = count,
+                on_card,
+                region_bytes = len,
+                free_bytes = dev.free_bytes(),
+                "the card has no memory for every input's decoder: the inputs after the \
+                 first {on_card} are decoded in software"
+            );
+        }
         let mut out = Vec::with_capacity(count);
         for i in 0..count {
+            if i >= on_card {
+                self.regions.push(None);
+                out.push(RegionSlot::Software);
+                continue;
+            }
             let made = match dev.export(len) {
                 // no export on this device: it maps the workers' own surfaces
                 None => return CardMode::Surfaces,
@@ -393,7 +424,7 @@ impl Shares {
                 }
             };
             self.regions.push(made.as_ref().map(|m| m.0));
-            out.push(made.map(|m| m.1));
+            out.push(made.map_or(RegionSlot::HostMemory, |m| RegionSlot::Region(m.1)));
         }
         CardMode::Regions(out)
     }
@@ -481,14 +512,60 @@ pub enum CardMode {
     Off,
     /// Each decoder's worker writes into the region the hub exported for it, by decoder index
     /// (`None`: no region could be made for that one).
-    Regions(Vec<Option<RegionHandle>>),
+    Regions(Vec<RegionSlot>),
     /// The hub maps the workers' own surfaces.
     Surfaces,
+}
+
+/// What device memory a decoder worker's context and its video decoder take, bytes: an
+/// estimate from what `nvidia-smi` shows of the workers on nixark (100 to 260 MiB: 480-line
+/// MPEG-2 the least, 10-bit HEVC of 1080 lines the most), rounded up.
+pub const WORKER_DEVICE_BYTES: u64 = 240 << 20;
+
+/// The least a decoder's region is worth having: the pictures an input of 1080 lines at
+/// 29.97 Hz, or of 720 lines at 59.94 Hz, has waiting between its decoder and the hub (the
+/// 400 ms the mapper's second leaves after `live::HOLD`, and those on their way), with room
+/// to spare. Measured on nixark with regions of 33 MiB: half of such an input's pictures found
+/// no slot and came through host memory.
+pub const MIN_REGION_BYTES: u64 = 64 << 20;
+
+/// Device memory kept free of decoders: what the driver and the encoder's own later needs
+/// take, and the error of [`WORKER_DEVICE_BYTES`].
+pub const DEVICE_RESERVE_BYTES: u64 = 768 << 20;
+
+/// How many of `inputs` decoders the card's `free` bytes hold, and the size of each one's
+/// region (at most `want`). As many inputs as fit with the smallest region are put on the
+/// card; what memory is left makes their regions larger. An input that does not fit is
+/// decoded in software: a worker whose context or decoder the card refuses would decode in
+/// software all the same, after failing, and a region the card refuses sends every picture
+/// through host memory.
+pub fn card_plan(free: u64, inputs: usize, want: u64) -> (usize, u64) {
+    let budget = free.saturating_sub(DEVICE_RESERVE_BYTES);
+    let min = MIN_REGION_BYTES.min(want);
+    let n = (budget / (WORKER_DEVICE_BYTES + min)).min(inputs as u64);
+    if n == 0 {
+        return (0, 0);
+    }
+    let len = (budget / n).saturating_sub(WORKER_DEVICE_BYTES).min(want);
+    (n as usize, len & !((1 << 20) - 1))
+}
+
+/// What a decoder thread's place in [`CardMode::Regions`] holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegionSlot {
+    /// Its region.
+    Region(RegionHandle),
+    /// The card refused the region: decoded on the card, pictures through host memory.
+    HostMemory,
+    /// The card has no memory for this input's decoder: decoded in software.
+    Software,
 }
 
 /// What one decoder thread is told.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Grant {
+    /// Decoded in software: the card has no memory for this input ([`card_plan`]).
+    Software,
     /// Pictures through host memory.
     Host,
     /// Pictures in this region.
@@ -535,11 +612,11 @@ impl Regions {
         guard.as_ref().map(|mode| match mode {
             CardMode::Off => Grant::Host,
             CardMode::Surfaces => Grant::Surfaces,
-            CardMode::Regions(v) => v
-                .get(index)
-                .copied()
-                .flatten()
-                .map_or(Grant::Host, Grant::Region),
+            CardMode::Regions(v) => match v.get(index) {
+                Some(RegionSlot::Region(r)) => Grant::Region(*r),
+                Some(RegionSlot::Software) => Grant::Software,
+                Some(RegionSlot::HostMemory) | None => Grant::Host,
+            },
         })
     }
 }
@@ -642,7 +719,10 @@ pub(crate) mod tests {
             handle: [7; IPC_HANDLE_BYTES],
             len: 1 << 20,
         };
-        r.publish(CardMode::Regions(vec![None, Some(h)]));
+        r.publish(CardMode::Regions(vec![
+            RegionSlot::HostMemory,
+            RegionSlot::Region(h),
+        ]));
         assert_eq!(t.join().unwrap(), Some(Grant::Region(h)));
         // a decoder whose region could not be made, and one the hub made nothing for
         assert_eq!(r.get(0, Duration::ZERO), Some(Grant::Host));
@@ -651,5 +731,20 @@ pub(crate) mod tests {
         assert_eq!(r.get(9, Duration::ZERO), Some(Grant::Surfaces));
         r.publish(CardMode::Off);
         assert_eq!(r.get(0, Duration::ZERO), Some(Grant::Host));
+    }
+
+    #[test]
+    fn the_card_plan_fits_the_free_memory() {
+        let mib = |n: u64| n << 20;
+        // room for all, with the region asked for
+        assert_eq!(card_plan(mib(16_000), 6, mib(256)), (6, mib(256)));
+        // room for all with smaller regions: 50 inputs in 13.6 GiB
+        let (n, len) = card_plan(mib(13_900), 50, mib(256));
+        assert_eq!(n, 43);
+        assert!((MIN_REGION_BYTES..mib(256)).contains(&len), "{len}");
+        assert!(n as u64 * (WORKER_DEVICE_BYTES + len) + DEVICE_RESERVE_BYTES <= mib(13_900));
+        // not for all: the rest in software
+        assert_eq!(card_plan(mib(3_000), 50, mib(256)).0, 7);
+        assert_eq!(card_plan(mib(500), 50, mib(256)), (0, 0));
     }
 }

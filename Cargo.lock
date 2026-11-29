@@ -2270,6 +2270,7 @@ dependencies = [
  "tb-output",
  "tb-psip",
  "tb-rtmp",
+ "tb-sandbox",
  "tb-statmux",
  "tb-telemetry",
  "tb-timeline",

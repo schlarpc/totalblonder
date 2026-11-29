@@ -79,7 +79,7 @@ ignored.
 |---|---|
 | `[output]` | The carrier rate, framing (UDP or RTP), packets per datagram, timing |
 | `[[output.interface]]` | Which local interface sends which carriers (multicast interface, TTL) |
-| `[video]` | The GPU: `cuda`, `hip` or `ref`; where live inputs are decoded: `decode = "device"` (the default: NVDEC with `cuda`, VA-API with `hip`) or `"host"`; with NVDEC, `decoder_share` (0.9) of its measured capacity; inputs it has no room for are decoded in software, never refused. Pictures decoded on the card stay on the card and are scaled there (`decode_pictures = "device"`, the default; `"host"` brings them through host memory); `decode_pool_mb` (256) is the device memory each input gets for them |
+| `[video]` | The GPU: `cuda`, `hip` or `ref`; where live inputs are decoded: `decode = "device"` (the default: NVDEC with `cuda`, VA-API with `hip`) or `"host"`; with NVDEC, `decoder_share` (0.9) of its measured capacity; inputs it has no room for are decoded in software, never refused. Pictures decoded on the card stay on the card and are scaled there (`decode_pictures = "device"`, the default; `"host"` brings them through host memory); `decode_pool_mb` (256) is the most device memory each input gets for them: the server shares what the card has free between the inputs, and those that do not fit are decoded in software (it says so at start) |
 | `[psip]` | Table options: GPS offset, daylight-saving rule, guide length, the schedule file |
 | `[[carrier]]` | One QAM carrier: its modulator input slot, destination address, programs |
 | `[[carrier.program]]` | One TV channel inside a carrier: video format, rates, audio, inputs |

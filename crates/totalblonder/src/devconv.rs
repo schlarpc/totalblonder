@@ -41,13 +41,20 @@ pub fn device_bytes(programs: usize) -> u64 {
     (64 << 20) + programs as u64 * (32 << 20)
 }
 
-/// Bytes of the staging area, in the device arena and again in the host arena, for a line-up
-/// in which `programs` programs have a live input: where pictures in host memory (decoded in
-/// software) are uploaded for the tick that converts them. Two pictures of 2160 lines for
-/// each program; a picture that does not fit is not converted in that tick.
+/// Bytes of the staging area, in the device arena and again in the host arena: where pictures
+/// in host memory (decoded in software, or with no slot in their decoder's region) are
+/// uploaded for the tick that converts them. It is also the most the hub copies and uploads
+/// in one tick, whatever the number of programs: a picture that does not fit is not converted
+/// in that tick and its program shows its last picture again, so pictures in host memory
+/// cost their own programs frames, never the other programs their tick. (Before, the area
+/// grew with the programs and so did the copying: fifty programs through host memory took
+/// 50 to 120 ms of a 16.7 ms tick.) One 10-bit picture of 2160 lines fits, or ten of 1080.
 pub fn stage_bytes(programs: usize) -> u64 {
-    programs.max(2) as u64 * (32 << 20)
+    if programs == 0 { 0 } else { STAGE_BYTES }
 }
+
+/// [`stage_bytes`].
+pub const STAGE_BYTES: u64 = 32 << 20;
 
 /// One conversion of a picture into a frame.
 #[derive(Debug, Clone)]
@@ -85,6 +92,9 @@ pub struct ConvStats {
     pub failed: Counter,
     /// Times the converter started over because its memory was full.
     pub resets: Counter,
+    /// Pictures in host memory not converted because the tick's upload was full
+    /// ([`stage_bytes`]): their program showed its last picture again.
+    pub unstaged: Counter,
     /// Decoder surfaces mapped now (AMD).
     pub surfaces: Gauge,
 }
@@ -109,6 +119,11 @@ impl ConvStats {
             C(self.resets.clone()),
         );
         reg.add("video_card_surfaces", vec![], G(self.surfaces.clone()));
+        reg.add(
+            "video_host_pictures_waiting_total",
+            vec![],
+            C(self.unstaged.clone()),
+        );
     }
 }
 
@@ -311,6 +326,9 @@ impl DevConv {
                 }),
             };
             let Some(src) = src else {
+                if pic.host_bytes().is_some() {
+                    self.stats.unstaged.inc();
+                }
                 self.staged = staged_before;
                 self.stats.failed.inc();
                 return None;

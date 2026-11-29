@@ -306,6 +306,21 @@ impl TrackFormat {
     }
 }
 
+/// How long an input's packets wait before they are decoded.
+///
+/// A live input's pictures are shown about a second after they arrive (the timeline mapper's
+/// jitter buffer, `MapperConfig::jitter`). Decoded at once, each input has that second of
+/// decoded pictures waiting: 190 MiB of device memory for 1080p at 59.94 Hz, where the same
+/// second of packets is under a megabyte of host memory. So most of the wait is spent before
+/// the decoder, and what is left after it (400 ms) is what the decoder may take to deliver:
+/// its own latency, its reordering, and a busy machine. The input's time stamps are mapped as
+/// if it had not waited (`delay` in [`run_decoder`]), so nothing is shown later than before.
+/// The card then holds 50 inputs' pictures where it held 16.
+pub const HOLD: Duration = Duration::from_millis(600);
+
+/// Events held at most (an input that sends faster than real time is not held to `HOLD`).
+const HELD_MAX: usize = 16_384;
+
 fn to_ticks(pts: i64, tb: Rational) -> i64 {
     tb.rescale(pts, Rational::MPEG_27M)
 }
@@ -353,10 +368,15 @@ pub fn run_decoder(
     clock: &dyn Clock,
 ) {
     // How pictures stay on the card is the hub's to say, once its device is up.
+    let mut on_card = true;
     let (region, keep) = match &target.card {
         None => (None, false),
         Some((regions, index)) => loop {
             match regions.get(*index, Duration::from_millis(50)) {
+                Some(Grant::Software) => {
+                    on_card = false;
+                    break (None, false);
+                }
                 Some(Grant::Host) => break (None, false),
                 Some(Grant::Surfaces) => break (None, true),
                 Some(Grant::Region(r)) => break (Some((r, *index)), true),
@@ -437,12 +457,27 @@ pub fn run_decoder(
     let mut grids: HashMap<StreamIndex, GridSnap> = HashMap::new();
     // the channel count each track was last told of
     let mut format_sent = vec![TrackFormat::default(); target.audio.len()];
-    let delay = target.delay;
+    // The input's time is counted as if nothing were held (`HOLD`).
+    let delay = target
+        .delay
+        .saturating_sub(HOLD.as_nanos() as u64 * 27 / 1000);
+    let mut held: std::collections::VecDeque<(Instant, InputEvent)> = Default::default();
     while !clock.stopping() {
-        // Everything the socket delivered goes to the worker (never blocking).
+        // Everything the socket delivered waits its turn here (never blocking the socket's
+        // thread), and goes to the worker when it has been held long enough.
         loop {
             match rx.try_recv() {
-                Ok(ev) => {
+                Ok(ev) => held.push_back((Instant::now(), ev)),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return,
+            }
+        }
+        loop {
+            let due = held
+                .front()
+                .is_some_and(|(at, _)| at.elapsed() >= HOLD || held.len() > HELD_MAX);
+            match due.then(|| held.pop_front()).flatten().map(|(_, ev)| ev) {
+                Some(ev) => {
                     match &ev {
                         InputEvent::Streams(s) => {
                             // the previous session's share first, so it is not in the way
@@ -454,7 +489,7 @@ pub fn run_decoder(
                                 .find(|i| i.codec.kind() == MediaKind::Video)
                                 .cloned();
                             seat = video_info.as_ref().map(|i| {
-                                let st = admission.seat(decode::announced(i));
+                                let st = admission.seat_with(decode::announced(i), on_card);
                                 placed(name, &st, "announced");
                                 st
                             });
@@ -489,8 +524,7 @@ pub fn run_decoder(
                         let _ = dec.try_send(ev);
                     }
                 }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => return,
+                None => break,
             }
         }
         // What the worker made: a bounded batch (until the deadline, and no more frames than

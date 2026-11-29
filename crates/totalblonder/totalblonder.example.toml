@@ -35,8 +35,9 @@ gpu = 0
 # decoder_share = 0.9          # NVDEC: the share of its measured capacity inputs are put on; the rest decode in software
 # decode_pictures = "device"   # pictures decoded on the card stay on it and are converted there; "host": every picture
                               # comes through host memory, converted in the worker (as software decoding does)
-# decode_pool_mb = 256         # device memory per input for its pictures on the card (the server holds about a second
-                              # of them: 70 pictures of 1080p59.94 are 220 MiB); what does not fit comes through host memory
+# decode_pool_mb = 256         # the most device memory an input gets for its pictures on the card. The server shares what
+                              # the card has free between the inputs (each also has a decoder worker there, about
+                              # 240 MiB): regions down to 64 MiB, and the inputs that still do not fit decode in software
 
 [control]
 bind = "127.0.0.1:8090"
