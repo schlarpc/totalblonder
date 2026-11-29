@@ -171,6 +171,28 @@ impl HwDevice {
     }
 }
 
+impl Clone for HwDevice {
+    /// One more reference to the same device (and, for CUDA, the same context).
+    fn clone(&self) -> Self {
+        // SAFETY: `buf` is a live reference this object owns; `av_buffer_ref` returns a new
+        // one to the same buffer, or null when it cannot allocate the small reference.
+        let buf = unsafe { ffi::av_buffer_ref(self.buf) };
+        if buf.is_null() {
+            // (the allocator of this process exits on its own failures; libav's does not)
+            std::process::exit(tb_decoder_proto::supervise::EXIT_OOM);
+        }
+        Self {
+            buf,
+            kind: self.kind,
+        }
+    }
+}
+
+// SAFETY: an `AVBufferRef` to a hardware device context. libav counts the references with
+// atomics and lets several threads decode with one device context (its own tools do: one
+// device, a decoder thread for each input); each reference here is owned by one thread.
+unsafe impl Send for HwDevice {}
+
 impl Drop for HwDevice {
     fn drop(&mut self) {
         // SAFETY: a reference this object owns; unref sets the pointer to null.

@@ -42,6 +42,10 @@ gpu = 0
 # decode_pool_mb = 256         # the most device memory an input gets for its pictures on the card. The server shares what
                               # the card has free between the inputs (each also has a decoder worker there, about
                               # 240 MiB): regions down to 64 MiB, and the inputs that still do not fit decode in software
+# inputs_per_worker = 1        # inputs a decoder worker serves. 1: a sandboxed process for each input. More: inputs share
+                              # workers, which saves about 90 MiB of the card's memory and 60 MiB of host memory for
+                              # each input (one GPU context and one copy of the libraries for the group); a crash or
+                              # a kill of the worker then interrupts every input of its group until it has restarted
 
 [control]
 bind = "127.0.0.1:8090"

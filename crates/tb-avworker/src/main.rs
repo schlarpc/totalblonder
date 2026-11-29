@@ -168,7 +168,22 @@ mod oom {
 #[global_allocator]
 static ALLOC: oom::ExitOnOom = oom::ExitOnOom;
 
+thread_local! {
+    /// This thread serves one input of a worker that serves several ([`shared_main`]).
+    static SESSION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// How a session of a shared worker ends ([`exit`]): carried up its thread's stack.
+struct SessionEnd;
+
+/// Ends the worker with `code`. In a worker that serves several inputs, on the thread of one
+/// of them, it ends that input's session only: the thread unwinds (its decoders and mappings
+/// are dropped on the way) and the parent sees the session's socket close. Memory running out
+/// still ends the process: no session can go on then.
 fn exit(code: i32) -> ! {
+    if SESSION.get() && code != EXIT_OOM {
+        std::panic::resume_unwind(Box::new(SessionEnd));
+    }
     std::process::exit(code)
 }
 
@@ -2019,43 +2034,10 @@ fn probe_ops(ops: &[tb_sandbox::probe::Op]) -> Vec<ProbeResult> {
         .collect()
 }
 
-fn main() -> ExitCode {
-    let mut sb = match tb_sandbox::child::enter() {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("tb-avworker: {e}");
-            return ExitCode::from(EXIT_SETUP as u8);
-        }
-    };
-    let Some(sock) = sb.take_ipc() else {
-        return ExitCode::from(EXIT_SETUP as u8);
-    };
-    let mut chan = Chan {
-        sock,
-        buf: vec![0; MAX_MESSAGE],
-        out: Vec::with_capacity(MAX_MESSAGE),
-    };
-    chan.send(&FromWorker::Hello {
-        pid: rustix::process::getpid().as_raw_nonzero().get() as u32,
-        avcodec_version: av::avcodec_version(),
-    });
-    let Some((ToWorker::Configure(cfg), Some(ring_fd))) = chan.recv(None) else {
-        return ExitCode::from(EXIT_PROTOCOL as u8);
-    };
-    let Ok(ring_len) = usize::try_from(cfg.input_ring_len) else {
-        return ExitCode::from(EXIT_PROTOCOL as u8);
-    };
-    if tb_sandbox::shm::check(ring_fd.as_fd(), cfg.input_ring_len).is_err() {
-        return ExitCode::from(EXIT_PROTOCOL as u8);
-    }
-    let Ok(ring) = Mapping::map(&ring_fd, ring_len, false) else {
-        return ExitCode::from(EXIT_SETUP as u8);
-    };
-    drop(ring_fd);
-
-    // libav: everything that may need files happens now
-    av::quiet();
-    let kind = match cfg.hw {
+/// libav's hardware device for `hw`: everything that needs files happens here, before the
+/// system-call filter.
+fn open_hw(hw: HwDecode) -> Option<av::HwDevice> {
+    let kind = match hw {
         HwDecode::Off => None,
         HwDecode::Cuda => {
             // NVDEC's library is loaded by libavcodec when a decoder opens, which is after
@@ -2069,7 +2051,7 @@ fn main() -> ExitCode {
         }
         HwDecode::Vaapi => Some(av::HwKind::Vaapi),
     };
-    let hw = kind.and_then(|k| match av::HwDevice::open(k) {
+    kind.and_then(|k| match av::HwDevice::open(k) {
         Ok(d) => {
             eprintln!("tb-avworker: hardware decoder {k:?}");
             Some(d)
@@ -2079,10 +2061,180 @@ fn main() -> ExitCode {
             eprintln!("tb-avworker: no {k:?} decoder ({}): software decode", e.0);
             None
         }
-    });
+    })
+}
+
+/// The input ring a `Configure` brought, mapped.
+fn map_ring(cfg: &Configure, ring_fd: OwnedFd) -> Result<(Mapping, usize), i32> {
+    let ring_len = usize::try_from(cfg.input_ring_len).map_err(|_| EXIT_PROTOCOL)?;
+    if tb_sandbox::shm::check(ring_fd.as_fd(), cfg.input_ring_len).is_err() {
+        return Err(EXIT_PROTOCOL);
+    }
+    let ring = Mapping::map(&ring_fd, ring_len, false).map_err(|_| EXIT_SETUP)?;
+    Ok((ring, ring_len))
+}
+
+/// Serves one input until the parent says `Shutdown` (or, by [`exit`], until something ends
+/// the session).
+fn serve(chan: Chan, cfg: Configure, ring: Mapping, ring_len: usize, hw: Option<av::HwDevice>) {
     let (Ok(frame), Ok(sw)) = (av::Frame::new(), av::Frame::new()) else {
-        return ExitCode::from(EXIT_OOM as u8);
+        exit(EXIT_OOM)
     };
+    let mut w = Worker {
+        chan,
+        cfg,
+        ring,
+        ring_len: ring_len as u64,
+        streams: Vec::new(),
+        deferred: VecDeque::new(),
+        frame,
+        sw,
+        region: None,
+        kept: VecDeque::new(),
+        hw,
+        stats: WorkerStats::default(),
+        packets_seen: 0,
+        warned: 0,
+    };
+    loop {
+        let (m, fd) = w.next();
+        if fd.is_some() {
+            // descriptors come only with Configure and the grant of a host pool
+            exit(EXIT_PROTOCOL);
+        }
+        match m {
+            ToWorker::Packet(p) => w.handle_packet(p),
+            ToWorker::Streams(list) => w.handle_streams(list),
+            ToWorker::End => w.handle_end(),
+            ToWorker::Release { pool, slots } => w.release(pool, &slots),
+            ToWorker::Ping { seq } => {
+                let stats = w.stats();
+                w.send(&FromWorker::Pong { seq, stats });
+            }
+            ToWorker::Shutdown => return,
+            ToWorker::PoolGone { pool } => w.pool_gone(pool),
+            ToWorker::Configure(_)
+            | ToWorker::PoolGrant(_)
+            | ToWorker::PoolDenied { .. }
+            | ToWorker::Attach => exit(EXIT_PROTOCOL),
+        }
+    }
+}
+
+fn hello() -> FromWorker {
+    FromWorker::Hello {
+        pid: rustix::process::getpid().as_raw_nonzero().get() as u32,
+        avcodec_version: av::avcodec_version(),
+    }
+}
+
+fn new_chan(sock: OwnedFd) -> Chan {
+    Chan {
+        sock,
+        buf: vec![0; MAX_MESSAGE],
+        out: Vec::with_capacity(MAX_MESSAGE),
+    }
+}
+
+/// A worker for several inputs (`--shared`): one process, one sandbox, one hardware device
+/// (on an NVIDIA card one context, which is most of what a worker takes of the card's
+/// memory), and a thread for each input.
+///
+/// The channel it starts with is its own: `Hello`, the parent's `Configure` (the hardware
+/// decoder and the filter's mode; no ring), the device and the system-call filter, `Ready`.
+/// After that each `Attach` brings the socket of one input, and a new thread serves it as a
+/// worker of its own would, from `Hello` on. An input's session that ends (its parent closed
+/// the socket, or something of its own went wrong) ends its thread; the process goes on for
+/// the others, and ends when the parent closes the worker's own channel or kills it.
+fn shared_main(sb: tb_sandbox::child::Entered, sock: OwnedFd) -> ExitCode {
+    let mut chan = new_chan(sock);
+    chan.send(&hello());
+    let Some((ToWorker::Configure(cfg), None)) = chan.recv(None) else {
+        return ExitCode::from(EXIT_PROTOCOL as u8);
+    };
+    av::quiet();
+    let hw = open_hw(cfg.hw);
+    let action = match cfg.seccomp {
+        SeccompMode::Kill => Action::Kill,
+        SeccompMode::Errno | SeccompMode::Off => Action::Errno,
+    };
+    let profile = if hw.is_some() {
+        Profile::ComputeGpu
+    } else {
+        Profile::Compute
+    };
+    if let Err(e) = sb.lock_down(profile, action) {
+        eprintln!("tb-avworker: {e}");
+        return ExitCode::from(EXIT_SETUP as u8);
+    }
+    chan.send(&FromWorker::Ready);
+    loop {
+        match chan.recv(None) {
+            Some((ToWorker::Attach, Some(sock))) => {
+                let hw = hw.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("session".into())
+                    .stack_size(8 << 20)
+                    .spawn(move || session(sock, hw));
+                if spawned.is_err() {
+                    // (no thread: the socket is dropped and the parent sees the session end)
+                    eprintln!("tb-avworker: no thread for a session");
+                }
+            }
+            Some((ToWorker::Shutdown, None)) => return ExitCode::SUCCESS,
+            _ => return ExitCode::from(EXIT_PROTOCOL as u8),
+        }
+    }
+}
+
+/// One input's thread in a shared worker.
+fn session(sock: OwnedFd, hw: Option<av::HwDevice>) {
+    SESSION.set(true);
+    let run = std::panic::AssertUnwindSafe(move || {
+        let mut chan = new_chan(sock);
+        chan.send(&hello());
+        let Some((ToWorker::Configure(cfg), Some(ring_fd))) = chan.recv(None) else {
+            exit(EXIT_PROTOCOL)
+        };
+        let (ring, ring_len) = map_ring(&cfg, ring_fd).unwrap_or_else(|c| exit(c));
+        chan.send(&FromWorker::Ready);
+        serve(chan, cfg, ring, ring_len, hw);
+    });
+    if let Err(end) = std::panic::catch_unwind(run)
+        && end.downcast_ref::<SessionEnd>().is_none()
+    {
+        // not a session's own end but a bug: nothing of this process can be trusted
+        std::process::exit(EXIT_PROTOCOL);
+    }
+}
+
+fn main() -> ExitCode {
+    let mut sb = match tb_sandbox::child::enter() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("tb-avworker: {e}");
+            return ExitCode::from(EXIT_SETUP as u8);
+        }
+    };
+    let Some(sock) = sb.take_ipc() else {
+        return ExitCode::from(EXIT_SETUP as u8);
+    };
+    if std::env::args().any(|a| a == "--shared") {
+        return shared_main(sb, sock);
+    }
+    let mut chan = new_chan(sock);
+    chan.send(&hello());
+    let Some((ToWorker::Configure(cfg), Some(ring_fd))) = chan.recv(None) else {
+        return ExitCode::from(EXIT_PROTOCOL as u8);
+    };
+    let (ring, ring_len) = match map_ring(&cfg, ring_fd) {
+        Ok(r) => r,
+        Err(c) => return ExitCode::from(c as u8),
+    };
+
+    // libav: everything that may need files happens now
+    av::quiet();
+    let hw = open_hw(cfg.hw);
 
     let probe = cfg.fault == Fault::Probe;
     if probe {
@@ -2118,43 +2270,6 @@ fn main() -> ExitCode {
         // outside the allow-list: the filter kills the process here
         let _ = tb_sandbox::probe::attempt(tb_sandbox::probe::Op::Socket);
     }
-
-    let mut w = Worker {
-        chan,
-        cfg,
-        ring,
-        ring_len: ring_len as u64,
-        streams: Vec::new(),
-        deferred: VecDeque::new(),
-        frame,
-        sw,
-        region: None,
-        kept: VecDeque::new(),
-        hw,
-        stats: WorkerStats::default(),
-        packets_seen: 0,
-        warned: 0,
-    };
-    loop {
-        let (m, fd) = w.next();
-        if fd.is_some() {
-            // descriptors come only with Configure and the grant of a host pool
-            exit(EXIT_PROTOCOL);
-        }
-        match m {
-            ToWorker::Packet(p) => w.handle_packet(p),
-            ToWorker::Streams(list) => w.handle_streams(list),
-            ToWorker::End => w.handle_end(),
-            ToWorker::Release { pool, slots } => w.release(pool, &slots),
-            ToWorker::Ping { seq } => {
-                let stats = w.stats();
-                w.send(&FromWorker::Pong { seq, stats });
-            }
-            ToWorker::Shutdown => return ExitCode::SUCCESS,
-            ToWorker::PoolGone { pool } => w.pool_gone(pool),
-            ToWorker::Configure(_) | ToWorker::PoolGrant(_) | ToWorker::PoolDenied { .. } => {
-                return ExitCode::from(EXIT_PROTOCOL as u8);
-            }
-        }
-    }
+    serve(chan, cfg, ring, ring_len, hw);
+    ExitCode::SUCCESS
 }

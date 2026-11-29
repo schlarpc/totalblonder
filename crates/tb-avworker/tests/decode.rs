@@ -137,3 +137,64 @@ fn refused_codecs_are_reported() {
         } if stream.0 == 3
     )));
 }
+
+/// Two decoders in one worker ([`tb_decoder_client::PoolConfig::shared`]): each decodes its
+/// own stream whole, as in a worker of its own; one that is shut down leaves the other
+/// decoding; and the worker is one process.
+#[test]
+fn two_decoders_share_a_worker() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let d = dir("shared");
+    let mut c = config();
+    c.shared = 2;
+    let pool = tb_decoder_client::DecoderPool::new(c).unwrap();
+    let mut a = pool.spawn("a").unwrap();
+    let mut b = pool.spawn("b").unwrap();
+    assert!(
+        a.wait_ready(Duration::from_secs(10)),
+        "a's session not ready"
+    );
+    assert!(
+        b.wait_ready(Duration::from_secs(10)),
+        "b's session not ready"
+    );
+    let only_video = |mut evs: Vec<tb_media::InputEvent>| {
+        evs.retain(|e| !matches!(e, tb_media::InputEvent::Packet(p) if p.stream.0 == 1));
+        evs
+    };
+    let evs_a = only_video(av_session(&d, "320x240", 40));
+    let evs_b = only_video(av_session(&d, "160x120", 50));
+    let (mut na, mut nb) = (0, 0);
+    let mut on_a = |f: Decoded| {
+        if let Decoded::Video(v) = f {
+            assert_eq!((v.desc.width, v.desc.height), (320, 240));
+            na += 1;
+        }
+    };
+    let mut on_b = |f: Decoded| {
+        if let Decoded::Video(v) = f {
+            assert_eq!((v.desc.width, v.desc.height), (160, 120));
+            nb += 1;
+        }
+    };
+    send_all(&mut a, evs_a, &mut on_a);
+    drain(&mut a, &mut on_a, Duration::from_secs(30));
+    // one worker for both: the same process
+    let pid = |d: &tb_decoder_client::Decoder| d.worker_pid();
+    send_all(&mut b, evs_b.clone(), &mut on_b);
+    assert!(
+        pid(&a).is_some() && pid(&a) == pid(&b),
+        "{:?} {:?}",
+        pid(&a),
+        pid(&b)
+    );
+    // the first goes; the second decodes on
+    a.shutdown(Duration::from_secs(2));
+    drain(&mut b, &mut on_b, Duration::from_secs(30));
+    assert_eq!((na, nb), (40, 50));
+    let s = b.stats();
+    assert_eq!(s.violations, 0, "{s:?}");
+    b.shutdown(Duration::from_secs(2));
+}

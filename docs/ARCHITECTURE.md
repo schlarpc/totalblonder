@@ -613,6 +613,25 @@ VA-API surfaces reach HIP as described above.
 `tb-decode` (§5.4) stays as the in-process path of the test harnesses (`tb-pipe`). The server
 never used it; its device-resident path is the one above.
 
+**Shared workers [built 2026-11-29].** `[video] inputs_per_worker = N` puts up to N inputs in
+one worker process (`tb_decoder_client::Group`, `tb-avworker --shared`). The process has the
+sandbox, the system-call filter and the hardware device once; each input has a thread in it
+and, as before, its own socket, input ring, pools, heartbeat and supervision, with the same
+protocol on them (the group's own channel carries one new message, `Attach`, with the
+socket of a new input). The reason is the card: every process that decodes on an NVIDIA
+card has a context of its own. Measured on nixark with libav's own tool, eight inputs took
+1,552 MiB of device memory in eight processes and 880 MiB in one, and 24 took 2,461 MiB in
+one. With a worker for each input the card (16 GiB) held 36 of 50 inputs' decoders; with
+eight to a worker it holds all 50 (11.6 GiB with the encoder's arenas and the regions).
+
+What sharing changes is what a failure takes with it. A session that ends by itself ends
+alone (its thread unwinds; `exit` in the worker is the session's on a session's thread). A
+crash in libav, memory running out, or a kill (a session that stalls or floods: a thread
+cannot be killed) ends the process and every session in it. Each decoder then starts its
+session again, the first of them the worker: killed with eight inputs decoding, a shared
+worker was ready again 0.27 s later, no program left its live input, and the hub was late
+for one tick. The workers' stderr is read by the group, not by a decoder.
+
 ## 6. Nix and breakbulk
 
 ### 6.1 Layout [decided]

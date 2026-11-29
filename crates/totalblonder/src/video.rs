@@ -224,6 +224,9 @@ pub struct CardSetup {
     pub decoders: usize,
     /// Bytes of each region.
     pub region_bytes: u64,
+    /// Device memory a decoder worker takes for each input
+    /// ([`crate::surface::worker_device_bytes`]).
+    pub worker_bytes: u64,
     /// Bytes of the conversion path's part of the device arena
     /// ([`crate::devconv::device_bytes`], counted in the arena's size by [`arena_sizes`]).
     pub conv_bytes: u64,
@@ -1048,10 +1051,12 @@ pub fn run<D: SurfaceDevice>(
             Ok(()) => {
                 dc = DevConv::new(&mut eng, c.conv_bytes, c.stage_bytes, c.stats);
                 match dc.as_mut() {
-                    Some(d) if c.keep => {
-                        d.shares_mut()
-                            .export_regions(eng.dev_mut(), c.decoders, c.region_bytes)
-                    }
+                    Some(d) if c.keep => d.shares_mut().export_regions(
+                        eng.dev_mut(),
+                        c.decoders,
+                        c.region_bytes,
+                        c.worker_bytes,
+                    ),
                     Some(_) => CardMode::Off,
                     None => {
                         tracing::error!(

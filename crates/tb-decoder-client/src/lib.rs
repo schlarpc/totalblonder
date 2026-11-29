@@ -179,6 +179,9 @@ pub struct PoolConfig {
     /// [`Decoder::try_send`] then decode on it ([`Decoder::try_send_streams`] chooses per
     /// stream).
     pub hw: HwDecode,
+    /// Inputs a worker serves ([`Group`]). 1 (the default): a worker of its own for each
+    /// decoder. More: decoders share workers, this many to a process.
+    pub shared: u8,
     /// Test modes of the worker.
     #[doc(hidden)]
     pub fault: Fault,
@@ -219,6 +222,7 @@ impl PoolConfig {
             slot_wait_ms: 20,
             threads: 1,
             hw: HwDecode::Off,
+            shared: 1,
             fault: Fault::None,
         }
     }
@@ -269,6 +273,8 @@ pub struct DeviceRegion {
 pub struct DecoderPool {
     cfg: Arc<PoolConfig>,
     gate: Arc<StartGate>,
+    /// The shared workers and how many decoders each was given ([`PoolConfig::shared`]).
+    groups: Arc<std::sync::Mutex<Vec<(Arc<Group>, usize)>>>,
 }
 
 /// How many workers of a pool may be between their start and their `Ready` at once.
@@ -324,6 +330,7 @@ impl DecoderPool {
         Ok(Self {
             cfg: Arc::new(cfg),
             gate: Arc::default(),
+            groups: Default::default(),
         })
     }
 
@@ -345,7 +352,27 @@ impl DecoderPool {
         if region.is_some_and(|r| r.len == 0) {
             return Err(DecoderError::Config("an empty device region".into()));
         }
-        Decoder::new(Arc::clone(&self.cfg), Arc::clone(&self.gate), name, region)
+        let group = (self.cfg.shared > 1).then(|| {
+            let mut groups = self.groups.lock().unwrap_or_else(|e| e.into_inner());
+            // the first group with a place, else a new one
+            let at = groups
+                .iter()
+                .position(|(_, n)| *n < usize::from(self.cfg.shared));
+            let at = at.unwrap_or_else(|| {
+                let name = format!("shared-{}", groups.len());
+                groups.push((Arc::new(Group::new(Arc::clone(&self.cfg), name)), 0));
+                groups.len() - 1
+            });
+            groups[at].1 += 1;
+            Arc::clone(&groups[at].0)
+        });
+        Decoder::new(
+            Arc::clone(&self.cfg),
+            Arc::clone(&self.gate),
+            group,
+            name,
+            region,
+        )
     }
 }
 
@@ -527,7 +554,7 @@ const WORKER_TASKS_GPU: u64 = 64;
 /// One running worker.
 struct Running {
     generation: u64,
-    child: tb_sandbox::Child,
+    child: Proc,
     sock: OwnedFd,
     ring: InputRing,
     ring_map: Mapping,
@@ -557,12 +584,442 @@ struct Running {
     probes: u8,
 }
 
+/// The sandbox of a worker that serves `inputs` inputs.
+fn worker_policy(cfg: &PoolConfig, inputs: u64) -> tb_sandbox::Policy {
+    let mut policy = cfg.sandbox.policy().clone();
+    // The tasks a worker needs: the namespace's init and its own first thread, and
+    // libav's decoder threads when more than one is asked for (up to four decoders with
+    // threads; at one thread per decoder, the default, a software worker starts none,
+    // as traced under its tests). The rest is slack for the C library. A GPU driver
+    // starts threads of its own (seven with Mesa's VA driver; CUDA more).
+    let threads = match cfg.threads {
+        0 => std::thread::available_parallelism().map_or(8, |n| n.get() as u64),
+        n => u64::from(n),
+    };
+    let need = if cfg.hw != HwDecode::Off {
+        WORKER_TASKS_GPU
+    } else {
+        WORKER_TASKS + if threads > 1 { 4 * threads } else { 0 }
+    };
+    policy.rlimits.tasks = policy.rlimits.tasks.map(|t| t.max(need));
+    if cfg.hw != HwDecode::Off {
+        // the decoder's device nodes only: NVIDIA's for NVDEC, the DRM render nodes for
+        // VA-API (AMD, Intel)
+        let nodes: Vec<String> = match cfg.hw {
+            HwDecode::Cuda => [
+                "/dev/nvidiactl",
+                "/dev/nvidia0",
+                "/dev/nvidia-uvm",
+                "/dev/nvidia-uvm-tools",
+            ]
+            .map(String::from)
+            .into(),
+            HwDecode::Vaapi => (128..136).map(|n| format!("/dev/dri/renderD{n}")).collect(),
+            HwDecode::Off => Vec::new(),
+        };
+        for d in nodes {
+            let p = PathBuf::from(d);
+            if p.exists() && !policy.devices.contains(&p) {
+                policy.devices.push(p);
+            }
+        }
+        // the drivers' libraries (CUDA's, Mesa's VA driver); CUDA's initialization also reads
+        // /sys (CPU and NUMA topology) and /proc, Mesa /sys (the device's PCI identity):
+        // GPU mode is wider by necessity
+        for p in ["/run/opengl-driver", "/sys"] {
+            let p = PathBuf::from(p);
+            if p.exists() && !policy.ro_paths.contains(&p) {
+                policy.ro_paths.push(p);
+            }
+        }
+        policy.rlimits.address_space = None;
+        policy.proc = true;
+        // CUDA names its threads through /proc/self/task/<tid>/comm and fails to
+        // initialize (CUDA_ERROR_OPERATING_SYSTEM) if it cannot: the worker's own tasks only
+        let task = PathBuf::from("/proc/self/task");
+        if !policy.landlock_rw.contains(&task) {
+            policy.landlock_rw.push(task);
+        }
+    }
+    // a worker for several inputs: each one's threads, descriptors and memory
+    if inputs > 1 {
+        policy.rlimits.tasks = policy.rlimits.tasks.map(|t| t * inputs);
+        policy.rlimits.nofile += 16 * inputs;
+        policy.rlimits.address_space = policy.rlimits.address_space.map(|a| a * inputs);
+    }
+    policy
+}
+
+fn spawn_error(e: tb_sandbox::SpawnError) -> StartError {
+    match e {
+        tb_sandbox::SpawnError::BadPolicy(_) | tb_sandbox::SpawnError::Unavailable { .. } => {
+            StartError::Fatal(e.to_string())
+        }
+        e => StartError::Spawn(e.to_string()),
+    }
+}
+
+/// A worker process that serves several decoders ([`PoolConfig::shared`]).
+///
+/// Each decoder's worker is otherwise a process of its own, and on an NVIDIA card each
+/// process has a context of its own: about 90 MiB of the card's memory before it has decoded
+/// anything (measured on nixark: eight inputs took 1,552 MiB in eight processes and 880 MiB
+/// in one), and a copy of libav and the driver's libraries in host memory. A group is one
+/// sandboxed process with one device, and a thread in it for each decoder.
+///
+/// What a decoder sees does not change: it has its own socket, input ring, pools, heartbeat
+/// and supervision, and speaks the same protocol on them, to its thread in the worker instead
+/// of to a process. What changes is what a failure takes with it. A session that ends alone
+/// (a protocol error of its own, its decoder dropped) ends alone. But a crash in libav, or a
+/// kill (a session that stalled or flooded: a thread cannot be killed), ends the process, and
+/// with it every session of the group; each decoder then starts its session again, the first
+/// of them the worker.
+pub struct Group {
+    cfg: Arc<PoolConfig>,
+    name: String,
+    inner: std::sync::Mutex<GroupInner>,
+}
+
+impl std::fmt::Debug for Group {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Group").field("name", &self.name).finish()
+    }
+}
+
+#[derive(Default)]
+struct GroupInner {
+    /// Counts the group's workers.
+    generation: u64,
+    worker: Option<GroupWorker>,
+    /// How the last worker ended, for the sessions that were in it.
+    ended: Option<(u64, tb_sandbox::Exit)>,
+}
+
+struct GroupWorker {
+    child: tb_sandbox::Child,
+    /// The worker's own channel: `Attach` goes here.
+    ctl: OwnedFd,
+}
+
+impl Group {
+    fn new(cfg: Arc<PoolConfig>, name: String) -> Self {
+        Self {
+            cfg,
+            name,
+            inner: Default::default(),
+        }
+    }
+
+    /// A session for one decoder in the group's worker: `theirs` is the worker's end of the
+    /// decoder's socket. Starts the worker if none runs, which takes as long as a worker's
+    /// start (the caller is the decoder's own thread, inside the start gate).
+    fn attach(self: &Arc<Self>, theirs: OwnedFd) -> Result<Member, StartError> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // a worker that has ended is not attached to
+        let gen_now = inner.generation;
+        if let Some(w) = inner.worker.as_mut()
+            && let Ok(Some(exit)) = w.child.try_wait()
+        {
+            inner.ended = Some((gen_now, exit));
+            inner.worker = None;
+        }
+        let mut msg = Vec::new();
+        ToWorker::Attach
+            .encode(&mut msg)
+            .map_err(|_| StartError::Sys(Errno::INVAL))?;
+        // (twice at most: a worker that turns out to have ended when it is written to is
+        // replaced once)
+        for fresh in [false, true] {
+            if inner.worker.is_none() {
+                let w = self.start()?;
+                inner.generation += 1;
+                inner.worker = Some(w);
+            }
+            let generation = inner.generation;
+            let Some(w) = inner.worker.as_mut() else {
+                return Err(StartError::Sys(Errno::INVAL));
+            };
+            match tb_sandbox::ipc::send(w.ctl.as_fd(), &msg, Some(theirs.as_fd()), false) {
+                Ok(()) => break,
+                Err(e) if fresh => return Err(StartError::Sys(e)),
+                Err(_) => {
+                    // it has ended, or is ending: what its sessions see is its exit
+                    let _ = w.child.kill();
+                    if let Ok(exit) = w.child.wait() {
+                        inner.ended = Some((generation, exit));
+                    }
+                    inner.worker = None;
+                }
+            }
+        }
+        let generation = inner.generation;
+        let Some(w) = inner.worker.as_mut() else {
+            return Err(StartError::Sys(Errno::INVAL));
+        };
+        let pidfd = rustix::io::fcntl_dupfd_cloexec(w.child.pidfd(), 3).map_err(StartError::Sys)?;
+        Ok(Member {
+            group: Arc::clone(self),
+            generation,
+            pid: w.child.pid(),
+            pidfd,
+            confinement: w.child.confinement().clone(),
+        })
+    }
+
+    /// Starts the group's worker and waits for it to be ready.
+    fn start(&self) -> Result<GroupWorker, StartError> {
+        let cfg = &*self.cfg;
+        let (ctl, theirs) = tb_sandbox::ipc::pair().map_err(StartError::Sys)?;
+        let policy = worker_policy(cfg, u64::from(cfg.shared));
+        let mut cmd = tb_sandbox::Command::new(&cfg.worker);
+        cmd.arg(&self.name).arg("--shared");
+        let mut child = tb_sandbox::spawn(&cmd, theirs, &policy).map_err(spawn_error)?;
+        let deadline = Instant::now() + Duration::from_millis(cfg.watchdog.startup_ms);
+        let mut buf = vec![0u8; MAX_MESSAGE];
+        let mut next = |what: &'static str| -> Result<FromWorker, StartError> {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let ts = rustix::time::Timespec {
+                tv_sec: left.as_secs() as i64,
+                tv_nsec: i64::from(left.subsec_nanos()),
+            };
+            let mut p = [rustix::event::PollFd::new(
+                &ctl,
+                rustix::event::PollFlags::IN,
+            )];
+            match rustix::event::poll(&mut p, Some(&ts)) {
+                Ok(0) => {
+                    return Err(StartError::Spawn(format!(
+                        "no {what} from the shared worker in its start-up time"
+                    )));
+                }
+                Ok(_) | Err(Errno::INTR) => {}
+                Err(e) => return Err(StartError::Sys(e)),
+            }
+            let r = tb_sandbox::ipc::recv(ctl.as_fd(), &mut buf, true)
+                .map_err(StartError::Sys)?
+                .ok_or_else(|| {
+                    StartError::Spawn(format!("the shared worker ended before its {what}"))
+                })?;
+            FromWorker::decode(buf.get(..r.len).unwrap_or(&[])).map_err(|_| {
+                StartError::Spawn(format!("the shared worker's {what} does not decode"))
+            })
+        };
+        if !matches!(next("Hello")?, FromWorker::Hello { .. }) {
+            return Err(StartError::Spawn(
+                "the shared worker did not say Hello".into(),
+            ));
+        }
+        let mut msg = Vec::new();
+        ToWorker::Configure(Configure {
+            input_ring_len: 0,
+            threads: cfg.threads,
+            hw: cfg.hw,
+            seccomp: cfg.sandbox.seccomp(),
+            video_slots: 0,
+            audio_slots: 0,
+            device_slots: 0,
+            slot_wait_ms: 0,
+            max_frame_bytes: cfg.limits.max_frame_bytes,
+            fault: Fault::None,
+        })
+        .encode(&mut msg)
+        .map_err(|_| StartError::Sys(Errno::INVAL))?;
+        tb_sandbox::ipc::send(ctl.as_fd(), &msg, None, false).map_err(StartError::Sys)?;
+        if !matches!(next("Ready")?, FromWorker::Ready) {
+            return Err(StartError::Spawn(
+                "the shared worker did not say Ready".into(),
+            ));
+        }
+        child.finish_reports(Duration::from_millis(200));
+        let conf = child.confinement().clone();
+        let missing = conf.missing(cfg.sandbox.policy().required());
+        if !missing.is_empty() {
+            let _ = child.kill();
+            return Err(StartError::Fatal(format!(
+                "required confinement missing: {missing:?} (have: {conf})"
+            )));
+        }
+        // What the worker writes to stderr is read here, on a thread of its own (no one
+        // decoder owns the worker): a line each, at most twenty a second.
+        if let Some(fd) = child
+            .stderr()
+            .and_then(|fd| rustix::io::fcntl_dupfd_cloexec(fd, 3).ok())
+        {
+            let name = self.name.clone();
+            let _ = std::thread::Builder::new()
+                .name("worker-stderr".into())
+                .spawn(move || group_stderr(&name, fd));
+        }
+        tracing::info!(worker = %self.name, inputs = cfg.shared, confinement = %conf, "shared worker ready");
+        Ok(GroupWorker { child, ctl })
+    }
+}
+
+/// Reads a shared worker's stderr to its end and logs it, a bounded number of lines a second.
+fn group_stderr(name: &str, fd: OwnedFd) {
+    let mut buf = [0u8; 4096];
+    let mut line = Vec::new();
+    let (mut window, mut lines, mut suppressed) = (Instant::now(), 0u32, 0u64);
+    loop {
+        let n = match rustix::io::read(&fd, &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        for &b in &buf[..n] {
+            if b != b'\n' && line.len() < 512 {
+                line.push(b);
+                continue;
+            }
+            if window.elapsed() >= Duration::from_secs(1) {
+                (window, lines) = (Instant::now(), 0);
+            }
+            if lines < 20 {
+                lines += 1;
+                tracing::warn!(
+                    worker = name,
+                    suppressed,
+                    "worker stderr: {}",
+                    String::from_utf8_lossy(&line)
+                );
+                suppressed = 0;
+            } else {
+                suppressed += 1;
+            }
+            line.clear();
+        }
+    }
+}
+
+/// A decoder's place in a shared worker.
+struct Member {
+    group: Arc<Group>,
+    /// The group's worker this session is in.
+    generation: u64,
+    /// The worker's process id (as this process sees it).
+    pid: i32,
+    /// The worker's pidfd, this session's own copy (for its poll set).
+    pidfd: OwnedFd,
+    confinement: Confinement,
+}
+
+impl Member {
+    /// How the session's worker ended, if it has. `alone`: the session's socket has closed,
+    /// which without the worker's end is the end of the session only.
+    fn try_wait(&mut self, alone: bool) -> Result<Option<tb_sandbox::Exit>, Errno> {
+        let mut inner = self.group.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.generation == self.generation
+            && let Some(w) = inner.worker.as_mut()
+        {
+            // A worker that dies closes its sockets a moment before it can be waited for: a
+            // session whose socket has closed gives it that moment, so that the worker's end
+            // is not taken for the session's own.
+            let tries = if alone { 25 } else { 1 };
+            for k in 0..tries {
+                if let Some(exit) = w.child.try_wait()? {
+                    inner.ended = Some((self.generation, exit));
+                    inner.worker = None;
+                    return Ok(Some(exit));
+                }
+                if k + 1 < tries {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            return Ok(alone.then_some(SESSION_ENDED));
+        }
+        // the worker has gone (another session saw it end, or a new one runs already)
+        Ok(Some(match inner.ended {
+            Some((g, exit)) if g == self.generation => exit,
+            _ => SESSION_ENDED,
+        }))
+    }
+
+    /// Kills the worker, if it is still this session's: every session in it ends.
+    fn kill(&self) {
+        let inner = self.group.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.generation == self.generation
+            && let Some(w) = inner.worker.as_ref()
+        {
+            tracing::warn!(worker = %self.group.name, "killing the shared worker: its other sessions end with it");
+            let _ = w.child.kill();
+        }
+    }
+}
+
+/// What a session that ended without its worker counts as: the exit of a worker that the
+/// parent did not ask to stop.
+const SESSION_ENDED: tb_sandbox::Exit = tb_sandbox::Exit {
+    status: tb_sandbox::ExitStatus::Exited(tb_decoder_proto::supervise::EXIT_PROTOCOL),
+    setup_failed: None,
+};
+
+/// A decoder's worker: a process of its own, or a session in a shared one.
+enum Proc {
+    Own(tb_sandbox::Child),
+    Shared(Member),
+}
+
+impl Proc {
+    fn confinement(&self) -> &Confinement {
+        match self {
+            Self::Own(c) => c.confinement(),
+            Self::Shared(m) => &m.confinement,
+        }
+    }
+
+    fn finish_reports(&mut self, timeout: Duration) {
+        if let Self::Own(c) = self {
+            c.finish_reports(timeout);
+        }
+    }
+
+    fn try_wait(&mut self, sock_closed: bool) -> Result<Option<tb_sandbox::Exit>, Errno> {
+        match self {
+            Self::Own(c) => c.try_wait(),
+            Self::Shared(m) => m.try_wait(sock_closed),
+        }
+    }
+
+    fn kill(&self) {
+        match self {
+            Self::Own(c) => {
+                let _ = c.kill();
+            }
+            Self::Shared(m) => m.kill(),
+        }
+    }
+
+    fn pid(&self) -> i32 {
+        match self {
+            Self::Own(c) => c.pid(),
+            Self::Shared(m) => m.pid,
+        }
+    }
+
+    fn pidfd(&self) -> BorrowedFd<'_> {
+        match self {
+            Self::Own(c) => c.pidfd(),
+            Self::Shared(m) => m.pidfd.as_fd(),
+        }
+    }
+
+    /// The worker's stderr, for a worker of the decoder's own (a shared worker's is read by
+    /// its group).
+    fn stderr(&self) -> Option<BorrowedFd<'_>> {
+        match self {
+            Self::Own(c) => c.stderr(),
+            Self::Shared(_) => None,
+        }
+    }
+}
+
 /// A decoder: a supervised sandboxed worker and the state to feed it.
 pub struct Decoder {
     cfg: Arc<PoolConfig>,
     /// The pool's start gate, and whether this decoder's worker is inside it.
     gate: Arc<StartGate>,
     in_gate: bool,
+    /// The shared worker this decoder's sessions run in, if workers are shared.
+    group: Option<Arc<Group>>,
     name: String,
     epoch: Instant,
     sup: Supervisor,
@@ -607,6 +1064,7 @@ impl Decoder {
     fn new(
         cfg: Arc<PoolConfig>,
         gate: Arc<StartGate>,
+        group: Option<Arc<Group>>,
         name: &str,
         region: Option<DeviceRegion>,
     ) -> Result<Self, DecoderError> {
@@ -648,6 +1106,7 @@ impl Decoder {
             region: region.map(|r| Region::new(r.handle, r.len)),
             gate,
             in_gate: false,
+            group,
             video_spec: None,
             audio_spec: None,
             out: VecDeque::new(),
@@ -912,6 +1371,12 @@ impl Decoder {
         self.run.as_ref().map(|r| r.child.confinement())
     }
 
+    /// The process id of the current worker (as this process sees it). Decoders that share a
+    /// worker ([`PoolConfig::shared`]) have the same.
+    pub fn worker_pid(&self) -> Option<i32> {
+        self.run.as_ref().map(|r| r.child.pid())
+    }
+
     /// Whether a worker is ready.
     pub fn is_ready(&self) -> bool {
         self.run.as_ref().is_some_and(|r| r.ready)
@@ -954,15 +1419,19 @@ impl Decoder {
             run.pending.push_back((self.msg.clone(), None));
             flush(&mut run);
         }
+        let Proc::Own(child) = &mut run.child else {
+            // a session of a shared worker: told to end; the worker goes on for the others
+            return;
+        };
         let end = Instant::now() + timeout;
         while Instant::now() < end {
-            if let Ok(Some(_)) = run.child.try_wait() {
+            if let Ok(Some(_)) = child.try_wait() {
                 return;
             }
             std::thread::sleep(Duration::from_millis(2));
         }
-        let _ = run.child.kill();
-        let _ = run.child.wait();
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1116,69 +1585,16 @@ impl Decoder {
             usize::try_from(cfg.input_ring_bytes).map_err(|_| StartError::Sys(Errno::INVAL))?;
         let ring_map = Mapping::map(&ring_fd, len, true).map_err(StartError::Sys)?;
         tb_sandbox::shm::seal(ring_fd.as_fd(), true).map_err(StartError::Sys)?;
-        let mut policy = cfg.sandbox.policy().clone();
-        // The tasks a worker needs: the namespace's init and its own first thread, and
-        // libav's decoder threads when more than one is asked for (up to four decoders with
-        // threads; at one thread per decoder, the default, a software worker starts none,
-        // as traced under its tests). The rest is slack for the C library. A GPU driver
-        // starts threads of its own (seven with Mesa's VA driver; CUDA more).
-        let threads = match cfg.threads {
-            0 => std::thread::available_parallelism().map_or(8, |n| n.get() as u64),
-            n => u64::from(n),
+        let policy = worker_policy(cfg, 1);
+        let child = match &self.group {
+            // a session in the group's worker (which this may start)
+            Some(g) => Proc::Shared(g.attach(theirs)?),
+            None => {
+                let mut cmd = tb_sandbox::Command::new(&cfg.worker);
+                cmd.arg(&self.name);
+                Proc::Own(tb_sandbox::spawn(&cmd, theirs, &policy).map_err(spawn_error)?)
+            }
         };
-        let need = if cfg.hw != HwDecode::Off {
-            WORKER_TASKS_GPU
-        } else {
-            WORKER_TASKS + if threads > 1 { 4 * threads } else { 0 }
-        };
-        policy.rlimits.tasks = policy.rlimits.tasks.map(|t| t.max(need));
-        if cfg.hw != HwDecode::Off {
-            // the decoder's device nodes only: NVIDIA's for NVDEC, the DRM render nodes for
-            // VA-API (AMD, Intel)
-            let nodes: Vec<String> = match cfg.hw {
-                HwDecode::Cuda => [
-                    "/dev/nvidiactl",
-                    "/dev/nvidia0",
-                    "/dev/nvidia-uvm",
-                    "/dev/nvidia-uvm-tools",
-                ]
-                .map(String::from)
-                .into(),
-                HwDecode::Vaapi => (128..136).map(|n| format!("/dev/dri/renderD{n}")).collect(),
-                HwDecode::Off => Vec::new(),
-            };
-            for d in nodes {
-                let p = PathBuf::from(d);
-                if p.exists() && !policy.devices.contains(&p) {
-                    policy.devices.push(p);
-                }
-            }
-            // the drivers' libraries (CUDA's, Mesa's VA driver); CUDA's initialization also reads
-            // /sys (CPU and NUMA topology) and /proc, Mesa /sys (the device's PCI identity):
-            // GPU mode is wider by necessity
-            for p in ["/run/opengl-driver", "/sys"] {
-                let p = PathBuf::from(p);
-                if p.exists() && !policy.ro_paths.contains(&p) {
-                    policy.ro_paths.push(p);
-                }
-            }
-            policy.rlimits.address_space = None;
-            policy.proc = true;
-            // CUDA names its threads through /proc/self/task/<tid>/comm and fails to
-            // initialize (CUDA_ERROR_OPERATING_SYSTEM) if it cannot: the worker's own tasks only
-            let task = PathBuf::from("/proc/self/task");
-            if !policy.landlock_rw.contains(&task) {
-                policy.landlock_rw.push(task);
-            }
-        }
-        let mut cmd = tb_sandbox::Command::new(&cfg.worker);
-        cmd.arg(&self.name);
-        let child = tb_sandbox::spawn(&cmd, theirs, &policy).map_err(|e| match e {
-            tb_sandbox::SpawnError::BadPolicy(_) | tb_sandbox::SpawnError::Unavailable { .. } => {
-                StartError::Fatal(e.to_string())
-            }
-            e => StartError::Spawn(e.to_string()),
-        })?;
         tb_sandbox::ipc::set_nonblocking(&ours).map_err(StartError::Sys)?;
         self.generation += 1;
         let mut run = Running {
@@ -1632,7 +2048,7 @@ impl Decoder {
 
     fn check_exit(&mut self, now: Millis) {
         let Some(run) = self.run.as_mut() else { return };
-        let exit = match run.child.try_wait() {
+        let exit = match run.child.try_wait(run.sock_closed) {
             Ok(Some(e)) => e,
             Ok(None) => return,
             Err(e) => {
@@ -1788,7 +2204,7 @@ fn forget_pool(run: &mut Running, region: Option<&mut Region>, pool: u32) {
 fn kill(run: &mut Running, reason: KillReason) {
     if run.killed.is_none() {
         run.killed = Some(reason);
-        let _ = run.child.kill();
+        run.child.kill();
     }
 }
 

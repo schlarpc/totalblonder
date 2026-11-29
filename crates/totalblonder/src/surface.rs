@@ -385,11 +385,12 @@ impl Shares {
         dev: &mut D,
         count: usize,
         len: u64,
+        worker: u64,
     ) -> CardMode {
         // What the card's free memory holds: every decoder on it also has a worker with a
         // context and a decoder of its own there.
         let (on_card, len) = match dev.free_bytes() {
-            Some(free) => card_plan(free, count, len),
+            Some(free) => card_plan(free, count, len, worker),
             None => (count, len),
         };
         if on_card < count {
@@ -522,6 +523,17 @@ pub enum CardMode {
 /// MPEG-2 the least, 10-bit HEVC of 1080 lines the most), rounded up.
 pub const WORKER_DEVICE_BYTES: u64 = 240 << 20;
 
+/// What device memory a decoder worker takes for each of its inputs, when `inputs` share a
+/// worker. A worker of its own: [`WORKER_DEVICE_BYTES`]. Shared, the context (about 100 MiB)
+/// is one for the group and each input adds its decoder: measured on nixark with libav's own
+/// tool, 8 inputs in one process took 880 MiB and 24 took 2,461 MiB (103 MiB each).
+pub fn worker_device_bytes(inputs: u8) -> u64 {
+    match inputs {
+        0 | 1 => WORKER_DEVICE_BYTES,
+        n => (130 << 20) + (110 << 20) / u64::from(n),
+    }
+}
+
 /// The least a decoder's region is worth having: the pictures an input of 1080 lines at
 /// 29.97 Hz, or of 720 lines at 59.94 Hz, has waiting between its decoder and the hub (the
 /// 400 ms the mapper's second leaves after `live::HOLD`, and those on their way), with room
@@ -539,14 +551,14 @@ pub const DEVICE_RESERVE_BYTES: u64 = 768 << 20;
 /// decoded in software: a worker whose context or decoder the card refuses would decode in
 /// software all the same, after failing, and a region the card refuses sends every picture
 /// through host memory.
-pub fn card_plan(free: u64, inputs: usize, want: u64) -> (usize, u64) {
+pub fn card_plan(free: u64, inputs: usize, want: u64, worker: u64) -> (usize, u64) {
     let budget = free.saturating_sub(DEVICE_RESERVE_BYTES);
     let min = MIN_REGION_BYTES.min(want);
-    let n = (budget / (WORKER_DEVICE_BYTES + min)).min(inputs as u64);
+    let n = (budget / (worker + min)).min(inputs as u64);
     if n == 0 {
         return (0, 0);
     }
-    let len = (budget / n).saturating_sub(WORKER_DEVICE_BYTES).min(want);
+    let len = (budget / n).saturating_sub(worker).min(want);
     (n as usize, len & !((1 << 20) - 1))
 }
 
@@ -736,15 +748,21 @@ pub(crate) mod tests {
     #[test]
     fn the_card_plan_fits_the_free_memory() {
         let mib = |n: u64| n << 20;
+        const W: u64 = WORKER_DEVICE_BYTES;
         // room for all, with the region asked for
-        assert_eq!(card_plan(mib(16_000), 6, mib(256)), (6, mib(256)));
+        assert_eq!(card_plan(mib(16_000), 6, mib(256), W), (6, mib(256)));
         // room for all with smaller regions: 50 inputs in 13.6 GiB
-        let (n, len) = card_plan(mib(13_900), 50, mib(256));
+        let (n, len) = card_plan(mib(13_900), 50, mib(256), W);
         assert_eq!(n, 43);
         assert!((MIN_REGION_BYTES..mib(256)).contains(&len), "{len}");
         assert!(n as u64 * (WORKER_DEVICE_BYTES + len) + DEVICE_RESERVE_BYTES <= mib(13_900));
         // not for all: the rest in software
-        assert_eq!(card_plan(mib(3_000), 50, mib(256)).0, 7);
-        assert_eq!(card_plan(mib(500), 50, mib(256)), (0, 0));
+        assert_eq!(card_plan(mib(3_000), 50, mib(256), W).0, 7);
+        assert_eq!(card_plan(mib(500), 50, mib(256), W), (0, 0));
+        // shared workers: all fifty fit
+        assert_eq!(
+            card_plan(mib(13_900), 50, mib(256), worker_device_bytes(8)).0,
+            50
+        );
     }
 }

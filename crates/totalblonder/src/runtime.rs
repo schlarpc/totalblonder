@@ -233,6 +233,7 @@ fn start_live(
     let admission = crate::decode::Admission::new(plant.decode, gauges);
     let mut pcfg = tb_decoder_client::PoolConfig::new(worker_path()?);
     pcfg.hw = admission.hw();
+    pcfg.shared = plant.inputs_per_worker;
     if plant.card.is_some() {
         pcfg.device_slots = CARD_SLOTS;
     }
@@ -941,6 +942,7 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
                     regions: link.regions,
                     decoders: link.decoders,
                     region_bytes: plant.card.map_or(0, |c| c.region_bytes),
+                    worker_bytes: crate::surface::worker_device_bytes(plant.inputs_per_worker),
                     conv_bytes: crate::devconv::device_bytes(link.programs),
                     stage_bytes: crate::devconv::stage_bytes(link.programs),
                     keep: plant.card.is_some(),

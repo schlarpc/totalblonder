@@ -403,6 +403,10 @@ pub enum ToWorker {
         /// The pool.
         pool: u32,
     },
+    /// To a worker that serves several inputs, on its own channel: one more input. A socket
+    /// is attached; on it the worker serves the input as a worker of its own would, from
+    /// `Hello` on (`Configure` there brings that input's ring and parameters).
+    Attach,
 }
 
 /// Why the worker does not decode a stream.
@@ -1282,6 +1286,7 @@ mod kind {
     pub const PING: u16 = 8;
     pub const SHUTDOWN: u16 = 9;
     pub const POOL_GONE: u16 = 10;
+    pub const ATTACH: u16 = 11;
 
     pub const HELLO: u16 = 64;
     pub const READY: u16 = 65;
@@ -1384,6 +1389,7 @@ impl ToWorker {
                 w.u32(*pool);
                 Ok(())
             }),
+            Self::Attach => frame(out, kind::ATTACH, |_| Ok(())),
         }
     }
 
@@ -1483,6 +1489,7 @@ impl ToWorker {
             kind::PING => Self::Ping { seq: r.u64()? },
             kind::SHUTDOWN => Self::Shutdown,
             kind::POOL_GONE => Self::PoolGone { pool: r.u32()? },
+            kind::ATTACH => Self::Attach,
             k => return Err(WireError::Kind(k)),
         };
         r.finish()?;
@@ -1869,6 +1876,7 @@ mod tests {
             ToWorker::Ping { seq: 42 },
             ToWorker::Shutdown,
             ToWorker::PoolGone { pool: 9 },
+            ToWorker::Attach,
         ]
     }
 

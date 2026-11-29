@@ -201,6 +201,7 @@ struct VideoFile {
     decoder_share: f64,
     decode_pictures: String,
     decode_pool_mb: u64,
+    inputs_per_worker: u8,
 }
 
 impl Default for VideoFile {
@@ -213,6 +214,7 @@ impl Default for VideoFile {
             decoder_share: tb_timeline::admission::SHARE_ALONE,
             decode_pictures: "device".into(),
             decode_pool_mb: 256,
+            inputs_per_worker: 1,
         }
     }
 }
@@ -929,6 +931,8 @@ pub struct Plant {
     pub decode: DecodePlan,
     /// Pictures decoded on the card stay there (`None`: all come through host memory).
     pub card: Option<CardPlan>,
+    /// Inputs a decoder worker serves (`[video] inputs_per_worker`; 1: a worker for each).
+    pub inputs_per_worker: u8,
     /// Control API address.
     pub control: Option<std::net::SocketAddr>,
     /// The table version file.
@@ -1730,6 +1734,12 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
         transform_blocks,
         decode,
         card,
+        inputs_per_worker: {
+            if !(1..=32).contains(&f.video.inputs_per_worker) {
+                return Err(rule("video inputs_per_worker must be 1 to 32"));
+            }
+            f.video.inputs_per_worker
+        },
         control: f.control.bind,
         versions: f.persistence.versions.clone(),
         schedule: f.psip.schedule.clone(),
