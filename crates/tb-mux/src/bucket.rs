@@ -65,14 +65,22 @@ impl Leaky {
     }
 }
 
-/// A token bucket: credit accrues at `rate` bit/s up to `depth` packets; a packet costs one
-/// packet of credit.
+/// A token bucket: credit accrues at `rate` bit/s; a packet costs one packet of credit.
+///
+/// While the stream is idle the credit stops at `depth` packets, so a stream that starts
+/// sending cannot run ahead of its rate by more than that. While the stream is *owed*
+/// ([`Tokens::set_owed`]: it has data that may go and waits only for a slot) the credit has no
+/// limit: slots that went to other streams are made up later, and over any time the stream is
+/// owed it gets its whole rate. Without that a stream loses rate every time others hold the
+/// slots for longer than `depth` packets of its own rate, falls behind the delivery its
+/// encoder counted on, and its access units come late.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tokens {
     rate: u128,
     cap: u128,
     credit: u128,
     at: u64,
+    owed: bool,
 }
 
 /// Bit-ticks of one 188-byte packet.
@@ -87,12 +95,30 @@ impl Tokens {
             cap,
             credit: cap,
             at,
+            owed: false,
+        }
+    }
+
+    /// Says from `now` on whether the stream has data that may go. The time up to `now` is
+    /// counted as it was said before.
+    pub fn set_owed(&mut self, now: u64, owed: bool) {
+        if owed != self.owed {
+            self.advance(now);
+            self.owed = owed;
+            if !owed {
+                self.credit = self.credit.min(self.cap);
+            }
         }
     }
 
     fn advance(&mut self, now: u64) {
         if now > self.at {
-            self.credit = (self.credit + u128::from(now - self.at) * self.rate).min(self.cap);
+            let credit = self.credit + u128::from(now - self.at) * self.rate;
+            self.credit = if self.owed {
+                credit
+            } else {
+                credit.min(self.cap)
+            };
             self.at = now;
         }
     }
@@ -121,6 +147,13 @@ impl Tokens {
         self.rate = u128::from(rate_bps);
     }
 
+    /// Ticks from `now` until `packets` more packets can have gone: the credit held counts.
+    pub fn time_for(&mut self, now: u64, packets: u64) -> u64 {
+        self.advance(now);
+        let need = (PACKET * u128::from(packets)).saturating_sub(self.credit);
+        need.div_ceil(self.rate.max(1)).min(u128::from(u64::MAX)) as u64
+    }
+
     /// Credit at `now`, in bit-ticks (for choosing who goes first).
     pub fn credit(&mut self, now: u64) -> u128 {
         self.advance(now);
@@ -136,6 +169,35 @@ impl Tokens {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_owed_stream_keeps_its_rate() {
+        // 1 Mbit/s, two packets deep; nothing may go for 100 ms
+        let mut idle = Tokens::new(1_000_000, 2, 0);
+        let mut owed = idle;
+        owed.set_owed(0, true);
+        let later = 2_700_000;
+        let count = |t: &mut Tokens| {
+            let mut n = 0;
+            while t.ready(later) {
+                t.spend(later);
+                n += 1;
+            }
+            n
+        };
+        // idle: the two packets of the bucket; owed: those and 100 ms of rate (66 packets)
+        assert_eq!(count(&mut idle), 2);
+        assert_eq!(count(&mut owed), 68);
+        // no longer owed: back to the bucket's depth
+        let mut t = Tokens::new(1_000_000, 2, 0);
+        t.set_owed(0, true);
+        t.set_owed(later, false);
+        assert_eq!(count(&mut t), 2);
+        // the time for packets counts the credit held
+        let mut t = Tokens::new(1_000_000, 2, 0);
+        assert_eq!(t.time_for(0, 2), 0);
+        assert_eq!(t.time_for(0, 3), 188 * 8 * 27);
+    }
 
     #[test]
     fn transport_buffer_spacing() {

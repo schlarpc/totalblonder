@@ -387,3 +387,123 @@ fn a_stream_in_another_format_starts_under_its_own_parameters() {
         );
     }
 }
+
+/// Programs at different rates that together fill the video pool, as a statmux leaves them.
+fn uneven(depth: u64, rates: &[u64], seconds: u64) -> tb_mux::Mux {
+    use tb_mux::*;
+    use tb_ts::Pid;
+    let n = rates.len() as u16;
+    let programs = rates
+        .iter()
+        .enumerate()
+        .map(|(i, &es)| {
+            let base = 0x30 + 0x10 * i as u16;
+            ProgramConfig {
+                number: i as u16 + 1,
+                video: VideoConfig {
+                    pid: Pid::new(base + 1).unwrap(),
+                    rx_bps: 96_000_000,
+                    rate_bps: ts_rate_for(es, 30_000, 1001, 30),
+                    buffer_delay: D,
+                    es_priority_on_key: false,
+                },
+                audio: vec![AudioConfig::ac3(Pid::new(base + 4).unwrap())],
+                pcr_interval: 30 * MS,
+            }
+        })
+        .collect();
+    let mut m = Mux::new(MuxConfig {
+        rate: TsRate::DEFAULT,
+        stc0: Stc(1_000_000_000),
+        programs,
+        periods: Periods::default(),
+        stt: Some(SttConfig {
+            leap: tb_psip::gps::LeapSeconds(18),
+            dst: tb_psip::gps::DstRule::Us,
+        }),
+        queue_limit: 64,
+        token_depth: depth,
+    })
+    .unwrap();
+    m.set_tables(&tables(n));
+    m.set_wall_clock(WallClock {
+        stc: 1_000_000_000,
+        unix_nanos: i128::from(UNIX0) * 1_000_000_000,
+    });
+    let t0 = m.clock().stc(0).0 + 600 * MS;
+    // Encoders that use their buffers: a key frame of 0.4 s of rate (it must go in D = 0.5 s),
+    // the 14 pictures after it share 0.09 s of rate.
+    struct Tight {
+        t0: u64,
+        coded: u64,
+        es_bps: u64,
+    }
+    impl Tight {
+        fn next_au(&mut self) -> VideoAu {
+            let j = self.coded;
+            self.coded += 1;
+            let key = j.is_multiple_of(15);
+            let bits = if key {
+                self.es_bps * 40 / 100
+            } else {
+                self.es_bps * 9 / 100 / 14
+            };
+            let t = self.t0 + j * FRAME;
+            VideoAu {
+                data: vec![(j & 0xFF) as u8; (bits / 8) as usize],
+                pts: Stc(t),
+                dts: Stc(t),
+                keyframe: key,
+                reconfig: None,
+            }
+        }
+    }
+    let mut vids: Vec<Tight> = rates
+        .iter()
+        .enumerate()
+        .map(|(i, &es)| Tight {
+            t0: t0 + i as u64 * 3 * FRAME,
+            coded: 0,
+            es_bps: es,
+        })
+        .collect();
+    let mut pending: Vec<Option<VideoAu>> = vec![None; rates.len()];
+    let mut audio_next: Vec<u64> = vec![t0; rates.len()];
+    for _ in 0..seconds * 38_800_000 / 1504 {
+        let now = m.clock().stc(m.slot()).0;
+        for (i, v) in vids.iter_mut().enumerate() {
+            loop {
+                let au = pending[i].take().unwrap_or_else(|| v.next_au());
+                if au.dts.0 > now + D + 2 * FRAME {
+                    pending[i] = Some(au);
+                    break;
+                }
+                m.push_video(i, au).unwrap();
+            }
+            while audio_next[i] < now + 100 * MS {
+                m.push_audio(
+                    i,
+                    0,
+                    AudioAu {
+                        data: vec![0x0B; 1536],
+                        pts: Stc(audio_next[i]),
+                    },
+                )
+                .unwrap();
+                audio_next[i] += AC3;
+            }
+        }
+        m.next_slot();
+    }
+    m
+}
+
+#[test]
+fn uneven_programs_filling_the_pool_lose_nothing() {
+    let rates = [10_500_000, 6_500_000, 3_000_000, 9_500_000, 5_000_000];
+    let m = uneven(4, &rates, 30);
+    for i in 0..rates.len() {
+        let s = m.program_stats(i).unwrap();
+        assert_eq!((s.video_dropped, s.audio_dropped), (0, 0), "{i}: {s:?}");
+    }
+}

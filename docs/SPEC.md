@@ -461,7 +461,12 @@ the ones below it.
    buffer is only 2,592 bytes (standards-digest §1.6), so audio cannot be sent far ahead: the
    usable lead is about 50 ms [K] (software-survey §5.3 item 6).
 4. **Video.** Each program's video queue drains at its delivery rate `r_p` through a token
-   bucket with a depth of two packets. Among programs with a token and data, the one whose
+   bucket with a depth of a few packets. The depth limits only a program that was idle. A
+   program with an AU that may go, waiting for a slot, keeps all the credit it earns: slots
+   that went to other streams are made up, so it gets its whole `r_p` while it has data
+   **[built]**. (With a plain bucket, programs at uneven rates on a full carrier lost credit
+   whenever others held the slots, fell behind, and their AUs were dropped as late: seen on
+   nixark on 2026-11-29 with five programs.) Among programs with a token and data, the one whose
    head AU has the earliest decode time goes first. A program's video packets are also spaced
    by its transport-buffer model (§6.4).
 5. **Null.**

@@ -244,6 +244,23 @@ impl CarrierGauges {
         for (i, g) in self.programs.iter().enumerate() {
             if let Some(p) = c.mux.program_stats(i) {
                 g[0].set(p.video_aus);
+                if p.video_dropped > g[1].get()
+                    && let Some(l) = p.last_late
+                {
+                    // (a late picture costs the viewer up to a GOP: never silent)
+                    tracing::warn!(
+                        carrier = c.id,
+                        program = i + 1,
+                        dropped = p.video_dropped - g[1].get(),
+                        bytes = l.bytes,
+                        keyframe = l.keyframe,
+                        dts_in_ms = l.dts_in as f64 / 27_000.0,
+                        needs_ms = l.needs as f64 / 27_000.0,
+                        rate_bps = l.rate_bps,
+                        queued = l.queued,
+                        "video access units dropped as late"
+                    );
+                }
                 g[1].set(p.video_dropped);
                 g[2].set(p.audio_aus);
                 g[3].set(p.audio_dropped);

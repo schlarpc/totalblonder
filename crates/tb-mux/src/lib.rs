@@ -19,6 +19,6 @@ mod mux;
 pub use carousel::{Periods, SttConfig, TABLE_BUDGET_BPS, WallClock};
 pub use clock::{QAM256_PAYLOAD, SlotClock, TsRate};
 pub use mux::{
-    AudioAu, AudioConfig, ConfigError, Mux, MuxConfig, MuxStats, ProgramConfig, ProgramStats,
-    PushError, VideoAu, VideoConfig, VideoReconfig, ts_rate_for,
+    AudioAu, AudioConfig, ConfigError, LateAu, Mux, MuxConfig, MuxStats, ProgramConfig,
+    ProgramStats, PushError, VideoAu, VideoConfig, VideoReconfig, ts_rate_for,
 };

@@ -12,7 +12,8 @@
 //!    first;
 //! 4. **video**: an access unit may start at `DTS − D` (never earlier: that is the encoder's
 //!    buffer contract, `tb_m2v_rate::vbv`), delivered through a
-//!    token bucket at the program's delivery rate and admitted by its transport buffer;
+//!    token bucket at the program's delivery rate (which keeps its credit while the program
+//!    waits for a slot: [`crate::bucket::Tokens`]) and admitted by its transport buffer;
 //!    earliest DTS first;
 //! 5. **null**.
 //!
@@ -214,6 +215,26 @@ pub struct ProgramStats {
     pub min_dts_margin: Option<u64>,
     /// Video streams started in another format ([`VideoAu::reconfig`]).
     pub reconfigs: u64,
+    /// The last access unit found late (the first of a run of dropped ones).
+    pub last_late: Option<LateAu>,
+}
+
+/// An access unit that could no longer be delivered by its decoding time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LateAu {
+    /// Its size, bytes.
+    pub bytes: usize,
+    /// A key frame.
+    pub keyframe: bool,
+    /// Its decoding time less the time it reached the head of the queue, ticks (negative:
+    /// already past).
+    pub dts_in: i64,
+    /// The time its delivery needs at the program's rate, ticks.
+    pub needs: u64,
+    /// The program's delivery rate then, bit/s.
+    pub rate_bps: u64,
+    /// Access units queued behind it.
+    pub queued: usize,
 }
 
 /// Counters of the carrier.
@@ -647,7 +668,17 @@ impl Mux {
                         }
                         v.dropping = false;
                         let pk = (h.data.len() as u64 + 19).div_ceil(176) + 1;
-                        if now + SlotClock::ticks_for(pk, v.cfg.rate_bps) > h.dts.0 {
+                        // (the credit of an owed stream counts: it is delivered first)
+                        let needs = v.tokens.time_for(now, pk);
+                        if now + needs > h.dts.0 {
+                            p.stats.last_late = Some(LateAu {
+                                bytes: h.data.len(),
+                                keyframe: h.keyframe,
+                                dts_in: h.dts.0 as i64 - now as i64,
+                                needs,
+                                rate_bps: v.cfg.rate_bps,
+                                queued: v.queue.len() - 1,
+                            });
                             v.queue.pop_front();
                             v.dropping = true;
                             p.stats.video_dropped += 1;
@@ -655,10 +686,16 @@ impl Mux {
                         }
                         break;
                     }
-                    let Some(h) = v.queue.front() else { continue };
+                    let Some(h) = v.queue.front() else {
+                        v.tokens.set_owed(now, false);
+                        continue;
+                    };
                     if now + v.cfg.buffer_delay < h.dts.0 {
+                        v.tokens.set_owed(now, false);
                         continue;
                     }
+                    // From here it waits only for a slot: its rate is owed.
+                    v.tokens.set_owed(now, true);
                     h.dts
                 }
             };
@@ -700,6 +737,13 @@ impl Mux {
             v.cur = None;
         }
         v.tokens.spend(now);
+        if v.cur.is_none() {
+            let next = v
+                .queue
+                .front()
+                .is_some_and(|h| now + v.cfg.buffer_delay >= h.dts.0);
+            v.tokens.set_owed(now, next);
+        }
         v.tb.add(now, 188);
         p.stats.video_packets += 1;
         Some(pkt)
