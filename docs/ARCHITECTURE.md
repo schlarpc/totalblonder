@@ -600,9 +600,10 @@ by `tb-sandbox` and takes decoded frames back from shared memory.
   picture only if every row of every plane lies in that memory at its full pitch, because the
   kernels load whole words: a kernel never reads outside memory the hub allocated or mapped.
   What the worker can still do is write a picture's memory while the hub reads it, which
-  changes pixels and nothing else, as with the host pools. Pictures decoded in software, and
-  pictures the worker has no free device slot for, come converted through host memory as
-  before, picture by picture.
+  changes pixels and nothing else, as with the host pools. A picture decoded in software is
+  uploaded into the region by the worker itself, when it has the card's context (CUDA);
+  one the worker gets no device slot for within 100 ms, and every software picture of a
+  worker without that context, comes converted through host memory as before.
 - **Cost** (bagel, 1080p30 H.264, software): 0.105 cores per stream in the worker against
   0.099-0.103 in-process (`tb-decode`), plus 0.002 in the server; start-up 9 ms.
 
