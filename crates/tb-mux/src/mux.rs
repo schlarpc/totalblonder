@@ -656,6 +656,7 @@ impl Mux {
         // Among eligible programs the one with the most credit goes first, then the earliest
         // DTS: a program near its bucket's cap would otherwise lose rate it is owed while
         // others take the slot, and fall behind its delivery rate under contention.
+        let slot = self.clock.slot_ticks();
         let mut best: Option<(std::cmp::Reverse<u128>, Stc, usize)> = None;
         for (i, p) in self.programs.iter_mut().enumerate() {
             if only.is_some_and(|(o, _)| o != i) {
@@ -683,8 +684,9 @@ impl Mux {
                         }
                         v.dropping = false;
                         let pk = (h.data.len() as u64 + 19).div_ceil(176) + 1;
-                        // (the credit of an owed stream counts: it is delivered first)
-                        let needs = v.tokens.time_for(now, pk);
+                        // (the credit of an owed stream counts, it is delivered first; but
+                        // no faster than a packet a slot)
+                        let needs = v.tokens.time_for(now, pk).max(pk * slot);
                         if now + needs > h.dts.0 {
                             p.stats.last_late = Some(LateAu {
                                 bytes: h.data.len(),
@@ -727,7 +729,7 @@ impl Mux {
         let v = &mut p.video;
         if v.cur.is_none() {
             let au = v.queue.pop_front()?;
-            let pk = (au.data.len() as u64 + 19).div_ceil(176) + 1;
+            let pk = (au.data.len() as u64 + 19).div_ceil(184);
             let from = v.model_end.max(au.dts.0.saturating_sub(v.cfg.buffer_delay));
             v.model_end = from + SlotClock::ticks_for(pk, v.cfg.rate_bps);
             if v.model_end > au.dts.0 {
