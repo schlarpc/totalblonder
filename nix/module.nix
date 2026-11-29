@@ -234,6 +234,9 @@ in
         # The CUDA adapter pins its host arena. (The decoder workers do not inherit this: the
         # sandbox sets their RLIMIT_MEMLOCK to 0.)
         LimitMEMLOCK = "infinity";
+        # The sender, the muxes, the video hub and audio ask for SCHED_FIFO (priorities 20
+        # to 40), so the decoders cannot make them wake late.
+        LimitRTPRIO = 50;
         # The unit as a whole: threads and memory of the server and its workers. Inside it
         # each worker has its own limits (tasks, address space, scheduling below the server),
         # set by the sandbox; there is no cgroup per worker.

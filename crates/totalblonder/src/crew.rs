@@ -74,6 +74,35 @@ impl Crew {
         })
     }
 
+    /// [`Crew::spawn`] for a thread that must run when its time comes whatever the decoders
+    /// and the rest of the machine are doing (the sender, the muxes, the video hub, audio):
+    /// it asks for `SCHED_FIFO` at `priority`. Where the process may not (no `LimitRTPRIO`),
+    /// the thread runs under the default policy as before and the server says so once.
+    pub fn spawn_timely<T: Send + 'static>(
+        &self,
+        name: String,
+        priority: u8,
+        stop: &Arc<AtomicBool>,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> std::io::Result<JoinHandle<T>> {
+        let label = name.clone();
+        self.spawn(name, stop, move || {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            match tb_sandbox::sched::fifo(priority) {
+                Ok(()) => tracing::debug!(thread = label, priority, "SCHED_FIFO"),
+                Err(e) => SAID.call_once(|| {
+                    tracing::warn!(
+                        thread = label,
+                        "no real-time scheduling for the threads that keep the stream's time \
+                         ({e}): under load from the decoders they will wake late (systemd: \
+                         LimitRTPRIO=50)"
+                    );
+                }),
+            }
+            f()
+        })
+    }
+
     /// Starts a thread that serves one part of the server (an input, the modulator): `run`
     /// is called again, after a wait that doubles up to 30 s, each time it panics or returns
     /// while `stop` is clear. `run` builds what it needs anew on each call.

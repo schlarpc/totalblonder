@@ -47,6 +47,7 @@ pub mod child;
 pub mod ipc;
 pub mod probe;
 pub mod report;
+pub mod sched;
 pub mod seccomp;
 pub mod shm;
 mod spawn;

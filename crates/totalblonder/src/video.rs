@@ -651,6 +651,14 @@ pub fn arena_sizes(
     })
 }
 
+/// How many tick periods the hub may be behind its clock. Every tick is due at its own time,
+/// so a hub that falls behind (a stall, or more work than a period holds) would make each
+/// later picture late by as much, for good: the programs would never again be on time. Past
+/// this the hub gives up the frame periods it missed and goes on from the present one. The
+/// programs then have a gap in their pictures (a receiver holds the last one), which is what
+/// a stall is; they do not have every picture late from then on.
+pub const MAX_BEHIND: u64 = 3;
+
 /// How long the hub's ticks take: the encoder's whole work for one frame period (queueing,
 /// the device, rate control between its phases), measured around the engine's tick. This is
 /// the load the deadline policy answers, seen before any picture is given up.
@@ -662,6 +670,9 @@ pub struct HubStats {
     pub busy_us: Counter,
     /// Ticks that ended after their deadline (85 % of a tick period after the wake).
     pub late: Counter,
+    /// Frame periods no picture was made for, because the hub was too far behind
+    /// ([`MAX_BEHIND`]).
+    pub skipped: Counter,
     /// The longest tick of the last second, microseconds.
     pub max_us: Gauge,
     /// The tick period, microseconds (the shortest frame period of the line-up).
@@ -673,6 +684,7 @@ impl HubStats {
     pub fn register(&self, reg: &mut crate::control::Registry) {
         use crate::control::Value::{Counter as C, Gauge as G};
         reg.add("video_ticks_total", vec![], C(self.ticks.clone()));
+        reg.add("video_ticks_skipped_total", vec![], C(self.skipped.clone()));
         reg.add(
             "video_tick_microseconds_total",
             vec![],
@@ -1163,6 +1175,20 @@ pub fn run<D: SurfaceDevice>(
         let wake = t.saturating_sub(timing.delay);
         if !clock.sleep_until(wake) || timing.end.is_some_and(|e| t >= e) {
             return finish(&mut eng, &mut sessions, &ids);
+        }
+        // (in real time only: an offline run's clock waits for the hub)
+        if timing.epoch.is_some() {
+            let behind = clock.now().saturating_sub(wake) / tick;
+            if behind > MAX_BEHIND {
+                timing.stats.skipped.add(behind);
+                tracing::warn!(
+                    frame_periods = behind,
+                    behind_ms = behind * tick / 27_000,
+                    "the video hub was behind its clock: the frame periods it missed are given up"
+                );
+                k += behind;
+                continue;
+            }
         }
         let mut any = !closing.is_empty();
         for (i, s) in sessions.iter_mut().enumerate() {

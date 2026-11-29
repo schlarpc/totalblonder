@@ -10,6 +10,15 @@
 //! [`VirtualClock`] and writes every carrier to a file: the same workers, the same mux, a
 //! deterministic stream produced as fast as the encoder allows.
 
+/// `SCHED_FIFO` priorities of the threads that keep the stream's time ([`Crew::spawn_timely`]),
+/// highest first: the sender (a late datagram is a lost one), the muxes that fill its
+/// datagrams, the video hub and audio that feed the muxes. All far below the kernel's own
+/// threads (50 and up).
+const RT_PACER: u8 = 40;
+const RT_MUX: u8 = 30;
+const RT_VIDEO: u8 = 20;
+const RT_AUDIO: u8 = 20;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -679,7 +688,7 @@ fn start_video(
         pcr_ms: plant.output.pcr_interval_ms,
     });
     let (tx, rx) = std::sync::mpsc::channel();
-    let h = crew.spawn("video-hub".into(), stop, move || match kind {
+    let h = crew.spawn_timely("video-hub".into(), RT_VIDEO, stop, move || match kind {
         VideoDevice::Ref => match tb_device_ref::RefDevice::new(arenas) {
             Ok(d) => hub(
                 Guarded::new(d),
@@ -963,7 +972,7 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
                 reg.add("audio_rate_bps", l, Value::Gauge(t.rate.clone()));
             }
             let aclock = RealClock::new(epoch, stop.clone());
-            let audio = crew.spawn("audio".into(), &stop, move || {
+            let audio = crew.spawn_timely("audio".into(), RT_AUDIO, &stop, move || {
                 let _ctx = tracing::info_span!("audio").entered();
                 crate::audio::run(tracks, p0, delay, None, &aclock)
             })?;
@@ -1107,10 +1116,15 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
                     .output
                     .self_check
                     .then(|| carrier::self_checker(plant.output.rate.bps(), tsid));
-                mux_threads.push(crew.spawn(format!("mux-{}", c.id), &stop_out, move || {
-                    let _ctx = tracing::info_span!("carrier", carrier = c.id, tsid).entered();
-                    carrier::run_realtime(c, feeder, &clock, g, checker, &stop2, &drained2)
-                })?);
+                mux_threads.push(crew.spawn_timely(
+                    format!("mux-{}", c.id),
+                    RT_MUX,
+                    &stop_out,
+                    move || {
+                        let _ctx = tracing::info_span!("carrier", carrier = c.id, tsid).entered();
+                        carrier::run_realtime(c, feeder, &clock, g, checker, &stop2, &drained2)
+                    },
+                )?);
             }
             if let Some(d) = plant.device.clone() {
                 let g = crate::device::DeviceGauges::register(&mut reg, &d.desired);
@@ -1163,10 +1177,15 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
                     continue;
                 }
                 let s = stop_out.clone();
-                threads.push(crew.spawn(format!("pacer-{i}"), &stop_out, move || {
-                    let _ctx = tracing::info_span!("pacer", pacer = i).entered();
-                    pacer::run(g, epoch, PacerTiming::default(), &s)
-                })?);
+                threads.push(crew.spawn_timely(
+                    format!("pacer-{i}"),
+                    RT_PACER,
+                    &stop_out,
+                    move || {
+                        let _ctx = tracing::info_span!("pacer", pacer = i).entered();
+                        pacer::run(g, epoch, PacerTiming::default(), &s)
+                    },
+                )?);
             }
             tracing::info!(carriers = plant.carriers.len(), "running");
             // SIGTERM (systemd) and SIGINT stop the server cleanly: sinks flushed, statistics
