@@ -126,6 +126,7 @@ struct OutputFile {
     mux_lead_ms: u64,
     delay_ms: u64,
     self_check: bool,
+    pacing: String,
     #[serde(rename = "interface")]
     interfaces: Vec<InterfaceFile>,
 }
@@ -141,6 +142,7 @@ impl Default for OutputFile {
             mux_lead_ms: 20,
             delay_ms: 1100,
             self_check: true,
+            pacing: "auto".into(),
             interfaces: Vec::new(),
         }
     }
@@ -816,6 +818,20 @@ pub struct OutputPlan {
     pub null_floor: f64,
     /// Run the independent checker on every carrier's output (SPEC §11.2).
     pub self_check: bool,
+    /// Who sends each datagram at its time.
+    pub pacing: Pacing,
+}
+
+/// Who sends each datagram at its time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pacing {
+    /// The kernel where it can (`SO_TXTIME` on an interface whose queueing discipline is
+    /// `fq`), the pacer thread elsewhere.
+    Auto,
+    /// The kernel: the server does not start where it cannot.
+    Kernel,
+    /// The pacer thread.
+    Thread,
 }
 
 /// A live input.
@@ -1166,6 +1182,12 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
     if o.pcr_interval_ms == 0 || o.pcr_interval_ms > 100 {
         return Err(rule("pcr_interval_ms must be 1..=100"));
     }
+    let pacing = match o.pacing.as_str() {
+        "auto" => Pacing::Auto,
+        "kernel" => Pacing::Kernel,
+        "thread" => Pacing::Thread,
+        x => return Err(rule(format!("pacing {x:?}: auto, kernel or thread"))),
+    };
     if !(0.0..0.5).contains(&o.null_floor) {
         return Err(rule("null_floor must be in [0, 0.5)"));
     }
@@ -1699,6 +1721,7 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
             interfaces,
             null_floor: o.null_floor,
             self_check: o.self_check,
+            pacing,
         },
         leap: LeapSeconds(f.psip.gps_utc_offset),
         dst,

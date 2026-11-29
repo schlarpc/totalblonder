@@ -14,6 +14,16 @@ use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 pub trait Sink: Send {
     /// Sends one datagram, or drops it and says why.
     fn send(&mut self, datagram: &[u8]) -> io::Result<()>;
+    /// Sends one datagram at `at` (the kernel's `CLOCK_MONOTONIC`, ns), if the sink is
+    /// [`Sink::timed`]; at once otherwise.
+    fn send_at(&mut self, datagram: &[u8], _at: Option<u64>) -> io::Result<()> {
+        self.send(datagram)
+    }
+    /// The sink sends each datagram at the time [`Sink::send_at`] is given: it may be handed
+    /// datagrams ahead of time.
+    fn timed(&self) -> bool {
+        false
+    }
     /// Flushes buffered output (files).
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
@@ -26,6 +36,43 @@ pub trait Sink: Send {
 pub struct UdpSink {
     sock: Socket,
     dest: SockAddr,
+    dest_v4: SocketAddrV4,
+    iface: Option<Ipv4Addr>,
+    /// The socket has `SO_TXTIME` and its interface the queue that honors it.
+    timed: bool,
+}
+
+/// Why a socket cannot send at given times ([`UdpSink::timed_by_the_kernel`]).
+#[derive(Debug, thiserror::Error)]
+pub enum TimedError {
+    /// The sink has no interface address to look the queue up by.
+    #[error("no interface address is configured for the carrier")]
+    NoInterface,
+    /// The interface's queueing discipline does not send at a packet's transmit time.
+    #[error(
+        "interface {name} has queueing discipline {found:?}, not fq \
+         (tc qdisc replace dev {name} root fq)"
+    )]
+    Qdisc {
+        /// The interface.
+        name: String,
+        /// Its queueing disciplines.
+        found: Vec<String>,
+    },
+    /// A system call failed.
+    #[error("{0}")]
+    Sys(#[from] io::Error),
+}
+
+/// Now, and the kernel's `CLOCK_MONOTONIC` now in nanoseconds: the clock of the transmit
+/// times ([`Sink::send_at`]). `Instant` is that clock on Linux but does not show its value.
+pub fn monotonic_now() -> Option<(std::time::Instant, u64)> {
+    let a = std::time::Instant::now();
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    let b = std::time::Instant::now();
+    let ns = u64::try_from(t.tv_sec).ok()? * 1_000_000_000 + u64::try_from(t.tv_nsec).ok()?;
+    // (the reading lies between the two instants: take the middle)
+    Some((a + (b - a) / 2, ns))
 }
 
 impl UdpSink {
@@ -50,13 +97,63 @@ impl UdpSink {
         Ok(UdpSink {
             sock,
             dest: SockAddr::from(dest),
+            dest_v4: dest,
+            iface,
+            timed: false,
         })
+    }
+
+    /// Has the kernel send each datagram at the transmit time it is given with
+    /// (`SO_TXTIME`), which takes the `fq` queueing discipline on the outgoing interface: any
+    /// other sends a datagram as soon as it has it, and datagrams handed over ahead of time
+    /// would leave in bursts. So the interface's queue is looked at first, and the socket is
+    /// left as it was when it is not `fq`.
+    pub fn timed_by_the_kernel(&mut self) -> Result<(), TimedError> {
+        let addr = self.iface.ok_or(TimedError::NoInterface)?;
+        let (name, kinds) = crate::qdisc::of_address(addr)?;
+        // `mq` only hands out to one queue for each of the device's transmit queues.
+        if kinds.is_empty() || kinds.iter().any(|k| k != "fq" && k != "mq") {
+            return Err(TimedError::Qdisc { name, found: kinds });
+        }
+        rustix::net::sockopt::set_txtime(
+            &self.sock,
+            rustix::time::ClockId::Monotonic,
+            rustix::net::TxTimeFlags::empty(),
+        )
+        .map_err(io::Error::from)?;
+        self.timed = true;
+        Ok(())
     }
 }
 
 impl Sink for UdpSink {
     fn send(&mut self, datagram: &[u8]) -> io::Result<()> {
         self.sock.send_to(datagram, &self.dest).map(|_| ())
+    }
+
+    fn send_at(&mut self, datagram: &[u8], at: Option<u64>) -> io::Result<()> {
+        let Some(at) = at.filter(|_| self.timed) else {
+            return self.send(datagram);
+        };
+        use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
+        let mut space = [std::mem::MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(TxTime(1))];
+        let mut cmsg = SendAncillaryBuffer::new(&mut space);
+        if !cmsg.push(SendAncillaryMessage::TxTime(at)) {
+            return self.send(datagram);
+        }
+        rustix::net::sendmsg_addr(
+            &self.sock,
+            &self.dest_v4,
+            &[io::IoSlice::new(datagram)],
+            &mut cmsg,
+            SendFlags::DONTWAIT,
+        )
+        .map(|_| ())
+        .map_err(io::Error::from)
+    }
+
+    fn timed(&self) -> bool {
+        self.timed
     }
 }
 

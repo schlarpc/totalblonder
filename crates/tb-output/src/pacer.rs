@@ -145,6 +145,17 @@ pub struct CarrierTx {
     /// Counters.
     pub stats: Arc<TxStats>,
     null: [[u8; PACKET_LEN]; 7],
+    /// An instant and the kernel's clock then (`CLOCK_MONOTONIC`, ns), when datagrams are
+    /// sent ahead with their transmit time ([`PacerTiming::ahead`]).
+    txtime: Option<(Instant, u64)>,
+}
+
+impl CarrierTx {
+    /// The carrier's sink sends at a transmit time given with each datagram
+    /// ([`Sink::timed`]).
+    pub fn timed(&self) -> bool {
+        self.sink.timed()
+    }
 }
 
 /// Makes the two halves of one carrier's output. `lead` is how far ahead of the pacer the mux
@@ -190,6 +201,7 @@ pub fn carrier_output(
             pos,
             stats,
             null: [Packet::null().0; 7],
+            txtime: None,
         },
     )
 }
@@ -257,6 +269,14 @@ pub struct PacerTiming {
     /// up to 1.5 ms for an idle CPU after sleeps of 250 µs, and several times a minute more
     /// than 5 ms, which skips datagrams.)
     pub nap: Duration,
+    /// How long before its due time a datagram is handed to the kernel with its transmit
+    /// time, when every sink of the pacer takes one ([`Sink::timed`]; zero: the pacer sends
+    /// each datagram itself at its time). The kernel's queue then releases each datagram at
+    /// its own time from a timer of its own, and this thread may come to a datagram up to
+    /// `ahead` late without the stream showing it: the timing of the stream no longer hangs
+    /// on a thread of a general-purpose scheduler waking 3,700 times a second within a
+    /// fraction of a millisecond. At most half the mux's lead.
+    pub ahead: Duration,
 }
 
 impl Default for PacerTiming {
@@ -269,6 +289,7 @@ impl Default for PacerTiming {
             batch: Duration::from_micros(100),
             max_late: Duration::from_millis(5),
             nap: Duration::from_micros(100),
+            ahead: Duration::ZERO,
         }
     }
 }
@@ -283,6 +304,8 @@ struct Release {
     seq: u16,
     /// How long after its due time the clock was read.
     late: Duration,
+    /// Its due time.
+    due: Instant,
 }
 
 /// What a carrier does at one clock reading.
@@ -341,7 +364,7 @@ impl Schedule {
         }
         // Here due ≥ now − max_late.
         let due = self.due(epoch, self.next);
-        if due > now + timing.batch {
+        if due > now + timing.batch.max(timing.ahead) {
             return (skipped, Turn::Wait(due));
         }
         let release = Release {
@@ -349,6 +372,7 @@ impl Schedule {
             // The index of the datagram modulo 2¹⁶: skipped datagrams leave a gap.
             seq: ((self.next - self.start) / self.per) as u16,
             late: now.saturating_duration_since(due),
+            due,
         };
         self.next += self.per;
         (skipped, Turn::Send(release))
@@ -417,7 +441,12 @@ impl CarrierTx {
         let ts90k = (self.schedule.clock.stc(r.first).0 / 300) as u32;
         let mut out = [0u8; MAX_DATAGRAM];
         let n = datagram(self.framing, r.seq, ts90k, &packets[..self.per], &mut out);
-        match self.sink.send(&out[..n]) {
+        // With the kernel's pacing the datagram carries its due time, and the kernel sends it
+        // then: this thread only has to be here some time before.
+        let at = self.txtime.map(|(t0, ns0)| {
+            ns0 + u64::try_from(r.due.saturating_duration_since(t0).as_nanos()).unwrap_or(0)
+        });
+        match self.sink.send_at(&out[..n], at) {
             Ok(()) => {
                 if use_block {
                     self.stats.sent.fetch_add(1, Ordering::Relaxed);
@@ -464,13 +493,34 @@ fn pass(
 ///
 /// Datagrams that the thread could not send within [`PacerTiming::max_late`] of their due time
 /// are skipped, never sent late in a burst; see the module documentation for the bound.
-pub fn run(mut carriers: Vec<CarrierTx>, epoch: Instant, timing: PacerTiming, stop: &AtomicBool) {
+pub fn run(
+    mut carriers: Vec<CarrierTx>,
+    epoch: Instant,
+    mut timing: PacerTiming,
+    stop: &AtomicBool,
+) {
+    // Ahead of time only if every sink sends at the time it is given: one that does not
+    // would send its datagrams `ahead` early, in bursts.
+    if timing.ahead > Duration::ZERO {
+        let base = crate::sink::monotonic_now();
+        if carriers.iter().all(CarrierTx::timed) && base.is_some() {
+            for c in &mut carriers {
+                c.txtime = base;
+            }
+            // (the thread now has `ahead` of slack: it sleeps in ordinary sleeps)
+            timing.nap = (timing.ahead / 8).max(Duration::from_micros(250));
+        } else {
+            timing.ahead = Duration::ZERO;
+        }
+    }
     while !stop.load(Ordering::Relaxed) {
         match pass(&mut carriers, epoch, timing, &mut Instant::now) {
             Pass::Sent => {}
             Pass::Idle(None) => break,
             Pass::Idle(Some(earliest)) => {
                 let now = Instant::now();
+                // (ahead of time: the next datagram may go `ahead` before it is due)
+                let earliest = earliest.checked_sub(timing.ahead).unwrap_or(earliest);
                 if earliest > now + timing.wake_early {
                     // Never sleep long, so `stop` is seen promptly.
                     let d = (earliest - now - timing.wake_early)

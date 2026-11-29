@@ -1051,21 +1051,32 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
             let mut tx_stats = Vec::new();
             for (c, plan) in built.carriers.into_iter().zip(&plant.carriers) {
                 let iface = plan.interface.and_then(|i| plant.output.interfaces.get(i));
+                // A UDP socket: timed by the kernel where the interface's queue allows.
+                let udp = |a: &std::net::SocketAddrV4| -> anyhow::Result<Box<dyn Sink>> {
+                    let mut sink = UdpSink::new(
+                        *a,
+                        iface.and_then(|i| i.address),
+                        iface.map_or(1, |i| i.ttl),
+                    )?;
+                    if plant.output.pacing != crate::config::Pacing::Thread {
+                        match sink.timed_by_the_kernel() {
+                            Ok(()) => {}
+                            Err(e) if plant.output.pacing == crate::config::Pacing::Kernel => {
+                                bail!("carrier {}: pacing = \"kernel\": {e}", plan.id)
+                            }
+                            Err(e) => tracing::info!(
+                                carrier = plan.id,
+                                "the pacer thread sends this carrier's datagrams at their \
+                                 times itself: {e}"
+                            ),
+                        }
+                    }
+                    Ok(Box::new(sink))
+                };
                 let (sink, framing): (Box<dyn Sink>, Framing) = match &plan.destination {
-                    Destination::Udp(a) => (
-                        Box::new(UdpSink::new(
-                            *a,
-                            iface.and_then(|i| i.address),
-                            iface.map_or(1, |i| i.ttl),
-                        )?),
-                        Framing::Udp,
-                    ),
+                    Destination::Udp(a) => (udp(a)?, Framing::Udp),
                     Destination::Rtp(a) => (
-                        Box::new(UdpSink::new(
-                            *a,
-                            iface.and_then(|i| i.address),
-                            iface.map_or(1, |i| i.ttl),
-                        )?),
+                        udp(a)?,
                         Framing::Rtp {
                             ssrc: 0x7462_0000 | u32::from(plan.id),
                         },
@@ -1177,13 +1188,35 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
                     continue;
                 }
                 let s = stop_out.clone();
+                // Ahead of time where every carrier of the interface is timed by the kernel
+                // (the pacer looks): by half the mux's lead at most, so the blocks are there.
+                let timed = g.iter().all(pacer::CarrierTx::timed);
+                let timing = PacerTiming {
+                    ahead: if timed {
+                        Duration::from_millis((plant.output.lead_ms / 2).min(8))
+                    } else {
+                        Duration::ZERO
+                    },
+                    ..PacerTiming::default()
+                };
+                tracing::info!(
+                    pacer = i,
+                    carriers = g.len(),
+                    ahead_ms = timing.ahead.as_millis() as u64,
+                    "{}",
+                    if timed {
+                        "the kernel sends each datagram at its time (SO_TXTIME, fq)"
+                    } else {
+                        "the pacer thread sends each datagram at its time"
+                    }
+                );
                 threads.push(crew.spawn_timely(
                     format!("pacer-{i}"),
                     RT_PACER,
                     &stop_out,
                     move || {
                         let _ctx = tracing::info_span!("pacer", pacer = i).entered();
-                        pacer::run(g, epoch, PacerTiming::default(), &s)
+                        pacer::run(g, epoch, timing, &s)
                     },
                 )?);
             }

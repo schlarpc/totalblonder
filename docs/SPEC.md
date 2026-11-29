@@ -1167,6 +1167,32 @@ its packets are is not known. At 38.6 Mbit/s the delay stayed where it was on bo
 38,694,269 (0.3 % under). Experiment 5 of §16 (the behavior near the ceiling) would give the
 exact figure; the supervisor could also watch the Timestamp Error counts.
 
+### 10.6 Who sends each datagram at its time **[built]**
+
+The pacer thread sent each datagram itself, at its time: a thread of a general-purpose
+scheduler waking 3,700 times a second for each interface, with a datagram more than 5 ms late
+given up. On nixark (a KVM guest) it woke up to a few milliseconds late several times a
+minute, also as a real-time thread: the scheduler trace showed its CPU idle and slow to wake.
+
+Where it can, the server now hands each datagram to the kernel 8 ms ahead with its transmit
+time (`SO_TXTIME`), and the interface's `fq` queueing discipline sends it then, from the
+kernel's own timer. The thread may come to a datagram 8 ms late, and 5 ms more, before the
+stream shows anything. Only `fq` sends at a transmit time; any other queue would send the
+datagrams as it gets them, 8 ms of them in a burst, which the modulator must never see. So
+the server asks the kernel which queue the carrier's interface has (rtnetlink) and falls
+back to the thread when it is not `fq` (`[output] pacing`: `auto`, `kernel`, `thread`).
+
+Measured on nixark at the interface (tcpdump, 40 s of carrier 9, six programs, 16 vCPUs):
+
+| | Thread | Kernel |
+|---|---|---|
+| Departure against the ideal time, 1st to 99th percentile | −34 to +26 µs | −5 to +10 µs |
+| Gap between datagrams (272.75 µs), 1st to 99th percentile | 223 to 327 µs | 264 to 282 µs |
+| Worst departure | 2.3 ms late | 1.5 ms late |
+| Gaps over 1 ms | 9 | 3 |
+
+What is left are stalls of the whole virtual CPU, which stop the kernel's timer too.
+
 ## 11. Monitoring
 Three layers watch the output, from nearest to furthest: a checker on each mux's own output
 before it is sent, the modulator's status pages (§10.2), and a tuner on the RF output. A
