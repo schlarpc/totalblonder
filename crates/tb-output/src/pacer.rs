@@ -247,6 +247,16 @@ pub struct PacerTiming {
     /// never sent: it is skipped and counted ([`TxStats::skipped`]). This bounds the burst
     /// after a stall of the pacer thread to the datagrams of `max_late + batch`.
     pub max_late: Duration,
+    /// The longest single sleep. A thread that sleeps makes its (virtual) CPU idle, and a
+    /// machine wakes an idle CPU fast only for a while: a KVM host polls for a halted virtual
+    /// CPU's wake-up for 200 µs by default (`halt_poll_ns`) and after that puts it to sleep
+    /// itself, which costs the next wake-up up to milliseconds. The gap between two datagrams
+    /// of a carrier is 271 µs. So the pacer sleeps in naps well under the host's poll time and
+    /// looks at the clock in between: it is then never the one that let the CPU go.
+    /// (Measured on nixark, a KVM guest, with `perf sched`: the pacer in `SCHED_FIFO` waited
+    /// up to 1.5 ms for an idle CPU after sleeps of 250 µs, and several times a minute more
+    /// than 5 ms, which skips datagrams.)
+    pub nap: Duration,
 }
 
 impl Default for PacerTiming {
@@ -258,6 +268,7 @@ impl Default for PacerTiming {
             wake_early: Duration::from_micros(60),
             batch: Duration::from_micros(100),
             max_late: Duration::from_millis(5),
+            nap: Duration::from_micros(100),
         }
     }
 }
@@ -462,7 +473,9 @@ pub fn run(mut carriers: Vec<CarrierTx>, epoch: Instant, timing: PacerTiming, st
                 let now = Instant::now();
                 if earliest > now + timing.wake_early {
                     // Never sleep long, so `stop` is seen promptly.
-                    let d = (earliest - now - timing.wake_early).min(Duration::from_millis(5));
+                    let d = (earliest - now - timing.wake_early)
+                        .min(Duration::from_millis(5))
+                        .min(timing.nap);
                     std::thread::sleep(d);
                 } else {
                     std::hint::spin_loop();
