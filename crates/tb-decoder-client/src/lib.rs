@@ -268,6 +268,40 @@ pub struct DeviceRegion {
 #[derive(Debug, Clone)]
 pub struct DecoderPool {
     cfg: Arc<PoolConfig>,
+    gate: Arc<StartGate>,
+}
+
+/// How many workers of a pool may be between their start and their `Ready` at once.
+///
+/// A worker's start is the costly part of its life: the sandbox, and on a card a context and
+/// a decoder, which the driver makes one at a time for the whole machine. Fifty workers
+/// started together each wait for the forty-nine others; none is ready inside its start-up
+/// time, every one is killed and started again, and so on without end (seen on nixark: 260
+/// start-up kills in 110 s, a handful of inputs ever decoded). Through the gate they start a
+/// few at a time, each with the machine nearly to itself, and the start-up time keeps its
+/// meaning: a worker that needs longer than that alone is stuck.
+#[derive(Debug, Default)]
+pub struct StartGate {
+    starting: std::sync::atomic::AtomicUsize,
+}
+
+impl StartGate {
+    /// Workers starting at once.
+    pub const MAX: usize = 3;
+
+    fn try_enter(&self) -> bool {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        self.starting
+            .try_update(AcqRel, Acquire, |n| (n < Self::MAX).then_some(n + 1))
+            .is_ok()
+    }
+
+    fn leave(&self) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        let _ = self
+            .starting
+            .try_update(AcqRel, Acquire, |n| n.checked_sub(1));
+    }
 }
 
 impl DecoderPool {
@@ -287,7 +321,10 @@ impl DecoderPool {
         if cfg.input_ring_bytes < 64 << 10 || cfg.video_slots == 0 || cfg.audio_slots == 0 {
             return Err(DecoderError::Config("ring or slot counts too small".into()));
         }
-        Ok(Self { cfg: Arc::new(cfg) })
+        Ok(Self {
+            cfg: Arc::new(cfg),
+            gate: Arc::default(),
+        })
     }
 
     /// A decoder; its first worker starts now (it is ready a few milliseconds later; packets
@@ -308,7 +345,7 @@ impl DecoderPool {
         if region.is_some_and(|r| r.len == 0) {
             return Err(DecoderError::Config("an empty device region".into()));
         }
-        Decoder::new(Arc::clone(&self.cfg), name, region)
+        Decoder::new(Arc::clone(&self.cfg), Arc::clone(&self.gate), name, region)
     }
 }
 
@@ -523,6 +560,9 @@ struct Running {
 /// A decoder: a supervised sandboxed worker and the state to feed it.
 pub struct Decoder {
     cfg: Arc<PoolConfig>,
+    /// The pool's start gate, and whether this decoder's worker is inside it.
+    gate: Arc<StartGate>,
+    in_gate: bool,
     name: String,
     epoch: Instant,
     sup: Supervisor,
@@ -566,6 +606,7 @@ impl AsFd for Decoder {
 impl Decoder {
     fn new(
         cfg: Arc<PoolConfig>,
+        gate: Arc<StartGate>,
         name: &str,
         region: Option<DeviceRegion>,
     ) -> Result<Self, DecoderError> {
@@ -605,6 +646,8 @@ impl Decoder {
             generation: 0,
             session: None,
             region: region.map(|r| Region::new(r.handle, r.len)),
+            gate,
+            in_gate: false,
             video_spec: None,
             audio_spec: None,
             out: VecDeque::new(),
@@ -969,8 +1012,11 @@ impl Decoder {
                 Verdict::Ok => {}
                 Verdict::Ping(seq) => self.ctrl(&ToWorker::Ping { seq }, None),
                 Verdict::Kill(r) => {
-                    tracing::warn!(decoder = %self.name, reason = ?r, "killing the worker");
-                    if let Some(run) = self.run.as_mut() {
+                    // (once: the verdict stays until the worker's exit has been seen)
+                    if let Some(run) = self.run.as_mut()
+                        && run.killed.is_none()
+                    {
+                        tracing::warn!(decoder = %self.name, reason = ?r, "killing the worker");
                         kill(run, r);
                     }
                 }
@@ -978,7 +1024,16 @@ impl Decoder {
         }
         self.check_exit(now);
         match self.sup.poll(now) {
-            Some(Action::Spawn) if !self.stopped => self.start(now),
+            Some(Action::Spawn) if !self.stopped => {
+                // (no place in the gate: asked again at the next poll)
+                if self.in_gate || self.gate.try_enter() {
+                    self.in_gate = true;
+                    self.start(now);
+                    if self.run.is_none() {
+                        self.leave_gate();
+                    }
+                }
+            }
             Some(Action::Healthy) => self.events.push(Event::Healthy),
             _ => {}
         }
@@ -1291,6 +1346,9 @@ impl Decoder {
                     return Err(Violation::Unexpected("second Ready"));
                 }
                 run.ready = true;
+                if std::mem::take(&mut self.in_gate) {
+                    self.gate.leave();
+                }
                 run.child.finish_reports(Duration::from_millis(200));
                 let conf = run.child.confinement().clone();
                 let missing = conf.missing(self.cfg.sandbox.policy().required());
@@ -1616,6 +1674,7 @@ impl Decoder {
             tracing::warn!(decoder = %self.name, generation, suppressed = n, "worker log lines suppressed (rate limit)");
         }
         self.run = None;
+        self.leave_gate();
         // its device pools are gone; ranges with frames the caller holds stay taken
         if let Some(region) = self.region.as_mut() {
             region.worker_gone(generation);
@@ -1649,6 +1708,15 @@ impl Drop for Decoder {
     fn drop(&mut self) {
         // the Child's own drop kills and reaps the worker
         self.run = None;
+        self.leave_gate();
+    }
+}
+
+impl Decoder {
+    fn leave_gate(&mut self) {
+        if std::mem::take(&mut self.in_gate) {
+            self.gate.leave();
+        }
     }
 }
 
