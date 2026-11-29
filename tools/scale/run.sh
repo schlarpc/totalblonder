@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# usage: run.sh NAME SECONDS  (config at ~/zc-test/scale/NAME.toml)
+# usage: run.sh NAME SECONDS  (config at ~/zc-test/scale/NAME.toml; PROPS: more systemd-run
+# arguments, as "-p LoadCredential=eqam:/run/agenix/nixark-eqam" for a config with [device])
 set -u; N=$1; S=$2; D=~/zc-test/scale; O=$D/$N; rm -rf $O; mkdir -p $O
 BIN=${BIN:-$(systemctl cat totalblonder | sed -n 's/^ExecStart=\([^ ]*\)\/bin\/totalblonder.*/\1/p')}; AVW=${AVW:-$(systemctl cat totalblonder | sed -n 's/.*TB_AVWORKER=\([^"]*\)".*/\1/p')}
 $BIN/bin/totalblonder --config $D/$N.toml --check || exit 1
 sudo systemctl stop totalblonder; trap 'sudo systemctl start totalblonder' EXIT
 sudo systemctl reset-failed tb-scale 2>/dev/null
-sudo systemd-run -q --unit tb-scale --collect -p User=$USER -p LimitRTPRIO=50 -p LimitMEMLOCK=infinity -p LimitNOFILE=65536 -p StandardOutput=file:$O/log.txt -p StandardError=file:$O/log.txt -E TB_AVWORKER=$AVW $BIN/bin/totalblonder --config $D/$N.toml --duration $S
+sudo systemd-run -q --unit tb-scale --collect -p User=$USER -p LimitRTPRIO=50 -p LimitMEMLOCK=infinity -p LimitNOFILE=65536 ${PROPS:-} -p StandardOutput=file:$O/log.txt -p StandardError=file:$O/log.txt -E TB_AVWORKER=$AVW $BIN/bin/totalblonder --config $D/$N.toml --duration $S
 sleep 2; PID=$(systemctl show tb-scale -p MainPID --value)
 sleep $((S-25)); top -b -H -n 1 -d 5 -p $PID | sed -n 8,40p | awk '{print $9, $12}' | sort -rn | head -14 > $O/threads.txt
 top -b -n 2 -d 8 | grep -E "tb-avworker|exe" | awk '{s+=$9} END{print "workers cpu% total (2 samples):", s}' >> $O/threads.txt
