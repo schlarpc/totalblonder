@@ -49,6 +49,7 @@
 pub mod cost;
 pub mod cuda;
 pub mod hip;
+pub mod nvml;
 mod runtime;
 mod wait;
 

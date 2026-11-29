@@ -33,6 +33,10 @@
 //! starts again from a minute. (Seen on nixark, 50 inputs with the card's decoder at its
 //! limit: an input went up every minute, the third one was too much, three came down, and so
 //! on for ever, each round with late pictures and three programs on their slates.)
+//!
+//! Better than a trial is a card that says how busy its decoder is
+//! ([`Governor::set_card_use`]: NVIDIA's does): an input then goes up to it only while it has
+//! room ([`Policy::card_room`]), and a full card is not tried at all.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -87,6 +91,12 @@ pub struct Policy {
     /// found "late in software" at the very next step, four seconds later, and sent on to key
     /// frames, though each of them decodes in software at five times real time or more.)
     pub grace: Duration,
+    /// An input goes up to the card only while the card's decoder, where it says how busy it
+    /// is ([`Governor::set_card_use`]), was at work for less than this share of the last
+    /// [`Policy::clean`], in percent. (On nixark an input of the test mix takes 2 to 3 % of
+    /// the decoder, and the decoder is behind from about 93 %; at 85 % there is room for one
+    /// more and for what the inputs' key frames ask at once.)
+    pub card_room: f64,
 }
 
 impl Policy {
@@ -101,6 +111,7 @@ impl Policy {
             clean: Duration::from_secs(60),
             hold_max: Duration::from_secs(1800),
             grace: Duration::from_secs(10),
+            card_room: 85.0,
         }
     }
 }
@@ -155,6 +166,9 @@ pub struct Governor {
     wait: Duration,
     /// When an input last went up, until a place is found behind.
     tried: Option<Instant>,
+    /// How busy the card's decoder was, in percent, at each reading of the last
+    /// [`Policy::clean`].
+    card_use: VecDeque<(Instant, f64)>,
     moves: Vec<Move>,
     /// Cores idle over the last second, as last told ([`Governor::set_idle`]).
     idle_cores: f64,
@@ -169,6 +183,7 @@ impl Governor {
             clean_since: now,
             wait: policy.clean,
             tried: None,
+            card_use: VecDeque::new(),
             moves: Vec::new(),
             idle_cores: f64::INFINITY,
             policy,
@@ -214,6 +229,27 @@ impl Governor {
     /// How many cores of the machine were idle over the last second.
     pub fn set_idle(&mut self, cores: f64) {
         self.idle_cores = cores;
+    }
+
+    /// How busy the card's decoder is now, in percent, where the card says.
+    pub fn set_card_use(&mut self, percent: f64, now: Instant) {
+        self.card_use.push_back((now, percent));
+        while self
+            .card_use
+            .front()
+            .is_some_and(|(t, _)| now.duration_since(*t) > self.policy.clean)
+        {
+            self.card_use.pop_front();
+        }
+    }
+
+    /// The card's decoder over the last [`Policy::clean`], in percent: `None` where the card
+    /// does not say, or has not said for most of that time yet.
+    pub fn card_use(&self) -> Option<f64> {
+        let (first, _) = self.card_use.front()?;
+        let (last, _) = self.card_use.back()?;
+        (last.duration_since(*first) >= self.policy.clean / 2)
+            .then(|| self.card_use.iter().map(|(_, p)| p).sum::<f64>() / self.card_use.len() as f64)
     }
 
     /// Whether the machine has the cores for one more input in software.
@@ -423,6 +459,9 @@ impl Governor {
     /// One input a place up: the most important one that may.
     fn raise(&mut self, now: Instant) {
         let room = self.room();
+        // A card that says how busy its decoder is takes another input only with room for
+        // it; one that does not say is tried (the wait above).
+        let card = self.card_use().is_none_or(|p| p < self.policy.card_room);
         let best = self
             .inputs
             .iter()
@@ -434,9 +473,9 @@ impl Governor {
                 }
                 let to = match e.level {
                     // from key frames to where it may be: the card if it may, else software
-                    Level::KeyFrames if e.top == Level::Card => Level::Card,
+                    Level::KeyFrames if e.top == Level::Card && card => Level::Card,
                     Level::KeyFrames if room && !e.too_much_for_software => Level::Software,
-                    Level::Software => Level::Card,
+                    Level::Software if card => Level::Card,
                     _ => return None,
                 };
                 Some(((std::cmp::Reverse(e.priority), e.level), i, to))
@@ -616,6 +655,32 @@ mod tests {
         g.leave(ids[0]);
         run(&mut g, &ids[1..], t0, 610, 210, late);
         assert_eq!(ups(&mut g), 1);
+    }
+
+    #[test]
+    fn a_card_that_says_it_is_busy_is_not_tried() {
+        let t0 = Instant::now();
+        let mut g = Governor::new(Policy::new(2.0), t0);
+        g.set_idle(8.0);
+        let ids = [
+            g.enter("a", 0, Level::Card, Level::Card, 0.5, t0),
+            g.enter("b", 0, Level::Software, Level::Card, 0.5, t0),
+        ];
+        // nothing is ever late; the card's decoder is at 90 %
+        for s in 0..300 {
+            g.set_card_use(90.0, secs(t0, f64::from(s)));
+            run(&mut g, &ids, t0, s, 1, |_, _| false);
+        }
+        assert!(g.take_moves().is_empty());
+        assert_eq!(g.card_use(), Some(90.0));
+        // at 70 % b goes up, once the minute's readings say so
+        for s in 300..400 {
+            g.set_card_use(70.0, secs(t0, f64::from(s)));
+            run(&mut g, &ids, t0, s, 1, |_, _| false);
+        }
+        let m = g.take_moves();
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert_eq!((m[0].input.as_str(), m[0].to), ("b", Level::Card));
     }
 
     #[test]

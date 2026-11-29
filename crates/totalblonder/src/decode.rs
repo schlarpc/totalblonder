@@ -71,6 +71,9 @@ pub struct AdmissionGauges {
     pub levels: [Gauge; 3],
     /// Inputs moved from one of those places to another.
     pub moves: crate::metrics::Counter,
+    /// How busy the card's video decoder was over the last minute, in percent (0 where the
+    /// card does not say).
+    pub card_use: Gauge,
     /// Millionths of the decoder's planned capacity admitted (NVDEC only).
     pub device_ppm: Gauge,
     /// Thousandths of a core the inputs the decoder had no room for take in software (NVDEC
@@ -95,6 +98,8 @@ pub struct Admission {
     measured: bool,
     /// The machine's idle time as last read from `/proc/stat`: (when, idle and total ticks).
     cpu: Mutex<Option<(Instant, u64, u64)>>,
+    /// The card's own word on how busy its decoder is, where it gives one.
+    card_use: Option<tb_device_gpu::nvml::DecoderUse>,
 }
 
 impl std::fmt::Debug for Admission {
@@ -130,7 +135,20 @@ impl Admission {
                 hw,
             ),
         };
+        let card_use = (hw == HwDecode::Cuda && measured)
+            .then(|| match tb_device_gpu::nvml::DecoderUse::open() {
+                Ok(u) => Some(u),
+                Err(e) => {
+                    tracing::warn!(
+                        "the card does not say how busy its decoder is ({e}): whether it has \
+                         room for another input is found by trying"
+                    );
+                    None
+                }
+            })
+            .flatten();
         Arc::new(Self {
+            card_use,
             policy: Mutex::new(policy),
             hw,
             gauges,
@@ -403,6 +421,14 @@ impl Place {
             .unwrap_or_else(|e| e.into_inner());
         if let Some(idle) = idle {
             g.set_idle(idle);
+            // (at the same pace: about once a second for the server)
+            if let Some(p) = self.admission.card_use.as_ref().and_then(|u| u.percent()) {
+                g.set_card_use(f64::from(p), now);
+            }
+            self.admission
+                .gauges
+                .card_use
+                .set(g.card_use().map_or(0, |p| p.round() as u64));
         }
         let level = g.report(id, pictures, late, now);
         for m in g.take_moves() {

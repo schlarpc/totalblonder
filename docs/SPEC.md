@@ -1217,6 +1217,15 @@ its sound whole; an input is never taken off the air):
   an input leaves. The input that comes down is seldom the one that went up, so the hold of
   each input did not stop a full card from being tried every minute.
 
+A trial of a full card still costs the inputs on it late pictures and sound, however rare.
+The time its pictures come out ahead does not say that a decoder is nearly full (on nixark
+350 ms and more to spare at 40, 41 and 42 inputs on the card, 20 ms within seconds of the
+42nd), but the card does: its decoder was at work 89 % of the time at 40 inputs, 92 % at 41,
+93 to 98 % at 42. Where the card says (NVML, `tb_device_gpu::nvml`; one NVIDIA card), an
+input goes up to it only while the decoder was under 85 % over the last minute
+(`decoder_card_use_percent`), and a full card is not tried at all. Where it does not say,
+the trial and its doubling wait remain.
+
 A program whose input is given key frames only (the governor's lowest place, a decoder that
 is behind, the wait for a key frame after a move) keeps its input on the air: the decoder's
 thread says so (`LiveEvent::Sparse`), and the fallback chain (§9.5) then takes a picture that
