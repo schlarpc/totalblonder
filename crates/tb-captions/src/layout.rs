@@ -11,7 +11,8 @@
 //! receivers share: 32 characters per row, CTA-708-E §9.4 p.88; four rows, §9.5):
 //! - at most 32 cells per row (CTA-608-E C.13, p.75), counted as [`crate::cea608::row_cells`]
 //!   counts them: a cell per character, per mid-row code that a style change needs, and one
-//!   more after an extended character in the last cell. Lines are wrapped at spaces, a word
+//!   more after an extended character in the last cell. Lines are wrapped at spaces into rows
+//!   of about the same length, a word
 //!   longer than a row is cut;
 //! - at most four rows on the screen ("the FCC rules require that decoders be able to display
 //!   up to four rows", CTA-608-E B.3 p.62, C.6 p.73). More rows: the cue's text is wrapped
@@ -212,8 +213,80 @@ fn punctuation_follows_words(cells: &mut [Cell]) {
     }
 }
 
-/// Greedy word wrap of one line into rows of at most [`COLUMNS`] cells.
+/// The words of a line, without the spaces between them.
+fn words_of(cells: &[Cell]) -> Vec<&[Cell]> {
+    cells
+        .split(|c| c.ch == ' ')
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// Words joined by single spaces; a space takes the style of the word before it.
+fn join(words: &[&[Cell]]) -> Vec<Cell> {
+    let mut out: Vec<Cell> = Vec::new();
+    for w in words {
+        if let Some(last) = out.last().copied() {
+            out.push(Cell {
+                ch: ' ',
+                style: last.style,
+            });
+        }
+        out.extend_from_slice(w);
+    }
+    out
+}
+
+/// Word wrap of one line into rows of at most [`COLUMNS`] cells: as few rows as possible, and
+/// among those the most even ones (the least sum of squared widths), so that a line a little
+/// longer than a row becomes two rows of about the same length, not a full row and one word.
+/// A line with a word longer than a row is wrapped greedily, the word cut.
 fn wrap(cells: &[Cell]) -> Vec<Vec<Cell>> {
+    let greedy = wrap_greedy(cells);
+    let words = words_of(cells);
+    let n = greedy.len();
+    if n < 2 || words.iter().any(|w| width(w) > COLUMNS) {
+        return greedy;
+    }
+    let m = words.len();
+    // cost[k][j]: the least cost of the first j words in k rows; from[k][j]: where the last
+    // of those rows starts
+    let mut cost = vec![vec![usize::MAX; m + 1]; n + 1];
+    let mut from = vec![vec![0usize; m + 1]; n + 1];
+    cost[0][0] = 0;
+    for k in 1..=n {
+        for j in k..=m {
+            for i in (k - 1..j).rev() {
+                let w = width(&join(&words[i..j]));
+                if w > COLUMNS {
+                    break;
+                }
+                if cost[k - 1][i] == usize::MAX {
+                    continue;
+                }
+                let c = cost[k - 1][i] + w * w;
+                if c < cost[k][j] {
+                    cost[k][j] = c;
+                    from[k][j] = i;
+                }
+            }
+        }
+    }
+    if cost[n][m] == usize::MAX {
+        return greedy;
+    }
+    let mut rows = Vec::with_capacity(n);
+    let mut j = m;
+    for k in (1..=n).rev() {
+        let i = from[k][j];
+        rows.push(join(&words[i..j]));
+        j = i;
+    }
+    rows.reverse();
+    rows
+}
+
+/// Greedy word wrap: each row takes the words that fit.
+fn wrap_greedy(cells: &[Cell]) -> Vec<Vec<Cell>> {
     let mut rows: Vec<Vec<Cell>> = Vec::new();
     let mut cur: Vec<Cell> = Vec::new();
     // words with the space before them
@@ -518,6 +591,27 @@ mod tests {
         assert_eq!(
             t.iter().map(|x| x.2.as_str()).collect::<Vec<_>>().join(" "),
             long
+        );
+        // a line a little longer than a row: two even rows, no word alone
+        let (s2, _) = screens(
+            &[Cue::plain(
+                Millis(0),
+                Millis(1),
+                &[
+                    "Ancient Hawaiians often turned to the",
+                    "soothing rhizome of the ginger plant",
+                ],
+            )],
+            &LayoutCfg::default(),
+        );
+        assert_eq!(
+            texts(&s2[0]).into_iter().map(|x| x.2).collect::<Vec<_>>(),
+            [
+                "Ancient Hawaiians",
+                "often turned to the",
+                "soothing rhizome of",
+                "the ginger plant"
+            ]
         );
         // a word longer than a row
         let w = "x".repeat(70);
