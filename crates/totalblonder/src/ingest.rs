@@ -668,8 +668,10 @@ pub fn run_srt(
 }
 
 /// Plays an MPEG-TS file as an input, looped, paced by its own time stamps (a standby source,
-/// SPEC §9.5 level 2). Each pass is a session of its own: it ends with `End` and the next starts
-/// from the top, so the timeline mapper starts a new session at the loop point.
+/// SPEC §9.5 level 2). The passes are one session: at the loop point the file's stamps jump
+/// back and nothing else happens, as with a source that splices its content, and the input
+/// goes on across the jump (`continuity`). Each pass is paced on from where the one before
+/// ended.
 pub fn run_ts_file(
     path: std::path::PathBuf,
     mut sink: Box<dyn EventSink>,
@@ -681,6 +683,8 @@ pub fn run_ts_file(
     // Events are handed over this far ahead of their time stamps (the decoder and mapper
     // absorb it as arrival jitter).
     let lead = Duration::from_millis(300);
+    // When the pass before ends: one step after its last packet was due.
+    let mut goes_on: Option<Instant> = None;
     while !clock.stopping() {
         let file = match std::fs::File::open(&path) {
             Ok(f) => f,
@@ -695,17 +699,31 @@ pub fn run_ts_file(
         let mut demux = Demuxer::new(DemuxConfig::default());
         let mut origin: Option<(Instant, i64)> = None;
         let mut buf = vec![0u8; 188 * 512];
-        let deliver = |events: Vec<tb_tsin::TsEvent>,
-                       sink: &mut dyn EventSink,
-                       origin: &mut Option<(Instant, i64)>|
+        let start = goes_on.unwrap_or_else(Instant::now);
+        // the first stream's last packet of this pass: when it was due, and its step
+        let mut first: Option<(tb_media::StreamIndex, Instant, Duration)> = None;
+        let mut deliver = |events: Vec<tb_tsin::TsEvent>,
+                           sink: &mut dyn EventSink,
+                           origin: &mut Option<(Instant, i64)>|
          -> bool {
             for e in events {
                 if let InputEvent::Packet(p) = &e.event
                     && let Some(t) = p.dts.or(p.pts)
                 {
                     let t = t.saturating_mul(300);
-                    let (o_wall, o_t) = *origin.get_or_insert((Instant::now(), t));
+                    let (o_wall, o_t) = *origin.get_or_insert((start, t));
                     let due = o_wall + Duration::from_nanos((t - o_t).max(0) as u64 * 1000 / 27);
+                    match &mut first {
+                        Some((s, was, step)) if *s == p.stream => {
+                            let d = due.saturating_duration_since(*was);
+                            if !d.is_zero() && d <= Duration::from_millis(200) {
+                                *step = d;
+                            }
+                            *was = (*was).max(due);
+                        }
+                        Some(_) => {}
+                        None => first = Some((p.stream, due, Duration::from_nanos(33_366_667))),
+                    }
                     while Instant::now() + lead < due {
                         if clock.stopping() {
                             return false;
@@ -740,8 +758,15 @@ pub fn run_ts_file(
         if !deliver(demux.take_events(), sink.as_mut(), &mut origin) {
             return;
         }
-        sink.event(InputEvent::End(EndReason::Closed));
+        // A file that is behind the wall clock (a slow disk, a stopped machine) starts its
+        // next pass now, not in the past.
+        goes_on = first.map(|(_, was, step)| was + step).filter(|t| {
+            t.checked_duration_since(Instant::now()).is_some() || {
+                Instant::now().duration_since(*t) < Duration::from_secs(1)
+            }
+        });
     }
+    sink.event(InputEvent::End(EndReason::Closed));
 }
 
 #[cfg(test)]

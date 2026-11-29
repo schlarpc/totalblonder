@@ -138,6 +138,8 @@ pub struct LiveStats {
     pub slack_ms: crate::metrics::Gauge,
     /// Video packets not given to the decoder because it was behind (`decode::Place::slack`).
     pub behind_packets: Counter,
+    /// Jumps of the input's time stamps that were carried over (`continuity`).
+    pub jumps: Counter,
 }
 
 /// Where a live input's output goes and in what form.
@@ -428,13 +430,11 @@ pub fn run_decoder(
     // the input's place as measured, and whether the governor has moved it from the table's
     let mut load = admission.enter(name, target.priority, on_card);
     let mut moved = false;
-    // The run of the input (one for each time the input announces its streams: a connection,
-    // a file from its start) and the time of its first picture. The decoder may still hold
-    // pictures of the run before when the streams are announced, so a run starts at the first
-    // picture after that whose time is not the next in line.
-    let mut run: (u32, i64) = (0, 0);
-    let mut run_due = false;
-    let mut last_ticks: Option<i64> = None;
+    // The input's stamps, carried on across its jumps, and its runs (`continuity`).
+    let mut cont = crate::continuity::Continuity::new();
+    // the worker has the session's streams (they were announced and the session has not
+    // ended)
+    let mut session_open = false;
     let announce = |dec: &mut Decoder,
                     list: &[tb_media::StreamInfo],
                     placement: Placement,
@@ -491,13 +491,26 @@ pub fn run_decoder(
             let due = held
                 .front()
                 .is_some_and(|(at, _)| at.elapsed() >= HOLD || held.len() > HELD_MAX);
-            match due.then(|| held.pop_front()).flatten().map(|(_, ev)| ev) {
-                Some(ev) => {
+            match due.then(|| held.pop_front()).flatten() {
+                Some((arrived, mut ev)) => {
+                    if let InputEvent::Packet(p) = &mut ev
+                        && let Some(&(tb, _)) = bases.get(&p.stream)
+                    {
+                        let video = video_info.as_ref().is_some_and(|i| i.index == p.stream);
+                        cont.stamp(p, tb, video, video_info.is_some(), arrived);
+                        stats.jumps.add(std::mem::take(&mut cont.jumps));
+                    }
                     match &ev {
+                        // the same streams again in a session that has not ended (a file
+                        // played again from its start): the decoders go on
+                        InputEvent::Streams(s) if session_open && streams.as_ref() == Some(s) => {
+                            continue;
+                        }
                         InputEvent::Streams(s) => {
                             // the previous session's share first, so it is not in the way
                             drop(seat.take());
-                            run_due = true;
+                            cont.announced();
+                            session_open = true;
                             fell_back = false;
                             video_info = s
                                 .iter()
@@ -535,6 +548,7 @@ pub fn run_decoder(
                                 .collect();
                         }
                         InputEvent::End(_) => {
+                            session_open = false;
                             seat = None;
                             let _ = mapper.closed();
                             let _ = target.video.try_send(LiveEvent::Closed);
@@ -666,16 +680,9 @@ pub fn run_decoder(
                     };
                     let pic = match made {
                         Ok(mut p) => {
-                            if run_due && last_ticks.is_none_or(|l| (ticks - l).abs() > 27_000_000)
-                            {
-                                run = (run.0 + 1, ticks);
-                                run_due = false;
-                            }
-                            last_ticks = Some(ticks);
-                            p.media = (run.0 > 0).then_some(crate::surface::MediaAt {
-                                run: run.0,
-                                ms: (ticks - run.1) / 27_000,
-                            });
+                            p.media = cont
+                                .media(ticks)
+                                .map(|(run, ms)| crate::surface::MediaAt { run, ms });
                             Arc::new(p)
                         }
                         Err(e) => {

@@ -28,6 +28,7 @@ pub mod audio;
 pub mod audio_routes;
 pub mod carrier;
 pub mod config;
+pub mod continuity;
 pub mod control;
 pub mod crew;
 pub mod decode;

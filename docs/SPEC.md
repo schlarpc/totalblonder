@@ -1252,6 +1252,20 @@ after; audio blocks given up from a backlog 166 before and none after. In the 10
 settling the fill is 0.9 M before and 0.8 M after; what that remainder is has not been
 found (the clips loop every 20 s, and a new session's sound waits for its first picture).
 
+That remainder was the loop itself: each pass of a file was a session of its own (the
+decoders opened anew, the time line started again from the first decoded picture). An
+input's time stamps now run on across a jump (`continuity`): a decoding time that goes back
+by more than 0.5 s, or forward by more than 1 s beyond what the wall clock explains, is a
+splice, and the stamps after it are moved so that the first picture follows the last one by
+one picture's time, the sound with it. The decoders, the time line and the sample clock see
+one input that never stopped; streams announced again unchanged in a session that has not
+ended leave the decoders open. A file input no longer ends its session at the loop point and
+paces each pass on from the end of the one before. Each stretch between jumps is a run, by
+which subtitles are timed. Measured as above, 100 s after settling: 250 jumps carried over
+(`input_time_jumps_total`), new time line sessions 5 where there were about 250, fill 0.09 M
+samples where there were 0.84 M (2 s over 50 programs); over the whole 240 s, 1.7 M where
+there were 4.9 M.
+
 ## 11. Monitoring
 Three layers watch the output, from nearest to furthest: a checker on each mux's own output
 before it is sent, the modulator's status pages (§10.2), and a tuner on the RF output. A

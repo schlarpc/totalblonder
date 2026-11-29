@@ -349,6 +349,7 @@ fn start_live(
             ("decoded_card_refused_total", &lstats.card_refused),
             ("decoded_late_pictures_total", &lstats.late_pictures),
             ("decoder_behind_packets_total", &lstats.behind_packets),
+            ("input_time_jumps_total", &lstats.jumps),
         ] {
             reg.add(metric, l.clone(), Value::Counter(c.clone()));
         }
