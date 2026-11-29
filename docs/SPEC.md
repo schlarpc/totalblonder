@@ -398,6 +398,25 @@ A/V sync: video and audio of a session share one `offset` and `skew`, so their r
 timing is the producer's. The target is audio within ±1 AC-3 frame of video, checked with a
 sync clip (standards-digest §5.5).
 
+Measured with the sync clip (`tools/rfprobe/sync.py`), the sound was between 10 ms before
+and 18 ms after its picture, a different amount at each start of a session and steady from
+there. Three things made it, and with them gone it is within a millisecond at every start
+(three programs, 1080i, 720p and 480i, twelve starts):
+
+- The frame clock shows a picture at an output tick, up to a tick from where the mapper
+  put it; the sound stays where the mapper put it. A session's first picture is now put on
+  the output's frame grid (`MapperConfig::grid`: the first grid time `J` or more after its
+  arrival), so the pictures of an input at the output's rate are shown at their own times.
+  An input at another rate, or one whose clock drifts, still has its pictures up to half a
+  tick either side of their sound: that is what showing them at another rate is.
+- The AC-3 encoder delays its input by 256 samples (5.3 ms), which nothing took off: an
+  input's blocks are now put that much earlier on the track's time line.
+- A video hub that fell behind its clock left the frame periods it missed out, and the
+  encoder sessions, which count their display time by the pictures they are given, stamped
+  every later picture that much early: a stall of 150 ms left the sound 150 ms behind its
+  pictures until the server was started again. The hub now makes those periods up as
+  repeats (`video::MAX_BEHIND`).
+
 ### 5.5 Wall-clock time
 
 The STT (§7.4) needs UTC. The mux converts a slot time to UTC through a

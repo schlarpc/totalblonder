@@ -656,10 +656,16 @@ pub fn arena_sizes(
 
 /// How many tick periods the hub may be behind its clock. Every tick is due at its own time,
 /// so a hub that falls behind (a stall, or more work than a period holds) would make each
-/// later picture late by as much, for good: the programs would never again be on time. Past
-/// this the hub gives up the frame periods it missed and goes on from the present one. The
-/// programs then have a gap in their pictures (a receiver holds the last one), which is what
-/// a stall is; they do not have every picture late from then on.
+/// later picture late by as much until it has worked the time off, a period's work at a time.
+/// Past this the hub makes the frame periods it missed up at once: every program's pictures
+/// of those periods are repeats made on the host (the encoders are held, nothing is
+/// converted), which cost next to nothing, and it goes on from the present one with a key
+/// frame. A receiver holds the last picture, which is what a stall is.
+///
+/// The periods are not left out: an encoder session counts its display time by the pictures
+/// it is given, and a session given none for a stretch stamps every later picture that much
+/// early, for good (measured with the sync clip: a stall of 150 ms left the sound 150 ms
+/// behind its pictures until the server was started again).
 pub const MAX_BEHIND: u64 = 3;
 
 /// How long the hub's ticks take: the encoder's whole work for one frame period (queueing,
@@ -1203,6 +1209,8 @@ pub fn run<D: SurfaceDevice>(
     timing.stats.period_us.set(tick / 27);
     let mut tick_max_us = 0u64;
     let mut k: u64 = 0;
+    // The hub is making up frame periods it missed ([`MAX_BEHIND`]).
+    let mut catching = false;
     loop {
         let t = timing.p0 + k * tick;
         let wake = t.saturating_sub(timing.delay);
@@ -1212,15 +1220,22 @@ pub fn run<D: SurfaceDevice>(
         // (in real time only: an offline run's clock waits for the hub)
         if timing.epoch.is_some() {
             let behind = clock.now().saturating_sub(wake) / tick;
-            if behind > MAX_BEHIND {
+            if !catching && behind > MAX_BEHIND {
+                catching = true;
                 timing.stats.skipped.add(behind);
                 tracing::warn!(
                     frame_periods = behind,
                     behind_ms = behind * tick / 27_000,
-                    "the video hub was behind its clock: the frame periods it missed are given up"
+                    "the video hub was behind its clock: the frame periods it missed are repeats"
                 );
-                k += behind;
-                continue;
+                for &sid in &ids {
+                    let _ = eng.enc_mut().hold(sid, true);
+                }
+            } else if catching && behind == 0 {
+                catching = false;
+                for &sid in &ids {
+                    let _ = eng.enc_mut().hold(sid, false);
+                }
             }
         }
         let woke = Instant::now();
@@ -1305,7 +1320,7 @@ pub fn run<D: SurfaceDevice>(
                 };
                 let first_unit = &pic.first().data;
                 let second_unit = pic.second().map(|u| &u.data);
-                let src = if pic.again && !first[i] {
+                let src = if (pic.again || catching) && !first[i] {
                     FrameSource::Again
                 } else if first_unit.pic.is_none() && second_unit.is_none_or(|d| d.pic.is_none()) {
                     // the slate
@@ -1433,6 +1448,8 @@ pub fn run<D: SurfaceDevice>(
                 Scene::Slate => i64::MAX,
             };
             let src = match (&scene, decision) {
+                // (a frame period being made up: nothing is converted for a repeat)
+                _ if catching && !first[i] => FrameSource::Again,
                 (Scene::Live { now, prev, .. }, Decision::Convert { progressive, jobs }) => {
                     shown_idx = now.idx;
                     let parts: Vec<Part> = jobs
