@@ -34,6 +34,13 @@ Common to both: at most 38.8 Mbit/s per carrier (256-QAM Annex B), MPEG-2 or H.2
 audio, multicast with IGMP v2/v3 or unicast. The box inserts and deletes null packets and
 corrects PCR but does no rate control: a carrier sent too fast breaks up on the TV.
 
+"Too fast" starts below 38.8 Mbit/s. The box adds packets of its own to each carrier, and a
+carrier that leaves no room for them makes its buffer grow until audio and video come after
+their time stamps; it then drops about half a second of the carrier and counts a Timestamp
+Error on its debug page. At 38.8 Mbit/s that happened every 110 seconds with five programs
+and every 8 minutes with two. totalblonder sends 38.6 Mbit/s by default and refuses more than
+38.69 (`ts_rate`; SPEC §10.5).
+
 totalblonder uses MPTS mode: it sends each carrier's whole transport stream, tables included.
 
 A PMT may take several transport packets. The box reads every PMT (Stream Info lists what it

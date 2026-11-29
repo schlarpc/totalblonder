@@ -176,7 +176,7 @@ pub struct CarrierGauges {
     /// Worst pacer lateness, µs.
     pub late_max_us: Gauge,
     /// Per program: video AUs, video dropped, audio AUs, audio dropped, max PCR gap µs.
-    pub programs: Vec<[Gauge; 5]>,
+    pub programs: Vec<[Gauge; 9]>,
     /// The pacer's counters.
     pub tx: Option<std::sync::Arc<tb_output::pacer::TxStats>>,
     /// Self-check findings by severity S1–S4 (SPEC §11.2).
@@ -212,6 +212,10 @@ impl CarrierGauges {
                         reg.gauge("audio_frames_total", pl(p)),
                         reg.gauge("late_audio_frames_total", pl(p)),
                         reg.gauge("pcr_interval_max_microseconds", pl(p)),
+                        reg.gauge("video_sent_late_total", pl(p)),
+                        reg.gauge("video_sent_late_max_microseconds", pl(p)),
+                        reg.gauge("video_model_late_total", pl(p)),
+                        reg.gauge("video_model_late_max_microseconds", pl(p)),
                     ]
                 })
                 .collect(),
@@ -265,6 +269,10 @@ impl CarrierGauges {
                 g[2].set(p.audio_aus);
                 g[3].set(p.audio_dropped);
                 g[4].set(p.max_pcr_gap / 27);
+                g[5].set(p.video_sent_late);
+                g[6].set(p.max_sent_late / 27);
+                g[7].set(p.video_model_late);
+                g[8].set(p.max_model_late / 27);
             }
         }
     }

@@ -2,7 +2,7 @@
 # Unknown keys are refused. Values shown are the defaults where a default exists.
 
 [output]
-ts_rate = 38_800_000          # bit/s per carrier; must stay below 38,810,701 (256-QAM Annex B)
+ts_rate = 38_600_000          # bit/s per carrier; at most 38,694,269: the modulator needs room under its 38,810,701 (256-QAM Annex B) for packets of its own
 null_floor = 0.02             # fraction of the rate kept free of programs
 packets_per_datagram = 7      # 1..=7
 framing = "udp"               # udp | rtp (for udp:// destinations; rtp:// always uses RTP)

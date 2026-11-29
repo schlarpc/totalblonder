@@ -217,6 +217,16 @@ pub struct ProgramStats {
     pub reconfigs: u64,
     /// The last access unit found late (the first of a run of dropped ones).
     pub last_late: Option<LateAu>,
+    /// Access units whose last packet went after their decoding time.
+    pub video_sent_late: u64,
+    /// The most an access unit's last packet went after its decoding time, ticks.
+    pub max_sent_late: u64,
+    /// Access units that would have ended after their decoding time on the channel the
+    /// encoder counts on (each at the delivery rate from `DTS − D` or from the end of the
+    /// one before): the encoder made them too large for its rate.
+    pub video_model_late: u64,
+    /// The most by which one did, ticks.
+    pub max_model_late: u64,
 }
 
 /// An access unit that could no longer be delivered by its decoding time.
@@ -260,6 +270,10 @@ struct VideoState {
     last_pcr: Option<u64>,
     dropping: bool,
     last_dts: Option<Stc>,
+    /// When the access units so far would all have gone, each started at its `DTS − D` or
+    /// when the one before it ended and sent at the delivery rate: the channel the encoder's
+    /// buffer model counts on.
+    model_end: u64,
 }
 
 struct AudioState {
@@ -340,6 +354,7 @@ impl Mux {
                     last_pcr: None,
                     dropping: false,
                     last_dts: None,
+                    model_end: 0,
                 },
                 audio: p
                     .audio
@@ -712,6 +727,15 @@ impl Mux {
         let v = &mut p.video;
         if v.cur.is_none() {
             let au = v.queue.pop_front()?;
+            let pk = (au.data.len() as u64 + 19).div_ceil(176) + 1;
+            let from = v.model_end.max(au.dts.0.saturating_sub(v.cfg.buffer_delay));
+            v.model_end = from + SlotClock::ticks_for(pk, v.cfg.rate_bps);
+            if v.model_end > au.dts.0 {
+                p.stats.video_model_late += 1;
+                p.stats.max_model_late = p.stats.max_model_late.max(v.model_end - au.dts.0);
+                // (what is late is late once: the next one starts from this one's time)
+                v.model_end = au.dts.0;
+            }
             let h = pes::header(
                 StreamId::Video(VideoStreamNumber::ZERO),
                 au.pts.ts90k(),
@@ -731,6 +755,11 @@ impl Mux {
         };
         let pkt = cur.next_packet(v.cfg.pid, &mut v.cc, &af)?;
         if cur.done() {
+            let end = now + self.clock.slot_ticks();
+            if end > dts.0 {
+                p.stats.video_sent_late += 1;
+                p.stats.max_sent_late = p.stats.max_sent_late.max(end - dts.0);
+            }
             let margin = dts.0.saturating_sub(now + self.clock.slot_ticks());
             p.stats.min_dts_margin = Some(p.stats.min_dts_margin.map_or(margin, |m| m.min(margin)));
             p.stats.video_aus += 1;

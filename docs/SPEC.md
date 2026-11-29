@@ -188,7 +188,7 @@ Terms used below:
 | Service | The stable identity of a TV channel across restarts and lineup changes: a name, a virtual channel number and a `source_id`. A service is placed on one program of one carrier. |
 | Input | One producer connection (for example one RTMP listener). |
 | Slot | The position of one 188-byte TS packet in a carrier's output. Slots are numbered from 0 at process start. |
-| R | The nominal TS rate of a carrier, 38,800,000 bit/s. |
+| R | The nominal TS rate of a carrier: 38,600,000 bit/s by default (38,800,000 until 2026-11-29; §10.5). |
 | STC | System time clock: the carrier's 27 MHz time base, carried in the stream as PCR. |
 | AU | Access unit: one coded picture or one coded audio frame. |
 | D | The video decoder-buffer delay, `bufsize / maxrate`, 0.5 s by default (§8.2). |
@@ -300,7 +300,7 @@ Frequency accuracy: the standard requires the 27 MHz clock within ±30 ppm and d
 **[proposed]** The host runs an NTP client that slews (never steps) the clock; the server
 exports the kernel's reported frequency error and alarms above 20 ppm. A free-running host is
 assumed to be within ±100 ppm [K] (standards-digest §8), which still keeps R below the
-modulator's rate: R is 276 ppm under 38,810,701 bit/s (standards-digest §8).
+modulator's rate: R is 0.54 % under 38,810,701 bit/s (§10.5).
 
 All 16 carriers read the same host clock but keep separate slot counters and separate `stc0`
 values. Programs on one carrier share that carrier's STC, which is permitted (standards-digest
@@ -1146,6 +1146,27 @@ Recommendation **[proposed]**:
 Whichever is active, the supervisor exports the box's uptime and the time since the last
 table reset, and alarms when the configured limit is exceeded.
 
+### 10.5 Room for the box's own packets **[built]**
+
+The box sends packets of its own in each carrier and does not make room for them. A carrier
+sent at 38.8 Mbit/s (276 ppm under the payload rate, the first default) left it too little:
+its buffer grew a little every second, so every stream reached the cable later and later
+against the box's own PCR, until audio and then video came after their time stamps. The box
+then counts one "Timestamp Error" (`debug.cgi`) and drops about half a second of the carrier,
+and starts again. Measured on nixark on 2026-11-29 through an HDHomeRun, next to a capture of
+the server's own output, which was on time throughout:
+
+| Carrier | Delay added per second | Time between drops |
+|---|---|---|
+| Two programs (bars) | 1.0 ms | about 8 minutes |
+| Five programs | 1.7 ms | about 110 seconds |
+
+So the box needed about 0.13 % of the payload rate for two programs and 0.2 % for five. What
+its packets are is not known. At 38.6 Mbit/s the delay stayed where it was on both carriers.
+`ts_rate` defaults to 38,600,000 (0.54 % under the payload rate) and is refused above
+38,694,269 (0.3 % under). Experiment 5 of §16 (the behavior near the ceiling) would give the
+exact figure; the supervisor could also watch the Timestamp Error counts.
+
 ## 11. Monitoring
 Three layers watch the output, from nearest to furthest: a checker on each mux's own output
 before it is sent, the modulator's status pages (§10.2), and a tuner on the RF output. A
@@ -1331,7 +1352,7 @@ bind = "127.0.0.1:8090"
 sqlite = "/var/lib/totalblonder/state.db"
 
 [output]
-ts_rate = 38_800_000            # bit/s per carrier; validated < 38_810_701
+ts_rate = 38_600_000            # bit/s per carrier; validated <= 38_694_269 (§10.5)
 null_floor = 0.02
 packets_per_datagram = 7
 framing = "udp"                 # udp | rtp

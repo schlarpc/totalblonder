@@ -99,6 +99,22 @@ fn yes() -> bool {
     true
 }
 
+/// The carrier rate when the configuration gives none, bit/s: 0.54 % under the modulator's
+/// payload rate.
+///
+/// The EQAM-420B sends packets of its own in each carrier and does not make room for them:
+/// a carrier that leaves it less room than those need fills its buffer a little every second
+/// (seen on nixark on 2026-11-29 at 38.8 Mbit/s: every stream reached the cable 1.0 ms later
+/// per second with two programs on the carrier and 1.7 ms with five), until audio and video
+/// come after their time stamps. The box then counts a "Timestamp Error" and drops about half
+/// a second of the carrier. With five programs it needed 0.2 % of the payload rate; this
+/// default leaves more than twice that.
+pub const DEFAULT_TS_RATE: u64 = 38_600_000;
+
+/// The highest carrier rate accepted, bit/s: 0.3 % under the payload rate, a little more room
+/// than the modulator was seen to need with five programs ([`DEFAULT_TS_RATE`]).
+pub const MAX_TS_RATE: u64 = QAM256_PAYLOAD - QAM256_PAYLOAD * 3 / 1000;
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 struct OutputFile {
@@ -117,7 +133,7 @@ struct OutputFile {
 impl Default for OutputFile {
     fn default() -> Self {
         OutputFile {
-            ts_rate: TsRate::DEFAULT.bps(),
+            ts_rate: DEFAULT_TS_RATE,
             null_floor: 0.02,
             packets_per_datagram: 7,
             framing: "udp".into(),
@@ -1134,9 +1150,10 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
     let f: File = toml::from_str(text)?;
     let o = &f.output;
     let rate = TsRate::new(o.ts_rate).ok_or_else(|| rule("ts_rate out of range"))?;
-    if rate.bps() >= QAM256_PAYLOAD {
+    if rate.bps() > MAX_TS_RATE {
         return Err(rule(format!(
-            "ts_rate must stay below the 256-QAM payload rate {QAM256_PAYLOAD}"
+            "ts_rate must be at most {MAX_TS_RATE}: 0.3 % under the 256-QAM payload rate \
+             {QAM256_PAYLOAD}, the room the modulator needs for its own packets"
         )));
     }
     let per = PerDatagram::new(o.packets_per_datagram)

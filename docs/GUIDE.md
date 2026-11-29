@@ -95,7 +95,8 @@ ignored.
 
 ## 4. Channels: carriers, programs and services
 
-A **carrier** is one QAM channel on the cable, about 38.8 Mbit/s. On the EQAM-420B, carrier
+A **carrier** is one QAM channel on the cable, 38.8 Mbit/s, of which the server sends 38.6
+(`[output] ts_rate`: the modulator needs the rest, `EQAM-420B.md`). On the EQAM-420B, carrier
 *n* is the modulator's input slot *n* (1 to 16), and the modulator decides which RF channel
 it goes out on (§9).
 
