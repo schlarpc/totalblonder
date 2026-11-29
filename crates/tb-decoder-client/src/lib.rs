@@ -274,8 +274,11 @@ pub struct DecoderPool {
     cfg: Arc<PoolConfig>,
     gate: Arc<StartGate>,
     /// The shared workers and how many decoders each was given ([`PoolConfig::shared`]).
-    groups: Arc<std::sync::Mutex<Vec<(Arc<Group>, usize)>>>,
+    groups: Arc<std::sync::Mutex<Groups>>,
 }
+
+/// The shared workers of a pool and the decoders given to each.
+type Groups = Vec<(Arc<Group>, usize)>;
 
 /// How many workers of a pool may be between their start and their `Ready` at once.
 ///

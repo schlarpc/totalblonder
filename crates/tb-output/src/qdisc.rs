@@ -107,19 +107,21 @@ pub fn of_address(addr: Ipv4Addr) -> io::Result<(String, Vec<String>)> {
     let mut name = format!("#{index}");
     // ifinfomsg: family, pad, type (u16), index (i32), flags, change
     dump(RTM_GETLINK, RTM_NEWLINK, 0, 16, |b| {
-        if b.len() >= 16 && i32::from_ne_bytes([b[4], b[5], b[6], b[7]]) == index {
-            if let Some((_, v)) = attrs(b, 16).find(|(t, _)| *t == IFLA_IFNAME) {
-                name = text(v);
-            }
+        if b.len() >= 16
+            && i32::from_ne_bytes([b[4], b[5], b[6], b[7]]) == index
+            && let Some((_, v)) = attrs(b, 16).find(|(t, _)| *t == IFLA_IFNAME)
+        {
+            name = text(v);
         }
     })?;
     let mut kinds = Vec::new();
     // tcmsg: family, pad (3), index (i32), handle, parent, info
     dump(RTM_GETQDISC, RTM_NEWQDISC, 0, 20, |b| {
-        if b.len() >= 20 && i32::from_ne_bytes([b[4], b[5], b[6], b[7]]) == index {
-            if let Some((_, v)) = attrs(b, 20).find(|(t, _)| *t == TCA_KIND) {
-                kinds.push(text(v));
-            }
+        if b.len() >= 20
+            && i32::from_ne_bytes([b[4], b[5], b[6], b[7]]) == index
+            && let Some((_, v)) = attrs(b, 20).find(|(t, _)| *t == TCA_KIND)
+        {
+            kinds.push(text(v));
         }
     })?;
     Ok((name, kinds))
