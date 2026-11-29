@@ -1956,6 +1956,7 @@ dependencies = [
 name = "tb-output"
 version = "0.0.0"
 dependencies = [
+ "rustix",
  "socket2 0.6.5",
  "tb-mux",
  "tb-ts",
