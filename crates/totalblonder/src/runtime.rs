@@ -17,7 +17,7 @@
 fn guarded<D: tb_engine::device::TickDevice>(d: D) -> Guarded<D> {
     if std::env::var_os("TB_CHECK_UPLOADS").is_some_and(|v| v == "1") {
         tracing::warn!("TB_CHECK_UPLOADS: every upload is copied and compared (a debugging run)");
-        Guarded::new(d)
+        Guarded::with_snapshots(d)
     } else {
         Guarded::regions_only(d)
     }
@@ -737,7 +737,7 @@ fn start_video(
     let h = crew.spawn_timely("video-hub".into(), RT_VIDEO, stop, move || match kind {
         VideoDevice::Ref => match tb_device_ref::RefDevice::new(arenas) {
             Ok(d) => hub(
-                Guarded::new(d),
+                Guarded::with_snapshots(d),
                 xf_blocks,
                 sessions,
                 timing,

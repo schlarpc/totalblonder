@@ -116,7 +116,7 @@ fn encode_faulty(o: &Opts, trouble: Trouble) -> Outcome {
         bad: None,
         hung: false,
     };
-    run(o, Guarded::new(dev), &mut Vec::new()).unwrap()
+    run(o, Guarded::with_snapshots(dev), &mut Vec::new()).unwrap()
 }
 
 /// Frames copied into the sessions' frame buffers (`--test-input-copy`, `FrameSource::Host`) give
@@ -176,7 +176,7 @@ fn the_files_of_a_run() {
     o.profile = true;
     let dev = RefDevice::new(arena_sizes(&o).unwrap()).unwrap();
     let mut console = Vec::new();
-    let out = run(&o, Guarded::new(dev), &mut console).unwrap();
+    let out = run(&o, Guarded::with_snapshots(dev), &mut console).unwrap();
     assert_eq!(out.status, Status::Complete);
     let r = &out.report;
     assert_eq!((r.pictures, r.repeats, r.failed_ticks), (18, 0, 0));

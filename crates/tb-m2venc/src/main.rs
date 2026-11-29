@@ -114,7 +114,7 @@ fn encode(o: &Opts) -> anyhow::Result<Result<Outcome, RunError>> {
         (DeviceKind::Ref, check) => {
             let d = tb_device_ref::RefDevice::new(arenas).context("reference device")?;
             if check {
-                run(o, Guarded::new(d), &mut console)
+                run(o, Guarded::with_snapshots(d), &mut console)
             } else {
                 run(o, d, &mut console)
             }
@@ -122,7 +122,7 @@ fn encode(o: &Opts) -> anyhow::Result<Result<Outcome, RunError>> {
         (DeviceKind::Cuda, check) => {
             let d = CudaDevice::new(o.gpu, arenas, &Cuda::IMAGE).context("CUDA device")?;
             if check {
-                run(o, Guarded::new(d), &mut console)
+                run(o, Guarded::with_snapshots(d), &mut console)
             } else {
                 run(o, d, &mut console)
             }
@@ -130,7 +130,7 @@ fn encode(o: &Opts) -> anyhow::Result<Result<Outcome, RunError>> {
         (DeviceKind::Hip, check) => {
             let d = HipDevice::new(o.gpu, arenas, &Hip::IMAGE).context("HIP device")?;
             if check {
-                run(o, Guarded::new(d), &mut console)
+                run(o, Guarded::with_snapshots(d), &mut console)
             } else {
                 run(o, d, &mut console)
             }

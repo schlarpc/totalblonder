@@ -88,7 +88,7 @@ impl TickDevice for RefDevice {
 /// A device with the host-arena rule checked around it (`tb_device::sim::Checked`, with the
 /// wait class passed through): a plan that names a host region of a plan in flight is refused,
 /// and a region changed while its plan was in flight fails that plan's completion with
-/// `DeviceError::BadPlan`. [`Guarded::new`] snapshots every upload's bytes, so it is for tests
+/// `DeviceError::BadPlan`. [`Guarded::with_snapshots`] snapshots every upload's bytes, so it is for tests
 /// and debug runs; [`Guarded::regions_only`] keeps the first check and copies nothing.
 #[derive(Debug)]
 pub struct Guarded<D> {
@@ -97,8 +97,10 @@ pub struct Guarded<D> {
 }
 
 impl<D: TickDevice> Guarded<D> {
-    /// Check the rule around `inner`.
-    pub fn new(inner: D) -> Self {
+    /// Check the rule around `inner`, with a copy of every upload compared at the wait: for
+    /// tests and debugging runs. (There is no constructor without a word on the cost: the
+    /// server ran with this one until its video thread was profiled.)
+    pub fn with_snapshots(inner: D) -> Self {
         Self {
             inner,
             guard: HostGuard::new(),

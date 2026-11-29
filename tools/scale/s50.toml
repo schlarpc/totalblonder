@@ -1,0 +1,902 @@
+[output]
+self_check = true
+
+[video]
+device = "cuda"
+gpu = 0
+transform_blocks = "usual"
+decode_pictures = "device"
+inputs_per_worker = 8
+
+[control]
+bind = "127.0.0.1:8191"
+
+[statmux]
+enabled = true
+
+[[carrier]]
+id = 1
+destination = "udp://127.0.0.1:21001"
+  [[carrier.program]]
+  number = 1
+  service = "s0"
+  video = { format = "1080i", max_kbps = 12000, min_kbps = 4000 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in0"
+  [[carrier.program]]
+  number = 2
+  service = "s1"
+  video = { format = "720p", max_kbps = 8000, min_kbps = 3000 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in1"
+  [[carrier.program]]
+  number = 3
+  service = "s2"
+  video = { format = "720p", max_kbps = 8000, min_kbps = 3000 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in2"
+  [[carrier.program]]
+  number = 4
+  service = "s3"
+  video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in3"
+  [[carrier.program]]
+  number = 5
+  service = "s4"
+  video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in4"
+  [[carrier.program]]
+  number = 6
+  service = "s5"
+  video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in5"
+
+[[carrier]]
+id = 2
+destination = "udp://127.0.0.1:21002"
+  [[carrier.program]]
+  number = 1
+  service = "s6"
+  video = { format = "1080i", max_kbps = 12000, min_kbps = 4000 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in6"
+  [[carrier.program]]
+  number = 2
+  service = "s7"
+  video = { format = "720p", max_kbps = 8000, min_kbps = 3000 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in7"
+  [[carrier.program]]
+  number = 3
+  service = "s8"
+  video = { format = "720p", max_kbps = 8000, min_kbps = 3000 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in8"
+  [[carrier.program]]
+  number = 4
+  service = "s9"
+  video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in9"
+  [[carrier.program]]
+  number = 5
+  service = "s10"
+  video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in10"
+  [[carrier.program]]
+  number = 6
+  service = "s11"
+  video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in11"
+
+[[carrier]]
+id = 3
+destination = "udp://127.0.0.1:21003"
+  [[carrier.program]]
+  number = 1
+  service = "s12"
+  video = { format = "1080i", max_kbps = 12000, min_kbps = 4000 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in12"
+  [[carrier.program]]
+  number = 2
+  service = "s13"
+  video = { format = "720p", max_kbps = 8000, min_kbps = 3000 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in13"
+  [[carrier.program]]
+  number = 3
+  service = "s14"
+  video = { format = "720p", max_kbps = 8000, min_kbps = 3000 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in14"
+  [[carrier.program]]
+  number = 4
+  service = "s15"
+  video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in15"
+  [[carrier.program]]
+  number = 5
+  service = "s16"
+  video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in16"
+  [[carrier.program]]
+  number = 6
+  service = "s17"
+  video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in17"
+
+[[carrier]]
+id = 4
+destination = "udp://127.0.0.1:21004"
+  [[carrier.program]]
+  number = 1
+  service = "s18"
+  video = { format = "1080i", max_kbps = 12000, min_kbps = 4000 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in18"
+  [[carrier.program]]
+  number = 2
+  service = "s19"
+  video = { format = "720p", max_kbps = 8000, min_kbps = 3000 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in19"
+  [[carrier.program]]
+  number = 3
+  service = "s20"
+  video = { format = "720p", max_kbps = 8000, min_kbps = 3000 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in20"
+  [[carrier.program]]
+  number = 4
+  service = "s21"
+  video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in21"
+  [[carrier.program]]
+  number = 5
+  service = "s22"
+  video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in22"
+  [[carrier.program]]
+  number = 6
+  service = "s23"
+  video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in23"
+
+[[carrier]]
+id = 5
+destination = "udp://127.0.0.1:21005"
+  [[carrier.program]]
+  number = 1
+  service = "s24"
+  video = { format = "1080i", max_kbps = 12000, min_kbps = 4000 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in24"
+  [[carrier.program]]
+  number = 2
+  service = "s25"
+  video = { format = "720p", max_kbps = 8000, min_kbps = 3000 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in25"
+  [[carrier.program]]
+  number = 3
+  service = "s26"
+  video = { format = "720p", max_kbps = 8000, min_kbps = 3000 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in26"
+  [[carrier.program]]
+  number = 4
+  service = "s27"
+  video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in27"
+  [[carrier.program]]
+  number = 5
+  service = "s28"
+  video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in28"
+  [[carrier.program]]
+  number = 6
+  service = "s29"
+  video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in29"
+
+[[carrier]]
+id = 6
+destination = "udp://127.0.0.1:21006"
+  [[carrier.program]]
+  number = 1
+  service = "s30"
+  video = { format = "1080i", max_kbps = 12000, min_kbps = 4000 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in30"
+  [[carrier.program]]
+  number = 2
+  service = "s31"
+  video = { format = "720p", max_kbps = 8000, min_kbps = 3000 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in31"
+  [[carrier.program]]
+  number = 3
+  service = "s32"
+  video = { format = "720p", max_kbps = 8000, min_kbps = 3000 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in32"
+  [[carrier.program]]
+  number = 4
+  service = "s33"
+  video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in33"
+  [[carrier.program]]
+  number = 5
+  service = "s34"
+  video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in34"
+  [[carrier.program]]
+  number = 6
+  service = "s35"
+  video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in35"
+
+[[carrier]]
+id = 7
+destination = "udp://127.0.0.1:21007"
+  [[carrier.program]]
+  number = 1
+  service = "s36"
+  video = { format = "1080i", max_kbps = 12000, min_kbps = 4000 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in36"
+  [[carrier.program]]
+  number = 2
+  service = "s37"
+  video = { format = "720p", max_kbps = 8000, min_kbps = 3000 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in37"
+  [[carrier.program]]
+  number = 3
+  service = "s38"
+  video = { format = "720p", max_kbps = 8000, min_kbps = 3000 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in38"
+  [[carrier.program]]
+  number = 4
+  service = "s39"
+  video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in39"
+  [[carrier.program]]
+  number = 5
+  service = "s40"
+  video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in40"
+  [[carrier.program]]
+  number = 6
+  service = "s41"
+  video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in41"
+
+[[carrier]]
+id = 8
+destination = "udp://127.0.0.1:21008"
+  [[carrier.program]]
+  number = 1
+  service = "s42"
+  video = { format = "1080i", max_kbps = 12000, min_kbps = 4000 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in42"
+  [[carrier.program]]
+  number = 2
+  service = "s43"
+  video = { format = "720p", max_kbps = 8000, min_kbps = 3000 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in43"
+  [[carrier.program]]
+  number = 3
+  service = "s44"
+  video = { format = "720p", max_kbps = 8000, min_kbps = 3000 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in44"
+  [[carrier.program]]
+  number = 4
+  service = "s45"
+  video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in45"
+  [[carrier.program]]
+  number = 5
+  service = "s46"
+  video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in46"
+  [[carrier.program]]
+  number = 6
+  service = "s47"
+  video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in47"
+
+[[carrier]]
+id = 9
+destination = "udp://127.0.0.1:21009"
+  [[carrier.program]]
+  number = 1
+  service = "s48"
+  video = { format = "1080i", max_kbps = 12000, min_kbps = 4000 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in48"
+  [[carrier.program]]
+  number = 2
+  service = "s49"
+  video = { format = "720p", max_kbps = 8000, min_kbps = 3000 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  live = "in49"
+
+[[service]]
+id = "s0"
+name = "S0"
+channel = "100.1"
+source_id = 1
+
+[[service]]
+id = "s1"
+name = "S1"
+channel = "100.2"
+source_id = 2
+
+[[service]]
+id = "s2"
+name = "S2"
+channel = "100.3"
+source_id = 3
+
+[[service]]
+id = "s3"
+name = "S3"
+channel = "100.4"
+source_id = 4
+
+[[service]]
+id = "s4"
+name = "S4"
+channel = "100.5"
+source_id = 5
+
+[[service]]
+id = "s5"
+name = "S5"
+channel = "100.6"
+source_id = 6
+
+[[service]]
+id = "s6"
+name = "S6"
+channel = "101.1"
+source_id = 7
+
+[[service]]
+id = "s7"
+name = "S7"
+channel = "101.2"
+source_id = 8
+
+[[service]]
+id = "s8"
+name = "S8"
+channel = "101.3"
+source_id = 9
+
+[[service]]
+id = "s9"
+name = "S9"
+channel = "101.4"
+source_id = 10
+
+[[service]]
+id = "s10"
+name = "S10"
+channel = "101.5"
+source_id = 11
+
+[[service]]
+id = "s11"
+name = "S11"
+channel = "101.6"
+source_id = 12
+
+[[service]]
+id = "s12"
+name = "S12"
+channel = "102.1"
+source_id = 13
+
+[[service]]
+id = "s13"
+name = "S13"
+channel = "102.2"
+source_id = 14
+
+[[service]]
+id = "s14"
+name = "S14"
+channel = "102.3"
+source_id = 15
+
+[[service]]
+id = "s15"
+name = "S15"
+channel = "102.4"
+source_id = 16
+
+[[service]]
+id = "s16"
+name = "S16"
+channel = "102.5"
+source_id = 17
+
+[[service]]
+id = "s17"
+name = "S17"
+channel = "102.6"
+source_id = 18
+
+[[service]]
+id = "s18"
+name = "S18"
+channel = "103.1"
+source_id = 19
+
+[[service]]
+id = "s19"
+name = "S19"
+channel = "103.2"
+source_id = 20
+
+[[service]]
+id = "s20"
+name = "S20"
+channel = "103.3"
+source_id = 21
+
+[[service]]
+id = "s21"
+name = "S21"
+channel = "103.4"
+source_id = 22
+
+[[service]]
+id = "s22"
+name = "S22"
+channel = "103.5"
+source_id = 23
+
+[[service]]
+id = "s23"
+name = "S23"
+channel = "103.6"
+source_id = 24
+
+[[service]]
+id = "s24"
+name = "S24"
+channel = "104.1"
+source_id = 25
+
+[[service]]
+id = "s25"
+name = "S25"
+channel = "104.2"
+source_id = 26
+
+[[service]]
+id = "s26"
+name = "S26"
+channel = "104.3"
+source_id = 27
+
+[[service]]
+id = "s27"
+name = "S27"
+channel = "104.4"
+source_id = 28
+
+[[service]]
+id = "s28"
+name = "S28"
+channel = "104.5"
+source_id = 29
+
+[[service]]
+id = "s29"
+name = "S29"
+channel = "104.6"
+source_id = 30
+
+[[service]]
+id = "s30"
+name = "S30"
+channel = "105.1"
+source_id = 31
+
+[[service]]
+id = "s31"
+name = "S31"
+channel = "105.2"
+source_id = 32
+
+[[service]]
+id = "s32"
+name = "S32"
+channel = "105.3"
+source_id = 33
+
+[[service]]
+id = "s33"
+name = "S33"
+channel = "105.4"
+source_id = 34
+
+[[service]]
+id = "s34"
+name = "S34"
+channel = "105.5"
+source_id = 35
+
+[[service]]
+id = "s35"
+name = "S35"
+channel = "105.6"
+source_id = 36
+
+[[service]]
+id = "s36"
+name = "S36"
+channel = "106.1"
+source_id = 37
+
+[[service]]
+id = "s37"
+name = "S37"
+channel = "106.2"
+source_id = 38
+
+[[service]]
+id = "s38"
+name = "S38"
+channel = "106.3"
+source_id = 39
+
+[[service]]
+id = "s39"
+name = "S39"
+channel = "106.4"
+source_id = 40
+
+[[service]]
+id = "s40"
+name = "S40"
+channel = "106.5"
+source_id = 41
+
+[[service]]
+id = "s41"
+name = "S41"
+channel = "106.6"
+source_id = 42
+
+[[service]]
+id = "s42"
+name = "S42"
+channel = "107.1"
+source_id = 43
+
+[[service]]
+id = "s43"
+name = "S43"
+channel = "107.2"
+source_id = 44
+
+[[service]]
+id = "s44"
+name = "S44"
+channel = "107.3"
+source_id = 45
+
+[[service]]
+id = "s45"
+name = "S45"
+channel = "107.4"
+source_id = 46
+
+[[service]]
+id = "s46"
+name = "S46"
+channel = "107.5"
+source_id = 47
+
+[[service]]
+id = "s47"
+name = "S47"
+channel = "107.6"
+source_id = 48
+
+[[service]]
+id = "s48"
+name = "S48"
+channel = "108.1"
+source_id = 49
+
+[[service]]
+id = "s49"
+name = "S49"
+channel = "108.2"
+source_id = 50
+
+[[input]]
+id = "in0"
+kind = "file"
+path = "@CLIPS@/h264_1080p30.ts"
+
+[[input]]
+id = "in1"
+kind = "file"
+path = "@CLIPS@/h264_1080i.ts"
+
+[[input]]
+id = "in2"
+kind = "file"
+path = "@CLIPS@/mpeg2_480i.ts"
+
+[[input]]
+id = "in3"
+kind = "file"
+path = "@CLIPS@/h264_720p60.ts"
+
+[[input]]
+id = "in4"
+kind = "file"
+path = "@CLIPS@/hevc10_1080p30.ts"
+
+[[input]]
+id = "in5"
+kind = "file"
+path = "@CLIPS@/h264_480p_4x3.ts"
+
+[[input]]
+id = "in6"
+kind = "file"
+path = "@CLIPS@/film24.ts"
+
+[[input]]
+id = "in7"
+kind = "file"
+path = "@CLIPS@/change.ts"
+
+[[input]]
+id = "in8"
+kind = "file"
+path = "@CLIPS@/h264_1080p30.ts"
+
+[[input]]
+id = "in9"
+kind = "file"
+path = "@CLIPS@/h264_1080i.ts"
+
+[[input]]
+id = "in10"
+kind = "file"
+path = "@CLIPS@/mpeg2_480i.ts"
+
+[[input]]
+id = "in11"
+kind = "file"
+path = "@CLIPS@/h264_720p60.ts"
+
+[[input]]
+id = "in12"
+kind = "file"
+path = "@CLIPS@/hevc10_1080p30.ts"
+
+[[input]]
+id = "in13"
+kind = "file"
+path = "@CLIPS@/h264_480p_4x3.ts"
+
+[[input]]
+id = "in14"
+kind = "file"
+path = "@CLIPS@/film24.ts"
+
+[[input]]
+id = "in15"
+kind = "file"
+path = "@CLIPS@/change.ts"
+
+[[input]]
+id = "in16"
+kind = "file"
+path = "@CLIPS@/h264_1080p30.ts"
+
+[[input]]
+id = "in17"
+kind = "file"
+path = "@CLIPS@/h264_1080i.ts"
+
+[[input]]
+id = "in18"
+kind = "file"
+path = "@CLIPS@/mpeg2_480i.ts"
+
+[[input]]
+id = "in19"
+kind = "file"
+path = "@CLIPS@/h264_720p60.ts"
+
+[[input]]
+id = "in20"
+kind = "file"
+path = "@CLIPS@/hevc10_1080p30.ts"
+
+[[input]]
+id = "in21"
+kind = "file"
+path = "@CLIPS@/h264_480p_4x3.ts"
+
+[[input]]
+id = "in22"
+kind = "file"
+path = "@CLIPS@/film24.ts"
+
+[[input]]
+id = "in23"
+kind = "file"
+path = "@CLIPS@/change.ts"
+
+[[input]]
+id = "in24"
+kind = "file"
+path = "@CLIPS@/h264_1080p30.ts"
+
+[[input]]
+id = "in25"
+kind = "file"
+path = "@CLIPS@/h264_1080i.ts"
+
+[[input]]
+id = "in26"
+kind = "file"
+path = "@CLIPS@/mpeg2_480i.ts"
+
+[[input]]
+id = "in27"
+kind = "file"
+path = "@CLIPS@/h264_720p60.ts"
+
+[[input]]
+id = "in28"
+kind = "file"
+path = "@CLIPS@/hevc10_1080p30.ts"
+
+[[input]]
+id = "in29"
+kind = "file"
+path = "@CLIPS@/h264_480p_4x3.ts"
+
+[[input]]
+id = "in30"
+kind = "file"
+path = "@CLIPS@/film24.ts"
+
+[[input]]
+id = "in31"
+kind = "file"
+path = "@CLIPS@/change.ts"
+
+[[input]]
+id = "in32"
+kind = "file"
+path = "@CLIPS@/h264_1080p30.ts"
+
+[[input]]
+id = "in33"
+kind = "file"
+path = "@CLIPS@/h264_1080i.ts"
+
+[[input]]
+id = "in34"
+kind = "file"
+path = "@CLIPS@/mpeg2_480i.ts"
+
+[[input]]
+id = "in35"
+kind = "file"
+path = "@CLIPS@/h264_720p60.ts"
+
+[[input]]
+id = "in36"
+kind = "file"
+path = "@CLIPS@/hevc10_1080p30.ts"
+
+[[input]]
+id = "in37"
+kind = "file"
+path = "@CLIPS@/h264_480p_4x3.ts"
+
+[[input]]
+id = "in38"
+kind = "file"
+path = "@CLIPS@/film24.ts"
+
+[[input]]
+id = "in39"
+kind = "file"
+path = "@CLIPS@/change.ts"
+
+[[input]]
+id = "in40"
+kind = "file"
+path = "@CLIPS@/h264_1080p30.ts"
+
+[[input]]
+id = "in41"
+kind = "file"
+path = "@CLIPS@/h264_1080i.ts"
+
+[[input]]
+id = "in42"
+kind = "file"
+path = "@CLIPS@/mpeg2_480i.ts"
+
+[[input]]
+id = "in43"
+kind = "file"
+path = "@CLIPS@/h264_720p60.ts"
+
+[[input]]
+id = "in44"
+kind = "file"
+path = "@CLIPS@/hevc10_1080p30.ts"
+
+[[input]]
+id = "in45"
+kind = "file"
+path = "@CLIPS@/h264_480p_4x3.ts"
+
+[[input]]
+id = "in46"
+kind = "file"
+path = "@CLIPS@/film24.ts"
+
+[[input]]
+id = "in47"
+kind = "file"
+path = "@CLIPS@/change.ts"
+
+[[input]]
+id = "in48"
+kind = "file"
+path = "@CLIPS@/h264_1080p30.ts"
+
+[[input]]
+id = "in49"
+kind = "file"
+path = "@CLIPS@/h264_1080i.ts"
+

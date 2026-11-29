@@ -85,7 +85,7 @@ pub fn parse(args: &str) -> Opts {
 pub fn encode(o: &Opts) -> Outcome {
     let dev = RefDevice::new(arena_sizes(o).unwrap()).unwrap();
     let mut console = Vec::new();
-    run(o, Guarded::new(dev), &mut console).unwrap()
+    run(o, Guarded::with_snapshots(dev), &mut console).unwrap()
 }
 
 /// Run a command line given as text.
