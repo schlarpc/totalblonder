@@ -1217,6 +1217,14 @@ its sound whole; an input is never taken off the air):
   an input leaves. The input that comes down is seldom the one that went up, so the hold of
   each input did not stop a full card from being tried every minute.
 
+A program whose input is given key frames only (the governor's lowest place, a decoder that
+is behind, the wait for a key frame after a move) keeps its input on the air: the decoder's
+thread says so (`LiveEvent::Sparse`), and the fallback chain (§9.5) then takes a picture that
+stays for a healthy source, where a second of repeats otherwise means the input is gone.
+Without that word an input with key frames more than a second apart went to its slate, and
+its sound with it, each time its decoder was spared packets. An input that stops altogether
+ends its session as before, and that ends the allowance.
+
 Measured on nixark, 50 inputs on looping clips (a third of 1080 lines), eight to a worker: all
 start on the card, whose decoder is at 100 %; after 90 s and 15 moves 36 are on the card and
 14 in software, none at key frames, the decoder at 75 %, and no picture is decoded late after

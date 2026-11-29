@@ -435,6 +435,10 @@ pub fn run_decoder(
     // the worker has the session's streams (they were announced and the session has not
     // ended)
     let mut session_open = false;
+    // The decoder is given key frames only, and whether the program has been told
+    // (`LiveEvent::Sparse`).
+    let mut sparse = false;
+    let mut sparse_told = false;
     let announce = |dec: &mut Decoder,
                     list: &[tb_media::StreamInfo],
                     placement: Placement,
@@ -564,7 +568,14 @@ pub fn run_decoder(
                         InputEvent::Packet(p)
                             if video_info.as_ref().is_some_and(|i| i.index == p.stream) =>
                         {
-                            match load.pass(p.keyframe) {
+                            let pass = load.pass(p.keyframe);
+                            sparse = pass != decode::Pass::Yes;
+                            if sparse && !sparse_told {
+                                // before the gap, not after it
+                                sparse_told =
+                                    target.video.try_send(LiveEvent::Sparse(true)).is_ok();
+                            }
+                            match pass {
                                 decode::Pass::No => continue,
                                 decode::Pass::Yes => {}
                                 decode::Pass::Alone => {
@@ -583,6 +594,9 @@ pub fn run_decoder(
                 }
                 None => break,
             }
+        }
+        if sparse != sparse_told && target.video.try_send(LiveEvent::Sparse(sparse)).is_ok() {
+            sparse_told = sparse;
         }
         // What the worker made: a bounded batch (until the deadline, and no more frames than
         // the decoder's budget), so that this loop comes round to the input queue, the

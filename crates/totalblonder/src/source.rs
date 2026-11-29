@@ -34,6 +34,11 @@ pub enum LiveEvent {
     },
     /// The input's session ended (connection closed, decoder restarted).
     Closed,
+    /// The input's decoder is given key frames only from here on (`true`: it is behind, the
+    /// governor has it there, or it waits for a key frame after a move), or every packet
+    /// again (`false`). Between the two its pictures come a key-frame interval apart, and a
+    /// picture that stays is the input as it is, not an input that is gone.
+    Sparse(bool),
 }
 
 /// Counters of a program's source.
@@ -105,6 +110,9 @@ struct Feed {
     /// Caption data of the frames received and not yet handed on, by frame, in order: of
     /// every frame, also of those the frame clock never shows.
     cc: VecDeque<(u64, Vec<u8>)>,
+    /// The input's pictures are sparse ([`LiveEvent::Sparse`]) from when this is set, up to
+    /// the frame of the second number if there is one (the first of every packet again).
+    sparse: Option<Option<u64>>,
 }
 
 impl Feed {
@@ -116,6 +124,24 @@ impl Feed {
             next_id: 0,
             frames_in,
             cc: VecDeque::new(),
+            sparse: None,
+        }
+    }
+
+    /// Whether the feed has what a healthy source has at this tick: a new picture, or the
+    /// picture of an input whose decoder is given key frames only (the next one is a
+    /// key-frame interval away; an input that stops altogether ends its session, which ends
+    /// this).
+    fn ok(&mut self, sel: Selection) -> bool {
+        match (sel, self.sparse) {
+            (Selection::New(id), Some(Some(to))) if id.0 >= to => {
+                self.sparse = None;
+                true
+            }
+            (Selection::New(_), _) => true,
+            (Selection::Repeat(_), Some(None)) => true,
+            (Selection::Repeat(id), Some(Some(to))) => id.0 < to,
+            _ => false,
         }
     }
 
@@ -138,9 +164,17 @@ impl Feed {
                         self.frames.pop_front();
                     }
                 }
-                Ok(LiveEvent::Closed) | Err(TryRecvError::Empty | TryRecvError::Disconnected) => {
+                Ok(LiveEvent::Sparse(true)) => self.sparse = Some(None),
+                Ok(LiveEvent::Sparse(false)) => {
+                    if self.sparse.is_some() {
+                        self.sparse = Some(Some(self.next_id));
+                    }
+                }
+                Ok(LiveEvent::Closed) => {
+                    self.sparse = None;
                     return;
                 }
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => return,
             }
         }
     }
@@ -253,8 +287,8 @@ impl LiveProvider {
             t.saturating_sub(c.p0) % c.period.max(1) < c.period / u64::from(c.units.max(1));
         let gop_start =
             first_unit && (k + u64::from(c.phase)).is_multiple_of(u64::from(c.gop.max(1)));
-        let ok = |s: Selection| matches!(s, Selection::New(_));
-        let src = self.fallback.tick(tt, ok(sel[0]), ok(sel[1]), gop_start);
+        let ok: [bool; 2] = [0, 1].map(|i| self.feeds[i].as_mut().is_some_and(|f| f.ok(sel[i])));
+        let src = self.fallback.tick(tt, ok[0], ok[1], gop_start);
         let code = match src {
             Source::Live => 1,
             Source::Standby => 2,
@@ -282,8 +316,8 @@ impl LiveProvider {
                         "held_s",
                         t.saturating_sub(self.since) as f64 / crate::time::HZ as f64,
                     )
-                    .with("live.ok", ok(sel[0]))
-                    .with("standby.ok", ok(sel[1]));
+                    .with("live.ok", ok[0])
+                    .with("standby.ok", ok[1]);
                 ev.level(level);
                 ev.emit();
             }
@@ -456,6 +490,64 @@ mod tests {
         // Back on the slate after the input stopped (hold + one GOP).
         assert_eq!(stats.source.get(), 3);
         assert!(stats.switches.get() >= 2);
+    }
+
+    /// An input whose decoder is given key frames only (two seconds apart here) stays on the
+    /// air with the picture it has; the same pictures without that word are an input that
+    /// keeps going away, and the slate is shown. An input that ends is gone either way.
+    #[test]
+    fn an_input_at_key_frames_only_is_not_an_input_that_is_gone() {
+        let run = |told: bool| {
+            let (tx, rx) = channel();
+            let cad = Cadence {
+                p0: 0,
+                period: P,
+                gop: 15,
+                phase: 0,
+                delay: 0,
+                units: 1,
+            };
+            let stats = SourceStats::default();
+            let mut p = LiveProvider::new(
+                Some(rx),
+                None,
+                Slate::new(64, 32, "T"),
+                cad,
+                FallbackTimes::default(),
+                stats.clone(),
+            );
+            let frame = |k: u64| LiveEvent::Frame {
+                at: k * P + 27_000_000,
+                pic: picture(1),
+            };
+            let mut on_slate = 0;
+            // 10 s of every picture, 20 s of one in sixty, 10 s of every picture, then the
+            // input ends
+            for k in 0..1500u64 {
+                if k == 300 && told {
+                    tx.send(LiveEvent::Sparse(true)).unwrap();
+                }
+                if k == 900 && told {
+                    tx.send(LiveEvent::Sparse(false)).unwrap();
+                }
+                if k == 1200 {
+                    tx.send(LiveEvent::Closed).unwrap();
+                }
+                if k < 300 || (300..900).contains(&k) && k % 60 == 0 || (900..1200).contains(&k) {
+                    tx.send(frame(k)).unwrap();
+                }
+                p.scene(k * P);
+                // (from the fifth second: the input has been promoted)
+                if (150..1200).contains(&k) && stats.source.get() == 3 {
+                    on_slate += 1;
+                }
+            }
+            (on_slate, stats.source.get())
+        };
+        assert_eq!(run(true), (0, 3));
+        let (on_slate, at_end) = run(false);
+        assert!(on_slate > 300, "{on_slate}");
+        assert_eq!(at_end, 3);
     }
 
     /// An interlaced program's frame has a choice per field: of a 59.94 Hz input, two
