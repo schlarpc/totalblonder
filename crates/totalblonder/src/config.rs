@@ -202,6 +202,8 @@ struct VideoFile {
     decode_pictures: String,
     decode_pool_mb: u64,
     inputs_per_worker: u8,
+    spare_cpu_cores: f64,
+    placement: String,
 }
 
 impl Default for VideoFile {
@@ -215,6 +217,8 @@ impl Default for VideoFile {
             decode_pictures: "device".into(),
             decode_pool_mb: 256,
             inputs_per_worker: 1,
+            spare_cpu_cores: 0.0,
+            placement: "measured".into(),
         }
     }
 }
@@ -933,6 +937,12 @@ pub struct Plant {
     pub card: Option<CardPlan>,
     /// Inputs a decoder worker serves (`[video] inputs_per_worker`; 1: a worker for each).
     pub inputs_per_worker: u8,
+    /// Cores the machine keeps idle: inputs move to software decoding only while more are
+    /// idle (`[video] spare_cpu_cores`; not given: a quarter of the machine's, two at least).
+    pub spare_cpu_cores: f64,
+    /// An input's first place is the card's decoder (`[video] placement = "measured"`, the
+    /// default), not the capacity table's (`"table"`); the governor corrects either.
+    pub placement_measured: bool,
     /// Control API address.
     pub control: Option<std::net::SocketAddr>,
     /// The table version file.
@@ -1739,6 +1749,22 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
                 return Err(rule("video inputs_per_worker must be 1 to 32"));
             }
             f.video.inputs_per_worker
+        },
+        placement_measured: match f.video.placement.as_str() {
+            "measured" => true,
+            "table" => false,
+            x => return Err(rule(format!("video placement {x:?}: measured or table"))),
+        },
+        spare_cpu_cores: {
+            let c = f.video.spare_cpu_cores;
+            if c == 0.0 {
+                std::thread::available_parallelism()
+                    .map_or(2.0, |n| (n.get() as f64 / 4.0).max(2.0))
+            } else if (0.1..=1024.0).contains(&c) {
+                c
+            } else {
+                return Err(rule("video spare_cpu_cores must be 0.1 to 1024"));
+            }
         },
         control: f.control.bind,
         versions: f.persistence.versions.clone(),

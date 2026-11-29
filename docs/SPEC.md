@@ -1193,6 +1193,32 @@ Measured on nixark at the interface (tcpdump, 40 s of carrier 9, six programs, 1
 
 What is left are stalls of the whole virtual CPU, which stop the kernel's timer too.
 
+### 10.7 Where an input is decoded, by measurement **[built]**
+
+An input's first place came from a table of the card's decoder (capacity by codec and size,
+measured one kind at a time), and it stayed there however late its pictures came. On nixark
+with 50 inputs the table put 15 on a decoder that then stood half idle, and with all on the
+card nothing moved the ones that made it late. Now (`placement.rs`, `[video] placement =
+"measured"`) every input the card has memory for starts on the card's decoder, each input's
+thread counts the pictures that come out of its decoder after the hub needed them
+(`decoded_late_pictures_total`), and one governor moves inputs between the card, software,
+and key frames only (the input's other packets are not decoded: a picture or two a second,
+its sound whole; an input is never taken off the air):
+
+- the inputs on the card late (over 5 % of their pictures in 3 s): one goes to software, the
+  one that takes the most off the card among those a software decoder holds, if the machine
+  has cores to spare (`spare_cpu_cores`, against the idle time in `/proc/stat`); else the
+  input of the lowest `priority` goes to key frames;
+- a software input late by itself: to key frames, and not to software again;
+- one move every 4 s; after a minute without late pictures one input goes back up, and one
+  that comes down again soon is held down twice as long the next time (to half an hour).
+
+Measured on nixark, 50 inputs on looping clips (a third of 1080 lines), eight to a worker: all
+start on the card, whose decoder is at 100 %; after 90 s and 20 moves 36 are on the card, 7
+in software and 7 at key frames, the decoder at 75 %, and no picture is decoded late after
+that (27,770 were in the first 90 s). The hub's own tick is then what is left: 8 ms on
+average of 16.7, late for one tick in five, and 5 % of pictures not coded.
+
 ## 11. Monitoring
 Three layers watch the output, from nearest to furthest: a checker on each mux's own output
 before it is sent, the modulator's status pages (§10.2), and a tuner on the RF output. A

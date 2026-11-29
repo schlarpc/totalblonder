@@ -26,8 +26,11 @@ use tb_decoder_client::proto::wire::HwDecode;
 use tb_media::{CodecId, DecodeOn, Rational, SourcePicture, StreamInfo};
 use tb_timeline::admission::{Codec, DecoderBudget, Grant, InputKind, Route};
 
+use std::time::{Duration, Instant};
+
 use crate::config::DecodePlan;
 use crate::metrics::Gauge;
+use crate::placement::{Governor, Level};
 
 /// What an input whose size or rate nobody announced is assumed to be until its first picture:
 /// 1080p at 59.94, the most an input of this server usually is, so that the estimate does not
@@ -64,6 +67,10 @@ impl Placement {
 /// What the admitted inputs take, for the metrics.
 #[derive(Debug, Clone, Default)]
 pub struct AdmissionGauges {
+    /// Inputs decoding key frames only, in software, and on the card ([`crate::placement`]).
+    pub levels: [Gauge; 3],
+    /// Inputs moved from one of those places to another.
+    pub moves: crate::metrics::Counter,
     /// Millionths of the decoder's planned capacity admitted (NVDEC only).
     pub device_ppm: Gauge,
     /// Thousandths of a core the inputs the decoder had no room for take in software (NVDEC
@@ -82,6 +89,12 @@ pub struct Admission {
     policy: Mutex<Policy>,
     hw: HwDecode,
     gauges: AdmissionGauges,
+    /// The places as measured ([`crate::placement`]).
+    governor: Mutex<Governor>,
+    /// The first place of an input is the card, not the table's.
+    measured: bool,
+    /// The machine's idle time as last read from `/proc/stat`: (when, idle and total ticks).
+    cpu: Mutex<Option<(Instant, u64, u64)>>,
 }
 
 impl std::fmt::Debug for Admission {
@@ -92,7 +105,12 @@ impl std::fmt::Debug for Admission {
 
 impl Admission {
     /// From the configuration.
-    pub fn new(plan: DecodePlan, gauges: AdmissionGauges) -> Arc<Self> {
+    pub fn new(
+        plan: DecodePlan,
+        gauges: AdmissionGauges,
+        cpu_cores: f64,
+        measured: bool,
+    ) -> Arc<Self> {
         let (policy, hw) = match plan {
             DecodePlan::Host => (Policy::Host, HwDecode::Off),
             DecodePlan::Device {
@@ -116,6 +134,12 @@ impl Admission {
             policy: Mutex::new(policy),
             hw,
             gauges,
+            governor: Mutex::new(Governor::new(
+                crate::placement::Policy::new(cpu_cores),
+                Instant::now(),
+            )),
+            measured,
+            cpu: Mutex::new(None),
         })
     }
 
@@ -138,6 +162,11 @@ impl Admission {
         let (placement, grant) = match (&mut *p, kind) {
             _ if !card => (Placement::Host, None),
             (Policy::Host, _) => (Placement::Host, None),
+            // Measured placement: every input the card has memory for starts on its decoder,
+            // and the governor moves those that make it late (`crate::placement`). The
+            // table's capacity is a sum of kinds measured one at a time; on nixark it put 15
+            // of 50 inputs on a decoder that then stood half idle.
+            (Policy::Budget(_), _) if self.measured => (Placement::Device, None),
             (Policy::Unmeasured, _) | (Policy::Budget(_), None) => (Placement::Device, None),
             (Policy::Budget(b), Some(k)) => {
                 let g = b.place(&k);
@@ -155,6 +184,36 @@ impl Admission {
             placement,
             grant,
             card,
+            fixed: false,
+        }
+    }
+
+    /// A seat at `placement`, whatever the table says: the place the governor measured
+    /// ([`Place`]). It takes nothing of the table's budget.
+    pub fn seat_at(self: &Arc<Self>, kind: Option<InputKind>, placement: Placement) -> Seat {
+        Seat {
+            admission: self.clone(),
+            kind,
+            placement,
+            grant: None,
+            card: placement == Placement::Device,
+            fixed: true,
+        }
+    }
+
+    /// An input's handle on the governor: `card` if the card has memory for its decoder.
+    pub fn enter(self: &Arc<Self>, name: &str, priority: i32, card: bool) -> Place {
+        Place {
+            admission: self.clone(),
+            name: name.to_owned(),
+            priority,
+            card,
+            id: None,
+            level: None,
+            pictures: 0,
+            late: 0,
+            last: Instant::now(),
+            need_key: false,
         }
     }
 
@@ -187,6 +246,8 @@ pub struct Seat {
     grant: Option<Grant>,
     /// The input may use the card's decoder.
     card: bool,
+    /// The placement is the governor's: the table does not change it.
+    fixed: bool,
 }
 
 impl Seat {
@@ -203,6 +264,10 @@ impl Seat {
     /// Admitted again as `kind` (its own share given back first, so that an input does not
     /// compete with itself). The new seat replaces this one.
     pub fn readmit(&mut self, kind: Option<InputKind>) {
+        if self.fixed {
+            self.kind = kind;
+            return;
+        }
         if let Some(g) = self.grant.take() {
             self.admission.release(g);
         }
@@ -215,6 +280,178 @@ impl Drop for Seat {
     fn drop(&mut self) {
         if let Some(g) = self.grant.take() {
             self.admission.release(g);
+        }
+    }
+}
+
+/// An input's place as the governor measures it ([`crate::placement`]): the input's thread
+/// counts its pictures here and asks, about once a second, where it is to decode.
+#[derive(Debug)]
+pub struct Place {
+    admission: Arc<Admission>,
+    name: String,
+    priority: i32,
+    card: bool,
+    /// With the governor from the input's first admission on.
+    id: Option<usize>,
+    level: Option<Level>,
+    pictures: u32,
+    late: u32,
+    last: Instant,
+    /// Leaving key frames only: the decoder gets nothing until the next key frame.
+    need_key: bool,
+}
+
+/// The placement of a level: key frames are decoded in software (two pictures a second cost
+/// the cores next to nothing, and the card's decoder and memory are given back).
+pub fn placement_of(level: Level) -> Placement {
+    match level {
+        Level::Card => Placement::Device,
+        Level::Software | Level::KeyFrames => Placement::Host,
+    }
+}
+
+impl Place {
+    /// The governor's place for the input, once it has one.
+    pub fn level(&self) -> Option<Level> {
+        self.level
+    }
+
+    /// The input was admitted by the table to `placement` as an input of `kind`: where the
+    /// governor starts from (or, for an input it has not moved, what it is told).
+    pub fn admitted(&mut self, placement: Placement, kind: Option<InputKind>) {
+        let level = match placement {
+            Placement::Device => Level::Card,
+            Placement::Host => Level::Software,
+        };
+        // a kind the table has no cost for counts as a core
+        let cost = kind
+            .as_ref()
+            .and_then(tb_timeline::admission::software_cost)
+            .unwrap_or(1.0);
+        let mut g = self
+            .admission
+            .governor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match self.id {
+            Some(id) => g.set_cost(id, cost),
+            None => {
+                let top = if self.card {
+                    Level::Card
+                } else {
+                    Level::Software
+                };
+                let id = g.enter(&self.name, self.priority, level, top, cost, Instant::now());
+                self.id = Some(id);
+                self.level = g.level(id);
+            }
+        }
+        self.admission.publish_levels(&g);
+    }
+
+    /// A picture came out of the decoder, `late` if after the hub needed it.
+    pub fn picture(&mut self, late: bool) {
+        self.pictures += 1;
+        self.late += u32::from(late);
+    }
+
+    /// About once a second: reports the pictures counted and returns the input's new place
+    /// if the governor has moved it.
+    pub fn poll(&mut self, now: Instant) -> Option<Level> {
+        let id = self.id?;
+        if now.duration_since(self.last) < Duration::from_secs(1) {
+            return None;
+        }
+        self.last = now;
+        let (pictures, late) = (
+            std::mem::take(&mut self.pictures),
+            std::mem::take(&mut self.late),
+        );
+        let idle = self.admission.idle_cores(now);
+        let mut g = self
+            .admission
+            .governor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(idle) = idle {
+            g.set_idle(idle);
+        }
+        let level = g.report(id, pictures, late, now);
+        for m in g.take_moves() {
+            self.admission.gauges.moves.inc();
+            tracing::warn!(
+                input = m.input,
+                from = m.from.name(),
+                to = m.to.name(),
+                "live input moved: {}",
+                m.why
+            );
+        }
+        self.admission.publish_levels(&g);
+        drop(g);
+        if level == self.level {
+            return None;
+        }
+        if self.level == Some(Level::KeyFrames) {
+            self.need_key = true;
+        }
+        self.level = level;
+        level
+    }
+
+    /// Whether a video packet goes to the decoder: every one, or key frames only.
+    pub fn pass(&mut self, keyframe: bool) -> bool {
+        if keyframe {
+            self.need_key = false;
+            return true;
+        }
+        self.level != Some(Level::KeyFrames) && !self.need_key
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            let mut g = self
+                .admission
+                .governor
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            g.leave(id);
+            self.admission.publish_levels(&g);
+        }
+    }
+}
+
+impl Admission {
+    /// Cores of the machine that were idle since this was last asked, if that is a second
+    /// ago or more (`/proc/stat`: the first line's idle and I/O-wait time against all of it).
+    fn idle_cores(&self, now: Instant) -> Option<f64> {
+        let mut last = self.cpu.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|(t, ..)| now.duration_since(t) < Duration::from_secs(1)) {
+            return None;
+        }
+        let stat = std::fs::read_to_string("/proc/stat").ok()?;
+        let f: Vec<u64> = stat
+            .lines()
+            .next()?
+            .split_whitespace()
+            .skip(1)
+            .filter_map(|x| x.parse().ok())
+            .collect();
+        let idle = f.get(3)? + f.get(4).copied().unwrap_or(0);
+        let total = f.iter().sum::<u64>();
+        let before = last.replace((now, idle, total));
+        let (_, i0, t0) = before?;
+        let cores = std::thread::available_parallelism().map_or(1.0, |n| n.get() as f64);
+        (total > t0).then(|| idle.saturating_sub(i0) as f64 / (total - t0) as f64 * cores)
+    }
+
+    fn publish_levels(&self, g: &Governor) {
+        let (n, _) = g.counts();
+        for (gauge, n) in self.gauges.levels.iter().zip(n) {
+            gauge.set(n);
         }
     }
 }
@@ -288,6 +525,8 @@ mod tests {
                 share,
             },
             AdmissionGauges::default(),
+            4.0,
+            false,
         )
     }
 
@@ -352,11 +591,13 @@ mod tests {
                 share: 0.01,
             },
             AdmissionGauges::default(),
+            4.0,
+            false,
         );
         assert_eq!(amd.hw(), HwDecode::Vaapi);
         let seats: Vec<Seat> = (0..50).map(|_| amd.seat(Some(k))).collect();
         assert!(seats.iter().all(|s| s.placement() == Placement::Device));
-        let host = Admission::new(DecodePlan::Host, AdmissionGauges::default());
+        let host = Admission::new(DecodePlan::Host, AdmissionGauges::default(), 4.0, false);
         assert_eq!(host.hw(), HwDecode::Off);
         assert_eq!(host.seat(Some(k)).placement(), Placement::Host);
     }

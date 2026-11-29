@@ -131,6 +131,11 @@ pub struct LiveStats {
     /// Pictures on the card that were not used: the worker described planes the hub's
     /// kernels could not read wholly inside the picture's memory.
     pub card_refused: Counter,
+    /// Pictures that came out of the decoder after the hub had made the frame they were for:
+    /// decoded too late to be shown at their time.
+    pub late_pictures: Counter,
+    /// How long before the hub needs it the last picture came, ms (0 for a late one).
+    pub slack_ms: crate::metrics::Gauge,
 }
 
 /// Where a live input's output goes and in what form.
@@ -144,6 +149,9 @@ pub struct LiveTarget {
     pub audio_tracks: Vec<TrackWant>,
     /// Δ.
     pub delay: u64,
+    /// The program's priority: of two inputs that cannot both be decoded whole, the one with
+    /// the lower goes to key frames first ([`crate::placement`]).
+    pub priority: i32,
     /// Pictures decoded on the card stay there: where the hub's answer comes (how, and this
     /// decoder's exported region if the device works with regions), and this decoder's index.
     /// `None`: every picture comes through host memory.
@@ -413,6 +421,9 @@ pub fn run_decoder(
     let mut video_info: Option<tb_media::StreamInfo> = None;
     // the session's fallback has been logged
     let mut fell_back = false;
+    // the input's place as measured, and whether the governor has moved it from the table's
+    let mut load = admission.enter(name, target.priority, on_card);
+    let mut moved = false;
     // The run of the input (one for each time the input announces its streams: a connection,
     // a file from its start) and the time of its first picture. The decoder may still hold
     // pictures of the run before when the streams are announced, so a run starts at the first
@@ -489,7 +500,19 @@ pub fn run_decoder(
                                 .find(|i| i.codec.kind() == MediaKind::Video)
                                 .cloned();
                             seat = video_info.as_ref().map(|i| {
-                                let st = admission.seat_with(decode::announced(i), on_card);
+                                let kind = decode::announced(i);
+                                // where the governor has it, if it has moved it; else by
+                                // the table
+                                let st = match load.level() {
+                                    Some(l) if moved => {
+                                        admission.seat_at(kind, decode::placement_of(l))
+                                    }
+                                    _ => {
+                                        let st = admission.seat_with(kind, on_card);
+                                        load.admitted(st.placement(), kind);
+                                        st
+                                    }
+                                };
                                 placed(name, &st, "announced");
                                 st
                             });
@@ -518,6 +541,13 @@ pub fn run_decoder(
                         }
                         // a stream no track takes is not decoded
                         InputEvent::Packet(p) if !opened.contains(&p.stream) => continue,
+                        // an input the governor has at key frames only
+                        InputEvent::Packet(p)
+                            if video_info.as_ref().is_some_and(|i| i.index == p.stream)
+                                && !load.pass(p.keyframe) =>
+                        {
+                            continue;
+                        }
                         InputEvent::Packet(_) => {}
                     }
                     if !matches!(ev, InputEvent::Streams(_)) {
@@ -588,6 +618,9 @@ pub fn run_decoder(
                         if kind.is_some() && kind != st.kind() {
                             let was = st.placement();
                             st.readmit(kind);
+                            if !moved {
+                                load.admitted(st.placement(), kind);
+                            }
                             placed(name, st, "decoded");
                             // announced again after this batch (the worker reopens the
                             // decoder; pictures again from the next key frame)
@@ -640,6 +673,15 @@ pub fn run_decoder(
                             continue;
                         }
                     };
+                    // The hub makes the frame presented at `at` when the clock reads
+                    // `at − Δ`: a picture that comes after that was decoded too late.
+                    let needed = (at.0.max(0) as u64).saturating_sub(target.delay);
+                    let slack = needed.saturating_sub(clock.now());
+                    stats.slack_ms.set(slack / 27_000);
+                    if slack == 0 {
+                        stats.late_pictures.inc();
+                    }
+                    load.picture(slack == 0);
                     if target
                         .video
                         .try_send(LiveEvent::Frame {
@@ -719,6 +761,17 @@ pub fn run_decoder(
                     }
                 }
             }
+        }
+        // Where the governor has the input now: a move makes the worker open its decoder
+        // anew in the other place (pictures again from the next key frame).
+        if let Some(level) = load.poll(Instant::now())
+            && let Some(st) = seat.as_mut()
+        {
+            moved = true;
+            let was = st.placement();
+            *st = admission.seat_at(st.kind(), decode::placement_of(level));
+            placed(name, st, "measured");
+            reannounce |= st.placement() != was;
         }
         if reannounce && let (Some(list), Some(st)) = (&streams, &seat) {
             announce(&mut dec, list, st.placement(), &mut routes, &mut opened);

@@ -2205,9 +2205,27 @@ fn forget_pool(run: &mut Running, region: Option<&mut Region>, pool: u32) {
 }
 
 fn kill(run: &mut Running, reason: KillReason) {
-    if run.killed.is_none() {
-        run.killed = Some(reason);
-        run.child.kill();
+    if run.killed.is_some() {
+        return;
+    }
+    run.killed = Some(reason);
+    match (&run.child, reason) {
+        // A session of a shared worker that stalls, lies or does not shut down is ended by
+        // itself: its socket is closed, its thread in the worker sees that the next time it
+        // looks (it looks while it waits for anything) and ends, and the other sessions of
+        // the worker go on. Seen on nixark with 50 inputs: sessions that stalled because the
+        // machine was overloaded had their worker killed, eight inputs each time, which made
+        // the overload worse.
+        (
+            Proc::Shared(_),
+            KillReason::Stall | KillReason::Violation | KillReason::ShutdownTimeout,
+        ) => {
+            let _ = rustix::net::shutdown(&run.sock, rustix::net::Shutdown::Both);
+            run.sock_closed = true;
+        }
+        // A session that does not answer its heartbeat is inside libav and looks at nothing:
+        // only the process can be ended. A worker that does not start has no sessions yet.
+        _ => run.child.kill(),
     }
 }
 

@@ -230,10 +230,33 @@ fn start_live(
         vec![],
         Value::Gauge(gauges.host_millicores.clone()),
     );
-    let admission = crate::decode::Admission::new(plant.decode, gauges);
+    for (level, g) in ["key_frames", "software", "card"]
+        .iter()
+        .zip(&gauges.levels)
+    {
+        reg.add(
+            "decoder_inputs",
+            vec![("place", (*level).to_owned())],
+            Value::Gauge(g.clone()),
+        );
+    }
+    reg.add(
+        "decoder_input_moves_total",
+        vec![],
+        Value::Counter(gauges.moves.clone()),
+    );
+    let admission = crate::decode::Admission::new(
+        plant.decode,
+        gauges,
+        plant.spare_cpu_cores,
+        plant.placement_measured,
+    );
     let mut pcfg = tb_decoder_client::PoolConfig::new(worker_path()?);
     pcfg.hw = admission.hw();
     pcfg.shared = plant.inputs_per_worker;
+    // (two threads for a software decoder: a picture more of delay, and inputs of 1080 lines
+    // that one thread does not hold)
+    pcfg.threads = 2;
     if plant.card.is_some() {
         pcfg.device_slots = CARD_SLOTS;
     }
@@ -286,6 +309,7 @@ fn start_live(
             audio: atx,
             audio_tracks: crate::live::audio_tracks(p),
             delay,
+            priority: p.priority,
             card: card.as_ref().map(|c| (Arc::clone(&c.regions), decoder)),
         };
         let lstats = crate::live::LiveStats::default();
@@ -310,6 +334,7 @@ fn start_live(
             ("decode_fallback_pictures_total", &lstats.fallback_pictures),
             ("decoded_card_pictures_total", &lstats.card_pictures),
             ("decoded_card_refused_total", &lstats.card_refused),
+            ("decoded_late_pictures_total", &lstats.late_pictures),
         ] {
             reg.add(metric, l.clone(), Value::Counter(c.clone()));
         }

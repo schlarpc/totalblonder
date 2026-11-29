@@ -1,0 +1,563 @@
+//! Where each live input's video is decoded, by what is measured while it runs.
+//!
+//! The first place of an input comes from a table ([`crate::decode`]: the card's decoder
+//! while its measured capacity holds). A table cannot know a mix of fifty inputs, or what else
+//! the card and the cores are doing, and an input that was put on the card stayed there
+//! however late its pictures came. So the places are corrected by the one thing that matters:
+//! whether pictures come out of the decoders in time. Every input says how many of its
+//! pictures were decoded and how many of those were late ([`Governor::report`]), and one
+//! [`Governor`] for the server moves inputs between three places:
+//!
+//! 1. **the card's decoder**;
+//! 2. **software** in the input's worker, while the machine has cores to spare
+//!    ([`Policy::spare_cores`]: measured, the idle time of all cores over the last second;
+//!    the table's cost of a kind was several times what inputs took on nixark, so it only
+//!    orders the candidates);
+//! 3. **key frames only**: the input's other packets are not given to its decoder at all. It
+//!    then shows a picture or two a second, with its sound whole, and costs next to nothing.
+//!    An input is never taken off the air (the server's rule), and this is the least a
+//!    program can show that is still its input.
+//!
+//! When the inputs on the card are late, one goes to software: the one that takes the most
+//! off the card among those a software decoder holds. When the machine has no cores to
+//! spare, the input of the lowest priority goes to key frames instead; and a software input
+//! that is late by itself goes to key frames, since its decoder is not enough for it. One move at a time, then a wait to see what it
+//! did. After a minute without late pictures one input goes back up a place; one that had to
+//! come down again soon after is held down for twice as long the next time, up to half an
+//! hour, so that a plant at its limit settles instead of trying for ever.
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+/// Where an input's video is decoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Level {
+    /// Key frames only.
+    KeyFrames,
+    /// In software, every picture.
+    Software,
+    /// On the card's decoder, every picture.
+    Card,
+}
+
+impl Level {
+    /// For logs and metrics.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Card => "card",
+            Self::Software => "software",
+            Self::KeyFrames => "key_frames",
+        }
+    }
+}
+
+/// The governor's settings.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Policy {
+    /// Cores the machine keeps idle: an input goes to software only while more than this many
+    /// are idle (and half a core more, for the input).
+    pub spare_cores: f64,
+    /// Cores one software decoder has (its threads): an input the table costs more is not
+    /// expected to keep up in software.
+    pub software_cores: f64,
+    /// The share of late pictures, among the inputs of one place, that means the place is
+    /// behind.
+    pub late_share: f64,
+    /// Over how long pictures are counted.
+    pub window: Duration,
+    /// How long after a move nothing else is moved: what the move did is seen first.
+    pub settle: Duration,
+    /// How long no place may be behind before an input goes back up, and the least an input
+    /// that came down stays down.
+    pub clean: Duration,
+    /// The longest an input is held down.
+    pub hold_max: Duration,
+}
+
+impl Policy {
+    /// The defaults, with `spare_cores` kept idle.
+    pub fn new(spare_cores: f64) -> Self {
+        Self {
+            spare_cores,
+            software_cores: 2.0,
+            late_share: 0.05,
+            window: Duration::from_secs(3),
+            settle: Duration::from_secs(4),
+            clean: Duration::from_secs(60),
+            hold_max: Duration::from_secs(1800),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Entry {
+    name: String,
+    /// The program's priority: a lower one comes down first.
+    priority: i32,
+    /// The highest place the input may have (the card, or software for an input the card
+    /// has no memory for).
+    top: Level,
+    /// Cores it takes in software.
+    cost: f64,
+    level: Level,
+    /// (when, pictures, late) of each report inside the window.
+    seen: VecDeque<(Instant, u32, u32)>,
+    /// When it last went up a place.
+    raised: Option<Instant>,
+    /// Not raised before this.
+    hold_until: Instant,
+    /// How long it is held the next time it comes down.
+    hold: Duration,
+    /// It was late in software by itself: not tried there again.
+    too_much_for_software: bool,
+}
+
+/// A move the governor made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Move {
+    /// The input.
+    pub input: String,
+    /// From.
+    pub from: Level,
+    /// To.
+    pub to: Level,
+    /// Why, for the log.
+    pub why: &'static str,
+}
+
+/// The places of the server's live inputs.
+#[derive(Debug)]
+pub struct Governor {
+    policy: Policy,
+    inputs: Vec<Option<Entry>>,
+    next_move: Instant,
+    clean_since: Instant,
+    moves: Vec<Move>,
+    /// Cores idle over the last second, as last told ([`Governor::set_idle`]).
+    idle_cores: f64,
+}
+
+impl Governor {
+    /// A governor without inputs.
+    pub fn new(policy: Policy, now: Instant) -> Self {
+        Self {
+            policy,
+            inputs: Vec::new(),
+            next_move: now,
+            clean_since: now,
+            moves: Vec::new(),
+            idle_cores: f64::INFINITY,
+        }
+    }
+
+    /// A new input at `level`, which may go as high as `top`; `cost` is what it takes in
+    /// software, in cores. Returns its handle.
+    pub fn enter(
+        &mut self,
+        name: &str,
+        priority: i32,
+        level: Level,
+        top: Level,
+        cost: f64,
+        now: Instant,
+    ) -> usize {
+        let e = Entry {
+            name: name.to_owned(),
+            priority,
+            top,
+            cost,
+            level: level.min(top),
+            seen: VecDeque::new(),
+            raised: None,
+            hold_until: now,
+            hold: self.policy.clean,
+            too_much_for_software: false,
+        };
+        match self.inputs.iter().position(Option::is_none) {
+            Some(i) => {
+                self.inputs[i] = Some(e);
+                i
+            }
+            None => {
+                self.inputs.push(Some(e));
+                self.inputs.len() - 1
+            }
+        }
+    }
+
+    /// How many cores of the machine were idle over the last second.
+    pub fn set_idle(&mut self, cores: f64) {
+        self.idle_cores = cores;
+    }
+
+    /// Whether the machine has the cores for one more input in software.
+    fn room(&self) -> bool {
+        self.idle_cores >= self.policy.spare_cores + 0.5
+    }
+
+    /// The input has gone.
+    pub fn leave(&mut self, id: usize) {
+        if let Some(e) = self.inputs.get_mut(id) {
+            *e = None;
+        }
+    }
+
+    /// What the input takes in software, once its kind is known.
+    pub fn set_cost(&mut self, id: usize, cost: f64) {
+        if let Some(Some(e)) = self.inputs.get_mut(id) {
+            e.cost = cost;
+        }
+    }
+
+    /// The input's place.
+    pub fn level(&self, id: usize) -> Option<Level> {
+        self.inputs.get(id)?.as_ref().map(|e| e.level)
+    }
+
+    /// Inputs at each place (key frames, software, card) and the cores counted for software.
+    pub fn counts(&self) -> ([u64; 3], f64) {
+        let mut n = [0; 3];
+        for e in self.inputs.iter().flatten() {
+            n[e.level as usize] += 1;
+        }
+        (n, self.used())
+    }
+
+    /// The moves made since the last call.
+    pub fn take_moves(&mut self) -> Vec<Move> {
+        std::mem::take(&mut self.moves)
+    }
+
+    fn used(&self) -> f64 {
+        self.inputs
+            .iter()
+            .flatten()
+            .filter(|e| e.level == Level::Software)
+            .map(|e| e.cost)
+            .sum()
+    }
+
+    /// Whether the inputs at `level` are behind: enough of their pictures of the window late.
+    fn behind(&self, level: Level) -> bool {
+        let (mut all, mut late) = (0u64, 0u64);
+        for e in self.inputs.iter().flatten().filter(|e| e.level == level) {
+            for (_, n, l) in &e.seen {
+                all += u64::from(*n);
+                late += u64::from(*l);
+            }
+        }
+        all >= 30 && late as f64 > all as f64 * self.policy.late_share
+    }
+
+    /// `pictures` of the input were decoded since its last report, `late` of them too late
+    /// to be shown. Returns the input's place, which this or another input's report may
+    /// have changed.
+    pub fn report(&mut self, id: usize, pictures: u32, late: u32, now: Instant) -> Option<Level> {
+        let window = self.policy.window;
+        for e in self.inputs.iter_mut().flatten() {
+            while e
+                .seen
+                .front()
+                .is_some_and(|(t, ..)| now.duration_since(*t) > window)
+            {
+                e.seen.pop_front();
+            }
+        }
+        self.inputs
+            .get_mut(id)?
+            .as_mut()?
+            .seen
+            .push_back((now, pictures, late));
+        self.step(now);
+        self.level(id)
+    }
+
+    /// The software input that is latest by its own count, if one is late: a software decoder
+    /// has its own cores, so one that is late is too much for them by itself (10-bit HEVC of
+    /// 1080 lines, say), whatever the others do.
+    fn late_in_software(&self) -> Option<usize> {
+        self.inputs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| {
+                let e = e.as_ref().filter(|e| e.level == Level::Software)?;
+                let (all, late) = e.seen.iter().fold((0u64, 0u64), |(a, l), (_, n, x)| {
+                    (a + u64::from(*n), l + u64::from(*x))
+                });
+                (all >= 15 && late as f64 > all as f64 * self.policy.late_share)
+                    .then(|| (late * 1000 / all, i))
+            })
+            .max()
+            .map(|(_, i)| i)
+    }
+
+    fn step(&mut self, now: Instant) {
+        if now < self.next_move {
+            return;
+        }
+        let card_behind = self.behind(Level::Card);
+        let soft_late = self.late_in_software();
+        if card_behind || soft_late.is_some() {
+            self.clean_since = now;
+        }
+        if let Some(i) = soft_late {
+            if let Some(e) = self.inputs[i].as_mut() {
+                e.too_much_for_software = true;
+            }
+            self.lower(i, Level::KeyFrames, now, "it is late in software");
+        } else if card_behind {
+            // To software, if the machine has cores to spare: the input that takes the most
+            // off the card among those one software decoder holds (the table's cost up to
+            // the decoder's threads), else the cheapest.
+            let fits = self.policy.software_cores;
+            let to_soft = self
+                .room()
+                .then(|| {
+                    self.pick(Level::Card, |e| {
+                        let c = ord(e.cost);
+                        if e.too_much_for_software {
+                            (2, c, e.priority)
+                        } else if e.cost <= fits {
+                            (0, u64::MAX - c, e.priority)
+                        } else {
+                            (1, c, e.priority)
+                        }
+                    })
+                })
+                .flatten()
+                // (one that was late there by itself would be again)
+                .filter(|&i| {
+                    self.inputs[i]
+                        .as_ref()
+                        .is_some_and(|e| !e.too_much_for_software)
+                });
+            match to_soft {
+                Some(i) => self.lower(i, Level::Software, now, "the card's decoder is behind"),
+                None => {
+                    // to key frames: the least important, then the one that frees the most
+                    if let Some(i) = self.pick(Level::Card, |e| {
+                        (e.priority, std::cmp::Reverse(ord(e.cost)))
+                    }) {
+                        self.lower(
+                            i,
+                            Level::KeyFrames,
+                            now,
+                            "the card's decoder is behind and the machine has no cores to spare",
+                        );
+                    }
+                }
+            }
+        } else if now.duration_since(self.clean_since) >= self.policy.clean {
+            self.raise(now);
+        }
+    }
+
+    /// The input at `level` with the least `key`.
+    fn pick<K: Ord>(&self, level: Level, key: impl Fn(&Entry) -> K) -> Option<usize> {
+        self.inputs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| e.as_ref().filter(|e| e.level == level).map(|e| (key(e), i)))
+            .min_by(|a, b| a.0.cmp(&b.0))
+            .map(|(_, i)| i)
+    }
+
+    fn lower(&mut self, i: usize, to: Level, now: Instant, why: &'static str) {
+        let (clean, hold_max) = (self.policy.clean, self.policy.hold_max);
+        let Some(e) = self.inputs[i].as_mut() else {
+            return;
+        };
+        // down again soon after it went up: it stays down twice as long this time
+        e.hold = match e.raised {
+            Some(t) if now.duration_since(t) < clean * 2 => (e.hold * 2).min(hold_max),
+            _ => clean,
+        };
+        e.hold_until = now + e.hold;
+        e.seen.clear();
+        self.moves.push(Move {
+            input: e.name.clone(),
+            from: e.level,
+            to,
+            why,
+        });
+        e.level = to;
+        self.next_move = now + self.policy.settle;
+    }
+
+    /// One input a place up: the most important one that may.
+    fn raise(&mut self, now: Instant) {
+        let room = self.room();
+        let best = self
+            .inputs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| {
+                let e = e.as_ref()?;
+                if e.level >= e.top || now < e.hold_until {
+                    return None;
+                }
+                let to = match e.level {
+                    // from key frames to where it may be: the card if it may, else software
+                    Level::KeyFrames if e.top == Level::Card => Level::Card,
+                    Level::KeyFrames if room && !e.too_much_for_software => Level::Software,
+                    Level::Software => Level::Card,
+                    _ => return None,
+                };
+                Some(((std::cmp::Reverse(e.priority), e.level), i, to))
+            })
+            .min_by(|a, b| a.0.cmp(&b.0));
+        if let Some((_, i, to)) = best
+            && let Some(e) = self.inputs[i].as_mut()
+        {
+            self.moves.push(Move {
+                input: e.name.clone(),
+                from: e.level,
+                to,
+                why: "no place has been behind",
+            });
+            e.level = to;
+            e.raised = Some(now);
+            e.seen.clear();
+            self.next_move = now + self.policy.settle;
+            self.clean_since = now;
+        }
+    }
+}
+
+/// A cost as something that orders (costs are finite and not negative).
+fn ord(cost: f64) -> u64 {
+    (cost.max(0.0) * 1e6) as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn secs(t0: Instant, s: f64) -> Instant {
+        t0 + Duration::from_secs_f64(s)
+    }
+
+    /// Runs `seconds` of reports, one a second for each input: `late(id, level)` says whether
+    /// an input at that place is late now.
+    fn run(
+        g: &mut Governor,
+        ids: &[usize],
+        t0: Instant,
+        from: u32,
+        seconds: u32,
+        late: impl Fn(&Governor, usize) -> bool,
+    ) {
+        for s in from..from + seconds {
+            for &id in ids {
+                let l = if late(g, id) { 30 } else { 0 };
+                g.report(id, 30, l, secs(t0, f64::from(s)));
+            }
+        }
+    }
+
+    #[test]
+    fn a_card_that_is_behind_gives_inputs_to_the_cores() {
+        let t0 = Instant::now();
+        let mut g = Governor::new(Policy::new(2.0), t0);
+        g.set_idle(8.0);
+        // four inputs on the card: two of 1080 lines (0.9 cores each), two of 480 (0.2)
+        let ids: Vec<usize> = [("hd0", 0.9), ("hd1", 0.9), ("sd0", 0.2), ("sd1", 0.2)]
+            .iter()
+            .map(|(n, c)| g.enter(n, 0, Level::Card, Level::Card, *c, t0))
+            .collect();
+        // the card keeps up with three inputs, not with four
+        let on_card = |g: &Governor| g.counts().0[Level::Card as usize];
+        run(&mut g, &ids, t0, 0, 30, |g, id| {
+            g.level(id) == Some(Level::Card) && on_card(g) > 3
+        });
+        // one went to software, the one that takes the most off the card, and nothing else
+        // moved
+        assert_eq!(g.counts().0, [0, 1, 3]);
+        let m = g.take_moves();
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert!(m[0].input.starts_with("hd") && m[0].to == Level::Software);
+    }
+
+    #[test]
+    fn a_busy_machine_sends_the_least_important_inputs_to_key_frames() {
+        let t0 = Instant::now();
+        // no core to spare for software
+        let mut g = Governor::new(Policy::new(2.0), t0);
+        g.set_idle(2.0);
+        let ids: Vec<usize> = [("a", 5, 0.9), ("b", 1, 0.9), ("c", 5, 0.2)]
+            .iter()
+            .map(|(n, p, c)| g.enter(n, *p, Level::Card, Level::Card, *c, t0))
+            .collect();
+        // the card keeps up with one input only
+        let on_card = |g: &Governor| g.counts().0[Level::Card as usize];
+        run(&mut g, &ids, t0, 0, 40, |g, id| {
+            g.level(id) == Some(Level::Card) && on_card(g) > 1
+        });
+        // b is the least important: key frames first; then of a and c, as important as each
+        // other, the one that frees the most
+        assert_eq!(g.level(ids[1]), Some(Level::KeyFrames));
+        assert_eq!(g.level(ids[0]), Some(Level::KeyFrames));
+        assert_eq!(g.level(ids[2]), Some(Level::Card));
+    }
+
+    #[test]
+    fn an_input_goes_back_up_and_one_that_falls_again_is_held_longer() {
+        let t0 = Instant::now();
+        let mut g = Governor::new(Policy::new(4.0), t0);
+        let ids = [
+            g.enter("a", 0, Level::Card, Level::Card, 0.5, t0),
+            g.enter("b", 0, Level::Card, Level::Card, 0.6, t0),
+        ];
+        // the card never keeps up with two
+        let late = |g: &Governor, id: usize| {
+            g.level(id) == Some(Level::Card) && g.counts().0[Level::Card as usize] > 1
+        };
+        run(&mut g, &ids, t0, 0, 20, late);
+        assert_eq!(g.counts().0, [0, 1, 1]);
+        // a minute clean: it is tried on the card again, is late again, comes down again
+        run(&mut g, &ids, t0, 20, 80, late);
+        let m = g.take_moves();
+        let ups = m.iter().filter(|m| m.to == Level::Card).count();
+        assert_eq!(ups, 1, "{m:?}");
+        assert_eq!(g.counts().0, [0, 1, 1]);
+        // held for two minutes now, not one: no second try in the next 80 s (after one
+        // minute it would have come at about 130 s)
+        run(&mut g, &ids, t0, 100, 80, late);
+        assert!(g.take_moves().iter().all(|m| m.to != Level::Card));
+        // and tried again after that
+        run(&mut g, &ids, t0, 180, 60, late);
+        assert_eq!(
+            g.take_moves()
+                .iter()
+                .filter(|m| m.to == Level::Card)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn an_input_the_card_has_no_memory_for_stays_off_it() {
+        let t0 = Instant::now();
+        let mut g = Governor::new(Policy::new(4.0), t0);
+        let id = g.enter("a", 0, Level::Card, Level::Software, 0.5, t0);
+        assert_eq!(g.level(id), Some(Level::Software));
+        run(&mut g, &[id], t0, 0, 200, |_, _| false);
+        assert_eq!(g.level(id), Some(Level::Software));
+        assert!(g.take_moves().is_empty());
+    }
+
+    #[test]
+    fn a_software_input_that_is_late_by_itself_goes_to_key_frames() {
+        let t0 = Instant::now();
+        let mut g = Governor::new(Policy::new(2.0), t0);
+        g.set_idle(12.0);
+        let a = g.enter("light", 0, Level::Software, Level::Software, 0.3, t0);
+        let b = g.enter("heavy", 9, Level::Software, Level::Software, 3.0, t0);
+        // the heavy one is late in software whatever else happens
+        run(&mut g, &[a, b], t0, 0, 20, |g, id| {
+            id == b && g.level(id) == Some(Level::Software)
+        });
+        assert_eq!(g.level(a), Some(Level::Software));
+        assert_eq!(g.level(b), Some(Level::KeyFrames));
+    }
+}

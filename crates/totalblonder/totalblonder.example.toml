@@ -46,6 +46,15 @@ gpu = 0
                               # workers, which saves about 90 MiB of the card's memory and 60 MiB of host memory for
                               # each input (one GPU context and one copy of the libraries for the group); a crash or
                               # a kill of the worker then interrupts every input of its group until it has restarted
+# placement = "measured"      # where an input's video is decoded. measured: on the card's decoder if the card has memory
+                              # for it, then by what is measured: the server counts each input's pictures that are decoded
+                              # too late. When the inputs on the card are late it moves the one that is cheapest for the
+                              # cores to software; when the machine has no cores to spare, or software is late too, the
+                              # input of the lowest priority decodes key frames only (a picture or two a second, its sound
+                              # whole). After a minute without late pictures one input moves back up. table: the first
+                              # place by the measured capacity table (decoder_share), then corrected the same way
+# spare_cpu_cores = 4          # cores the machine keeps idle (default: a quarter of them, 2 at least): an input moves to
+                              # software only while more than this are idle
 
 [control]
 bind = "127.0.0.1:8090"
