@@ -39,7 +39,9 @@ carrier that leaves no room for them makes its buffer grow until audio and video
 their time stamps; it then drops about half a second of the carrier and counts a Timestamp
 Error on its debug page. At 38.8 Mbit/s that happened every 110 seconds with five programs
 and every 8 minutes with two. totalblonder sends 38.6 Mbit/s by default and refuses more than
-38.69 (`ts_rate`; SPEC §10.5).
+38.69 (`ts_rate`; SPEC §10.5). `tools/rfprobe/` has the scripts that found this through a
+network tuner on the RF output: `holes.py` reports each drop as it happens, `drift.py` shows
+the delay growing in a capture, and `sync.py` measures audio and caption timing end to end.
 
 totalblonder uses MPTS mode: it sends each carrier's whole transport stream, tables included.
 
