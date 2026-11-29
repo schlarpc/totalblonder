@@ -1313,7 +1313,8 @@ impl DrmMap {
 }
 
 /// The parent's device memory (CUDA IPC), opened in the decoder's CUDA context: where the
-/// worker copies the pictures that stay on the card.
+/// worker copies the pictures that stay on the card, and uploads the ones it decoded in
+/// software.
 ///
 /// It must be dropped before the [`HwDevice`] it was opened on (the context is the device's).
 pub struct CudaRegion {
@@ -1341,6 +1342,41 @@ impl CudaRegion {
     /// Whether this is the memory `handle` names with `len` bytes.
     pub fn is(&self, handle: &[u8; tb_device_gpu::IPC_HANDLE_BYTES], len: u64) -> bool {
         self.handle == *handle && self.import.len() == len
+    }
+
+    /// Uploads the planes of a picture in host memory, `src` laid out as `planes` (offset
+    /// and stride of each) with rows of `shapes` (bytes per row, rows), to `at` of the memory
+    /// with the same layout, and returns when the copy is done. False if a plane does not
+    /// lie in `src` or in the memory, or the driver refuses.
+    pub fn upload(
+        &self,
+        src: &[u8],
+        at: u64,
+        planes: &[tb_media::Plane],
+        shapes: &[(u64, u64)],
+    ) -> bool {
+        planes.len() == shapes.len()
+            && planes.iter().zip(shapes).all(|(p, sh)| {
+                let (Ok(row), Ok(rows), Ok(off)) = (
+                    usize::try_from(sh.0),
+                    usize::try_from(sh.1),
+                    usize::try_from(p.offset),
+                ) else {
+                    return false;
+                };
+                src.get(off..).is_some_and(|s| {
+                    self.import
+                        .write_rows_from_host(
+                            at + u64::from(p.offset),
+                            p.stride as usize,
+                            s,
+                            p.stride as usize,
+                            row,
+                            rows,
+                        )
+                        .is_ok()
+                })
+            })
     }
 
     /// Copies the two planes of the CUDA frame `f` to `at` of the memory, laid out as

@@ -179,8 +179,14 @@ struct SessionEnd;
 /// Ends the worker with `code`. In a worker that serves several inputs, on the thread of one
 /// of them, it ends that input's session only: the thread unwinds (its decoders and mappings
 /// are dropped on the way) and the parent sees the session's socket close. Memory running out
-/// still ends the process: no session can go on then.
+/// still ends the process: no session can go on then. An end that is not asked for says where
+/// in this file it was decided (the parent logs the worker's standard error).
+#[track_caller]
 fn exit(code: i32) -> ! {
+    if code != 0 {
+        let at = std::panic::Location::caller();
+        eprintln!("tb-avworker: ending with code {code} (line {})", at.line());
+    }
     if SESSION.get() && code != EXIT_OOM {
         std::panic::resume_unwind(Box::new(SessionEnd));
     }
@@ -277,6 +283,12 @@ enum DeviceMem {
 /// How long after a denied device pool the worker asks again: the parent holds about a second
 /// of pictures, and a pool's range is free when the last of them is released.
 const DEVICE_RETRY: Duration = Duration::from_secs(2);
+
+/// How long a picture waits for a slot of a device pool that is full. The parent gives one
+/// back with every picture it shows, so this is a few frame periods of the slowest source
+/// (42 ms at 23.976 Hz).
+const DEVICE_SLOT_WAIT: Duration = Duration::from_millis(100);
+
 /// Times a device pool that came out smaller than the region is asked for anew.
 const DEVICE_GROWS: u8 = 3;
 
@@ -342,6 +354,8 @@ struct Worker {
     /// The parent's device memory, once a pool in it was granted. Declared before `hw`: it
     /// is dropped first (it lives in the device's context).
     region: Option<av::CudaRegion>,
+    /// A picture decoded in software, laid out as the card takes it, on its way there.
+    upload: Vec<u8>,
     /// Retired pools of the decoder's own surfaces, kept (the frames context, and with it
     /// every surface, and the frames the parent still shows) until the parent says it has
     /// unmapped them (`PoolGone`). Declared before `hw`: dropped first.
@@ -985,32 +999,117 @@ impl Worker {
         if !s.device_frames || s.no_device || self.cfg.device_slots == 0 {
             return false;
         }
-        let Some((kind, pix)) = self.frame.device() else {
-            return false;
-        };
-        let format = match pix {
-            av::Pix::Nv12 => PixelFormat::Nv12,
-            av::Pix::P010 => PixelFormat::P010,
-            _ => return false,
-        };
         let (w, h) = self.frame.size();
         if w == 0 || h == 0 || w > 16384 || h > 16384 {
             return false;
         }
-        let placed = match kind {
-            av::DeviceKind::Cuda => self.place_in_region(i, format, w, h),
-            av::DeviceKind::Vaapi => self.place_surface(i, pix),
+        let device = self.frame.device();
+        let (format, placed) = match device {
+            Some((kind, pix)) => {
+                let format = match pix {
+                    av::Pix::Nv12 => PixelFormat::Nv12,
+                    av::Pix::P010 => PixelFormat::P010,
+                    _ => return false,
+                };
+                let placed = match kind {
+                    av::DeviceKind::Cuda => self.place_in_region(i, format, w, h, false),
+                    av::DeviceKind::Vaapi => self.place_surface(i, pix),
+                };
+                (format, placed)
+            }
+            // Decoded in software, by a worker with the card's context: the worker uploads
+            // it to the parent's region itself, on this input's own thread. Through host
+            // memory, the parent's one video thread would copy it and upload it, for every
+            // input in turn.
+            None => {
+                if self
+                    .hw
+                    .as_ref()
+                    .and_then(av::HwDevice::cuda_context)
+                    .is_none()
+                {
+                    return false;
+                }
+                let Some(format) = self.fill_upload(w, h) else {
+                    return false;
+                };
+                (format, self.place_in_region(i, format, w, h, true))
+            }
         };
         let Some((pool, slot, planes)) = placed else {
             return false;
         };
-        let mut source = self.source_of(i, &self.frame, true);
+        let mut source = self.source_of(i, &self.frame, device.is_some());
         source.ten_bit = format == PixelFormat::P010;
         let stream = self.streams[i].info.index;
         let desc = picture_desc(stream, &self.frame, format, (w, h), planes, source);
         self.stats.frames += 1;
         self.send(&FromWorker::Video(VideoOut { pool, slot, desc }));
         true
+    }
+
+    /// The software picture in `self.frame` into `self.upload`, as NV12 or P010 with the
+    /// layout of a slot in the region (`pack_planes` with rows aligned to 64). `None`: a
+    /// format the card's path does not take; the picture goes through host memory.
+    fn fill_upload(&mut self, w: u32, h: u32) -> Option<PixelFormat> {
+        let f = &self.frame;
+        let pix = f.pix();
+        let format = match pix {
+            av::Pix::Yuv420p | av::Pix::Yuv422p | av::Pix::Nv12 => PixelFormat::Nv12,
+            av::Pix::Yuv420p10 | av::Pix::P010 => PixelFormat::P010,
+            av::Pix::Device | av::Pix::Other(_) => return None,
+        };
+        let (planes, need) = pack_planes(format, w, h, 64);
+        let shapes = plane_shapes(format, w, h);
+        let need = usize::try_from(need).ok()?;
+        if self.upload.len() < need {
+            self.upload.resize(need, 0);
+        }
+        let dst = &mut self.upload[..need];
+        let ok = match pix {
+            av::Pix::Yuv420p | av::Pix::Yuv422p => {
+                let (y, c) = (planes.first()?, planes.get(1)?);
+                let ((yrow, yrows), (crow, crows)) = (*shapes.first()?, *shapes.get(1)?);
+                let (yrow, yrows, crows) = (yrow as usize, yrows as usize, crows as usize);
+                let n = crow as usize / 2;
+                let luma = convert::copy_plane(
+                    dst.get_mut(y.offset as usize..)?,
+                    y.stride as usize,
+                    yrows,
+                    yrow,
+                    |r| f.row(0, r, yrow),
+                );
+                let cd = dst.get_mut(c.offset as usize..)?;
+                let chroma = if pix == av::Pix::Yuv420p {
+                    convert::interleave(
+                        cd,
+                        c.stride as usize,
+                        crows,
+                        n,
+                        |r| f.row(1, r, n),
+                        |r| f.row(2, r, n),
+                    )
+                } else {
+                    // 4:2:2: each plane to 4:2:0 first
+                    let mut uv = [vec![0u8; n * crows], vec![0u8; n * crows]];
+                    let halved = uv.iter_mut().zip([1, 2]).all(|(p, k)| {
+                        convert::chroma_422_to_420(p, n, crows, h as usize, n, |r| f.row(k, r, n))
+                    });
+                    halved
+                        && convert::interleave(
+                            cd,
+                            c.stride as usize,
+                            crows,
+                            n,
+                            |r| uv[0].get(r * n..(r + 1) * n),
+                            |r| uv[1].get(r * n..(r + 1) * n),
+                        )
+                };
+                luma && chroma
+            }
+            _ => write_picture(dst, f, pix, &planes, &shapes, h),
+        };
+        ok.then_some(format)
     }
 
     /// NVDEC: copies the picture in `self.frame` into a free slot of stream `i`'s pool in
@@ -1021,6 +1120,7 @@ impl Worker {
         format: PixelFormat,
         w: u32,
         h: u32,
+        host: bool,
     ) -> Option<(u32, u16, Vec<tb_media::Plane>)> {
         // rows aligned to 64 bytes: the parent's kernels need offsets and pitches that are
         // multiples of 4
@@ -1103,16 +1203,23 @@ impl Worker {
         let DeviceMem::Region { base } = pool.mem else {
             return None;
         };
-        // no waiting for a device slot: the host path takes the picture
-        let k = pool.free.iter().position(|f| *f)?;
+        // A pool with every slot taken holds the pictures the parent has yet to show: the
+        // decoder is that far ahead, and waits for the parent to give one back (as for a
+        // slot in host memory). Only when none comes does the host path take the picture:
+        // that is a download from the card for a picture decoded there, and a copy and an
+        // upload on the parent's one video thread for every one.
+        let k = self.acquire_device(i)?;
+        let pool = self.streams[i].dpool.as_mut()?;
         let slot = u16::try_from(k).ok()?;
         let at = base + u64::from(slot) * pool.slot_size;
         let shapes = plane_shapes(format, w, h);
-        if !self
-            .region
-            .as_ref()?
-            .write(&self.frame, at, &planes, &shapes)
-        {
+        let region = self.region.as_ref()?;
+        let written = if host {
+            region.upload(&self.upload, at, &planes, &shapes)
+        } else {
+            region.write(&self.frame, at, &planes, &shapes)
+        };
+        if !written {
             self.stats.decode_errors += 1;
             return None;
         }
@@ -1298,6 +1405,34 @@ impl Worker {
                 Some((ToWorker::Release { .. }, _)) => {
                     if let Some(k) = find(&self.streams[i]) {
                         return u16::try_from(k).ok();
+                    }
+                }
+                None => return None,
+                Some(_) => exit(EXIT_PROTOCOL),
+            }
+        }
+    }
+
+    /// A free slot of stream `i`'s device pool, waiting for a release: [`DEVICE_SLOT_WAIT`],
+    /// or not at all for a parent that set `slot_wait_ms` to 0.
+    fn acquire_device(&mut self, i: usize) -> Option<usize> {
+        let find = |s: &Stream| {
+            s.dpool
+                .as_ref()
+                .and_then(|p| p.free.iter().position(|f| *f))
+        };
+        if let Some(k) = find(&self.streams[i]) {
+            return Some(k);
+        }
+        if self.cfg.slot_wait_ms == 0 {
+            return None;
+        }
+        let until = Instant::now() + DEVICE_SLOT_WAIT;
+        loop {
+            match self.wait_aside(until) {
+                Some((ToWorker::Release { .. }, _)) => {
+                    if let Some(k) = find(&self.streams[i]) {
+                        return Some(k);
                     }
                 }
                 None => return None,
@@ -2090,6 +2225,7 @@ fn serve(chan: Chan, cfg: Configure, ring: Mapping, ring_len: usize, hw: Option<
         frame,
         sw,
         region: None,
+        upload: Vec::new(),
         kept: VecDeque::new(),
         hw,
         stats: WorkerStats::default(),

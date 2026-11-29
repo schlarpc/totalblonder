@@ -693,20 +693,19 @@ impl Streams {
         })
     }
 
-    /// A frame in a device pool: its stream was asked for device frames, decoded on the
-    /// device (in the current set, or an older one still kept), and the frame is what such a
-    /// frame is: NV12 or P010, decoded on the device, planes on 4-byte boundaries.
+    /// A frame in a device pool: its stream was asked for device frames (in the current set,
+    /// or an older one still kept), and the frame is what such a frame is: NV12 or P010,
+    /// planes on 4-byte boundaries. Where it was decoded is not checked: a worker with the
+    /// card's context uploads the pictures it decoded in software.
     fn check_device(&self, d: &VideoFrameDesc) -> Result<(), Violation> {
         let mut entries = self.entries(d.stream, MediaKind::Video).peekable();
         if entries.peek().is_none() {
             return Err(Violation::Stream(d.stream.0));
         }
-        if !entries.any(|a| a.device_frames && a.decode == tb_media::DecodeOn::Device) {
+        if !entries.any(|a| a.device_frames) {
             return Err(Violation::NotDevice(d.stream.0));
         }
-        if !matches!(d.format, PixelFormat::Nv12 | PixelFormat::P010)
-            || d.source.decoded_on != tb_media::DecodeOn::Device
-        {
+        if !matches!(d.format, PixelFormat::Nv12 | PixelFormat::P010) {
             return Err(Violation::DeviceFrame(d.stream.0));
         }
         for (plane, p) in d.planes.iter().enumerate() {
@@ -724,7 +723,7 @@ impl Streams {
     /// Whether a video stream was asked for device frames (in any set still kept).
     fn wants_device(&self, stream: StreamIndex) -> bool {
         self.entries(stream, MediaKind::Video)
-            .any(|a| a.device_frames && a.decode == tb_media::DecodeOn::Device)
+            .any(|a| a.device_frames)
     }
 
     /// Resampled audio is 48 kHz with the spec's channel count (`Source`: 1, 2 or 6), for the
@@ -2089,12 +2088,12 @@ mod tests {
         assert_eq!(req(&mut t, &s, 1), Err(Violation::Stream(1)));
         assert_eq!(req(&mut t, &s, 7), Err(Violation::Stream(7)));
         assert_eq!(req(&mut t, &s, 2), Err(Violation::NotDevice(2)));
-        // device frames without device decode mean nothing
+        // device frames with software decode: the worker uploads its pictures
         let mut o = open(3, CodecId::H264);
         o.device_frames = true;
         s.replace(&[o]);
         s.status(StreamIndex(3), ACCEPTED).unwrap();
-        assert_eq!(req(&mut t, &s, 3), Err(Violation::NotDevice(3)));
+        assert!(matches!(req(&mut t, &s, 3), Ok(Ok(_))));
     }
 
     #[test]
@@ -2168,7 +2167,7 @@ mod tests {
     }
 
     #[test]
-    fn a_device_frame_is_nv12_or_p010_decoded_on_the_device_and_aligned() {
+    fn a_device_frame_is_nv12_or_p010_and_aligned() {
         let (mut t, mut s, l) = device_setup();
         let g = t
             .request_device(&s, StreamIndex(0), 8 << 20, 4, &l, DeviceMemory::Surfaces)
@@ -2190,10 +2189,10 @@ mod tests {
         p.desc.format = PixelFormat::Yuv420p;
         p.desc.planes = pack_planes(PixelFormat::Yuv420p, 1920, 1080, 64).0;
         assert_eq!(ok(&mut t, &s, &p), Err(Violation::DeviceFrame(0)));
-        // decoded on the host: it has no business in device memory
+        // decoded on the host and uploaded by the worker
         let mut p = device_picture(g.pool, 0);
         p.desc.source.decoded_on = tb_media::DecodeOn::Host;
-        assert_eq!(ok(&mut t, &s, &p), Err(Violation::DeviceFrame(0)));
+        ok(&mut t, &s, &p).unwrap();
         // offsets and strides on 4-byte boundaries
         let mut p = device_picture(g.pool, 0);
         p.desc.planes[1].offset += 2;

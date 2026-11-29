@@ -1221,6 +1221,17 @@ seconds: the first version judged it at the next step, by the pictures of its ow
 sent half of the moved inputs on to key frames as "late in software", though every one of
 the clips decodes in software at five times real time or more on one thread.
 
+A picture decoded in software by a worker that has the card's context does not come through
+host memory: the worker uploads it into its input's region itself (as NV12 or P010), on that
+input's own thread, and the hub binds it like one decoded on the card. A device pool with
+every slot taken (the pictures the parent has yet to show) is waited for, 100 ms at most,
+before the host path takes a picture. Through host memory, the hub's one thread copied every
+such picture into its upload area, 32 MiB a tick at most. Measured on nixark with the same 50
+inputs (13 in software), 60 s after settling, next to a Plex library scan: ticks late 9.6 %
+before and 1 of 3,598 after; pictures not coded 2.74 % before and 0.04 % after; pictures
+that waited a tick for upload room 14,306 before and none after; the hub's own work before
+the tick's kernels 2.7 ms before and 0.4 ms after.
+
 ## 11. Monitoring
 Three layers watch the output, from nearest to furthest: a checker on each mux's own output
 before it is sent, the modulator's status pages (§10.2), and a tuner on the RF output. A

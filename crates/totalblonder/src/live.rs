@@ -213,8 +213,10 @@ fn opens(
                 info: info.clone(),
                 output,
                 decode,
-                // decoded on the card, a picture stays there; the rest come in host memory
-                device_frames: keep && kind == MediaKind::Video && decode == DecodeOn::Device,
+                // A picture stays on the card where the card keeps pictures: decoded there,
+                // or decoded in software by a worker that uploads it itself. The rest come
+                // in host memory.
+                device_frames: keep && kind == MediaKind::Video,
             })
         })
         .collect();

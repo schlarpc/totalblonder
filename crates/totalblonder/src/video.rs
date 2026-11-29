@@ -1538,6 +1538,10 @@ pub fn run<D: SurfaceDevice>(
                     woke_late_us =
                         due.map(|d| began.saturating_duration_since(d).as_micros() as u64),
                     work_us = us,
+                    prepare_us = began.duration_since(woke).as_micros() as u64,
+                    convert_submit_us = submitted.duration_since(began).as_micros() as u64,
+                    encode_us = encoded.duration_since(submitted).as_micros() as u64,
+                    convert_finish_us = ended.duration_since(encoded).as_micros() as u64,
                     period_us = tick / 27,
                     "video tick ended after its deadline"
                 );

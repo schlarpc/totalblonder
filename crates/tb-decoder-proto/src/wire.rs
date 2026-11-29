@@ -186,8 +186,8 @@ pub struct PacketRef {
 pub enum PoolClass {
     /// Slots in host memory (a memfd): audio, and every picture that goes through the host.
     Host,
-    /// Slots in device memory: pictures decoded on the card that stay there
-    /// ([`StreamOpen::device_frames`]).
+    /// Slots in device memory: pictures decoded on the card that stay there, and pictures
+    /// decoded in software that the worker uploads ([`StreamOpen::device_frames`]).
     Device,
 }
 
@@ -352,8 +352,10 @@ pub struct StreamOpen {
     /// worker hands them over in a device pool, as decoded (NV12 or P010, the source's size),
     /// and `output` does not apply to them. Every other picture of the stream goes the way of
     /// `output`: one libav decoded on the host, and one for which there is no device pool, no
-    /// free device slot or a surface layout the worker cannot describe. Only meaningful with
-    /// `decode` [`DecodeOn::Device`].
+    /// free device slot or a surface layout the worker cannot describe. With `decode`
+    /// [`DecodeOn::Host`], a worker that has the card's context and a region of the parent's
+    /// uploads the pictures it decoded in software into the device pool itself (as NV12 or
+    /// P010); any other worker sends them the way of `output`.
     ///
     /// Plane offsets and strides of a device frame are multiples of 4 (the consumer's kernels
     /// load 32-bit words); the parent refuses any other.

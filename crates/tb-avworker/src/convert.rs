@@ -57,6 +57,33 @@ pub fn chroma_422_to_420<'a>(
     true
 }
 
+/// Two 8-bit chroma planes to one interleaved plane (NV12's): `n` samples per row each.
+pub fn interleave<'a>(
+    dst: &mut [u8],
+    stride: usize,
+    rows: usize,
+    n: usize,
+    u: impl Fn(usize) -> Option<&'a [u8]>,
+    v: impl Fn(usize) -> Option<&'a [u8]>,
+) -> bool {
+    for r in 0..rows {
+        let (Some(us), Some(vs)) = (u(r), v(r)) else {
+            return false;
+        };
+        let (Some(d), Some(us), Some(vs)) = (
+            dst.get_mut(r * stride..r * stride + 2 * n),
+            us.get(..n),
+            vs.get(..n),
+        ) else {
+            return false;
+        };
+        for ((o, a), b) in d.as_chunks_mut::<2>().0.iter_mut().zip(us).zip(vs) {
+            *o = [*a, *b];
+        }
+    }
+    true
+}
+
 /// 10-bit samples (u16 LE, value in the low bits) to P010 (value in the high bits): `n`
 /// samples per row.
 pub fn luma_10_to_p010<'a>(
@@ -186,6 +213,32 @@ pub fn audio_to_f32_planar<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chroma_planes_are_interleaved_row_by_row() {
+        let (u, v) = ([1u8, 2, 3, 4, 5, 6], [11u8, 12, 13, 14, 15, 16]);
+        let mut d = [0u8; 16];
+        // two rows of three samples each, in rows eight bytes apart
+        assert!(interleave(
+            &mut d,
+            8,
+            2,
+            3,
+            |r| u.get(r * 3..r * 3 + 3),
+            |r| v.get(r * 3..r * 3 + 3)
+        ));
+        assert_eq!(d, [1, 11, 2, 12, 3, 13, 0, 0, 4, 14, 5, 15, 6, 16, 0, 0]);
+        // a destination too short for its rows, a source row that is missing
+        assert!(!interleave(
+            &mut d[..10],
+            8,
+            2,
+            3,
+            |_| Some(&u[..3]),
+            |_| Some(&v[..3])
+        ));
+        assert!(!interleave(&mut d, 8, 2, 3, |_| None, |_| Some(&v[..3])));
+    }
 
     #[test]
     fn plane_copy_and_bounds() {

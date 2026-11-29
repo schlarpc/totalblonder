@@ -627,12 +627,78 @@ impl IpcImport {
         if width > dst_pitch || width > src_pitch || end.is_none_or(|e| e > self.len) {
             return Err(1);
         }
+        // SAFETY: the source is the caller's contract; the destination was checked above.
+        unsafe { self.copy(dst, dst_pitch, (0, src), src_pitch, width, rows) }
+    }
+
+    /// Copies `rows` rows of `width` bytes from host memory `src` (rows `src_pitch` bytes
+    /// apart) to offset `dst` of this memory (rows `dst_pitch` apart), and returns when the
+    /// copy is done. A source too short for its rows or a destination outside the memory is
+    /// refused with `Err(1)` (`CUDA_ERROR_INVALID_VALUE`).
+    pub fn write_rows_from_host(
+        &self,
+        dst: u64,
+        dst_pitch: usize,
+        src: &[u8],
+        src_pitch: usize,
+        width: usize,
+        rows: usize,
+    ) -> Result<(), CUresult> {
+        if rows == 0 || width == 0 {
+            return Ok(());
+        }
+        let span = |pitch: usize| {
+            (pitch as u64)
+                .checked_mul(rows as u64 - 1)
+                .and_then(|n| n.checked_add(width as u64))
+        };
+        let end = span(dst_pitch).and_then(|n| n.checked_add(dst));
+        if width > dst_pitch
+            || width > src_pitch
+            || end.is_none_or(|e| e > self.len)
+            || span(src_pitch).is_none_or(|n| n > src.len() as u64)
+        {
+            return Err(1);
+        }
+        // SAFETY: `src` is readable for its rows (checked above) and borrowed for the call,
+        // which returns when the copy is done; the destination was checked above.
+        unsafe {
+            self.copy(
+                dst,
+                dst_pitch,
+                (src.as_ptr() as usize, 0),
+                src_pitch,
+                width,
+                rows,
+            )
+        }
+    }
+
+    /// One synchronous 2-D copy into this memory, from host memory (`src.0`, an address) or
+    /// from device memory of the context (`src.1`) when the address is 0.
+    ///
+    /// # Safety
+    /// The source is readable for `src_pitch * (rows - 1) + width` bytes; the destination
+    /// rows lie inside this memory.
+    unsafe fn copy(
+        &self,
+        dst: u64,
+        dst_pitch: usize,
+        src: (usize, CUdeviceptr),
+        src_pitch: usize,
+        width: usize,
+        rows: usize,
+    ) -> Result<(), CUresult> {
         let c = Memcpy2d {
             srcXInBytes: 0,
             srcY: 0,
-            srcMemoryType: CU_MEMORYTYPE_DEVICE,
-            srcHost: std::ptr::null(),
-            srcDevice: src,
+            srcMemoryType: if src.0 == 0 {
+                CU_MEMORYTYPE_DEVICE
+            } else {
+                CU_MEMORYTYPE_HOST
+            },
+            srcHost: src.0 as *const c_void,
+            srcDevice: src.1,
             srcArray: std::ptr::null_mut(),
             srcPitch: src_pitch,
             dstXInBytes: 0,
@@ -646,8 +712,8 @@ impl IpcImport {
             Height: rows,
         };
         // SAFETY: the context is alive (the contract of `open`); the source is the caller's
-        // contract; the destination lies inside the opened memory (checked above). The driver
-        // reads the descriptor during the call only.
+        // contract; the destination lies inside the opened memory (the caller's contract).
+        // The driver reads the descriptor during the call only.
         let s = unsafe {
             let s = (self.lib.cuCtxPushCurrent_v2)(self.ctx);
             if s != CUDA_SUCCESS {
