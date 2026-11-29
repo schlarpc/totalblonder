@@ -404,12 +404,20 @@ pub struct Subtitles {
     base: i64,
     /// The program's service, for the log.
     service: String,
+    /// The cues before this index are with the captioner (or over).
+    fed: usize,
+    /// An odd number of field periods has gone since the program's first picture.
+    odd: bool,
 }
 
 impl Subtitles {
     /// How far the captioner's time may be from the picture's before it is set again, ms: more
     /// than the frames a frame clock repeats or drops, less than a viewer would notice.
     const SLACK_MS: i64 = 250;
+
+    /// How far ahead of the captioner's time cues are given to it, ms: more than the 15 s a
+    /// caption may be sent before it appears.
+    const AHEAD_MS: i64 = 20_000;
 
     /// The `cc_data()` of the next picture, which shows the input's picture at `media` (none:
     /// the slate or the standby input) for `fields` field periods.
@@ -420,8 +428,14 @@ impl Subtitles {
         top_first: Option<bool>,
         out: &mut Vec<u8>,
     ) {
+        // A captioner starts on a CEA-608 field 1. Where the pictures do not say which field
+        // is first (progressive), field 1 is every other field period from the program's
+        // first: a new captioner waits for one, so the fields keep their turns.
+        let on_field_1 = top_first.is_some() || !self.odd;
         if self.follow {
+            self.feed();
             match media {
+                Some(_) | None if !on_field_1 => {}
                 Some(m) => {
                     let off = self.base + self.capt.position().0 - m.ms;
                     if self.run != Some(m.run) || off.abs() > Self::SLACK_MS {
@@ -445,32 +459,52 @@ impl Subtitles {
             }
         }
         self.capt.picture(fields, top_first, out);
+        self.odd ^= fields % 2 == 1;
     }
 
     /// A new captioner whose first picture is at `at` of the cues' clock (none: no cues),
     /// after a clear of what the one before left on the screen.
     fn restart(&mut self, at: Option<i64>) {
-        use tb_captions::cue::Millis;
         let Ok(mut c) = tb_captions::Captioner::new(self.cfg.clone()) else {
             return;
         };
         c.erase();
-        if let Some(t0) = at {
-            let cues: Vec<tb_captions::cue::Cue> = self
-                .cues
-                .iter()
-                .filter(|c| c.end.0 > t0)
-                .map(|c| {
-                    let mut c = c.clone();
-                    c.start = Millis((c.start.0 - t0).max(0));
-                    c.end = Millis(c.end.0 - t0);
-                    c
-                })
-                .collect();
-            let _ = c.add_cues(0, &cues);
-        }
-        self.base = at.unwrap_or(0);
         self.capt = c;
+        match at {
+            Some(t0) => {
+                self.base = t0;
+                self.fed = self.cues.partition_point(|c| c.end.0 <= t0);
+                self.feed();
+            }
+            None => {
+                self.base = 0;
+                self.fed = self.cues.len();
+            }
+        }
+    }
+
+    /// Gives the captioner the cues that start within [`Self::AHEAD_MS`] of its time. A file
+    /// has hundreds of cues and this runs between two pictures: placing them all at once,
+    /// each time the input starts, made every program of the server late for its tick.
+    fn feed(&mut self) {
+        use tb_captions::cue::Millis;
+        let until = self.base + self.capt.position().0 + Self::AHEAD_MS;
+        let n = self.cues[self.fed..].partition_point(|c| c.start.0 < until);
+        if n == 0 {
+            return;
+        }
+        let t0 = self.base;
+        let cues: Vec<tb_captions::cue::Cue> = self.cues[self.fed..self.fed + n]
+            .iter()
+            .map(|c| {
+                let mut c = c.clone();
+                c.start = Millis((c.start.0 - t0).max(0));
+                c.end = Millis(c.end.0 - t0);
+                c
+            })
+            .collect();
+        self.fed += n;
+        let _ = self.capt.add_cues(0, &cues);
     }
 }
 
@@ -521,12 +555,18 @@ pub fn captioner(p: &ProgramPlan) -> Option<Subtitles> {
         } else {
             c
         },
-        cues: parsed.cues,
+        cues: {
+            let mut cues = parsed.cues;
+            cues.sort_by_key(|c| (c.start, c.end));
+            cues
+        },
         cfg,
         follow,
         run: None,
         base: 0,
         service: p.service.clone(),
+        fed: 0,
+        odd: false,
     })
 }
 
@@ -1415,6 +1455,18 @@ pub fn run<D: SurfaceDevice>(
             timing.stats.busy_us.add(us);
             if deadline.is_some_and(|d| ended > d) {
                 timing.stats.late.inc();
+                // Where the time went: the thread woke late, or the tick's work was long
+                // (the conversions' submit, the encoder's tick, the conversions' end).
+                let due = timing
+                    .epoch
+                    .map(|e| e + Duration::from_nanos((u128::from(wake) * 1000 / 27) as u64));
+                tracing::warn!(
+                    woke_late_us =
+                        due.map(|d| began.saturating_duration_since(d).as_micros() as u64),
+                    work_us = us,
+                    period_us = tick / 27,
+                    "video tick ended after its deadline"
+                );
             }
             tick_max_us = tick_max_us.max(us);
             for (i, s) in sessions.iter_mut().enumerate() {
@@ -1750,5 +1802,107 @@ mod film_tests {
         assert!(film_cfg(Format::F480i).three);
         assert!(film_cfg(Format::F720p).three);
         assert!(!film_cfg(Format::F1080p).three);
+    }
+}
+
+#[cfg(test)]
+mod subtitle_tests {
+    use super::*;
+    use crate::surface::MediaAt;
+    use tb_captions::cue::{Cue, Millis};
+    use tb_captions::schedule::{CaptionerCfg, Presentation, Track};
+
+    fn subs(cues: Vec<Cue>) -> Subtitles {
+        let cfg = CaptionerCfg::new(vec![Track::primary(Presentation::PopOn)]);
+        Subtitles {
+            capt: tb_captions::Captioner::new(cfg.clone()).unwrap(),
+            cues,
+            cfg,
+            follow: true,
+            run: None,
+            base: 0,
+            service: "t".into(),
+            fed: 0,
+            odd: false,
+        }
+    }
+
+    /// Field periods (from the first picture) at which CC1 shows a caption (an EOC pair),
+    /// with pictures of `fields` field periods.
+    fn shown(
+        s: &mut Subtitles,
+        fields: u8,
+        media: impl Fn(u64) -> Option<MediaAt>,
+        pictures: u64,
+    ) -> Vec<u64> {
+        let mut out = Vec::new();
+        let mut at: Vec<u64> = Vec::new();
+        for k in 0..pictures {
+            out.clear();
+            s.picture(media(k), fields, (fields == 2).then_some(true), &mut out);
+            // the encoder's check of what it is given
+            let (code, per_frame) = if fields == 2 { (4, 2) } else { (7, 1) };
+            tb_m2v_syntax::captions::validate_shown(&out, code, fields, per_frame)
+                .unwrap_or_else(|e| panic!("picture {k}: {e}"));
+            // progressive: the CEA-608 fields take turns, also where a captioner starts anew
+            if fields == 1 {
+                let ty = tb_captions::ccdata::constructs(&out).next().map(|c| c.ty);
+                assert_eq!(ty, Some((k % 2) as u8), "picture {k}");
+            }
+            for c in tb_captions::ccdata::constructs(&out) {
+                if c.valid
+                    && c.ty == 0
+                    && (c.data[0] & 0x7F, c.data[1] & 0x7F) == (0x14, 0x2F)
+                    && at.last().is_none_or(|l| k * u64::from(fields) - l > 4)
+                {
+                    at.push(k * u64::from(fields));
+                }
+            }
+        }
+        at
+    }
+
+    #[test]
+    fn cues_follow_the_input_and_start_again_with_it() {
+        // a cue every 2 s for 100 s
+        let cues: Vec<Cue> = (1..50)
+            .map(|n| Cue::plain(Millis(n * 2000), Millis(n * 2000 + 1000), &["text"]))
+            .collect();
+        for fields in [2u8, 1] {
+            // pictures of `fields` field periods of 1001/60 s
+            let per = u64::from(fields);
+            let ms = |k: u64| (k * per * 1001 / 60) as i64;
+            // the input's first picture comes 1 s after the program's; 13 s later it starts
+            // again (run 2)
+            // (odd numbers of pictures: a progressive program is then on a field 2)
+            let (a, b, end) = (60 / per + 1, 840 / per + 1, 1500 / per);
+            let media = |k: u64| {
+                if k < a {
+                    None
+                } else if k < b {
+                    Some(MediaAt {
+                        run: 1,
+                        ms: ms(k - a),
+                    })
+                } else {
+                    Some(MediaAt {
+                        run: 2,
+                        ms: ms(k - b),
+                    })
+                }
+            };
+            let mut s = subs(cues.clone());
+            let at = shown(&mut s, fields, media, end);
+            // the cues at 2, 4, .. 12 s of run 1, and at 2, .. 10 s of run 2
+            let fp = |ms: u64| ms * 60 / 1001;
+            let want: Vec<u64> = (1..=6)
+                .map(|n| a * per + fp(n * 2000))
+                .chain((1..=5).map(|n| b * per + fp(n * 2000)))
+                .collect();
+            assert_eq!(at.len(), want.len(), "{fields}: {at:?} {want:?}");
+            for (g, w) in at.iter().zip(&want) {
+                assert!(g.abs_diff(*w) <= 4, "{fields}: {at:?} {want:?}");
+            }
+        }
     }
 }
