@@ -671,6 +671,11 @@ pub struct HubStats {
     pub ticks: Counter,
     /// Their duration, summed, in microseconds.
     pub busy_us: Counter,
+    /// Where a tick's time goes, summed, in microseconds: the hub's own work before the
+    /// device's (choosing each program's picture, captions, slates, queueing conversions),
+    /// writing and queueing the conversion plan (with the upload of pictures in host
+    /// memory), the encoder's tick, and waiting for the conversions to end.
+    pub phase_us: [Counter; 4],
     /// Ticks that ended after their deadline (85 % of a tick period after the wake).
     pub late: Counter,
     /// Frame periods no picture was made for, because the hub was too far behind
@@ -693,6 +698,16 @@ impl HubStats {
             vec![],
             C(self.busy_us.clone()),
         );
+        for (name, c) in ["prepare", "convert_submit", "encode", "convert_finish"]
+            .iter()
+            .zip(&self.phase_us)
+        {
+            reg.add(
+                "video_tick_phase_microseconds_total",
+                vec![("phase", (*name).to_owned())],
+                C(c.clone()),
+            );
+        }
         reg.add("video_ticks_late_total", vec![], C(self.late.clone()));
         reg.add(
             "video_tick_max_microseconds",
@@ -1208,6 +1223,7 @@ pub fn run<D: SurfaceDevice>(
                 continue;
             }
         }
+        let woke = Instant::now();
         let mut any = !closing.is_empty();
         // The programs take turns at being first: what a tick has only so much of (the upload
         // of pictures in host memory) does not always run out for the same ones.
@@ -1491,13 +1507,23 @@ pub fn run<D: SurfaceDevice>(
             let began = Instant::now();
             // the conversions of pictures on the card run ahead of the tick's kernels
             let conv = dc.as_mut().and_then(|d| d.submit(&mut eng));
+            let submitted = Instant::now();
             if let Err(e) = eng.tick(deadline) {
                 tracing::error!("video tick: {e}");
             }
+            let encoded = Instant::now();
             if let Some(d) = dc.as_mut() {
                 d.finish(&mut eng, conv);
             }
             let ended = Instant::now();
+            for (c, d) in timing.stats.phase_us.iter().zip([
+                began.duration_since(woke),
+                submitted.duration_since(began),
+                encoded.duration_since(submitted),
+                ended.duration_since(encoded),
+            ]) {
+                c.add(d.as_micros() as u64);
+            }
             let us = ended.duration_since(began).as_micros() as u64;
             timing.stats.ticks.inc();
             timing.stats.busy_us.add(us);

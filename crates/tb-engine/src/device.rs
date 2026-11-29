@@ -88,7 +88,8 @@ impl TickDevice for RefDevice {
 /// A device with the host-arena rule checked around it (`tb_device::sim::Checked`, with the
 /// wait class passed through): a plan that names a host region of a plan in flight is refused,
 /// and a region changed while its plan was in flight fails that plan's completion with
-/// `DeviceError::BadPlan`. Snapshots every upload's bytes, so it is for tests and debug runs.
+/// `DeviceError::BadPlan`. [`Guarded::new`] snapshots every upload's bytes, so it is for tests
+/// and debug runs; [`Guarded::regions_only`] keeps the first check and copies nothing.
 #[derive(Debug)]
 pub struct Guarded<D> {
     inner: D,
@@ -101,6 +102,14 @@ impl<D: TickDevice> Guarded<D> {
         Self {
             inner,
             guard: HostGuard::new(),
+        }
+    }
+    /// Refuse plans whose host regions overlap, without snapshots of their bytes
+    /// (`HostGuard::regions_only`): what a server at work runs with.
+    pub fn regions_only(inner: D) -> Self {
+        Self {
+            inner,
+            guard: HostGuard::regions_only(),
         }
     }
     /// The wrapped device.

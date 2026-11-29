@@ -10,6 +10,19 @@
 //! [`VirtualClock`] and writes every carrier to a file: the same workers, the same mux, a
 //! deterministic stream produced as fast as the encoder allows.
 
+/// The card behind the host-arena rule's check. With `TB_CHECK_UPLOADS=1` in the environment
+/// the check keeps a copy of every upload and compares it when the plan is waited for (a
+/// debugging run: it finds a host region changed under a plan in flight); otherwise it only
+/// refuses plans whose regions overlap, which costs nothing.
+fn guarded<D: tb_engine::device::TickDevice>(d: D) -> Guarded<D> {
+    if std::env::var_os("TB_CHECK_UPLOADS").is_some_and(|v| v == "1") {
+        tracing::warn!("TB_CHECK_UPLOADS: every upload is copied and compared (a debugging run)");
+        Guarded::new(d)
+    } else {
+        Guarded::regions_only(d)
+    }
+}
+
 /// `SCHED_FIFO` priorities of the threads that keep the stream's time ([`Crew::spawn_timely`]),
 /// highest first: the sender (a late datagram is a lost one), the muxes that fill its
 /// datagrams, the video hub and audio that feed the muxes. All far below the kernel's own
@@ -733,7 +746,7 @@ fn start_video(
         },
         VideoDevice::Cuda(gpu) => match CudaDevice::new(gpu as i32, arenas, &Cuda::IMAGE) {
             Ok(d) => hub(
-                Guarded::new(d),
+                guarded(d),
                 xf_blocks,
                 sessions,
                 timing,
@@ -749,7 +762,7 @@ fn start_video(
         },
         VideoDevice::Hip(gpu) => match HipDevice::new(gpu as i32, arenas, &Hip::IMAGE) {
             Ok(d) => hub(
-                Guarded::new(d),
+                guarded(d),
                 xf_blocks,
                 sessions,
                 timing,

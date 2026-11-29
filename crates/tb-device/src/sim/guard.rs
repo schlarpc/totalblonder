@@ -80,12 +80,26 @@ struct Flight {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HostGuard {
     flights: Vec<Flight>,
+    /// Only which regions are in flight is kept, not their bytes ([`HostGuard::regions_only`]).
+    regions_only: bool,
 }
 
 impl HostGuard {
     /// No plan in flight.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A guard that keeps the regions of the plans in flight but not their bytes: a plan that
+    /// names a region of a plan in flight is refused as before, and nothing is copied or
+    /// compared. For a server at work: the snapshots are a copy of every byte uploaded and a
+    /// comparison of it at every wait (on nixark, with 50 programs, 39 % of the video
+    /// thread's CPU time).
+    pub fn regions_only() -> Self {
+        Self {
+            flights: Vec::new(),
+            regions_only: true,
+        }
     }
 
     /// Whether a plan is tracked.
@@ -118,7 +132,7 @@ impl HostGuard {
         let regions = host_regions(plan)
             .into_iter()
             .map(|(step, buf, u)| {
-                let compare = u == Use::Upload || downloads;
+                let compare = !self.regions_only && (u == Use::Upload || downloads);
                 Region {
                     step,
                     buf,
