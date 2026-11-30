@@ -989,14 +989,18 @@ const X264_BFRAMES: u64 = 3;
 /// after its tick and takes access units once a tick. In film mode the hub decides a picture
 /// up to two frame periods after its first field (`tb_timeline::film`), which it also takes.
 /// (Measured on bagel, 480i: x264 holding 13 frames, 433 ms, gave access units up to 555 ms
-/// after their pictures, so the bound must leave more than the frames x264 holds.)
+/// after their pictures, so the bound must leave more than the frames x264 holds.) At most
+/// the longest bound a session takes (`MAX_LATENCY_MS`, 600 ms): a longer Δ leaves the rest
+/// unused.
 pub fn h264_latency_ms(delay_ms: u64, (fps_n, fps_d): (u32, u32), longest: u64) -> u64 {
     let (n, d) = (u64::from(fps_n), u64::from(fps_d));
     let period_ms = 1000 * d / n;
     // the two reordered pictures (`longest` periods), the worker and the hub, the film
     // assembler
     let periods = longest + 2 + if longest > 2 { 2 } else { 0 };
-    let ms = delay_ms.saturating_sub(500 + 100 + periods * period_ms);
+    let ms = delay_ms
+        .saturating_sub(500 + 100 + periods * period_ms)
+        .min(tb_encoder_client::proto::params::MAX_LATENCY_MS);
     let pictures = h264_pictures_in(ms, (fps_n, fps_d), longest);
     pictures * 1000 * d * longest / (2 * n)
 }
@@ -2749,6 +2753,17 @@ pub(crate) mod tests {
             assert_eq!(s.film, plan.format != Format::F1080p, "{video}");
             s.check().unwrap();
         }
+        // a long Δ leaves the encoder at most the longest bound a session takes (it was
+        // refused: 633 ms at 720p with delay_ms = 1300)
+        let p = load(&h264_plant(
+            "format = \"720p\", codec = \"h264\", max_kbps = 8000",
+            "[output]\ndelay_ms = 1300\n",
+        ))
+        .unwrap();
+        let CodecPlan::H264 { latency_ms, .. } = p.carriers[0].programs[0].codec else {
+            panic!()
+        };
+        assert!(latency_ms <= tb_encoder_client::proto::params::MAX_LATENCY_MS);
         // the limits themselves load
         load(&h264_plant(
             "format = \"480i\", codec = \"h264\", max_kbps = 11400",
