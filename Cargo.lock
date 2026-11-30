@@ -1827,6 +1827,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tb-encoder-proto"
+version = "0.0.0"
+dependencies = [
+ "tb-decoder-proto",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "tb-engine"
 version = "0.0.0"
 dependencies = [

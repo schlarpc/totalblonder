@@ -1,0 +1,17 @@
+[package]
+name = "tb-encoder-proto"
+description = "Sans-io core of the sandboxed H.264 encoder: session parameters checked against the cable rules, the versioned wire protocol, ring and slot accounting, validation of everything the worker says"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# the decoder's generic parts, used as they are: the byte ring's accounting, the restart
+# policy, the watchdog, the flood limits
+tb-decoder-proto.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
