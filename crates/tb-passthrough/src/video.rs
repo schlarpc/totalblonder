@@ -20,6 +20,27 @@
 //! group's verdict: if that group is not released, the tail goes out with the end of sequence
 //! appended, so the passed-through stream ends cleanly (H.222.0 §2.1.1: the
 //! sequence_end_code belongs to the last access unit).
+//!
+//! **Open groups.** Inside a passing run a group may refer to the group before it: an
+//! MPEG-2 GOP with closed_gop 0 whose leading B pictures predict from the previous GOP's last
+//! anchor (H.262 §6.3.8), or an H.264 group that starts with a non-IDR I picture whose
+//! leading pictures refer to earlier ones (H.264 §8.2.1, §D.2.8; tb-h264's `GROUP-OPEN` is
+//! advisory for this reason). Neither standard requires closed groups within a sequence, and
+//! the decoder holds the referenced pictures, because the run releases the input's own
+//! access units in their order. The first group after a switch is different: the decoder
+//! has nothing before it, so it must be closed ([`Rule::EntryOpen`]): an MPEG-2 group whose
+//! I picture is displayed first (closed_gop 1, or no leading B pictures), an H.264 IDR, or an
+//! I picture with an exact recovery point (recovery_frame_cnt 0, exact_match_flag 1) and no
+//! picture presented before it. A stream that never has such a group is never passed
+//! through, and says so.
+//!
+//! **Picture timing.** MPEG-2 pictures are stamped by H.262 Annex C (the decoding interval
+//! after a B picture is its own display duration, after an I or P picture that of the
+//! previous I or P picture, C.9 to C.12), presentation continuous in display order, and every
+//! B picture presented at its decoding time; repeat_first_field counts three fields (two or
+//! three frames in a progressive sequence), so film cadences are stamped by their field
+//! counts. H.264 access units are stamped by `tb_h264::order::PictureClock` from picture
+//! order counts and pic_struct. Field-picture MPEG-2 is refused ([`Rule::M2vFieldPictures`]).
 
 #![allow(
     clippy::result_large_err,
