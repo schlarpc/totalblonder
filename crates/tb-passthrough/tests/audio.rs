@@ -222,7 +222,7 @@ fn frames_split_and_joined_across_packets() {
 }
 
 #[test]
-fn the_video_map_anchors_audio_to_the_nearest_frame() {
+fn the_map_anchors_audio_in_the_middle_of_the_lip_sync_window() {
     let frames = ac3_frames(4);
     let pk = packets(&frames, 400);
     let mut g = AudioGate::new("audio.1", target(), cfg()).unwrap();
@@ -242,9 +242,13 @@ fn the_video_map_anchors_audio_to_the_nearest_frame() {
     }
     let f = &log.released[0];
     let k = (pk.len() - log.released.len()) as i64;
-    // frame k of the input on the map, rounded to the nearest 32 ms: within 16 ms
+    // frame k of the input on the map, on the grid frame nearest the middle of the lip-sync
+    // window (15 ms ahead, 45 ms behind): 1 ms ahead to 31 ms behind
     let exact = 5 * HZ + 270_000 + k * FRAME_TICKS;
-    assert!((f.pts.0 - exact).abs() <= FRAME_TICKS / 2);
+    let e = f.pts.0 - exact;
+    assert!((-27_000..31 * 27_000).contains(&e), "{e}");
+    // and every frame since: the status says it
+    assert_eq!(g.status().sync, Some(Ticks27(e)));
 }
 
 /// 7.1 E-AC-3 access units at 768 kbit/s from the `tb-ac3` encoder: independent substream 0

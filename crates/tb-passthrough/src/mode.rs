@@ -174,6 +174,10 @@ pub struct Status {
     /// How much deeper the hold is than at its run's start (a slip comes above `max_drift`;
     /// negative: shallower).
     pub drift: Option<Ticks27>,
+    /// Audio: where the last frame verified in a run is against its place on the program's
+    /// map (positive: the sound behind its pictures; negative: ahead). The lip-sync error of
+    /// passed sound.
+    pub sync: Option<Ticks27>,
 }
 
 /// The mode, the reasons and the hysteresis.
@@ -195,6 +199,8 @@ pub(crate) struct ModeControl {
     pub(crate) stats: Stats,
     /// (slack, drift) of the last unit verified in a run.
     pub(crate) depth: Option<(Ticks27, Ticks27)>,
+    /// The sound's offset from the program's map at the last frame verified in a run.
+    pub(crate) sync: Option<Ticks27>,
 }
 
 impl ModeControl {
@@ -212,6 +218,7 @@ impl ModeControl {
             max_reasons: max.max(1),
             stats: Stats::default(),
             depth: None,
+            sync: None,
         }
     }
 
@@ -236,6 +243,7 @@ impl ModeControl {
             stats: self.stats,
             slack: self.depth.map(|d| d.0),
             drift: self.depth.map(|d| d.1),
+            sync: self.sync,
         }
     }
 

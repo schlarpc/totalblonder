@@ -197,6 +197,9 @@ rules! {
     /// Audio: depth drifted.
     AudioSlip, "PT-A-SLIP", "design decision 3",
         "The audio hold stays within the configured drift of the depth its run started with.";
+    /// Audio: the passed sound left the lip-sync window of the program's map.
+    AudioSync, "PT-A-SYNC", "ATSC IS-191 (sound at most 15 ms ahead of its pictures, at most 45 ms behind)",
+        "A passed audio frame is presented within the lip-sync window of its place on the program's map (where its pictures are): passed frames are on the 32 ms grid and cannot follow a map that moves, so the track anchors again when the map has moved beyond the window.";
     /// Audio: the PMT's descriptor does not describe the frame.
     AudioDescriptor, "PT-A-DESCRIPTOR", "H.222.0 §2.4.4.8; A/52 §A4.3, Table G.1; A/53-3 §5.8.1",
         "The track's audio descriptor in the PMT, which never changes at a switch, describes the frame: its rate, bsmod and channels.";

@@ -20,12 +20,20 @@
 //! presented at `anchor + j · 32 ms` on the program's audio grid (SPEC §5.2), from its count,
 //! not from the input's timestamps. A released access unit is the input's bytes, whole.
 //!
-//! **Lip sync.** The anchor is the map's time of the run's first frame (the same
-//! [`InputMap`] as the video gate's, `VideoGate::map`), rounded to the nearest frame of the
-//! grid. The video gate's map already holds its own rounding to the frame grid, so the
-//! rounding here adds at most half an audio frame, ±16 ms, to the producer's own sync, plus
-//! the input's timestamp resolution (1 ms for RTMP, 11 µs for MPEG-TS). Without a map the
-//! anchor is the arrival plus the latency, which keeps no sync with a picture.
+//! **Lip sync.** The anchor is the program's map ([`crate::ProgramMap`]: the pictures' or
+//! the decoded pictures') at the run's first frame, put on the grid frame nearest the middle
+//! of the lip-sync window ([`GateConfig::max_sound_lead`], [`GateConfig::max_sound_lag`]:
+//! 15 ms ahead and 45 ms behind, ATSC IS-191), so a new anchor is 1 ms ahead to 31 ms behind
+//! its place, plus the input's timestamp resolution (1 ms for RTMP, 11 µs for MPEG-TS).
+//! Without a map the anchor is the arrival plus the latency, which keeps no sync with a
+//! picture.
+//!
+//! Passed frames are on our exact 32 ms grid: they cannot follow a map that moves (a mapper
+//! following the producer's clock moves in small steps). So a run keeps its anchor while
+//! every frame is within the window of its place on the map now, and the measured offset is
+//! the status's `sync`. Beyond the window the run ends: a passing track goes to the encoder at
+//! the next frame and comes back after the short resume time, anchored on the map now
+//! ([`Rule::AudioSync`]).
 
 use std::collections::VecDeque;
 
@@ -103,8 +111,6 @@ struct Run {
     slack0: i64,
     deep: u32,
     passing: bool,
-    /// The map it was anchored on (`None`: on its arrival).
-    map: Option<InputMap>,
 }
 
 /// The audio gate of one track.
@@ -174,14 +180,10 @@ impl AudioGate {
         self.ctl.status()
     }
 
-    /// Anchors the next run on this map (normally the video gate's, `VideoGate::map`).
+    /// The program's map now ([`crate::ProgramMap`]): the next run anchors on it, and a
+    /// run's frames are kept within the lip-sync window of it.
     pub fn set_map(&mut self, map: Option<InputMap>) {
         self.map = map;
-    }
-
-    /// The map the current run is anchored on, if it was anchored on one.
-    pub fn anchored_on(&self) -> Option<InputMap> {
-        self.run.as_ref().and_then(|r| r.map)
     }
 
     /// Whether a run is going on (anchored on a map or on its arrival).
@@ -549,7 +551,7 @@ impl AudioGate {
         // timeline
         if self.run.is_none() {
             let anchor = match (self.map, in_pts) {
-                (Some(m), Some(p)) => self.grid_near(m.map(p).0),
+                (Some(m), Some(p)) => self.anchor_on(m, p),
                 _ => self.grid_up(arrival.0 + self.cfg.latency.0),
             };
             let slack0 = anchor - self.target.lead.0 - arrival.0;
@@ -561,7 +563,6 @@ impl AudioGate {
                 slack0,
                 deep: 0,
                 passing: false,
-                map: self.map.filter(|_| in_pts.is_some()),
             });
             self.ctl.restart_count();
         }
@@ -581,16 +582,29 @@ impl AudioGate {
             return;
         }
         let drift = slack - run.slack0;
-        self.ctl.depth = Some((Ticks27(slack), Ticks27(drift)));
-        let slip = if slack < self.cfg.min_slack.0 {
-            Some(format!("slack {}", ms(slack)))
-        } else if drift > self.cfg.max_drift.0 {
+        if drift > self.cfg.max_drift.0 {
             run.deep += 1;
-            (run.deep >= self.cfg.deep_groups.max(1))
-                .then(|| format!("hold {} deeper than at the run's start", ms(drift)))
         } else {
             run.deep = 0;
-            None
+        }
+        let deep = run.deep >= self.cfg.deep_groups.max(1);
+        self.ctl.depth = Some((Ticks27(slack), Ticks27(drift)));
+        // where the frame is against its place on the map now: positive, behind
+        let sync = match (self.map, in_pts) {
+            (Some(m), Some(p)) => Some(pts.saturating_sub(m.map(p).0)),
+            _ => None,
+        };
+        self.ctl.sync = sync.map(Ticks27);
+        let slip = if slack < self.cfg.min_slack.0 {
+            Some(self.slip_reason(format!("slack {}", ms(slack))))
+        } else if deep {
+            let what = format!("hold {} deeper than at the run's start", ms(drift));
+            Some(self.slip_reason(what))
+        } else {
+            sync.and_then(|e| self.sync_reason(e))
+        };
+        let Some(run) = self.run.as_mut() else {
+            return;
         };
         run.frames += 1;
         if let Some(p) = in_pts {
@@ -627,16 +641,8 @@ impl AudioGate {
                 r.passing = true;
             }
         }
-        if let Some(what) = slip {
-            let r = Reason::gate(
-                Rule::AudioSlip,
-                what,
-                format!(
-                    "slack at least {} and drift at most {}",
-                    ms(self.cfg.min_slack.0),
-                    ms(self.cfg.max_drift.0)
-                ),
-            );
+        if let Some(r) = slip {
+            let sync_only = r.rule.id == Rule::AudioSync.info().id;
             if self.run.as_ref().is_some_and(|r| r.passing) {
                 let at = pts + FRAME_TICKS;
                 self.out
@@ -645,11 +651,55 @@ impl AudioGate {
                     }));
                 let ev = self.ctl.leave(now, r, Cause::Slip);
                 self.out.push_back(AudioOutput::Event(ev));
-            } else {
+            } else if !sync_only {
                 self.ctl.restart_count();
             }
+            // (a shadow run off the map anchors again at the next frame: the stream itself is
+            // compliant, its hysteresis goes on)
             self.run = None;
         }
+    }
+
+    /// The reason a frame `e` from its place on the map (positive: behind) is out of the
+    /// lip-sync window, if it is.
+    fn sync_reason(&self, e: i64) -> Option<Reason> {
+        let (lead, lag) = (self.cfg.max_sound_lead.0, self.cfg.max_sound_lag.0);
+        if (-lead..=lag).contains(&e) {
+            return None;
+        }
+        let what = if e < 0 {
+            format!(
+                "the sound {} ahead of its place on the program's map",
+                ms(-e)
+            )
+        } else {
+            format!("the sound {} behind its place on the program's map", ms(e))
+        };
+        Some(Reason::gate(
+            Rule::AudioSync,
+            what,
+            format!("at most {} ahead and {} behind", ms(lead), ms(lag)),
+        ))
+    }
+
+    /// The anchor of a run whose first frame has input time `p` on `map`: the grid frame
+    /// nearest the middle of the lip-sync window.
+    fn anchor_on(&self, map: InputMap, p: i64) -> i64 {
+        let mid = (self.cfg.max_sound_lag.0 - self.cfg.max_sound_lead.0) / 2;
+        self.grid_near(map.map(p).0.saturating_add(mid))
+    }
+
+    /// The reason for a slip of the hold's depth.
+    fn slip_reason(&self, what: String) -> Reason {
+        Reason::gate(
+            Rule::AudioSlip,
+            what,
+            format!(
+                "slack at least {} and drift at most {}",
+                ms(self.cfg.min_slack.0),
+                ms(self.cfg.max_drift.0)
+            ),
+        )
     }
 
     fn refuse(

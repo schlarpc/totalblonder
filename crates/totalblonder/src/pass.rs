@@ -30,17 +30,19 @@
 //!   slate because the decoder was idle), the mapper's session runs on, and a fall back to the
 //!   encoder has its pictures in time. The cost is the decode of a passing program, as when it
 //!   transcodes; its encode is saved.
-//! - **One timeline.** The video gate anchors its runs; the mapper is pinned to the video
-//!   gate's map ([`tb_timeline::Mapper::pin`]) and the audio gates anchor on it, so decoded and
-//!   passed pictures and sound are on one map. A slip of either stream re-anchors the
-//!   program: the video gate anchors afresh, and every stream that ran on the old map anchors
-//!   again ([`tb_passthrough::Rule::Reanchor`]).
+//! - **One timeline.** [`tb_passthrough::ProgramMap`] owns the program's map: the video
+//!   gate's run map while it has a run (the mapper is pinned to it,
+//!   [`tb_timeline::Mapper::pin`], so decoded and passed pictures are on one map), else the
+//!   mapper's own (the transcoded pictures'). The audio gates anchor on it whatever the video
+//!   does, and keep their anchor while their sound is within the lip-sync window of it
+//!   (`PT-A-SYNC`). A slip of the pictures or of the sound's hold re-anchors the program: the
+//!   video gate anchors afresh, and every stream follows ([`tb_passthrough::Rule::Reanchor`]).
 //! - **The switch execution, the statmux and the pacing** are the hub's (`video.rs`,
 //!   `encode::pass`); the audio frame switch is the audio thread's.
 //! - **Blocks**: the program's source on air is not its live input (`PT-SOURCE`), the hub
 //!   could not carry out a switch in time (`PT-SWITCH-REFUSED`), the queue to the hub or a
-//!   track is behind (`PT-BACKLOG`), an audio stream waits for the video's map
-//!   (`PT-REANCHOR`).
+//!   track is behind (`PT-BACKLOG`), an audio stream waits for the program's map
+//!   (`PT-REANCHOR`: until the input's first pictures are decoded).
 //!
 //! Every change of a stream's mode or of its set of reasons is one wide event,
 //! `passthrough.mode`, with every field of every reason; the state API and the metrics show
@@ -55,8 +57,8 @@ use std::time::Duration;
 use tb_media::{MediaKind, Packet, StreamInfo};
 use tb_passthrough::{
     AudioGate, AudioOutput, AudioSwitch, AudioTarget, Cause, ClaimInterval, DecoderFeed,
-    GateConfig, InputMap, Mode, ModeEvent, Reason, ReleasedAu, ReleasedFrame, Rule, Scan,
-    SwitchPlan, VideoCodec, VideoGate, VideoOutput, VideoTarget,
+    GateConfig, InputMap, Mode, ModeEvent, ProgramMap, Reason, ReleasedAu, ReleasedFrame, Rule,
+    Scan, SwitchPlan, VideoCodec, VideoGate, VideoOutput, VideoTarget,
 };
 use tb_timeline::Ticks27;
 
@@ -244,6 +246,10 @@ pub struct StreamMetrics {
     pub deeper_ms: Gauge,
     /// How much shallower, ms (0 when deeper).
     pub shallower_ms: Gauge,
+    /// Audio: how far the sound is behind its place on the program's map, ms (0 when ahead).
+    pub sound_late_ms: Gauge,
+    /// … ahead of it, ms (0 when behind).
+    pub sound_early_ms: Gauge,
     /// Units (groups, frames) released.
     pub released: Counter,
 }
@@ -451,6 +457,18 @@ impl StreamMetrics {
             l(),
             Value::Gauge(m.shallower_ms.clone()),
         );
+        if stream.starts_with("audio") {
+            reg.add(
+                "passthrough_sound_late_ms",
+                l(),
+                Value::Gauge(m.sound_late_ms.clone()),
+            );
+            reg.add(
+                "passthrough_sound_early_ms",
+                l(),
+                Value::Gauge(m.sound_early_ms.clone()),
+            );
+        }
         reg.add(
             "passthrough_released_total",
             l(),
@@ -510,6 +528,10 @@ impl StreamMetrics {
             self.deeper_ms.set(if d.0 > 0 { ms(d) } else { 0 });
             self.shallower_ms.set(if d.0 < 0 { ms(d) } else { 0 });
         }
+        if let Some(e) = st.sync {
+            self.sound_late_ms.set(if e.0 > 0 { ms(e) } else { 0 });
+            self.sound_early_ms.set(if e.0 < 0 { ms(e) } else { 0 });
+        }
         let had = self.slips.get();
         if st.stats.slips > had {
             self.slips.add(st.stats.slips - had);
@@ -542,6 +564,9 @@ pub struct StreamState {
     pub slack_ms: Option<i64>,
     /// … drift (positive: deeper).
     pub drift_ms: Option<i64>,
+    /// Audio: the sound against its place on the program's map, ms (positive: behind its
+    /// pictures). The lip-sync error of passed sound.
+    pub sync_ms: Option<f64>,
     /// Every current reason, with every field.
     pub reasons: Vec<ReasonState>,
     /// Units seen, compliant, refused, released; slips.
@@ -675,18 +700,14 @@ pub struct PassPath {
     acodecs: Vec<&'static str>,
     tracks: Vec<TrackWant>,
     source: Gauge,
-    /// The program's map: the video gate's run map, or the mapper's when video does not pass.
-    map: Option<InputMap>,
+    /// The program's map (its one owner).
+    map: ProgramMap,
     /// The input announced a video stream.
     has_video: bool,
     /// The newest input time seen (27 MHz), for a map taken from the mapper.
     latest_in: Option<i64>,
     /// When the state was last made (process time).
     last_state: u64,
-    /// A stream slipped: the program anchors anew, and the sound waits for the new map.
-    stale: bool,
-    /// Half a frame period of the program: maps closer than this are one map.
-    half_period: i64,
     /// Input sessions announced (and ended) so far: a map is of the session it was made in.
     epoch: u64,
     /// The video decoder gets what the video gate gives it (`DecoderFeed::WhenTranscoding`),
@@ -699,19 +720,9 @@ pub struct PassPath {
     passed_until: u64,
 }
 
-/// The offset of a map: output time less input time.
-fn offset(m: &InputMap) -> i64 {
-    m.output.0 - m.input
-}
-
 impl PassPath {
     /// The gates of a program (`Err` when a target cannot be worked with).
     pub fn new(s: PassSetup) -> Result<PassPath, tb_passthrough::ConfigError> {
-        let half_period = s
-            .video
-            .as_ref()
-            .and_then(|(t, _)| t.period())
-            .map_or(HZ as i64 / 120, |p| p / 2);
         let video = match s.video {
             Some((t, tx)) => Some(VideoSide {
                 gate: VideoGate::new("video", t, s.cfg.clone())?,
@@ -745,12 +756,10 @@ impl PassPath {
             acodecs: s.acodecs,
             tracks: s.tracks,
             source: s.source,
-            map: None,
+            map: ProgramMap::new(),
             has_video: false,
             latest_in: None,
             last_state: 0,
-            stale: false,
-            half_period,
             epoch: 0,
             gated: s.cfg.decoder_feed == DecoderFeed::WhenTranscoding,
             decodes: Vec::new(),
@@ -851,8 +860,7 @@ impl PassPath {
 
     /// The program's map is gone (a new session): every stream anchors anew.
     fn forget_map(&mut self, _now: Ticks27) {
-        self.map = None;
-        self.stale = false;
+        self.map.forget();
         if let Some(v) = self.video.as_mut() {
             v.gate.set_map(None);
         }
@@ -868,14 +876,9 @@ impl PassPath {
         if decoded != self.epoch {
             return None;
         }
-        let Some(v) = self.video.as_ref() else {
-            return Some(None);
-        };
-        if v.gate.mode() == Mode::Ineligible {
-            return Some(None);
-        }
         Some(
             self.map
+                .pin()
                 .map(|m| (Ticks27(m.input), Ticks27(m.output.0 - PIN_BIAS))),
         )
     }
@@ -884,7 +887,7 @@ impl PassPath {
     /// jump, a stall): the program anchors anew.
     pub fn mapper_ended(&mut self, now: u64) {
         let now = Ticks27(now as i64);
-        if self.map.is_some() {
+        if self.map.pin().is_some() {
             self.reanchor_all(
                 now,
                 "the decoded input's session ended on the program's map",
@@ -895,22 +898,23 @@ impl PassPath {
     /// Every stream anchors anew: the video gate at its next closed group (on its arrival),
     /// the audio gates on the map that gives.
     fn reanchor_all(&mut self, now: Ticks27, why: &str) {
-        self.stale = true;
+        self.map.pictures_moved();
         let r = || Reason::gate(Rule::Reanchor, why.to_owned(), "one map for the program");
         if let Some(v) = self.video.as_mut() {
             v.gate.set_map(None);
             v.gate.reanchor(now, r());
         }
         for a in self.audio.iter_mut().flatten() {
-            a.gate.set_map(None);
             a.gate.reanchor(now, r());
         }
     }
 
     /// Time passes: the gates' deadlines, the blocks of the server, the program's map, and
-    /// what the gates asked for goes where it belongs. `mapper` is the input's (read for the
-    /// map of a program whose video does not pass).
-    pub fn tick(&mut self, now: u64, mapper: &tb_timeline::Mapper) {
+    /// what the gates asked for goes where it belongs. `mapper` is the input's (the program's
+    /// map while the video gate has no run), `decoded` the input sessions the decoder side has
+    /// seen announced and ended (the mapper's map is of the input's session only when they
+    /// agree).
+    pub fn tick(&mut self, now: u64, mapper: &tb_timeline::Mapper, decoded: u64) {
         let t = Ticks27(now as i64);
         // blocks: the source on air, the hub's refusal, the backlogs
         let live = self.source.get() == 1;
@@ -944,12 +948,8 @@ impl PassPath {
             };
             v.gate.set_block(t, block);
         }
-        self.sync_map(t, mapper);
-        let waiting = self.map.is_none() || self.stale;
-        let video_ok = self
-            .video
-            .as_ref()
-            .is_some_and(|v| v.gate.mode() != Mode::Ineligible);
+        self.sync_map(mapper, decoded);
+        let waiting = self.map.now().is_none();
         for a in self.audio.iter_mut().flatten() {
             let block = if !live {
                 Some(Reason::gate(
@@ -963,11 +963,11 @@ impl PassPath {
                     format!("{} frames waiting for the audio thread", a.backlog.len()),
                     format!("at most {}", BACKLOG_MAX / 2),
                 ))
-            } else if waiting && (video_ok || self.has_video) {
+            } else if waiting && self.has_video {
                 Some(Reason::gate(
                     Rule::Reanchor,
                     "the program's map is not known yet",
-                    "sound anchored on the pictures' map",
+                    "sound anchored on the program's map",
                 ))
             } else {
                 None
@@ -986,69 +986,28 @@ impl PassPath {
         }
     }
 
-    /// The program's map: the video gate's run map when video is eligible (the first, or a
-    /// new one after a slip); else the mapper's. Streams anchored on another map anchor again.
-    fn sync_map(&mut self, now: Ticks27, mapper: &tb_timeline::Mapper) {
-        let video_map = self
-            .video
-            .as_ref()
-            .filter(|v| v.gate.mode() != Mode::Ineligible)
-            .map(|v| v.gate.map());
-        let video_driven = video_map.is_some();
-        // maps closer than this are one map: half a frame for the video's (a new run on the
-        // same line rounds to the grid), 8 ms for the mapper's (half an audio frame's worth
-        // of a lock's move or of a following map's drift)
-        let period = if video_driven {
-            self.half_period
-        } else {
-            8 * 27_000
-        };
-        let new = match video_map {
-            // eligible video: its run's map, once it has one; between runs the last one
-            Some(Some(m)) => Some(m),
-            Some(None) => None,
-            // no video gate, or an ineligible stream: the mapper's line, if it has a session
-            None => self.latest_in.and_then(|i| {
+    /// The program's map now ([`ProgramMap`]), given to every gate: the video gate anchors
+    /// its next run on the pictures' map (none: on its arrival); the audio gates anchor on the
+    /// map now and keep their runs while their sound is within the lip-sync window of it.
+    fn sync_map(&mut self, mapper: &tb_timeline::Mapper, decoded: u64) {
+        let decoded_map = self
+            .latest_in
+            .filter(|_| decoded == self.epoch)
+            .and_then(|i| {
                 mapper.map(Ticks27(i)).map(|o| InputMap {
                     input: i,
-                    output: o,
+                    // (a pinned mapper is PIN_BIAS early: the program's map is the pin's)
+                    output: Ticks27(o.0.saturating_add(PIN_BIAS)),
                 })
-            }),
-        };
-        let Some(new) = new else { return };
-        if video_driven {
-            self.stale = false;
-        }
-        let moved = match &self.map {
-            None => true,
-            Some(m) => (offset(m) - offset(&new)).abs() > period,
-        };
-        if !moved {
-            return;
-        }
-        self.map = Some(new);
-        if let Some(v) = self.video.as_mut()
-            && video_map.is_some()
-        {
-            v.gate.set_map(Some(new));
+            });
+        let now = self
+            .map
+            .update(self.video.as_ref().map(|v| &v.gate), decoded_map);
+        if let Some(v) = self.video.as_mut() {
+            v.gate.set_map(self.map.pin());
         }
         for a in self.audio.iter_mut().flatten() {
-            a.gate.set_map(Some(new));
-            // a run anchored on another map, or on its arrival before there was one
-            let on = a.gate.anchored_on();
-            if a.gate.running() && on.is_none_or(|m| (offset(&m) - offset(&new)).abs() > period) {
-                let why = match on {
-                    Some(m) => format!(
-                        "the program's map moved by {:.1} ms",
-                        (offset(&new) - offset(&m)) as f64 / 27_000.0
-                    ),
-                    None => "anchored on its arrival before the program's map was known".into(),
-                };
-                a.gate.reanchor(
-                    now,
-                    Reason::gate(Rule::Reanchor, why, "sound anchored on the pictures' map"),
-                );
-            }
+            a.gate.set_map(now);
         }
     }
 
@@ -1093,7 +1052,7 @@ impl PassPath {
                         });
                         if moved {
                             v.gate.set_map(None);
-                            self.stale = true;
+                            self.map.pictures_moved();
                         }
                         log_event(&self.ctx, &self.service, self.vcodec, &ev);
                         if let Some(m) = self.stats.video.as_ref() {
@@ -1197,6 +1156,7 @@ impl PassPath {
             needed_ms: st.needed.0 / 27_000,
             slack_ms: st.slack.map(|s| s.0 / 27_000),
             drift_ms: st.drift.map(|s| s.0 / 27_000),
+            sync_ms: st.sync.map(|s| (s.0 as f64 / 2_700.0).round() / 10.0),
             reasons: reasons(&st.reasons),
             counts: [
                 st.stats.units_seen,
@@ -1270,4 +1230,170 @@ pub fn log_event(ctx: &tracing::Span, service: &str, codec: &str, ev: &ModeEvent
         tracing::Level::INFO
     });
     w.emit();
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
+
+    use std::sync::mpsc::{Receiver, sync_channel};
+
+    use tb_media::{CodecId, Rational, StreamIndex};
+    use tb_timeline::{Mapper, MapperConfig};
+
+    use super::*;
+
+    const MS: u64 = 27_000;
+
+    fn video_target() -> VideoTarget {
+        VideoTarget {
+            codec: VideoCodec::Mpeg2,
+            width: 1280,
+            height: 720,
+            scan: Scan::Progressive,
+            frame_rate: (60_000, 1_001),
+            max_bps: 10_000_000,
+            max_buffer_delay: Ticks27::from_secs(1),
+            h264_profile_idc: 100,
+            h264_level_idc: 40,
+            m2v_profile: tb_m2v_verify::Profile::A53,
+            max_group: Ticks27::from_secs(1),
+            sidecar_captions: false,
+            origin: Ticks27(0),
+            encoder_buffer_delay: Ticks27::from_ms(500),
+            encoder_rap_slack: None,
+            rx_bps: 96_000_000,
+            pcr_ms: 30,
+            m2v_vbv_delay: tb_passthrough::VbvDelay::Accept,
+        }
+    }
+
+    fn audio_target() -> AudioTarget {
+        AudioTarget {
+            codec: tb_passthrough::AudioCodec::Ac3,
+            max_bps: 192_000,
+            layout: tb_passthrough::Layout::Stereo,
+            dialnorm: tb_passthrough::DialnormPolicy::Exactly(24),
+            service: tb_ac3::broadcast::ServiceType::DigitalTelevision,
+            origin: Ticks27(0),
+            lead: Ticks27::from_ms(40),
+            described: tb_passthrough::Described {
+                rate: tb_passthrough::DescribedRate::AtMost(448_000),
+                bsmod: 0,
+                channels: tb_passthrough::DescribedChannels::AtMost(6),
+            },
+        }
+    }
+
+    fn ac3_frames(n: usize) -> Vec<Vec<u8>> {
+        use tb_ac3::{AudioCodingMode, BitRate, Config, Encoder};
+        let cfg = Config::new(AudioCodingMode::STEREO, false, BitRate::Kbps192).unwrap();
+        let mut enc = Encoder::new(cfg);
+        (0..n)
+            .map(|k| {
+                let s: Vec<f32> = (0..1536)
+                    .map(|i| ((k * 1536 + i) as f32 * 0.05).sin() * 0.1)
+                    .collect();
+                enc.encode_frame(&[&s, &s]).unwrap().to_vec()
+            })
+            .collect()
+    }
+
+    fn stream(index: u16, codec: CodecId) -> StreamInfo {
+        StreamInfo {
+            index: StreamIndex(index),
+            codec,
+            time_base: Rational::MPEG_90K,
+            extradata: Vec::new(),
+            video: Default::default(),
+            audio: Default::default(),
+            language: None,
+        }
+    }
+
+    fn path(source: u64) -> (PassPath, Receiver<PassAudio>) {
+        let (vtx, _vrx) = sync_channel(1 << 16);
+        let (atx, arx) = sync_channel(1 << 16);
+        let gauge = Gauge::default();
+        gauge.set(source);
+        let p = PassPath::new(PassSetup {
+            ctx: tracing::Span::none(),
+            service: "t".into(),
+            video: Some((video_target(), vtx)),
+            audio: vec![Some((audio_target(), atx))],
+            cfg: GateConfig::default(),
+            link: Arc::new(PassLink::default()),
+            stats: PassStats::default(),
+            vcodec: "mpeg2",
+            acodecs: vec!["ac3"],
+            tracks: vec![TrackWant {
+                language: *b"eng",
+                input_track: None,
+                wide: false,
+            }],
+            source: gauge,
+        })
+        .unwrap();
+        (p, arx)
+    }
+
+    /// The video gate never has a run (its stream is eligible but brings no group it can
+    /// verify, as when every group is refused); the sound is compliant. The program's map is
+    /// then the mapper's, and the sound passes after the hysteresis on it.
+    #[test]
+    fn sound_passes_while_the_video_gate_never_has_a_run() {
+        let (mut p, arx) = path(1);
+        let list = [stream(1, CodecId::Mpeg2Video), stream(2, CodecId::Ac3)];
+        let start = 10 * HZ;
+        p.streams(start, &list);
+        let mut mapper = Mapper::new(MapperConfig::default());
+        let frames = ac3_frames(8);
+        // 40 s: a video packet every 16 ms of bytes with no start code, an AC-3 frame every
+        // 32 ms; the decoder side has the pictures 2.5 s after they arrive
+        let mut passing_at = None;
+        for ms in 0..40_000u64 {
+            let now = start + ms * MS;
+            let pts = (ms * 90) as i64;
+            if ms % 16 == 0 {
+                let v = Packet {
+                    stream: StreamIndex(1),
+                    pts: Some(pts),
+                    dts: Some(pts),
+                    duration: None,
+                    keyframe: false,
+                    data: vec![0xAA; 100],
+                };
+                p.packet(now, &v, Rational::MPEG_90K, false);
+                if ms >= 2_500 {
+                    let i = ((ms - 2_500) * 90 * 300) as i64;
+                    mapper.frame(Ticks27(i), Ticks27(now as i64), true);
+                }
+            }
+            if ms % 32 == 0 {
+                let a = Packet {
+                    stream: StreamIndex(2),
+                    pts: Some(pts),
+                    dts: Some(pts),
+                    duration: None,
+                    keyframe: true,
+                    data: frames[(ms / 32) as usize % frames.len()].clone(),
+                };
+                p.packet(now, &a, Rational::MPEG_90K, false);
+            }
+            p.tick(now, &mapper, 1);
+            while let Ok(m) = arx.try_recv() {
+                if let PassAudio::Switch(AudioSwitch::ToPassthrough { .. }) = m {
+                    passing_at.get_or_insert(ms);
+                }
+            }
+        }
+        let at = passing_at.expect("the sound passes");
+        // the map is known once the decoder side has its first picture (2.5 s); the
+        // hysteresis is 10 s
+        assert!((10_000..14_000).contains(&at), "{at}");
+        let a = p.audio[0].as_ref().unwrap();
+        assert_eq!(a.gate.mode(), Mode::Passing);
+        let e = a.gate.status().sync.unwrap().0;
+        assert!((-15 * 27_000..=45 * 27_000).contains(&e), "{e}");
+    }
 }

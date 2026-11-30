@@ -599,7 +599,7 @@ pub fn run_decoder(
             }
         }
         if let Some(p) = pass.as_mut() {
-            p.tick(clock.now(), &mapper);
+            p.tick(clock.now(), &mapper, dec_epoch);
             if let Some(pin) = p.pin(dec_epoch) {
                 mapper.pin(pin);
             }

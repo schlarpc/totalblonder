@@ -70,7 +70,8 @@
 //!     Switch(plan) => stop or start the encoder as the plan says,
 //!     Event(ev)    => one log line; status() for the state API and metrics } }
 //! statmux tick:            video.claim_at(now) → the program's inelastic claim, if any
-//! audio:                   audio[i].set_map(video.map()) before its runs start
+//! every tick, the maps:    m = program.update(Some(&video), mapper_map);
+//!                          video.set_map(program.pin()); audio[i].set_map(m)
 //! ```
 #![forbid(unsafe_code)]
 
@@ -80,6 +81,7 @@ pub mod delivery;
 mod h264;
 mod m2v;
 pub mod mode;
+pub mod program;
 pub mod rules;
 pub mod switch;
 pub mod video;
@@ -91,6 +93,7 @@ pub use config::{
 };
 pub use delivery::{ClaimInterval, MuxParams, RateClaim};
 pub use mode::{Cause, Mode, ModeEvent, Stats, Status};
+pub use program::{MapSource, ProgramMap};
 pub use rules::{At, Reason, Rule, RuleId, Source};
 pub use switch::{
     AudioSwitch, EncoderSplice, EncoderStart, SwitchPlan, encoder_start, max_rap_interval,

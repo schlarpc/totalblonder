@@ -311,6 +311,12 @@ pub struct GateConfig {
     pub decoder_feed: DecoderFeed,
     /// The most reasons kept per group (default 16).
     pub max_reasons: usize,
+    /// How far a passed audio frame may be before its place on the program's map (the sound
+    /// ahead of its pictures) before the track anchors again (default 15 ms, ATSC IS-191).
+    pub max_sound_lead: Ticks27,
+    /// How far it may be after its place (the sound behind its pictures; default 45 ms,
+    /// ATSC IS-191).
+    pub max_sound_lag: Ticks27,
 }
 
 impl Default for GateConfig {
@@ -328,6 +334,8 @@ impl Default for GateConfig {
             max_group_aus: 600,
             decoder_feed: DecoderFeed::WhenTranscoding,
             max_reasons: 16,
+            max_sound_lead: Ticks27::from_ms(15),
+            max_sound_lag: Ticks27::from_ms(45),
         }
     }
 }
@@ -341,6 +349,9 @@ pub enum ConfigError {
     /// A duration that must be positive is not.
     #[error("{0} must be positive")]
     NotPositive(&'static str),
+    /// The lip-sync window is narrower than an audio frame.
+    #[error("max_sound_lead and max_sound_lag must not be negative and together at least 32 ms")]
+    SyncWindow,
     /// The ceiling is zero.
     #[error("the ceiling bit rate is zero")]
     ZeroRate,
@@ -361,6 +372,13 @@ impl GateConfig {
             return Err(ConfigError::NotPositive(
                 "max_group_bytes and max_group_aus",
             ));
+        }
+        // an anchor on the 32 ms grid must be able to fall inside the window
+        if self.max_sound_lead.0 < 0
+            || self.max_sound_lag.0 < 0
+            || self.max_sound_lead.0.saturating_add(self.max_sound_lag.0) < crate::FRAME_TICKS
+        {
+            return Err(ConfigError::SyncWindow);
         }
         Ok(())
     }
