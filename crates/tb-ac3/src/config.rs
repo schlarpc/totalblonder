@@ -6,6 +6,7 @@
 //! (A/52 Table 5.2, p.31). Numeric fields with a legal range are newtypes with validating
 //! constructors ([`Dialnorm`], [`MixLevel`], [`BandwidthCode`]).
 
+use crate::eac3::Eac3Config;
 use crate::tables::{BIT_RATES_KBPS, WORDS_PER_FRAME_48K, words_five_eighths};
 
 /// Sample rate. Only 48 kHz is supported: it is the only rate ATSC allows
@@ -503,6 +504,16 @@ pub enum ConfigError {
     /// chbwcod above 60 (A/52 §5.4.3.24).
     #[error("chbwcod {0} is above 60 (A/52 §5.4.3.24)")]
     BandwidthOutOfRange(u8),
+    /// An E-AC-3 frame size outside 64..=2048 words (32–1024 kbit/s): the ATSC minimum rate
+    /// (A/53 Part 6:2013 §5.1) and the largest frame frmsiz can say (A/52 §E2.3.1.3).
+    #[error(
+        "E-AC-3 frame of {words} words is outside 64..=2048 words (32–1024 kbit/s; A/53 Part 6 \
+         §5.1, A/52 §E2.3.1.3)"
+    )]
+    Eac3FrameSize {
+        /// The size asked for, in 16-bit words.
+        words: u32,
+    },
     /// A rate above what ATSC allows for one service.
     #[error("{kbps} kbit/s is above the 448 kbit/s ATSC limit (A/53 Part 5:2014 §5.3)")]
     AboveAtscLimit {
@@ -591,22 +602,7 @@ impl ConfigBuilder {
                 kbps: self.bit_rate.kbps(),
             });
         }
-        let acmod = self.coding_mode.acmod();
-        match self.bitstream_mode {
-            BitstreamMode::VoiceOver if acmod != 1 => {
-                return Err(ConfigError::BsmodForAcmod {
-                    mode: self.bitstream_mode,
-                    acmod,
-                });
-            }
-            BitstreamMode::Karaoke if acmod < 2 => {
-                return Err(ConfigError::BsmodForAcmod {
-                    mode: self.bitstream_mode,
-                    acmod,
-                });
-            }
-            _ => {}
-        }
+        check_bsmod(self.bitstream_mode, self.coding_mode)?;
         let config = Config { b: self };
         crate::encoder::check_rate_feasible(&config)?;
         Ok(config)
@@ -688,20 +684,171 @@ impl Config {
     pub fn bandwidth_code(&self) -> BandwidthCode {
         match self.b.bandwidth {
             Bandwidth::Fixed(code) => code,
-            Bandwidth::Auto => {
-                let r = self.b.bit_rate.kbps() / self.nfchans() as u32;
-                let hz = match r {
-                    96.. => 20_000,
-                    80..=95 => 19_000,
-                    64..=79 => 18_000,
-                    48..=63 => 13_000,
-                    32..=47 => 10_000,
-                    _ => 7_000,
-                };
-                BandwidthCode::nearest_hz(hz)
-            }
+            Bandwidth::Auto => auto_bandwidth(self.b.bit_rate.kbps(), self.nfchans()),
         }
     }
+}
+
+/// Which syntax a stream uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Codec {
+    /// AC-3, A/52 main body (bsid 8).
+    Ac3,
+    /// E-AC-3, A/52 Annex E (bsid 16).
+    Eac3,
+}
+
+/// An AC-3 or an E-AC-3 configuration, for callers that handle both the same way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnyConfig {
+    /// AC-3.
+    Ac3(Config),
+    /// E-AC-3.
+    Eac3(Eac3Config),
+}
+
+impl From<Config> for AnyConfig {
+    fn from(c: Config) -> Self {
+        AnyConfig::Ac3(c)
+    }
+}
+
+impl From<Eac3Config> for AnyConfig {
+    fn from(c: Eac3Config) -> Self {
+        AnyConfig::Eac3(c)
+    }
+}
+
+impl AnyConfig {
+    /// The syntax.
+    pub fn codec(&self) -> Codec {
+        match self {
+            AnyConfig::Ac3(_) => Codec::Ac3,
+            AnyConfig::Eac3(_) => Codec::Eac3,
+        }
+    }
+
+    /// acmod with its mix levels.
+    pub fn coding_mode(&self) -> AudioCodingMode {
+        match self {
+            AnyConfig::Ac3(c) => c.coding_mode(),
+            AnyConfig::Eac3(c) => c.coding_mode(),
+        }
+    }
+
+    /// lfeon.
+    pub fn lfe(&self) -> bool {
+        match self {
+            AnyConfig::Ac3(c) => c.lfe(),
+            AnyConfig::Eac3(c) => c.lfe(),
+        }
+    }
+
+    /// dialnorm.
+    pub fn dialnorm(&self) -> Dialnorm {
+        match self {
+            AnyConfig::Ac3(c) => c.dialnorm(),
+            AnyConfig::Eac3(c) => c.dialnorm(),
+        }
+    }
+
+    /// bsmod.
+    pub fn bitstream_mode(&self) -> BitstreamMode {
+        match self {
+            AnyConfig::Ac3(c) => c.bitstream_mode(),
+            AnyConfig::Eac3(c) => c.bitstream_mode(),
+        }
+    }
+
+    /// Full-bandwidth channels.
+    pub fn nfchans(&self) -> usize {
+        self.coding_mode().nfchans()
+    }
+
+    /// All channels including LFE: the number of input slices an encoder takes.
+    pub fn channels(&self) -> usize {
+        self.nfchans() + usize::from(self.lfe())
+    }
+
+    /// Syncframe length in bytes.
+    pub fn frame_bytes(&self) -> usize {
+        match self {
+            AnyConfig::Ac3(c) => c.frame_bytes(),
+            AnyConfig::Eac3(c) => c.frame_bytes(),
+        }
+    }
+
+    /// Bit rate in bit/s.
+    pub fn bit_rate_bps(&self) -> u32 {
+        match self {
+            AnyConfig::Ac3(c) => c.bit_rate().kbps() * 1000,
+            AnyConfig::Eac3(c) => c.bit_rate().bps(),
+        }
+    }
+
+    /// The bandwidth code of the full-bandwidth channels.
+    pub fn bandwidth_code(&self) -> BandwidthCode {
+        match self {
+            AnyConfig::Ac3(c) => c.bandwidth_code(),
+            AnyConfig::Eac3(c) => c.bandwidth_code(),
+        }
+    }
+
+    /// Whether short transforms are allowed.
+    pub fn block_switching(&self) -> bool {
+        match self {
+            AnyConfig::Ac3(c) => c.settings().block_switching,
+            AnyConfig::Eac3(c) => c.settings().block_switching,
+        }
+    }
+
+    /// Whether rematrixing is allowed (2/0 only).
+    pub fn rematrixing(&self) -> bool {
+        match self {
+            AnyConfig::Ac3(c) => c.settings().rematrixing,
+            AnyConfig::Eac3(c) => c.settings().rematrixing,
+        }
+    }
+
+    /// End bin (one past the last coded bin) of channel `ch`: the bandwidth for full-bandwidth
+    /// channels, 7 for the LFE channel (A/52 §7.1.3, p.60).
+    pub fn channel_end(&self, ch: usize) -> usize {
+        if ch < self.nfchans() {
+            self.bandwidth_code().end_mant()
+        } else {
+            crate::tables::LFE_END_MANT
+        }
+    }
+}
+
+/// bsmod 7 means voice-over only in 1/0 and karaoke only in 2/0 and up (A/52 Table 5.7, p.38).
+pub(crate) fn check_bsmod(mode: BitstreamMode, coding: AudioCodingMode) -> Result<(), ConfigError> {
+    let acmod = coding.acmod();
+    let bad = match mode {
+        BitstreamMode::VoiceOver => acmod != 1,
+        BitstreamMode::Karaoke => acmod < 2,
+        _ => false,
+    };
+    if bad {
+        Err(ConfigError::BsmodForAcmod { mode, acmod })
+    } else {
+        Ok(())
+    }
+}
+
+/// The automatic bandwidth for `kbps` spread over `nfchans` full-bandwidth channels: see
+/// [`Config::bandwidth_code`].
+pub(crate) fn auto_bandwidth(kbps: u32, nfchans: usize) -> BandwidthCode {
+    let r = kbps / nfchans.max(1) as u32;
+    let hz = match r {
+        96.. => 20_000,
+        80..=95 => 19_000,
+        64..=79 => 18_000,
+        48..=63 => 13_000,
+        32..=47 => 10_000,
+        _ => 7_000,
+    };
+    BandwidthCode::nearest_hz(hz)
 }
 
 #[cfg(test)]

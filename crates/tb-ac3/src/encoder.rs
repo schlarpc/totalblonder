@@ -21,12 +21,13 @@
 
 use crate::bitalloc::{self, BapCounts, Mask, NOMINAL_FAST_GAIN, Params, SnrOffset};
 use crate::bits::{BitCounter, BitSink, BitWriter};
-use crate::config::{Config, ConfigError};
+use crate::config::{AnyConfig, Config, ConfigError};
 use crate::crc;
+use crate::eac3::{self, Eac3Config};
 use crate::exponents::{self, ChannelStrategy, ExpStrategy};
 use crate::mdct::{self, Mdct};
 use crate::quantize::{self, ChannelInput, Quantized};
-use crate::syntax::{self, BlockSide, Layout, MAX_CHANNELS, MAX_FBW, TRAILER_BITS, channel_end};
+use crate::syntax::{self, BlockSide, Layout, MAX_CHANNELS, MAX_FBW, TRAILER_BITS};
 use crate::tables::{BLOCKS_PER_FRAME, FRAME_SAMPLES, N_COEFS, REMATRIX_BAND_EDGES};
 use crate::transient::TransientDetector;
 
@@ -80,7 +81,7 @@ pub struct FrameStats {
     pub skip_bytes: usize,
     /// Blocks × channels coded with short transforms.
     pub short_blocks: usize,
-    /// Whether crcrsv had to be set.
+    /// Whether crcrsv (AC-3) or encinfo (E-AC-3) had to be set to keep crc2 off the syncword.
     pub crcrsv: bool,
 }
 
@@ -137,10 +138,10 @@ impl Default for BlockWork {
     }
 }
 
-/// An AC-3 encoder for one configuration.
+/// The encoder proper, for either syntax. The public types wrap it.
 #[derive(Debug, Clone)]
-pub struct Encoder {
-    cfg: Config,
+struct Core {
+    cfg: AnyConfig,
     mdct: Mdct,
     scratch: mdct::Scratch,
     /// The last 256 input samples of each channel.
@@ -162,9 +163,8 @@ fn run_start(blocks: &[BlockWork], ch: usize, b: usize) -> usize {
     s
 }
 
-impl Encoder {
-    /// An encoder for a validated configuration.
-    pub fn new(cfg: Config) -> Self {
+impl Core {
+    fn new(cfg: AnyConfig) -> Self {
         let frame_bytes = cfg.frame_bytes();
         Self {
             cfg,
@@ -190,28 +190,7 @@ impl Encoder {
         }
     }
 
-    /// The configuration.
-    pub fn config(&self) -> &Config {
-        &self.cfg
-    }
-
-    /// Decisions made for the last frame.
-    pub fn last_stats(&self) -> FrameStats {
-        self.stats
-    }
-
-    /// Samples of delay from input to decoded output: 256, the half block of overlap
-    /// (the first output block of a decoder reconstructs the 256 samples before the first
-    /// input block).
-    pub const DELAY_SAMPLES: usize = 256;
-
-    /// Encodes one syncframe from `input`: one slice of exactly 1536 samples per channel, in
-    /// A/52 order (Table 5.8, p.39: L, C, R, SL, SR as present) followed by LFE if on. Samples
-    /// are full scale at ±1.0; values beyond are clipped and NaN is taken as 0.
-    ///
-    /// Returns the frame, exactly [`Config::frame_bytes`] long; it borrows the encoder's
-    /// buffer until the next call.
-    pub fn encode_frame(&mut self, input: &[&[f32]]) -> Result<&[u8], InputError> {
+    fn encode_frame(&mut self, input: &[&[f32]]) -> Result<&[u8], InputError> {
         let nch = self.cfg.channels();
         if input.len() != nch {
             return Err(InputError::Channels {
@@ -231,7 +210,7 @@ impl Encoder {
         Ok(&self.out)
     }
 
-    /// [`Encoder::encode_frame`] after the shape of `input` has been checked.
+    /// [`Core::encode_frame`] after the shape of `input` has been checked.
     fn encode_checked(&mut self, input: &[&[f32]]) {
         let nch = self.cfg.channels();
         self.analyze(input);
@@ -240,7 +219,7 @@ impl Encoder {
         }
         for b in 0..BLOCKS_PER_FRAME {
             for ch in 0..nch {
-                let end = channel_end(&self.cfg, ch);
+                let end = self.cfg.channel_end(ch);
                 let blk = &mut self.blocks[b];
                 exponents::extract(&blk.coefs[ch], end, &mut blk.raw[ch]);
             }
@@ -248,9 +227,10 @@ impl Encoder {
         self.set_dither();
 
         let alloc_params = Params::NOMINAL;
+        // The header's size does not depend on the strategies E-AC-3 carries in it.
         let header_bits = {
             let mut c = BitCounter::new();
-            syntax::write_header(&self.cfg, &mut c);
+            write_header(&self.cfg, &self.sides(), &mut c);
             c.position()
         };
         let mut chosen = None;
@@ -345,11 +325,11 @@ impl Encoder {
     /// Steps 1: transient detection, gain range, MDCT, per channel and block.
     fn analyze(&mut self, input: &[&[f32]]) {
         let nf = self.cfg.nfchans();
-        let switching = self.cfg.settings().block_switching;
+        let switching = self.cfg.block_switching();
         let mut buf = [0.0f32; 512];
         let mut new = [0.0f32; 256];
         for (ch, x) in input.iter().enumerate() {
-            let end = channel_end(&self.cfg, ch);
+            let end = self.cfg.channel_end(ch);
             for b in 0..BLOCKS_PER_FRAME {
                 for (o, &v) in new.iter_mut().zip(&x[b * 256..b * 256 + 256]) {
                     *o = if v.is_nan() { 0.0 } else { v.clamp(-1.0, 1.0) };
@@ -382,8 +362,8 @@ impl Encoder {
     /// is rematrixed when L+R or L−R has less energy than L and R; blocks where only one of the
     /// two channels uses short transforms are not rematrixed.
     fn rematrix(&mut self) {
-        let enabled = self.cfg.settings().rematrixing;
-        let end = channel_end(&self.cfg, 0);
+        let enabled = self.cfg.rematrixing();
+        let end = self.cfg.channel_end(0);
         let mut prev = [false; 4];
         for b in 0..BLOCKS_PER_FRAME {
             let blk = &mut self.blocks[b];
@@ -425,7 +405,7 @@ impl Encoder {
     /// silence decodes to zeros instead of dither).
     fn set_dither(&mut self) {
         let nf = self.cfg.nfchans();
-        let end = channel_end(&self.cfg, 0);
+        let end = self.cfg.channel_end(0);
         for ch in 0..nf {
             let mut prev = self.last_blksw[ch];
             for blk in self.blocks.iter_mut() {
@@ -441,7 +421,7 @@ impl Encoder {
     fn plan_exponents(&mut self, plan: ExponentPlan) {
         let nf = self.cfg.nfchans();
         for ch in 0..self.cfg.channels() {
-            let end = channel_end(&self.cfg, ch);
+            let end = self.cfg.channel_end(ch);
             let mut strategy = [ChannelStrategy::Reuse; 6];
             match plan {
                 ExponentPlan::Minimal => {
@@ -500,7 +480,7 @@ impl Encoder {
     /// Step 4a: the masking curve of every exponent set.
     fn compute_masks(&mut self, p: &Params) {
         for ch in 0..self.cfg.channels() {
-            let end = channel_end(&self.cfg, ch);
+            let end = self.cfg.channel_end(ch);
             for blk in self.blocks.iter_mut() {
                 // New masks: no bap computed before is valid.
                 blk.bap_key[ch] = None;
@@ -520,7 +500,7 @@ impl Encoder {
             let mut side = self.blocks[b].side;
             side.skip = None;
             side.snr = snr;
-            syntax::write_block_side(&self.cfg, b, &side, p, &self.blocks[b].exps, &mut c);
+            write_block_side(&self.cfg, b, &side, p, &self.blocks[b].exps, &mut c);
             c.position()
         };
         SideBits {
@@ -540,7 +520,7 @@ impl Encoder {
         };
         let mut total = BapCounts::default();
         for ch in 0..self.cfg.channels() {
-            let end = channel_end(&self.cfg, ch);
+            let end = self.cfg.channel_end(ch);
             let rs = run_start(&self.blocks, ch, b);
             let (before, from_b) = self.blocks.split_at_mut(b);
             let blk = &mut from_b[0];
@@ -574,11 +554,11 @@ impl Encoder {
     /// not"); then, while some block can still rise alone, the blocks that can are raised
     /// together as far as they fit, and if they cannot rise together, the lowest alone. This
     /// spends the bits a common offset leaves, which matters most when a §5.5 limit, not the
-    /// frame size, stopped the common offset. `None` if even offset 0 (no mantissas) does not
-    /// fit.
+    /// frame size, stopped the common offset. E-AC-3 stops at the common offset: it sends one
+    /// per frame. `None` if even offset 0 (no mantissas) does not fit.
     fn search(&mut self, header: usize, side: &SideBits, p: &Params) -> Option<Allocation> {
         let frame_bits = self.out.len() * 8;
-        let p58 = self.cfg.bit_rate().five_eighths_bytes() * 8;
+        let cfg = self.cfg;
         let place = |offsets: &[u16; 6], mant: &[usize; 6]| {
             let sides: [usize; 6] = std::array::from_fn(|b| {
                 if b == 0 || offsets[b] != offsets[b - 1] {
@@ -587,7 +567,7 @@ impl Encoder {
                     side.without[b]
                 }
             });
-            syntax::layout(header, &sides, mant, frame_bits, p58)
+            layout(&cfg, header, &sides, mant, frame_bits)
         };
         let mut mant = [0usize; 6];
         let uniform = |enc: &mut Self, s: u16, mant: &mut [usize; 6]| {
@@ -619,6 +599,10 @@ impl Encoder {
         }
         let mut offsets = [lo; 6];
         let mut mant = lo_mant;
+        if let AnyConfig::Eac3(_) = self.cfg {
+            // E-AC-3 sends one offset per frame (see `eac3::syntax`).
+            return Some(Allocation { offsets, layout });
+        }
 
         // Water-filling over the blocks.
         for _ in 0..12 {
@@ -712,7 +696,7 @@ impl Encoder {
                 exps: &blk.exps[ch],
                 bap: &blk.bap[ch],
                 end: if ch < nch {
-                    channel_end(&self.cfg, ch)
+                    self.cfg.channel_end(ch)
                 } else {
                     0
                 },
@@ -721,24 +705,75 @@ impl Encoder {
         }
     }
 
-    /// Step 5b: packs the frame into `self.out` and sets both CRCs. Returns crcrsv.
+    /// Step 5b: packs the frame into `self.out` and sets the CRCs. Returns crcrsv (AC-3) or
+    /// encinfo (E-AC-3).
     fn write_frame(&mut self, params: &Params) -> bool {
         let frame_bits = self.out.len() * 8;
         let nch = self.cfg.channels();
+        let cfg = self.cfg;
+        let sides = self.sides();
         let mut w = BitWriter::new(&mut self.out);
-        syntax::write_header(&self.cfg, &mut w);
+        write_header(&cfg, &sides, &mut w);
         for (b, blk) in self.blocks.iter().enumerate() {
-            syntax::write_block_side(&self.cfg, b, &blk.side, params, &blk.exps, &mut w);
-            syntax::write_mantissas(&self.cfg, &blk.quant[..nch], &mut w);
+            write_block_side(&cfg, b, &blk.side, params, &blk.exps, &mut w);
+            syntax::write_mantissas_to(&blk.quant[..nch], |ch| cfg.channel_end(ch), &mut w);
         }
         debug_assert!(w.position() + TRAILER_BITS <= frame_bits, "frame overflow");
         w.zero_fill_to(frame_bits - TRAILER_BITS); // auxbits
         w.put(1, 0); // auxdatae
-        w.put(1, 0); // crcrsv
+        w.put(1, 0); // crcrsv (AC-3) or encinfo (E-AC-3)
         w.put(16, 0); // crc2
         debug_assert!(!w.overflowed());
         let out = w.finish();
-        crc::seal_frame(out, self.cfg.bit_rate().five_eighths_bytes())
+        match cfg {
+            AnyConfig::Ac3(c) => crc::seal_frame(out, c.bit_rate().five_eighths_bytes()),
+            AnyConfig::Eac3(_) => crc::seal_whole_frame(out),
+        }
+    }
+
+    /// The side information of the six blocks.
+    fn sides(&self) -> [BlockSide; 6] {
+        std::array::from_fn(|b| self.blocks[b].side)
+    }
+}
+
+/// syncinfo and bsi (and audfrm for E-AC-3) of either syntax.
+fn write_header<S: BitSink>(cfg: &AnyConfig, sides: &[BlockSide; 6], s: &mut S) {
+    match cfg {
+        AnyConfig::Ac3(c) => syntax::write_header(c, s),
+        AnyConfig::Eac3(c) => eac3::syntax::write_header(c, sides, s),
+    }
+}
+
+/// One block's side information in either syntax.
+fn write_block_side<S: BitSink>(
+    cfg: &AnyConfig,
+    blk: usize,
+    side: &BlockSide,
+    params: &Params,
+    exps: &[[u8; N_COEFS]],
+    s: &mut S,
+) {
+    match cfg {
+        AnyConfig::Ac3(c) => syntax::write_block_side(c, blk, side, params, exps, s),
+        AnyConfig::Eac3(c) => eac3::syntax::write_block_side(c, blk, side, params, exps, s),
+    }
+}
+
+/// The frame layout rules of either syntax: the §5.5 limits for AC-3, none for E-AC-3.
+fn layout(
+    cfg: &AnyConfig,
+    header: usize,
+    side: &[usize; 6],
+    mant: &[usize; 6],
+    frame_bits: usize,
+) -> Option<Layout> {
+    match cfg {
+        AnyConfig::Ac3(c) => {
+            let p58 = c.bit_rate().five_eighths_bytes() * 8;
+            syntax::layout(header, side, mant, frame_bits, p58)
+        }
+        AnyConfig::Eac3(_) => eac3::syntax::layout(header, side, mant, frame_bits),
     }
 }
 
@@ -746,6 +781,11 @@ impl Encoder {
 /// only, no mantissas, no padding beyond what §5.5 needs. Called by
 /// [`ConfigBuilder::build`](crate::ConfigBuilder::build).
 pub fn check_rate_feasible(cfg: &Config) -> Result<(), ConfigError> {
+    check_feasible(&AnyConfig::Ac3(*cfg))
+}
+
+/// [`check_rate_feasible`] for either syntax. Called by both configuration builders.
+pub fn check_feasible(cfg: &AnyConfig) -> Result<(), ConfigError> {
     let nf = cfg.nfchans();
     let mut sides = [BlockSide::default(); 6];
     for (b, side) in sides.iter_mut().enumerate() {
@@ -764,22 +804,24 @@ pub fn check_rate_feasible(cfg: &Config) -> Result<(), ConfigError> {
     // Exponent values do not change the size of the syntax, only its content.
     let exps = [[0u8; N_COEFS]; MAX_CHANNELS];
     let mut c = BitCounter::new();
-    syntax::write_header(cfg, &mut c);
+    write_header(cfg, &sides, &mut c);
     let header = c.position();
     let side_bits: [usize; 6] = std::array::from_fn(|b| {
         let mut c = BitCounter::new();
-        syntax::write_block_side(cfg, b, &sides[b], &Params::NOMINAL, &exps, &mut c);
+        write_block_side(cfg, b, &sides[b], &Params::NOMINAL, &exps, &mut c);
         c.position()
     });
     let frame_bits = cfg.frame_bytes() * 8;
-    let p58 = cfg.bit_rate().five_eighths_bytes() * 8;
-    match syntax::layout(header, &side_bits, &[0; 6], frame_bits, p58) {
+    match layout(cfg, header, &side_bits, &[0; 6], frame_bits) {
         Some(_) => Ok(()),
         None => {
-            let needed = (header + side_bits.iter().sum::<usize>() + TRAILER_BITS)
-                .max(header + side_bits[0] + side_bits[1]);
+            let total = header + side_bits.iter().sum::<usize>() + TRAILER_BITS;
+            let needed = match cfg {
+                AnyConfig::Ac3(_) => total.max(header + side_bits[0] + side_bits[1]),
+                AnyConfig::Eac3(_) => total,
+            };
             Err(ConfigError::RateTooLow {
-                kbps: cfg.bit_rate().kbps(),
+                kbps: cfg.bit_rate_bps() / 1000,
                 channels: cfg.channels(),
                 bandwidth: cfg.bandwidth_code().code(),
                 needed,
@@ -789,13 +831,216 @@ pub fn check_rate_feasible(cfg: &Config) -> Result<(), ConfigError> {
     }
 }
 
+/// Samples of delay from input to decoded output, for both syntaxes: 256, the half block of
+/// overlap (the first output block of a decoder reconstructs the 256 samples before the first
+/// input block).
+pub const DELAY_SAMPLES: usize = 256;
+
+/// An AC-3 encoder for one configuration.
+#[derive(Debug, Clone)]
+pub struct Encoder {
+    cfg: Config,
+    core: Core,
+}
+
+impl Encoder {
+    /// An encoder for a validated configuration.
+    pub fn new(cfg: Config) -> Self {
+        Self {
+            cfg,
+            core: Core::new(AnyConfig::Ac3(cfg)),
+        }
+    }
+
+    /// The configuration.
+    pub fn config(&self) -> &Config {
+        &self.cfg
+    }
+
+    /// Decisions made for the last frame.
+    pub fn last_stats(&self) -> FrameStats {
+        self.core.stats
+    }
+
+    /// Samples of delay from input to decoded output: see [`DELAY_SAMPLES`].
+    pub const DELAY_SAMPLES: usize = DELAY_SAMPLES;
+
+    /// Encodes one syncframe from `input`: one slice of exactly 1536 samples per channel, in
+    /// A/52 order (Table 5.8, p.39: L, C, R, SL, SR as present) followed by LFE if on. Samples
+    /// are full scale at ±1.0; values beyond are clipped and NaN is taken as 0.
+    ///
+    /// Returns the frame, exactly [`Config::frame_bytes`] long; it borrows the encoder's
+    /// buffer until the next call.
+    pub fn encode_frame(&mut self, input: &[&[f32]]) -> Result<&[u8], InputError> {
+        self.core.encode_frame(input)
+    }
+}
+
+/// An E-AC-3 encoder for one configuration: one independent substream, six blocks per
+/// syncframe (A/52 Annex E). The same analysis and bit allocation as [`Encoder`].
+#[derive(Debug, Clone)]
+pub struct Eac3Encoder {
+    cfg: Eac3Config,
+    core: Core,
+}
+
+impl Eac3Encoder {
+    /// An encoder for a validated configuration.
+    pub fn new(cfg: Eac3Config) -> Self {
+        Self {
+            cfg,
+            core: Core::new(AnyConfig::Eac3(cfg)),
+        }
+    }
+
+    /// The configuration.
+    pub fn config(&self) -> &Eac3Config {
+        &self.cfg
+    }
+
+    /// Decisions made for the last frame.
+    pub fn last_stats(&self) -> FrameStats {
+        self.core.stats
+    }
+
+    /// Samples of delay from input to decoded output: see [`DELAY_SAMPLES`].
+    pub const DELAY_SAMPLES: usize = DELAY_SAMPLES;
+
+    /// Encodes one syncframe, exactly [`Eac3Config::frame_bytes`] long, from 1536 samples per
+    /// channel; the input is as for [`Encoder::encode_frame`].
+    pub fn encode_frame(&mut self, input: &[&[f32]]) -> Result<&[u8], InputError> {
+        self.core.encode_frame(input)
+    }
+}
+
+/// An AC-3 or an E-AC-3 encoder, so that a caller can hold either without code for each.
+#[derive(Debug, Clone)]
+pub enum AnyEncoder {
+    /// AC-3.
+    Ac3(Encoder),
+    /// E-AC-3.
+    Eac3(Eac3Encoder),
+}
+
+impl AnyEncoder {
+    /// An encoder for a validated configuration of either syntax.
+    pub fn new(cfg: impl Into<AnyConfig>) -> Self {
+        match cfg.into() {
+            AnyConfig::Ac3(c) => AnyEncoder::Ac3(Encoder::new(c)),
+            AnyConfig::Eac3(c) => AnyEncoder::Eac3(Eac3Encoder::new(c)),
+        }
+    }
+
+    /// The configuration.
+    pub fn config(&self) -> AnyConfig {
+        match self {
+            AnyEncoder::Ac3(e) => AnyConfig::Ac3(e.cfg),
+            AnyEncoder::Eac3(e) => AnyConfig::Eac3(e.cfg),
+        }
+    }
+
+    /// Decisions made for the last frame.
+    pub fn last_stats(&self) -> FrameStats {
+        match self {
+            AnyEncoder::Ac3(e) => e.last_stats(),
+            AnyEncoder::Eac3(e) => e.last_stats(),
+        }
+    }
+
+    /// Samples of delay from input to decoded output: see [`DELAY_SAMPLES`].
+    pub const DELAY_SAMPLES: usize = DELAY_SAMPLES;
+
+    /// Encodes one syncframe: see [`Encoder::encode_frame`].
+    pub fn encode_frame(&mut self, input: &[&[f32]]) -> Result<&[u8], InputError> {
+        match self {
+            AnyEncoder::Ac3(e) => e.encode_frame(input),
+            AnyEncoder::Eac3(e) => e.encode_frame(input),
+        }
+    }
+}
+
+/// What a fresh encoder makes from zeros.
+fn silence(cfg: AnyConfig) -> Vec<u8> {
+    let mut core = Core::new(cfg);
+    let zeros = [0.0f32; FRAME_SAMPLES];
+    let input: Vec<&[f32]> = (0..cfg.channels()).map(|_| &zeros[..]).collect();
+    core.encode_checked(&input);
+    core.out
+}
+
 /// A syncframe of digital silence for `cfg`: what [`Encoder::encode_frame`] makes from zeros
 /// on a fresh encoder. Valid in place of any frame of the same configuration (docs/SPEC.md
 /// §6.6), and decodes to exact zeros (dither is off for silent blocks).
 pub fn silent_frame(cfg: &Config) -> Vec<u8> {
-    let mut enc = Encoder::new(*cfg);
-    let zeros = [0.0f32; FRAME_SAMPLES];
-    let input: Vec<&[f32]> = (0..cfg.channels()).map(|_| &zeros[..]).collect();
-    enc.encode_checked(&input);
-    enc.out
+    silence(AnyConfig::Ac3(*cfg))
+}
+
+/// [`silent_frame`] for E-AC-3.
+pub fn eac3_silent_frame(cfg: &Eac3Config) -> Vec<u8> {
+    silence(AnyConfig::Eac3(*cfg))
+}
+
+impl AnyConfig {
+    /// A syncframe of digital silence: see [`silent_frame`].
+    pub fn silent_frame(&self) -> Vec<u8> {
+        silence(*self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AudioCodingMode;
+    use crate::eac3::Eac3BitRate;
+
+    /// E-AC-3 sends one SNR offset per frame. The search must find the largest that fits: one
+    /// step more overflows the frame.
+    #[test]
+    fn eac3_frame_offset_is_the_largest_that_fits() {
+        for (mode, lfe, kbps) in [
+            (AudioCodingMode::Mono, false, 64),
+            (AudioCodingMode::STEREO, false, 192),
+            (AudioCodingMode::THREE_TWO, true, 384),
+        ] {
+            let r = Eac3BitRate::from_kbps(kbps).unwrap_or_else(|e| panic!("{e}"));
+            let cfg = Eac3Config::new(mode, lfe, r).unwrap_or_else(|e| panic!("{e}"));
+            let mut enc = Eac3Encoder::new(cfg);
+            let mut seed = 7u32;
+            for f in 0..6 {
+                let chans: Vec<Vec<f32>> = (0..cfg.channels())
+                    .map(|_| {
+                        (0..FRAME_SAMPLES)
+                            .map(|_| {
+                                seed ^= seed << 13;
+                                seed ^= seed >> 17;
+                                seed ^= seed << 5;
+                                (seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let refs: Vec<&[f32]> = chans.iter().map(|c| c.as_slice()).collect();
+                enc.encode_frame(&refs).unwrap_or_else(|e| panic!("{e}"));
+                let s = enc.last_stats().snr[0].index();
+                assert!(enc.last_stats().snr.iter().all(|o| o.index() == s));
+                if s == SnrOffset::MAX_INDEX {
+                    continue;
+                }
+                let core = &mut enc.core;
+                let p = Params::NOMINAL;
+                let header = {
+                    let mut c = BitCounter::new();
+                    write_header(&core.cfg, &core.sides(), &mut c);
+                    c.position()
+                };
+                let side = core.side_bits(&p).with;
+                let mant: [usize; 6] = std::array::from_fn(|b| core.block_bits(b, s + 1, &p));
+                let frame_bits = cfg.frame_bytes() * 8;
+                assert!(
+                    layout(&core.cfg, header, &side, &mant, frame_bits).is_none(),
+                    "{mode:?} {kbps} frame {f}: offset {s} + 1 fits"
+                );
+            }
+        }
+    }
 }

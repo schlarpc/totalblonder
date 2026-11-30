@@ -1,6 +1,6 @@
 [package]
 name = "tb-ac3"
-description = "Pure-Rust AC-3 (ATSC A/52 main body) encoder: MDCT, exponents, parametric bit allocation, mantissa quantization, syncframe assembly, and a parser that checks what it writes"
+description = "Pure-Rust AC-3 and E-AC-3 (ATSC A/52 main body and Annex E) encoder: MDCT, exponents, parametric bit allocation, mantissa quantization, syncframe assembly, and a parser that checks what it writes"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

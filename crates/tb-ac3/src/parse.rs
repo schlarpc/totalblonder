@@ -62,7 +62,7 @@ pub enum ParseError {
     },
 }
 
-fn invalid(block: usize, what: &'static str) -> ParseError {
+pub(crate) fn invalid(block: usize, what: &'static str) -> ParseError {
     ParseError::Invalid { block, what }
 }
 
@@ -354,6 +354,40 @@ impl Ungroup {
     }
 }
 
+/// The mantissas of one block, dequantized: `end[ch]` bins of each channel in order, with the
+/// grouping state shared across the channels (A/52 §7.3, p.77–80; Table E1.4 for E-AC-3
+/// without AHT or coupling).
+pub(crate) fn read_mantissas(
+    r: &mut BitReader<'_>,
+    exps: &[[u8; N_COEFS]],
+    bap: &[[u8; N_COEFS]],
+    end: &[usize],
+    blk: usize,
+) -> Result<Vec<[f32; N_COEFS]>, ParseError> {
+    let mut ungroup = Ungroup::default();
+    let mut coefs = vec![[0.0f32; N_COEFS]; end.len()];
+    for (ch, c) in coefs.iter_mut().enumerate() {
+        for bin in 0..end[ch] {
+            let b = bap[ch][bin];
+            let code = match b {
+                0 => continue,
+                1 | 2 | 4 => ungroup.next(r, b, blk)?,
+                3 => r.get(3)?,
+                5 => r.get(4)?,
+                6..=13 => r.get(u32::from(b) - 1)?,
+                14 => r.get(14)?,
+                _ => r.get(16)?,
+            };
+            if (b == 3 && code > 6) || (b == 5 && code > 14) {
+                return Err(invalid(blk, "mantissa code out of range"));
+            }
+            let scale = (-(i32::from(exps[ch][bin]))) as f32;
+            c[bin] = mantissa_value(b, code) * scale.exp2();
+        }
+    }
+    Ok(coefs)
+}
+
 /// Parses a whole frame: header, CRCs, all six audio blocks with their mantissas, aux and
 /// errorcheck, and checks the §5.5 limits and the §7.10.2 consistency conditions that apply.
 pub fn parse_frame(frame: &[u8]) -> Result<Frame, ParseError> {
@@ -527,27 +561,7 @@ pub fn parse_frame(frame: &[u8]) -> Result<Frame, ParseError> {
         }
         // Mantissas.
         let mantissa_bit = r.position();
-        let mut ungroup = Ungroup::default();
-        let mut coefs = vec![[0.0f32; N_COEFS]; nch];
-        for ch in 0..nch {
-            for bin in 0..end[ch] {
-                let b = bap[ch][bin];
-                let code = match b {
-                    0 => continue,
-                    1 | 2 | 4 => ungroup.next(&mut r, b, blk)?,
-                    3 => r.get(3)?,
-                    5 => r.get(4)?,
-                    6..=13 => r.get(u32::from(b) - 1)?,
-                    14 => r.get(14)?,
-                    _ => r.get(16)?,
-                };
-                if (b == 3 && code > 6) || (b == 5 && code > 14) {
-                    return Err(invalid(blk, "mantissa code out of range"));
-                }
-                let scale = (-(i32::from(exps[ch][bin]))) as f32;
-                coefs[ch][bin] = mantissa_value(b, code) * scale.exp2();
-            }
-        }
+        let coefs = read_mantissas(&mut r, &exps, &bap, &end, blk)?;
         let end_bit = r.position();
         blocks.push(Block {
             start_bit,

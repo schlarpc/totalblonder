@@ -114,6 +114,24 @@ pub fn seal_frame(frame: &mut [u8], five_eighths_bytes: usize) -> bool {
     crcrsv
 }
 
+/// Writes crc2 (the last two bytes) into a complete E-AC-3 syncframe. E-AC-3 has one CRC, over
+/// the whole frame after the syncword (A/52 §E3.2, p.184; Table E1.6, p.159), so crc2 is the
+/// ordinary CRC of bytes 2 to n − 2. The bit before crc2 is encinfo, which is for the encoder's
+/// own use (A/52 §D2.3.1.12, p.136); if crc2 would equal the syncword, encinfo is set to 1 and
+/// crc2 recomputed, as crcrsv is used in AC-3 (§5.4.5.1). Returns encinfo.
+pub fn seal_whole_frame(frame: &mut [u8]) -> bool {
+    let n = frame.len();
+    let mut c2 = crc2(&frame[2..n - 2]);
+    let mut encinfo = false;
+    if c2 == crate::tables::SYNCWORD {
+        frame[n - 3] |= 0x01;
+        c2 = crc2(&frame[2..n - 2]);
+        encinfo = true;
+    }
+    frame[n - 2..].copy_from_slice(&c2.to_be_bytes());
+    encinfo
+}
+
 /// The decoder's check: the register after shifting in `data` bit by bit from zero, as the LFSR
 /// of A/52 §7.10.1 (p.104) does. Deliberately bitwise and table-free, so that it is an
 /// independent implementation of what [`update`], [`crc1`] and [`crc2`] compute.

@@ -173,26 +173,7 @@ pub fn write_block_side<S: BitSink>(
             s.put(6, cfg.bandwidth_code().code()); // chbwcod (channels not in coupling)
         }
     }
-    let mut groups = [0u8; 84];
-    for (ch, strategy) in side.strategy.iter().enumerate().take(nf) {
-        if let ChannelStrategy::New(st) = *strategy {
-            let end = channel_end(cfg, ch);
-            let n = exponents::n_groups(end, st);
-            let abs = exponents::encode(&exps[ch], end, st, &mut groups);
-            s.put(4, u32::from(abs));
-            for &g in &groups[..n] {
-                s.put(7, u32::from(g));
-            }
-            s.put(2, u32::from(side.gainrng[ch]));
-        }
-    }
-    if lfe && side.strategy[nf] != ChannelStrategy::Reuse {
-        let abs = exponents::encode(&exps[nf], LFE_END_MANT, ExpStrategy::D15, &mut groups);
-        s.put(4, u32::from(abs));
-        for &g in &groups[..2] {
-            s.put(7, u32::from(g));
-        }
-    }
+    write_exponents(nf, lfe, cfg.bandwidth_code().end_mant(), side, exps, s);
     // Bit allocation parameters: once per frame, in block 0, which must have them
     // (§5.4.3.30, p.47).
     if blk == 0 {
@@ -231,11 +212,57 @@ pub fn write_block_side<S: BitSink>(
     }
 }
 
+/// The exponents of the channels with new exponents in a block: absexp, the groups and gainrng
+/// of each full-bandwidth channel, then the LFE exponents (A/52 Table 5.3, p.34–35; the same
+/// fields in E-AC-3, Table E1.4, p.153–154). `end` is the full-bandwidth channels' end bin.
+pub(crate) fn write_exponents<S: BitSink>(
+    nf: usize,
+    lfe: bool,
+    end: usize,
+    side: &BlockSide,
+    exps: &[[u8; N_COEFS]],
+    s: &mut S,
+) {
+    let mut groups = [0u8; 84];
+    for (ch, strategy) in side.strategy.iter().enumerate().take(nf) {
+        if let ChannelStrategy::New(st) = *strategy {
+            let n = exponents::n_groups(end, st);
+            let abs = exponents::encode(&exps[ch], end, st, &mut groups);
+            s.put(4, u32::from(abs));
+            for &g in &groups[..n] {
+                s.put(7, u32::from(g));
+            }
+            s.put(2, u32::from(side.gainrng[ch]));
+        }
+    }
+    if lfe && side.strategy[nf] != ChannelStrategy::Reuse {
+        let abs = exponents::encode(&exps[nf], LFE_END_MANT, ExpStrategy::D15, &mut groups);
+        s.put(4, u32::from(abs));
+        for &g in &groups[..2] {
+            s.put(7, u32::from(g));
+        }
+    }
+}
+
 /// The mantissas of one block: full-bandwidth channels in order, then LFE
 /// (A/52 Table 5.3, p.36).
 pub fn write_mantissas<S: BitSink>(cfg: &Config, quant: &[Quantized], s: &mut S) {
-    for (ch, q) in quant.iter().enumerate().take(cfg.channels()) {
-        let end = channel_end(cfg, ch);
+    write_mantissas_to(
+        &quant[..cfg.channels().min(quant.len())],
+        |ch| channel_end(cfg, ch),
+        s,
+    );
+}
+
+/// The mantissas of one block, one [`Quantized`] per channel, `end(ch)` bins each. The same in
+/// AC-3 and in E-AC-3 without AHT and coupling (A/52 Table E1.4, p.157–159).
+pub(crate) fn write_mantissas_to<S: BitSink>(
+    quant: &[Quantized],
+    end: impl Fn(usize) -> usize,
+    s: &mut S,
+) {
+    for (ch, q) in quant.iter().enumerate() {
+        let end = end(ch);
         for (&w, &c) in q.widths[..end].iter().zip(&q.codes[..end]) {
             if w != 0 {
                 s.put(u32::from(w), u32::from(c));

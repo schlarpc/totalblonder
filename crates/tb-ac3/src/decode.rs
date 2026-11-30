@@ -119,8 +119,25 @@ impl ReferenceDecoder {
 
     /// Decodes a parsed frame: 1536 samples per channel appended to `out`.
     pub fn decode_frame(&mut self, frame: &Frame, out: &mut [Vec<f32>]) {
-        let stereo = frame.header.bsi.acmod == 2;
-        for blk in &frame.blocks {
+        self.decode_blocks(frame.header.bsi.acmod, &frame.blocks, out);
+    }
+
+    /// Decodes a parsed E-AC-3 syncframe: 256 samples per block and channel appended to `out`.
+    /// Its blocks are AC-3 blocks (no AHT, coupling or spectral extension), so the decoding is
+    /// the same (A/52 §E3, p.184).
+    pub fn decode_eac3_frame(&mut self, frame: &crate::eac3::parse::Frame, out: &mut [Vec<f32>]) {
+        self.decode_blocks(frame.header.bsi.acmod, &frame.blocks, out);
+    }
+
+    /// Decodes parsed audio blocks of a stream with audio coding mode `acmod`.
+    pub fn decode_blocks(
+        &mut self,
+        acmod: u32,
+        blocks: &[crate::parse::Block],
+        out: &mut [Vec<f32>],
+    ) {
+        let stereo = acmod == 2;
+        for blk in blocks {
             let mut coefs: Vec<[f64; N_COEFS]> = blk
                 .coefs
                 .iter()

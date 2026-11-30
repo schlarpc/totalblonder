@@ -7,7 +7,7 @@
 )]
 
 use tb_ac3::parse;
-use tb_ac3::{Config, Encoder, FRAME_SAMPLES};
+use tb_ac3::{AnyConfig, AnyEncoder, Config, Encoder, FRAME_SAMPLES};
 
 /// 48 kHz.
 pub const FS: f64 = 48_000.0;
@@ -136,6 +136,34 @@ pub fn encode_all(cfg: Config, input: &[Vec<f32>]) -> Vec<u8> {
         let frame = enc.encode_frame(&refs).expect("shape");
         assert_eq!(frame.len(), cfg.frame_bytes());
         if let Err(e) = parse::parse_frame(frame) {
+            panic!("frame {f} rejected by the parser: {e}");
+        }
+        out.extend_from_slice(frame);
+    }
+    out
+}
+
+/// [`encode_all`] for either syntax: every frame goes through the strict parser of its syntax.
+pub fn encode_all_any(cfg: AnyConfig, input: &[Vec<f32>]) -> Vec<u8> {
+    let mut enc = AnyEncoder::new(cfg);
+    let len = input[0].len();
+    let frames = len.div_ceil(FRAME_SAMPLES) + 1;
+    let mut out = Vec::with_capacity(frames * cfg.frame_bytes());
+    let mut chunk = vec![vec![0.0f32; FRAME_SAMPLES]; input.len()];
+    for f in 0..frames {
+        for (c, ch) in chunk.iter_mut().enumerate() {
+            for (i, s) in ch.iter_mut().enumerate() {
+                *s = input[c].get(f * FRAME_SAMPLES + i).copied().unwrap_or(0.0);
+            }
+        }
+        let refs: Vec<&[f32]> = chunk.iter().map(|c| c.as_slice()).collect();
+        let frame = enc.encode_frame(&refs).expect("shape");
+        assert_eq!(frame.len(), cfg.frame_bytes());
+        let checked = match cfg {
+            AnyConfig::Ac3(_) => parse::parse_frame(frame).map(|_| ()),
+            AnyConfig::Eac3(_) => tb_ac3::eac3::parse::parse_frame(frame).map(|_| ()),
+        };
+        if let Err(e) = checked {
             panic!("frame {f} rejected by the parser: {e}");
         }
         out.extend_from_slice(frame);

@@ -76,6 +76,16 @@ impl Params {
         floorcod: FloorCode(4),
     };
 
+    /// What an E-AC-3 frame with bamode 0 uses (A/52 Table E1.4, p.154): sdcycod 2, fdcycod 1,
+    /// sgaincod 1, dbpbcod 2, floorcod 7.
+    pub const EAC3_DEFAULT: Params = Params {
+        sdcycod: SlowDecayCode(2),
+        fdcycod: FastDecayCode(1),
+        sgaincod: SlowGainCode(1),
+        dbpbcod: DbPerBitCode(2),
+        floorcod: FloorCode(7),
+    };
+
     /// floor = floortab[floorcod] (A/52 §7.2.2.1, p.64).
     pub fn floor(&self) -> i32 {
         FLOOR[self.floorcod.index()]
