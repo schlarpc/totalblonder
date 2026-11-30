@@ -399,7 +399,7 @@ p.136). Set path_select=0, out_of_band=0 [Rec].
 | ETM_location | `00` none, `01` in this PTC, `10` in the PTC given by channel_TSID | A/65 Table 6.6, p.33 |
 | access_controlled | 0 for our clear services | A/65 §6.3.1, p.33 |
 | hidden / hide_guide | hidden=1: not reachable by number or surfing; hide_guide=0 lets a hidden channel appear in the EPG; hide_guide ignored when hidden=0 | A/65 §6.3.1, p.33–34 |
-| service_type | 0x02 ATSC digital television (MPEG-2 **or AVC** video + AC-3 CM); 0x03 ATSC audio-only; 0x04 data; 0x07 parameterized (A/71) | A/53-3 §5.1.3.1–5.1.3.3, p.10–11; A/53-3 Amend. 1 §5.1.3.1, p.4 |
+| service_type | 0x02 ATSC digital television (MPEG-2 **or AVC** video + an AC-3 CM, "shall"); 0x03 ATSC audio-only (an AC-3 CM, "shall"); 0x04 data; 0x07 parameterized (A/71; any audio, A/53-6 §7.2) | A/53-3 §5.1.3.1–5.1.3.3, p.10–11; A/53-3 Amend. 1 §5.1.3.1, p.4; A/53-6 §7.2, p.11 |
 | source_id | 0x0001–0x0FFF unique within the TS; 0x1000+ regionally unique and issued by an ATSC-designated authority | A/65 §6.3.2, p.37 |
 | short_name | 1–7 UTF-16 code units, padded with 0x0000 | A/65 §6.3.1, p.31–32 |
 | section_length | ≤1021 (first two bits `00`) | A/65 §6.3.1, p.31 |
@@ -868,8 +868,13 @@ p.15).
 | SAP (Spanish) | 0 (CM) | 1 | "spa", priority 10, mainid 1 | "spa", audio_type 0x00 | A/53-5 §7.1.1, p.8 |
 | Described video | 2 (VI), complete mix | 1 | "eng"; asvcflags bit 0 set (associated with mainid 0) | see below | A/53-5 §7.1.2, p.8–9; SCTE 54 §8.2, p.23 |
 
-- At least one CM per program (SCTE 54 §7.3, p.14; A/53-3 §5.1.3.1, p.10). At most one stream
-  labeled "Primary" (SCTE 54 §7.9.3.6, p.21). Associated services must be complete mixes with
+- At least one CM per program (SCTE 54 §7.3, p.14). On service_type 0x02 and 0x03 it must
+  include an **AC-3** CM (A/53-3 §5.1.3.1, p.10; §5.1.3.2, p.11). The clause is not limited
+  to terrestrial use, and cable takes it: SCTE 54 §7.3 holds E-AC-3 to A/53-6, whose §7.1
+  (p.11) adds E-AC-3 to services of type 2 or 3 that "are required by Part 3 to contain an
+  AC-3 CM audio service". A VI or HI AC-3 track does not count. On 0x07 "zero or more audio
+  services are permissible" (A/53-6 §7.2, p.11), so E-AC-3-only audio needs 0x07. At most one
+  stream labeled "Primary" (SCTE 54 §7.9.3.6, p.21). Associated services must be complete mixes with
   full_svc = 1 (A/53-5 §6, p.8). ME, D, C, E, VO are deprecated (same).
 - Language is signaled in the AC-3 descriptor's `language` field (SCTE 54 §7.9.3.1 item 4,
   p.20); the descriptor's `langcod` is reserved / 0xFF (SCTE 54 item 3; A/53-3 §5.8.1.1).
@@ -1564,6 +1569,7 @@ Library" (spl.org > Online Resources > A-Z, library card login).
 | ITU-T H.262 (02/2012), in-force edition | Current text; we hold the free 02/2000 edition | Not a free download from ITU. The 2000 edition's level tables (§8, Tables 8-11 to 8-14) cover what §1.6 needs. Low priority. |
 | SCTE 35 | Only if we ever take ad-insertion cues from producers | Free from scte.org (needs a browser, as SCTE 43 did) |
 | 47 CFR §76.607 (CALM Act) and §79.100 IBR list | Confirm the §5.4 rule number; which 608/708 editions the FCC incorporates | Free (eCFR API) |
+| ATSC A/72 Part 2 (AVC video transport subsystem characteristics) | Whether it defines `stream_info_details()` for stream_type 0x1B in an A/71 component list. Our 0x07 channels send length_of_details 0 for 0x1B; A/71 §6 wants the defined length (`tb-ts-verify` S4 `VCT-CLIST-AVC-DETAILS`) | Not held. ATSC publishes its standards free at atsc.org |
 
 Held CTA documents (docs/external/standards/2026-11-24-cta/; the PDFs' running headers use the older
 CEA- names):

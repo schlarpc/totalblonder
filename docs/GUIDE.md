@@ -161,12 +161,12 @@ name = "WALL"            # short name, at most 7 characters
 long_name = "Live Wall"
 channel = "20.1"         # the number the TV shows; unique across the plant
 source_id = 1            # 1..=4095; unique and never reused (the guide is keyed on it)
-# service_type = "parameterized"   # only for 7.1 sound: see §6, "7.1 sound"
+# service_type = "parameterized"   # only for 7.1 or E-AC-3-only sound: see §6
 ```
 
 `service_type` is `digital_tv` (the default: an ordinary TV channel, ATSC service type 0x02)
 or `parameterized` (service type 0x07). Use `parameterized` only for a channel with 7.1 sound
-(§6). Many TVs do not show such a channel at all.
+or with E-AC-3 tracks and no AC-3 one (§6). Many TVs do not show such a channel at all.
 
 **Captions.** `subtitles = "file.srt"` (SubRip or WebVTT) sends the text as CEA-608 and
 CEA-708 captions. `captions = true` announces captions that the source itself carries.
@@ -348,9 +348,17 @@ audio = [
 | `eac3` | E-AC-3 (Dolby Digital Plus) | Any whole number from 32 to 640; for 7.1, 64 to 1152 |
 
 Use AC-3 unless you know your TVs decode E-AC-3. Cable TVs are only required to decode AC-3.
-A TV that cannot decode E-AC-3 plays no sound on that track. If a program's only main track is
-E-AC-3, those TVs play no sound at all; give such a program an AC-3 track too. Also, it is not
-yet known what the EQAM-420B does with E-AC-3: its hardware reads the audio of every stream.
+A TV that cannot decode E-AC-3 plays no sound on that track.
+
+**An ordinary channel needs an AC-3 track.** On a `digital_tv` service (the default) a program
+with sound must have at least one AC-3 track (ATSC A/53 Part 3 §5.1.3.1; it holds on cable
+too). Put E-AC-3 tracks beside it, as in the example above. If every track is E-AC-3, the
+server refuses the file and says so. To send E-AC-3 only, set
+`service_type = "parameterized"` on the service ("7.1 sound" below says how); then TVs that
+cannot decode E-AC-3 play no sound, and many TVs do not show the channel at all.
+
+It is not yet known what the EQAM-420B does with E-AC-3: its hardware reads the audio of
+every stream.
 Try one channel first. The supervisor's Stream Info check expects the box to list an E-AC-3
 stream as "Unknown"; if it lists something else, the alarm says what, and the expectation is
 to be corrected.

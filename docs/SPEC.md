@@ -657,7 +657,13 @@ PAT: the carrier's TSID and its programs. PMT per program (standards-digest §4.
   (tag 0xCC, A/52 Table G.1) with `bsid` 16, full service, the service type, the channels, the
   mainid and priority and the language; registration descriptor `AC-3` (SCTE 54 §7.2.3 uses
   it for both codecs); `ISO_639_language_descriptor`. mainid values are unique across both
-  codecs, and at most one stream of either is primary (A/53-3 §5.4.2, §5.8.1.4). The server
+  codecs, and at most one stream of either is primary (A/53-3 §5.4.2, §5.8.1.4). On
+  service_type 0x02 a program with audio also has an AC-3 complete main track: "There shall
+  be at least one audio elementary stream that is an AC-3 complete main audio service (CM)"
+  (A/53-3 §5.1.3.1, p.10; §5.1.3.2 the same for 0x03). The clause is not limited to
+  terrestrial use. Cable takes it too: SCTE 54 §7.3 asks for a complete main service of any
+  codec, but holds E-AC-3 to A/53 Part 6, whose §7.1 adds E-AC-3 to services of type 2 or 3
+  beside that AC-3 one. E-AC-3-only audio needs a parameterized service (§7.9). The server
   fills the service type and the channels from the encoder's configuration of the mode on
   air (`tb_ac3::broadcast::eac3_descriptor_fields`), so they match the stream
   (A/53-3 §5.8.1.3); mainid is the track's index, as for AC-3. For an `auto` track the PMT's
@@ -769,7 +775,9 @@ ask of such a channel, and how the server meets each:
   track's configured most, not its mode on air, so an `auto` track's switch changes the PMT
   (§7.8) and not the CVCT. H.264 and AC-3 carry no details (length 0): no ATSC standard we
   hold defines a structure for 0x1B, 0x02 or 0x81 [V: A/53-3, A/53-4, A/53-5, A/72-1,
-  searched].
+  searched]. **[open]** A/72 Part 2 (AVC transport) is not held and may define
+  `stream_info_details()` for 0x1B; if it does, length 0 breaks A/71 §6 ("set to the length
+  of the stream_info_details() field that has been defined for the associated stream_type").
 - **An alternate list** (alternate `1`, A/71 §6, §6.1): the video and AC-3 alone, sent when
   every E-AC-3 track of the program has an AC-3 track of the same language and service type.
   That is A/71's case of content "simulcast on a second program element ... using a different
@@ -786,13 +794,16 @@ ask of such a channel, and how the server meets each:
   decodes independent substream 0 and ignores the dependent one (§7.2.8.4), so a 7.1 track
   needs no separate 5.1 track beside it. A/53-6 §7.2 says "zero or more audio services are
   permissible", and A/53-3 §5.1.3.1's AC-3 complete main service is a rule of service_type
-  0x02 [V]; SCTE 54 §7.3's complete main service of either codec still applies (the lineup
-  keeps it). Music and effects and the other §7.2 service types are legal on 0x07; the server
+  0x02 and 0x03 only [V]. So E-AC-3-only audio is allowed here and on no other service type
+  the server makes. SCTE 54 §7.3's complete main service of either codec still applies (the
+  lineup keeps it). Music and effects and the other §7.2 service types are legal on 0x07; the server
   makes complete main, visually impaired and hearing impaired only, as on 0x02.
-- **Validation at load** (`tb_psip::lineup::check_service_channels`, also for every PMT made
+- **Validation at load** (`tb_psip::lineup::check_service_audio`, also for every PMT made
   for a stream on air): number_of_channels `101` only on 0x07; a track's most above 5.1 only on
-  0x07; no descriptor saying more than its track's most. The configuration refuses
-  `layout = "7.1"` with AC-3 or on a `digital_tv` service, naming the setting and the clause.
+  0x07; no descriptor saying more than its track's most; on 0x02 and 0x03 an AC-3 complete
+  main service in every program with audio (A/53-3 §5.1.3.1, §5.1.3.2). The configuration
+  refuses `layout = "7.1"` with AC-3 or on a `digital_tv` service, and a program whose every
+  track is E-AC-3 on a `digital_tv` service, naming the setting and the clause.
 - **What receivers do** (A/71 Annex B.1): a receiver checks every stream_type of a list, its
   `stream_info_details()` and its length_of_details; if any is unknown or unsupported, the list
   fails, and the channel is offered only if the other list (when there is one) passes.
@@ -804,7 +815,9 @@ ask of such a channel, and how the server meets each:
 - **The checker** (`tb-ts-verify`, independent of the writer): `VCT-CLIST-*` rules for the
   descriptor's syntax, instances and alternate flags, its presence on 0x07, the PMT's 0x1B and
   0x87 streams in the primary list, Table 7.1's details, and max_channels and fscod against
-  every access unit; §7.2's audio rules in place of §7.1's on 0x07
+  every access unit; §7.2's audio rules in place of §7.1's on 0x07, so `PMT-AUDIO-AC3-CM` (S3
+  on 0x02 and 0x03) is not reported there; and the S4 note `VCT-CLIST-AVC-DETAILS` for 0x1B
+  listed with length_of_details 0, the open point above
   (`docs/notes/ts-conformance-rules.md`).
 
 ### 7.8 A PMT change at an access unit **[built]**
@@ -1070,9 +1083,11 @@ MPEG-2 allows 1080p at 29.97 or 30 fps, so no interlacing is needed for it (stan
   AC-3 frame sync even in pass-through mode (the 420A firmware notes in `docs/notes/research.md`
   item V1_0_13; the PES-header error monitor in `docs/notes/firmware.md`). E-AC-3 has the same
   sync word with bsid 16; what the FPGA does with such frames has not been measured. Most
-  clear-QAM TVs are required to decode only AC-3 (A/53-3 §5.1.3.1 asks a program for an AC-3
-  complete main service; SCTE 54 asks for one of either codec): a program whose only main
-  track is E-AC-3 is silent on those TVs (`tb-ts-verify` rule `PMT-AUDIO-AC3-CM`, S4).
+  clear-QAM TVs are required to decode only AC-3. On service_type 0x02 a program with audio
+  shall have an AC-3 complete main service (A/53-3 §5.1.3.1; §7.3), so the server refuses a
+  program whose every track is E-AC-3 there; on a parameterized service (§7.9) it is allowed,
+  and TVs without E-AC-3 play no sound (`tb-ts-verify` rule `PMT-AUDIO-AC3-CM`, S3 on 0x02
+  and 0x03).
 - Loudness: every input is normalized to −24 LKFS, with a true-peak limit of −2 dBTP, and
   every track carries `dialnorm` −24, including silence (standards-digest §5.4). The libav
   default of −31 must be overridden (software-survey §3.2). **[proposed]** For live input the
