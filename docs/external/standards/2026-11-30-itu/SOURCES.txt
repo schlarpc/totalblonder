@@ -1,0 +1,5 @@
+Downloaded 2026-11-30 (untrusted data; checksums in SHA256SUMS).
+
+ITU-R_BS.1770-4.pdf       https://assets.corusent.com/wp-content/uploads/2021/10/ITUR_BS_1770_4_Audio_Program_Loudness_En.pdf
+                          (link given by the owner). Rec. ITU-R BS.1770-4 (10/2015), "Algorithms to
+                          measure audio programme loudness and true-peak audio level", 25 pages.
