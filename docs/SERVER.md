@@ -35,6 +35,27 @@ the untrusted parts are isolated.
                                                                            at their slot times
 ```
 
+A program that opts in to passthrough (`passthrough = true`, SPEC §9.4) has its live input's
+packets checked by `tb-passthrough`'s gates in the decoder thread, as they arrive, before the
+decoder's longer hold:
+
+```
+ ingest ─► decoder thread ─┬─ every packet ─► gates ─┬─ released access units, switch plans,
+                           │  (at arrival)            │  claims ──► video hub: a third source
+                           │                          │             of coded pictures beside the
+                           │                          │             encoders (encode::pass), the
+                           │                          │             statmux's inelastic need
+                           │                          └─ released syncframes, switches ──►
+                           │                                         audio thread (per track)
+                           └─ every packet, held latency − Δ − J longer ─► decoder ─► mapper
+                                                    (pinned to the gates' map) ─► encoder path
+```
+
+The hub carries a switch out as the gate plans it, with the step-down's machinery: the
+encoder's stream ends cleanly, then the passed stream with its mux parameters, and back. The
+decoder decodes the passed input as well, so the fallback chain and the switch back have
+pictures.
+
 A program whose video is H.264 (`codec = "h264"`) has its own encoder: libx264 in a sandboxed
 worker process (`tb-encworker`), one per program. The hub drives it like an MPEG-2 session,
 through the same trait (`encode::ProgramEncoder`): the same pictures, captions, times, statmux
@@ -185,6 +206,8 @@ reports an instant one.
 | `encoder.circuit_open`, `encoder.violation` | the H.264 worker keeps failing; it lies | codec, pause, what |
 | `source.switch` | a program changes source | `from`, `to` (live, standby, slate), `held_s`, health of each feed; WARN going down |
 | `video.step` | the overload governor steps a program | direction, from and to format, rung, starting rate |
+| `passthrough.mode` | a passthrough stream's mode or set of reasons changes | `stream`, `codec`, `from`, `to`, `cause`, `compliant_for_ms`, `needed_ms`, and for each reason `reason.N.rule`, `.source`, `.clause`, `.observed`, `.required`, `.group`, `.au`, `.count`; WARN leaving passthrough or refused |
+| `passthrough.switch`, `passthrough.switch_refused` | the hub switches a program to or from its passed stream; it cannot in time | `to`, `at_ms` / `first_pts_ms`, `start_bps`; `why` |
 | `device.request` | one HTTP exchange with the modulator | method, request kind, status, `outcome` |
 | `device.alarm`, `device.alarm_cleared`, `device.write` | the supervisor's actions | alarm, detail |
 | `tables.cycle` | each table rebuild (10 s) | schedule reloaded, sets delivered, queue full, failed, versions saved |

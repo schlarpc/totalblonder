@@ -1086,15 +1086,30 @@ which the MPEG-2 encoder reports. An H.264 encoder's mean QP is mapped onto it w
 estimate from the transcoding literature [I], used so that mixed-codec carriers allocate by
 about equal quality.
 
-**Inelastic programs [built in `tb-statmux`, not yet used by the server].** A program whose
-input passes through (§9.4) has no encoder to command: it needs a fixed rate
-(`Controller::set_inelastic`). It takes no part in the allocation. A rising need is funded
-by lowering the elastic programs (no hysteresis) before any is raised, and the program's mux
-rate is raised only when the whole difference is free (`Controller::granted`); a falling need
-is released at a time the caller gives, when the access units that needed the old rate have
-left the mux. `Controller::set_elastic` puts the program back on its encoder.
-`tb_statmux::check_worst_case` checks that the floors of the elastic programs and the
-largest needs of those that may go inelastic fit the pool.
+**Inelastic programs [built 2026-11-30].** A program whose input passes through (§9.4) has
+no encoder to command: it needs a fixed rate (`Controller::set_inelastic`) and takes no part
+in the allocation. A rising need is funded by lowering the elastic programs (no hysteresis)
+before any is raised, and the program's mux rate is raised only when the whole difference is
+free (`Controller::granted`); a falling need is released at a time the caller gives, when the
+access units that needed it have left the mux. `Controller::set_elastic` puts the program back
+on its encoder. The server's use:
+
+- The need is the largest claim (`tb_passthrough::VideoGate::claim_at`) of what the gate has
+  released and not yet delivered. The hub raises it as soon as a group is released, seconds
+  before the group's access units may enter the mux, so funding (which waits for the lowered
+  encoders' tickets and one `D`) is done in time.
+- Into passthrough: inelastic at the plan, the encoder's rate kept until its last access unit
+  has left the mux; back: elastic again, the passed stream's rate kept until its last DTS.
+- An access unit that needs more than is granted waits at the hub, and is handed when its
+  delivery must begin; both are counted (`passthrough_grant_waits_total`,
+  `passthrough_grant_late_total`).
+- `tb_statmux::check_worst_case` is run at load: the floors of the programs that stay elastic
+  and the `max_kbps` of those that may pass fit the smallest pool (every `auto` audio track at
+  its ceiling). An `auto` track that may pass holds its ceiling (no give-back, §8.5): what its
+  input sends is not known before it is verified. The pool arithmetic is in one place
+  (`config::pool_es`).
+- Without the statmux a program's mux rate is its ceiling, which covers every claim (a claim is
+  at most `max_kbps`).
 
 ### 8.5 Lower before raise **[decided]**
 
@@ -1227,12 +1242,47 @@ over instead of showing corruption. NVDEC offload is a later optimization (softw
 Decoded frames go to the mapper in pooled buffers through a bounded queue. If the queue is
 full the decoder drops the frame and counts it; it never waits.
 
-### 9.4 Pass-through (later) **[decided: later]**
+### 9.4 Passthrough **[built 2026-11-30]**
 
-Inputs that already meet the output constraints (rate-capped, suitable GOP, AC-3 audio) may
-later bypass the encoders (design-inputs "Decisions so far"). That path needs compressed-domain
-switching at access points with the rules in standards-digest §1.8 and is deliberately outside
-the first design. The producer cannot use it: its output is not rate-capped and has no audio.
+A program may opt in, per stream, to send its live input's own coded video and sound on air
+while, and only while, they are compliant (`passthrough = true` in its `video` table and on
+each audio track; GUIDE §12). The checks are `tb-passthrough`'s gates (its crate documentation
+has the design); this section is how the server runs them.
+
+- **What passes.** Only the codec and format the program is configured for, so the PMT never
+  changes: MPEG-2 or H.264 at the program's size, scan and frame rate (the top of its ladder),
+  AC-3 or E-AC-3 as the track's codec, within its rate and layout, described by the track's
+  descriptor as it is in the PMT. Verified group by group (MPEG-2 down to the macroblocks with
+  `tb-m2v-verify`; H.264 headers, structure, timing and buffer model with `tb_h264::verify`,
+  without entropy decoding; AC-3 and E-AC-3 framing, CRCs and the A/53 rules; loudness by the
+  track's `dialnorm` policy only). A coded MPEG-2 `vbv_delay` is checked against the stream's
+  sizes and rate (H.262 Annex C.3.1) and passes; the PMT then carries an STD_descriptor with
+  leak_valid_flag 1 (H.222.0 §2.4.2.3, §2.6.32; `tb_passthrough::VbvDelay`).
+- **Where.** In the decoder thread of the program's live input (`totalblonder::pass`). An
+  input feeds one program (the configuration refuses an input used twice), so a program's
+  gates see its input alone. The standby input and the slate are always encoded.
+- **The hold.** An opted-in program is `latency` (4 s) behind its input at all times, passing
+  or not, so a switch never moves its timeline. The decoder path holds the compressed packets
+  for the difference (`latency − Δ − J` more than an ordinary input), not decoded pictures.
+  The decoder is fed every packet while the input passes, so the fallback chain sees a live
+  input (it never falls to the slate for an idle decoder) and a fall back has its pictures.
+- **One map.** The video gate anchors a run on the program's frame grid; the input's mapper is
+  pinned to that map (`tb_timeline::Mapper::pin`, 1 ms early) and the audio gates anchor on
+  it. A slip, a late or incomplete group (a stall), or a slip of the sound re-anchors the
+  program: the video gate anchors afresh and every stream follows (`PT-REANCHOR`).
+- **Switching** is a stream change (§12.1), carried out by the hub as the gate plans it: into
+  passthrough, the encoder codes up to the plan's last picture and ends its stream, a gap,
+  then the input's access units with the mux parameters of their stream; back, the passed
+  stream's last access unit with its end of sequence, a gap, a new encoder at the program's
+  current rung from a key frame. A plan that reaches the hub after the encoder was given a
+  later picture is refused and the gate held off (`PT-SWITCH-REFUSED`). Audio switches at a
+  frame boundary with no gap; the codec is the track's, so the mux's audio parameters stay.
+- **Not passed** while the program's source is not its live input (`PT-SOURCE`). A passing
+  program costs no encoder: the overload governor neither steps it nor counts it.
+- **Why a channel transcodes.** One `passthrough.mode` event per change of a stream's mode or
+  of its reasons, with every field of every reason (rule id, clause, observed, required,
+  group, access unit, count); metrics per service, codec and stream; `/api/state` field
+  `passthrough`.
 
 ### 9.5 Fallback chain **[decided]**
 
@@ -1637,6 +1687,9 @@ over OTLP/HTTP **[built]** (SERVER.md §6 "Telemetry").
 | Timestamp reset or jump, connection kept | Nothing if the buffer covers it; otherwise a freeze of under 1 s | Mapper starts a new session and re-anchors; output timestamps are unaffected | `timeline_resets_total` |
 | Producer clock drift | One repeated or dropped frame at long intervals; audio unaffected | Skew estimate trims the audio resampler; frame clock repeats or drops | `frames_repeated_total`, `frames_dropped_total`, `skew_ppm` |
 | Corrupt input | Freeze, then slate | Decode error burst ends the session | `decode_errors_total` |
+| A passing input turns non-compliant (rate, format, loss, CRC, a stall) | The passed stream to its last good group, a gap of about a second, the encoder's picture of the same input | The gate refuses the group; the hub ends the passed stream with its end of sequence and starts the encoder at the plan's time; back to passthrough after `hysteresis` of compliance (§9.4) **[built]** | `passthrough_mode`, `passthrough_refusals_total`, `passthrough.mode` event |
+| A passing input's producer clock drifts | A switch to the encoder and back (two gaps) when the hold has drifted by `max_drift` | The gate slips and the program anchors anew; back after `resume_after_slip` | `passthrough_slips_total`, `passthrough_hold_deeper_ms` |
+| The statmux cannot grant a passing program's claim in time | Nothing if the mux catches up; else a late picture | Access units wait for the grant and go when their delivery must begin | `passthrough_grant_waits_total`, `passthrough_grant_late_total` |
 | Video encoder stalls | Freeze | Mux sends nulls and PCR-only packets for that program; encoder restarted after `encoder_timeout` (2 s), resuming with a keyframe | `encoder_restarts_total`, mux queue-empty counter |
 | Encoder thread panics or libav returns a fatal error | Freeze of a few seconds | Same restart path. A crash of the whole process inside libav is systemd's to restart; see next row | Same |
 | Process crash or restart | All carriers lose input for the restart time; TVs show their no-signal behavior or a frozen picture [unknown, M0] | systemd restarts the service; slot counters and STC start fresh (a time-base jump the TV sees as a new stream); table versions and `source_id`s continue from SQLite | systemd, uptime metric |

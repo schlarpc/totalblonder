@@ -21,6 +21,7 @@ It lists every key with its default. The design behind each feature is in [`SPEC
 9. [The modulator](#9-the-modulator)
 10. [Monitoring](#10-monitoring)
 11. [NixOS](#11-nixos)
+12. [Passthrough](#12-passthrough)
 
 ## 1. What you need
 
@@ -558,7 +559,7 @@ starts at the box's next boot.
 |---|---|
 | `/healthz` | `ok` |
 | `/api/metrics` | Prometheus text: per carrier, program, input, audio track and the modulator |
-| `/api/state` | The same values as JSON |
+| `/api/state` | JSON: `series`, the same values as the metrics; `passthrough`, each opted-in stream's mode and reasons (§12) |
 
 Each audio track's series carry `carrier`, `program`, `track` and `codec` (`ac3` or `eac3`)
 labels. `audio_encode_failed_total` counts frames the encoder failed on; each was sent as a
@@ -611,3 +612,87 @@ H.264 programs). `openFirewall` opens the ports of the configured RTMP, SRT and
 MPEG-TS inputs; the control API is never opened, as it has no authentication.
 `firewallInterfaces` names the interfaces those ports are opened on: set it, so that they are
 not open toward the modulator's networks.
+
+## 12. Passthrough
+
+A program can send its live input's own video and sound on air, untouched, while they are
+compliant, and go through the encoder when they are not. This is opt-in, per program and per
+audio track:
+
+```toml
+[[carrier.program]]
+number = 1
+service = "news"
+live = "studio"
+video = { format = "1080i29.97", max_kbps = 15000, passthrough = true }
+audio = [ { language = "eng", layout = "5.1", kbps = 384, passthrough = true, dialnorm = 24 } ]
+```
+
+**What passes.** Only an input in the program's own codec and format: the `codec`, size, scan
+and frame rate of `format` (the top of the ladder), and for a track its `codec`, at most its
+`kbps`, a coding mode its `layout` allows, and a stream the track's descriptor in the PMT
+describes. The PMT never changes. An input in another codec or format is always encoded, and
+says so once.
+
+**What "compliant" covers.**
+
+| Stream | Checked | Not checked |
+|---|---|---|
+| MPEG-2 | Every header and every macroblock (`tb-m2v-verify`, A/53 Part 4 rules), group length, the decoder buffer in the transport stream (T-STD) at the rate the mux will use, `vbv_delay` against the picture sizes (H.262 Annex C.3.1) | Annex C's buffer over the whole sequence (the T-STD is what governs a transport stream); field pictures are refused |
+| H.264 | Headers, picture order and timing, the buffer model and the cable rules (`tb_h264::verify`, SCTE 128), profile and level against the PMT | The slice data itself (no entropy decoding) |
+| AC-3, E-AC-3 | Framing, both CRCs, A/53's rules (48 kHz, bsid, rate), constant rate, the descriptor, dialnorm against `dialnorm` | Loudness: it is not measured. `dialnorm` says which values you trust the input to carry correctly (default 24, A/85's −24 LKFS; `[low, high]` for a range) |
+
+A stream also stops passing when input is lost (a TS continuity gap), when the input stalls or
+ends, when its producer's clock drifts too far from ours, and while the program shows its
+standby input or the slate.
+
+**MPEG-2 `vbv_delay`.** `vbv_delay = "accept"` (the default) passes a coded `vbv_delay` once
+it is checked, and the PMT carries an STD_descriptor that tells receivers to use the leak
+method for the stream. `"strict"` passes only 0xFFFF, for receivers you do not trust to honor
+that descriptor.
+
+**Latency.** An opted-in program is `[passthrough] latency_ms` (4 s) behind its input all the
+time, passing or not, so switching never moves the picture in time. Programs without passthrough
+are about `delay_ms` + 1 s behind (2.1 s). `latency_ms` must be at least `delay_ms + 1000`.
+
+**Switching.** The input passes after it has been compliant for `hysteresis_ms` (10 s). At
+each switch, to or from the encoder, viewers see about a second of freeze or black while the
+TV starts the new stream (the same as a step-down, SPEC §12.1). Sound switches at a frame
+boundary without a gap. Video and each track pass on their own: the picture may pass while the
+sound is encoded, and the reverse, on one timeline.
+
+**Bit rate.** A passing program's rate is what its stream needs, at most `max_kbps`. With the
+statmux on, the other programs give way before it rises, and get the rate back after; the
+configuration is refused when the programs that may pass, at their `max_kbps`, and the others
+at their `min_kbps` do not fit the carrier. An `auto` audio track that may pass keeps its
+ceiling (it does not give rate to video). A passing program is never stepped down.
+
+**Why is this channel transcoding?** Every change is one log event, `passthrough.mode`:
+
+```
+WARN passthrough.mode service=pt carrier=1 program=1 channel=50.1 stream=video codec=mpeg2
+  from=passing to=transcoding cause=refused compliant_for_ms=0 needed_ms=10000 reasons=1
+  units_seen=170 units_refused=2 units_released=132 slips=0 reason.0.rule=PT-RATE-CEILING
+  reason.0.source=gate reason.0.clause="SPEC §8.4 (Rmax); design decision 5"
+  reason.0.observed="4.890 Mbit/s (D 458.8 ms)" reason.0.required="at most 4.000 Mbit/s"
+  reason.0.group=169 reason.0.au=2541 reason.0.count=1
+```
+
+Each reason names its rule (`PT-…` for the gates' own, or the verifier's id such as
+`SLICE-GAP`), the clause, what was seen and what is required, and where. A reason that stays
+is said once, with a count, not for every group. The same is in `/api/state` under
+`passthrough`, and in the metrics (labels `service`, `codec`, `stream`):
+
+| Metric | What |
+|---|---|
+| `passthrough_mode` | 0 ineligible, 1 transcoding, 2 passing |
+| `passthrough_mode_milliseconds_total{mode}` | Time in each mode |
+| `passthrough_events_total{cause}` | Events by cause (compliant: into passthrough; refused, slip, blocked, input_ended, …) |
+| `passthrough_refusals_total{rule}` | Refused groups (frames) by rule id |
+| `passthrough_slips_total`, `passthrough_hold_slack_ms`, `passthrough_hold_deeper_ms`, `passthrough_hold_shallower_ms` | The producer's clock against ours |
+| `passthrough_claim_bps`, `passthrough_granted_bps` | The passed stream's rate need and what the statmux grants |
+| `passthrough_grant_waits_total`, `passthrough_grant_late_total` | Access units that waited for the grant (should stay 0) |
+| `passthrough_switch_refused_total`, `passthrough_audio_missing_total` | Switches the hub could not make in time; passed audio frames that did not come in time |
+
+The rules: `tb_passthrough::rules` (the gates' catalog), `docs/notes/m2v-conformance-rules.md`
+and `docs/notes/h264-conformance-rules.md` (the verifiers').
