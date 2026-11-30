@@ -1,0 +1,670 @@
+//! Test support: an MPEG-2 syntax writer (the one `tb-m2v-verify`'s tests use, cut down),
+//! stream generators, and a driver that runs a gate over a simulated producer.
+#![allow(
+    dead_code,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::print_stdout,
+    reason = "test helpers"
+)]
+
+use tb_m2v_verify::tables::{self, Code};
+use tb_media::{CodecId, Packet, Rational, StreamIndex, StreamInfo};
+use tb_passthrough::{
+    AudioGate, AudioOutput, AudioSwitch, ClaimInterval, GateConfig, ModeEvent, ReleasedAu,
+    ReleasedFrame, Scan, SwitchPlan, VideoCodec, VideoGate, VideoOutput, VideoTarget,
+};
+use tb_timeline::Ticks27;
+
+pub const HZ: i64 = 27_000_000;
+
+// ------------------------------------------------------------------ MPEG-2 syntax writer
+
+#[derive(Default, Clone)]
+pub struct BitW {
+    pub bytes: Vec<u8>,
+    cur: u8,
+    n: u32,
+}
+
+impl BitW {
+    pub fn put(&mut self, n: u32, v: u32) {
+        for i in (0..n).rev() {
+            self.cur = (self.cur << 1) | ((v >> i) & 1) as u8;
+            self.n += 1;
+            if self.n == 8 {
+                self.bytes.push(self.cur);
+                self.cur = 0;
+                self.n = 0;
+            }
+        }
+    }
+    pub fn code(&mut self, c: Code) {
+        self.put(u32::from(c.len), c.bits);
+    }
+    pub fn align(&mut self) {
+        while self.n != 0 {
+            self.put(1, 0);
+        }
+    }
+    pub fn start(&mut self, code: u8) {
+        self.align();
+        self.bytes.extend_from_slice(&[0, 0, 1, code]);
+    }
+}
+
+/// The sequence: 1280×720 59.94 progressive, MP@HL, 16:9, by default.
+#[derive(Clone, Debug)]
+pub struct Seq {
+    pub w: u32,
+    pub h: u32,
+    pub aspect: u8,
+    pub frc: u8,
+    /// bit_rate in units of 400 bit/s.
+    pub bit_rate: u32,
+    /// vbv_buffer_size in units of 16 384 bits.
+    pub vbv: u32,
+    pub pli: u8,
+    pub progressive: bool,
+}
+
+impl Default for Seq {
+    fn default() -> Self {
+        Self {
+            w: 1280,
+            h: 720,
+            aspect: 3,
+            frc: 7,
+            bit_rate: 20_000, // 8 Mbit/s
+            vbv: 244,         // 4 Mbit: D = 0.5 s at 8 Mbit/s
+            pli: 0x44,
+            progressive: true,
+        }
+    }
+}
+
+impl Seq {
+    /// A tiny sequence for long simulations (not an A/53 format: verify with H.262 only).
+    pub fn tiny() -> Self {
+        Self {
+            w: 64,
+            h: 48,
+            aspect: 1,
+            frc: 7,
+            pli: 0x48,
+            vbv: 20,
+            bit_rate: 2_500, // 1 Mbit/s: D = 0.33 s
+            ..Self::default()
+        }
+    }
+    pub fn mb_w(&self) -> u32 {
+        self.w.div_ceil(16)
+    }
+    pub fn mb_h(&self) -> u32 {
+        self.h.div_ceil(16)
+    }
+}
+
+pub const I: u8 = 1;
+pub const P: u8 = 2;
+pub const B: u8 = 3;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Pic {
+    pub tr: u16,
+    pub ptype: u8,
+    pub vbv_delay: u16,
+}
+
+pub struct Bld {
+    pub w: BitW,
+    pub seq: Seq,
+    ptype: u8,
+    /// Bytes of user data after each picture coding extension.
+    pub pad: usize,
+}
+
+impl Bld {
+    pub fn new(seq: Seq) -> Self {
+        Self {
+            w: BitW::default(),
+            seq,
+            ptype: I,
+            pad: 0,
+        }
+    }
+
+    pub fn take(&mut self) -> Vec<u8> {
+        self.w.align();
+        std::mem::take(&mut self.w.bytes)
+    }
+
+    pub fn seq(&mut self) {
+        let s = self.seq.clone();
+        let w = &mut self.w;
+        w.start(0xB3);
+        w.put(12, s.w & 0xFFF);
+        w.put(12, s.h & 0xFFF);
+        w.put(4, u32::from(s.aspect));
+        w.put(4, u32::from(s.frc));
+        w.put(18, s.bit_rate);
+        w.put(1, 1);
+        w.put(10, s.vbv);
+        w.put(1, 0);
+        w.put(1, 0);
+        w.put(1, 0);
+        w.start(0xB5);
+        w.put(4, 1);
+        w.put(8, u32::from(s.pli));
+        w.put(1, u32::from(s.progressive));
+        w.put(2, 1);
+        w.put(2, 0);
+        w.put(2, 0);
+        w.put(12, 0);
+        w.put(1, 1);
+        w.put(8, 0);
+        w.put(1, 0);
+        w.put(2, 0);
+        w.put(5, 0);
+        // sequence display extension: component video, BT.709
+        w.start(0xB5);
+        w.put(4, 2);
+        w.put(3, 0);
+        w.put(1, 1);
+        w.put(8, 1);
+        w.put(8, 1);
+        w.put(8, 1);
+        w.put(14, s.w);
+        w.put(1, 1);
+        w.put(14, s.h);
+    }
+
+    /// A GOP header with time code `frames` at 60 frames a second (drop_frame 0).
+    pub fn gop(&mut self, frames: u32, closed: bool) {
+        let w = &mut self.w;
+        w.start(0xB8);
+        w.put(1, 0);
+        w.put(5, frames / 216_000 % 24);
+        w.put(6, frames / 3600 % 60);
+        w.put(1, 1);
+        w.put(6, frames / 60 % 60);
+        w.put(6, frames % 60);
+        w.put(1, u32::from(closed));
+        w.put(1, 0);
+    }
+
+    pub fn user_data(&mut self, len: usize) {
+        self.w.start(0xB2);
+        self.w.align();
+        self.w.bytes.extend(std::iter::repeat_n(0xFF, len));
+    }
+
+    pub fn seq_end(&mut self) {
+        self.w.start(0xB7);
+    }
+
+    pub fn picture(&mut self, p: Pic) {
+        self.ptype = p.ptype;
+        let w = &mut self.w;
+        w.start(0x00);
+        w.put(10, u32::from(p.tr));
+        w.put(3, u32::from(p.ptype));
+        w.put(16, u32::from(p.vbv_delay));
+        if p.ptype == P || p.ptype == B {
+            w.put(1, 0);
+            w.put(3, 7);
+        }
+        if p.ptype == B {
+            w.put(1, 0);
+            w.put(3, 7);
+        }
+        w.put(1, 0);
+        // picture coding extension: frame picture, progressive
+        let f: [[u32; 2]; 2] = match p.ptype {
+            I => [[15, 15], [15, 15]],
+            P => [[2, 2], [15, 15]],
+            _ => [[2, 2], [2, 2]],
+        };
+        w.start(0xB5);
+        w.put(4, 8);
+        for row in f {
+            for v in row {
+                w.put(4, v);
+            }
+        }
+        w.put(2, 0); // intra_dc_precision
+        w.put(2, 3); // frame picture
+        for b in [
+            false, true, false, false, false, false, false, true, true, false,
+        ] {
+            // tff, fpfd, cmv, qst, intra_vlc, alt_scan, rff, chroma_420_type, progressive_frame,
+            // composite
+            w.put(1, u32::from(b));
+        }
+        if self.pad > 0 {
+            let n = self.pad;
+            self.user_data(n);
+        }
+        self.picture_data();
+    }
+
+    fn inc(&mut self, mut n: u32) {
+        while n > 33 {
+            self.w.code(tables::MB_ESCAPE);
+            n -= 33;
+        }
+        let c = tables::MB_ADDR_INC
+            .iter()
+            .find(|c| u32::from(c.1) == n)
+            .unwrap();
+        self.w.code(c.0);
+    }
+
+    fn mb_type(&mut self, fwd: bool, bwd: bool, intra: bool) {
+        let t = match self.ptype {
+            I => tables::MB_TYPE_I,
+            P => tables::MB_TYPE_P,
+            _ => tables::MB_TYPE_B,
+        };
+        let c = t
+            .iter()
+            .find(|m| {
+                !m.quant
+                    && m.motion_forward == fwd
+                    && m.motion_backward == bwd
+                    && !m.pattern
+                    && m.intra == intra
+            })
+            .unwrap();
+        self.w.code(c.code);
+    }
+
+    fn zero_mv(&mut self) {
+        let c = tables::MOTION_CODE.iter().find(|c| c.1 == 0).unwrap();
+        self.w.code(c.0);
+        self.w.code(c.0);
+    }
+
+    fn dc0(&mut self, luma: bool) {
+        let t = if luma {
+            tables::DC_SIZE_LUMA
+        } else {
+            tables::DC_SIZE_CHROMA
+        };
+        let c = t.iter().find(|c| c.1 == 0).unwrap();
+        self.w.code(c.0);
+    }
+
+    fn picture_data(&mut self) {
+        let (mw, rows) = (self.seq.mb_w(), self.seq.mb_h());
+        for row in 0..rows {
+            self.w.start((row + 1) as u8);
+            self.w.put(5, 4);
+            self.w.put(1, 0);
+            match self.ptype {
+                I => {
+                    for _ in 0..mw {
+                        self.inc(1);
+                        self.mb_type(false, false, true);
+                        for i in 0..6 {
+                            self.dc0(i < 4);
+                            self.w.code(tables::DCT_ZERO_EOB);
+                        }
+                    }
+                }
+                P => {
+                    for inc in [1, mw - 1] {
+                        self.inc(inc);
+                        self.mb_type(true, false, false);
+                        self.zero_mv();
+                    }
+                }
+                _ => {
+                    for inc in [1, mw - 1] {
+                        self.inc(inc);
+                        self.mb_type(false, true, false);
+                        self.zero_mv();
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// How the k-th group of an MPEG-2 stream is written.
+#[derive(Clone, Debug)]
+pub struct GroupSpec {
+    pub seq: Seq,
+    /// Frames in the group (closed, I P B B …, ending on an anchor).
+    pub frames: u16,
+    pub closed: bool,
+    /// Bytes of user data added to every picture.
+    pub padding: usize,
+    /// vbv_delay of every picture.
+    pub vbv_delay: u16,
+    /// Leave the last slice row out of the first P picture (a corrupt picture).
+    pub corrupt: bool,
+    /// End the group with sequence_end_code.
+    pub seq_end: bool,
+}
+
+impl Default for GroupSpec {
+    fn default() -> Self {
+        Self {
+            seq: Seq::default(),
+            frames: 30,
+            closed: true,
+            padding: 0,
+            vbv_delay: 0xFFFF,
+            corrupt: false,
+            seq_end: false,
+        }
+    }
+}
+
+/// The coded order of a closed group: anchors every 3 frames, the last frame an anchor,
+/// B pictures between.
+fn coded_order(frames: u16) -> Vec<Pic> {
+    let mut anchors: Vec<u16> = (0..frames).step_by(3).collect();
+    if anchors.last() != Some(&(frames - 1)) {
+        anchors.push(frames - 1);
+    }
+    let mut out = Vec::new();
+    let mut prev: Option<u16> = None;
+    for a in anchors {
+        out.push(Pic {
+            tr: a,
+            ptype: if a == 0 { I } else { P },
+            vbv_delay: 0xFFFF,
+        });
+        if let Some(p) = prev {
+            for b in p + 1..a {
+                out.push(Pic {
+                    tr: b,
+                    ptype: B,
+                    vbv_delay: 0xFFFF,
+                });
+            }
+        }
+        prev = Some(a);
+    }
+    out
+}
+
+/// One group as access units: (bytes, temporal_reference, picture type).
+pub fn m2v_group(spec: &GroupSpec, time_code: u32) -> Vec<(Vec<u8>, u16, u8)> {
+    let mut b = Bld::new(spec.seq.clone());
+    let mut out = Vec::new();
+    let order = coded_order(spec.frames);
+    let n = order.len();
+    for (i, mut p) in order.into_iter().enumerate() {
+        if i == 0 {
+            b.seq();
+            b.gop(time_code, spec.closed);
+        }
+        p.vbv_delay = spec.vbv_delay;
+        b.pad = spec.padding;
+        if spec.corrupt && p.ptype == P && out.len() == 1 {
+            // a P picture whose last row has no slice
+            let rows = b.seq.h;
+            b.seq.h = rows - 16;
+            b.picture(p);
+            b.seq.h = rows;
+        } else {
+            b.picture(p);
+        }
+        if spec.seq_end && i + 1 == n {
+            b.seq_end();
+        }
+        out.push((b.take(), p.tr, p.ptype));
+    }
+    out
+}
+
+// ------------------------------------------------------------------ the simulated producer
+
+/// One access unit as the producer sends it: bytes, input PTS and DTS (90 kHz), arrival.
+#[derive(Clone, Debug)]
+pub struct Sent {
+    pub data: Vec<u8>,
+    pub pts: i64,
+    pub dts: i64,
+    pub arrival: i64,
+    pub loss: bool,
+}
+
+/// Time stamps a producer at `period` (27 MHz) whose clock runs `ppm` fast gives MPEG-2 access
+/// units of consecutive groups (IBBP: decoding one frame ahead of presentation). Arrival is
+/// the DTS on our clock plus `delay`.
+pub fn produce_m2v(
+    groups: &[Vec<(Vec<u8>, u16, u8)>],
+    period: i64,
+    ppm: f64,
+    delay: i64,
+) -> Vec<Sent> {
+    let mut out = Vec::new();
+    let mut base = 0i64;
+    for g in groups {
+        let n = g.len() as i64;
+        for (k, (data, tr, ptype)) in g.iter().enumerate() {
+            let pts = base + (i64::from(*tr) + 1) * period;
+            let dts = if *ptype == B {
+                pts
+            } else {
+                base + k as i64 * period
+            };
+            let ours = (dts as f64 / (1.0 + ppm * 1e-6)) as i64;
+            out.push(Sent {
+                data: data.clone(),
+                pts: pts / 300,
+                dts: dts / 300,
+                arrival: ours + delay,
+                loss: false,
+            });
+        }
+        base += n * period;
+    }
+    out
+}
+
+pub fn info(codec: CodecId, time_base: Rational, extradata: Vec<u8>) -> StreamInfo {
+    StreamInfo {
+        index: StreamIndex(1),
+        codec,
+        time_base,
+        extradata,
+        video: Default::default(),
+        audio: Default::default(),
+        language: None,
+    }
+}
+
+pub fn target_720p() -> VideoTarget {
+    VideoTarget {
+        codec: VideoCodec::Mpeg2,
+        width: 1280,
+        height: 720,
+        scan: Scan::Progressive,
+        frame_rate: (60_000, 1_001),
+        max_bps: 10_000_000,
+        max_buffer_delay: Ticks27::from_secs(1),
+        h264_profile_idc: 100,
+        h264_level_idc: 40,
+        m2v_profile: tb_m2v_verify::Profile::A53,
+        max_group: Ticks27::from_secs(1),
+        sidecar_captions: false,
+        origin: Ticks27(0),
+        encoder_buffer_delay: Ticks27::from_ms(500),
+        rx_bps: 96_000_000,
+        pcr_ms: 30,
+    }
+}
+
+pub fn target_tiny() -> VideoTarget {
+    VideoTarget {
+        width: 64,
+        height: 48,
+        max_bps: 1_000_000,
+        m2v_profile: tb_m2v_verify::Profile::H262,
+        ..target_720p()
+    }
+}
+
+pub const P5994: i64 = 450_450;
+
+/// Everything a gate said.
+#[derive(Default, Debug)]
+pub struct Log {
+    pub released: Vec<ReleasedAu>,
+    pub decoded: usize,
+    pub switches: Vec<(i64, SwitchPlan)>,
+    pub events: Vec<ModeEvent>,
+    /// (time, claims) sampled when a group was released.
+    pub claims: Vec<ClaimInterval>,
+}
+
+impl Log {
+    pub fn drain(&mut self, now: i64, g: &mut VideoGate) {
+        while let Some(o) = g.poll() {
+            match o {
+                VideoOutput::Release(v) => {
+                    self.released.extend(v);
+                    for c in g.claims() {
+                        if !self.claims.contains(&c) {
+                            self.claims.push(c);
+                        }
+                    }
+                }
+                VideoOutput::Decode(v) => self.decoded += v.len(),
+                VideoOutput::Switch(s) => self.switches.push((now, s)),
+                VideoOutput::Event(e) => {
+                    println!("{e}");
+                    self.events.push(e);
+                }
+            }
+        }
+    }
+
+    pub fn rules(&self) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .events
+            .iter()
+            .flat_map(|e| e.reasons.iter().map(|r| r.rule.id.clone()))
+            .collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+}
+
+/// Feeds the access units at their arrival times (ticking every 10 ms between them).
+pub fn run_video(g: &mut VideoGate, sent: &[Sent], log: &mut Log) {
+    let mut now = sent.first().map_or(0, |s| s.arrival);
+    for s in sent {
+        while now + 270_000 < s.arrival {
+            now += 270_000;
+            g.tick(Ticks27(now));
+            log.drain(now, g);
+        }
+        now = now.max(s.arrival);
+        let p = Packet {
+            stream: StreamIndex(1),
+            pts: Some(s.pts),
+            dts: Some(s.dts),
+            duration: None,
+            keyframe: false,
+            data: s.data.clone(),
+        };
+        g.push(Ticks27(now), &p, Ticks27(s.arrival), s.loss);
+        log.drain(now, g);
+    }
+}
+
+/// Checks the claims against the multiplexer's model of what was released: every access
+/// unit, delivered from max(previous end, DTS − D) at the claim in force when it starts, ends
+/// by its DTS; the claim never exceeds `max_bps`.
+pub fn check_claims(log: &Log, max_bps: u64) {
+    let mut end = i64::MIN;
+    let mut d = 0i64;
+    for au in &log.released {
+        if let Some(p) = au.reconfig {
+            d = p.buffer_delay.0;
+            end = i64::MIN;
+        }
+        let from = end.max(au.dts.0 - d);
+        let rate = log
+            .claims
+            .iter()
+            .filter(|c| c.from.0 <= from && from < c.until.0)
+            .map(|c| c.rate.ts_bps)
+            .max()
+            .unwrap_or_else(|| {
+                panic!("no claim at {from} for the access unit of DTS {}", au.dts.0)
+            });
+        let pk = (au.data.len() as u64 + 19).div_ceil(184);
+        end = from + (u128::from(pk) * 1504 * 27_000_000).div_ceil(u128::from(rate)) as i64;
+        assert!(end <= au.dts.0, "late by {} ticks", end - au.dts.0);
+        if au.ends_stream {
+            end = i64::MIN;
+        }
+    }
+    assert!(log.claims.iter().all(|c| c.rate.es_bps <= max_bps));
+}
+
+// ------------------------------------------------------------------ audio
+
+/// AC-3 stereo frames at 192 kbit/s of a quiet tone, dialnorm 24.
+pub fn ac3_frames(n: usize) -> Vec<Vec<u8>> {
+    use tb_ac3::{AudioCodingMode, BitRate, Config, Encoder};
+    let cfg = Config::new(AudioCodingMode::STEREO, false, BitRate::Kbps192).unwrap();
+    let mut enc = Encoder::new(cfg);
+    let mut out = Vec::new();
+    for k in 0..n {
+        let s: Vec<f32> = (0..1536)
+            .map(|i| ((k * 1536 + i) as f32 * 0.05).sin() * 0.1)
+            .collect();
+        out.push(enc.encode_frame(&[&s, &s]).unwrap().to_vec());
+    }
+    out
+}
+
+/// E-AC-3 stereo frames at 192 kbit/s.
+pub fn eac3_frames(n: usize) -> Vec<Vec<u8>> {
+    use tb_ac3::{AnyEncoder, AudioCodingMode, Eac3BitRate, Eac3Config};
+    let rate = Eac3BitRate::from_kbps(192).unwrap();
+    let cfg = Eac3Config::new(AudioCodingMode::STEREO, false, rate).unwrap();
+    let mut enc = AnyEncoder::new(cfg);
+    let silence = [0.0f32; 1536];
+    (0..n)
+        .map(|_| enc.encode_frame(&[&silence, &silence]).unwrap().to_vec())
+        .collect()
+}
+
+#[derive(Default, Debug)]
+pub struct ALog {
+    pub released: Vec<ReleasedFrame>,
+    pub decoded: usize,
+    pub switches: Vec<AudioSwitch>,
+    pub events: Vec<ModeEvent>,
+}
+
+impl ALog {
+    pub fn drain(&mut self, g: &mut AudioGate) {
+        while let Some(o) = g.poll() {
+            match o {
+                AudioOutput::Release(f) => self.released.push(f),
+                AudioOutput::Decode(v) => self.decoded += v.len(),
+                AudioOutput::Switch(s) => self.switches.push(s),
+                AudioOutput::Event(e) => {
+                    println!("{e}");
+                    self.events.push(e);
+                }
+            }
+        }
+    }
+}
+
+/// A gate config for tests: the defaults.
+pub fn cfg() -> GateConfig {
+    GateConfig::default()
+}

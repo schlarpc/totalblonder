@@ -1,0 +1,19 @@
+[package]
+name = "tb-passthrough"
+description = "Verified passthrough of MPEG-2, H.264, AC-3 and E-AC-3 inputs: group-by-group hold and release, re-stamping on the program's grid, mode control with reasons, rate claims and switch plans"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+tb-media.workspace = true
+tb-timeline.workspace = true
+tb-m2v-verify.workspace = true
+tb-h264.workspace = true
+tb-ac3.workspace = true
+
+[lints]
+workspace = true

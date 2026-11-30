@@ -46,6 +46,7 @@ tb-telemetry = { path = "crates/tb-telemetry" }
 tb-h264 = { path = "crates/tb-h264" }
 tb-encoder-proto = { path = "crates/tb-encoder-proto" }
 tb-encoder-client = { path = "crates/tb-encoder-client" }
+tb-passthrough = { path = "crates/tb-passthrough" }
 
 bytemuck = { version = "1", features = ["derive", "min_const_generics"] }
 thiserror = "2"

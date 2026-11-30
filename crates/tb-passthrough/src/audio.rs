@@ -1,0 +1,560 @@
+//! The audio gate: one per audio track, for AC-3 and E-AC-3.
+//!
+//! Payloads are cut into syncframes by their length fields (`tb_ac3::inspect::frame_length`).
+//! Each frame is checked on its own: framing and CRCs (`tb_ac3::inspect::inspect`), the
+//! per-frame broadcast rules (`tb_ac3::broadcast::check`: 48 kHz, bsid, rate limits, no 1+1,
+//! dialnorm not 0, E-AC-3 six blocks and independent substream 0), the track's codec, rate
+//! (at most the configured rate, and constant within a run), layout and dialnorm policy, and
+//! its continuity against the input's timestamps.
+//!
+//! Frames are each decodable alone, so the unit of verification is the frame: a run starts at
+//! any compliant frame and ends at the first frame that is not. A frame `j` of a run is
+//! presented at `anchor + j · 32 ms` on the program's audio grid (SPEC §5.2), from its count,
+//! not from the input's timestamps.
+//!
+//! **Lip sync.** The anchor is the map's time of the run's first frame (the same
+//! [`InputMap`] as the video gate's, `VideoGate::map`), rounded to the nearest frame of the
+//! grid. The video gate's map already holds its own rounding to the frame grid, so the
+//! rounding here adds at most half an audio frame, ±16 ms, to the producer's own sync, plus
+//! the input's timestamp resolution (1 ms for RTMP, 11 µs for MPEG-TS). Without a map the
+//! anchor is the arrival plus the latency, which keeps no sync with a picture.
+
+use std::collections::VecDeque;
+
+use tb_ac3::broadcast;
+use tb_ac3::config::Codec as Ac3Codec;
+use tb_ac3::inspect::{self, InspectError};
+use tb_media::{CodecId, Packet, Rational, StreamIndex, StreamInfo};
+use tb_timeline::Ticks27;
+
+use crate::config::{AudioCodec, AudioTarget, ConfigError, DecoderFeed, GateConfig};
+use crate::mode::{Cause, Mode, ModeControl, ModeEvent, Status};
+use crate::rules::{At, Reason, Rule};
+use crate::switch::AudioSwitch;
+use crate::video::{DecodeAu, InputMap};
+
+/// One syncframe on the program's audio grid: 1536 samples at 48 kHz.
+pub const FRAME_TICKS: i64 = 864_000;
+
+/// The most bytes buffered while looking for frames (a few of the largest E-AC-3 frames).
+const MAX_BUFFER: usize = 4 * broadcast::EAC3_MAX_FRAME_BYTES;
+
+/// A syncframe released toward the multiplexer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleasedFrame {
+    /// The syncframe, unchanged.
+    pub data: Vec<u8>,
+    /// Presentation time on the program's timeline.
+    pub pts: Ticks27,
+}
+
+/// What an audio gate asks of the server, in order.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AudioOutput {
+    /// A frame for the multiplexer.
+    Release(ReleasedFrame),
+    /// Frames for the decoder (the encoder path).
+    Decode(Vec<DecodeAu>),
+    /// A switch at a frame boundary.
+    Switch(AudioSwitch),
+    /// A change of mode or of the reasons.
+    Event(ModeEvent),
+}
+
+/// A cut frame: its bytes (empty for a framing error), input time, arrival, a reason found
+/// while cutting.
+type CutFrame = (Vec<u8>, Option<i64>, Ticks27, Option<Reason>);
+
+#[derive(Debug)]
+struct Session {
+    stream: StreamIndex,
+    time_base: Rational,
+    buf: Vec<u8>,
+    /// Input time (27 MHz) and arrival of the frame at the start of `buf`.
+    head: Option<(Option<i64>, Ticks27)>,
+    /// Input was lost: the next frame is refused.
+    lost: bool,
+    eligible: bool,
+}
+
+#[derive(Debug)]
+struct Run {
+    anchor: i64,
+    frames: i64,
+    /// Input time (27 MHz) of the run's last frame and its number.
+    last_in: Option<(i64, i64)>,
+    bit_rate: u32,
+    slack0: i64,
+    deep: u32,
+    passing: bool,
+}
+
+/// The audio gate of one track.
+#[derive(Debug)]
+pub struct AudioGate {
+    target: AudioTarget,
+    cfg: GateConfig,
+    ctl: ModeControl,
+    out: VecDeque<AudioOutput>,
+    session: Option<Session>,
+    run: Option<Run>,
+    map: Option<InputMap>,
+    next_frame: u64,
+}
+
+fn ms(t: i64) -> String {
+    format!("{:.1} ms", t as f64 / 27_000.0)
+}
+
+impl AudioGate {
+    /// A gate for a track with this target. `label` names the stream in events.
+    pub fn new(label: &str, target: AudioTarget, cfg: GateConfig) -> Result<Self, ConfigError> {
+        cfg.check()?;
+        if target.max_bps == 0 {
+            return Err(ConfigError::ZeroRate);
+        }
+        let ctl = ModeControl::new(
+            label.to_string(),
+            cfg.hysteresis,
+            cfg.resume_after_slip,
+            cfg.max_reasons,
+        );
+        Ok(Self {
+            target,
+            cfg,
+            ctl,
+            out: VecDeque::new(),
+            session: None,
+            run: None,
+            map: None,
+            next_frame: 0,
+        })
+    }
+
+    /// The next thing to do, in order.
+    pub fn poll(&mut self) -> Option<AudioOutput> {
+        self.out.pop_front()
+    }
+
+    /// The mode.
+    pub fn mode(&self) -> Mode {
+        self.ctl.mode()
+    }
+
+    /// The mode, the reasons and the counters.
+    pub fn status(&self) -> Status {
+        self.ctl.status()
+    }
+
+    /// Anchors the next run on this map (normally the video gate's, `VideoGate::map`).
+    pub fn set_map(&mut self, map: Option<InputMap>) {
+        self.map = map;
+    }
+
+    /// A new input session or new streams: `info` is the audio stream the track takes.
+    pub fn start(&mut self, now: Ticks27, info: &StreamInfo) {
+        if self.session.is_some() {
+            self.leave_run(now, Rule::StreamChanged, Cause::StreamChanged);
+        }
+        let want = match self.target.codec {
+            AudioCodec::Ac3 => CodecId::Ac3,
+            AudioCodec::Eac3 => CodecId::Eac3,
+        };
+        let eligible = info.codec == want;
+        if eligible {
+            if let Some(ev) = self.ctl.eligible(now) {
+                self.out.push_back(AudioOutput::Event(ev));
+            }
+        } else if let Some(ev) = self.ctl.ineligible(
+            now,
+            vec![Reason::gate(
+                Rule::AudioCodec,
+                format!("{:?}", info.codec),
+                format!("{want:?}"),
+            )],
+        ) {
+            self.out.push_back(AudioOutput::Event(ev));
+        }
+        self.session = Some(Session {
+            stream: info.index,
+            time_base: info.time_base,
+            buf: Vec::new(),
+            head: None,
+            lost: false,
+            eligible,
+        });
+    }
+
+    /// The input ended.
+    pub fn end(&mut self, now: Ticks27) {
+        if self.session.take().is_some() {
+            self.leave_run(now, Rule::InputEnded, Cause::InputEnded);
+        }
+    }
+
+    /// One packet of the audio stream.
+    pub fn push(&mut self, now: Ticks27, packet: &Packet, arrival: Ticks27, after_loss: bool) {
+        let Some(s) = self.session.as_mut() else {
+            return;
+        };
+        if packet.stream != s.stream {
+            return;
+        }
+        if !s.eligible {
+            self.out.push_back(AudioOutput::Decode(vec![DecodeAu {
+                packet: packet.clone(),
+                arrival,
+            }]));
+            return;
+        }
+        if after_loss {
+            s.buf.clear();
+            s.head = None;
+            s.lost = true;
+        }
+        let pts = packet
+            .pts
+            .map(|p| s.time_base.rescale(p, Rational::MPEG_27M));
+        if s.buf.is_empty() || s.head.is_none() {
+            s.head = Some((pts, arrival));
+        }
+        let room = MAX_BUFFER.saturating_sub(s.buf.len());
+        if packet.data.len() > room {
+            s.lost = true;
+        }
+        s.buf.extend_from_slice(
+            packet
+                .data
+                .get(..room.min(packet.data.len()))
+                .unwrap_or(&[]),
+        );
+        let mut frames: Vec<CutFrame> = Vec::new();
+        while let Some(s) = self.session.as_mut() {
+            if s.buf.len() < inspect::HEAD_BYTES {
+                break;
+            }
+            let (head_pts, head_arrival) = s.head.unwrap_or((None, arrival));
+            match inspect::frame_length(&s.buf) {
+                Ok(l) if l.bytes <= s.buf.len() => {
+                    let f: Vec<u8> = s.buf.drain(..l.bytes).collect();
+                    let lost = std::mem::take(&mut s.lost).then(|| {
+                        Reason::gate(
+                            Rule::AudioContinuity,
+                            "input lost before this frame",
+                            "no loss",
+                        )
+                    });
+                    frames.push((f, head_pts, head_arrival, lost));
+                    s.head = Some((head_pts.map(|p| p + FRAME_TICKS), arrival));
+                }
+                Ok(_) => break,
+                Err(e) => {
+                    // resynchronize at the next syncword
+                    let skip = s
+                        .buf
+                        .windows(2)
+                        .skip(1)
+                        .position(|w| w == [0x0B, 0x77])
+                        .map_or(s.buf.len(), |i| i + 1);
+                    s.buf.drain(..skip);
+                    s.head = Some((None, arrival));
+                    frames.push((
+                        Vec::new(),
+                        None,
+                        arrival,
+                        Some(Reason::gate(
+                            Rule::AudioFraming,
+                            format!("{e}; {skip} bytes skipped"),
+                            "a syncframe",
+                        )),
+                    ));
+                }
+            }
+        }
+        for (f, p, a, pre) in frames {
+            self.frame(now, f, p, a, pre);
+        }
+    }
+
+    fn leave_run(&mut self, now: Ticks27, rule: Rule, cause: Cause) {
+        let passing = self.run.as_ref().is_some_and(|r| r.passing);
+        let reason = Reason::gate(
+            rule,
+            crate::rules::session_end_text(rule),
+            "the input continues",
+        );
+        if passing {
+            if let Some(r) = self.run.as_ref() {
+                let at = r.anchor + r.frames * FRAME_TICKS;
+                self.out
+                    .push_back(AudioOutput::Switch(AudioSwitch::ToEncoder {
+                        at: Ticks27(at),
+                    }));
+            }
+            let ev = self.ctl.leave(now, reason, cause);
+            self.out.push_back(AudioOutput::Event(ev));
+        } else if let Some(ev) = self.ctl.refused(now, vec![reason], cause) {
+            self.out.push_back(AudioOutput::Event(ev));
+        }
+        self.run = None;
+    }
+
+    fn frame(
+        &mut self,
+        now: Ticks27,
+        f: Vec<u8>,
+        in_pts: Option<i64>,
+        arrival: Ticks27,
+        pre: Option<Reason>,
+    ) {
+        let index = self.next_frame;
+        self.next_frame += 1;
+        self.ctl.stats.units_seen += 1;
+        let at = At {
+            group: Some(index),
+            au: None,
+        };
+        let mut reasons: Vec<Reason> = pre.into_iter().collect();
+        let mut rate = 0u32;
+        if !f.is_empty() {
+            match inspect::inspect(&f) {
+                Err(e) => reasons.push(match e {
+                    InspectError::Crc1 | InspectError::Crc2 | InspectError::Crc => {
+                        Reason::gate(Rule::AudioCrc, e.to_string(), "CRCs that check")
+                    }
+                    _ => Reason::gate(Rule::AudioFraming, e.to_string(), "a valid syncframe"),
+                }),
+                Ok(info) => {
+                    rate = info.bit_rate;
+                    let codec = match info.codec {
+                        Ac3Codec::Ac3 => AudioCodec::Ac3,
+                        Ac3Codec::Eac3 => AudioCodec::Eac3,
+                    };
+                    if codec != self.target.codec {
+                        reasons.push(Reason::gate(
+                            Rule::AudioCodec,
+                            format!("{codec:?} syncframes"),
+                            format!("{:?}", self.target.codec),
+                        ));
+                    }
+                    if let Err(v) = broadcast::check(&info) {
+                        reasons.push(Reason::gate(
+                            Rule::AudioBroadcast,
+                            v.to_string(),
+                            "the rule it cites",
+                        ));
+                    }
+                    if info.bit_rate > self.target.max_bps {
+                        reasons.push(Reason::gate(
+                            Rule::AudioBitRate,
+                            format!("{} bit/s", info.bit_rate),
+                            format!("at most {} bit/s", self.target.max_bps),
+                        ));
+                    }
+                    if let Some(r) = self.run.as_ref()
+                        && r.bit_rate != info.bit_rate
+                    {
+                        reasons.push(Reason::gate(
+                            Rule::AudioRateChange,
+                            format!("{} bit/s", info.bit_rate),
+                            format!("{} bit/s, as the run started", r.bit_rate),
+                        ));
+                    }
+                    if !self.target.layout.allows(info.acmod, info.lfeon) {
+                        reasons.push(Reason::gate(
+                            Rule::AudioLayout,
+                            format!("acmod {} lfeon {}", info.acmod, info.lfeon),
+                            format!("{:?}", self.target.layout),
+                        ));
+                    }
+                    if !self.target.dialnorm.allows(info.dialnorm) {
+                        reasons.push(Reason::gate(
+                            Rule::AudioDialnorm,
+                            format!("dialnorm {}", info.dialnorm),
+                            format!("dialnorm {}", self.target.dialnorm),
+                        ));
+                    }
+                }
+            }
+        }
+        // continuity against the input's timestamps
+        if let (Some(r), Some(p)) = (self.run.as_ref(), in_pts)
+            && let Some((li, lj)) = r.last_in
+        {
+            let expect = li + (r.frames - lj) * FRAME_TICKS;
+            let dev = p - expect;
+            if dev.abs() > FRAME_TICKS / 2 {
+                reasons.push(Reason::gate(
+                    Rule::AudioContinuity,
+                    format!("timestamp {} from the frame count's", ms(dev)),
+                    format!("within {}", ms(FRAME_TICKS / 2)),
+                ));
+            }
+        }
+        let feed = self.cfg.decoder_feed == DecoderFeed::Always || self.ctl.mode() != Mode::Passing;
+        if !reasons.is_empty() {
+            let reasons = reasons.into_iter().map(|r| r.at(at)).collect();
+            self.refuse(now, reasons, &f, in_pts, arrival);
+            return;
+        }
+        if feed {
+            self.decode(&f, in_pts, arrival);
+        }
+        // timeline
+        if self.run.is_none() {
+            let anchor = match (self.map, in_pts) {
+                (Some(m), Some(p)) => self.grid_near(m.map(p).0),
+                _ => self.grid_up(arrival.0 + self.cfg.latency.0),
+            };
+            let slack0 = anchor - self.target.lead.0 - arrival.0;
+            self.run = Some(Run {
+                anchor,
+                frames: 0,
+                last_in: None,
+                bit_rate: rate,
+                slack0,
+                deep: 0,
+                passing: false,
+            });
+            self.ctl.restart_count();
+        }
+        let Some(run) = self.run.as_mut() else {
+            return;
+        };
+        let pts = run.anchor + run.frames * FRAME_TICKS;
+        let slack = pts - self.target.lead.0 - now.0.max(arrival.0);
+        if slack < 0 {
+            let r = Reason::gate(
+                Rule::AudioLate,
+                format!("verified {} after its deadline", ms(-slack)),
+                "before PTS − lead",
+            )
+            .at(at);
+            self.refuse(now, vec![r], &[], None, arrival);
+            return;
+        }
+        let drift = slack - run.slack0;
+        let slip = if slack < self.cfg.min_slack.0 {
+            Some(format!("slack {}", ms(slack)))
+        } else if drift > self.cfg.max_drift.0 {
+            run.deep += 1;
+            (run.deep >= self.cfg.deep_groups.max(1))
+                .then(|| format!("hold {} deeper than at the run's start", ms(drift)))
+        } else {
+            run.deep = 0;
+            None
+        };
+        run.frames += 1;
+        if let Some(p) = in_pts {
+            run.last_in = Some((p, run.frames - 1));
+        }
+        let passing = run.passing;
+        let (ev, enough) = self.ctl.compliant(now, Ticks27(FRAME_TICKS));
+        if let Some(ev) = ev {
+            self.out.push_back(AudioOutput::Event(ev));
+        }
+        if passing {
+            self.out.push_back(AudioOutput::Release(ReleasedFrame {
+                data: f,
+                pts: Ticks27(pts),
+            }));
+            self.ctl.released(1);
+        } else if enough && pts - now.0 >= self.cfg.encoder_lead.0 {
+            let ev = self.ctl.enter(now);
+            self.out.push_back(AudioOutput::Event(ev));
+            self.out
+                .push_back(AudioOutput::Switch(AudioSwitch::ToPassthrough {
+                    at: Ticks27(pts),
+                }));
+            self.out.push_back(AudioOutput::Release(ReleasedFrame {
+                data: f,
+                pts: Ticks27(pts),
+            }));
+            self.ctl.released(1);
+            if let Some(r) = self.run.as_mut() {
+                r.passing = true;
+            }
+        }
+        if let Some(what) = slip {
+            let r = Reason::gate(
+                Rule::AudioSlip,
+                what,
+                format!(
+                    "slack at least {} and drift at most {}",
+                    ms(self.cfg.min_slack.0),
+                    ms(self.cfg.max_drift.0)
+                ),
+            );
+            if self.run.as_ref().is_some_and(|r| r.passing) {
+                let at = pts + FRAME_TICKS;
+                self.out
+                    .push_back(AudioOutput::Switch(AudioSwitch::ToEncoder {
+                        at: Ticks27(at),
+                    }));
+                let ev = self.ctl.leave(now, r, Cause::Slip);
+                self.out.push_back(AudioOutput::Event(ev));
+            } else {
+                self.ctl.restart_count();
+            }
+            self.run = None;
+        }
+    }
+
+    fn refuse(
+        &mut self,
+        now: Ticks27,
+        reasons: Vec<Reason>,
+        f: &[u8],
+        in_pts: Option<i64>,
+        arrival: Ticks27,
+    ) {
+        if let Some(r) = self.run.as_ref()
+            && r.passing
+        {
+            let at = r.anchor + r.frames * FRAME_TICKS;
+            self.out
+                .push_back(AudioOutput::Switch(AudioSwitch::ToEncoder {
+                    at: Ticks27(at),
+                }));
+        }
+        self.run = None;
+        if let Some(ev) = self.ctl.refused(now, reasons, Cause::Refused) {
+            self.out.push_back(AudioOutput::Event(ev));
+        }
+        if !f.is_empty() {
+            self.decode(f, in_pts, arrival);
+        }
+    }
+
+    fn decode(&mut self, f: &[u8], in_pts: Option<i64>, arrival: Ticks27) {
+        let Some(s) = self.session.as_ref() else {
+            return;
+        };
+        let pts = in_pts.map(|p| Rational::MPEG_27M.rescale(p, s.time_base));
+        self.out.push_back(AudioOutput::Decode(vec![DecodeAu {
+            packet: Packet {
+                stream: s.stream,
+                pts,
+                dts: pts,
+                duration: None,
+                keyframe: true,
+                data: f.to_vec(),
+            },
+            arrival,
+        }]));
+    }
+
+    fn grid_down(&self, t: i64) -> i64 {
+        let o = self.target.origin.0;
+        o + (t - o).div_euclid(FRAME_TICKS) * FRAME_TICKS
+    }
+
+    fn grid_up(&self, t: i64) -> i64 {
+        let g = self.grid_down(t);
+        if g < t { g + FRAME_TICKS } else { g }
+    }
+
+    fn grid_near(&self, t: i64) -> i64 {
+        self.grid_down(t + FRAME_TICKS / 2)
+    }
+}
