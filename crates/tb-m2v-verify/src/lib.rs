@@ -8,7 +8,8 @@
 //! buffering verifier), and reports every violation of a rule of its catalog
 //! ([`rules::ALL_RULES`]) with the clause, the severity and the position.
 //!
-//! It is sans-io: [`verify`] takes the stream as a byte slice and returns a [`Report`].
+//! It is sans-io: [`verify`] takes the stream as a byte slice and returns a [`Report`];
+//! [`StreamVerifier`] takes a live stream group by group.
 //!
 //! ```
 //! use tb_m2v_verify::{verify, Options};
@@ -22,6 +23,7 @@ mod bits;
 mod mb;
 mod report;
 pub mod rules;
+pub mod stream;
 pub mod tables;
 mod userdata;
 mod vbv;
@@ -30,5 +32,6 @@ mod vlc;
 
 pub use report::{Features, Finding, Position, Report};
 pub use rules::{Check, Rule, RuleInfo, Scope, Severity};
+pub use stream::StreamVerifier;
 pub use vbv::Delivery;
 pub use verify::{Options, Profile, verify};

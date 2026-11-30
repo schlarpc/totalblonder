@@ -68,8 +68,9 @@ impl Default for Options {
 
 /// Verifies one elementary stream held in memory.
 pub fn verify(data: &[u8], options: &Options) -> Report {
-    let mut v = Verifier::new(data, *options);
-    v.run();
+    let mut v = Verifier::new(*options, false);
+    v.len = data.len() as u64;
+    v.run(data);
     v.finish()
 }
 
@@ -331,8 +332,12 @@ enum St {
     End,
 }
 
-struct Verifier<'a> {
-    data: &'a [u8],
+pub(crate) struct Verifier {
+    /// Bytes of the stream seen so far (all of it, for [`verify`]).
+    pub(crate) len: u64,
+    /// Group by group ([`crate::stream`]): no buffer model over the sequence, and the
+    /// per-picture records are dropped after each group so memory stays bounded.
+    streaming: bool,
     opts: Options,
     t: Tables,
     sink: Sink,
@@ -394,10 +399,11 @@ fn next_start_code(data: &[u8], from: usize) -> Option<usize> {
     None
 }
 
-impl<'a> Verifier<'a> {
-    fn new(data: &'a [u8], opts: Options) -> Self {
+impl Verifier {
+    pub(crate) fn new(opts: Options, streaming: bool) -> Self {
         Self {
-            data,
+            len: 0,
+            streaming,
             opts,
             t: Tables::new(),
             sink: Sink::new(opts.max_examples),
@@ -451,8 +457,13 @@ impl<'a> Verifier<'a> {
         self.sink.emit(rule, pos, message);
     }
 
-    fn run(&mut self) {
-        let data = self.data;
+    fn run(&mut self, data: &[u8]) {
+        self.units(data, 0);
+        self.end_of_stream();
+    }
+
+    /// The units of `data`, which starts at byte `base` of the stream.
+    pub(crate) fn units(&mut self, data: &[u8], base: usize) {
         let Some(first) = next_start_code(data, 0) else {
             if !data.is_empty() {
                 self.emit(Rule::StreamStart, Position::default(), || {
@@ -465,7 +476,7 @@ impl<'a> Verifier<'a> {
             .get(..first)
             .and_then(|d| d.iter().position(|&b| b != 0))
         {
-            self.emit(Rule::StreamStart, self.at(i), || {
+            self.emit(Rule::StreamStart, self.at(base + i), || {
                 format!(
                     "{} bytes of non-zero data precede the first start code",
                     first - i
@@ -477,20 +488,55 @@ impl<'a> Verifier<'a> {
             let next = next_start_code(data, s + 3);
             let end = next.unwrap_or(data.len());
             let Some(&code) = data.get(s + 3) else {
-                self.emit(Rule::HdrTruncated, self.at(s), || {
+                self.emit(Rule::HdrTruncated, self.at(base + s), || {
                     "the stream ends inside a start code".to_string()
                 });
                 break;
             };
             let payload = data.get(s + 4..end).unwrap_or(&[]);
-            self.unit(code, s, payload);
+            self.unit(code, base.saturating_add(s), payload);
             cur = next;
         }
-        self.end_of_stream();
+    }
+
+    /// Streaming: the end of a group. The picture in progress is complete (the next group
+    /// starts with a start code), so its checks run now; then the findings so far are taken.
+    pub(crate) fn end_group(&mut self) -> Report {
+        if matches!(self.st, St::Slices | St::PicHdr | St::PicExt) {
+            self.finish_picture();
+        }
+        if let Some(seq) = self.seq.as_mut() {
+            let keep = seq.pics.len().saturating_sub(1);
+            seq.pics.drain(..keep);
+        }
+        let report = self.take_report();
+        self.display_of_pic.clear();
+        report
+    }
+
+    /// The report so far, with display numbers filled in; the sink starts again empty
+    /// (features and the sequence count carry on).
+    fn take_report(&mut self) -> Report {
+        self.sink.report.bytes = self.len;
+        self.sink.report.pictures = self.pic_count;
+        self.sink.report.frames = self.frame_count;
+        self.display_of_pic.sort_unstable();
+        let map = &self.display_of_pic;
+        for f in &mut self.sink.report.findings {
+            if let Some(pc) = f.position.picture_coded
+                && let Ok(i) = map.binary_search_by_key(&pc, |e| e.0)
+            {
+                f.position.picture_display = map.get(i).map(|e| e.1);
+            }
+        }
+        let mut fresh = Sink::new(self.opts.max_examples);
+        fresh.report.features = std::mem::take(&mut self.sink.report.features);
+        fresh.report.sequences = self.sink.report.sequences;
+        std::mem::replace(&mut self.sink, fresh).report
     }
 
     fn finish(mut self) -> Report {
-        self.sink.report.bytes = self.data.len() as u64;
+        self.sink.report.bytes = self.len;
         self.sink.report.pictures = self.pic_count;
         self.sink.report.frames = self.frame_count;
         // fill in the display numbers
@@ -507,7 +553,7 @@ impl<'a> Verifier<'a> {
     }
 
     /// 23 or more zero bits followed by a one inside a unit (not a start code).
-    fn scan_emulation(&mut self, start: usize, payload: &[u8]) {
+    fn scan_emulation(&mut self, start: usize, code: u8, payload: &[u8]) {
         let mut i = 0usize;
         let n = payload.len();
         while i + 1 < n {
@@ -525,7 +571,7 @@ impl<'a> Verifier<'a> {
             }
             if j - i >= 2 {
                 let before = if i == 0 {
-                    self.data.get(start + 3).map_or(0, |b| b.trailing_zeros())
+                    u32::from(code).trailing_zeros()
                 } else {
                     payload.get(i - 1).map_or(0, |b| b.trailing_zeros())
                 };
@@ -554,7 +600,7 @@ impl<'a> Verifier<'a> {
             return;
         }
         if code != 0xB2 {
-            self.scan_emulation(s, payload);
+            self.scan_emulation(s, code, payload);
         }
         // the two "immediately followed by" rules
         if self.st == St::SeqHdr && !(code == 0xB5 && payload.first().is_some_and(|b| b >> 4 == 1))
@@ -1319,7 +1365,7 @@ impl<'a> Verifier<'a> {
 
     fn end_sequence(&mut self, end: Option<u64>) {
         if self.first_field.take().is_some() {
-            let pos = self.at(end.unwrap_or(self.data.len() as u64) as usize);
+            let pos = self.at(end.unwrap_or(self.len) as usize);
             self.emit(Rule::SeqEndComplete, pos, || {
                 "the sequence ends after the first field picture of a frame".to_string()
             });
@@ -1330,7 +1376,7 @@ impl<'a> Verifier<'a> {
         let Some(mut seq) = self.seq.take() else {
             return;
         };
-        let end = end.unwrap_or(self.data.len() as u64);
+        let end = end.unwrap_or(self.len);
         if let Some(last) = seq.pics.last_mut() {
             last.end = end;
         }
@@ -1341,7 +1387,9 @@ impl<'a> Verifier<'a> {
             progressive: seq.ext.progressive,
             low_delay: seq.ext.low_delay,
         };
-        vbv::check(&vs, &seq.pics, self.opts.delivery, &mut self.sink);
+        if !self.streaming {
+            vbv::check(&vs, &seq.pics, self.opts.delivery, &mut self.sink);
+        }
         self.data_start = None;
         self.leading = None;
         self.last_displayed = None;
@@ -1353,7 +1401,7 @@ impl<'a> Verifier<'a> {
             _ => {}
         }
         if self.st != St::End && self.st != St::Init {
-            let pos = self.at(self.data.len());
+            let pos = self.at(self.len as usize);
             self.emit(Rule::SeqEndMissing, pos, || {
                 "the stream ends without sequence_end_code".to_string()
             });
@@ -1806,7 +1854,7 @@ impl<'a> Verifier<'a> {
                 vbv_delay,
                 start,
                 psc_end: s as u64 + 4,
-                end: self.data.len() as u64,
+                end: self.len,
                 pos,
             });
             if mix {
