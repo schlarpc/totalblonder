@@ -630,16 +630,25 @@ impl Format {
         matches!(self, Format::F1080i | Format::F480i)
     }
 
-    /// The longest picture a program of this format codes, in half frame periods: one frame
-    /// period (2), or in film mode where the sequence may show a picture longer (H.262 Table
-    /// 8-7, the rule of `video::film_cfg`): three fields of an interlaced format (3), three
-    /// frame periods of 720p (6). Film mode at 1080p29.97 makes one-period pictures.
-    pub fn longest_halves(self, film: bool) -> u64 {
+    /// Whether a picture of this format may be shown longer than a frame period: the
+    /// sequence may set repeat_first_field (H.262 §8.2.1, Table 8-7), an interlaced one from
+    /// 25 Hz on, a progressive one at 59.94 or 60 Hz. Film mode makes its pictures two or three
+    /// fields (one to three frame periods) long only where this holds; elsewhere (1080p29.97)
+    /// every picture is one frame period. One rule for both codecs (`video::film_cfg`,
+    /// [`Format::longest_halves`]).
+    pub fn repeats_allowed(self) -> bool {
         let (n, d) = self.fps();
-        let long = film
-            && tb_m2v_syntax::profile::frame_rate_code(n, d).is_some_and(|frc| {
-                tb_m2v_syntax::profile::repeat_first_field_allowed(frc, !self.interlaced())
-            });
+        tb_m2v_syntax::profile::frame_rate_code(n, d).is_some_and(|frc| {
+            tb_m2v_syntax::profile::repeat_first_field_allowed(frc, !self.interlaced())
+        })
+    }
+
+    /// The longest picture a program of this format codes, in half frame periods: one frame
+    /// period (2), or in film mode where the sequence may show a picture longer
+    /// ([`Format::repeats_allowed`]): three fields of an interlaced format (3), three frame
+    /// periods of 720p (6). Film mode at 1080p29.97 makes one-period pictures.
+    pub fn longest_halves(self, film: bool) -> u64 {
+        let long = film && self.repeats_allowed();
         match (long, self.interlaced()) {
             (false, _) => 2,
             (true, true) => 3,

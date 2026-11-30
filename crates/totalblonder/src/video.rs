@@ -1141,19 +1141,16 @@ fn statmux_setup(setup: &StatmuxSetup, sessions: &[HubSession]) -> Result<Statmu
 }
 
 /// The film assembler's settings for a format. Pictures shown for other than one frame period
-/// carry repeat_first_field, which only some sequences may use (H.262 §8.2.1, Table 8-7): an
-/// interlaced one from 25 Hz, a progressive one at 59.94 or 60 Hz. For any other format
-/// (1080p at 29.97) film mode makes one-period pictures, which the encoder always accepts;
-/// a longer one would be refused there and its display time lost to the session's clock.
+/// carry repeat_first_field (H.264: a `pic_struct` of three fields or of frame doubling), which
+/// only some sequences may use ([`crate::config::Format::repeats_allowed`]). For any other
+/// format (1080p at 29.97) film mode makes one-period pictures, which the encoder always
+/// accepts; a longer one would be refused there and its display time lost to the session's
+/// clock.
 fn film_cfg(format: crate::config::Format) -> tb_timeline::film::FilmCfg {
-    let (fn_, fd) = format.fps();
-    let three = tb_m2v_syntax::profile::frame_rate_code(fn_, fd).is_some_and(|frc| {
-        tb_m2v_syntax::profile::repeat_first_field_allowed(frc, !format.interlaced())
-    });
     tb_timeline::film::FilmCfg {
         interlaced: format.interlaced(),
         top_first: format.interlaced(),
-        three,
+        three: format.repeats_allowed(),
     }
 }
 
