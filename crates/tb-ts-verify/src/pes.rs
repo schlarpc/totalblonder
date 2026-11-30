@@ -283,8 +283,11 @@ pub(crate) struct EsState {
     lead_pending: bool,
     last_au_time: Option<f64>,
     last_field: bool,
-    /// What the PMT says about the stream.
+    /// What the PMT says about the stream: the PMT valid when the packet being read arrived.
     pub(crate) desc: EsDesc,
+    /// What newer PMTs say, with the time each becomes valid (its last byte has left Bsys,
+    /// H.222.0 §2.4.4, p.46): the stream's bytes that arrive from then on are judged by it.
+    pub(crate) next_desc: std::collections::VecDeque<(f64, EsDesc)>,
     ac3_compared: Option<(crate::es::Ac3Header, EsDesc)>,
     eac3_compared: Option<(Eac3Header, EsDesc)>,
     eac3_checked: Option<Eac3Header>,
@@ -341,6 +344,7 @@ impl EsState {
             last_au_time: None,
             last_field: false,
             desc: EsDesc::default(),
+            next_desc: std::collections::VecDeque::new(),
             ac3_compared: None,
             eac3_compared: None,
             eac3_checked: None,
@@ -394,6 +398,16 @@ impl EsState {
     /// One packet of the PID. `payload` is `None` for packets that carry no payload or
     /// are duplicates (they still enter the transport buffer).
     pub(crate) fn packet(&mut self, payload: Option<&[u8]>, pusi: bool, ctx: &mut PktCtx<'_>) {
+        // A PMT applies to the data that arrives once it is valid (H.222.0 §2.4.4, p.46).
+        if let Some((t0, _)) = ctx.arrival {
+            while let Some(&(at, d)) = self.next_desc.front() {
+                if at > t0 {
+                    break;
+                }
+                self.desc = d;
+                self.next_desc.pop_front();
+            }
+        }
         if ctx.af_flags & AF_RAI != 0 {
             self.rai_pending = true;
         }

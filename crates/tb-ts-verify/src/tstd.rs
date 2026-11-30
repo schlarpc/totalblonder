@@ -525,6 +525,8 @@ pub(crate) struct SysModel {
     tb: Leaky,
     b: f64,
     t: f64,
+    /// Rsys of the last packet, bytes/s.
+    leak: f64,
     pub(crate) max_b: f64,
     over: bool,
 }
@@ -536,6 +538,7 @@ impl SysModel {
             tb: Leaky::new(RX_SYS, TB_SIZE, t),
             b: 0.0,
             t,
+            leak: 0.0,
             max_b: 0.0,
             over: false,
         }
@@ -567,6 +570,7 @@ impl SysModel {
             });
         }
         let leak = rsys / 8.0;
+        self.leak = leak;
         // Drain until the packet's bytes start leaving TBsys, then fill over its service.
         self.b = (self.b - leak * (s.t0 - self.t).max(0.0)).max(0.0);
         let dur = s.t1 - s.t0;
@@ -588,6 +592,17 @@ impl SysModel {
             }
         } else {
             self.over = false;
+        }
+    }
+
+    /// When the bytes in Bsys after the last packet have all left it: when a section that
+    /// ended in that packet is valid (H.222.0 §2.4.4, p.46; the bytes after it in the packet
+    /// count too, so this is at most a packet's bytes late).
+    pub(crate) fn empty_at(&self) -> f64 {
+        if self.leak > 0.0 {
+            self.t + self.b / self.leak
+        } else {
+            self.t
         }
     }
 

@@ -322,8 +322,8 @@ rules! {
         "E-AC-3_audio_descriptor: at least two bytes; reserved bits 1; the fields its flags announce fit the length; zero_bits are zero without bsid; priority is not 00; audio_service_type, full_service_flag and number_of_channels meet the restrictions of Tables G.2 and G.3 (110 and 111 are reserved); language_flag_2 only with 1+1.";
     DescEac3Atsc, "DESC-EAC3-ATSC", Descriptor, S3, Yes, "A/53-3 §5.8.1.3; A/53-6 §5.1, §5.3, §7.1, §7.1.5; SCTE 54 §7.9.3.3", "16; 8-9, 11; 20",
         "E-AC-3 descriptor on ATSC/cable: bsid, when sent, is 16; audio_service_type is CM, VI or HI; number_of_channels is not 1+1 nor more than 5.1; no substream1-3 (one independent substream).";
-    DescEac3Stream, "DESC-EAC3-STREAM", Descriptor, S3, Yes, "A/53-3 §5.8.1.3; A/52 §G3.5", "16; 264-266",
-        "The E-AC-3 descriptor matches independent substream 0: audio_service_type equals its bsmod, bsid (when sent) its bsid, and number_of_channels its acmod (mono, stereo, more than two channels).";
+    DescEac3Stream, "DESC-EAC3-STREAM", Descriptor, S3, Yes, "A/53-3 §5.8.1.3; A/52 §G3.5; H.222.0 §2.4.4", "16; 264-266; 46",
+        "The E-AC-3 descriptor matches independent substream 0: audio_service_type equals its bsmod, bsid (when sent) its bsid, and number_of_channels its acmod (mono, stereo, more than two channels). Each syncframe is judged by the PMT valid when its first packet arrives: a new version is valid once its last byte has left Bsys (with the buffer model and a known rate).";
     DescAvc, "DESC-AVC", Descriptor, S2, Yes, "H.222.0 §2.6.64, Table 2-89", "96-97",
         "AVC_video_descriptor has four bytes after its length.";
     DescAvcStream, "DESC-AVC-STREAM", Descriptor, S3, Yes, "H.222.0 §2.6.65; SCTE 128-2 §6.3.2.1", "97; 9-10",

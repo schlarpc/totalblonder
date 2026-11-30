@@ -283,6 +283,9 @@ pub struct Checker {
     clocks: BTreeMap<u16, (f64, u64)>,
     clock_rejects: BTreeMap<u16, u32>,
     sys: BTreeMap<u16, SysModel>,
+    /// Per program, when its PMT read last becomes valid (its last byte leaves Bsys), when
+    /// the buffer model runs.
+    pmt_valid: BTreeMap<u16, f64>,
     pcr: BTreeMap<u16, PcrTrack>,
     refs: BTreeMap<u16, RefInfo>,
     xcheck_due: Option<u64>,
@@ -322,6 +325,7 @@ impl Checker {
             pat: PatState::default(),
             pat_seen: false,
             pmts: BTreeMap::new(),
+            pmt_valid: BTreeMap::new(),
             cat_seen: false,
             ca_pids: BTreeSet::new(),
             mgt: None,
@@ -1345,6 +1349,16 @@ impl Checker {
         for es in &pmt.streams {
             self.ca_pids.extend(psi::ca_pids(&es.desc));
         }
+        // The new version applies from when it leaves Bsys (H.222.0 §2.4.4, p.46); the
+        // system buffers have seen this packet already.
+        match self.sys.get(&prog) {
+            Some(m) if self.opts.buffer_model && self.tb.rate().is_some() => {
+                self.pmt_valid.insert(prog, m.empty_at());
+            }
+            _ => {
+                self.pmt_valid.remove(&prog);
+            }
+        }
         self.pmts.insert(prog, PmtInfo { pmt, desc });
         self.refresh_roles();
         self.schedule_crosscheck();
@@ -1736,7 +1750,16 @@ impl Checker {
                 st.es = Some(Box::new(e));
             }
             if let Some(e) = st.es.as_deref_mut() {
-                e.desc = desc;
+                // A stream already described learns a change when the new PMT is valid.
+                let latest = e.next_desc.back().map_or(e.desc, |n| n.1);
+                match self.pmt_valid.get(&prog) {
+                    _ if latest == desc => {}
+                    Some(&at) if !fresh => e.next_desc.push_back((at, desc)),
+                    _ => {
+                        e.desc = desc;
+                        e.next_desc.clear();
+                    }
+                }
             }
         }
         // PCR tracks.

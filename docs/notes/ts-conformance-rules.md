@@ -93,6 +93,10 @@ elementary stream (the framing the buffer model depends on).
 - E-AC-3 without informational metadata (infomdate 0) is taken as bsmod 0, a complete main
   service, for DESC-EAC3-STREAM. An E-AC-3 stream may carry AC-3 syncframes (bsid up to 10);
   they are framed by their frmsizecod and fail ES-EAC3-ATSC (bsid 16).
+- A PMT applies to the data that arrives once it is valid, when its last byte has left Bsys
+  (H.222.0 §2.4.4, p.46; SPEC §7.8). With the buffer model and a known rate, the checker
+  judges each elementary stream's data by the PMT valid when its packet arrives, from its own
+  Bsys model; otherwise from the end of the PMT section.
 
 <!-- generated: tb-ts-verify --rules-md -->
 ## Counts
@@ -202,7 +206,7 @@ elementary stream (the framing the buffer model depends on).
 | `DESC-ISO639-ATSC` | S3 | A/53-3 §5.8.1.2; SCTE 54 §7.9.3.2 | 16; 20 | For AC-3 and E-AC-3 audio: the ISO 639 language equals the audio descriptor's language, audio_type is 0x00, and when it is used and two or more streams share a type of service every one of them carries it. | yes |
 | `DESC-COMPONENT-NAME` | S3 | SCTE 54 §7.9.3.9; A/65 §6.9.7 | 21; 74 | Audio components of a program with the same language and the same service type (bsmod or audio_service_type) each carry a component_name_descriptor (0xA3). | yes |
 | `DESC-EAC3-ATSC` | S3 | A/53-3 §5.8.1.3; A/53-6 §5.1, §5.3, §7.1, §7.1.5; SCTE 54 §7.9.3.3 | 16; 8-9, 11; 20 | E-AC-3 descriptor on ATSC/cable: bsid, when sent, is 16; audio_service_type is CM, VI or HI; number_of_channels is not 1+1 nor more than 5.1; no substream1-3 (one independent substream). | yes |
-| `DESC-EAC3-STREAM` | S3 | A/53-3 §5.8.1.3; A/52 §G3.5 | 16; 264-266 | The E-AC-3 descriptor matches independent substream 0: audio_service_type equals its bsmod, bsid (when sent) its bsid, and number_of_channels its acmod (mono, stereo, more than two channels). | yes |
+| `DESC-EAC3-STREAM` | S3 | A/53-3 §5.8.1.3; A/52 §G3.5; H.222.0 §2.4.4 | 16; 264-266; 46 | The E-AC-3 descriptor matches independent substream 0: audio_service_type equals its bsmod, bsid (when sent) its bsid, and number_of_channels its acmod (mono, stereo, more than two channels). Each syncframe is judged by the PMT valid when its first packet arrives: a new version is valid once its last byte has left Bsys (with the buffer model and a known rate). | yes |
 | `DESC-AVC-STREAM` | S3 | H.222.0 §2.6.65; SCTE 128-2 §6.3.2.1 | 97; 9-10 | The AVC_video_descriptor holds for the stream: every SPS has a level_idc at most the descriptor's, a profile within the descriptor's (equal, or Main or constrained Baseline under High, constrained Baseline under Main) and the constraint flags the descriptor sets; AVC_still_present and AVC_24_hour_picture_flag are 0 (the stream has no still pictures here). | yes |
 | `DESC-CAPTION` | S3 | A/65 §6.9.2, Table 6.26 | 68-70 | caption_service_descriptor: length 1 + 6 x number_of_services; number_of_services 1 to 16; caption_service_number 1 to 63 when digital_cc is 1. | yes |
 | `DESC-GA94` | S4 | A/53-3 §5.2.1.1; SCTE 54 §7.2.2 | 11; 12 | The program loop has no registration descriptor "GA94" (optional; it marks the program as ATSC). | yes |
