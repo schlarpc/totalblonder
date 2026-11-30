@@ -18,6 +18,23 @@
 //! in violation). The first R coded pictures take the grid's points before the first PTS
 //! (`PTS_k − (PTS_R − PTS_0)`).
 //!
+//! Pictures of unequal durations (film mode, [`PicStruct`]) change none of this: the DTS of
+//! coded picture k is still the PTS of a picture submitted earlier, so it is on the caller's
+//! grid, strictly increasing (the PTS are), and not after its own PTS (it is shown at or after
+//! the picture R places before it in display order). The step between two DTS is then the
+//! display time of a picture R places back, two or three fields, which is the interval at
+//! which a decoder that shows each picture for its `pic_struct` takes the next one.
+//!
+//! # Display structure
+//!
+//! Every picture says how it is shown ([`PicStruct`], H.264 Table D-1). Outside film mode it
+//! is the scan's ordinary one. In film mode an interlaced picture shows two or three fields,
+//! and its first field is the one after the last field of the picture before (the
+//! `lastFieldBottom` process of H.264 §D.2.3, required with `fixed_frame_rate_flag` 1); a
+//! progressive one is shown for one, two or three frame periods. A picture must not start
+//! before the one before has been shown for its whole time. The worker's access unit says
+//! which `pic_struct` it wrote; one that is not the picture's is a violation.
+//!
 //! # Rate tickets
 //!
 //! [`Program::set_rate`] returns a ticket (1, 2, ...; 0 is the starting cap). Each picture
@@ -31,18 +48,23 @@
 //!
 //! # IDR cadence
 //!
-//! A picture is an IDR picture when its index on the grid (from the first picture of the
-//! program) plus the session's phase is a multiple of N, when the caller forces one, when it is the first of a worker,
-//! or when N pictures have been coded since the last one (so SRAPs are never more than N
-//! apart, SCTE 128-2 §6.4.2.3). Without forced pictures, refusals or restarts that is exactly
-//! every N frames, and the phase survives all three. The worker is told per picture; a coded
-//! picture whose IDR flag disagrees is a violation.
+//! The IDR pictures are on a grid of display times N frame periods apart: grid point m is
+//! frame period `m·N − phase` from the program's first picture. A picture is an IDR picture
+//! when it is the first that starts at or after a grid point (a grid point lies after the
+//! start of the picture before and not after its own), when the caller forces one, when it is
+//! the first of a worker, or when it starts N frame periods or more after the last IDR
+//! picture (so SRAPs are never much more than N periods apart, SCTE 128-2 §6.4.2.3). Times
+//! are counted in half frame periods, the unit of a field. With one picture per frame period
+//! that is exactly every N pictures, and the phase survives forced pictures, refusals and
+//! restarts. In film mode a picture may start a field or two after the grid point (the
+//! pictures are two or three fields long), as the MPEG-2 path's key frames do. The worker is
+//! told per picture; a coded picture whose IDR flag disagrees is a violation.
 
 use std::collections::VecDeque;
 
 use tb_decoder_proto::ring::{Advanced, InputRing};
 
-use crate::params::{FrameRate, ParamError, RateCap, SessionParams, Signaled};
+use crate::params::{FrameRate, ParamError, PicStruct, RateCap, SessionParams, Signaled};
 use crate::wire::{AuDesc, FrameIn, PicType, Sei, WireError};
 
 /// Something the worker said that does not validate. The client kills a worker that commits
@@ -77,6 +99,9 @@ pub enum Violation {
     /// The IDR flag or picture type disagrees with what was asked.
     #[error("picture {0}: IDR flag or picture type not as asked")]
     Idr(u64),
+    /// The `pic_struct` written is not the picture's.
+    #[error("picture {0}: pic_struct not as asked")]
+    PicStruct(u64),
     /// A rate ticket that is not the picture's, or goes backwards, or was never issued.
     #[error("picture {seq}: tickets {ticket}/{eager}")]
     Ticket {
@@ -135,7 +160,8 @@ pub enum SubmitError {
     /// Every slot is busy: the worker is behind.
     #[error("no free slot")]
     Full,
-    /// The PTS is not after the last one.
+    /// The PTS is not after the last one (in film mode: before the last picture has been
+    /// shown for its whole time).
     #[error("PTS {pts} not after {last}")]
     Timestamp {
         /// Given.
@@ -149,6 +175,10 @@ pub enum SubmitError {
     /// The slot is not one this generation handed out.
     #[error("stale slot")]
     Stale,
+    /// A display structure the session does not allow, or a first field of the parity the
+    /// picture before ended with (H.264 §D.2.3).
+    #[error("pic_struct {0:?} not allowed here")]
+    PicStruct(PicStruct),
     /// The picture's planes are smaller than the session's size, or a stride is shorter than
     /// a row.
     #[error("picture smaller than the session's size")]
@@ -170,6 +200,7 @@ enum SlotState {
 struct InFlight {
     seq: u64,
     pts: i64,
+    pic_struct: PicStruct,
     idr: bool,
     ticket: u32,
     taken: bool,
@@ -202,6 +233,9 @@ pub struct Generation {
     pts_r: Option<i64>,
     last_eager: u32,
     end_sent: bool,
+    /// Interlaced: whether the last picture sent ended with a bottom field (none yet: any
+    /// parity may start).
+    last_bottom: Option<bool>,
 }
 
 impl Generation {
@@ -268,6 +302,8 @@ pub struct AuMeta {
     pub idr: bool,
     /// Its type.
     pub pic_type: PicType,
+    /// How it is shown.
+    pub pic_struct: PicStruct,
     /// The picture's quantizer as the rate control chose it (x264's frame QP, what libav
     /// reports as its quality).
     pub qp: f32,
@@ -311,9 +347,13 @@ pub struct Program {
     /// The PTS of the program's first picture (the IDR grid's origin).
     origin: Option<i64>,
     last_pts: Option<i64>,
+    /// How long the last picture is shown, in half frame periods.
+    last_halves: u8,
     last_dts: Option<i64>,
-    /// Pictures coded since the last IDR picture was asked for.
-    since_idr: u32,
+    /// The start of the last picture and of the last IDR picture, in half frame periods from
+    /// the origin.
+    last_half: Option<i64>,
+    last_idr_half: Option<i64>,
     /// The newest ticket and the caps of tickets not yet left behind.
     ticket: u32,
     caps: VecDeque<(u32, RateCap)>,
@@ -335,8 +375,10 @@ impl Program {
             generation: None,
             origin: None,
             last_pts: None,
+            last_halves: 2,
             last_dts: None,
-            since_idr: 0,
+            last_half: None,
+            last_idr_half: None,
             ticket: 0,
             caps: VecDeque::from([(0, cap)]),
             bucket: Bucket {
@@ -404,6 +446,7 @@ impl Program {
             pts_r: None,
             last_eager: self.ticket,
             end_sent: false,
+            last_bottom: None,
         });
         Ok(lost)
     }
@@ -506,22 +549,38 @@ impl Program {
         }
     }
 
-    fn grid_index(&self, pts: i64) -> i64 {
+    /// Half frame periods from the origin to `pts`, rounded to the nearest (a caller's grid
+    /// rounds its 27 MHz times to 90 kHz).
+    fn half_index(&self, pts: i64) -> i64 {
         let origin = self.origin.unwrap_or(pts);
         let (n, d) = self.params.rate.rational();
-        let num = i128::from(pts - origin) * i128::from(n);
+        let num = i128::from(pts - origin) * 2 * i128::from(n);
         let den = 90_000i128 * i128::from(d);
-        // rounded to the nearest (a caller's grid rounds its 27 MHz times to 90 kHz)
         ((num + den / 2).div_euclid(den)) as i64
     }
 
-    /// A picture in `slot` (from [`Program::acquire`]) is to be sent: checks the PTS and the
-    /// SEI messages, decides whether it is an IDR picture, and returns the message. If the
-    /// message cannot be sent, [`Program::unsubmit`] takes it back.
+    /// Whether the first field of the next picture must be the bottom one (interlaced, after
+    /// a picture of this worker): the parity after the last field shown (H.264 §D.2.3).
+    /// `None`: any parity may start.
+    pub fn next_bottom_first(&self) -> Option<bool> {
+        if !self.params.scan.interlaced() {
+            return None;
+        }
+        self.generation
+            .as_ref()
+            .and_then(|g| g.last_bottom)
+            .map(|b| !b)
+    }
+
+    /// A picture in `slot` (from [`Program::acquire`]) is to be sent, shown as `pic_struct`:
+    /// checks the PTS, the display structure and the SEI messages, decides whether it is an
+    /// IDR picture, and returns the message. If the message cannot be sent,
+    /// [`Program::unsubmit`] takes it back.
     pub fn submit(
         &mut self,
         slot: u16,
         pts: i64,
+        pic_struct: PicStruct,
         force_idr: bool,
         sei: Vec<Sei>,
     ) -> Result<FrameIn, SubmitError> {
@@ -530,26 +589,49 @@ impl Program {
         {
             return Err(SubmitError::Sei);
         }
-        if let Some(last) = self.last_pts
-            && pts <= last
+        if !self.params.allows(pic_struct)
+            || self
+                .next_bottom_first()
+                .is_some_and(|b| b != pic_struct.bottom_first())
         {
-            return Err(SubmitError::Timestamp { pts, last });
+            return Err(SubmitError::PicStruct(pic_struct));
         }
-        let n = self.params.idr_interval;
-        let index = self.grid_index(pts) + i64::from(self.params.idr_phase);
+        if let Some(last) = self.last_pts {
+            // not before the last picture has been shown (in film mode, where pictures are of
+            // unequal length): its display time in 90 kHz ticks, less one for the rounding
+            let shown = if self.params.film {
+                let (n, d) = self.params.rate.rational();
+                (i64::from(self.last_halves) * 45_000 * i64::from(d)) / i64::from(n) - 1
+            } else {
+                1
+            };
+            if pts - last < shown {
+                return Err(SubmitError::Timestamp { pts, last });
+            }
+        }
+        let n = 2 * i64::from(self.params.idr_interval);
+        let half = self.half_index(pts);
+        let phase = 2 * i64::from(self.params.idr_phase);
+        // a grid point in (start of the picture before, start of this one]
+        let crossed = self
+            .last_half
+            .is_none_or(|l| (half + phase).div_euclid(n) > (l + phase).div_euclid(n));
+        let due = self.last_idr_half.is_some_and(|l| half - l >= n);
         let ticket = self.ticket;
-        let since = self.since_idr;
         let g = self.generation.as_mut().ok_or(SubmitError::Unavailable)?;
         if g.slots.get(usize::from(slot)) != Some(&SlotState::Caller) {
             return Err(SubmitError::Stale);
         }
         let seq = g.next_seq;
-        let idr =
-            seq == 0 || force_idr || index.rem_euclid(i64::from(n)) == 0 || since >= u32::from(n);
+        let idr = seq == 0 || force_idr || crossed || due;
         g.slots[usize::from(slot)] = SlotState::Worker(seq);
+        if pic_struct.interlaced() {
+            g.last_bottom = Some(pic_struct.ends_bottom());
+        }
         g.frames.push_back(InFlight {
             seq,
             pts,
+            pic_struct,
             idr,
             ticket,
             taken: false,
@@ -566,12 +648,17 @@ impl Program {
         }
         self.origin.get_or_insert(pts);
         self.last_pts = Some(pts);
-        self.since_idr = if idr { 1 } else { since + 1 };
+        self.last_halves = pic_struct.half_periods();
+        self.last_half = Some(half);
+        if idr {
+            self.last_idr_half = Some(half);
+        }
         Ok(FrameIn {
             seq,
             slot,
             idr,
             ticket,
+            pic_struct,
             sei,
         })
     }
@@ -595,9 +682,12 @@ impl Program {
             if let Some(s) = g.slots.get_mut(usize::from(f.slot)) {
                 *s = SlotState::Caller;
             }
+            g.last_bottom = prev.last_bottom;
             self.origin = prev.origin;
             self.last_pts = prev.last_pts;
-            self.since_idr = prev.since_idr;
+            self.last_halves = prev.last_halves;
+            self.last_half = prev.last_half;
+            self.last_idr_half = prev.last_idr_half;
         }
     }
 
@@ -606,7 +696,10 @@ impl Program {
         Snapshot {
             origin: self.origin,
             last_pts: self.last_pts,
-            since_idr: self.since_idr,
+            last_halves: self.last_halves,
+            last_half: self.last_half,
+            last_idr_half: self.last_idr_half,
+            last_bottom: self.generation.as_ref().and_then(|g| g.last_bottom),
         }
     }
 
@@ -674,6 +767,9 @@ impl Program {
         }
         if a.idr != f.idr || (a.idr && a.pic_type != PicType::I) {
             return Err(Violation::Idr(a.seq));
+        }
+        if a.pic_struct != f.pic_struct {
+            return Err(Violation::PicStruct(a.seq));
         }
         if a.ticket != f.ticket
             || a.ticket_eager < a.ticket
@@ -771,6 +867,7 @@ impl Program {
                     dts,
                     idr: a.idr,
                     pic_type: a.pic_type,
+                    pic_struct: f.pic_struct,
                     qp: f32::from(a.qp_x100) / 100.0,
                     ticket: a.ticket,
                     ticket_eager: a.ticket_eager,
@@ -808,7 +905,10 @@ impl Program {
 pub struct Snapshot {
     origin: Option<i64>,
     last_pts: Option<i64>,
-    since_idr: u32,
+    last_halves: u8,
+    last_half: Option<i64>,
+    last_idr_half: Option<i64>,
+    last_bottom: Option<bool>,
 }
 
 #[cfg(test)]
@@ -841,7 +941,14 @@ mod tests {
     /// Submits a picture at grid index `i`; returns its message.
     fn send(p: &mut Program, i: i64) -> FrameIn {
         let slot = p.acquire().unwrap();
-        p.submit(slot, 1000 + i * T, false, Vec::new()).unwrap()
+        p.submit(
+            slot,
+            1000 + i * T,
+            PicStruct::ordinary(p.params().scan),
+            false,
+            Vec::new(),
+        )
+        .unwrap()
     }
 
     /// A well-formed access unit for picture `seq` at the ring's next place.
@@ -858,6 +965,7 @@ mod tests {
             qp_x100: 2500,
             ticket: f.ticket,
             ticket_eager: p.ticket(),
+            pic_struct: f.pic_struct,
         }
     }
 
@@ -905,7 +1013,15 @@ mod tests {
         assert_eq!(idrs, [0, 4, 8]);
         // a forced one; the phase stays
         let slot = p.acquire().unwrap();
-        let f = p.submit(slot, 1000 + 13 * T, true, Vec::new()).unwrap();
+        let f = p
+            .submit(
+                slot,
+                1000 + 13 * T,
+                PicStruct::ordinary(p.params().scan),
+                true,
+                Vec::new(),
+            )
+            .unwrap();
         assert!(f.idr);
         take(&mut p, &f);
         let _ = p.on_au(&au(&p, f.seq, 10)).unwrap();
@@ -965,11 +1081,196 @@ mod tests {
             take(&mut p, &f);
             let _ = p.on_au(&au(&p, f.seq, 10)).unwrap();
         }
-        // four pictures after the IDR at 0 the next one must be IDR (5); then 9 by the count
+        // the first picture after a missed grid point is IDR: 5 (for 4), 9 (for 8)
         assert_eq!(
             idrs,
-            [true, false, false, false, true, false, false, false, true]
+            [true, false, false, false, true, false, false, true, false]
         );
+    }
+
+    /// A film-mode session at 29.97 Hz, interlaced top field first, IDR every `n` frames.
+    fn film(n: u16, scan: Scan, rate: FrameRate, w: u32, h: u32) -> Program {
+        let mut p = SessionParams::new(w, h, rate, scan, RateCap::with_standard_delay(4_000_000));
+        p.idr_interval = n;
+        p.film = true;
+        p.ceiling = RateCap::with_standard_delay(8_000_000);
+        let mut prog = Program::new(p, 64).unwrap();
+        prog.begin_generation().unwrap();
+        prog.on_opened(6, 2, 100, if h == 720 { 40 } else { 30 })
+            .unwrap();
+        prog
+    }
+
+    /// The 90 kHz time of half period `h` at 29.97 Hz from 1000 (rounded half up, as the
+    /// server's grid).
+    fn at_half(h: i64) -> i64 {
+        1000 + (h * 3003 + 1) / 2
+    }
+
+    /// 3:2 pull-down on an interlaced session: pictures of three and two fields whose first
+    /// field alternates, on the field grid; IDR pictures the first at or after each grid
+    /// point, never more than a frame period late; DTS of unequal steps, increasing, and not
+    /// after the PTS.
+    #[test]
+    fn film_pictures_of_three_and_two_fields() {
+        let mut p = film(4, Scan::InterlacedTff, FrameRate::Fps29_97, 704, 480);
+        let cadence = [
+            PicStruct::TopBottomTop,
+            PicStruct::BottomTop,
+            PicStruct::BottomTopBottom,
+            PicStruct::TopBottom,
+        ];
+        let (mut half, mut sent, mut starts) = (0i64, Vec::new(), Vec::new());
+        for k in 0..24 {
+            let ps = cadence[k % 4];
+            let slot = p.acquire().unwrap();
+            let f = p
+                .submit(slot, at_half(half), ps, false, Vec::new())
+                .unwrap();
+            assert_eq!(f.pic_struct, ps);
+            starts.push(half);
+            half += i64::from(ps.half_periods());
+            sent.push(f);
+        }
+        // IDR pictures: the first at or after every 8 half periods, at most 2 late
+        let idrs: Vec<i64> = sent
+            .iter()
+            .zip(&starts)
+            .filter(|(f, _)| f.idr)
+            .map(|(_, h)| *h)
+            .collect();
+        assert_eq!(idrs[0], 0);
+        for w in idrs.windows(2) {
+            let m = w[1] / 8 * 8;
+            assert!(w[1] - m <= 2 && w[0] < m, "{idrs:?}");
+        }
+        assert!(idrs.len() >= 6, "{idrs:?}");
+        // coded order I0 P3 B1 B2 P6 B4 B5 ... (reorder 2): DTS on the grid of PTS
+        let mut out = Vec::new();
+        let mut order = vec![0u64];
+        for g in 0..7u64 {
+            order.extend([3 * g + 3, 3 * g + 1, 3 * g + 2]);
+        }
+        let mut taken = 0;
+        for seq in order.into_iter().filter(|s| *s < 22) {
+            while taken <= seq {
+                take(&mut p, &sent[taken as usize]);
+                taken += 1;
+            }
+            let f = *p.generation().unwrap().frame(seq).unwrap();
+            let mut a = au(&p, seq, 100);
+            a.pic_type = if f.idr { PicType::I } else { PicType::B };
+            let (v, _) = p.on_au(&a).unwrap();
+            assert_eq!(v.meta.pic_struct, f.pic_struct);
+            out.push((v.meta.pts, v.meta.dts));
+        }
+        for w in out.windows(2) {
+            assert!(w[1].1 > w[0].1, "{out:?}");
+        }
+        assert!(out.iter().all(|(pts, dts)| dts <= pts), "{out:?}");
+        let steps: std::collections::BTreeSet<i64> =
+            out.windows(2).skip(2).map(|w| w[1].1 - w[0].1).collect();
+        assert_eq!(steps, [3003, 4504, 4505].into_iter().collect(), "{out:?}");
+    }
+
+    /// The first field must follow the last field of the picture before; outside film mode
+    /// only the ordinary structure; fields on a progressive session and frames on an
+    /// interlaced one never; a picture may not start before the last has been shown.
+    #[test]
+    fn film_structure_and_times_are_checked() {
+        let mut p = film(15, Scan::InterlacedTff, FrameRate::Fps29_97, 704, 480);
+        let slot = p.acquire().unwrap();
+        let f = p
+            .submit(slot, at_half(0), PicStruct::TopBottomTop, false, Vec::new())
+            .unwrap();
+        assert_eq!(p.next_bottom_first(), Some(true));
+        let slot = p.acquire().unwrap();
+        for bad in [
+            PicStruct::TopBottom,
+            PicStruct::TopBottomTop,
+            PicStruct::Frame,
+            PicStruct::Double,
+        ] {
+            assert_eq!(
+                p.submit(slot, at_half(3), bad, false, Vec::new()),
+                Err(SubmitError::PicStruct(bad))
+            );
+        }
+        // two fields after three: too early
+        assert!(matches!(
+            p.submit(slot, at_half(2), PicStruct::BottomTop, false, Vec::new()),
+            Err(SubmitError::Timestamp { .. })
+        ));
+        let g = p
+            .submit(slot, at_half(3), PicStruct::BottomTop, false, Vec::new())
+            .unwrap();
+        // (bottom, top: the next starts with the bottom field again)
+        assert_eq!(p.next_bottom_first(), Some(true));
+        // the AU must say what was asked
+        take(&mut p, &f);
+        let mut a = au(&p, f.seq, 10);
+        a.pic_struct = PicStruct::TopBottom;
+        assert_eq!(p.on_au(&a), Err(Violation::PicStruct(f.seq)));
+        let _ = p.on_au(&au(&p, f.seq, 10)).unwrap();
+        // a new worker may start with either parity
+        take(&mut p, &g);
+        p.begin_generation().unwrap();
+        p.on_opened(6, 2, 100, 30).unwrap();
+        assert_eq!(p.next_bottom_first(), None);
+        let slot = p.acquire().unwrap();
+        assert!(
+            p.submit(slot, at_half(9), PicStruct::BottomTop, false, Vec::new())
+                .is_ok()
+        );
+        // not film: the ordinary structure only
+        let mut q = program();
+        let slot = q.acquire().unwrap();
+        assert_eq!(
+            q.submit(slot, 1000, PicStruct::TopBottomTop, false, Vec::new()),
+            Err(SubmitError::PicStruct(PicStruct::TopBottomTop))
+        );
+        // progressive film: frames shown once, twice and three times; no fields
+        let mut r = film(30, Scan::Progressive, FrameRate::Fps59_94, 1280, 720);
+        let slot = r.acquire().unwrap();
+        assert_eq!(
+            r.submit(slot, 1000, PicStruct::TopBottom, false, Vec::new()),
+            Err(SubmitError::PicStruct(PicStruct::TopBottom))
+        );
+        let mut t = 1000;
+        for ps in [PicStruct::Triple, PicStruct::Double, PicStruct::Frame] {
+            let slot = r.acquire().unwrap();
+            r.submit(slot, t, ps, false, Vec::new()).unwrap();
+            t += i64::from(ps.half_periods()) * 1501 / 2;
+        }
+    }
+
+    /// The latency bound counts the longest pictures a session can have.
+    #[test]
+    fn film_latency_counts_long_pictures() {
+        let mut s = SessionParams::new(
+            704,
+            480,
+            FrameRate::Fps29_97,
+            Scan::InterlacedTff,
+            RateCap::with_standard_delay(4_000_000),
+        );
+        s.max_latency_ms = 300;
+        assert_eq!(s.max_latency_frames(), 9);
+        s.film = true;
+        // 300 ms of 50 ms pictures (three fields)
+        assert_eq!(s.max_latency_frames(), 6);
+        let mut s = SessionParams::new(
+            1280,
+            720,
+            FrameRate::Fps59_94,
+            Scan::Progressive,
+            RateCap::with_standard_delay(4_000_000),
+        );
+        s.max_latency_ms = 300;
+        assert_eq!(s.max_latency_frames(), 18);
+        s.film = true;
+        // frames shown three times
+        assert_eq!(s.max_latency_frames(), 6);
     }
 
     #[test]
@@ -1114,7 +1415,13 @@ mod tests {
         let f = send(&mut p, 5);
         let slot = p.acquire().unwrap();
         assert!(matches!(
-            p.submit(slot, 1000 + 5 * T, false, Vec::new()),
+            p.submit(
+                slot,
+                1000 + 5 * T,
+                PicStruct::ordinary(p.params().scan),
+                false,
+                Vec::new()
+            ),
             Err(SubmitError::Timestamp { .. })
         ));
         let bad = vec![Sei {
@@ -1122,19 +1429,47 @@ mod tests {
             payload: vec![0],
         }];
         assert_eq!(
-            p.submit(slot, 1000 + 6 * T, false, bad),
+            p.submit(
+                slot,
+                1000 + 6 * T,
+                PicStruct::ordinary(p.params().scan),
+                false,
+                bad
+            ),
             Err(SubmitError::Sei)
         );
         // a slot the caller does not hold
         assert_eq!(
-            p.submit(f.slot, 1000 + 6 * T, false, Vec::new()),
+            p.submit(
+                f.slot,
+                1000 + 6 * T,
+                PicStruct::ordinary(p.params().scan),
+                false,
+                Vec::new()
+            ),
             Err(SubmitError::Stale)
         );
         // unsubmit restores the program
         let snap = p.snapshot();
-        let g = p.submit(slot, 1000 + 6 * T, false, Vec::new()).unwrap();
+        let g = p
+            .submit(
+                slot,
+                1000 + 6 * T,
+                PicStruct::ordinary(p.params().scan),
+                false,
+                Vec::new(),
+            )
+            .unwrap();
         p.unsubmit(&g, snap);
-        let again = p.submit(slot, 1000 + 6 * T, false, Vec::new()).unwrap();
+        let again = p
+            .submit(
+                slot,
+                1000 + 6 * T,
+                PicStruct::ordinary(p.params().scan),
+                false,
+                Vec::new(),
+            )
+            .unwrap();
         assert_eq!(again.seq, g.seq);
         // every slot busy
         let _ = p.acquire().unwrap();

@@ -52,6 +52,7 @@ use tb_decoder_proto::supervise::{
     Supervisor, Verdict, Watchdog, WatchdogConfig, classify,
 };
 use tb_decoder_proto::wire::{SeccompMode, sanitize};
+pub use tb_encoder_proto::params::PicStruct;
 use tb_encoder_proto::params::{ParamError, RateCap, SessionParams};
 use tb_encoder_proto::session::{Program, SubmitError as ProtoSubmit, Violation};
 use tb_encoder_proto::wire::{Configure, Fault, FromWorker, MAX_MESSAGE, ToWorker, WorkerStats};
@@ -271,13 +272,15 @@ pub struct AccessUnit {
     /// Presentation time, 90 kHz, as submitted.
     pub pts: i64,
     /// Decoding time, 90 kHz: the PTS of the picture submitted R pictures earlier (R =
-    /// [`Latency::reorder`]), so on the caller's grid, a constant R frame periods before the
-    /// PTS of that position, and never after this picture's PTS.
+    /// [`Latency::reorder`]), so on the caller's grid, R pictures before the PTS of that
+    /// position (R frame periods, unless in film mode), and never after this picture's PTS.
     pub dts: i64,
     /// An IDR picture (a random access point).
     pub idr: bool,
     /// Its type.
     pub pic_type: PicType,
+    /// How it is shown (`pic_struct`), as submitted.
+    pub pic_struct: PicStruct,
     /// The picture's quantizer (x264's frame QP).
     pub qp: f32,
     /// The newest rate ticket at its submission: coded under that cap or a newer one (SPEC
@@ -487,12 +490,29 @@ impl FrameSlot<'_> {
     }
 
     /// Sends the picture: `pts` in 90 kHz ticks on the caller's grid (strictly increasing),
-    /// an IDR picture if `force_idr`, with these SEI messages. Never blocks. On an error the
-    /// slot is free again.
-    pub fn submit(mut self, pts: i64, force_idr: bool, sei: Vec<Sei>) -> Result<(), SubmitError> {
+    /// shown for one frame period, an IDR picture if `force_idr`, with these SEI messages.
+    /// Never blocks. On an error the slot is free again.
+    pub fn submit(self, pts: i64, force_idr: bool, sei: Vec<Sei>) -> Result<(), SubmitError> {
+        let ps = PicStruct::ordinary(self.enc.program.params().scan);
+        self.submit_shown(pts, ps, force_idr, sei)
+    }
+
+    /// Sends the picture as [`FrameSlot::submit`] does, shown as `pic_struct` (film mode,
+    /// [`SessionParams::film`]: two or three fields, one to three frame periods). In film mode
+    /// the PTS is that of its first field, and it is not before the picture before has been
+    /// shown for its whole time; an interlaced picture starts with the field after the last
+    /// one of the picture before ([`Encoder::next_bottom_first`]).
+    pub fn submit_shown(
+        mut self,
+        pts: i64,
+        pic_struct: PicStruct,
+        force_idr: bool,
+        sei: Vec<Sei>,
+    ) -> Result<(), SubmitError> {
         self.done = true;
         let (slot, generation) = (self.slot, self.generation);
-        self.enc.send_frame(slot, generation, pts, force_idr, sei)
+        self.enc
+            .send_frame(slot, generation, pts, pic_struct, force_idr, sei)
     }
 }
 
@@ -591,6 +611,13 @@ impl Encoder {
         self.latency
     }
 
+    /// Interlaced: whether the next picture must start with the bottom field, the one after
+    /// the last field of the last picture sent to this worker (H.264 §D.2.3). `None`: either
+    /// may start (progressive, or no picture yet).
+    pub fn next_bottom_first(&self) -> Option<bool> {
+        self.program.next_bottom_first()
+    }
+
     /// A free slot to write a picture into. Never blocks: [`SubmitError::Full`] when every
     /// slot is busy, [`SubmitError::Unavailable`] when no worker is open.
     pub fn slot(&mut self) -> Result<FrameSlot<'_>, SubmitError> {
@@ -660,6 +687,7 @@ impl Encoder {
         slot: u16,
         generation: u64,
         pts: i64,
+        pic_struct: PicStruct,
         force_idr: bool,
         sei: Vec<Sei>,
     ) -> Result<(), SubmitError> {
@@ -667,7 +695,7 @@ impl Encoder {
             return Err(SubmitError::Unavailable);
         }
         let snap = self.program.snapshot();
-        let f = match self.program.submit(slot, pts, force_idr, sei) {
+        let f = match self.program.submit(slot, pts, pic_struct, force_idr, sei) {
             Ok(f) => f,
             Err(e) => {
                 self.program.release(slot);
@@ -1178,6 +1206,7 @@ impl Encoder {
                     dts: m.dts,
                     idr: m.idr,
                     pic_type: m.pic_type,
+                    pic_struct: m.pic_struct,
                     qp: m.qp,
                     ticket: RateTicket(m.ticket),
                     ticket_eager: RateTicket(m.ticket_eager),

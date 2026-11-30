@@ -14,10 +14,12 @@
 //! | `b_aud` | 1 | H.222.0 §2.14.1: an access unit delimiter in every access unit |
 //! | `b_annexb` | 1 | H.222.0 §2.14: byte stream format in the PES |
 //! | timing: `i_timebase` = 1/fps | `num_units_in_tick` = fps_den, `time_scale` = 2·fps_num | SCTE 128-1 Table 11 (29.97: 1001/60000 for P and I; 59.94p: 1001/120000) |
-//! | `b_vfr_input` | 0 | SCTE 128-1 Table 7: `fixed_frame_rate_flag` 1 |
-//! | `b_pic_struct` | 1 | SCTE 128-1 §7.2.1.4: picture timing SEI with `pic_struct` in every access unit (3/4 for interlaced frames by field order, 0 progressive) |
+//! | `b_vfr_input` | 0 | SCTE 128-1 Table 7: `fixed_frame_rate_flag` 1 (also for film content: frame doubling and tripling need it, H.264 Table D-1) |
+//! | `b_pulldown` | 1 in film mode | x264.h: the timebase is the output frame rate (1001/30000 for 3:2), each picture's duration is its `pic_struct` |
+//! | `b_pic_struct` | 1 | SCTE 128-1 §7.2.1.4: picture timing SEI with `pic_struct` in every access unit ("required if picture structure information is carried", as in film mode) |
 //! | `b_interlaced`, `b_tff` | MBAFF for interlaced formats | SCTE 128-1 Tables 9A-9B (interlaced rows); no unpaired fields (§7.2.1.3) |
-//! | `i_pic_struct` per picture | 4/5 (top/bottom first) interlaced, 1 progressive | H.264 Table D-1: `pic_struct` agrees with the fields' order counts |
+//! | `i_pic_struct` per picture | the picture's (`PicStruct`): x264 4/5 (top/bottom first), 6/7 (three fields), 1 progressive, 8/9 (doubled, tripled) | H.264 Table D-1: `pic_struct` agrees with the fields' order counts |
+//! | `b_tff` per picture (interlaced film) | the picture's first field, through `x264_picture_t.param` | H.264 Table D-1: with `pic_struct` 4 or 6 BottomFieldOrderCnt ≤ TopFieldOrderCnt (x264 orders the two fields by `b_tff` alone) |
 //! | `vui.i_sar_*` | from `aspect_ratio_idc` 1, 3, 5, 7 or 14 | SCTE 128-1 Tables 9A-9C |
 //! | `vui.i_colorprim/transfer/colmatrix` | BT.709 (1) for HD, SMPTE 170M (6) for 480 | SCTE 128-1 §7.2.1.2, the same as the MPEG-2 path |
 //! | `vui.i_vidformat`, `b_fullrange` | 0 (component), 0 | as the MPEG-2 path's `video_format` 000 (A/53-4 §6.1.4) |
@@ -34,6 +36,21 @@
 //! buffering period SEI optional ("duplicates the functionality defined in the MPEG-2
 //! transport level") and allows a picture timing SEI with only `pic_struct`. A session with
 //! `hrd` on signals `nal_hrd_parameters` (VBR, `cbr_flag` 0) at its cap and has a fixed rate.
+//!
+//! **Film mode.** A picture shown for more than a frame period (two or three fields, two or
+//! three frame periods, `SessionParams::film`) is given to x264 with its `pic_struct`; with
+//! `b_vfr_input` 0 x264 takes each picture's duration from it (`delta_tfi_divisor` in
+//! `encoder/slicetype.c`, H.264 Table E-6) for its rate control and its VBV, whose drain
+//! per picture is then the picture's display time (`i_cpb_duration`). The field order of an
+//! interlaced picture changes from picture to picture in 3:2 (top first, bottom first,
+//! bottom first, top first), and x264 writes the order of the two fields' order counts from
+//! its `b_tff` alone (`delta_pic_order_cnt_bottom` ±1, `encoder/encoder.c`): every picture
+//! of an interlaced film session therefore carries its own parameters (`x264_picture_t.param`,
+//! applied by x264 when it codes that picture, `x264_encoder_reconfig_apply`), the
+//! encoder's own with only `b_tff` set to the picture's first field. They are kept with the
+//! picture until its access unit is out, and a rate change is written into every one held,
+//! so that applying them never undoes it. A progressive picture needs no order (its two
+//! fields' order counts are equal, which `pic_struct` 0, 7 and 8 require).
 
 #![allow(
     unsafe_code,
@@ -45,7 +62,7 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tb_encoder_proto::params::{RateCap, Scan, SessionParams, Signaled, sar_of_idc};
+use tb_encoder_proto::params::{PicStruct, RateCap, Scan, SessionParams, Signaled, sar_of_idc};
 use tb_encoder_proto::wire::PicType;
 
 use crate::backend::{Coded, EncodeError, Input, Opened, SessionEncoder};
@@ -109,23 +126,51 @@ unsafe extern "C" fn log_cb(
     eprint!("tb-encworker: x264: {}", text.to_string_lossy());
 }
 
-/// SEI payloads of a picture, alive until its access unit has come out (x264 writes them
-/// when it codes the picture, after the call that took it).
-struct SeiHold {
+/// What x264 reads of a picture after the call that took it, alive until its access unit has
+/// come out: its SEI payloads (written when it codes the picture) and, in interlaced film
+/// mode, its parameters (applied when it codes the picture).
+#[derive(Default)]
+struct Hold {
     _bytes: Vec<Vec<u8>>,
-    _payloads: Box<[sys::x264_sei_payload_t]>,
+    _payloads: Option<Box<[sys::x264_sei_payload_t]>>,
+    param: Option<Box<sys::x264_param_t>>,
 }
 
 /// An open libx264 encoder.
 pub struct X264 {
     h: NonNull<sys::x264_t>,
     log: Box<LogSink>,
-    sei: BTreeMap<u64, SeiHold>,
+    held: BTreeMap<u64, Hold>,
     opened: Opened,
     /// Last rate applied (to skip a reconfig that changes nothing).
     cap: RateCap,
-    /// The `pic_struct` of every picture, given explicitly (x264's `pic_struct_e`).
-    pic_struct: c_int,
+    /// The session's scan and film mode (which `pic_struct` a picture may have).
+    scan: Scan,
+    film: bool,
+    /// Interlaced film: the encoder's parameters as opened (with the cap in force), from
+    /// which each picture's own are made.
+    base: Option<Box<sys::x264_param_t>>,
+}
+
+/// x264's `pic_struct_e` of a display structure (its values are H.264's plus one: 0 is its
+/// "auto").
+fn x264_pic_struct(p: PicStruct) -> c_int {
+    (match p {
+        PicStruct::Frame => sys::pic_struct_e_PIC_STRUCT_PROGRESSIVE,
+        PicStruct::TopBottom => sys::pic_struct_e_PIC_STRUCT_TOP_BOTTOM,
+        PicStruct::BottomTop => sys::pic_struct_e_PIC_STRUCT_BOTTOM_TOP,
+        PicStruct::TopBottomTop => sys::pic_struct_e_PIC_STRUCT_TOP_BOTTOM_TOP,
+        PicStruct::BottomTopBottom => sys::pic_struct_e_PIC_STRUCT_BOTTOM_TOP_BOTTOM,
+        PicStruct::Double => sys::pic_struct_e_PIC_STRUCT_DOUBLE,
+        PicStruct::Triple => sys::pic_struct_e_PIC_STRUCT_TRIPLE,
+    }) as c_int
+}
+
+/// The display structure of x264's `pic_struct_e`, if it is one a frame can have.
+fn from_x264_pic_struct(v: c_int) -> Option<PicStruct> {
+    PicStruct::ALL
+        .into_iter()
+        .find(|p| x264_pic_struct(*p) == v)
 }
 
 // SAFETY: the encoder handle is used from one thread at a time (the worker's loop owns it);
@@ -171,6 +216,7 @@ impl X264 {
         p.i_timebase_num = fps_d;
         p.i_timebase_den = fps_n;
         p.b_vfr_input = 0;
+        p.b_pulldown = c_int::from(params.film);
         p.b_interlaced = c_int::from(params.scan.interlaced());
         p.b_tff = c_int::from(params.scan != Scan::InterlacedBff);
         p.b_pic_struct = 1;
@@ -231,7 +277,7 @@ impl X264 {
         let mut enc = Self {
             h,
             log,
-            sei: BTreeMap::new(),
+            held: BTreeMap::new(),
             opened: Opened {
                 latency_frames: 0,
                 reorder: 0,
@@ -239,17 +285,22 @@ impl X264 {
                 level_idc: 0,
             },
             cap: params.cap,
-            pic_struct: match params.scan {
-                Scan::Progressive => sys::pic_struct_e_PIC_STRUCT_PROGRESSIVE as c_int,
-                Scan::InterlacedTff => sys::pic_struct_e_PIC_STRUCT_TOP_BOTTOM as c_int,
-                Scan::InterlacedBff => sys::pic_struct_e_PIC_STRUCT_BOTTOM_TOP as c_int,
-            },
+            scan: params.scan,
+            film: params.film,
+            base: None,
         };
         // what the encoder made of the parameters
         // SAFETY: a zeroed struct is a valid destination; x264 fills it from the open handle.
         let mut cur: sys::x264_param_t = unsafe { std::mem::zeroed() };
         // SAFETY: the open handle and a destination of the right type.
         unsafe { sys::x264_encoder_parameters(enc.h.as_ptr(), &mut cur) };
+        if params.film && params.scan.interlaced() {
+            // (x264_encoder_parameters clears `opaque`; `param_free` stays unset: x264 frees
+            // nothing of ours)
+            let mut base = Box::new(cur);
+            base.param_free = None;
+            enc.base = Some(base);
+        }
         // SAFETY: the open handle.
         let latency = unsafe { sys::x264_encoder_maximum_delayed_frames(enc.h.as_ptr()) };
         let reorder = if cur.i_bframe > 0 {
@@ -320,6 +371,14 @@ impl SessionEncoder for X264 {
         unsafe { sys::x264_picture_init(&mut pin) };
         let have_input = input.is_some();
         if let Some(inp) = input {
+            let allowed = if self.film {
+                inp.pic_struct.interlaced() == self.scan.interlaced()
+            } else {
+                inp.pic_struct == PicStruct::ordinary(self.scan)
+            };
+            if !allowed {
+                return Err(err("a pic_struct the session does not allow"));
+            }
             pin.img.i_csp = sys::X264_CSP_I420 as c_int;
             pin.img.i_plane = 3;
             for i in 0..3 {
@@ -332,11 +391,22 @@ impl SessionEncoder for X264 {
             } else {
                 sys::X264_TYPE_AUTO as c_int
             };
-            // the field order on every picture, not left to x264's default: its POC order of
-            // the two fields and the pic_struct of the timing SEI then agree (H.264 Table D-1)
-            pin.i_pic_struct = self.pic_struct;
+            // the display structure on every picture, not left to x264's default: its POC
+            // order of the two fields and the pic_struct of the timing SEI then agree (H.264
+            // Table D-1), and its duration is the picture's (b_vfr_input 0)
+            pin.i_pic_struct = x264_pic_struct(inp.pic_struct);
             pin.i_pts = i64::try_from(inp.seq).map_err(|_| err("seq"))?;
             pin.opaque = inp.seq as usize as *mut c_void;
+            let mut hold = Hold::default();
+            if let Some(base) = &self.base {
+                // interlaced film: this picture's field order (see the module's text)
+                let mut p = Box::new(**base);
+                p.b_tff = c_int::from(!inp.pic_struct.bottom_first());
+                // (x264 reads the parameters when it codes the picture, after this call: the
+                // box is kept in the hold until the access unit is out, and does not move)
+                pin.param = &mut *p;
+                hold.param = Some(p);
+            }
             if !inp.sei.is_empty() {
                 let bytes: Vec<Vec<u8>> = inp.sei.iter().map(|s| s.payload.clone()).collect();
                 let mut payloads: Box<[sys::x264_sei_payload_t]> = inp
@@ -354,13 +424,11 @@ impl SessionEncoder for X264 {
                 pin.extra_sei.payloads = payloads.as_mut_ptr();
                 // no sei_free: the hold below owns the memory, until the access unit is out
                 pin.extra_sei.sei_free = None;
-                self.sei.insert(
-                    inp.seq,
-                    SeiHold {
-                        _bytes: bytes,
-                        _payloads: payloads,
-                    },
-                );
+                hold._bytes = bytes;
+                hold._payloads = Some(payloads);
+            }
+            if hold.param.is_some() || hold._payloads.is_some() {
+                self.held.insert(inp.seq, hold);
             }
         }
         let mut nal: *mut sys::x264_nal_t = std::ptr::null_mut();
@@ -373,9 +441,10 @@ impl SessionEncoder for X264 {
             std::ptr::null_mut()
         };
         // SAFETY: the open handle; `pin` points at the slot's planes, which stay mapped and
-        // which x264 copies before it returns; its SEI payloads live in `self.sei` until the
-        // picture's access unit comes out (x264 writes them when it codes the picture). The
-        // NAL array is x264's, valid until the next call on the handle.
+        // which x264 copies before it returns; its SEI payloads and its parameters live in
+        // `self.held` until the picture's access unit comes out (x264 writes the SEI and
+        // applies the parameters when it codes the picture). The NAL array is x264's, valid
+        // until the next call on the handle.
         let size = unsafe {
             sys::x264_encoder_encode(self.h.as_ptr(), &mut nal, &mut n, pin_ptr, &mut pout)
         };
@@ -396,15 +465,18 @@ impl SessionEncoder for X264 {
             sys::X264_TYPE_B => PicType::B,
             _ => return Err(err("an unknown picture type")),
         };
+        let pic_struct =
+            from_x264_pic_struct(pout.i_pic_struct).ok_or_else(|| err("an unknown pic_struct"))?;
         let coded = Coded {
             bytes,
             seq,
             idr: pout.i_type as u32 == sys::X264_TYPE_IDR,
             pic_type,
+            pic_struct,
             qp: (pout.i_qpplus1 - 1).max(0) as f32,
         };
         let r = emit(coded);
-        self.sei.remove(&seq);
+        self.held.remove(&seq);
         r
     }
 
@@ -424,6 +496,16 @@ impl SessionEncoder for X264 {
             return Err(err("x264_encoder_reconfig"));
         }
         self.cap = *cap;
+        // the parameters of pictures not yet coded, and of those to come, carry the new cap:
+        // x264 applies them after the reconfiguration, which they must not undo
+        let held = self
+            .held
+            .values_mut()
+            .filter_map(|h| h.param.as_deref_mut());
+        for q in self.base.as_deref_mut().into_iter().chain(held) {
+            q.rc.i_vbv_max_bitrate = p.rc.i_vbv_max_bitrate;
+            q.rc.i_vbv_buffer_size = p.rc.i_vbv_buffer_size;
+        }
         Ok(())
     }
 

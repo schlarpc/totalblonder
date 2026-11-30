@@ -9,8 +9,12 @@ use std::time::{Duration, Instant};
 
 use tb_encoder_client::proto::params::{FrameRate, RateCap, Scan, SessionParams};
 use tb_encoder_client::{
-    AccessUnit, Encoder, EncoderConfig, EncoderPool, Event, RateTicket, Sei, SubmitError,
+    AccessUnit, Encoder, EncoderConfig, EncoderPool, Event, PicStruct, RateTicket, Sei, SubmitError,
 };
+use tb_h264::au::Assembler;
+use tb_h264::nal::{Nal, split_annex_b};
+use tb_h264::rules::Rule;
+use tb_h264::verify::{AuTiming, Config, Verifier};
 
 pub const WORKER: &str = env!("CARGO_BIN_EXE_tb-encworker");
 
@@ -119,6 +123,20 @@ pub fn run(
     frames: u64,
     pts: impl Fn(u64) -> i64,
     sei: impl Fn(u64) -> Vec<Sei>,
+    before: impl FnMut(u64, &mut Encoder, &mut Run),
+) -> Run {
+    let ordinary = PicStruct::ordinary(e.params().scan);
+    run_shown(e, src, frames, pts, |_| ordinary, sei, before)
+}
+
+/// [`run`] with picture `i` shown as `shown(i)` (film mode).
+pub fn run_shown(
+    e: &mut Encoder,
+    src: &Source,
+    frames: u64,
+    pts: impl Fn(u64) -> i64,
+    shown: impl Fn(u64) -> PicStruct,
+    sei: impl Fn(u64) -> Vec<Sei>,
     mut before: impl FnMut(u64, &mut Encoder, &mut Run),
 ) -> Run {
     let mut r = Run::default();
@@ -129,7 +147,7 @@ pub fn run(
             let res = match e.slot() {
                 Ok(mut slot) => {
                     src.fill(i, slot.planes_mut().unwrap());
-                    slot.submit(pts(i), false, sei(i))
+                    slot.submit_shown(pts(i), shown(i), false, sei(i))
                 }
                 Err(err) => Err(err),
             };
@@ -164,6 +182,68 @@ pub fn collect(e: &mut Encoder, r: &mut Run) {
         r.aus.push(au);
     }
     r.events.extend(e.events());
+}
+
+/// Rules the stream breaks on purpose, by the verifier's strict reading:
+///
+/// - `VUI-CHROMA-LOC`: libx264 writes `chroma_loc_info_present_flag` only for
+///   `chroma_sample_loc_type` 1 to 5. The pictures are sited as MPEG-2 4:2:0 (type 0, which
+///   is also what an absent element means), so signaling a type x264 can write would be
+///   false.
+pub const EXPECTED: [&str; 1] = ["VUI-CHROMA-LOC"];
+
+fn expected(r: Rule) -> bool {
+    EXPECTED.contains(&r.info().id)
+}
+
+/// The server's H.264 cable verifier (`tb_h264::verify`) on every access unit, with its own
+/// DTS and PTS (27 MHz), group by group (a group starts at an IDR picture); returns the
+/// blocking findings that are not expected, and every expected rule seen.
+pub fn verify(aus: &[AccessUnit], field_ticks: i64) -> (Vec<String>, Vec<&'static str>) {
+    let mut asm = Assembler::new();
+    let mut assembled = Vec::new();
+    for au in aus {
+        let (nals, _) = split_annex_b(&au.data);
+        for n in nals {
+            assembled.extend(asm.push(Nal::new(n.to_vec()).unwrap()));
+        }
+    }
+    assembled.extend(asm.finish());
+    assert_eq!(
+        assembled.len(),
+        aus.len(),
+        "access units as the verifier cuts them"
+    );
+    let mut v = Verifier::new(Config {
+        field_ticks: Some(field_ticks),
+        ..Config::default()
+    });
+    let (mut bad, mut seen) = (Vec::new(), Vec::new());
+    let mut judge = |verdict: tb_h264::verify::GroupVerdict| {
+        for f in verdict.blocking() {
+            if expected(f.rule) {
+                if !seen.contains(&f.rule.info().id) {
+                    seen.push(f.rule.info().id);
+                }
+            } else {
+                bad.push(format!("{} AU {}: {}", f.citation(), f.au, f.message));
+            }
+        }
+    };
+    for (k, (a, ours)) in assembled.iter().zip(aus).enumerate() {
+        if k > 0 && ours.idr {
+            judge(v.end_group(Some(ours.dts * 300)));
+        }
+        let _ = v.push(
+            a,
+            AuTiming {
+                dts: ours.dts * 300,
+                pts: ours.pts * 300,
+            },
+        );
+    }
+    judge(v.end_group(None));
+    (bad, seen)
 }
 
 /// A 29.97/59.94 grid as the server makes it: 27 MHz times from an origin, rounded to

@@ -1,7 +1,7 @@
 //! What the worker needs of an encoder: the per-session code behind a small trait, so that a
 //! hardware encoder is another implementation and not a new worker.
 
-use tb_encoder_proto::params::{RateCap, SessionParams, Signaled};
+use tb_encoder_proto::params::{PicStruct, RateCap, SessionParams, Signaled};
 use tb_encoder_proto::wire::{PicType, Sei};
 
 use crate::pool::Picture;
@@ -33,6 +33,8 @@ pub struct Input<'a> {
     pub seq: u64,
     /// Code it as an IDR picture.
     pub idr: bool,
+    /// How it is shown (`pic_struct`); one the session allows.
+    pub pic_struct: PicStruct,
     /// SEI messages to put in its access unit.
     pub sei: &'a [Sei],
 }
@@ -48,6 +50,8 @@ pub struct Coded<'a> {
     pub idr: bool,
     /// Its type.
     pub pic_type: PicType,
+    /// The `pic_struct` written in its picture timing SEI.
+    pub pic_struct: PicStruct,
     /// Its quantizer.
     pub qp: f32,
 }

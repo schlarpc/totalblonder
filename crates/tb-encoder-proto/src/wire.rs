@@ -8,13 +8,14 @@
 //!
 //! Every field is range-checked as it is read, the same way as `tb_decoder_proto::wire`.
 
-use crate::params::{RateCap, SessionParams, code};
+use crate::params::{PicStruct, RateCap, SessionParams, code};
 use tb_decoder_proto::wire::SeccompMode;
 
 /// First four bytes of every message.
 pub const MAGIC: [u8; 4] = *b"TBEN";
-/// Protocol version. Both sides refuse any other.
-pub const VERSION: u16 = 2;
+/// Protocol version. Both sides refuse any other. 3: film mode (a session's `film`, a
+/// picture's [`PicStruct`], echoed in its [`AuDesc`]).
+pub const VERSION: u16 = 3;
 /// Bytes of the header.
 pub const HEADER_LEN: usize = 12;
 /// Largest message, header included.
@@ -115,6 +116,9 @@ pub struct FrameIn {
     pub idr: bool,
     /// The newest rate ticket at its submission (every `SetRate` up to it came before).
     pub ticket: u32,
+    /// How it is displayed (`pic_struct`): one the session allows
+    /// ([`SessionParams::allows`]).
+    pub pic_struct: PicStruct,
     /// SEI messages to attach.
     pub sei: Vec<Sei>,
 }
@@ -197,6 +201,8 @@ pub struct AuDesc {
     /// The newest ticket the encoder had applied when the picture came out: the picture was
     /// coded under this cap or an older one.
     pub ticket_eager: u32,
+    /// The `pic_struct` the encoder wrote for it (that of its `FrameIn`).
+    pub pic_struct: PicStruct,
 }
 
 /// Counters of a worker.
@@ -474,6 +480,7 @@ fn write_params(w: &mut Writer<'_>, p: &SessionParams) {
     w.u8(p.crf);
     w.bool(p.hrd);
     w.u16(u16::try_from(p.max_latency_ms).unwrap_or(u16::MAX));
+    w.bool(p.film);
 }
 
 fn read_params(r: &mut Reader<'_>) -> Result<SessionParams, WireError> {
@@ -498,6 +505,7 @@ fn read_params(r: &mut Reader<'_>) -> Result<SessionParams, WireError> {
     let crf = r.u8()?;
     let hrd = r.bool("hrd")?;
     let max_latency_ms = u64::from(r.u16()?);
+    let film = r.bool("film")?;
     let p = SessionParams {
         backend,
         width,
@@ -515,6 +523,7 @@ fn read_params(r: &mut Reader<'_>) -> Result<SessionParams, WireError> {
         crf,
         hrd,
         max_latency_ms,
+        film,
     };
     // a session that does not check is refused at the wire: neither side opens one
     if p.check().is_err() {
@@ -532,6 +541,10 @@ pub fn check_sei(s: &Sei) -> Result<(), WireError> {
         return Err(bad("sei length", s.payload.len() as u64));
     }
     Ok(())
+}
+
+fn pic_struct(c: u8) -> Result<PicStruct, WireError> {
+    PicStruct::from_code(c).ok_or(bad("pic_struct", c))
 }
 
 fn pic_type_to(t: PicType) -> u8 {
@@ -594,6 +607,7 @@ impl ToWorker {
                 w.u16(f.slot);
                 w.bool(f.idr);
                 w.u32(f.ticket);
+                w.u8(f.pic_struct.code());
                 w.u8(f.sei.len() as u8);
                 for s in &f.sei {
                     check_sei(s)?;
@@ -650,6 +664,7 @@ impl ToWorker {
                 let slot = r.u16()?;
                 let idr = r.bool("idr")?;
                 let ticket = r.u32()?;
+                let pic_struct = pic_struct(r.u8()?)?;
                 let n = usize::from(r.u8()?);
                 if n > MAX_SEI {
                     return Err(bad("sei count", n as u64));
@@ -670,6 +685,7 @@ impl ToWorker {
                     slot,
                     idr,
                     ticket,
+                    pic_struct,
                     sei,
                 })
             }
@@ -728,6 +744,7 @@ impl FromWorker {
                 w.u16(a.qp_x100);
                 w.u32(a.ticket);
                 w.u32(a.ticket_eager);
+                w.u8(a.pic_struct.code());
             }
             Self::Pong { seq, stats } => {
                 w.u64(*seq);
@@ -769,6 +786,7 @@ impl FromWorker {
                     qp_x100: r.u16()?,
                     ticket: r.u32()?,
                     ticket_eager: r.u32()?,
+                    pic_struct: pic_struct(r.u8()?)?,
                 };
                 if a.qp_x100 > 5100 {
                     return Err(bad("qp", a.qp_x100));
@@ -844,6 +862,7 @@ mod tests {
         round_to(ToWorker::OutputRing { bytes: 1 << 22 });
         let mut p = params();
         p.color = Some(crate::params::Color::BT709);
+        p.film = true;
         round_to(ToWorker::Open {
             params: p,
             vbv_init_permille: 1000,
@@ -854,6 +873,7 @@ mod tests {
             slot: 2,
             idr: true,
             ticket: 3,
+            pic_struct: PicStruct::BottomTopBottom,
             sei: vec![
                 Sei {
                     payload_type: 4,
@@ -891,6 +911,7 @@ mod tests {
             qp_x100: 2600,
             ticket: 1,
             ticket_eager: 2,
+            pic_struct: PicStruct::Triple,
         }));
         round_from(FromWorker::Pong {
             seq: 3,
@@ -947,6 +968,7 @@ mod tests {
             qp_x100: 5101,
             ticket: 0,
             ticket_eager: 0,
+            pic_struct: PicStruct::Frame,
         };
         let mut b = Vec::new();
         FromWorker::Au(au).encode(&mut b).unwrap();
@@ -960,9 +982,21 @@ mod tests {
         let idr_at = HEADER_LEN + 8 + 8 + 4;
         b[idr_at] = 2;
         assert!(FromWorker::decode(&b).is_err());
-        let mut b = ok;
+        let mut b = ok.clone();
         b[idr_at + 1] = 4;
         assert!(FromWorker::decode(&b).is_err());
+        // pic_struct: a field (1, 2) or a reserved value (9 to 15) is no frame's
+        let ps_at = ok.len() - 1;
+        for v in [1u8, 2, 9, 15, 255] {
+            let mut b = ok.clone();
+            b[ps_at] = v;
+            assert!(FromWorker::decode(&b).is_err(), "pic_struct {v}");
+        }
+        for p in PicStruct::ALL {
+            let mut b = ok.clone();
+            b[ps_at] = p.code();
+            assert!(FromWorker::decode(&b).is_ok(), "{p:?}");
+        }
     }
 
     #[test]
@@ -974,6 +1008,7 @@ mod tests {
                 slot: 0,
                 idr: false,
                 ticket: 0,
+                pic_struct: PicStruct::TopBottom,
                 sei,
             })
         };
@@ -988,7 +1023,7 @@ mod tests {
         frame(vec![s(4, 1); MAX_SEI]).encode(&mut b).unwrap();
         assert!(ToWorker::decode(&b).is_ok());
         // a count above the limit written by hand
-        let at = HEADER_LEN + 8 + 2 + 1 + 4;
+        let at = HEADER_LEN + 8 + 2 + 1 + 4 + 1;
         b[at] = (MAX_SEI + 1) as u8;
         assert!(ToWorker::decode(&b).is_err());
     }

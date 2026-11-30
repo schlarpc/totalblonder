@@ -140,6 +140,127 @@ impl Scan {
     }
 }
 
+/// How a coded frame is displayed: its `pic_struct` in the picture timing SEI (H.264 Table
+/// D-1, p.356). An ordinary picture is shown for one frame period; in film mode
+/// ([`SessionParams::film`]) a picture may be shown longer, and the decoder repeats it (the
+/// 3:2 pull-down of 24 Hz film on a 29.97 Hz channel is done by the receiver, SPEC §7.6).
+/// Every picture is a frame (`field_pic_flag` 0): x264 codes no field pictures, and SCTE
+/// 128-1 §7.2.1.3 allows no unpaired fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PicStruct {
+    /// A progressive frame, one frame period (`pic_struct` 0).
+    Frame,
+    /// Top field, then bottom field (3).
+    TopBottom,
+    /// Bottom field, then top field (4).
+    BottomTop,
+    /// Top, bottom, top again: three fields (5).
+    TopBottomTop,
+    /// Bottom, top, bottom again: three fields (6).
+    BottomTopBottom,
+    /// A progressive frame shown for two frame periods (7, frame doubling).
+    Double,
+    /// A progressive frame shown for three frame periods (8, frame tripling).
+    Triple,
+}
+
+impl PicStruct {
+    /// Every value, in `pic_struct` order.
+    pub const ALL: [Self; 7] = [
+        Self::Frame,
+        Self::TopBottom,
+        Self::BottomTop,
+        Self::TopBottomTop,
+        Self::BottomTopBottom,
+        Self::Double,
+        Self::Triple,
+    ];
+
+    /// `pic_struct` (H.264 Table D-1).
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Frame => 0,
+            Self::TopBottom => 3,
+            Self::BottomTop => 4,
+            Self::TopBottomTop => 5,
+            Self::BottomTopBottom => 6,
+            Self::Double => 7,
+            Self::Triple => 8,
+        }
+    }
+
+    /// The value of a `pic_struct` that a frame can have (not 1 and 2, which are fields).
+    pub fn from_code(c: u8) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.code() == c)
+    }
+
+    /// The ordinary picture of a scan: one frame period, in the scan's field order.
+    pub fn ordinary(scan: Scan) -> Self {
+        match scan {
+            Scan::Progressive => Self::Frame,
+            Scan::InterlacedTff => Self::TopBottom,
+            Scan::InterlacedBff => Self::BottomTop,
+        }
+    }
+
+    /// A picture of `units` display units (fields when `interlaced`, else frame periods)
+    /// whose first field is the top field (`top_first`, interlaced only). `None` for a
+    /// duration no frame can signal: two or three fields; one, two or three frame periods.
+    pub fn of_units(interlaced: bool, units: u8, top_first: bool) -> Option<Self> {
+        Some(match (interlaced, units, top_first) {
+            (true, 2, true) => Self::TopBottom,
+            (true, 2, false) => Self::BottomTop,
+            (true, 3, true) => Self::TopBottomTop,
+            (true, 3, false) => Self::BottomTopBottom,
+            (false, 1, _) => Self::Frame,
+            (false, 2, _) => Self::Double,
+            (false, 3, _) => Self::Triple,
+            _ => return None,
+        })
+    }
+
+    /// Whether it shows fields of an interlaced frame (3 to 6).
+    pub fn interlaced(self) -> bool {
+        matches!(
+            self,
+            Self::TopBottom | Self::BottomTop | Self::TopBottomTop | Self::BottomTopBottom
+        )
+    }
+
+    /// Display units: fields for an interlaced picture (2 or 3), frame periods for a
+    /// progressive one (1, 2 or 3).
+    pub fn units(self) -> u8 {
+        match self {
+            Self::Frame => 1,
+            Self::TopBottom | Self::BottomTop | Self::Double => 2,
+            Self::TopBottomTop | Self::BottomTopBottom | Self::Triple => 3,
+        }
+    }
+
+    /// Its display time in half frame periods: `DeltaTfiDivisor` of H.264 Table E-6 (p.444),
+    /// the clock ticks it is shown for when `time_scale` counts two ticks per frame period
+    /// (SCTE 128-1 Table 11).
+    pub fn half_periods(self) -> u8 {
+        match self {
+            Self::Frame | Self::TopBottom | Self::BottomTop => 2,
+            Self::TopBottomTop | Self::BottomTopBottom => 3,
+            Self::Double => 4,
+            Self::Triple => 6,
+        }
+    }
+
+    /// Interlaced: whether the first field shown is the bottom field.
+    pub fn bottom_first(self) -> bool {
+        matches!(self, Self::BottomTop | Self::BottomTopBottom)
+    }
+
+    /// Interlaced: whether the last field shown is the bottom field (`lastFieldBottom` after
+    /// it, H.264 §D.2.3).
+    pub fn ends_bottom(self) -> bool {
+        matches!(self, Self::TopBottom | Self::BottomTopBottom)
+    }
+}
+
 /// The display aspect ratio of a format that has two (720 and 704 × 480).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DisplayAspect {
@@ -501,8 +622,15 @@ pub struct SessionParams {
     /// The most the encoder may hold pictures back, in milliseconds of frames
     /// ([`MIN_LATENCY_MS`] to [`MAX_LATENCY_MS`]): the caller's budget for the encoder's
     /// delay. The worker cuts its lookahead to fit, and the parent kills a worker whose
-    /// access units come later than this.
+    /// access units come later than this. In film mode the pictures counted are the longest
+    /// a picture can be ([`SessionParams::longest`]).
     pub max_latency_ms: u64,
+    /// Film mode (SPEC §7.6): a picture may be shown for longer than a frame period, as its
+    /// [`PicStruct`] says: three fields of an interlaced session (5 and 6, the 3:2 pull-down),
+    /// two or three frame periods of a progressive one (7 and 8, which need
+    /// `fixed_frame_rate_flag` 1, H.264 Table D-1). Off: every picture is
+    /// [`PicStruct::ordinary`].
+    pub film: bool,
 }
 
 /// Why a session's parameters are refused. Each names the rule.
@@ -553,6 +681,19 @@ pub enum ParamError {
     /// CRF outside 1 to 51.
     #[error("crf {0}: 1 to 51")]
     Crf(u8),
+    /// Film mode with the HRD signaled. x264's picture timing counts the removal of each
+    /// coded picture from the CPB by the durations of the pictures before it in coding order
+    /// (`calculate_durations`, `encoder/slicetype.c`), while the decoding time of the
+    /// transport is the presentation time of the picture R places before in display order
+    /// ([`crate::session`]). With pictures of unequal durations the two differ by up to R
+    /// fields, so the stream's `cpb_removal_delay` and `dpb_output_delay` would contradict
+    /// its PES time stamps (H.264 §C.1.2, §E.2.1). Without the HRD the transport alone
+    /// carries the timing (SCTE 128-1 §7.2.1.4).
+    #[error(
+        "film mode with the HRD signaled: x264's picture timing would contradict the PES time \
+         stamps for pictures of unequal duration (H.264 §C.1.2)"
+    )]
+    FilmHrd,
     /// A cap outside what the level or the buffer model allows.
     #[error("cap {max_bps} bit/s, {vbv_bits} bits: {why}")]
     Cap {
@@ -587,6 +728,29 @@ impl SessionParams {
             crf: 20,
             hrd: false,
             max_latency_ms: MAX_LATENCY_MS,
+            film: false,
+        }
+    }
+
+    /// Whether a picture may have this display structure in this session: one of the
+    /// session's scan (fields of an interlaced one, frames of a progressive one), and the
+    /// ordinary one unless in film mode. (Its field order against the picture before is the
+    /// program's to check, `session::Program::submit`.)
+    pub fn allows(&self, ps: PicStruct) -> bool {
+        if !self.film {
+            return ps == PicStruct::ordinary(self.scan);
+        }
+        ps.interlaced() == self.scan.interlaced()
+    }
+
+    /// The longest picture the session can have, in half frame periods: 2 (one frame
+    /// period), 3 in film mode when interlaced (three fields), 6 in film mode when
+    /// progressive (frame tripling).
+    pub fn longest(&self) -> u64 {
+        match (self.film, self.scan.interlaced()) {
+            (false, _) => 2,
+            (true, true) => 3,
+            (true, false) => 6,
         }
     }
 
@@ -630,6 +794,9 @@ impl SessionParams {
         }
         if self.idr_phase >= self.idr_interval {
             return Err(ParamError::IdrPhase(self.idr_phase));
+        }
+        if self.film && self.hrd {
+            return Err(ParamError::FilmHrd);
         }
         if !(1..=51).contains(&self.crf) {
             return Err(ParamError::Crf(self.crf));
@@ -692,11 +859,14 @@ impl SessionParams {
         Ok(())
     }
 
-    /// The most frames the encoder may hold back: [`SessionParams::max_latency_ms`] of
-    /// frames (at most [`MAX_LATENCY_MS`]), rounded up.
+    /// The most pictures the encoder may hold back: [`SessionParams::max_latency_ms`] (at
+    /// most [`MAX_LATENCY_MS`]) of the longest pictures the session can have
+    /// ([`SessionParams::longest`]: frames, unless in film mode), rounded up.
     pub fn max_latency_frames(&self) -> u16 {
         let ms = self.max_latency_ms.min(MAX_LATENCY_MS);
-        u16::try_from(self.rate.frames_in_ms(ms)).unwrap_or(u16::MAX)
+        let (n, d) = self.rate.rational();
+        let pictures = (2 * ms * u64::from(n)).div_ceil(1000 * u64::from(d) * self.longest());
+        u16::try_from(pictures).unwrap_or(u16::MAX)
     }
 
     /// Bytes of one input picture: planar 8-bit 4:2:0, rows unpadded (Y, then U, then V).
@@ -969,6 +1139,65 @@ mod tests {
         assert!(s.check().is_err());
         s.max_latency_ms = MAX_LATENCY_MS + 1;
         assert!(s.check().is_err());
+        let mut s = base.clone();
+        s.film = true;
+        s.check().unwrap();
+        s.hrd = true;
+        assert_eq!(s.check(), Err(ParamError::FilmHrd));
+    }
+
+    /// The display structures: H.264 Table D-1 values, durations (Table E-6), field order,
+    /// and which a session allows.
+    #[test]
+    fn display_structures() {
+        let codes: Vec<u8> = PicStruct::ALL.iter().map(|p| p.code()).collect();
+        assert_eq!(codes, [0, 3, 4, 5, 6, 7, 8]);
+        for c in 0..=15u8 {
+            assert_eq!(
+                PicStruct::from_code(c).map(|p| p.code()),
+                codes.contains(&c).then_some(c)
+            );
+        }
+        let halves: Vec<u8> = PicStruct::ALL.iter().map(|p| p.half_periods()).collect();
+        assert_eq!(halves, [2, 2, 2, 3, 3, 4, 6]);
+        for p in PicStruct::ALL {
+            let unit = if p.interlaced() { 1 } else { 2 };
+            assert_eq!(p.half_periods(), p.units() * unit);
+            assert_eq!(
+                PicStruct::of_units(p.interlaced(), p.units(), !p.bottom_first()),
+                Some(p)
+            );
+        }
+        assert_eq!(PicStruct::of_units(true, 1, true), None);
+        assert_eq!(PicStruct::of_units(false, 4, false), None);
+        // the last field: TB ends bottom, TBT top, BT top, BTB bottom
+        let ends: Vec<bool> = [
+            PicStruct::TopBottom,
+            PicStruct::TopBottomTop,
+            PicStruct::BottomTop,
+            PicStruct::BottomTopBottom,
+        ]
+        .iter()
+        .map(|p| p.ends_bottom())
+        .collect();
+        assert_eq!(ends, [true, false, false, true]);
+        let mut s = p(704, 480, FrameRate::Fps29_97, Scan::InterlacedTff);
+        assert!(s.allows(PicStruct::TopBottom));
+        assert!(!s.allows(PicStruct::BottomTop) && !s.allows(PicStruct::TopBottomTop));
+        s.film = true;
+        assert!(
+            PicStruct::ALL
+                .iter()
+                .all(|p| s.allows(*p) == p.interlaced())
+        );
+        let mut s = p(1280, 720, FrameRate::Fps59_94, Scan::Progressive);
+        assert!(s.allows(PicStruct::Frame) && !s.allows(PicStruct::Double));
+        s.film = true;
+        assert!(
+            PicStruct::ALL
+                .iter()
+                .all(|p| s.allows(*p) != p.interlaced())
+        );
     }
 
     #[test]

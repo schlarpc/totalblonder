@@ -282,6 +282,7 @@ impl Worker {
             qp_x100: (c.qp * 100.0).clamp(0.0, 5100.0) as u16,
             ticket,
             ticket_eager: self.ticket,
+            pic_struct: c.pic_struct,
         };
         if let Fault::LieAfter(n) = self.cfg.fault
             && self.frames_seen >= n
@@ -315,6 +316,7 @@ impl Worker {
             picture,
             seq: f.seq,
             idr: f.idr,
+            pic_struct: f.pic_struct,
             sei: &f.sei,
         };
         let mut out: Vec<(Vec<u8>, Coded<'static>)> = Vec::new();
@@ -345,6 +347,7 @@ impl Worker {
                     seq: c.seq,
                     idr: c.idr,
                     pic_type: c.pic_type,
+                    pic_struct: c.pic_struct,
                     qp: c.qp,
                 },
             ));
