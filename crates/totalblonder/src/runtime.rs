@@ -188,6 +188,43 @@ fn worker_path() -> anyhow::Result<PathBuf> {
     }
 }
 
+/// The H.264 encoder worker binary: `TB_ENCWORKER`, else `tb-encworker` beside this program
+/// or one directory up (Cargo's `target/<profile>/` for a test binary in its `deps/`).
+fn encworker_path() -> anyhow::Result<PathBuf> {
+    if let Some(p) = std::env::var_os("TB_ENCWORKER") {
+        return Ok(PathBuf::from(p));
+    }
+    let me = std::env::current_exe()?;
+    let near = [
+        Some(me.with_file_name("tb-encworker")),
+        me.parent()
+            .and_then(|d| d.parent())
+            .map(|d| d.join("tb-encworker")),
+    ];
+    match near.into_iter().flatten().find(|p| p.is_file()) {
+        Some(p) => Ok(p),
+        None => bail!("no H.264 encoder worker: set TB_ENCWORKER to the tb-encworker binary"),
+    }
+}
+
+/// The pool the H.264 programs' encoder workers start from, if there are such programs:
+/// every worker in the strict sandbox (SERVER.md §5). A system without it refuses to start.
+fn h264_setup(plant: &Plant) -> anyhow::Result<Option<video::H264Setup>> {
+    let any = plant
+        .carriers
+        .iter()
+        .flat_map(|c| &c.programs)
+        .any(|p| p.codec != crate::config::CodecPlan::Mpeg2);
+    if !any {
+        return Ok(None);
+    }
+    let path = encworker_path()?;
+    let pool = tb_encoder_client::EncoderPool::new(tb_encoder_client::EncoderConfig::new(&path))
+        .map_err(|e| anyhow::anyhow!("H.264 encoder workers ({}): {e}", path.display()))?;
+    tracing::info!(worker = %path.display(), "H.264 programs: x264 in sandboxed workers");
+    Ok(Some(video::H264Setup { pool }))
+}
+
 /// Starts every live input that a program uses: its socket thread and its decoder thread,
 /// and the queues to the program (SPEC §9; `live.rs`).
 fn start_live(
@@ -617,6 +654,7 @@ fn service_infos(plant: &Plant) -> Vec<crate::telemetry::ServiceInfo> {
                 program: p.index + 1,
                 channel: p.psip.channel.number.to_string(),
                 ladder: p.ladder.iter().map(|f| f.name().to_owned()).collect(),
+                codec: p.codec.codec().name(),
                 inputs: [p.live.clone(), p.standby.clone()],
             })
         })
@@ -632,6 +670,7 @@ fn hub<D: crate::surface::SurfaceDevice>(
     statmux: Option<video::StatmuxSetup>,
     overload: Option<video::OverloadSetup>,
     card: Option<video::CardSetup>,
+    h264: Option<video::H264Setup>,
     clock: &dyn Clock,
     ready: std::sync::mpsc::Sender<Result<(), String>>,
 ) {
@@ -639,7 +678,7 @@ fn hub<D: crate::surface::SurfaceDevice>(
     let _ctx = tracing::info_span!("video").entered();
     let blocks = xf_blocks.unwrap_or_else(|| dev.xf_blocks());
     let eng = Engine::with_xf_blocks(dev, video::encoder_options(), 5.0, blocks);
-    if let Err(e) = video::run(eng, sessions, timing, statmux, overload, card, clock) {
+    if let Err(e) = video::run(eng, sessions, timing, statmux, overload, card, h264, clock) {
         tracing::error!("video hub stopped: {e}");
     }
 }
@@ -664,8 +703,11 @@ fn transform_blocks(plant: &Plant) -> Option<u32> {
         .iter()
         .flat_map(|c| c.programs.iter())
         .collect();
-    let cfgs = video::session_configs(&plans);
-    let arenas = video::arena_sizes(&cfgs, 0, 0).ok()?;
+    let cfgs = video::mpeg2_configs(&plans);
+    if cfgs.is_empty() {
+        return None;
+    }
+    let arenas = video::arena_sizes(&cfgs, 0, 0, (0, 0)).ok()?;
     let kind = plant.video;
     let timed = std::thread::Builder::new()
         .name("video-calibrate".into())
@@ -712,23 +754,32 @@ fn start_video(
     (crew, stop): (&Crew, &Arc<AtomicBool>),
 ) -> anyhow::Result<std::thread::JoinHandle<()>> {
     let plans: Vec<_> = sessions.iter().map(|s| &s.plan).collect();
-    let mut cfgs = video::session_configs(&plans);
+    let all = video::session_configs(&plans);
+    let mpeg2 = |s: &HubSession| s.plan.codec == crate::config::CodecPlan::Mpeg2;
+    let mut cfgs: Vec<_> = all
+        .iter()
+        .zip(&sessions)
+        .filter(|(_, s)| mpeg2(s))
+        .map(|(c, _)| *c)
+        .collect();
     // Room for the formats programs may step to (SPEC §12.1): one more session for each lower
     // rung, in batches of the size the hub makes; during a switch the old and the new session
     // of a program are open together.
-    for (i, s) in sessions.iter().enumerate() {
+    for (i, s) in sessions.iter().enumerate().filter(|(_, s)| mpeg2(s)) {
         for p in s.ladder.iter().skip(1) {
             let n = sessions
                 .iter()
-                .filter(|o| o.ladder.iter().any(|q| q.format == p.format))
+                .filter(|o| mpeg2(o) && o.ladder.iter().any(|q| q.format == p.format))
                 .count() as u32;
-            cfgs.push(video::session_config(p, cfgs[i].gop_phase, n));
+            cfgs.push(video::session_config(p, all[i].gop_phase, n));
         }
     }
     let (conv_bytes, stage_bytes) = card
         .as_ref()
         .map_or((0, 0), |c| (c.conv_bytes, c.stage_bytes));
-    let arenas = video::arena_sizes(&cfgs, conv_bytes, stage_bytes)
+    let pictures = video::h264_picture_bytes(&plans, card.is_some());
+    let h264 = h264_setup(plant)?;
+    let arenas = video::arena_sizes(&cfgs, conv_bytes, stage_bytes, pictures)
         .map_err(|e| anyhow::anyhow!("sessions: {e}"))?;
     tracing::info!(
         device = arenas.device,
@@ -758,6 +809,7 @@ fn start_video(
                 statmux,
                 overload,
                 card,
+                h264,
                 clock.as_ref(),
                 tx,
             ),
@@ -774,6 +826,7 @@ fn start_video(
                 statmux,
                 overload,
                 card,
+                h264,
                 clock.as_ref(),
                 tx,
             ),
@@ -790,6 +843,7 @@ fn start_video(
                 statmux,
                 overload,
                 card,
+                h264,
                 clock.as_ref(),
                 tx,
             ),
@@ -976,7 +1030,9 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
             let sessions = hub_sessions(&plant, &built, &mut live, p0, delay);
             for s in &sessions {
                 let l = vec![("service", s.plan.service.clone())];
-                s.encoder.register(&mut reg, &l);
+                let mut with_codec = l.clone();
+                with_codec.push(("codec", s.plan.codec.codec().name().to_owned()));
+                s.encoder.register(&mut reg, &with_codec);
                 reg.add(
                     "encoder_access_units_total",
                     l.clone(),

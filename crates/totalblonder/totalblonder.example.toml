@@ -121,6 +121,8 @@ destination = "udp://239.10.0.1:5000"   # udp://, rtp://, or file:/path.ts
   [[carrier.program]]
   number = 1                  # 1..=6; PMT PID 0x30 + 0x10·(n−1), video +1, audio +4..+6
   service = "wall"
+  # format: 1080i29.97, 1080p29.97, 720p59.94 or 480i29.97. codec: "mpeg2" (the default, on the
+  # card) or "h264" (see the program "news" below). min_kbps and weight are the statmux's.
   video = { format = "720p59.94", max_kbps = 12000, min_kbps = 3000, weight = 1.0, priority = 0 }
   audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]   # layout: mono, stereo, 5.1 or auto (follows the source; kbps is 5.1's rate, e.g. 384, stereo at most 192, mono 96; with the statmux on, what it does not use goes to video)
   # codec = "ac3" (default; kbps an AC-3 rate up to 448) or "eac3" (kbps 32..=640; TVs need only decode AC-3, so keep an
@@ -152,6 +154,19 @@ destination = "file:/tmp/carrier2.ts"
   video = { format = "1080i29.97", max_kbps = 15000 }
   audio = [ { language = "eng", layout = "5.1", kbps = 384 } ]
 
+  [[carrier.program]]
+  number = 2
+  service = "news"
+  # H.264, High profile (level 4.0 at 1080 and 720p, 3.0 at 480i; SCTE 128-1), from libx264 in a
+  # sandboxed worker (tb-encworker: TB_ENCWORKER, or beside the server). Check first that the
+  # plant's TVs decode H.264 over QAM. max_kbps at most 23239 (1080, 720p) or 11494 (480i): what
+  # the decoder model's multiplex buffer drains. preset: ultrafast, superfast, veryfast (the
+  # default), faster, fast, medium, x264's speed against quality; threads (default 2): x264's
+  # frame threads, each about a frame of delay more, within what delay_ms leaves. film = "auto"
+  # is for MPEG-2 only. The ladder steps down in H.264.
+  video = { format = "720p59.94", codec = "h264", max_kbps = 8000, preset = "veryfast", threads = 2 }
+  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+
 [[service]]
 id = "wall"
 name = "WALL"                 # short_name, at most 7 characters
@@ -170,6 +185,12 @@ id = "slate"
 name = "SLATE"
 channel = "21.1"
 source_id = 3
+
+[[service]]
+id = "news"
+name = "NEWS"
+channel = "21.2"
+source_id = 4
 
 [[input]]
 id = "loop"

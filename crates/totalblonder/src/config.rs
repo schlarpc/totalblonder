@@ -371,6 +371,12 @@ struct ProgramFile {
 #[serde(deny_unknown_fields)]
 struct VideoProgFile {
     format: String,
+    /// `mpeg2` (the default; also `mpeg2video`) or `h264`.
+    codec: Option<String>,
+    /// H.264: x264's speed preset (default `veryfast`).
+    preset: Option<String>,
+    /// H.264: the encoder's frame threads (default 2).
+    threads: Option<u8>,
     max_kbps: u64,
     /// Statmux floor (default a quarter of the ceiling, at least 1 Mbit/s).
     min_kbps: Option<u64>,
@@ -548,6 +554,28 @@ impl Format {
     /// Interlaced.
     pub fn interlaced(self) -> bool {
         matches!(self, Format::F1080i | Format::F480i)
+    }
+
+    /// The row of SCTE 128-1 Tables 9A-9C of this format in H.264 (its level and frame
+    /// buffers), if it has one. Interlaced formats are top field first.
+    pub fn h264(self) -> Option<tb_encoder_client::proto::params::Format> {
+        let (w, h) = self.size();
+        let (n, d) = self.fps();
+        tb_encoder_client::proto::params::Format::lookup(
+            w,
+            h,
+            tb_encoder_client::proto::params::FrameRate::from_rational(n, d)?,
+            self.scan(),
+        )
+    }
+
+    /// The scan as the H.264 encoder takes it.
+    pub fn scan(self) -> tb_encoder_client::proto::params::Scan {
+        if self.interlaced() {
+            tb_encoder_client::proto::params::Scan::InterlacedTff
+        } else {
+            tb_encoder_client::proto::params::Scan::Progressive
+        }
     }
     /// Pictures per GOP: 0.5 s (SPEC §8.2).
     pub fn gop(self) -> u32 {
@@ -784,13 +812,16 @@ pub struct ProgramPlan {
     pub psip: Program,
     /// Output format.
     pub format: Format,
+    /// The video codec and its encoder's settings.
+    pub codec: CodecPlan,
     /// The encoder's ceiling, bit/s.
     pub max_bps: u64,
     /// The statmux floor, bit/s.
     pub min_bps: u64,
     /// The statmux weight.
     pub weight: f64,
-    /// The encoder's buffer, bits (`max_bps` × 0.5 s, within the level's limit).
+    /// The encoder's buffer, bits (`max_bps` × 0.5 s, within the level's limit; MPEG-2's in
+    /// whole units of 16,384 bits).
     pub vbv_bits: u64,
     /// Deadline-miss priority.
     pub priority: i32,
@@ -854,9 +885,9 @@ impl ProgramPlan {
     /// The same program in format `f` (a rung of its ladder): its ceiling within the format's
     /// limit, its floor within its ceiling, its buffer derived as at configuration.
     pub fn at(&self, f: Format) -> ProgramPlan {
-        let max_bps = self.max_bps.min(f.max_bps());
+        let max_bps = self.max_bps.min(self.codec.max_bps(f));
         let min_bps = self.min_bps.min(max_bps);
-        let vbv_bits = ((max_bps / 2).min(f.max_vbv()) / 16_384) * 16_384;
+        let vbv_bits = self.codec.vbv_bits(f, max_bps);
         ProgramPlan {
             format: f,
             max_bps,
@@ -876,7 +907,136 @@ impl ProgramPlan {
         let (n, d) = self.format.fps();
         ts_rate_for(es_bps, u64::from(n), u64::from(d), pcr_ms)
     }
+
+    /// The encoder's buffer delay D, 27 MHz ticks: `vbv / max` (SPEC §8.2, 0.5 s).
+    pub fn buffer_delay(&self) -> u64 {
+        self.vbv_bits * crate::time::HZ / self.max_bps
+    }
+
+    /// The mux's parameters of this program's video stream delivered at `rate_bps`
+    /// (transport): the decoder model of its codec and format (H.222.0 §2.4.2.3 for MPEG-2,
+    /// §2.14.3.1 for H.264, `tb_mux::VideoTstd`) and its buffer delay.
+    pub fn mux_video(&self, rate_bps: u64) -> tb_mux::VideoConfig {
+        let pid = self.psip.video.pid.pid();
+        match self.codec.tstd(self.format) {
+            Some(t) => tb_mux::VideoConfig::new(pid, &t, rate_bps, self.buffer_delay()),
+            // MPEG-2 as before tb_mux::VideoTstd: the level's Rx, MBn not modeled
+            None => tb_mux::VideoConfig {
+                pid,
+                rx_bps: self.format.rx_bps(),
+                rate_bps,
+                buffer_delay: self.buffer_delay(),
+                es_priority_on_key: false,
+                codec: tb_mux::VideoCodec::Mpeg2,
+                mb: None,
+            },
+        }
+    }
+
+    /// The mux's parameters of this program's stream from a format switch on
+    /// ([`ProgramPlan::mux_video`]), delivered at `rate_bps`.
+    pub fn mux_reconfig(&self, rate_bps: u64) -> tb_mux::VideoReconfig {
+        let v = self.mux_video(rate_bps);
+        tb_mux::VideoReconfig {
+            rx_bps: v.rx_bps,
+            buffer_delay: v.buffer_delay,
+            rate_bps,
+            codec: v.codec,
+            mb: v.mb,
+        }
+    }
 }
+
+/// x264's speed presets the configuration accepts (`video.preset`).
+pub use tb_encoder_client::proto::params::Preset as X264Preset;
+
+/// A program's video codec and its encoder's settings (`video.codec`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodecPlan {
+    /// MPEG-2 on the hub's own encoder (`codec = "mpeg2"`, the default).
+    Mpeg2,
+    /// H.264 from libx264 in a sandboxed worker (`codec = "h264"`).
+    H264 {
+        /// x264's speed preset (`video.preset`).
+        preset: X264Preset,
+        /// Its frame threads (`video.threads`).
+        threads: u8,
+        /// The most the encoder may hold pictures back, ms: what Δ leaves of the time from
+        /// a picture's submission to the start of its delivery ([`h264_latency_ms`]).
+        latency_ms: u64,
+    },
+}
+
+/// The B pictures between references in x264's presets above `ultrafast`.
+const X264_BFRAMES: u64 = 3;
+
+/// What Δ leaves an H.264 encoder of a program at `fps` for its own delay, ms of whole frames
+/// (SPEC §5.2): a picture is submitted Δ before it is presented, and its access unit must be
+/// in the mux by DTS − D. Its decoding time is up to two frame periods before its
+/// presentation (x264's reordering), so the encoder has Δ − D − 2 periods, less the mux
+/// margin (0.1 s), a period for the worker's work on the last picture and one for the hub,
+/// which sends a converted picture after its tick and takes access units once a tick.
+/// (Measured on bagel, 480i: x264 holding 13 frames, 433 ms, gave access units up to 555 ms
+/// after their pictures, so the bound must leave more than the frames x264 holds.)
+pub fn h264_latency_ms(delay_ms: u64, (fps_n, fps_d): (u32, u32)) -> u64 {
+    let (n, d) = (u64::from(fps_n), u64::from(fps_d));
+    let period_ms = 1000 * d / n;
+    let ms = delay_ms.saturating_sub(500 + 100 + 4 * period_ms);
+    let frames = ms * n / (1000 * d);
+    frames * 1000 * d / n
+}
+
+impl CodecPlan {
+    /// The codec.
+    pub fn codec(self) -> crate::encode::Codec {
+        match self {
+            CodecPlan::Mpeg2 => crate::encode::Codec::Mpeg2,
+            CodecPlan::H264 { .. } => crate::encode::Codec::H264,
+        }
+    }
+
+    /// The highest ceiling of a program in format `f`. MPEG-2: [`Format::max_bps`]. H.264:
+    /// the level's Max Video Bit Rate (SCTE 128-1 Table 10), and what the T-STD's MBn drains
+    /// (Rbx × 184/188, H.222.0 §2.14.3.1) less 250 kbit/s for the PES headers and PCRs; the
+    /// exact transport rate is checked against it when the configuration is read.
+    pub fn max_bps(self, f: Format) -> u64 {
+        match (self, f.h264(), self.tstd(f)) {
+            (CodecPlan::H264 { .. }, Some(row), Some(t)) => row
+                .level
+                .max_bps()
+                .min((t.mb.rbx_bps * 184 / 188).saturating_sub(250_000)),
+            _ => f.max_bps(),
+        }
+    }
+
+    /// The buffer of a program in format `f` at ceiling `max_bps`: `max_bps` × D (0.5 s),
+    /// MPEG-2's within the level's vbv_buffer_size and in its units of 16,384 bits (H.262
+    /// §6.3.3).
+    pub fn vbv_bits(self, f: Format, max_bps: u64) -> u64 {
+        match self {
+            CodecPlan::Mpeg2 => ((max_bps / 2).min(f.max_vbv()) / 16_384) * 16_384,
+            CodecPlan::H264 { .. } => max_bps / 2,
+        }
+    }
+
+    /// The T-STD of the stream in format `f`, for H.264 (High profile at the format's level,
+    /// no HRD signaled: the leak method); `None` for MPEG-2.
+    pub fn tstd(self, f: Format) -> Option<tb_mux::VideoTstd> {
+        match self {
+            CodecPlan::Mpeg2 => None,
+            CodecPlan::H264 { .. } => {
+                tb_mux::VideoTstd::h264(H264_PROFILE_IDC, f.h264()?.level.idc(), None)
+            }
+        }
+    }
+}
+
+/// `profile_idc` of the H.264 the server makes: High (SCTE 128-1 Table 6; x264 checks it).
+pub const H264_PROFILE_IDC: u8 = 100;
+
+/// The `constraint_set` flags of x264's High profile SPS: none (SCTE 128-1 Table 6:
+/// constraint_set0 to 3 are 0 for High).
+pub const H264_CONSTRAINT_FLAGS: u8 = 0;
 
 /// One carrier.
 #[derive(Debug, Clone, PartialEq)]
@@ -1297,6 +1457,168 @@ fn parse_dest(s: &str) -> Result<Destination, ConfigError> {
     }
 }
 
+/// A program's codec and its encoder's settings from its `video` table. `delay_ms` is Δ.
+fn codec_plan(
+    number: u16,
+    v: &VideoProgFile,
+    format: Format,
+    delay_ms: u64,
+) -> Result<CodecPlan, ConfigError> {
+    match v.codec.as_deref() {
+        None | Some("mpeg2" | "mpeg2video") => {
+            if v.preset.is_some() || v.threads.is_some() {
+                return Err(rule(format!(
+                    "program {number}: video preset and threads are for codec = \"h264\""
+                )));
+            }
+            Ok(CodecPlan::Mpeg2)
+        }
+        Some("h264") => {
+            let preset = match v.preset.as_deref() {
+                None => X264Preset::Veryfast,
+                Some(name) => X264Preset::ALL
+                    .into_iter()
+                    .find(|p| p.name() == name)
+                    .ok_or_else(|| {
+                        let names: Vec<&str> = X264Preset::ALL.iter().map(|p| p.name()).collect();
+                        rule(format!(
+                            "program {number}: video preset {name:?}: {}",
+                            names.join(", ")
+                        ))
+                    })?,
+            };
+            let threads = v.threads.unwrap_or(2);
+            let latency_ms = h264_latency_ms(delay_ms, format.fps());
+            let max = tb_encoder_client::proto::params::MAX_THREADS;
+            if threads == 0 || threads > max {
+                return Err(rule(format!(
+                    "program {number}: video threads must be 1..={max}"
+                )));
+            }
+            // x264's delay: its lookahead (at least its B pictures), a picture more for each
+            // frame thread, and with frame threads its B pictures and one more again
+            // (tb-encworker); it must fit what Δ leaves.
+            let frames =
+                latency_ms * u64::from(format.fps().0) / (1000 * u64::from(format.fps().1));
+            let t = u64::from(threads);
+            let need = X264_BFRAMES + (t - 1) + if t > 1 { X264_BFRAMES + 1 } else { 0 };
+            if latency_ms < tb_encoder_client::proto::params::MIN_LATENCY_MS || frames < need {
+                return Err(rule(format!(
+                    "program {number}: an H.264 encoder with {threads} threads needs about {} ms \
+                     of delay at {}, and output delay_ms = {delay_ms} leaves it {latency_ms} ms \
+                     (Δ − 0.5 s − 0.1 s − three frame periods): raise delay_ms or lower threads",
+                    (need * 1000 * u64::from(format.fps().1))
+                        .div_ceil(u64::from(format.fps().0))
+                        .max(tb_encoder_client::proto::params::MIN_LATENCY_MS),
+                    format.name()
+                )));
+            }
+            if format.h264().is_none() {
+                return Err(rule(format!(
+                    "program {number}: {} is not an H.264 format of SCTE 128-1 Tables 9A-9C",
+                    format.name()
+                )));
+            }
+            Ok(CodecPlan::H264 {
+                preset,
+                threads,
+                latency_ms,
+            })
+        }
+        Some(x) => Err(rule(format!(
+            "program {number}: video codec {x:?}: mpeg2 or h264"
+        ))),
+    }
+}
+
+/// The rules of an H.264 program that need its whole plan, at every rung of its ladder: the
+/// encoder's session (SCTE 128-1's formats and Table 10's limits, `SessionParams::check`) and
+/// the transport rate within what the T-STD's MBn drains (H.222.0 §2.14.3.1). Film mode is
+/// refused: the H.264 encoder codes one picture per frame period, with no 3:2 display
+/// flags. Sets the program's PSIP video to High profile at the highest level of its ladder
+/// (a stream may use a lower one, H.222.0 §2.6.65).
+fn h264_checks(p: &mut ProgramPlan, pcr_ms: u64) -> Result<(), ConfigError> {
+    let CodecPlan::H264 { .. } = p.codec else {
+        return Ok(());
+    };
+    let n = p.psip.number.get();
+    if p.film {
+        return Err(rule(format!(
+            "program {n}: film = \"auto\" is for MPEG-2: the H.264 encoder codes one picture per \
+             frame period, without 3:2 display flags"
+        )));
+    }
+    let mut level = 0;
+    for &f in &p.ladder {
+        let rung = p.at(f);
+        let params = rung
+            .h264_params(0)
+            .ok_or_else(|| rule(format!("program {n}: {} has no H.264 format", f.name())))?;
+        let signaled = params
+            .check()
+            .map_err(|e| rule(format!("program {n}: H.264 at {}: {e}", f.name())))?;
+        let tstd = p
+            .codec
+            .tstd(f)
+            .ok_or_else(|| rule(format!("program {n}: no T-STD for {}", f.name())))?;
+        let ts = rung.video_ts_bps(pcr_ms);
+        if ts > tstd.max_ts_bps() {
+            return Err(rule(format!(
+                "program {n}: H.264 {} at max_kbps {} needs {ts} bit/s of transport, more \
+                 than MBn drains at level {} ({} bit/s, H.222.0 §2.14.3.1)",
+                f.name(),
+                rung.max_bps / 1000,
+                signaled.format.level.idc(),
+                tstd.max_ts_bps()
+            )));
+        }
+        level = level.max(signaled.format.level.idc());
+    }
+    p.psip.video.codec = VideoCodec::H264 {
+        profile_idc: H264_PROFILE_IDC,
+        constraint_flags: H264_CONSTRAINT_FLAGS,
+        level_idc: level,
+    };
+    Ok(())
+}
+
+impl ProgramPlan {
+    /// The H.264 encoder's session of this plan (`None` for another codec): its format, the
+    /// ceiling as cap and buffer at D = 0.5 s, x264's preset and threads, an IDR picture every
+    /// half second (the MPEG-2 GOP) at `phase`, no HRD (so the statmux can change its rate),
+    /// and the latency Δ leaves.
+    pub fn h264_params(
+        &self,
+        phase: u32,
+    ) -> Option<tb_encoder_client::proto::params::SessionParams> {
+        use tb_encoder_client::proto::params::{FrameRate, RateCap, SessionParams};
+        let CodecPlan::H264 {
+            preset,
+            threads,
+            latency_ms,
+        } = self.codec
+        else {
+            return None;
+        };
+        let (w, h) = self.format.size();
+        let (n, d) = self.format.fps();
+        let mut s = SessionParams::new(
+            w,
+            h,
+            FrameRate::from_rational(n, d)?,
+            self.format.scan(),
+            RateCap::with_standard_delay(self.max_bps),
+        );
+        s.preset = preset;
+        s.threads = threads;
+        s.max_latency_ms = latency_ms;
+        s.idr_interval = u16::try_from(self.format.gop()).ok()?;
+        s.idr_phase = u16::try_from(phase).ok()? % s.idr_interval.max(1);
+        s.hrd = false;
+        Some(s)
+    }
+}
+
 /// Parses and validates a configuration.
 pub fn load(text: &str) -> Result<Plant, ConfigError> {
     let f: File = toml::from_str(text)?;
@@ -1542,17 +1864,18 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
             }
             let base = 0x30 + 0x10 * (p.number - 1);
             let format = Format::parse(&p.video.format)?;
+            let codec = codec_plan(p.number, &p.video, format, o.delay_ms)?;
             let max_bps = p.video.max_kbps * 1000;
-            if max_bps < 1_000_000 || max_bps > format.max_bps() {
+            if max_bps < 1_000_000 || max_bps > codec.max_bps(format) {
                 return Err(rule(format!(
-                    "program {}: max_kbps must be 1000..={} for {:?}",
+                    "program {}: max_kbps must be 1000..={} for {:?} in {}",
                     p.number,
-                    format.max_bps() / 1000,
-                    format
+                    codec.max_bps(format) / 1000,
+                    format,
+                    codec.codec().name()
                 )));
             }
-            // vbv_buffer_size is coded in units of 16,384 bits (H.262 §6.3.3).
-            let vbv_bits = ((max_bps / 2).min(format.max_vbv()) / 16_384) * 16_384;
+            let vbv_bits = codec.vbv_bits(format, max_bps);
             if p.audio.len() > 3 {
                 return Err(rule(format!(
                     "program {}: at most 3 audio tracks",
@@ -1751,6 +2074,14 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
                 Some(list) => {
                     for s in list {
                         let f = Format::parse(s)?;
+                        if let CodecPlan::H264 { .. } = codec
+                            && f.h264().is_none()
+                        {
+                            return Err(rule(format!(
+                                "program {}: ladder: {s} is not an H.264 format of SCTE 128-1",
+                                p.number
+                            )));
+                        }
                         let (w, _) = f.size();
                         let (lw, _) = ladder[ladder.len() - 1].size();
                         if w >= lw || ladder.contains(&f) {
@@ -1770,11 +2101,12 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
                     p.number
                 )));
             }
-            let plan = ProgramPlan {
+            let mut plan = ProgramPlan {
                 index,
                 service: p.service.clone(),
                 psip,
                 format,
+                codec,
                 max_bps,
                 min_bps,
                 weight,
@@ -1798,6 +2130,7 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
                     }
                 },
             };
+            h264_checks(&mut plan, o.pcr_interval_ms)?;
             video_budget += if f.statmux.enabled {
                 plan.ts_bps_for(plan.min_bps, o.pcr_interval_ms)
             } else {
@@ -2236,5 +2569,168 @@ pub(crate) mod tests {
         }
         // 640 kbit/s E-AC-3: 2,560 bytes, 14 packets, 658 kbit/s.
         assert_eq!(audio_ts_bps(640), 658_000);
+    }
+
+    fn h264_plant(video: &str, extra: &str) -> String {
+        format!(
+            "{extra}[[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n[[carrier.program]]\nnumber = 1\nservice = \"s\"\nvideo = {{ {video} }}\n[[carrier.program]]\nnumber = 2\nservice = \"t\"\nvideo = {{ format = \"480i\", max_kbps = 4000 }}\n[[service]]\nid = \"s\"\nname = \"S\"\nchannel = \"20.1\"\nsource_id = 1\n[[service]]\nid = \"t\"\nname = \"T\"\nchannel = \"20.2\"\nsource_id = 2\n"
+        )
+    }
+
+    /// An H.264 program beside an MPEG-2 one: its codec, encoder settings, level in the PMT,
+    /// the T-STD of its format, D = 0.5 s, and its ladder of H.264 formats.
+    #[test]
+    fn h264_programs() {
+        let p = load(&h264_plant(
+            "format = \"1080i\", codec = \"h264\", max_kbps = 12000",
+            "",
+        ))
+        .unwrap();
+        let (h, m) = (&p.carriers[0].programs[0], &p.carriers[0].programs[1]);
+        assert_eq!(m.codec, CodecPlan::Mpeg2);
+        assert_eq!(m.psip.video.codec, VideoCodec::Mpeg2);
+        let CodecPlan::H264 {
+            preset,
+            threads,
+            latency_ms,
+        } = h.codec
+        else {
+            panic!("{:?}", h.codec)
+        };
+        assert_eq!((preset, threads), (X264Preset::Veryfast, 2));
+        // Δ 1100 − D 500 − margin 100 − four periods of 33 ms: 368 ms, 11 whole frames
+        assert_eq!(latency_ms, 367);
+        assert_eq!(
+            h.psip.video.codec,
+            VideoCodec::H264 {
+                profile_idc: 100,
+                constraint_flags: 0,
+                level_idc: 40
+            }
+        );
+        assert_eq!(h.vbv_bits, 6_000_000);
+        assert_eq!(h.buffer_delay(), crate::time::HZ / 2);
+        let v = h.mux_video(10_000_000);
+        assert_eq!(v.codec, tb_mux::VideoCodec::H264);
+        assert!(v.es_priority_on_key && v.mb.is_some());
+        assert_eq!(v.rx_bps, 36_000_000);
+        // MPEG-2 as before: no MBn, Rx of High level
+        let w = m.mux_video(5_000_000);
+        assert_eq!(
+            (w.rx_bps, w.mb, w.es_priority_on_key),
+            (18_000_000, None, false)
+        );
+        // the ladder steps to 480i in H.264: level 3.0 there, the PMT keeps 4.0
+        assert_eq!(h.ladder, vec![Format::F1080i, Format::F480i]);
+        let sd = h.at(Format::F480i);
+        assert_eq!(sd.codec, h.codec);
+        assert_eq!(sd.vbv_bits, sd.max_bps / 2);
+        let params = sd.h264_params(3).unwrap();
+        assert_eq!((params.width, params.height), (704, 480));
+        assert_eq!((params.idr_interval, params.idr_phase), (15, 3));
+        assert!(!params.hrd);
+        assert_eq!(params.check().unwrap().format.level.idc(), 30);
+        // settings
+        let p = load(&h264_plant(
+            "format = \"720p\", codec = \"h264\", max_kbps = 8000, preset = \"fast\", threads = 4",
+            "",
+        ))
+        .unwrap();
+        let CodecPlan::H264 {
+            preset, threads, ..
+        } = p.carriers[0].programs[0].codec
+        else {
+            panic!()
+        };
+        assert_eq!((preset, threads), (X264Preset::Fast, 4));
+    }
+
+    /// What cannot be an H.264 program is refused when the file is read, with the rule.
+    #[test]
+    fn h264_refusals() {
+        for (video, extra, want) in [
+            (
+                "format = \"1080i\", codec = \"vp9\", max_kbps = 8000",
+                "",
+                "mpeg2 or h264",
+            ),
+            (
+                "format = \"1080i\", max_kbps = 8000, preset = \"fast\"",
+                "",
+                "are for codec",
+            ),
+            (
+                "format = \"1080i\", codec = \"h264\", max_kbps = 8000, preset = \"placebo\"",
+                "",
+                "preset",
+            ),
+            (
+                "format = \"1080i\", codec = \"h264\", max_kbps = 8000, threads = 0",
+                "",
+                "threads",
+            ),
+            // level 3.0: MBn drains 12 Mbit/s (H.222.0 §2.14.3.1)
+            (
+                "format = \"480i\", codec = \"h264\", max_kbps = 12000",
+                "",
+                "max_kbps",
+            ),
+            // level 4.0: 24 Mbit/s
+            (
+                "format = \"1080i\", codec = \"h264\", max_kbps = 24000",
+                "",
+                "max_kbps",
+            ),
+            // Δ too short for the encoder's delay
+            (
+                "format = \"1080i\", codec = \"h264\", max_kbps = 8000",
+                "[output]\ndelay_ms = 700\n",
+                "delay_ms",
+            ),
+            // more frame threads than Δ leaves room for
+            (
+                "format = \"1080i\", codec = \"h264\", max_kbps = 8000, threads = 8",
+                "",
+                "threads",
+            ),
+        ] {
+            let t = h264_plant(video, extra);
+            let e = load(&t).unwrap_err().to_string();
+            assert!(e.contains(want), "{video}: {e}");
+        }
+        let film = h264_plant("format = \"1080i\", codec = \"h264\", max_kbps = 8000", "")
+            .replace("service = \"s\"\n", "service = \"s\"\nfilm = \"auto\"\n");
+        let e = load(&film).unwrap_err().to_string();
+        assert!(e.contains("film"), "{e}");
+        // the limits themselves load
+        load(&h264_plant(
+            "format = \"480i\", codec = \"h264\", max_kbps = 11400",
+            "",
+        ))
+        .unwrap();
+        load(&h264_plant(
+            "format = \"1080i\", codec = \"h264\", max_kbps = 23000",
+            "",
+        ))
+        .unwrap();
+    }
+
+    /// The carrier's budget counts an H.264 program's transport rate as an MPEG-2 one's.
+    #[test]
+    fn h264_in_the_carrier_budget() {
+        let mut t = String::from("[[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n");
+        for n in 1..=3 {
+            t += &format!(
+                "[[carrier.program]]\nnumber = {n}\nservice = \"s{n}\"\nvideo = {{ format = \"1080i\", codec = \"h264\", max_kbps = 13000 }}\n"
+            );
+        }
+        for n in 1..=3 {
+            t += &format!(
+                "[[service]]\nid = \"s{n}\"\nname = \"S{n}\"\nchannel = \"20.{n}\"\nsource_id = {n}\n"
+            );
+        }
+        assert!(load(&t).unwrap_err().to_string().contains("available"));
+        let ok = t.replace("13000", "11000");
+        load(&ok).unwrap();
     }
 }

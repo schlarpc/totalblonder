@@ -19,6 +19,7 @@
 //! [`ProgramEncoder::take`] until it has nothing.
 
 pub mod mpeg2;
+pub mod x264;
 
 use tb_engine::Engine;
 use tb_m2v_encoder::Shown;
@@ -32,6 +33,8 @@ use crate::video::FrameProvider;
 pub enum Codec {
     /// MPEG-2 video (H.262), stream_type 0x02.
     Mpeg2,
+    /// H.264 (AVC), stream_type 0x1B.
+    H264,
 }
 
 impl Codec {
@@ -39,6 +42,7 @@ impl Codec {
     pub fn name(self) -> &'static str {
         match self {
             Codec::Mpeg2 => "mpeg2",
+            Codec::H264 => "h264",
         }
     }
 
@@ -46,6 +50,7 @@ impl Codec {
     pub fn mux(self) -> tb_mux::VideoCodec {
         match self {
             Codec::Mpeg2 => tb_mux::VideoCodec::Mpeg2,
+            Codec::H264 => tb_mux::VideoCodec::H264,
         }
     }
 }
@@ -179,4 +184,10 @@ pub trait ProgramEncoder<D: SurfaceDevice> {
 
     /// Its counters now.
     fn counters(&self, cx: &Cx<'_, D>) -> Option<Counters>;
+
+    /// Waits, until `until` at most, for work in flight outside the hub's thread: until an
+    /// encoder in another process is open and has given out the access units it owes for the
+    /// pictures it was sent (all of them once closed). The hub's own encoder owes nothing
+    /// between ticks. Used where time waits for the work (`--offline`, the end of a run).
+    fn wait(&mut self, _cx: &mut Cx<'_, D>, _until: std::time::Instant) {}
 }

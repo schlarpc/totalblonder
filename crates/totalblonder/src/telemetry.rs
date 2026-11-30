@@ -178,6 +178,8 @@ pub struct ServiceInfo {
     pub channel: String,
     /// Its formats, rung 0 first.
     pub ladder: Vec<String>,
+    /// Its video codec (`mpeg2`, `h264`).
+    pub codec: &'static str,
     /// Its live and standby inputs.
     pub inputs: [Option<String>; 2],
 }
@@ -209,7 +211,8 @@ impl Summaries {
                 .collect::<Vec<_>>()
         };
         if let Some(s) = get("service") {
-            return (Entity::Service(s.to_owned()), rest(&["service"]));
+            // (the codec is the service's, a field of its own: not part of the names)
+            return (Entity::Service(s.to_owned()), rest(&["service", "codec"]));
         }
         if let (Some(c), Some(p)) = (get("carrier"), get("program")) {
             let svc = self
@@ -321,7 +324,8 @@ impl Summaries {
                         if let Some(s) = self.services.iter().find(|s| &s.service == name) {
                             ev.set("carrier", u64::from(s.carrier))
                                 .set("program", s.program)
-                                .set("channel", s.channel.clone());
+                                .set("channel", s.channel.clone())
+                                .set("codec", s.codec);
                             let rung = fields
                                 .iter()
                                 .find(|(k, _)| k == "video_format_rung")
@@ -387,6 +391,7 @@ mod tests {
                 program: 2,
                 channel: "50.2".into(),
                 ladder: vec!["720p".into()],
+                codec: "h264",
                 inputs: [Some("cam".into()), None],
             }],
         };
@@ -421,6 +426,11 @@ mod tests {
             ),
             (
                 l(&[("service", "bars")]),
+                Entity::Service("bars".into()),
+                vec![],
+            ),
+            (
+                l(&[("service", "bars"), ("codec", "h264")]),
                 Entity::Service("bars".into()),
                 vec![],
             ),

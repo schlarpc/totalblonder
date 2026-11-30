@@ -4,7 +4,9 @@
 //!
 //! Per tick: [`DevConv::add_picture`] for every session whose picture is on the card (it binds
 //! the picture's planes to foreign slots and queues its jobs; a picture it cannot take is
-//! refused before the encoder is told anything), [`DevConv::submit`] before the encoder's tick
+//! refused before the encoder is told anything), [`DevConv::add_download`] for a converted
+//! picture an encoder in host memory takes (H.264, `crate::encode::x264`),
+//! [`DevConv::submit`] before the encoder's tick
 //! (one plan on the kernel stream, ahead of the tick's kernels, which read what it writes),
 //! and [`DevConv::finish`] after it (the wait; the pictures and bindings held for the plan
 //! are let go).
@@ -211,6 +213,12 @@ pub struct DevConv {
     stage_host: HostBuf,
     /// Bytes of it used this tick.
     staged: u64,
+    /// Converted pictures copied to host memory after this tick's conversions.
+    downloads: Vec<(HostBuf, DevBuf)>,
+    /// This tick's plan, with its downloads, was submitted.
+    downloading: bool,
+    /// The last tick's downloads are in host memory.
+    downloaded: bool,
     stats: ConvStats,
 }
 
@@ -244,6 +252,9 @@ impl DevConv {
             stage_dev,
             stage_host,
             staged: 0,
+            downloads: Vec::new(),
+            downloading: false,
+            downloaded: false,
             stats,
         })
     }
@@ -384,6 +395,20 @@ impl DevConv {
         made.first().map(|m| m.0)
     }
 
+    /// After this tick's conversions, copies `src` (a frame [`DevConv::add_picture`] wrote)
+    /// into `dst` of the host arena. [`DevConv::downloaded`] says, after
+    /// [`DevConv::finish`], whether it is there.
+    pub fn add_download(&mut self, dst: HostBuf, src: DevBuf) {
+        if dst.len == src.len {
+            self.downloads.push((dst, src));
+        }
+    }
+
+    /// Whether the last tick's downloads ([`DevConv::add_download`]) are in host memory.
+    pub fn downloaded(&self) -> bool {
+        self.downloaded
+    }
+
     /// Copies a picture's bytes into the staging area of the host arena, for this tick's
     /// upload. Returns where they will be in the device arena, or `None` when the area is
     /// full.
@@ -461,11 +486,18 @@ impl DevConv {
             }
         }
         self.ops.clear();
+        // the converted frames that go to host memory, after the conversions on the stream
+        for &(dst, src) in &self.downloads {
+            self.plan.main(tb_device::Op::Download { dst, src });
+        }
         if self.plan.steps.is_empty() {
             return None;
         }
         match eng.dev_mut().submit(&self.plan) {
-            Ok(t) => Some(t),
+            Ok(t) => {
+                self.downloading = !self.downloads.is_empty();
+                Some(t)
+            }
             Err(e) => {
                 // what the plan would have uploaded is not on the device
                 tracing::warn!("the conversion plan was refused: {e}");
@@ -479,13 +511,17 @@ impl DevConv {
     /// After the encoder's tick: waits for the conversion plan (it ran ahead of the tick's
     /// kernels on the same stream) and lets go of what it read.
     pub fn finish<D: SurfaceDevice>(&mut self, eng: &mut Engine<D>, ticket: Option<Ticket>) {
+        let mut ok = ticket.is_some();
         if let Some(t) = ticket
             && let Err(e) = eng.dev_mut().wait(t, None).status
         {
             tracing::warn!("the conversion plan failed: {e}");
             self.stats.failed.add(self.jobs.len() as u64);
             self.reset();
+            ok = false;
         }
+        self.downloaded = ok && std::mem::take(&mut self.downloading);
+        self.downloads.clear();
         self.jobs.clear();
         self.fills.clear();
         self.cscs.clear();
@@ -592,7 +628,8 @@ mod tests {
         };
         let bytes = device_bytes(1);
         let arenas =
-            crate::video::arena_sizes(std::slice::from_ref(&cfg), bytes, stage_bytes(1)).unwrap();
+            crate::video::arena_sizes(std::slice::from_ref(&cfg), bytes, stage_bytes(1), (0, 0))
+                .unwrap();
         let dev = RefDevice::new(arenas).unwrap();
         let mut eng = Engine::new(dev, crate::video::encoder_options(), 5.0);
         let sid = eng.enc_mut().open(&cfg).unwrap();
@@ -634,6 +671,45 @@ mod tests {
             drows,
             weave_lp: false,
         }
+    }
+
+    /// The H.264 path: a picture converted into unpadded planes of the program's size outside
+    /// the encoder's batches, and downloaded into host memory by the same plan
+    /// (`crate::encode::x264`): a 4:3 picture into 1080i, pillarboxed, colors kept, the bars
+    /// black.
+    #[test]
+    fn a_converted_picture_is_downloaded_for_an_encoder_in_host_memory() {
+        let format = Format::F1080i;
+        let (w, h) = format.size();
+        let (ly, lc) = (u64::from(w * h), u64::from((w / 2) * (h / 2)));
+        let (mut eng, _sid, mut dc) = engine(format);
+        let len = ly + 2 * lc;
+        let dev = eng.enc_mut().reserve_device(len).unwrap();
+        let host = eng.enc_mut().reserve_host(len).unwrap();
+        let planes = [
+            dev.slice(0, ly).unwrap(),
+            dev.slice(ly, lc).unwrap(),
+            dev.slice(ly + lc, lc).unwrap(),
+        ];
+        let pic = flat(640, 480, None, [180, 100, 160]);
+        let fit = dc
+            .add_picture(&mut eng, format, &planes, w, &[Part::frame(pic)])
+            .unwrap();
+        assert_eq!((fit.rx, fit.rw), (240, 1440));
+        dc.add_download(host, dev);
+        let ticket = dc.submit(&mut eng);
+        dc.finish(&mut eng, ticket);
+        assert!(dc.downloaded());
+        let got = host.of(eng.dev().host()).unwrap();
+        let (y, u) = (&got[..ly as usize], &got[ly as usize..(ly + lc) as usize]);
+        let at = |row: u32, x: u32| y[(row * w + x) as usize];
+        // inside the picture its colors, in the bars black
+        assert!(near(at(540, 960), 180) && near(u[(270 * w / 2 + 480) as usize], 100));
+        assert_eq!((at(540, 100), at(540, 1800)), (16, 16));
+        // the next tick downloads nothing until asked again
+        let ticket = dc.submit(&mut eng);
+        dc.finish(&mut eng, ticket);
+        assert!(!dc.downloaded());
     }
 
     fn near(a: u8, b: u8) -> bool {

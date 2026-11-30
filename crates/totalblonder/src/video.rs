@@ -7,6 +7,7 @@
 //! (process time) and is submitted at `T_k − Δ`. The encoder's own clock is the 90 kHz value of
 //! `T_k`, so an access unit's PTS and DTS map to the carrier's STC as `stc0 + 300 · t`.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant};
@@ -19,9 +20,11 @@ use tb_mux::{VideoAu, VideoReconfig};
 use tb_ts::Stc;
 
 use crate::carrier::CarrierMsg;
+use crate::config::CodecPlan;
 use crate::config::{Format, ProgramPlan};
 use crate::devconv::{self, ConvStats, DevConv, Part};
 use crate::encode::mpeg2::Mpeg2;
+use crate::encode::x264::{Pictures, X264};
 use crate::encode::{Coded, Counters, Cx, Frame, ProgramEncoder};
 use crate::metrics::{Counter, Gauge};
 use crate::overload::{Candidate, Governor, Step};
@@ -285,16 +288,19 @@ pub struct HubSession {
     pub ctx: tracing::Span,
 }
 
-/// A program's encoder counters, over every session it has had (SPEC §11.3 "Program").
+/// A program's encoder counters, over every encoder it has had (SPEC §11.3 "Program"), of
+/// either codec.
 #[derive(Debug, Clone, Default)]
 pub struct EncoderStats {
-    /// Pictures coded on the device.
+    /// Pictures coded (MPEG-2: on the device; H.264: sent to the worker).
     pub pictures: Counter,
-    /// Repeats made on the host.
+    /// Repeats made on the host (MPEG-2; the H.264 worker codes every frame).
     pub repeats: Counter,
-    /// Pictures given up by the deadline policy (the overload signal).
+    /// Pictures given up because the encoder was behind: by the MPEG-2 deadline policy, or
+    /// for want of a free slot of the H.264 worker (the overload signal).
     pub shed: Counter,
-    /// Pictures whose plan failed.
+    /// Pictures whose plan failed (MPEG-2), or that no worker took or that were lost with
+    /// one (H.264).
     pub failed: Counter,
     /// Key frame positions that carried a repeat.
     pub keys_missed: Counter,
@@ -302,6 +308,22 @@ pub struct EncoderStats {
     pub bits: Counter,
     /// The delivery rate in force, bit/s.
     pub rate: Gauge,
+    /// Access units that reached the hub after their delivery should have begun (DTS − D),
+    /// in real time: also an overload signal.
+    pub late: Counter,
+    /// The longest time from a picture's submission to its access unit in the last second,
+    /// ms.
+    pub delay_ms: Gauge,
+    /// The encoder's own delay as it reported it (H.264: x264's latency), ms.
+    pub latency_ms: Gauge,
+    /// Encoder workers that ended (H.264).
+    pub worker_exits: Counter,
+    /// Encoder workers started again after a failure (H.264).
+    pub worker_restarts: Counter,
+    /// Protocol violations of encoder workers (H.264).
+    pub violations: Counter,
+    /// 1 while no encoder worker is started because they keep failing (H.264).
+    pub circuit_open: Gauge,
 }
 
 impl EncoderStats {
@@ -320,6 +342,21 @@ impl EncoderStats {
         );
         reg.add("encoder_bits_total", l(), C(self.bits.clone()));
         reg.add("encoder_rate_bps", l(), G(self.rate.clone()));
+        reg.add("encoder_late_total", l(), C(self.late.clone()));
+        reg.add("encoder_delay_ms", l(), G(self.delay_ms.clone()));
+        reg.add("encoder_latency_ms", l(), G(self.latency_ms.clone()));
+        reg.add(
+            "encoder_worker_exits_total",
+            l(),
+            C(self.worker_exits.clone()),
+        );
+        reg.add(
+            "encoder_worker_restarts_total",
+            l(),
+            C(self.worker_restarts.clone()),
+        );
+        reg.add("encoder_violations_total", l(), C(self.violations.clone()));
+        reg.add("encoder_circuit_open", l(), G(self.circuit_open.clone()));
     }
 
     /// Adds what an encoder's counters gained since `last` (that encoder's values when last
@@ -347,6 +384,13 @@ impl EncoderStats {
         }
         self.rate.set(st.rate);
     }
+}
+
+/// What the hub needs for its H.264 programs: the pool their sandboxed encoder workers are
+/// started from.
+pub struct H264Setup {
+    /// The workers' pool.
+    pub pool: tb_encoder_client::EncoderPool,
 }
 
 /// Step-down settings and what the hub needs to carry a switch out.
@@ -575,28 +619,67 @@ pub fn encoder_options() -> EncoderOptions {
     }
 }
 
-/// Sessions' configurations, key frames staggered across the GOP (SPEC §8.4).
+/// Sessions' configurations, key frames staggered across the GOP (SPEC §8.4): one per
+/// program, in order. Every program's phase counts (an H.264 program's IDR pictures take
+/// theirs); the batch capacity of a format counts the MPEG-2 programs of it, whose sessions
+/// alone are opened ([`mpeg2_configs`]).
 pub fn session_configs(plans: &[&ProgramPlan]) -> Vec<SessionConfig> {
     let n = plans.len().max(1) as u32;
     plans
         .iter()
         .enumerate()
         .map(|(i, p)| {
-            let same = plans.iter().filter(|q| q.format == p.format).count() as u32;
+            let same = plans
+                .iter()
+                .filter(|q| q.format == p.format && q.codec == CodecPlan::Mpeg2)
+                .count()
+                .max(1) as u32;
             let gop = p.format.gop();
             session_config(p, (i as u32 * gop / n) % gop, same)
         })
         .collect()
 }
 
+/// The configurations of the MPEG-2 programs among `plans` ([`session_configs`]: those the
+/// hub's encoder opens sessions for).
+pub fn mpeg2_configs(plans: &[&ProgramPlan]) -> Vec<SessionConfig> {
+    session_configs(plans)
+        .into_iter()
+        .zip(plans)
+        .filter(|(_, p)| p.codec == CodecPlan::Mpeg2)
+        .map(|(c, _)| c)
+        .collect()
+}
+
+/// The picture memory of the H.264 programs among `plans` (`crate::encode::x264::Pictures`):
+/// bytes of the host arena, and of the device arena when live pictures are converted on the
+/// card (`card`). One picture of each program's largest format.
+pub fn h264_picture_bytes(plans: &[&ProgramPlan], card: bool) -> (u64, u64) {
+    let host: u64 = plans
+        .iter()
+        .filter(|p| p.codec != CodecPlan::Mpeg2)
+        .map(|p| {
+            p.ladder
+                .iter()
+                .map(|&f| Pictures::bytes(f))
+                .max()
+                .unwrap_or(0)
+                + 4096
+        })
+        .sum();
+    (if card { host } else { 0 }, host)
+}
+
 /// The arenas a set of sessions needs, measured by opening them in a probe encoder, with a
 /// quarter more for batches made at run time, and for the conversion of live inputs'
 /// pictures, if any, `conv_bytes` of the device arena, the scratch that goes with them, and
-/// `stage_bytes` of both arenas.
+/// `stage_bytes` of both arenas; and `pictures` (device, host) for the H.264 programs'
+/// pictures ([`h264_picture_bytes`]).
 pub fn arena_sizes(
     cfgs: &[SessionConfig],
     conv_bytes: u64,
     stage_bytes: u64,
+    pictures: (u64, u64),
 ) -> Result<ArenaSizes, tb_m2v_encoder::EncoderError> {
     const HUGE: u64 = 1 << 56;
     let mut e = Encoder::new(
@@ -619,8 +702,8 @@ pub fn arena_sizes(
         ),
     };
     Ok(ArenaSizes {
-        device: pad(HUGE - d) + conv_dev,
-        host: pad(HUGE - h) + conv_host,
+        device: pad(HUGE - d) + conv_dev + pictures.0,
+        host: pad(HUGE - h) + conv_host + pictures.1,
     })
 }
 
@@ -715,6 +798,19 @@ pub struct HubTiming {
     pub stats: HubStats,
 }
 
+/// Notes that the picture presented at `pts` was submitted now (the last two seconds' at
+/// most are kept).
+fn record(sent: &mut VecDeque<(i64, Instant)>, pts: i64) {
+    while sent.len() >= 256
+        || sent
+            .front()
+            .is_some_and(|(_, at)| at.elapsed().as_secs() >= 2)
+    {
+        sent.pop_front();
+    }
+    sent.push_back((pts, Instant::now()));
+}
+
 /// Hands a coded picture to its program's carrier, its times moved onto the carrier's STC.
 fn deliver(s: &HubSession, c: Coded, reconfig: Option<VideoReconfig>) {
     let v = VideoAu {
@@ -746,6 +842,8 @@ fn finish<D: SurfaceDevice>(
         cx.eng.tick(None).map_err(|e| e.to_string())?;
         for (s, e) in sessions.iter_mut().zip(encs.iter_mut()) {
             e.after_tick(&mut cx);
+            // (an encoder worker is given the time to code what it holds)
+            e.wait(&mut cx, Instant::now() + Duration::from_secs(5));
             while let Some(c) = e.take(&mut cx) {
                 deliver(s, c, None);
             }
@@ -999,17 +1097,44 @@ fn film_cfg(format: crate::config::Format) -> tb_timeline::film::FilmCfg {
     }
 }
 
-/// Opens a program's encoder for `plan` with the session configuration `cfg`.
+/// Opens the encoder of `s`'s program for `plan` (its rung now), with the MPEG-2 session
+/// configuration `cfg` (whose GOP phase an H.264 encoder's IDR pictures take), and for H.264
+/// the workers' pool and the program's picture memory.
 fn open_encoder<D: SurfaceDevice>(
     eng: &mut Engine<D>,
+    s: &HubSession,
     plan: &ProgramPlan,
     cfg: &SessionConfig,
+    h264: Option<&H264Setup>,
+    pics: Option<Pictures>,
+    offline: bool,
 ) -> Result<Box<dyn ProgramEncoder<D>>, String> {
-    let sid = eng.enc_mut().open(cfg).map_err(|e| e.to_string())?;
-    Ok(Box::new(Mpeg2::new(sid, plan.format)))
+    match plan.codec {
+        CodecPlan::Mpeg2 => {
+            let sid = eng.enc_mut().open(cfg).map_err(|e| e.to_string())?;
+            Ok(Box::new(Mpeg2::new(sid, plan.format)))
+        }
+        CodecPlan::H264 { .. } => {
+            let setup = h264.ok_or("no H.264 encoder worker (TB_ENCWORKER)")?;
+            let pics = pics.ok_or("no picture memory for the H.264 encoder")?;
+            Ok(Box::new(X264::open(
+                &setup.pool,
+                plan,
+                cfg.gop_phase,
+                pics,
+                s.encoder.clone(),
+                s.ctx.clone(),
+                offline,
+            )?))
+        }
+    }
 }
 
+/// How long an offline run waits for an encoder worker at most, at one point in time.
+const OFFLINE_WAIT: Duration = Duration::from_secs(30);
+
 /// Runs the hub until the clock stops. Returns why it ended.
+#[allow(clippy::too_many_arguments, reason = "the hub thread's whole setup")]
 pub fn run<D: SurfaceDevice>(
     mut eng: Engine<D>,
     mut sessions: Vec<HubSession>,
@@ -1017,13 +1142,22 @@ pub fn run<D: SurfaceDevice>(
     statmux: Option<StatmuxSetup>,
     overload: Option<OverloadSetup>,
     card: Option<CardSetup>,
+    h264: Option<H264Setup>,
     clock: &dyn Clock,
 ) -> Result<(), String> {
     let plans: Vec<&ProgramPlan> = sessions.iter().map(|s| &s.plan).collect();
     let cfgs = session_configs(&plans);
-    let mut encs: Vec<Box<dyn ProgramEncoder<D>>> = Vec::new();
+    // The MPEG-2 sessions first (the device's batches are set up with them); the H.264
+    // encoders once their picture memory is taken, below.
+    let mut opened: Vec<Option<Box<dyn ProgramEncoder<D>>>> = Vec::new();
     for (s, c) in sessions.iter().zip(&cfgs) {
-        encs.push(open_encoder(&mut eng, &s.plan, c).map_err(|e| format!("open session: {e}"))?);
+        opened.push(match s.plan.codec {
+            CodecPlan::Mpeg2 => Some(
+                open_encoder(&mut eng, s, &s.plan, c, None, None, false)
+                    .map_err(|e| format!("open session: {e}"))?,
+            ),
+            CodecPlan::H264 { .. } => None,
+        });
     }
     // Pictures on the card: the conversion path's memory, and the hub's answer to the decoder
     // threads, which wait for it before they start their workers. The batches are set up on
@@ -1080,6 +1214,60 @@ pub fn run<D: SurfaceDevice>(
         );
         c.regions.publish(mode);
     }
+    // The H.264 programs' picture memory (the arenas were sized for it), then their encoders.
+    let pics: Vec<Option<Pictures>> = sessions
+        .iter()
+        .map(|s| {
+            if s.plan.codec == CodecPlan::Mpeg2 {
+                return None;
+            }
+            let bytes = s.ladder.iter().map(|p| Pictures::bytes(p.format)).max()?;
+            let host = eng.enc_mut().reserve_host(bytes)?;
+            let dev = if dc.is_some() {
+                eng.enc_mut().reserve_device(bytes)
+            } else {
+                None
+            };
+            Some(Pictures { host, dev })
+        })
+        .collect();
+    let mut encs: Vec<Box<dyn ProgramEncoder<D>>> = Vec::new();
+    for (i, e) in opened.into_iter().enumerate() {
+        encs.push(match e {
+            Some(e) => e,
+            None => {
+                let s = &sessions[i];
+                open_encoder(
+                    &mut eng,
+                    s,
+                    &s.plan,
+                    &cfgs[i],
+                    h264.as_ref(),
+                    pics[i],
+                    timing.epoch.is_none(),
+                )
+                .map_err(|e| format!("{}: open the H.264 encoder: {e}", s.plan.service))?
+            }
+        });
+    }
+    // Encoder workers start in a few milliseconds: their first pictures are not refused.
+    {
+        let until = Instant::now() + Duration::from_secs(5);
+        let mut cx = Cx {
+            eng: &mut eng,
+            dc: dc.as_mut(),
+        };
+        for e in encs.iter_mut() {
+            e.wait(&mut cx, until);
+        }
+    }
+    // An offline run's time waits for the encoders that work outside this thread.
+    let offline = timing.epoch.is_none();
+    // Per program: when the pictures in flight were submitted, and the longest time one took
+    // to come out in this second, µs.
+    let mut sent_at: Vec<VecDeque<(i64, Instant)>> =
+        sessions.iter().map(|_| VecDeque::new()).collect();
+    let mut delay_max: Vec<u64> = vec![0; sessions.len()];
     // The tick is the shortest frame period; slower programs are due every `every` ticks.
     let period = |f: Format| {
         let (n, d) = f.fps();
@@ -1101,7 +1289,7 @@ pub fn run<D: SurfaceDevice>(
     let phases: Vec<u32> = cfgs.iter().map(|c| c.gop_phase).collect();
     let capacity_of = {
         let mut v: Vec<(Format, u32)> = Vec::new();
-        for s in &sessions {
+        for s in sessions.iter().filter(|s| s.plan.codec == CodecPlan::Mpeg2) {
             for p in &s.ladder {
                 match v.iter_mut().find(|(f, _)| *f == p.format) {
                     Some((_, n)) => *n += 1,
@@ -1370,6 +1558,7 @@ pub fn run<D: SurfaceDevice>(
                     let up_to = if newest >= 0 { newest } else { i64::MAX };
                     carrier.take_shown(up_to, pic.units, il.then_some(pic.top_first), &mut cc);
                 }
+                record(&mut sent_at[i], pts90);
                 if let Err(e) = enc.submit(&mut cx, src, pts90, &cc, Some(shown)) {
                     // (captions the encoder refuses must not cost the picture)
                     if cc.is_empty() || enc.submit(&mut cx, src, pts90, &[], Some(shown)).is_err() {
@@ -1466,6 +1655,7 @@ pub fn run<D: SurfaceDevice>(
             } else if let Some((carrier, _)) = carried[i].as_mut() {
                 carrier.take(shown_idx, &mut cc);
             }
+            record(&mut sent_at[i], pts90);
             if let Err(e) = enc.submit(&mut cx, src, pts90, &cc, None) {
                 // (captions the encoder refuses must not cost the picture)
                 if cc.is_empty() || enc.submit(&mut cx, src, pts90, &[], None).is_err() {
@@ -1536,7 +1726,22 @@ pub fn run<D: SurfaceDevice>(
             for (i, s) in sessions.iter_mut().enumerate() {
                 let enc = &mut encs[i];
                 enc.after_tick(&mut cx);
+                if offline {
+                    enc.wait(&mut cx, Instant::now() + OFFLINE_WAIT);
+                }
                 while let Some(au) = enc.take(&mut cx) {
+                    // how long it took, and whether it came after its delivery should begin
+                    if let Some(k) = sent_at[i].iter().position(|(p, _)| *p == au.pts)
+                        && let Some((_, at)) = sent_at[i].remove(k)
+                    {
+                        delay_max[i] = delay_max[i].max(at.elapsed().as_micros() as u64);
+                    }
+                    if !offline
+                        && clock.now()
+                            > ((au.dts.max(0) as u64) * 300).saturating_sub(s.plan.buffer_delay())
+                    {
+                        s.encoder.late.inc();
+                    }
                     if let Some(ctl) = sm
                         .as_mut()
                         .and_then(|m| m.ctl.get_mut(s.carrier))
@@ -1565,6 +1770,9 @@ pub fn run<D: SurfaceDevice>(
             let mut still = Vec::new();
             for (o, mut enc) in std::mem::take(&mut closing) {
                 enc.after_tick(&mut cx);
+                if offline {
+                    enc.wait(&mut cx, Instant::now() + OFFLINE_WAIT);
+                }
                 while let Some(au) = enc.take(&mut cx) {
                     if let Some(s) = sessions.get(o) {
                         deliver(s, au, None);
@@ -1611,6 +1819,9 @@ pub fn run<D: SurfaceDevice>(
                 if let Some(c) = encs[i].counters(&cx) {
                     s.encoder.update(&c, &mut enc_last[i]);
                 }
+                s.encoder
+                    .delay_ms
+                    .set(std::mem::take(&mut delay_max[i]).div_ceil(1000));
             }
         }
         // Step-down: once a second, the counters to the governor, and its decision carried out.
@@ -1622,7 +1833,14 @@ pub fn run<D: SurfaceDevice>(
                 if resume[i].is_none()
                     && let Some(c) = e.counters(&cx)
                 {
-                    g.sample(wake, i, c.shed, c.pictures + c.repeats);
+                    // (an access unit that came late is a picture given up as well, by the
+                    // mux if it cannot make up the time)
+                    g.sample(
+                        wake,
+                        i,
+                        c.shed + sessions[i].encoder.late.get(),
+                        c.pictures + c.repeats,
+                    );
                 }
             }
             let cands: Vec<Candidate> = sessions
@@ -1660,7 +1878,15 @@ pub fn run<D: SurfaceDevice>(
                 } else {
                     tracing::Level::INFO
                 });
-                match open_encoder(cx.eng, &new_plan, &cfg) {
+                match open_encoder(
+                    cx.eng,
+                    &sessions[i],
+                    &new_plan,
+                    &cfg,
+                    h264.as_ref(),
+                    pics[i],
+                    offline,
+                ) {
                     Err(e) => {
                         step_ev.error(format!("the new session was refused: {e}"));
                     }
@@ -1695,14 +1921,9 @@ pub fn run<D: SurfaceDevice>(
                         {
                             tracing::warn!("step: set_rate: {e}");
                         }
-                        let d_new = new_plan.vbv_bits * HZ / new_plan.max_bps;
-                        reconfig[i] = Some(VideoReconfig {
-                            rx_bps: new_plan.format.rx_bps(),
-                            buffer_delay: d_new,
-                            rate_bps: new_plan.ts_bps_for(es, setup.pcr_ms),
-                            codec: tb_mux::VideoCodec::Mpeg2,
-                            mb: None,
-                        });
+                        let d_new = new_plan.buffer_delay();
+                        reconfig[i] =
+                            Some(new_plan.mux_reconfig(new_plan.ts_bps_for(es, setup.pcr_ms)));
                         // The gap: the new stream's first picture enters the decoder's buffer
                         // no earlier than its DTS − D (the mux's rule), which must not come
                         // before the old stream's last DTS (at most the time just submitted):

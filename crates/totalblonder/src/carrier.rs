@@ -5,8 +5,7 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::Duration;
 
 use tb_mux::{
-    AudioAu, AudioConfig, Mux, MuxConfig, Periods, ProgramConfig, SttConfig, VideoAu, VideoConfig,
-    WallClock,
+    AudioAu, AudioConfig, Mux, MuxConfig, Periods, ProgramConfig, SttConfig, VideoAu, WallClock,
 };
 use tb_psip::build::TableSet;
 use tb_psip::gps::{DstRule, LeapSeconds};
@@ -46,22 +45,14 @@ pub fn mux_config(
             .iter()
             .map(|p| ProgramConfig {
                 number: p.psip.number.get(),
-                video: VideoConfig {
-                    pid: p.psip.video.pid.pid(),
-                    rx_bps: p.format.rx_bps(),
-                    // With the statmux every program starts at its floor; the controller raises
-                    // them from the pool at start.
-                    rate_bps: if statmux {
-                        p.ts_bps_for(p.min_bps, o.pcr_interval_ms)
-                    } else {
-                        p.video_ts_bps(o.pcr_interval_ms)
-                    },
-                    // D = vbv / max (SPEC §8.2), in 27 MHz ticks.
-                    buffer_delay: p.vbv_bits * HZ / p.max_bps,
-                    es_priority_on_key: false,
-                    codec: tb_mux::VideoCodec::Mpeg2,
-                    mb: None,
-                },
+                // The decoder model of the program's codec and format, D = vbv / max (SPEC
+                // §8.2). With the statmux every program starts at its floor; the controller
+                // raises them from the pool at start.
+                video: p.mux_video(if statmux {
+                    p.ts_bps_for(p.min_bps, o.pcr_interval_ms)
+                } else {
+                    p.video_ts_bps(o.pcr_interval_ms)
+                }),
                 audio: p
                     .psip
                     .audio

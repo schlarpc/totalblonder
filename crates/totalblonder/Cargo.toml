@@ -21,6 +21,8 @@ tb-ac3.workspace = true
 tb-captions.workspace = true
 tb-statmux.workspace = true
 tb-decoder-client.workspace = true
+tb-encoder-client.workspace = true
+tb-h264.workspace = true
 tb-sandbox.workspace = true
 tb-telemetry = { workspace = true, features = ["otlp"] }
 tb-ts-verify.workspace = true
