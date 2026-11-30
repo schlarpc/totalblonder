@@ -1873,23 +1873,31 @@ impl Worker {
 
     /// Resampled audio: libswresample to 48 kHz f32 planar, mono, stereo or 5.1 in A/52 order
     /// (L, C, R, Ls, Rs, LFE), or (`AudioLayout::Source`) whichever of those the frame is: one
-    /// channel stays mono, two stay stereo, more become 5.1. `flush`: what the resampler still
-    /// holds (at the session's end).
+    /// channel stays mono, two stay stereo, more become 5.1; `AudioLayout::SourceWide` keeps
+    /// seven channels or more as 7.1 (L, C, R, Ls, Rs, Lrs, Rrs, LFE). `flush`: what the
+    /// resampler still holds (at the session's end).
     fn emit_resampled(&mut self, i: usize, spec: AudioSpec, flush: bool) {
         // libav's native order of the mask's bits: FC; FL FR; FL FR FC LFE SL SR (A/52 wants
         // L C R Ls Rs LFE)
         const MONO: (u64, &[usize]) = (0x4, &[0]);
         const STEREO: (u64, &[usize]) = (0x3, &[0, 1]);
         const FIVE_ONE: (u64, &[usize]) = (0x60f, &[0, 2, 1, 4, 5, 3]);
+        // FL FR FC LFE BL BR SL SR; the encoder's 7.1 is L C R Ls Rs Lrs Rrs LFE, with the
+        // side pair as Ls/Rs and the back pair as Lrs/Rrs
+        const SEVEN_ONE: (u64, &[usize]) = (0x63f, &[0, 2, 1, 6, 7, 4, 5, 3]);
         let (mask, order): (u64, &'static [usize]) = match spec.layout {
             AudioLayout::Stereo => STEREO,
             AudioLayout::Mono => MONO,
             AudioLayout::Surround51 => FIVE_ONE,
-            AudioLayout::Source if flush => self.streams[i].source_target.unwrap_or(STEREO),
-            AudioLayout::Source => {
+            AudioLayout::Source | AudioLayout::SourceWide if flush => {
+                self.streams[i].source_target.unwrap_or(STEREO)
+            }
+            AudioLayout::Source | AudioLayout::SourceWide => {
+                let wide = spec.layout == AudioLayout::SourceWide;
                 let t = match self.frame.audio().2 {
                     1 => MONO,
                     2 => STEREO,
+                    n if wide && n >= 7 => SEVEN_ONE,
                     _ => FIVE_ONE,
                 };
                 self.streams[i].source_target = Some(t);

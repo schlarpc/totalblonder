@@ -303,6 +303,11 @@ pub enum AudioLayout {
     /// The source's own: mono stays mono, stereo stays stereo, anything wider becomes 5.1 in
     /// A/52 order. Frames say which (their channel count).
     Source,
+    /// The source's own up to 7.1, for a track that may carry 7.1: mono, stereo, 5.1 as
+    /// [`Self::Source`] (three to six channels), and seven or more become 7.1 in the order
+    /// L, C, R, Ls, Rs, Lrs, Rrs, LFE (A/52 3/2 order, the rear surrounds of Table E2.5, LFE:
+    /// the order of the E-AC-3 7.1 encoder).
+    SourceWide,
 }
 
 impl AudioLayout {
@@ -313,6 +318,7 @@ impl AudioLayout {
             Self::Stereo => 2,
             // Surround51, and Source at most
             Self::Surround51 | Self::Source => 6,
+            Self::SourceWide => 8,
         }
     }
 }
@@ -1133,6 +1139,7 @@ fn put_output(w: &mut Writer<'_>, o: &OutputSpec) -> Result<(), WireError> {
                 AudioLayout::Surround51 => 1,
                 AudioLayout::Mono => 2,
                 AudioLayout::Source => 3,
+                AudioLayout::SourceWide => 4,
             });
         }
     }
@@ -1175,6 +1182,7 @@ fn get_output(r: &mut Reader<'_>) -> Result<OutputSpec, WireError> {
                 1 => AudioLayout::Surround51,
                 2 => AudioLayout::Mono,
                 3 => AudioLayout::Source,
+                4 => AudioLayout::SourceWide,
                 v => return Err(bad("layout", v)),
             },
         }),
@@ -1836,6 +1844,14 @@ mod tests {
                     info: stream(),
                     output: OutputSpec::Audio(AudioSpec {
                         layout: AudioLayout::Surround51,
+                    }),
+                },
+                StreamOpen {
+                    decode: tb_media::DecodeOn::Host,
+                    device_frames: false,
+                    info: stream(),
+                    output: OutputSpec::Audio(AudioSpec {
+                        layout: AudioLayout::SourceWide,
                     }),
                 },
             ]),

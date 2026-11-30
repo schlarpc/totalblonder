@@ -737,6 +737,7 @@ impl Streams {
             };
             let channels_ok = match s.layout {
                 crate::wire::AudioLayout::Source => matches!(d.channels, 1 | 2 | 6),
+                crate::wire::AudioLayout::SourceWide => matches!(d.channels, 1 | 2 | 6 | 8),
                 l => d.channels == l.channels(),
             };
             if d.sample_rate == RESAMPLED_RATE && channels_ok {
@@ -1820,6 +1821,24 @@ mod tests {
         }]);
         streams.note_packet(StreamIndex(1), Some(0), None);
         for (ch, ok) in [(1, true), (2, true), (6, true), (3, false), (8, false)] {
+            au.desc.channels = ch;
+            let r = t.accept_audio(&au, &streams, &l);
+            assert_eq!(r.is_ok(), ok, "{ch} channels: {r:?}");
+            if let Ok(s) = r {
+                let _ = t.release(s);
+            }
+        }
+        // `SourceWide`: 7.1 too.
+        streams.replace(&[StreamOpen {
+            decode: tb_media::DecodeOn::Host,
+            device_frames: false,
+            info: info(1, CodecId::Aac),
+            output: OutputSpec::Audio(AudioSpec {
+                layout: AudioLayout::SourceWide,
+            }),
+        }]);
+        streams.note_packet(StreamIndex(1), Some(0), None);
+        for (ch, ok) in [(1, true), (2, true), (6, true), (8, true), (7, false)] {
             au.desc.channels = ch;
             let r = t.accept_audio(&au, &streams, &l);
             assert_eq!(r.is_ok(), ok, "{ch} channels: {r:?}");
