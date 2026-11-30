@@ -1,9 +1,12 @@
 //! Channel layouts and the mapping from a decoder's layout to the layouts we encode.
 //!
-//! Output layouts are the two of SPEC §8.3: stereo (A/52 `acmod` 2, 2/0) and 5.1 (`acmod` 7,
-//! 3/2, with `lfeon`). Output planes are in A/52 channel order, A/52:2012 §5.4.2.3 Table 5.8
-//! (p.39): "L, R" for 2/0 and "L, C, R, SL, SR" for 3/2, then the LFE channel, which A/52 codes
-//! after the full-bandwidth channels (§5.4.3, the `lfeon` channel follows `nfchans`).
+//! Output layouts are those of SPEC §8.3: mono (A/52 `acmod` 1, 1/0), stereo (`acmod` 2, 2/0)
+//! and 5.1 (`acmod` 7, 3/2, with `lfeon`), and 7.1 (3/4 + LFE). Output planes are in A/52
+//! channel order, A/52:2012 §5.4.2.3 Table 5.8 (p.39): "C" for 1/0, "L, R" for 2/0 and "L, C,
+//! R, SL, SR" for 3/2, then the LFE channel, which A/52 codes after the full-bandwidth channels
+//! (§5.4.3, the `lfeon` channel follows `nfchans`). 7.1 is L, C, R, Ls, Rs, then the rear
+//! surrounds Lrs, Rrs (the "Lrs/Rrs pair" of A/52 Table E2.5, p.162, the back surrounds of
+//! ITU-R BS.775-3's 3/4 layout), then LFE: the order `tb_ac3`'s 7.1 encoder takes.
 //!
 //! The mapping is a constant matrix, built in two steps:
 //!
@@ -22,6 +25,23 @@
 //!    ITU-R BS.775 downmix coefficients. The LFE is dropped (A/52 §7.8: "Downmixing of the lfe
 //!    channel is optional"; BS.775 omits it). A mono source becomes `0.707·C` in each of L and
 //!    R, as the A/52 pseudo-code does ("route center into left and right with −3 dB").
+//!
+//!
+//! **7.1 output** has its own bed: front, center and LFE as above; a layout with both side and
+//! back pairs (7.1) puts the side pair in Ls/Rs and the back pair in Lrs/Rrs; a layout with one
+//! pair (5.1 of either kind, quad) puts it in Ls/Rs and leaves the rear surrounds silent
+//! [choice: no upmix, as for stereo into 5.1]; a back center goes into Lrs and Rrs at −3 dB when
+//! the layout has a surround pair (6.1), else into Ls and Rs at −3 dB.
+//!
+//! For a 7.1 source the chain of downmixes, 7.1 → 5.1 → stereo → mono, gives the same matrix
+//! as the direct mix to each output:
+//!
+//! - 7.1 → 5.1 is step 1's sharing of the surrounds, `Ls' = 0.707·(Ls + Lrs)`, which keeps the
+//!   power of uncorrelated surrounds. A/53 Part 6 §10.2 note 5 (p.25) leaves this downmix to
+//!   the encoder; `tb_ac3`'s 7.1 encoder uses the same one for its 5.1 core;
+//! - 5.1 → stereo is step 2;
+//! - stereo → mono is BS.775's `C + 0.707·(L + R)`, with the surrounds at 0.5 (BS.775-3
+//!   Table 2; the mono branch of [`Mixer::new`]).
 //!
 //! A/52 §7.8.2 then scales all coefficients by `1/(1 + 0.707 + 0.707) = 0.414` (−7.65 dB) so a
 //! fixed-point decoder cannot overflow. In `f32` nothing overflows, and the normalizer and the
@@ -57,6 +77,9 @@ pub enum Speaker {
 
 /// Most input channels a layout may have.
 pub const MAX_INPUT_CHANNELS: usize = 16;
+
+/// Most output channels: 8, for 7.1.
+pub const MAX_OUTPUT_CHANNELS: usize = 8;
 
 /// The channel layout of decoded input: a list of distinct speakers, one per plane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -159,6 +182,10 @@ pub enum OutputChannel {
     Ls,
     /// Right surround (A/52 "SR").
     Rs,
+    /// Left rear surround (A/52 Table E2.5 "Lrs"; the back left of 7.1).
+    Lrs,
+    /// Right rear surround (A/52 Table E2.5 "Rrs"; the back right of 7.1).
+    Rrs,
     /// Low-frequency effects.
     Lfe,
 }
@@ -172,6 +199,9 @@ pub enum OutputLayout {
     Stereo,
     /// 3/2 with LFE, `acmod` 7, `lfeon` 1.
     FivePointOne,
+    /// 3/4 with LFE: E-AC-3 independent substream 0 in 3/2 with LFE (`acmod` 7, `lfeon` 1)
+    /// plus a dependent substream with the four surrounds (A/53 Part 6:2013 §10).
+    SevenPointOne,
 }
 
 impl OutputLayout {
@@ -182,23 +212,24 @@ impl OutputLayout {
             Self::Mono => &[C],
             Self::Stereo => &[L, R],
             Self::FivePointOne => &[L, C, R, Ls, Rs, Lfe],
+            Self::SevenPointOne => &[L, C, R, Ls, Rs, Lrs, Rrs, Lfe],
         }
     }
     /// The channel count, LFE included.
     pub fn count(self) -> usize {
         self.channels().len()
     }
-    /// A/52 `acmod` (Table 5.8).
+    /// A/52 `acmod` (Table 5.8); for 7.1, that of independent substream 0.
     pub fn acmod(self) -> u8 {
         match self {
             Self::Mono => 0b001,
             Self::Stereo => 0b010,
-            Self::FivePointOne => 0b111,
+            Self::FivePointOne | Self::SevenPointOne => 0b111,
         }
     }
     /// A/52 `lfeon`.
     pub fn lfe(self) -> bool {
-        matches!(self, Self::FivePointOne)
+        matches!(self, Self::FivePointOne | Self::SevenPointOne)
     }
 }
 
@@ -221,10 +252,10 @@ pub struct Mixer {
     input: InputLayout,
     output: OutputLayout,
     /// `m[o][i]`: gain from input plane `i` to output plane `o`.
-    m: [[f32; MAX_INPUT_CHANNELS]; 6],
+    m: [[f32; MAX_INPUT_CHANNELS]; MAX_OUTPUT_CHANNELS],
     /// Per output plane, when it is a plain copy: `Some(None)` silent, `Some(Some(i))` a copy
     /// of input plane `i`; `None` a mix.
-    routes: [Option<Option<usize>>; 6],
+    routes: [Option<Option<usize>>; MAX_OUTPUT_CHANNELS],
 }
 
 /// Why [`Mixer::process`] refused its arguments.
@@ -270,9 +301,10 @@ impl Mixer {
             }
         }
         // Step 2: the bed to the output.
-        let mut m = [[0.0f32; MAX_INPUT_CHANNELS]; 6];
+        let mut m = [[0.0f32; MAX_INPUT_CHANNELS]; MAX_OUTPUT_CHANNELS];
         match output {
-            OutputLayout::FivePointOne => m = bed,
+            OutputLayout::SevenPointOne => m = Self::seven_one_bed(input),
+            OutputLayout::FivePointOne => m[..6].copy_from_slice(&bed),
             // BS.775 Table 2's mono downmix: C + 0.71 (L + R) + 0.5 (Ls + Rs), LFE dropped.
             OutputLayout::Mono => {
                 let k = match scaling {
@@ -297,8 +329,8 @@ impl Mixer {
                 }
             }
         }
-        let mut routes = [None; 6];
-        for (o, r) in routes.iter_mut().enumerate() {
+        let mut routes = [None; MAX_OUTPUT_CHANNELS];
+        for (o, r) in routes.iter_mut().enumerate().take(output.count()) {
             let row = &m[o][..input.channels()];
             let mut nz = row.iter().enumerate().filter(|(_, g)| **g != 0.0);
             *r = match (nz.next(), nz.next()) {
@@ -313,6 +345,41 @@ impl Mixer {
             m,
             routes,
         }
+    }
+
+    /// The 7.1 bed L, C, R, Ls, Rs, Lrs, Rrs, LFE (module documentation).
+    fn seven_one_bed(input: InputLayout) -> [[f32; MAX_INPUT_CHANNELS]; MAX_OUTPUT_CHANNELS] {
+        let has = |s| input.speakers().contains(&s);
+        // Each side's surround: with side and back both present, back goes to the rear.
+        let both_l = has(Speaker::SideLeft) && has(Speaker::BackLeft);
+        let both_r = has(Speaker::SideRight) && has(Speaker::BackRight);
+        let any_pair = has(Speaker::SideLeft)
+            || has(Speaker::SideRight)
+            || has(Speaker::BackLeft)
+            || has(Speaker::BackRight);
+        let mut m = [[0.0f32; MAX_INPUT_CHANNELS]; MAX_OUTPUT_CHANNELS];
+        for (i, &s) in input.speakers().iter().enumerate() {
+            let route: &[(usize, f32)] = match s {
+                Speaker::FrontLeft => &[(0, 1.0)],
+                Speaker::FrontCenter => &[(1, 1.0)],
+                Speaker::FrontRight => &[(2, 1.0)],
+                Speaker::Lfe => &[(7, 1.0)],
+                Speaker::SideLeft => &[(3, 1.0)],
+                Speaker::SideRight => &[(4, 1.0)],
+                Speaker::BackLeft if both_l => &[(5, 1.0)],
+                Speaker::BackRight if both_r => &[(6, 1.0)],
+                Speaker::BackLeft => &[(3, 1.0)],
+                Speaker::BackRight => &[(4, 1.0)],
+                Speaker::BackCenter if any_pair => &[(5, M3DB), (6, M3DB)],
+                Speaker::BackCenter => &[(3, M3DB), (4, M3DB)],
+                Speaker::FrontLeftOfCenter => &[(0, M3DB), (1, M3DB)],
+                Speaker::FrontRightOfCenter => &[(2, M3DB), (1, M3DB)],
+            };
+            for &(o, g) in route {
+                m[o][i] += g;
+            }
+        }
+        m
     }
 
     /// The gain from input plane `i` to output plane `o`.
@@ -499,6 +566,136 @@ mod tests {
             &[0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
         );
         assert!((y[3] - M3DB).abs() < 1e-7 && (y[4] - M3DB).abs() < 1e-7);
+    }
+
+    /// 7.1 output: A/52 order then rears then LFE, in `acmod` 7 with LFE.
+    #[test]
+    fn seven_one_output_order() {
+        assert_eq!(
+            OutputLayout::SevenPointOne.channels(),
+            &[L, C, R, Ls, Rs, Lrs, Rrs, OutputChannel::Lfe]
+        );
+        assert_eq!(OutputLayout::SevenPointOne.count(), MAX_OUTPUT_CHANNELS);
+        assert_eq!(OutputLayout::SevenPointOne.acmod(), 7);
+        assert!(OutputLayout::SevenPointOne.lfe());
+    }
+
+    /// The common 7.1 orders map to the 7.1 output without mixing: WAVE / libav
+    /// (L R C LFE BL BR SL SR) and A/52 (L C R Ls Rs Lrs Rrs LFE).
+    #[test]
+    fn seven_one_inputs_are_reordered() {
+        let x = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        let wave = InputLayout::default_for(8).unwrap();
+        let y = mix(wave, OutputLayout::SevenPointOne, &x);
+        assert_eq!(y, vec![1.0, 3.0, 2.0, 7.0, 8.0, 5.0, 6.0, 4.0]);
+        let m = Mixer::new(wave, OutputLayout::SevenPointOne, DownmixScaling::Unscaled);
+        assert!(m.routes.iter().all(|r| matches!(r, Some(Some(_)))));
+        let a52 = InputLayout::new(&[
+            FrontLeft,
+            FrontCenter,
+            FrontRight,
+            SideLeft,
+            SideRight,
+            BackLeft,
+            BackRight,
+            Speaker::Lfe,
+        ])
+        .unwrap();
+        assert_eq!(mix(a52, OutputLayout::SevenPointOne, &x), x.to_vec());
+    }
+
+    /// Smaller layouts into 7.1: one surround pair stays in Ls/Rs, the rears stay silent; 6.1's
+    /// back center splits into the rears at −3 dB; stereo and mono are not upmixed.
+    #[test]
+    fn smaller_layouts_into_seven_one() {
+        let six = InputLayout::default_for(6).unwrap(); // L R C LFE BL BR
+        let y = mix(
+            six,
+            OutputLayout::SevenPointOne,
+            &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        );
+        assert_eq!(y, vec![1.0, 3.0, 2.0, 5.0, 6.0, 0.0, 0.0, 4.0]);
+        let side = InputLayout::new(&[
+            FrontLeft,
+            FrontRight,
+            FrontCenter,
+            Speaker::Lfe,
+            SideLeft,
+            SideRight,
+        ])
+        .unwrap();
+        let y = mix(
+            side,
+            OutputLayout::SevenPointOne,
+            &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        );
+        assert_eq!(y, vec![1.0, 3.0, 2.0, 5.0, 6.0, 0.0, 0.0, 4.0]);
+        let sixone = InputLayout::default_for(7).unwrap(); // L R C LFE BC SL SR
+        let y = mix(
+            sixone,
+            OutputLayout::SevenPointOne,
+            &[0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        );
+        assert!(
+            (y[5] - M3DB).abs() < 1e-7 && (y[6] - M3DB).abs() < 1e-7,
+            "{y:?}"
+        );
+        assert_eq!(&y[..5], &[0.0; 5]);
+        let st = InputLayout::default_for(2).unwrap();
+        assert_eq!(
+            mix(st, OutputLayout::SevenPointOne, &[0.25, -0.5]),
+            vec![0.25, 0.0, -0.5, 0.0, 0.0, 0.0, 0.0, 0.0]
+        );
+        let mono = InputLayout::default_for(1).unwrap();
+        assert_eq!(
+            mix(mono, OutputLayout::SevenPointOne, &[0.5]),
+            vec![0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        );
+    }
+
+    /// For a 7.1 source, 7.1 → 5.1 → stereo → mono step by step is the direct mix to each.
+    #[test]
+    fn seven_one_downmix_chain() {
+        let seven = InputLayout::default_for(8).unwrap();
+        let five_a52 = InputLayout::new(&[
+            FrontLeft,
+            FrontCenter,
+            FrontRight,
+            SideLeft,
+            SideRight,
+            Speaker::Lfe,
+        ])
+        .unwrap();
+        let stereo = InputLayout::default_for(2).unwrap();
+        let x = [0.3, -0.2, 0.5, 0.9, 0.11, -0.13, 0.17, -0.19];
+        // 7.1 → 5.1: Ls' = 0.707 (Ls + Lrs).
+        let five = mix(seven, OutputLayout::FivePointOne, &x);
+        assert!((five[3] - M3DB * (x[6] + x[4])).abs() < 1e-6, "{five:?}");
+        assert!((five[4] - M3DB * (x[7] + x[5])).abs() < 1e-6, "{five:?}");
+        // From the 7.1 output, folded by hand, the same 5.1.
+        let out7 = mix(seven, OutputLayout::SevenPointOne, &x);
+        let folded = [
+            out7[0],
+            out7[1],
+            out7[2],
+            M3DB * (out7[3] + out7[5]),
+            M3DB * (out7[4] + out7[6]),
+            out7[7],
+        ];
+        for (a, b) in five.iter().zip(folded) {
+            assert!((a - b).abs() < 1e-6, "{five:?} {folded:?}");
+        }
+        for out in [OutputLayout::Stereo, OutputLayout::Mono] {
+            let direct = mix(seven, out, &x);
+            let stepwise = mix(five_a52, out, &five);
+            for (a, b) in direct.iter().zip(&stepwise) {
+                assert!((a - b).abs() < 1e-6, "{out:?}: {direct:?} {stepwise:?}");
+            }
+        }
+        // And stereo → mono is BS.775's 0.707 (L + R).
+        let st = mix(seven, OutputLayout::Stereo, &x);
+        let mono = mix(stereo, OutputLayout::Mono, &st);
+        assert!((mono[0] - M3DB * (st[0] + st[1])).abs() < 1e-6);
     }
 
     #[test]

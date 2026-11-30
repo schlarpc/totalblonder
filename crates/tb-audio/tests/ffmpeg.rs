@@ -213,8 +213,22 @@ fn meter_agrees_with_ffmpeg() {
         let z = vec![0.0; n];
         cases.push((
             "3341-6 5.0 channels".into(),
-            vec![l.clone(), c, l, s.clone(), s, z],
+            vec![
+                l.clone(),
+                c.clone(),
+                l.clone(),
+                s.clone(),
+                s.clone(),
+                z.clone(),
+            ],
             OutputLayout::FivePointOne,
+        ));
+        // The same in 7.1 with silent rear surrounds: FFmpeg weighs the rears 1.41 and BS.1770-4
+        // 1.0 (`loudness` module), so only silent rears can be compared.
+        cases.push((
+            "3341-6 in 7.1, rears silent".into(),
+            vec![l.clone(), c, l, s.clone(), s, z.clone(), z.clone(), z],
+            OutputLayout::SevenPointOne,
         ));
     }
     for (f, ph, db) in [
@@ -275,14 +289,24 @@ fn meter_agrees_with_ffmpeg() {
                 ];
                 write_wav(&path, &w, 0x3F);
             }
+            // A/52 L C R Ls Rs Lrs Rrs LFE -> WAVE L R C LFE BL BR SL SR
+            OutputLayout::SevenPointOne => {
+                let p = planes;
+                let w = [0, 2, 1, 7, 5, 6, 3, 4].map(|k| p[k].clone());
+                write_wav(&path, &w, 0x63F);
+            }
         }
         let (ei, etp, li, ltp) = ffmpeg(&path);
         eprintln!("{name:44} {oi:8.2} {ei:8.1} {li:8.2} | {otp:7.2} {etp:7.1} {ltp:7.2}");
         // ebur128 prints one decimal: allow its rounding on top of 0.1 LU.
         assert!((oi - ei).abs() <= 0.15, "{name}: I {oi} vs ebur128 {ei}");
         // loudnorm measures at 192 kHz after its own resampling and reads 0.05–0.15 LU low on
-        // the EBU cases, whose true value is known (−23.0): a looser bound for it.
-        assert!((oi - li).abs() <= 0.2, "{name}: I {oi} vs loudnorm {li}");
+        // the EBU cases, whose true value is known (−23.0): a looser bound for it. On 7.1 it
+        // reads 1.4 LU low (−24.45 on case 6, where ebur128 reads −23.0): it does not give the
+        // side surrounds their 1.41, so the 7.1 case is compared with ebur128 only.
+        if *layout != OutputLayout::SevenPointOne {
+            assert!((oi - li).abs() <= 0.2, "{name}: I {oi} vs loudnorm {li}");
+        }
         assert!(
             (otp - etp).abs() <= 0.25,
             "{name}: TP {otp} vs ebur128 {etp}"

@@ -63,7 +63,7 @@ pub const FADE: usize = 480;
 /// The source crossfade, samples (20 ms, SPEC §9.5).
 pub const XFADE: usize = 960;
 /// Most output channels (5.1).
-pub const MAX_CHANNELS: usize = 6;
+pub const MAX_CHANNELS: usize = crate::layout::MAX_OUTPUT_CHANNELS;
 
 const EMPTY: u8 = 0;
 const VALID: u8 = 1;

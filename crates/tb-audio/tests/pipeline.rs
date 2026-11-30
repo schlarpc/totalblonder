@@ -290,6 +290,48 @@ fn mono_to_five_one() {
     }
 }
 
+/// 7.1 at 44.1 kHz in the WAVE order into a 7.1 track: eight planes in A/52 order, normalized
+/// and limited like any other track, and a tone in the back left lands in Lrs alone.
+#[test]
+fn seven_one_through_the_track() {
+    let secs = 30;
+    let mut x = program(9, 8, 44_100 * secs);
+    for p in &mut x {
+        for v in p.iter_mut() {
+            *v *= 0.2;
+        }
+    }
+    let r = run(
+        &x,
+        44_100,
+        InputLayout::default_for(8).unwrap(),
+        OutputLayout::SevenPointOne,
+        0.0,
+        true,
+    );
+    assert_eq!(r.out.len(), 8);
+    let (l, tp) = measure(&r.out, OutputLayout::SevenPointOne, 48_000 * 15);
+    assert!((l + 24.0).abs() <= 1.0, "{l:.2}");
+    assert!(tp <= -2.0, "{tp:.2}");
+    // A tone in BL (WAVE plane 4) only: Lrs (A/52 plane 5) carries it, nothing else does.
+    let n = 32_000 * 10;
+    let mut y = vec![vec![0.0f32; n]; 8];
+    y[4] = sine(440.0, 0.1, 32_000, n, 0.0);
+    let r = run(
+        &y,
+        32_000,
+        InputLayout::default_for(8).unwrap(),
+        OutputLayout::SevenPointOne,
+        0.0,
+        true,
+    );
+    let e = |p: &[f32]| p[48_000 * 5..].iter().map(|v| v * v).sum::<f32>();
+    assert!(e(&r.out[5]) > 1.0);
+    for c in [0, 1, 2, 3, 4, 6, 7] {
+        assert_eq!(e(&r.out[c]), 0.0, "channel {c}");
+    }
+}
+
 /// A tone burst at a known input time comes out at the sample its stamp says, through the
 /// resampler and the limiter's delay (the pipeline accounts for both).
 #[test]

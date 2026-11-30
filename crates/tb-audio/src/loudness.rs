@@ -9,7 +9,13 @@
 //!
 //! - K-weighting, Annex 1 Table 1 (pre-filter, the "head" shelf) and Table 2 (RLB high-pass),
 //!   coefficients at 48 kHz;
-//! - channel weights, Annex 1 Table 3: L, R, C 1.0; Ls, Rs 1.41 (+1.5 dB); LFE excluded;
+//! - channel weights, Annex 1 Table 3: L, R, C 1.0; Ls, Rs 1.41 (+1.5 dB); LFE excluded; for
+//!   layouts beyond 5.1, BS.1770-4's position-dependent weights: 1.41 for a loudspeaker below
+//!   30° of elevation at 60°–120° of azimuth, 1.0 elsewhere. The rear surrounds of 7.1 sit at
+//!   135°–150° (ITU-R BS.775-3, BS.2051), so they weigh 1.0, and the side surrounds of 7.1
+//!   (90°–110°) 1.41 as in 5.1 [from the standard's text as remembered: the BS.1770-4 PDF is
+//!   not in `docs/external`; FFmpeg's `ebur128` filter weighs every back and side channel
+//!   1.41];
 //! - loudness `L = −0.691 + 10 log10 Σ G_i z_i`, Annex 1 eq. (2);
 //! - gating, Annex 1 eqs. (3)–(7): blocks of 400 ms overlapping by 75 %, `Γa = −70 LKFS`,
 //!   `Γr = L(above Γa) − 10 LU`;
@@ -174,6 +180,7 @@ pub fn channel_weight(c: OutputChannel) -> Option<f64> {
     match c {
         OutputChannel::L | OutputChannel::C | OutputChannel::R => Some(1.0),
         OutputChannel::Ls | OutputChannel::Rs => Some(1.41),
+        OutputChannel::Lrs | OutputChannel::Rrs => Some(1.0),
         OutputChannel::Lfe => None,
     }
 }
@@ -522,6 +529,32 @@ mod tests {
         m.push(&[&x, &z]).unwrap();
         let l = m.integrated().unwrap().lufs();
         assert!((l + 3.01).abs() < 0.01, "{l}");
+    }
+
+    /// 7.1: a sine in each channel alone reads −3.01 LUFS plus the channel's weight: +1.50 dB
+    /// for the side surrounds Ls/Rs, nothing for the fronts and the rear surrounds, and LFE is
+    /// not measured.
+    #[test]
+    fn seven_one_channel_weights() {
+        let x = sine(997.0, 1.0, 48_000, 48_000 * 5, 0.0);
+        let z = vec![0.0; x.len()];
+        let layout = OutputLayout::SevenPointOne;
+        for (k, &c) in layout.channels().iter().enumerate() {
+            let mut m = LoudnessMeter::new(layout, false);
+            let mut planes: Vec<&[f32]> = vec![&z; 8];
+            planes[k] = &x;
+            m.push(&planes).unwrap();
+            let want = match c {
+                OutputChannel::Ls | OutputChannel::Rs => Some(-3.01 + 1.50),
+                OutputChannel::Lfe => None,
+                _ => Some(-3.01),
+            };
+            match (m.integrated(), want) {
+                (Some(l), Some(w)) => assert!((l.lufs() - w).abs() < 0.01, "{c:?}: {l:?}"),
+                (None, None) => {}
+                (got, w) => panic!("{c:?}: {got:?} vs {w:?}"),
+            }
+        }
     }
 
     #[test]

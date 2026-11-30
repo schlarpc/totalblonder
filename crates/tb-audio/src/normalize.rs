@@ -38,7 +38,7 @@
 //! program): long enough to average speech and music, short enough to follow a program
 //! change within the attack time.
 
-use crate::layout::OutputLayout;
+use crate::layout::{MAX_OUTPUT_CHANNELS, OutputLayout};
 use crate::loudness::{BlockMeter, Loudness, MeterError, STEP};
 
 /// Parameters of a [`Normalizer`] (SPEC §8.3; defaults in [`Default`], reasons in the module
@@ -239,7 +239,7 @@ impl Normalizer {
             let pos = STEP - self.meter.until_step();
             // Measure before the gain (feed-forward on the input).
             let done = {
-                let mut refs: [&[f32]; 6] = [&[]; 6];
+                let mut refs: [&[f32]; MAX_OUTPUT_CHANNELS] = [&[]; MAX_OUTPUT_CHANNELS];
                 for (r, p) in refs.iter_mut().zip(planes.iter()) {
                     *r = p;
                 }

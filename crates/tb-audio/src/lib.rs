@@ -8,8 +8,9 @@
 //! - [`resample`]: any rate from 8 to 192 kHz to 48 kHz, with a ratio trimmed continuously by up
 //!   to ±500 ppm (Kaiser-windowed sinc at a 64.64 fixed-point position; better than −115 dB
 //!   THD+N on sines; bit-transparent at 48 → 48 kHz with zero trim);
-//! - [`layout`]: input layouts, the output layouts we encode (2/0 and 3/2 + LFE) in A/52 order
-//!   (A/52 Table 5.8), and the mapping (A/52 §7.8.2 LoRo downmix, no synthetic upmix);
+//! - [`layout`]: input layouts, the output layouts we encode (1/0, 2/0, 3/2 + LFE, 7.1) in
+//!   A/52 order (A/52 Table 5.8), and the mapping (A/52 §7.8.2 LoRo downmix, no synthetic
+//!   upmix);
 //! - [`loudness`]: an ITU-R BS.1770-4 meter at 48 kHz (momentary, short-term, gated integrated,
 //!   4× true peak), validated against EBU Tech 3341 and ffmpeg;
 //! - [`normalize`]: the live normalizer toward −24 LKFS (A/85 §6), a slow gain with no
