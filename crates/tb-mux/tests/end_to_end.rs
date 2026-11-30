@@ -300,14 +300,45 @@ fn pmt_fields(section: &[u8]) -> (u8, Option<u8>) {
     (version, None)
 }
 
-/// A program whose E-AC-3 track changes its coding mode three times: the PMT of each mode is
-/// tied to the mode's first frame (`Mux::pmt_at`), and the table sets that carry the same PMT
-/// arrive before the frames are sent, as the table thread's would. Each new PMT is sent after
-/// the last frame of the old mode and is valid (its packet has left Bsys at 80 kbit/s) before
-/// the first byte of the new mode's first frame; the PMT before every frame describes it; the
-/// version goes up by one at each switch; and the independent checker finds nothing.
-#[test]
-fn a_pmt_switch_takes_effect_at_its_frame() {
+/// One audio frame a script pushes: its acmod, its size (`None`: the mode's), how far its PTS
+/// is from the frame's slot on the time line, and whether the mux must refuse it.
+#[derive(Clone, Copy)]
+struct Push {
+    acmod: u8,
+    size: Option<usize>,
+    shift: i64,
+    refused: bool,
+}
+
+impl Push {
+    fn of(acmod: u8) -> Self {
+        Push {
+            acmod,
+            size: None,
+            shift: 0,
+            refused: false,
+        }
+    }
+}
+
+/// What a run of [`switching`] gave.
+struct Switched {
+    /// (slot, version, number_of_channels) of each PMT sent.
+    pmts: Vec<(u64, u8, u8)>,
+    /// (first slot, last slot, acmod) of each audio frame sent.
+    frames: Vec<(u64, u64, u8)>,
+    stats: ProgramStats,
+    slot_ticks: u64,
+}
+
+/// A program of H.264 video and one E-AC-3 track, 5 s, the track's frames from `script` (the
+/// pushes for frame j, at their time less 600 ms). Whenever a push's acmod is not the one on
+/// air, its PMT is stamped (`pmt_table`) and tied to it (`Mux::pmt_at`), and the table set the
+/// table thread would build next is given at once (it must wait for the switch). Checked for
+/// every run: each frame sent is described by the PMT valid when it arrives (the PMT's own
+/// packet out of TBsys and Bsys), the version on air steps by exactly one, and
+/// `tb-ts-verify` finds nothing at S1 to S3 (SECT-VERSION-STEP among them).
+fn switching(script: impl Fn(u64) -> Vec<Push>) -> Switched {
     let leap = LeapSeconds(18);
     let now = GpsSeconds::from_unix(UNIX0, leap).unwrap();
     let mut versions = Versions::new();
@@ -347,7 +378,8 @@ fn a_pmt_switch_takes_effect_at_its_frame() {
         )
         .unwrap()
     };
-    let first = tables_in(2, &mut versions);
+    let mut aired = 2;
+    let first = tables_in(aired, &mut versions);
     let es_bps = 4_000_000;
     let tstd = VideoTstd::h264(100, 40, None).unwrap();
     let video_cfg = VideoConfig::new(
@@ -379,9 +411,6 @@ fn a_pmt_switch_takes_effect_at_its_frame() {
         stc: 1_000_000_000,
         unix_nanos: i128::from(UNIX0) * 1_000_000_000,
     });
-    // The track: 2/0, then 3/2 + LFE from frame 40, 1/0 from 70, 2/0 from 100.
-    let modes = [(0u64, 2u8), (40, 7), (70, 1), (100, 2)];
-    let mode_at = |j: u64| modes.iter().rev().find(|(f, _)| j >= *f).unwrap().1;
     let size = |acmod: u8| match acmod {
         1 => 384,
         2 => 768,
@@ -392,8 +421,6 @@ fn a_pmt_switch_takes_effect_at_its_frame() {
     let mut coded = 0u64;
     let slots = TsRate::DEFAULT.bps() * seconds / 1504;
     let mut bytes = Vec::with_capacity(slots as usize * 188);
-    // (slot, version, number_of_channels) of each PMT; (first slot, last slot, acmod) of each
-    // audio frame.
     let mut pmts: Vec<(u64, u8, u8)> = Vec::new();
     let mut frames: Vec<(u64, u64, u8)> = Vec::new();
     let mut produce = |m: &mut Mux, until: u64| {
@@ -437,70 +464,46 @@ fn a_pmt_switch_takes_effect_at_its_frame() {
             .unwrap();
             coded += 1;
         }
-        let acmod = mode_at(j);
-        if j > 0 && acmod != mode_at(j - 1) {
-            let aired = on_air(acmod).apply(&carrier.programs()[0]);
-            let (pmt, _) = pmt_table(&aired, &mut versions).unwrap();
-            m.pmt_at(0, Stream::Audio(0), pmt).unwrap();
-            // The table thread's next set, built after the switch: it waits for it.
-            m.set_tables(&tables_in(acmod, &mut versions));
+        for push in script(j) {
+            if push.acmod != aired {
+                aired = push.acmod;
+                let program = on_air(aired).apply(&carrier.programs()[0]);
+                let (pmt, _) = pmt_table(&program, &mut versions).unwrap();
+                m.pmt_at(0, Stream::Audio(0), pmt).unwrap();
+                // The table thread's next set, built after the switch: it waits for it.
+                m.set_tables(&tables_in(aired, &mut versions));
+            }
+            let r = m.push_audio(
+                0,
+                0,
+                AudioAu {
+                    data: eac3_frame_in(push.size.unwrap_or(size(push.acmod)), push.acmod),
+                    pts: Stc((t0 + j * AC3).saturating_add_signed(push.shift)),
+                    reconfig: None,
+                },
+            );
+            assert_eq!(r.is_err(), push.refused, "frame {j}: {r:?}");
         }
-        m.push_audio(
-            0,
-            0,
-            AudioAu {
-                data: eac3_frame_in(size(acmod), acmod),
-                pts: Stc(t0 + j * AC3),
-                reconfig: None,
-            },
-        )
-        .unwrap();
     }
     produce(&mut m, slots);
     drop(produce);
-    let s = m.program_stats(0).unwrap();
-    assert_eq!(
-        (s.audio_dropped, s.video_dropped, s.pmt_switches),
-        (0, 0, 3)
-    );
-    // Every frame is described by the PMT sent last before its first packet, and a new
-    // version is sent only after the last packet of the frame before.
     let slot_ticks = m.clock().slot_ticks();
-    let own = 184 * 8 * STC_HZ / 80_000; // the PMT's own packet leaving Bsys
-    let mut switches = 0;
-    for w in frames.windows(2) {
-        let ((_, prev_end, a), (start, _, b)) = (w[0], w[1]);
-        let before = pmts.iter().rev().find(|p| p.0 < start).unwrap();
-        assert_eq!(before.2, channels_of(b), "frame at slot {start}");
-        if a != b {
-            switches += 1;
-            let first_new = pmts
-                .iter()
-                .find(|p| p.2 == channels_of(b) && p.0 > prev_end);
-            let (at, ..) = *first_new.unwrap();
-            assert!(
-                pmts.iter().all(|p| p.0 <= prev_end || p.0 >= at),
-                "no PMT between the old frame and the switch"
-            );
-            let margin = (start - at) * slot_ticks;
-            assert!(margin >= own + slot_ticks, "margin {margin} ticks");
-            eprintln!(
-                "switch {a} -> {b}: PMT {} slots after the last old packet, {:.1} ms before \
-                 the first new one",
-                at - prev_end,
-                margin as f64 / 27_000.0
-            );
-        }
+    // The PMT's own packet out of TBsys (1 Mbit/s) and Bsys (80 kbit/s), after its slot.
+    let own = 188 * 8 * STC_HZ / 1_000_000 + 184 * 8 * STC_HZ / 80_000 + slot_ticks;
+    for &(start, _, acmod) in &frames {
+        let in_force = pmts
+            .iter()
+            .rev()
+            .find(|p| p.0 < start && (start - p.0) * slot_ticks >= own)
+            .unwrap();
+        assert_eq!(in_force.2, channels_of(acmod), "frame at slot {start}");
     }
-    assert_eq!(switches, 3);
-    let vers: Vec<u8> = pmts.iter().map(|p| p.1).collect();
-    let mut changes: Vec<u8> = vers
-        .windows(2)
-        .filter(|w| w[0] != w[1])
-        .map(|w| w[1])
-        .collect();
-    changes.dedup();
-    assert_eq!(changes, vec![1, 2, 3]);
+    let mut vers: Vec<u8> = pmts.iter().map(|p| p.1).collect();
+    vers.dedup();
+    assert!(
+        vers.windows(2).all(|w| w[1] == (w[0] + 1) % 32),
+        "versions on air {vers:?}"
+    );
     let r = check(
         &bytes,
         &Options {
@@ -516,4 +519,109 @@ fn a_pmt_switch_takes_effect_at_its_frame() {
         .map(|k| k.info().id)
         .collect();
     assert!(serious.is_empty(), "{serious:?}\n{}", r.details());
+    Switched {
+        pmts,
+        frames,
+        stats: m.program_stats(0).unwrap(),
+        slot_ticks,
+    }
+}
+
+/// A program whose E-AC-3 track changes its coding mode three times: the PMT of each mode is
+/// tied to the mode's first frame (`Mux::pmt_at`). Each new PMT is sent after the last frame
+/// of the old mode and is valid (its packet has left Bsys at 80 kbit/s) before the first byte
+/// of the new mode's first frame, and the versions on air are 0, 1, 2, 3.
+#[test]
+fn a_pmt_switch_takes_effect_at_its_frame() {
+    // 2/0, then 3/2 + LFE from frame 40, 1/0 from 70, 2/0 from 100.
+    let modes = [(0u64, 2u8), (40, 7), (70, 1), (100, 2)];
+    let mode_at = |j: u64| modes.iter().rev().find(|(f, _)| j >= *f).unwrap().1;
+    let r = switching(|j| vec![Push::of(mode_at(j))]);
+    let s = r.stats;
+    assert_eq!(
+        (s.audio_dropped, s.video_dropped, s.pmt_switches),
+        (0, 0, 3)
+    );
+    let mut switches = 0;
+    for w in r.frames.windows(2) {
+        let ((_, prev_end, a), (start, _, b)) = (w[0], w[1]);
+        if a != b {
+            switches += 1;
+            let (at, ..) = *r
+                .pmts
+                .iter()
+                .find(|p| p.2 == channels_of(b) && p.0 > prev_end)
+                .unwrap();
+            assert!(
+                r.pmts.iter().all(|p| p.0 <= prev_end || p.0 >= at),
+                "no PMT between the old frame and the switch"
+            );
+            eprintln!(
+                "switch {a} -> {b}: PMT {} slots after the last old packet, {:.1} ms before \
+                 the first new one",
+                at - prev_end,
+                ((start - at) * r.slot_ticks) as f64 / 27_000.0
+            );
+        }
+    }
+    assert_eq!(switches, 3);
+    let mut vers: Vec<u8> = r.pmts.iter().map(|p| p.1).collect();
+    vers.dedup();
+    assert_eq!(vers, vec![0, 1, 2, 3]);
+}
+
+/// A switch whose frame the mux refuses (here: a time stamp out of order), followed by a
+/// switch of the next frame to another mode: the first never finds a frame of its own, and
+/// still takes effect, just before the second. The version on air steps 0, 1, 2: none is
+/// skipped.
+#[test]
+fn a_switch_whose_frame_is_refused_still_takes_its_version() {
+    let r = switching(|j| match j {
+        // A 1/0 frame the mux refuses, then the frame in 3/2 + LFE.
+        40 => vec![
+            Push {
+                shift: -(AC3 as i64),
+                refused: true,
+                ..Push::of(1)
+            },
+            Push::of(7),
+        ],
+        41.. => vec![Push::of(7)],
+        _ => vec![Push::of(2)],
+    });
+    let s = r.stats;
+    assert_eq!((s.audio_dropped, s.pmt_switches), (0, 2));
+    let mut vers: Vec<u8> = r.pmts.iter().map(|p| p.1).collect();
+    vers.dedup();
+    assert_eq!(vers, vec![0, 1, 2]);
+    let modes: Vec<u8> = r.frames.iter().map(|f| f.2).collect();
+    assert_eq!(modes.iter().filter(|&&a| a == 1).count(), 0);
+}
+
+/// A switch whose frame is given up as late (too large to fit beside the frame before in the
+/// buffer before its time), the next frame switching again: the dropped frame's switch moves
+/// to the next frame ahead of its own, and both take effect. The versions on air step 0, 1,
+/// 2, 3.
+#[test]
+fn a_switch_on_a_dropped_frame_still_takes_its_version() {
+    let r = switching(|j| match j {
+        // After frame 39 (2/0), a 3/2 + LFE frame due a tick after it, of 12,500 bytes: with
+        // frame 39 it is more than the 12,896-byte buffer holds.
+        39 => vec![
+            Push::of(2),
+            Push {
+                size: Some(12_500),
+                shift: 1,
+                ..Push::of(7)
+            },
+        ],
+        40..80 => vec![Push::of(1)],
+        80.. => vec![Push::of(2)],
+        _ => vec![Push::of(2)],
+    });
+    let s = r.stats;
+    assert_eq!((s.audio_dropped, s.pmt_switches), (1, 3));
+    let mut vers: Vec<u8> = r.pmts.iter().map(|p| p.1).collect();
+    vers.dedup();
+    assert_eq!(vers, vec![0, 1, 2, 3]);
 }

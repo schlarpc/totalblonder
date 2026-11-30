@@ -424,11 +424,13 @@ pub struct MuxStats {
     pub null_packets: u64,
 }
 
-/// An access unit in a queue, and the PMT switch it starts (an id in its program's
-/// `changes`).
+/// An access unit in a queue, and the PMT switches it starts, in order (ids in its program's
+/// `changes`). It starts more than one only when switches given for its stream found no
+/// access unit before it (one refused, or given up as late): each still takes effect, one
+/// after the other before it, so the PMT's version on air steps by one at every switch.
 struct Queued<T> {
     au: T,
-    switch: Option<u64>,
+    switch: Vec<u64>,
 }
 
 impl<T> std::ops::Deref for Queued<T> {
@@ -444,34 +446,31 @@ impl<T> std::ops::DerefMut for Queued<T> {
     }
 }
 
-/// Moves the switch of an access unit given up to the one after it (or, with none queued, to
-/// the next pushed): the stream's state from there on is the one the switch describes.
-/// Returns a switch that could not be passed on, because the next has one of its own.
-fn pass_switch<T>(
-    q: &mut VecDeque<Queued<T>>,
-    next: &mut Option<u64>,
-    s: Option<u64>,
-) -> Option<u64> {
-    let s = s?;
-    let slot = match q.front_mut() {
+/// Moves the switches of an access unit given up to the one after it (or, with none queued,
+/// to the next pushed), before that one's own: the stream's state from there on is the one
+/// they describe, and none of them is lost.
+fn pass_switch<T>(q: &mut VecDeque<Queued<T>>, next: &mut Vec<u64>, s: Vec<u64>) {
+    if s.is_empty() {
+        return;
+    }
+    let to = match q.front_mut() {
         Some(h) => &mut h.switch,
         None => next,
     };
-    if slot.is_some() {
-        return Some(s);
-    }
-    *slot = Some(s);
-    None
+    let own = std::mem::replace(to, s);
+    to.extend(own);
 }
 
 /// A change of a program's PMT, in the order given.
 enum PmtChange {
     /// From the access unit tagged `id` on: `table`. `sent` once given to the carousel;
-    /// `ready` is the first slot time its access unit could otherwise have gone.
+    /// `valid` the STC from which it is valid, once known; `ready` the first slot time its
+    /// access unit could otherwise have gone.
     Switch {
         id: u64,
         table: Table,
         sent: bool,
+        valid: Option<u64>,
         ready: Option<u64>,
     },
     /// A table set's PMT that came after a switch still waiting.
@@ -489,8 +488,10 @@ fn settle(changes: &mut VecDeque<PmtChange>, carousel: &mut Carousel) {
 
 /// Whether the PMT switch `s`, which the access unit at the head of a stream starts, is valid
 /// in the slot starting at `now` (`slot` ticks long), every byte of the stream before the
-/// access unit having gone. When it is the program's next change and has not been sent, it
-/// is sent now. A switch no longer waiting (one replaced, [`Mux::pmt_at`]) holds nothing.
+/// access unit having gone. It is sent now when every change before it is a switch already
+/// sent whole: switches of other streams of the program that wait for their own access
+/// units do not hold it back, and the versions still go out in order. A switch no longer
+/// waiting holds nothing.
 fn switch_valid(
     changes: &mut VecDeque<PmtChange>,
     carousel: &mut Carousel,
@@ -499,43 +500,90 @@ fn switch_valid(
     slot: u64,
 ) -> bool {
     settle(changes, carousel);
-    let pos = changes
+    let Some(pos) = changes
         .iter()
-        .position(|c| matches!(c, PmtChange::Switch { id, .. } if *id == s));
-    match pos {
-        None => true,
-        // An earlier change first.
-        Some(k) if k > 0 => false,
-        Some(_) => {
-            let Some(PmtChange::Switch { table, sent, .. }) = changes.front_mut() else {
-                return false;
-            };
-            if !*sent {
-                // Without a table set yet there is no PMT to switch: nothing to wait for.
-                *sent = carousel.switch(table, now);
-                return !*sent;
+        .position(|c| matches!(c, PmtChange::Switch { id, .. } if *id == s))
+    else {
+        return true;
+    };
+    for c in changes.iter_mut().take(pos) {
+        match c {
+            // (only the switch sent last is still on its way: it is this one's turn once
+            // the carousel has sent it whole)
+            PmtChange::Switch {
+                table,
+                sent: true,
+                valid,
+                ..
+            } => {
+                if valid.is_none() {
+                    *valid = carousel.switch_valid_at(table.pid);
+                }
+                if valid.is_none() {
+                    return false;
+                }
             }
-            // Valid when its last byte has left Bsys, before this slot's first byte arrives.
-            carousel
-                .switch_valid_at(table.pid)
-                .is_some_and(|at| now >= at.saturating_add(slot))
+            _ => return false,
         }
     }
+    let Some(PmtChange::Switch {
+        table, sent, valid, ..
+    }) = changes.get_mut(pos)
+    else {
+        return false;
+    };
+    if !*sent {
+        *sent = true;
+        if carousel.switch(table, now) {
+            return false;
+        }
+        // Without a table set yet there is no PMT to switch: nothing to wait for.
+        *valid = Some(0);
+    }
+    if valid.is_none() {
+        *valid = carousel.switch_valid_at(table.pid);
+    }
+    // Valid when its last byte has left Bsys, before this slot's first byte arrives.
+    valid.is_some_and(|at| now >= at.saturating_add(slot))
+}
+
+/// Whether every switch of `list` (the switches an access unit starts, in order) is valid at
+/// `now`. The ones before the last that are valid are done at once: no byte of the stream
+/// goes between them.
+fn switches_valid(
+    changes: &mut VecDeque<PmtChange>,
+    carousel: &mut Carousel,
+    stats: &mut ProgramStats,
+    list: &mut Vec<u64>,
+    now: u64,
+    slot: u64,
+) -> bool {
+    while list.len() > 1 {
+        let s = list[0];
+        if !switch_valid(changes, carousel, s, now, slot) {
+            return false;
+        }
+        switch_done(changes, carousel, stats, s, now);
+        list.remove(0);
+    }
+    list.first()
+        .is_none_or(|&s| switch_valid(changes, carousel, s, now, slot))
 }
 
 /// The access unit that starts switch `s` could have gone at `now` but for the switch.
-fn note_wait(changes: &mut VecDeque<PmtChange>, s: u64, now: u64) {
+fn note_wait(changes: &mut VecDeque<PmtChange>, list: &[u64], now: u64) {
     for c in changes.iter_mut() {
         if let PmtChange::Switch { id, ready, .. } = c
-            && *id == s
+            && list.contains(id)
         {
             ready.get_or_insert(now);
         }
     }
 }
 
-/// The access unit that starts switch `s` goes at `now`: the switch is done, and the changes
-/// given after it that need no access unit take effect.
+/// Switch `s` has taken effect at `now` (its access unit goes, or the next of its access
+/// unit's switches is due): it is done, and the changes given after it that need no access
+/// unit take effect.
 fn switch_done(
     changes: &mut VecDeque<PmtChange>,
     carousel: &mut Carousel,
@@ -546,27 +594,12 @@ fn switch_done(
     let pos = changes
         .iter()
         .position(|c| matches!(c, PmtChange::Switch { id, .. } if *id == s));
-    if let Some(PmtChange::Switch {
-        table, sent, ready, ..
-    }) = pos.and_then(|k| changes.remove(k))
-    {
-        if sent {
-            carousel.switch_end(table.pid);
-        } else {
-            carousel.replace(&table);
-        }
+    if let Some(PmtChange::Switch { ready, .. }) = pos.and_then(|k| changes.remove(k)) {
         stats.pmt_switches += 1;
         if let Some(r) = ready {
             stats.max_switch_wait = stats.max_switch_wait.max(now.saturating_sub(r));
         }
     }
-    settle(changes, carousel);
-}
-
-/// An access unit tagged with switch `s` is given up and the one after it has a switch of its
-/// own: `s` never takes effect (its successor on the stream describes the stream from there).
-fn switch_dropped(changes: &mut VecDeque<PmtChange>, carousel: &mut Carousel, s: u64) {
-    changes.retain(|c| !matches!(c, PmtChange::Switch { id, .. } if *id == s));
     settle(changes, carousel);
 }
 
@@ -585,8 +618,8 @@ struct CurVideo {
 struct VideoState {
     cfg: VideoConfig,
     queue: VecDeque<Queued<VideoAu>>,
-    /// A PMT switch for the next access unit pushed.
-    next_switch: Option<u64>,
+    /// PMT switches for the next access unit pushed.
+    next_switch: Vec<u64>,
     cur: Option<CurVideo>,
     cc: Cc,
     tb: Leaky,
@@ -606,8 +639,8 @@ struct VideoState {
 struct AudioState {
     cfg: AudioConfig,
     queue: VecDeque<Queued<AudioAu>>,
-    /// A PMT switch for the next access unit pushed.
-    next_switch: Option<u64>,
+    /// PMT switches for the next access unit pushed.
+    next_switch: Vec<u64>,
     cur: Option<(Cursor<Vec<u8>>, Stc)>,
     cc: Cc,
     tb: Leaky,
@@ -687,7 +720,7 @@ impl Mux {
                 video: VideoState {
                     cfg: p.video.clone(),
                     queue: VecDeque::new(),
-                    next_switch: None,
+                    next_switch: Vec::new(),
                     cur: None,
                     cc: Cc::new(0),
                     tb: Leaky::new(512, p.video.rx_bps, t0),
@@ -704,7 +737,7 @@ impl Mux {
                     .map(|a| AudioState {
                         cfg: a.clone(),
                         queue: VecDeque::new(),
-                        next_switch: None,
+                        next_switch: Vec::new(),
                         cur: None,
                         cc: Cc::new(0),
                         // Rx for audio, Rec. §2.4.2.3 (p.15): AC-3 and E-AC-3 alike.
@@ -800,9 +833,10 @@ impl Mux {
     /// unit has gone, and holds the access unit until the PMT is valid (its last byte has left
     /// Bsys, H.222.0 §2.4.4). Any change of the PMT's content may be tied to an access unit of
     /// any of the program's streams; the changes take effect in the order given, so `table`
-    /// must be the program's PMT after every change given before it. A switch given for a
-    /// stream that has not yet had its access unit replaces the one before it (whose access
-    /// unit never came).
+    /// must be the program's PMT after every change given before it. Every switch given takes
+    /// effect, in order: one whose access unit never comes (refused, or given up as late)
+    /// takes effect just before the next switch of its stream, so the version on air steps
+    /// by one at each.
     pub fn pmt_at(&mut self, i: usize, stream: Stream, table: Table) -> Result<(), PushError> {
         let p = self.programs.get_mut(i).ok_or(PushError::NoStream)?;
         let ours = tb_psip::lineup::ProgramNumber::new(p.number).map(TableKind::Pmt);
@@ -815,13 +849,12 @@ impl Mux {
         };
         let id = self.switch_ids;
         self.switch_ids += 1;
-        if let Some(old) = next.replace(id) {
-            switch_dropped(&mut p.changes, &mut self.carousel, old);
-        }
+        next.push(id);
         p.changes.push_back(PmtChange::Switch {
             id,
             table,
             sent: false,
+            valid: None,
             ready: None,
         });
         Ok(())
@@ -879,7 +912,7 @@ impl Mux {
             return Err(PushError::Pes(tb_ts::pes::PesError::Empty));
         }
         v.last_dts = Some(au.dts);
-        let switch = v.next_switch.take();
+        let switch = std::mem::take(&mut v.next_switch);
         v.queue.push_back(Queued { au, switch });
         Ok(())
     }
@@ -905,7 +938,7 @@ impl Mux {
             au.data.len(),
         )?;
         a.last_pts = Some(au.pts);
-        let switch = a.next_switch.take();
+        let switch = std::mem::take(&mut a.next_switch);
         a.queue.push_back(Queued { au, switch });
         Ok(())
     }
@@ -1010,20 +1043,25 @@ impl Mux {
                         while let Some(h) = a.queue.front() {
                             let pk = (h.data.len() as u64 + 14).div_ceil(184);
                             if now + SlotClock::ticks_for(pk, 2_000_000) > h.pts.0 {
-                                let s = a.queue.pop_front().and_then(|h| h.switch);
-                                if let Some(s) = pass_switch(&mut a.queue, &mut a.next_switch, s) {
-                                    switch_dropped(&mut p.changes, carousel, s);
-                                }
+                                let s = a.queue.pop_front().map(|h| h.switch).unwrap_or_default();
+                                pass_switch(&mut a.queue, &mut a.next_switch, s);
                                 p.stats.audio_dropped += 1;
                             } else {
                                 break;
                             }
                         }
-                        let Some(h) = a.queue.front() else { continue };
+                        let Some(h) = a.queue.front_mut() else {
+                            continue;
+                        };
                         // A PMT switch goes as soon as the frame before has gone whole.
-                        let valid = h
-                            .switch
-                            .is_none_or(|s| switch_valid(&mut p.changes, carousel, s, now, slot));
+                        let valid = switches_valid(
+                            &mut p.changes,
+                            carousel,
+                            &mut p.stats,
+                            &mut h.switch,
+                            now,
+                            slot,
+                        );
                         let held: u64 = a.held.iter().map(|&(_, b)| b).sum();
                         if now + a.cfg.lead < h.pts.0
                             || held + h.data.len() as u64 > a.cfg.buffer_bytes
@@ -1031,9 +1069,7 @@ impl Mux {
                             continue;
                         }
                         if !valid {
-                            if let Some(s) = h.switch {
-                                note_wait(&mut p.changes, s, now);
-                            }
+                            note_wait(&mut p.changes, &h.switch, now);
                             continue;
                         }
                         h.pts
@@ -1052,7 +1088,7 @@ impl Mux {
         let a = &mut p.audio[t];
         if a.cur.is_none() {
             let Queued { au, switch } = a.queue.pop_front()?;
-            if let Some(s) = switch {
+            for s in switch {
                 switch_done(&mut p.changes, &mut self.carousel, &mut p.stats, s, now);
             }
             let h = pes::header(
@@ -1111,10 +1147,8 @@ impl Mux {
                     // Discard what can no longer be decoded in time, up to a key frame.
                     while let Some(h) = v.queue.front() {
                         if v.dropping && !h.keyframe {
-                            let s = v.queue.pop_front().and_then(|h| h.switch);
-                            if let Some(s) = pass_switch(&mut v.queue, &mut v.next_switch, s) {
-                                switch_dropped(&mut p.changes, carousel, s);
-                            }
+                            let s = v.queue.pop_front().map(|h| h.switch).unwrap_or_default();
+                            pass_switch(&mut v.queue, &mut v.next_switch, s);
                             p.stats.video_dropped += 1;
                             continue;
                         }
@@ -1132,24 +1166,27 @@ impl Mux {
                                 rate_bps: v.cfg.rate_bps,
                                 queued: v.queue.len() - 1,
                             });
-                            let s = v.queue.pop_front().and_then(|h| h.switch);
-                            if let Some(s) = pass_switch(&mut v.queue, &mut v.next_switch, s) {
-                                switch_dropped(&mut p.changes, carousel, s);
-                            }
+                            let s = v.queue.pop_front().map(|h| h.switch).unwrap_or_default();
+                            pass_switch(&mut v.queue, &mut v.next_switch, s);
                             v.dropping = true;
                             p.stats.video_dropped += 1;
                             continue;
                         }
                         break;
                     }
-                    let Some(h) = v.queue.front() else {
+                    let Some(h) = v.queue.front_mut() else {
                         v.tokens.set_owed(now, false);
                         continue;
                     };
                     // A PMT switch goes as soon as the access unit before has gone whole.
-                    let valid = h
-                        .switch
-                        .is_none_or(|s| switch_valid(&mut p.changes, carousel, s, now, slot));
+                    let valid = switches_valid(
+                        &mut p.changes,
+                        carousel,
+                        &mut p.stats,
+                        &mut h.switch,
+                        now,
+                        slot,
+                    );
                     if now + v.cfg.buffer_delay < h.dts.0 {
                         v.tokens.set_owed(now, false);
                         continue;
@@ -1157,9 +1194,7 @@ impl Mux {
                     // From here it waits only for a slot (or its PMT): its rate is owed.
                     v.tokens.set_owed(now, true);
                     if !valid {
-                        if let Some(s) = h.switch {
-                            note_wait(&mut p.changes, s, now);
-                        }
+                        note_wait(&mut p.changes, &h.switch, now);
                         continue;
                     }
                     h.dts
@@ -1182,7 +1217,7 @@ impl Mux {
         let v = &mut p.video;
         if v.cur.is_none() {
             let Queued { au, switch } = v.queue.pop_front()?;
-            if let Some(s) = switch {
+            for s in switch {
                 switch_done(&mut p.changes, &mut self.carousel, &mut p.stats, s, now);
             }
             let pk = (au.data.len() as u64 + 19).div_ceil(184);

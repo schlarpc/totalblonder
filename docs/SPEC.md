@@ -806,8 +806,21 @@ PMT is valid: the slot's end, plus the time for TBsys to empty, plus the time fo
 empty, with both models fed by the PAT and the PMT. The access unit waits until then. The
 changes of one program's PMT take effect in the order given: a table set's PMT that arrives
 while a switch waits is kept back until the switch is done (so the table thread's next set,
-which already holds the new content, never goes early). An access unit given up as late
-passes its switch to the next one. `tb_psip::build::OnAir` and `pmt_table` make the PMT of a
+which already holds the new content, never goes early).
+
+**Every version airs.** The table thread's stored versions step by one at each change, so
+the version on air must step by one too, whatever the mux refuses or drops. So no switch is
+ever dropped. An access unit carries a list of switches. A switch whose access unit is
+refused waits for the next access unit pushed on its stream, and one whose access unit is
+given up as late moves to the next access unit, ahead of that unit's own switch. Before
+the access unit goes, its switches go one after the other, each once the one before it is
+valid. While an earlier switch of the list is in force, none of the stream's bytes
+arrive, so it describes no frame wrongly (`tb-mux` tests
+`a_switch_whose_frame_is_refused_still_takes_its_version`,
+`a_switch_on_a_dropped_frame_still_takes_its_version`: versions 0, 1, 2 and 0, 1, 2, 3).
+A switch of one stream may be sent while a switch of another stream of the program waits
+for its access unit, once that one has been sent whole: the versions still go out in order.
+`tb_psip::build::OnAir` and `pmt_table` make the PMT of a
 program's streams as on air, with the version the next table build would give it.
 `tb-ts-verify` judges each audio frame against the PMT valid when the frame's first packet
 arrives, by its own Bsys model (§11.2).
