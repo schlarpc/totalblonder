@@ -13,6 +13,13 @@ use crate::rules::Rule;
 
 /// The transport buffer size, H.222.0 §2.4.2.3 (p.15).
 pub(crate) const TB_SIZE: f64 = 512.0;
+
+/// How many bytes an access unit may lack at its decoding time before it is an underflow:
+/// the model integrates byte counts in f64 through TBn and MBn, and over a minute of video
+/// the sums drift by small fractions of a byte (seen: an access unit whole 60 ms before its
+/// decoding time reported as "0 bytes" short, when PCR-only packets followed it and its end
+/// was not yet known). A real underflow lacks at least a byte.
+const BYTE_TOL: f64 = 0.5;
 /// Rx for system data, H.222.0 §2.4.2.3 (p.15).
 pub(crate) const RX_SYS: f64 = 1_000_000.0;
 /// Rx for audio other than ADTS AAC, H.222.0 §2.4.2.3 (p.15).
@@ -239,7 +246,7 @@ impl EsModel {
         if last.removed {
             // Removed before its end was known: decide the underflow now.
             if let Some(had) = last.in_at_time
-                && had + 1e-6 < end
+                && had + BYTE_TOL < end
                 && !low_delay
             {
                 let short = end - had;
@@ -277,7 +284,7 @@ impl EsModel {
         last.end = Some(end);
         if last.removed {
             if let Some(had) = last.in_at_time
-                && had + 1e-6 < end
+                && had + BYTE_TOL < end
                 && !low_delay
             {
                 let short = end - had;
@@ -378,7 +385,7 @@ impl EsModel {
         };
         match a.end {
             Some(end) => {
-                if e_in + 1e-6 < end && !self.p.low_delay {
+                if e_in + BYTE_TOL < end && !self.p.low_delay {
                     let short = end - e_in;
                     sink.emit(rule, pid, || {
                         format!("{short:.0} bytes of the access unit were not in the buffer at its decoding time {t:.6} s")
@@ -389,7 +396,7 @@ impl EsModel {
                 self.removed_upto = self.removed_upto.max(end);
             }
             None => {
-                if e_in + 1e-6 < fed {
+                if e_in + BYTE_TOL < fed {
                     // Bytes of the access unit that have already arrived are not all in the
                     // buffer: underflow whatever the end turns out to be.
                     if !self.p.low_delay {
