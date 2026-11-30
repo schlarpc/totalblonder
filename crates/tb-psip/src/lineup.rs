@@ -393,14 +393,16 @@ impl Carrier {
                 level_idc,
             } = p.video.codec
             {
-                // SCTE 128-1 Table 6: High with constraint_set1 0, or Main with it 1.
-                let set1 = constraint_flags & 0x40 != 0;
-                if !matches!((profile_idc, set1), (100, false) | (77, true))
+                // SCTE 128-1 Table 6: constraint_set0, 2 and 3 are 0; constraint_set1 is 0
+                // for High and 1 for Main.
+                let sets = constraint_flags & 0xF0;
+                if !matches!((profile_idc, sets), (100, 0x00) | (77, 0x40))
                     || !matches!(level_idc, 30 | 40 | 42)
                 {
                     return Err(Error::Lineup(format!(
-                        "program {n}: H.264 must be High (100) or Main (77 with constraint_set1) \
-                         at level 3.0, 4.0 or 4.2 (SCTE 128-1 §7.2)"
+                        "program {n}: H.264 must be High (100) or Main (77 with constraint_set1), \
+                         constraint_set0, 2 and 3 clear, at level 3.0, 4.0 or 4.2 \
+                         (SCTE 128-1 §7.2, Table 6)"
                     )));
                 }
             }

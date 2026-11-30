@@ -767,6 +767,12 @@ pub(crate) mod tests {
         assert!(with(77, 0, 30).is_err(), "Main without constraint_set1");
         assert!(with(100, 0, 41).is_err(), "level 4.1");
         assert!(with(66, 0xC0, 30).is_err(), "Baseline");
+        assert!(with(100, 0x80, 40).is_err(), "constraint_set0");
+        assert!(with(77, 0x50, 30).is_err(), "constraint_set3");
+        assert!(
+            with(100, 0x0C, 40).is_ok(),
+            "constraint_set4 and 5 are free"
+        );
     }
 
     /// A lineup guarantees a PMT that fits its 1,024-byte section. A program with three audio
