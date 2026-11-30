@@ -1218,6 +1218,19 @@ impl VideoGate {
             Ok(s) => s,
             Err(r) => {
                 reasons.push(r.at(at(first_au)));
+                // the verifier still says what is wrong in the pictures, on times one frame
+                // apart (the run ends here, so its timing state does not matter)
+                let start = self.run.as_ref().map_or(0, |r| r.next_dts);
+                let rough: Vec<(i64, i64)> = (0..g.aus.len() as i64)
+                    .map(|i| (start + i * 2 * field, start + (i + 4) * 2 * field))
+                    .collect();
+                reasons.extend(self.codec_reasons(g, &rough).into_iter().map(|r| {
+                    let a = r.at;
+                    r.at(At {
+                        group: Some(gi),
+                        au: a.au.or(first_au),
+                    })
+                }));
                 return Some(self.empty_verdict(reasons, closed));
             }
         };
