@@ -374,3 +374,345 @@ fn encoded_frames_meet_the_broadcast_rules() {
         Err(Violation::Eac3Blocks(1))
     );
 }
+
+/// A hand-built E-AC-3 frame of `words` 16-bit words: `strmtyp`, `substreamid`, `acmod`,
+/// `lfeon`, `chanmap` (dependent substreams), six blocks, bsid 16, dialnorm 27, bsmod `bsmod`
+/// in the informational metadata. The audio blocks are zeros; the CRC is correct.
+fn eac3_frame(
+    strmtyp: u32,
+    substreamid: u32,
+    acmod: u32,
+    lfeon: bool,
+    chanmap: Option<u16>,
+    bsmod: u32,
+    words: usize,
+) -> Vec<u8> {
+    let mut buf = vec![0u8; words * 2];
+    let mut w = BitWriter::new(&mut buf);
+    w.put(16, 0x0B77);
+    w.put(2, strmtyp);
+    w.put(3, substreamid);
+    w.put(11, words as u32 - 1);
+    w.put(2, 0); // fscod
+    w.put(2, 3); // numblkscod
+    w.put(3, acmod);
+    w.put(1, u32::from(lfeon));
+    w.put(5, 16); // bsid
+    w.put(5, 27); // dialnorm
+    w.put(1, 0); // compre
+    if strmtyp == 1 {
+        match chanmap {
+            Some(m) => {
+                w.put(1, 1);
+                w.put(16, u32::from(m));
+            }
+            None => w.put(1, 0),
+        }
+    }
+    w.put(1, 0); // mixmdate
+    w.put(1, 1); // infomdate
+    w.put(3, bsmod);
+    w.put(1, 0); // copyrightb
+    w.put(1, 1); // origbs
+    if acmod == 2 {
+        w.put(4, 0); // dsurmod, dheadphonmod
+    }
+    if acmod >= 6 {
+        w.put(2, 0); // dsurexmod
+    }
+    w.put(1, 0); // audprodie
+    w.put(1, 0); // sourcefscod
+    w.put(1, 0); // addbsie
+    w.finish();
+    crc::seal_whole_frame(&mut buf);
+    buf
+}
+
+/// The chanmap of the four surrounds of home 7.1: Ls, Rs, Lrs/Rrs (A/52 Table E2.5).
+const SURROUNDS_7_1: u16 =
+    inspect::Locations::LS | inspect::Locations::RS | inspect::Locations::LRS_RRS;
+
+/// Independent substream 0 in 5.1 and dependent substream 0 with the four surrounds: 7.1 as
+/// A/53 Part 6 §10.2 builds it. 768 + 512 words: 640 kbit/s together.
+fn seven_one_au() -> Vec<u8> {
+    let mut au = eac3_frame(0, 0, 7, true, None, 0, 768);
+    au.extend(eac3_frame(1, 0, 6, false, Some(SURROUNDS_7_1), 0, 512));
+    au
+}
+
+#[test]
+fn access_units_are_cut_and_read() {
+    use inspect::{Locations, access_units, inspect_access_unit};
+    let i1 = eac3_frame(0, 1, 2, false, None, 2, 256);
+    let mut payload = seven_one_au();
+    payload.extend(&i1);
+    let mut second = seven_one_au();
+    second.extend(&i1);
+    payload.extend(&second);
+    let aus: Vec<&[u8]> = access_units(&payload).map(Result::unwrap).collect();
+    assert_eq!(aus.len(), 2);
+    assert_eq!(aus[0], &second[..]);
+    let au = inspect_access_unit(aus[0]).unwrap();
+    assert_eq!(au.frames().len(), 3);
+    assert_eq!(
+        (au.independent_substreams(), au.dependent_substreams()),
+        (2, 1)
+    );
+    assert_eq!(au.bytes(), (768 + 512 + 256) * 2);
+    assert_eq!(au.bit_rate(), 768_000);
+    assert_eq!(au.samples(), 1536);
+    let main = au.program(0).unwrap();
+    assert_eq!((main.dependents, main.channels()), (1, 8));
+    assert_eq!(
+        main.locations,
+        Locations(Locations::of_acmod(7, true).0 | Locations::LRS_RRS)
+    );
+    assert_eq!(au.frames()[1].chanmap, Some(SURROUNDS_7_1));
+    assert_eq!(au.frames()[1].locations().channels(), 4);
+    let assoc = au.program(1).unwrap();
+    assert_eq!((assoc.dependents, assoc.channels()), (0, 2));
+    assert!(au.program(2).is_none());
+    // A stream of one substream: each frame is an access unit.
+    let one = eac3_frame(0, 0, 2, false, None, 0, 384);
+    let two = [one.clone(), one.clone()].concat();
+    assert_eq!(access_units(&two).count(), 2);
+    let a = inspect_access_unit(&one).unwrap();
+    assert_eq!((a.frames().len(), a.program(0).unwrap().channels()), (1, 2));
+    // Every frame's CRC is checked.
+    let mut bad = seven_one_au();
+    let n = bad.len();
+    bad[n - 100] ^= 1;
+    assert_eq!(inspect_access_unit(&bad), Err(InspectError::Crc));
+}
+
+#[test]
+fn access_unit_structure_is_checked() {
+    use inspect::{access_units, inspect_access_unit};
+    let i0 = eac3_frame(0, 0, 7, true, None, 0, 256);
+    let d0 = eac3_frame(1, 0, 6, false, Some(SURROUNDS_7_1), 0, 128);
+    let d1 = eac3_frame(1, 1, 2, false, None, 0, 128);
+    let i1 = eac3_frame(0, 1, 2, false, None, 0, 128);
+    let i2 = eac3_frame(0, 2, 1, false, None, 0, 128);
+    let structure = |parts: &[&Vec<u8>]| {
+        let au: Vec<u8> = parts.iter().flat_map(|p| p.iter().copied()).collect();
+        inspect_access_unit(&au)
+    };
+    assert!(structure(&[&i0, &d0, &d1, &i1, &i2]).is_ok());
+    for bad in [
+        vec![&d0, &i0],
+        vec![&i1],
+        vec![&i0, &d1],
+        vec![&i0, &i2],
+        vec![&i0, &i1, &i1],
+        vec![&i0, &i0],
+    ] {
+        assert!(
+            matches!(structure(&bad), Err(InspectError::Structure(_))),
+            "{:?}",
+            structure(&bad)
+        );
+    }
+    // A chanmap that counts three channels for a 2/2 substream.
+    let wrong = eac3_frame(
+        1,
+        0,
+        6,
+        false,
+        Some(inspect::Locations::LS | inspect::Locations::LRS_RRS),
+        0,
+        128,
+    );
+    assert!(matches!(
+        structure(&[&i0, &wrong]),
+        Err(InspectError::Structure(_))
+    ));
+    // A dependent substream may not start a payload.
+    let lone = [d0.clone(), i0.clone()].concat();
+    assert!(matches!(
+        access_units(&lone).next(),
+        Some(Err(InspectError::Structure(_)))
+    ));
+    // Too many frames in one access unit, in a valid order: 17.
+    let mut many = i0.clone();
+    for k in 0..8u32 {
+        many.extend(eac3_frame(1, k, 2, false, None, 0, 32));
+    }
+    many.extend(&i1);
+    for k in 0..7u32 {
+        many.extend(eac3_frame(1, k, 2, false, None, 0, 32));
+    }
+    assert_eq!(
+        access_units(&many).next(),
+        Some(Err(InspectError::TooManyFrames))
+    );
+    assert_eq!(inspect_access_unit(&many), Err(InspectError::TooManyFrames));
+}
+
+#[test]
+fn access_unit_broadcast_rules() {
+    use tb_ac3::broadcast::{self, ServiceType, Violation};
+    use tb_ac3::inspect::inspect_access_unit;
+    let tv = ServiceType::DigitalTelevision;
+    let param = ServiceType::Parameterized;
+    let check = |au: &[u8], s| broadcast::check_access_unit(&inspect_access_unit(au).unwrap(), s);
+    let seven = seven_one_au();
+    assert_eq!(check(&seven, param), Ok(()));
+    assert_eq!(
+        check(&seven, tv),
+        Err(Violation::SingleSubstreamOnly {
+            independent: 1,
+            dependent: 1
+        })
+    );
+    assert!(check(&seven, ServiceType::Audio).is_err());
+    // 5.1 alone is fine on both; ME is not a main service on 2 and 3.
+    let five = eac3_frame(0, 0, 7, true, None, 0, 768);
+    assert_eq!(check(&five, tv), Ok(()));
+    assert_eq!(check(&five, param), Ok(()));
+    let me = eac3_frame(0, 0, 7, true, None, 1, 768);
+    assert_eq!(check(&me, tv), Err(Violation::MusicAndEffects));
+    assert_eq!(check(&me, param), Ok(()));
+    // The core of 7.1 must be 3/2 with LFE.
+    let mut no_lfe = eac3_frame(0, 0, 7, false, None, 0, 768);
+    no_lfe.extend(eac3_frame(1, 0, 6, false, Some(SURROUNDS_7_1), 0, 512));
+    assert!(matches!(
+        check(&no_lfe, param),
+        Err(Violation::ExtensionCore {
+            acmod: 7,
+            lfeon: false
+        })
+    ));
+    // A dependent substream that only replaces (chanmape 0) adds nothing: not allowed.
+    let mut replace = eac3_frame(0, 0, 7, true, None, 0, 768);
+    replace.extend(eac3_frame(1, 0, 6, false, None, 0, 512));
+    assert_eq!(
+        check(&replace, param),
+        Err(Violation::DependentWithoutExtension(6))
+    );
+    // More than 7.1: Lrs/Rrs and Lw/Rw on top of 5.1.
+    let mut nine = eac3_frame(0, 0, 7, true, None, 0, 768);
+    nine.extend(eac3_frame(
+        1,
+        0,
+        6,
+        false,
+        Some(inspect::Locations::LRS_RRS | inspect::Locations::LW_RW),
+        0,
+        512,
+    ));
+    assert!(matches!(
+        check(&nine, param),
+        Err(Violation::MainChannels {
+            channels: 10,
+            max: 8,
+            ..
+        })
+    ));
+    // Two dependent substreams; a dependent of substream 1; five independent substreams.
+    let mut two_dep = seven_one_au();
+    two_dep.extend(eac3_frame(
+        1,
+        1,
+        1,
+        false,
+        Some(inspect::Locations::CS),
+        0,
+        64,
+    ));
+    assert_eq!(check(&two_dep, param), Err(Violation::TooManyDependent(2)));
+    let mut dep_of_1 = eac3_frame(0, 0, 7, true, None, 0, 768);
+    dep_of_1.extend(eac3_frame(0, 1, 2, false, None, 0, 256));
+    dep_of_1.extend(eac3_frame(1, 0, 6, false, Some(SURROUNDS_7_1), 0, 256));
+    assert_eq!(
+        check(&dep_of_1, param),
+        Err(Violation::DependentOfAssociated(1))
+    );
+    let mut five_ind = eac3_frame(0, 0, 2, false, None, 0, 256);
+    for id in 1..5 {
+        five_ind.extend(eac3_frame(0, id, 1, false, None, 0, 64));
+    }
+    assert_eq!(
+        check(&five_ind, param),
+        Err(Violation::TooManyIndependent(5))
+    );
+    // The rate limit is for all substreams together: two frames of 2048 words each are
+    // 2048 kbit/s, legal; four are 4096 kbit/s, not.
+    let mut big = eac3_frame(0, 0, 7, true, None, 0, 2048);
+    big.extend(eac3_frame(1, 0, 6, false, Some(SURROUNDS_7_1), 0, 2048));
+    assert_eq!(check(&big, param), Ok(()));
+    big.extend(eac3_frame(0, 1, 7, true, None, 0, 2048));
+    big.extend(eac3_frame(0, 2, 7, true, None, 0, 2048));
+    assert_eq!(check(&big, param), Err(Violation::TotalBitRate(4_096_000)));
+    // The descriptor of 7.1: number_of_channels '101', complete main only (A/52 Table G.3).
+    let f = broadcast::eac3_program_descriptor_fields(0, 7, None, 8).unwrap();
+    assert_eq!((f.number_of_channels, f.full_service_flag), (0b101, true));
+    assert_eq!(
+        broadcast::eac3_program_descriptor_fields(0, 7, None, 6)
+            .unwrap()
+            .number_of_channels,
+        0b100
+    );
+    assert_eq!(
+        broadcast::eac3_program_descriptor_fields(3, 7, None, 8),
+        Err(broadcast::DescriptorError::ExtendedNotCompleteMain { bsmod: 3 })
+    );
+}
+
+/// Random sequences of substream frames, and damaged copies of them: the access unit cutter and
+/// inspector never panic, every step makes progress, and an access unit never has more than
+/// the frame limit.
+#[test]
+fn random_substream_payloads_never_panic() {
+    use inspect::{MAX_ACCESS_UNIT_FRAMES, access_units, inspect_access_unit};
+    let mut rng = Rng::new(0xac71);
+    let mut pick = |n: usize| ((rng.uniform() + 1.0) * 0.5 * n as f64) as usize % n.max(1);
+    let ac3 = Config::new(AudioCodingMode::STEREO, false, BitRate::Kbps96).unwrap();
+    let pieces = [
+        eac3_frame(0, 0, 7, true, None, 0, 200),
+        eac3_frame(1, 0, 6, false, Some(SURROUNDS_7_1), 0, 150),
+        eac3_frame(1, 1, 2, false, Some(inspect::Locations::LW_RW), 0, 40),
+        eac3_frame(0, 1, 2, false, None, 2, 90),
+        eac3_frame(0, 2, 1, false, None, 7, 33),
+        eac3_frame(2, 0, 2, false, None, 0, 64),
+        eac3_header(0, 0, 0),
+        frames_of(ac3.into(), 1).remove(0),
+    ];
+    let mut whole = 0;
+    for round in 0..4000 {
+        let mut payload = Vec::new();
+        for _ in 0..pick(24) {
+            payload.extend(&pieces[pick(pieces.len())]);
+        }
+        if round % 3 == 1 && !payload.is_empty() {
+            let at = pick(payload.len());
+            payload[at] ^= 1 << pick(8);
+        }
+        if round % 5 == 2 {
+            payload.truncate(pick(payload.len() + 1));
+        }
+        let mut consumed = 0;
+        let mut steps = 0;
+        for au in access_units(&payload) {
+            steps += 1;
+            let Ok(au) = au else { break };
+            consumed += au.len();
+            if let Ok(info) = inspect_access_unit(au) {
+                whole += 1;
+                assert!(info.frames().len() <= MAX_ACCESS_UNIT_FRAMES);
+                assert_eq!(info.bytes(), au.len());
+                assert!(info.main().starts_access_unit());
+                for s in [
+                    tb_ac3::broadcast::ServiceType::DigitalTelevision,
+                    tb_ac3::broadcast::ServiceType::Parameterized,
+                ] {
+                    let _ = tb_ac3::broadcast::check_access_unit(&info, s);
+                }
+                let _ = info.program(0).map(|p| p.channels());
+            }
+        }
+        assert!(consumed <= payload.len());
+        assert!(steps <= payload.len() / inspect::HEAD_BYTES + 1);
+    }
+    // The random sequences do reach the deep checks.
+    assert!(whole > 1000, "{whole} access units read");
+}

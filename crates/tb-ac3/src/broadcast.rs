@@ -3,18 +3,55 @@
 //! rule carries the clause it comes from.
 //!
 //! The sources: A/53 Part 5:2014 (AC-3 in ATSC), A/53 Part 6:2013 (E-AC-3 in ATSC), A/52:2012
-//! Annex A (AC-3 in the MPEG-2 multiplex) and Annex G (E-AC-3 in the MPEG-2 multiplex), A/53
-//! Part 3:2013 (descriptors), and SCTE 54 2024, which makes the ATSC rules the cable rules:
-//! AC-3 per A/53 Part 5 and E-AC-3 per A/53 Part 6 (SCTE 54 §7.3, p.13), the audio T-STD per
-//! A/52 Annex A §A4.4 and Annex G §G3.6.1 (SCTE 54 §7.1.2, p.12).
+//! Annex A (AC-3 in the MPEG-2 multiplex), Annex E (E-AC-3, its substreams) and Annex G (E-AC-3
+//! in the MPEG-2 multiplex), A/53 Part 3:2013 (service types, descriptors), and SCTE 54 2024,
+//! which makes the ATSC rules the cable rules: AC-3 per A/53 Part 5 and E-AC-3 per A/53 Part 6
+//! (SCTE 54 §7.3, p.13), the audio T-STD per A/52 Annex A §A4.4 and Annex G §G3.6.1 (SCTE 54
+//! §7.1.2, p.12).
 //!
-//! [`check`] applies the per-frame rules to the facts of an [`inspect`](crate::inspect)ed frame.
-//! Rules about the stream as a whole (the same layout in every frame, which substreams appear,
-//! the PES packing) are the caller's: they are listed here as constants and notes.
+//! # Substreams and 7.1
+//!
+//! An E-AC-3 stream can carry several substreams (A/52 §E2.3.1.2, p.160). What ATSC allows
+//! depends on the service_type of the virtual channel ([`ServiceType`]):
+//!
+//! - **service_type 2 (digital television) and 3 (audio)**, what a cable channel normally is:
+//!   the stream "shall consist of a single independent substream", strmtyp `00`,
+//!   substreamid `000` (A/53 Part 6 §7.1.5, p.11), and "for a main audio service, the maximum
+//!   number of audio channels shall be 5.1" (§7.1, p.11). No dependent substream, so no 7.1.
+//!   ME as a main service is prohibited (§7.1.2).
+//! - **service_type 7 (parameterized service, A/71)**: a main service of up to 7.1 (§7.2,
+//!   p.11). At most four independent substreams, ids 0–3 (§7.2.8, §7.2.8.1); at most one
+//!   dependent substream, id 0, which belongs to independent substream 0 (§7.2.8, §7.2.8.2).
+//!   A main service of up to 5.1 has no dependent substream (§7.2.8.3). One of more than 5.1
+//!   has independent substream 0 in 3/2 (acmod 7) carrying a downmix of the whole program, with
+//!   lfeon 1, and the one dependent substream with the added channels (§7.2.8.4, p.13; the
+//!   structure is §10.2–§10.3). An associated service in independent substream 1–3 has at most
+//!   5.1 (§5.1, §7.2.8). Such a channel also needs A/71's component_list_descriptor in the VCT
+//!   (§7.2.9), which is outside this crate.
+//!
+//! For every service type: 48 kHz, bsid 16 and six blocks in every frame (§5.1); all
+//! substreams together from 32 to 3024 kbit/s (§5.1: the limit applies "regardless of the
+//! substream configurations"); acmod 1–7 (§5.3). The access unit, 1536 samples of every
+//! substream, goes whole into one PES packet, starting with independent substream 0 (A/52
+//! §G3.3, p.259–260), and the audio buffer is 12896 bytes whatever the substreams
+//! ([`EAC3_AUDIO_BUFFER_BYTES`]): BSdec is one access unit at 3024 kbit/s, so a stream within
+//! the rate limit fits.
+//!
+//! A/53 Part 6 §7.2.8.4 says the dependent substream of 7.1 has acmod `010`; its own §10.2 and
+//! A/52's chanmap example (§E2.3.1.8, p.163) put the four surround channels in it (acmod `110`,
+//! chanmap Ls, Rs, Lrs/Rrs). The two cannot both hold, so [`check_access_unit`] limits what both
+//! agree on: the program as a decoder outputs it has at most 7.1 channels with LFE
+//! [inferred].
+//!
+//! [`check`] applies the rules to one frame that is a whole access unit: independent substream
+//! 0 alone, which is what service types 2 and 3 allow. [`check_access_unit`] applies them to an
+//! [`inspect_access_unit`](crate::inspect::inspect_access_unit)ed access unit for a given
+//! service type. Rules about the stream over time (the same layout in every access unit) are
+//! the caller's.
 
 use crate::config::Codec;
 use crate::eac3::parse::StreamType;
-use crate::inspect::FrameInfo;
+use crate::inspect::{AccessUnitInfo, FrameInfo};
 
 /// The only sample rate: 48 kHz, fscod `00` (A/53 Part 5:2014 §5.1, p.6; A/53 Part 6:2013
 /// §5.1, p.8).
@@ -65,6 +102,23 @@ pub const EAC3_MIN_BIT_RATE: u32 = 32_000;
 /// 6:2013 §5.1, p.8).
 pub const EAC3_MAX_BIT_RATE: u32 = 3_024_000;
 
+/// E-AC-3, service_type 7: the most independent substreams, ids 0 to 3 (A/53 Part 6:2013
+/// §7.2.8, §7.2.8.1, p.13).
+pub const EAC3_MAX_INDEPENDENT_SUBSTREAMS: usize = 4;
+
+/// E-AC-3, service_type 7: the most dependent substreams, one, id 0, of independent substream 0
+/// (A/53 Part 6:2013 §7.2.8, §7.2.8.2, p.13).
+pub const EAC3_MAX_DEPENDENT_SUBSTREAMS: usize = 1;
+
+/// E-AC-3: the most channels of a main service on service_type 2 and 3, 5.1 (A/53 Part 6:2013
+/// §7.1, p.11), and of an associated service in its own independent substream on any service
+/// type (§5.1, §7.2.8). LFE counts as one.
+pub const EAC3_MAX_CHANNELS_5_1: usize = 6;
+
+/// E-AC-3: the most channels of a main service on service_type 7, 7.1 (A/53 Part 6:2013 §7.2,
+/// §7.2.8.4, p.11–13). LFE counts as one.
+pub const EAC3_MAX_CHANNELS_7_1: usize = 8;
+
 /// E-AC-3: the largest syncframe, 2048 words (frmsiz is 11 bits, A/52 §E2.3.1.3, p.161). At six
 /// blocks and 48 kHz that is 1024 kbit/s for one substream.
 pub const EAC3_MAX_FRAME_BYTES: usize = 4096;
@@ -84,6 +138,39 @@ pub const EAC3_AUDIO_BUFFER_BYTES: usize = EAC3_BS_MUX + EAC3_BS_PAD + EAC3_BS_D
 /// SCTE 54 §7.9.3.3, p.20). It goes in the ES_info loop of the stream in the PMT, and must be
 /// there for every stream of stream_type 0x87.
 pub const EAC3_DESCRIPTOR_TAG: u8 = 0xCC;
+
+/// The ATSC service_type of the virtual channel that carries a program (A/53 Part 3:2013
+/// §5.1.3, p.10–11; A/65 Table 6.7). It decides which E-AC-3 substreams a stream may have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ServiceType {
+    /// 0x02, ATSC digital television (A/53 Part 3 §5.1.3.1). One independent substream, up to
+    /// 5.1 (A/53 Part 6 §7.1).
+    DigitalTelevision,
+    /// 0x03, ATSC audio (A/53 Part 3 §5.1.3.2). The same E-AC-3 rules as 0x02.
+    Audio,
+    /// 0x07, parameterized service (A/71; A/53 Part 3 §5.1.3.3). Up to 7.1 with a dependent
+    /// substream, and associated services in independent substreams 1–3 (A/53 Part 6 §7.2).
+    Parameterized,
+}
+
+impl ServiceType {
+    /// The service_type code.
+    pub fn code(self) -> u8 {
+        match self {
+            ServiceType::DigitalTelevision => 0x02,
+            ServiceType::Audio => 0x03,
+            ServiceType::Parameterized => 0x07,
+        }
+    }
+
+    /// The most channels of the main service, LFE counted as one: 6 (5.1) or 8 (7.1).
+    pub fn max_main_channels(self) -> usize {
+        match self {
+            ServiceType::DigitalTelevision | ServiceType::Audio => EAC3_MAX_CHANNELS_5_1,
+            ServiceType::Parameterized => EAC3_MAX_CHANNELS_7_1,
+        }
+    }
+}
 
 /// A frame fact that breaks a broadcast rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -120,6 +207,76 @@ pub enum Violation {
         /// substreamid.
         id: u8,
     },
+    /// strmtyp 2 (converted from AC-3), which no service type allows.
+    #[error(
+        "E-AC-3 strmtyp 2 (converted from AC-3); every substream must be strmtyp 0 or 1 (A/53 Part 6 §7.1.5, §7.2.8.1, §7.2.8.2)"
+    )]
+    ConvertedSubstream,
+    /// Service types 2 and 3: more than one substream.
+    #[error(
+        "E-AC-3 with {independent} independent and {dependent} dependent substreams; service_type \
+         2 and 3 allow independent substream 0 alone (A/53 Part 6 §7.1.5)"
+    )]
+    SingleSubstreamOnly {
+        /// Independent substreams in the access unit.
+        independent: usize,
+        /// Dependent substreams in the access unit.
+        dependent: usize,
+    },
+    /// Service type 7: more than four independent substreams.
+    #[error("E-AC-3 with {0} independent substreams; at most 4 (A/53 Part 6 §7.2.8)")]
+    TooManyIndependent(usize),
+    /// Service type 7: more than one dependent substream.
+    #[error("E-AC-3 with {0} dependent substreams; at most 1 (A/53 Part 6 §7.2.8)")]
+    TooManyDependent(usize),
+    /// Service type 7: a dependent substream that belongs to an independent substream other
+    /// than 0.
+    #[error(
+        "a dependent substream of independent substream {0}; only substream 0 may have one \
+         (A/53 Part 6 §7.2.8)"
+    )]
+    DependentOfAssociated(u8),
+    /// The main service has more channels than the service type allows.
+    #[error(
+        "main service of {channels} channels; service_type {service:#04x} allows {max} \
+         (A/53 Part 6 §7.1, §7.2)"
+    )]
+    MainChannels {
+        /// Channels a decoder of the whole program outputs, LFE included.
+        channels: usize,
+        /// The limit.
+        max: usize,
+        /// The service_type code.
+        service: u8,
+    },
+    /// A dependent substream that adds no channel: a main service of up to 5.1 has none.
+    #[error(
+        "a dependent substream on a main service of {0} channels; up to 5.1 has none \
+         (A/53 Part 6 §7.2.8.3)"
+    )]
+    DependentWithoutExtension(usize),
+    /// More than 5.1 channels with independent substream 0 not in 3/2 with LFE.
+    #[error(
+        "more than 5.1 channels needs independent substream 0 in 3/2 with LFE; it has acmod \
+         {acmod}, lfeon {lfeon} (A/53 Part 6 §7.2.8.4)"
+    )]
+    ExtensionCore {
+        /// acmod of independent substream 0.
+        acmod: u8,
+        /// lfeon of independent substream 0.
+        lfeon: bool,
+    },
+    /// All substreams together outside 32–3024 kbit/s.
+    #[error(
+        "E-AC-3 access unit at {0} bit/s; all substreams together must be 32000..=3024000 \
+         (A/53 Part 6 §5.1)"
+    )]
+    TotalBitRate(u32),
+    /// Music and effects as the main service where the service type prohibits it.
+    #[error(
+        "bsmod 1 (music and effects) is prohibited for service_type 2 and 3 (A/53 Part 6 §7.1.2)"
+    )]
+    MusicAndEffects,
     /// dialnorm 0, which is reserved, so the frame does not say its loudness.
     #[error(
         "dialnorm 0 is reserved (A/52 §5.4.2.8); the stream must state its loudness (A/53 Part 5 §5.5, Part 6 §5.5)"
@@ -127,16 +284,8 @@ pub enum Violation {
     Dialnorm,
 }
 
-/// Checks one frame's facts against the per-frame rules for a service of ATSC service_type 2
-/// or 3 (digital television, audio), which is what a cable channel carries:
-///
-/// - both: 48 kHz; acmod 1..=7; dialnorm not 0;
-/// - AC-3: bsid 8, at most 448 kbit/s (A/53 Part 5 §5.1, §5.3);
-/// - E-AC-3: bsid 16, six blocks, 32..=3024 kbit/s, strmtyp 0 with substreamid 0 (A/53 Part 6
-///   §5.1, §7.1.5).
-///
-/// The first broken rule is returned.
-pub fn check(info: &FrameInfo) -> Result<(), Violation> {
+/// The rules every frame of either syntax meets: 48 kHz; acmod 1..=7; dialnorm not 0.
+fn check_common(info: &FrameInfo) -> Result<(), Violation> {
     if info.sample_rate != SAMPLE_RATE_HZ {
         return Err(Violation::SampleRate(info.sample_rate));
     }
@@ -146,6 +295,41 @@ pub fn check(info: &FrameInfo) -> Result<(), Violation> {
     if info.dialnorm == 0 {
         return Err(Violation::Dialnorm);
     }
+    Ok(())
+}
+
+/// The rules every E-AC-3 frame meets, whatever its substream: [`check_common`], bsid 16, six
+/// blocks (A/53 Part 6 §5.1), strmtyp 0 or 1 (§7.1.5, §7.2.8.1, §7.2.8.2).
+fn check_eac3_frame(info: &FrameInfo) -> Result<(), Violation> {
+    check_common(info)?;
+    if info.codec != Codec::Eac3 || info.bsid != EAC3_BSID {
+        return Err(Violation::Eac3Bsid(info.bsid));
+    }
+    if info.blocks != EAC3_BLOCKS {
+        return Err(Violation::Eac3Blocks(info.blocks));
+    }
+    if info
+        .substream
+        .is_some_and(|s| s.stream_type == StreamType::ConvertedFromAc3)
+    {
+        return Err(Violation::ConvertedSubstream);
+    }
+    Ok(())
+}
+
+/// Checks one frame that is a whole access unit, against the rules for a service of ATSC
+/// service_type 2 or 3 (digital television, audio), which is what a cable channel carries:
+///
+/// - both: 48 kHz; acmod 1..=7; dialnorm not 0;
+/// - AC-3: bsid 8, at most 448 kbit/s (A/53 Part 5 §5.1, §5.3);
+/// - E-AC-3: bsid 16, six blocks, 32..=3024 kbit/s, strmtyp 0 with substreamid 0 (A/53 Part 6
+///   §5.1, §7.1.5).
+///
+/// A frame of any other substream fails with [`Violation::Eac3Substream`]: on service types 2
+/// and 3 it is not allowed at all, and on service type 7 it is judged with the frames around
+/// it by [`check_access_unit`]. The first broken rule is returned.
+pub fn check(info: &FrameInfo) -> Result<(), Violation> {
+    check_common(info)?;
     match info.codec {
         Codec::Ac3 => {
             if info.bsid != AC3_BSID {
@@ -175,6 +359,102 @@ pub fn check(info: &FrameInfo) -> Result<(), Violation> {
                 }
                 None => {}
             }
+        }
+    }
+    Ok(())
+}
+
+/// Checks an access unit, every substream of it, against the rules for `service`. An access
+/// unit of one AC-3 frame is judged by [`check`] (A/53 Part 5). For E-AC-3:
+///
+/// - every frame: 48 kHz, bsid 16, six blocks, acmod 1..=7, dialnorm not 0, strmtyp 0 or 1
+///   (A/53 Part 6 §5.1, §5.3, §7.1.5, §7.2.8.1–2); no AC-3 frame inside (bsid 16, §5.1);
+/// - all substreams together: 32..=3024 kbit/s (§5.1);
+/// - service_type 2 and 3: independent substream 0 alone (§7.1.5), not music and effects when
+///   the stream says its bsmod (§7.1.2);
+/// - service_type 7: at most four independent substreams and one dependent substream, the
+///   dependent one of independent substream 0 (§7.2.8);
+/// - the main service (independent substream 0 with its dependents) at most 5.1 on service
+///   type 2 and 3, 7.1 on 7 (§7.1, §7.2); with a dependent substream, more than 5.1, with
+///   independent substream 0 in 3/2 with LFE (§7.2.8.3, §7.2.8.4).
+///
+/// An associated service in independent substream 1–3 has no dependent substream, so it has at
+/// most 3/2 + LFE, the 5.1 of §5.1, by its acmod. The order of the substreams is checked by
+/// [`inspect_access_unit`](crate::inspect::inspect_access_unit). The first broken rule is
+/// returned.
+pub fn check_access_unit(au: &AccessUnitInfo, service: ServiceType) -> Result<(), Violation> {
+    let frames = au.frames();
+    let main = au.main();
+    if frames.len() == 1 && main.codec == Codec::Ac3 {
+        return check(main);
+    }
+    for f in frames {
+        check_eac3_frame(f)?;
+    }
+    let rate = au.bit_rate();
+    if !(EAC3_MIN_BIT_RATE..=EAC3_MAX_BIT_RATE).contains(&rate) {
+        return Err(Violation::TotalBitRate(rate));
+    }
+    let independent = au.independent_substreams();
+    let dependent = au.dependent_substreams();
+    match service {
+        ServiceType::DigitalTelevision | ServiceType::Audio => {
+            if independent != 1 || dependent != 0 {
+                return Err(Violation::SingleSubstreamOnly {
+                    independent,
+                    dependent,
+                });
+            }
+            if main.bsmod == Some(1) {
+                return Err(Violation::MusicAndEffects);
+            }
+        }
+        ServiceType::Parameterized => {
+            if independent > EAC3_MAX_INDEPENDENT_SUBSTREAMS {
+                return Err(Violation::TooManyIndependent(independent));
+            }
+            if dependent > EAC3_MAX_DEPENDENT_SUBSTREAMS {
+                return Err(Violation::TooManyDependent(dependent));
+            }
+            // The dependent substreams of substream 0 come right after it; any later one
+            // belongs to the independent substream before it.
+            let mut owner = 0u8;
+            for f in frames {
+                match f.substream {
+                    Some(s) if s.stream_type == StreamType::Dependent => {
+                        if owner != 0 {
+                            return Err(Violation::DependentOfAssociated(owner));
+                        }
+                    }
+                    Some(s) => owner = s.id,
+                    None => owner = 0,
+                }
+            }
+        }
+    }
+    let program = au.program(0).ok_or(Violation::Eac3Substream {
+        stream_type: StreamType::Independent,
+        id: 0,
+    })?;
+    let channels = program.channels();
+    let max = service.max_main_channels();
+    if channels > max {
+        return Err(Violation::MainChannels {
+            channels,
+            max,
+            service: service.code(),
+        });
+    }
+    if program.dependents > 0 {
+        if channels <= EAC3_MAX_CHANNELS_5_1 {
+            return Err(Violation::DependentWithoutExtension(channels));
+        }
+        let core = program.independent;
+        if core.acmod != 7 || !core.lfeon {
+            return Err(Violation::ExtensionCore {
+                acmod: core.acmod,
+                lfeon: core.lfeon,
+            });
         }
     }
     Ok(())
@@ -213,6 +493,16 @@ pub enum DescriptorError {
     /// voice-over services.
     #[error("bsmod {bsmod} requires a mono stream in the E-AC-3 descriptor (A/52 Table G.2)")]
     MonoOnly {
+        /// The service type.
+        bsmod: u8,
+    },
+    /// Table G.3 allows number_of_channels `101` (more than 5.1) only for a complete main
+    /// service.
+    #[error(
+        "bsmod {bsmod} with more than 5.1 channels; number_of_channels '101' requires complete \
+         main (A/52 Table G.3)"
+    )]
+    ExtendedNotCompleteMain {
         /// The service type.
         bsmod: u8,
     },
@@ -258,6 +548,32 @@ pub fn eac3_descriptor_fields(
     })
 }
 
+/// The descriptor fields of a program of `channels` channels, LFE counted as one, whose
+/// independent substream 0 has `bsmod`, `acmod` and `dsurmod`: [`eac3_descriptor_fields`] for
+/// up to 5.1, and for more (a 7.1 program of independent substream 0 with a dependent
+/// substream) number_of_channels `101`, which Table G.3 (A/52 p.266) allows only with
+/// audio_service_type `000` (complete main) and full_service_flag 1. number_of_channels
+/// describes "independent substream 0 (and any dependent substreams associated with
+/// independent substream 0)" (A/52 §G3.5, p.265); `channels` is
+/// [`ProgramInfo::channels`](crate::inspect::ProgramInfo::channels) of program 0.
+pub fn eac3_program_descriptor_fields(
+    bsmod: u8,
+    acmod: u8,
+    dsurmod: Option<u8>,
+    channels: usize,
+) -> Result<Eac3DescriptorFields, DescriptorError> {
+    let mut f = eac3_descriptor_fields(bsmod, acmod, dsurmod)?;
+    if channels > EAC3_MAX_CHANNELS_5_1 {
+        if f.audio_service_type != 0 {
+            return Err(DescriptorError::ExtendedNotCompleteMain {
+                bsmod: f.audio_service_type,
+            });
+        }
+        f.number_of_channels = 0b101;
+    }
+    Ok(f)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,6 +596,7 @@ mod tests {
                 stream_type: StreamType::Independent,
                 id: 0,
             }),
+            chanmap: None,
         }
     }
 
