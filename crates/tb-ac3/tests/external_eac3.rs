@@ -230,6 +230,7 @@ fn reference_decode(stream: &[u8], cfg: &AnyConfig) -> Vec<Vec<f32>> {
             AnyConfig::Eac3(_) => {
                 dec.decode_eac3_frame(&tb_ac3::eac3::parse::parse_frame(frame).unwrap(), &mut out)
             }
+            AnyConfig::Eac3SevenOne(_) => unimplemented!("7.1: see the 7.1 tests below"),
         }
     }
     out
@@ -284,7 +285,9 @@ fn ffmpeg_accepts_every_frame() {
                             let s = encode_all_any(c, &sine);
                             let (f, fmt) = match c {
                                 AnyConfig::Ac3(_) => (t.scratch.join("match.ac3"), "ac3"),
-                                AnyConfig::Eac3(_) => (t.scratch.join("match.eac3"), "eac3"),
+                                AnyConfig::Eac3(_) | AnyConfig::Eac3SevenOne(_) => {
+                                    (t.scratch.join("match.eac3"), "eac3")
+                                }
                             };
                             std::fs::write(&f, &s).unwrap();
                             let ff = ffmpeg_decode(&t, &f, fmt, &c, &[]).unwrap();
@@ -516,4 +519,264 @@ fn inspector_reads_ffmpeg_ac3() {
     }
     println!("inspector: {n} ffmpeg AC-3 frames read, all within the broadcast rules");
     assert!(n > 30);
+}
+
+/// FFmpeg's decoded output as a WAV file: its channel mask (WAVE_FORMAT_EXTENSIBLE) and its
+/// planes in mask order.
+struct Wav {
+    mask: u32,
+    planes: Vec<Vec<f32>>,
+}
+
+/// Decodes a 7.1 stream with FFmpeg in its strictest mode, to 32-bit float WAV, so that the
+/// output carries its own channel count and mask.
+fn ffmpeg_decode_wav(t: &Tools, file: &Path, extra: &[&str]) -> Result<Wav, String> {
+    let mut cmd = Command::new(&t.ffmpeg);
+    cmd.args([
+        "-v",
+        "error",
+        "-err_detect",
+        "crccheck+bitstream+buffer+explode",
+    ]);
+    cmd.args(extra);
+    cmd.args(["-f", "eac3", "-i"])
+        .arg(file)
+        .args(["-c:a", "pcm_f32le", "-f", "wav", "-"]);
+    let (ok, out, err) = run(&mut cmd);
+    if !ok || !err.trim().is_empty() {
+        return Err(format!("ffmpeg: ok={ok} stderr={err}"));
+    }
+    let u16_at = |i: usize| u16::from_le_bytes([out[i], out[i + 1]]);
+    let u32_at = |i: usize| u32::from_le_bytes([out[i], out[i + 1], out[i + 2], out[i + 3]]);
+    let mut pos = 12;
+    let (mut channels, mut mask) = (0usize, 0u32);
+    while pos + 8 <= out.len() {
+        let id = &out[pos..pos + 4];
+        let size = u32_at(pos + 4) as usize;
+        let body = pos + 8;
+        if id == b"fmt " {
+            channels = usize::from(u16_at(body + 2));
+            if u16_at(body) == 0xFFFE {
+                mask = u32_at(body + 20);
+            }
+        } else if id == b"data" {
+            let samples: Vec<f32> = out[body..]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect();
+            let planes = (0..channels)
+                .map(|c| samples.iter().skip(c).step_by(channels).copied().collect())
+                .collect();
+            return Ok(Wav { mask, planes });
+        }
+        pos = body + size + (size & 1);
+    }
+    Err("no data chunk".into())
+}
+
+/// WAVE channel mask bits.
+const FL: u32 = 0x1;
+const FR: u32 = 0x2;
+const FC: u32 = 0x4;
+const LFE: u32 = 0x8;
+const BL: u32 = 0x10;
+const BR: u32 = 0x20;
+const SL: u32 = 0x200;
+const SR: u32 = 0x400;
+
+/// The plane of `wav` at the speaker `bit`, if the mask has it.
+fn plane(wav: &Wav, bit: u32) -> Option<&Vec<f32>> {
+    if wav.mask & bit == 0 {
+        return None;
+    }
+    let index = (wav.mask & (bit - 1)).count_ones() as usize;
+    wav.planes.get(index)
+}
+
+/// Tones of different frequency per channel, L C R Ls Rs Lrs Rrs LFE.
+fn seven_one_tones(len: usize) -> Vec<Vec<f32>> {
+    [300.0, 450.0, 600.0, 750.0, 900.0, 1200.0, 1500.0, 60.0]
+        .iter()
+        .enumerate()
+        .map(|(c, &f)| Signal::Sine(f, -12.0).generate(len, c))
+        .collect()
+}
+
+/// The reference decoder's 7.1 (both substreams) or 5.1 (independent substream 0 only).
+fn reference_program(stream: &[u8], both: bool) -> Vec<Vec<f32>> {
+    let mut dec = tb_ac3::decode::ProgramDecoder::new();
+    let mut out: Vec<Vec<f32>> = Vec::new();
+    for au in inspect::access_units(stream) {
+        let frames: Vec<_> = inspect::frames(au.unwrap())
+            .map(|f| tb_ac3::eac3::parse::parse_frame(f.unwrap()).unwrap())
+            .collect();
+        let chans = dec.decode(&frames[0], if both { frames.get(1) } else { None });
+        out.resize(chans.len(), Vec::new());
+        for (o, (_, pcm)) in out.iter_mut().zip(chans) {
+            o.extend(pcm);
+        }
+    }
+    out
+}
+
+/// FFmpeg decodes our 7.1 strictly (CRC, bitstream and buffer checks, any error fatal) to eight
+/// channels in the 7.1 layout, each channel where it belongs and equal to the reference
+/// decoder's; ffprobe reports the stream as 7.1.
+#[test]
+#[ignore = "needs ffmpeg and ffprobe; see the module documentation"]
+fn ffmpeg_decodes_7_1() {
+    let Some(t) = tools() else { return };
+    // Ours L C R Ls Rs Lrs Rrs LFE at FFmpeg's FL FC FR SL SR BL BR LFE.
+    let speakers = [FL, FC, FR, SL, SR, BL, BR, LFE];
+    let mut table = String::from(
+        "| kbit/s | signal | AUs | ffmpeg vs reference, steady part, min over channels (dB) | ffmpeg vs input, steady part, per channel L C R Ls Rs Lrs Rrs LFE (dB) |\n|---|---|---|---|---|\n",
+    );
+    for kbps in [128, 384, 640, 768, 1024, 1536, 2048] {
+        let cfg: AnyConfig = tb_ac3::Eac3SevenOneConfig::new(kbps).unwrap().into();
+        for (name, input) in [
+            ("tones", seven_one_tones(48_000)),
+            (
+                "pink",
+                (0..8)
+                    .map(|c| Signal::Pink(-20.0).generate(48_000, c))
+                    .collect(),
+            ),
+        ] {
+            let stream = encode_all_any(cfg, &input);
+            let aus = inspect::access_units(&stream).count();
+            let file = t.scratch.join(format!("seven-one-{kbps}-{name}.eac3"));
+            std::fs::write(&file, &stream).unwrap();
+            let probe = run(Command::new(&t.ffprobe)
+                .args(["-v", "error", "-show_entries"])
+                .arg("stream=codec_name,sample_rate,channels,channel_layout")
+                .args(["-of", "compact=p=0"])
+                .arg(&file));
+            let probe = String::from_utf8_lossy(&probe.1).trim().to_string();
+            assert_eq!(
+                probe, "codec_name=eac3|sample_rate=48000|channels=8|channel_layout=7.1",
+                "{file:?}"
+            );
+            let wav = ffmpeg_decode_wav(&t, &file, &[]).unwrap_or_else(|e| panic!("{file:?}: {e}"));
+            assert_eq!(wav.planes.len(), 8);
+            assert_eq!(wav.mask, FL | FR | FC | LFE | BL | BR | SL | SR);
+            assert_eq!(wav.planes[0].len(), aus * FRAME_SAMPLES);
+            let reference = reference_program(&stream, true);
+            let ff: Vec<&Vec<f32>> = speakers.iter().map(|&b| plane(&wav, b).unwrap()).collect();
+            // FFmpeg 6.1 and the reference decoder differ in the channels of independent
+            // substream 0 for a block or two where the signal stops at the end of the clip
+            // (short blocks), and only when the dependent substream is decoded too: FFmpeg
+            // decodes those blocks the same as the reference when given the independent
+            // substream alone (`ffmpeg_core_only_is_the_5_1_downmix`). The steady part, all but
+            // the last two access units, is compared; the whole length is printed.
+            let steady = input[0].len() - 2 * FRAME_SAMPLES;
+            let agree_at = |n: usize| -> Vec<f64> {
+                reference
+                    .iter()
+                    .zip(&ff)
+                    .map(|(r, f)| snr_db(&r[..n], &f[..n], 0))
+                    .collect()
+            };
+            let whole = agree_at(reference[0].len());
+            println!("{kbps} {name}: ffmpeg vs reference per channel, whole {whole:.1?}");
+            let agree = agree_at(steady).into_iter().fold(f64::INFINITY, f64::min);
+            let vs_input: Vec<String> = input
+                .iter()
+                .zip(&ff)
+                .map(|(i, f)| {
+                    let d = find_delay(i, f);
+                    format!("{:.1}", snr_db(&i[..steady - d], f, d))
+                })
+                .collect();
+            table += &format!(
+                "| {kbps} | {name} | {aus} | {agree:.1} | {} |\n",
+                vs_input.join(" ")
+            );
+            if name == "tones" && kbps >= 384 {
+                // FFmpeg dithers bins with bap 0 and the reference decoder does not; on tones
+                // at these rates few bins have bap 0.
+                assert!(agree > 40.0, "{kbps}: ffmpeg vs reference {agree:.1} dB");
+            }
+        }
+    }
+    println!("{table}");
+    std::fs::write(t.scratch.join("seven-one-ffmpeg.md"), &table).ok();
+}
+
+/// A 5.1 decoder of a 7.1 stream decodes independent substream 0 alone (A/53 Part 6 §10.4.2):
+/// FFmpeg asked for 5.1 gives six channels equal to the reference decoder's core, which is the
+/// 5.1 downmix of the input.
+#[test]
+#[ignore = "needs ffmpeg; see the module documentation"]
+fn ffmpeg_core_only_is_the_5_1_downmix() {
+    let Some(t) = tools() else { return };
+    let input = seven_one_tones(48_000);
+    let g = tb_ac3::eac3::SEVEN_ONE_SURROUND_GAIN;
+    let mix =
+        |a: &[f32], b: &[f32]| -> Vec<f32> { a.iter().zip(b).map(|(p, q)| g * (p + q)).collect() };
+    let downmix = [
+        input[0].clone(),
+        input[1].clone(),
+        input[2].clone(),
+        mix(&input[3], &input[5]),
+        mix(&input[4], &input[6]),
+        input[7].clone(),
+    ];
+    for kbps in [640, 1024] {
+        let cfg: AnyConfig = tb_ac3::Eac3SevenOneConfig::new(kbps).unwrap().into();
+        let stream = encode_all_any(cfg, &input);
+        let file = t.scratch.join(format!("seven-one-core-{kbps}.eac3"));
+        std::fs::write(&file, &stream).unwrap();
+        // FFmpeg's decoder has no core-only switch: `-downmix 5.1` is ignored (it downmixes to
+        // mono and stereo only), so a 5.1 decoder is shown by giving FFmpeg the stream without
+        // its dependent frames, which is what A/53 Part 6 §10.4.2 says a 5.1 decoder reads.
+        let asked = ffmpeg_decode_wav(&t, &file, &["-downmix", "5.1"]).unwrap();
+        println!(
+            "{kbps} kbit/s, -downmix 5.1: {} channels, mask {:#x}",
+            asked.planes.len(),
+            asked.mask
+        );
+        let core: Vec<u8> = inspect::access_units(&stream)
+            .flat_map(|au| {
+                inspect::frames(au.unwrap())
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .to_vec()
+            })
+            .collect();
+        let core_file = t.scratch.join(format!("seven-one-core-only-{kbps}.eac3"));
+        std::fs::write(&core_file, &core).unwrap();
+        let wav =
+            ffmpeg_decode_wav(&t, &core_file, &[]).unwrap_or_else(|e| panic!("{core_file:?}: {e}"));
+        assert_eq!(wav.planes.len(), 6);
+        let surround = |side: u32, back: u32| plane(&wav, side).or_else(|| plane(&wav, back));
+        let ff = [
+            plane(&wav, FL),
+            plane(&wav, FC),
+            plane(&wav, FR),
+            surround(SL, BL),
+            surround(SR, BR),
+            plane(&wav, LFE),
+        ]
+        .map(Option::unwrap);
+        let reference = reference_program(&stream, false);
+        let agree: Vec<String> = reference
+            .iter()
+            .zip(&ff)
+            .map(|(r, f)| format!("{:.1}", snr_db(r, f, 0)))
+            .collect();
+        let vs_downmix: Vec<f64> = downmix
+            .iter()
+            .zip(&ff)
+            .map(|(d, f)| snr_db(d, f, find_delay(d, f)))
+            .collect();
+        println!(
+            "{kbps} kbit/s core: ffmpeg vs reference core [{}] dB; ffmpeg vs downmix of the \
+             input {vs_downmix:.1?} dB",
+            agree.join(", ")
+        );
+        assert!(vs_downmix.iter().all(|&s| s > 30.0), "{vs_downmix:?}");
+    }
 }

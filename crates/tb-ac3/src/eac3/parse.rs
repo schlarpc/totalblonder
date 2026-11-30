@@ -5,8 +5,8 @@
 //! bytes it is given: every loop is bounded by a field of a few bits.
 //!
 //! [`parse_frame`] reads a whole syncframe down to the mantissas, for the subset ATSC allows
-//! for one independent substream (A/53 Part 6:2013 §5.1, §7.1.5) and that needs no tool beyond
-//! the AC-3 core: strmtyp 0, 48 kHz, six blocks, no adaptive hybrid transform, no coupling or
+//! (A/53 Part 6:2013 §5.1, §7.1.5, §7.2.8) and that needs no tool beyond the AC-3 core:
+//! independent or dependent substreams (strmtyp 0 or 1), 48 kHz, six blocks, no adaptive hybrid transform, no coupling or
 //! enhanced coupling, no spectral extension, no transient pre-noise processing, no delta bit
 //! allocation. Everything else in the syntax is read: both exponent strategy forms, the three
 //! SNR offset strategies, the optional block switch, dither, bit allocation, fast gain and skip
@@ -458,9 +458,10 @@ pub fn parse_frame(frame: &[u8]) -> Result<Frame, ParseError> {
     let header = parse_header(frame)?;
     let bsi = header.bsi;
     let unsupported = |what| Err(invalid(6, what));
-    if bsi.strmtyp != StreamType::Independent {
-        return unsupported("only independent substreams (strmtyp 0) are supported");
+    if bsi.strmtyp == StreamType::ConvertedFromAc3 {
+        return unsupported("strmtyp 2 (converted from AC-3) is not supported");
     }
+    let independent = bsi.strmtyp == StreamType::Independent;
     if bsi.fscod != 0 {
         return Err(ParseError::SampleRate(bsi.fscod));
     }
@@ -528,11 +529,16 @@ pub fn parse_frame(frame: &[u8]) -> Result<Frame, ParseError> {
             blk_str[nf] = r.get(1)?;
         }
     }
-    // strmtyp 0 with six blocks: convexpstre is implied 1.
-    let mut conv = [0u32; 5];
-    for c in conv.iter_mut().take(nf) {
-        *c = r.get(5)?;
-    }
+    // strmtyp 0 with six blocks: convexpstre is implied 1; other strmtyp have no convexpstr.
+    let convexpstr = if independent {
+        let mut conv = [0u32; 5];
+        for c in conv.iter_mut().take(nf) {
+            *c = r.get(5)?;
+        }
+        Some(conv)
+    } else {
+        None
+    };
     let frame_snr = if snroffststr == 0 {
         Some(SnrOffset {
             coarse: r.get(6)? as u8,
@@ -556,7 +562,7 @@ pub fn parse_frame(frame: &[u8]) -> Result<Frame, ParseError> {
         frmfgaincode,
         dbaflde,
         skipflde,
-        convexpstr: Some(conv),
+        convexpstr,
         frame_snr,
     };
 
@@ -675,8 +681,8 @@ pub fn parse_frame(frame: &[u8]) -> Result<Frame, ParseError> {
                 *g = r.get(3)? as u8;
             }
         }
-        if r.flag()? {
-            r.get(10)?; // convsnroffst
+        if independent && r.flag()? {
+            r.get(10)?; // convsnroffst (strmtyp 0 only, Table E1.4)
         }
         if dbaflde && r.flag()? {
             return Err(invalid(blk, "delta bit allocation is not supported"));

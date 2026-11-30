@@ -226,7 +226,7 @@ fn random_payloads_with_valid_crcs_never_panic() {
                     assert!(inspect::check_crc(&f).is_ok());
                     let _ = tb_ac3::parse::parse_frame(&f);
                 }
-                AnyConfig::Eac3(_) => {
+                AnyConfig::Eac3(_) | AnyConfig::Eac3SevenOne(_) => {
                     crc::seal_whole_frame(&mut f);
                     assert!(inspect::check_crc(&f).is_ok());
                     let _ = tb_ac3::eac3::parse::parse_frame(&f);
@@ -715,4 +715,50 @@ fn random_substream_payloads_never_panic() {
     }
     // The random sequences do reach the deep checks.
     assert!(whole > 1000, "{whole} access units read");
+}
+
+/// Encoded 7.1 access units: every truncation and every sampled single-bit flip is refused by
+/// the access unit inspector, and random audio data behind the dependent substream's header,
+/// with a correct CRC, never makes the deep parser panic.
+#[test]
+fn damaged_seven_one_access_units_are_refused() {
+    use inspect::inspect_access_unit;
+    let cfg = tb_ac3::Eac3SevenOneConfig::new(384).unwrap();
+    let au = frames_of(cfg.into(), 2).remove(1);
+    let info = inspect_access_unit(&au).unwrap();
+    assert_eq!(info.frames().len(), 2);
+    for n in 0..au.len() {
+        // A cut inside the dependent frame or the core is refused; a cut exactly after the core
+        // is a valid 5.1 access unit.
+        let r = inspect_access_unit(&au[..n]);
+        if n == cfg.core().frame_bytes() {
+            assert_eq!(r.unwrap().frames().len(), 1);
+        } else {
+            assert!(r.is_err(), "{n} bytes accepted");
+        }
+    }
+    let mut damaged = au.clone();
+    let bits = au.len() * 8;
+    for bit in (0..bits).filter(|b| b % 7 == 0 || *b < 256) {
+        damaged[bit / 8] ^= 0x80 >> (bit % 8);
+        assert!(inspect_access_unit(&damaged).is_err(), "flip of bit {bit}");
+        for f in inspect::frames(&damaged).flatten() {
+            let _ = tb_ac3::eac3::parse::parse_frame(f);
+        }
+        damaged[bit / 8] ^= 0x80 >> (bit % 8);
+    }
+    let core = cfg.core().frame_bytes();
+    let mut rng = Rng::new(71);
+    for _ in 0..300 {
+        let mut d = au[core..].to_vec();
+        for b in &mut d[12..] {
+            *b = ((rng.uniform() + 1.0) * 128.0) as u8;
+        }
+        crc::seal_whole_frame(&mut d);
+        assert!(inspect::check_crc(&d).is_ok());
+        let _ = tb_ac3::eac3::parse::parse_frame(&d);
+        let mut whole = au[..core].to_vec();
+        whole.extend(&d);
+        let _ = inspect_access_unit(&whole);
+    }
 }

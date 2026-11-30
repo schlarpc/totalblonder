@@ -5,13 +5,14 @@
 //!
 //! | Element | Value |
 //! |---|---|
-//! | strmtyp / substreamid | 0 / 0: one independent substream (A/53 Part 6 §7.1.5) |
+//! | strmtyp / substreamid | 0 / 0: independent substream 0 (A/53 Part 6 §7.1.5); 1 / 0 for the dependent substream of 7.1 (§7.2.8.2) |
 //! | frmsiz | words − 1 |
 //! | fscod / numblkscod | 0 (48 kHz) / 3 (six blocks) (A/53 Part 6 §5.1) |
 //! | bsid | 16 |
-//! | compre | 0 |
-//! | mixmdate | 1 when acmod > 2: dmixmod 0, the center and surround levels as both Lt/Rt and Lo/Ro levels, lfemixlevcode 0, pgmscle 0, extpgmscle 0, mixdef 0, frmmixcfginfoe 0; else 0 |
-//! | infomdate | 1: bsmod, copyrightb, origbs, dsurmod and dheadphonmod 0 (2/0), dsurexmod 0 (acmod ≥ 6), audprodie (mixlevel, roomtyp, adconvtyp 0), sourcefscod 0 |
+//! | compre | 0; in a dependent substream 1 with compr 0 (0 dB), as the last dependent substream of a program must send it (A/52 §E3.8.5, p.229) |
+//! | chanmape / chanmap | dependent substream only: 1 / the configuration's chanmap (A/52 §E2.3.1.7–8) |
+//! | mixmdate | 0 in a dependent substream (its program's levels are in independent substream 0); 1 when acmod > 2: dmixmod 0, the center and surround levels as both Lt/Rt and Lo/Ro levels, lfemixlevcode 0, pgmscle 0, extpgmscle 0, mixdef 0, frmmixcfginfoe 0; else 0 |
+//! | infomdate | 0 in a dependent substream; 1: bsmod, copyrightb, origbs, dsurmod and dheadphonmod 0 (2/0), dsurexmod 0 (acmod ≥ 6), audprodie (mixlevel, roomtyp, adconvtyp 0), sourcefscod 0 |
 //! | addbsie | 0 |
 //! | expstre / ahte | 1 / 0: exponent strategies per block, no adaptive hybrid transform |
 //! | snroffststr | 0: one coarse and one fine offset (frmcsnroffst, frmfsnroffst) for every channel of every block |
@@ -19,17 +20,17 @@
 //! | blkswe | 1 when block switching is on, else 0 |
 //! | dithflage / bamode | 1 / 1 |
 //! | cplinu (block 0), cplstre (blocks 1–5) | 0: no coupling |
-//! | convexpstr | the Table E2.10 row with the same reuse pattern (see [`convexpstr`]) |
+//! | convexpstr | independent substream only: the Table E2.10 row with the same reuse pattern (see [`convexpstr`]) |
 //! | blkstrtinfoe | 0 |
 //! | spxinu (block 0), spxstre (blocks 1–5) | 0: no spectral extension |
 //! | dynrnge | 0 |
 //! | rematstr | 2/0 only; implied in block 0, sent in blocks 1–5 |
 //! | baie | 1 in block 0 only |
-//! | convsnroffste | 0 |
+//! | convsnroffste | 0 (independent substream only) |
 //! | auxdatae | 0: the aux bits are zero filler |
 //! | encinfo | 0, or 1 if crc2 would otherwise equal the syncword |
 
-use super::Eac3Config;
+use super::{Eac3Config, Role};
 use crate::bitalloc::Params;
 use crate::bits::BitSink;
 use crate::config::{CenterMixLevel, SurroundMixLevel};
@@ -75,13 +76,14 @@ pub fn convexpstr(strategy: &[ChannelStrategy; 6]) -> u32 {
 pub fn write_header<S: BitSink>(cfg: &Eac3Config, sides: &[BlockSide; 6], s: &mut S) {
     let mode = cfg.coding_mode();
     let acmod = mode.acmod();
-    let nf = cfg.nfchans();
     let lfe = cfg.lfe();
     let settings = cfg.settings();
+    let role = cfg.role();
+    let independent = role == Role::Independent;
     // syncinfo (Table E1.1).
     s.put(16, u32::from(SYNCWORD));
     // bsi (Table E1.2).
-    s.put(2, 0); // strmtyp: independent
+    s.put(2, u32::from(!independent)); // strmtyp: 0 independent, 1 dependent
     s.put(3, 0); // substreamid
     s.put(11, cfg.bit_rate().frmsiz());
     s.put(2, cfg.sample_rate().fscod());
@@ -90,9 +92,18 @@ pub fn write_header<S: BitSink>(cfg: &Eac3Config, sides: &[BlockSide; 6], s: &mu
     s.put(1, u32::from(lfe));
     s.put(5, u32::from(super::EAC3_BSID));
     s.put(5, cfg.dialnorm().code());
-    s.put(1, 0); // compre
-    // acmod 0 (1+1) is not offered; strmtyp 0 has no channel map.
-    let mix = mode.center_mix_level().is_some() || mode.surround_mix_level().is_some();
+    match role {
+        Role::Independent => s.put(1, 0), // compre
+        Role::Dependent { chanmap } => {
+            s.put(1, 1); // compre: the last dependent substream sends compr (§E3.8.5)
+            s.put(8, 0); // compr: X = 0, Y = 0, (0 + 1)·6.02 − 6.02 = 0 dB (Table 7.30)
+            // acmod 0 (1+1) is not offered.
+            s.put(1, 1); // chanmape
+            s.put(16, u32::from(chanmap));
+        }
+    }
+    let mix =
+        independent && (mode.center_mix_level().is_some() || mode.surround_mix_level().is_some());
     s.put(1, u32::from(mix)); // mixmdate
     if mix {
         s.put(2, 0); // dmixmod: not indicated (Table D2.2)
@@ -112,6 +123,12 @@ pub fn write_header<S: BitSink>(cfg: &Eac3Config, sides: &[BlockSide; 6], s: &mu
         s.put(2, 0); // mixdef
         // acmod > 2 here, so no paninfoe.
         s.put(1, 0); // frmmixcfginfoe
+    }
+    if !independent {
+        s.put(1, 0); // infomdate
+        s.put(1, 0); // addbsie
+        write_audfrm(cfg, sides, s);
+        return;
     }
     s.put(1, 1); // infomdate
     s.put(3, cfg.bitstream_mode().code());
@@ -136,8 +153,15 @@ pub fn write_header<S: BitSink>(cfg: &Eac3Config, sides: &[BlockSide; 6], s: &mu
     s.put(1, 0); // sourcefscod (fscod < 3)
     // numblkscod 3: no convsync. strmtyp 0: no blkid.
     s.put(1, 0); // addbsie
+    write_audfrm(cfg, sides, s);
+}
 
-    // audfrm (Table E1.3).
+/// audfrm (A/52 Table E1.3, p.144–147).
+fn write_audfrm<S: BitSink>(cfg: &Eac3Config, sides: &[BlockSide; 6], s: &mut S) {
+    let acmod = cfg.coding_mode().acmod();
+    let nf = cfg.nfchans();
+    let lfe = cfg.lfe();
+    let settings = cfg.settings();
     s.put(1, 1); // expstre
     s.put(1, 0); // ahte
     // snroffststr 0 (strategy 1, Table E2.9): one offset for the whole frame. Strategies 2 and
@@ -170,10 +194,12 @@ pub fn write_header<S: BitSink>(cfg: &Eac3Config, sides: &[BlockSide; 6], s: &mu
             s.put(1, u32::from(new)); // lfeexpstr[blk]
         }
     }
-    // strmtyp 0 with numblkscod 3: convexpstre is implied 1.
-    for ch in 0..nf {
-        let strategy: [ChannelStrategy; 6] = std::array::from_fn(|b| sides[b].strategy[ch]);
-        s.put(5, convexpstr(&strategy));
+    // strmtyp 0 with numblkscod 3: convexpstre is implied 1. Other strmtyp: no convexpstr.
+    if cfg.role() == Role::Independent {
+        for ch in 0..nf {
+            let strategy: [ChannelStrategy; 6] = std::array::from_fn(|b| sides[b].strategy[ch]);
+            s.put(5, convexpstr(&strategy));
+        }
     }
     // ahte 0: no AHT fields.
     let snr = sides[0].snr.unwrap_or_default();
@@ -247,7 +273,9 @@ pub fn write_block_side<S: BitSink>(
         s.put(1, 0);
     }
     // snroffststr 0: the offsets are in audfrm. frmfgaincode 0: fgaincod is 4 everywhere, as the encoder assumes.
-    s.put(1, 0); // convsnroffste (strmtyp 0)
+    if cfg.role() == Role::Independent {
+        s.put(1, 0); // convsnroffste (strmtyp 0 only)
+    }
     // No coupling leak, dbaflde 0, skipflde 0.
 }
 

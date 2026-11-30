@@ -14,7 +14,9 @@
 //!
 //! E-AC-3 ([`eac3`], [`Eac3Encoder`]) wraps the same audio blocks in the Annex E syntax: one
 //! independent substream, six blocks per syncframe, so that it keeps the AC-3 frame grid, and a
-//! bit rate free in steps of 0.5 kbit/s. [`AnyEncoder`] and [`AnyConfig`] hold either syntax.
+//! bit rate free in steps of 0.5 kbit/s. [`Eac3SevenOneEncoder`] makes 7.1 as two substreams: a
+//! 5.1 downmix in independent substream 0 and the four surrounds in a dependent substream
+//! (A/53 Part 6 §10). [`AnyEncoder`] and [`AnyConfig`] hold any of them.
 //!
 //! For passthrough of AC-3 and E-AC-3 from the network, [`inspect`] cuts and checks untrusted
 //! frames, and [`broadcast`] holds the rules a stream must meet on air.
@@ -66,9 +68,11 @@ pub use config::{
     CenterMixLevel, Codec, Config, ConfigBuilder, ConfigError, Dialnorm, DolbySurroundMode,
     MixLevel, RoomType, SampleRate, SurroundMixLevel,
 };
-pub use eac3::{Eac3BitRate, Eac3Config, Eac3ConfigBuilder};
+pub use eac3::{
+    Eac3BitRate, Eac3Config, Eac3ConfigBuilder, Eac3SevenOneBuilder, Eac3SevenOneConfig,
+};
 pub use encoder::{
-    AnyEncoder, DELAY_SAMPLES, Eac3Encoder, Encoder, ExponentPlan, FrameStats, InputError,
-    eac3_silent_frame, silent_frame,
+    AnyEncoder, DELAY_SAMPLES, Eac3Encoder, Eac3SevenOneEncoder, Encoder, ExponentPlan, FrameStats,
+    InputError, eac3_seven_one_silent_access_unit, eac3_silent_frame, silent_frame,
 };
 pub use tables::FRAME_SAMPLES;

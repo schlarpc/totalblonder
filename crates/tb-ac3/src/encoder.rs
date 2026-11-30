@@ -23,7 +23,7 @@ use crate::bitalloc::{self, BapCounts, Mask, NOMINAL_FAST_GAIN, Params, SnrOffse
 use crate::bits::{BitCounter, BitSink, BitWriter};
 use crate::config::{AnyConfig, Config, ConfigError};
 use crate::crc;
-use crate::eac3::{self, Eac3Config};
+use crate::eac3::{self, Eac3Config, Eac3SevenOneConfig, SEVEN_ONE_SURROUND_GAIN};
 use crate::exponents::{self, ChannelStrategy, ExpStrategy};
 use crate::mdct::{self, Mdct};
 use crate::quantize::{self, ChannelInput, Quantized};
@@ -599,7 +599,7 @@ impl Core {
         }
         let mut offsets = [lo; 6];
         let mut mant = lo_mant;
-        if let AnyConfig::Eac3(_) = self.cfg {
+        if self.cfg.codec() == crate::config::Codec::Eac3 {
             // E-AC-3 sends one offset per frame (see `eac3::syntax`).
             return Some(Allocation { offsets, layout });
         }
@@ -727,7 +727,7 @@ impl Core {
         let out = w.finish();
         match cfg {
             AnyConfig::Ac3(c) => crc::seal_frame(out, c.bit_rate().five_eighths_bytes()),
-            AnyConfig::Eac3(_) => crc::seal_whole_frame(out),
+            AnyConfig::Eac3(_) | AnyConfig::Eac3SevenOne(_) => crc::seal_whole_frame(out),
         }
     }
 
@@ -737,11 +737,13 @@ impl Core {
     }
 }
 
-/// syncinfo and bsi (and audfrm for E-AC-3) of either syntax.
+/// syncinfo and bsi (and audfrm for E-AC-3) of either syntax. A [`Core`] holds one substream,
+/// never a 7.1 configuration; for one, this writes its independent substream.
 fn write_header<S: BitSink>(cfg: &AnyConfig, sides: &[BlockSide; 6], s: &mut S) {
     match cfg {
         AnyConfig::Ac3(c) => syntax::write_header(c, s),
         AnyConfig::Eac3(c) => eac3::syntax::write_header(c, sides, s),
+        AnyConfig::Eac3SevenOne(c) => eac3::syntax::write_header(c.core(), sides, s),
     }
 }
 
@@ -757,6 +759,9 @@ fn write_block_side<S: BitSink>(
     match cfg {
         AnyConfig::Ac3(c) => syntax::write_block_side(c, blk, side, params, exps, s),
         AnyConfig::Eac3(c) => eac3::syntax::write_block_side(c, blk, side, params, exps, s),
+        AnyConfig::Eac3SevenOne(c) => {
+            eac3::syntax::write_block_side(c.core(), blk, side, params, exps, s)
+        }
     }
 }
 
@@ -773,7 +778,9 @@ fn layout(
             let p58 = c.bit_rate().five_eighths_bytes() * 8;
             syntax::layout(header, side, mant, frame_bits, p58)
         }
-        AnyConfig::Eac3(_) => eac3::syntax::layout(header, side, mant, frame_bits),
+        AnyConfig::Eac3(_) | AnyConfig::Eac3SevenOne(_) => {
+            eac3::syntax::layout(header, side, mant, frame_bits)
+        }
     }
 }
 
@@ -784,8 +791,13 @@ pub fn check_rate_feasible(cfg: &Config) -> Result<(), ConfigError> {
     check_feasible(&AnyConfig::Ac3(*cfg))
 }
 
-/// [`check_rate_feasible`] for either syntax. Called by both configuration builders.
+/// [`check_rate_feasible`] for either syntax, and for 7.1 for each substream. Called by the
+/// configuration builders.
 pub fn check_feasible(cfg: &AnyConfig) -> Result<(), ConfigError> {
+    if let AnyConfig::Eac3SevenOne(c) = cfg {
+        check_feasible(&AnyConfig::Eac3(*c.core()))?;
+        return check_feasible(&AnyConfig::Eac3(*c.extension()));
+    }
     let nf = cfg.nfchans();
     let mut sides = [BlockSide::default(); 6];
     for (b, side) in sides.iter_mut().enumerate() {
@@ -818,7 +830,7 @@ pub fn check_feasible(cfg: &AnyConfig) -> Result<(), ConfigError> {
             let total = header + side_bits.iter().sum::<usize>() + TRAILER_BITS;
             let needed = match cfg {
                 AnyConfig::Ac3(_) => total.max(header + side_bits[0] + side_bits[1]),
-                AnyConfig::Eac3(_) => total,
+                AnyConfig::Eac3(_) | AnyConfig::Eac3SevenOne(_) => total,
             };
             Err(ConfigError::RateTooLow {
                 kbps: cfg.bit_rate_bps() / 1000,
@@ -913,6 +925,83 @@ impl Eac3Encoder {
     }
 }
 
+/// A 7.1 E-AC-3 encoder (A/53 Part 6:2013 §10.2, p.25; A/52 §E3.8.2, p.228): from eight
+/// channels it makes the 5.1 downmix (see [`SEVEN_ONE_SURROUND_GAIN`]) and codes it as
+/// independent substream 0, codes Ls, Rs, Lrs and Rrs as dependent substream 0, and returns one
+/// access unit: the frame of each, in that order (A/52 §E2.3.1.2, §G3.3). Both substreams code
+/// the same 1536 samples, so they are frame-synchronous.
+#[derive(Debug, Clone)]
+pub struct Eac3SevenOneEncoder {
+    cfg: Eac3SevenOneConfig,
+    core: Box<Core>,
+    extension: Box<Core>,
+    /// The downmixed left and right surround of the current frame.
+    downmix: Box<[[f32; FRAME_SAMPLES]; 2]>,
+    out: Vec<u8>,
+}
+
+impl Eac3SevenOneEncoder {
+    /// An encoder for a validated configuration.
+    pub fn new(cfg: Eac3SevenOneConfig) -> Self {
+        Self {
+            cfg,
+            core: Box::new(Core::new(AnyConfig::Eac3(*cfg.core()))),
+            extension: Box::new(Core::new(AnyConfig::Eac3(*cfg.extension()))),
+            downmix: Box::new([[0.0; FRAME_SAMPLES]; 2]),
+            out: vec![0; cfg.access_unit_bytes()],
+        }
+    }
+
+    /// The configuration.
+    pub fn config(&self) -> &Eac3SevenOneConfig {
+        &self.cfg
+    }
+
+    /// Decisions made for the last access unit: independent substream 0, then dependent
+    /// substream 0.
+    pub fn last_stats(&self) -> [FrameStats; 2] {
+        [self.core.stats, self.extension.stats]
+    }
+
+    /// Samples of delay from input to decoded output: see [`DELAY_SAMPLES`].
+    pub const DELAY_SAMPLES: usize = DELAY_SAMPLES;
+
+    /// Encodes one access unit, exactly [`Eac3SevenOneConfig::access_unit_bytes`] long, from
+    /// eight slices of 1536 samples in the order of
+    /// [`SEVEN_ONE_CHANNELS`](crate::eac3::SEVEN_ONE_CHANNELS): L, C, R, Ls, Rs, Lrs, Rrs, LFE.
+    /// Samples are as for [`Encoder::encode_frame`].
+    pub fn encode_frame(&mut self, input: &[&[f32]]) -> Result<&[u8], InputError> {
+        if input.len() != 8 {
+            return Err(InputError::Channels {
+                expected: 8,
+                got: input.len(),
+            });
+        }
+        for (channel, x) in input.iter().enumerate() {
+            if x.len() != FRAME_SAMPLES {
+                return Err(InputError::Samples {
+                    channel,
+                    got: x.len(),
+                });
+            }
+        }
+        let clean = |v: f32| if v.is_nan() { 0.0 } else { v };
+        let [l, c, r, ls, rs, lrs, rrs, lfe] = [0, 1, 2, 3, 4, 5, 6, 7].map(|k| input[k]);
+        for (side, (s, b)) in [(ls, lrs), (rs, rrs)].into_iter().enumerate() {
+            for ((d, &x), &y) in self.downmix[side].iter_mut().zip(s).zip(b) {
+                *d = SEVEN_ONE_SURROUND_GAIN * (clean(x) + clean(y));
+            }
+        }
+        let [dl, dr] = &*self.downmix;
+        self.core.encode_checked(&[l, c, r, dl, dr, lfe]);
+        self.extension.encode_checked(&[ls, rs, lrs, rrs]);
+        let n = self.core.out.len();
+        self.out[..n].copy_from_slice(&self.core.out);
+        self.out[n..].copy_from_slice(&self.extension.out);
+        Ok(&self.out)
+    }
+}
+
 /// An AC-3 or an E-AC-3 encoder, so that a caller can hold either without code for each.
 #[derive(Debug, Clone)]
 pub enum AnyEncoder {
@@ -920,6 +1009,8 @@ pub enum AnyEncoder {
     Ac3(Encoder),
     /// E-AC-3.
     Eac3(Eac3Encoder),
+    /// E-AC-3 7.1: each call returns an access unit of two syncframes.
+    Eac3SevenOne(Eac3SevenOneEncoder),
 }
 
 impl AnyEncoder {
@@ -928,6 +1019,7 @@ impl AnyEncoder {
         match cfg.into() {
             AnyConfig::Ac3(c) => AnyEncoder::Ac3(Encoder::new(c)),
             AnyConfig::Eac3(c) => AnyEncoder::Eac3(Eac3Encoder::new(c)),
+            AnyConfig::Eac3SevenOne(c) => AnyEncoder::Eac3SevenOne(Eac3SevenOneEncoder::new(c)),
         }
     }
 
@@ -936,34 +1028,46 @@ impl AnyEncoder {
         match self {
             AnyEncoder::Ac3(e) => AnyConfig::Ac3(e.cfg),
             AnyEncoder::Eac3(e) => AnyConfig::Eac3(e.cfg),
+            AnyEncoder::Eac3SevenOne(e) => AnyConfig::Eac3SevenOne(e.cfg),
         }
     }
 
-    /// Decisions made for the last frame.
+    /// Decisions made for the last frame; for 7.1, of independent substream 0
+    /// ([`Eac3SevenOneEncoder::last_stats`] has both).
     pub fn last_stats(&self) -> FrameStats {
         match self {
             AnyEncoder::Ac3(e) => e.last_stats(),
             AnyEncoder::Eac3(e) => e.last_stats(),
+            AnyEncoder::Eac3SevenOne(e) => e.last_stats()[0],
         }
     }
 
     /// Samples of delay from input to decoded output: see [`DELAY_SAMPLES`].
     pub const DELAY_SAMPLES: usize = DELAY_SAMPLES;
 
-    /// Encodes one syncframe: see [`Encoder::encode_frame`].
+    /// Encodes one access unit, [`AnyConfig::frame_bytes`] long: see [`Encoder::encode_frame`]
+    /// and, for 7.1, [`Eac3SevenOneEncoder::encode_frame`].
     pub fn encode_frame(&mut self, input: &[&[f32]]) -> Result<&[u8], InputError> {
         match self {
             AnyEncoder::Ac3(e) => e.encode_frame(input),
             AnyEncoder::Eac3(e) => e.encode_frame(input),
+            AnyEncoder::Eac3SevenOne(e) => e.encode_frame(input),
         }
     }
 }
 
-/// What a fresh encoder makes from zeros.
+/// What a fresh encoder makes from zeros: one access unit.
 fn silence(cfg: AnyConfig) -> Vec<u8> {
-    let mut core = Core::new(cfg);
     let zeros = [0.0f32; FRAME_SAMPLES];
     let input: Vec<&[f32]> = (0..cfg.channels()).map(|_| &zeros[..]).collect();
+    if let AnyConfig::Eac3SevenOne(c) = cfg {
+        let mut e = Eac3SevenOneEncoder::new(c);
+        return e
+            .encode_frame(&input)
+            .map(<[u8]>::to_vec)
+            .unwrap_or_default();
+    }
+    let mut core = Core::new(cfg);
     core.encode_checked(&input);
     core.out
 }
@@ -980,8 +1084,13 @@ pub fn eac3_silent_frame(cfg: &Eac3Config) -> Vec<u8> {
     silence(AnyConfig::Eac3(*cfg))
 }
 
+/// [`silent_frame`] for 7.1: an access unit of digital silence in both substreams.
+pub fn eac3_seven_one_silent_access_unit(cfg: &Eac3SevenOneConfig) -> Vec<u8> {
+    silence(AnyConfig::Eac3SevenOne(*cfg))
+}
+
 impl AnyConfig {
-    /// A syncframe of digital silence: see [`silent_frame`].
+    /// An access unit of digital silence (one syncframe, two for 7.1): see [`silent_frame`].
     pub fn silent_frame(&self) -> Vec<u8> {
         silence(*self)
     }

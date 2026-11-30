@@ -7,7 +7,12 @@
 //! written as its defining double sum, post-twiddle, windowing with de-interleaving — then
 //! overlapped and added with the factor 2 of step 6. Double precision, no dither, no dynamic
 //! range control, no downmix.
+//!
+//! [`ProgramDecoder`] decodes an E-AC-3 program of more than 5.1 channels from its independent
+//! substream and its dependent substream, the dependent channels replacing or adding to the
+//! independent ones by location (A/52 §E3.8.2, p.228).
 
+use crate::inspect::Locations;
 use crate::mdct::kbd_window_half;
 use crate::parse::Frame;
 use crate::tables::{N_COEFS, REMATRIX_BAND_EDGES};
@@ -160,6 +165,91 @@ impl ReferenceDecoder {
             }
             self.decode_block(&coefs, &blk.blksw, out);
         }
+    }
+}
+
+/// One output channel of a program: a location bit of chanmap (A/52 Table E2.5, p.162, as in
+/// [`Locations`]) and, for a pair bit, which of the two (0 the left one, 1 the right one).
+pub type ProgramChannel = (u16, u8);
+
+/// The channels a frame codes, in the order it codes them. The order of acmod's channels (A/52
+/// Table 5.8) and of chanmap's ("the same as the order of the enabled location bits",
+/// §E2.3.1.8, p.163) are both the order of the location bits from Left down, LFE last, so one
+/// rule serves both.
+fn coded_channels(locations: Locations) -> Vec<ProgramChannel> {
+    let mut out = Vec::new();
+    for k in (0..16).rev() {
+        let bit = 1u16 << k;
+        if locations.0 & bit != 0 {
+            out.push((bit, 0));
+            if Locations::PAIRS & bit != 0 {
+                out.push((bit, 1));
+            }
+        }
+    }
+    out
+}
+
+/// The locations an E-AC-3 frame codes: chanmap when it has one, else acmod and lfeon.
+fn frame_locations(frame: &crate::eac3::parse::Frame) -> Locations {
+    let b = frame.header.bsi;
+    match b.chanmap {
+        Some(m) => Locations(m as u16),
+        None => Locations::of_acmod(b.acmod as u8, b.lfeon),
+    }
+}
+
+/// A reference decoder of one E-AC-3 program with more than 5.1 channels: independent
+/// substream 0 and a dependent substream (A/52 §E3.8.2, p.228; A/53 Part 6 §10.4.1). Each
+/// substream is decoded by its own [`ReferenceDecoder`]; a channel of the dependent substream
+/// replaces the channel at the same location of the independent substream, and the others are
+/// added. For tests.
+#[derive(Debug, Clone, Default)]
+pub struct ProgramDecoder {
+    independent: Option<ReferenceDecoder>,
+    dependent: Option<ReferenceDecoder>,
+}
+
+impl ProgramDecoder {
+    /// A decoder with silent history.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Decodes one access unit of the program: the frame of the independent substream and, if
+    /// present, the frame of its dependent substream. Returns each output channel with its 1536
+    /// samples, in the order of the location bits from Left down, LFE last: for 7.1 L, C, R,
+    /// Ls, Rs, Lrs, Rrs, LFE. Without a dependent frame this is the 5.1 a 5.1 decoder plays
+    /// (A/53 Part 6 §10.4.2).
+    pub fn decode(
+        &mut self,
+        independent: &crate::eac3::parse::Frame,
+        dependent: Option<&crate::eac3::parse::Frame>,
+    ) -> Vec<(ProgramChannel, Vec<f32>)> {
+        fn run(
+            dec: &mut Option<ReferenceDecoder>,
+            frame: &crate::eac3::parse::Frame,
+        ) -> Vec<(ProgramChannel, Vec<f32>)> {
+            let chans = coded_channels(frame_locations(frame));
+            let d = match dec {
+                Some(d) if d.delay.len() == chans.len() => d,
+                _ => dec.insert(ReferenceDecoder::new(chans.len())),
+            };
+            let mut pcm = vec![Vec::new(); chans.len()];
+            d.decode_eac3_frame(frame, &mut pcm);
+            chans.into_iter().zip(pcm).collect()
+        }
+        let mut out = run(&mut self.independent, independent);
+        if let Some(f) = dependent {
+            for (ch, pcm) in run(&mut self.dependent, f) {
+                match out.iter_mut().find(|(c, _)| *c == ch) {
+                    Some(slot) => slot.1 = pcm,
+                    None => out.push((ch, pcm)),
+                }
+            }
+        }
+        out.sort_by_key(|((bit, half), _)| (std::cmp::Reverse(*bit), *half));
+        out
     }
 }
 

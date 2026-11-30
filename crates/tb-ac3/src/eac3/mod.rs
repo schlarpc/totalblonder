@@ -1,10 +1,16 @@
 //! E-AC-3 (A/52:2012 Annex E): configuration and frame syntax.
 //!
-//! The encoder writes one independent substream (strmtyp 0, substreamid 0), 48 kHz, six blocks
+//! [`Eac3Config`] makes one independent substream (strmtyp 0, substreamid 0), 48 kHz, six blocks
 //! per syncframe, bsid 16. That is the stream ATSC allows for a main or complete associated
 //! service on service types 2 and 3 (A/53 Part 6:2013 §5.1 p.8, §7.1.5 p.11). A syncframe holds
 //! 1536 samples per channel, as an AC-3 syncframe does, so an E-AC-3 track keeps the same
 //! 32 ms frame grid as the AC-3 tracks.
+//!
+//! [`Eac3SevenOneConfig`] makes 7.1 the way A/53 Part 6 §10 and A/52 §E3.8.2 describe it:
+//! independent substream 0 carries a 5.1 downmix of the program, so that a 5.1 decoder plays it
+//! whole, and dependent substream 0 carries Ls, Rs, Lrs and Rrs, which replace and extend the
+//! surrounds for a 7.1 decoder. Each access unit is one frame of each, frame-synchronous. ATSC
+//! allows it only on service_type 7 (A/53 Part 6 §7.2; see [`crate::broadcast`]).
 //!
 //! The audio blocks are the AC-3 blocks of the main body with the E-AC-3 syntax around them: the
 //! same MDCT, exponents, parametric bit allocation and mantissa quantization. None of the
@@ -24,6 +30,7 @@ use crate::config::{
     AudioCodingMode, AudioProduction, Bandwidth, BandwidthCode, BitstreamMode, ConfigBuilder,
     ConfigError, Dialnorm, SampleRate, auto_bandwidth, check_bsmod,
 };
+use crate::inspect::Locations;
 
 /// bsid of the E-AC-3 syntax (A/52 §E2.1, §E2.3.1.6; A/53 Part 6:2013 §5.1, p.8).
 pub const EAC3_BSID: u8 = 16;
@@ -132,7 +139,10 @@ impl Eac3ConfigBuilder {
     /// Validates the settings.
     pub fn build(self) -> Result<Eac3Config, ConfigError> {
         check_bsmod(self.bitstream_mode, self.coding_mode)?;
-        let config = Eac3Config { b: self };
+        let config = Eac3Config {
+            b: self,
+            role: Role::Independent,
+        };
         crate::encoder::check_feasible(&crate::config::AnyConfig::Eac3(config))?;
         Ok(config)
     }
@@ -158,10 +168,25 @@ impl From<ConfigBuilder> for Eac3ConfigBuilder {
     }
 }
 
+/// Which substream a configuration's frames are (A/52 §E2.3.1.1–§E2.3.1.2, p.160).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub(crate) enum Role {
+    /// Independent substream 0: strmtyp 0, substreamid 0.
+    #[default]
+    Independent,
+    /// Dependent substream 0 (strmtyp 1, substreamid 0) with this chanmap, the last dependent
+    /// substream of its program.
+    Dependent {
+        /// chanmap (A/52 Table E2.5).
+        chanmap: u16,
+    },
+}
+
 /// A validated E-AC-3 encoder configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Eac3Config {
     b: Eac3ConfigBuilder,
+    role: Role,
 }
 
 impl Eac3Config {
@@ -177,6 +202,20 @@ impl Eac3Config {
     /// The settings this was built from.
     pub fn settings(&self) -> &Eac3ConfigBuilder {
         &self.b
+    }
+
+    /// The substream the frames are.
+    pub(crate) fn role(&self) -> Role {
+        self.role
+    }
+
+    /// chanmap, when the frames are a dependent substream (part of an
+    /// [`Eac3SevenOneConfig`]); `None` for independent substream 0.
+    pub fn chanmap(&self) -> Option<u16> {
+        match self.role {
+            Role::Independent => None,
+            Role::Dependent { chanmap } => Some(chanmap),
+        }
     }
 
     /// Sample rate.
@@ -231,6 +270,156 @@ impl Eac3Config {
             Bandwidth::Fixed(code) => code,
             Bandwidth::Auto => auto_bandwidth(self.b.bit_rate.kbps(), self.nfchans()),
         }
+    }
+}
+
+/// The chanmap of the dependent substream of 7.1: Ls, Rs and the Lrs/Rrs pair (A/52 Table
+/// E2.5, p.162), coded in 2/2 (acmod 6) in that order. This is A/52's own example
+/// (§E2.3.1.8, p.163) and the structure of A/53 Part 6 §10.2 (p.25): "the four original surround
+/// channels" go to dependent substream 0. A decoder of the whole program takes Ls and Rs from
+/// the dependent substream in place of the downmixed ones of independent substream 0, and adds
+/// Lrs and Rrs (A/52 §E3.8.2, p.228; A/53 Part 6 §10.4.1).
+pub const SEVEN_ONE_CHANMAP: u16 = Locations::LS | Locations::RS | Locations::LRS_RRS;
+
+/// The gain of each surround of 7.1 in the surround of its side of the 5.1 downmix that
+/// independent substream 0 carries: Ls' = g·(Ls + Lrs), Rs' = g·(Rs + Rrs), with g = 1/√2
+/// (−3 dB), which keeps the power of uncorrelated surrounds. The other channels go to 5.1
+/// unchanged. A/53 Part 6 §10.2 note 5 (p.25) leaves the downmix to the encoder; this is the
+/// one `tb_audio::layout` uses for 7.1 into 5.1. A sum beyond full scale is clipped at the
+/// encoder's input.
+pub const SEVEN_ONE_SURROUND_GAIN: f32 = std::f32::consts::FRAC_1_SQRT_2;
+
+/// The channels of a 7.1 program in the order [`Eac3SevenOneEncoder`] takes them: the A/52
+/// order of 3/2 (Table 5.8, p.39), then the rear surrounds of chanmap (Table E2.5), then LFE.
+///
+/// [`Eac3SevenOneEncoder`]: crate::Eac3SevenOneEncoder
+pub const SEVEN_ONE_CHANNELS: [&str; 8] = ["L", "C", "R", "Ls", "Rs", "Lrs", "Rrs", "LFE"];
+
+/// Splits a 7.1 rate of `words` 16-bit words per access unit between the two substreams: the
+/// independent substream gets 5/9 of it, rounded to the nearest word, and the dependent
+/// substream the rest. The rule gives each full-bandwidth channel the same share: five in the
+/// 5.1 downmix, four in the dependent substream (the LFE codes 7 bins and costs little). Each
+/// share is kept within one frame's 64..=2048 words (A/52 §E2.3.1.3; A/53 Part 6 §5.1), so the
+/// total is 128..=4096 words (64–2048 kbit/s).
+pub fn split_seven_one_rate(words: u32) -> Result<(Eac3BitRate, Eac3BitRate), ConfigError> {
+    let (min, max) = (Eac3BitRate::MIN_WORDS, Eac3BitRate::MAX_WORDS);
+    if !(2 * min..=2 * max).contains(&words) {
+        return Err(ConfigError::SevenOneRate { words });
+    }
+    let core =
+        ((words * 10 + 9) / 18).clamp(min.max(words.saturating_sub(max)), max.min(words - min));
+    Ok((
+        Eac3BitRate::from_frame_words(core)?,
+        Eac3BitRate::from_frame_words(words - core)?,
+    ))
+}
+
+/// Settings of a 7.1 E-AC-3 program, turned into an [`Eac3SevenOneConfig`] by
+/// [`Eac3SevenOneBuilder::build`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Eac3SevenOneBuilder {
+    /// The settings of independent substream 0, which carries the 5.1 downmix: 3/2 with LFE
+    /// (A/53 Part 6 §7.2.8.4), its mix levels, dialnorm, bsmod (complete main only), bit rate.
+    /// The dependent substream takes its dialnorm, bandwidth rule, block switching and sample
+    /// rate.
+    pub core: Eac3ConfigBuilder,
+    /// The bit rate of dependent substream 0.
+    pub extension_rate: Eac3BitRate,
+}
+
+impl Eac3SevenOneBuilder {
+    /// Defaults for `kbps` kbit/s in all, split by [`split_seven_one_rate`].
+    pub fn new(kbps: u32) -> Result<Self, ConfigError> {
+        Self::from_total_words(kbps.saturating_mul(2))
+    }
+
+    /// Defaults for `words` 16-bit words per access unit in all, split by
+    /// [`split_seven_one_rate`].
+    pub fn from_total_words(words: u32) -> Result<Self, ConfigError> {
+        let (core, extension_rate) = split_seven_one_rate(words)?;
+        Ok(Self {
+            core: Eac3ConfigBuilder::new(AudioCodingMode::THREE_TWO, true, core),
+            extension_rate,
+        })
+    }
+
+    /// Validates the settings: the core is 3/2 with LFE (A/53 Part 6 §7.2.8.4) and complete
+    /// main (A/52 Table G.3: number_of_channels `101` requires it), and both substreams fit
+    /// their rates.
+    pub fn build(self) -> Result<Eac3SevenOneConfig, ConfigError> {
+        let c = self.core;
+        if !matches!(c.coding_mode, AudioCodingMode::ThreeTwo { .. }) || !c.lfe {
+            return Err(ConfigError::SevenOneCore {
+                acmod: c.coding_mode.acmod(),
+                lfe: c.lfe,
+            });
+        }
+        if c.bitstream_mode != BitstreamMode::CompleteMain {
+            return Err(ConfigError::SevenOneService(c.bitstream_mode));
+        }
+        let core = c.build()?;
+        let surround = c
+            .coding_mode
+            .surround_mix_level()
+            .unwrap_or(crate::config::SurroundMixLevel::Minus6Db);
+        let extension = Eac3Config {
+            b: Eac3ConfigBuilder {
+                coding_mode: AudioCodingMode::TwoTwo { surround },
+                lfe: false,
+                bit_rate: self.extension_rate,
+                ..c
+            },
+            role: Role::Dependent {
+                chanmap: SEVEN_ONE_CHANMAP,
+            },
+        };
+        crate::encoder::check_feasible(&crate::config::AnyConfig::Eac3(extension))?;
+        Ok(Eac3SevenOneConfig { core, extension })
+    }
+}
+
+/// A validated 7.1 E-AC-3 configuration: independent substream 0 with the 5.1 downmix and
+/// dependent substream 0 with the four surrounds (A/53 Part 6:2013 §7.2.8.4, §10; A/52 §E3.8.2).
+/// Both substreams are 48 kHz with six blocks, so every access unit is one frame of each, in
+/// that order (A/52 §E2.3.1.2, §G3.3).
+///
+/// On air this is allowed only on a virtual channel of service_type 7 (A/53 Part 6 §7.2): see
+/// [`crate::broadcast`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Eac3SevenOneConfig {
+    core: Eac3Config,
+    extension: Eac3Config,
+}
+
+impl Eac3SevenOneConfig {
+    /// Defaults for `kbps` kbit/s in all, validated ([`Eac3SevenOneBuilder::new`]).
+    pub fn new(kbps: u32) -> Result<Self, ConfigError> {
+        Eac3SevenOneBuilder::new(kbps)?.build()
+    }
+
+    /// Independent substream 0: the 5.1 downmix.
+    pub fn core(&self) -> &Eac3Config {
+        &self.core
+    }
+
+    /// Dependent substream 0: Ls, Rs, Lrs, Rrs.
+    pub fn extension(&self) -> &Eac3Config {
+        &self.extension
+    }
+
+    /// All channels: 8, the number of input slices the encoder takes ([`SEVEN_ONE_CHANNELS`]).
+    pub fn channels(&self) -> usize {
+        SEVEN_ONE_CHANNELS.len()
+    }
+
+    /// Bytes of one access unit: both syncframes.
+    pub fn access_unit_bytes(&self) -> usize {
+        self.core.frame_bytes() + self.extension.frame_bytes()
+    }
+
+    /// Bit rate of both substreams together, in bit/s.
+    pub fn bps(&self) -> u32 {
+        self.core.bit_rate().bps() + self.extension.bit_rate().bps()
     }
 }
 

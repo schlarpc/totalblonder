@@ -6,7 +6,7 @@
 //! (A/52 Table 5.2, p.31). Numeric fields with a legal range are newtypes with validating
 //! constructors ([`Dialnorm`], [`MixLevel`], [`BandwidthCode`]).
 
-use crate::eac3::Eac3Config;
+use crate::eac3::{Eac3Config, Eac3SevenOneConfig};
 use crate::tables::{BIT_RATES_KBPS, WORDS_PER_FRAME_48K, words_five_eighths};
 
 /// Sample rate. Only 48 kHz is supported: it is the only rate ATSC allows
@@ -528,6 +528,33 @@ pub enum ConfigError {
         /// The audio coding mode.
         acmod: u32,
     },
+    /// A 7.1 program whose independent substream 0 is not 3/2 with LFE (A/53 Part 6:2013
+    /// §7.2.8.4, p.13).
+    #[error(
+        "7.1 needs independent substream 0 in 3/2 with LFE, not acmod {acmod} lfeon {lfe} \
+         (A/53 Part 6 §7.2.8.4)"
+    )]
+    SevenOneCore {
+        /// The acmod asked for.
+        acmod: u32,
+        /// The lfeon asked for.
+        lfe: bool,
+    },
+    /// A 7.1 program that is not a complete main service: its descriptor's number_of_channels
+    /// `101` requires audio_service_type `000` (A/52 Table G.3, p.266).
+    #[error(
+        "7.1 must be complete main, not {0:?}: number_of_channels '101' requires it (A/52 Table G.3)"
+    )]
+    SevenOneService(BitstreamMode),
+    /// A total rate for 7.1 that cannot be split into two E-AC-3 substreams of 32–1024 kbit/s.
+    #[error(
+        "7.1 at {words} words per access unit cannot be split into two substreams of 64..=2048 \
+         words (A/52 §E2.3.1.3)"
+    )]
+    SevenOneRate {
+        /// The total asked for, in 16-bit words per access unit.
+        words: u32,
+    },
     /// The rate cannot carry even the smallest legal frame for this layout and bandwidth.
     #[error(
         "{kbps} kbit/s is too low for {channels} channels at bandwidth code {bandwidth}: the \
@@ -703,8 +730,17 @@ pub enum Codec {
 pub enum AnyConfig {
     /// AC-3.
     Ac3(Config),
-    /// E-AC-3.
+    /// E-AC-3, one independent substream (up to 5.1).
     Eac3(Eac3Config),
+    /// E-AC-3 7.1: independent substream 0 with a 5.1 downmix and a dependent substream. Its
+    /// "frame" in this type's methods is the access unit of both syncframes.
+    Eac3SevenOne(Eac3SevenOneConfig),
+}
+
+impl From<Eac3SevenOneConfig> for AnyConfig {
+    fn from(c: Eac3SevenOneConfig) -> Self {
+        AnyConfig::Eac3SevenOne(c)
+    }
 }
 
 impl From<Config> for AnyConfig {
@@ -724,23 +760,25 @@ impl AnyConfig {
     pub fn codec(&self) -> Codec {
         match self {
             AnyConfig::Ac3(_) => Codec::Ac3,
-            AnyConfig::Eac3(_) => Codec::Eac3,
+            AnyConfig::Eac3(_) | AnyConfig::Eac3SevenOne(_) => Codec::Eac3,
         }
     }
 
-    /// acmod with its mix levels.
+    /// acmod with its mix levels; for 7.1, those of independent substream 0 (3/2).
     pub fn coding_mode(&self) -> AudioCodingMode {
         match self {
             AnyConfig::Ac3(c) => c.coding_mode(),
             AnyConfig::Eac3(c) => c.coding_mode(),
+            AnyConfig::Eac3SevenOne(c) => c.core().coding_mode(),
         }
     }
 
-    /// lfeon.
+    /// lfeon (true for 7.1).
     pub fn lfe(&self) -> bool {
         match self {
             AnyConfig::Ac3(c) => c.lfe(),
             AnyConfig::Eac3(c) => c.lfe(),
+            AnyConfig::Eac3SevenOne(c) => c.core().lfe(),
         }
     }
 
@@ -749,6 +787,7 @@ impl AnyConfig {
         match self {
             AnyConfig::Ac3(c) => c.dialnorm(),
             AnyConfig::Eac3(c) => c.dialnorm(),
+            AnyConfig::Eac3SevenOne(c) => c.core().dialnorm(),
         }
     }
 
@@ -757,40 +796,48 @@ impl AnyConfig {
         match self {
             AnyConfig::Ac3(c) => c.bitstream_mode(),
             AnyConfig::Eac3(c) => c.bitstream_mode(),
+            AnyConfig::Eac3SevenOne(c) => c.core().bitstream_mode(),
         }
     }
 
-    /// Full-bandwidth channels.
+    /// Full-bandwidth channels: 7 for 7.1.
     pub fn nfchans(&self) -> usize {
-        self.coding_mode().nfchans()
+        match self {
+            AnyConfig::Eac3SevenOne(c) => c.channels() - 1,
+            _ => self.coding_mode().nfchans(),
+        }
     }
 
-    /// All channels including LFE: the number of input slices an encoder takes.
+    /// All channels including LFE: the number of input slices an encoder takes (8 for 7.1).
     pub fn channels(&self) -> usize {
         self.nfchans() + usize::from(self.lfe())
     }
 
-    /// Syncframe length in bytes.
+    /// Bytes of one access unit, which is what an encoder returns per call: the syncframe, or
+    /// for 7.1 the syncframes of both substreams.
     pub fn frame_bytes(&self) -> usize {
         match self {
             AnyConfig::Ac3(c) => c.frame_bytes(),
             AnyConfig::Eac3(c) => c.frame_bytes(),
+            AnyConfig::Eac3SevenOne(c) => c.access_unit_bytes(),
         }
     }
 
-    /// Bit rate in bit/s.
+    /// Bit rate in bit/s, of all substreams together.
     pub fn bit_rate_bps(&self) -> u32 {
         match self {
             AnyConfig::Ac3(c) => c.bit_rate().kbps() * 1000,
             AnyConfig::Eac3(c) => c.bit_rate().bps(),
+            AnyConfig::Eac3SevenOne(c) => c.bps(),
         }
     }
 
-    /// The bandwidth code of the full-bandwidth channels.
+    /// The bandwidth code of the full-bandwidth channels (of independent substream 0 for 7.1).
     pub fn bandwidth_code(&self) -> BandwidthCode {
         match self {
             AnyConfig::Ac3(c) => c.bandwidth_code(),
             AnyConfig::Eac3(c) => c.bandwidth_code(),
+            AnyConfig::Eac3SevenOne(c) => c.core().bandwidth_code(),
         }
     }
 
@@ -799,6 +846,7 @@ impl AnyConfig {
         match self {
             AnyConfig::Ac3(c) => c.settings().block_switching,
             AnyConfig::Eac3(c) => c.settings().block_switching,
+            AnyConfig::Eac3SevenOne(c) => c.core().settings().block_switching,
         }
     }
 
@@ -807,6 +855,7 @@ impl AnyConfig {
         match self {
             AnyConfig::Ac3(c) => c.settings().rematrixing,
             AnyConfig::Eac3(c) => c.settings().rematrixing,
+            AnyConfig::Eac3SevenOne(c) => c.core().settings().rematrixing,
         }
     }
 

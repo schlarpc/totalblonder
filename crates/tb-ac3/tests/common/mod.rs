@@ -162,6 +162,10 @@ pub fn encode_all_any(cfg: AnyConfig, input: &[Vec<f32>]) -> Vec<u8> {
         let checked = match cfg {
             AnyConfig::Ac3(_) => parse::parse_frame(frame).map(|_| ()),
             AnyConfig::Eac3(_) => tb_ac3::eac3::parse::parse_frame(frame).map(|_| ()),
+            // 7.1: both frames of the access unit, each parsed whole.
+            AnyConfig::Eac3SevenOne(_) => tb_ac3::inspect::frames(frame).try_for_each(|f| {
+                tb_ac3::eac3::parse::parse_frame(f.expect("framing")).map(|_| ())
+            }),
         };
         if let Err(e) = checked {
             panic!("frame {f} rejected by the parser: {e}");

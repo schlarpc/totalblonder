@@ -54,6 +54,7 @@ fn decode_all(stream: &[u8], cfg: &AnyConfig) -> Vec<Vec<f32>> {
                 dec.decode_frame(&tb_ac3::parse::parse_frame(frame).unwrap(), &mut out)
             }
             AnyConfig::Eac3(_) => dec.decode_eac3_frame(&parse_frame(frame).unwrap(), &mut out),
+            AnyConfig::Eac3SevenOne(_) => unimplemented!("7.1: see roundtrip_seven_one.rs"),
         }
     }
     out
