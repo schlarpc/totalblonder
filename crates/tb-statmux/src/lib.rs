@@ -209,8 +209,12 @@ impl Prog {
     }
 
     /// The rate an inelastic program still waits for.
+    /// What the program waits for: an inelastic one its need, an elastic one its floor (one
+    /// that came back from passthrough below it: `Controller::set_elastic`), funded at once
+    /// as an inelastic need is ([`Controller::decreases`] without the step limit).
     fn deficit(&self) -> u64 {
         match self.mode {
+            Mode::Elastic if self.pending.is_none() => self.p.min_bps.saturating_sub(self.mux),
             Mode::Elastic => 0,
             Mode::Inelastic { need } => need.saturating_sub(self.mux),
         }
@@ -617,6 +621,14 @@ impl Controller {
                     program: i,
                     bps: p.mux,
                 });
+                // an elastic program's encoder follows its mux up (raise after the mux)
+                if p.elastic() && p.encoder < p.mux {
+                    p.encoder = p.mux;
+                    out.push(Command::Encoder {
+                        program: i,
+                        bps: p.encoder,
+                    });
+                }
             }
         }
         out
@@ -1314,6 +1326,40 @@ mod inelastic_tests {
         s.enc[0] = r;
         run(&mut s, 300, |i| i == 0);
         assert!(s.mux[0] > s.mux[1], "elastic again: {:?}", s.mux);
+    }
+
+    /// A program whose passed stream needed little comes back to its encoder below its floor
+    /// while the others hold the pool: it starts at what it had, and is raised to its floor
+    /// at once (the others lowered without the step limit), not 15 % a tick.
+    #[test]
+    fn back_below_its_floor_it_is_funded_at_once() {
+        let pool = 12_000_000;
+        let mut s = Caller::new(pool, &[p(1_000_000, 8_000_000); 3]);
+        let mut k = 0;
+        assert!(s.set_inelastic(0, 100_000, 0));
+        for _ in 0..300 {
+            s.frame(k, |i| i != 0);
+            k += 1;
+        }
+        assert_eq!(s.c.granted(0), Some(100_000));
+        assert!(s.set_elastic(0, p(1_000_000, 8_000_000), s.now));
+        assert_eq!(s.enc[0], 100_000, "what it had");
+        let back = k;
+        while s.enc[0] < 1_000_000 && k < back + 90 {
+            s.frame(k, |i| i != 0);
+            k += 1;
+        }
+        assert!(
+            s.mux[0] >= 1_000_000 && s.enc[0] >= 1_000_000,
+            "{:?}",
+            s.enc
+        );
+        assert!(
+            (k - back) * FRAME < 2 * S,
+            "{:.2} s",
+            ((k - back) * FRAME) as f64 / S as f64
+        );
+        assert!(s.c.committed() <= pool);
     }
 
     /// A tiny generator for the simulation.
