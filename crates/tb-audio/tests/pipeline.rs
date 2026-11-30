@@ -332,6 +332,57 @@ fn seven_one_through_the_track() {
     }
 }
 
+/// Correlated side and back surrounds near full scale (each at −1 dBFS, a 997 Hz burst every
+/// second in SL and BL over quiet program) sum to about +2 dB in the 5.1 downmix that E-AC-3
+/// independent substream 0 carries, `Ls' = 0.707·(Ls + Lrs)`. The track's limiter holds that
+/// downmix, computed from the track's output, at or below −2 dBTP, as it does every channel.
+#[test]
+fn seven_one_downmix_is_limited() {
+    let secs = 12;
+    let n = 48_000 * secs;
+    let mut x = program(3, 8, n);
+    for p in &mut x {
+        for v in p.iter_mut() {
+            *v *= 0.05;
+        }
+    }
+    let burst = sine(997.0, 10f64.powf(-1.0 / 20.0), 48_000, n, 0.0);
+    for (i, b) in burst.iter().enumerate() {
+        if i % 48_000 < 9_600 {
+            // WAVE order: BL is plane 4, SL plane 6.
+            x[4][i] = *b;
+            x[6][i] = *b;
+        }
+    }
+    let downmix = |ls: &[f32], lrs: &[f32]| -> Vec<f32> {
+        ls.iter()
+            .zip(lrs)
+            .map(|(a, b)| std::f32::consts::FRAC_1_SQRT_2 * (a + b))
+            .collect()
+    };
+    let tp = |p: Vec<f32>| {
+        let mut t = TruePeak::new(1);
+        t.push(&[p.as_slice()]);
+        t.max().0
+    };
+    let tp_in = tp(downmix(&x[6], &x[4]));
+    assert!(tp_in > 1.0, "{tp_in:.2}");
+    let r = run(
+        &x,
+        48_000,
+        InputLayout::default_for(8).unwrap(),
+        OutputLayout::SevenPointOne,
+        0.0,
+        true,
+    );
+    // A/52 order: Ls plane 3, Lrs plane 5.
+    let tp_out = tp(downmix(&r.out[3], &r.out[5]));
+    let (_, tp_channels) = measure(&r.out, OutputLayout::SevenPointOne, 0);
+    eprintln!("downmix in {tp_in:.2} dBTP, out {tp_out:.2}; channels {tp_channels:.2}");
+    assert!(tp_out <= -2.0, "downmix {tp_out:.2} dBTP");
+    assert!(tp_channels <= -2.0);
+}
+
 /// A tone burst at a known input time comes out at the sample its stamp says, through the
 /// resampler and the limiter's delay (the pipeline accounts for both).
 #[test]

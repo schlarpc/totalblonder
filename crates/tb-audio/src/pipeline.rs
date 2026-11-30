@@ -236,7 +236,9 @@ impl TrackPipeline {
         Ok(Self {
             clock: SampleClock::new(cfg.clock)?,
             normalizer: Normalizer::new(cfg.layout(), cfg.normalizer)?,
-            limiter: Limiter::new(cfg.layout().count(), cfg.limiter)?,
+            // A 7.1 track holds its 5.1 downmix below the ceiling too.
+            limiter: Limiter::new(cfg.layout().count(), cfg.limiter)?
+                .with_sums(cfg.layout().core_downmix()),
             cfg,
             fronts: [None, None],
             processed: [0; 2],

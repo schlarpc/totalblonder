@@ -23,6 +23,13 @@
 //! When the input never comes near the threshold the gain is exactly 1.0 and the output is the
 //! input, delayed.
 //!
+//! *Downmix sums* ([`Limiter::with_sums`]): a 7.1 track is also heard as the 5.1 downmix that
+//! E-AC-3 independent substream 0 carries, with `Ls' = g·(Ls + Lrs)` (A/53 Part 6 §7.2.8.4,
+//! §10.2). Correlated surrounds near full scale sum to +3 dB there and would clip at the
+//! encoder's input. Each sum is one more signal of the peak estimate: the gain keeps it, as
+//! well as every channel, below the threshold. The gain is linked and the sum linear, so the
+//! sum of the limited channels is the limited sum.
+//!
 //! Defaults \[choice\]: look-ahead 3 ms (144 samples): long enough that the gain reduction of a
 //! transient is a 3 ms ramp, not a click; short enough to add little latency. Release 80 ms:
 //! short enough that the limiter does not duck the program after a peak, long enough not to
@@ -113,6 +120,18 @@ const RESUM: u32 = 1 << 16;
 /// Samples taken at a time by the fast path.
 const FAST_CHUNK: usize = 64;
 
+/// A signal the limiter also holds below its threshold: `gain · (channel a + channel b)`, a
+/// channel of a downmix made after the limiter (module documentation).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DownmixSum {
+    /// The first channel's index.
+    pub a: usize,
+    /// The second channel's index.
+    pub b: usize,
+    /// The gain of the sum.
+    pub gain: f32,
+}
+
 /// A linked true-peak limiter for a fixed number of channels at 48 kHz.
 #[derive(Clone, Debug)]
 pub struct Limiter {
@@ -137,6 +156,8 @@ pub struct Limiter {
     min_gain: f32,
     /// Peaks below `threshold / bound` (sample magnitude) cannot need limiting.
     bound: f32,
+    /// Downmix sums held below the threshold too, each with its oversampler.
+    sums: Vec<(DownmixSum, Oversampler)>,
 }
 
 impl Limiter {
@@ -162,14 +183,30 @@ impl Limiter {
             since_resum: 0,
             min_gain: 1.0,
             bound: Oversampler::default().gain_bound() * 1.001,
+            sums: Vec::new(),
         };
         s.reset();
         Ok(s)
     }
 
+    /// The limiter also holds each of `sums` below its threshold. A sum naming a channel the
+    /// limiter does not have is left out.
+    pub fn with_sums(mut self, sums: &[DownmixSum]) -> Self {
+        let n = self.os.len();
+        self.sums = sums
+            .iter()
+            .filter(|d| d.a < n && d.b < n)
+            .map(|&d| (d, Oversampler::default()))
+            .collect();
+        self
+    }
+
     /// Forget all history (the delay lines are silent again).
     pub fn reset(&mut self) {
         for o in &mut self.os {
+            *o = Oversampler::default();
+        }
+        for (_, o) in &mut self.sums {
             *o = Oversampler::default();
         }
         for l in &mut self.lines {
@@ -211,10 +248,19 @@ impl Limiter {
             .iter()
             .zip(planes)
             .all(|(o, p)| o.window_max() < limit && p[i..e].iter().all(|v| v.abs() < limit))
+            && self.sums.iter().all(|(d, o)| {
+                o.window_max() < limit
+                    && (i..e).all(|k| (d.gain * (planes[d.a][k] + planes[d.b][k])).abs() < limit)
+            })
     }
 
     /// The fast path: the gain is 1 throughout; only the histories and the delay advance.
     fn pass(&mut self, planes: &mut [Vec<f32>], i: usize, e: usize) {
+        for (d, o) in &mut self.sums {
+            for (a, b) in planes[d.a][i..e].iter().zip(&planes[d.b][i..e]) {
+                o.feed(d.gain * (a + b));
+            }
+        }
         for ((o, line), p) in self
             .os
             .iter_mut()
@@ -240,6 +286,9 @@ impl Limiter {
         let mut peak = 0.0f32;
         for (o, p) in self.os.iter_mut().zip(planes.iter()) {
             peak = peak.max(o.push(p[i]));
+        }
+        for (d, o) in &mut self.sums {
+            peak = peak.max(o.push(d.gain * (planes[d.a][i] + planes[d.b][i])));
         }
         let r = if peak > self.threshold {
             self.threshold / peak
@@ -394,6 +443,37 @@ mod tests {
             assert!(tp <= -2.0, "true peak {tp:.3} dBTP (input {tp_in:.1})");
             assert!(l.min_gain() < 0.5);
         }
+    }
+
+    /// A 7.1 pair of surrounds, correlated and each just under the ceiling, sums to +3 dB in
+    /// the 5.1 downmix `0.707·(Ls + Lrs)`: with the sum given, the limiter holds the downmix,
+    /// computed from its output, at or below −2 dBTP too; without it, the downmix is over.
+    #[test]
+    fn a_downmix_sum_is_held_below_the_ceiling() {
+        let g = std::f32::consts::FRAC_1_SQRT_2;
+        let tone = sine(997.0, db_to_amp(-2.5), 48_000, 48_000, 0.0);
+        let x = vec![tone.clone(), tone];
+        let sum = |y: &[Vec<f32>]| -> Vec<Vec<f32>> {
+            vec![y[0].iter().zip(&y[1]).map(|(a, b)| g * (a + b)).collect()]
+        };
+        assert!(true_peak(&sum(&x)) > 0.0);
+        let (y, _) = limit(&x, LimiterConfig::default());
+        assert!(
+            true_peak(&sum(&y)) > 0.0,
+            "the channels alone need no limit"
+        );
+        let mut l = Limiter::new(2, LimiterConfig::default())
+            .unwrap()
+            .with_sums(&[DownmixSum {
+                a: 0,
+                b: 1,
+                gain: g,
+            }]);
+        let mut y = x.clone();
+        l.process(&mut y).unwrap();
+        let tp = true_peak(&sum(&y));
+        assert!(tp <= -2.0, "downmix true peak {tp:.3} dBTP");
+        assert!(true_peak(&y) <= -2.0);
     }
 
     /// An isolated transient is limited with a gain ramp across the look-ahead (no step), and

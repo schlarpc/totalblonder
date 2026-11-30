@@ -231,6 +231,32 @@ impl OutputLayout {
     pub fn lfe(self) -> bool {
         matches!(self, Self::FivePointOne | Self::SevenPointOne)
     }
+
+    /// The sums a 7.1 track is also heard as: the 5.1 downmix of E-AC-3 independent
+    /// substream 0, `Ls' = 0.707·(Ls + Lrs)` and `Rs' = 0.707·(Rs + Rrs)` (A/53 Part 6
+    /// §7.2.8.4: "a downmix of the complete program"; the same sharing as the mixer's 7.1 →
+    /// 5.1), as channel indexes of [`Self::channels`] with their gain. The limiter holds them
+    /// below its ceiling with the channels ([`crate::limiter::Limiter::with_sums`]). None for
+    /// the other layouts.
+    pub fn core_downmix(self) -> &'static [crate::limiter::DownmixSum] {
+        use crate::limiter::DownmixSum;
+        const SEVEN_ONE: [DownmixSum; 2] = [
+            DownmixSum {
+                a: 3,
+                b: 5,
+                gain: M3DB,
+            },
+            DownmixSum {
+                a: 4,
+                b: 6,
+                gain: M3DB,
+            },
+        ];
+        match self {
+            Self::SevenPointOne => &SEVEN_ONE,
+            _ => &[],
+        }
+    }
 }
 
 /// Whether a downmix to stereo is scaled against overload (module documentation).
