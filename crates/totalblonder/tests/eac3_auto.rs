@@ -357,7 +357,10 @@ fn run_on(
         )
         .unwrap()
         .with_pmt_switch(switch);
-        let track = if passed {
+        // (only the E-AC-3 tracks under test pass, as the server wires a queue only to a
+        // track that opts in, beside a gate of the track's own codec: not the fixed AC-3
+        // main track)
+        let track = if passed && k < tracks {
             let (ptx, prx) = std::sync::mpsc::sync_channel(512);
             pass_feeds.push(ptx);
             track.with_pass(Some(totalblonder::audio::PassFrames::new(
