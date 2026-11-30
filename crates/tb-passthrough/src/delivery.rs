@@ -11,11 +11,22 @@
 //! end(n) = max(end(n − 1), DTS(n) − D) + ticks for ⌈(bytes(n) + 19) / 176⌉ + 1 packets at the rate
 //! ```
 //!
-//! and runs it over a held group to find the least rate at which nothing is late. So an
-//! access unit the model delivers in time is one the multiplexer does not give up: the model
-//! is never more hopeful than the multiplexer's test. The formulas are copied from tb-mux
-//! (`Mux` and `ts_rate_for`), which this crate does not depend on; a test there and here pins
-//! the same numbers.
+//! and runs it over a held group to find the rate it needs. So an access unit the model
+//! delivers in time is one the multiplexer does not give up: the model is never more hopeful
+//! than the multiplexer's test. The formulas are copied from tb-mux (`Mux` and
+//! `ts_rate_for`), which this crate does not depend on; a test there and here pins the same
+//! numbers.
+//!
+//! **The rate of each group** ([`paced_rate`]). A stream coded for a buffer model fills the
+//! decoder's buffer ahead in its light stretches for its heavy ones (an IDR picture). A group
+//! delivered at the least rate that gets it in time ends as late as it can, and the next one
+//! starts from there with less in the buffer: over a few groups the rate needed climbs far
+//! above what the stream needs at any constant rate (measured: a 480i H.264 stream that a
+//! constant 3.73 Mbit/s delivers with D = 1 s needed 13.5 Mbit/s group by group). So each
+//! group gets the least rate that keeps its delivery within a frame period of a reference: the
+//! whole run delivered as early as possible at the ceiling. The delivery then never falls more
+//! than that behind the ceiling's, and a stream the ceiling carries passes, while a light
+//! group still claims little.
 //!
 //! Why delivery at a rate `r ≤ B ÷ D` never overflows the decoder's buffer `B`: an access unit
 //! in the buffer at time `t` has its DTS after `t`, so it started after `t − D`; everything in
@@ -158,30 +169,69 @@ pub struct MuxParams {
     pub not_before: Ticks27,
 }
 
+/// The rate for a group (`units`) delivered from `carry` (the model's end of the group before):
+/// the least, at most `limit`, at which every access unit is in time and the group ends no
+/// more than `slack` after it would at `limit` from `reference` (the same end for a delivery
+/// as early as possible at `limit` since the run began; `None` for a run's first group:
+/// from its first access unit's `DTS − D`). Returns the rate, the group's end at it, and the
+/// reference's new end. `Err`: not in time even at `limit` from `carry` (or the
+/// reference itself is late), with the rate that would be needed from `carry` (up to 4
+/// Gbit/s).
+pub(crate) fn paced_rate(
+    carry: Option<i64>,
+    reference: Option<i64>,
+    units: &[Unit],
+    d: i64,
+    limit: u64,
+    slack: i64,
+) -> Result<(u64, i64, i64), Option<u64>> {
+    let need = || least_rate(carry, units, d, limit).err().flatten();
+    let Ok(ref_end) = run(reference, units, d, limit) else {
+        return Err(need());
+    };
+    let ok = |r: u64| run(carry, units, d, r).is_ok_and(|e| e <= ref_end.saturating_add(slack));
+    if !ok(limit) {
+        return Err(need());
+    }
+    let (mut lo, mut hi) = (0u64, limit);
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if ok(mid) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    let end = run(carry, units, d, hi).unwrap_or(ref_end);
+    Ok((hi, end, ref_end))
+}
+
 /// The latest time the delivery of a stream's first group (`units`, buffer delay `d`) may
-/// begin so that a rate of at most `limit` delivers every access unit in time, with that
-/// least rate and the model's end: `(start, rate, end)`. `None` if it does not fit even from
-/// the first access unit's `DTS − D`. A later start never helps (each access unit starts at
-/// `max(start, DTS − D)` at the earliest), so the search is a bisection.
-pub(crate) fn latest_start(units: &[Unit], d: i64, limit: u64) -> Option<(i64, u64, i64)> {
+/// begin at a switch: every access unit still in time at `limit`, and the group's end no more
+/// than `slack` after its end when delivered as early as possible (from the first access
+/// unit's `DTS − D`) at `limit`. A start later than that would leave the stream less in the
+/// decoder's buffer than its coding counted on for the groups after this one, and they would
+/// need more rate. `None` if the group does not fit `limit` even from `DTS − D`. A later start
+/// never ends earlier, so the search is a bisection.
+pub(crate) fn latest_start(units: &[Unit], d: i64, limit: u64, slack: i64) -> Option<i64> {
     let first = units.first()?.dts;
-    let fits = |c: i64| least_rate(Some(c), units, d, limit).ok();
+    let asap = run(None, units, d, limit).ok()?;
+    let ok = |c: i64| run(Some(c), units, d, limit).is_ok_and(|e| e <= asap.saturating_add(slack));
     let mut lo = first.saturating_sub(d);
-    let (r, e) = fits(lo)?;
-    let mut best = (lo, r, e);
+    if !ok(lo) {
+        return None;
+    }
     // (from the first DTS itself nothing fits: an access unit takes time)
     let mut hi = first;
     while lo + 1 < hi {
         let mid = lo + (hi - lo) / 2;
-        match fits(mid) {
-            Some((r, e)) => {
-                lo = mid;
-                best = (mid, r, e);
-            }
-            None => hi = mid,
+        if ok(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
         }
     }
-    Some(best)
+    Some(lo)
 }
 
 /// A program's delivery needs at one moment.
@@ -300,22 +350,76 @@ mod tests {
     fn latest_start_is_latest() {
         let p = 900_900;
         let d = HZ / 2;
+        let limit = 8_000_000;
+        // an IDR picture and light ones: it may start late, the light ones still end early
         let units: Vec<Unit> = (0..15)
             .map(|k| Unit {
-                bytes: if k == 0 { 40_000 } else { 8_000 },
+                bytes: if k == 0 { 40_000 } else { 2_000 },
                 dts: 10 * HZ + k * p,
             })
             .collect();
-        let limit = 8_000_000;
-        let (c, r, end) = latest_start(&units, d, limit).unwrap();
-        assert!(r <= limit && end <= units[14].dts);
-        assert!(run(Some(c), &units, d, r).is_ok());
-        assert!(least_rate(Some(c + 1), &units, d, limit).is_err());
+        let asap = run(None, &units, d, limit).unwrap();
+        let c = latest_start(&units, d, limit, p).unwrap();
+        let end = run(Some(c), &units, d, limit).unwrap();
+        assert!(end <= asap + p);
+        assert!(run(Some(c + 1), &units, d, limit).is_ok_and(|e| e > asap + p));
         // the first unit alone needs its packets' time at the limit
         assert!(units[0].dts - c >= ticks_for(packets_bound(40_000), limit));
-        assert!(units[0].dts - c < d);
+        assert!(units[0].dts - c < d / 2);
+        // heavy pictures throughout: a later start would end later, so it starts at DTS − D
+        let busy: Vec<Unit> = (0..15)
+            .map(|k| Unit {
+                bytes: if k == 0 { 40_000 } else { 30_000 },
+                dts: 10 * HZ + k * p,
+            })
+            .collect();
+        let c = latest_start(&busy, d, limit, p).unwrap();
+        assert!(busy[0].dts - c > d - 2 * p, "{}", busy[0].dts - c);
         // a group too big for the limit from DTS − D does not fit at all
-        assert!(latest_start(&units, d, 100_000).is_none());
+        assert!(latest_start(&units, d, 100_000, p).is_none());
+    }
+
+    /// A light group then a heavy one that the ceiling carries only with the light one
+    /// delivered early: least rates group by group fail the heavy one, paced rates do not,
+    /// and the light group still claims less than the ceiling.
+    #[test]
+    fn paced_rates_keep_up_with_the_ceiling() {
+        let p = 900_900;
+        let d = HZ;
+        let limit = 4_000_000;
+        // a light group, then one that opens with 400 kB (0.8 s at the limit)
+        let light: Vec<Unit> = (0..15)
+            .map(|k| Unit {
+                bytes: 1_000,
+                dts: 10 * HZ + k * p,
+            })
+            .collect();
+        let heavy: Vec<Unit> = (15..30)
+            .map(|k| Unit {
+                bytes: if k == 15 { 400_000 } else { 1_000 },
+                dts: 10 * HZ + k * p,
+            })
+            .collect();
+        // least rate group by group: the light group ends as late as it can, the heavy one
+        // then needs more than the limit
+        let (_, end) = least_rate(None, &light, d, limit).unwrap();
+        assert!(least_rate(Some(end), &heavy, d, limit).is_err());
+        // paced: the heavy group fits
+        let (r1, c1, ref1) = paced_rate(None, None, &light, d, limit, p).unwrap();
+        assert!(r1 < limit / 2, "{r1}");
+        assert!(c1 <= ref1 + p);
+        let (r2, c2, ref2) = paced_rate(Some(c1), Some(ref1), &heavy, d, limit, p).unwrap();
+        assert!(r2 <= limit && c2 <= ref2 + p);
+        assert!(run(Some(c1), &heavy, d, r2).is_ok());
+        // and a group the limit cannot carry from the reference is refused with its need
+        let huge: Vec<Unit> = vec![Unit {
+            bytes: 900_000,
+            dts: 10 * HZ + 30 * p,
+        }];
+        assert!(matches!(
+            paced_rate(Some(c2), Some(ref2), &huge, d, limit, p),
+            Err(Some(n)) if n > limit
+        ));
     }
 
     #[test]

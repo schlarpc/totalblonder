@@ -58,7 +58,7 @@ use tb_timeline::Ticks27;
 
 use crate::config::{ConfigError, DecoderFeed, GateConfig, HZ, Scan, VideoCodec, VideoTarget};
 use crate::delivery::{
-    ClaimBook, ClaimInterval, MuxParams, RateClaim, Unit, es_rate_for, latest_start, least_rate,
+    ClaimBook, ClaimInterval, MuxParams, RateClaim, Unit, es_rate_for, latest_start, paced_rate,
     ts_rate_for,
 };
 use crate::h264;
@@ -225,6 +225,9 @@ struct Run {
     rx: u64,
     /// The delivery model's end, carried from group to group.
     carry: Option<i64>,
+    /// The same end for the run delivered as early as possible at the ceiling (the
+    /// reference the groups' rates keep within a frame period of: `delivery::paced_rate`).
+    reference: Option<i64>,
     slack0: Option<i64>,
     deep: u32,
     /// (input PTS, our PTS) of the last picture in display order.
@@ -1079,12 +1082,19 @@ impl VideoGate {
         let Some(run) = self.run.as_ref() else {
             return;
         };
-        // The latest start of delivery from which the group fits the ceiling: nothing of the
-        // passed stream is delivered before it, and the encoder's stream is decoded by then
-        // (the switch module's splice).
+        // The latest start of delivery from which the group fits the ceiling and ends within
+        // a frame period of a start at DTS − D: nothing of the passed stream is delivered
+        // before it, and the encoder's stream is decoded by then (the switch module's
+        // splice).
         let units = self.units(g, &v.stamps);
         let ts_cap = self.ts_rate(run.es_cap);
-        let Some((not_before, ts, end)) = latest_start(&units, run.d, ts_cap) else {
+        let Some(not_before) = latest_start(&units, run.d, ts_cap, self.period) else {
+            return;
+        };
+        // its rate, paced from there against the run's start at DTS − D
+        let Ok((ts, end, reference)) =
+            paced_rate(Some(not_before), None, &units, run.d, ts_cap, self.period)
+        else {
             return;
         };
         let last_enc = self.grid_down(not_before);
@@ -1147,6 +1157,7 @@ impl VideoGate {
         if let Some(r) = self.run.as_mut() {
             r.passing = true;
             r.carry = Some(end);
+            r.reference = Some(reference);
         }
         self.release(g, v, Some((params, ts, es, end)));
     }
@@ -1383,8 +1394,8 @@ impl VideoGate {
         let units = self.units(g, &stamps);
         let d = run.d;
         let ts_cap = self.ts_rate(run.es_cap);
-        let rate = match least_rate(run.carry, &units, d, ts_cap) {
-            Ok((ts, end)) => Some((ts, self.es_rate(ts), end)),
+        let rate = match paced_rate(run.carry, run.reference, &units, d, ts_cap, self.period) {
+            Ok((ts, end, reference)) => Some((ts, self.es_rate(ts), end, reference)),
             Err(need) => {
                 let need_es = need.map(|t| self.es_rate(t));
                 let observed = need_es.map_or("more than 4 Gbit/s".to_string(), mbps);
@@ -1427,10 +1438,12 @@ impl VideoGate {
         }
         let duration = g.fields.saturating_mul(field);
         if let Some(r) = self.run.as_mut()
-            && let Some((_, _, end)) = rate
+            && let Some((_, _, end, reference)) = rate
         {
             r.carry = Some(end);
+            r.reference = Some(reference);
         }
+        let rate = rate.map(|(ts, es, end, _)| (ts, es, end));
         Some(Verdict {
             reasons,
             stamps,
@@ -1566,6 +1579,7 @@ impl VideoGate {
                     stream_bps: seq.bit_rate,
                     rx: self.target.rx_bps,
                     carry: None,
+                    reference: None,
                     slack0: None,
                     deep: 0,
                     last_pts: None,
@@ -1670,6 +1684,7 @@ impl VideoGate {
                     stream_bps,
                     rx,
                     carry: None,
+                    reference: None,
                     slack0: None,
                     deep: 0,
                     last_pts: None,

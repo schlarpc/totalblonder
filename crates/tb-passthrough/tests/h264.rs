@@ -264,14 +264,12 @@ fn a_corrupt_h264_group_stops_at_the_last_good_one() {
         log.rules()
     );
     assert!(log.rules().iter().any(|r| r == "HRD-GRID"));
-    // in at the first compliant group and after each refusal's hysteresis (the short start
-    // delay lets the encoder stop late enough each time)
     assert_eq!(
         log.switches
             .iter()
             .filter(|s| matches!(s.1, SwitchPlan::ToPassthrough { .. }))
             .count(),
-        3
+        2
     );
     check_splices(&log);
 }
