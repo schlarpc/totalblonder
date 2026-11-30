@@ -194,6 +194,9 @@ impl Splitter {
 
     /// Discards what is buffered (lost input).
     pub(crate) fn reset(&mut self) {
+        // what is thrown away counts as dropped: the caller finds each access unit's packet
+        // by its offset in the stream
+        self.dropped += self.buf.len() as u64;
         self.buf.clear();
         self.scan = 0;
         self.has_pic = false;

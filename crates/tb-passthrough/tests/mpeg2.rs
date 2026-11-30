@@ -288,6 +288,44 @@ fn a_lost_packet() {
     ends_at_group(&log, &gs, 29);
 }
 
+/// A loss in the middle of an access unit (a transport stream loses packets, not whole
+/// pictures): the bytes the splitter held are thrown away, and every access unit after it
+/// still gets its own packet's time stamps, so the stream passes again after the hysteresis.
+/// (Found in the server: the stream was refused PT-TIMESTAMPS for good.)
+#[test]
+fn a_loss_inside_an_access_unit_and_back() {
+    let gs = groups(70, None);
+    let sent = produce_m2v(&gs, P5994, 0.0, HZ / 10);
+    // each access unit in two packets; the first half of one goes missing
+    let mut halves: Vec<Sent> = Vec::new();
+    for (k, s) in sent.iter().enumerate() {
+        let cut = s.data.len() / 2;
+        let mut a = s.clone();
+        a.data.truncate(cut);
+        let mut b = s.clone();
+        b.data = s.data[cut..].to_vec();
+        b.pts = s.pts;
+        b.dts = s.dts;
+        if k == 30 * 30 + 5 {
+            b.loss = true;
+        } else {
+            halves.push(a);
+        }
+        halves.push(b);
+    }
+    let mut g = gate();
+    let mut log = Log::default();
+    run_video(&mut g, &halves, &mut log);
+    let rules = log.rules();
+    assert!(rules.iter().any(|r| r == "PT-LOSS"), "{rules:?}");
+    let ins = log
+        .switches
+        .iter()
+        .filter(|s| matches!(s.1, SwitchPlan::ToPassthrough { .. }))
+        .count();
+    assert_eq!(ins, 2, "back after the loss: {rules:?}");
+}
+
 #[test]
 fn input_ends_mid_group_and_a_stall_misses_the_deadline() {
     let gs = groups(40, None);

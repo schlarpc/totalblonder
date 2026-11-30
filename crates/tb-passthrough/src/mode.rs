@@ -310,7 +310,7 @@ impl ModeControl {
             self.notes.push(reason);
             return Some(self.event(now, Mode::Transcoding, Cause::Blocked));
         }
-        self.note(now, reason)
+        self.note_with(now, reason, Cause::Blocked)
     }
 
     /// The input is eligible again: back to verifying.
@@ -404,6 +404,11 @@ impl ModeControl {
     /// switched yet): the hysteresis keeps counting. An event only when the set of notes
     /// changes; the note stays until [`ModeControl::unnote`] or passthrough starts.
     pub(crate) fn note(&mut self, now: Ticks27, reason: Reason) -> Option<ModeEvent> {
+        self.note_with(now, reason, Cause::Refused)
+    }
+
+    /// [`ModeControl::note`], with the cause the event gives.
+    fn note_with(&mut self, now: Ticks27, reason: Reason, cause: Cause) -> Option<ModeEvent> {
         if let Some(n) = self.notes.iter_mut().find(|r| r.rule == reason.rule) {
             n.count = n.count.saturating_add(1);
             return None;
@@ -412,7 +417,7 @@ impl ModeControl {
             return None;
         }
         self.notes.push(reason);
-        Some(self.event(now, self.mode, Cause::Refused))
+        Some(self.event(now, self.mode, cause))
     }
 
     /// The condition of a note went away (silently: the next change says what is current).

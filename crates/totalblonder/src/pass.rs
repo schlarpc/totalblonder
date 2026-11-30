@@ -1189,10 +1189,8 @@ pub fn log_event(ctx: &tracing::Span, service: &str, codec: &str, ev: &ModeEvent
         w.set(k("count"), r.count);
     }
     let down = ev.from == Mode::Passing && ev.to != Mode::Passing;
-    let refusal = matches!(
-        ev.cause,
-        Cause::Refused | Cause::Ineligible | Cause::Slip | Cause::Blocked
-    );
+    // (a block while not passing is the server holding off: the program's own state)
+    let refusal = matches!(ev.cause, Cause::Refused | Cause::Ineligible | Cause::Slip);
     w.level(if down || (refusal && !ev.reasons.is_empty()) {
         tracing::Level::WARN
     } else {
