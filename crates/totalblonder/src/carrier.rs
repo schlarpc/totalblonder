@@ -66,7 +66,11 @@ pub fn mux_config(
                     .psip
                     .audio
                     .iter()
-                    .map(|a| AudioConfig::ac3(a.pid.pid()))
+                    // The main buffer of the track's codec (A/52 §A4.4, §G3.6.1).
+                    .map(|a| match a.codec {
+                        tb_psip::lineup::AudioCodec::Ac3(_) => AudioConfig::ac3(a.pid.pid()),
+                        tb_psip::lineup::AudioCodec::Eac3(_) => AudioConfig::eac3(a.pid.pid()),
+                    })
                     .collect(),
                 pcr_interval: o.pcr_interval_ms * ms,
             })

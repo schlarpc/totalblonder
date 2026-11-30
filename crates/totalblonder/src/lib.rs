@@ -4,7 +4,7 @@
 //! |---|---|
 //! | [`config`] | The TOML file and its validation into a [`config::Plant`] |
 //! | [`time`] | Process time: real, or virtual for offline runs |
-//! | [`audio`] | The audio thread: sample clock, loudness, AC-3 per track |
+//! | [`audio`] | The audio thread: sample clock, loudness, AC-3 or E-AC-3 per track |
 //! | [`carrier`] | A carrier's mux thread and its queue |
 //! | [`tables`] | Rebuilding every carrier's PSI/PSIP on a period |
 //! | [`video`] | The video hub: the encoder device, one session per program |

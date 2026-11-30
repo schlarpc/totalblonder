@@ -1,9 +1,11 @@
 //! The audio thread (SPEC §5.2, §5.4, §8.3): every track of every program produces one AC-3
-//! frame per 32 ms forever, on the same presentation timeline as the video: frame `j` is
-//! presented at `P0 + j · 864 000` ticks (1536 samples at 48 kHz, exactly 2880 ticks of 90 kHz)
-//! and is made at that time minus Δ. Samples come from `tb-audio`'s track pipeline (sample
-//! clock, loudness, limiter; silence with fades when no source plays) and are encoded by
-//! `tb-ac3`. Audio is cheap (about 0.3 % of a core per stereo track), so one thread serves all.
+//! or E-AC-3 frame per 32 ms forever, on the same presentation timeline as the video: frame `j`
+//! is presented at `P0 + j · 864 000` ticks (1536 samples at 48 kHz, exactly 2880 ticks of
+//! 90 kHz) and is made at that time minus Δ. Samples come from `tb-audio`'s track pipeline
+//! (sample clock, loudness, limiter; silence with fades when no source plays) and are encoded
+//! by `tb-ac3`, in the track's codec through [`tb_ac3::AnyEncoder`]: past construction the
+//! track's code is the same for both. Audio is cheap (about 0.3 % of a core per stereo track),
+//! so one thread serves all.
 //!
 //! # The work one input can ask for
 //!
@@ -40,14 +42,15 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
 
-use tb_ac3::{AudioCodingMode, BitRate, ConfigBuilder, Encoder};
+use tb_ac3::{AnyConfig, AnyEncoder};
 
-/// What the AC-3 encoder delays its input by ([`Encoder::DELAY_SAMPLES`] at 48 kHz, 562.5
-/// ticks a sample: 5.3 ms): a frame's decoded samples are the ones it was given, that much
-/// later than the frame's time stamp says. An input's blocks are put that much earlier on the
-/// track's time line, so that its sound is heard at its time. (Measured with the sync clip:
-/// the beep came 4 to 5 ms after its flash on every program before this, with it on after.)
-const ENCODER_DELAY: i64 = Encoder::DELAY_SAMPLES as i64 * 1125 / 2;
+/// What the encoder delays its input by ([`AnyEncoder::DELAY_SAMPLES`] at 48 kHz, the same for
+/// AC-3 and E-AC-3; 562.5 ticks a sample: 5.3 ms): a frame's decoded samples are the ones it
+/// was given, that much later than the frame's time stamp says. An input's blocks are put that
+/// much earlier on the track's time line, so that its sound is heard at its time. (Measured
+/// with the sync clip: the beep came 4 to 5 ms after its flash on every program before this,
+/// with it on after.)
+const ENCODER_DELAY: i64 = AnyEncoder::DELAY_SAMPLES as i64 * 1125 / 2;
 use tb_audio::clock::{AudioFrame, Placement};
 use tb_audio::layout::{Mixer, OutputLayout};
 use tb_audio::pipeline::{InputFormat, TrackConfig, TrackPipeline};
@@ -61,7 +64,8 @@ use crate::config::AudioPlan;
 use crate::metrics::Counter;
 use crate::time::Clock;
 
-/// 27 MHz ticks per AC-3 frame.
+/// 27 MHz ticks per frame: 1536 samples at 48 kHz, in both syntaxes (E-AC-3 with six blocks,
+/// A/53-6 §5.1).
 pub const FRAME_TICKS: u64 = 864_000;
 
 /// Messages taken from a feed's queue in one step, at most. It is the capacity `runtime.rs`
@@ -122,8 +126,10 @@ pub struct Track {
     pub stc0: u64,
     /// The carrier's queue.
     pub tx: SyncSender<CarrierMsg>,
+    /// The codec (for labels and logs).
+    pub codec: tb_ac3::Codec,
     pipeline: TrackPipeline,
-    encoder: Encoder,
+    encoder: Coder,
     /// `layout = "auto"`: the mono and stereo encoders and the downmixes that feed them. The
     /// pipeline runs at 5.1; all three encoders code every frame (so a change of mode has no
     /// gap in their overlap), and the one matching the source on air is sent.
@@ -142,6 +148,8 @@ pub struct Track {
     pub rate: crate::metrics::Gauge,
     /// Frames refused by a full carrier queue.
     pub dropped: Counter,
+    /// Frames the encoder failed on, sent as the pre-encoded silent frame of their mode.
+    pub encode_failed: Counter,
     /// Decoded blocks of the track's inputs given up unprocessed: malformed ones, and the
     /// oldest of what an input sent beyond its backlog (module documentation). An input on
     /// time has none.
@@ -425,10 +433,43 @@ impl FlexTrack {
     }
 }
 
+/// One coding mode of a track: its encoder, and the frame sent when the encoder fails: digital
+/// silence of the same configuration, made once, so that the stream never misses a frame
+/// (SPEC §6.6, §8.3).
+struct Coder {
+    enc: AnyEncoder,
+    silent: Vec<u8>,
+}
+
+impl Coder {
+    fn new(cfg: AnyConfig) -> Self {
+        Coder {
+            silent: cfg.silent_frame(),
+            enc: AnyEncoder::new(cfg),
+        }
+    }
+
+    /// The frame for `planes`, or the silent frame and the error.
+    fn encode(&mut self, planes: &[&[f32]]) -> (Vec<u8>, Option<tb_ac3::InputError>) {
+        match self.enc.encode_frame(planes) {
+            Ok(f) => (f.to_vec(), None),
+            Err(e) => (self.silent.clone(), Some(e)),
+        }
+    }
+}
+
+/// A narrower mode of an auto track: the downmix of the 5.1 bed to its channels (none when the
+/// mode is coded in 3/2 + LFE, as E-AC-3's are: [`AudioPlan::encoder_config`]), and its coder.
+struct Mode {
+    mixer: Option<Mixer>,
+    coder: Coder,
+    out: Vec<Vec<f32>>,
+}
+
 /// The narrower coding modes of an auto track.
 struct Narrow {
-    mono: (Mixer, Encoder, Vec<Vec<f32>>),
-    stereo: (Mixer, Encoder, Vec<Vec<f32>>),
+    mono: Mode,
+    stereo: Mode,
     /// The mode sent last (channels: 1, 2 or 6).
     on: usize,
     /// Each mode's rate, kbit/s: mono, stereo, 5.1.
@@ -457,7 +498,7 @@ impl Narrow {
             return want;
         };
         use std::sync::atomic::Ordering::Relaxed;
-        let need = crate::config::ac3_ts_bps(self.kbps(want));
+        let need = crate::config::audio_ts_bps(self.kbps(want));
         t.want_ts.store(need, Relaxed);
         if need <= t.granted_ts.load(Relaxed) {
             want
@@ -467,16 +508,18 @@ impl Narrow {
     }
 }
 
-/// Downmixes the 5.1 frame and codes it in a narrower mode.
-fn code(
-    (mixer, enc, out): &mut (Mixer, Encoder, Vec<Vec<f32>>),
-    planes: &[&[f32]],
-) -> Result<Vec<u8>, String> {
-    mixer.process(planes, out).map_err(|e| e.to_string())?;
-    let refs: Vec<&[f32]> = out.iter().map(Vec::as_slice).collect();
-    enc.encode_frame(&refs)
-        .map(<[u8]>::to_vec)
-        .map_err(|e| e.to_string())
+/// Codes the 5.1 frame in a narrower mode, downmixed first if the mode has fewer channels.
+fn code(m: &mut Mode, planes: &[&[f32]]) -> (Vec<u8>, Option<String>) {
+    let Some(mixer) = &m.mixer else {
+        let (f, e) = m.coder.encode(planes);
+        return (f, e.map(|e| e.to_string()));
+    };
+    if let Err(e) = mixer.process(planes, &mut m.out) {
+        return (m.coder.silent.clone(), Some(e.to_string()));
+    }
+    let refs: Vec<&[f32]> = m.out.iter().map(Vec::as_slice).collect();
+    let (f, e) = m.coder.encode(&refs);
+    (f, e.map(|e| e.to_string()))
 }
 
 /// The coding mode for a source of `channels`: 1 stays mono, 2 stereo, more 5.1.
@@ -491,15 +534,17 @@ fn mode_for(channels: usize) -> usize {
 /// A track that cannot be set up.
 #[derive(Debug, thiserror::Error)]
 pub enum TrackError {
-    /// The AC-3 configuration.
-    #[error("AC-3: {0}")]
-    Ac3(#[from] tb_ac3::ConfigError),
+    /// The encoder configuration of one of its modes.
+    #[error("{codec}: {err}")]
+    Coding {
+        /// The codec's name.
+        codec: &'static str,
+        /// Why.
+        err: crate::config::CodingError,
+    },
     /// The pipeline configuration.
     #[error("audio pipeline: {0}")]
     Pipeline(#[from] tb_audio::pipeline::TrackConfigError),
-    /// A rate the encoder does not have.
-    #[error("no A/52 rate of {0} kbit/s")]
-    Rate(u32),
     /// A channel layout.
     #[error("layout: {0}")]
     Layout(#[from] tb_audio::layout::LayoutError),
@@ -520,33 +565,41 @@ impl Track {
         follow: Option<crate::metrics::Gauge>,
         flex: Option<(std::sync::Arc<CarrierFlex>, usize)>,
     ) -> Result<Track, TrackError> {
-        let (layout, mode, lfe) = match plan.channels {
-            6 => (OutputLayout::FivePointOne, AudioCodingMode::THREE_TWO, true),
-            1 => (OutputLayout::Mono, AudioCodingMode::Mono, false),
-            _ => (OutputLayout::Stereo, AudioCodingMode::STEREO, false),
+        let layout = match plan.channels {
+            6 => OutputLayout::FivePointOne,
+            1 => OutputLayout::Mono,
+            _ => OutputLayout::Stereo,
         };
-        let rate = BitRate::from_kbps(plan.kbps).ok_or(TrackError::Rate(plan.kbps))?;
-        let cfg = ConfigBuilder::new(mode, lfe, rate).build()?;
+        // The one place the codec matters: the configurations (AudioPlan::encoder_config).
+        let config = |channels: usize| {
+            plan.encoder_config(channels)
+                .map_err(|err| TrackError::Coding {
+                    codec: plan.codec_name(),
+                    err,
+                })
+        };
+        let cfg = config(usize::from(plan.channels))?;
         let narrow = if plan.auto {
             use tb_audio::layout::{DownmixScaling, InputLayout, Speaker::*};
             // the pipeline's 5.1 in A/52 order
             let bed =
                 InputLayout::new(&[FrontLeft, FrontCenter, FrontRight, SideLeft, SideRight, Lfe])?;
-            let enc = |m, kbps: u32| -> Result<Encoder, TrackError> {
-                let rate = BitRate::from_kbps(kbps).ok_or(TrackError::Rate(kbps))?;
-                Ok(Encoder::new(ConfigBuilder::new(m, false, rate).build()?))
+            let mode = |channels: usize| -> Result<Mode, TrackError> {
+                let cfg = config(channels)?;
+                let (mixer, out) = match cfg.channels() {
+                    1 => (Some(OutputLayout::Mono), 1),
+                    2 => (Some(OutputLayout::Stereo), 2),
+                    _ => (None, 0),
+                };
+                Ok(Mode {
+                    mixer: mixer.map(|o| Mixer::new(bed, o, DownmixScaling::Unscaled)),
+                    coder: Coder::new(cfg),
+                    out: vec![Vec::new(); out],
+                })
             };
             Some(Narrow {
-                mono: (
-                    Mixer::new(bed, OutputLayout::Mono, DownmixScaling::Unscaled),
-                    enc(AudioCodingMode::Mono, plan.mode_kbps[0])?,
-                    vec![Vec::new()],
-                ),
-                stereo: (
-                    Mixer::new(bed, OutputLayout::Stereo, DownmixScaling::Unscaled),
-                    enc(AudioCodingMode::STEREO, plan.mode_kbps[1])?,
-                    vec![Vec::new(), Vec::new()],
-                ),
+                mono: mode(1)?,
+                stereo: mode(2)?,
                 on: 2,
                 kbps: plan.mode_kbps,
                 flex,
@@ -561,8 +614,9 @@ impl Track {
             track,
             stc0,
             tx,
+            codec: plan.codec,
             pipeline,
-            encoder: Encoder::new(cfg),
+            encoder: Coder::new(cfg),
             narrow,
             frame: AudioFrame::new(layout),
             feeds: feeds.map(|f| f.map(Feed::new)),
@@ -582,6 +636,7 @@ impl Track {
                 g
             },
             dropped: Counter::default(),
+            encode_failed: Counter::default(),
             shed: Counter::default(),
             underruns: Counter::default(),
             filled: Counter::default(),
@@ -645,12 +700,11 @@ impl Track {
                 .format(s)
                 .map_or(2, |f| mode_for(f.layout.channels())),
         };
-        let full = self
-            .encoder
-            .encode_frame(&planes)
-            .map(<[u8]>::to_vec)
-            .map_err(|e| e.to_string());
-        let data = match self.narrow.as_mut() {
+        let full = {
+            let (f, e) = self.encoder.encode(&planes);
+            (f, e.map(|e| e.to_string()))
+        };
+        let (data, failed) = match self.narrow.as_mut() {
             None => full,
             Some(n) => {
                 let want = n.choose(source_wants);
@@ -659,6 +713,7 @@ impl Track {
                         carrier = self.carrier,
                         program = self.program + 1,
                         track = self.track + 1,
+                        codec = crate::config::codec_name(self.codec),
                         "audio coding mode: {} -> {} channels",
                         n.on,
                         want
@@ -676,23 +731,29 @@ impl Track {
                 }
             }
         };
-        match data {
-            Ok(data) => {
-                let au = AudioAu {
-                    data,
-                    pts: Stc(self.stc0 + info.pts.0.max(0) as u64),
-                    reconfig: None,
-                };
-                self.frames.inc();
-                if self
-                    .tx
-                    .try_send(CarrierMsg::Audio(self.program, self.track, au))
-                    .is_err()
-                {
-                    self.dropped.inc();
-                }
-            }
-            Err(e) => tracing::error!("AC-3 encode: {e}"),
+        if let Some(e) = failed {
+            // The frame is the mode's silent one: the stream goes on (SPEC §6.6).
+            self.encode_failed.inc();
+            tracing::error!(
+                carrier = self.carrier,
+                program = self.program + 1,
+                track = self.track + 1,
+                codec = crate::config::codec_name(self.codec),
+                "audio encode failed, sent a silent frame: {e}"
+            );
+        }
+        let au = AudioAu {
+            data,
+            pts: Stc(self.stc0 + info.pts.0.max(0) as u64),
+            reconfig: None,
+        };
+        self.frames.inc();
+        if self
+            .tx
+            .try_send(CarrierMsg::Audio(self.program, self.track, au))
+            .is_err()
+        {
+            self.dropped.inc();
         }
     }
 
@@ -746,6 +807,78 @@ mod tests {
             at,
             planes: vec![vec![0.125; n]; channels],
         }
+    }
+
+    /// The audio plans of a program with these tracks, as the configuration makes them.
+    fn plans(audio: &str) -> Vec<AudioPlan> {
+        let text = format!(
+            "[[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n[[carrier.program]]\nnumber = 1\nservice = \"s\"\nvideo = {{ format = \"480i\", max_kbps = 4000 }}\naudio = [ {audio} ]\n[[service]]\nid = \"s\"\nname = \"S\"\nchannel = \"20.1\"\nsource_id = 1\n"
+        );
+        let mut p = crate::config::load(&text).unwrap();
+        p.carriers.remove(0).programs.remove(0).audio
+    }
+
+    /// The frames a track sends in `n` steps with no input (the slate's silence).
+    fn frames_of(plan: &AudioPlan, n: usize) -> Vec<Vec<u8>> {
+        let (tx, rx) = sync_channel(n);
+        let mut t = Track::new(1, plan, 0, 0, 0, P0, tx, [None, None], None, None).unwrap();
+        let mut kernels = Kernels::new();
+        for _ in 0..n {
+            t.step(&mut kernels);
+        }
+        assert_eq!(t.frames.get(), n as u64);
+        rx.try_iter()
+            .map(|m| match m {
+                CarrierMsg::Audio(_, _, au) => au.data,
+                _ => panic!("not audio"),
+            })
+            .collect()
+    }
+
+    /// Each codec and layout sends frames of its configuration: the codec, the channels, the
+    /// size of its rate. An `auto` track on the slate sends its stereo mode: AC-3 in 2/0,
+    /// E-AC-3 in 3/2 + LFE (its descriptor's channels) at the stereo rate.
+    #[test]
+    fn tracks_send_their_codec() {
+        use tb_ac3::Codec::{Ac3, Eac3};
+        let plans = plans(
+            "{ kbps = 192 }, \
+             { language = \"spa\", codec = \"eac3\", layout = \"5.1\", kbps = 500 }, \
+             { language = \"fra\", codec = \"eac3\", layout = \"auto\", kbps = 448 }",
+        );
+        let ac3_auto = &self::plans("{ layout = \"auto\", kbps = 384 }")[0];
+        for (plan, codec, acmod, lfe, bytes) in [
+            (&plans[0], Ac3, 2, false, 768),
+            (&plans[1], Eac3, 7, true, 2000),
+            (&plans[2], Eac3, 7, true, 768),
+            (ac3_auto, Ac3, 2, false, 768),
+        ] {
+            let frames = frames_of(plan, 20);
+            assert_eq!(frames.len(), 20);
+            for f in &frames {
+                let i = tb_ac3::inspect::inspect(f).unwrap();
+                assert_eq!(
+                    (i.codec, i.acmod, i.lfeon, i.frame_bytes, f.len()),
+                    (codec, acmod, lfe, bytes, bytes),
+                    "{plan:?}"
+                );
+                assert_eq!(tb_ac3::broadcast::check(&i), Ok(()));
+            }
+        }
+    }
+
+    /// An encoder that fails sends its configuration's silent frame instead: the stream goes
+    /// on.
+    #[test]
+    fn a_failed_encode_sends_the_silent_frame() {
+        let plan = &plans("{ codec = \"eac3\", layout = \"5.1\", kbps = 384 }")[0];
+        let cfg = plan.encoder_config(6).unwrap();
+        let mut c = Coder::new(cfg);
+        let short = [0.0f32; 100];
+        let (f, e) = c.encode(&[&short[..]]);
+        assert!(e.is_some());
+        assert_eq!(f, cfg.silent_frame());
+        assert_eq!(tb_ac3::inspect::inspect(&f).unwrap().frame_bytes, 1536);
     }
 
     /// The bounds of the module documentation, for the work of one step at `hz`.

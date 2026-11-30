@@ -6,7 +6,7 @@
 //!   series of that entity as a field: what a counter gained over the interval, a gauge's value;
 //! - the process's own statistics, read from `/proc` when asked.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -217,7 +217,9 @@ impl Summaries {
                 .iter()
                 .find(|s| s.carrier.to_string() == c && s.program.to_string() == p);
             if let Some(s) = svc {
-                let mut r = rest(&["carrier", "program", "track"]);
+                // A track's codec is a field of its own (`audio_codec.<track>`), not part of
+                // every field's name.
+                let mut r = rest(&["carrier", "program", "track", "codec"]);
                 if let Some(t) = get("track") {
                     r.push(t);
                 }
@@ -252,9 +254,18 @@ impl Summaries {
             last = Instant::now();
             let mut by: std::collections::BTreeMap<Entity, Vec<(String, Val)>> =
                 std::collections::BTreeMap::new();
+            let mut codecs = HashSet::new();
             for (i, s) in series.iter().enumerate() {
                 let now = s.value.get();
                 let (entity, rest) = self.classify(&s.labels);
+                if let Entity::Service(_) = &entity
+                    && let Some(field) = codec_field(&s.labels)
+                    && codecs.insert((entity.clone(), field.0.clone()))
+                {
+                    by.entry(entity.clone())
+                        .or_default()
+                        .push((field.0, Val::from(field.1)));
+                }
                 let cumulative = s.cumulative();
                 let mut field = if cumulative {
                     s.name.strip_suffix("_total").unwrap_or(s.name).to_owned()
@@ -347,6 +358,14 @@ impl Summaries {
     }
 }
 
+/// A track's codec as a wide-event field: `audio_codec.<track>` = `ac3` or `eac3`, from a
+/// series labeled with both.
+fn codec_field(labels: &[(&'static str, String)]) -> Option<(String, String)> {
+    let get = |k: &str| labels.iter().find(|(l, _)| *l == k).map(|(_, v)| v);
+    let (track, codec) = (get("track")?, get("codec")?);
+    Some((format!("audio_codec.{track}"), codec.clone()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -391,6 +410,16 @@ mod tests {
                 vec!["0"],
             ),
             (
+                l(&[
+                    ("carrier", "1"),
+                    ("program", "2"),
+                    ("track", "1"),
+                    ("codec", "eac3"),
+                ]),
+                Entity::Service("bars".into()),
+                vec!["1"],
+            ),
+            (
                 l(&[("service", "bars")]),
                 Entity::Service("bars".into()),
                 vec![],
@@ -403,5 +432,11 @@ mod tests {
             assert_eq!(e, entity, "{labels:?}");
             assert_eq!(r, rest, "{labels:?}");
         }
+        let track = l(&[("track", "1"), ("codec", "eac3")]);
+        assert_eq!(
+            codec_field(&track),
+            Some(("audio_codec.1".into(), "eac3".into()))
+        );
+        assert_eq!(codec_field(&l(&[("track", "1")])), None);
     }
 }

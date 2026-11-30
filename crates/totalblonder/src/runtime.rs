@@ -93,12 +93,7 @@ fn carrier_flex(plant: &Plant) -> Vec<std::sync::Arc<crate::audio::CarrierFlex>>
                 .flat_map(|p| p.audio.iter().enumerate().map(move |(k, a)| (p, k, a)))
                 .filter(|(_, _, a)| a.auto && plant.statmux.is_some())
                 .map(|(p, k, a)| {
-                    crate::audio::FlexTrack::new(
-                        p.index,
-                        k,
-                        crate::config::ac3_ts_bps(a.kbps_for(6)),
-                        crate::config::ac3_ts_bps(a.kbps_for(2)),
-                    )
+                    crate::audio::FlexTrack::new(p.index, k, a.ts_bps_for(6), a.ts_bps_for(2))
                 })
                 .collect();
             std::sync::Arc::new(crate::audio::CarrierFlex { tracks })
@@ -1020,6 +1015,7 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
                     ("carrier", t.carrier.to_string()),
                     ("program", (t.program + 1).to_string()),
                     ("track", t.track.to_string()),
+                    ("codec", crate::config::codec_name(t.codec).to_owned()),
                 ];
                 reg.add(
                     "audio_encoded_frames_total",
@@ -1030,6 +1026,11 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
                     "audio_queue_full_total",
                     l.clone(),
                     Value::Counter(t.dropped.clone()),
+                );
+                reg.add(
+                    "audio_encode_failed_total",
+                    l.clone(),
+                    Value::Counter(t.encode_failed.clone()),
                 );
                 reg.add(
                     "audio_input_blocks_shed_total",

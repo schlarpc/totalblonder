@@ -10,7 +10,9 @@ use serde::Deserialize;
 use tb_mux::{QAM256_PAYLOAD, TsRate, ts_rate_for};
 use tb_output::frame::PerDatagram;
 use tb_psip::build::GuideConfig;
-use tb_psip::descriptor::{Ac3Descriptor, CaptionKind, CaptionService, ServiceNumber};
+use tb_psip::descriptor::{
+    Ac3Descriptor, CaptionKind, CaptionService, Eac3Descriptor, ServiceNumber,
+};
 use tb_psip::gps::{DstRule, LeapSeconds};
 use tb_psip::lineup::{
     Audio, AudioCodec, Carrier, Channel, ChannelNumber, EsPid, EtmLocation, Program, ProgramNumber,
@@ -423,6 +425,9 @@ impl Default for StatmuxFile {
 struct AudioFile {
     #[serde(default = "eng")]
     language: String,
+    /// `ac3` (the default) or `eac3`.
+    #[serde(default = "ac3")]
+    codec: String,
     #[serde(default = "stereo")]
     layout: String,
     #[serde(default = "k192")]
@@ -438,6 +443,9 @@ fn eng() -> String {
 }
 fn stereo() -> String {
     "stereo".into()
+}
+fn ac3() -> String {
+    "ac3".into()
 }
 fn k192() -> u32 {
     192
@@ -642,9 +650,11 @@ pub enum Destination {
 pub struct AudioPlan {
     /// Language.
     pub lang: Lang,
+    /// The codec: AC-3 (the default) or E-AC-3 (SPEC §8.3).
+    pub codec: tb_ac3::Codec,
     /// Channels: 1 (1/0), 2 (2/0) or 6 (3/2 + LFE).
     pub channels: u8,
-    /// Bit rate, kbit/s (an A/52 rate ≤ 448).
+    /// Bit rate, kbit/s: an A/52 rate ≤ 448 for AC-3, 32..=[`EAC3_MAX_KBPS`] for E-AC-3.
     pub kbps: u32,
     /// `input_track`: an explicit 1-based position among the live input's audio streams.
     pub input_track: Option<u8>,
@@ -666,7 +676,102 @@ impl AudioPlan {
             _ => self.mode_kbps[2],
         }
     }
+
+    /// The codec's name in logs, metrics and the API: `ac3` or `eac3`, as in the file.
+    pub fn codec_name(&self) -> &'static str {
+        codec_name(self.codec)
+    }
+
+    /// The modes the track may send: its layout's, or for `auto` mono, stereo and 5.1.
+    pub fn modes(&self) -> &'static [usize] {
+        match (self.auto, self.channels) {
+            (true, _) => &[1, 2, 6],
+            (false, 1) => &[1],
+            (false, 2) => &[2],
+            (false, _) => &[6],
+        }
+    }
+
+    /// Transport bit/s of the mode for `channels` (SPEC §6.2).
+    pub fn ts_bps_for(&self, channels: usize) -> u64 {
+        audio_ts_bps(self.kbps_for(channels))
+    }
+
+    /// The encoder configuration of the mode for `channels` (1, 2 or 6), at its rate
+    /// ([`Self::kbps_for`]), with the encoder's defaults: 48 kHz, dialnorm −24, complete main
+    /// service (A/53-5 §5, A/53-6 §5). The track's encoders, its silent frames and its PMT
+    /// descriptor are all made from it, so they cannot disagree.
+    ///
+    /// AC-3 codes each mode in its own acmod: 1/0, 2/0, 3/2 + LFE. An E-AC-3 `auto` track codes
+    /// every mode in 3/2 + LFE, because the E-AC-3 descriptor has no "at most" form of
+    /// `number_of_channels` (A/52 Table G.3) and must match the stream's acmod (A/53-3
+    /// §5.8.1.3): its narrower modes code the 5.1 bed at the narrower rate, with the bandwidth
+    /// a 2/0 stream of that rate would have (SPEC §8.3).
+    pub fn encoder_config(&self, channels: usize) -> Result<tb_ac3::AnyConfig, CodingError> {
+        use tb_ac3::{AudioCodingMode, Bandwidth, Codec};
+        let kbps = self.kbps_for(channels);
+        let coded = match (self.codec, self.auto) {
+            (Codec::Eac3, true) => 6,
+            _ => channels,
+        };
+        let (mode, lfe) = match coded {
+            1 => (AudioCodingMode::Mono, false),
+            2 => (AudioCodingMode::STEREO, false),
+            _ => (AudioCodingMode::THREE_TWO, true),
+        };
+        Ok(match self.codec {
+            Codec::Ac3 => {
+                let rate = tb_ac3::BitRate::from_kbps(kbps).ok_or(CodingError::Ac3Rate(kbps))?;
+                tb_ac3::ConfigBuilder::new(mode, lfe, rate).build()?.into()
+            }
+            Codec::Eac3 => {
+                let rate = tb_ac3::Eac3BitRate::from_kbps(kbps)?;
+                let mut b = tb_ac3::Eac3ConfigBuilder::new(mode, lfe, rate);
+                if coded > channels {
+                    let stereo = tb_ac3::Eac3Config::new(AudioCodingMode::STEREO, false, rate)?;
+                    b.bandwidth = Bandwidth::Fixed(stereo.bandwidth_code());
+                }
+                b.build()?.into()
+            }
+        })
+    }
 }
+
+/// The name of an audio codec in the file, logs, metrics and the API.
+pub fn codec_name(codec: tb_ac3::Codec) -> &'static str {
+    match codec {
+        tb_ac3::Codec::Ac3 => "ac3",
+        tb_ac3::Codec::Eac3 => "eac3",
+    }
+}
+
+/// An audio mode that cannot be coded.
+#[derive(Debug, thiserror::Error)]
+pub enum CodingError {
+    /// Not an AC-3 rate (A/52 Table 5.18).
+    #[error("no A/52 rate of {0} kbit/s")]
+    Ac3Rate(u32),
+    /// The encoder refuses the configuration (for one, too low a rate for the channels).
+    #[error("{0}")]
+    Config(#[from] tb_ac3::ConfigError),
+}
+
+/// The highest E-AC-3 rate a track may have, kbit/s. A/53 Part 6 allows up to 3,024 kbit/s for
+/// all substreams together (§5.1), and one independent substream of six blocks can say up to
+/// 1,024 (frmsiz, A/52 §E2.3.1.3). The ceiling is 640, the highest AC-3 rate (A/52 Table
+/// 5.18), so an E-AC-3 syncframe is never longer than the longest AC-3 syncframe at 48 kHz
+/// (2,560 bytes): the modulator parses audio PES and AC-3 frame sync (SPEC §8.3), and how it
+/// treats longer frames is unmeasured. The encoder uses none of the Annex E coding tools, so
+/// above 640 kbit/s a 5.1 track gains nothing a viewer would hear for the video rate it costs.
+pub const EAC3_MAX_KBPS: u32 = 640;
+
+/// What the modulator's Stream Info page is expected to print for an E-AC-3 stream
+/// (stream_type 0x87). **Unknown, not seen live.** The page's labels are a fixed list in
+/// `streaminfo.cgi` ([`tb_eqam::pages::streaminfo::STREAM_TYPE_LABELS`]) with no E-AC-3 entry
+/// and "Unknown" last; "Unknown" is inferred from that list [I]. If the box prints something
+/// else, or leaves the stream out, the supervisor raises `ProgramsMismatch` showing what it
+/// printed, and this constant is to be corrected from it.
+pub const EAC3_STREAM_INFO_LABEL: &str = "Unknown";
 
 /// One program as the runtime needs it.
 #[derive(Debug, Clone, PartialEq)]
@@ -1139,9 +1244,15 @@ fn stream_info_programs(lineup: &Carrier) -> Vec<tb_eqam::pages::streaminfo::Det
                 pid: p.video.pid.pid().get(),
                 kind: video.into(),
             }];
-            streams.extend(p.audio.iter().map(|a| DetectedEs {
-                pid: a.pid.pid().get(),
-                kind: "AC3 Audio".into(),
+            streams.extend(p.audio.iter().map(|a| {
+                DetectedEs {
+                    pid: a.pid.pid().get(),
+                    kind: match a.codec {
+                        AudioCodec::Ac3(_) => "AC3 Audio",
+                        AudioCodec::Eac3(_) => EAC3_STREAM_INFO_LABEL,
+                    }
+                    .into(),
+                }
             }));
             DetectedProgram {
                 pmt_pid: p.pmt_pid.pid().get(),
@@ -1157,13 +1268,12 @@ pub const AC3_RATES: [u32; 19] = [
     32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640,
 ];
 
-/// Bytes the transport stream spends on one AC-3 frame of `kbps` at 48 kHz: the frame
-/// (`kbps` × 4 bytes), a 14-byte PES header, whole packets (SPEC §6.2).
-pub fn ac3_ts_bps(kbps: u32) -> u64 {
-    let frame = u64::from(kbps) * 4;
-    let packets = (frame + 14).div_ceil(184);
-    // 31.25 frames per second.
-    packets * 1504 * 125 / 4
+/// Bit/s the transport stream spends on an AC-3 or E-AC-3 track of `kbps` at 48 kHz: the
+/// frame (`kbps` × 4 bytes in both syntaxes: A/52 Table 5.18, and two 16-bit words per kbit/s
+/// for E-AC-3 of six blocks, §E2.3.1.3), a 14-byte PES header, whole packets, 31.25 frames a
+/// second (SPEC §6.2; `tb_mux::audio_ts_rate_for`).
+pub fn audio_ts_bps(kbps: u32) -> u64 {
+    tb_mux::audio_ts_rate_for(u64::from(kbps) * 4)
 }
 
 fn parse_dest(s: &str) -> Result<Destination, ConfigError> {
@@ -1453,13 +1563,30 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
             let mut ps_audio = Vec::new();
             for (k, a) in p.audio.iter().enumerate() {
                 let lang = Lang::new(&a.language)?;
-                let idx = AC3_RATES
-                    .iter()
-                    .position(|&r| r == a.kbps)
-                    .filter(|&i| i <= 15)
-                    .ok_or_else(|| {
-                        rule(format!("audio kbps {} is not an A/52 rate ≤ 448", a.kbps))
-                    })?;
+                let codec = match a.codec.as_str() {
+                    "ac3" => tb_ac3::Codec::Ac3,
+                    "eac3" => tb_ac3::Codec::Eac3,
+                    x => return Err(rule(format!("audio codec {x:?}: ac3 or eac3"))),
+                };
+                // The AC-3 descriptor's bit_rate_code (A/52 Table A4.3); E-AC-3's has none.
+                let idx = match codec {
+                    tb_ac3::Codec::Ac3 => AC3_RATES
+                        .iter()
+                        .position(|&r| r == a.kbps)
+                        .filter(|&i| i <= 15)
+                        .ok_or_else(|| {
+                            rule(format!("audio kbps {} is not an A/52 rate ≤ 448", a.kbps))
+                        })?,
+                    tb_ac3::Codec::Eac3 => {
+                        if !(32..=EAC3_MAX_KBPS).contains(&a.kbps) {
+                            return Err(rule(format!(
+                                "audio kbps {} for eac3 must be 32..={EAC3_MAX_KBPS}",
+                                a.kbps
+                            )));
+                        }
+                        0
+                    }
+                };
                 let (channels, acmod) = match a.layout.as_str() {
                     "mono" => (1u8, 1u8),
                     "stereo" => (2, 2),
@@ -1474,8 +1601,9 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
                 if a.input_track == Some(0) {
                     return Err(rule("audio input_track counts from 1"));
                 }
-                audio.push(AudioPlan {
+                let plan = AudioPlan {
                     lang,
+                    codec,
                     channels,
                     kbps: a.kbps,
                     input_track: a.input_track,
@@ -1485,10 +1613,42 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
                     } else {
                         [a.kbps; 3]
                     },
-                });
-                ps_audio.push(Audio {
-                    pid: EsPid::new(base + 4 + k as u16)?,
-                    codec: AudioCodec::Ac3(Ac3Descriptor {
+                };
+                // Every mode the track may send must be one the encoder can code.
+                let mut widest = None;
+                for &m in plan.modes() {
+                    let cfg = plan.encoder_config(m).map_err(|e| {
+                        rule(format!(
+                            "program {}: audio {} ({} {} at {} kbit/s): {e}",
+                            p.number,
+                            k + 1,
+                            a.codec,
+                            a.layout,
+                            plan.kbps_for(m)
+                        ))
+                    })?;
+                    widest = Some(cfg);
+                }
+                let priority = if k == 0 { 1 } else { 2 };
+                let codec_desc = match widest {
+                    Some(tb_ac3::AnyConfig::Eac3(cfg)) => {
+                        // From the stream the encoder makes (A/53-3 §5.8.1.3; A/52 §G3.5).
+                        let mode = cfg.coding_mode();
+                        let f = tb_ac3::broadcast::eac3_descriptor_fields(
+                            cfg.bitstream_mode().code() as u8,
+                            mode.acmod() as u8,
+                            mode.dolby_surround().map(|d| d.code() as u8),
+                        )
+                        .map_err(|e| rule(format!("program {}: audio {}: {e}", p.number, k + 1)))?;
+                        AudioCodec::Eac3(Eac3Descriptor {
+                            audio_service_type: f.audio_service_type,
+                            number_of_channels: f.number_of_channels,
+                            main: Some((k as u8, priority)),
+                            asvc: None,
+                            lang,
+                        })
+                    }
+                    _ => AudioCodec::Ac3(Ac3Descriptor {
                         bit_rate_index: idx as u8,
                         surround_mode: 0,
                         bsmod: 0,
@@ -1496,14 +1656,19 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
                         max_channels: auto.then_some(6),
                         rate_upper_limit: auto,
                         mainid: k as u8,
-                        priority: if k == 0 { 1 } else { 2 },
+                        priority,
                         asvcflags: 0,
                         lang,
                     }),
+                };
+                audio.push(plan);
+                ps_audio.push(Audio {
+                    pid: EsPid::new(base + 4 + k as u16)?,
+                    codec: codec_desc,
                     audio_type: 0,
                     component_name: a.name.as_deref().map(Mss::eng),
                 });
-                budget += ac3_ts_bps(a.kbps);
+                budget += audio_ts_bps(a.kbps);
             }
             let number_ch = ChannelNumber::parse(&s.channel).ok_or_else(|| {
                 rule(format!(
@@ -1820,6 +1985,88 @@ pub(crate) mod tests {
         assert_eq!(p.ratings[0].lookup("Eirin", "R15+"), Some((0, 3)));
     }
 
+    /// `codec = "eac3"`: the plan, the PMT descriptor from the encoder's configuration, the
+    /// codec's range, the budget and what Stream Info is expected to list.
+    #[test]
+    fn eac3_audio() {
+        let one = |audio: &str| {
+            format!(
+                "[[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n[[carrier.program]]\nnumber = 1\nservice = \"s\"\nvideo = {{ format = \"480i\", max_kbps = 4000 }}\naudio = [ {audio} ]\n[[service]]\nid = \"s\"\nname = \"S\"\nchannel = \"20.1\"\nsource_id = 1\n"
+            )
+        };
+        let p = load(&one("{ codec = \"eac3\", layout = \"5.1\", kbps = 500 }, \
+             { language = \"spa\", kbps = 192 }, \
+             { language = \"fra\", codec = \"eac3\", layout = \"auto\", kbps = 448 }"))
+        .unwrap();
+        let c = &p.carriers[0];
+        let pp = &c.programs[0];
+        assert_eq!(pp.audio[0].codec, tb_ac3::Codec::Eac3);
+        assert_eq!(pp.audio[1].codec, tb_ac3::Codec::Ac3);
+        let d = pp.psip.audio[0].codec.eac3().unwrap();
+        assert_eq!(
+            (d.audio_service_type, d.number_of_channels, d.main),
+            (0, 4, Some((0, 1)))
+        );
+        assert_eq!(pp.psip.audio[0].codec.stream_type(), 0x87);
+        assert_eq!(pp.psip.audio[1].codec.ac3().map(|d| d.mainid), Some(1));
+        // An auto track codes every mode in 3/2 + LFE, so its descriptor holds for all.
+        let auto = &pp.audio[2];
+        assert_eq!(auto.mode_kbps, [96, 192, 448]);
+        for m in [1, 2, 6] {
+            let cfg = auto.encoder_config(m).unwrap();
+            assert_eq!((cfg.codec(), cfg.channels()), (tb_ac3::Codec::Eac3, 6));
+            assert_eq!(cfg.bit_rate_bps(), auto.kbps_for(m) * 1000);
+        }
+        // The narrower modes have the bandwidth of 2/0 at their rate.
+        let stereo96 = tb_ac3::Eac3Config::new(
+            tb_ac3::AudioCodingMode::STEREO,
+            false,
+            tb_ac3::Eac3BitRate::from_kbps(96).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            auto.encoder_config(1).unwrap().bandwidth_code(),
+            stereo96.bandwidth_code()
+        );
+        let d = pp.psip.audio[2].codec.eac3().unwrap();
+        assert_eq!((d.number_of_channels, d.main), (4, Some((2, 2))));
+        // The budget: 500 kbit/s is 2,000-byte frames, 11 packets: 517 kbit/s.
+        assert_eq!(audio_ts_bps(500), 517_000);
+        let s = stream_info_programs(&c.lineup);
+        let kinds: Vec<&str> = s[0].streams.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            [
+                "MPEG-2 Video",
+                EAC3_STREAM_INFO_LABEL,
+                "AC3 Audio",
+                "Unknown"
+            ]
+        );
+        // The range, and the rates AC-3 does not have.
+        let rate = |codec: &str, layout: &str, kbps: u32| {
+            load(&one(&format!(
+                "{{ codec = \"{codec}\", layout = \"{layout}\", kbps = {kbps} }}"
+            )))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+        };
+        assert!(rate("eac3", "stereo", 100).is_ok());
+        assert!(rate("ac3", "stereo", 100).is_err());
+        assert!(rate("eac3", "5.1", EAC3_MAX_KBPS).is_ok());
+        assert!(rate("eac3", "5.1", EAC3_MAX_KBPS + 1).is_err());
+        assert!(rate("eac3", "mono", 31).is_err());
+        assert!(rate("eac3", "mono", 32).is_ok());
+        // Every mode is built at load, by the encoder's own feasibility check.
+        assert!(rate("eac3", "5.1", 32).is_ok());
+        assert!(rate("eac3", "auto", 32).is_ok());
+        assert!(
+            rate("dts", "stereo", 192)
+                .unwrap_err()
+                .contains("ac3 or eac3")
+        );
+    }
+
     #[test]
     fn mono_audio() {
         let text = "[[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n[[carrier.program]]\nnumber = 1\nservice = \"s\"\nvideo = { format = \"480i\", max_kbps = 4000 }\naudio = [ { layout = \"mono\", kbps = 96 } ]\n[[service]]\nid = \"s\"\nname = \"S\"\nchannel = \"20.1\"\nsource_id = 1\n";
@@ -1974,9 +2221,20 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn ac3_overhead() {
+    fn audio_overhead() {
         // 192 kbit/s: 768-byte frames, 5 packets, 235 kbit/s (SPEC §6.2).
-        assert_eq!(ac3_ts_bps(192), 235_000);
-        assert_eq!(ac3_ts_bps(384), 423_000);
+        assert_eq!(audio_ts_bps(192), 235_000);
+        assert_eq!(audio_ts_bps(384), 423_000);
+        // The frame is kbps × 4 bytes in both syntaxes.
+        for kbps in [32, 96, 192, 384, 448] {
+            let r = tb_ac3::BitRate::from_kbps(kbps).unwrap();
+            assert_eq!(r.frame_bytes(), kbps as usize * 4);
+        }
+        for kbps in [32, 97, 640] {
+            let r = tb_ac3::Eac3BitRate::from_kbps(kbps).unwrap();
+            assert_eq!(r.frame_bytes(), kbps as usize * 4);
+        }
+        // 640 kbit/s E-AC-3: 2,560 bytes, 14 packets, 658 kbit/s.
+        assert_eq!(audio_ts_bps(640), 658_000);
     }
 }
