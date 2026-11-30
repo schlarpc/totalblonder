@@ -227,6 +227,8 @@ impl AvcAu {
 pub(crate) struct Avc {
     zeros: u8,
     after_prefix: bool,
+    /// The start code prefix just found had a `zero_byte` before it (H.264 §B.1.1).
+    zero_byte: bool,
     cur: Option<AvcAu>,
     cap: Vec<u8>,
     cap_need: usize,
@@ -237,8 +239,9 @@ pub(crate) struct Avc {
     pub(crate) sps: Option<Sps>,
     /// Access unit delimiters seen.
     pub(crate) auds: u64,
-    /// Offsets of the start code prefixes of the delimiters found by the last pushes, for the
-    /// buffer model (taken by the caller).
+    /// Offsets of the delimiters' byte stream NAL units (their `zero_byte`, else their start
+    /// code prefix) found by the last pushes: where their access units begin, for the buffer
+    /// model (taken by the caller).
     pub(crate) aud_offs: Vec<u64>,
 }
 
@@ -322,15 +325,22 @@ impl Avc {
         let kind = header & 0x1F;
         if kind == NAL_AUD {
             self.auds += 1;
-            self.aud_offs.push(off.saturating_sub(3));
+            // An access unit begins with the first byte of its first byte stream NAL unit,
+            // which is the zero_byte before the start code prefix (H.264 §B.1.2: present for
+            // the first NAL unit of an access unit; H.222.0 §2.1.3: an AVC access unit is one
+            // "as defined for byte streams"). Counted with the access unit before, that byte
+            // would make a whole access unit look one byte short when the next one arrives
+            // only after its decoding time (a splice with a gap).
+            let start = off.saturating_sub(if self.zero_byte { 4 } else { 3 });
+            self.aud_offs.push(start);
             let fresh = self
                 .cur
                 .as_ref()
                 .is_some_and(|au| au.at_pes && au.nals.is_empty());
             if !fresh {
-                self.close(off.saturating_sub(3));
+                self.close(start);
                 self.cur = Some(AvcAu {
-                    start: off.saturating_sub(3),
+                    start,
                     end: off,
                     ..AvcAu::default()
                 });
@@ -377,9 +387,9 @@ impl Avc {
                 None => {
                     let tail = data[i..].iter().rev().take_while(|&&b| b == 0).count();
                     self.zeros = if tail == n - i {
-                        (usize::from(self.zeros) + tail).min(2) as u8
+                        (usize::from(self.zeros) + tail).min(3) as u8
                     } else {
-                        tail.min(2) as u8
+                        tail.min(3) as u8
                     };
                     break;
                 }
@@ -394,6 +404,7 @@ impl Avc {
                     self.zeros = 0;
                     if run >= 2 {
                         self.after_prefix = true;
+                        self.zero_byte = run >= 3;
                     }
                     i = j + 1;
                 }
@@ -505,16 +516,39 @@ mod tests {
         es.extend_from_slice(&[0, 0, 1, 0x68, 0xCE, 0x38, 0x80]);
         es.extend_from_slice(&[0, 0, 1, 0x65, 0x88, 0x84, 0x00, 0x21]);
         es.extend(std::iter::repeat_n(0x55, 50));
+        // the second access unit's zero_byte (H.264 §B.1.2) is its first byte
+        let second = es.len() as u64;
         es.extend_from_slice(&[0, 0, 0, 1, 0x09, 0x30, 0, 0, 1, 0x41, 0x9A, 0x00]);
         es.extend(std::iter::repeat_n(0x55, 20));
-        for split in [1usize, 3, 4, 9, 11, 30, 60, 75] {
+        let at = second as usize;
+        for split in [
+            1usize,
+            3,
+            4,
+            9,
+            11,
+            30,
+            60,
+            75,
+            at,
+            at + 1,
+            at + 2,
+            at + 3,
+            at + 4,
+        ] {
             let mut a = Avc::default();
             a.pes_start(0);
             a.push(&es[..split], 0);
             a.push(&es[split..], split as u64);
             a.close(es.len() as u64);
+            assert_eq!(a.aud_offs, vec![0, second], "split {split}");
             let aus: Vec<AvcAu> = a.done.drain(..).collect();
             assert_eq!(aus.len(), 2, "split {split}");
+            assert_eq!(
+                (aus[0].end, aus[1].start),
+                (second, second),
+                "split {split}"
+            );
             let kinds: Vec<u8> = aus[0].nals.iter().map(|n| n.kind).collect();
             assert_eq!(kinds, vec![9, 7, 8, 5], "split {split}");
             assert!(aus[0].access_point());
