@@ -1520,7 +1520,7 @@ or 0xFFFF (§7.1.5); frame_pred_frame_dct 1 with progressive_frame 1 (§7.1.6).
 program's and its width is a row of the table at them (`tb_m2v_verify::format_widths`);
 `BC-FORMAT` then checks its aspect ratio against that row (544×480 at 16:9 is refused there).
 `PT-FORMAT-SIZE` names the legal widths. Every class is enabled. Tested at the gate: all six
-480i widths, 720 and 704 at 4:3 and 16:9, 1440×1080i; in real time: 720×480i.
+480i widths at 4:3, 720 at 16:9 too, 1440×1080i; in real time: 720×480i.
 
 **The T-STD of the passed stream** is its own: D from its own vbv_buffer_size and bit_rate,
 Rx = 1.2 × Rmax of its own profile_and_level_indication (H.222.0 §2.4.2.3): 18 Mbit/s at

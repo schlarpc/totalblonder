@@ -359,7 +359,7 @@ file and checked after; the server's self-check on.
   with the legal list; the fixture `dvd_like.m2v` passes bit for bit through two sequence
   ends and cadence changes, and with mpeg2enc's own video_format 2 is refused
   `BC-VIDEO-FORMAT`.
-- **Unchanged without it.** Offline, no program with passthrough: see the commit.
+- **Unchanged without it.** Offline (3 s, reference device, a 480i and a 720p MPEG-2 program, no passthrough): the carrier byte-identical to `main`'s (11,580,048 bytes).
 
 Not verified: a TV at a 704 ↔ 720 switch (SPEC §9.4.1 says what the standards leave open);
 16:9 DVD material and pan-scan in real time (gate tests only); DVD streams with field
