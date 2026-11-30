@@ -1251,9 +1251,13 @@ The time its pictures come out ahead does not say that a decoder is nearly full 
 350 ms and more to spare at 40, 41 and 42 inputs on the card, 20 ms within seconds of the
 42nd), but the card does: its decoder was at work 89 % of the time at 40 inputs, 92 % at 41,
 93 to 98 % at 42. Where the card says (NVML, `tb_device_gpu::nvml`; one NVIDIA card), an
-input goes up to it only while the decoder was under 85 % over the last minute
-(`decoder_card_use_percent`), and a full card is not tried at all. Where it does not say,
-the trial and its doubling wait remain.
+input goes up to it only while the decoder was under 80 % over the last minute
+(`decoder_card_use_percent`), and a full card is not tried at all; and a card at 88 % or
+more gives an input to software before a picture is late. (At 85 % for the first rule and
+none for the second, the late pictures of the start left the card at 88 to 90 %: an hour
+without a late picture in one run, and in another an input that went up at 84 % and a card
+behind eight minutes later, twice.) Where the card does not say, the trial and its doubling
+wait remain.
 
 A program whose input is given key frames only (the governor's lowest place, a decoder that
 is behind, the wait for a key frame after a move) keeps its input on the air: the decoder's

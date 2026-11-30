@@ -94,9 +94,16 @@ pub struct Policy {
     /// An input goes up to the card only while the card's decoder, where it says how busy it
     /// is ([`Governor::set_card_use`]), was at work for less than this share of the last
     /// [`Policy::clean`], in percent. (On nixark an input of the test mix takes 2 to 3 % of
-    /// the decoder, and the decoder is behind from about 93 %; at 85 % there is room for one
+    /// the decoder. At 88 to 90 % it kept up for an hour in one run and fell behind twice,
+    /// eight minutes after an input went up, in another: under 80 % there is room for one
     /// more and for what the inputs' key frames ask at once.)
     pub card_room: f64,
+    /// A card whose decoder was at work for this share of the last [`Policy::clean`] or more
+    /// gives an input to software though no picture is late yet (while the machine has
+    /// cores to spare): what is left when the first late pictures have moved inputs off an
+    /// overloaded card is a card at its limit, which is behind again some minutes later.
+    /// One input's share under this, the card is neither full nor has it room.
+    pub card_full: f64,
 }
 
 impl Policy {
@@ -111,7 +118,8 @@ impl Policy {
             clean: Duration::from_secs(60),
             hold_max: Duration::from_secs(1800),
             grace: Duration::from_secs(10),
-            card_room: 85.0,
+            card_room: 80.0,
+            card_full: 88.0,
         }
     }
 }
@@ -430,6 +438,22 @@ impl Governor {
                     }
                 }
             }
+        } else if self.card_use().is_some_and(|p| p >= self.policy.card_full)
+            && self.room()
+            && now.duration_since(self.clean_since) >= self.policy.clean
+            && let Some(i) = self.pick(Level::Card, |e| {
+                (
+                    e.too_much_for_software || e.cost > self.policy.software_cores,
+                    u64::MAX - ord(e.cost),
+                    e.priority,
+                )
+            })
+            && self.inputs[i]
+                .as_ref()
+                .is_some_and(|e| !e.too_much_for_software && e.cost <= self.policy.software_cores)
+        {
+            self.lower(i, Level::Software, now, "the card's decoder is nearly full");
+            self.clean_since = now;
         } else if now.duration_since(self.clean_since) >= self.wait {
             self.raise(now);
         }
@@ -683,16 +707,27 @@ mod tests {
             g.set_card_use(90.0, secs(t0, f64::from(s)));
             run(&mut g, &ids, t0, s, 1, |_, _| false);
         }
-        assert!(g.take_moves().is_empty());
+        // (90 % is nearly full: a goes to software as well, and that is all)
+        let m = g.take_moves();
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert_eq!((m[0].input.as_str(), m[0].to), ("a", Level::Software));
         assert_eq!(g.card_use(), Some(90.0));
-        // at 70 % b goes up, once the minute's readings say so
-        for s in 300..400 {
+        // at 84 % nothing moves: neither full nor room
+        for s in 300..500 {
+            g.set_card_use(84.0, secs(t0, f64::from(s)));
+            run(&mut g, &ids, t0, s, 1, |_, _| false);
+        }
+        assert!(g.take_moves().is_empty());
+        // at 70 % they go up, one a minute, once the minute's readings say so
+        for s in 500..600 {
             g.set_card_use(70.0, secs(t0, f64::from(s)));
             run(&mut g, &ids, t0, s, 1, |_, _| false);
         }
         let m = g.take_moves();
-        assert_eq!(m.len(), 1, "{m:?}");
-        assert_eq!((m[0].input.as_str(), m[0].to), ("b", Level::Card));
+        assert!(
+            !m.is_empty() && m.iter().all(|m| m.to == Level::Card),
+            "{m:?}"
+        );
     }
 
     #[test]
