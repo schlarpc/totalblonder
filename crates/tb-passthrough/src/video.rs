@@ -1283,6 +1283,40 @@ impl VideoGate {
 
     // ------------------------------------------------------------------------------ verdict
 
+    /// The coded widths of the program's format class, at its height: for MPEG-2 every
+    /// width the compression format table of its rule set allows at the program's height,
+    /// scan and frame rate (SCTE 43 Table 3, A/53 Part 4 Table 6.2; `tb_m2v_verify`'s own
+    /// table, which also checks each row's aspect ratios: `BC-FORMAT`), with the program's own
+    /// width; for H.264, and without a table, the program's width alone.
+    fn widths(&self) -> Vec<u32> {
+        let t = &self.target;
+        let mut w = match (
+            t.codec,
+            m2v::frame_rate_code(t.frame_rate.0, t.frame_rate.1),
+        ) {
+            (VideoCodec::Mpeg2, Some(frc)) => tb_m2v_verify::format_widths(
+                t.m2v_profile,
+                t.height,
+                t.scan == Scan::Progressive,
+                frc,
+            ),
+            _ => Vec::new(),
+        };
+        if !w.contains(&t.width) {
+            w.push(t.width);
+        }
+        w
+    }
+
+    /// The name of the MPEG-2 format table of the program's rule set.
+    fn table_name(&self) -> &'static str {
+        match self.target.m2v_profile {
+            tb_m2v_verify::Profile::A53 => "A/53 Part 4 Table 6.2",
+            tb_m2v_verify::Profile::H262 => "the program's size",
+            _ => "SCTE 43 Table 3",
+        }
+    }
+
     /// Judges the format at a random access point (`held`, which starts a group): true if
     /// the stream is in the program's format (or its headers do not say, and it was). The
     /// format is judged when it changes, not group by group: a stream in another format is
@@ -1365,11 +1399,22 @@ impl VideoGate {
         };
         // no headers: not this check's business (PT-GROUP-START says it)
         let size = size?;
-        if size != (t.width, t.height) {
+        let widths = self.widths();
+        if size.1 != t.height || !widths.contains(&size.0) {
+            let list: Vec<String> = widths.iter().map(u32::to_string).collect();
+            let required = match (&first.facts, widths.len()) {
+                (Facts::M2v(_), n) if n > 1 => format!(
+                    "a width of {} at {} lines ({}, at the program's scan and frame rate)",
+                    list.join(", "),
+                    t.height,
+                    self.table_name()
+                ),
+                _ => format!("{}×{}", t.width, t.height),
+            };
             r.push(Reason::gate(
                 Rule::FormatSize,
                 format!("{}×{}", size.0, size.1),
-                format!("{}×{}", t.width, t.height),
+                required,
             ));
         }
         if scan != Some(t.scan) {
@@ -1653,7 +1698,11 @@ impl VideoGate {
                     d,
                     es_cap,
                     stream_bps: seq.bit_rate,
-                    rx: self.target.rx_bps,
+                    // H.222.0 §2.4.2.3: Rx = 1.2 × Rmax of the stream's own profile and
+                    // level (a passed 720×480 stream at Main level on a program whose
+                    // encoder is at another level keeps its own T-STD)
+                    rx: m2v::rmax(seq.profile_level)
+                        .map_or(self.target.rx_bps, |r| r.saturating_mul(6) / 5),
                     carry: None,
                     reference: None,
                     slack0: None,

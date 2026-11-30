@@ -245,6 +245,40 @@ impl SeqInfo {
     }
 }
 
+/// The frame_rate_code of a frame rate of H.262 Table 6-4 (without frame_rate_extension).
+pub(crate) fn frame_rate_code(n: u32, d: u32) -> Option<u8> {
+    let g = gcd(u64::from(n), u64::from(d));
+    Some(match (u64::from(n) / g, u64::from(d) / g) {
+        (24_000, 1_001) => 1,
+        (24, 1) => 2,
+        (25, 1) => 3,
+        (30_000, 1_001) => 4,
+        (30, 1) => 5,
+        (50, 1) => 6,
+        (60_000, 1_001) => 7,
+        (60, 1) => 8,
+        _ => return None,
+    })
+}
+
+/// Rmax, bit/s, of a profile_and_level_indication of Main or Simple profile (H.262 §8,
+/// Tables 8-2, 8-3 and 8-13): Low 4, Main 15, High-1440 60, High 80 Mbit/s. `None` for the
+/// escape bit, another profile or a reserved level (the verifier refuses those).
+pub(crate) fn rmax(profile_and_level: u8) -> Option<u64> {
+    let profile = (profile_and_level >> 4) & 7;
+    if profile_and_level & 0x80 != 0 || !matches!(profile, 4 | 5) {
+        return None;
+    }
+    let mbps = match (profile, profile_and_level & 0x0F) {
+        (4, 0b1010) => 4,
+        (_, 0b1000) => 15,
+        (4, 0b0110) => 60,
+        (4, 0b0100) => 80,
+        _ => return None,
+    };
+    Some(mbps * 1_000_000)
+}
+
 pub(crate) fn gcd(mut a: u64, mut b: u64) -> u64 {
     while b != 0 {
         let t = a % b;
@@ -622,6 +656,23 @@ mod tests {
         fn concat_bytes(&self) -> Vec<u8> {
             self.iter().flat_map(|c| c.bytes.clone()).collect()
         }
+    }
+
+    #[test]
+    fn rates_and_levels() {
+        assert_eq!(frame_rate_code(30_000, 1_001), Some(4));
+        assert_eq!(frame_rate_code(60_000, 1_001), Some(7));
+        assert_eq!(frame_rate_code(120, 4), Some(5));
+        assert_eq!(frame_rate_code(29, 1), None);
+        // MP@ML, MP@H-14, MP@HL, SP@ML, MP@LL; 4:2:2 profile (escape) and a reserved level
+        assert_eq!(rmax(0x48), Some(15_000_000));
+        assert_eq!(rmax(0x46), Some(60_000_000));
+        assert_eq!(rmax(0x44), Some(80_000_000));
+        assert_eq!(rmax(0x58), Some(15_000_000));
+        assert_eq!(rmax(0x4A), Some(4_000_000));
+        assert_eq!(rmax(0x85), None);
+        assert_eq!(rmax(0x49), None);
+        assert_eq!(rmax(0x54), None);
     }
 
     #[test]

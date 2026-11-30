@@ -114,6 +114,52 @@ pub struct Pic {
     pub tr: u16,
     pub ptype: u8,
     pub vbv_delay: u16,
+    /// top_field_first, repeat_first_field, progressive_frame (frame pictures).
+    pub flags: Flags,
+}
+
+/// The display flags of a frame picture (H.262 §6.3.10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Flags {
+    pub tff: bool,
+    pub rff: bool,
+    pub progressive_frame: bool,
+}
+
+impl Flags {
+    /// What the writer always wrote: a progressive frame, two fields, bottom first.
+    pub const PROGRESSIVE: Flags = Flags {
+        tff: false,
+        rff: false,
+        progressive_frame: true,
+    };
+    /// An interlaced frame of video, top field first.
+    pub const VIDEO: Flags = Flags {
+        tff: true,
+        rff: false,
+        progressive_frame: false,
+    };
+
+    /// Frame `k` (display order) of 3:2 soft telecine: top-bottom-top, bottom-top,
+    /// bottom-top-bottom, top-bottom; the output fields alternate (H.262 §7.12).
+    pub fn film(k: u32) -> Flags {
+        let (tff, rff) = match k % 4 {
+            0 => (true, true),
+            1 => (false, false),
+            2 => (false, true),
+            _ => (true, false),
+        };
+        Flags {
+            tff,
+            rff,
+            progressive_frame: true,
+        }
+    }
+
+    /// Fields shown in an interlaced sequence.
+    pub fn fields(self) -> i64 {
+        if self.rff { 3 } else { 2 }
+    }
 }
 
 pub struct Bld {
@@ -122,6 +168,8 @@ pub struct Bld {
     ptype: u8,
     /// Bytes of user data after each picture coding extension.
     pub pad: usize,
+    /// User data (identifier and payload) after each picture coding extension.
+    pub pic_user_data: Vec<Vec<u8>>,
 }
 
 impl Bld {
@@ -131,6 +179,7 @@ impl Bld {
             seq,
             ptype: I,
             pad: 0,
+            pic_user_data: Vec::new(),
         }
     }
 
@@ -181,6 +230,11 @@ impl Bld {
 
     /// A GOP header with time code `frames` at 60 frames a second (drop_frame 0).
     pub fn gop(&mut self, frames: u32, closed: bool) {
+        self.gop_link(frames, closed, false);
+    }
+
+    /// A GOP header with broken_link.
+    pub fn gop_link(&mut self, frames: u32, closed: bool, broken: bool) {
         let w = &mut self.w;
         w.start(0xB8);
         w.put(1, 0);
@@ -190,7 +244,13 @@ impl Bld {
         w.put(6, frames / 60 % 60);
         w.put(6, frames % 60);
         w.put(1, u32::from(closed));
-        w.put(1, 0);
+        w.put(1, u32::from(broken));
+    }
+
+    /// user_data() with these bytes (identifier and structure).
+    pub fn user_data_bytes(&mut self, bytes: &[u8]) {
+        self.w.start(0xB2);
+        self.w.bytes.extend_from_slice(bytes);
     }
 
     pub fn user_data(&mut self, len: usize) {
@@ -234,12 +294,25 @@ impl Bld {
         }
         w.put(2, 0); // intra_dc_precision
         w.put(2, 3); // frame picture
+        let fl = p.flags;
         for b in [
-            false, true, false, false, false, false, false, true, true, false,
+            fl.tff,
+            true,
+            false,
+            false,
+            false,
+            false,
+            fl.rff,
+            fl.progressive_frame,
+            fl.progressive_frame,
+            false,
         ] {
             // tff, fpfd, cmv, qst, intra_vlc, alt_scan, rff, chroma_420_type, progressive_frame,
             // composite
             w.put(1, u32::from(b));
+        }
+        for u in self.pic_user_data.clone() {
+            self.user_data_bytes(&u);
         }
         if self.pad > 0 {
             let n = self.pad;
@@ -331,13 +404,28 @@ impl Bld {
     }
 }
 
+/// How the pictures of a group are shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cadence {
+    /// Progressive frames, bottom field first (what the writer always made).
+    Progressive,
+    /// Interlaced video, top field first.
+    Video,
+    /// 3:2 soft telecine; the group's first frame is frame `phase` of the pattern.
+    Film { phase: u32 },
+}
+
 /// How the k-th group of an MPEG-2 stream is written.
 #[derive(Clone, Debug)]
 pub struct GroupSpec {
     pub seq: Seq,
-    /// Frames in the group (closed, I P B B …, ending on an anchor).
+    /// Frames in the group (I P B B …, ending on an anchor).
     pub frames: u16,
     pub closed: bool,
+    /// broken_link of the GOP header.
+    pub broken_link: bool,
+    /// Two B pictures before the I picture in display order (coded after it).
+    pub leading: bool,
     /// Bytes of user data added to every picture.
     pub padding: usize,
     /// vbv_delay of every picture.
@@ -346,6 +434,12 @@ pub struct GroupSpec {
     pub corrupt: bool,
     /// End the group with sequence_end_code.
     pub seq_end: bool,
+    /// How the pictures are shown.
+    pub cadence: Cadence,
+    /// User data after the GOP header (identifier and structure).
+    pub gop_user_data: Vec<Vec<u8>>,
+    /// User data after every picture coding extension.
+    pub pic_user_data: Vec<Vec<u8>>,
 }
 
 impl Default for GroupSpec {
@@ -354,56 +448,82 @@ impl Default for GroupSpec {
             seq: Seq::default(),
             frames: 30,
             closed: true,
+            broken_link: false,
+            leading: false,
             padding: 0,
             vbv_delay: 0xFFFF,
             corrupt: false,
             seq_end: false,
+            cadence: Cadence::Progressive,
+            gop_user_data: Vec::new(),
+            pic_user_data: Vec::new(),
         }
     }
 }
 
-/// The coded order of a closed group: anchors every 3 frames, the last frame an anchor,
-/// B pictures between.
-fn coded_order(frames: u16) -> Vec<Pic> {
-    let mut anchors: Vec<u16> = (0..frames).step_by(3).collect();
+impl GroupSpec {
+    /// The flags of display frame `k` of the group.
+    pub fn flags(&self, k: u16) -> Flags {
+        match self.cadence {
+            Cadence::Progressive => Flags::PROGRESSIVE,
+            Cadence::Video => Flags::VIDEO,
+            Cadence::Film { phase } => Flags::film(phase + u32::from(k)),
+        }
+    }
+}
+
+/// The coded order of a group: anchors every 3 frames, the last frame an anchor, B pictures
+/// between; with `leading`, the I picture is frame 2 and B pictures 0 and 1 follow it.
+fn coded_order(frames: u16, leading: bool) -> Vec<Pic> {
+    let first = if leading { 2 } else { 0 };
+    let mut anchors: Vec<u16> = (first..frames).step_by(3).collect();
     if anchors.last() != Some(&(frames - 1)) {
         anchors.push(frames - 1);
     }
+    let pic = |tr, ptype| Pic {
+        tr,
+        ptype,
+        vbv_delay: 0xFFFF,
+        flags: Flags::PROGRESSIVE,
+    };
     let mut out = Vec::new();
     let mut prev: Option<u16> = None;
     for a in anchors {
-        out.push(Pic {
-            tr: a,
-            ptype: if a == 0 { I } else { P },
-            vbv_delay: 0xFFFF,
-        });
-        if let Some(p) = prev {
-            for b in p + 1..a {
-                out.push(Pic {
-                    tr: b,
-                    ptype: B,
-                    vbv_delay: 0xFFFF,
-                });
-            }
+        out.push(pic(a, if a == first { I } else { P }));
+        let from = match prev {
+            Some(p) => p + 1,
+            None => 0,
+        };
+        for b in from..a {
+            out.push(pic(b, B));
         }
         prev = Some(a);
     }
     out
 }
 
-/// One group as access units: (bytes, temporal_reference, picture type).
-pub fn m2v_group(spec: &GroupSpec, time_code: u32) -> Vec<(Vec<u8>, u16, u8)> {
+/// One access unit of a written group: bytes, temporal_reference, picture type, fields
+/// shown.
+pub type Au = (Vec<u8>, u16, u8, i64);
+
+/// One group as access units with the fields each is shown for.
+pub fn m2v_group_fields(spec: &GroupSpec, time_code: u32) -> Vec<Au> {
     let mut b = Bld::new(spec.seq.clone());
     let mut out = Vec::new();
-    let order = coded_order(spec.frames);
+    let order = coded_order(spec.frames, spec.leading);
     let n = order.len();
     for (i, mut p) in order.into_iter().enumerate() {
         if i == 0 {
             b.seq();
-            b.gop(time_code, spec.closed);
+            b.gop_link(time_code, spec.closed, spec.broken_link);
+            for u in &spec.gop_user_data {
+                b.user_data_bytes(u);
+            }
         }
         p.vbv_delay = spec.vbv_delay;
+        p.flags = spec.flags(p.tr);
         b.pad = spec.padding;
+        b.pic_user_data.clone_from(&spec.pic_user_data);
         if spec.corrupt && p.ptype == P && out.len() == 1 {
             // a P picture whose last row has no slice
             let rows = b.seq.h;
@@ -416,7 +536,57 @@ pub fn m2v_group(spec: &GroupSpec, time_code: u32) -> Vec<(Vec<u8>, u16, u8)> {
         if spec.seq_end && i + 1 == n {
             b.seq_end();
         }
-        out.push((b.take(), p.tr, p.ptype));
+        let fields = if spec.seq.progressive {
+            2
+        } else {
+            p.flags.fields()
+        };
+        out.push((b.take(), p.tr, p.ptype, fields));
+    }
+    out
+}
+
+/// One group as access units: (bytes, temporal_reference, picture type).
+pub fn m2v_group(spec: &GroupSpec, time_code: u32) -> Vec<(Vec<u8>, u16, u8)> {
+    m2v_group_fields(spec, time_code)
+        .into_iter()
+        .map(|(b, tr, t, _)| (b, tr, t))
+        .collect()
+}
+
+/// Time stamps a producer gives groups whose pictures are shown for their own fields (3:2
+/// soft telecine and video mixed): each picture presented when the one before it in display
+/// order ends, an anchor decoded when the anchor before it is presented, a B picture when it
+/// is presented; arrival at the decoding time plus `delay`. `field` in 27 MHz ticks.
+pub fn produce_fields(groups: &[Vec<Au>], field: i64, delay: i64) -> Vec<Sent> {
+    let mut out = Vec::new();
+    // presentation starts two frames in, so that the first anchor is decoded before it
+    let mut base = 4 * field;
+    let mut prev_anchor_pts = 0i64;
+    for g in groups {
+        let mut order: Vec<usize> = (0..g.len()).collect();
+        order.sort_by_key(|&i| g[i].1);
+        let mut pts = vec![0i64; g.len()];
+        let mut t = base;
+        for &i in &order {
+            pts[i] = t;
+            t += g[i].3 * field;
+        }
+        for (i, (data, _, ptype, _)) in g.iter().enumerate() {
+            let dts = if *ptype == B {
+                pts[i]
+            } else {
+                std::mem::replace(&mut prev_anchor_pts, pts[i])
+            };
+            out.push(Sent {
+                data: data.clone(),
+                pts: pts[i] / 300,
+                dts: dts / 300,
+                arrival: dts + delay,
+                loss: false,
+            });
+        }
+        base = t;
     }
     out
 }
@@ -501,6 +671,36 @@ pub fn target_720p() -> VideoTarget {
         m2v_vbv_delay: tb_passthrough::VbvDelay::Accept,
     }
 }
+
+/// A 480i29.97 MPEG-2 program (704×480, the server's 480i) under SCTE 43's rules.
+pub fn target_480i() -> VideoTarget {
+    VideoTarget {
+        width: 704,
+        height: 480,
+        scan: Scan::Interlaced,
+        frame_rate: (30_000, 1_001),
+        max_bps: 8_000_000,
+        m2v_profile: tb_m2v_verify::Profile::Scte43Qam256,
+        rx_bps: 18_000_000,
+        ..target_720p()
+    }
+}
+
+/// A 480-line interlaced 29.97 Hz sequence at Main level (8 Mbit/s, vbv_buffer_size 112).
+pub fn seq_480i(w: u32, aspect: u8) -> Seq {
+    Seq {
+        w,
+        h: 480,
+        aspect,
+        frc: 4,
+        bit_rate: 20_000,
+        vbv: 112,
+        pli: 0x48,
+        progressive: false,
+    }
+}
+
+pub const P2997: i64 = 900_900;
 
 pub fn target_tiny() -> VideoTarget {
     VideoTarget {

@@ -34,4 +34,4 @@ pub use report::{Features, Finding, Position, Report};
 pub use rules::{Check, Rule, RuleInfo, Scope, Severity};
 pub use stream::StreamVerifier;
 pub use vbv::Delivery;
-pub use verify::{Options, Profile, verify};
+pub use verify::{Options, Profile, format_widths, verify};

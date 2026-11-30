@@ -163,7 +163,9 @@ pub fn video_target(p: &ProgramPlan, plan: &PassPlan, p0: u64, pcr_ms: u64) -> O
         max_buffer_delay: Ticks27(plan.max_buffer_delay as i64),
         h264_profile_idc: crate::config::H264_PROFILE_IDC,
         h264_level_idc: level,
-        m2v_profile: tb_m2v_verify::Profile::A53,
+        // cable's MPEG-2 rules (SCTE 43 §7), which allow the rasters a 480i program may pass
+        // (720×480 among them); every carrier is 256-QAM (SPEC §2)
+        m2v_profile: tb_m2v_verify::Profile::Scte43Qam256,
         // SCTE 128-2 §6.4.2.3: "less than two pictures" beyond the second
         max_group: Ticks27((plan.max_group + 2 * period - 1) as i64),
         sidecar_captions: p.subtitles.is_some(),

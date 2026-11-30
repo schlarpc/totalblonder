@@ -69,8 +69,8 @@ rules! {
     Codec, "PT-CODEC", "design: the configured codec is on air (the PMT never changes, H.222.0 §2.4.4.8)",
         "The input stream's codec equals the codec the program is configured for.";
     /// Another picture size.
-    FormatSize, "PT-FORMAT-SIZE", "design: the configured format is on air; SPEC §12.1",
-        "The coded picture size (after cropping) equals the program's.";
+    FormatSize, "PT-FORMAT-SIZE", "SCTE 43 §7.1.2 Table 3; A/53-4 §6.1.2 Table 6.2; SPEC §9.4",
+        "The coded picture size is in the program's format class: MPEG-2 the program's line count and a width the compression format table of the program's rule set allows at its scan and frame rate (720, 704, 640, 544, 528 or 352 at 480i29.97 under SCTE 43); H.264 the program's size after cropping.";
     /// Another scan.
     FormatScan, "PT-FORMAT-SCAN", "design: the configured format is on air; SPEC §12.1",
         "The scan (progressive or interlaced) equals the program's.";

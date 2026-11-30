@@ -225,6 +225,31 @@ const FORMATS: &[FormatRow] = &[
     (480, 352, &[2], &[1], &[4], false),
 ];
 
+/// The coded widths that the compression format table of `profile` allows with this
+/// vertical_size_value, scan and frame_rate_code, in the table's order: A/53 Part 4 Table 6.2,
+/// or SCTE 43 Table 3 for the SCTE 43 profiles. Empty for [`Profile::H262`], which has no
+/// table. The aspect_ratio_information each row allows is checked with the stream
+/// (`BC-FORMAT`).
+pub fn format_widths(
+    profile: Profile,
+    vertical_size: u32,
+    progressive: bool,
+    frame_rate_code: u8,
+) -> Vec<u32> {
+    if !profile.broadcast() {
+        return Vec::new();
+    }
+    FORMATS
+        .iter()
+        .filter(|&&(v, _, _, prog, inter, a53)| {
+            (a53 || profile.scte43())
+                && v == vertical_size
+                && (if progressive { prog } else { inter }).contains(&frame_rate_code)
+        })
+        .map(|&(_, h, ..)| h)
+        .collect()
+}
+
 /// Everything known about the current sequence.
 #[derive(Debug, Clone)]
 struct Seq {

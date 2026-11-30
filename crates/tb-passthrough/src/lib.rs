@@ -8,10 +8,12 @@
 //!
 //! # The design
 //!
-//! 1. **The configured codec and format are on air.** A stream passes only if its codec is the
-//!    program's (or the track's) and its picture format (size, scan, frame rate) is the
-//!    program's. So the PMT never changes at a switch. Otherwise the program is transcoded
-//!    and the gate says so once ([`Mode::Ineligible`]).
+//! 1. **The configured codec and format class are on air.** A stream passes only if its codec
+//!    is the program's (or the track's) and its picture format is in the program's class:
+//!    the same scan, frame rate and line count, and a raster the cable format table allows
+//!    for them (MPEG-2: SCTE 43 Table 3, so 720×480 passes on a 704×480 program; H.264: the
+//!    program's size). So the PMT never changes at a switch. Otherwise the program is
+//!    transcoded and the gate says so once ([`Mode::Ineligible`]).
 //! 2. **Verified release, group by group.** Access units are held. A group of pictures (from
 //!    one random access point to the next) is released only after all of it has arrived and
 //!    every check has passed. A group that fails, or that is not complete by its deadline, is

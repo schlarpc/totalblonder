@@ -29,7 +29,10 @@ pub enum Scan {
 pub struct VideoTarget {
     /// The program's configured codec.
     pub codec: VideoCodec,
-    /// Width in pixels (after cropping, for H.264).
+    /// Width in pixels (after cropping, for H.264). An MPEG-2 stream may have any width of
+    /// the program's format class: the widths the compression format table of
+    /// [`VideoTarget::m2v_profile`] allows at this height, scan and frame rate (SCTE 43 Table
+    /// 3: 720, 704, 640, 544, 528 or 352 at 480i29.97; 1920 or 1440 at 1080 lines).
     pub width: u32,
     /// Height in pixels (after cropping, for H.264).
     pub height: u32,
@@ -45,7 +48,8 @@ pub struct VideoTarget {
     pub h264_profile_idc: u8,
     /// H.264: the highest level_idc the program's PMT declares.
     pub h264_level_idc: u8,
-    /// The MPEG-2 rule set (A/53 Part 4 by default).
+    /// The MPEG-2 rule set: the verifier's profile and the format table of the program's
+    /// class (SCTE 43 on cable, `Scte43Qam256` in the server).
     pub m2v_profile: tb_m2v_verify::Profile,
     /// The longest group of pictures a passed-through stream may have.
     pub max_group: Ticks27,
@@ -61,8 +65,10 @@ pub struct VideoTarget {
     /// is up to a picture before the encoder's last one may be: `longest + R · (longest −
     /// shortest)` past the frame period). `None`: no random access interval rule (MPEG-2).
     pub encoder_rap_slack: Option<Ticks27>,
-    /// The transport buffer's drain rate Rx for this format, bit/s (1.2 × Rmax of the profile
-    /// and level for MPEG-2; 1.2 × the CPB rate for H.264 is computed from the stream).
+    /// The transport buffer's drain rate Rx for this format, bit/s. Used only for an MPEG-2
+    /// stream whose profile_and_level_indication is not one of H.262 (the verifier refuses
+    /// it): a passed MPEG-2 stream's Rx is 1.2 × Rmax of its own profile and level, an
+    /// H.264 stream's 1.2 × its CPB rate.
     pub rx_bps: u64,
     /// The PCR interval of the program, ms (for the transport rate of a delivery rate).
     pub pcr_ms: u64,
