@@ -163,6 +163,29 @@ fn source_at(j: u64, parameterized: bool) -> usize {
     }
 }
 
+/// The passed stream's frames (track frames 20 to 209): E-AC-3 as a producer sends it, 5.1 at
+/// 448 kbit/s, then stereo at 192, then 5.1 again; the frame of track frame `j`.
+const PASSED: std::ops::Range<u64> = 20..210;
+fn passed_frame(j: u64) -> Vec<u8> {
+    use tb_ac3::{AnyEncoder, AudioCodingMode, Eac3BitRate, Eac3Config};
+    let (mode, lfe, kbps, ch) = if (80..150).contains(&j) {
+        (AudioCodingMode::STEREO, false, 192, 2)
+    } else {
+        (AudioCodingMode::THREE_TWO, true, 448, 6)
+    };
+    let cfg = Eac3Config::new(mode, lfe, Eac3BitRate::from_kbps(kbps).unwrap()).unwrap();
+    let mut enc = AnyEncoder::new(cfg);
+    let planes: Vec<Vec<f32>> = (0..ch)
+        .map(|c| {
+            (0..1536)
+                .map(|i| ((j * 1536 + i) as f32 * 0.01 * (c + 1) as f32).sin() * 0.1)
+                .collect()
+        })
+        .collect();
+    let refs: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
+    enc.encode_frame(&refs).unwrap().to_vec()
+}
+
 /// The E-AC-3 component's max_channels in the component_list_descriptor of the first channel
 /// of a CVCT section (A/71 Table 6.1, A/53-6 Table 7.1), if it has one.
 fn cvct_max_channels(section: &[u8]) -> Option<u8> {
@@ -238,12 +261,17 @@ struct Frame {
 /// Every check that holds for any number of tracks is made here; it returns the program's
 /// counters and, per track, the frames on the carrier.
 fn run(tracks: usize) -> (tb_mux::ProgramStats, Vec<Vec<Frame>>) {
-    run_on(tracks, false)
+    run_on(tracks, false, false)
 }
 
 /// As [`run`], on a service of service_type 0x07 (`parameterized`): the tracks go up to 7.1
-/// at 768 kbit/s, fed stereo, 5.1, 7.1, 5.1.
-fn run_on(tracks: usize, parameterized: bool) -> (tb_mux::ProgramStats, Vec<Vec<Frame>>) {
+/// at 768 kbit/s, fed stereo, 5.1, 7.1, 5.1. `passed`: the track sends a passed stream
+/// ([`passed_frame`]) from frame 20 to 209, its source 5.1 throughout.
+fn run_on(
+    tracks: usize,
+    parameterized: bool,
+    passed: bool,
+) -> (tb_mux::ProgramStats, Vec<Vec<Frame>>) {
     let langs = ["eng", "spa", "fra"];
     let kbps = if parameterized { 768 } else { 448 };
     let audio: Vec<String> = (0..tracks)
@@ -301,6 +329,8 @@ fn run_on(tracks: usize, parameterized: bool) -> (tb_mux::ProgramStats, Vec<Vec<
     }];
     let mut feeds = Vec::new();
     let mut track_list = Vec::new();
+    let mut pass_feeds = Vec::new();
+    let missing = totalblonder::metrics::Counter::default();
     for (k, plan) in prog.audio.iter().enumerate() {
         let (ltx, lrx) = std::sync::mpsc::sync_channel(totalblonder::audio::DRAIN_MAX);
         let follow = totalblonder::metrics::Gauge::default();
@@ -321,10 +351,42 @@ fn run_on(tracks: usize, parameterized: bool) -> (tb_mux::ProgramStats, Vec<Vec<
         )
         .unwrap()
         .with_pmt_switch(switch);
+        let track = if passed {
+            let (ptx, prx) = std::sync::mpsc::sync_channel(512);
+            pass_feeds.push(ptx);
+            track.with_pass(Some(totalblonder::audio::PassFrames::new(
+                prx,
+                missing.clone(),
+            )))
+        } else {
+            track
+        };
         feeds.push(ltx);
         track_list.push(track);
     }
     let mut kernels = Kernels::new();
+    // The gate's switches and frames, as the decoder thread sends them ahead of their time.
+    for ptx in &pass_feeds {
+        use totalblonder::pass::PassAudio;
+        let at = |j: u64| tb_timeline::Ticks27((p0 + j * FRAME_TICKS) as i64);
+        ptx.try_send(PassAudio::Switch(
+            tb_passthrough::AudioSwitch::ToPassthrough {
+                at: at(PASSED.start),
+            },
+        ))
+        .unwrap();
+        for j in PASSED {
+            ptx.try_send(PassAudio::Frame(tb_passthrough::ReleasedFrame {
+                data: passed_frame(j),
+                pts: at(j),
+            }))
+            .unwrap();
+        }
+        ptx.try_send(PassAudio::Switch(tb_passthrough::AudioSwitch::ToEncoder {
+            at: at(PASSED.end),
+        }))
+        .unwrap();
+    }
 
     let frames = 240u64;
     let end = p0 + frames * FRAME_TICKS;
@@ -367,7 +429,11 @@ fn run_on(tracks: usize, parameterized: bool) -> (tb_mux::ProgramStats, Vec<Vec<
             let head = p0 + j * FRAME_TICKS;
             while p0 + made * HZ / 48_000 < head + HZ / 2 {
                 let at = p0 + made * HZ / 48_000;
-                let ch = source_at((at - p0) / FRAME_TICKS, parameterized);
+                let ch = if passed {
+                    6
+                } else {
+                    source_at((at - p0) / FRAME_TICKS, parameterized)
+                };
                 if ch != fed_channels {
                     feed(&feeds, &|| LiveAudio::Format(format(ch)));
                     fed_channels = ch;
@@ -415,8 +481,10 @@ fn run_on(tracks: usize, parameterized: bool) -> (tb_mux::ProgramStats, Vec<Vec<
     assert_eq!((s.audio_dropped, s.video_dropped), (0, 0), "{s:?}");
     // Per track: from the slate's stereo to 5.1, then stereo, mono and 5.1; on a
     // parameterized service from stereo to 5.1, 7.1 and 5.1.
-    let switches: u64 = if parameterized { 3 } else { 4 };
+    // (passed: the encoder's 5.1, the passed stream's 5.1, stereo and 5.1)
+    let switches: u64 = if parameterized || passed { 3 } else { 4 };
     assert_eq!(s.pmt_switches, switches * tracks as u64, "{s:?}");
+    assert_eq!(missing.get(), 0);
     eprintln!(
         "{tracks} track(s): {} audio frames, {} pictures; the longest a frame waited for its \
          PMT: {:.1} ms",
@@ -529,10 +597,20 @@ fn run_on(tracks: usize, parameterized: bool) -> (tb_mux::ProgramStats, Vec<Vec<
         // 7.1 (`101`) and 5.1.
         let want = if parameterized {
             vec![2, 4, 5, 4]
+        } else if passed {
+            vec![4, 2, 4]
         } else {
             vec![4, 2, 0, 4]
         };
         assert_eq!(modes, want, "track {i}");
+        if passed {
+            // the passed frames are on air as they came, one after another
+            let all: Vec<u8> = PASSED.flat_map(passed_frame).collect();
+            assert!(
+                es_bytes[i].windows(all.len()).any(|w| w == all.as_slice()),
+                "the passed frames are not on air unchanged"
+            );
+        }
         for w in fs.windows(2) {
             let (a, b) = (w[0], w[1]);
             if a.code != b.code {
@@ -674,7 +752,14 @@ fn an_auto_eac3_track_switches_with_its_pmt() {
 /// channels.
 #[test]
 fn an_auto_track_on_a_parameterized_service_goes_to_seven_one() {
-    run_on(1, true);
+    run_on(1, true, false);
+}
+
+/// A passed E-AC-3 stream that changes layout (5.1, stereo, 5.1) on an `auto` track: the PMT
+/// changes with the passed frames as with the encoder's, at the frame, one version each.
+#[test]
+fn a_passed_eac3_stream_switches_its_pmt_with_its_layout() {
+    run_on(1, false, true);
 }
 
 /// Two auto E-AC-3 tracks of one program fed the same source switch on the same frame: two
