@@ -14,13 +14,15 @@ use std::time::{Duration, Instant};
 use tb_convert::Rows;
 use tb_device::ArenaSizes;
 use tb_engine::Engine;
-use tb_m2v_encoder::{Encoder, EncoderOptions, FrameSource, SessionConfig, SessionId};
+use tb_m2v_encoder::{Encoder, EncoderOptions, SessionConfig};
 use tb_mux::{VideoAu, VideoReconfig};
 use tb_ts::Stc;
 
 use crate::carrier::CarrierMsg;
 use crate::config::{Format, ProgramPlan};
 use crate::devconv::{self, ConvStats, DevConv, Part};
+use crate::encode::mpeg2::Mpeg2;
+use crate::encode::{Coded, Counters, Cx, Frame, ProgramEncoder};
 use crate::metrics::{Counter, Gauge};
 use crate::overload::{Candidate, Governor, Step};
 use crate::surface::{CardMode, DevicePicture, Regions, SurfaceDevice};
@@ -240,36 +242,6 @@ pub struct CardSetup {
     pub stats: ConvStats,
 }
 
-/// A black picture (Y 16, chroma 128) in `out`, planar 4:2:0 of `w` x `h`.
-fn black(out: &mut [u8], w: usize, h: usize) {
-    let y = (w * h).min(out.len());
-    out[..y].fill(16);
-    out[y..].fill(128);
-}
-
-/// Queues the conversion of pictures on the card into the session's next input frame, and
-/// gives the session the Active Format Description of where the picture lies. False: the
-/// pictures cannot be converted (no conversion path, the session's batch is not set up, a
-/// geometry the converter refuses, memory the device cannot read), and nothing was queued.
-fn convert_on_card<D: SurfaceDevice>(
-    eng: &mut Engine<D>,
-    dc: Option<&mut DevConv>,
-    sid: SessionId,
-    format: Format,
-    parts: &[Part],
-    afd: &mut Option<tb_m2v_syntax::afd::ActiveFormat>,
-) -> bool {
-    let Some(dc) = dc else { return false };
-    let Ok((planes, pitch)) = eng.enc().frame_target(sid) else {
-        return false;
-    };
-    let Some(fit) = dc.add_picture(eng, format, &planes, pitch, parts) else {
-        return false;
-    };
-    set_afd(eng, sid, devconv::active_format(&fit, format), afd);
-    true
-}
-
 /// The statmux of the hub: one controller per carrier (SPEC §8.4).
 pub struct StatmuxSetup {
     /// Settings.
@@ -307,8 +279,6 @@ pub struct HubSession {
     pub rung_gauge: Gauge,
     /// Format switches (metric).
     pub switches: Counter,
-    /// Encoder sessions of earlier formats still delivering their last access units.
-    pub old_ids: Vec<SessionId>,
     /// The encoder's counters for this program (metrics).
     pub encoder: EncoderStats,
     /// The program's context (service, carrier, program, channel) for its wide events.
@@ -352,16 +322,16 @@ impl EncoderStats {
         reg.add("encoder_rate_bps", l(), G(self.rate.clone()));
     }
 
-    /// Adds what a session's counters gained since `last` (that session's values when last
-    /// seen; zeros for a new session).
-    fn update(&self, st: &tb_m2v_encoder::SessionStats, rate: u64, last: &mut [u64; 6]) {
+    /// Adds what an encoder's counters gained since `last` (that encoder's values when last
+    /// seen; zeros for a new encoder).
+    fn update(&self, st: &Counters, last: &mut [u64; 6]) {
         let now = [
             st.pictures,
             st.repeats,
             st.shed,
             st.failed,
             st.keys_missed,
-            st.total_bits as u64,
+            st.bits,
         ];
         let c = [
             &self.pictures,
@@ -375,7 +345,7 @@ impl EncoderStats {
             c.add(n.saturating_sub(*l));
             *l = n;
         }
-        self.rate.set(rate);
+        self.rate.set(st.rate);
     }
 }
 
@@ -745,39 +715,39 @@ pub struct HubTiming {
     pub stats: HubStats,
 }
 
-/// H.262 §6.2.2: `sequence_end_code`.
-const SEQUENCE_END: [u8; 4] = [0, 0, 1, 0xB7];
+/// Hands a coded picture to its program's carrier, its times moved onto the carrier's STC.
+fn deliver(s: &HubSession, c: Coded, reconfig: Option<VideoReconfig>) {
+    let v = VideoAu {
+        data: c.data,
+        pts: Stc(s.stc0 + (c.pts.max(0) as u64) * 300),
+        dts: Stc(s.stc0 + (c.dts.max(0) as u64) * 300),
+        keyframe: c.keyframe,
+        reconfig,
+    };
+    match s.tx.try_send(CarrierMsg::Video(s.plan.index, v)) {
+        Ok(()) => s.delivered.inc(),
+        Err(_) => s.dropped.inc(),
+    }
+}
 
+/// The end of the run: every encoder closed, its last pictures coded and delivered, each
+/// stream ended.
 fn finish<D: SurfaceDevice>(
     eng: &mut Engine<D>,
     sessions: &mut [HubSession],
-    ids: &[SessionId],
+    encs: &mut [Box<dyn ProgramEncoder<D>>],
 ) -> Result<(), String> {
-    for &sid in ids {
-        eng.enc_mut().close(sid).map_err(|e| e.to_string())?;
+    let mut cx = Cx { eng, dc: None };
+    for e in encs.iter_mut() {
+        e.close(&mut cx)?;
     }
     for _ in 0..64 {
-        let done = ids
-            .iter()
-            .all(|&sid| eng.enc().is_closed(sid).unwrap_or(true));
-        eng.tick(None).map_err(|e| e.to_string())?;
-        for (i, s) in sessions.iter_mut().enumerate() {
-            while let Some(au) = eng.enc_mut().take_output(ids[i]) {
-                let mut data = au.data;
-                if au.last {
-                    data.extend_from_slice(&SEQUENCE_END);
-                }
-                let v = VideoAu {
-                    data,
-                    pts: Stc(s.stc0 + (au.pts.max(0) as u64) * 300),
-                    dts: Stc(s.stc0 + (au.dts.max(0) as u64) * 300),
-                    keyframe: au.keyframe,
-                    reconfig: None,
-                };
-                match s.tx.try_send(CarrierMsg::Video(s.plan.index, v)) {
-                    Ok(()) => s.delivered.inc(),
-                    Err(_) => s.dropped.inc(),
-                }
+        let done = encs.iter().all(|e| e.closed(&cx));
+        cx.eng.tick(None).map_err(|e| e.to_string())?;
+        for (s, e) in sessions.iter_mut().zip(encs.iter_mut()) {
+            e.after_tick(&mut cx);
+            while let Some(c) = e.take(&mut cx) {
+                deliver(s, c, None);
             }
         }
         if done {
@@ -797,21 +767,24 @@ struct Statmux {
     next_tick: u64,
 }
 
-fn run_commands(
+fn run_commands<D: SurfaceDevice>(
     cmds: Vec<tb_statmux::Command>,
     carrier: usize,
     sm: &mut Statmux,
     sessions: &[HubSession],
-    ids: &[SessionId],
-    enc: &mut Encoder,
+    encs: &mut [Box<dyn ProgramEncoder<D>>],
+    cx: &mut Cx<'_, D>,
 ) {
     for c in cmds {
         match c {
             tb_statmux::Command::Encoder { program, bps } => {
-                let Some(&si) = sm.sessions[carrier].get(program) else {
+                let Some(enc) = sm.sessions[carrier]
+                    .get(program)
+                    .and_then(|&si| encs.get_mut(si))
+                else {
                     continue;
                 };
-                match enc.set_rate(ids[si], bps, false) {
+                match enc.set_rate(cx, bps) {
                     Ok(t) => {
                         if let Some(ctl) = sm.ctl[carrier].as_mut() {
                             ctl.ticket(program, t);
@@ -1026,21 +999,14 @@ fn film_cfg(format: crate::config::Format) -> tb_timeline::film::FilmCfg {
     }
 }
 
-/// Gives a session the Active Format Description `af` for the frames submitted from now on,
-/// if it is not what it has.
-fn set_afd<D: SurfaceDevice>(
+/// Opens a program's encoder for `plan` with the session configuration `cfg`.
+fn open_encoder<D: SurfaceDevice>(
     eng: &mut Engine<D>,
-    sid: SessionId,
-    af: tb_m2v_syntax::afd::ActiveFormat,
-    cur: &mut Option<tb_m2v_syntax::afd::ActiveFormat>,
-) {
-    if *cur == Some(af) {
-        return;
-    }
-    match eng.enc_mut().set_active_format(sid, Some(af)) {
-        Ok(()) => *cur = Some(af),
-        Err(e) => tracing::warn!("active format: {e}"),
-    }
+    plan: &ProgramPlan,
+    cfg: &SessionConfig,
+) -> Result<Box<dyn ProgramEncoder<D>>, String> {
+    let sid = eng.enc_mut().open(cfg).map_err(|e| e.to_string())?;
+    Ok(Box::new(Mpeg2::new(sid, plan.format)))
 }
 
 /// Runs the hub until the clock stops. Returns why it ended.
@@ -1055,13 +1021,9 @@ pub fn run<D: SurfaceDevice>(
 ) -> Result<(), String> {
     let plans: Vec<&ProgramPlan> = sessions.iter().map(|s| &s.plan).collect();
     let cfgs = session_configs(&plans);
-    let mut ids: Vec<SessionId> = Vec::new();
-    for c in &cfgs {
-        ids.push(
-            eng.enc_mut()
-                .open(c)
-                .map_err(|e| format!("open session: {e}"))?,
-        );
+    let mut encs: Vec<Box<dyn ProgramEncoder<D>>> = Vec::new();
+    for (s, c) in sessions.iter().zip(&cfgs) {
+        encs.push(open_encoder(&mut eng, &s.plan, c).map_err(|e| format!("open session: {e}"))?);
     }
     // Pictures on the card: the conversion path's memory, and the hub's answer to the decoder
     // threads, which wait for it before they start their workers. The batches are set up on
@@ -1154,14 +1116,14 @@ pub fn run<D: SurfaceDevice>(
         .filter(|o| o.plan.enabled && sessions.iter().any(|s| s.ladder.len() > 1))
         .map(|o| Governor::new(o.plan, sessions.len(), timing.p0));
     let mut next_sample = timing.p0 + HZ;
-    // the encoder counters: each session's values when last copied out
+    // the encoder counters: each encoder's values when last copied out
     let mut next_stats = timing.p0 + HZ;
     let mut enc_last: Vec<[u64; 6]> = vec![[0; 6]; sessions.len()];
-    // old sessions still delivering their last access units
-    let mut closing: Vec<SessionId> = Vec::new();
-    // per program: the tick index at which its new session starts, while switching
+    // encoders of earlier formats still delivering their last access units, with their program
+    let mut closing: Vec<(usize, Box<dyn ProgramEncoder<D>>)> = Vec::new();
+    // per program: the tick index at which its new encoder starts, while switching
     let mut resume: Vec<Option<u64>> = vec![None; sessions.len()];
-    // per program: the mux parameters to send with the new session's first access unit
+    // per program: the mux parameters to send with the new encoder's first access unit
     let mut reconfig: Vec<Option<VideoReconfig>> = vec![None; sessions.len()];
     // The statmux: controllers made, their starting rates set before the first picture.
     let mut sm = match &statmux {
@@ -1181,14 +1143,16 @@ pub fn run<D: SurfaceDevice>(
                     cmds.push(tb_statmux::Command::Encoder { program: i, bps: e });
                 }
             }
-            run_commands(cmds, c, sm, &sessions, &ids, eng.enc_mut());
+            let mut cx = Cx {
+                eng: &mut eng,
+                dc: dc.as_mut(),
+            };
+            run_commands(cmds, c, sm, &sessions, &mut encs, &mut cx);
         }
     }
     let mut first = vec![true; sessions.len()];
-    // The Active Format Description each session writes, as last given to the encoder.
-    let mut afd: Vec<Option<tb_m2v_syntax::afd::ActiveFormat>> = vec![None; sessions.len()];
     let mut cc: Vec<u8> = Vec::with_capacity(96);
-    // Film mode: per session the assembler of display units (fields of an interlaced output,
+    // Film mode: per program the assembler of display units (fields of an interlaced output,
     // frame periods of a progressive one) into pictures with their display durations.
     let mut film: Vec<Option<tb_timeline::film::Assembler<FieldSrc>>> = sessions
         .iter()
@@ -1215,7 +1179,7 @@ pub fn run<D: SurfaceDevice>(
         let t = timing.p0 + k * tick;
         let wake = t.saturating_sub(timing.delay);
         if !clock.sleep_until(wake) || timing.end.is_some_and(|e| t >= e) {
-            return finish(&mut eng, &mut sessions, &ids);
+            return finish(&mut eng, &mut sessions, &mut encs);
         }
         // (in real time only: an offline run's clock waits for the hub)
         if timing.epoch.is_some() {
@@ -1228,13 +1192,21 @@ pub fn run<D: SurfaceDevice>(
                     behind_ms = behind * tick / 27_000,
                     "the video hub was behind its clock: the frame periods it missed are repeats"
                 );
-                for &sid in &ids {
-                    let _ = eng.enc_mut().hold(sid, true);
+                let mut cx = Cx {
+                    eng: &mut eng,
+                    dc: dc.as_mut(),
+                };
+                for e in encs.iter_mut() {
+                    e.hold(&mut cx, true);
                 }
             } else if catching && behind == 0 {
                 catching = false;
-                for &sid in &ids {
-                    let _ = eng.enc_mut().hold(sid, false);
+                let mut cx = Cx {
+                    eng: &mut eng,
+                    dc: dc.as_mut(),
+                };
+                for e in encs.iter_mut() {
+                    e.hold(&mut cx, false);
                 }
             }
         }
@@ -1256,7 +1228,11 @@ pub fn run<D: SurfaceDevice>(
                 continue;
             }
             any = true;
-            let sid = ids[i];
+            let enc = &mut encs[i];
+            let mut cx = Cx {
+                eng: &mut eng,
+                dc: dc.as_mut(),
+            };
             let format = s.plan.format;
             let (w, h) = format.size();
             let il = format.interlaced();
@@ -1277,31 +1253,17 @@ pub fn run<D: SurfaceDevice>(
                     }
                 }
             }
-            // The slate into the session's host buffer, for a frame that shows it.
-            let slate = |eng: &mut Engine<D>,
-                         provider: &mut dyn FrameProvider,
-                         afd: &mut Option<tb_m2v_syntax::afd::ActiveFormat>,
-                         whole: bool|
-             -> Result<bool, String> {
-                set_afd(eng, sid, tb_m2v_syntax::afd::ActiveFormat::FULL, afd);
-                let buf = eng.enc().frame_buffer(sid).map_err(|e| e.to_string())?;
-                let out = buf
-                    .of_mut(eng.host_mut())
-                    .ok_or("frame buffer outside the host arena")?;
-                Ok(provider.slate(t, out, whole))
-            };
             // What to give the encoder when a picture cannot be converted: the frame before
-            // again, or black for a session's first frame, which cannot be a repeat.
-            let instead = |eng: &mut Engine<D>, first: bool| -> Result<FrameSource, String> {
+            // again, or black for a program's first frame, which cannot be a repeat.
+            let instead = |enc: &mut Box<dyn ProgramEncoder<D>>,
+                           cx: &mut Cx<'_, D>,
+                           first: bool|
+             -> Result<Frame, String> {
                 if !first {
-                    return Ok(FrameSource::Again);
+                    return Ok(Frame::Again);
                 }
-                let buf = eng.enc().frame_buffer(sid).map_err(|e| e.to_string())?;
-                let out = buf
-                    .of_mut(eng.host_mut())
-                    .ok_or("frame buffer outside the host arena")?;
-                black(out, w as usize, h as usize);
-                Ok(FrameSource::Host)
+                enc.black(cx)?;
+                Ok(Frame::Written)
             };
             if let Some(asm) = film[i].as_mut() {
                 // Film mode: this frame period's units to the assembler; a picture when one
@@ -1321,11 +1283,11 @@ pub fn run<D: SurfaceDevice>(
                 let first_unit = &pic.first().data;
                 let second_unit = pic.second().map(|u| &u.data);
                 let src = if (pic.again || catching) && !first[i] {
-                    FrameSource::Again
+                    Frame::Again
                 } else if first_unit.pic.is_none() && second_unit.is_none_or(|d| d.pic.is_none()) {
                     // the slate
-                    slate(&mut eng, s.provider.as_mut(), &mut afd[i], true)?;
-                    FrameSource::Host
+                    enc.slate(&mut cx, s.provider.as_mut(), t, true)?;
+                    Frame::Written
                 } else {
                     // One conversion for a picture of one instant or one field shown as a
                     // frame; for two fields from two units, each into the rows of its parity
@@ -1374,10 +1336,10 @@ pub fn run<D: SurfaceDevice>(
                             }
                         }
                     }
-                    if convert_on_card(&mut eng, dc.as_mut(), sid, format, &parts, &mut afd[i]) {
-                        FrameSource::Device { progressive }
+                    if enc.convert(&mut cx, &parts) {
+                        Frame::Converted { progressive }
                     } else {
-                        instead(&mut eng, first[i])?
+                        instead(enc, &mut cx, first[i])?
                     }
                 };
                 first[i] = false;
@@ -1408,14 +1370,9 @@ pub fn run<D: SurfaceDevice>(
                     let up_to = if newest >= 0 { newest } else { i64::MAX };
                     carrier.take_shown(up_to, pic.units, il.then_some(pic.top_first), &mut cc);
                 }
-                if let Err(e) = eng.enc_mut().submit_shown(sid, src, pts90, &cc, shown) {
+                if let Err(e) = enc.submit(&mut cx, src, pts90, &cc, Some(shown)) {
                     // (captions the encoder refuses must not cost the picture)
-                    if cc.is_empty()
-                        || eng
-                            .enc_mut()
-                            .submit_shown(sid, src, pts90, &[], shown)
-                            .is_err()
-                    {
+                    if cc.is_empty() || enc.submit(&mut cx, src, pts90, &[], Some(shown)).is_err() {
                         tracing::warn!(program = s.plan.service, "film submit: {e}");
                     }
                 }
@@ -1453,7 +1410,7 @@ pub fn run<D: SurfaceDevice>(
             };
             let src = match (&scene, decision) {
                 // (a frame period being made up: nothing is converted for a repeat)
-                _ if catching && !first[i] => FrameSource::Again,
+                _ if catching && !first[i] => Frame::Again,
                 (Scene::Live { now, prev, .. }, Decision::Convert { progressive, jobs }) => {
                     shown_idx = now.idx;
                     let parts: Vec<Part> = jobs
@@ -1472,24 +1429,22 @@ pub fn run<D: SurfaceDevice>(
                             })
                         })
                         .collect();
-                    if parts.len() == jobs.len()
-                        && convert_on_card(&mut eng, dc.as_mut(), sid, format, &parts, &mut afd[i])
-                    {
-                        FrameSource::Device { progressive }
+                    if parts.len() == jobs.len() && enc.convert(&mut cx, &parts) {
+                        Frame::Converted { progressive }
                     } else {
-                        instead(&mut eng, first[i])?
+                        instead(enc, &mut cx, first[i])?
                     }
                 }
-                (Scene::Live { .. }, Decision::Again) if !first[i] => FrameSource::Again,
-                (Scene::Live { .. }, _) => instead(&mut eng, first[i])?,
+                (Scene::Live { .. }, Decision::Again) if !first[i] => Frame::Again,
+                (Scene::Live { .. }, _) => instead(enc, &mut cx, first[i])?,
                 (Scene::Slate, d) => {
                     // (the selection's own slate is a device copy; this slate is drawn on
                     // the host, whole when the program has just come to it)
                     let whole = first[i] || matches!(d, Decision::Slate { copy: true });
-                    if slate(&mut eng, s.provider.as_mut(), &mut afd[i], whole)? || whole {
-                        FrameSource::Host
+                    if enc.slate(&mut cx, s.provider.as_mut(), t, whole)? || whole {
+                        Frame::Written
                     } else {
-                        FrameSource::Again
+                        Frame::Again
                     }
                 }
             };
@@ -1497,7 +1452,7 @@ pub fn run<D: SurfaceDevice>(
             let pts90 = (t / 300) as i64;
             cc.clear();
             if let Some(capt) = s.captioner.as_mut()
-                && let Ok(sh) = eng.enc().ordinary(sid)
+                && let Some(sh) = enc.shown(&cx)
             {
                 let (n, d) = format.fps();
                 let frc = tb_m2v_syntax::profile::frame_rate_code(n, d).unwrap_or(4);
@@ -1511,9 +1466,9 @@ pub fn run<D: SurfaceDevice>(
             } else if let Some((carrier, _)) = carried[i].as_mut() {
                 carrier.take(shown_idx, &mut cc);
             }
-            if let Err(e) = eng.enc_mut().submit(sid, src, pts90, &cc) {
+            if let Err(e) = enc.submit(&mut cx, src, pts90, &cc, None) {
                 // (captions the encoder refuses must not cost the picture)
-                if cc.is_empty() || eng.enc_mut().submit(sid, src, pts90, &[]).is_err() {
+                if cc.is_empty() || enc.submit(&mut cx, src, pts90, &[], None).is_err() {
                     tracing::warn!(program = s.plan.service, "submit: {e}");
                 }
             }
@@ -1574,8 +1529,14 @@ pub fn run<D: SurfaceDevice>(
                 );
             }
             tick_max_us = tick_max_us.max(us);
+            let mut cx = Cx {
+                eng: &mut eng,
+                dc: dc.as_mut(),
+            };
             for (i, s) in sessions.iter_mut().enumerate() {
-                while let Some(au) = eng.enc_mut().take_output(ids[i]) {
+                let enc = &mut encs[i];
+                enc.after_tick(&mut cx);
+                while let Some(au) = enc.take(&mut cx) {
                     if let Some(ctl) = sm
                         .as_mut()
                         .and_then(|m| m.ctl.get_mut(s.carrier))
@@ -1589,62 +1550,38 @@ pub fn run<D: SurfaceDevice>(
                         ctl.access_unit(
                             s.plan.index,
                             au.bits,
-                            au.avg_q,
+                            au.q,
                             u64::from(au.units) * unit,
                             (au.dts.max(0) as u64) * 300,
-                            au.rate_ticket,
+                            au.ticket,
                         );
                         ctl.set_slate(s.plan.index, s.provider.on_slate());
                     }
-                    let v = VideoAu {
-                        data: au.data,
-                        pts: Stc(s.stc0 + (au.pts.max(0) as u64) * 300),
-                        dts: Stc(s.stc0 + (au.dts.max(0) as u64) * 300),
-                        keyframe: au.keyframe,
-                        reconfig: reconfig[i].take(),
-                    };
-                    match s.tx.try_send(CarrierMsg::Video(s.plan.index, v)) {
-                        Ok(()) => s.delivered.inc(),
-                        Err(_) => s.dropped.inc(),
-                    }
+                    deliver(s, au, reconfig[i].take());
                 }
             }
-            // The old sessions of programs that switched: their last access units, the last
-            // with sequence_end_code, then they go.
+            // The old encoders of programs that switched: their last access units, the last
+            // ending its stream, then they go.
             let mut still = Vec::new();
-            for sid in std::mem::take(&mut closing) {
-                let owner = sessions.iter().position(|s| s.old_ids.contains(&sid));
-                while let Some(au) = eng.enc_mut().take_output(sid) {
-                    let Some(s) = owner.and_then(|o| sessions.get(o)) else {
-                        continue;
-                    };
-                    let mut data = au.data;
-                    if au.last {
-                        data.extend_from_slice(&SEQUENCE_END);
-                    }
-                    let v = VideoAu {
-                        data,
-                        pts: Stc(s.stc0 + (au.pts.max(0) as u64) * 300),
-                        dts: Stc(s.stc0 + (au.dts.max(0) as u64) * 300),
-                        keyframe: au.keyframe,
-                        reconfig: None,
-                    };
-                    match s.tx.try_send(CarrierMsg::Video(s.plan.index, v)) {
-                        Ok(()) => s.delivered.inc(),
-                        Err(_) => s.dropped.inc(),
+            for (o, mut enc) in std::mem::take(&mut closing) {
+                enc.after_tick(&mut cx);
+                while let Some(au) = enc.take(&mut cx) {
+                    if let Some(s) = sessions.get(o) {
+                        deliver(s, au, None);
                     }
                 }
-                if eng.enc().is_closed(sid).unwrap_or(true) {
-                    let _ = eng.enc_mut().release(sid);
-                    if let Some(s) = owner.and_then(|o| sessions.get_mut(o)) {
-                        s.old_ids.retain(|&x| x != sid);
-                    }
+                if enc.closed(&cx) {
+                    enc.release(&mut cx);
                 } else {
-                    still.push(sid);
+                    still.push((o, enc));
                 }
             }
             closing = still;
         }
+        let mut cx = Cx {
+            eng: &mut eng,
+            dc: dc.as_mut(),
+        };
         // The statmux: lowerings complete as the mux reaches them; allocation once per 0.5 s.
         if let Some(m) = sm.as_mut() {
             let tick_now = wake >= m.next_tick;
@@ -1658,7 +1595,7 @@ pub fn run<D: SurfaceDevice>(
                     None => continue,
                 };
                 if !cmds.is_empty() {
-                    run_commands(cmds, c, m, &sessions, &ids, eng.enc_mut());
+                    run_commands(cmds, c, m, &sessions, &mut encs, &mut cx);
                 }
                 // After the commands: a grant is made only once the mux has been lowered.
                 if let (Some(ctl), Some(f)) = (m.ctl[c].as_mut(), m.flex.get_mut(c)) {
@@ -1671,8 +1608,8 @@ pub fn run<D: SurfaceDevice>(
             next_stats = wake + HZ;
             timing.stats.max_us.set(std::mem::take(&mut tick_max_us));
             for (i, s) in sessions.iter().enumerate() {
-                if let Ok(sn) = eng.enc().snapshot(ids[i]) {
-                    s.encoder.update(&sn.stats, sn.rate, &mut enc_last[i]);
+                if let Some(c) = encs[i].counters(&cx) {
+                    s.encoder.update(&c, &mut enc_last[i]);
                 }
             }
         }
@@ -1681,11 +1618,11 @@ pub fn run<D: SurfaceDevice>(
             && wake >= next_sample
         {
             next_sample = wake + HZ;
-            for (i, sid) in ids.iter().enumerate() {
+            for (i, e) in encs.iter().enumerate() {
                 if resume[i].is_none()
-                    && let Ok(sn) = eng.enc().snapshot(*sid)
+                    && let Some(c) = e.counters(&cx)
                 {
-                    g.sample(wake, i, sn.stats.shed, sn.stats.pictures + sn.stats.repeats);
+                    g.sample(wake, i, c.shed, c.pictures + c.repeats);
                 }
             }
             let cands: Vec<Candidate> = sessions
@@ -1709,7 +1646,7 @@ pub fn run<D: SurfaceDevice>(
                     Step::Down(i) => (i, sessions[i].plan.rung.get() + 1),
                     Step::Up(i) => (i, sessions[i].plan.rung.get().saturating_sub(1)),
                 };
-                // the new session first: if it cannot be opened, nothing changes
+                // the new encoder first: if it cannot be opened, nothing changes
                 let new_plan = sessions[i].ladder[to].clone();
                 let cfg = session_config(&new_plan, phases[i], capacity_of(new_plan.format));
                 let down = matches!(step, Step::Down(_));
@@ -1723,19 +1660,18 @@ pub fn run<D: SurfaceDevice>(
                 } else {
                     tracing::Level::INFO
                 });
-                match eng.enc_mut().open(&cfg) {
+                match open_encoder(cx.eng, &new_plan, &cfg) {
                     Err(e) => {
                         step_ev.error(format!("the new session was refused: {e}"));
                     }
-                    Ok(new_sid) => {
+                    Ok(new_enc) => {
                         let s = &mut sessions[i];
                         enc_last[i] = [0; 6];
-                        let old = std::mem::replace(&mut ids[i], new_sid);
-                        if let Err(e) = eng.enc_mut().close(old) {
+                        let mut old = std::mem::replace(&mut encs[i], new_enc);
+                        if let Err(e) = old.close(&mut cx) {
                             tracing::warn!("closing the old session: {e}");
                         }
-                        s.old_ids.push(old);
-                        closing.push(old);
+                        closing.push((i, old));
                         // the rate the new stream starts at, and its mux parameters
                         let es = match sm
                             .as_mut()
@@ -1755,7 +1691,7 @@ pub fn run<D: SurfaceDevice>(
                             None => new_plan.max_bps,
                         };
                         if es != new_plan.max_bps
-                            && let Err(e) = eng.enc_mut().set_rate(new_sid, es, false)
+                            && let Err(e) = encs[i].set_rate(&mut cx, es)
                         {
                             tracing::warn!("step: set_rate: {e}");
                         }
@@ -1776,7 +1712,6 @@ pub fn run<D: SurfaceDevice>(
                         let after = (d_new + 3 * per).div_ceil(tick);
                         resume[i] = Some((k + after + 1).div_ceil(ev) * ev);
                         every[i] = ev;
-                        afd[i] = None;
                         chans[i] = channel(new_plan.format);
                         carried[i] = None;
                         film[i] = new_plan

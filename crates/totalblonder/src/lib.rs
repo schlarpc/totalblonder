@@ -20,6 +20,7 @@
 //! | [`decode`] | Where each live input's video is decoded: admission to the card's decoder |
 //! | [`surface`] | Decoded pictures that stay on the card: shared device memory, the hand-over to the hub |
 //! | [`devconv`] | The hub's conversion of pictures on the card into the encoder's planes |
+//! | [`encode`] | A program's video encoder as the hub drives it: one trait, a kind per codec and place |
 //! | [`runtime`] | Threads, queues and clocks from a plant, real-time or offline |
 //! | [`telemetry`] | Metrics over OpenTelemetry, interval summaries, process statistics |
 #![forbid(unsafe_code)]
@@ -34,6 +35,7 @@ pub mod crew;
 pub mod decode;
 pub mod devconv;
 pub mod device;
+pub mod encode;
 pub mod hls_input;
 pub mod ingest;
 pub mod live;

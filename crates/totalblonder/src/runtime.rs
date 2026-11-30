@@ -584,7 +584,6 @@ fn hub_sessions(
                 ladder: p.ladder.iter().map(|&f| p.at(f)).collect(),
                 rung_gauge: crate::metrics::Gauge::default(),
                 switches: Counter::default(),
-                old_ids: Vec::new(),
                 encoder: video::EncoderStats::default(),
                 ctx,
             });
@@ -819,7 +818,10 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
         Mode::Offline { duration, dir } => {
             // The run's start in Unix time: now, or `TB_OFFLINE_UNIX0` (seconds) for a run
             // that gives the same files byte for byte (the STC offsets and the STT follow it).
-            let unix0 = match std::env::var("TB_OFFLINE_UNIX0").ok().map(|s| s.parse::<i64>()) {
+            let unix0 = match std::env::var("TB_OFFLINE_UNIX0")
+                .ok()
+                .map(|s| s.parse::<i64>())
+            {
                 Some(Ok(s)) => i128::from(s) * 1_000_000_000,
                 Some(Err(_)) => bail!("TB_OFFLINE_UNIX0: seconds since 1970"),
                 None => std::time::SystemTime::now()
