@@ -16,7 +16,8 @@ use crate::time::Ts90k;
 pub enum StreamId {
     /// `1110 xxxx`: an ISO/IEC 13818-2 / 11172-2 / H.264 video stream, number 0..=15.
     Video(VideoStreamNumber),
-    /// `1011 1101`: private_stream_1, which carries AC-3 (A/53-3 §5.5.2; SCTE 54 §7.7.1).
+    /// `1011 1101`: private_stream_1, which carries AC-3 and E-AC-3 (A/53-3 §5.5.2; A/52
+    /// Annex G §G3.2; SCTE 54 §7.7.1).
     PrivateStream1,
 }
 
@@ -145,6 +146,17 @@ impl<D: AsRef<[u8]>> Cursor<D> {
     /// Nothing written yet.
     pub fn at_start(&self) -> bool {
         self.pos == 0
+    }
+
+    /// Bytes of the PES packet (header and data) written so far. The next packet's payload
+    /// starts at this offset.
+    pub fn position(&self) -> usize {
+        self.pos
+    }
+
+    /// Bytes of the PES header: data byte `k` is at PES offset `header_len() + k`.
+    pub fn header_len(&self) -> usize {
+        usize::from(self.header.len)
     }
 
     /// Everything written.
@@ -375,5 +387,23 @@ mod tests {
         let bytes = reassemble(&pk);
         let parsed = parse(&bytes).unwrap();
         assert_eq!(&bytes[parsed.header_len..], &data[..]);
+    }
+
+    /// The position moves by exactly the payload of each packet, so a caller can tell which
+    /// packet carries a given byte of the access unit.
+    #[test]
+    fn position_tracks_the_payload_of_each_packet() {
+        let data = vec![7u8; 600];
+        let h = header(StreamId::PrivateStream1, Ts90k::wrap(3), None, 600).unwrap();
+        let mut c = Cursor::new(h, data);
+        assert_eq!(c.header_len(), 14);
+        let mut cc = Cc::default();
+        let mut at = 0;
+        while let Some(p) = c.next_packet(pid(), &mut cc, &Adaptation::default()) {
+            let took = p.view().unwrap().payload().len();
+            at += took;
+            assert_eq!(c.position(), at);
+        }
+        assert_eq!(at, 614);
     }
 }
