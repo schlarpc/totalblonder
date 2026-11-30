@@ -62,6 +62,7 @@ frame clock and fallback selector are used by the server (`source.rs`).
 |---|---|---|
 | `tb-ac3` | AC-3 encoder (A/52) in Rust: block switching, rematrixing, exact bit allocation; 1/0 to 3/2+LFE, 32–448 kbit/s; silent frame | 7,392 frames decoded by ffmpeg (strictest) and liba52 without error |
 | `tb-audio` | Resampler with trimmed ratio, A/52 channel order and downmix (to 5.1, stereo or mono), BS.1770-4 meter, −24 LKFS normalizer, −2 dBTP limiter, the sample clock of exact 1536-sample frames | inputs at −10/−24/−35 LKFS out at −24.0 |
+| E-AC-3 output (`codec = "eac3"`, `config.rs`, `audio.rs`) | A track may be E-AC-3 instead of AC-3: 32–640 kbit/s, mono, stereo, 5.1 or `auto` (rate follows the source, coding stays 3/2 + LFE, SPEC §8.3), the E-AC-3 descriptor from the encoder's configuration, the 12,896-byte main buffer, the same budget, statmux give-back and metrics (`codec` label); a pre-encoded silent frame per mode for both codecs when the encoder fails | bagel, 2026-11-30, offline on the reference device, statmux on, 9.4 s: one carrier, two programs, six tracks (AC-3 stereo 192 and auto 384; E-AC-3 stereo 160, 5.1 384, mono 96, auto 448). `tb-ts-verify` S1–S4 all 0; ffmpeg 9.0.2 with `crccheck+bitstream+buffer+explode -xerror` decodes all six with no error, 275 frames each, the right codec and channels (E-AC-3 auto 6 channels at 768 bytes, its stereo rate, on the slate); PTS step 2880 throughout. AC-3 output unchanged: same audio bytes and PAT/PMT before and after. Unit test: an auto track fed 5.1 then stereo switches 1792 → 768 bytes, ffmpeg decodes every frame. Not yet on the plant or a TV |
 | Second audio (`audio_routes`, `live.rs`) | Each track takes the input's audio stream in its language (or `input_track`), falling back to the main audio; one decode per stream, fanned out to the tracks it feeds | nixark, 2026-11-28: a TS input with `spa` 880 Hz listed before `eng` 440 Hz gave eng 440, spa 880, and a `fra` mono track the English audio; self-check silent |
 
 ### 1.5 Inputs and decoding
@@ -106,13 +107,13 @@ on their `PROGRAM-DATE-TIME` and give the guide from `DATERANGE`), and looping f
 | Defect D mitigation | Being measured on the plant first (`EQAM-420B.md`) |
 | Emergency alerts | Not designed beyond the digest |
 | H.264 output | Not designed |
-| E-AC-3 audio | Not planned: clear-QAM TVs need only decode AC-3 |
 
 ## 3. Open questions
 
 | Item | Answered by |
 |---|---|
 | Defect D: what happens when its table overruns, and when | Measurement on the plant |
+| E-AC-3 on the EQAM-420B: what its FPGA does with E-AC-3 frames (it parses AC-3 sync in audio PES), and what Stream Info prints for stream_type 0x87 (the server expects "Unknown", inferred from `streaminfo.cgi`'s labels) | One E-AC-3 track on the plant, the self-check and the supervisor's Stream Info comparison, then a TV |
 | Why the second input FPGA reports no bitrate (`notes/device.md` §11.3) | The RF probe: does slot 9's program reach its RF channel? |
 | What the modulator tolerates (datagram sizes, jitter) | Measurement |
 | Captions, film mode, channel changes, 5.1 ↔ 2.0 switches and rate changes on real TVs | First TV test |
