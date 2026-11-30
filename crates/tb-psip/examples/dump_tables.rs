@@ -49,6 +49,7 @@ fn program(n: u16) -> Program {
                     wide: true,
                 },
             ],
+            leak_valid: false,
         },
         audio: vec![Audio {
             pid: EsPid::new(base + 4).unwrap(),

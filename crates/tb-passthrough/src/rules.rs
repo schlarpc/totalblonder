@@ -191,6 +191,21 @@ rules! {
     /// Audio: depth drifted.
     AudioSlip, "PT-A-SLIP", "design decision 3",
         "The audio hold stays within the configured drift of the depth its run started with.";
+    /// Audio: the PMT's descriptor does not describe the frame.
+    AudioDescriptor, "PT-A-DESCRIPTOR", "H.222.0 §2.4.4.8; A/52 §A4.3, Table G.1; A/53-3 §5.8.1",
+        "The track's audio descriptor in the PMT, which never changes at a switch, describes the frame: its rate, bsmod and channels.";
+    /// The server: the program's source is not its live input.
+    SourceNotLive, "PT-SOURCE", "SPEC §9.5 (the fallback chain decides what is on air)",
+        "The program's fallback chain has its live input on air: a standby input or the slate goes through the encoder.";
+    /// The server: a switch could not be carried out in time.
+    SwitchRefused, "PT-SWITCH-REFUSED", "SPEC §12.1 (a switch is a stream change with a gap)",
+        "The video hub can end the encoder's stream where the switch plan says (it had not yet been given a later picture).";
+    /// The server: the program's timeline moved.
+    Reanchor, "PT-REANCHOR", "design decision 3; SPEC §5.4 (one map for a program's sound and pictures)",
+        "Every passed stream of a program is anchored on the program's map: when the map moves (the producer's clock, a slip of the other stream) the stream anchors again.";
+    /// The server: what is on its way to the multiplexer is behind.
+    Backlog, "PT-BACKLOG", "this crate: bounded memory; SPEC §4 (queues never block a producer)",
+        "Released access units reach the video hub or the audio thread without waiting in a backlog beyond its bound.";
 }
 
 impl fmt::Display for Rule {

@@ -45,6 +45,11 @@ pub enum Descriptor {
     },
     /// `component_name_descriptor` (A/65 §6.9.7 Table 6.32, p.74), tag 0xA3.
     ComponentName(Mss),
+    /// `STD_descriptor` (H.222.0 §2.6.32), tag 0x11: reserved '1111111' and leak_valid_flag.
+    Std {
+        /// leak_valid_flag: the T-STD uses the leak method for this stream.
+        leak_valid: bool,
+    },
     /// `AVC_video_descriptor` (H.222.0 Table 2-89, p.96), tag 0x28, with AVC_still_present 0
     /// and AVC_24_hour_picture_flag 0: the stream has no still pictures and no 24-hour
     /// pictures (H.222.0 §2.6.65, p.97; SCTE 128-2 §6.3.2.1), and
@@ -184,6 +189,7 @@ impl Descriptor {
             Descriptor::Registration(_) => 0x05,
             Descriptor::VideoAlignment => 0x06,
             Descriptor::Iso639 { .. } => 0x0A,
+            Descriptor::Std { .. } => 0x11,
             Descriptor::AvcVideo { .. } => 0x28,
             Descriptor::Ac3(_) => 0x81,
             Descriptor::Eac3(_) => 0xCC,
@@ -205,6 +211,7 @@ impl Descriptor {
                 b.extend_from_slice(&lang.bytes());
                 b.push(*audio_type);
             }
+            Descriptor::Std { leak_valid } => b.push(0xFE | u8::from(*leak_valid)),
             Descriptor::AvcVideo {
                 profile_idc,
                 constraint_flags,
@@ -368,6 +375,19 @@ mod tests {
         let mut v = Vec::new();
         d.write(&mut v).unwrap();
         v
+    }
+
+    /// H.222.0 §2.6.32: tag 17, one byte of '1111111' and leak_valid_flag.
+    #[test]
+    fn std_descriptor() {
+        assert_eq!(
+            bytes(Descriptor::Std { leak_valid: true }),
+            vec![0x11, 1, 0xFF]
+        );
+        assert_eq!(
+            bytes(Descriptor::Std { leak_valid: false }),
+            vec![0x11, 1, 0xFE]
+        );
     }
 
     #[test]

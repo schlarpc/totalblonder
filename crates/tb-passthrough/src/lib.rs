@@ -43,12 +43,13 @@
 //! # Scope of the checks
 //!
 //! - MPEG-2: `tb_m2v_verify::StreamVerifier`, down to the macroblocks, group by group with
-//!   the sequence's state carried (rules S1 to S3 block; S4 is advice). Field pictures and a
-//!   coded vbv_delay are refused ([`Rule::M2vFieldPictures`], [`Rule::M2vVbvDelay`]).
+//!   the sequence's state carried (rules S1 to S3 block; S4 is advice). Field pictures are
+//!   refused ([`Rule::M2vFieldPictures`]), and so is a coded vbv_delay unless the target
+//!   accepts it ([`VbvDelay`], [`Rule::M2vVbvDelay`]).
 //! - H.264: `tb_h264::verify::Verifier` on the repackaged access units (what would go on
 //!   air): headers, structure, timing and the HRD; no entropy decoding.
-//! - AC-3 and E-AC-3: `tb_ac3::inspect` (framing, header facts, CRCs) and
-//!   `tb_ac3::broadcast::check`.
+//! - AC-3 and E-AC-3: `tb_ac3::inspect` (framing, header facts, CRCs),
+//!   `tb_ac3::broadcast::check`, and what the track's PMT descriptor says ([`Described`]).
 //! - Loudness (A/85: dialnorm must match the measured loudness) cannot be checked without
 //!   decoding. It is a policy ([`DialnormPolicy`]): the dialnorm values the operator trusts
 //!   for the input.
@@ -83,8 +84,8 @@ pub mod video;
 
 pub use audio::{AudioGate, AudioOutput, FRAME_TICKS, ReleasedFrame};
 pub use config::{
-    AudioCodec, AudioTarget, ConfigError, DecoderFeed, DialnormPolicy, GateConfig, Layout, Scan,
-    VideoCodec, VideoTarget,
+    AudioCodec, AudioTarget, ConfigError, DecoderFeed, Described, DescribedChannels, DescribedRate,
+    DialnormPolicy, GateConfig, Layout, Scan, VbvDelay, VideoCodec, VideoTarget,
 };
 pub use delivery::{ClaimInterval, MuxParams, RateClaim};
 pub use mode::{Cause, Mode, ModeEvent, Stats, Status};

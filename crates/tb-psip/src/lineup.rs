@@ -184,6 +184,12 @@ pub struct Video {
     pub codec: VideoCodec,
     /// Caption services in the picture user data (empty: no caption descriptor).
     pub captions: Vec<CaptionService>,
+    /// Send an STD_descriptor with leak_valid_flag 1 (H.222.0 §2.6.32): the receiver's
+    /// T-STD moves this stream's data from MBn to EBn by the leak method even when its
+    /// pictures carry a coded vbv_delay (MPEG-2 passed through from an input that codes one;
+    /// `tb_passthrough::VbvDelay`). Without it, H.222.0 §2.4.2.3 has such a stream use the
+    /// vbv_delay method, a schedule the multiplexer's delivery does not follow.
+    pub leak_valid: bool,
 }
 
 /// The codec of an audio elementary stream, with its descriptor.

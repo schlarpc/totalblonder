@@ -27,7 +27,9 @@ use tb_ac3::inspect::{self, InspectError};
 use tb_media::{CodecId, Packet, Rational, StreamIndex, StreamInfo};
 use tb_timeline::Ticks27;
 
-use crate::config::{AudioCodec, AudioTarget, ConfigError, DecoderFeed, GateConfig};
+use crate::config::{
+    AudioCodec, AudioTarget, ConfigError, DecoderFeed, DescribedChannels, DescribedRate, GateConfig,
+};
 use crate::mode::{Cause, Mode, ModeControl, ModeEvent, Status};
 use crate::rules::{At, Reason, Rule};
 use crate::switch::AudioSwitch;
@@ -87,6 +89,8 @@ struct Run {
     slack0: i64,
     deep: u32,
     passing: bool,
+    /// The map it was anchored on (`None`: on its arrival).
+    map: Option<InputMap>,
 }
 
 /// The audio gate of one track.
@@ -100,6 +104,8 @@ pub struct AudioGate {
     run: Option<Run>,
     map: Option<InputMap>,
     next_frame: u64,
+    /// The server holds passthrough off for this reason ([`AudioGate::set_block`]).
+    block: Option<Reason>,
 }
 
 fn ms(t: i64) -> String {
@@ -128,6 +134,7 @@ impl AudioGate {
             run: None,
             map: None,
             next_frame: 0,
+            block: None,
         })
     }
 
@@ -149,6 +156,67 @@ impl AudioGate {
     /// Anchors the next run on this map (normally the video gate's, `VideoGate::map`).
     pub fn set_map(&mut self, map: Option<InputMap>) {
         self.map = map;
+    }
+
+    /// The map the current run is anchored on, if it was anchored on one.
+    pub fn anchored_on(&self) -> Option<InputMap> {
+        self.run.as_ref().and_then(|r| r.map)
+    }
+
+    /// Holds passthrough off for a reason of the server's (`None`: no longer). A passing
+    /// track goes back to the encoder at the next frame ([`AudioSwitch::ToEncoder`]); the
+    /// run goes on and the hysteresis keeps counting. A block that stays is said once.
+    pub fn set_block(&mut self, now: Ticks27, reason: Option<Reason>) {
+        let Some(r) = reason else {
+            if let Some(b) = self.block.take() {
+                self.ctl.unnote(&b.rule);
+            }
+            return;
+        };
+        let news = self.block.as_ref().is_none_or(|b| b.rule != r.rule);
+        if let Some(old) = self.block.take().filter(|b| b.rule != r.rule) {
+            self.ctl.unnote(&old.rule);
+        }
+        self.block = Some(r.clone());
+        let passing = self.run.as_ref().is_some_and(|x| x.passing);
+        if passing && let Some(run) = self.run.as_mut() {
+            run.passing = false;
+            let at = run.anchor + run.frames * FRAME_TICKS;
+            self.out
+                .push_back(AudioOutput::Switch(AudioSwitch::ToEncoder {
+                    at: Ticks27(at),
+                }));
+        }
+        if (passing || news)
+            && let Some(ev) = self.ctl.block(now, r)
+        {
+            self.out.push_back(AudioOutput::Event(ev));
+        }
+    }
+
+    /// Whether passthrough is held off ([`AudioGate::set_block`]).
+    pub fn blocked(&self) -> bool {
+        self.block.is_some()
+    }
+
+    /// The program's timeline moved: the run ends as at a slip (a passing track goes back to
+    /// the encoder at the next frame and passes again after the short resume time), and the
+    /// next one anchors on the map set by [`AudioGate::set_map`].
+    pub fn reanchor(&mut self, now: Ticks27, reason: Reason) {
+        let Some(run) = self.run.take() else {
+            return;
+        };
+        if run.passing {
+            let at = run.anchor + run.frames * FRAME_TICKS;
+            self.out
+                .push_back(AudioOutput::Switch(AudioSwitch::ToEncoder {
+                    at: Ticks27(at),
+                }));
+            let ev = self.ctl.leave(now, reason, Cause::Slip);
+            self.out.push_back(AudioOutput::Event(ev));
+        } else {
+            self.ctl.restart_count();
+        }
     }
 
     /// A new input session or new streams: `info` is the audio stream the track takes.
@@ -367,6 +435,9 @@ impl AudioGate {
                             format!("{:?}", self.target.layout),
                         ));
                     }
+                    if let Some(r) = self.descriptor_reason(&info) {
+                        reasons.push(r);
+                    }
                     if !self.target.dialnorm.allows(info.dialnorm) {
                         reasons.push(Reason::gate(
                             Rule::AudioDialnorm,
@@ -415,6 +486,7 @@ impl AudioGate {
                 slack0,
                 deep: 0,
                 passing: false,
+                map: self.map.filter(|_| in_pts.is_some()),
             });
             self.ctl.restart_count();
         }
@@ -460,6 +532,10 @@ impl AudioGate {
                 pts: Ticks27(pts),
             }));
             self.ctl.released(1);
+        } else if enough && let Some(b) = self.block.clone() {
+            if let Some(ev) = self.ctl.note(now, b) {
+                self.out.push_back(AudioOutput::Event(ev));
+            }
         } else if enough && pts - now.0 >= self.cfg.encoder_lead.0 {
             let ev = self.ctl.enter(now);
             self.out.push_back(AudioOutput::Event(ev));
@@ -543,6 +619,54 @@ impl AudioGate {
             },
             arrival,
         }]));
+    }
+
+    /// Why the track's PMT descriptor does not describe this frame, if it does not.
+    fn descriptor_reason(&self, info: &inspect::FrameInfo) -> Option<Reason> {
+        let d = self.target.described;
+        let mut bad = Vec::new();
+        match d.rate {
+            DescribedRate::Exactly(r) if info.bit_rate != r => {
+                bad.push(format!("{} bit/s where it says exactly {r}", info.bit_rate));
+            }
+            DescribedRate::AtMost(r) if info.bit_rate > r => {
+                bad.push(format!("{} bit/s where it says at most {r}", info.bit_rate));
+            }
+            _ => {}
+        }
+        let bsmod = info.bsmod.unwrap_or(0);
+        if bsmod != d.bsmod {
+            bad.push(format!("bsmod {bsmod} where it says {}", d.bsmod));
+        }
+        match d.channels {
+            DescribedChannels::Acmod(a) if info.acmod != a => {
+                bad.push(format!("acmod {} where it says {a}", info.acmod));
+            }
+            DescribedChannels::AtMost(n) if info.channels() > usize::from(n) => {
+                bad.push(format!(
+                    "{} channels where it says at most {n}",
+                    info.channels()
+                ));
+            }
+            DescribedChannels::Eac3(n) => {
+                match broadcast::eac3_descriptor_fields(bsmod, info.acmod, info.dsurmod) {
+                    Ok(f) if f.number_of_channels == n => {}
+                    Ok(f) => bad.push(format!(
+                        "number_of_channels {} (acmod {}) where it says {n}",
+                        f.number_of_channels, info.acmod
+                    )),
+                    Err(e) => bad.push(e.to_string()),
+                }
+            }
+            _ => {}
+        }
+        (!bad.is_empty()).then(|| {
+            Reason::gate(
+                Rule::AudioDescriptor,
+                bad.join(", "),
+                "a frame the track's descriptor describes",
+            )
+        })
     }
 
     fn grid_down(&self, t: i64) -> i64 {

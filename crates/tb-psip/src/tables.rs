@@ -86,6 +86,9 @@ pub fn pmt(p: &Program, version: Version) -> Result<Section, Error> {
     if !p.video.captions.is_empty() {
         vd.push(Descriptor::CaptionService(p.video.captions.clone()));
     }
+    if p.video.leak_valid {
+        vd.push(Descriptor::Std { leak_valid: true });
+    }
     if let crate::lineup::VideoCodec::H264 {
         profile_idc,
         constraint_flags,
@@ -566,6 +569,7 @@ pub(crate) mod tests {
                     easy_reader: false,
                     wide: true,
                 }],
+                leak_valid: false,
             },
             audio: vec![Audio {
                 pid: EsPid::new(base + 4).unwrap(),

@@ -28,6 +28,7 @@ pub fn program(n: u16) -> Program {
             pid: EsPid::new(base + 1).unwrap(),
             codec: tb_psip::lineup::VideoCodec::Mpeg2,
             captions: vec![],
+            leak_valid: false,
         },
         audio: vec![Audio {
             pid: EsPid::new(base + 4).unwrap(),

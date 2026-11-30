@@ -252,8 +252,12 @@ pub struct VideoReconfig {
     /// The encoder's buffer delay D, ticks ([`VideoConfig::buffer_delay`]). A longer delay
     /// than the codec allows is shortened to its limit.
     pub buffer_delay: u64,
-    /// Delivery rate at transport level, bit/s ([`VideoConfig::rate_bps`]).
-    pub rate_bps: u64,
+    /// Delivery rate at transport level, bit/s ([`VideoConfig::rate_bps`]); `None` keeps the
+    /// rate [`Mux::set_video_rate`] set last. A stream whose rate the statmux grants as it goes
+    /// (a passed-through input, whose rate rises before its access units need it) takes
+    /// `None`, so that a grant made while the access unit waited in the queue is not undone
+    /// when it reaches the head.
+    pub rate_bps: Option<u64>,
     /// The codec from here on ([`VideoConfig::codec`]). A change also sets
     /// [`VideoConfig::es_priority_on_key`] as [`VideoConfig::new`] does.
     pub codec: VideoCodec,
@@ -269,7 +273,7 @@ impl VideoReconfig {
         VideoReconfig {
             rx_bps: tstd.rx_bps,
             buffer_delay,
-            rate_bps,
+            rate_bps: Some(rate_bps),
             codec: tstd.codec,
             mb: Some(tstd.mb),
         }
@@ -1137,11 +1141,13 @@ impl Mux {
                         v.cfg.codec = r.codec;
                         v.cfg.rx_bps = r.rx_bps;
                         v.cfg.buffer_delay = r.buffer_delay.min(r.codec.max_buffer_delay());
-                        v.cfg.rate_bps = r.rate_bps;
+                        if let Some(rate) = r.rate_bps {
+                            v.cfg.rate_bps = rate;
+                            v.tokens.set_rate(now, rate);
+                        }
                         v.cfg.mb = r.mb.filter(|m| m.rbx_bps > 0);
                         v.mb = v.cfg.mb.map(|m| Leaky::new(m.bytes, m.rbx_bps, now));
                         v.tb.set_rate(now, r.rx_bps);
-                        v.tokens.set_rate(now, r.rate_bps);
                         p.stats.reconfigs += 1;
                     }
                     // Discard what can no longer be decoded in time, up to a key frame.

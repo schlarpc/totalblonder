@@ -70,6 +70,9 @@ pub enum Cause {
     InputEnded,
     /// The input announced new streams.
     StreamChanged,
+    /// The server holds passthrough off for a reason of its own (the program's source is not
+    /// the live input, a switch could not be carried out in time, ...): the reason says which.
+    Blocked,
 }
 
 impl Cause {
@@ -84,6 +87,7 @@ impl Cause {
             Cause::Slip => "slip",
             Cause::InputEnded => "input_ended",
             Cause::StreamChanged => "stream_changed",
+            Cause::Blocked => "blocked",
         }
     }
 }
@@ -179,6 +183,10 @@ pub(crate) struct ModeControl {
     mode: Mode,
     since: Ticks27,
     reasons: Vec<Reason>,
+    /// Reasons that refuse nothing: the stream is compliant but cannot be switched now
+    /// (waiting for a closed group, for the switch's room, or blocked by the server). They
+    /// stay until the condition goes, so a stream that waits says so once, not every group.
+    notes: Vec<Reason>,
     good: Ticks27,
     need: Ticks27,
     hysteresis: Ticks27,
@@ -196,6 +204,7 @@ impl ModeControl {
             mode: Mode::Transcoding,
             since: Ticks27(0),
             reasons: Vec::new(),
+            notes: Vec::new(),
             good: Ticks27(0),
             need: hysteresis,
             hysteresis,
@@ -210,11 +219,18 @@ impl ModeControl {
         self.mode
     }
 
+    /// Every current reason: the refusals, then the notes.
+    fn all(&self) -> Vec<Reason> {
+        let mut v = self.reasons.clone();
+        v.extend(self.notes.iter().cloned());
+        v
+    }
+
     pub(crate) fn status(&self) -> Status {
         Status {
             mode: self.mode,
             since: self.since,
-            reasons: self.reasons.clone(),
+            reasons: self.all(),
             compliant_for: self.good,
             needed: self.need,
             stats: self.stats,
@@ -236,7 +252,7 @@ impl ModeControl {
             from,
             to,
             cause,
-            reasons: self.reasons.clone(),
+            reasons: self.all(),
             compliant_for: self.good,
             needed: self.need,
             stats: self.stats,
@@ -283,6 +299,18 @@ impl ModeControl {
             return None;
         }
         Some(self.event(now, Mode::Ineligible, Cause::Ineligible))
+    }
+
+    /// The server holds passthrough off: a passing stream leaves for `reason` (an event), a
+    /// stream that is not passing notes it (an event when it is news). The hysteresis keeps
+    /// counting: the stream itself is compliant.
+    pub(crate) fn block(&mut self, now: Ticks27, reason: Reason) -> Option<ModeEvent> {
+        if self.mode == Mode::Passing {
+            self.notes.retain(|r| r.rule != reason.rule);
+            self.notes.push(reason);
+            return Some(self.event(now, Mode::Transcoding, Cause::Blocked));
+        }
+        self.note(now, reason)
     }
 
     /// The input is eligible again: back to verifying.
@@ -362,6 +390,7 @@ impl ModeControl {
     /// Passthrough starts.
     pub(crate) fn enter(&mut self, now: Ticks27) -> ModeEvent {
         self.reasons.clear();
+        self.notes.clear();
         self.event(now, Mode::Passing, Cause::Compliant)
     }
 
@@ -372,15 +401,23 @@ impl ModeControl {
     }
 
     /// Adds a reason that does not refuse anything (the stream is compliant but cannot be
-    /// switched yet): the hysteresis keeps counting. An event only when the set changes.
+    /// switched yet): the hysteresis keeps counting. An event only when the set of notes
+    /// changes; the note stays until [`ModeControl::unnote`] or passthrough starts.
     pub(crate) fn note(&mut self, now: Ticks27, reason: Reason) -> Option<ModeEvent> {
-        if self.reasons.iter().any(|r| r.rule == reason.rule) {
+        if let Some(n) = self.notes.iter_mut().find(|r| r.rule == reason.rule) {
+            n.count = n.count.saturating_add(1);
             return None;
         }
-        let mut all = self.reasons.clone();
-        all.push(reason);
-        self.set_reasons(all);
+        if self.notes.len() >= self.max_reasons {
+            return None;
+        }
+        self.notes.push(reason);
         Some(self.event(now, self.mode, Cause::Refused))
+    }
+
+    /// The condition of a note went away (silently: the next change says what is current).
+    pub(crate) fn unnote(&mut self, rule: &RuleId) {
+        self.notes.retain(|r| &r.rule != rule);
     }
 
     /// The hysteresis counts from zero (a new anchor, a new run) without a reason.

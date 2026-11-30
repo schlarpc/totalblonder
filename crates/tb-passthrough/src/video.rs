@@ -273,6 +273,8 @@ pub struct VideoGate {
     next_au: u64,
     /// (arrival, pts, dts) of the packet the last access unit began in.
     last_meta: Option<(i64, Option<i64>, Option<i64>)>,
+    /// The server holds passthrough off for this reason ([`VideoGate::set_block`]).
+    block: Option<Reason>,
 }
 
 fn rescale(tb: Rational, t: i64) -> i64 {
@@ -322,6 +324,7 @@ impl VideoGate {
             next_group: 0,
             next_au: 0,
             last_meta: None,
+            block: None,
         })
     }
 
@@ -364,6 +367,58 @@ impl VideoGate {
     /// nearest frame of the grid.
     pub fn set_map(&mut self, map: Option<InputMap>) {
         self.map = map;
+    }
+
+    /// Holds passthrough off for a reason of the server's (`None`: no longer): the program's
+    /// source is not its live input, a switch could not be carried out in time, and so on.
+    /// A passing stream ends after what has been released, as at a refused group (the tail
+    /// with the end of sequence, then [`SwitchPlan::ToEncoder`]), and an event says why. The
+    /// run goes on in the shadow and the hysteresis keeps counting, since the stream itself
+    /// is compliant: once the block is lifted the stream passes again at its next closed
+    /// group. A block that stays is said once.
+    pub fn set_block(&mut self, now: Ticks27, reason: Option<Reason>) {
+        let Some(r) = reason else {
+            if let Some(b) = self.block.take() {
+                self.ctl.unnote(&b.rule);
+            }
+            return;
+        };
+        let news = self.block.as_ref().is_none_or(|b| b.rule != r.rule);
+        if let Some(old) = self.block.take().filter(|b| b.rule != r.rule) {
+            self.ctl.unnote(&old.rule);
+        }
+        self.block = Some(r.clone());
+        let passing = self.run.as_ref().is_some_and(|x| x.passing);
+        if passing {
+            self.leave(now);
+        }
+        if (passing || news)
+            && let Some(ev) = self.ctl.block(now, r)
+        {
+            self.out.push_back(VideoOutput::Event(ev));
+        }
+    }
+
+    /// Whether passthrough is held off ([`VideoGate::set_block`]).
+    pub fn blocked(&self) -> bool {
+        self.block.is_some()
+    }
+
+    /// The program's timeline moved (the map the server gives with [`VideoGate::set_map`]):
+    /// the run ends as at a slip (a passing stream leaves after what has been released, and
+    /// passes again after the short resume time) and the next one anchors on the map.
+    pub fn reanchor(&mut self, now: Ticks27, reason: Reason) {
+        let Some(run) = self.run.as_ref() else {
+            return;
+        };
+        if run.passing {
+            self.leave(now);
+            let ev = self.ctl.leave(now, reason, Cause::Slip);
+            self.out.push_back(VideoOutput::Event(ev));
+        } else {
+            self.ctl.restart_count();
+        }
+        self.run = None;
     }
 
     /// A new input session, or new streams within one (`InputEvent::Streams`): `info` is the
@@ -991,6 +1046,10 @@ impl VideoGate {
                 gate.out.push_back(VideoOutput::Event(ev));
             }
         };
+        if let Some(b) = self.block.clone() {
+            note(self, b);
+            return;
+        }
         if !v.closed {
             note(
                 self,
@@ -1006,6 +1065,7 @@ impl VideoGate {
             );
             return;
         }
+        self.ctl.unnote(&RuleId::gate(Rule::EntryOpen));
         let Some(run) = self.run.as_ref() else {
             return;
         };
@@ -1025,6 +1085,7 @@ impl VideoGate {
             );
             return;
         }
+        self.ctl.unnote(&RuleId::gate(Rule::SwitchLatency));
         // a fresh stream: the delivery model starts empty
         let units = self.units(g, &v.stamps);
         let ts_cap = self.ts_rate(run.es_cap);
@@ -1656,6 +1717,7 @@ impl VideoGate {
             return r;
         };
         let profile_idc = self.target.h264_profile_idc;
+        let vbv_strict = self.target.m2v_vbv_delay == crate::config::VbvDelay::Strict;
         let level_idc = self.target.h264_level_idc;
         match &mut run.clock {
             Clock::M2v {
@@ -1700,7 +1762,7 @@ impl VideoGate {
                         );
                     }
                     if let Some(p) = i.pic {
-                        if p.vbv_delay != 0xFFFF {
+                        if p.vbv_delay != 0xFFFF && vbv_strict {
                             r.push(
                                 Reason::gate(
                                     Rule::M2vVbvDelay,

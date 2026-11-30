@@ -178,6 +178,8 @@ struct Session {
     lock_target: i64,
     /// The estimator's bucket the depth was last looked at for.
     lock_seen: Option<i64>,
+    /// Held to a map the caller gives ([`Mapper::pin`]): no skew, no lock moves.
+    pinned: bool,
 }
 
 impl Session {
@@ -211,9 +213,35 @@ impl Session {
                 frame_in: 0,
                 lock_target: 0,
                 lock_seen: None,
+                pinned: false,
             },
             out,
         )
+    }
+
+    /// Holds the session to the map of rate 1 through `(input, output)`: every frame is
+    /// due at `output + (pts − input)` from now on, and neither the skew estimate nor a
+    /// lock moves it ([`Mapper::pin`]).
+    fn pin(&mut self, (input, output): (i64, i64)) {
+        self.anchor_in = input;
+        self.anchor_out_n = i128::from(output) * PPB;
+        self.skew_ppb = 0;
+        self.pinned = true;
+    }
+
+    /// Lets go of a pin: the map goes on at rate 1 from where the pin had it, as the line
+    /// a locked session keeps (its depth measured again), or following the producer's clock
+    /// from there.
+    fn unpin(&mut self) {
+        if !self.pinned {
+            return;
+        }
+        self.pinned = false;
+        self.start = (self.anchor_in, sat(self.anchor_out_n.div_euclid(PPB)));
+        self.lock_target = 0;
+        self.lock_depth = None;
+        self.lock_votes = 0;
+        self.lock_seen = None;
     }
 
     fn map_n(&self, pts: i64) -> i128 {
@@ -418,7 +446,9 @@ impl Session {
         }
         // SPEC §5.3 Skew estimate. Re-anchor at this frame so the map stays continuous.
         let estimated = self.skew.sample(pts, arrival);
-        if let Some(unit) = cfg.lock.filter(|u| u.0 > 0) {
+        if self.pinned {
+            // the caller's map: nothing moves it
+        } else if let Some(unit) = cfg.lock.filter(|u| u.0 > 0) {
             self.lock(i128::from(unit.0), cfg.jitter.0, pts, out);
         } else if estimated {
             let ppb = self.skew.ppb().saturating_add(self.depth_term_ppb(cfg));
@@ -443,6 +473,8 @@ pub struct Mapper {
     cfg: MapperConfig,
     session: Option<Session>,
     last_arrival: Option<i64>,
+    /// The map the caller holds sessions to ([`Mapper::pin`]).
+    pin: Option<(i64, i64)>,
 }
 
 impl Mapper {
@@ -452,7 +484,40 @@ impl Mapper {
             cfg,
             session: None,
             last_arrival: None,
+            pin: None,
         }
+    }
+
+    /// Holds the input to a map the caller gives (`(input time, its output time)`, rate 1),
+    /// or lets go of it (`None`). The session running moves onto it at once (its frames due
+    /// that much earlier or later: the frame clock drops or repeats pictures across the
+    /// move, as at a lock's move), and a session that starts while it is held starts on it,
+    /// not `J` after its first frame. Neither the skew estimate nor a lock moves a held map;
+    /// the discontinuity rules still end its sessions. Let go, the map goes on at rate 1 from
+    /// where it was held ([`MapperConfig::lock`] keeps that line, re-measuring its depth;
+    /// otherwise the skew estimate takes over from there).
+    ///
+    /// This is for an input whose own access units may be passed through
+    /// (`tb_passthrough`): such a stream is on its own timeline of rate 1, anchored when it
+    /// was verified, and the pictures decoded from the same input must be shown on that same
+    /// timeline so that a switch between the two does not move it.
+    pub fn pin(&mut self, map: Option<(Ticks27, Ticks27)>) {
+        let map = map.map(|(i, o)| (i.0, o.0));
+        if map == self.pin {
+            return;
+        }
+        self.pin = map;
+        if let Some(s) = &mut self.session {
+            match map {
+                Some(m) => s.pin(m),
+                None => s.unpin(),
+            }
+        }
+    }
+
+    /// The map sessions are held to, if any ([`Mapper::pin`]).
+    pub fn pinned(&self) -> Option<(Ticks27, Ticks27)> {
+        self.pin.map(|(i, o)| (Ticks27(i), Ticks27(o)))
     }
 
     /// A decoded frame with input timestamp `pts` (in 27 MHz, made continuous by the caller, for
@@ -488,7 +553,13 @@ impl Mapper {
             // that off at 50 parts per million and moves the sound off its pictures meanwhile; a
             // locked one keeps it (to one and a half times `J`). Better to place the session by
             // the arrivals of its first second, not its first frame.
-            let (s, at) = Session::start(&self.cfg, pts.0, arrival);
+            let (mut s, mut at) = Session::start(&self.cfg, pts.0, arrival);
+            if let Some(m) = self.pin {
+                s.pin(m);
+                s.start = (m.0, m.1);
+                at = s.map(pts.0);
+                s.ref_out = at;
+            }
             self.session = Some(s);
             Mapped::Started {
                 at: Ticks27(at),
@@ -659,6 +730,44 @@ mod tests {
             );
             assert!(step <= LOCK_SLEW_PPM + 1, "{ppm} ppm: step {step}");
         }
+    }
+
+    /// A pinned map is the caller's exactly: a session starts on it, a drifting producer does
+    /// not move it (a lock would), it moves at once when the pin moves, and let go it goes on
+    /// at rate 1 from where it was.
+    #[test]
+    fn a_pinned_map_is_the_callers() {
+        const F: i64 = 900_900;
+        let cfg = MapperConfig {
+            lock: Some(Ticks27(450_450)),
+            grid: Some((Ticks27(0), Ticks27(F))),
+            ..MapperConfig::default()
+        };
+        let mut m = Mapper::new(cfg);
+        let pin = (Ticks27(10 * F), Ticks27(500 * F));
+        m.pin(Some(pin));
+        // the first frame (input 12 F, arriving 40 frames before) starts on the pin, not J
+        // (30 frames) after it
+        let Mapped::Started { at, .. } = m.frame(Ticks27(12 * F), Ticks27(462 * F), true) else {
+            panic!("no session");
+        };
+        assert_eq!(at.0, 502 * F);
+        // a producer 300 ppm fast for 10 minutes: the map stays the pin's
+        for k in 13..(13 + 20_000) {
+            let arrival = (462 * F) + ((k - 12) * F) * 1_000_000 / 1_000_300;
+            match m.frame(Ticks27(k * F), Ticks27(arrival), false) {
+                Mapped::At(t) => assert_eq!(t.0, 500 * F + (k - 10) * F),
+                other => panic!("{other:?}"),
+            }
+        }
+        // the pin moves: the map with it
+        let k = 13 + 20_000;
+        m.pin(Some((Ticks27(10 * F), Ticks27(499 * F))));
+        assert_eq!(m.map(Ticks27(k * F)).unwrap().0, 499 * F + (k - 10) * F);
+        // let go: rate 1 from where it was
+        m.pin(None);
+        let a = m.map(Ticks27(k * F)).unwrap().0;
+        assert_eq!(a, 499 * F + (k - 10) * F);
     }
 
     /// A session of a mapper with a grid starts on it: at the first grid time `J` or more

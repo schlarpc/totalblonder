@@ -19,6 +19,11 @@ fn target() -> AudioTarget {
         dialnorm: DialnormPolicy::Exactly(24),
         origin: Ticks27(0),
         lead: Ticks27::from_ms(40),
+        described: tb_passthrough::Described {
+            rate: tb_passthrough::DescribedRate::AtMost(448_000),
+            bsmod: 0,
+            channels: tb_passthrough::DescribedChannels::AtMost(6),
+        },
     }
 }
 

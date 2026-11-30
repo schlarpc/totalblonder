@@ -60,6 +60,41 @@ pub struct VideoTarget {
     pub rx_bps: u64,
     /// The PCR interval of the program, ms (for the transport rate of a delivery rate).
     pub pcr_ms: u64,
+    /// What an MPEG-2 stream's coded vbv_delay means here ([`VbvDelay`]).
+    pub m2v_vbv_delay: VbvDelay,
+}
+
+/// Whether an MPEG-2 stream whose pictures carry a coded `vbv_delay` (not 0xFFFF) may pass.
+///
+/// A coded vbv_delay says when each picture's first bit entered the decoder's buffer in the
+/// encoder's constant-rate schedule (H.262 Annex C.3.1). The multiplexer does not follow
+/// that schedule: it delivers each access unit from `DTS − D` (D = vbv_buffer_size ÷ the
+/// rate, at most 1 s) at the rate the delivery model needs, at most the stream's bit_rate and
+/// the program's ceiling, and every access unit is complete by its DTS. What that guarantees
+/// and what it does not:
+///
+/// - Guaranteed, whatever vbv_delay says: the elementary stream buffer of the T-STD (H.222.0
+///   §2.4.2.3; EBn = vbv_buffer_size) never overflows, since everything in it was delivered
+///   within the last D at a rate of at most bit_rate ([`crate::delivery`]); it never
+///   underflows, since every access unit is complete by its DTS (the model is run for every
+///   group before it is released); and the stream's own Annex C buffer is checked as coded
+///   (`tb-m2v-verify`: C.3.1 with its vbv_delay values, `VBV-DELAY-RATE`, and A/53's 45000
+///   limit, `BC-VBV-DELAY`).
+/// - Not guaranteed: that the bytes arrive at the times the vbv_delay values give. A
+///   receiver that moves data from its multiplex buffer into its decoder buffer by vbv_delay
+///   (H.222.0 §2.4.2.3's "vbv_delay method") instead of by the leak method may find its
+///   multiplex buffer fuller than the T-STD's leak-method model says, by up to `D − vbv_delay`
+///   of data. The PMT of a program that accepts coded vbv_delay therefore carries an
+///   STD_descriptor with leak_valid_flag 1 (H.222.0 §2.6.32), which tells the receiver to use
+///   the leak method for this stream; the server's own MPEG-2 encoder codes 0xFFFF, for which
+///   the leak method is what H.222.0 prescribes anyway.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum VbvDelay {
+    /// Refused ([`crate::Rule::M2vVbvDelay`]): only vbv_delay 0xFFFF passes (the default).
+    #[default]
+    Strict,
+    /// Accepted, with the guarantees above.
+    Accept,
 }
 
 impl VideoTarget {
@@ -163,6 +198,47 @@ pub struct AudioTarget {
     pub origin: Ticks27,
     /// How long before its PTS the multiplexer may start a frame (SPEC §6.3: 40 ms).
     pub lead: Ticks27,
+    /// What the track's PMT descriptor says of its stream: a frame it does not describe is
+    /// not passed ([`crate::Rule::AudioDescriptor`]).
+    pub described: Described,
+}
+
+/// What a track's AC-3 or E-AC-3 audio descriptor in the PMT says of the stream (A/52
+/// §A4.3 and Table G.1; A/53-3 §5.8.1). The PMT never changes at a switch, so a passed
+/// frame must be one the descriptor already describes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Described {
+    /// The rate: AC-3's bit_rate_code, exact or an upper limit (A/52 Table A4.3); E-AC-3's
+    /// descriptor has none, so the track's rate as an upper limit.
+    pub rate: DescribedRate,
+    /// bsmod (AC-3) or audio_service_type (E-AC-3, which equals the bsmod of independent
+    /// substream 0, A/53-3 §5.8.1.3). A frame that does not send bsmod (E-AC-3 without
+    /// informational metadata) is taken as 0, complete main, the value a decoder assumes.
+    pub bsmod: u8,
+    /// The channels.
+    pub channels: DescribedChannels,
+}
+
+/// The rate a descriptor says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DescribedRate {
+    /// Exactly this, bit/s.
+    Exactly(u32),
+    /// At most this, bit/s.
+    AtMost(u32),
+}
+
+/// The channels a descriptor says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DescribedChannels {
+    /// AC-3 num_channels with its high bit 0: exactly this acmod (A/52 Table A4.5; the LFE
+    /// is not part of it).
+    Acmod(u8),
+    /// AC-3 num_channels with its high bit 1: at most this many channels, the LFE counted.
+    AtMost(u8),
+    /// E-AC-3 number_of_channels (A/52 Table G.3), which must match the frame's acmod and,
+    /// in 2/0, its dsurmod (A/53-3 §5.8.1.3).
+    Eac3(u8),
 }
 
 /// What the decoder is given.

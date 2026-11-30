@@ -949,7 +949,7 @@ impl ProgramPlan {
         tb_mux::VideoReconfig {
             rx_bps: v.rx_bps,
             buffer_delay: v.buffer_delay,
-            rate_bps,
+            rate_bps: Some(rate_bps),
             codec: v.codec,
             mb: v.mb,
         }
@@ -2073,6 +2073,7 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
                     pid: EsPid::new(base + 1)?,
                     codec: VideoCodec::Mpeg2,
                     captions,
+                    leak_valid: false,
                 },
                 audio: ps_audio,
                 rating: None,

@@ -332,7 +332,7 @@ fn a_stream_in_another_format_starts_under_its_own_parameters() {
             au.reconfig = Some(VideoReconfig {
                 rx_bps: 18_000_000,
                 buffer_delay: d_new,
-                rate_bps: tb_mux::ts_rate_for(4_000_000, 30_000, 1001, 30),
+                rate_bps: Some(tb_mux::ts_rate_for(4_000_000, 30_000, 1001, 30)),
                 codec: tb_mux::VideoCodec::Mpeg2,
                 mb: None,
             });
