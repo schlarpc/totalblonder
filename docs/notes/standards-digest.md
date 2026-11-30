@@ -817,7 +817,7 @@ for each string:
 | 0x02 | MPEG-2 video (0x80 also allowed on cable; use 0x02) | SCTE 54 §7.9.2.1, p.19; A/53-3 §5.7.2, p.14 |
 | 0x1B | H.264/AVC video | SCTE 54 §7.9.2.1, p.19; SCTE 128-2 §6.3.1, p.9; A/53-3 Amend. 1 §5.7.4, p.5 |
 | 0x81 | AC-3 audio | SCTE 54 §7.9.2.2, p.19; A/53-3 §5.7.1, p.14 |
-| 0x87 | E-AC-3 (not planned) | SCTE 54 Table 3, p.19 |
+| 0x87 | E-AC-3 audio (a track with `codec = "eac3"`) | SCTE 54 Table 3, p.19 |
 | 0x86 | SCTE 35 cue messages [K]; not needed | — |
 | 0xC4–0xFF | private; requires a registration descriptor | SCTE 54 §7.2.4, p.13 |
 

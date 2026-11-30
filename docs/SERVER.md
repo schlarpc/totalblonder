@@ -57,7 +57,7 @@ program's size through shared host memory, and the hub uploads them, as the slat
 | `tb-mux` | pure | One carrier's constant-rate multiplexer: slot clock with exact PCR, T-STD admission, table carousel, video by `DTS − D` through token buckets, audio by PTS, late-AU policy |
 | `tb-output` | adapter | Datagram framing (UDP, RTP), sinks (UDP unicast/multicast with interface and TTL, file), the pacer |
 | `tb-audio` | pure | Resampling with a trimmed ratio, channel mapping, BS.1770 loudness, the −24 LKFS normalizer and −2 dBTP limiter, the AC-3 sample clock |
-| `tb-ac3` | pure | AC-3 encoder (A/52), with a strict parser and a reference decoder for tests |
+| `tb-ac3` | pure | AC-3 and E-AC-3 encoder (A/52, Annex E), with a strict parser and a reference decoder for tests |
 | `tb-captions` | pure | SubRip/WebVTT cues to CEA-608 and CEA-708 bytes, per-picture `cc_data()` |
 | `tb-ts-verify` | pure + CLI | Independent transport stream checker (TR 101 290, cable table rules, PSIP cross-checks, T-STD) |
 | `tb-eqam` | pure | The modulator's web forms: refusal screen, typed pages, whole-form writes, supervisor |
@@ -88,7 +88,7 @@ described in `docs/ARCHITECTURE.md`.
 | Thread | Count | Blocks on | Owns |
 |---|---|---|---|
 | video hub | 1 | the device (GPU waits) | `Engine` (CUDA or reference adapter), sessions, frame providers |
-| audio | 1 | nothing | per-track `tb-audio` pipelines and `tb-ac3` encoders |
+| audio | 1 | nothing | per-track `tb-audio` pipelines and `tb-ac3` encoders (AC-3 or E-AC-3) |
 | tables | 1 | nothing | lineups, version state |
 | mux | 1 per carrier | nothing (1 ms sleep) | `Mux`, the carrier's queue, its gauges, the self-check (`tb-ts-verify` on every packet, SPEC §11.2) |
 | pacer | 1 per interface | the deadline of the next datagram | sockets |
@@ -161,7 +161,7 @@ reports an instant one.
 | `device.request` | one HTTP exchange with the modulator | method, request kind, status, `outcome` |
 | `device.alarm`, `device.alarm_cleared`, `device.write` | the supervisor's actions | alarm, detail |
 | `tables.cycle` | each table rebuild (10 s) | schedule reloaded, sets delivered, queue full, failed, versions saved |
-| `carrier.interval`, `service.interval`, `input.interval`, `process.interval` | every `summary_interval_s` | every series of that entity: a counter's gain over the interval (name without `_total`), a gauge's value; `service.interval` adds its `format` and `source`, `process.interval` the CPU share of each thread |
+| `carrier.interval`, `service.interval`, `input.interval`, `process.interval` | every `summary_interval_s` | every series of that entity: a counter's gain over the interval (name without `_total`), a gauge's value; `service.interval` adds its `format`, `source` and each audio track's `audio_codec.<track>` (`ac3` or `eac3`), `process.interval` the CPU share of each thread |
 
 The interval events are on by default only when logs are exported. Without a logs URL, wide
 events are written to stderr as one line each; with one, only those at WARN or worse are.

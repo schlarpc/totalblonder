@@ -123,6 +123,9 @@ destination = "udp://239.10.0.1:5000"   # udp://, rtp://, or file:/path.ts
   service = "wall"
   video = { format = "720p59.94", max_kbps = 12000, min_kbps = 3000, weight = 1.0, priority = 0 }
   audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]   # layout: mono, stereo, 5.1 or auto (follows the source; kbps is 5.1's rate, e.g. 384, stereo at most 192, mono 96; with the statmux on, what it does not use goes to video)
+  # codec = "ac3" (default; kbps an AC-3 rate up to 448) or "eac3" (kbps 32..=640; TVs need only decode AC-3, so keep an
+  # AC-3 main track; an eac3 auto track changes its rate with the source but always sends 5.1), e.g.
+  # audio = [ { language = "eng", layout = "stereo", kbps = 192, name = "Stereo" }, { language = "eng", codec = "eac3", layout = "5.1", kbps = 384, name = "5.1" } ]
   captions = false            # caption service descriptors for captions the source carries
   # subtitles = "/srv/subs/wall.srt"   # SubRip/WebVTT sent as CEA-608 CC1 + CEA-708 service 1
   live = "studio"           # an [[input]] id; without one the program shows its slate

@@ -26,8 +26,8 @@ interface and its defects.
 - **Video:** MPEG-2 encoded on an NVIDIA (CUDA) or AMD (HIP) GPU, 480i to 1080i/1080p, with
   Active Format Description and bar data, film mode for 24p sources, and captions from
   SubRip or WebVTT files.
-- **Audio:** AC-3 in mono, stereo, 5.1 or following the source, normalized to −24 LKFS, up
-  to three tracks per channel picked from the input by language (SAP).
+- **Audio:** AC-3 or E-AC-3 in mono, stereo, 5.1 or following the source, normalized to
+  −24 LKFS, up to three tracks per channel picked from the input by language (SAP).
 - **Bit rate:** a statistical multiplexer shares each carrier between its channels by how hard
   each is to encode, audio included, and never overfills the carrier.
 - **Tables:** channel numbers and names, the clock, a guide of up to 16 days from a schedule

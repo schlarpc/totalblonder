@@ -291,15 +291,34 @@ If a worker crashes, it is restarted with back-off and the program falls back me
 
 ## 6. Audio
 
-A program has one to three audio tracks. They are encoded to AC-3 with loudness normalized to
-−24 LKFS and true peaks limited to −2 dBTP.
+A program has one to three audio tracks. Each is encoded to AC-3 (the default) or E-AC-3,
+with loudness normalized to −24 LKFS and true peaks limited to −2 dBTP.
 
 ```toml
 audio = [
   { language = "eng", layout = "auto", kbps = 384 },
   { language = "spa", layout = "stereo", kbps = 192 },
+  { language = "fra", codec = "eac3", layout = "5.1", kbps = 320 },
 ]
 ```
+
+**Codecs.**
+
+| `codec` | What is sent | `kbps` |
+|---|---|---|
+| `ac3` (the default) | AC-3 (Dolby Digital) | An AC-3 rate: 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384 or 448 |
+| `eac3` | E-AC-3 (Dolby Digital Plus) | Any whole number from 32 to 640 |
+
+Use AC-3 unless you know your TVs decode E-AC-3. Cable TVs are only required to decode AC-3.
+A TV that cannot decode E-AC-3 plays no sound on that track. If a program's only main track is
+E-AC-3, those TVs play no sound at all; give such a program an AC-3 track too. Also, it is not
+yet known what the EQAM-420B does with E-AC-3: its hardware reads the audio of every stream.
+Try one channel first. The supervisor's Stream Info check expects the box to list an E-AC-3
+stream as "Unknown"; if it lists something else, the alarm says what, and the expectation is
+to be corrected.
+
+The server refuses a rate the encoder cannot code for the layout. 640 kbit/s is the most an
+E-AC-3 track may use: more costs video rate and adds nothing you would hear.
 
 **Layouts.**
 
@@ -311,7 +330,11 @@ audio = [
 | `auto` | Follows the source: mono stays mono, stereo stays stereo, anything wider becomes 5.1. The slate is stereo. |
 
 With `auto`, `kbps` is the rate for 5.1; stereo uses at most 192 kbit/s and mono at most 96.
-With the statmux on (§8), what an `auto` track does not use goes to video.
+With the statmux on (§8), what an `auto` track does not use goes to video. An E-AC-3 `auto`
+track changes its rate the same way, but always sends 5.1: a stereo or mono source is sent as
+5.1 with the other channels silent. (E-AC-3 cannot say "up to 5.1" in the channel's tables,
+as AC-3 can.) A stereo TV plays it as stereo; a mono source sounds 1.5 dB quieter than it
+would from AC-3.
 
 **Second audio (SAP).** Each track takes the input's audio stream in its own language. If the
 input has no stream in that language, the track carries the main audio, as a station without a
@@ -499,6 +522,10 @@ starts at the box's next boot.
 | `/healthz` | `ok` |
 | `/api/metrics` | Prometheus text: per carrier, program, input, audio track and the modulator |
 | `/api/state` | The same values as JSON |
+
+Each audio track's series carry `carrier`, `program`, `track` and `codec` (`ac3` or `eac3`)
+labels. `audio_encode_failed_total` counts frames the encoder failed on; each was sent as a
+silent frame, so the sound has a gap but the stream does not.
 
 **Built-in stream checker.** With `[output] self_check = true` (the default), an independent
 checker (`tb-ts-verify`) reads every carrier's output as it is sent. Its findings appear in the

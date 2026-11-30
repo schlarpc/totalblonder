@@ -470,14 +470,18 @@ the current set of PSI/PSIP sections with their repetition periods (§7).
   For H.264, `elementary_stream_priority_indicator` goes on the packet with the random access
   picture's first slice (SCTE 128-2 §6.4.2.1) **[built]**.
 - E-AC-3 is carried as AC-3 is: `stream_id` 0xBD, one access unit (1,536 samples) per PES,
-  the PES starting with independent substream 0 (A/52 Annex G §G3.2–§G3.3) **[built]**.
+  the PES starting with independent substream 0 (A/52 Annex G §G3.2–§G3.3) **[built]**. The
+  server's E-AC-3 access unit is one syncframe of six blocks (A/53-6 §5.1), and the mux puts
+  each access unit whole into one PES (`tb_mux::Mux::push_audio`), so no access unit is split.
 - Null packets are `47 1F FF 10` followed by 184 bytes of 0xFF (standards-digest §1.5).
 
 Audio overhead: a 192 kbit/s AC-3 frame is 768 bytes; with a 14-byte PES header it needs five
 TS packets, so the stream occupies 235 kbit/s of the multiplex, 22 % above the elementary
 rate. At 384 kbit/s the figure is 423 kbit/s. [I, arithmetic from standards-digest §5.3 and
 §1.1.] The carrier budget uses these exact figures, not the "× 1.05" rule of thumb in
-software-survey §5.3.
+software-survey §5.3. An E-AC-3 frame of six blocks at `kbps` is also `kbps` × 4 bytes (two
+16-bit words per kbit/s, A/52 §E2.3.1.3), so the same arithmetic holds: 640 kbit/s is 2,560
+bytes, 14 packets, 658 kbit/s (`totalblonder::config::audio_ts_bps`).
 
 ### 6.3 Slot scheduling **[proposed]**
 
@@ -644,15 +648,19 @@ PAT: the carrier's TSID and its programs. PMT per program (standards-digest §4.
 - Video: `stream_type` 0x02 (MPEG-2) or 0x1B (H.264); `data_stream_alignment_descriptor`
   (required); `caption_service_descriptor` when captions are present (captions increment);
   `AVC_video_descriptor` for H.264.
-- Each audio stream: `stream_type` 0x81; `AC-3_audio_stream_descriptor` in its full form
+- Each AC-3 stream: `stream_type` 0x81; `AC-3_audio_stream_descriptor` in its full form
   through the language field (required); registration descriptor `AC-3`;
   `ISO_639_language_descriptor`; `component_name_descriptor` when two tracks share language
   and service type (standards-digest §4.3, §4.4).
-- An E-AC-3 stream **[built in `tb-psip`]**: `stream_type` 0x87; `E-AC-3_audio_descriptor`
+- An E-AC-3 stream **[built]** (a track with `codec = "eac3"`, §8.3): `stream_type` 0x87;
+  `E-AC-3_audio_descriptor`
   (tag 0xCC, A/52 Table G.1) with `bsid` 16, full service, the service type, the channels, the
   mainid and priority and the language; registration descriptor `AC-3` (SCTE 54 §7.2.3 uses
   it for both codecs); `ISO_639_language_descriptor`. mainid values are unique across both
-  codecs, and at most one stream of either is primary (A/53-3 §5.4.2, §5.8.1.4).
+  codecs, and at most one stream of either is primary (A/53-3 §5.4.2, §5.8.1.4). The server
+  fills the service type and the channels from the encoder's configuration of the track's
+  widest mode (`tb_ac3::broadcast::eac3_descriptor_fields`), so they match the stream
+  (A/53-3 §5.8.1.3); mainid is the track's index, as for AC-3.
 
 A changed table gets `version_number + 1 mod 32`. Version counters are stored in SQLite so
 they keep incrementing across restarts (standards-digest §1.3).
@@ -834,14 +842,31 @@ MPEG-2 allows 1080p at 29.97 or 30 fps, so no interlacing is needed for it (stan
   encoder is our own pure-Rust `tb-ac3`, not libav's (the owner does not trust FFmpeg's).
   Its dialnorm defaults to 24, so the libav
   default of −31 below no longer applies.
+- **[built 2026-11-30]** A track may be E-AC-3 instead (`codec = "eac3"`; AC-3 stays the
+  default): A/52 Annex E, one independent substream 0 of six blocks, 48 kHz, bsid 16
+  (A/53-6 §5.1, §7.1.5), from the same `tb-ac3` encoder. Its rate is any whole kbit/s from 32
+  to 640. A/53-6 §5.1 allows up to 3,024 kbit/s and one substream can say 1,024; 640 is the
+  largest AC-3 rate, so no E-AC-3 frame is longer than the longest AC-3 frame at 48 kHz
+  (2,560 bytes), and the encoder uses no Annex E coding tool that would make more rate worth
+  its cost to video (`totalblonder::config::EAC3_MAX_KBPS`). Everything else is the same for
+  both codecs: the pipeline, the budget, the statmux, the metrics. The mux uses the E-AC-3
+  main buffer, 12,896 bytes (A/52 §G3.6.1).
+- **Risks of E-AC-3 on this plant [unmeasured].** The modulator's FPGA parses audio PES and
+  AC-3 frame sync even in pass-through mode (the 420A firmware notes in `docs/notes/research.md`
+  item V1_0_13; the PES-header error monitor in `docs/notes/firmware.md`). E-AC-3 has the same
+  sync word with bsid 16; what the FPGA does with such frames has not been measured. Most
+  clear-QAM TVs are required to decode only AC-3 (A/53-3 §5.1.3.1 asks a program for an AC-3
+  complete main service; SCTE 54 asks for one of either codec): a program whose only main
+  track is E-AC-3 is silent on those TVs (`tb-ts-verify` rule `PMT-AUDIO-AC3-CM`, S4).
 - Loudness: every input is normalized to −24 LKFS, with a true-peak limit of −2 dBTP, and
   every track carries `dialnorm` −24, including silence (standards-digest §5.4). The libav
   default of −31 must be overridden (software-survey §3.2). **[proposed]** For live input the
   normalizer is a slow gain driven by an `ebur128` measurement, not one-pass `loudnorm`, which
   adds up to 3 s of latency [K] (software-survey §3.2).
 - The audio encoder runs on the sample clock at all times, encoding silence when there is no
-  input. A pre-encoded silent AC-3 frame per channel layout is kept for the case where the
-  encoder itself has failed (§6.6; software-survey §1).
+  input. A pre-encoded silent frame of each of a track's coding modes, in its codec, is kept
+  for the case where the encoder itself has failed (§6.6; software-survey §1) **[built]**: the
+  frame is sent in place of the failed one and counted (`audio_encode_failed_total`).
 - Up to three audio streams per program (manual §4.2). All tracks of a program are encoded
   frame-synchronously with identical PTS (standards-digest §4.3).
 - **[built]** Each track takes one of the live input's audio streams: `input_track = N` if
@@ -854,6 +879,19 @@ MPEG-2 allows 1080p at 29.97 or 30 fps, so no interlacing is needed for it (stan
   6 channels" (A/52 Table A4.5). All three modes are encoded every frame from the 5.1 bed
   (the narrower ones by the A/52 downmix) so a change has no gap; the one matching the
   source is sent.
+- **[built]** An E-AC-3 `auto` track follows its source in rate only. The E-AC-3 descriptor
+  has no "at most" form of `number_of_channels` (A/52 Table G.3), and it must match the
+  stream's acmod (A/53-3 §5.8.1.3). A change of acmod would need a new PMT at exactly the
+  frame where the mode changes, and receivers often restart their audio on a new PMT. So every
+  mode is coded in 3/2 + LFE: the mono and stereo modes code the 5.1 bed as it is (a stereo
+  source has silent center, surrounds and LFE) at 96 and 192 kbit/s, with the bandwidth a 2/0
+  stream of that rate gets. The descriptor says "more than two channels" and is true of every
+  frame. A decoder that downmixes to stereo gives a stereo source back exactly; a mono source
+  (in the center) comes out 1.5 dB lower than from a 1/0 frame (the center mix level is
+  −4.5 dB, against −3 dB for 1/0). The silent channels cost bits: in a test with noise, a
+  stereo source coded in 3/2 at 192 kbit/s got an SNR offset about 1.5 coarse steps lower than
+  in 2/0 at the same rate, and a mono source at 96 kbit/s about 2 steps lower than in 1/0.
+  The rates, the statmux and the give-back are those of an AC-3 `auto` track (§8.5).
 
 ### 8.4 Statmux control loop
 
@@ -917,7 +955,9 @@ it), and only then is it granted. A track that drops to a narrower mode does so 
 gives the rate back one second later, when its frames at the old rate have left the mux.
 Checked on nixark (2026-11-28) with three live 720p programs filling the pool: a program
 gave up about 370 kbit/s before each grant, the track's frames were 1536 bytes in 5.1 and 768
-in stereo, and the self-check found nothing.
+in stereo, and the self-check found nothing. An E-AC-3 `auto` track takes the same path: its
+modes' rates are the same, and the transport rate of a mode is computed the same way for
+both codecs (§6.2).
 
 ### 8.6 Encoder lag
 
@@ -1620,7 +1660,10 @@ capture = "15s"
 Validation at load, all fatal: unique TSIDs, unique channel numbers, unique destinations, at
 most 6 programs per carrier and 3 audio streams per program, PIDs inside 0x0030–0x1FEF, the
 sum of `min_kbps` plus audio, tables and the null floor within `ts_rate`, video formats legal
-for the codec (§8.2), and `max_kbps` within the codec's buffer limit.
+for the codec (§8.2), and `max_kbps` within the codec's buffer limit. An audio track's
+`codec` is `ac3` (default) or `eac3`; its `kbps` is an A/52 rate up to 448 for AC-3, or 32 to
+640 for E-AC-3 (§8.3); and every mode it may send must be one the encoder can build at its
+rate.
 
 ### 13.3 Persistence
 
