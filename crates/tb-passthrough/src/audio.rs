@@ -371,9 +371,10 @@ impl AudioGate {
                         s.au_pre = lost;
                     }
                     s.au.extend_from_slice(&f);
-                    // whole once the next access unit begins
-                    if s.buf.len() >= inspect::HEAD_BYTES
-                        && inspect::starts_access_unit(&s.buf).unwrap_or(true)
+                    // whole at once for AC-3 (one frame), else once the next access unit begins
+                    if l.codec == Ac3Codec::Ac3
+                        || (s.buf.len() >= inspect::HEAD_BYTES
+                            && inspect::starts_access_unit(&s.buf).unwrap_or(true))
                     {
                         units.push(take_au(s));
                     }
