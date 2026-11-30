@@ -556,6 +556,23 @@ impl Format {
         matches!(self, Format::F1080i | Format::F480i)
     }
 
+    /// The longest picture a program of this format codes, in half frame periods: one frame
+    /// period (2), or in film mode where the sequence may show a picture longer (H.262 Table
+    /// 8-7, the rule of `video::film_cfg`): three fields of an interlaced format (3), three
+    /// frame periods of 720p (6). Film mode at 1080p29.97 makes one-period pictures.
+    pub fn longest_halves(self, film: bool) -> u64 {
+        let (n, d) = self.fps();
+        let long = film
+            && tb_m2v_syntax::profile::frame_rate_code(n, d).is_some_and(|frc| {
+                tb_m2v_syntax::profile::repeat_first_field_allowed(frc, !self.interlaced())
+            });
+        match (long, self.interlaced()) {
+            (false, _) => 2,
+            (true, true) => 3,
+            (true, false) => 6,
+        }
+    }
+
     /// The row of SCTE 128-1 Tables 9A-9C of this format in H.264 (its level and frame
     /// buffers), if it has one. Interlaced formats are top field first.
     pub fn h264(self) -> Option<tb_encoder_client::proto::params::Format> {
@@ -962,20 +979,32 @@ pub enum CodecPlan {
 /// The B pictures between references in x264's presets above `ultrafast`.
 const X264_BFRAMES: u64 = 3;
 
-/// What Δ leaves an H.264 encoder of a program at `fps` for its own delay, ms of whole frames
+/// What Δ leaves an H.264 encoder of a program at `fps` for its own delay, ms of whole
+/// pictures of the longest kind (`longest`, half frame periods: [`Format::longest_halves`])
 /// (SPEC §5.2): a picture is submitted Δ before it is presented, and its access unit must be
-/// in the mux by DTS − D. Its decoding time is up to two frame periods before its
-/// presentation (x264's reordering), so the encoder has Δ − D − 2 periods, less the mux
-/// margin (0.1 s), a period for the worker's work on the last picture and one for the hub,
-/// which sends a converted picture after its tick and takes access units once a tick.
+/// in the mux by DTS − D. Its decoding time is up to two pictures before its presentation
+/// (x264's reordering: two frame periods, or two pictures of three fields or frames in film
+/// mode), so the encoder has Δ − D less those, less the mux margin (0.1 s), a period for the
+/// worker's work on the last picture and one for the hub, which sends a converted picture
+/// after its tick and takes access units once a tick. In film mode the hub decides a picture
+/// up to two frame periods after its first field (`tb_timeline::film`), which it also takes.
 /// (Measured on bagel, 480i: x264 holding 13 frames, 433 ms, gave access units up to 555 ms
 /// after their pictures, so the bound must leave more than the frames x264 holds.)
-pub fn h264_latency_ms(delay_ms: u64, (fps_n, fps_d): (u32, u32)) -> u64 {
+pub fn h264_latency_ms(delay_ms: u64, (fps_n, fps_d): (u32, u32), longest: u64) -> u64 {
     let (n, d) = (u64::from(fps_n), u64::from(fps_d));
     let period_ms = 1000 * d / n;
-    let ms = delay_ms.saturating_sub(500 + 100 + 4 * period_ms);
-    let frames = ms * n / (1000 * d);
-    frames * 1000 * d / n
+    // the two reordered pictures (`longest` periods), the worker and the hub, the film
+    // assembler
+    let periods = longest + 2 + if longest > 2 { 2 } else { 0 };
+    let ms = delay_ms.saturating_sub(500 + 100 + periods * period_ms);
+    let pictures = h264_pictures_in(ms, (fps_n, fps_d), longest);
+    pictures * 1000 * d * longest / (2 * n)
+}
+
+/// Whole pictures of `longest` half frame periods at `fps` in `ms`.
+fn h264_pictures_in(ms: u64, (fps_n, fps_d): (u32, u32), longest: u64) -> u64 {
+    let (n, d) = (u64::from(fps_n), u64::from(fps_d));
+    ms * n * 2 / (1000 * d * longest)
 }
 
 impl CodecPlan {
@@ -1455,6 +1484,7 @@ fn codec_plan(
     v: &VideoProgFile,
     format: Format,
     delay_ms: u64,
+    film: bool,
 ) -> Result<CodecPlan, ConfigError> {
     match v.codec.as_deref() {
         None | Some("mpeg2" | "mpeg2video") => {
@@ -1480,7 +1510,8 @@ fn codec_plan(
                     })?,
             };
             let threads = v.threads.unwrap_or(2);
-            let latency_ms = h264_latency_ms(delay_ms, format.fps());
+            let longest = format.longest_halves(film);
+            let latency_ms = h264_latency_ms(delay_ms, format.fps(), longest);
             let max = tb_encoder_client::proto::params::MAX_THREADS;
             if threads == 0 || threads > max {
                 return Err(rule(format!(
@@ -1489,19 +1520,26 @@ fn codec_plan(
             }
             // x264's delay: its lookahead (at least its B pictures), a picture more for each
             // frame thread, and with frame threads its B pictures and one more again
-            // (tb-encworker); it must fit what Δ leaves.
-            let frames =
-                latency_ms * u64::from(format.fps().0) / (1000 * u64::from(format.fps().1));
+            // (tb-encworker); it must fit what Δ leaves, in pictures of the longest kind.
+            let frames = h264_pictures_in(latency_ms, format.fps(), longest);
             let t = u64::from(threads);
             let need = X264_BFRAMES + (t - 1) + if t > 1 { X264_BFRAMES + 1 } else { 0 };
             if latency_ms < tb_encoder_client::proto::params::MIN_LATENCY_MS || frames < need {
+                let (n, d) = (u64::from(format.fps().0), u64::from(format.fps().1));
+                let wanted = (need * 1000 * d * longest)
+                    .div_ceil(2 * n)
+                    .max(tb_encoder_client::proto::params::MIN_LATENCY_MS);
+                let pictures = if longest > 2 {
+                    " (film mode: pictures of up to three fields or frames, and the hub's two \
+                     frame periods of deciding them)"
+                } else {
+                    ""
+                };
                 return Err(rule(format!(
-                    "program {number}: an H.264 encoder with {threads} threads needs about {} ms \
-                     of delay at {}, and output delay_ms = {delay_ms} leaves it {latency_ms} ms \
-                     (Δ − 0.5 s − 0.1 s − three frame periods): raise delay_ms or lower threads",
-                    (need * 1000 * u64::from(format.fps().1))
-                        .div_ceil(u64::from(format.fps().0))
-                        .max(tb_encoder_client::proto::params::MIN_LATENCY_MS),
+                    "program {number}: an H.264 encoder with {threads} threads needs about \
+                     {wanted} ms of delay at {}{pictures}, and output delay_ms = {delay_ms} \
+                     leaves it {latency_ms} ms (Δ − 0.5 s − 0.1 s − two pictures and two frame \
+                     periods): raise delay_ms or lower threads",
                     format.name()
                 )));
             }
@@ -1525,21 +1563,14 @@ fn codec_plan(
 
 /// The rules of an H.264 program that need its whole plan, at every rung of its ladder: the
 /// encoder's session (SCTE 128-1's formats and Table 10's limits, `SessionParams::check`) and
-/// the transport rate within what the T-STD's MBn drains (H.222.0 §2.14.3.1). Film mode is
-/// refused: the H.264 encoder codes one picture per frame period, with no 3:2 display
-/// flags. Sets the program's PSIP video to High profile at the highest level of its ladder
-/// (a stream may use a lower one, H.222.0 §2.6.65).
+/// the transport rate within what the T-STD's MBn drains (H.222.0 §2.14.3.1). Sets the
+/// program's PSIP video to High profile at the highest level of its ladder (a stream may use
+/// a lower one, H.222.0 §2.6.65).
 fn h264_checks(p: &mut ProgramPlan, pcr_ms: u64) -> Result<(), ConfigError> {
     let CodecPlan::H264 { .. } = p.codec else {
         return Ok(());
     };
     let n = p.psip.number.get();
-    if p.film {
-        return Err(rule(format!(
-            "program {n}: film = \"auto\" is for MPEG-2: the H.264 encoder codes one picture per \
-             frame period, without 3:2 display flags"
-        )));
-    }
     let mut level = 0;
     for &f in &p.ladder {
         let rung = p.at(f);
@@ -1578,7 +1609,8 @@ impl ProgramPlan {
     /// The H.264 encoder's session of this plan (`None` for another codec): its format, the
     /// ceiling as cap and buffer at D = 0.5 s, x264's preset and threads, an IDR picture every
     /// half second (the MPEG-2 GOP) at `phase`, no HRD (so the statmux can change its rate),
-    /// and the latency Δ leaves.
+    /// the latency Δ leaves, and film mode where its pictures can be longer than a frame
+    /// period ([`Format::longest_halves`]).
     pub fn h264_params(
         &self,
         phase: u32,
@@ -1607,6 +1639,7 @@ impl ProgramPlan {
         s.idr_interval = u16::try_from(self.format.gop()).ok()?;
         s.idr_phase = u16::try_from(phase).ok()? % s.idr_interval.max(1);
         s.hrd = false;
+        s.film = self.format.longest_halves(self.film) > 2;
         Some(s)
     }
 }
@@ -1856,7 +1889,8 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
             }
             let base = 0x30 + 0x10 * (p.number - 1);
             let format = Format::parse(&p.video.format)?;
-            let codec = codec_plan(p.number, &p.video, format, o.delay_ms)?;
+            let film = p.film.as_deref() == Some("auto");
+            let codec = codec_plan(p.number, &p.video, format, o.delay_ms, film)?;
             let max_bps = p.video.max_kbps * 1000;
             if max_bps < 1_000_000 || max_bps > codec.max_bps(format) {
                 return Err(rule(format!(
@@ -2680,10 +2714,41 @@ pub(crate) mod tests {
             let e = load(&t).unwrap_err().to_string();
             assert!(e.contains(want), "{video}: {e}");
         }
-        let film = h264_plant("format = \"1080i\", codec = \"h264\", max_kbps = 8000", "")
-            .replace("service = \"s\"\n", "service = \"s\"\nfilm = \"auto\"\n");
-        let e = load(&film).unwrap_err().to_string();
-        assert!(e.contains("film"), "{e}");
+        // film mode: pictures of three fields take more of Δ, two frame threads need more
+        let film = |video: &str, extra: &str| {
+            h264_plant(video, extra)
+                .replace("service = \"s\"\n", "service = \"s\"\nfilm = \"auto\"\n")
+        };
+        let e = load(&film(
+            "format = \"1080i\", codec = \"h264\", max_kbps = 8000",
+            "",
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("film mode") && e.contains("delay_ms"), "{e}");
+        for (video, extra) in [
+            (
+                "format = \"1080i\", codec = \"h264\", max_kbps = 8000, threads = 1",
+                "",
+            ),
+            (
+                "format = \"1080i\", codec = \"h264\", max_kbps = 8000",
+                "[output]\ndelay_ms = 1300\n",
+            ),
+            (
+                "format = \"720p\", codec = \"h264\", max_kbps = 8000",
+                "[output]\ndelay_ms = 1300\n",
+            ),
+            ("format = \"1080p\", codec = \"h264\", max_kbps = 8000", ""),
+        ] {
+            let p = load(&film(video, extra)).unwrap();
+            let plan = &p.carriers[0].programs[0];
+            assert!(plan.film, "{video}");
+            let s = plan.h264_params(0).unwrap();
+            // 1080p29.97: film mode makes one-period pictures, an ordinary session
+            assert_eq!(s.film, plan.format != Format::F1080p, "{video}");
+            s.check().unwrap();
+        }
         // the limits themselves load
         load(&h264_plant(
             "format = \"480i\", codec = \"h264\", max_kbps = 11400",

@@ -13,6 +13,18 @@
 //! DTS from them (R pictures earlier on the same grid), so the stream's times are exact. The
 //! encoder holds back at most what Δ leaves it (`config::h264_latency_ms`).
 //!
+//! **Film mode.** The hub decides how long each picture is shown (`Shown`: two or three
+//! fields, one to three frame periods, `tb_timeline::film`), as for MPEG-2; the picture goes
+//! to the worker with that `pic_struct` (H.264 Table D-1: 5 and 6 where MPEG-2 has
+//! repeat_first_field on an interlaced frame, 7 and 8 where it has it on a progressive one),
+//! and the receiver repeats the field or the frame. Each access unit counts the display units
+//! of its `pic_struct` for the statmux. The first field of each picture must follow the last
+//! field of the one before (H.264 §D.2.3). The hub's pictures do, but a picture this encoder
+//! gave up (no free slot) or lost to a failure leaves a gap, after which the next picture may
+//! start with the wrong field: it is then shown for one field more or less, starting a field
+//! earlier (into the gap) or later, so that it keeps its end and the field order goes on
+//! ([`refit`]).
+//!
 //! **Side data.** Captions (A/53 `cc_data()`), the Active Format Description and bar data go
 //! in user_data_registered_itu_t_t35 SEI messages of every picture (SCTE 128-1 §8.1, §8.2,
 //! Tables 12-18), as the MPEG-2 path writes them in its user data.
@@ -33,7 +45,7 @@ use std::time::{Duration, Instant};
 use tb_device::{DevBuf, HostBuf};
 use tb_encoder_client::proto::params::RateCap;
 use tb_encoder_client::{
-    AccessUnit, Encoder, EncoderPool, Event, Latency, RateTicket, Sei, SubmitError,
+    AccessUnit, Encoder, EncoderPool, Event, Latency, PicStruct, RateTicket, Sei, SubmitError,
 };
 use tb_m2v_encoder::Shown;
 use tb_m2v_syntax::afd::{ActiveFormat, Bars};
@@ -83,6 +95,7 @@ enum Holds {
 #[derive(Debug)]
 struct Waiting {
     pts: i64,
+    shown: PicStruct,
     sei: Vec<Sei>,
 }
 
@@ -180,8 +193,15 @@ impl X264 {
         (w as usize, h as usize, Pictures::bytes(self.format))
     }
 
-    /// Sends the picture memory as the picture presented at `pts`.
-    fn send<D: SurfaceDevice>(&mut self, cx: &mut Cx<'_, D>, pts: i64, sei: Vec<Sei>) {
+    /// Sends the picture memory as the picture presented at `pts`, shown as `shown`.
+    fn send<D: SurfaceDevice>(
+        &mut self,
+        cx: &mut Cx<'_, D>,
+        pts: i64,
+        shown: PicStruct,
+        sei: Vec<Sei>,
+    ) {
+        let (pts, shown) = refit(pts, shown, self.enc.next_bottom_first(), self.format.fps());
         let (w, h, len) = self.sizes();
         let Some(src) = self
             .pics
@@ -207,7 +227,7 @@ impl X264 {
                     y.copy_from_slice(&src[..ly]);
                     u.copy_from_slice(&src[ly..ly + lc]);
                     v.copy_from_slice(&src[ly + lc..ly + 2 * lc]);
-                    slot.submit(pts, false, sei)
+                    slot.submit_shown(pts, shown, false, sei)
                 }
                 None => Err(SubmitError::Unavailable),
             },
@@ -383,7 +403,7 @@ impl X264 {
             keyframe: au.idr,
             bits,
             q: tb_statmux::h264_qp_to_quantiser_scale(au.qp),
-            units: if self.format.interlaced() { 2 } else { 1 },
+            units: u32::from(au.pic_struct.units()),
             ticket,
         }
     }
@@ -468,16 +488,22 @@ impl<D: SurfaceDevice> ProgramEncoder<D> for X264 {
         frame: Frame,
         pts: i64,
         cc: &[u8],
-        _shown: Option<Shown>,
+        shown: Option<Shown>,
     ) -> Result<(), String> {
         if self.closing {
             return Err("the encoder is closing".into());
         }
+        let il = self.format.interlaced();
+        let shown = match shown {
+            None => PicStruct::ordinary(self.format.scan()),
+            Some(s) => PicStruct::of_units(il, s.units, s.top_first || !il)
+                .ok_or_else(|| format!("a picture shown for {} units", s.units))?,
+        };
         let sei = side_data(self.afd, cc);
         match frame {
             // (a repeat is the picture in memory again: the worker codes every frame)
-            Frame::Again | Frame::Written => self.send(cx, pts, sei),
-            Frame::Converted { .. } => self.waiting = Some(Waiting { pts, sei }),
+            Frame::Again | Frame::Written => self.send(cx, pts, shown, sei),
+            Frame::Converted { .. } => self.waiting = Some(Waiting { pts, shown, sei }),
         }
         Ok(())
     }
@@ -488,7 +514,7 @@ impl<D: SurfaceDevice> ProgramEncoder<D> for X264 {
             if !cx.dc.as_deref().is_some_and(|d| d.downloaded()) {
                 self.holds = Holds::Other;
             }
-            self.send(cx, w.pts, w.sei);
+            self.send(cx, w.pts, w.shown, w.sei);
         }
         self.service();
     }
@@ -566,6 +592,35 @@ impl<D: SurfaceDevice> ProgramEncoder<D> for X264 {
     }
 }
 
+/// The picture to send in place of `shown` at `pts` when the session wants the first field
+/// to be the bottom one (`bottom_first`, `None`: either) and `shown` starts with the other:
+/// a picture of three fields loses its first and starts a field later, one of two fields
+/// gains a field before and starts a field earlier. Its last field, its end and so the order
+/// of the fields after it stay. (This happens only after a picture was not sent, whose two
+/// or three fields of display time the earlier start goes into: `send`.) `fps` is the
+/// format's frame rate; a field is half its period, rounded to 90 kHz.
+pub fn refit(
+    pts: i64,
+    shown: PicStruct,
+    bottom_first: Option<bool>,
+    (fps_n, fps_d): (u32, u32),
+) -> (i64, PicStruct) {
+    let Some(bottom) = bottom_first else {
+        return (pts, shown);
+    };
+    if !shown.interlaced() || shown.bottom_first() == bottom {
+        return (pts, shown);
+    }
+    let field = (45_000 * i64::from(fps_d) + i64::from(fps_n) / 2) / i64::from(fps_n);
+    let longer = shown.units() == 2;
+    let units = if longer { 3 } else { 2 };
+    match PicStruct::of_units(true, units, !bottom) {
+        Some(p) if longer => (pts - field, p),
+        Some(p) => (pts + field, p),
+        None => (pts, shown),
+    }
+}
+
 /// The access unit without SEI NAL units whose first message is user_data_unregistered
 /// (payloadType 5, H.264 §D.1.7): x264 writes its version and settings there, about 700
 /// bytes, in the first IDR picture of every worker. Nothing on air reads it, and before the
@@ -631,6 +686,50 @@ pub fn side_data(afd: ActiveFormat, cc: &[u8]) -> Vec<Sei> {
 mod tests {
     use super::*;
     use tb_h264::sei::T35;
+
+    /// A picture that starts with the wrong field after a gap keeps its end and its last
+    /// field: three fields lose the first, two gain one before.
+    #[test]
+    fn refit_keeps_the_end_and_the_order() {
+        let fps = (30_000, 1001);
+        let field = 1502;
+        for (shown, bottom, want, at) in [
+            (PicStruct::TopBottomTop, true, PicStruct::BottomTop, field),
+            (
+                PicStruct::BottomTopBottom,
+                false,
+                PicStruct::TopBottom,
+                field,
+            ),
+            (
+                PicStruct::TopBottom,
+                true,
+                PicStruct::BottomTopBottom,
+                -field,
+            ),
+            (PicStruct::BottomTop, false, PicStruct::TopBottomTop, -field),
+        ] {
+            let (pts, p) = refit(9000, shown, Some(bottom), fps);
+            assert_eq!((pts, p), (9000 + at, want), "{shown:?}");
+            assert_eq!(p.bottom_first(), bottom);
+            assert_eq!(p.ends_bottom(), shown.ends_bottom());
+            // the same last field: the start moved by a field, the length the other way
+            assert_eq!(at / field + i64::from(p.units()), i64::from(shown.units()));
+        }
+        // the right field already, no rule, or progressive: unchanged
+        assert_eq!(
+            refit(9000, PicStruct::TopBottom, Some(false), fps),
+            (9000, PicStruct::TopBottom)
+        );
+        assert_eq!(
+            refit(9000, PicStruct::TopBottomTop, None, fps),
+            (9000, PicStruct::TopBottomTop)
+        );
+        assert_eq!(
+            refit(9000, PicStruct::Triple, Some(true), fps),
+            (9000, PicStruct::Triple)
+        );
+    }
 
     /// Captions, AFD and pillarbox bars as the MPEG-2 path writes them, read back by the
     /// verifier's own parser.
