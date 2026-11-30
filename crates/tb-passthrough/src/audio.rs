@@ -57,6 +57,9 @@ pub const FRAME_TICKS: i64 = 864_000;
 /// The most bytes buffered while looking for frames (a few of the largest E-AC-3 frames).
 const MAX_BUFFER: usize = 4 * broadcast::EAC3_MAX_FRAME_BYTES;
 
+/// The frames of a run's start its depth is measured over: 4 s.
+const SETTLE_FRAMES: i64 = 125;
+
 /// An access unit released toward the multiplexer: one syncframe, or for 7.1 E-AC-3 the
 /// frames of independent substream 0 and its dependent substream.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -579,6 +582,12 @@ impl AudioGate {
             .at(at);
             self.refuse(now, vec![r], &[], None, arrival);
             return;
+        }
+        // the depth a run keeps is that of its fastest frame of its first four seconds: an
+        // input that starts with a burst late (a file opened, a decoder started) has its first
+        // frames shallower than the rest, which is no drift
+        if run.frames < SETTLE_FRAMES {
+            run.slack0 = run.slack0.max(slack);
         }
         let drift = slack - run.slack0;
         if drift > self.cfg.max_drift.0 {

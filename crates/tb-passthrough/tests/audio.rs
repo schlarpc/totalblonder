@@ -436,3 +436,21 @@ fn a_refusal_now_and_then_is_one_line() {
     let causes: Vec<_> = log.events.iter().map(|e| e.cause).collect();
     assert_eq!(causes, vec![Cause::Refused, Cause::Compliant], "{causes:?}");
 }
+
+/// An input whose first frames come in a burst, late (a file opened, a server starting): the
+/// run's depth is its fastest frame's of the first seconds, so the frames after the burst
+/// are no drift and the track passes without a slip.
+#[test]
+fn a_late_burst_at_the_start_is_no_drift() {
+    let frames = ac3_frames(16);
+    let mut pk = packets(&frames, 1_000);
+    // the first 25 frames (800 ms) all come with the 25th
+    let burst = pk[24].1;
+    for (_, a) in pk.iter_mut().take(25) {
+        *a = burst;
+    }
+    let (g, log) = run(target(), CodecId::Ac3, &pk);
+    assert_eq!(g.mode(), Mode::Passing);
+    assert_eq!(g.status().stats.slips, 0, "{:?}", log.events);
+    assert!(g.status().drift.unwrap().0.abs() < 27_000);
+}
