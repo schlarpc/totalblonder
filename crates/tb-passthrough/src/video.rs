@@ -1007,23 +1007,17 @@ impl VideoGate {
         }
         let passing = self.run.as_ref().is_some_and(|r| r.passing);
         if passing {
-            let (ev, _) = self.ctl.compliant(now, Ticks27(v.duration));
-            if let Some(ev) = ev {
-                self.out.push_back(VideoOutput::Event(ev));
-            }
+            self.ctl.compliant(Ticks27(v.duration));
             self.release(&mut g, &v, None);
             self.check_slip(now, &v, true);
             return;
         }
-        let (ev, enough) = self.ctl.compliant(now, Ticks27(v.duration));
-        if let Some(ev) = ev {
-            self.out.push_back(VideoOutput::Event(ev));
-        }
-        if self.check_slip(now, &v, false) {
-            return;
-        }
-        if enough {
+        let enough = self.ctl.compliant(Ticks27(v.duration));
+        if !self.check_slip(now, &v, false) && enough {
             self.try_enter(now, &mut g, &v);
+        }
+        if let Some(ev) = self.ctl.settle(now) {
+            self.out.push_back(VideoOutput::Event(ev));
         }
     }
 
@@ -1933,6 +1927,7 @@ impl VideoGate {
                         observed: f.map_or_else(|| "violated".to_string(), |f| f.message.clone()),
                         required: info.statement.to_string(),
                         at: At { group: None, au },
+                        last: At { group: None, au },
                         count: *n,
                     });
                 }
@@ -2010,6 +2005,10 @@ impl VideoGate {
                         observed: f.message.clone(),
                         required: info.statement.to_string(),
                         at: At {
+                            group: None,
+                            au: au.map(|a| a.index),
+                        },
+                        last: At {
                             group: None,
                             au: au.map(|a| a.index),
                         },

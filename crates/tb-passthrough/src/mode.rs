@@ -8,10 +8,15 @@
 //!                                               the input ended or changed)
 //! ```
 //!
-//! An event ([`ModeEvent`]) is made when the mode changes or when the set of reasons changes
-//! (which rules, not how often): a server logs one line per event, not one per group. The
-//! reasons carry counts that grow while they stay the same. [`Status`] is the same picture at
-//! any moment, for a state API and metrics.
+//! An event ([`ModeEvent`]) is made when the mode changes or when a rule joins the set of
+//! reasons: a server logs one line per event, not one per group. The set is every rule that
+//! refused the stream since it last passed or was last compliant for the hysteresis: a reason
+//! that comes and goes within the hysteresis stays in it, with its count and where it was
+//! first and last seen, so an input refused now and then says so once, not at every refusal
+//! and every clearing. The set clears when the stream has been compliant for the hysteresis;
+//! the line into passthrough says so (or a `cleared` line, when the stream then waits without
+//! a line of its own). [`Status`] is the same picture at any moment, with every refusal
+//! counted by rule, for a state API and metrics.
 
 use tb_timeline::Ticks27;
 
@@ -178,7 +183,13 @@ pub struct Status {
     /// map (positive: the sound behind its pictures; negative: ahead). The lip-sync error of
     /// passed sound.
     pub sync: Option<Ticks27>,
+    /// Units refused by each rule (its id) since the gate was made, every one counted, also
+    /// those no event said.
+    pub refusals: Vec<(String, u64)>,
 }
+
+/// The most rules a stream's refusal tally keeps apart; the rest count under the last.
+const MAX_TALLY: usize = 128;
 
 /// The mode, the reasons and the hysteresis.
 #[derive(Debug, Clone)]
@@ -186,11 +197,16 @@ pub(crate) struct ModeControl {
     label: String,
     mode: Mode,
     since: Ticks27,
+    /// Why the stream is not passing: every rule that refused it since it last passed or was
+    /// last compliant for the hysteresis, each with its count and where it was first and last
+    /// seen. A reason that comes and goes within the hysteresis stays in the set.
     reasons: Vec<Reason>,
     /// Reasons that refuse nothing: the stream is compliant but cannot be switched now
-    /// (waiting for a closed group, for the switch's room, or blocked by the server). They
+    /// (waiting for a closed group, for the switch's room, or held off by the server). They
     /// stay until the condition goes, so a stream that waits says so once, not every group.
     notes: Vec<Reason>,
+    /// The reasons were cleared by the hysteresis running out, and no event has said so.
+    cleared: bool,
     good: Ticks27,
     need: Ticks27,
     hysteresis: Ticks27,
@@ -201,6 +217,8 @@ pub(crate) struct ModeControl {
     pub(crate) depth: Option<(Ticks27, Ticks27)>,
     /// The sound's offset from the program's map at the last frame verified in a run.
     pub(crate) sync: Option<Ticks27>,
+    /// Units refused by each rule since the gate was made.
+    tally: Vec<(String, u64)>,
 }
 
 impl ModeControl {
@@ -211,6 +229,7 @@ impl ModeControl {
             since: Ticks27(0),
             reasons: Vec::new(),
             notes: Vec::new(),
+            cleared: false,
             good: Ticks27(0),
             need: hysteresis,
             hysteresis,
@@ -219,6 +238,7 @@ impl ModeControl {
             stats: Stats::default(),
             depth: None,
             sync: None,
+            tally: Vec::new(),
         }
     }
 
@@ -244,6 +264,7 @@ impl ModeControl {
             slack: self.depth.map(|d| d.0),
             drift: self.depth.map(|d| d.1),
             sync: self.sync,
+            refusals: self.tally.clone(),
         }
     }
 
@@ -254,6 +275,8 @@ impl ModeControl {
             self.since = now;
             self.stats.mode_changes += 1;
         }
+        // (an event says what is current: a clearing not yet said is in it)
+        self.cleared = false;
         ModeEvent {
             stream: self.label.clone(),
             at: now,
@@ -267,6 +290,20 @@ impl ModeControl {
         }
     }
 
+    /// Counts each reason's units against its rule.
+    fn count(&mut self, reasons: &[Reason]) {
+        for r in reasons {
+            let n = r.count.max(1);
+            if let Some(t) = self.tally.iter_mut().find(|t| t.0 == r.rule.id) {
+                t.1 = t.1.saturating_add(n);
+            } else if self.tally.len() < MAX_TALLY {
+                self.tally.push((r.rule.id.clone(), n));
+            } else if let Some(t) = self.tally.last_mut() {
+                t.1 = t.1.saturating_add(n);
+            }
+        }
+    }
+
     /// Replaces the reasons; true if the set of rules changed. Reasons already current keep
     /// where they were first seen and add to their count.
     fn set_reasons(&mut self, new: Vec<Reason>) -> bool {
@@ -277,31 +314,36 @@ impl ModeControl {
             ids
         };
         let changed = ids(&self.reasons) != ids(&new);
-        let mut merged: Vec<Reason> = Vec::new();
-        for r in new {
-            if let Some(m) = merged.iter_mut().find(|m| m.rule == r.rule) {
-                m.count = m.count.saturating_add(r.count);
-                continue;
-            }
-            if merged.len() >= self.max_reasons {
-                continue;
-            }
-            match self.reasons.iter().find(|o| o.rule == r.rule) {
-                Some(old) if !changed => merged.push(Reason {
-                    count: old.count.saturating_add(r.count),
-                    at: old.at,
-                    ..r
-                }),
-                _ => merged.push(r),
-            }
+        let old = std::mem::take(&mut self.reasons);
+        if !changed {
+            self.reasons = old;
         }
-        self.reasons = merged;
-        changed
+        self.add_reasons(new) || changed
+    }
+
+    /// Adds reasons to the set: a rule already in it adds to its count and moves its last
+    /// place; true if a rule joined the set.
+    fn add_reasons(&mut self, new: Vec<Reason>) -> bool {
+        let mut grew = false;
+        for r in new {
+            if let Some(m) = self.reasons.iter_mut().find(|m| m.rule == r.rule) {
+                m.count = m.count.saturating_add(r.count);
+                m.last = r.last;
+                continue;
+            }
+            if self.reasons.len() >= self.max_reasons {
+                continue;
+            }
+            self.reasons.push(r);
+            grew = true;
+        }
+        grew
     }
 
     /// The input cannot be passed through. An event only when this is news.
     pub(crate) fn ineligible(&mut self, now: Ticks27, reasons: Vec<Reason>) -> Option<ModeEvent> {
         self.good = Ticks27(0);
+        self.count(&reasons);
         let changed = self.set_reasons(reasons);
         if self.mode == Mode::Ineligible && !changed {
             return None;
@@ -314,6 +356,7 @@ impl ModeControl {
     /// counting: the stream itself is compliant.
     pub(crate) fn block(&mut self, now: Ticks27, reason: Reason) -> Option<ModeEvent> {
         if self.mode == Mode::Passing {
+            self.count(std::slice::from_ref(&reason));
             self.notes.retain(|r| r.rule != reason.rule);
             self.notes.push(reason);
             return Some(self.event(now, Mode::Transcoding, Cause::Blocked));
@@ -333,7 +376,8 @@ impl ModeControl {
     }
 
     /// A unit was refused (or the stream left passthrough for `cause`). The hysteresis
-    /// starts again.
+    /// starts again. The reasons join the set: an event when the mode changes or a rule
+    /// joins it, not when one already in it is seen again.
     pub(crate) fn refused(
         &mut self,
         now: Ticks27,
@@ -348,12 +392,13 @@ impl ModeControl {
         } else {
             self.need = self.hysteresis;
         }
-        let changed = self.set_reasons(reasons);
+        self.count(&reasons);
+        let grew = self.add_reasons(reasons);
         let to = match self.mode {
             Mode::Ineligible => Mode::Ineligible,
             _ => Mode::Transcoding,
         };
-        if to == self.mode && !changed {
+        if to == self.mode && !grew {
             return None;
         }
         Some(self.event(now, to, cause))
@@ -369,6 +414,7 @@ impl ModeControl {
         } else {
             self.need = self.hysteresis;
         }
+        self.count(std::slice::from_ref(&reason));
         self.set_reasons(vec![reason]);
         let to = match self.mode {
             Mode::Ineligible => Mode::Ineligible,
@@ -377,22 +423,25 @@ impl ModeControl {
         self.event(now, to, cause)
     }
 
-    /// A unit of `duration` (stream time) passed every check. Returns an event if this cleared
-    /// the reasons, and whether the stream has now been compliant long enough.
-    pub(crate) fn compliant(
-        &mut self,
-        now: Ticks27,
-        duration: Ticks27,
-    ) -> (Option<ModeEvent>, bool) {
+    /// A unit of `duration` (stream time) passed every check. True once the stream has been
+    /// compliant long enough; then the reasons are cleared (silently: the line that follows,
+    /// into passthrough or why it waits, says so; else [`ModeControl::settle`]).
+    pub(crate) fn compliant(&mut self, duration: Ticks27) -> bool {
         self.stats.units_compliant += 1;
         self.good = Ticks27(self.good.0.saturating_add(duration.0.max(0)));
-        let ev = if self.reasons.is_empty() {
-            None
-        } else {
+        let enough = self.good.0 >= self.need.0;
+        if enough && !self.reasons.is_empty() {
             self.reasons.clear();
-            Some(self.event(now, self.mode, Cause::Cleared))
-        };
-        (ev, self.good.0 >= self.need.0)
+            self.cleared = true;
+        }
+        enough
+    }
+
+    /// After a unit: if the reasons were cleared and no event said so (the stream did not go
+    /// into passthrough and did not say why it waits), one `cleared` event.
+    pub(crate) fn settle(&mut self, now: Ticks27) -> Option<ModeEvent> {
+        self.cleared
+            .then(|| self.event(now, self.mode, Cause::Cleared))
     }
 
     /// Passthrough starts.
@@ -424,6 +473,7 @@ impl ModeControl {
         if self.notes.len() >= self.max_reasons {
             return None;
         }
+        self.count(std::slice::from_ref(&reason));
         self.notes.push(reason);
         Some(self.event(now, self.mode, cause))
     }
@@ -459,12 +509,10 @@ mod tests {
         let t = Ticks27::from_secs;
         let half = Ticks27::from_ms(500);
         // compliant for 9.5 s: not yet
-        for i in 0..19 {
-            let (ev, ok) = c.compliant(t(i), half);
-            assert!(ev.is_none() && !ok);
+        for _ in 0..19 {
+            assert!(!c.compliant(half));
         }
-        let (_, ok) = c.compliant(t(19), half);
-        assert!(ok);
+        assert!(c.compliant(half));
         let ev = c.enter(t(20));
         assert_eq!(
             (ev.from, ev.to, ev.cause),
@@ -482,11 +530,55 @@ mod tests {
             Cause::Refused,
         );
         assert!(ev.is_some());
-        // compliant again: the reasons clear once
-        let (ev, _) = c.compliant(t(24), half);
-        assert_eq!(ev.unwrap().cause, Cause::Cleared);
-        let (ev, _) = c.compliant(t(25), half);
-        assert!(ev.is_none());
+        // compliant again: the reasons stay for the hysteresis, then clear, said once
+        for i in 0..19 {
+            assert!(!c.compliant(half));
+            assert!(c.settle(t(24 + i)).is_none());
+        }
+        assert_eq!(c.status().reasons.len(), 2);
+        assert!(c.compliant(half));
+        assert!(c.status().reasons.is_empty());
+        assert_eq!(c.settle(t(44)).unwrap().cause, Cause::Cleared);
+        assert!(c.compliant(half));
+        assert!(c.settle(t(45)).is_none());
+        // every refusal counted by rule
+        assert_eq!(
+            c.status().refusals,
+            vec![
+                ("PT-RATE-CEILING".to_string(), 2),
+                ("PT-LOSS".to_string(), 1)
+            ]
+        );
+    }
+
+    /// A reason that comes and goes within the hysteresis (a refused frame now and then) is
+    /// one line, with its count and where it was first and last seen, not a refused line and
+    /// a cleared line each time.
+    #[test]
+    fn a_reason_that_comes_and_goes_is_said_once() {
+        let mut c = ctl();
+        let frame = Ticks27::from_ms(32);
+        let mut events = Vec::new();
+        for k in 0..6_000u64 {
+            let at = Ticks27(k as i64 * frame.0);
+            // a continuity refusal every 4 s
+            if k % 125 == 0 {
+                let r = Reason::gate(Rule::AudioContinuity, "a gap", "none").at(crate::At {
+                    group: Some(k),
+                    au: None,
+                });
+                events.extend(c.refused(at, vec![r], Cause::Refused));
+            } else {
+                c.compliant(frame);
+            }
+            events.extend(c.settle(at));
+        }
+        assert_eq!(events.len(), 1, "{events:?}");
+        let st = c.status();
+        assert_eq!(st.reasons[0].count, 48);
+        assert_eq!(st.reasons[0].at.group, Some(0));
+        assert_eq!(st.reasons[0].last.group, Some(5875));
+        assert_eq!(st.stats.units_refused, 48);
     }
 
     #[test]

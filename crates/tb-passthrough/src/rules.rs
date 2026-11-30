@@ -272,6 +272,8 @@ pub struct Reason {
     pub required: String,
     /// Where it was first seen while it has been a reason.
     pub at: At,
+    /// Where it was last seen.
+    pub last: At,
     /// How many groups (or frames) it was seen in while it has been a reason.
     pub count: u64,
 }
@@ -284,6 +286,7 @@ impl Reason {
             observed: observed.into(),
             required: required.into(),
             at: At::default(),
+            last: At::default(),
             count: 1,
         }
     }
@@ -291,6 +294,7 @@ impl Reason {
     /// The same reason, seen at `at`.
     pub fn at(mut self, at: At) -> Self {
         self.at = at;
+        self.last = at;
         self
     }
 }
@@ -309,7 +313,11 @@ impl fmt::Display for Reason {
             write!(f, ", access unit {a}")?;
         }
         if self.count > 1 {
-            write!(f, " (×{})", self.count)?;
+            write!(f, " (×{}", self.count)?;
+            if let Some(g) = self.last.group.filter(|g| Some(*g) != self.at.group) {
+                write!(f, ", last in group {g}")?;
+            }
+            write!(f, ")")?;
         }
         Ok(())
     }

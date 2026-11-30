@@ -611,10 +611,7 @@ impl AudioGate {
             run.last_in = Some((p, run.frames - 1));
         }
         let passing = run.passing;
-        let (ev, enough) = self.ctl.compliant(now, Ticks27(FRAME_TICKS));
-        if let Some(ev) = ev {
-            self.out.push_back(AudioOutput::Event(ev));
-        }
+        let enough = self.ctl.compliant(Ticks27(FRAME_TICKS));
         if passing {
             self.out.push_back(AudioOutput::Release(ReleasedFrame {
                 data: f,
@@ -657,6 +654,9 @@ impl AudioGate {
             // (a shadow run off the map anchors again at the next frame: the stream itself is
             // compliant, its hysteresis goes on)
             self.run = None;
+        }
+        if let Some(ev) = self.ctl.settle(now) {
+            self.out.push_back(AudioOutput::Event(ev));
         }
     }
 

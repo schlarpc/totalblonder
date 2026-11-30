@@ -6,8 +6,8 @@ mod common;
 use common::*;
 use tb_media::{CodecId, Packet, Rational, StreamIndex};
 use tb_passthrough::{
-    AudioCodec, AudioGate, AudioSwitch, AudioTarget, DialnormPolicy, FRAME_TICKS, InputMap, Layout,
-    Mode,
+    AudioCodec, AudioGate, AudioSwitch, AudioTarget, Cause, DialnormPolicy, FRAME_TICKS, InputMap,
+    Layout, Mode,
 };
 use tb_timeline::Ticks27;
 
@@ -399,4 +399,40 @@ fn seven_one_against_a_five_one_descriptor() {
         .map(|r| r.observed.clone())
         .unwrap();
     assert!(d.contains("number_of_channels 5"), "{d}");
+}
+
+/// A track whose timestamps jump now and then, more often than the hysteresis (a gap every
+/// 4 s): it never passes, and says so in one line with the count, not a refused line and a
+/// cleared line at each jump (45 lines in 195 s, as a real input did).
+#[test]
+fn a_refusal_now_and_then_is_one_line() {
+    let frames = ac3_frames(16);
+    let mut pk = packets(&frames, 6_000);
+    // from every 125th frame on the timestamps are 100 ms later
+    for (k, (p, _)) in pk.iter_mut().enumerate() {
+        let shift = (k / 125) as i64 * 100;
+        p.pts = p.pts.map(|t| t + shift);
+        p.dts = p.pts;
+    }
+    let (g, log) = run(target(), CodecId::Ac3, &pk);
+    assert_eq!(g.mode(), Mode::Transcoding);
+    assert_eq!(log.events.len(), 1, "{:?}", log.events);
+    let st = g.status();
+    assert_eq!(st.reasons.len(), 1);
+    let r = &st.reasons[0];
+    assert_eq!(r.rule.id, "PT-A-CONTINUITY");
+    assert_eq!(r.count, 47);
+    assert_eq!((r.at.group, r.last.group), (Some(125), Some(5875)));
+    assert_eq!(st.refusals, vec![("PT-A-CONTINUITY".to_string(), 47)]);
+    // compliant for the hysteresis after the last jump: cleared, said once
+    let mut pk2 = packets(&frames, 6_000 + 400);
+    for (k, (p, _)) in pk2.iter_mut().enumerate() {
+        let shift = (k.min(5_999) / 125) as i64 * 100;
+        p.pts = p.pts.map(|t| t + shift);
+        p.dts = p.pts;
+    }
+    let (g, log) = run(target(), CodecId::Ac3, &pk2);
+    assert_eq!(g.mode(), Mode::Passing);
+    let causes: Vec<_> = log.events.iter().map(|e| e.cause).collect();
+    assert_eq!(causes, vec![Cause::Refused, Cause::Compliant], "{causes:?}");
 }

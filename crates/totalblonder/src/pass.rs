@@ -477,9 +477,8 @@ impl StreamMetrics {
         m
     }
 
-    /// Counts an event: the cause, and every reason that refused (its count since the last
-    /// event of the stream).
-    fn event(&self, ev: &ModeEvent, last: &mut Vec<(String, u64)>) {
+    /// Counts an event by its cause.
+    fn event(&self, ev: &ModeEvent) {
         if let Some(c) = CAUSES
             .iter()
             .position(|c| *c == ev.cause)
@@ -487,35 +486,31 @@ impl StreamMetrics {
         {
             c.inc();
         }
-        for r in &ev.reasons {
-            let before = last
-                .iter()
-                .find(|(id, _)| *id == r.rule.id)
-                .map_or(0, |x| x.1);
-            let n = if r.count >= before {
-                r.count - before
-            } else {
-                r.count
-            };
+    }
+
+    /// The gate's state now: mode, depth, counters; `dt` milliseconds of the mode. The
+    /// refusals by rule are the gate's own tally (every refused unit, whether an event said it
+    /// or not); `last` is the tally as last counted.
+    fn status(
+        &self,
+        st: &tb_passthrough::Status,
+        dt: u64,
+        released: u64,
+        last: &mut Vec<(String, u64)>,
+    ) {
+        for (id, n) in &st.refusals {
+            let before = last.iter().find(|(i, _)| i == id).map_or(0, |x| x.1);
             let c = self
                 .refusals
                 .iter()
-                .find(|(id, _)| *id == r.rule.id)
+                .find(|(i, _)| i == id)
                 .or_else(|| self.refusals.last())
                 .map(|x| &x.1);
             if let Some(c) = c {
-                c.add(n);
+                c.add(n.saturating_sub(before));
             }
         }
-        *last = ev
-            .reasons
-            .iter()
-            .map(|r| (r.rule.id.clone(), r.count))
-            .collect();
-    }
-
-    /// The gate's state now: mode, depth, counters; `dt` milliseconds of the mode.
-    fn status(&self, st: &tb_passthrough::Status, dt: u64, released: u64) {
+        last.clone_from(&st.refusals);
         self.mode.set(u64::from(st.mode.gauge()));
         if let Some(c) = self.mode_ms.get(usize::from(st.mode.gauge())) {
             c.add(dt);
@@ -590,7 +585,9 @@ pub struct ReasonState {
     pub group: Option<u64>,
     /// The access unit.
     pub au: Option<u64>,
-    /// How many groups (frames) it was seen in.
+    /// The group (frame) it was last seen in.
+    pub last_group: Option<u64>,
+    /// How many groups (frames) it was seen in while it has been a reason.
     pub count: u64,
 }
 
@@ -604,6 +601,7 @@ fn reasons(v: &[Reason]) -> Vec<ReasonState> {
             required: r.required.clone(),
             group: r.at.group,
             au: r.at.au,
+            last_group: r.last.group,
             count: r.count,
         })
         .collect()
@@ -1056,7 +1054,7 @@ impl PassPath {
                         }
                         log_event(&self.ctx, &self.service, self.vcodec, &ev);
                         if let Some(m) = self.stats.video.as_ref() {
-                            m.event(&ev, &mut v.last);
+                            m.event(&ev);
                         }
                     }
                 }
@@ -1115,7 +1113,7 @@ impl PassPath {
                         let codec = self.acodecs.get(k).copied().unwrap_or("ac3");
                         log_event(&self.ctx, &self.service, codec, &ev);
                         if let Some(Some(m)) = self.stats.audio.get(k) {
-                            m.event(&ev, &mut a.last);
+                            m.event(&ev);
                         }
                     }
                 }
@@ -1144,10 +1142,11 @@ impl PassPath {
     }
 
     /// The state API's and the metrics' picture of every opted-in stream.
-    fn publish(&self, now: u64, dt: u64) {
+    fn publish(&mut self, now: u64, dt: u64) {
         let mut v = Vec::new();
+        let service = self.service.clone();
         let state = |stream: String, codec: &str, st: tb_passthrough::Status| StreamState {
-            service: self.service.clone(),
+            service: service.clone(),
             stream,
             codec: codec.to_owned(),
             mode: st.mode.name(),
@@ -1166,18 +1165,18 @@ impl PassPath {
                 st.stats.slips,
             ],
         };
-        if let Some(g) = self.video.as_ref() {
+        if let Some(g) = self.video.as_mut() {
             let st = g.gate.status();
             if let Some(m) = self.stats.video.as_ref() {
-                m.status(&st, dt, st.stats.units_released);
+                m.status(&st, dt, st.stats.units_released, &mut g.last);
             }
             v.push(state("video".to_owned(), self.vcodec, st));
         }
-        for (k, a) in self.audio.iter().enumerate() {
+        for (k, a) in self.audio.iter_mut().enumerate() {
             let Some(a) = a else { continue };
             let st = a.gate.status();
             if let Some(Some(m)) = self.stats.audio.get(k) {
-                m.status(&st, dt, st.stats.units_released);
+                m.status(&st, dt, st.stats.units_released, &mut a.last);
             }
             let codec = self.acodecs.get(k).copied().unwrap_or("ac3");
             v.push(state(format!("audio.{}", k + 1), codec, st));
@@ -1218,6 +1217,9 @@ pub fn log_event(ctx: &tracing::Span, service: &str, codec: &str, ev: &ModeEvent
         }
         if let Some(a) = r.at.au {
             w.set(k("au"), a);
+        }
+        if let Some(g) = r.last.group.filter(|g| Some(*g) != r.at.group) {
+            w.set(k("last_group"), g);
         }
         w.set(k("count"), r.count);
     }
