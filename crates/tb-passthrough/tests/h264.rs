@@ -20,8 +20,7 @@ use tb_timeline::Ticks27;
 const P2997: i64 = 900_900;
 
 fn fixture() -> Vec<u8> {
-    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../tb-h264/tests/fixtures/sd_ibbp_hrd.264");
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sd_ibbp_hrd.264");
     std::fs::read(p).unwrap()
 }
 

@@ -254,7 +254,7 @@ mod tests {
 
     fn fixture(name: &str) -> Vec<u8> {
         let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../tb-h264/tests/fixtures")
+            .join("tests/fixtures")
             .join(name);
         std::fs::read(p).unwrap_or_default()
     }
