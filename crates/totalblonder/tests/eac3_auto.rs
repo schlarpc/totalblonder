@@ -157,25 +157,27 @@ fn source_at(j: u64) -> usize {
     }
 }
 
-/// A PMT section's version and its E-AC-3 descriptor's number_of_channels.
-fn pmt_fields(section: &[u8]) -> (u8, Option<u8>) {
+/// A PMT section's version and the number_of_channels of each of its E-AC-3 descriptors, in
+/// the order of its elementary streams.
+fn pmt_fields(section: &[u8]) -> (u8, Vec<u8>) {
     let version = (section[5] >> 1) & 0x1F;
     let len = usize::from(u16::from_be_bytes([section[1], section[2]]) & 0x0FFF) + 3;
     let pil = usize::from(u16::from_be_bytes([section[10], section[11]]) & 0x0FFF);
     let mut i = 12 + pil;
+    let mut out = Vec::new();
     while i + 5 <= len - 4 {
         let st = section[i];
         let eil = usize::from(u16::from_be_bytes([section[i + 3], section[i + 4]]) & 0x0FFF);
         let mut d = i + 5;
         while st == 0x87 && d + 2 <= i + 5 + eil {
             if section[d] == 0xCC {
-                return (version, Some(section[d + 3] & 7));
+                out.push(section[d + 3] & 7);
             }
             d += 2 + usize::from(section[d + 1]);
         }
         i += 5 + eil;
     }
-    (version, None)
+    (version, out)
 }
 
 /// A/52 Table G.3 for an acmod.
@@ -187,14 +189,41 @@ fn channels_of(acmod: u8) -> u8 {
     }
 }
 
-#[test]
-fn an_auto_eac3_track_switches_with_its_pmt() {
-    let text = "[[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n\
+/// One audio frame on the carrier: its first and last packet, its PTS (90 kHz) and acmod.
+#[derive(Clone, Copy, Debug)]
+struct Frame {
+    start: usize,
+    end: usize,
+    pts: u64,
+    acmod: u8,
+    /// Its last byte's arrival before its PTS, ms.
+    margin: f64,
+}
+
+/// A program of synthetic H.264 and `tracks` auto E-AC-3 tracks at 448 kbit/s, all fed the
+/// same live source (5.1, stereo, mono, 5.1), through the track, the table rebuild every
+/// 250 ms and the carrier's mux, stepped by 1 ms of process time as the offline runtime does.
+/// Every check that holds for any number of tracks is made here; it returns the program's
+/// counters and, per track, the frames on the carrier.
+fn run(tracks: usize) -> (tb_mux::ProgramStats, Vec<Vec<Frame>>) {
+    let langs = ["eng", "spa", "fra"];
+    let audio: Vec<String> = (0..tracks)
+        .map(|i| {
+            format!(
+                "{{ language = \"{}\", codec = \"eac3\", layout = \"auto\", kbps = 448 }}",
+                langs[i]
+            )
+        })
+        .collect();
+    let text = format!(
+        "[[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n\
         [[carrier.program]]\nnumber = 1\nservice = \"s\"\n\
-        video = { format = \"1080p\", codec = \"h264\", max_kbps = 6000 }\n\
-        audio = [ { codec = \"eac3\", layout = \"auto\", kbps = 448 } ]\n\
-        [[service]]\nid = \"s\"\nname = \"S\"\nchannel = \"20.1\"\nsource_id = 1\n";
-    let plant = totalblonder::config::load(text).unwrap();
+        video = {{ format = \"1080p\", codec = \"h264\", max_kbps = 6000 }}\n\
+        audio = [ {} ]\n\
+        [[service]]\nid = \"s\"\nname = \"S\"\nchannel = \"20.1\"\nsource_id = 1\n",
+        audio.join(", ")
+    );
+    let plant = totalblonder::config::load(&text).unwrap();
     let c = &plant.carriers[0];
     let prog = &c.programs[0];
     let (profile, level) = match prog.psip.video.codec {
@@ -226,26 +255,31 @@ fn an_auto_eac3_track_switches_with_its_pmt() {
         tables: shared.clone(),
         services: vec![prog.service.clone()],
     }];
-    let (ltx, lrx) = std::sync::mpsc::sync_channel(totalblonder::audio::DRAIN_MAX);
-    let follow = totalblonder::metrics::Gauge::default();
-    follow.set(1);
-    let plan = &prog.audio[0];
-    let switch = TrackSwitch::new(shared.clone(), &c.lineup, plan, 0, 0);
-    assert!(switch.is_some());
-    let mut track = Track::new(
-        c.id,
-        plan,
-        0,
-        0,
-        stc0,
-        p0,
-        tx.clone(),
-        [Some(lrx), None],
-        Some(follow),
-        None,
-    )
-    .unwrap()
-    .with_pmt_switch(switch);
+    let mut feeds = Vec::new();
+    let mut track_list = Vec::new();
+    for (k, plan) in prog.audio.iter().enumerate() {
+        let (ltx, lrx) = std::sync::mpsc::sync_channel(totalblonder::audio::DRAIN_MAX);
+        let follow = totalblonder::metrics::Gauge::default();
+        follow.set(1);
+        let switch = TrackSwitch::new(shared.clone(), &c.lineup, plan, 0, k);
+        assert!(switch.is_some());
+        let track = Track::new(
+            c.id,
+            plan,
+            0,
+            k,
+            stc0,
+            p0,
+            tx.clone(),
+            [Some(lrx), None],
+            Some(follow),
+            None,
+        )
+        .unwrap()
+        .with_pmt_switch(switch);
+        feeds.push(ltx);
+        track_list.push(track);
+    }
     let mut kernels = Kernels::new();
 
     let frames = 240u64;
@@ -261,9 +295,14 @@ fn an_auto_eac3_track_switches_with_its_pmt() {
         ((rng >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 0.4
     };
     let mut next_tables = 0u64;
-    let feed = |ltx: &SyncSender<LiveAudio>, m: LiveAudio| ltx.try_send(m).unwrap();
+    let feed = |feeds: &[SyncSender<LiveAudio>], m: &dyn Fn() -> LiveAudio| {
+        for f in feeds {
+            f.try_send(m()).unwrap();
+        }
+    };
     let step = HZ / 1000;
     let mut t = 0u64;
+    let mut n0 = 0u64;
     while t < end + HZ / 10 {
         t += step;
         if t >= next_tables {
@@ -278,25 +317,29 @@ fn an_auto_eac3_track_switches_with_its_pmt() {
             );
             next_tables += HZ / 4;
         }
-        // The track's frame j is made Δ before its time, the source's blocks half a second
+        // The tracks' frame j is made Δ before its time, the source's blocks half a second
         // ahead of it.
         while j < frames && p0 + j * FRAME_TICKS <= t + delay {
             let head = p0 + j * FRAME_TICKS;
-            let origin = p0;
-            while origin + made * HZ / 48_000 < head + HZ / 2 {
-                let at = origin + made * HZ / 48_000;
+            while p0 + made * HZ / 48_000 < head + HZ / 2 {
+                let at = p0 + made * HZ / 48_000;
                 let ch = source_at((at - p0) / FRAME_TICKS);
                 if ch != fed_channels {
-                    feed(&ltx, LiveAudio::Format(format(ch)));
+                    feed(&feeds, &|| LiveAudio::Format(format(ch)));
                     fed_channels = ch;
                 }
-                let planes = (0..ch)
+                let planes: Vec<Vec<f32>> = (0..ch)
                     .map(|_| (0..1024).map(|_| noise()).collect())
                     .collect();
-                feed(&ltx, LiveAudio::Block { at, planes });
+                feed(&feeds, &|| LiveAudio::Block {
+                    at,
+                    planes: planes.clone(),
+                });
                 made += 1024;
             }
-            track.step(&mut kernels);
+            for tr in &mut track_list {
+                tr.step(&mut kernels);
+            }
             j += 1;
         }
         while p0 + k * VIDEO_FRAME <= (t + delay).min(end) {
@@ -314,6 +357,7 @@ fn an_auto_eac3_track_switches_with_its_pmt() {
         if carrier.mux.stats().slots == 0 {
             let n = carrier.mux.clock().slot_at_or_after(Stc(stc0 + out_start));
             carrier.mux.start_at(n);
+            n0 = n;
         }
         carrier.drain();
         carrier.wall(
@@ -324,24 +368,24 @@ fn an_auto_eac3_track_switches_with_its_pmt() {
     }
     assert_eq!(carrier.refused.get(), 0);
     let s = carrier.mux.program_stats(0).unwrap();
-    assert_eq!((s.audio_dropped, s.video_dropped), (0, 0));
-    // From the slate's stereo to 5.1, then stereo, mono and 5.1.
-    assert_eq!(s.pmt_switches, 4, "{s:?}");
+    assert_eq!((s.audio_dropped, s.video_dropped), (0, 0), "{s:?}");
+    // Per track: from the slate's stereo to 5.1, then stereo, mono and 5.1.
+    assert_eq!(s.pmt_switches, 4 * tracks as u64, "{s:?}");
     eprintln!(
-        "{} audio frames, {} pictures; the longest a frame waited for its PMT: {:.1} ms",
+        "{tracks} track(s): {} audio frames, {} pictures; the longest a frame waited for its \
+         PMT: {:.1} ms",
         s.audio_aus,
         s.video_aus,
         s.max_switch_wait as f64 / 27_000.0
     );
 
-    // The carrier's packets: each PMT (slot, version, channels) and each audio frame (first
-    // slot, last slot, acmod).
+    // The carrier's packets: each PMT (packet, version, channels per track) and each track's
+    // frames, and its elementary stream.
     let pmt_pid = prog.psip.pmt_pid.pid().get();
-    let apid = prog.psip.audio[0].pid.pid().get();
-    let mut pmts: Vec<(usize, u8, u8)> = Vec::new();
-    let mut frames_seen: Vec<(usize, usize, u8)> = Vec::new();
-    // The track's elementary stream: the PES payloads.
-    let mut es_bytes: Vec<u8> = Vec::new();
+    let apids: Vec<u16> = prog.psip.audio.iter().map(|a| a.pid.pid().get()).collect();
+    let mut pmts: Vec<(usize, u8, Vec<u8>)> = Vec::new();
+    let mut seen: Vec<Vec<Frame>> = vec![Vec::new(); tracks];
+    let mut es_bytes: Vec<Vec<u8>> = vec![Vec::new(); tracks];
     for (n, p) in bytes.as_chunks::<188>().0.iter().enumerate() {
         let pid = (u16::from(p[1] & 0x1F) << 8) | u16::from(p[2]);
         let pusi = p[1] & 0x40 != 0;
@@ -352,17 +396,35 @@ fn an_auto_eac3_track_switches_with_its_pmt() {
         };
         if pid == pmt_pid && pusi {
             let (v, ch) = pmt_fields(&p[off + 1..]);
-            pmts.push((n, v, ch.unwrap()));
-        } else if pid == apid {
+            assert_eq!(ch.len(), tracks);
+            pmts.push((n, v, ch));
+        } else if let Some(i) = apids.iter().position(|&a| a == pid) {
             if pusi {
                 let pl = &p[off..];
+                let b = &pl[9..14];
+                let pts = (u64::from(b[0] >> 1 & 7) << 30)
+                    | (u64::from(b[1]) << 22)
+                    | (u64::from(b[2] >> 1) << 15)
+                    | (u64::from(b[3]) << 7)
+                    | u64::from(b[4] >> 1);
                 let es = &pl[9 + usize::from(pl[8])..];
                 assert_eq!(&es[..2], &[0x0B, 0x77]);
-                frames_seen.push((n, n, (es[4] >> 1) & 7));
-                es_bytes.extend_from_slice(es);
-            } else if let Some(f) = frames_seen.last_mut() {
-                f.1 = n;
-                es_bytes.extend_from_slice(&p[off..]);
+                seen[i].push(Frame {
+                    start: n,
+                    end: n,
+                    pts,
+                    acmod: (es[4] >> 1) & 7,
+                    margin: 0.0,
+                });
+                es_bytes[i].extend_from_slice(es);
+            }
+            if let Some(f) = seen[i].last_mut() {
+                f.end = n;
+                let arrived = carrier.mux.clock().stc(n0 + n as u64 + 1).0;
+                f.margin = (f.pts * 300) as f64 / 27_000.0 - arrived as f64 / 27_000.0;
+            }
+            if !pusi && !seen[i].is_empty() {
+                es_bytes[i].extend_from_slice(&p[off..]);
             }
         }
     }
@@ -370,47 +432,56 @@ fn an_auto_eac3_track_switches_with_its_pmt() {
     // The new PMT's own packet leaving TBsys (188 bytes at 1 Mbit/s) and Bsys (184 bytes at
     // 80 kbit/s), after the slot it was sent in.
     let valid_after = 188.0 * 8.0 / 1e6 + 184.0 * 8.0 / 80_000.0 + slot_s;
-    let mut modes = Vec::new();
-    for &(start, _, acmod) in &frames_seen {
-        // The PMT in force: the last one sent long enough before the frame to be valid.
-        let in_force = pmts
-            .iter()
-            .rev()
-            .find(|p| p.0 < start && (start - p.0) as f64 * slot_s >= valid_after)
-            .unwrap();
-        assert_eq!(in_force.2, channels_of(acmod), "frame at packet {start}");
-        if modes.last() != Some(&acmod) {
-            modes.push(acmod);
-        }
-    }
-    for w in frames_seen.windows(2) {
-        let ((_, prev_end, a), (start, _, b)) = (w[0], w[1]);
-        if a != b {
-            let (at, ..) = *pmts
+    for (i, fs) in seen.iter().enumerate() {
+        let mut modes = Vec::new();
+        for f in fs {
+            // The PMT in force: the last one sent long enough before the frame to be valid.
+            let in_force = pmts
                 .iter()
-                .find(|p| p.0 > prev_end && p.2 == channels_of(b))
+                .rev()
+                .find(|p| p.0 < f.start && (f.start - p.0) as f64 * slot_s >= valid_after)
                 .unwrap();
-            assert!(pmts.iter().all(|p| p.0 < prev_end || p.0 >= at));
-            eprintln!(
-                "acmod {a} -> {b}: the PMT {:.2} ms after the last old packet, {:.2} ms before \
-                 the first new one",
-                (at - prev_end) as f64 * slot_s * 1000.0,
-                (start - at) as f64 * slot_s * 1000.0
+            assert_eq!(
+                in_force.2[i],
+                channels_of(f.acmod),
+                "track {i}, frame at {}",
+                f.start
             );
+            if modes.last() != Some(&f.acmod) {
+                modes.push(f.acmod);
+            }
+        }
+        // The source is 5.1 from the first frame (the PMT before it, the slate's stereo,
+        // switches at it), then stereo, mono and 5.1.
+        assert_eq!(modes, vec![7, 2, 1, 7], "track {i}");
+        for w in fs.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            if a.acmod != b.acmod {
+                let (at, ..) = *pmts
+                    .iter()
+                    .find(|p| p.0 > a.end && p.2[i] == channels_of(b.acmod))
+                    .unwrap();
+                assert!(
+                    pmts.iter()
+                        .all(|p| p.0 < a.end || p.0 >= at || p.2[i] == channels_of(a.acmod))
+                );
+                eprintln!(
+                    "track {i}: acmod {} -> {}: the PMT {:.2} ms after the last old packet, \
+                     {:.2} ms before the first new one",
+                    a.acmod,
+                    b.acmod,
+                    (at - a.end) as f64 * slot_s * 1000.0,
+                    (b.start - at) as f64 * slot_s * 1000.0
+                );
+            }
         }
     }
-    // The source is 5.1 from the first frame (the PMT before it, the slate's stereo, switches
-    // at it), then stereo, mono and 5.1.
-    assert_eq!(modes, vec![7, 2, 1, 7]);
     let mut versions: Vec<u8> = pmts.iter().map(|p| p.1).collect();
     versions.dedup();
-    let steps: Vec<u8> = versions
-        .windows(2)
-        .map(|w| (w[1] + 32 - w[0]) % 32)
-        .collect();
-    assert!(steps.iter().all(|&d| d == 1), "{versions:?}");
-    // Version 0 (the slate's stereo) is replaced by the first switch before it is sent.
-    assert_eq!(versions, vec![1, 2, 3, 4]);
+    // Version 0 (the slate's stereo) is replaced by the first switch before it is sent; then
+    // one version per switch.
+    let want: Vec<u8> = (1..=4 * tracks as u8).collect();
+    assert_eq!(versions, want);
 
     let r = tb_ts_verify::check(
         &bytes,
@@ -438,74 +509,110 @@ fn an_auto_eac3_track_switches_with_its_pmt() {
         .is_err()
     {
         eprintln!("ffmpeg not found: decode skipped");
-        return;
+        return (s, seen);
     }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("carrier.ts");
     std::fs::write(&path, &bytes).unwrap();
-    if let Ok(keep) = std::env::var("TB_KEEP_TS") {
-        std::fs::write(keep, &bytes).unwrap();
+    for (i, fs) in seen.iter().enumerate() {
+        // The track decoded strictly, every frame: its elementary stream as E-AC-3, and the
+        // carrier with the track mapped (the synthetic video's slices are not decodable:
+        // what ffmpeg says about them while probing is left out).
+        let es_path = dir.path().join(format!("track{i}.eac3"));
+        std::fs::write(&es_path, &es_bytes[i]).unwrap();
+        let out = std::process::Command::new("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-err_detect"])
+            .arg("crccheck+bitstream+buffer+explode")
+            .args(["-xerror", "-f", "eac3", "-i"])
+            .arg(&es_path)
+            .args(["-ac", "2", "-f", "s16le", "-"])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && err.is_empty(), "{err}");
+        assert_eq!(out.stdout.len(), fs.len() * 1536 * 4);
+        let map = format!("0:a:{i}");
+        let out = std::process::Command::new("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-err_detect"])
+            .arg("crccheck+bitstream+buffer+explode")
+            .args(["-xerror", "-i"])
+            .arg(&path)
+            .args(["-map", &map, "-ac", "2", "-f", "s16le", "-"])
+            .output()
+            .unwrap();
+        let err: Vec<String> = String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .filter(|l| !l.starts_with("[h264 @"))
+            .map(str::to_owned)
+            .collect();
+        assert!(out.status.success() && err.is_empty(), "{err:?}");
+        assert_eq!(out.stdout.len(), fs.len() * 1536 * 4);
+        let out = std::process::Command::new("ffprobe")
+            .args(["-v", "quiet", "-select_streams", &format!("a:{i}")])
+            .args(["-show_entries", "frame=channels", "-of", "csv=p=0"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let counts: Vec<u32> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.trim().trim_end_matches(',').parse().ok())
+            .collect();
+        let want: Vec<u32> = fs
+            .iter()
+            .map(|f| match f.acmod {
+                1 => 1,
+                2 => 2,
+                _ => 6,
+            })
+            .collect();
+        assert_eq!(
+            counts, want,
+            "ffprobe's channels of track {i}, frame by frame"
+        );
+        let mut runs = counts.clone();
+        runs.dedup();
+        eprintln!(
+            "track {i}: ffmpeg decoded {} frames strictly; ffprobe's channels by run: {runs:?}",
+            counts.len()
+        );
     }
-    // The track decoded strictly, every frame: its elementary stream as E-AC-3, and the
-    // carrier with the track mapped (the synthetic video's slices are not decodable: what
-    // ffmpeg says about them while probing is left out).
-    let es_path = dir.path().join("track.eac3");
-    std::fs::write(&es_path, &es_bytes).unwrap();
-    let out = std::process::Command::new("ffmpeg")
-        .args(["-nostdin", "-v", "error", "-err_detect"])
-        .arg("crccheck+bitstream+buffer+explode")
-        .args(["-xerror", "-f", "eac3", "-i"])
-        .arg(&es_path)
-        .args(["-ac", "2", "-f", "s16le", "-"])
-        .output()
-        .unwrap();
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success() && err.is_empty(), "{err}");
-    assert_eq!(out.stdout.len(), frames_seen.len() * 1536 * 4);
-    let out = std::process::Command::new("ffmpeg")
-        .args(["-nostdin", "-v", "error", "-err_detect"])
-        .arg("crccheck+bitstream+buffer+explode")
-        .args(["-xerror", "-i"])
-        .arg(&path)
-        .args(["-map", "0:a:0", "-ac", "2", "-f", "s16le", "-"])
-        .output()
-        .unwrap();
-    let err: Vec<String> = String::from_utf8_lossy(&out.stderr)
-        .lines()
-        .filter(|l| !l.starts_with("[h264 @"))
-        .map(str::to_owned)
-        .collect();
-    assert!(out.status.success() && err.is_empty(), "{err:?}");
-    assert_eq!(out.stdout.len(), frames_seen.len() * 1536 * 4);
-    let out = std::process::Command::new("ffprobe")
-        .args(["-v", "quiet", "-select_streams", "a:0", "-show_entries"])
-        .args(["frame=channels", "-of", "csv=p=0"])
-        .arg(&path)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let counts: Vec<u32> = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| l.trim().trim_end_matches(',').parse().ok())
-        .collect();
-    let want: Vec<u32> = frames_seen
-        .iter()
-        .map(|f| match f.2 {
-            1 => 1,
-            2 => 2,
-            _ => 6,
-        })
-        .collect();
-    assert_eq!(counts.len(), want.len());
-    assert_eq!(counts, want, "ffprobe's channels, frame by frame");
-    let mut runs = counts.clone();
-    runs.dedup();
+    (s, seen)
+}
+
+#[test]
+fn an_auto_eac3_track_switches_with_its_pmt() {
+    run(1);
+}
+
+/// Two auto E-AC-3 tracks of one program fed the same source switch on the same frame: two
+/// switches, consecutive versions (the second also says the first track's new mode). The
+/// second track's switch is sent once the first's has gone whole, so its frame waits for two
+/// PMTs in Bsys at most; it still goes inside its lead: no frame is late, and each frame of a
+/// new mode ends before its PTS.
+#[test]
+fn two_tracks_switching_on_one_frame_take_consecutive_versions() {
+    let (s, seen) = run(2);
+    // The two tracks' frames carry the same PTS, and change mode on the same ones.
+    assert_eq!(seen[0].len(), seen[1].len());
+    for (a, b) in seen[0].iter().zip(&seen[1]) {
+        assert_eq!((a.pts, a.acmod), (b.pts, b.acmod));
+    }
+    for (i, fs) in seen.iter().enumerate() {
+        let least = fs
+            .windows(2)
+            .filter(|w| w[0].acmod != w[1].acmod)
+            .map(|w| w[1].margin)
+            .fold(f64::MAX, f64::min);
+        let usual = fs.iter().map(|f| f.margin).fold(f64::MAX, f64::min);
+        eprintln!(
+            "track {i}: the first frames of new modes end at least {least:.1} ms before their \
+             PTS (any frame: {usual:.1} ms)"
+        );
+        assert!(least > 0.0);
+    }
     eprintln!(
-        "ffmpeg decoded {} frames strictly; ffprobe's channels by run: {runs:?}",
-        counts.len()
+        "two tracks: the longest a frame waited for its PMT {:.1} ms",
+        s.max_switch_wait as f64 / 27_000.0
     );
 }

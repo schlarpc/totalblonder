@@ -820,6 +820,23 @@ arrive, so it describes no frame wrongly (`tb-mux` tests
 `a_switch_on_a_dropped_frame_still_takes_its_version`: versions 0, 1, 2 and 0, 1, 2, 3).
 A switch of one stream may be sent while a switch of another stream of the program waits
 for its access unit, once that one has been sent whole: the versions still go out in order.
+
+**Two tracks switching on one frame.** Two `auto` tracks of one program fed the same source
+change mode on the same frame. Each stamps its own switch, so the versions are consecutive;
+the second also describes the first track's new mode. The second PMT goes out once the first
+has gone whole and its own track's old frame has ended, and it is valid only when Bsys has
+drained both. Worst case: a PAT, the first PMT and the second PMT in Bsys together, 552 bytes,
+55.2 ms at 80 kbit/s, plus about 4.5 ms in TBsys, counted from the first PMT. The first PMT
+goes when the old frame ends, which is at least about 61 ms before the new frame's PTS (the
+frame started 72 ms before it; a 2,560-byte frame takes about 10.5 ms). The new frame must then
+arrive whole, up to about 10.5 ms more, before its PTS. So in the worst case, with the largest
+frames and a PAT just ahead, the second track's frame does not fit. The mux then gives it up
+as late (§6.6): that track loses one frame, 32 ms, counted in `late_audio_frames_total`. Its
+switch moves to the next frame, so the PMT is still right and the version still steps by one.
+Measured in `totalblonder`'s test `two_tracks_switching_on_one_frame_take_consecutive_versions`
+(two 448 kbit/s tracks, 5.1, stereo, mono, 5.1): versions 1 to 8; the second track's frames
+waited up to 18.2 ms for their PMT and still ended 21.5 ms before their PTS; nothing was
+dropped. Three tracks switching together would add one more PMT, 18.4 ms more [unmeasured].
 `tb_psip::build::OnAir` and `pmt_table` make the PMT of a
 program's streams as on air, with the version the next table build would give it.
 `tb-ts-verify` judges each audio frame against the PMT valid when the frame's first packet
