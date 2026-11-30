@@ -54,9 +54,18 @@ it feeds the next.
 
 - SCTE 128-1 Table 7 lists colour_primaries, transfer_characteristics, matrix_coefficients
   and chroma_sample_loc_type_* as "see below" or "used", and its Note says that a used
-  element needs its present flag. So colour_description_present_flag and
-  chroma_loc_info_present_flag must be 1 (`VUI-COLOR`, `VUI-CHROMA-LOC`) [I]. The values
-  themselves are free; BT.709 and SMPTE ST 170 are only preferred.
+  element needs its present flag. So colour_description_present_flag must be 1
+  (`VUI-COLOR`) [I]. The values themselves are free; BT.709 and SMPTE ST 170 are only
+  preferred.
+- chroma_sample_loc_type_top_field and _bottom_field are "used" in the column "Allowed
+  Value", under the sentence "The AVC Receiver is expected to process the following VUI
+  syntax elements". "Used" is not a value. The table gives no allowed value for them, and
+  the Note (informative) takes as its example colour_description_present_flag, whose
+  elements are marked "see below", not "used". The text does not clearly require
+  chroma_loc_info_present_flag = 1. When the flag is 0, H.264 §E.2.1 infers both types as
+  0, the MPEG-2 siting. So an absent chroma location is advisory (`VUI-CHROMA-LOC`). A
+  present value outside 0 to 5 breaks H.264 §E.2.1 and is `SPS-SYNTAX`. SCTE 128-1 sets no
+  other limit on the value.
 - Table 11 is read as exact pairs (time_scale, num_units_in_tick), not as ratios
   (`VUI-TIMING`) [I]. Table 7 says "See Table 11".
 - When max_dec_frame_buffering is present, it shall *equal* MaxFrameBuffers
@@ -97,7 +106,7 @@ it feeds the next.
 |---|---|---|---|---|---|---|
 | NAL unit | 10 | 0 | 0 | 1 | 11 | 11 |
 | access unit | 14 | 2 | 0 | 0 | 16 | 16 |
-| parameter sets | 6 | 8 | 1 | 1 | 16 | 16 |
+| parameter sets | 6 | 7 | 1 | 2 | 16 | 16 |
 | profile/level | 14 | 4 | 0 | 0 | 18 | 16 |
 | format | 0 | 6 | 1 | 1 | 8 | 8 |
 | SEI and timing | 6 | 0 | 0 | 1 | 7 | 7 |
@@ -105,7 +114,7 @@ it feeds the next.
 | random access | 0 | 6 | 0 | 3 | 9 | 9 |
 | picture order | 1 | 0 | 2 | 0 | 3 | 3 |
 | HRD | 4 | 1 | 1 | 1 | 7 | 7 |
-| **all** | 55 | 34 | 5 | 12 | 106 | 104 |
+| **all** | 55 | 33 | 5 | 13 | 106 | 104 |
 
 ## Scope: NAL unit
 
@@ -161,7 +170,7 @@ it feeds the next.
 | 38 | `VUI-ASPECT` | cable | SCTE 128-1 Table 7 | aspect_ratio_idc is constrained by Tables 9A to 9C, so aspect_ratio_info_present_flag shall be 1. | yes |
 | 39 | `VUI-COLOR` | cable | SCTE 128-1 Table 7 and its Note | colour_primaries, transfer_characteristics and matrix_coefficients are used, so colour_description_present_flag shall be 1 (the Note: a used element needs its present flag). | yes |
 | 40 | `VUI-COLOR-PREFERRED` | advisory | SCTE 128-1 §7.2.1.2 | The preferred color description is BT.709 (1, 1, 1) for 1080 and 720 lines and SMPTE ST 170 (6, 6, 6) for 480 lines. | yes |
-| 41 | `VUI-CHROMA-LOC` | cable | SCTE 128-1 Table 7 and its Note | chroma_sample_loc_type_top_field and _bottom_field are used, so chroma_loc_info_present_flag shall be 1 (the Note: a used element needs its present flag). | yes |
+| 41 | `VUI-CHROMA-LOC` | advisory | SCTE 128-1 Table 7 and its Note; H.264 §E.2.1 | chroma_sample_loc_type_top_field and _bottom_field are listed as used, with no value constraint. Absent, they are inferred to be 0 (H.264 §E.2.1), the MPEG-2 siting; a present value outside 0 to 5 is SPS-SYNTAX. | yes |
 | 42 | `VUI-TIMING` | cable | SCTE 128-1 Table 7, Table 11 | timing_info_present_flag shall be 1, with time_scale and num_units_in_tick as Table 11 gives them for the frame rate. | yes |
 | 43 | `VUI-FIXED-FRAME-RATE` | operational | SCTE 128-1 Table 7, §7.2.1.6 | fixed_frame_rate_flag shall be 1; 0 signals low delay mode (or still pictures), which a passthrough on a fixed frame grid cannot carry. | yes |
 

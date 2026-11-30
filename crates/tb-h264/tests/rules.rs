@@ -956,3 +956,21 @@ fn timestamps_and_allow_list() {
     // allowed: reported as advisory, so the group stays passable
     assert!(g.passable());
 }
+
+/// SCTE 128-1 Table 7 lists the chroma sample location types as "used" without a value, and
+/// H.264 §E.2.1 infers both as 0 when they are absent: an absent chroma location is reported
+/// but leaves the group passable. A present one with any value in range blocks nothing.
+#[test]
+fn absent_chroma_location_is_advisory() {
+    let stream = rewrite_sps(&sd(), |s| s.vui.as_mut().unwrap().chroma_loc = None);
+    let vs = common::verify(&stream, Config::default());
+    assert!(
+        common::rule_counts(&vs).contains_key("VUI-CHROMA-LOC"),
+        "the absent field is still reported"
+    );
+    assert!(vs.iter().all(|g| g.passable()), "advisory only");
+    for loc in [(0, 0), (1, 1), (2, 2), (5, 5)] {
+        let stream = rewrite_sps(&sd(), |s| s.vui.as_mut().unwrap().chroma_loc = Some(loc));
+        assert!(ids(&stream, Config::default()).is_empty(), "{loc:?}");
+    }
+}

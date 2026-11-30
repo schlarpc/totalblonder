@@ -232,8 +232,8 @@ rules! {
         "colour_primaries, transfer_characteristics and matrix_coefficients are used, so colour_description_present_flag shall be 1 (the Note: a used element needs its present flag).";
     VuiColorPreferred, "VUI-COLOR-PREFERRED", ParameterSets, Advisory, Check::Yes, "SCTE 128-1 §7.2.1.2",
         "The preferred color description is BT.709 (1, 1, 1) for 1080 and 720 lines and SMPTE ST 170 (6, 6, 6) for 480 lines.";
-    VuiChromaLoc, "VUI-CHROMA-LOC", ParameterSets, Cable, Check::Yes, "SCTE 128-1 Table 7 and its Note",
-        "chroma_sample_loc_type_top_field and _bottom_field are used, so chroma_loc_info_present_flag shall be 1 (the Note: a used element needs its present flag).";
+    VuiChromaLoc, "VUI-CHROMA-LOC", ParameterSets, Advisory, Check::Yes, "SCTE 128-1 Table 7 and its Note; H.264 §E.2.1",
+        "chroma_sample_loc_type_top_field and _bottom_field are listed as used, with no value constraint. Absent, they are inferred to be 0 (H.264 §E.2.1), the MPEG-2 siting; a present value outside 0 to 5 is SPS-SYNTAX.";
     VuiTiming, "VUI-TIMING", ParameterSets, Cable, Check::Yes, "SCTE 128-1 Table 7, Table 11",
         "timing_info_present_flag shall be 1, with time_scale and num_units_in_tick as Table 11 gives them for the frame rate.";
     VuiFixedFrameRate, "VUI-FIXED-FRAME-RATE", ParameterSets, Operational, Check::Yes, "SCTE 128-1 Table 7, §7.2.1.6",

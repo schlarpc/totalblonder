@@ -775,7 +775,8 @@ impl Verifier {
         }
         if vui.chroma_loc.is_none() {
             self.emit(Rule::VuiChromaLoc, i, || {
-                "chroma_loc_info_present_flag 0; required: 1".to_string()
+                "chroma_loc_info_present_flag 0: chroma_sample_loc_type inferred as 0 (H.264 §E.2.1)"
+                    .to_string()
             });
         }
         // SCTE Table 9 format rows that depend only on the SPS.
