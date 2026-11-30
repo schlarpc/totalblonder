@@ -25,6 +25,81 @@ pub struct Extra {
     pub flood: Option<(usize, f64)>,
 }
 
+/// How a program's AVC video is written (video_type 0x1B): every frame one access unit in
+/// one PES packet, a random access point every `gop` frames, flags as SCTE 128-2 asks unless
+/// a field says otherwise.
+#[derive(Clone, Debug)]
+pub struct AvcOpts {
+    pub gop: usize,
+    /// An access unit delimiter first in every access unit.
+    pub aud: bool,
+    /// SPS and PPS in every random access point.
+    pub params: bool,
+    /// The SEI goes before the SPS.
+    pub sei_first: bool,
+    /// Bytes of SEI payload in a random access point.
+    pub sei_bytes: usize,
+    pub rai: bool,
+    /// The packet with random_access_indicator carries a PCR (the video PID is the PCR PID).
+    pub rai_pcr: bool,
+    pub espi: bool,
+    /// elementary_stream_priority_indicator on every packet of every picture.
+    pub espi_everywhere: bool,
+    pub profile: u8,
+    pub constraints: u8,
+    pub level: u8,
+    pub vui_timing: bool,
+    /// Bytes before the access unit in every PES payload.
+    pub junk: usize,
+    /// Every n-th frame's PES has no PTS.
+    pub no_pts_every: Option<usize>,
+}
+
+impl Default for AvcOpts {
+    fn default() -> Self {
+        AvcOpts {
+            gop: 15,
+            aud: true,
+            params: true,
+            sei_first: false,
+            sei_bytes: 20,
+            rai: true,
+            rai_pcr: true,
+            espi: true,
+            espi_everywhere: false,
+            profile: 100,
+            constraints: 0,
+            level: 40,
+            vui_timing: true,
+            junk: 0,
+            no_pts_every: None,
+        }
+    }
+}
+
+/// How a program's E-AC-3 audio is written (audio_type 0x87): one syncframe of six blocks
+/// per PES packet, independent substream 0, 48 kHz, 2/0.
+#[derive(Clone, Debug)]
+pub struct Eac3Opts {
+    /// Frame size, bytes (3,072: 768 kbit/s, more than the AC-3 buffer holds).
+    pub size: usize,
+    pub bsid: u8,
+    pub bsmod: u8,
+    /// Each frame in two PES packets, both with a PTS.
+    pub split: bool,
+}
+
+impl Default for Eac3Opts {
+    fn default() -> Self {
+        Eac3Opts {
+            size: 3072,
+            bsid: 16,
+            bsmod: 0,
+            split: false,
+        }
+    }
+}
+
 /// Description of one program.
 #[derive(Clone, Debug)]
 pub struct Prog {
@@ -64,6 +139,10 @@ pub struct Prog {
     pub source_id: u16,
     pub name: &'static str,
     pub sld: bool,
+    pub avc: AvcOpts,
+    pub eac3: Eac3Opts,
+    /// Audio frame `.0` of the main audio gets its PTS moved by `.1` ticks.
+    pub audio_pts_shift: Option<(usize, i64)>,
 }
 
 /// An AC-3 descriptor: 48 kHz, bsid 8, 192 kbit/s exact, the given bsmod, acmod 2/0, full
@@ -128,8 +207,186 @@ impl Prog {
             source_id: number,
             name: "TEST",
             sld: true,
+            avc: AvcOpts::default(),
+            eac3: Eac3Opts::default(),
+            audio_pts_shift: None,
         }
     }
+
+    /// A program of AVC video (High profile, level 4.0) with E-AC-3 audio in English (the
+    /// primary main service) and an AC-3 track in Spanish, signaled as SCTE 128-2 and
+    /// A/53 Part 3 ask.
+    pub fn avc(number: u16) -> Self {
+        let mut p = Prog::new(number);
+        p.video_type = 0x1B;
+        p.video_desc = vec![0x06, 0x01, 0x02, 0x28, 0x04, 100, 0x00, 40, 0x3F];
+        p.audio_type = 0x87;
+        p.audio_desc = [
+            vec![0x05, 0x04, b'A', b'C', b'-', b'3'],
+            eac3_desc_with(0, 2, Some((0, 1)), b"eng"),
+            iso639(b"eng"),
+        ]
+        .concat();
+        p.extra.push(Extra {
+            pid: p.audio_pid.map_or(0x35, |a| a + 1),
+            stream_type: 0x81,
+            desc: [ac3_desc_with(0, 1, 2, Some(b"spa")), iso639(b"spa")].concat(),
+            flood: None,
+        });
+        p
+    }
+}
+
+/// An E-AC-3_audio_descriptor (A/52 Table G.1): full service, the given audio_service_type
+/// and number_of_channels, mainid and priority when given, no bsid, the language.
+pub fn eac3_desc_with(
+    service_type: u8,
+    channels: u8,
+    main: Option<(u8, u8)>,
+    lang: &[u8; 3],
+) -> Vec<u8> {
+    let mut d = vec![0xCC, 0, 0x80 | if main.is_some() { 0x20 } else { 0 }];
+    d.push(0xC0 | (service_type << 3) | channels);
+    d.push(0xA0);
+    if let Some((mainid, priority)) = main {
+        d.push(0xE0 | (priority << 3) | mainid);
+    }
+    d.extend_from_slice(lang);
+    d[1] = (d.len() - 2) as u8;
+    d
+}
+
+/// Writes ue(v) (H.264 §9.1).
+pub fn ue(b: &mut Bits, v: u64) {
+    let x = v + 1;
+    let len = 64 - x.leading_zeros();
+    b.put(0, len - 1).put(x, len);
+}
+
+/// Inserts emulation_prevention_three_byte where H.264 §7.4.1 needs it.
+pub fn ebsp(rbsp: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut zeros = 0;
+    for &b in rbsp {
+        if zeros >= 2 && b <= 3 {
+            out.push(3);
+            zeros = 0;
+        }
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+        out.push(b);
+    }
+    out
+}
+
+/// The SPS of `o` after its NAL header: 1920x1080 progressive, VUI with 29.97 Hz timing
+/// (H.264 §7.3.2.1.1, Annex E.1.1; SCTE 128-1 Tables 6, 7, 11).
+pub fn avc_sps(o: &AvcOpts) -> Vec<u8> {
+    let mut b = Bits::default();
+    b.put(u64::from(o.profile), 8)
+        .put(u64::from(o.constraints), 8)
+        .put(u64::from(o.level), 8);
+    ue(&mut b, 0);
+    if o.profile == 100 {
+        ue(&mut b, 1);
+        ue(&mut b, 0);
+        ue(&mut b, 0);
+        b.put(0, 2);
+    }
+    ue(&mut b, 0);
+    ue(&mut b, 2);
+    ue(&mut b, 1);
+    b.put(0, 1);
+    ue(&mut b, 119);
+    ue(&mut b, 67);
+    b.put(1, 1).put(1, 1).put(1, 1);
+    for v in [0, 0, 0, 4] {
+        ue(&mut b, v);
+    }
+    b.put(1, 1); // vui_parameters_present_flag
+    b.put(1, 1).put(1, 8); // aspect_ratio_idc 1
+    b.put(0, 1); // overscan
+    b.put(1, 1)
+        .put(5, 3)
+        .put(0, 1)
+        .put(1, 1)
+        .put(1, 8)
+        .put(1, 8)
+        .put(1, 8);
+    b.put(0, 1); // chroma_loc
+    if o.vui_timing {
+        b.put(1, 1).put(1001, 32).put(60000, 32).put(1, 1);
+    } else {
+        b.put(0, 1);
+    }
+    b.put(0, 1).put(0, 1).put(0, 1).put(0, 1); // no HRD, no pic_struct, no restriction
+    b.put(1, 1); // rbsp_stop_one_bit
+    while !b.aligned() {
+        b.put(0, 1);
+    }
+    ebsp(&b.out)
+}
+
+/// The elementary stream of AVC frame `k` and the offset of its first slice's NAL header.
+pub fn avc_frame(p: &Prog, k: usize) -> (Vec<u8>, usize) {
+    let o = &p.avc;
+    let key = k.is_multiple_of(o.gop);
+    let mut v = vec![0x55; o.junk];
+    if o.aud {
+        v.extend_from_slice(&[0, 0, 0, 1, 0x09, if key { 0x10 } else { 0x30 }]);
+    }
+    if key {
+        let sei = |v: &mut Vec<u8>| {
+            v.extend_from_slice(&[0, 0, 1, 0x06, 0x05]);
+            v.extend(std::iter::repeat_n(0x55, o.sei_bytes));
+            v.push(0x80);
+        };
+        if o.sei_first {
+            sei(&mut v);
+        }
+        if o.params {
+            v.extend_from_slice(&[0, 0, 0, 1, 0x67]);
+            v.extend(avc_sps(o));
+            v.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80]);
+        }
+        if !o.sei_first {
+            sei(&mut v);
+        }
+    }
+    v.extend_from_slice(&[0, 0, 1]);
+    let slice = v.len();
+    // IDR with slice_type 7 (I), or non-IDR slice_type 5 (P).
+    if key {
+        v.extend_from_slice(&[0x65, 0x88, 0x84]);
+    } else {
+        v.extend_from_slice(&[0x41, 0x9A, 0x02]);
+    }
+    let size = match p.big_frame {
+        Some((a, b, n)) if (a..b).contains(&k) => n,
+        _ => p.frame_bytes,
+    };
+    v.resize(size.max(v.len() + 1), 0x55);
+    (v, slice)
+}
+
+/// One E-AC-3 syncframe of `o` (A/52 Table E1.2): independent substream 0, 48 kHz, six
+/// blocks, acmod 2/0, informational metadata with bsmod.
+pub fn eac3_frame(o: &Eac3Opts) -> Vec<u8> {
+    let mut f = vec![0u8; o.size];
+    f[0] = 0x0B;
+    f[1] = 0x77;
+    let frmsiz = o.size / 2 - 1;
+    f[2] = (frmsiz >> 8) as u8 & 7;
+    f[3] = frmsiz as u8;
+    f[4] = 0x34;
+    let mut b = Bits::default();
+    b.put(u64::from(o.bsid), 5)
+        .put(24, 5)
+        .put(0, 1)
+        .put(0, 1)
+        .put(1, 1)
+        .put(u64::from(o.bsmod), 3);
+    f[5..7].copy_from_slice(&b.out);
+    f
 }
 
 /// One EIT event: id, start relative to the start of its window (s), length (s), ETM.
@@ -235,6 +492,11 @@ pub struct Bits {
 }
 
 impl Bits {
+    /// No partial byte is pending.
+    pub fn aligned(&self) -> bool {
+        self.n == 0
+    }
+
     pub fn put(&mut self, v: u64, bits: u32) -> &mut Self {
         for i in (0..bits).rev() {
             self.acc = (self.acc << 1) | ((v >> i) & 1);
@@ -626,6 +888,41 @@ pub fn packetize_pes(p: &[u8]) -> Vec<Vec<u8>> {
     p.chunks(184).map(|c| c.to_vec()).collect()
 }
 
+/// The packet payloads of an AVC PES (with the flags and PCR each packet's adaptation field
+/// carries) as SCTE 128-2 §6.4.2.1 asks: random_access_indicator (and a PCR) on the first
+/// packet of a random access point, elementary_stream_priority_indicator on the packet with
+/// the byte at `slice` (the first slice's NAL header); `p.avc` changes that.
+pub fn packetize_avc(p: &Prog, k: usize, pes: &[u8], slice: usize) -> Vec<(Vec<u8>, u8, bool)> {
+    let o = &p.avc;
+    let key = k.is_multiple_of(o.gop);
+    let mut out = Vec::new();
+    let mut pos = 0;
+    let mut espi_done = !(key && o.espi);
+    while pos < pes.len() {
+        let rai = key && o.rai && pos == 0;
+        let pcr = rai && o.rai_pcr;
+        let af = |flags: bool| {
+            if flags {
+                2 + if pcr { 6 } else { 0 }
+            } else {
+                0
+            }
+        };
+        let mut espi = o.espi_everywhere;
+        if !espi_done && slice < pos + 184 - af(true) {
+            espi = true;
+            espi_done = true;
+        }
+        let room = 184 - af(rai || espi || pcr);
+        // A short last chunk gets an adaptation field of stuffing anyway.
+        let end = (pos + room).min(pes.len());
+        let flags = if rai { 0x40 } else { 0 } | if espi { 0x20 } else { 0 };
+        out.push((pes[pos..end].to_vec(), flags, pcr));
+        pos = end;
+    }
+    out
+}
+
 /// One packet to send: PID, PUSI, payload (`None`: a PCR-only packet), not before `due`.
 #[derive(Clone, Debug)]
 struct Item {
@@ -633,6 +930,10 @@ struct Item {
     pid: u16,
     pusi: bool,
     payload: Option<Vec<u8>>,
+    /// Adaptation field flags (random_access_indicator 0x40, priority 0x20).
+    flags: u8,
+    /// A PCR in the adaptation field.
+    pcr: bool,
 }
 
 /// The built stream.
@@ -711,6 +1012,8 @@ pub fn build(spec: &Spec) -> Stream {
                     pid,
                     pusi: i == 0,
                     payload: Some(p),
+                    flags: 0,
+                    pcr: false,
                 });
             }
             t += period;
@@ -738,6 +1041,8 @@ pub fn build(spec: &Spec) -> Stream {
                     pid: 0x1FFB,
                     pusi: i == 0,
                     payload: Some(p),
+                    flags: 0,
+                    pcr: false,
                 });
             }
             t += spec.stt_period;
@@ -749,6 +1054,8 @@ pub fn build(spec: &Spec) -> Stream {
                     pid: 0x1FFB,
                     pusi: i == 0,
                     payload: Some(p),
+                    flags: 0,
+                    pcr: false,
                 });
             }
         }
@@ -790,10 +1097,25 @@ pub fn build(spec: &Spec) -> Stream {
             }
             let pts = stc90(pts_t);
             let dts = p.video_dts.map(|d| (pts as i64 + d) as u64 % (1 << 33));
-            let pes_bytes = pes(0xE0, true, Some(pts), dts, true, &video_frame(p, k));
-            let chunks = packetize_pes(&pes_bytes);
+            let chunks: Vec<(Vec<u8>, u8, bool)> = if p.video_type == 0x1B {
+                let (es, slice) = avc_frame(p, k);
+                let pts = match p.avc.no_pts_every {
+                    Some(n) if k % n == n - 1 => None,
+                    _ => Some(pts),
+                };
+                let dts = dts.filter(|_| pts.is_some());
+                let pes_bytes = pes(0xE0, true, pts, dts, true, &es);
+                let hl = pes_bytes.len() - es.len();
+                packetize_avc(p, k, &pes_bytes, hl + slice)
+            } else {
+                let pes_bytes = pes(0xE0, true, Some(pts), dts, true, &video_frame(p, k));
+                packetize_pes(&pes_bytes)
+                    .into_iter()
+                    .map(|c| (c, 0, false))
+                    .collect()
+            };
             let n = chunks.len();
-            for (i, c) in chunks.into_iter().enumerate() {
+            for (i, (c, flags, pcr)) in chunks.into_iter().enumerate() {
                 let off = if p.video_burst {
                     0.0
                 } else {
@@ -804,13 +1126,24 @@ pub fn build(spec: &Spec) -> Stream {
                     pid: p.video_pid,
                     pusi: i == 0,
                     payload: Some(c),
+                    flags,
+                    pcr,
                 });
             }
             k += 1;
         }
-        let mut audio_pids: Vec<u16> = p.audio_pid.into_iter().collect();
-        audio_pids.extend(p.extra.iter().filter(|x| x.flood.is_none()).map(|x| x.pid));
-        for a in audio_pids {
+        let mut audio_pids: Vec<(u16, u8, bool)> = p
+            .audio_pid
+            .map(|a| (a, p.audio_type, true))
+            .into_iter()
+            .collect();
+        audio_pids.extend(
+            p.extra
+                .iter()
+                .filter(|x| x.flood.is_none())
+                .map(|x| (x.pid, x.stream_type, false)),
+        );
+        for (a, st, main) in audio_pids {
             let mut j = 0;
             loop {
                 let pts_t = 0.3 + j as f64 * 0.032;
@@ -818,10 +1151,21 @@ pub fn build(spec: &Spec) -> Stream {
                 if start >= spec.secs {
                     break;
                 }
-                let pts = (j % p.audio_pts_every == 0).then(|| stc90(pts_t));
-                let frame = ac3_frame();
+                let pts = (j % p.audio_pts_every == 0).then(|| {
+                    let shift = match p.audio_pts_shift {
+                        Some((f, d)) if main && f == j => d,
+                        _ => 0,
+                    };
+                    (stc90(pts_t) as i64 + shift) as u64
+                });
+                let eac3 = st == 0x87;
+                let frame = if eac3 {
+                    eac3_frame(&p.eac3)
+                } else {
+                    ac3_frame()
+                };
                 let mut pes_list = Vec::new();
-                if p.audio_split {
+                if p.audio_split || (eac3 && p.eac3.split) {
                     pes_list.push(pes(0xBD, false, pts, None, true, &frame[..400]));
                     pes_list.push(pes(0xBD, false, pts, None, false, &frame[400..]));
                 } else {
@@ -835,6 +1179,8 @@ pub fn build(spec: &Spec) -> Stream {
                             pid: a,
                             pusi: c_i == 0,
                             payload: Some(c),
+                            flags: 0,
+                            pcr: false,
                         });
                         i += 1;
                     }
@@ -864,6 +1210,8 @@ pub fn build(spec: &Spec) -> Stream {
                     pid: x.pid,
                     pusi: i == 0,
                     payload: Some(c),
+                    flags: 0,
+                    pcr: false,
                 });
             }
         }
@@ -899,6 +1247,8 @@ pub fn build(spec: &Spec) -> Stream {
                         pid: spec.programs[k].pcr_pid,
                         pusi: false,
                         payload: None,
+                        flags: 0,
+                        pcr: false,
                     });
                     break;
                 }
@@ -928,6 +1278,17 @@ pub fn build(spec: &Spec) -> Stream {
                         pkt[4] = 183;
                         pkt[5] = 0x10;
                         put_pcr(&mut pkt[6..12], pcr_at(spec, n));
+                    }
+                    Some(pl) if it.flags != 0 || it.pcr => {
+                        // An adaptation field with flags (and a PCR): payload at the end.
+                        *c = (*c + 1) & 0x0F;
+                        pkt[3] = 0x30 | *c;
+                        pkt[4] = (183 - pl.len()) as u8;
+                        pkt[5] = it.flags | if it.pcr { 0x10 } else { 0 };
+                        if it.pcr {
+                            put_pcr(&mut pkt[6..12], pcr_at(spec, n));
+                        }
+                        pkt[188 - pl.len()..].copy_from_slice(&pl);
                     }
                     Some(pl) => {
                         *c = (*c + 1) & 0x0F;

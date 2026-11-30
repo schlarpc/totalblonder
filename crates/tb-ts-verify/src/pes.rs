@@ -1,7 +1,12 @@
-//! PES packets (H.222.0 §2.4.3.6, §2.4.3.7, p.33-41) and the per-stream buffer model.
+//! PES packets (H.222.0 §2.4.3.6, §2.4.3.7, p.33-41), the per-stream buffer model, and the
+//! rules that join the transport layer to the elementary stream: random access and priority
+//! flags (H.222.0 §2.4.3.5; SCTE 128-2 §6.4.2), AVC access units (H.222.0 §2.14; SCTE 128-2
+//! §6.4, §6.5) and E-AC-3 access units (A/52 Annex G §G3.3).
 
-use crate::es::{Ac3, Avc, EsEvent, M2v};
-use crate::psi::{Ac3Desc, Kind};
+use crate::avc::{self, Avc, AvcAu, Sps};
+use crate::eac3::{Eac3, Eac3Header};
+use crate::es::{Ac3, EsEvent, M2v};
+use crate::psi::{EsDesc, Kind};
 use crate::report::Sink;
 use crate::rules::Rule;
 use crate::time::{Repeat, SYSTEM_CLOCK, TimeBase, pcr_diff, ts_diff};
@@ -9,6 +14,11 @@ use crate::tstd::{self, EsModel, EsParams};
 
 /// Limits of the PTS repetition check.
 pub(crate) static PTS_LIMITS: [(f64, Rule); 1] = [(0.7, Rule::PtsRepetition)];
+
+/// random_access_indicator and elementary_stream_priority_indicator in the adaptation field's
+/// flags byte (H.222.0 Table 2-6).
+pub(crate) const AF_RAI: u8 = 0x40;
+pub(crate) const AF_ESPI: u8 = 0x20;
 
 /// A parsed PES header.
 #[derive(Debug, Clone, Copy, Default)]
@@ -210,6 +220,11 @@ fn parse_header(h: &[u8], kind: Kind, stream_type: u8, pid: u16, sink: &mut Sink
             });
         }
     }
+    if stream_type == 0x1B && r.pts.is_none() {
+        sink.emit(Rule::PesAvcPts, p, || {
+            "AVC video PES header without PTS".into()
+        });
+    }
     r
 }
 
@@ -223,7 +238,23 @@ pub(crate) struct PktCtx<'a> {
     pub(crate) arrival: Option<(f64, f64)>,
     pub(crate) packet_pos: u64,
     pub(crate) model: bool,
+    /// The flags byte of the packet's adaptation field (0 without one).
+    pub(crate) af_flags: u8,
 }
+
+/// A packet of an AVC PES packet, kept for the flag rules: the elementary-stream bytes its
+/// payload carries and its flags.
+#[derive(Debug, Clone, Copy)]
+struct PktRec {
+    /// Packets of the PES before it.
+    index: u32,
+    start: u64,
+    end: u64,
+    espi: bool,
+}
+
+/// Packets kept per PES for the flag rules (the first two and every flagged one).
+const MAX_RECS: usize = 64;
 
 /// State of one PES elementary stream.
 #[derive(Debug, Clone)]
@@ -244,6 +275,7 @@ pub(crate) struct EsState {
     m2v: M2v,
     avc: Avc,
     pub(crate) ac3: Ac3,
+    eac3: Eac3,
     es_off: u64,
     pub(crate) pts_rep: Repeat,
     model: Option<EsModel>,
@@ -251,11 +283,33 @@ pub(crate) struct EsState {
     lead_pending: bool,
     last_au_time: Option<f64>,
     last_field: bool,
-    pub(crate) ac3_desc: Option<Ac3Desc>,
-    ac3_compared: Option<crate::es::Ac3Header>,
+    /// What the PMT says about the stream.
+    pub(crate) desc: EsDesc,
+    ac3_compared: Option<(crate::es::Ac3Header, EsDesc)>,
+    eac3_compared: Option<(Eac3Header, EsDesc)>,
+    eac3_checked: Option<Eac3Header>,
+    avc_checked: Option<(Sps, EsDesc)>,
     ev: Vec<EsEvent>,
     seq_noted: bool,
     pub(crate) pes_count: u64,
+    /// random_access_indicator seen; it applies to the next PES that starts.
+    rai_pending: bool,
+    /// The PES in progress began after random_access_indicator.
+    cur_rai: bool,
+    /// AVC: packets of the PES in progress, and how many there were.
+    recs: Vec<PktRec>,
+    pkts_in_pes: u32,
+    /// AVC: access unit delimiters in the PES in progress.
+    auds_in_pes: u32,
+    /// AVC: the decoding time of the last random access point, and of the last PES.
+    last_srap: Option<u64>,
+    last_ts: Option<u64>,
+    /// AVC: the decoding-time step between pictures, 90 kHz ticks.
+    picture_step: Option<u64>,
+    level_noted: bool,
+    /// Audio: the PTS of the last PES with a frame at its start, and the access units begun
+    /// since (included).
+    audio_clock: Option<(u64, u32)>,
 }
 
 impl EsState {
@@ -278,6 +332,7 @@ impl EsState {
             m2v: M2v::default(),
             avc: Avc::default(),
             ac3: Ac3::default(),
+            eac3: Eac3::default(),
             es_off: 0,
             pts_rep: Repeat::new(format!("PTS on PID 0x{pid:04X}"), pid, &PTS_LIMITS),
             model: None,
@@ -285,11 +340,24 @@ impl EsState {
             lead_pending: false,
             last_au_time: None,
             last_field: false,
-            ac3_desc: None,
+            desc: EsDesc::default(),
             ac3_compared: None,
+            eac3_compared: None,
+            eac3_checked: None,
+            avc_checked: None,
             ev: Vec::new(),
             seq_noted: false,
             pes_count: 0,
+            rai_pending: false,
+            cur_rai: false,
+            recs: Vec::new(),
+            pkts_in_pes: 0,
+            auds_in_pes: 0,
+            last_srap: None,
+            last_ts: None,
+            picture_step: None,
+            level_noted: false,
+            audio_clock: None,
         }
     }
 
@@ -299,7 +367,15 @@ impl EsState {
         self.model = None;
         self.last_au_time = None;
         self.ac3.resync();
+        self.eac3.resync();
         self.m2v.reset_scan();
+        self.avc.reset_scan();
+        self.rai_pending = false;
+        self.cur_rai = false;
+        self.recs.clear();
+        self.audio_clock = None;
+        self.last_ts = None;
+        self.last_srap = None;
     }
 
     pub(crate) fn tstd_stats(&self, out: &mut Vec<crate::report::BufferStats>) {
@@ -318,21 +394,31 @@ impl EsState {
     /// One packet of the PID. `payload` is `None` for packets that carry no payload or
     /// are duplicates (they still enter the transport buffer).
     pub(crate) fn packet(&mut self, payload: Option<&[u8]>, pusi: bool, ctx: &mut PktCtx<'_>) {
+        if ctx.af_flags & AF_RAI != 0 {
+            self.rai_pending = true;
+        }
         let mut units = 0.0;
-        if let Some(data) = payload {
-            units = self.payload(data, pusi, ctx);
+        match payload {
+            Some(data) => units = self.payload(data, pusi, ctx),
+            None if ctx.af_flags & AF_ESPI != 0 && (self.kind.is_video()) => {
+                ctx.sink.emit(Rule::TsEspi, Some(self.pid), || {
+                    "elementary_stream_priority_indicator on a packet without payload".into()
+                });
+            }
+            None => {}
         }
         if let (Some(m), Some((t0, t1))) = (&mut self.model, ctx.arrival) {
             m.packet(t0, t1, units, ctx.sink);
         }
     }
 
-    fn end_pes(&mut self, sink: &mut Sink) {
+    fn end_pes(&mut self, ctx: &mut PktCtx<'_>) {
         if !self.in_pes {
             return;
         }
         self.in_pes = false;
         let p = Some(self.pid);
+        let sink = &mut *ctx.sink;
         if let Some(d) = self.declared
             && self.received != d
         {
@@ -341,21 +427,54 @@ impl EsState {
                 format!("PES_packet_length {d} but {got} bytes follow it before the next PES")
             });
         }
-        if self.cur.pts.is_some()
-            && self.au_in_pes == 0
-            && matches!(self.kind, Kind::Mpeg2Video | Kind::Ac3)
-            && self.hdr_done
-        {
+        if !self.hdr_done {
+            return;
+        }
+        let starts_nal = self.first4.len() >= 3
+            && (self.first4[..3] == [0, 0, 1] || self.first4 == [0, 0, 0, 1]);
+        let no_au = match self.kind {
+            Kind::Mpeg2Video | Kind::Ac3 => self.au_in_pes == 0,
+            Kind::Eac3 => self.au_in_pes == 0 && self.eac3.frames > 0,
+            Kind::Avc => self.payload_seen > 0 && self.auds_in_pes == 0 && !starts_nal,
+            _ => false,
+        };
+        if self.cur.pts.is_some() && no_au {
             sink.emit(Rule::PesPtsNoAu, p, || {
                 format!(
                     "PES with a PTS in which no {} begins",
-                    if self.kind == Kind::Ac3 {
-                        "syncframe"
-                    } else {
-                        "picture"
+                    match self.kind {
+                        Kind::Ac3 | Kind::Eac3 => "syncframe",
+                        Kind::Avc => "access unit",
+                        _ => "picture",
                     }
                 )
             });
+        }
+        if self.kind == Kind::Avc && self.payload_seen > 0 {
+            if !starts_nal {
+                let f = self.first4.clone();
+                sink.emit(Rule::PesAvcAu, p, || {
+                    format!("AVC PES payload begins {f:02X?}, not with an access unit")
+                });
+            }
+            if self.auds_in_pes > 1 {
+                let n = self.auds_in_pes;
+                sink.emit(Rule::PesAvcAu, p, || {
+                    format!("{n} access unit delimiters in one AVC PES packet")
+                });
+            }
+        }
+        if self.kind == Kind::Eac3 && self.eac3.frames > 0 && self.eac3.mid_au() {
+            sink.emit(Rule::PesEac3Au, p, || {
+                "an E-AC-3 PES packet ends inside an access unit".into()
+            });
+        }
+    }
+
+    /// Checks the AVC access units that have ended.
+    fn take_aus(&mut self, ctx: &mut PktCtx<'_>) {
+        while let Some(au) = self.avc.done.pop_front() {
+            self.avc_au(&au, ctx);
         }
     }
 
@@ -363,8 +482,13 @@ impl EsState {
         let pid = self.pid;
         let mut rest = data;
         let mut header_units = 0usize;
+        let audio_units = matches!(self.kind, Kind::Ac3 | Kind::Eac3);
         if pusi {
-            self.end_pes(ctx.sink);
+            self.end_pes(ctx);
+            if self.kind == Kind::Avc {
+                self.avc.pes_start(self.es_off);
+                self.take_aus(ctx);
+            }
             if rest.len() < 3 || rest[..3] != [0, 0, 1] {
                 ctx.sink.emit(Rule::PesStart, Some(pid), || {
                     format!(
@@ -372,6 +496,8 @@ impl EsState {
                         &rest[..rest.len().min(4)]
                     )
                 });
+                // The access units of the lost PES are not counted.
+                self.audio_clock = None;
                 return 0.0;
             }
             self.in_pes = true;
@@ -384,6 +510,10 @@ impl EsState {
             self.payload_seen = 0;
             self.first4.clear();
             self.pes_count += 1;
+            self.cur_rai = std::mem::take(&mut self.rai_pending);
+            self.recs.clear();
+            self.pkts_in_pes = 0;
+            self.auds_in_pes = 0;
         } else if !self.in_pes {
             return 0.0;
         }
@@ -408,7 +538,7 @@ impl EsState {
             }
             let complete = header_len(&self.hdr).is_some_and(|n| self.hdr.len() >= n);
             if !complete {
-                return if self.model.is_some() && self.kind == Kind::Ac3 {
+                return if self.model.is_some() && audio_units {
                     header_units as f64
                 } else {
                     0.0
@@ -434,6 +564,22 @@ impl EsState {
                         .into()
                 });
             }
+            if self.kind == Kind::Eac3 && self.eac3.frames > 0 && self.eac3.mid_au() {
+                ctx.sink.emit(Rule::PesEac3Au, Some(pid), || {
+                    "an E-AC-3 PES packet begins inside an access unit".into()
+                });
+            }
+            if self.kind == Kind::Avc
+                && let Some(t) = self.cur.dts.or(self.cur.pts)
+            {
+                if let Some(last) = self.last_ts {
+                    let d = ts_diff(t, last);
+                    if d > 0 && d < 90_000 {
+                        self.picture_step = Some(d as u64);
+                    }
+                }
+                self.last_ts = Some(t);
+            }
             self.maybe_start_model(ctx);
             self.hdr = hdr;
         }
@@ -447,18 +593,11 @@ impl EsState {
         if self.first4.len() < 4 {
             let take = (4 - self.first4.len()).min(body.len());
             self.first4.extend_from_slice(&body[..take]);
-            if self.first4.len() == 4
-                && self.stream_type == 0x02
-                && !(self.first4[..3] == [0, 0, 1] && matches!(self.first4[3], 0xB3 | 0xB8 | 0x00))
-            {
-                let f = self.first4.clone();
-                ctx.sink.emit(Rule::PesVideoAlign, Some(pid), || {
-                    format!("MPEG-2 video PES payload begins {f:02X?}, not with an access unit")
-                });
+            if self.first4.len() == 4 {
+                self.first_bytes(ctx);
             }
         }
         let fed_before = self.model.as_ref().map(|m| m.fed()).unwrap_or(0.0);
-        let audio_units = self.kind == Kind::Ac3;
         let chunk_unit_base = fed_before
             + if audio_units {
                 header_units as f64
@@ -470,15 +609,42 @@ impl EsState {
         ev.clear();
         match self.kind {
             Kind::Mpeg2Video => self.m2v.push(body, es_base, &mut ev),
-            Kind::Avc => self.avc.push(body, es_base, &mut ev),
+            Kind::Avc => {
+                self.avc.push(body, es_base);
+                for off in self.avc.aud_offs.drain(..) {
+                    ev.push(EsEvent::AuStart { off });
+                }
+            }
             Kind::Ac3 => self.ac3.push(body, es_base, &mut ev),
+            Kind::Eac3 => self.eac3.push(body, es_base, &mut ev),
             _ => {}
         }
         self.es_off += body.len() as u64;
+        let espi = ctx.af_flags & AF_ESPI != 0;
+        if espi && self.kind == Kind::Mpeg2Video && !self.m2v.chunk_intra {
+            ctx.sink.emit(Rule::TsEspi, Some(pid), || {
+                "elementary_stream_priority_indicator on a packet without bytes of an I picture's slice".into()
+            });
+        }
+        if self.kind == Kind::Avc {
+            let rai = ctx.af_flags & AF_RAI != 0;
+            if (self.pkts_in_pes < 2 || rai || espi) && self.recs.len() < MAX_RECS {
+                self.recs.push(PktRec {
+                    index: self.pkts_in_pes,
+                    start: es_base,
+                    end: self.es_off,
+                    espi,
+                });
+            }
+            self.pkts_in_pes += 1;
+        }
         for e in &ev {
             self.event(*e, es_base, chunk_unit_base, ctx);
         }
         self.ev = ev;
+        if self.kind == Kind::Avc {
+            self.take_aus(ctx);
+        }
         self.payload_seen += body.len();
         if self.model.is_some() {
             if audio_units {
@@ -488,6 +654,207 @@ impl EsState {
             }
         } else {
             0.0
+        }
+    }
+
+    /// Checks on the first four bytes of a PES payload.
+    fn first_bytes(&mut self, ctx: &mut PktCtx<'_>) {
+        let pid = Some(self.pid);
+        let f = self.first4.clone();
+        if self.stream_type == 0x02 && !(f[..3] == [0, 0, 1] && matches!(f[3], 0xB3 | 0xB8 | 0x00))
+        {
+            ctx.sink.emit(Rule::PesVideoAlign, pid, || {
+                format!("MPEG-2 video PES payload begins {f:02X?}, not with an access unit")
+            });
+        }
+        let sync = f[..2] == [0x0B, 0x77];
+        if self.kind == Kind::Eac3
+            && self.eac3.frames > 0
+            && !(sync && f[2] >> 6 != 1 && (f[2] >> 3) & 7 == 0)
+        {
+            ctx.sink.emit(Rule::PesEac3Au, pid, || {
+                format!(
+                    "E-AC-3 PES payload begins {f:02X?}, not with a syncframe of independent substream 0"
+                )
+            });
+        }
+        if self.cur_rai {
+            // H.222.0 §2.4.3.5: an elementary stream access point (AVC: at the end of the
+            // access unit) and a PTS.
+            let ok = match self.kind {
+                Kind::Mpeg2Video => f[..3] == [0, 0, 1] && matches!(f[3], 0xB3 | 0xB7),
+                Kind::Ac3 | Kind::Eac3 => sync,
+                _ => true,
+            };
+            if !ok {
+                ctx.sink.emit(Rule::TsRai, pid, || {
+                    format!(
+                        "random_access_indicator, but the next PES begins {f:02X?}, not with an access point"
+                    )
+                });
+            }
+            if self.cur.pts.is_none() && (self.kind.is_video() || self.kind.is_audio()) {
+                ctx.sink.emit(Rule::TsRai, pid, || {
+                    "random_access_indicator, but the next PES has no PTS".into()
+                });
+            }
+        }
+    }
+
+    /// The rules on one AVC access unit and the packets that carried it.
+    fn avc_au(&mut self, au: &AvcAu, ctx: &mut PktCtx<'_>) {
+        let p = Some(self.pid);
+        let Some(first) = au.nals.first() else {
+            return;
+        };
+        let sink = &mut *ctx.sink;
+        if first.kind != avc::NAL_AUD {
+            let k = first.kind;
+            sink.emit(Rule::EsAvcAud, p, || {
+                format!("an AVC access unit begins with NAL unit type {k}, not a delimiter")
+            });
+        }
+        let rai = au.at_pes && self.cur_rai;
+        let ap = au.access_point();
+        if ap && au.at_pes && !self.cur_rai {
+            sink.emit(Rule::TsAvcRai, p, || {
+                "an AVC random access point without random_access_indicator on its PES header packet".into()
+            });
+        }
+        let recs: Vec<PktRec> = self
+            .recs
+            .iter()
+            .copied()
+            .filter(|r| r.end > au.start && r.start < au.end.max(au.start + 1))
+            .collect();
+        if rai {
+            let sps = au.before_slice(avc::NAL_SPS);
+            let pps = au.before_slice(avc::NAL_PPS);
+            if sps == 0 || pps == 0 || au.first_slice().is_none() {
+                sink.emit(Rule::TsRai, p, || {
+                    "random_access_indicator, but the access unit has no SPS and PPS before its first slice".into()
+                });
+            }
+            if self.cur.pts.is_none() {
+                sink.emit(Rule::TsRai, p, || {
+                    "random_access_indicator, but the next PES has no PTS".into()
+                });
+            }
+            let mut bad: Vec<String> = Vec::new();
+            if sps != 1 {
+                bad.push(format!(
+                    "{sps} SPS before the first slice (shall be exactly one)"
+                ));
+            }
+            if pps == 0 {
+                bad.push("no PPS before the first slice".into());
+            }
+            let sei_first = au
+                .nals
+                .iter()
+                .take_while(|n| n.kind != avc::NAL_SPS)
+                .any(|n| n.kind == avc::NAL_SEI);
+            if sei_first && sps > 0 {
+                bad.push("an SEI before the SPS".into());
+            }
+            if !au.first_slice().is_some_and(avc::Nal::intra) {
+                bad.push("the picture is not I or IDR".into());
+            }
+            if au.sps.is_some_and(|s| !s.vui) {
+                bad.push("the SPS has no VUI".into());
+            }
+            for m in bad {
+                sink.emit(Rule::EsAvcSrap, p, || {
+                    format!("AVC random access point: {m}")
+                });
+            }
+            if let Some(s) = au.first_slice() {
+                // The NAL header byte, or the start code prefix, in a flagged packet.
+                let carrier = recs
+                    .iter()
+                    .find(|r| r.start <= s.off && s.off < r.end)
+                    .copied();
+                if let Some(r) = carrier {
+                    let prefix_flagged = recs.iter().any(|q| {
+                        q.espi
+                            && q.start <= s.off.saturating_sub(3)
+                            && s.off.saturating_sub(3) < q.end
+                    });
+                    if !r.espi && !prefix_flagged {
+                        sink.emit(Rule::TsAvcEspi, p, || {
+                            format!(
+                                "elementary_stream_priority_indicator not set on packet {} of the random access point, which carries its first slice",
+                                r.index
+                            )
+                        });
+                    }
+                    if r.index > 1 {
+                        sink.emit(Rule::TsAvcEspi, p, || {
+                            format!(
+                                "the first slice of the random access point starts in packet {} of its PES (shall be the first or the second)",
+                                r.index
+                            )
+                        });
+                    }
+                } else if recs.len() < MAX_RECS
+                    && !recs.iter().any(|r| r.espi)
+                    && recs.last().is_some_and(|r| r.index >= 1)
+                {
+                    sink.emit(Rule::TsAvcEspi, p, || {
+                        "the first slice of the random access point is not in the first two packets and no packet has elementary_stream_priority_indicator".into()
+                    });
+                }
+            }
+        }
+        // H.222.0: the flag only where the payload holds bytes of an intra slice.
+        for r in recs.iter().filter(|r| r.espi) {
+            let mut known = true;
+            let hit = (0..au.nals.len()).any(|i| {
+                let n = &au.nals[i];
+                if !n.vcl() {
+                    return false;
+                }
+                let (s, e) = au.range(i);
+                let overlap = s < r.end && r.start < e;
+                if overlap && n.slice_type.is_none() && n.kind != avc::NAL_IDR {
+                    known = false;
+                }
+                overlap && n.intra()
+            });
+            if !hit && known {
+                let i = r.index;
+                sink.emit(Rule::TsEspi, p, || {
+                    format!(
+                        "elementary_stream_priority_indicator on packet {i} of an AVC PES, which holds no byte of an I or SI slice"
+                    )
+                });
+            }
+        }
+        if (rai || ap) && au.at_pes {
+            let t = self.cur.dts.or(self.cur.pts);
+            if let (Some(t), Some(last)) = (t, self.last_srap) {
+                let gap = ts_diff(t, last);
+                // Less than two pictures over 1 s (at 23.976 Hz when the step is not known).
+                let step = self.picture_step.unwrap_or(3754) as i64;
+                if gap >= 90_000 + 2 * step {
+                    sink.emit(Rule::EsAvcSrapInterval, p, || {
+                        format!(
+                            "AVC random access points {:.3} s apart (decoding times)",
+                            gap as f64 / 90_000.0
+                        )
+                    });
+                }
+            }
+            if t.is_some() {
+                self.last_srap = t;
+            }
+        }
+        if let Some(s) = au.sps.or(self.avc.sps) {
+            let key = (s, self.desc);
+            if self.avc_checked != Some(key) {
+                self.avc_checked = Some(key);
+                check_sps(s, self.desc, self.pid, ctx.sink);
+            }
         }
     }
 
@@ -515,19 +882,34 @@ impl EsState {
                     None => None,
                 }
             }
-            Kind::Avc => match (self.avc.profile_idc, self.avc.level_idc) {
-                (Some(pr), Some(l)) if self.avc.auds > 0 => {
-                    tstd::avc_params(pr, l, self.avc.constraint3)
+            Kind::Avc => match self.avc.sps {
+                Some(s) if self.avc.auds > 0 => {
+                    let p = tstd::avc_params(s.profile_idc, s.level_idc, s.constraints & 0x10 != 0);
+                    if p.is_none() && !self.level_noted {
+                        self.level_noted = true;
+                        ctx.sink.emit(Rule::EsAvcLevel, Some(self.pid), || {
+                            format!(
+                                "AVC profile_idc {} level_idc {}: MBn and EBn not modeled",
+                                s.profile_idc, s.level_idc
+                            )
+                        });
+                    }
+                    p
                 }
                 _ => None,
             },
             Kind::Ac3 => self.ac3.last.map(|_| tstd::ac3_params()),
+            Kind::Eac3 => self.eac3.last.map(|_| tstd::eac3_params()).or(self.params),
             _ => self.params,
         };
         let Some(params) = params else {
             return;
         };
-        let timed = matches!(self.kind, Kind::Mpeg2Video | Kind::Avc | Kind::Ac3);
+        let timed = match self.kind {
+            Kind::Mpeg2Video | Kind::Avc | Kind::Ac3 => true,
+            Kind::Eac3 => params.audio,
+            _ => false,
+        };
         if timed && (self.cur.pts.is_none() || ctx.clock.is_none()) {
             return;
         }
@@ -542,12 +924,55 @@ impl EsState {
         Some(t + pcr_diff(ts90 * 300, pcr) as f64 / SYSTEM_CLOCK)
     }
 
+    /// The audio frame period, s, and in 90 kHz ticks.
+    fn audio_period(&self) -> Option<f64> {
+        match self.kind {
+            Kind::Ac3 => self.ac3.last.map(|h| match h.fscod {
+                1 => 1536.0 / 44100.0,
+                2 => 1536.0 / 32000.0,
+                _ => 1536.0 / 48000.0,
+            }),
+            Kind::Eac3 => self.eac3.last.map(|h| 1536.0 / f64::from(h.rate)),
+            _ => None,
+        }
+    }
+
+    /// Successive audio PTS against the frames between them (ES-AUDIO-PTS-STEP).
+    fn audio_step(&mut self, first_in_pes: bool, sink: &mut Sink) {
+        let pts = if first_in_pes { self.cur.pts } else { None };
+        match pts {
+            Some(pts) => {
+                if let (Some((last, n)), Some(period)) = (self.audio_clock, self.audio_period()) {
+                    let want = (f64::from(n) * period * 90_000.0).round() as i64;
+                    let got = ts_diff(pts, last);
+                    if (got - want).abs() > 1 {
+                        sink.emit(Rule::EsAudioPtsStep, Some(self.pid), || {
+                            format!("PTS moved {got} ticks over {n} frames of {want} ticks")
+                        });
+                    }
+                }
+                self.audio_clock = Some((pts, 1));
+            }
+            None => {
+                if let Some((_, n)) = self.audio_clock.as_mut() {
+                    *n += 1;
+                }
+            }
+        }
+    }
+
     fn event(&mut self, e: EsEvent, es_base: u64, unit_base: f64, ctx: &mut PktCtx<'_>) {
         let unit = |off: u64| unit_base + (off as f64 - es_base as f64);
         match e {
             EsEvent::AuStart { off } => {
                 let first_in_pes = self.au_in_pes == 0;
                 self.au_in_pes += 1;
+                if self.kind == Kind::Avc {
+                    self.auds_in_pes += 1;
+                }
+                if self.kind.is_audio() {
+                    self.audio_step(first_in_pes, ctx.sink);
+                }
                 let Some(model) = &self.model else {
                     return;
                 };
@@ -567,11 +992,7 @@ impl EsState {
                                 let f = 1.0 / self.m2v.seq.frame_rate;
                                 Some(if self.last_field { f / 2.0 } else { f })
                             }
-                            Kind::Ac3 => self.ac3.last.map(|h| match h.fscod {
-                                1 => 1536.0 / 44100.0,
-                                2 => 1536.0 / 32000.0,
-                                _ => 1536.0 / 48000.0,
-                            }),
+                            Kind::Ac3 | Kind::Eac3 => self.audio_period(),
                             _ => None,
                         };
                         period.map(|p| t + p)
@@ -617,18 +1038,44 @@ impl EsState {
                     }
                 }
             }
-            EsEvent::AvcSps => {}
+            EsEvent::Eac3Frame(h) => {
+                // The first frames replace the transport-buffer-only model by the full one.
+                if self.model.as_ref().is_some_and(|m| !m.p.audio) {
+                    self.model = None;
+                }
+                if self.eac3_checked != Some(h) {
+                    self.eac3_checked = Some(h);
+                    check_eac3_atsc(h, self.pid, ctx.sink);
+                }
+                if h.primary() && self.eac3_compared != Some((h, self.desc)) {
+                    self.eac3_compared = Some((h, self.desc));
+                    if let Some(d) = self.desc.eac3 {
+                        compare_eac3(h, d, self.pid, ctx.sink);
+                    }
+                }
+            }
             EsEvent::Ac3SyncLost { off: _, why } => {
+                let rule = if self.kind == Kind::Eac3 {
+                    Rule::EsEac3Sync
+                } else {
+                    Rule::EsAc3Sync
+                };
+                let what = if self.kind == Kind::Eac3 {
+                    "E-AC-3"
+                } else {
+                    "AC-3"
+                };
                 ctx.sink
-                    .emit(Rule::EsAc3Sync, Some(self.pid), || format!("AC-3: {why}"));
+                    .emit(rule, Some(self.pid), || format!("{what}: {why}"));
                 self.model = None;
+                self.audio_clock = None;
             }
         }
         if self.kind == Kind::Ac3
-            && let (Some(h), Some(d)) = (self.ac3.last, self.ac3_desc)
-            && self.ac3_compared != Some(h)
+            && let (Some(h), Some(d)) = (self.ac3.last, self.desc.ac3)
+            && self.ac3_compared != Some((h, self.desc))
         {
-            self.ac3_compared = Some(h);
+            self.ac3_compared = Some((h, self.desc));
             compare_ac3(h, d, self.pid, ctx.sink);
         }
     }
@@ -648,8 +1095,155 @@ fn tb_only_params(kind: Kind) -> Option<EsParams> {
     }
 }
 
+/// An AVC sequence parameter set against SCTE 128-1 (§7.2, Tables 6 and 7), the PMT's AVC
+/// descriptor (H.222.0 §2.6.65) and the need for a timing descriptor (H.222.0 §2.6.66).
+fn check_sps(s: Sps, desc: EsDesc, pid: u16, sink: &mut Sink) {
+    let p = Some(pid);
+    let set = |k: u8| s.constraints & (0x80 >> k) != 0;
+    let mut bad: Vec<String> = Vec::new();
+    if !matches!((s.profile_idc, set(1)), (100, false) | (77, true)) {
+        bad.push(format!(
+            "profile_idc {} with constraint_set1_flag {} (shall be 100 with 0 or 77 with 1)",
+            s.profile_idc,
+            u8::from(set(1))
+        ));
+    }
+    if set(0) || set(2) || set(3) {
+        bad.push("constraint_set0, 2 or 3 flag set".into());
+    }
+    if !matches!(s.level_idc, 30 | 40 | 42) {
+        bad.push(format!("level_idc {} (shall be 30, 40 or 42)", s.level_idc));
+    }
+    if s.chroma_format_idc != 1 {
+        bad.push(format!("chroma_format_idc {}", s.chroma_format_idc));
+    }
+    if s.gaps_allowed {
+        bad.push("gaps_in_frame_num_value_allowed_flag 1".into());
+    }
+    if !s.vui {
+        bad.push("no VUI".into());
+    } else if s.timing.is_none() {
+        bad.push("VUI without timing information".into());
+    } else if !s.fixed_frame_rate {
+        bad.push("fixed_frame_rate_flag 0".into());
+    }
+    for m in bad {
+        sink.emit(Rule::EsAvcSps, p, || format!("AVC SPS: {m}"));
+    }
+    if s.timing.is_none() && !desc.avc_timing {
+        sink.emit(Rule::PmtAvcTiming, p, || {
+            "the SPS has no VUI timing and the PMT no AVC_timing_and_HRD_descriptor".into()
+        });
+    }
+    if let Some(d) = desc.avc {
+        let mut bad: Vec<String> = Vec::new();
+        if s.level_idc > d.level_idc {
+            bad.push(format!(
+                "SPS level_idc {} above the descriptor's {}",
+                s.level_idc, d.level_idc
+            ));
+        }
+        let constrained_baseline = s.profile_idc == 66 && set(1);
+        let within = s.profile_idc == d.profile_idc
+            || (d.profile_idc == 100 && (s.profile_idc == 77 || constrained_baseline))
+            || (d.profile_idc == 77 && constrained_baseline);
+        if !within {
+            bad.push(format!(
+                "SPS profile_idc {} not within the descriptor's {}",
+                s.profile_idc, d.profile_idc
+            ));
+        }
+        if d.constraints & !s.constraints & 0xFC != 0 {
+            bad.push(format!(
+                "the descriptor sets constraint flags {:08b} the SPS does not ({:08b})",
+                d.constraints, s.constraints
+            ));
+        }
+        if d.still || d.h24 {
+            bad.push("AVC_still_present or AVC_24_hour_picture_flag set".into());
+        }
+        for m in bad {
+            sink.emit(Rule::DescAvcStream, p, || {
+                format!("AVC_video_descriptor: {m}")
+            });
+        }
+    }
+}
+
+/// An E-AC-3 syncframe against A/53 Part 6 (§5.1, §5.3, §7.1.5).
+fn check_eac3_atsc(h: Eac3Header, pid: u16, sink: &mut Sink) {
+    let mut bad: Vec<String> = Vec::new();
+    if h.fscod != 0 {
+        bad.push(format!("fscod {:02b} (shall be 00, 48 kHz)", h.fscod));
+    }
+    if h.bsid != 16 {
+        bad.push(format!("bsid {} (shall be 16)", h.bsid));
+    }
+    if h.blocks != 6 {
+        bad.push(format!(
+            "{} blocks per syncframe (numblkscod shall be 11)",
+            h.blocks
+        ));
+    }
+    if h.bsid > 10 && h.acmod == 0 {
+        bad.push("acmod 0 (1+1) is prohibited".into());
+    }
+    if h.strmtyp != 0 || h.substreamid != 0 {
+        bad.push(format!(
+            "strmtyp {} substreamid {}: the stream is one independent substream 0",
+            h.strmtyp, h.substreamid
+        ));
+    }
+    let kbps = h.size as f64 * 8.0 * f64::from(h.rate) / (256.0 * f64::from(h.blocks)) / 1000.0;
+    if h.primary() && !(32.0..=3024.0).contains(&kbps) {
+        bad.push(format!("{kbps:.0} kbit/s (shall be 32 to 3,024)"));
+    }
+    for m in bad {
+        sink.emit(Rule::EsEac3Atsc, Some(pid), || format!("E-AC-3: {m}"));
+    }
+}
+
+/// Compares an E-AC-3 descriptor with independent substream 0 (A/53-3 §5.8.1.3; A/52 §G3.5).
+fn compare_eac3(h: Eac3Header, d: crate::psi::Eac3Desc, pid: u16, sink: &mut Sink) {
+    let mut bad: Vec<String> = Vec::new();
+    let bsmod = h.bsmod.unwrap_or(0);
+    if bsmod != d.service_type {
+        bad.push(format!(
+            "audio_service_type {} in the descriptor, bsmod {bsmod} in the stream",
+            d.service_type
+        ));
+    }
+    if let Some(b) = d.bsid
+        && b != h.bsid
+    {
+        bad.push(format!(
+            "bsid {b} in the descriptor, {} in the stream",
+            h.bsid
+        ));
+    }
+    if h.bsid > 10 {
+        let fits = match h.acmod {
+            0 => d.channels == 1,
+            1 => d.channels == 0,
+            2 => matches!(d.channels, 2 | 3),
+            _ => matches!(d.channels, 4 | 5),
+        };
+        if !fits {
+            bad.push(format!(
+                "number_of_channels {:03b} but the stream's acmod is {}",
+                d.channels, h.acmod
+            ));
+        }
+    }
+    for m in bad {
+        sink.emit(Rule::DescEac3Stream, Some(pid), || {
+            format!("E-AC-3 descriptor: {m}")
+        });
+    }
+}
+
 /// Compares an AC-3 descriptor with the stream (A/53-3 §5.8.1.1; A/52 §A4.3).
-fn compare_ac3(h: crate::es::Ac3Header, d: Ac3Desc, pid: u16, sink: &mut Sink) {
+fn compare_ac3(h: crate::es::Ac3Header, d: crate::psi::Ac3Desc, pid: u16, sink: &mut Sink) {
     let mut bad: Vec<String> = Vec::new();
     if h.bsmod != d.bsmod {
         bad.push(format!(

@@ -1,5 +1,6 @@
-//! Elementary-stream framing: just enough of MPEG-2 video, AVC and AC-3 to find access units
-//! and the parameters the buffer model and the descriptor checks need.
+//! Elementary-stream framing: just enough of MPEG-2 video and AC-3 to find access units and
+//! the parameters the buffer model and the descriptor checks need. AVC is in [`crate::avc`],
+//! E-AC-3 in [`crate::eac3`].
 
 /// What a scanner found, with offsets in the elementary stream (payload bytes of the PID's
 /// PES packets, counted from where scanning began).
@@ -15,8 +16,8 @@ pub(crate) enum EsEvent {
     FieldPicture,
     /// A sequence header with its extension was parsed (MPEG-2).
     Sequence,
-    /// An AVC sequence parameter set was found.
-    AvcSps,
+    /// An E-AC-3 (or AC-3, in an E-AC-3 stream) syncframe was read.
+    Eac3Frame(crate::eac3::Eac3Header),
     /// AC-3 framing was lost at this offset (no syncword where one was due, or a bad header).
     Ac3SyncLost { off: u64, why: &'static str },
 }
@@ -95,6 +96,13 @@ pub(crate) struct M2v {
     seq_value: Option<(u32, u32, u8)>,
     pub(crate) pictures: u64,
     hits: Vec<(usize, u8)>,
+    /// picture_coding_type of the picture in progress (1: I).
+    picture_type: u8,
+    /// The bytes being scanned are inside a slice of an I picture.
+    in_intra_slice: bool,
+    /// The last chunk pushed held bytes of a slice of an I picture (Rec. §2.4.3.5:
+    /// elementary_stream_priority_indicator).
+    pub(crate) chunk_intra: bool,
 }
 
 fn frame_rate(code: u8) -> f64 {
@@ -123,6 +131,7 @@ impl M2v {
 
     /// Scans `data`, whose first byte is at elementary-stream offset `base`.
     pub(crate) fn push(&mut self, data: &[u8], base: u64, ev: &mut Vec<EsEvent>) {
+        self.chunk_intra = self.in_intra_slice && !data.is_empty();
         if self.cap_need > 0 {
             let take = self.cap_need.min(data.len());
             self.cap.extend_from_slice(&data[..take]);
@@ -150,6 +159,9 @@ impl M2v {
     }
 
     fn code(&mut self, code: u8, off: u64, ev: &mut Vec<EsEvent>) {
+        // slice_start_code 0x01 to 0xAF (H.262 Table 6-1).
+        self.in_intra_slice = (0x01..=0xAF).contains(&code) && self.picture_type == 1;
+        self.chunk_intra |= self.in_intra_slice;
         match code {
             0xB3 => {
                 self.header_group_start.get_or_insert(off);
@@ -168,6 +180,10 @@ impl M2v {
             0x00 => {
                 let start = self.header_group_start.take().unwrap_or(off);
                 self.pictures += 1;
+                self.picture_type = 0;
+                self.cap_code = code;
+                self.cap.clear();
+                self.cap_need = 2;
                 ev.push(EsEvent::AuStart { off: start });
             }
             _ => {}
@@ -177,6 +193,8 @@ impl M2v {
     fn finish_capture(&mut self, ev: &mut Vec<EsEvent>) {
         let c = &self.cap;
         match self.cap_code {
+            // picture_header: temporal_reference 10 bits, picture_coding_type 3 bits.
+            0x00 if c.len() >= 2 => self.picture_type = (c[1] >> 3) & 7,
             0xB3 if c.len() >= 8 => {
                 let rate_value =
                     (u32::from(c[4]) << 10) | (u32::from(c[5]) << 2) | u32::from(c[6] >> 6);
@@ -211,65 +229,6 @@ impl M2v {
                 _ => {}
             },
             _ => {}
-        }
-    }
-}
-
-/// AVC scanner: access unit delimiters and the level of the sequence parameter set.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Avc {
-    sc: StartCodes,
-    cap: Vec<u8>,
-    cap_need: usize,
-    pub(crate) profile_idc: Option<u8>,
-    pub(crate) level_idc: Option<u8>,
-    pub(crate) constraint3: bool,
-    pub(crate) auds: u64,
-}
-
-impl Avc {
-    pub(crate) fn push(&mut self, data: &[u8], base: u64, ev: &mut Vec<EsEvent>) {
-        let mut hits: Vec<(usize, u8)> = Vec::new();
-        let mut i = 0;
-        if self.cap_need > 0 {
-            let take = self.cap_need.min(data.len());
-            self.cap.extend_from_slice(&data[..take]);
-            self.cap_need -= take;
-            if self.cap_need == 0 {
-                self.sps(ev);
-            }
-            i = 0;
-        }
-        self.sc.scan(&data[i..], |idx, code| hits.push((idx, code)));
-        for (idx, code) in hits {
-            match code & 0x1F {
-                9 if code & 0x80 == 0 => {
-                    self.auds += 1;
-                    ev.push(EsEvent::AuStart {
-                        off: base + idx as u64 - 3,
-                    });
-                }
-                7 if code & 0x80 == 0 => {
-                    self.cap.clear();
-                    let have = data.len() - (idx + 1);
-                    let take = have.min(4);
-                    self.cap.extend_from_slice(&data[idx + 1..idx + 1 + take]);
-                    self.cap_need = 4 - take;
-                    if self.cap_need == 0 {
-                        self.sps(ev);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn sps(&mut self, ev: &mut Vec<EsEvent>) {
-        if self.cap.len() >= 3 {
-            self.profile_idc = Some(self.cap[0]);
-            self.constraint3 = self.cap[1] & 0x10 != 0;
-            self.level_idc = Some(self.cap[2]);
-            ev.push(EsEvent::AvcSps);
         }
     }
 }

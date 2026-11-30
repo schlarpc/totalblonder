@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use crate::bytes::{FNV0, fnv, lang};
 use crate::crc::crc32;
 use crate::pes::{EsState, PktCtx};
-use crate::psi::{self, Ac3Desc, Hdr, Kind, Pmt};
+use crate::psi::{self, EsDesc, Hdr, Kind, Pmt};
 use crate::psip::{self, Channel, Event, MgtEntry, TableType};
 use crate::report::{Finding, PidStats, Position, Report, Sink, Stats};
 use crate::rules::{Rule, Severity};
@@ -186,7 +186,8 @@ struct TState {
 #[derive(Debug, Clone)]
 struct PmtInfo {
     pmt: Pmt,
-    ac3: BTreeMap<u16, Ac3Desc>,
+    /// What the PMT says about each elementary stream, by PID.
+    desc: BTreeMap<u16, EsDesc>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -232,6 +233,8 @@ struct RefInfo {
 struct Af {
     di: bool,
     pcr: Option<u64>,
+    /// The flags byte (0 without an adaptation field or with an empty one).
+    flags: u8,
 }
 
 /// A streaming checker of one transport stream.
@@ -579,6 +582,7 @@ impl Checker {
             if len > 0 {
                 let a = &pkt[5..5 + len];
                 let flags = a[0];
+                af.flags = flags;
                 af.di = flags & 0x80 != 0;
                 let has_pcr = flags & 0x10 != 0;
                 let has_opcr = flags & 0x08 != 0;
@@ -666,6 +670,14 @@ impl Checker {
                 _ => {}
             }
         }
+        if af.flags & crate::pes::AF_RAI != 0
+            && af.pcr.is_none()
+            && self.pcr.get(&pid).is_some_and(|t| t.referenced)
+        {
+            self.sink.emit(Rule::TsRaiPcr, Some(pid), || {
+                "random_access_indicator on a packet of the PCR_PID without a PCR".into()
+            });
+        }
         if let Some(pcr) = af.pcr {
             self.on_pcr(pid, pos, pcr, af.di);
         }
@@ -739,6 +751,7 @@ impl Checker {
                     arrival,
                     packet_pos: pos,
                     model: self.opts.buffer_model,
+                    af_flags: af.flags,
                 };
                 let pl = if dup || payload.is_empty() {
                     None
@@ -1318,7 +1331,7 @@ impl Checker {
             return;
         };
         let mut adv = Vec::new();
-        let ac3 = psi::check_pmt(&pmt, pid, &mut self.sink, &mut adv);
+        let desc = psi::check_pmt(&pmt, pid, &mut self.sink, &mut adv);
         self.note_advisories(adv);
         for es in &pmt.streams {
             if !(0x0030..=0x1FEF).contains(&es.pid) {
@@ -1332,7 +1345,7 @@ impl Checker {
         for es in &pmt.streams {
             self.ca_pids.extend(psi::ca_pids(&es.desc));
         }
-        self.pmts.insert(prog, PmtInfo { pmt, ac3 });
+        self.pmts.insert(prog, PmtInfo { pmt, desc });
         self.refresh_roles();
         self.schedule_crosscheck();
     }
@@ -1701,13 +1714,14 @@ impl Checker {
             }
         }
         // Elementary streams.
-        let mut es_list: Vec<(u16, u16, u8, Option<Ac3Desc>)> = Vec::new();
+        let mut es_list: Vec<(u16, u16, u8, EsDesc)> = Vec::new();
         for (&prog, info) in &self.pmts {
             for es in &info.pmt.streams {
-                es_list.push((prog, es.pid, es.stream_type, info.ac3.get(&es.pid).copied()));
+                let d = info.desc.get(&es.pid).copied().unwrap_or_default();
+                es_list.push((prog, es.pid, es.stream_type, d));
             }
         }
-        for (prog, pid, st_type, ac3) in es_list {
+        for (prog, pid, st_type, desc) in es_list {
             let idx = self.slot(pid, now);
             let st = &mut self.pids[idx];
             let fresh = st
@@ -1722,7 +1736,7 @@ impl Checker {
                 st.es = Some(Box::new(e));
             }
             if let Some(e) = st.es.as_deref_mut() {
-                e.ac3_desc = ac3;
+                e.desc = desc;
             }
         }
         // PCR tracks.
@@ -2068,7 +2082,7 @@ impl Checker {
                     if !(k.is_video() || k.is_audio()) {
                         continue;
                     }
-                    let lang_pmt = pmt_language(es, info.ac3.get(&es.pid));
+                    let lang_pmt = pmt_language(es, info.desc.get(&es.pid));
                     match sld.elems.iter().find(|e| e.1 == es.pid) {
                         None => out.push((
                             Rule::VctSld,
@@ -2508,8 +2522,8 @@ impl Checker {
     }
 }
 
-fn pmt_language(es: &psi::EsInfo, ac3: Option<&Ac3Desc>) -> u32 {
-    if let Some(l) = ac3.and_then(|a| a.language) {
+fn pmt_language(es: &psi::EsInfo, desc: Option<&EsDesc>) -> u32 {
+    if let Some(l) = desc.and_then(EsDesc::language) {
         return l;
     }
     if let Ok(ds) = crate::bytes::descriptors(&es.desc) {

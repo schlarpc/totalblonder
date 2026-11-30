@@ -101,6 +101,16 @@ fn two_packet_ett() -> Spec {
     }
 }
 
+/// A stream of one AVC and E-AC-3 program (`Prog::avc`) changed by `f`.
+fn avc(f: fn(&mut Prog)) -> (Stream, Options) {
+    let mut spec = Spec {
+        programs: vec![Prog::avc(1)],
+        ..Spec::default()
+    };
+    f(&mut spec.programs[0]);
+    std(&spec)
+}
+
 fn extra_audio(desc: Vec<u8>) -> Extra {
     Extra {
         pid: 0x0035,
@@ -1971,6 +1981,222 @@ static CASES: &[Case] = &[
             std(&spec)
         },
     },
+    // ------------------------------------------------------------------ AVC and E-AC-3
+    Case {
+        name: "AVC: random_access_indicator without a PCR on the PCR PID",
+        rules: &["TS-RAI-PCR"],
+        make: || avc(|p| p.avc.rai_pcr = false),
+    },
+    Case {
+        name: "AVC: no random_access_indicator at a random access point",
+        rules: &["TS-AVC-RAI"],
+        make: || avc(|p| p.avc.rai = false),
+    },
+    Case {
+        name: "AVC: no elementary_stream_priority_indicator at a random access point",
+        rules: &["TS-AVC-ESPI"],
+        make: || avc(|p| p.avc.espi = false),
+    },
+    Case {
+        // 400 bytes of SEI put the first slice in the third packet.
+        name: "AVC: first slice of a random access point in its third packet",
+        rules: &["TS-AVC-ESPI"],
+        make: || avc(|p| p.avc.sei_bytes = 400),
+    },
+    Case {
+        // P pictures, and the packets of a random access point before its slice, hold no
+        // byte of an I slice.
+        name: "AVC: elementary_stream_priority_indicator on every packet",
+        rules: &["TS-ESPI"],
+        make: || avc(|p| p.avc.espi_everywhere = true),
+    },
+    Case {
+        // The flagged access unit has no SPS and PPS: no access point (H.222.0), no SRAP
+        // (SCTE 128-2).
+        name: "AVC: random access point without SPS and PPS",
+        rules: &["TS-RAI", "ES-AVC-SRAP"],
+        make: || avc(|p| p.avc.params = false),
+    },
+    Case {
+        name: "AVC: SEI before the SPS",
+        rules: &["ES-AVC-SRAP"],
+        make: || avc(|p| p.avc.sei_first = true),
+    },
+    Case {
+        name: "AVC: no access unit delimiters",
+        rules: &["ES-AVC-AUD"],
+        make: || avc(|p| p.avc.aud = false),
+    },
+    Case {
+        name: "AVC: a random access point every 1.5 s",
+        rules: &["ES-AVC-SRAP-INTERVAL"],
+        make: || avc(|p| p.avc.gop = 45),
+    },
+    Case {
+        // Level 4.1 is not one SCTE 128-1 allows, and above the descriptor's 4.0.
+        name: "AVC: level 4.1",
+        rules: &["ES-AVC-SPS", "DESC-AVC-STREAM"],
+        make: || avc(|p| p.avc.level = 41),
+    },
+    Case {
+        name: "AVC: level_idc 43, which H.264 does not define",
+        rules: &["ES-AVC-LEVEL", "ES-AVC-SPS", "DESC-AVC-STREAM"],
+        make: || avc(|p| p.avc.level = 43),
+    },
+    Case {
+        name: "AVC: SPS without VUI timing and no timing descriptor",
+        rules: &["PMT-AVC-TIMING", "ES-AVC-SPS"],
+        make: || avc(|p| p.avc.vui_timing = false),
+    },
+    Case {
+        name: "AVC: no AVC_video_descriptor",
+        rules: &["PMT-AVC-DESC"],
+        make: || avc(|p| p.video_desc = vec![0x06, 0x01, 0x02]),
+    },
+    Case {
+        name: "AVC: AVC_video_descriptor of three bytes",
+        rules: &["DESC-AVC"],
+        make: || avc(|p| p.video_desc = vec![0x06, 0x01, 0x02, 0x28, 0x03, 100, 0, 40]),
+    },
+    Case {
+        // Main with constraint_set1 in the descriptor; the SPS is High.
+        name: "AVC: descriptor says Main, the stream is High",
+        rules: &["DESC-AVC-STREAM"],
+        make: || avc(|p| p.video_desc = vec![0x06, 0x01, 0x02, 0x28, 0x04, 77, 0x40, 40, 0x3F]),
+    },
+    Case {
+        name: "AVC: every fifth PES without a PTS",
+        rules: &["PES-AVC-PTS"],
+        make: || avc(|p| p.avc.no_pts_every = Some(5)),
+    },
+    Case {
+        name: "AVC: bytes before the access unit in every PES",
+        rules: &["PES-AVC-AU"],
+        make: || avc(|p| p.avc.junk = 10),
+    },
+    Case {
+        name: "E-AC-3 descriptor with priority 00",
+        rules: &["DESC-EAC3"],
+        make: || {
+            avc(|p| {
+                p.audio_desc = [
+                    vec![0x05, 0x04, b'A', b'C', b'-', b'3'],
+                    eac3_desc_with(0, 2, Some((0, 0)), b"eng"),
+                    iso639(b"eng"),
+                ]
+                .concat()
+            })
+        },
+    },
+    Case {
+        name: "E-AC-3 descriptor announces an independent substream 1",
+        rules: &["DESC-EAC3-ATSC"],
+        make: || {
+            avc(|p| {
+                let d = vec![
+                    0xCC, 10, 0x84, 0xC2, 0xA0, 0x82, b'e', b'n', b'g', b's', b'p', b'a',
+                ];
+                p.audio_desc = [d, iso639(b"eng")].concat();
+            })
+        },
+    },
+    Case {
+        name: "E-AC-3 descriptor says multichannel, the stream is stereo",
+        rules: &["DESC-EAC3-STREAM"],
+        make: || {
+            avc(|p| {
+                p.audio_desc = [eac3_desc_with(0, 4, Some((0, 1)), b"eng"), iso639(b"eng")].concat()
+            })
+        },
+    },
+    Case {
+        name: "E-AC-3 at bsid 15",
+        rules: &["ES-EAC3-ATSC"],
+        make: || avc(|p| p.eac3.bsid = 15),
+    },
+    Case {
+        // The PES whose frame lost its syncword has a PTS but no syncframe begins in it, and
+        // its payload does not begin with one.
+        name: "E-AC-3 syncword corrupted",
+        rules: &["ES-EAC3-SYNC", "PES-PTS-NO-AU", "PES-EAC3-AU"],
+        make: || {
+            let spec = Spec {
+                programs: vec![Prog::avc(1)],
+                ..Spec::default()
+            };
+            with(spec, |_, s| {
+                let i = s.starts(0x34)[30];
+                let o = pes_off(&s.packets[i]);
+                s.packets[i][o + 14] = 0x0C;
+            })
+        },
+    },
+    Case {
+        // The first PES ends inside the access unit; the second begins inside it and has a
+        // PTS but no syncframe.
+        name: "E-AC-3 frames split over two PES packets",
+        rules: &["PES-EAC3-AU", "PES-PTS-NO-AU"],
+        make: || avc(|p| p.eac3.split = true),
+    },
+    Case {
+        name: "E-AC-3 frames 0.25 s ahead (eight frames, 24 kB) of their PTS",
+        rules: &["TSTD-B-OVERFLOW"],
+        make: || avc(|p| p.audio_lead = 0.25),
+    },
+    Case {
+        name: "audio PTS moved by 100 ticks on one frame",
+        rules: &["ES-AUDIO-PTS-STEP"],
+        make: || {
+            let mut spec = Spec::default();
+            spec.programs[0].audio_pts_shift = Some((20, 100));
+            std(&spec)
+        },
+    },
+    Case {
+        name: "complete main audio in E-AC-3 only",
+        rules: &["PMT-AUDIO-AC3-CM"],
+        make: || avc(|p| p.extra.clear()),
+    },
+    Case {
+        name: "E-AC-3 and AC-3 tracks both labeled primary",
+        rules: &["DESC-AC3-PRIMARY"],
+        make: || {
+            avc(|p| {
+                p.extra[0].desc = [ac3_desc_with(0, 1, 1, Some(b"spa")), iso639(b"spa")].concat()
+            })
+        },
+    },
+    Case {
+        name: "E-AC-3 and AC-3 main services with one mainid",
+        rules: &["DESC-AC3-MAINID"],
+        make: || {
+            avc(|p| {
+                p.extra[0].desc = [ac3_desc_with(0, 0, 2, Some(b"spa")), iso639(b"spa")].concat()
+            })
+        },
+    },
+    Case {
+        // The PCR PID too: the flag is in a packet without a PCR.
+        name: "random_access_indicator on an MPEG-2 PES that begins with a picture",
+        rules: &["TS-RAI", "TS-RAI-PCR"],
+        make: || {
+            with(Spec::default(), |_, s| {
+                let i = s.starts(0x31)[1];
+                add_af(s, i, 1);
+                s.packets[i][5] = 0x40;
+            })
+        },
+    },
+    Case {
+        name: "elementary_stream_priority_indicator on a PCR-only packet",
+        rules: &["TS-ESPI"],
+        make: || {
+            with(Spec::default(), |_, s| {
+                let i = s.pcr_packets(0x31)[5];
+                s.packets[i][5] |= 0x20;
+            })
+        },
+    },
 ];
 
 #[test]
@@ -2059,5 +2285,32 @@ fn coverage() {
     assert!(
         missing.is_empty(),
         "rules without a detecting case: {missing:?}"
+    );
+}
+
+/// A program of AVC video and E-AC-3 audio (with an AC-3 track beside it) signaled and
+/// carried as SCTE 128-2, A/52 Annex G and A/53 Parts 3 and 6 ask passes every rule, and its
+/// buffer model holds the codecs' buffers: AVC's MBn and EBn, E-AC-3's Bn of 12,896 bytes
+/// (its 3,072-byte frames would overflow AC-3's 2,592).
+#[test]
+fn avc_and_eac3_program_is_clean() {
+    let mut spec = Spec {
+        programs: vec![Prog::avc(1), Prog::new(2)],
+        ..Spec::default()
+    };
+    spec.eit1 = true;
+    let s = build(&spec);
+    let r = run(&spec, &s);
+    expect(&r, &[]);
+    let b: Vec<(String, u16, u64)> = r
+        .stats
+        .buffers
+        .iter()
+        .map(|b| (b.buffer.clone(), b.pid, b.size))
+        .collect();
+    assert!(b.iter().any(|x| x.0 == "MB" && x.1 == 0x31), "{b:?}");
+    assert!(
+        b.iter().any(|x| x.0 == "B" && x.1 == 0x34 && x.2 == 12_896),
+        "{b:?}"
     );
 }

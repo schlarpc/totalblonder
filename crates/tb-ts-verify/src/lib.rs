@@ -5,7 +5,8 @@
 //! PSIP packet rules, the PSIP smoothing buffer and rate), the PSIP cross-checks (MGT
 //! against the tables on air, VCT against PAT and PMT, EIT and ETT structure), the PMT and
 //! PES rules for ATSC programs, and the transport-stream system target decoder of H.222.0
-//! §2.4.2 for MPEG-2 video, AVC, AC-3 and system data. Every check is a rule of the
+//! §2.4.2 for MPEG-2 video, AVC, AC-3, E-AC-3 and system data, and the carriage rules of AVC
+//! (SCTE 128-1, 128-2) and E-AC-3 (A/52 Annex G, A/53 Part 6). Every check is a rule of the
 //! catalog ([`rules::ALL_RULES`]) with an identifier, a severity and a clause and page.
 //!
 //! The parsers are written from the standards, not from the mux of this workspace, and share
@@ -25,9 +26,12 @@
 //! ```
 #![forbid(unsafe_code)]
 
+mod avc;
+mod bits;
 mod bytes;
 mod checker;
 mod crc;
+mod eac3;
 mod es;
 mod mss;
 mod pes;

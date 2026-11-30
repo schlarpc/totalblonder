@@ -21,6 +21,9 @@ pub(crate) const RX_AUDIO: f64 = 2_000_000.0;
 pub(crate) const BSYS_SIZE: f64 = 1536.0;
 /// The AC-3 main buffer, A/52 Annex A §A4.4 (p.120) and A/53 Part 5 §5.7 (p.7).
 pub(crate) const AC3_B_SIZE: f64 = 2592.0;
+/// The E-AC-3 main buffer on ATSC, A/52 Annex G §G3.6.1 (p.269): BSmux 736 + BSpad 64 +
+/// BSdec 12,096 bytes.
+pub(crate) const EAC3_B_SIZE: f64 = 12_896.0;
 /// PSIP smoothing buffer: sb_size 1024 bytes, sb_leak_rate 625 x 400 bit/s (SCTE 54 p.18).
 pub(crate) const SB_SIZE: f64 = 1024.0;
 pub(crate) const SB_LEAK: f64 = 250_000.0;
@@ -692,6 +695,14 @@ pub(crate) fn ac3_params() -> EsParams {
         max_delay: 1.0,
         low_delay: false,
         audio: true,
+    }
+}
+
+/// The model parameters for E-AC-3 (A/52 Annex G §G3.6.1; Rx of H.222.0 §2.4.2.3).
+pub(crate) fn eac3_params() -> EsParams {
+    EsParams {
+        eb: EAC3_B_SIZE,
+        ..ac3_params()
     }
 }
 

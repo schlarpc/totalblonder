@@ -298,23 +298,244 @@ pub(crate) fn ac3_desc(b: &[u8], pid: u16, sink: &mut Sink) -> Option<Ac3Desc> {
     Some(d)
 }
 
+/// The fields of an E-AC-3_audio_descriptor (A/52 Annex G Table G.1) the checks need.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Eac3Desc {
+    pub(crate) bsid: Option<u8>,
+    pub(crate) mainid: Option<u8>,
+    pub(crate) priority: Option<u8>,
+    pub(crate) asvc: Option<u8>,
+    /// substream1..3_flag set.
+    pub(crate) substreams: u8,
+    pub(crate) full_service: bool,
+    pub(crate) service_type: u8,
+    pub(crate) channels: u8,
+    pub(crate) language: Option<u32>,
+}
+
+/// Parses and checks an E-AC-3_audio_descriptor body (A/52 §G3.5, Tables G.1 to G.6) and the
+/// ATSC constraints on it (A/53-3 §5.8.1.3; A/53-6 §5.1, §5.3, §7.1).
+pub(crate) fn eac3_desc(b: &[u8], pid: u16, sink: &mut Sink) -> Option<Eac3Desc> {
+    let p = Some(pid);
+    if b.len() < 2 {
+        sink.emit(Rule::DescEac3, p, || {
+            format!("E-AC-3 descriptor of {} bytes: at least two", b.len())
+        });
+        return None;
+    }
+    let mut bad: Vec<String> = Vec::new();
+    let f = b[0];
+    let (bsid_flag, mainid_flag, asvc_flag) = (f & 0x40 != 0, f & 0x20 != 0, f & 0x10 != 0);
+    let sub = [f & 0x04 != 0, f & 0x02 != 0, f & 0x01 != 0];
+    let mut d = Eac3Desc {
+        full_service: b[1] & 0x40 != 0,
+        service_type: (b[1] >> 3) & 7,
+        channels: b[1] & 7,
+        substreams: sub.iter().filter(|&&x| x).count() as u8,
+        ..Eac3Desc::default()
+    };
+    if f & 0x80 == 0 || b[1] & 0x80 == 0 {
+        bad.push("a reserved bit of the first two bytes is 0 (shall be 1)".into());
+    }
+    let mut r = Rd::new(&b[2..]);
+    let lf = match r.u8() {
+        None => {
+            if bsid_flag || mainid_flag || asvc_flag || d.substreams > 0 {
+                bad.push("flags announce fields that the descriptor does not hold".into());
+            }
+            None
+        }
+        Some(x) => {
+            if bsid_flag {
+                d.bsid = Some(x & 0x1F);
+            } else if x & 0x1F != 0 {
+                bad.push("zero_bits are not 00000".into());
+            }
+            Some((x & 0x80 != 0, x & 0x40 != 0))
+        }
+    };
+    let mut short = false;
+    if lf.is_some() {
+        if mainid_flag {
+            match r.u8() {
+                Some(x) => {
+                    d.mainid = Some(x & 7);
+                    d.priority = Some((x >> 3) & 3);
+                    if (x >> 3) & 3 == 0 {
+                        bad.push("priority 00 is reserved".into());
+                    }
+                }
+                None => short = true,
+            }
+        }
+        if asvc_flag {
+            d.asvc = r.u8();
+            short |= d.asvc.is_none();
+        }
+        for (k, &on) in sub.iter().enumerate() {
+            if on {
+                match r.u8() {
+                    Some(x) if x & 0x80 == 0 => {
+                        bad.push(format!("substream{} reserved bit 0", k + 1));
+                    }
+                    Some(_) => {}
+                    None => short = true,
+                }
+            }
+        }
+        if let Some((l1, l2)) = lf {
+            if l1 {
+                d.language = r.u24();
+                short |= d.language.is_none();
+            }
+            if l2 {
+                short |= r.u24().is_none();
+                if d.channels != 1 {
+                    bad.push("language_flag_2 set with number_of_channels other than 001".into());
+                }
+            }
+        }
+        for &on in &sub {
+            if on && r.u24().is_none() {
+                short = true;
+            }
+        }
+    }
+    if short {
+        bad.push("the fields its flags announce run past the descriptor".into());
+    }
+    // Table G.2 and G.3 restrictions.
+    let full = d.full_service;
+    let ok_type = match d.service_type {
+        0 => full,
+        1 | 4 => !full,
+        5 => d.channels == 0,
+        6 => full && d.channels == 0,
+        7 => (!full && d.channels == 0) || (full && matches!(d.channels, 2..=4)),
+        _ => true,
+    };
+    if !ok_type {
+        bad.push(format!(
+            "audio_service_type {:03b} with full_service_flag {} and number_of_channels {:03b} (Table G.2)",
+            d.service_type,
+            u8::from(full),
+            d.channels
+        ));
+    }
+    if d.channels >= 6 {
+        bad.push(format!("number_of_channels {:03b} is reserved", d.channels));
+    }
+    if d.channels == 5 && !(full && d.service_type == 0) {
+        bad.push("number_of_channels 101 without a full complete main service (Table G.3)".into());
+    }
+    for m in bad {
+        sink.emit(Rule::DescEac3, p, || format!("E-AC-3 descriptor: {m}"));
+    }
+    let mut atsc: Vec<String> = Vec::new();
+    if let Some(bsid) = d.bsid
+        && bsid != 16
+    {
+        atsc.push(format!("bsid {bsid} (A/53-6 §5.1: 16)"));
+    }
+    if !matches!(d.service_type, 0 | 2 | 3) {
+        atsc.push(format!(
+            "audio_service_type {:03b}: only CM, VI and HI are allowed (A/53-6 §7.1)",
+            d.service_type
+        ));
+    }
+    if matches!(d.channels, 1 | 5) {
+        atsc.push(format!(
+            "number_of_channels {:03b}: 1+1 and more than 5.1 are not allowed (A/53-6 §5.3, §7.1)",
+            d.channels
+        ));
+    }
+    if d.substreams > 0 {
+        atsc.push(
+            "substreams announced: the stream is one independent substream (A/53-6 §7.1.5)".into(),
+        );
+    }
+    for m in atsc {
+        sink.emit(Rule::DescEac3Atsc, p, || format!("E-AC-3 descriptor: {m}"));
+    }
+    Some(d)
+}
+
+/// The fields of an AVC_video_descriptor (H.222.0 Table 2-89).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct AvcDesc {
+    pub(crate) profile_idc: u8,
+    pub(crate) constraints: u8,
+    pub(crate) level_idc: u8,
+    pub(crate) still: bool,
+    pub(crate) h24: bool,
+}
+
+/// Parses an AVC_video_descriptor body (H.222.0 §2.6.64, Table 2-89: four bytes).
+fn avc_desc(b: &[u8], pid: u16, sink: &mut Sink) -> Option<AvcDesc> {
+    if b.len() != 4 {
+        sink.emit(Rule::DescAvc, Some(pid), || {
+            format!("AVC_video_descriptor of {} bytes (shall be 4)", b.len())
+        });
+        return None;
+    }
+    Some(AvcDesc {
+        profile_idc: b[0],
+        constraints: b[1],
+        level_idc: b[2],
+        still: b[3] & 0x80 != 0,
+        h24: b[3] & 0x40 != 0,
+    })
+}
+
+/// What a PMT says about one elementary stream, for the checks on the stream itself.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct EsDesc {
+    pub(crate) ac3: Option<Ac3Desc>,
+    pub(crate) eac3: Option<Eac3Desc>,
+    pub(crate) avc: Option<AvcDesc>,
+    /// An AVC_timing_and_HRD_descriptor (tag 0x2A) is present.
+    pub(crate) avc_timing: bool,
+}
+
+impl EsDesc {
+    /// The language of an audio descriptor.
+    pub(crate) fn language(&self) -> Option<u32> {
+        self.ac3
+            .and_then(|a| a.language)
+            .or(self.eac3.and_then(|e| e.language))
+    }
+}
+
+/// An AC-3 or E-AC-3 audio service as its descriptor describes it.
+#[derive(Debug, Clone, Copy)]
+struct Service {
+    eac3: bool,
+    /// bsmod or audio_service_type.
+    kind: u8,
+    /// mainid of a main service (AC-3 bsmod below 2; E-AC-3 ME or CM with a mainid).
+    mainid: Option<u8>,
+    primary: bool,
+    language: Option<u32>,
+}
+
 /// What the program checks found about one audio stream.
 #[derive(Debug, Clone)]
 struct AudioInfo {
     pid: u16,
-    ac3: Option<Ac3Desc>,
+    svc: Option<Service>,
     iso639: Option<(u32, u8)>,
     component_name: bool,
 }
 
-/// Checks a PMT's contents (run when a PMT is new or changed).
+/// Checks a PMT's contents (run when a PMT is new or changed). Returns what it says about each
+/// elementary stream, by PID.
 pub(crate) fn check_pmt(
     pmt: &Pmt,
     pmt_pid: u16,
     sink: &mut Sink,
     advisories: &mut Vec<crate::psip::RegionRating>,
-) -> BTreeMap<u16, Ac3Desc> {
-    let mut ac3_map = BTreeMap::new();
+) -> BTreeMap<u16, EsDesc> {
+    let mut es_map = BTreeMap::new();
     let pp = Some(pmt_pid);
     let prog = pmt.program;
     // Program loop.
@@ -411,6 +632,11 @@ pub(crate) fn check_pmt(
                 Some(_) => {}
             }
         }
+        if es.stream_type == 0x1B && !has(0x28) {
+            sink.emit(Rule::PmtAvcDesc, pp, || {
+                format!("{what}: no AVC_video_descriptor")
+            });
+        }
         if es.stream_type == 0x81 && !has(0x81) {
             sink.emit(Rule::PmtAudioDesc, pp, || {
                 format!("{what}: no AC-3_audio_stream_descriptor")
@@ -423,15 +649,37 @@ pub(crate) fn check_pmt(
         }
         let mut info = AudioInfo {
             pid: es.pid,
-            ac3: None,
+            svc: None,
             iso639: None,
             component_name: has(0xA3),
+        };
+        let mut desc = EsDesc {
+            avc_timing: has(0x2A),
+            ..EsDesc::default()
         };
         for (t, b) in &ds {
             match t {
                 0x81 if es.stream_type == 0x81 => {
-                    info.ac3 = ac3_desc(b, pmt_pid, sink);
+                    desc.ac3 = ac3_desc(b, pmt_pid, sink);
+                    info.svc = desc.ac3.map(|d| Service {
+                        eac3: false,
+                        kind: d.bsmod,
+                        mainid: if d.bsmod < 2 { d.mainid } else { None },
+                        primary: d.bsmod < 2 && d.priority == Some(1),
+                        language: d.language,
+                    });
                 }
+                0xCC if es.stream_type == 0x87 => {
+                    desc.eac3 = eac3_desc(b, pmt_pid, sink);
+                    info.svc = desc.eac3.map(|d| Service {
+                        eac3: true,
+                        kind: d.service_type,
+                        mainid: if d.service_type < 2 { d.mainid } else { None },
+                        primary: d.priority == Some(1),
+                        language: d.language,
+                    });
+                }
+                0x28 if es.stream_type == 0x1B => desc.avc = avc_desc(b, pmt_pid, sink),
                 0x0A => {
                     if b.len() % 4 != 0 || b.is_empty() {
                         sink.emit(Rule::DescIso639, pp, || {
@@ -445,12 +693,10 @@ pub(crate) fn check_pmt(
                 _ => {}
             }
         }
-        if es.stream_type == 0x81 {
-            if let Some(a) = info.ac3 {
-                ac3_map.insert(es.pid, a);
-            }
+        if matches!(es.stream_type, 0x81 | 0x87) {
             audios.push(info);
         }
+        es_map.insert(es.pid, desc);
     }
     if video > 1 {
         sink.emit(Rule::PmtVideoCount, pp, || {
@@ -458,7 +704,7 @@ pub(crate) fn check_pmt(
         });
     }
     program_audio_checks(prog, &audios, pmt_pid, sink);
-    ac3_map
+    es_map
 }
 
 fn loop_dups(ds: &[(u8, &[u8])], what: &str, pid: u16, sink: &mut Sink) {
@@ -524,25 +770,29 @@ pub(crate) fn caption_desc(b: &[u8], pid: u16, sink: &mut Sink) {
 
 fn program_audio_checks(prog: u16, audios: &[AudioInfo], pid: u16, sink: &mut Sink) {
     let p = Some(pid);
-    let with: Vec<(&AudioInfo, Ac3Desc)> = audios
+    let with: Vec<(&AudioInfo, Service)> = audios
         .iter()
-        .filter_map(|a| a.ac3.map(|d| (a, d)))
+        .filter_map(|a| a.svc.map(|d| (a, d)))
         .collect();
-    if !with.is_empty() && !with.iter().any(|(_, d)| d.bsmod == 0) {
+    let codec = |s: &Service| if s.eac3 { "E-AC-3" } else { "AC-3" };
+    if !with.is_empty() && !with.iter().any(|(_, d)| d.kind == 0) {
         sink.emit(Rule::PmtAudioCm, p, || {
-            format!("program {prog}: no AC-3 stream with bsmod 0 (complete main)")
+            format!("program {prog}: no AC-3 or E-AC-3 stream is a complete main service")
+        });
+    } else if !with.is_empty() && !with.iter().any(|(_, d)| d.kind == 0 && !d.eac3) {
+        sink.emit(Rule::PmtAudioAc3Cm, p, || {
+            format!("program {prog}: its complete main audio is E-AC-3 only, no AC-3")
         });
     }
-    let primaries = with.iter().filter(|(_, d)| d.priority == Some(1)).count();
+    let primaries = with.iter().filter(|(_, d)| d.primary).count();
     if primaries > 1 {
         sink.emit(Rule::DescAc3Primary, p, || {
-            format!("program {prog}: {primaries} AC-3 streams labeled primary")
+            format!("program {prog}: {primaries} AC-3 or E-AC-3 streams labeled primary")
         });
     }
     let mut mainids: BTreeMap<u8, u16> = BTreeMap::new();
     for (a, d) in &with {
-        if d.bsmod < 2
-            && let Some(m) = d.mainid
+        if let Some(m) = d.mainid
             && let Some(other) = mainids.insert(m, a.pid)
         {
             let pid_a = a.pid;
@@ -553,22 +803,23 @@ fn program_audio_checks(prog: u16, audios: &[AudioInfo], pid: u16, sink: &mut Si
             });
         }
     }
-    // Streams sharing a bsmod.
-    let mut by_bsmod: BTreeMap<u8, Vec<&(&AudioInfo, Ac3Desc)>> = BTreeMap::new();
+    // Streams sharing a type of service (bsmod or audio_service_type).
+    let mut by_kind: BTreeMap<u8, Vec<&(&AudioInfo, Service)>> = BTreeMap::new();
     for x in &with {
-        by_bsmod.entry(x.1.bsmod).or_default().push(x);
+        by_kind.entry(x.1.kind).or_default().push(x);
     }
     let any_iso = audios.iter().any(|a| a.iso639.is_some());
-    for (bsmod, group) in &by_bsmod {
+    for (bsmod, group) in &by_kind {
         if group.len() < 2 {
             continue;
         }
         for (a, d) in group {
             if d.language.is_none() {
                 let pid_a = a.pid;
+                let c = codec(d);
                 sink.emit(Rule::DescAc3Language, p, || {
                     format!(
-                        "program {prog}: PID 0x{pid_a:04X} shares bsmod {bsmod} with another AC-3 stream but its AC-3 descriptor has no language"
+                        "program {prog}: PID 0x{pid_a:04X} shares service type {bsmod} with another audio stream but its {c} descriptor has no language"
                     )
                 });
             }
@@ -576,7 +827,7 @@ fn program_audio_checks(prog: u16, audios: &[AudioInfo], pid: u16, sink: &mut Si
                 let pid_a = a.pid;
                 sink.emit(Rule::DescIso639Atsc, p, || {
                     format!(
-                        "program {prog}: PID 0x{pid_a:04X} shares bsmod {bsmod} with another AC-3 stream and has no ISO_639_language_descriptor although others do"
+                        "program {prog}: PID 0x{pid_a:04X} shares service type {bsmod} with another audio stream and has no ISO_639_language_descriptor although others do"
                     )
                 });
             }
@@ -597,7 +848,7 @@ fn program_audio_checks(prog: u16, audios: &[AudioInfo], pid: u16, sink: &mut Si
                     let ls = l.map(lang).unwrap_or_else(|| "(none)".into());
                     sink.emit(Rule::DescComponentName, p, || {
                         format!(
-                            "program {prog}: PID 0x{pid_a:04X} shares language {ls} and bsmod {bsmod} with another audio stream but has no component_name_descriptor"
+                            "program {prog}: PID 0x{pid_a:04X} shares language {ls} and service type {bsmod} with another audio stream but has no component_name_descriptor"
                         )
                     });
                 }
@@ -610,9 +861,10 @@ fn program_audio_checks(prog: u16, audios: &[AudioInfo], pid: u16, sink: &mut Si
                 && l != code
             {
                 let pid_a = a.pid;
+                let c = codec(d);
                 sink.emit(Rule::DescIso639Atsc, p, || {
                     format!(
-                        "program {prog}: PID 0x{pid_a:04X}: ISO 639 language {} differs from the AC-3 descriptor's {}",
+                        "program {prog}: PID 0x{pid_a:04X}: ISO 639 language {} differs from the {c} descriptor's {}",
                         lang(code),
                         lang(l)
                     )

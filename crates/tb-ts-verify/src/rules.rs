@@ -5,8 +5,9 @@
 //! Page numbers are the printed ones. For ITU-T H.222.0 (06/2012) the printed page is the PDF
 //! page minus 14; for every other document printed and PDF pages agree. Sources: ITU-T H.222.0
 //! (06/2012), ETSI TR 101 290 V1.4.1, ANSI/SCTE 54 2024 (and 2009 for its PID table), ATSC
-//! A/65:2013, A/53 Part 3:2013 (and its Amendment 1), A/53 Part 5:2014, A/52:2012 Annex A,
-//! ITU-T H.262 (02/2000) for the video buffer constants.
+//! A/65:2013, A/53 Part 3:2013 (and its Amendment 1), A/53 Part 5:2014, A/53 Part 6:2013,
+//! A/52:2012 Annexes A, E and G, ANSI/SCTE 128-1 2020 and 128-2 2018, ITU-T H.262 (02/2000)
+//! for the video buffer constants, ITU-T H.264 (V16) for its syntax and level limits.
 
 use serde::Serialize;
 
@@ -201,6 +202,16 @@ rules! {
         "A duplicate packet repeats every byte of the original, except that a PCR, if present, carries a valid value.";
     PidReservedScte, "PID-RANGE", Packet, S3, Yes, "SCTE 54 2024 §7.9.4; SCTE 54 2009 Table 5.7", "23; 23",
         "PMT PIDs and elementary PIDs are within 0x0030 to 0x1FEF; PID 0x1FFE (DOCSIS) is not used.";
+    TsRai, "TS-RAI", Packet, S2, Yes, "H.222.0 §2.4.3.5", "24-26",
+        "random_access_indicator 1: the next PES packet to start on the PID begins with an elementary stream access point (MPEG-2: a sequence header, after a sequence_end_code if any; AVC: an access unit whose SPS and PPS come before its first slice; audio: a syncframe) and carries a PTS.";
+    TsRaiPcr, "TS-RAI-PCR", Packet, S2, Yes, "H.222.0 §2.4.3.5", "26",
+        "On a PCR_PID, random_access_indicator is 1 only in a packet that carries a PCR.";
+    TsEspi, "TS-ESPI", Packet, S2, Yes, "H.222.0 §2.4.3.5", "26",
+        "elementary_stream_priority_indicator 1 only on a packet whose payload holds bytes of an intra-coded slice: of an I picture (MPEG-2) or of a slice with slice_type 2, 4, 7 or 9 (AVC).";
+    TsAvcRai, "TS-AVC-RAI", Packet, S3, Yes, "SCTE 128-2 §6.4.2.1; H.222.0 §2.4.3.5", "11; 25",
+        "The packet with the PES header of an AVC random access point (an access unit with SPS and PPS before an I or IDR picture) has an adaptation field with random_access_indicator 1.";
+    TsAvcEspi, "TS-AVC-ESPI", Packet, S3, Yes, "SCTE 128-2 §6.4.2.1", "11-12",
+        "In an AVC random access point (random_access_indicator 1), elementary_stream_priority_indicator is 1 on the packet with the first slice of the picture, and that packet is the one with random_access_indicator or the next packet of the PID.";
 
     // ------------------------------------------------------------------ sections
     SectCrc, "SECT-CRC", Section, S1, Yes, "TR 101 290 §5.2.2 item 2.2; H.222.0 Annex A; A/65 §4.1", "23-24; 152; 20",
@@ -266,11 +277,17 @@ rules! {
     PmtVideoCount, "PMT-VIDEO-COUNT", Psi, S3, Yes, "SCTE 54 §7.4; A/53-3 §5.1.3.1", "14; 10",
         "A program carries at most one video elementary stream.";
     PmtAudioCm, "PMT-AUDIO-CM", Psi, S3, Yes, "SCTE 54 §7.3; A/53-3 §5.1.3.1", "14; 10-11",
-        "A program with AC-3 audio has at least one complete main service (bsmod 0 in its AC-3 audio descriptor).";
+        "A program with AC-3 or E-AC-3 audio has at least one complete main service (bsmod 0 in an AC-3 audio descriptor, or audio_service_type 0 in an E-AC-3 one).";
     PmtDsa, "PMT-DSA", Psi, S3, Yes, "A/53-3 §5.4.1; A/53-3 Amendment 1 §5.4.1", "12; 4-5",
         "Every MPEG-2 video (0x02) and AVC video (0x1B) elementary stream has a data_stream_alignment_descriptor of length 1 with alignment_type 0x02.";
     PmtAudioDesc, "PMT-AUDIO-DESC", Psi, S3, Yes, "A/53-3 §5.8.1.1, §5.8.1.3; SCTE 54 §7.9.3.1, §7.9.3.3", "15-16; 19-20",
         "Every AC-3 (0x81) elementary stream has an AC-3_audio_stream_descriptor (0x81) and every E-AC-3 (0x87) one an E-AC-3 descriptor (0xCC) in its ES_info loop.";
+    PmtAudioAc3Cm, "PMT-AUDIO-AC3-CM", Psi, S4, Yes, "A/53-3 §5.1.3.1; A/53-6 §7.1 note; SCTE 54 §7.3", "10; 11; 14",
+        "The program's complete main audio is E-AC-3 only: legal on cable (SCTE 54 asks for a complete main service of any codec), but A/53 Part 3 asks service_type 0x02 programs for an AC-3 one, and receivers without E-AC-3 play no sound.";
+    PmtAvcDesc, "PMT-AVC-DESC", Psi, S4, Yes, "H.222.0 §2.14.2; SCTE 128-2 §6.3.2.1", "136; 9",
+        "An AVC (0x1B) elementary stream has no AVC_video_descriptor (tag 0x28): required only for still or 24-hour pictures, but H.222.0 says the profile and highest level should be signaled with it.";
+    PmtAvcTiming, "PMT-AVC-TIMING", Psi, S2, Yes, "H.222.0 §2.6.66; SCTE 128-1 §7.2.1.2 Table 7", "97; 12",
+        "An AVC stream whose sequence parameter sets carry no VUI timing information (timing_info_present_flag 0) has an AVC_timing_and_HRD_descriptor (tag 0x2A) in the PMT.";
     PcrMissing, "PCR-MISSING", Psi, S1, Yes, "H.222.0 §2.4.4.9, §2.7.2", "51; 109",
         "The PCR_PID of each program (other than 0x1FFF) carries PCRs.";
 
@@ -289,18 +306,28 @@ rules! {
         "AC-3 descriptor on ATSC/cable: bit_rate_code signals at most 448 kbit/s (0 to 15 or 32 to 47) and num_channels is 1 to 13.";
     DescAc3Stream, "DESC-AC3-STREAM", Descriptor, S3, Yes, "A/53-3 §5.8.1.1 item 4; SCTE 54 §7.9.3.1 item 5; A/52 §A4.3", "15; 20; 117-118",
         "The AC-3 descriptor matches the elementary stream: bsmod, bsid, sample rate, acmod (num_channels below 8) and the exact bit rate (bit_rate_code below 32).";
-    DescAc3Language, "DESC-AC3-LANGUAGE", Descriptor, S3, Yes, "A/53-3 §5.8.1.1; SCTE 54 §7.9.3.6", "15; 21",
-        "When two or more AC-3 streams of a program carry the same type of service (bsmod), each AC-3 descriptor carries its language.";
-    DescAc3Primary, "DESC-AC3-PRIMARY", Descriptor, S3, Yes, "SCTE 54 §7.9.3.6", "21",
-        "At most one AC-3 stream of a program is labeled primary (priority 01).";
+    DescAc3Language, "DESC-AC3-LANGUAGE", Descriptor, S3, Yes, "A/53-3 §5.8.1.1, §5.8.1.4; SCTE 54 §7.9.3.6", "15-17; 21",
+        "When two or more AC-3 or E-AC-3 streams of a program carry the same type of service (bsmod, or audio_service_type), each audio descriptor carries its language.";
+    DescAc3Primary, "DESC-AC3-PRIMARY", Descriptor, S3, Yes, "SCTE 54 §7.9.3.6; A/53-3 §5.8.1.4", "21; 17",
+        "At most one AC-3 or E-AC-3 stream of a program is labeled primary (priority 01).";
     DescAc3Mainid, "DESC-AC3-MAINID", Descriptor, S3, Yes, "SCTE 54 §7.6; A/53-3 §5.4.2", "15; 13",
-        "Main audio services (bsmod below 2) of a program carry distinct mainid values.";
+        "Main audio services of a program (AC-3 with bsmod below 2, E-AC-3 with audio_service_type below 2 and a mainid) carry distinct mainid values, across both codecs.";
     DescIso639, "DESC-ISO639", Descriptor, S2, Yes, "H.222.0 §2.6.18, §2.6.19", "78",
         "ISO_639_language_descriptor: the length is a multiple of 4 (language code and audio_type).";
     DescIso639Atsc, "DESC-ISO639-ATSC", Descriptor, S3, Yes, "A/53-3 §5.8.1.2; SCTE 54 §7.9.3.2", "16; 20",
-        "For AC-3 audio: the ISO 639 language equals the AC-3 descriptor's language, audio_type is 0x00, and when it is used and two or more AC-3 streams share a bsmod every one of them carries it.";
+        "For AC-3 and E-AC-3 audio: the ISO 639 language equals the audio descriptor's language, audio_type is 0x00, and when it is used and two or more streams share a type of service every one of them carries it.";
     DescComponentName, "DESC-COMPONENT-NAME", Descriptor, S3, Yes, "SCTE 54 §7.9.3.9; A/65 §6.9.7", "21; 74",
-        "Audio components of a program with the same language and the same service type (bsmod) each carry a component_name_descriptor (0xA3).";
+        "Audio components of a program with the same language and the same service type (bsmod or audio_service_type) each carry a component_name_descriptor (0xA3).";
+    DescEac3, "DESC-EAC3", Descriptor, S2, Yes, "A/52 Annex G §G3.5, Tables G.1-G.6", "262-268",
+        "E-AC-3_audio_descriptor: at least two bytes; reserved bits 1; the fields its flags announce fit the length; zero_bits are zero without bsid; priority is not 00; audio_service_type, full_service_flag and number_of_channels meet the restrictions of Tables G.2 and G.3 (110 and 111 are reserved); language_flag_2 only with 1+1.";
+    DescEac3Atsc, "DESC-EAC3-ATSC", Descriptor, S3, Yes, "A/53-3 §5.8.1.3; A/53-6 §5.1, §5.3, §7.1, §7.1.5; SCTE 54 §7.9.3.3", "16; 8-9, 11; 20",
+        "E-AC-3 descriptor on ATSC/cable: bsid, when sent, is 16; audio_service_type is CM, VI or HI; number_of_channels is not 1+1 nor more than 5.1; no substream1-3 (one independent substream).";
+    DescEac3Stream, "DESC-EAC3-STREAM", Descriptor, S3, Yes, "A/53-3 §5.8.1.3; A/52 §G3.5", "16; 264-266",
+        "The E-AC-3 descriptor matches independent substream 0: audio_service_type equals its bsmod, bsid (when sent) its bsid, and number_of_channels its acmod (mono, stereo, more than two channels).";
+    DescAvc, "DESC-AVC", Descriptor, S2, Yes, "H.222.0 §2.6.64, Table 2-89", "96-97",
+        "AVC_video_descriptor has four bytes after its length.";
+    DescAvcStream, "DESC-AVC-STREAM", Descriptor, S3, Yes, "H.222.0 §2.6.65; SCTE 128-2 §6.3.2.1", "97; 9-10",
+        "The AVC_video_descriptor holds for the stream: every SPS has a level_idc at most the descriptor's, a profile within the descriptor's (equal, or Main or constrained Baseline under High, constrained Baseline under Main) and the constraint flags the descriptor sets; AVC_still_present and AVC_24_hour_picture_flag are 0 (the stream has no still pictures here).";
     DescCaption, "DESC-CAPTION", Descriptor, S3, Yes, "A/65 §6.9.2, Table 6.26", "68-70",
         "caption_service_descriptor: length 1 + 6 x number_of_services; number_of_services 1 to 16; caption_service_number 1 to 63 when digital_cc is 1.";
 
@@ -330,7 +357,13 @@ rules! {
     PesDtsOrder, "PES-DTS-ORDER", Pes, S2, Yes, "H.222.0 §2.4.2.4", "18",
         "The decoding time is not after the presentation time (DTS <= PTS, modulo 2^33).";
     PesPtsNoAu, "PES-PTS-NO-AU", Pes, S2, Yes, "H.222.0 §2.7.5", "110",
-        "A PTS is coded only in a PES packet in which a picture start code (video) or an audio frame (AC-3) begins.";
+        "A PTS is coded only in a PES packet in which a picture start code (MPEG-2 video), an access unit (AVC) or an audio frame (AC-3, E-AC-3) begins (for audio, once the stream's framing is found).";
+    PesAvcPts, "PES-AVC-PTS", Pes, S3, Yes, "SCTE 128-2 §6.5; A/53-3 Amendment 1 §5.5.3", "14; 5",
+        "Every AVC video PES header carries a PTS.";
+    PesAvcAu, "PES-AVC-AU", Pes, S3, Yes, "SCTE 128-2 §6.5; H.222.0 §2.14.1", "14; 135",
+        "An AVC PES packet holds one access unit start, at the start of its payload (so in the packet with the PES header): the payload begins with a start code prefix and no second access unit delimiter follows in the PES.";
+    PesEac3Au, "PES-EAC3-AU", Pes, S3, Yes, "A/52 Annex G §G3.3", "259-260",
+        "An E-AC-3 PES payload begins with a syncframe of independent substream 0 that starts an access unit, and ends where an access unit ends: no access unit spans two PES packets (checked once the framing is found).";
     PtsRepetition, "PTS-REPETITION", Pes, S2, Yes, "TR 101 290 §5.2.2 item 2.5; H.222.0 §2.7.4", "23-24; 109",
         "PES packets with a PTS arrive at most 700 ms apart on every video and audio PID.";
 
@@ -464,21 +497,21 @@ rules! {
 
     // ------------------------------------------------------------------ buffer model
     TstdTbOverflow, "TSTD-TB-OVERFLOW", BufferModel, S2, Yes, "H.222.0 §2.4.2.3, §2.4.2.6; TR 101 290 §5.2.3 item 3.3", "14-15, 19; 25",
-        "The transport buffer TBn (512 bytes, emptied at Rxn: 1.2 x Rmax for MPEG-2 video, 2 Mbit/s for audio) never overflows.";
+        "The transport buffer TBn (512 bytes, emptied at Rxn: 1.2 x Rmax for MPEG-2 video, 1.2 x BitRate for AVC (H.222.0 §2.14.3.1), 2 Mbit/s for audio) never overflows.";
     TstdTbsysOverflow, "TSTD-TBSYS-OVERFLOW", BufferModel, S2, Yes, "H.222.0 §2.4.2.3, §2.4.2.6; TR 101 290 §5.2.3 item 3.3", "14-15, 19; 25",
         "TBsys (512 bytes, emptied at 1 Mbit/s; fed by PIDs 0 to 3 and the program's PMT PID) never overflows.";
     TstdTbEmpty, "TSTD-TB-EMPTY", BufferModel, S2, Yes, "H.222.0 §2.4.2.6; TR 101 290 §5.2.3 item 3.9", "19; 26",
         "TBn and TBsys are empty at least once every second.";
     TstdBsysOverflow, "TSTD-BSYS-OVERFLOW", BufferModel, S2, Yes, "H.222.0 §2.4.2.3, §2.4.2.6", "16, 18, 19",
         "Bsys (1536 bytes, emptied at Rsys = max(80 kbit/s, rate / 500)) never overflows.";
-    TstdMbOverflow, "TSTD-MB-OVERFLOW", BufferModel, S2, Yes, "H.222.0 §2.4.2.3, §2.4.2.6; H.262 Tables 8-13, 8-14", "15-17, 19",
-        "The MPEG-2 video multiplexing buffer MBn (BSmux + BSoh, plus VBVmax - vbv_buffer_size at Main level and below) never overflows (leak method, Rbx = Rmax, or min(1.05 Res, Rmax) at High-1440 and High level).";
+    TstdMbOverflow, "TSTD-MB-OVERFLOW", BufferModel, S2, Yes, "H.222.0 §2.4.2.3, §2.4.2.6, §2.14.3.1; H.262 Tables 8-13, 8-14; H.264 Table A-1", "15-17, 19, 137-138",
+        "The video multiplexing buffer MBn never overflows: MPEG-2 BSmux + BSoh, plus VBVmax - vbv_buffer_size at Main level and below (leak method, Rbx = Rmax, or min(1.05 Res, Rmax) at High-1440 and High level); AVC BSmux + BSoh with Rbx = 1200 MaxBR of the level.";
     TstdMbEmpty, "TSTD-MB-EMPTY", BufferModel, S2, Yes, "H.222.0 §2.4.2.6", "19",
         "MBn empties at least once every second (leak method).";
     TstdEbUnderflow, "TSTD-EB-UNDERFLOW", BufferModel, S2, Yes, "H.222.0 §2.4.2.3, §2.4.2.6", "18-19",
-        "Every byte of a video access unit has reached EBn (size vbv_buffer_size) by its decoding time (DTS, else PTS), unless low_delay is set.";
-    TstdBOverflow, "TSTD-B-OVERFLOW", BufferModel, S3, Yes, "A/52 Annex A §A4.4; A/53-5 §5.7; A/53-3 §5.1.2; SCTE 54 §7.1.2", "120; 7; 10; 12",
-        "The AC-3 main buffer Bn (2592 bytes, holding PES headers and frames) never overflows.";
+        "Every byte of a video access unit has reached EBn (size vbv_buffer_size, or 1200 MaxCPB for AVC) by its decoding time (DTS, else PTS), unless low_delay is set.";
+    TstdBOverflow, "TSTD-B-OVERFLOW", BufferModel, S3, Yes, "A/52 Annex A §A4.4, Annex G §G3.6.1; A/53-5 §5.7; A/53-3 §5.1.2; SCTE 54 §7.1.2", "120, 269; 7; 10; 12",
+        "The audio main buffer Bn (holding PES headers and frames) never overflows: 2592 bytes for AC-3, 12,896 bytes for E-AC-3.";
     TstdBUnderflow, "TSTD-B-UNDERFLOW", BufferModel, S2, Yes, "H.222.0 §2.4.2.3, §2.4.2.6", "18-19",
         "Every byte of an audio frame has reached Bn by its presentation time.";
     TstdDelay, "TSTD-DELAY", BufferModel, S2, Yes, "H.222.0 §2.4.2.6; TR 101 290 §5.2.3 item 3.10", "19; 26",
@@ -491,6 +524,22 @@ rules! {
         "AC-3 syncframes follow each other: each starts with syncword 0x0B77 where the previous one's frmsizecod ends it, fscod is not 11 and frmsizecod is at most 37; the first frame after a PES start with data_alignment_indicator begins the payload.";
     EsVideoSeq, "ES-VIDEO-SEQ", Elementary, S4, Yes, "H.262 §6.2.2.1, §6.2.2.3; H.222.0 §2.4.2.3", "25-27; 14-15",
         "The MPEG-2 video profile and level (sequence_extension) are ones the buffer model has constants for (Simple, Main, 4:2:2 profiles at their levels); otherwise its MBn and EBn are not modeled.";
+    EsAvcLevel, "ES-AVC-LEVEL", Elementary, S4, Yes, "H.222.0 §2.14.3.1; H.264 Table A-1", "137-138; 298",
+        "The AVC level (level_idc of the SPS) is one the buffer model has constants for (Table A-1); otherwise its MBn and EBn are not modeled.";
+    EsAvcAud, "ES-AVC-AUD", Elementary, S2, Yes, "H.222.0 §2.14.1; H.264 §7.4.1.2.3", "135",
+        "Every AVC access unit begins with an access unit delimiter (nal_unit_type 9): checked on the first NAL unit of each PES packet and of each access unit.";
+    EsAvcSrap, "ES-AVC-SRAP", Elementary, S3, Yes, "SCTE 128-2 §6.4.1; SCTE 128-1 §7.2.1.1", "10-11; 11",
+        "An AVC random access point (random_access_indicator 1) holds exactly one SPS, with VUI, and a PPS before its first slice, the SPS before any SEI, and an I or IDR picture.";
+    EsAvcSrapInterval, "ES-AVC-SRAP-INTERVAL", Elementary, S3, Yes, "SCTE 128-2 §6.4.2.3", "12",
+        "The decoding times of successive AVC random access points are at most 1 s apart, plus less than two pictures (for non-integer frame rates and scene changes).";
+    EsAvcSps, "ES-AVC-SPS", Elementary, S3, Yes, "SCTE 128-1 §7.2, §7.2.1.1 Table 6, §7.2.1.2 Table 7", "10-12",
+        "Each AVC sequence parameter set: profile_idc 100 (constraint_set1 0) or 77 (constraint_set1 1), constraint_set0, 2 and 3 0, level_idc 30, 40 or 42, chroma_format_idc 1, gaps_in_frame_num_value_allowed_flag 0, VUI present with timing information and fixed_frame_rate_flag 1.";
+    EsEac3Sync, "ES-EAC3-SYNC", Elementary, S2, Yes, "A/52 Annex E §E2.2.2, Table E1.2, §E2.3.1; H.222.0 §2.4.3.7", "139-143, 160-161; 37",
+        "E-AC-3 syncframes follow each other: each starts with syncword 0x0B77 where the previous one's frmsiz (or, for an AC-3 frame with bsid up to 10, frmsizecod) ends it; strmtyp is not 11, bsid at most 16, and fscod2 is not 11 when fscod is 11.";
+    EsEac3Atsc, "ES-EAC3-ATSC", Elementary, S3, Yes, "A/53-6 §5.1, §5.3, §7.1.5", "8-9, 11",
+        "E-AC-3 on ATSC/cable: fscod 00 (48 kHz), bsid 16, numblkscod 11 (six blocks), acmod not 0, one independent substream (strmtyp 00, substreamid 000), and a data rate of 32 to 3,024 kbit/s.";
+    EsAudioPtsStep, "ES-AUDIO-PTS-STEP", Elementary, S4, Yes, "H.222.0 §2.7.4; A/52 §5.4.1, Annex E §E2.3.1", "109; 37",
+        "The PTS of successive AC-3 or E-AC-3 PES packets (with a frame at their start) differ by the duration of the frames sent between them, to within one 90 kHz tick: a gap or overlap is legal but audible.";
 }
 
 /// Finds a rule by its identifier.
