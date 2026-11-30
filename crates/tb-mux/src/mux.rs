@@ -8,13 +8,13 @@
 //!    video packet if one may go now, else on an adaptation-only packet of the video PID;
 //! 2. **tables**, from the carousel ([`crate::carousel`]);
 //! 3. **audio**: a frame may start `lead` before its PTS, if its transport buffer (512 bytes at
-//!    2 Mbit/s) and the AC-3 main buffer (2,592 bytes; A/53-5 §5.7) admit it; earliest PTS
-//!    first;
+//!    2 Mbit/s) and the main buffer (AC-3 2,592 bytes, A/53-5 §5.7; E-AC-3 12,896 bytes, A/52
+//!    §G3.6.1) admit it; earliest PTS first;
 //! 4. **video**: an access unit may start at `DTS − D` (never earlier: that is the encoder's
 //!    buffer contract, `tb_m2v_rate::vbv`), delivered through a
 //!    token bucket at the program's delivery rate (which keeps its credit while the program
-//!    waits for a slot: [`crate::bucket::Tokens`]) and admitted by its transport buffer;
-//!    earliest DTS first;
+//!    waits for a slot: [`crate::bucket::Tokens`]) and admitted by its transport buffer and,
+//!    when configured, its multiplexing buffer MBn; earliest DTS first;
 //! 5. **null**.
 //!
 //! An access unit that can no longer be delivered by its decoding time is dropped, and with it
@@ -23,13 +23,14 @@
 use std::collections::VecDeque;
 
 use tb_psip::build::TableSet;
-use tb_ts::packet::Adaptation;
+use tb_ts::packet::{Adaptation, MAX_PAYLOAD};
 use tb_ts::pes::{self, Cursor, StreamId, VideoStreamNumber};
 use tb_ts::{Cc, Packet, Pid, STC_HZ, Stc};
 
 use crate::bucket::{Leaky, Tokens};
 use crate::carousel::{Carousel, Periods, SttConfig, TableStat, WallClock};
 use crate::clock::{SlotClock, TsRate};
+use crate::tstd::{AC3_BUFFER_BYTES, EAC3_BUFFER_BYTES, Multiplex, VideoCodec, VideoTstd};
 
 const MS: u64 = STC_HZ / 1000;
 
@@ -40,17 +41,44 @@ pub struct VideoConfig {
     pub pid: Pid,
     /// The transport buffer's drain rate Rx, bit/s: 1.2 × Rmax of the profile and level for
     /// MPEG-2 (96 Mbit/s at MP@HL, 18 Mbit/s at MP@ML; Rec. §2.4.2.3), 1.2 × the CPB rate for
-    /// H.264.
+    /// H.264 (Rec. §2.14.3.1). [`VideoTstd`] computes it.
     pub rx_bps: u64,
     /// Delivery rate at transport level, bit/s: the token bucket's rate. Must cover the
     /// encoder's rate plus packetization ([`ts_rate_for`]).
     pub rate_bps: u64,
     /// The encoder's buffer delay D, ticks: an access unit enters the decoder's buffer no
-    /// earlier than `DTS − D`.
+    /// earlier than `DTS − D`. At most [`VideoCodec::max_buffer_delay`] (1 s for MPEG-2, 10 s
+    /// for H.264).
     pub buffer_delay: u64,
-    /// Set `elementary_stream_priority_indicator` on the first packet of a key frame
-    /// (SCTE 128-2 §6.4.2.1 for H.264).
+    /// Set `elementary_stream_priority_indicator` at key frames. For MPEG-2 it goes on the
+    /// key frame's first packet. For H.264 it goes on the packet that carries the first slice
+    /// of the random access picture (SCTE 128-2 §6.4.2.1, p.11), which is the first packet
+    /// or the one after it when the access unit's leading NAL units are short enough.
     pub es_priority_on_key: bool,
+    /// The codec: decides where `elementary_stream_priority_indicator` goes and the longest
+    /// buffer delay.
+    pub codec: VideoCodec,
+    /// The multiplexing buffer MBn, when the mux is to keep it from overflowing (Rec.
+    /// §2.4.2.3; §2.14.3.1): a video packet's payload waits until it fits. `None`: not
+    /// modeled (the configuration of the MPEG-2 programs before this was added).
+    pub mb: Option<Multiplex>,
+}
+
+impl VideoConfig {
+    /// The video stream on `pid` with the decoder model `tstd` (Rx, MBn, codec), delivered at
+    /// `rate_bps` from `DTS − buffer_delay`. `elementary_stream_priority_indicator` is set at
+    /// key frames for H.264 (SCTE 128-2 §6.4.2.1) and not for MPEG-2.
+    pub fn new(pid: Pid, tstd: &VideoTstd, rate_bps: u64, buffer_delay: u64) -> Self {
+        VideoConfig {
+            pid,
+            rx_bps: tstd.rx_bps,
+            rate_bps,
+            buffer_delay,
+            es_priority_on_key: tstd.codec == VideoCodec::H264,
+            codec: tstd.codec,
+            mb: Some(tstd.mb),
+        }
+    }
 }
 
 /// One audio stream of a program.
@@ -60,7 +88,8 @@ pub struct AudioConfig {
     pub pid: Pid,
     /// How long before its PTS a frame may start, ticks (SPEC §6.3: 40 ms).
     pub lead: u64,
-    /// The decoder's main buffer, bytes: 2,592 for AC-3 (A/53-5 §5.7; A/52 Annex A §A4.4).
+    /// The decoder's main buffer, bytes: 2,592 for AC-3 (A/53-5 §5.7; A/52 Annex A §A4.4),
+    /// 12,896 for E-AC-3 (A/52 Annex G §G3.6.1).
     pub buffer_bytes: u64,
 }
 
@@ -70,7 +99,20 @@ impl AudioConfig {
         AudioConfig {
             pid,
             lead: 40 * MS,
-            buffer_bytes: 2592,
+            buffer_bytes: AC3_BUFFER_BYTES,
+        }
+    }
+
+    /// E-AC-3 on `pid` with SPEC's defaults. Its PES rules are AC-3's: stream_id 0xBD
+    /// (A/53-3 §5.5.2; A/52 §G3.2), and each PES holds whole access units of 1,536 samples,
+    /// the first syncframe independent substream 0 (A/52 §G3.3). The caller gives one access
+    /// unit per [`AudioAu`]: with six blocks per syncframe (A/53-6 §5.1) and one independent
+    /// substream (A/53-6 §7.1.5) that is one syncframe.
+    pub fn eac3(pid: Pid) -> Self {
+        AudioConfig {
+            pid,
+            lead: 40 * MS,
+            buffer_bytes: EAC3_BUFFER_BYTES,
         }
     }
 }
@@ -122,6 +164,9 @@ pub enum ConfigError {
     /// A rate is zero.
     #[error("zero rate")]
     ZeroRate,
+    /// The buffer delay D is longer than the codec allows (1 s for MPEG-2, 10 s for H.264).
+    #[error("buffer delay {0} ticks is longer than the codec allows")]
+    BufferDelay(u64),
 }
 
 /// The transport-level rate needed to deliver `es_bps` of video in access units of
@@ -136,16 +181,44 @@ pub fn ts_rate_for(es_bps: u64, au_num: u64, au_den: u64, pcr_ms: u64) -> u64 {
     (payload + per_au + pcr) as u64
 }
 
+/// The offset in an H.264 access unit (byte stream format, Annex B) of the NAL header byte of
+/// its first slice: the first NAL unit of type 1 to 5 (H.264 Table 7-1) after a start code
+/// prefix 0x000001.
+fn first_slice(data: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while i + 3 < data.len() {
+        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            let h = data[i + 3];
+            if h & 0x80 == 0 && (1..=5).contains(&(h & 0x1F)) {
+                return Some(i + 3);
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
 /// One coded picture with times on the carrier's STC.
+///
+/// Access units come in decoding order: DTS increases from one to the next, while PTS may
+/// jump ahead (reordering: an MPEG-2 I or P picture is shown after the B pictures that follow
+/// it, an H.264 picture up to several pictures later). The mux schedules and judges lateness
+/// by DTS alone; PTS only goes into the PES header. Each access unit gets a PES packet with a
+/// PTS, and a DTS when it differs (A/53-3 §5.5.1; SCTE 128-2 §6.5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VideoAu {
-    /// The bytes of the access unit.
+    /// The bytes of the access unit. For H.264, an access unit in byte stream format beginning
+    /// with its access unit delimiter (Rec. §2.14.1).
     pub data: Vec<u8>,
     /// Presentation time.
     pub pts: Stc,
     /// Decoding time (equal to `pts` for B pictures and when there is no reordering).
     pub dts: Stc,
-    /// A random access point (closed-GOP I picture with sequence header; IDR).
+    /// A random access point (MPEG-2: closed-GOP I picture with sequence header; H.264: an
+    /// SRAP, an I or IDR picture with its SPS and PPS, SCTE 128-2 §6.4.1). The packet with its
+    /// PES header sets `random_access_indicator` (Rec. §2.4.3.5; SCTE 128-2 §6.4.2.1).
     pub keyframe: bool,
     /// The first access unit of a stream in another format (a program stepped to another
     /// resolution): the video stream's parameters from this access unit on. Applied when it
@@ -155,24 +228,72 @@ pub struct VideoAu {
     pub reconfig: Option<VideoReconfig>,
 }
 
-/// New parameters of a program's video stream (see [`VideoAu::reconfig`]).
+/// New parameters of a program's video stream (see [`VideoAu::reconfig`]): a stream stepped
+/// to another format, or a passed-through input taking over from the encoder or giving back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VideoReconfig {
     /// The transport buffer's drain rate Rx, bit/s ([`VideoConfig::rx_bps`]).
     pub rx_bps: u64,
-    /// The encoder's buffer delay D, ticks ([`VideoConfig::buffer_delay`]).
+    /// The encoder's buffer delay D, ticks ([`VideoConfig::buffer_delay`]). A longer delay
+    /// than the codec allows is shortened to its limit.
     pub buffer_delay: u64,
     /// Delivery rate at transport level, bit/s ([`VideoConfig::rate_bps`]).
     pub rate_bps: u64,
+    /// The codec from here on ([`VideoConfig::codec`]). A change also sets
+    /// [`VideoConfig::es_priority_on_key`] as [`VideoConfig::new`] does.
+    pub codec: VideoCodec,
+    /// MBn from here on ([`VideoConfig::mb`]). It starts empty: the caller's gap of at least
+    /// the new buffer delay before the first DTS lets the old stream's bytes leave.
+    pub mb: Option<Multiplex>,
 }
 
-/// One coded audio frame.
+impl VideoReconfig {
+    /// The parameters of a stream with the decoder model `tstd`, delivered at `rate_bps` from
+    /// `DTS − buffer_delay`.
+    pub fn new(tstd: &VideoTstd, rate_bps: u64, buffer_delay: u64) -> Self {
+        VideoReconfig {
+            rx_bps: tstd.rx_bps,
+            buffer_delay,
+            rate_bps,
+            codec: tstd.codec,
+            mb: Some(tstd.mb),
+        }
+    }
+}
+
+/// One coded audio frame (one access unit: 1,536 samples).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioAu {
     /// The bytes of the frame.
     pub data: Vec<u8>,
     /// Presentation time.
     pub pts: Stc,
+    /// The first frame of a stream in another coding (AC-3 and E-AC-3 at a frame boundary
+    /// where a passed-through input takes over from the encoder or gives back): the stream's
+    /// parameters from this frame on. Applied when it reaches the head of the queue, so every
+    /// frame before it has been sent or dropped under the old ones. Frames of the old stream
+    /// still in the decoder's buffer model stay counted until their PTS. A change of frame
+    /// size or bit rate alone needs none: the mux takes each frame as it comes.
+    pub reconfig: Option<AudioReconfig>,
+}
+
+/// New parameters of an audio stream (see [`AudioAu::reconfig`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioReconfig {
+    /// How long before its PTS a frame may start, ticks ([`AudioConfig::lead`]).
+    pub lead: u64,
+    /// The decoder's main buffer, bytes ([`AudioConfig::buffer_bytes`]).
+    pub buffer_bytes: u64,
+}
+
+impl AudioReconfig {
+    /// The parameters of `cfg` (its PID stays the stream's).
+    pub fn of(cfg: &AudioConfig) -> Self {
+        AudioReconfig {
+            lead: cfg.lead,
+            buffer_bytes: cfg.buffer_bytes,
+        }
+    }
 }
 
 /// Why an access unit was refused.
@@ -227,6 +348,17 @@ pub struct ProgramStats {
     pub video_model_late: u64,
     /// The most by which one did, ticks.
     pub max_model_late: u64,
+    /// Audio streams started in another coding ([`AudioAu::reconfig`]).
+    pub audio_reconfigs: u64,
+    /// H.264 random access points whose first slice did not start in the first or the second
+    /// packet of the access unit, so `elementary_stream_priority_indicator` could not follow
+    /// `random_access_indicator` at once as SCTE 128-2 §6.4.2.1 asks (the leading NAL units,
+    /// SEI most often, are too long; the flag is still set on the slice's packet), or that had
+    /// no slice at all.
+    pub srap_slice_late: u64,
+    /// Slots in which a video packet of the program could have gone but MBn had no room for
+    /// it ([`VideoConfig::mb`]).
+    pub mb_waits: u64,
 }
 
 /// An access unit that could no longer be delivered by its decoding time.
@@ -260,12 +392,27 @@ pub struct MuxStats {
     pub null_packets: u64,
 }
 
+/// The access unit being sent.
+struct CurVideo {
+    cursor: Cursor<Vec<u8>>,
+    dts: Stc,
+    key: bool,
+    /// Where `elementary_stream_priority_indicator` is still to go: the PES offset of the
+    /// first slice's NAL header (H.264), or 0 for the first packet (MPEG-2).
+    priority_at: Option<usize>,
+    /// Packets of the access unit sent.
+    packets: u32,
+}
+
 struct VideoState {
     cfg: VideoConfig,
     queue: VecDeque<VideoAu>,
-    cur: Option<(Cursor<Vec<u8>>, Stc, bool)>,
+    cur: Option<CurVideo>,
     cc: Cc,
     tb: Leaky,
+    /// MBn (as one bucket of MBS bytes leaking at Rbx, fed with each packet's payload when it
+    /// enters TBn: never fuller than the real MBn).
+    mb: Option<Leaky>,
     tokens: Tokens,
     last_pcr: Option<u64>,
     dropping: bool,
@@ -322,8 +469,14 @@ impl Mux {
             if p.pcr_interval == 0 || p.pcr_interval > 100 * MS {
                 return Err(ConfigError::PcrInterval);
             }
-            if p.video.rate_bps == 0 || p.video.rx_bps == 0 {
+            if p.video.rate_bps == 0
+                || p.video.rx_bps == 0
+                || p.video.mb.is_some_and(|m| m.rbx_bps == 0)
+            {
                 return Err(ConfigError::ZeroRate);
+            }
+            if p.video.buffer_delay > p.video.codec.max_buffer_delay() {
+                return Err(ConfigError::BufferDelay(p.video.buffer_delay));
             }
             video_total += p.video.rate_bps;
             for pid in std::iter::once(p.video.pid).chain(p.audio.iter().map(|a| a.pid)) {
@@ -350,6 +503,7 @@ impl Mux {
                     cur: None,
                     cc: Cc::new(0),
                     tb: Leaky::new(512, p.video.rx_bps, t0),
+                    mb: p.video.mb.map(|m| Leaky::new(m.bytes, m.rbx_bps, t0)),
                     tokens: Tokens::new(p.video.rate_bps, cfg.token_depth.max(1), t0),
                     last_pcr: None,
                     dropping: false,
@@ -364,6 +518,7 @@ impl Mux {
                         queue: VecDeque::new(),
                         cur: None,
                         cc: Cc::new(0),
+                        // Rx for audio, Rec. §2.4.2.3 (p.15): AC-3 and E-AC-3 alike.
                         tb: Leaky::new(512, 2_000_000, t0),
                         held: VecDeque::new(),
                         last_pts: None,
@@ -596,6 +751,12 @@ impl Mux {
                 let pts = match &a.cur {
                     Some((_, pts)) => *pts,
                     None => {
+                        // A stream in another coding starts: its parameters from here on.
+                        if let Some(r) = a.queue.front_mut().and_then(|h| h.reconfig.take()) {
+                            a.cfg.lead = r.lead;
+                            a.cfg.buffer_bytes = r.buffer_bytes;
+                            p.stats.audio_reconfigs += 1;
+                        }
                         // Drop frames that can no longer arrive before their PTS.
                         while let Some(h) = a.queue.front() {
                             let pk = (h.data.len() as u64 + 14).div_ceil(184);
@@ -664,13 +825,19 @@ impl Mux {
             }
             let v = &mut p.video;
             let dts = match &v.cur {
-                Some((_, dts, _)) => *dts,
+                Some(c) => c.dts,
                 None => {
                     // A stream in another format starts: its parameters from here on.
                     if let Some(r) = v.queue.front_mut().and_then(|h| h.reconfig.take()) {
+                        if r.codec != v.cfg.codec {
+                            v.cfg.es_priority_on_key = r.codec == VideoCodec::H264;
+                        }
+                        v.cfg.codec = r.codec;
                         v.cfg.rx_bps = r.rx_bps;
-                        v.cfg.buffer_delay = r.buffer_delay;
+                        v.cfg.buffer_delay = r.buffer_delay.min(r.codec.max_buffer_delay());
                         v.cfg.rate_bps = r.rate_bps;
+                        v.cfg.mb = r.mb.filter(|m| m.rbx_bps > 0);
+                        v.mb = v.cfg.mb.map(|m| Leaky::new(m.bytes, m.rbx_bps, now));
                         v.tb.set_rate(now, r.rx_bps);
                         v.tokens.set_rate(now, r.rate_bps);
                         p.stats.reconfigs += 1;
@@ -719,6 +886,10 @@ impl Mux {
             if !v.tokens.ready(now) || !v.tb.admits(now, 188) {
                 continue;
             }
+            if v.mb.as_mut().is_some_and(|m| !m.admits(now, 184)) {
+                p.stats.mb_waits += 1;
+                continue;
+            }
             let key = (std::cmp::Reverse(v.tokens.credit(now)), dts, i);
             if best.is_none_or(|b| key < b) {
                 best = Some(key);
@@ -745,18 +916,54 @@ impl Mux {
                 au.data.len(),
             )
             .ok()?;
-            v.cur = Some((Cursor::new(h, au.data), au.dts, au.keyframe));
+            let priority_at = if au.keyframe && v.cfg.es_priority_on_key {
+                match v.cfg.codec {
+                    VideoCodec::Mpeg2 => Some(0),
+                    VideoCodec::H264 => {
+                        let at = first_slice(&au.data).map(|k| h.as_bytes().len() + k);
+                        if at.is_none() {
+                            p.stats.srap_slice_late += 1;
+                        }
+                        at
+                    }
+                }
+            } else {
+                None
+            };
+            v.cur = Some(CurVideo {
+                cursor: Cursor::new(h, au.data),
+                dts: au.dts,
+                key: au.keyframe,
+                priority_at,
+                packets: 0,
+            });
         }
-        let (cur, dts, key) = v.cur.as_mut()?;
-        let start = cur.at_start();
-        let af = Adaptation {
-            random_access: start && *key,
-            es_priority: start && *key && v.cfg.es_priority_on_key,
+        let c = v.cur.as_mut()?;
+        let mut af = Adaptation {
+            random_access: c.cursor.at_start() && c.key,
             pcr: only.map(|(_, pcr)| pcr.pcr()),
             ..Adaptation::default()
         };
-        let pkt = cur.next_packet(v.cfg.pid, &mut v.cc, &af)?;
-        if cur.done() {
+        // elementary_stream_priority_indicator on the packet whose payload reaches the byte
+        // it is due at (with the flag set, so the room counts the adaptation field it needs).
+        if let Some(at) = c.priority_at {
+            let with = Adaptation {
+                es_priority: true,
+                ..af
+            };
+            let from = c.cursor.position();
+            if at < from + (MAX_PAYLOAD - with.len()) {
+                af = with;
+                c.priority_at = None;
+                if c.packets > 1 {
+                    p.stats.srap_slice_late += 1;
+                }
+            }
+        }
+        let pkt = c.cursor.next_packet(v.cfg.pid, &mut v.cc, &af)?;
+        c.packets += 1;
+        if c.cursor.done() {
+            let dts = c.dts;
             let end = now + self.clock.slot_ticks();
             if end > dts.0 {
                 p.stats.video_sent_late += 1;
@@ -766,6 +973,9 @@ impl Mux {
             p.stats.min_dts_margin = Some(p.stats.min_dts_margin.map_or(margin, |m| m.min(margin)));
             p.stats.video_aus += 1;
             v.cur = None;
+        }
+        if let Some(m) = v.mb.as_mut() {
+            m.add(now, 184);
         }
         v.tokens.spend(now);
         if v.cur.is_none() {

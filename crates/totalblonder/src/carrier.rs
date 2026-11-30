@@ -59,6 +59,8 @@ pub fn mux_config(
                     // D = vbv / max (SPEC §8.2), in 27 MHz ticks.
                     buffer_delay: p.vbv_bits * HZ / p.max_bps,
                     es_priority_on_key: false,
+                    codec: tb_mux::VideoCodec::Mpeg2,
+                    mb: None,
                 },
                 audio: p
                     .psip

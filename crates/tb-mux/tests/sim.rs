@@ -57,6 +57,7 @@ fn run_mux(
                     AudioAu {
                         data: vec![0x0B; 768],
                         pts: Stc(audio_next[i]),
+                        reconfig: None,
                     },
                 )
                 .unwrap();
@@ -332,6 +333,8 @@ fn a_stream_in_another_format_starts_under_its_own_parameters() {
                 rx_bps: 18_000_000,
                 buffer_delay: d_new,
                 rate_bps: tb_mux::ts_rate_for(4_000_000, 30_000, 1001, 30),
+                codec: tb_mux::VideoCodec::Mpeg2,
+                mb: None,
             });
         }
         m.push_video(0, au).unwrap();
@@ -406,6 +409,8 @@ fn uneven(depth: u64, rates: &[u64], seconds: u64) -> tb_mux::Mux {
                     rate_bps: ts_rate_for(es, 30_000, 1001, 30),
                     buffer_delay: D,
                     es_priority_on_key: false,
+                    codec: tb_mux::VideoCodec::Mpeg2,
+                    mb: None,
                 },
                 audio: vec![AudioConfig::ac3(Pid::new(base + 4).unwrap())],
                 pcr_interval: 30 * MS,
@@ -487,6 +492,7 @@ fn uneven(depth: u64, rates: &[u64], seconds: u64) -> tb_mux::Mux {
                     AudioAu {
                         data: vec![0x0B; 1536],
                         pts: Stc(audio_next[i]),
+                        reconfig: None,
                     },
                 )
                 .unwrap();

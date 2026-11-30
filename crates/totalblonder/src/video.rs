@@ -1764,6 +1764,8 @@ pub fn run<D: SurfaceDevice>(
                             rx_bps: new_plan.format.rx_bps(),
                             buffer_delay: d_new,
                             rate_bps: new_plan.ts_bps_for(es, setup.pcr_ms),
+                            codec: tb_mux::VideoCodec::Mpeg2,
+                            mb: None,
                         });
                         // The gap: the new stream's first picture enters the decoder's buffer
                         // no earlier than its DTS − D (the mux's rule), which must not come

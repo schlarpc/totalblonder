@@ -26,7 +26,7 @@ pub fn program(n: u16) -> Program {
         pmt_pid: EsPid::new(base).unwrap(),
         video: Video {
             pid: EsPid::new(base + 1).unwrap(),
-            codec: VideoCodec::Mpeg2,
+            codec: tb_psip::lineup::VideoCodec::Mpeg2,
             captions: vec![],
         },
         audio: vec![Audio {
@@ -126,6 +126,8 @@ pub fn mux(n: u16, es_bps: u64) -> Mux {
                     rate_bps: ts_rate_for(es_bps, 30_000, 1001, 30),
                     buffer_delay: D,
                     es_priority_on_key: false,
+                    codec: tb_mux::VideoCodec::Mpeg2,
+                    mb: None,
                 },
                 audio: vec![AudioConfig::ac3(Pid::new(base + 4).unwrap())],
                 pcr_interval: 30 * MS,

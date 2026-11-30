@@ -681,6 +681,7 @@ impl Track {
                 let au = AudioAu {
                     data,
                     pts: Stc(self.stc0 + info.pts.0.max(0) as u64),
+                    reconfig: None,
                 };
                 self.frames.inc();
                 if self
