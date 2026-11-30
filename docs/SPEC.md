@@ -1350,19 +1350,65 @@ has the design); this section is how the server runs them.
 - **The hold.** An opted-in program is `latency` (4 s) behind its input at all times, passing
   or not, so a switch never moves its timeline. The decoder path holds the compressed packets
   for the difference (`latency − Δ − J` more than an ordinary input), not decoded pictures.
-  The decoder is fed every packet while the input passes, so the fallback chain sees a live
-  input (it never falls to the slate for an idle decoder) and a fall back has its pictures.
+- **The decoder rests while the video passes [built 2026-11-30].** The input's video packets
+  reach its decoder only as the video gate gives them (`DecoderFeed::WhenTranscoding`):
+  every one while the program transcodes, none while it passes. When passthrough ends the
+  gate gives the last group it released (kept for this) and the group it refused, each held
+  by its own arrival like every packet. The hold (2.5 s with the defaults) is longer than the
+  gate takes to decide, so those pictures are decoded on time for the encoder's first
+  picture. The fallback chain is told the decoder rests (`LiveEvent::Paused`): it keeps the
+  input on air with its last picture, its liveness being the gate's. When the input truly
+  ends or stalls while passing, the gate leaves, the decoder decodes the last released group,
+  and the program holds that group's last picture for `hold` and then goes to standby or
+  the slate (§9.5): "the last picture" is the last passed one, decoded only then. Pictures
+  of a time a passed stream covers, or decoded late because the gate held them, do not count
+  against the decoder in the governor's measure. `decode_while_passing = true` decodes
+  always, as before 2026-11-30.
 - **One map.** The video gate anchors a run on the program's frame grid; the input's mapper is
   pinned to that map (`tb_timeline::Mapper::pin`, 1 ms early) and the audio gates anchor on
   it. A slip, a late or incomplete group (a stall), or a slip of the sound re-anchors the
   program: the video gate anchors afresh and every stream follows (`PT-REANCHOR`).
 - **Switching** is a stream change (§12.1), carried out by the hub as the gate plans it: into
-  passthrough, the encoder codes up to the plan's last picture and ends its stream, a gap,
-  then the input's access units with the mux parameters of their stream; back, the passed
-  stream's last access unit with its end of sequence, a gap, a new encoder at the program's
-  current rung from a key frame. A plan that reaches the hub after the encoder was given a
-  later picture is refused and the gate held off (`PT-SWITCH-REFUSED`). Audio switches at a
-  frame boundary with no gap; the codec is the track's, so the mux's audio parameters stay.
+  passthrough, the encoder codes up to the plan's last picture and ends its stream, then the
+  input's access units with the mux parameters of their stream; back, the passed stream's
+  last access unit with its end of sequence, then a new encoder at the program's current rung
+  from a key frame. A plan that reaches the hub after the encoder was given a later picture
+  is refused and the gate held off (`PT-SWITCH-REFUSED`). Audio switches at a frame boundary
+  with no gap; the codec is the track's, so the mux's audio parameters stay.
+- **The splice [built 2026-11-30]** (`tb_passthrough::switch`). No byte of the new stream
+  enters the decoder's buffers before the old stream's last DTS (`VideoReconfig::not_before`,
+  held by the mux), so the two streams never share a buffer, whatever their levels and
+  rates (H.222.0 Annex K.3.3). The new stream counts on delivery from there, not from
+  `DTS − D`, so the gap is its first picture's need, not its whole `D`:
+  - Into passthrough the gate starts the passed stream as late as its first group still
+    fits the ceiling and ends within a frame period of a start at `DTS − D` (a later start
+    would leave the stream less in the buffer than its coding counted on, and later groups
+    would need more rate). The encoder codes until its last DTS is at that start (its
+    reordering counted) and its last picture is shown before the passed stream's first. For
+    H.264 that last picture is an IDR picture, so the random access points across the switch
+    are the gap apart, at most SCTE 128-2 §6.4.2.3's 1 s plus less than two pictures; the
+    gate does not switch where its plan would leave more (`PT-SWITCH-RAP`). The gap is the
+    passed stream's own start: a frame period for a stream whose first pictures are small,
+    about `D` less a group for others (`D` is 1 s for H.264 without HRD parameters).
+  - Out of passthrough, and at an H.264 step (§12.1), the new x264 session's first picture
+    follows the old stream's last picture, its buffer filled for the time it has
+    (`vbv_buffer_init`, at a cap that keeps x264's own floor of a frame period within it),
+    unless its first picture needs more room (that of an IDR picture of any content at its
+    rate: `Format::h264_first_picture_bits`) or SCTE 128-2's interval from the old stream's
+    last random access point would be exceeded; the interval wins, down to a frame period
+    (and if even that is too long it is counted: `encoder_switch_rap_late_total`). Out of
+    passthrough an H.264 stream in the passed stream's format may begin up to `D − 0.6 s`
+    before the passed stream's last DTS, so the PID never goes 700 ms without a PTS
+    (TR 101 290 2.5); within one level two streams fit the buffer (every byte arrived within
+    the longer `D`, at most 1 s, at most at the level's rate). An MPEG-2 encoder keeps its
+    whole `D` (its rate control guarantees its first picture only with it): `D` and three
+    frame periods. MPEG-2 has no random access interval rule (SCTE 54 §9.2 is informative).
+- **Pacing.** Each group's rate is the least that keeps its delivery within a frame period of
+  the run delivered as early as possible at the ceiling (or ends before the next group may
+  start anyway): delivered group by group at their least rates, a stream coded for a buffer
+  ends each group as late as it can and needs ever more (a 480i stream that 3.73 Mbit/s
+  carries needed 13.5 Mbit/s that way). The model counts packets as the mux's lateness test
+  does, so nothing the gate plans is given up by the mux.
 - **Access units, by service type.** The audio gate cuts the input into access units, not
   syncframes: an AC-3 frame, or E-AC-3 independent substream 0 with the substream frames
   after it (A/52 §E2.3.1.2, §G3.3). An access unit is whole when the next one starts or when
@@ -1781,7 +1827,7 @@ over OTLP/HTTP **[built]** (SERVER.md §6 "Telemetry").
 | Timestamp reset or jump, connection kept | Nothing if the buffer covers it; otherwise a freeze of under 1 s | Mapper starts a new session and re-anchors; output timestamps are unaffected | `timeline_resets_total` |
 | Producer clock drift | One repeated or dropped frame at long intervals; audio unaffected | Skew estimate trims the audio resampler; frame clock repeats or drops | `frames_repeated_total`, `frames_dropped_total`, `skew_ppm` |
 | Corrupt input | Freeze, then slate | Decode error burst ends the session | `decode_errors_total` |
-| A passing input turns non-compliant (rate, format, loss, CRC, a stall) | The passed stream to its last good group, a gap of about a second, the encoder's picture of the same input | The gate refuses the group; the hub ends the passed stream with its end of sequence and starts the encoder at the plan's time; back to passthrough after `hysteresis` of compliance (§9.4) **[built]** | `passthrough_mode`, `passthrough_refusals_total`, `passthrough.mode` event |
+| A passing input turns non-compliant (rate, format, loss, CRC, a stall) | The passed stream to its last good group, a gap of two or three frame periods (H.264; MPEG-2 about half a second), the encoder's picture of the same input | The gate refuses the group; the hub ends the passed stream with its end of sequence and starts the encoder at the plan's time; back to passthrough after `hysteresis` of compliance (§9.4) **[built]** | `passthrough_mode`, `passthrough_refusals_total`, `passthrough.mode` event |
 | A passing input's producer clock drifts | A switch to the encoder and back (two gaps) when the hold has drifted by `max_drift` | The gate slips and the program anchors anew; back after `resume_after_slip` | `passthrough_slips_total`, `passthrough_hold_deeper_ms` |
 | The statmux cannot grant a passing program's claim in time | Nothing if the mux catches up; else a late picture | Access units wait for the grant and go when their delivery must begin | `passthrough_grant_waits_total`, `passthrough_grant_late_total` |
 | Video encoder stalls | Freeze | Mux sends nulls and PCR-only packets for that program; encoder restarted after `encoder_timeout` (2 s), resuming with a keyframe | `encoder_restarts_total`, mux queue-empty counter |
@@ -1820,10 +1866,14 @@ The hub carries a switch out (`video.rs`):
    which are sized at start for every rung), nothing changes.
 2. It closes the old session: its queued frames are coded and its last access unit ends with
    `sequence_end_code`.
-3. It leaves a gap of `D_new` plus three frame periods before the new session's first picture,
-   so the first access unit of the new stream enters the decoder's buffer (no earlier than its
-   DTS − `D_new`, the mux's rule) only after the old stream's last DTS: nothing of the old
-   stream, coded at another level, is in the buffer when the new one arrives.
+3. MPEG-2: it leaves a gap of `D_new` plus three frame periods before the new session's first
+   picture, so the first access unit of the new stream enters the decoder's buffer (no earlier
+   than its DTS − `D_new`, the mux's rule) only after the old stream's last DTS: nothing of
+   the old stream, coded at another level, is in the buffer when the new one arrives. H.264
+   **[changed 2026-11-30]**: the new stream's first picture follows the old one's last, its
+   encoder started with the buffer the time to it allows, and the mux holds its bytes until
+   the old stream's last DTS (`VideoReconfig::not_before`; the splice of §9.4), so the random
+   access points stay within SCTE 128-2 §6.4.2.3's interval.
 4. The new stream's first access unit carries the mux parameters of its format (Rx, `D`, the
    delivery rate; `tb_mux::VideoReconfig`), applied when it reaches the head of the queue,
    after every access unit of the old stream. With the statmux, `Controller::restart` gives the
@@ -1834,8 +1884,9 @@ The hub carries a switch out (`video.rs`):
    format has the same field rate).
 
 An H.264 program steps the same way **[built 2026-11-30]**: a new worker at the new format
-first, the old one drained (its last access unit with `end_of_seq`), the same gap, and the
-mux's parameters of the new stream from `VideoTstd::h264` of its level.
+first (at the rate the statmux restarts it with), the old one drained (its last access unit
+with `end_of_seq`), the splice of step 3, and the mux's parameters of the new stream from
+`VideoTstd::h264` of its level.
 
 Viewers see the program freeze or go black for the gap and the TV's re-sync (about a second,
 depending on the TV), then the new format. Not updated: the `wide_aspect_ratio` flag of the

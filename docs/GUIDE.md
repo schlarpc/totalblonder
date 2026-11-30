@@ -704,11 +704,29 @@ that descriptor.
 time, passing or not, so switching never moves the picture in time. Programs without passthrough
 are about `delay_ms` + 1 s behind (2.1 s). `latency_ms` must be at least `delay_ms + 1000`.
 
-**Switching.** The input passes after it has been compliant for `hysteresis_ms` (10 s). At
-each switch, to or from the encoder, viewers see about a second of freeze or black while the
-TV starts the new stream (the same as a step-down, SPEC §12.1). Sound switches at a frame
-boundary without a gap. Video and each track pass on their own: the picture may pass while the
-sound is encoded, and the reverse, on one timeline.
+**Switching.** The input passes after it has been compliant for `hysteresis_ms` (10 s). At a
+switch the picture holds for a moment while the new stream starts:
+
+| Switch | Picture held for (measured, 480i) |
+|---|---|
+| H.264 into passthrough | The passed stream's own start: none for a stream whose first pictures are small, up to about its buffer delay less half a second for one that fills its buffer (0.9 s for an H.264 stream without HRD parameters, which is taken as 1 s of buffer) |
+| H.264 back to the encoder | Two frame periods (67 ms at 29.97 Hz), more at a low rate in 1080 lines (the first picture gets room for a worst-case picture) |
+| MPEG-2 into passthrough | As H.264 |
+| MPEG-2 back to the encoder | Half a second (the encoder's first picture needs its whole buffer) |
+
+Some TVs also take a moment to start the new stream. For H.264 the random access points stay
+at most 1 s (and under two pictures) apart across every switch, as SCTE 128-2 asks: the
+encoder's last picture before passthrough is an IDR picture, and a switch that could not keep
+that waits for a later group (`PT-SWITCH-RAP`). Sound switches at a frame boundary without a
+gap. Video and each track pass on their own: the picture may pass while the sound is encoded,
+and the reverse, on one timeline.
+
+**The decoder while the video passes.** A passing program's video is not decoded (its decoder,
+often the card's, is free for other inputs). When the video stops passing, the decoder takes
+the last passed group and the refused one, which are still held, so the encoder has its
+pictures on time; if the input ended, the program shows the last passed picture for `hold`
+and then the standby or the slate. `[passthrough] decode_while_passing = true` decodes a
+passing input all the time instead.
 
 **Bit rate.** A passing program's rate is what its stream needs, at most `max_kbps`. With the
 statmux on, the other programs give way before it rises, and get the rate back after; the
