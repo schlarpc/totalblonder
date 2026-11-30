@@ -28,6 +28,13 @@ pub trait Sink: Send {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+    /// Whether what is sent here has no time of its own (a file): a datagram that the pacer
+    /// comes to late is then written all the same, where one for a receiver is left out
+    /// (it would arrive in a burst). A file with datagrams left out is a stream with holes
+    /// that the stream never had.
+    fn untimed(&self) -> bool {
+        false
+    }
 }
 
 /// A UDP socket bound to an optional local interface address. The socket is non-blocking from
@@ -179,6 +186,9 @@ impl Sink for FileSink {
     }
     fn flush(&mut self) -> io::Result<()> {
         self.w.flush()
+    }
+    fn untimed(&self) -> bool {
+        true
     }
 }
 

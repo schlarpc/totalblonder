@@ -383,7 +383,11 @@ impl CarrierTx {
     /// One step of this carrier at clock reading `now`: counts and forgets what can no longer
     /// be sent, then sends at most one datagram. Returns the due time of the next datagram if
     /// nothing was sent.
-    fn turn(&mut self, epoch: Instant, now: Instant, timing: PacerTiming) -> Option<Instant> {
+    fn turn(&mut self, epoch: Instant, now: Instant, mut timing: PacerTiming) -> Option<Instant> {
+        if self.sink.untimed() {
+            // (no datagram of a file is too late to write)
+            timing.max_late = Duration::MAX;
+        }
         let (skipped, turn) = self.schedule.turn(epoch, now, timing);
         self.pos.set(self.schedule.next);
         if skipped > 0 {
