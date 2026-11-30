@@ -1,8 +1,9 @@
 # services.totalblonder: the server as a hardened systemd unit (SPEC §17, M6).
 #
-# The decoder worker (tb-avworker) confines itself further inside its own namespaces, so the
-# unit must leave user, mount, PID, network, IPC and UTS namespaces available to it
-# (RestrictNamespaces stays off); everything else is shut.
+# The decoder worker (tb-avworker) and the H.264 encoder worker (tb-encworker) confine
+# themselves further inside their own namespaces, so the unit must leave user, mount, PID,
+# network, IPC and UTS namespaces available to them (RestrictNamespaces stays off); everything
+# else is shut.
 {
   packages,
   # The flake's revision, reported as service.version.
@@ -128,6 +129,14 @@ in
       type = lib.types.nullOr lib.types.package;
       default = packages.${system}.tb-avworker or null;
       description = "The sandboxed decoder worker (`tb-avworker`); `null` for none (no live inputs).";
+    };
+    encoderWorkerPackage = lib.mkOption {
+      type = lib.types.nullOr lib.types.package;
+      default = packages.${system}.tb-encworker or null;
+      description = ''
+        The sandboxed H.264 encoder worker (`tb-encworker`, libx264, GPL-2.0-or-later); `null`
+        for none (no program with `codec = "h264"`).
+      '';
     };
     tasksMax = lib.mkOption {
       type = lib.types.ints.positive;
@@ -275,9 +284,13 @@ in
           "video"
         ];
       };
-      environment = lib.optionalAttrs (cfg.workerPackage != null) {
-        TB_AVWORKER = lib.getExe' cfg.workerPackage "tb-avworker";
-      };
+      environment =
+        lib.optionalAttrs (cfg.workerPackage != null) {
+          TB_AVWORKER = lib.getExe' cfg.workerPackage "tb-avworker";
+        }
+        // lib.optionalAttrs (cfg.encoderWorkerPackage != null) {
+          TB_ENCWORKER = lib.getExe' cfg.encoderWorkerPackage "tb-encworker";
+        };
     };
   };
 }

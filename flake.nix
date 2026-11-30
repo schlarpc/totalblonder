@@ -154,6 +154,7 @@
             ${check (lib.elem 5004 open.networking.firewall.allowedUDPPorts) "TS/UDP port"}
             ${check (!lib.elem 1935 plain.networking.firewall.allowedTCPPorts) "closed by default"}
             echo ${lib.escapeShellArg plain.systemd.services.totalblonder.environment.TB_AVWORKER} | grep -q tb-avworker
+            echo ${lib.escapeShellArg plain.systemd.services.totalblonder.environment.TB_ENCWORKER} | grep -q tb-encworker
             touch $out
           '';
       };
