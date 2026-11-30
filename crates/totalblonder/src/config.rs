@@ -2129,9 +2129,33 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
                             tb_passthrough::Described {
                                 rate: tb_passthrough::DescribedRate::AtMost(a.kbps * 1000),
                                 bsmod: f.audio_service_type,
-                                channels: tb_passthrough::DescribedChannels::Eac3(
-                                    f.number_of_channels,
-                                ),
+                                // an auto track's descriptor switches with its mode at the
+                                // frame (on_air): any of its three modes' values
+                                channels: if auto {
+                                    let code = |c: usize| {
+                                        plan.encoder_config(c).ok().and_then(|cfg| match cfg {
+                                            tb_ac3::AnyConfig::Eac3(e) => {
+                                                let m = e.coding_mode();
+                                                tb_ac3::broadcast::eac3_descriptor_fields(
+                                                    e.bitstream_mode().code() as u8,
+                                                    m.acmod() as u8,
+                                                    m.dolby_surround().map(|d| d.code() as u8),
+                                                )
+                                                .ok()
+                                                .map(|f| f.number_of_channels)
+                                            }
+                                            _ => None,
+                                        })
+                                    };
+                                    let n = f.number_of_channels;
+                                    tb_passthrough::DescribedChannels::Eac3Any([
+                                        code(1).unwrap_or(n),
+                                        code(2).unwrap_or(n),
+                                        code(6).unwrap_or(n),
+                                    ])
+                                } else {
+                                    tb_passthrough::DescribedChannels::Eac3(f.number_of_channels)
+                                },
                             },
                         )
                     }

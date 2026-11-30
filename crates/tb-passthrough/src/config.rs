@@ -242,6 +242,10 @@ pub enum DescribedChannels {
     /// E-AC-3 number_of_channels (A/52 Table G.3), which must match the frame's acmod and,
     /// in 2/0, its dsurmod (A/53-3 §5.8.1.3).
     Eac3(u8),
+    /// E-AC-3 whose descriptor switches with the stream's mode at the frame (a track that
+    /// follows its source's channels): any of these number_of_channels values; the server
+    /// sends the PMT that says the frame's with it.
+    Eac3Any([u8; 3]),
 }
 
 /// What the decoder is given.

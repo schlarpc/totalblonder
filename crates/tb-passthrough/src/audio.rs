@@ -653,9 +653,19 @@ impl AudioGate {
                     info.channels()
                 ));
             }
-            DescribedChannels::Eac3(n) => {
+            DescribedChannels::Eac3(_) | DescribedChannels::Eac3Any(_) => {
+                let ok = |c: u8| match d.channels {
+                    DescribedChannels::Eac3(n) => c == n,
+                    DescribedChannels::Eac3Any(v) => v.contains(&c),
+                    _ => false,
+                };
+                let n = match d.channels {
+                    DescribedChannels::Eac3(n) => format!("{n}"),
+                    DescribedChannels::Eac3Any(v) => format!("one of {v:?}"),
+                    _ => String::new(),
+                };
                 match broadcast::eac3_descriptor_fields(bsmod, info.acmod, info.dsurmod) {
-                    Ok(f) if f.number_of_channels == n => {}
+                    Ok(f) if ok(f.number_of_channels) => {}
                     Ok(f) => bad.push(format!(
                         "number_of_channels {} (acmod {}) where it says {n}",
                         f.number_of_channels, info.acmod

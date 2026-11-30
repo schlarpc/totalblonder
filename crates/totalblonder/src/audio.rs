@@ -796,10 +796,27 @@ impl Track {
             let (f, e) = self.encoder.encode(&planes);
             (f, e.map(|e| e.to_string()))
         };
+        // A passed syncframe of this step replaces the encoder's. A track whose descriptor
+        // follows its mode (an auto E-AC-3 track) sends it only once the PMT that says its
+        // mode is tied to it (on_air); else the encoder's frame goes, in the mode on air.
+        let live = self.on == Source::Live;
+        let pts = info.pts.0.max(0) as u64;
+        let mut passed = self.pass.as_mut().and_then(|p| p.frame_at(pts, live));
+        if let (Some(f), Some(s), Some(n)) = (&passed, &self.pmt_switch, self.narrow.as_mut()) {
+            match s.mode_of(f) {
+                Some(m) if m == n.on => {}
+                Some(m) if s.switch(m, &self.tx) => n.on = m,
+                _ => passed = None,
+            }
+        }
         let (data, failed) = match self.narrow.as_mut() {
             None => full,
             Some(n) => {
                 let mut want = n.choose(source_wants);
+                if passed.is_some() {
+                    // (the passed frame's mode is on air; the encoders code on)
+                    want = n.on;
+                }
                 // The PMT that says the new mode is tied to this frame; if it cannot be sent
                 // now, the mode stays for this frame.
                 if want != n.on
@@ -842,13 +859,7 @@ impl Track {
                 "audio encode failed, sent a silent frame: {e}"
             );
         }
-        // A passed syncframe of this step replaces the encoder's.
-        let live = self.on == Source::Live;
-        let pts = info.pts.0.max(0) as u64;
-        let data = match self.pass.as_mut().and_then(|p| p.frame_at(pts, live)) {
-            Some(f) => f,
-            None => data,
-        };
+        let data = passed.unwrap_or(data);
         let au = AudioAu {
             data,
             pts: Stc(self.stc0 + pts),

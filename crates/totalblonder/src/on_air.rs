@@ -179,6 +179,19 @@ impl TrackSwitch {
         })
     }
 
+    /// The mode (1, 2 or 6 channels) whose descriptor says this E-AC-3 syncframe (its
+    /// number_of_channels, A/52 Table G.3): the mode a passed frame goes on air in.
+    pub fn mode_of(&self, frame: &[u8]) -> Option<usize> {
+        let i = tb_ac3::inspect::inspect(frame).ok()?;
+        let f = tb_ac3::broadcast::eac3_descriptor_fields(i.bsmod.unwrap_or(0), i.acmod, i.dsurmod)
+            .ok()?;
+        let k = self.codecs.iter().position(|c| match c {
+            AudioCodec::Eac3(d) => d.number_of_channels == f.number_of_channels,
+            AudioCodec::Ac3(_) => false,
+        })?;
+        Some([1, 2, 6][k])
+    }
+
     /// The track goes to the mode for `channels` (1, 2 or 6) from its next frame
     /// ([`CarrierTables::switch_audio`]). False: it stays in its mode for now.
     pub fn switch(&self, channels: usize, tx: &SyncSender<CarrierMsg>) -> bool {
