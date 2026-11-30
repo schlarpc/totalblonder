@@ -18,13 +18,25 @@
 //! weighted mean of `bits × mean quantizer` per second of display time; the target is
 //! `Rmin + (pool − ΣRmin) · w·C^α / Σ w·C^α`, clamped to `[Rmin, Rmax]`, moved at most
 //! `max_step` per tick, and ignored below a hysteresis. A program on its slate is pinned to
-//! `Rmin`.
+//! `Rmin`. The quantizer is on the scale of MPEG-2's quantiser_scale ([`Controller::access_unit`]);
+//! an H.264 encoder's mean QP is brought onto it by [`h264_qp_to_quantiser_scale`].
 //!
 //! **The pool can move** ([`Controller::request_pool`]): another stream of the carrier (an
 //! audio track whose coding mode follows its source) wants more or less of it. A larger pool
 //! applies at once. A smaller one is allocated against from the next tick, with no hysteresis
 //! on the decreases it needs, and becomes the pool ([`Controller::pool`]) only once the mux
 //! rates fit under it: until then the caller must not hand the difference to anyone.
+//!
+//! **Inelastic programs** ([`Controller::set_inelastic`]): a program whose input passes
+//! through untouched has no encoder to command; it needs a fixed delivery rate. It takes no
+//! part in the allocation and gets no [`Command::Encoder`]. A rising need is funded first by
+//! lowering the elastic programs (with no hysteresis, as for a smaller pool) and from the rate
+//! they release, before any elastic program is raised; the program's mux rate goes up only once
+//! the whole difference is free ([`Controller::granted`] says what it has, so the caller can
+//! hold back access units that need more). A falling need keeps the old rate until a time the
+//! caller gives, when the access units that needed it have left the mux. Back on its encoder
+//! ([`Controller::set_elastic`]) the program starts as after [`Controller::restart`], and keeps
+//! the passed-through stream's rate until its last access units have left the mux.
 //!
 //! Pure: time is 27 MHz ticks passed in; rates are elementary-stream bit/s (the caller turns them
 //! into transport rates for the mux). The caller executes [`Command`]s and reports tickets and
@@ -62,7 +74,7 @@ pub struct Config {
 /// A configuration that cannot work.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum ConfigError {
-    /// The floors do not fit in the pool.
+    /// The floors do not fit in the pool (an inelastic program's need counts as its floor).
     #[error("floors sum to {0} bit/s, more than the pool of {1}")]
     Floors(u64, u64),
     /// A program's floor is above its ceiling, or zero.
@@ -71,6 +83,13 @@ pub enum ConfigError {
     /// A parameter is out of range.
     #[error("{0}")]
     Range(&'static str),
+    /// The call needs the program in the other mode (elastic or inelastic).
+    #[error("program {0} is not in the mode this needs")]
+    Mode(usize),
+    /// The worst case does not fit: the floors of the programs that stay elastic and the
+    /// largest needs of those that may go inelastic sum to more than the pool.
+    #[error("worst case {0} bit/s is more than the pool of {1}")]
+    WorstCase(u64, u64),
 }
 
 /// What the caller must do.
@@ -93,6 +112,49 @@ pub enum Command {
     },
 }
 
+/// Maps the mean QP of an H.264 picture onto the scale the controller's complexity uses, MPEG-2's
+/// quantiser_scale ([`Controller::access_unit`]): `quantiser_scale ≈ 2^((QP − 12) / 6)`, that
+/// is `QP ≈ 12 + 6·log2(quantiser_scale)`.
+///
+/// **An estimate**, from the transcoding literature, not from either standard. What it rests
+/// on: H.264's quantizer step doubles every 6 QP (H.264 §8.5.12, `levelScale` repeats with
+/// period 6), and MPEG-2's step grows in proportion to quantiser_scale (H.262 §7.4.2.3), so
+/// the two are related by a power law; the offset 12 lines up the steps of the two transforms,
+/// whose scalings differ, at typical quality. Results: QP 18 → 2, QP 24 → 4, QP 30 → 8, QP 36
+/// → 16, QP 51 → about 91. Within one codec only the ratio between programs matters, so the
+/// constant matters only between codecs. There, H.264 needs fewer bits at the same step, so its
+/// `bits × quantizer` is smaller and it is given less of the pool, which is the intent: about
+/// equal quality, not equal rate.
+pub fn h264_qp_to_quantiser_scale(qp: f32) -> f32 {
+    ((qp - 12.0) / 6.0).exp2()
+}
+
+/// Whether the worst case of a carrier fits its pool: every program that may go inelastic at
+/// the most it may need (`inelastic_max[i]`, `None` for a program that is always elastic) or at
+/// its floor if that is more, and every other program at its floor. Under this bound every need
+/// can always be funded, whichever programs are inelastic at the time. `inelastic_max` is as
+/// long as `params`.
+pub fn check_worst_case(
+    pool_bps: u64,
+    params: &[ProgramParams],
+    inelastic_max: &[Option<u64>],
+) -> Result<(), ConfigError> {
+    if inelastic_max.len() != params.len() {
+        return Err(ConfigError::Range(
+            "inelastic_max must have one entry per program",
+        ));
+    }
+    let worst: u64 = params
+        .iter()
+        .zip(inelastic_max)
+        .map(|(p, m)| p.min_bps.max(m.unwrap_or(0)))
+        .sum();
+    if worst > pool_bps {
+        return Err(ConfigError::WorstCase(worst, pool_bps));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Pending {
     /// Lowering to `to`: waiting for the ticket, then for its picture, then for `D`.
@@ -101,11 +163,25 @@ enum Pending {
         ticket: Option<u32>,
         release_at: Option<u64>,
     },
+    /// The mux goes down to `to` at `at`: the access units that need the rate it has now
+    /// leave the mux by then (a fallen need, or a passed-through stream ending).
+    Release { to: u64, at: u64 },
+}
+
+/// Whether a program has an encoder the controller commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Elastic,
+    /// No encoder: the program needs `need` bit/s.
+    Inelastic {
+        need: u64,
+    },
 }
 
 #[derive(Debug, Clone)]
 struct Prog {
     p: ProgramParams,
+    mode: Mode,
     /// Bits × mean quantizer accumulated this tick.
     acc: f64,
     /// Display time accumulated this tick, ticks.
@@ -117,6 +193,35 @@ struct Prog {
     /// What the mux delivers.
     mux: u64,
     pending: Option<Pending>,
+}
+
+impl Prog {
+    fn elastic(&self) -> bool {
+        self.mode == Mode::Elastic
+    }
+
+    /// What the program holds of the pool at the least: its floor, or its need.
+    fn floor(&self) -> u64 {
+        match self.mode {
+            Mode::Elastic => self.p.min_bps,
+            Mode::Inelastic { need } => need,
+        }
+    }
+
+    /// The rate an inelastic program still waits for.
+    fn deficit(&self) -> u64 {
+        match self.mode {
+            Mode::Elastic => 0,
+            Mode::Inelastic { need } => need.saturating_sub(self.mux),
+        }
+    }
+}
+
+fn valid(params: &ProgramParams) -> bool {
+    params.min_bps > 0
+        && params.min_bps <= params.max_bps
+        && !params.weight.is_nan()
+        && params.weight > 0.0
 }
 
 /// One carrier's controller.
@@ -146,7 +251,7 @@ impl Controller {
             ));
         }
         for (i, p) in params.iter().enumerate() {
-            if p.min_bps == 0 || p.min_bps > p.max_bps || p.weight.is_nan() || p.weight <= 0.0 {
+            if !valid(p) {
                 return Err(ConfigError::Limits(i));
             }
         }
@@ -160,6 +265,7 @@ impl Controller {
                 .iter()
                 .map(|&p| Prog {
                     p,
+                    mode: Mode::Elastic,
                     acc: 0.0,
                     shown: 0,
                     complexity: None,
@@ -182,6 +288,16 @@ impl Controller {
         Ok((c, cmds))
     }
 
+    /// The floors of every program but `i`: an elastic program's floor, an inelastic one's need.
+    fn floors_without(&self, i: usize) -> u64 {
+        self.progs
+            .iter()
+            .enumerate()
+            .filter(|&(k, _)| k != i)
+            .map(|(_, p)| p.floor())
+            .sum()
+    }
+
     /// Program `i` starts over in another format with limits `params` (a program stepped to
     /// another resolution): its limits are replaced, a rate change in progress is forgotten
     /// (it was for the stream that ended) and so is its complexity. Returns the rate the new
@@ -189,24 +305,23 @@ impl Controller {
     /// new limits and never more than it had, so the pool stays within its budget. The caller
     /// gives the mux that rate with the new stream's first access unit, not at once: the old
     /// stream's last access units are still delivered at the old rate.
+    ///
+    /// Only for an elastic program ([`ConfigError::Mode`] otherwise): an inelastic one goes
+    /// back to an encoder with [`Controller::set_elastic`]. If the program still holds the
+    /// rate of a passed-through stream ([`Controller::set_elastic`] with a later
+    /// `release_at`), the mux keeps it until then ([`Controller::granted`]).
     pub fn restart(&mut self, i: usize, params: ProgramParams) -> Result<u64, ConfigError> {
-        if params.min_bps == 0
-            || params.min_bps > params.max_bps
-            || params.weight.is_nan()
-            || params.weight <= 0.0
-        {
+        if !valid(&params) {
             return Err(ConfigError::Limits(i));
         }
-        let floors: u64 = self
-            .progs
-            .iter()
-            .enumerate()
-            .map(|(k, p)| if k == i { params.min_bps } else { p.p.min_bps })
-            .sum();
+        let p = self.progs.get(i).ok_or(ConfigError::Limits(i))?;
+        if !p.elastic() {
+            return Err(ConfigError::Mode(i));
+        }
+        let floors = self.floors_without(i) + params.min_bps;
         if floors > self.cfg.pool_bps {
             return Err(ConfigError::Floors(floors, self.cfg.pool_bps));
         }
-        let p = self.progs.get(i).ok_or(ConfigError::Limits(i))?;
         // what the mux delivers for it is what the pool has committed to it
         let (had, mux) = (p.mux, p.mux);
         // what it had, capped by the new ceiling; the new floor only if the pool allows
@@ -217,13 +332,139 @@ impl Controller {
         }
         let p = &mut self.progs[i];
         p.p = params;
-        p.pending = None;
         p.complexity = None;
         p.acc = 0.0;
         p.shown = 0;
         p.encoder = r;
-        p.mux = r;
+        match p.pending {
+            // A passed-through stream's last access units still need the rate it has: the
+            // release keeps its time and goes down to the new stream's rate.
+            Some(Pending::Release { at, .. }) if r < mux => {
+                p.pending = Some(Pending::Release { to: r, at });
+            }
+            _ => {
+                p.pending = None;
+                p.mux = r;
+            }
+        }
         Ok(r)
+    }
+
+    /// Program `i` passes its input through from now on, or its passed-through stream changes:
+    /// it needs `need_bps` (elementary, as every rate here) and has no encoder to command.
+    ///
+    /// - A need above what it has is funded: at once from what is free, else by lowering
+    ///   elastic programs (from now, and at each tick, with no hysteresis) and from what they
+    ///   release, before any elastic program is raised. The mux rate goes up, by one
+    ///   [`Command::Mux`] to exactly `need_bps`, once the whole difference is free.
+    /// - A need below what it has keeps the rate it has until `release_at`, when every access
+    ///   unit queued that needs more than `need_bps` has left the mux; then the mux is lowered
+    ///   ([`Controller::poll`]) and the rest goes back to the pool.
+    ///
+    /// An elastic program's lowering in progress is forgotten: its mux keeps the rate it had,
+    /// which is what the encoder's access units still queued need. Refused when the need and
+    /// the other programs' floors (and needs) do not fit the pool. Returns the commands to
+    /// execute now.
+    pub fn set_inelastic(
+        &mut self,
+        i: usize,
+        need_bps: u64,
+        release_at: u64,
+    ) -> Result<Vec<Command>, ConfigError> {
+        let p = self.progs.get(i).ok_or(ConfigError::Limits(i))?;
+        if need_bps == 0 {
+            return Err(ConfigError::Range("an inelastic need must be positive"));
+        }
+        let floors = self.floors_without(i) + need_bps;
+        if floors > self.target_pool() {
+            return Err(ConfigError::Floors(floors, self.target_pool()));
+        }
+        let mux = p.mux;
+        let p = &mut self.progs[i];
+        p.mode = Mode::Inelastic { need: need_bps };
+        p.complexity = None;
+        p.acc = 0.0;
+        p.shown = 0;
+        p.slate = false;
+        p.pending = (need_bps < mux).then_some(Pending::Release {
+            to: need_bps,
+            at: release_at,
+        });
+        let mut out = self.fund();
+        if self.funding() {
+            let want = self.allocate(&self.weights());
+            out.extend(self.decreases(&want, 0.0));
+        }
+        Ok(out)
+    }
+
+    /// Program `i`, inelastic, goes back to an encoder with limits `params`. Its new stream
+    /// starts at the rate it has, within the new limits (the new floor only if the pool allows
+    /// it), as after [`Controller::restart`]; the returned commands set the encoder to it and
+    /// raise the mux at once if it is more. If it is less, the mux keeps the rate it has until
+    /// `release_at`, when the passed-through stream's last access units have left the mux, and
+    /// is then lowered by [`Controller::poll`].
+    pub fn set_elastic(
+        &mut self,
+        i: usize,
+        params: ProgramParams,
+        release_at: u64,
+    ) -> Result<Vec<Command>, ConfigError> {
+        if !valid(&params) {
+            return Err(ConfigError::Limits(i));
+        }
+        let p = self.progs.get(i).ok_or(ConfigError::Limits(i))?;
+        if p.elastic() {
+            return Err(ConfigError::Mode(i));
+        }
+        let floors = self.floors_without(i) + params.min_bps;
+        if floors > self.cfg.pool_bps {
+            return Err(ConfigError::Floors(floors, self.cfg.pool_bps));
+        }
+        let mux = p.mux;
+        let others = self.committed() - mux;
+        let mut r = mux.min(params.max_bps);
+        if r < params.min_bps {
+            r = params
+                .min_bps
+                .min(self.target_pool().saturating_sub(others).max(mux));
+        }
+        let p = &mut self.progs[i];
+        p.mode = Mode::Elastic;
+        p.p = params;
+        p.complexity = None;
+        p.acc = 0.0;
+        p.shown = 0;
+        p.encoder = r;
+        p.pending = None;
+        let mut out = Vec::new();
+        if r > mux {
+            p.mux = r;
+            out.push(Command::Mux { program: i, bps: r });
+        } else if r < mux {
+            p.pending = Some(Pending::Release {
+                to: r,
+                at: release_at,
+            });
+        }
+        out.push(Command::Encoder { program: i, bps: r });
+        // what is now free goes first to any inelastic program still waiting
+        out.extend(self.fund());
+        Ok(out)
+    }
+
+    /// The rate the mux delivers for program `i` now, which is what the pool has granted it:
+    /// for an inelastic program, the access units that need more than this wait.
+    pub fn granted(&self, i: usize) -> Option<u64> {
+        self.progs.get(i).map(|p| p.mux)
+    }
+
+    /// Program `i`'s need if it is inelastic, `None` if it is elastic (or does not exist).
+    pub fn need(&self, i: usize) -> Option<u64> {
+        match self.progs.get(i)?.mode {
+            Mode::Elastic => None,
+            Mode::Inelastic { need } => Some(need),
+        }
     }
 
     /// The pool now: what the mux rates are guaranteed to fit under.
@@ -234,9 +475,10 @@ impl Controller {
     /// Asks for the pool to become `bps`. More applies at once. Less is worked toward (the
     /// decreases needed are made from the next [`Controller::tick`], without hysteresis) and
     /// becomes [`Controller::pool`] when [`Controller::committed`] fits under it; a later
-    /// request replaces an earlier one. Refused when the floors would not fit.
+    /// request replaces an earlier one. Refused when the floors (and the inelastic programs'
+    /// needs) would not fit.
     pub fn request_pool(&mut self, bps: u64) -> Result<(), ConfigError> {
-        let floors: u64 = self.progs.iter().map(|p| p.p.min_bps).sum();
+        let floors: u64 = self.progs.iter().map(Prog::floor).sum();
         if floors > bps {
             return Err(ConfigError::Floors(floors, bps));
         }
@@ -270,7 +512,8 @@ impl Controller {
         self.progs.iter().map(|p| p.mux).sum()
     }
 
-    /// Program `i`'s (encoder target, mux rate).
+    /// Program `i`'s (encoder target, mux rate). The encoder target of an inelastic program is
+    /// the last one its encoder was given.
     pub fn rates(&self, i: usize) -> Option<(u64, u64)> {
         self.progs.get(i).map(|p| (p.encoder, p.mux))
     }
@@ -299,6 +542,12 @@ impl Controller {
 
     /// An access unit of program `i`: its size, mean quantizer, display time (ticks), its
     /// decoding time and the ticket of the first rate change it was coded under (0: none).
+    ///
+    /// The quantizer is on the scale of MPEG-2's quantiser_scale (H.262 §7.4.2.2, Table 7-6:
+    /// the step value, 1 to 112, not quantiser_scale_code), averaged over the picture's
+    /// macroblocks; the MPEG-2 encoder reports it as `avg_q`. An H.264 encoder's mean QP is
+    /// converted with [`h264_qp_to_quantiser_scale`]. Values below 1 count as 1. Access units
+    /// of an inelastic program are ignored.
     pub fn access_unit(
         &mut self,
         i: usize,
@@ -311,6 +560,9 @@ impl Controller {
         let Some(p) = self.progs.get_mut(i) else {
             return;
         };
+        if !p.elastic() {
+            return;
+        }
         p.acc += bits as f64 * f64::from(avg_q.max(1.0));
         p.shown += shown;
         if let Some(Pending::Lowering {
@@ -326,66 +578,77 @@ impl Controller {
         }
     }
 
-    /// Completes lowerings whose time has come. Call often (every mux pass is fine).
+    /// Completes lowerings and releases whose time has come, and raises inelastic programs
+    /// whose need is now funded. Call often (every mux pass is fine).
     pub fn poll(&mut self, now: u64) -> Vec<Command> {
         let mut out = Vec::new();
         for (i, p) in self.progs.iter_mut().enumerate() {
-            if let Some(Pending::Lowering {
-                to,
-                release_at: Some(at),
-                ..
-            }) = p.pending
-                && now >= at
-            {
-                p.mux = to;
-                p.pending = None;
-                out.push(Command::Mux {
-                    program: i,
-                    bps: to,
-                });
-            }
+            let to = match p.pending {
+                Some(Pending::Lowering {
+                    to,
+                    release_at: Some(at),
+                    ..
+                }) if now >= at => to,
+                Some(Pending::Release { to, at }) if now >= at => to,
+                _ => continue,
+            };
+            p.mux = to;
+            p.pending = None;
+            out.push(Command::Mux {
+                program: i,
+                bps: to,
+            });
         }
+        out.extend(self.fund());
         self.settle();
         out
     }
 
-    /// The allocation step, once per GOP period.
-    pub fn tick(&mut self, now: u64) -> Vec<Command> {
-        let mut out = self.poll(now);
-        // Complexity per second of display time.
-        for p in &mut self.progs {
-            if p.shown > 0 {
-                let c = p.acc * 27e6 / p.shown as f64;
-                p.complexity = Some(match p.complexity {
-                    Some(old) => old + self.cfg.smoothing * (c - old),
-                    None => c,
+    /// Raises every inelastic program whose whole deficit is free, in program order.
+    fn fund(&mut self) -> Vec<Command> {
+        let mut out = Vec::new();
+        let mut free = self.target_pool().saturating_sub(self.committed());
+        for (i, p) in self.progs.iter_mut().enumerate() {
+            let d = p.deficit();
+            if d > 0 && d <= free {
+                free -= d;
+                p.mux += d;
+                out.push(Command::Mux {
+                    program: i,
+                    bps: p.mux,
                 });
             }
-            p.acc = 0.0;
-            p.shown = 0;
         }
-        let weights: Vec<f64> = self
-            .progs
+        out
+    }
+
+    /// Some inelastic program waits for rate.
+    fn funding(&self) -> bool {
+        self.progs.iter().any(|p| p.deficit() > 0)
+    }
+
+    /// The allocation weights: 0 for programs on their slate, and for inelastic ones (which
+    /// [`Controller::allocate`] leaves out anyway).
+    fn weights(&self) -> Vec<f64> {
+        self.progs
             .iter()
             .map(|p| {
-                if p.slate {
+                if p.slate || !p.elastic() {
                     0.0
                 } else {
                     p.p.weight * p.complexity.unwrap_or(1.0).max(1.0).powf(self.cfg.alpha)
                 }
             })
-            .collect();
-        let want = self.allocate(&weights);
-        // A smaller pool is on its way: every decrease it needs is made, however small.
-        let hysteresis = if self.pending_pool.is_some() {
-            0.0
-        } else {
-            self.cfg.hysteresis
-        };
-        // Decreases first: they start the release of budget.
+            .collect()
+    }
+
+    /// Lowers every elastic program whose target `want` is below its encoder's, by at most
+    /// `max_step`, when the change is above `hysteresis`.
+    fn decreases(&mut self, want: &[u64], hysteresis: f64) -> Vec<Command> {
+        let mut out = Vec::new();
         for (i, &w) in want.iter().enumerate() {
             let p = &mut self.progs[i];
-            if p.pending.is_some() {
+            if p.pending.is_some() || !p.elastic() {
                 continue;
             }
             let cur = p.encoder;
@@ -404,11 +667,46 @@ impl Controller {
                 });
             }
         }
+        out
+    }
+
+    /// The allocation step, once per GOP period.
+    pub fn tick(&mut self, now: u64) -> Vec<Command> {
+        let mut out = self.poll(now);
+        // Complexity per second of display time.
+        for p in &mut self.progs {
+            if p.shown > 0 {
+                let c = p.acc * 27e6 / p.shown as f64;
+                p.complexity = Some(match p.complexity {
+                    Some(old) => old + self.cfg.smoothing * (c - old),
+                    None => c,
+                });
+            }
+            p.acc = 0.0;
+            p.shown = 0;
+        }
+        let weights = self.weights();
+        let want = self.allocate(&weights);
+        // A smaller pool or an inelastic need is on its way: every decrease it needs is made,
+        // however small.
+        let hysteresis = if self.pending_pool.is_some() || self.funding() {
+            0.0
+        } else {
+            self.cfg.hysteresis
+        };
+        // Decreases first: they start the release of budget.
+        out.extend(self.decreases(&want, hysteresis));
+        // Inelastic needs before any increase; what they still wait for is not handed out.
+        out.extend(self.fund());
+        let waiting: u64 = self.progs.iter().map(Prog::deficit).sum();
         // Increases, from what is free now (under the smaller pool, if one is on its way).
-        let mut free = self.target_pool().saturating_sub(self.committed());
+        let mut free = self
+            .target_pool()
+            .saturating_sub(self.committed())
+            .saturating_sub(waiting);
         for (i, &w) in want.iter().enumerate() {
             let p = &mut self.progs[i];
-            if p.pending.is_some() || free == 0 {
+            if p.pending.is_some() || !p.elastic() || free == 0 {
                 continue;
             }
             let cur = p.encoder;
@@ -431,12 +729,16 @@ impl Controller {
         out
     }
 
-    /// Water-filling of the pool by weight within the limits.
+    /// Water-filling of the pool by weight within the limits, for the elastic programs, after
+    /// the inelastic programs' needs. An inelastic program's entry is its need.
     fn allocate(&self, weights: &[f64]) -> Vec<u64> {
         let n = self.progs.len();
-        let mut r: Vec<u64> = self.progs.iter().map(|p| p.p.min_bps).collect();
+        let mut r: Vec<u64> = self.progs.iter().map(Prog::floor).collect();
         let mut open: Vec<bool> = (0..n)
-            .map(|i| self.progs[i].p.max_bps > self.progs[i].p.min_bps && weights[i] > 0.0)
+            .map(|i| {
+                let p = &self.progs[i];
+                p.elastic() && p.p.max_bps > p.p.min_bps && weights[i] > 0.0
+            })
             .collect();
         let mut left = self.target_pool().saturating_sub(r.iter().sum());
         for _ in 0..n {
@@ -712,5 +1014,404 @@ mod tests {
             .is_err()
         );
         assert!(Controller::new(cfg(9_000_000), &[p(6_000_000, 5_000_000)]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod inelastic_tests {
+    use super::*;
+
+    const S: u64 = 27_000_000;
+    const FRAME: u64 = S / 30;
+
+    fn cfg(pool: u64) -> Config {
+        Config {
+            pool_bps: pool,
+            alpha: 0.85,
+            max_step: 0.15,
+            hysteresis: 0.03,
+            smoothing: 0.3,
+            delay: S / 2,
+        }
+    }
+
+    fn p(min: u64, max: u64) -> ProgramParams {
+        ProgramParams {
+            min_bps: min,
+            max_bps: max,
+            weight: 1.0,
+        }
+    }
+
+    /// Plays the caller: executes commands, keeps its own view of every mux rate, of which
+    /// programs are inelastic and until when a program's rate must be held, and checks after
+    /// every command that the mux rates fit the pool, that no inelastic program is commanded
+    /// an encoder, that an inelastic program is raised only to its need, and that no rate held
+    /// for queued access units is lowered early.
+    struct Caller {
+        c: Controller,
+        pool: u64,
+        mux: Vec<u64>,
+        enc: Vec<u64>,
+        ticket: Vec<u32>,
+        seen: Vec<u32>,
+        next_ticket: u32,
+        inelastic: Vec<Option<u64>>,
+        hold: Vec<Option<u64>>,
+        now: u64,
+    }
+
+    impl Caller {
+        fn new(pool: u64, ps: &[ProgramParams]) -> Caller {
+            let (c, cmds) = Controller::new(cfg(pool), ps).unwrap();
+            let n = ps.len();
+            let mut s = Caller {
+                pool: c.pool(),
+                c,
+                mux: vec![0; n],
+                enc: vec![0; n],
+                ticket: vec![0; n],
+                seen: vec![0; n],
+                next_ticket: 0,
+                inelastic: vec![None; n],
+                hold: vec![None; n],
+                now: 0,
+            };
+            s.apply(cmds);
+            s
+        }
+
+        fn apply(&mut self, cmds: Vec<Command>) {
+            let before = self.pool;
+            for c in cmds {
+                match c {
+                    Command::Mux { program, bps } => {
+                        if bps < self.mux[program]
+                            && let Some(at) = self.hold[program]
+                        {
+                            assert!(self.now >= at, "program {program} lowered before {at}");
+                        }
+                        if bps > self.mux[program]
+                            && let Some(need) = self.inelastic[program]
+                        {
+                            assert_eq!(bps, need, "an inelastic program raised past its need");
+                        }
+                        self.mux[program] = bps;
+                    }
+                    Command::Encoder { program, bps } => {
+                        assert!(
+                            self.inelastic[program].is_none(),
+                            "an encoder command for inelastic program {program}"
+                        );
+                        self.enc[program] = bps;
+                        self.next_ticket += 1;
+                        self.ticket[program] = self.next_ticket;
+                        self.c.ticket(program, self.next_ticket);
+                    }
+                }
+                assert!(
+                    self.mux.iter().sum::<u64>() <= before.max(self.c.pool()),
+                    "invariant broken: {:?} over {}",
+                    self.mux,
+                    before.max(self.c.pool())
+                );
+            }
+            assert!(self.mux.iter().sum::<u64>() <= self.c.pool());
+            assert_eq!(self.mux.iter().sum::<u64>(), self.c.committed());
+            for i in 0..self.mux.len() {
+                assert_eq!(self.c.granted(i), Some(self.mux[i]));
+            }
+            self.pool = self.c.pool();
+        }
+
+        /// One frame: every elastic program codes a picture at its target (the first one under
+        /// a new target carries its ticket); a tick every 15 frames, a poll otherwise.
+        fn frame(&mut self, k: u64, hard: impl Fn(usize) -> bool) {
+            self.now = k * FRAME;
+            for i in 0..self.mux.len() {
+                if self.inelastic[i].is_some() {
+                    continue;
+                }
+                let tk = if self.seen[i] != self.ticket[i] {
+                    self.seen[i] = self.ticket[i];
+                    self.ticket[i]
+                } else {
+                    0
+                };
+                let q = if hard(i) { 10.0 } else { 2.0 };
+                self.c
+                    .access_unit(i, self.enc[i] / 30, q, FRAME, self.now + S / 2, tk);
+            }
+            let cmds = if k % 15 == 14 {
+                self.c.tick(self.now)
+            } else {
+                self.c.poll(self.now)
+            };
+            self.apply(cmds);
+        }
+
+        fn set_inelastic(&mut self, i: usize, need: u64, release_at: u64) -> bool {
+            match self.c.set_inelastic(i, need, release_at) {
+                Ok(cmds) => {
+                    self.inelastic[i] = Some(need);
+                    self.hold[i] = (need < self.mux[i]).then_some(release_at);
+                    self.apply(cmds);
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+
+        fn set_elastic(&mut self, i: usize, ps: ProgramParams, release_at: u64) -> bool {
+            let mux = self.mux[i];
+            match self.c.set_elastic(i, ps, release_at) {
+                Ok(cmds) => {
+                    self.inelastic[i] = None;
+                    self.apply(cmds);
+                    // Held only when the encoder starts below the passed-through stream's rate.
+                    // (A lowering after that waits for a picture coded under it, which comes
+                    // after every passed-through access unit.)
+                    self.hold[i] = (self.enc[i] < self.mux[i]).then_some(release_at);
+                    assert!(
+                        self.mux[i] >= mux,
+                        "the passed-through stream's rate went early"
+                    );
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+    }
+
+    /// A program goes inelastic with a need above its share: the pool has nothing free, so the
+    /// elastic programs are lowered (no encoder command for the inelastic one), and its mux is
+    /// raised once, to exactly its need, only when the whole difference is free. Meanwhile
+    /// no elastic program is raised.
+    #[test]
+    fn a_rising_need_is_funded_by_lowering_the_elastic_programs_first() {
+        let pool = 30_000_000;
+        let mut s = Caller::new(pool, &[p(2_000_000, 15_000_000); 3]);
+        assert_eq!(s.c.committed(), pool);
+        let need = 14_000_000;
+        assert!(s.set_inelastic(0, need, 0));
+        assert_eq!(s.c.need(0), Some(need));
+        assert_eq!(s.c.granted(0), Some(10_000_000), "not before it is funded");
+        let (e1, e2) = (s.enc[1], s.enc[2]);
+        assert!(e1 < 10_000_000 && e2 < 10_000_000, "lowered at once");
+        let mut funded = None;
+        for k in 0..300 {
+            s.frame(k, |_| false);
+            if funded.is_none() && s.mux[0] == need {
+                funded = Some(k);
+                // nothing was raised while it waited
+                assert!(s.enc[1] <= e1 && s.enc[2] <= e2);
+            }
+        }
+        let k = funded.expect("the need was funded");
+        // At most two steps of 15 % and D each: a few seconds.
+        assert!(k * FRAME < 3 * S, "{:.2} s", (k * FRAME) as f64 / S as f64);
+        assert_eq!(s.c.granted(0), Some(need));
+        // The elastic programs share the rest.
+        assert!(s.c.committed() <= pool);
+        assert!(s.mux[1] + s.mux[2] <= pool - need);
+    }
+
+    /// A need that fits what is free is granted at once.
+    #[test]
+    fn a_need_that_is_free_is_granted_at_once() {
+        let mut s = Caller::new(30_000_000, &[p(2_000_000, 8_000_000); 3]);
+        assert_eq!(s.c.committed(), 24_000_000);
+        assert!(s.set_inelastic(2, 12_000_000, 0));
+        assert_eq!(s.c.granted(2), Some(12_000_000));
+    }
+
+    /// A falling need keeps the rate until the time the caller gives, then gives it back; the
+    /// elastic programs may then rise into it.
+    #[test]
+    fn a_falling_need_is_released_at_the_time_given() {
+        let mut s = Caller::new(30_000_000, &[p(2_000_000, 25_000_000); 2]);
+        assert!(s.set_inelastic(0, 15_000_000, 0));
+        assert_eq!(s.c.granted(0), Some(15_000_000));
+        let at = 2 * S;
+        assert!(s.set_inelastic(0, 5_000_000, at));
+        for k in 0..(at / FRAME) {
+            s.frame(k, |_| true);
+            assert_eq!(s.mux[0], 15_000_000, "held until {at}");
+        }
+        for k in (at / FRAME)..(at / FRAME + 300) {
+            s.frame(k, |_| true);
+        }
+        assert_eq!(s.mux[0], 5_000_000);
+        assert!(s.mux[1] > 15_000_000, "the elastic program rose into it");
+    }
+
+    /// A need the floors leave no room for is refused, and nothing changes.
+    #[test]
+    fn an_unfundable_need_is_refused() {
+        let mut s = Caller::new(10_000_000, &[p(4_000_000, 8_000_000); 2]);
+        assert!(!s.set_inelastic(0, 7_000_000, 0));
+        assert_eq!(s.c.need(0), None);
+        assert!(s.set_inelastic(0, 6_000_000, 0));
+        // Its floor counts as its need now: a pool below it is refused.
+        assert!(s.c.request_pool(9_000_000).is_err());
+        assert!(s.c.request_pool(10_000_000).is_ok());
+        // restart is for elastic programs, set_elastic for inelastic ones.
+        assert_eq!(
+            s.c.restart(0, p(1_000_000, 4_000_000)),
+            Err(ConfigError::Mode(0))
+        );
+        assert!(s.c.set_elastic(1, p(1_000_000, 4_000_000), 0).is_err());
+    }
+
+    /// Elastic → inelastic → elastic (with a restart in another format between), checked at
+    /// every step: back on its encoder the program keeps the passed-through rate until the
+    /// time given, then is an ordinary elastic program the allocation moves again.
+    #[test]
+    fn elastic_and_back_composes_with_restart() {
+        let pool = 20_000_000;
+        let mut s = Caller::new(pool, &[p(2_000_000, 15_000_000); 2]);
+        let mut k = 0;
+        let mut run = |s: &mut Caller, frames: u64, hard: fn(usize) -> bool| {
+            for _ in 0..frames {
+                s.frame(k, hard);
+                k += 1;
+            }
+        };
+        run(&mut s, 60, |i| i == 0);
+        let r = s.c.restart(0, p(1_000_000, 4_000_000)).unwrap();
+        s.mux[0] = s.c.granted(0).unwrap();
+        s.enc[0] = r;
+        assert!(s.c.committed() <= pool);
+        run(&mut s, 60, |i| i == 0);
+        assert!(s.set_inelastic(0, 9_000_000, 0));
+        run(&mut s, 200, |_| false);
+        assert_eq!(s.c.granted(0), Some(9_000_000));
+        let at = s.now + S;
+        assert!(s.set_elastic(0, p(2_000_000, 6_000_000), at));
+        assert_eq!(s.enc[0], 6_000_000);
+        assert_eq!(s.mux[0], 9_000_000);
+        run(&mut s, 25, |i| i == 1);
+        assert_eq!(s.mux[0], 9_000_000, "held until the stream left");
+        run(&mut s, 300, |i| i == 1);
+        assert!(s.mux[0] <= 6_000_000);
+        let r = s.c.restart(0, p(2_000_000, 15_000_000)).unwrap();
+        s.mux[0] = s.c.granted(0).unwrap();
+        s.enc[0] = r;
+        run(&mut s, 300, |i| i == 0);
+        assert!(s.mux[0] > s.mux[1], "elastic again: {:?}", s.mux);
+    }
+
+    /// A tiny generator for the simulation.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n.max(1)
+        }
+    }
+
+    /// Random interleavings of everything a caller may do: programs going inelastic with
+    /// random needs and release times, needs rising and falling, programs going back to their
+    /// encoders, restarts in other formats, the pool moving, and the content changing. The
+    /// caller's checks hold after every command; when the changes stop, every inelastic program
+    /// is funded within a few seconds.
+    #[test]
+    fn invariants_hold_across_random_interleavings() {
+        // successful calls: set_inelastic, set_elastic, restart, request_pool
+        let mut done = [0u32; 4];
+        for seed in 1..=40u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let pool = 36_000_000;
+            let n = 2 + rng.below(4) as usize;
+            let ps: Vec<ProgramParams> = (0..n)
+                .map(|_| {
+                    p(
+                        1_000_000 + rng.below(2_000_000),
+                        8_000_000 + rng.below(8_000_000),
+                    )
+                })
+                .collect();
+            let mut s = Caller::new(pool, &ps);
+            let hard: Vec<u64> = (0..n).map(|_| rng.below(2)).collect();
+            for k in 0..3000u64 {
+                if k < 2400 && rng.below(20) == 0 {
+                    let i = rng.below(n as u64) as usize;
+                    let release_at = k * FRAME + rng.below(2 * S);
+                    match rng.below(5) {
+                        0 | 1 => {
+                            let need = 500_000 + rng.below(14_000_000);
+                            done[0] += u32::from(s.set_inelastic(i, need, release_at));
+                        }
+                        2 => {
+                            let q = p(
+                                1_000_000 + rng.below(2_000_000),
+                                4_000_000 + rng.below(12_000_000),
+                            );
+                            done[1] += u32::from(s.set_elastic(i, q, release_at));
+                        }
+                        3 => {
+                            let q = p(
+                                1_000_000 + rng.below(2_000_000),
+                                4_000_000 + rng.below(12_000_000),
+                            );
+                            if let Ok(r) = s.c.restart(i, q) {
+                                done[2] += 1;
+                                s.mux[i] = s.c.granted(i).unwrap();
+                                s.enc[i] = r;
+                                s.apply(vec![]);
+                            }
+                        }
+                        _ => {
+                            let to = pool - rng.below(4_000_000);
+                            if s.c.request_pool(to).is_ok() {
+                                done[3] += 1;
+                                s.apply(vec![]);
+                            }
+                        }
+                    }
+                }
+                let h = hard.clone();
+                let flip = k > 1500;
+                s.frame(k, |i| (h[i] == 1) != flip);
+            }
+            for i in 0..n {
+                if let Some(need) = s.inelastic[i] {
+                    assert_eq!(
+                        s.c.granted(i),
+                        Some(need),
+                        "seed {seed}: program {i} unfunded"
+                    );
+                }
+            }
+        }
+        assert!(done.iter().all(|&d| d >= 20), "too few events took place: {done:?}");
+    }
+
+    #[test]
+    fn worst_case_check() {
+        let ps = [p(2_000_000, 10_000_000), p(3_000_000, 10_000_000)];
+        assert!(check_worst_case(20_000_000, &ps, &[None, None]).is_ok());
+        assert!(check_worst_case(20_000_000, &ps, &[Some(15_000_000), None]).is_ok());
+        assert_eq!(
+            check_worst_case(20_000_000, &ps, &[Some(15_000_000), Some(6_000_000)]),
+            Err(ConfigError::WorstCase(21_000_000, 20_000_000))
+        );
+        // a need below the floor counts as the floor
+        assert!(check_worst_case(5_000_000, &ps, &[Some(1_000_000), None]).is_ok());
+        assert!(check_worst_case(5_000_000, &ps, &[None]).is_err());
+    }
+
+    /// The estimate: QP 12 is quantiser_scale 1, and 6 QP double it.
+    #[test]
+    fn h264_qp_mapping() {
+        assert!((h264_qp_to_quantiser_scale(12.0) - 1.0).abs() < 1e-6);
+        assert!((h264_qp_to_quantiser_scale(30.0) - 8.0).abs() < 1e-5);
+        assert!((h264_qp_to_quantiser_scale(51.0) - 90.5).abs() < 0.1);
     }
 }

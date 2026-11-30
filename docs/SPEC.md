@@ -864,6 +864,22 @@ One controller per carrier, a pure function run on a fixed tick.
 
 `Rmax` for an MPEG-2 program is at most 15.99 Mbit/s with `D` = 0.5 s (§8.2).
 
+The quantizer in `C` is on the scale of MPEG-2's quantiser_scale (the step value, 1–112),
+which the MPEG-2 encoder reports. An H.264 encoder's mean QP is mapped onto it with
+`quantiser_scale ≈ 2^((QP − 12) / 6)` (`tb_statmux::h264_qp_to_quantiser_scale`). This is an
+estimate from the transcoding literature [I], used so that mixed-codec carriers allocate by
+about equal quality.
+
+**Inelastic programs [built in `tb-statmux`, not yet used by the server].** A program whose
+input passes through (§9.4) has no encoder to command: it needs a fixed rate
+(`Controller::set_inelastic`). It takes no part in the allocation. A rising need is funded
+by lowering the elastic programs (no hysteresis) before any is raised, and the program's mux
+rate is raised only when the whole difference is free (`Controller::granted`); a falling need
+is released at a time the caller gives, when the access units that needed the old rate have
+left the mux. `Controller::set_elastic` puts the program back on its encoder.
+`tb_statmux::check_worst_case` checks that the floors of the elastic programs and the
+largest needs of those that may go inelastic fit the pool.
+
 ### 8.5 Lower before raise **[decided]**
 
 A rate change has two halves, the encoder's cap and the mux's delivery rate `r_p`, and their
