@@ -137,18 +137,15 @@ fn check_h264(pes: &[Pes]) -> H264Report {
         .map(|(a, p)| (a, p.dts, p.pts))
         .collect();
     r.access_units = aus.len();
-    // the frame period from the presentation times: per field, 27 MHz
-    let mut pts: Vec<i64> = aus.iter().map(|a| a.2).collect();
-    pts.sort_unstable();
-    let frame = match (pts.first(), pts.last()) {
-        (Some(a), Some(b)) if pts.len() > 1 => (b - a) * 300 / (pts.len() as i64 - 1),
-        _ => 900_900,
-    };
+    // the output grid: a clock tick of the VUI (a field at 29.97 Hz, half a frame period at
+    // 59.94: SCTE 128-1 Table 11), 27 MHz. (Not from the presentation times: in film mode the
+    // pictures are of unequal length.)
+    let field_ticks = aus
+        .iter()
+        .find_map(|a| a.0.sps.as_ref().and_then(|s| s.timing()))
+        .map(|(n, ts)| 27_000_000 * i64::from(n) / i64::from(ts.max(1)));
     let mut v = Verifier::new(Config {
-        // (the 90 kHz stamps round: the nearest of the two grids, 29.97 and 59.94 Hz fields)
-        field_ticks: [450_450i64, 225_225]
-            .into_iter()
-            .min_by_key(|f| (f - frame / 2).abs()),
+        field_ticks,
         ..Config::default()
     });
     let judge = |verdict: tb_h264::verify::GroupVerdict, bad: &mut Vec<String>| {
