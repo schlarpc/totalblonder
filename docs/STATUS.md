@@ -33,7 +33,7 @@ Crates: `tb-m2v-syntax`, `tb-m2v-rate`, `tb-m2v-encoder`, `tb-device`, `tb-devic
 | Formats | 1080i and 1080p at 29.97, 720p at 59.94, 704×480i at 29.97; others refused at open | tests and gate |
 | Coding tools | I, P and B pictures, field and frame prediction, adaptive quantization | `docs/ARCHITECTURE.md` |
 | Rate control | Constant rate, and a ceiling with a variable rate under it; the decoder buffer limit is never broken; rate changes mid-stream under one sequence | Gate torture cases |
-| Film mode | 24 fps sources coded as film frames with display flags (not yet used by the server) | tests and gate |
+| Film mode | 24 fps sources coded as film frames with display flags (`film = "auto"`; H.264 programs too, §1.1b) | tests and gate |
 | Captions | Caption bytes per frame validated and written; text captions from SubRip/WebVTT through `tb-captions` | Gate caption case |
 | Active Format Description and bar data | `DTG1` in every picture and `bar_data()` with every boxed one, from the rectangle the converter fitted the source into, numbered per SMPTE ST 2016-1 Table 2 (SPEC §7.7) | ST 2016-1 Annex B examples as tests; on nixark 4:3, 16:9 and 2.39:1 sources give 1001, 1010 and 0100 with their bars, `tb-m2v-verify` clean |
 | Capacity, card to itself | 67 × 1080i, 75 × 1080p, 90 × 720p, 400 × 480i | `docs/SPEC.md` §14.x |
@@ -53,7 +53,8 @@ Crates: `tb-h264`, `tb-encoder-proto`, `tb-encoder-client`, `tb-encworker`; in t
 | Captions, AFD, bar data | T.35 SEI on every picture | SEI test; offline: cc_data and AFD on every picture, the text read back in display order; ffmpeg reads the 720p program's captions with their times |
 | Step-down | New worker first, old one drained, `end_of_seq`, the MPEG-2 path's gap and `VideoReconfig` | real time: a 1080i program that could not keep up stepped to 480i; 181 frames of 1080i, `end_of_seq`, then 988 of 704 × 480; `tb_h264::verify` and ffmpeg's strict decode find nothing |
 | Failures | Worker crash: pictures in flight lost, restart with an IDR; circuit breaker logged at ERROR and in `encoder_circuit_open` | real time: SIGKILL at 20 s, open again 128 ms later, 11 pictures lost, the other program untouched |
-| Not supported | Film mode (refused at load), NVENC and VA-API (the trait has room) | |
+| Film mode | `film = "auto"` as for MPEG-2: `pic_struct` 5/6 (three fields) on 1080i and 480i, 7/8 (frame doubling and tripling) on 720p, each picture's field order given to x264; film with the NAL HRD refused (x264's CPB timing would contradict the PES times) | worker tests (`tb-encworker/tests/film.rs`); offline and real-time runs below |
+| Not supported | NVENC and VA-API (the trait has room) | |
 
 Measured on bagel (Ryzen 7 5800X, no GPU: the reference device, release builds), 2026-11-30:
 
@@ -74,6 +75,42 @@ Measured on bagel (Ryzen 7 5800X, no GPU: the reference device, release builds),
   interlaced programs, H.264 or MPEG-2 alike (known, `tools/rfprobe/sync.py`).
 - A worker killed offline (by accident, on another run): 13 pictures lost, the next worker
   started 81 ms later with an IDR; the stream still passes `tb_h264::verify`.
+- Film mode, 2026-11-30 (bagel; the real-time runs on its RX 7900 through HIP):
+  - Worker tests (`tb-encworker/tests/film.rs`): 1080i steady 3:2, 480i 3:2 with breaks from
+    either field (top- and bottom-first sessions), 720p frames shown three, two and one
+    times, ordinary pictures in film sessions, each with the cap lowered and raised: no
+    blocking finding of `tb_h264::verify`, `pic_struct` and field order as asked, PTS and DTS
+    on the field grid, the buffer model holds at the client's DTS, IDR pictures at most two
+    fields (two frame periods at 720p) after each half-second point. Without the per-picture
+    field order the verifier reports `SEI-PIC-STRUCT` on every bottom-first picture.
+  - Real time, 30 s, one carrier with the statmux on, three programs from a 23.976 Hz H.264
+    file (crowd_run): H.264 480i film, MPEG-2 480i film, H.264 720p film. `tb-ts-verify`:
+    nothing at S1-S3. ffmpeg decodes all three with `-xerror -err_detect explode`: no error.
+    ffprobe: H.264 480i 700 pictures, 389 of three fields (194 bottom first, 195 top first)
+    and 311 of two, the same pattern as the MPEG-2 program beside it (391 and 308); H.264 720p
+    308 frames shown twice and 390 three times. Both H.264 streams pass `tb_h264::verify` with
+    no blocking finding, an IDR every half second (60 in 30 s), AFD and `cc_data` on every
+    picture, and both captions read back in display order. The same run without film mode:
+    895 and 1790 pictures, also clean.
+  - Bits, at the same CRF with a cap that does not bind (11 and 18 Mbit/s, statmux off,
+    20 s): 480i film 4.11 Mbit/s against 5.89 without film mode (30 % fewer); 720p 12.6
+    against 11.8 (7 % more). x264 gives a picture shown longer a lower quantizer (its rate
+    control weighs each picture by its display time), and without film mode 720p's repeated
+    frames cost almost nothing, so at 720p film mode buys quality, not bits. Quality was not
+    measured. (The host was loaded by other runs: the runs without film mode lost packets in
+    the file writer, which `tb-ts-verify` reports as CC errors; the encoder's output is
+    unaffected.)
+  - Offline (`TB_OFFLINE_UNIX0` fixed; no live inputs offline, so the slate, which film mode
+    shows as pictures of three fields or frames): H.264 1080i, 480i, 720p and 1080p film beside
+    MPEG-2 480i film. H.264 1080i 92 pictures, alternately top-bottom-top and
+    bottom-top-bottom, exactly as the MPEG-2 1080i film program; 720p 92 tripled frames.
+    `tb_h264::verify` and ffmpeg's strict decode: nothing. `tb-ts-verify`: nothing at S1-S3 up
+    to the last 0.5 s; at the very end `PTS-REPETITION` on the H.264 PIDs (no PTS for 732 ms
+    before the file ends: the run's end, where the mux has sent the last access unit up to
+    D early; without film mode the same gap is 697 ms, 3 ms under the limit).
+  - Without film mode the H.264 output is byte for byte what it was (offline, four H.264
+    programs of each format and two MPEG-2, the sha256 of both carriers equal before and
+    after).
 - Not measured: real time on nixark's CPU next to the live server, capacity (how many x264
   programs a host carries), H.264 on TVs (§3).
 
@@ -146,7 +183,6 @@ on their `PROGRAM-DATE-TIME` and give the guide from `DATERANGE`), and looping f
 | Defect D mitigation | Being measured on the plant first (`EQAM-420B.md`) |
 | Emergency alerts | Not designed beyond the digest |
 | H.264 on the card | NVENC or VA-API behind `encode::ProgramEncoder` (the trait is codec- and place-neutral) |
-| Film mode in H.264 | Refused at load: x264 codes one picture per frame period |
 
 ## 3. Open questions
 

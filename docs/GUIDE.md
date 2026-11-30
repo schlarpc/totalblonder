@@ -140,7 +140,12 @@ H.264 instead:
 - `max_kbps` is at most 11494 at 480i and 23239 at 1080i, 1080p and 720p: what the decoder
   model of H.264 transport streams allows at the level the format has (3.0 or 4.0).
 - MPEG-2 and H.264 programs can share a carrier; the statmux divides the rate between them.
-- `film = "auto"` is for MPEG-2 programs only, and is refused with H.264.
+- `film = "auto"` works with H.264 as with MPEG-2: a 24 frames/s source is coded as 24
+  pictures a second, and each picture tells the TV to show it for three or two fields (or
+  frame periods at 720p). Film pictures are longer, so the encoder's delay takes more of
+  `delay_ms`: at the default 1100 an H.264 film program at 1080i, 480i or 720p needs
+  `threads = 1`; for two threads set `delay_ms = 1300`. The server says so when it loads the
+  file.
 - Check first that the TVs on the plant decode H.264 over clear QAM. Not all do.
 
 Each program falls back on its own: live input, then standby input, then a generated slate

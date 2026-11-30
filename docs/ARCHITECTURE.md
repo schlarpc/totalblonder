@@ -957,6 +957,12 @@ In brief:
   42 %, 22 to 33 % and 13 to 18 % at equal quality; a film channel costs about a quarter less
   device time at 1080i and 480i and about half at 720p. Capacity of sessions without film
   pictures is unchanged, and their streams are byte for byte what they were.
+- **H.264** [built 2026-11-30]: the same decisions reach an H.264 program's encoder
+  (`encode::x264`), which sends each picture to x264 with its `pic_struct` (H.264 Table D-1:
+  5 and 6 for three fields, 7 and 8 for frames shown twice and three times). x264 takes the
+  picture's duration from it for its rate control. The protocol checks the field order
+  (`tb_encoder_proto::session`), and in an interlaced film session each picture carries its
+  own field order to x264 (`tb-encworker`). SPEC §8.2 has the rules and how they are met.
 - **What proves it**: the strict verifier, whose rules of this family were first confirmed on
   other encoders' soft-telecined streams and by mutations (`docs/notes/m2v-conformance-findings.md`
   §6); property tests of the assembler, of the encoder on the model device, and of both

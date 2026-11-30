@@ -944,12 +944,45 @@ and the packet with its first slice sets `elementary_stream_priority_indicator`.
   level's rate and what MBn drains: 11.49 Mbit/s at 480i, 23.24 at 1080 and 720p.
 - The encoder's delay is bounded by what `Δ` leaves (§5.2): `Δ − D − 0.1 s − 4` frame periods,
   in whole frames (11 frames at 29.97 Hz, 26 at 59.94 with `Δ` = 1.1 s). x264 cuts its
-  lookahead to it; a thread count it cannot fit is refused at load.
+  lookahead to it; a thread count it cannot fit is refused at load. In film mode the bound
+  is counted in the longest pictures (three fields, or three frame periods at 720p), the two
+  reordered pictures are that long, and the hub takes two frame periods more to decide a
+  picture: with `Δ` = 1.1 s that leaves 5 pictures at 1080i and 6 at 720p, enough for one
+  frame thread; two need `Δ` of about 1.3 s.
 - Captions, AFD and bar data go in `user_data_registered_itu_t_t35` SEI messages (SCTE 128-1
   Tables 12-18) on every picture. x264's version string (a `user_data_unregistered` SEI in a
   worker's first IDR) is dropped: it put the first slice past the second packet.
 - The last access unit of a stream (the end of a run, a step-down) ends with `end_of_seq`.
-- Film mode is MPEG-2 only: x264 codes one picture per frame period.
+- **[built 2026-11-30]** Film mode (§7.6 of ARCHITECTURE) works as for MPEG-2: the hub
+  decides each picture and how long it is shown, and the picture says so in its
+  `pic_struct` (H.264 Table D-1). On 1080i and 480i a film frame is shown for three fields
+  (5, top-bottom-top; 6, bottom-top-bottom) or two (3, 4), and the first field of each
+  picture follows the last field of the one before (H.264 §D.2.3). On 720p a frame is shown
+  for one, two or three frame periods (0, 7 frame doubling, 8 frame tripling). At 1080p29.97
+  film mode makes one-period pictures, as for MPEG-2.
+  - SCTE 128-1 asks for `pic_struct_present_flag` 1 and a picture timing SEI in every access
+    unit "for bitstreams that carry the picture structure information (such as film mode)"
+    (§7.2.1.4), and `fixed_frame_rate_flag` 1 (Table 7). Frame doubling and tripling need
+    `fixed_frame_rate_flag` 1 (H.264 Table D-1). With it, consecutive pictures are output
+    `DeltaTfiDivisor` clock ticks apart (H.264 §E.2.1, Table E-6): 2, 3, 4 or 6 at
+    `time_scale` = 2 × the frame rate (SCTE 128-1 Table 11). The PTS of each picture is the
+    time of its first field; a picture never starts before the one before has been shown.
+  - The order of a frame's two field order counts must agree with its `pic_struct`: top
+    first (3, 5) needs TopFieldOrderCnt ≤ BottomFieldOrderCnt, bottom first (4, 6) the
+    other way (Table D-1). x264 orders them by its `b_tff` alone, so in an interlaced film
+    session every picture carries its own x264 parameters with `b_tff` set to its first
+    field.
+  - The DTS is still the PTS of the picture R places earlier, so its steps are two or three
+    fields. x264's VBV drains each picture for its own display time; its removal times can
+    differ from the DTS by up to R fields (it counts coded order), which the buffer tests
+    check at the DTS. For the same reason film mode with the NAL HRD is refused: x264's
+    `cpb_removal_delay` and `dpb_output_delay` would contradict the PES time stamps.
+  - IDR pictures stay on the time grid: the first picture that starts at or after each
+    half-second point, so up to two fields (two frame periods at 720p) late.
+  - Captions carry the `cc_count` of each picture's display time (`tb_timeline::captions`), as
+    on the MPEG-2 path. The statmux divides by display time (`Coded::units`).
+  - Video between films (interlaced fields, a woven picture at a cut) is coded as ordinary
+    two-field pictures in the same session.
 
 The producer delivers 1920×1080 at 30 fps progressive.
 MPEG-2 allows 1080p at 29.97 or 30 fps, so no interlacing is needed for it (standards-digest
