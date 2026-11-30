@@ -1869,6 +1869,7 @@ dependencies = [
  "tb-decoder-proto",
  "tb-encoder-client",
  "tb-encoder-proto",
+ "tb-h264",
  "tb-sandbox",
 ]
 

@@ -17,6 +17,7 @@
 //! | `b_vfr_input` | 0 | SCTE 128-1 Table 7: `fixed_frame_rate_flag` 1 |
 //! | `b_pic_struct` | 1 | SCTE 128-1 §7.2.1.4: picture timing SEI with `pic_struct` in every access unit (3/4 for interlaced frames by field order, 0 progressive) |
 //! | `b_interlaced`, `b_tff` | MBAFF for interlaced formats | SCTE 128-1 Tables 9A-9B (interlaced rows); no unpaired fields (§7.2.1.3) |
+//! | `i_pic_struct` per picture | 4/5 (top/bottom first) interlaced, 1 progressive | H.264 Table D-1: `pic_struct` agrees with the fields' order counts |
 //! | `vui.i_sar_*` | from `aspect_ratio_idc` 1, 3, 5, 7 or 14 | SCTE 128-1 Tables 9A-9C |
 //! | `vui.i_colorprim/transfer/colmatrix` | BT.709 (1) for HD, SMPTE 170M (6) for 480 | SCTE 128-1 §7.2.1.2, the same as the MPEG-2 path |
 //! | `vui.i_vidformat`, `b_fullrange` | 0 (component), 0 | as the MPEG-2 path's `video_format` 000 (A/53-4 §6.1.4) |
@@ -123,6 +124,8 @@ pub struct X264 {
     opened: Opened,
     /// Last rate applied (to skip a reconfig that changes nothing).
     cap: RateCap,
+    /// The `pic_struct` of every picture, given explicitly (x264's `pic_struct_e`).
+    pic_struct: c_int,
 }
 
 // SAFETY: the encoder handle is used from one thread at a time (the worker's loop owns it);
@@ -236,6 +239,11 @@ impl X264 {
                 level_idc: 0,
             },
             cap: params.cap,
+            pic_struct: match params.scan {
+                Scan::Progressive => sys::pic_struct_e_PIC_STRUCT_PROGRESSIVE as c_int,
+                Scan::InterlacedTff => sys::pic_struct_e_PIC_STRUCT_TOP_BOTTOM as c_int,
+                Scan::InterlacedBff => sys::pic_struct_e_PIC_STRUCT_BOTTOM_TOP as c_int,
+            },
         };
         // what the encoder made of the parameters
         // SAFETY: a zeroed struct is a valid destination; x264 fills it from the open handle.
@@ -324,6 +332,9 @@ impl SessionEncoder for X264 {
             } else {
                 sys::X264_TYPE_AUTO as c_int
             };
+            // the field order on every picture, not left to x264's default: its POC order of
+            // the two fields and the pic_struct of the timing SEI then agree (H.264 Table D-1)
+            pin.i_pic_struct = self.pic_struct;
             pin.i_pts = i64::try_from(inp.seq).map_err(|_| err("seq"))?;
             pin.opaque = inp.seq as usize as *mut c_void;
             if !inp.sei.is_empty() {

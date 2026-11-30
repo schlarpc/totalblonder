@@ -28,6 +28,8 @@ pkg-config = "0.3.34"
 
 [dev-dependencies]
 tb-encoder-client.workspace = true
+# the server's H.264 cable verifier, on the worker's output (tests/verify.rs)
+tb-h264.workspace = true
 
 [lints]
 workspace = true

@@ -25,6 +25,7 @@ fn main() {
         .allowlist_function("vsnprintf")
         .allowlist_type("x264_.*")
         .allowlist_type("nal_unit_type_e")
+        .allowlist_type("pic_struct_e")
         .allowlist_var("X264_.*")
         .derive_debug(false)
         .layout_tests(true)
