@@ -6,9 +6,14 @@
 //! - virtual channel numbers two-part, 1–999 each, distinct (A/65 §6.3.2, p.35; SCTE 54
 //!   §7.8.1.1, p.17);
 //! - source ids 0x0001–0x0FFF and distinct (A/65 §6.3.2, p.37);
-//! - at most three audio streams per program (the modulator's MPTS limit, manual §4.2) and at
-//!   most one stream labeled primary; audio streams that share language and bsmod carry a
-//!   component name (A/65 §6.9.7, p.74);
+//! - at most three audio streams per program (the modulator's MPTS limit, manual §4.2), AC-3
+//!   or E-AC-3, with at least one complete main service (SCTE 54 §7.3, p.14), at most one
+//!   stream labeled primary (A/53-3 §5.8.1.4; SCTE 54 §7.9.3.6), distinct mainid values on
+//!   the main services of both codecs (A/53-3 §5.4.2; SCTE 54 §7.6, p.15); audio streams that
+//!   share language and service type (bsmod or audio_service_type) carry a component name
+//!   (A/65 §6.9.7, p.74; SCTE 54 §7.9.3.9);
+//! - H.264 video at High or Main profile, Level 3.0, 4.0 or 4.2 (SCTE 128-1 §7.2, Table 6,
+//!   p.10-11);
 //! - every PMT one section of at most 1,024 bytes ([`PMT_MAX`]) with the longest rating its program can
 //!   have: the longest US rating always, and the rating systems of our own through
 //!   [`Carrier::check_ratings`].
@@ -19,7 +24,7 @@ use tb_ts::Pid;
 use tb_ts::section::Version;
 
 use crate::Error;
-use crate::descriptor::{Ac3Descriptor, CaptionService};
+use crate::descriptor::{Ac3Descriptor, CaptionService, Descriptor, Eac3Descriptor};
 use crate::rating::{Advisory, RatingSystem, UsRating};
 use crate::text::{Lang, Mss, ShortName};
 
@@ -116,7 +121,10 @@ impl std::fmt::Display for ChannelNumber {
 /// `service_type` (A/53-3 §5.1.3, `docs/notes/standards-digest.md` §2.7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ServiceType {
-    /// 0x02: ATSC digital television (MPEG-2 or AVC video with AC-3).
+    /// 0x02: ATSC digital television: MPEG-2 or AVC video (A/53-3 Amendment 1 §1.2-1.3) with
+    /// AC-3 or E-AC-3 audio. On cable a program with audio needs one complete main service of
+    /// either codec (SCTE 54 §7.3). A/53-3 §5.1.3.1 asks terrestrial programs for an AC-3
+    /// one, so a program whose only main service is E-AC-3 may be silent on older receivers.
     DigitalTv,
     /// 0x03: ATSC audio only.
     AudioOnly,
@@ -137,13 +145,22 @@ impl ServiceType {
 pub enum VideoCodec {
     /// MPEG-2 video, stream_type 0x02.
     Mpeg2,
-    /// H.264, stream_type 0x1B, with the AVC video descriptor's fields.
+    /// H.264, stream_type 0x1B (SCTE 128-2 §6.3.1; A/53-3 Amendment 1 §5.7.4), with the AVC
+    /// video descriptor's fields. The whole stream conforms to them: a stream may use a lower
+    /// level or a subset of the profile's tools, never more (H.222.0 §2.6.65, p.97). So a
+    /// program whose video may come from several sources (its encoder, a passed-through
+    /// input) states the most that any of them uses.
+    ///
+    /// The stream carries VUI with timing information in every SPS (SCTE 128-1 Table 6), so no
+    /// AVC_timing_and_HRD_descriptor is needed (H.222.0 §2.6.66, p.97) and the T-STD uses the
+    /// leak method (H.222.0 §2.14.3.1, p.138).
     H264 {
-        /// profile_idc (100 High, 77 Main).
+        /// profile_idc: 100 High or 77 Main (SCTE 128-1 Table 6, p.11).
         profile_idc: u8,
-        /// constraint_set flags and AVC_compatible_flags as in the SPS byte.
+        /// constraint_set0..5 flags and AVC_compatible_flags as in the SPS byte.
+        /// constraint_set1_flag is 1 for Main and 0 for High (SCTE 128-1 Table 6).
         constraint_flags: u8,
-        /// level_idc (30, 40, 42).
+        /// level_idc: 30, 40 or 42 (SCTE 128-1 §7.2, Tables 9A-9C).
         level_idc: u8,
     },
 }
@@ -169,16 +186,98 @@ pub struct Video {
     pub captions: Vec<CaptionService>,
 }
 
-/// An AC-3 audio elementary stream (stream_type 0x81).
+/// The codec of an audio elementary stream, with its descriptor.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum AudioCodec {
+    /// AC-3, stream_type 0x81 (A/53-3 §5.7.1; A/52 Annex A), with its AC-3 audio descriptor.
+    Ac3(Ac3Descriptor),
+    /// E-AC-3, stream_type 0x87 (A/53-3 §5.7.3; A/52 Annex G §G3.1), with its E-AC-3 audio
+    /// descriptor.
+    Eac3(Eac3Descriptor),
+}
+
+impl AudioCodec {
+    /// The PMT stream_type: 0x81 or 0x87.
+    pub const fn stream_type(&self) -> u8 {
+        match self {
+            AudioCodec::Ac3(_) => 0x81,
+            AudioCodec::Eac3(_) => 0x87,
+        }
+    }
+
+    /// The language in the descriptor.
+    pub const fn lang(&self) -> Lang {
+        match self {
+            AudioCodec::Ac3(a) => a.lang,
+            AudioCodec::Eac3(e) => e.lang,
+        }
+    }
+
+    /// The type of service: bsmod (AC-3) or audio_service_type (E-AC-3). Their values mean
+    /// the same: 0 complete main, 2 visually impaired, and so on (A/52 Table 5.7, Table G.2).
+    pub const fn service_type(&self) -> u8 {
+        match self {
+            AudioCodec::Ac3(a) => a.bsmod,
+            AudioCodec::Eac3(e) => e.audio_service_type,
+        }
+    }
+
+    /// The mainid of a main service: AC-3 with bsmod below 2, or E-AC-3 that sends one.
+    pub fn mainid(&self) -> Option<u8> {
+        match self {
+            AudioCodec::Ac3(a) => (a.bsmod < 2).then_some(a.mainid),
+            AudioCodec::Eac3(e) => e.main.map(|(m, _)| m),
+        }
+    }
+
+    /// Labeled primary (priority 01, A/52 Table A4.6).
+    pub fn primary(&self) -> bool {
+        match self {
+            AudioCodec::Ac3(a) => a.bsmod < 2 && a.priority == 1,
+            AudioCodec::Eac3(e) => e.primary(),
+        }
+    }
+
+    /// A complete main service: bsmod or audio_service_type 0 (always a full service here).
+    pub const fn complete_main(&self) -> bool {
+        self.service_type() == 0
+    }
+
+    /// The descriptor for the PMT and for EIT events.
+    pub fn descriptor(&self) -> Descriptor {
+        match self {
+            AudioCodec::Ac3(a) => Descriptor::Ac3(a.clone()),
+            AudioCodec::Eac3(e) => Descriptor::Eac3(e.clone()),
+        }
+    }
+
+    /// The AC-3 descriptor, for an AC-3 stream.
+    pub const fn ac3(&self) -> Option<&Ac3Descriptor> {
+        match self {
+            AudioCodec::Ac3(a) => Some(a),
+            AudioCodec::Eac3(_) => None,
+        }
+    }
+
+    /// The E-AC-3 descriptor, for an E-AC-3 stream.
+    pub const fn eac3(&self) -> Option<&Eac3Descriptor> {
+        match self {
+            AudioCodec::Ac3(_) => None,
+            AudioCodec::Eac3(e) => Some(e),
+        }
+    }
+}
+
+/// An audio elementary stream: AC-3 (stream_type 0x81) or E-AC-3 (0x87).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Audio {
     /// The PID.
     pub pid: EsPid,
-    /// The AC-3 descriptor's contents; its language is also sent in an ISO 639 descriptor.
-    pub ac3: Ac3Descriptor,
+    /// The codec and its descriptor. The language is also sent in an ISO 639 descriptor.
+    pub codec: AudioCodec,
     /// ISO 639 audio_type (0x00, or 0x03 for described video).
     pub audio_type: u8,
-    /// A component name, required when two tracks share language and bsmod.
+    /// A component name, required when two tracks share language and service type.
     pub component_name: Option<Mss>,
 }
 
@@ -287,37 +386,64 @@ impl Carrier {
                     return Err(dup("PID", format!("{:#x}", pid.pid().get())));
                 }
             }
+            let n = p.number.get();
+            if let VideoCodec::H264 {
+                profile_idc,
+                constraint_flags,
+                level_idc,
+            } = p.video.codec
+            {
+                // SCTE 128-1 Table 6: High with constraint_set1 0, or Main with it 1.
+                let set1 = constraint_flags & 0x40 != 0;
+                if !matches!((profile_idc, set1), (100, false) | (77, true))
+                    || !matches!(level_idc, 30 | 40 | 42)
+                {
+                    return Err(Error::Lineup(format!(
+                        "program {n}: H.264 must be High (100) or Main (77 with constraint_set1) \
+                         at level 3.0, 4.0 or 4.2 (SCTE 128-1 §7.2)"
+                    )));
+                }
+            }
             if p.audio.len() > 3 {
                 return Err(Error::Lineup(format!(
-                    "program {} has more than 3 audio streams",
-                    p.number.get()
+                    "program {n} has more than 3 audio streams"
                 )));
             }
-            if p.audio
-                .iter()
-                .filter(|a| a.ac3.bsmod < 2 && a.ac3.priority == 1)
-                .count()
-                > 1
-            {
+            if !p.audio.is_empty() && !p.audio.iter().any(|a| a.codec.complete_main()) {
                 return Err(Error::Lineup(format!(
-                    "program {} has two primary audio streams",
-                    p.number.get()
+                    "program {n} has no complete main audio service (SCTE 54 §7.3)"
                 )));
             }
+            if p.audio.iter().filter(|a| a.codec.primary()).count() > 1 {
+                return Err(Error::Lineup(format!(
+                    "program {n} has two primary audio streams"
+                )));
+            }
+            let mut mainids = HashSet::new();
             for (i, a) in p.audio.iter().enumerate() {
-                if a.ac3.bit_rate_index > 15 {
+                if let AudioCodec::Ac3(d) = &a.codec
+                    && d.bit_rate_index > 15
+                {
                     return Err(Error::Lineup(
                         "AC-3 above 448 kbit/s (A/53-3 §5.8.1.1)".into(),
                     ));
                 }
-                let shared =
-                    p.audio.iter().enumerate().any(|(j, b)| {
-                        j != i && b.ac3.lang == a.ac3.lang && b.ac3.bsmod == a.ac3.bsmod
-                    });
+                if let Some(m) = a.codec.mainid()
+                    && !mainids.insert(m)
+                {
+                    return Err(Error::Lineup(format!(
+                        "program {n}: two main audio services with mainid {m} (SCTE 54 §7.6)"
+                    )));
+                }
+                let shared = p.audio.iter().enumerate().any(|(j, b)| {
+                    j != i
+                        && b.codec.lang() == a.codec.lang()
+                        && b.codec.service_type() == a.codec.service_type()
+                });
                 if shared && a.component_name.is_none() {
                     return Err(Error::Lineup(format!(
-                        "program {}: audio streams share language and bsmod without a component name",
-                        p.number.get()
+                        "program {n}: audio streams share language and service type without a \
+                         component name"
                     )));
                 }
             }
@@ -370,5 +496,5 @@ impl Carrier {
 
 /// Languages of the audio streams of a program, for the service location descriptor.
 pub(crate) fn audio_lang(a: &Audio) -> Lang {
-    a.ac3.lang
+    a.codec.lang()
 }

@@ -13,7 +13,7 @@ use tb_psip::build::GuideConfig;
 use tb_psip::descriptor::{Ac3Descriptor, CaptionKind, CaptionService, ServiceNumber};
 use tb_psip::gps::{DstRule, LeapSeconds};
 use tb_psip::lineup::{
-    Audio, Carrier, Channel, ChannelNumber, EsPid, EtmLocation, Program, ProgramNumber,
+    Audio, AudioCodec, Carrier, Channel, ChannelNumber, EsPid, EtmLocation, Program, ProgramNumber,
     ServiceType, SourceId, Video, VideoCodec,
 };
 use tb_psip::text::{Lang, Mss, ShortName};
@@ -1488,7 +1488,7 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
                 });
                 ps_audio.push(Audio {
                     pid: EsPid::new(base + 4 + k as u16)?,
-                    ac3: Ac3Descriptor {
+                    codec: AudioCodec::Ac3(Ac3Descriptor {
                         bit_rate_index: idx as u8,
                         surround_mode: 0,
                         bsmod: 0,
@@ -1499,7 +1499,7 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
                         priority: if k == 0 { 1 } else { 2 },
                         asvcflags: 0,
                         lang,
-                    },
+                    }),
                     audio_type: 0,
                     component_name: a.name.as_deref().map(Mss::eng),
                 });
@@ -1826,7 +1826,7 @@ pub(crate) mod tests {
         let p = load(text).unwrap();
         let pp = &p.carriers[0].programs[0];
         assert_eq!(pp.audio[0].channels, 1);
-        assert_eq!(pp.psip.audio[0].ac3.acmod, 1);
+        assert_eq!(pp.psip.audio[0].codec.ac3().map(|d| d.acmod), Some(1));
         assert!(load(&text.replace("mono", "quad")).is_err());
     }
 

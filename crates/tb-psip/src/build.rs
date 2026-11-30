@@ -122,23 +122,23 @@ pub struct TableSet {
 }
 
 /// The descriptors every EIT event of a program carries when the EIT is present on cable
-/// (A/65 Table 6.25b, p.67): one AC-3 descriptor per audio service and the caption service
-/// descriptor when captions are carried.
+/// (A/65 Table 6.25b, p.67): one AC-3 or E-AC-3 descriptor per audio service (A/65 §6.9.1.1,
+/// §6.9.1.2, p.68) and the caption service descriptor when captions are carried.
 pub fn event_defaults(p: &Program) -> Vec<Descriptor> {
-    let mut d: Vec<Descriptor> = p
-        .audio
-        .iter()
-        .map(|a| Descriptor::Ac3(a.ac3.clone()))
-        .collect();
+    let mut d: Vec<Descriptor> = p.audio.iter().map(|a| a.codec.descriptor()).collect();
     if !p.video.captions.is_empty() {
         d.push(Descriptor::CaptionService(p.video.captions.clone()));
     }
     d
 }
 
+/// The event's own descriptors, then each default whose tag the event's own do not have. The
+/// tags are those of the event's own descriptors only: a program with two audio streams
+/// gives every event two audio descriptors (A/65 §6.9.1.1 asks for one per audio service).
 fn with_defaults(mut own: Vec<Descriptor>, defaults: &[Descriptor]) -> Vec<Descriptor> {
+    let tags: Vec<u8> = own.iter().map(Descriptor::tag).collect();
     for d in defaults {
-        if !own.iter().any(|o| o.tag() == d.tag()) {
+        if !tags.contains(&d.tag()) {
             own.push(d.clone());
         }
     }
@@ -428,6 +428,18 @@ mod tests {
     use tb_ts::section::Parsed;
 
     const LEAP: LeapSeconds = LeapSeconds(18);
+
+    /// Every audio service's descriptor reaches the event, two of the same tag included; an
+    /// event's own descriptor of a tag replaces the defaults of that tag.
+    #[test]
+    fn events_get_one_audio_descriptor_per_service() {
+        let c = carrier();
+        let p = &c.programs()[0];
+        let a = p.audio[0].codec.descriptor();
+        let two = [a.clone(), a.clone()];
+        assert_eq!(with_defaults(vec![], &two).len(), 2);
+        assert_eq!(with_defaults(vec![a], &two).len(), 1);
+    }
 
     fn now() -> GpsSeconds {
         GpsSeconds::from_unix(1_795_660_000, LEAP).unwrap()

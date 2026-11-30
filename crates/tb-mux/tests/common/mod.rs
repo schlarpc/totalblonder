@@ -31,7 +31,7 @@ pub fn program(n: u16) -> Program {
         },
         audio: vec![Audio {
             pid: EsPid::new(base + 4).unwrap(),
-            ac3: Ac3Descriptor {
+            codec: AudioCodec::Ac3(Ac3Descriptor {
                 bit_rate_index: 10,
                 surround_mode: 0,
                 bsmod: 0,
@@ -42,7 +42,7 @@ pub fn program(n: u16) -> Program {
                 priority: 1,
                 asvcflags: 0,
                 lang: Lang::ENG,
-            },
+            }),
             audio_type: 0,
             component_name: None,
         }],

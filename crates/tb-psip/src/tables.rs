@@ -58,9 +58,11 @@ pub fn pat(c: &Carrier, version: Version) -> Result<Section, Error> {
 
 /// The PMT of one program (Rec. Table 2-33, p.50) with the descriptors of
 /// `docs/notes/standards-digest.md` §4.2: `GA94` and the rating in the program loop; for video the
-/// alignment descriptor, the caption service descriptor when captions are carried, and the AVC
-/// descriptor for H.264; for each AC-3 stream the AC-3 descriptor, the `AC-3` registration, an
-/// ISO 639 descriptor and the component name when one is set. The PCR PID is the video PID.
+/// alignment descriptor (alignment_type 0x02, access unit, for both codecs: A/53-3 §5.4.1 and
+/// its Amendment 1), the caption service descriptor when captions are carried (SCTE 54
+/// §7.9.3.10; SCTE 128-2 §6.3.2.2), and the AVC descriptor for H.264; for each audio stream
+/// the `AC-3` registration, its codec's descriptor (AC-3 0x81 or E-AC-3 0xCC), an ISO 639
+/// descriptor and the component name when one is set. The PCR PID is the video PID.
 pub fn pmt(p: &Program, version: Version) -> Result<Section, Error> {
     let mut prog = vec![Descriptor::Registration(*b"GA94")];
     if let Some(r) = &p.rating {
@@ -98,18 +100,20 @@ pub fn pmt(p: &Program, version: Version) -> Result<Section, Error> {
     }
     es(p.video.codec.stream_type(), p.video.pid.pid(), vd)?;
     for a in &p.audio {
+        // The registration "AC-3" marks AC-3 and E-AC-3 alike (SCTE 54 §7.2.3, p.13; A/52
+        // Annex G §2, p.259).
         let mut ad = vec![
             Descriptor::Registration(*b"AC-3"),
-            Descriptor::Ac3(a.ac3.clone()),
+            a.codec.descriptor(),
             Descriptor::Iso639 {
-                lang: a.ac3.lang,
+                lang: a.codec.lang(),
                 audio_type: a.audio_type,
             },
         ];
         if let Some(n) = &a.component_name {
             ad.push(Descriptor::ComponentName(n.clone()));
         }
-        es(0x81, a.pid.pid(), ad)?;
+        es(a.codec.stream_type(), a.pid.pid(), ad)?;
     }
     Ok(Section::long(
         Kind::Psi,
@@ -125,7 +129,7 @@ pub fn service_location(p: &Program) -> Descriptor {
     elements.extend(
         p.audio
             .iter()
-            .map(|a| (0x81, a.pid.pid(), Some(audio_lang(a)))),
+            .map(|a| (a.codec.stream_type(), a.pid.pid(), Some(audio_lang(a)))),
     );
     Descriptor::ServiceLocation {
         pcr_pid: p.video.pid.pid(),
@@ -565,7 +569,7 @@ pub(crate) mod tests {
             },
             audio: vec![Audio {
                 pid: EsPid::new(base + 4).unwrap(),
-                ac3: Ac3Descriptor {
+                codec: AudioCodec::Ac3(Ac3Descriptor {
                     bit_rate_index: 10,
                     surround_mode: 0,
                     bsmod: 0,
@@ -576,7 +580,7 @@ pub(crate) mod tests {
                     priority: 1,
                     asvcflags: 0,
                     lang: Lang::ENG,
-                },
+                }),
                 audio_type: 0,
                 component_name: None,
             }],
@@ -656,7 +660,7 @@ pub(crate) mod tests {
         let mut p = program(1);
         p.audio.push(p.audio[0].clone());
         p.audio[1].pid = EsPid::new(0x35).unwrap();
-        p.audio[1].ac3.priority = 2;
+        second_main(&mut p.audio[1], 1);
         assert!(
             Carrier::new(1, vec![p.clone()]).is_err(),
             "same language and bsmod need names"
@@ -664,6 +668,105 @@ pub(crate) mod tests {
         p.audio[1].component_name = Some(Mss::eng("Commentary"));
         p.audio[0].component_name = Some(Mss::eng("Main"));
         assert!(Carrier::new(1, vec![p]).is_ok());
+    }
+
+    /// Makes `a`, a copy of an AC-3 main service, a second main service: not primary, and
+    /// its own mainid (SCTE 54 §7.6).
+    fn second_main(a: &mut Audio, mainid: u8) {
+        if let AudioCodec::Ac3(d) = &mut a.codec {
+            d.priority = 2;
+            d.mainid = mainid;
+        }
+    }
+
+    fn eac3(lang: Lang, main: Option<(u8, u8)>, service: u8) -> AudioCodec {
+        AudioCodec::Eac3(crate::descriptor::Eac3Descriptor {
+            audio_service_type: service,
+            number_of_channels: 2,
+            main,
+            asvc: None,
+            lang,
+        })
+    }
+
+    /// An E-AC-3 stream: stream_type 0x87 with the `AC-3` registration, the E-AC-3 descriptor
+    /// and the ISO 639 descriptor in the PMT; 0x87 in the service location descriptor; the
+    /// E-AC-3 descriptor in the events' defaults.
+    #[test]
+    fn eac3_audio_in_pmt_sld_and_events() {
+        let mut p = program(1);
+        p.audio[0].codec = eac3(Lang::ENG, Some((0, 1)), 0);
+        let s = pmt(&p, Version::new(0)).unwrap();
+        let b = Parsed::parse(s.bytes()).unwrap().body.to_vec();
+        let pil = usize::from(u16::from_be_bytes([b[2] & 0x0F, b[3]]));
+        let mut es = &b[4 + pil..];
+        let mut found = None;
+        while es.len() >= 5 {
+            let len = usize::from(u16::from_be_bytes([es[3] & 0x0F, es[4]]));
+            if es[0] == 0x87 {
+                found = Some(es[5..5 + len].to_vec());
+            }
+            es = &es[5 + len..];
+        }
+        let d = found.expect("an ES of stream_type 0x87");
+        assert_eq!(&d[..6], &[0x05, 4, b'A', b'C', b'-', b'3']);
+        assert_eq!(&d[6..8], &[0xCC, 7]);
+        assert_eq!(&d[15..21], &[0x0A, 4, b'e', b'n', b'g', 0]);
+        let Descriptor::ServiceLocation { elements, .. } = service_location(&p) else {
+            panic!()
+        };
+        assert_eq!(elements[1].0, 0x87);
+        let ev = crate::build::event_defaults(&p);
+        assert_eq!(ev[0].tag(), 0xCC);
+    }
+
+    /// The audio rules hold across codecs: one primary, distinct mainids, a complete main
+    /// service, names where language and service type are shared.
+    #[test]
+    fn audio_rules_across_codecs() {
+        let base = |second: AudioCodec| {
+            let mut p = program(1);
+            p.audio.push(p.audio[0].clone());
+            p.audio[1].pid = EsPid::new(0x35).unwrap();
+            p.audio[1].codec = second;
+            p
+        };
+        // A Spanish E-AC-3 main service beside the English AC-3 one.
+        assert!(Carrier::new(1, vec![base(eac3(Lang::SPA, Some((1, 2)), 0))]).is_ok());
+        // Two primaries.
+        assert!(Carrier::new(1, vec![base(eac3(Lang::SPA, Some((1, 1)), 0))]).is_err());
+        // The same mainid as the AC-3 main service.
+        assert!(Carrier::new(1, vec![base(eac3(Lang::SPA, Some((0, 2)), 0))]).is_err());
+        // English and a complete main service on both: names needed.
+        let mut p = base(eac3(Lang::ENG, Some((1, 2)), 0));
+        assert!(Carrier::new(1, vec![p.clone()]).is_err());
+        p.audio[0].component_name = Some(Mss::eng("Main"));
+        p.audio[1].component_name = Some(Mss::eng("Main, E-AC-3"));
+        assert!(Carrier::new(1, vec![p]).is_ok());
+        // No complete main service at all.
+        let mut vi = program(1);
+        vi.audio[0].codec = eac3(Lang::ENG, None, 2);
+        assert!(Carrier::new(1, vec![vi]).is_err());
+    }
+
+    /// H.264 on cable: High or Main at level 3.0, 4.0 or 4.2 (SCTE 128-1 §7.2).
+    #[test]
+    fn h264_profiles_and_levels() {
+        let with = |profile_idc, constraint_flags, level_idc| {
+            let mut p = program(1);
+            p.video.codec = VideoCodec::H264 {
+                profile_idc,
+                constraint_flags,
+                level_idc,
+            };
+            Carrier::new(1, vec![p])
+        };
+        assert!(with(100, 0, 40).is_ok());
+        assert!(with(100, 0, 42).is_ok());
+        assert!(with(77, 0x40, 30).is_ok());
+        assert!(with(77, 0, 30).is_err(), "Main without constraint_set1");
+        assert!(with(100, 0, 41).is_err(), "level 4.1");
+        assert!(with(66, 0xC0, 30).is_err(), "Baseline");
     }
 
     /// A lineup guarantees a PMT that fits its 1,024-byte section. A program with three audio
@@ -679,7 +782,7 @@ pub(crate) mod tests {
                 if k > 0 {
                     p.audio.push(p.audio[0].clone());
                     p.audio[k].pid = EsPid::new(0x34 + k as u16).unwrap();
-                    p.audio[k].ac3.priority = 2;
+                    second_main(&mut p.audio[k], k as u8);
                 }
                 p.audio[k].component_name = Some(Mss::eng(name));
             }

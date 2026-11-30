@@ -6,7 +6,9 @@
 use std::io::Write;
 
 use tb_psip::build::{GuideConfig, build};
-use tb_psip::descriptor::{Ac3Descriptor, CaptionKind, CaptionService, ServiceNumber};
+use tb_psip::descriptor::{
+    Ac3Descriptor, CaptionKind, CaptionService, Eac3Descriptor, ServiceNumber,
+};
 use tb_psip::gps::{DstRule, GpsSeconds, LeapSeconds};
 use tb_psip::guide::{Event, Schedule};
 use tb_psip::lineup::*;
@@ -50,17 +52,28 @@ fn program(n: u16) -> Program {
         },
         audio: vec![Audio {
             pid: EsPid::new(base + 4).unwrap(),
-            ac3: Ac3Descriptor {
-                bit_rate_index: 10,
-                surround_mode: 0,
-                bsmod: 0,
-                acmod: 2,
-                max_channels: None,
-                rate_upper_limit: false,
-                mainid: 0,
-                priority: 1,
-                asvcflags: 0,
-                lang: Lang::ENG,
+            // Program 2 (H.264) carries E-AC-3, the others AC-3.
+            codec: if n == 2 {
+                AudioCodec::Eac3(Eac3Descriptor {
+                    audio_service_type: 0,
+                    number_of_channels: 4,
+                    main: Some((0, 1)),
+                    asvc: None,
+                    lang: Lang::ENG,
+                })
+            } else {
+                AudioCodec::Ac3(Ac3Descriptor {
+                    bit_rate_index: 10,
+                    surround_mode: 0,
+                    bsmod: 0,
+                    acmod: 2,
+                    max_channels: None,
+                    rate_upper_limit: false,
+                    mainid: 0,
+                    priority: 1,
+                    asvcflags: 0,
+                    lang: Lang::ENG,
+                })
             },
             audio_type: 0,
             component_name: None,

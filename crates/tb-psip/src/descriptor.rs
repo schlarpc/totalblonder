@@ -26,6 +26,9 @@ pub enum Descriptor {
     },
     /// AC-3 audio descriptor (A/52 Annex A Table A4.1, p.116), tag 0x81.
     Ac3(Ac3Descriptor),
+    /// E-AC-3 audio descriptor (A/52 Annex G Table G.1, p.262-263), tag 0xCC, required for
+    /// every stream of stream_type 0x87 (A/53-3 §5.8.1.3; SCTE 54 §7.9.3.3).
+    Eac3(Eac3Descriptor),
     /// `caption_service_descriptor` (A/65 §6.9.2 Table 6.26, p.69), tag 0x86.
     CaptionService(Vec<CaptionService>),
     /// `content_advisory_descriptor` (A/65 §6.9.3 Table 6.27, p.70), tag 0x87, for region 0x01
@@ -42,7 +45,10 @@ pub enum Descriptor {
     },
     /// `component_name_descriptor` (A/65 §6.9.7 Table 6.32, p.74), tag 0xA3.
     ComponentName(Mss),
-    /// `AVC_video_descriptor` (H.222.0 Table 2-89, p.96), tag 0x28.
+    /// `AVC_video_descriptor` (H.222.0 Table 2-89, p.96), tag 0x28, with AVC_still_present 0
+    /// and AVC_24_hour_picture_flag 0: the stream has no still pictures and no 24-hour
+    /// pictures (H.222.0 §2.6.65, p.97; SCTE 128-2 §6.3.2.1), and
+    /// Frame_Packing_SEI_not_present_flag 1: nothing is said about frame packing SEI.
     AvcVideo {
         /// profile_idc.
         profile_idc: u8,
@@ -81,6 +87,45 @@ pub struct Ac3Descriptor {
     pub asvcflags: u8,
     /// The language, always sent on cable.
     pub lang: Lang,
+}
+
+/// The fields of an E-AC-3 audio descriptor that vary (A/52 Annex G Table G.1, p.262-263),
+/// for the one kind of E-AC-3 stream a program of service_type 0x02 or 0x03 may carry: a
+/// single independent substream 0 (A/53-6 §7.1.5, p.11) at 48 kHz with `bsid` 16
+/// (A/53-6 §5.1, p.8) holding a complete program mix.
+///
+/// What is written: `bsid_flag` 1 with `bsid` 16; `full_service_flag` 1 (A/53-6 §7.1.1-§7.1.4
+/// make CM, VI and HI complete mixes); no `mixinfoexists` and no substream fields (one
+/// independent substream); `language_flag` 1 with the language, always sent on cable
+/// (SCTE 54 §7.9.3.6; A/53-3 §5.8.1.4); `language_flag_2` 0 (no 1+1 mode, A/53-6 §5.3).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Eac3Descriptor {
+    /// audio_service_type (Table G.2): 0 complete main (CM), 2 visually impaired (VI),
+    /// 3 hearing impaired (HI). Only these three are allowed for service_type 0x02 and 0x03
+    /// (A/53-6 §7.1.1-§7.1.4, p.11). It equals the bsmod of independent substream 0
+    /// (A/53-3 §5.8.1.3, p.16).
+    pub audio_service_type: u8,
+    /// number_of_channels (Table G.3): 0 mono, 2 stereo, 3 Dolby Surround stereo, 4 more
+    /// than two and up to 3/2 + LFE. 1 (1+1) is prohibited (A/53-6 §5.3) and 5 (more than
+    /// 5.1) is not allowed for service_type 0x02 and 0x03 (A/53-6 §7.1, p.11).
+    pub number_of_channels: u8,
+    /// `mainid_flag` 1 with this mainid (0..=7) and priority (1 primary, 2 other,
+    /// 3 unspecified; A/52 Table A4.6). A program with several E-AC-3 streams shall send it
+    /// (A/52 §G3.5, p.266), mainid unique among the program's main services of both codecs
+    /// (A/53-3 §5.4.2; SCTE 54 §7.6). `None` sends no mainid.
+    pub main: Option<(u8, u8)>,
+    /// `asvc_flag` 1 with this asvc byte: the main services (bit k: mainid k) this associated
+    /// service goes with (A/52 §G3.5, p.266). `None` sends none.
+    pub asvc: Option<u8>,
+    /// The language, always sent on cable.
+    pub lang: Lang,
+}
+
+impl Eac3Descriptor {
+    /// Whether it is labeled primary (priority 01).
+    pub fn primary(&self) -> bool {
+        self.main.is_some_and(|(_, p)| p == 1)
+    }
 }
 
 /// One caption service of a caption service descriptor.
@@ -141,6 +186,7 @@ impl Descriptor {
             Descriptor::Iso639 { .. } => 0x0A,
             Descriptor::AvcVideo { .. } => 0x28,
             Descriptor::Ac3(_) => 0x81,
+            Descriptor::Eac3(_) => 0xCC,
             Descriptor::CaptionService(_) => 0x86,
             Descriptor::ContentAdvisory(_) => 0x87,
             Descriptor::ExtendedChannelName(_) => 0xA0,
@@ -201,6 +247,31 @@ impl Descriptor {
                 // language_flag 1, language_flag_2 0, reserved '111111'.
                 b.push(0xBF);
                 b.extend_from_slice(&a.lang.bytes());
+            }
+            Descriptor::Eac3(e) => {
+                if !matches!(e.audio_service_type, 0 | 2 | 3)
+                    || !matches!(e.number_of_channels, 0 | 2 | 3 | 4)
+                    || e.main.is_some_and(|(m, p)| m > 7 || !(1..=3).contains(&p))
+                {
+                    return Err(Error::Invalid("E-AC-3 descriptor field out of range"));
+                }
+                // reserved '1', bsid_flag 1, mainid_flag, asvc_flag, mixinfoexists 0,
+                // substream1..3_flag 0.
+                b.push(
+                    0xC0 | (u8::from(e.main.is_some()) << 5) | (u8::from(e.asvc.is_some()) << 4),
+                );
+                // reserved '1', full_service_flag 1, audio_service_type, number_of_channels.
+                b.push(0xC0 | (e.audio_service_type << 3) | e.number_of_channels);
+                // language_flag 1, language_flag_2 0, reserved '1', bsid 16 (A/53-6 §5.1).
+                b.push(0xA0 | 16);
+                if let Some((mainid, priority)) = e.main {
+                    // reserved '111', priority, mainid.
+                    b.push(0xE0 | (priority << 3) | mainid);
+                }
+                if let Some(a) = e.asvc {
+                    b.push(a);
+                }
+                b.extend_from_slice(&e.lang.bytes());
             }
             Descriptor::CaptionService(svcs) => {
                 if svcs.is_empty() || svcs.len() > 16 {
@@ -348,6 +419,57 @@ mod tests {
         let mut bad = a;
         bad.max_channels = Some(7);
         assert!(Descriptor::Ac3(bad).write(&mut Vec::new()).is_err());
+    }
+
+    /// A/52 Table G.1: flags byte 1 1 1 0 0 0 0 0 with a mainid and no asvc; full service,
+    /// CM, stereo; language present with bsid 16; priority 01 and mainid 1; "eng".
+    #[test]
+    fn eac3_main_service() {
+        let e = Eac3Descriptor {
+            audio_service_type: 0,
+            number_of_channels: 2,
+            main: Some((1, 1)),
+            asvc: None,
+            lang: Lang::ENG,
+        };
+        assert!(e.primary());
+        assert_eq!(
+            bytes(Descriptor::Eac3(e.clone())),
+            vec![0xCC, 7, 0xE0, 0xC2, 0xB0, 0xE9, b'e', b'n', b'g']
+        );
+        // A described-video service with asvc, no mainid: 5.1 channels.
+        let vi = Eac3Descriptor {
+            audio_service_type: 2,
+            number_of_channels: 4,
+            main: None,
+            asvc: Some(0x01),
+            ..e.clone()
+        };
+        assert_eq!(
+            bytes(Descriptor::Eac3(vi)),
+            vec![0xCC, 7, 0xD0, 0xD4, 0xB0, 0x01, b'e', b'n', b'g']
+        );
+        // ME, 1+1, more than 5.1 and a bad priority are refused.
+        for bad in [
+            Eac3Descriptor {
+                audio_service_type: 1,
+                ..e.clone()
+            },
+            Eac3Descriptor {
+                number_of_channels: 1,
+                ..e.clone()
+            },
+            Eac3Descriptor {
+                number_of_channels: 5,
+                ..e.clone()
+            },
+            Eac3Descriptor {
+                main: Some((1, 0)),
+                ..e.clone()
+            },
+        ] {
+            assert!(Descriptor::Eac3(bad).write(&mut Vec::new()).is_err());
+        }
     }
 
     #[test]
