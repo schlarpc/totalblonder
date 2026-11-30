@@ -7,13 +7,13 @@ mod common;
 
 use common::{AC3, D, FRAME, MS, UNIX0, program};
 use tb_mux::*;
-use tb_psip::build::{GuideConfig, build};
+use tb_psip::build::{GuideConfig, OnAir, build, build_on_air, pmt_table};
 use tb_psip::descriptor::Eac3Descriptor;
 use tb_psip::gps::{DstRule, GpsSeconds, LeapSeconds};
 use tb_psip::lineup::{AudioCodec, Carrier};
 use tb_psip::text::Lang;
 use tb_psip::version::Versions;
-use tb_ts::{Pid, Stc};
+use tb_ts::{Pid, STC_HZ, Stc};
 use tb_ts_verify::{Options, Severity, check};
 
 /// Bits most significant first.
@@ -260,4 +260,260 @@ fn h264_and_eac3_pass_the_checker() {
     // The one note: E-AC-3 is the only complete main audio (A/53-3 asks for AC-3).
     let notes: Vec<&str> = r.counts.keys().map(|k| k.info().id).collect();
     assert!(notes.iter().all(|n| *n == "PMT-AUDIO-AC3-CM"), "{notes:?}");
+}
+
+/// An E-AC-3 syncframe of `size` bytes in `acmod` (with the LFE for 3/2), otherwise as
+/// [`eac3_frame`].
+fn eac3_frame_in(size: usize, acmod: u8) -> Vec<u8> {
+    let mut f = eac3_frame(size);
+    f[4] = 0x30 | (acmod << 1) | u8::from(acmod == 7);
+    f
+}
+
+/// The number_of_channels of A/52 Table G.3 for an acmod.
+fn channels_of(acmod: u8) -> u8 {
+    match acmod {
+        1 => 0,
+        2 => 2,
+        _ => 4,
+    }
+}
+
+/// A PMT section's version and its E-AC-3 descriptor's number_of_channels.
+fn pmt_fields(section: &[u8]) -> (u8, Option<u8>) {
+    let version = (section[5] >> 1) & 0x1F;
+    let len = usize::from(u16::from_be_bytes([section[1], section[2]]) & 0x0FFF) + 3;
+    let pil = usize::from(u16::from_be_bytes([section[10], section[11]]) & 0x0FFF);
+    let mut i = 12 + pil;
+    while i + 5 <= len - 4 {
+        let st = section[i];
+        let eil = usize::from(u16::from_be_bytes([section[i + 3], section[i + 4]]) & 0x0FFF);
+        let mut d = i + 5;
+        while st == 0x87 && d + 2 <= i + 5 + eil {
+            if section[d] == 0xCC {
+                return (version, Some(section[d + 3] & 7));
+            }
+            d += 2 + usize::from(section[d + 1]);
+        }
+        i += 5 + eil;
+    }
+    (version, None)
+}
+
+/// A program whose E-AC-3 track changes its coding mode three times: the PMT of each mode is
+/// tied to the mode's first frame (`Mux::pmt_at`), and the table sets that carry the same PMT
+/// arrive before the frames are sent, as the table thread's would. Each new PMT is sent after
+/// the last frame of the old mode and is valid (its packet has left Bsys at 80 kbit/s) before
+/// the first byte of the new mode's first frame; the PMT before every frame describes it; the
+/// version goes up by one at each switch; and the independent checker finds nothing.
+#[test]
+fn a_pmt_switch_takes_effect_at_its_frame() {
+    let leap = LeapSeconds(18);
+    let now = GpsSeconds::from_unix(UNIX0, leap).unwrap();
+    let mut versions = Versions::new();
+    let eac3 = |acmod: u8| {
+        AudioCodec::Eac3(Eac3Descriptor {
+            audio_service_type: 0,
+            number_of_channels: channels_of(acmod),
+            main: Some((0, 1)),
+            asvc: None,
+            lang: Lang::ENG,
+        })
+    };
+    let mut p = program(1);
+    p.video.codec = tb_psip::lineup::VideoCodec::H264 {
+        profile_idc: 100,
+        constraint_flags: 0,
+        level_idc: 40,
+    };
+    // The lineup plans 5.1; what is on air is the mode's.
+    p.audio[0].codec = eac3(7);
+    let carrier = Carrier::new(0x0101, vec![p]).unwrap();
+    let on_air = |acmod: u8| OnAir {
+        video: None,
+        audio: vec![Some(eac3(acmod))],
+    };
+    let tables_in = |acmod: u8, versions: &mut Versions| {
+        let cfg = GuideConfig::default();
+        build_on_air(
+            &carrier,
+            &[on_air(acmod)],
+            &[],
+            &cfg,
+            &[],
+            now,
+            leap,
+            versions,
+        )
+        .unwrap()
+    };
+    let first = tables_in(2, &mut versions);
+    let es_bps = 4_000_000;
+    let tstd = VideoTstd::h264(100, 40, None).unwrap();
+    let video_cfg = VideoConfig::new(
+        Pid::new(0x31).unwrap(),
+        &tstd,
+        ts_rate_for(es_bps * 2, 30_000, 1001, 30),
+        D,
+    );
+    let mut m = Mux::new(MuxConfig {
+        rate: TsRate::DEFAULT,
+        stc0: Stc(1_000_000_000),
+        programs: vec![ProgramConfig {
+            number: 1,
+            video: video_cfg,
+            audio: vec![AudioConfig::eac3(Pid::new(0x34).unwrap())],
+            pcr_interval: 30 * MS,
+        }],
+        periods: Periods::default(),
+        stt: Some(SttConfig {
+            leap,
+            dst: DstRule::Us,
+        }),
+        queue_limit: 64,
+        token_depth: 4,
+    })
+    .unwrap();
+    m.set_tables(&first);
+    m.set_wall_clock(WallClock {
+        stc: 1_000_000_000,
+        unix_nanos: i128::from(UNIX0) * 1_000_000_000,
+    });
+    // The track: 2/0, then 3/2 + LFE from frame 40, 1/0 from 70, 2/0 from 100.
+    let modes = [(0u64, 2u8), (40, 7), (70, 1), (100, 2)];
+    let mode_at = |j: u64| modes.iter().rev().find(|(f, _)| j >= *f).unwrap().1;
+    let size = |acmod: u8| match acmod {
+        1 => 384,
+        2 => 768,
+        _ => 1792,
+    };
+    let t0 = m.clock().stc(0).0 + D;
+    let seconds = 5;
+    let mut coded = 0u64;
+    let slots = TsRate::DEFAULT.bps() * seconds / 1504;
+    let mut bytes = Vec::with_capacity(slots as usize * 188);
+    // (slot, version, number_of_channels) of each PMT; (first slot, last slot, acmod) of each
+    // audio frame.
+    let mut pmts: Vec<(u64, u8, u8)> = Vec::new();
+    let mut frames: Vec<(u64, u64, u8)> = Vec::new();
+    let mut produce = |m: &mut Mux, until: u64| {
+        while m.slot() < until.min(slots) {
+            let (n, p) = m.next_slot();
+            bytes.extend_from_slice(&p.0);
+            let v = p.view().unwrap();
+            let pid = v.pid().get();
+            if pid == 0x30 && v.pusi() {
+                let (ver, ch) = pmt_fields(&v.payload()[1..]);
+                pmts.push((n, ver, ch.unwrap()));
+            } else if pid == 0x34 {
+                if v.pusi() {
+                    let pl = v.payload();
+                    let es = &pl[9 + usize::from(pl[8])..];
+                    assert_eq!(&es[..2], &[0x0B, 0x77]);
+                    frames.push((n, n, (es[4] >> 1) & 7));
+                } else if let Some(f) = frames.last_mut() {
+                    f.1 = n;
+                }
+            }
+        }
+    };
+    let stc0 = m.clock().stc(0).0;
+    let slot_of = |t: u64| (t.saturating_sub(stc0)) * TsRate::DEFAULT.bps() / 1504 / STC_HZ;
+    for j in 0..(seconds * 1000 / 32) {
+        // Each frame is given 600 ms before its time, the video a buffer delay ahead.
+        produce(&mut m, slot_of((t0 + j * AC3).saturating_sub(600 * MS)));
+        while t0 + coded * FRAME <= t0 + j * AC3 + D {
+            let dts = t0 + coded * FRAME;
+            m.push_video(
+                0,
+                VideoAu {
+                    data: avc_au(coded, es_bps),
+                    pts: Stc(dts + FRAME),
+                    dts: Stc(dts),
+                    keyframe: coded.is_multiple_of(15),
+                    reconfig: None,
+                },
+            )
+            .unwrap();
+            coded += 1;
+        }
+        let acmod = mode_at(j);
+        if j > 0 && acmod != mode_at(j - 1) {
+            let aired = on_air(acmod).apply(&carrier.programs()[0]);
+            let (pmt, _) = pmt_table(&aired, &mut versions).unwrap();
+            m.pmt_at(0, Stream::Audio(0), pmt).unwrap();
+            // The table thread's next set, built after the switch: it waits for it.
+            m.set_tables(&tables_in(acmod, &mut versions));
+        }
+        m.push_audio(
+            0,
+            0,
+            AudioAu {
+                data: eac3_frame_in(size(acmod), acmod),
+                pts: Stc(t0 + j * AC3),
+                reconfig: None,
+            },
+        )
+        .unwrap();
+    }
+    produce(&mut m, slots);
+    drop(produce);
+    let s = m.program_stats(0).unwrap();
+    assert_eq!(
+        (s.audio_dropped, s.video_dropped, s.pmt_switches),
+        (0, 0, 3)
+    );
+    // Every frame is described by the PMT sent last before its first packet, and a new
+    // version is sent only after the last packet of the frame before.
+    let slot_ticks = m.clock().slot_ticks();
+    let own = 184 * 8 * STC_HZ / 80_000; // the PMT's own packet leaving Bsys
+    let mut switches = 0;
+    for w in frames.windows(2) {
+        let ((_, prev_end, a), (start, _, b)) = (w[0], w[1]);
+        let before = pmts.iter().rev().find(|p| p.0 < start).unwrap();
+        assert_eq!(before.2, channels_of(b), "frame at slot {start}");
+        if a != b {
+            switches += 1;
+            let first_new = pmts
+                .iter()
+                .find(|p| p.2 == channels_of(b) && p.0 > prev_end);
+            let (at, ..) = *first_new.unwrap();
+            assert!(
+                pmts.iter().all(|p| p.0 <= prev_end || p.0 >= at),
+                "no PMT between the old frame and the switch"
+            );
+            let margin = (start - at) * slot_ticks;
+            assert!(margin >= own + slot_ticks, "margin {margin} ticks");
+            eprintln!(
+                "switch {a} -> {b}: PMT {} slots after the last old packet, {:.1} ms before \
+                 the first new one",
+                at - prev_end,
+                margin as f64 / 27_000.0
+            );
+        }
+    }
+    assert_eq!(switches, 3);
+    let vers: Vec<u8> = pmts.iter().map(|p| p.1).collect();
+    let mut changes: Vec<u8> = vers
+        .windows(2)
+        .filter(|w| w[0] != w[1])
+        .map(|w| w[1])
+        .collect();
+    changes.dedup();
+    assert_eq!(changes, vec![1, 2, 3]);
+    let r = check(
+        &bytes,
+        &Options {
+            rate: Some(TsRate::DEFAULT.bps() as f64),
+            tsid: Some(0x0101),
+            ..Options::default()
+        },
+    );
+    let serious: Vec<&str> = r
+        .counts
+        .keys()
+        .filter(|k| k.info().severity <= Severity::S3)
+        .map(|k| k.info().id)
+        .collect();
+    assert!(serious.is_empty(), "{serious:?}\n{}", r.details());
 }

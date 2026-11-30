@@ -707,7 +707,8 @@ they keep incrementing across restarts (standards-digest §1.3).
 The carousel is a pure scheduler: each section has a period and a next-due slot. Each slot it
 offers the most overdue section packet that the PID's buffer model (§6.4) admits. Sections on
 one PID are sent whole and in order. A table update replaces the section set atomically at a
-section boundary.
+section boundary. A PMT change tied to an access unit is sent at once, outside the period
+(§7.8).
 
 ### 7.7 Later increments
 
@@ -742,6 +743,73 @@ section boundary.
   sources are fitted into it.
 - Emergency alert sections (SCTE 18) are not planned; standards-digest §9.3 gives the reasons
   and recommends program substitution.
+
+### 7.8 A PMT change at an access unit **[built]**
+
+Some changes of a stream must change its PMT at one exact access unit: an E-AC-3 track whose
+channels follow its source (§8.3), and later a passed-through stream whose layout or codec
+changes (§9.4). This section says what "exact" means and how the mux does it.
+
+**When a PMT applies.** H.222.0 §2.4.4 (p.46): "The most recently transmitted version of the
+TS_program_map_section with the current_next_indicator set to a value of '1' shall always
+apply to the current data within the transport stream", and "A new version of a
+TS_program_map_section becomes valid when the last byte of that section with a new
+version_number and with the current_next_indicator set to '1' exits Bsys." Bsys is the
+T-STD's system buffer: 1,536 bytes, fed through TBsys (512 bytes, drained at 1 Mbit/s) by
+the PAT and the program's PMT, and drained at Rsys = max(80 kbit/s, transport rate / 500),
+which is 80 kbit/s at 38.8 Mbit/s (H.222.0 §2.4.2.3, p.15–16, and equation 2-7, p.18). So the
+PMT applies to bytes by the time they arrive at the T-STD, not by their PTS or DTS.
+
+**The rule.** A PMT change tied to access unit *k* of a stream is frame-exact when:
+
+1. the new PMT's first packet arrives after the last byte of access unit *k* − 1 of that
+   stream, so every byte of the old layout arrives while the old PMT applies; and
+2. the new PMT is valid (its last byte has left Bsys) before the first byte of access unit
+   *k* arrives, so every byte of the new layout arrives while the new PMT applies.
+
+The version is the old one plus 1 modulo 32 (H.222.0 §2.4.4.9, p.51), from the table thread's
+stored versions (§7.3), so a later table set with the same content has the same version.
+
+**What it costs.** A one-packet PMT puts 184 bytes into Bsys: 18.4 ms at 80 kbit/s when Bsys
+is empty, plus 1.5 ms in TBsys; a PAT or an earlier PMT still in Bsys adds up to 18.4 ms each
+(at most 153.6 ms for a full Bsys). So the new PMT must arrive about 20 ms or more before the
+new layout's first byte. The audio's delivery lead does not change the rule; it gives the
+room for it. An audio frame starts at most 40 ms before its PTS (§6.3), frames are 32 ms
+apart, and one takes at most 14 packets (about 10.5 ms at the 2 Mbit/s that TBn allows),
+so the old frame ends at least about 21 ms before the new one may start. The mux sends the
+PMT in that gap and holds the new frame until the PMT is valid. The new frame then still
+arrives before its PTS. Measured in `tb-mux`'s test (`a_pmt_switch_takes_effect_at_its_frame`):
+the PMT goes two slots after the old frame's last packet, and is 26 to 32 ms ahead of the new
+frame's first packet.
+
+**The repetition period.** The switch instance is sent at once, outside the carousel's
+period, and the next regular instance is one period (300 ms) after it, so the 400 ms limit
+(§7.2) holds across the switch. A receiver that misses the switch instance (a lost packet)
+learns the new PMT from that next instance, as it would learn any PMT change.
+
+**current_next_indicator = 0 is not used.** H.222.0 allows a "next" PMT with
+current_next_indicator 0 (§2.4.4.9), but nothing requires one. A PMT is always one section,
+and A/65 §6.3.1 (p.31, under the VCT, the one ATSC table with a "next" form) says "For tables
+small enough to fit into one section, use of 'next' tables is strongly discouraged". A "next"
+copy would also not move the switch: the switch is still the current section's arrival.
+
+**The T-STD.** The switch instance is one more section in Bsys and TBsys; the carousel sends
+it only when the PMT PID's transport buffer and the program's Bsys admit it (§6.4). It is
+sent ahead of the PAT and outside the tables' budget: one packet per change of a stream.
+
+**How [built].** `tb_mux::Mux::pmt_at(program, stream, table)` ties a PMT (a
+`tb_psip::build::Table`) to the next access unit pushed on any stream of the program (video
+or an audio track). When that access unit is at the head of its queue and the one before it
+has gone whole, the carousel sends the PMT at once (`Carousel::switch`). It bounds when the
+PMT is valid: the slot's end, plus the time for TBsys to empty, plus the time for Bsys to
+empty, with both models fed by the PAT and the PMT. The access unit waits until then. The
+changes of one program's PMT take effect in the order given: a table set's PMT that arrives
+while a switch waits is kept back until the switch is done (so the table thread's next set,
+which already holds the new content, never goes early). An access unit given up as late
+passes its switch to the next one. `tb_psip::build::OnAir` and `pmt_table` make the PMT of a
+program's streams as on air, with the version the next table build would give it.
+`tb-ts-verify` judges each audio frame against the PMT valid when the frame's first packet
+arrives, by its own Bsys model (§11.2).
 
 ## 8. Encode and rate allocation
 Each program has one video encoder and one audio encoder per track. Both run on the carrier's

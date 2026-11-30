@@ -22,6 +22,7 @@ pub use carousel::{Periods, SttConfig, TABLE_BUDGET_BPS, WallClock};
 pub use clock::{QAM256_PAYLOAD, SlotClock, TsRate};
 pub use mux::{
     AudioAu, AudioConfig, AudioReconfig, ConfigError, LateAu, Mux, MuxConfig, MuxStats,
-    ProgramConfig, ProgramStats, PushError, VideoAu, VideoConfig, VideoReconfig, ts_rate_for,
+    ProgramConfig, ProgramStats, PushError, Stream, VideoAu, VideoConfig, VideoReconfig,
+    ts_rate_for,
 };
 pub use tstd::{AvcHrd, Mpeg2Level, Multiplex, VideoCodec, VideoTstd, audio_ts_rate_for};

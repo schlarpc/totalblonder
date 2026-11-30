@@ -63,6 +63,15 @@ impl Leaky {
         self.advance(now);
         self.rate = u128::from(rate_bps);
     }
+
+    /// Ticks from the last observation until the buffer is empty, rounded up: the time the
+    /// last byte held then leaves it (`u64::MAX` for a buffer that does not drain).
+    pub fn drain_ticks(&self) -> u64 {
+        if self.rate == 0 {
+            return if self.level == 0 { 0 } else { u64::MAX };
+        }
+        u64::try_from(self.level.div_ceil(self.rate)).unwrap_or(u64::MAX)
+    }
 }
 
 /// A token bucket: credit accrues at `rate` bit/s; a packet costs one packet of credit.

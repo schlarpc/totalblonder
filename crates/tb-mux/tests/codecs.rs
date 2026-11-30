@@ -362,3 +362,57 @@ fn eac3_frames_fit_the_eac3_buffer() {
         (20, 0, 1)
     );
 }
+
+/// A frame tied to a PMT switch that is too late to send passes the switch to the next frame:
+/// the PMT goes once, after the frame before and ahead of that frame, and the switch counts
+/// once. Before any table set there is no PMT to switch, and the frame goes at once.
+#[test]
+fn a_switch_on_a_late_frame_moves_to_the_next() {
+    let mut p = program(1);
+    if let tb_psip::lineup::AudioCodec::Ac3(d) = &mut p.audio[0].codec {
+        d.bsmod = 2;
+    }
+    let mut versions = tb_psip::version::Versions::new();
+    tb_psip::build::pmt_table(&program(1), &mut versions).unwrap();
+    let (pmt, _) = tb_psip::build::pmt_table(&p, &mut versions).unwrap();
+    assert_eq!(pmt.version.get(), 1);
+    for with_tables in [true, false] {
+        let mut m = audio_mux(AudioConfig::ac3);
+        if with_tables {
+            m.set_tables(&tables(1));
+        }
+        let now = m.clock().stc(0).0;
+        m.push_audio(0, 0, frame(768, now + 100 * MS, None))
+            .unwrap();
+        m.pmt_at(0, Stream::Audio(0), pmt.clone()).unwrap();
+        // Too large to fit beside the first in the buffer, so due before it can be sent.
+        m.push_audio(0, 0, frame(2400, now + 100 * MS + 1, None))
+            .unwrap();
+        m.push_audio(0, 0, frame(768, now + 100 * MS + AC3, None))
+            .unwrap();
+        let pk = run(&mut m, 38_800_000 / 1504 / 2);
+        let s = m.program_stats(0).unwrap();
+        assert_eq!((s.audio_aus, s.audio_dropped, s.pmt_switches), (2, 1, 1));
+        let v1: Vec<u64> = pk
+            .iter()
+            .filter(|(_, p)| p.pid == 0x30 && p.pusi && (p.payload[6] >> 1) & 0x1F == 1)
+            .map(|(at, _)| *at)
+            .collect();
+        let audio: Vec<u64> = pk
+            .iter()
+            .filter(|(_, p)| p.pid == APID && p.pusi)
+            .map(|(at, _)| *at)
+            .collect();
+        if with_tables {
+            assert!(v1[0] > audio[0] && v1[0] < audio[1], "{v1:?} {audio:?}");
+        } else {
+            assert!(v1.is_empty());
+        }
+    }
+    // Not the program's PMT; not a stream of the program.
+    let mut m = audio_mux(AudioConfig::ac3);
+    let mut other = pmt.clone();
+    other.kind = tb_psip::build::TableKind::Pat;
+    assert_eq!(m.pmt_at(0, Stream::Audio(0), other), Err(PushError::NotPmt));
+    assert_eq!(m.pmt_at(0, Stream::Audio(1), pmt), Err(PushError::NoStream));
+}

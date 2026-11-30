@@ -20,10 +20,15 @@
 //!
 //! Sections on one PID are sent whole and in order; a new table set replaces the old one for
 //! everything not yet started, so a section in flight finishes with the content it began with.
+//!
+//! A PMT switch ([`Carousel::switch`]) is a program's new PMT that must be valid at a given
+//! access unit (SPEC §7.8): it is sent at once, ahead of every other table and outside the
+//! budget, and the carousel says when it is valid ([`Carousel::switch_valid_at`]): when its
+//! last byte has left the program's Bsys (H.222.0 §2.4.4, p.46).
 
 use std::collections::VecDeque;
 
-use tb_psip::build::{TableKind, TableSet};
+use tb_psip::build::{Table, TableKind, TableSet};
 use tb_psip::gps::{DstRule, GpsSeconds, LeapSeconds};
 use tb_ts::section::{Cursor, Section};
 use tb_ts::{Cc, Packet, Pid, STC_HZ};
@@ -50,6 +55,8 @@ const FILL_BPS: u64 = TABLE_BUDGET_BPS - BURST * 188 * 8;
 /// 100 ms; SPEC §7.2), the PAT the least.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Class {
+    /// A PMT switch: one section, sent before anything else.
+    Switch,
     /// The PAT.
     Pat,
     /// PMTs and the PSIP base PID: MGT, CVCT, STT, RRT.
@@ -187,6 +194,8 @@ struct Pending {
     entry: usize,
     cursor: Cursor<Section>,
     started: bool,
+    /// A PMT switch ([`Carousel::switch`]).
+    switch: bool,
 }
 
 #[derive(Debug)]
@@ -222,6 +231,12 @@ pub struct Carousel {
     entries: Vec<Entry>,
     pids: Vec<PidQueue>,
     bsys: Vec<Leaky>,
+    /// TBsys of each program (512 bytes at 1 Mbit/s, fed by the PAT and its PMT; H.222.0
+    /// §2.4.2.3), only to bound when a PMT switch is valid: admission uses the PID's own
+    /// transport buffer, as before.
+    tbsys: Vec<Leaky>,
+    /// PMT switches in progress by PID: when the section is valid, once its last packet is out.
+    switching: Vec<(Pid, Option<u64>)>,
     stt: Option<SttConfig>,
     /// The budget of every table PID together.
     budget: Tokens,
@@ -246,6 +261,10 @@ impl Carousel {
             entries: Vec::new(),
             pids: Vec::new(),
             bsys: (0..programs).map(|_| Leaky::new(1536, 80_000, 0)).collect(),
+            tbsys: (0..programs)
+                .map(|_| Leaky::new(512, 1_000_000, 0))
+                .collect(),
+            switching: Vec::new(),
             stt,
             budget: Tokens::new(FILL_BPS, BURST, 0),
             overruns: 0,
@@ -275,6 +294,19 @@ impl Carousel {
     /// Replaces the table set at STC `now`. `pmt_program` maps a PMT's program number to the
     /// mux's program index (for its Bsys). Tables that existed keep their schedule.
     pub fn set(&mut self, set: &TableSet, now: u64, pmt_program: impl Fn(u16) -> Option<usize>) {
+        self.set_keeping(set, now, pmt_program, |_| false);
+    }
+
+    /// [`Carousel::set`], except that a table on a PID for which `keep` is true keeps the
+    /// content it has (when it has one): a program whose PMT is waiting for a switch keeps
+    /// the PMT in force until the switch.
+    pub fn set_keeping(
+        &mut self,
+        set: &TableSet,
+        now: u64,
+        pmt_program: impl Fn(u16) -> Option<usize>,
+        keep: impl Fn(Pid) -> bool,
+    ) {
         let mut entries = Vec::new();
         let all: Vec<usize> = (0..self.bsys.len()).collect();
         for (i, t) in set.tables.iter().enumerate() {
@@ -290,10 +322,14 @@ impl Carousel {
                 .entries
                 .iter()
                 .find(|e| e.pid == t.pid && e.kind == kind);
+            let sections = match old {
+                Some(o) if keep(t.pid) => o.sections.clone(),
+                _ => t.sections.clone(),
+            };
             entries.push(Entry {
                 pid: t.pid,
                 kind,
-                sections: t.sections.clone(),
+                sections,
                 period,
                 // New tables are spread over their first period so a whole set does not
                 // fall due in one slot.
@@ -399,6 +435,7 @@ impl Carousel {
                 entry: i,
                 cursor: Cursor::new(sections),
                 started: false,
+                switch: false,
             };
             // Keep due order behind a started head.
             let skip = usize::from(q.pending.front().is_some_and(|h| h.started));
@@ -423,7 +460,8 @@ impl Carousel {
             let Some(head) = q.pending.front() else {
                 continue;
             };
-            let key = (q.class, head.due);
+            let class = if head.switch { Class::Switch } else { q.class };
+            let key = (class, head.due);
             if best.is_some_and(|(k, _)| k <= key) {
                 continue;
             }
@@ -442,8 +480,13 @@ impl Carousel {
             {
                 continue;
             }
-            // The guide spends only what the base tables have left in a full bucket.
-            let allowed = if q.class == Class::Guide { full } else { any };
+            // The guide spends only what the base tables have left in a full bucket; a switch
+            // goes whatever the budget holds (one section, once per change of a stream).
+            let allowed = match class {
+                Class::Switch => true,
+                Class::Guide => full,
+                _ => any,
+            };
             if !allowed {
                 q.held = true;
                 continue;
@@ -473,15 +516,104 @@ impl Carousel {
             if let Some(l) = self.bsys.get_mut(b) {
                 l.add(now, 184);
             }
+            if let Some(l) = self.tbsys.get_mut(b) {
+                l.add(now, 188);
+            }
         }
         if head.cursor.done() {
             let entry = head.entry;
+            if head.switch {
+                // Valid when its last byte has left TBsys and then Bsys (H.222.0 §2.4.4,
+                // p.46): at most the time each takes to empty from here, one after the other.
+                // The bytes count from this slot's start; the caller adds the slot.
+                let wait = q
+                    .bsys
+                    .iter()
+                    .map(|&b| {
+                        let tb = self.tbsys.get(b).map_or(0, Leaky::drain_ticks);
+                        let bs = self.bsys.get(b).map_or(0, Leaky::drain_ticks);
+                        tb.saturating_add(bs)
+                    })
+                    .max()
+                    .unwrap_or(0);
+                let pid = q.pid;
+                if let Some(s) = self.switching.iter_mut().find(|s| s.0 == pid) {
+                    s.1 = Some(now.saturating_add(wait));
+                }
+            }
             q.pending.pop_front();
             if let Some(e) = self.entries.get_mut(entry) {
                 e.queued = false;
             }
         }
         Some(pkt)
+    }
+
+    /// Makes `table` (a program's PMT, already in the set) the content of its entry and sends
+    /// it at once: ahead of every other table, behind only a section of its PID already in
+    /// flight, and outside the budget. An instance of the old content not yet started is
+    /// dropped. The next regular instance is one period from `now`. False when the carousel
+    /// has no such table (no table set yet): nothing is sent.
+    pub fn switch(&mut self, table: &Table, now: u64) -> bool {
+        let kind = EntryKind::Table(table.kind);
+        let Some(i) = self
+            .entries
+            .iter()
+            .position(|e| e.pid == table.pid && e.kind == kind)
+        else {
+            return false;
+        };
+        let Some(q) = self.pids.iter_mut().find(|q| q.pid == table.pid) else {
+            return false;
+        };
+        let e = &mut self.entries[i];
+        e.sections = table.sections.clone();
+        e.next_due = now + e.period;
+        e.queued = true;
+        q.pending.retain(|p| p.started || p.entry != i);
+        let at = usize::from(q.pending.front().is_some_and(|h| h.started));
+        q.pending.insert(
+            at,
+            Pending {
+                due: now,
+                entry: i,
+                cursor: Cursor::new(table.sections.clone()),
+                started: false,
+                switch: true,
+            },
+        );
+        self.switching.retain(|s| s.0 != table.pid);
+        self.switching.push((table.pid, None));
+        true
+    }
+
+    /// When the switch on `pid` is valid: the STC of the start of the slot of its last packet
+    /// plus the time its bytes take to leave TBsys and Bsys. `None` while it is being sent, or
+    /// when there is none.
+    pub fn switch_valid_at(&self, pid: Pid) -> Option<u64> {
+        self.switching.iter().find(|s| s.0 == pid).and_then(|s| s.1)
+    }
+
+    /// Forgets the switch on `pid` (its access unit has gone).
+    pub fn switch_end(&mut self, pid: Pid) {
+        self.switching.retain(|s| s.0 != pid);
+    }
+
+    /// Makes `table` the content of its entry from its next instance on, as a table set would
+    /// (a set's PMT that waited for a switch). False when the carousel has no such table.
+    pub fn replace(&mut self, table: &Table) -> bool {
+        let kind = EntryKind::Table(table.kind);
+        match self
+            .entries
+            .iter_mut()
+            .find(|e| e.pid == table.pid && e.kind == kind)
+        {
+            Some(e) => {
+                e.sections = table.sections.clone();
+                true
+            }
+            None => false,
+        }
     }
 
     /// Per-table statistics.
