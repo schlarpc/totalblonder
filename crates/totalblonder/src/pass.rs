@@ -957,7 +957,6 @@ impl PassPath {
         if !moved {
             return;
         }
-        let had = self.map.is_some();
         self.map = Some(new);
         if let Some(v) = self.video.as_mut()
             && video_map.is_some()
@@ -966,27 +965,19 @@ impl PassPath {
         }
         for a in self.audio.iter_mut().flatten() {
             a.gate.set_map(Some(new));
+            // a run anchored on another map, or on its arrival before there was one
             let on = a.gate.anchored_on();
-            if had && on.is_none_or(|m| (offset(&m) - offset(&new)).abs() > period) {
+            if a.gate.running() && on.is_none_or(|m| (offset(&m) - offset(&new)).abs() > period) {
+                let why = match on {
+                    Some(m) => format!(
+                        "the program's map moved by {:.1} ms",
+                        (offset(&new) - offset(&m)) as f64 / 27_000.0
+                    ),
+                    None => "anchored on its arrival before the program's map was known".into(),
+                };
                 a.gate.reanchor(
                     now,
-                    Reason::gate(
-                        Rule::Reanchor,
-                        format!(
-                            "the program's map moved by {:.1} ms",
-                            on.map_or(0, |m| offset(&new) - offset(&m)) as f64 / 27_000.0
-                        ),
-                        "sound anchored on the pictures' map",
-                    ),
-                );
-            } else if on.is_some_and(|m| (offset(&m) - offset(&new)).abs() > period) {
-                a.gate.reanchor(
-                    now,
-                    Reason::gate(
-                        Rule::Reanchor,
-                        "anchored before the program's map was known",
-                        "sound anchored on the pictures' map",
-                    ),
+                    Reason::gate(Rule::Reanchor, why, "sound anchored on the pictures' map"),
                 );
             }
         }

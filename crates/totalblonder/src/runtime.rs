@@ -1158,8 +1158,12 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
                     Value::Counter(s.switches.clone()),
                 );
             }
-            let hub_stats = video::HubStats::default();
+            let mut hub_stats = video::HubStats::default();
             hub_stats.register(&mut reg);
+            if plant.statmux.is_some() {
+                let ids: Vec<u8> = plant.carriers.iter().map(|c| c.id).collect();
+                hub_stats.register_statmux(&mut reg, &ids);
+            }
             // The pictures of live inputs: the hub's conversion path, and for those that stay
             // on the card the regions it exports, one per decoder thread (the threads wait
             // for the hub's answer either way).

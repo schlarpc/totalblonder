@@ -785,6 +785,9 @@ pub struct HubStats {
     pub max_us: Gauge,
     /// The tick period, microseconds (the shortest frame period of the line-up).
     pub period_us: Gauge,
+    /// Per carrier (in plant order): the statmux's pool and the sum of its programs' mux
+    /// rates (elementary bit/s; the second never above the first, SPEC §8.4).
+    pub statmux: Vec<(Gauge, Gauge)>,
 }
 
 impl HubStats {
@@ -819,6 +822,18 @@ impl HubStats {
             vec![],
             G(self.period_us.clone()),
         );
+    }
+
+    /// Registers the statmux's gauges of each carrier (`ids`: the carriers' ids, in plant
+    /// order).
+    pub fn register_statmux(&mut self, reg: &mut crate::control::Registry, ids: &[u8]) {
+        use crate::control::Value::Gauge as G;
+        self.statmux = ids.iter().map(|_| Default::default()).collect();
+        for (id, (pool, committed)) in ids.iter().zip(&self.statmux) {
+            let l = || vec![("carrier", id.to_string())];
+            reg.add("statmux_pool_bps", l(), G(pool.clone()));
+            reg.add("statmux_committed_bps", l(), G(committed.clone()));
+        }
     }
 }
 
@@ -2226,6 +2241,12 @@ pub fn run<D: SurfaceDevice>(
                 // After the commands: a grant is made only once the mux has been lowered.
                 if let (Some(ctl), Some(f)) = (m.ctl[c].as_mut(), m.flex.get_mut(c)) {
                     f.step(ctl, wake);
+                }
+                if let (Some(ctl), Some((pool, committed))) =
+                    (m.ctl[c].as_ref(), timing.stats.statmux.get(c))
+                {
+                    pool.set(ctl.pool());
+                    committed.set(ctl.committed());
                 }
             }
         }

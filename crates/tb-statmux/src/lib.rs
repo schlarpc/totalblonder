@@ -393,7 +393,7 @@ impl Controller {
         let mut out = self.fund();
         if self.funding() {
             let want = self.allocate(&self.weights());
-            out.extend(self.decreases(&want, 0.0));
+            out.extend(self.decreases(&want, 0.0, false));
         }
         Ok(out)
     }
@@ -643,8 +643,13 @@ impl Controller {
     }
 
     /// Lowers every elastic program whose target `want` is below its encoder's, by at most
-    /// `max_step`, when the change is above `hysteresis`.
-    fn decreases(&mut self, want: &[u64], hysteresis: f64) -> Vec<Command> {
+    /// `max_step` (unless `stepped` is false), when the change is above `hysteresis`.
+    ///
+    /// An inelastic program's rising need is funded without the step limit: its access units
+    /// need the rate by a time the stream sets, and lowerings of 15 % a tick, each waiting for
+    /// its ticket and `D`, took four seconds to fund 2.1 Mbit/s from two encoders on a 10 Mbit/s
+    /// pool (measured in the server, 2026-11-30), more than the passthrough's notice.
+    fn decreases(&mut self, want: &[u64], hysteresis: f64, stepped: bool) -> Vec<Command> {
         let mut out = Vec::new();
         for (i, &w) in want.iter().enumerate() {
             let p = &mut self.progs[i];
@@ -652,7 +657,11 @@ impl Controller {
                 continue;
             }
             let cur = p.encoder;
-            let floor = (cur as f64 * (1.0 - self.cfg.max_step)) as u64;
+            let floor = if stepped {
+                (cur as f64 * (1.0 - self.cfg.max_step)) as u64
+            } else {
+                0
+            };
             let to = w.max(floor).max(p.p.min_bps);
             if to < cur && (cur - to) as f64 > cur as f64 * hysteresis {
                 p.encoder = to;
@@ -695,7 +704,8 @@ impl Controller {
             self.cfg.hysteresis
         };
         // Decreases first: they start the release of budget.
-        out.extend(self.decreases(&want, hysteresis));
+        let stepped = !self.funding();
+        out.extend(self.decreases(&want, hysteresis, stepped));
         // Inelastic needs before any increase; what they still wait for is not handed out.
         out.extend(self.fund());
         let waiting: u64 = self.progs.iter().map(Prog::deficit).sum();
@@ -1208,8 +1218,13 @@ mod inelastic_tests {
             }
         }
         let k = funded.expect("the need was funded");
-        // At most two steps of 15 % and D each: a few seconds.
-        assert!(k * FRAME < 3 * S, "{:.2} s", (k * FRAME) as f64 / S as f64);
+        // One lowering of each elastic program, without the 15 % step: its ticket's picture
+        // and D, about a second (two steps of 15 % and more before).
+        assert!(
+            k * FRAME < 3 * S / 2,
+            "{:.2} s",
+            (k * FRAME) as f64 / S as f64
+        );
         assert_eq!(s.c.granted(0), Some(need));
         // The elastic programs share the rest.
         assert!(s.c.committed() <= pool);

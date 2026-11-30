@@ -163,6 +163,11 @@ impl AudioGate {
         self.run.as_ref().and_then(|r| r.map)
     }
 
+    /// Whether a run is going on (anchored on a map or on its arrival).
+    pub fn running(&self) -> bool {
+        self.run.is_some()
+    }
+
     /// Holds passthrough off for a reason of the server's (`None`: no longer). A passing
     /// track goes back to the encoder at the next frame ([`AudioSwitch::ToEncoder`]); the
     /// run goes on and the hysteresis keeps counting. A block that stays is said once.
