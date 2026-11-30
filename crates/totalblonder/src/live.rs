@@ -863,6 +863,19 @@ pub fn run_decoder(
                     }
                     let was = mapper.lock_target();
                     let pinned = mapper.pinned().is_some();
+                    // A picture of a packet the gate held back while the video passed comes
+                    // in a burst when passthrough ends, long after its packet arrived: its
+                    // arrival is taken as the map has it (the jitter buffer's depth), so the
+                    // burst does not read as a jump of the input's time and end the session
+                    // (which would anchor the program anew).
+                    let held_back = held_back_upto.is_some_and(|u| ticks <= u + HZ_I64 / 24);
+                    let arrival = match mapper.pinned() {
+                        Some((i, o)) if held_back => Ticks27(
+                            o.0.saturating_add(ticks - i.0)
+                                .saturating_sub(MapperConfig::default().jitter.0),
+                        ),
+                        _ => arrival,
+                    };
                     let m = mapper.frame(Ticks27(ticks), arrival, true);
                     if pinned
                         && m.ended().is_some()
@@ -915,7 +928,7 @@ pub fn run_decoder(
                         .as_ref()
                         .is_some_and(|p| p.passed_over(at.0.max(0) as u64))
                         // (a frame period of slack for the snap to the input's grid)
-                        && held_back_upto.is_none_or(|u| ticks > u + HZ_I64 / 24)
+                        && !held_back
                     {
                         stats.slack_ms.set(slack / 27_000);
                         if slack == 0 {
