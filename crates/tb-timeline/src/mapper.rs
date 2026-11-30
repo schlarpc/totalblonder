@@ -81,9 +81,9 @@ pub struct MapperConfig {
     /// time to output time at the rate of exactly 1, so its pictures stay where the session's
     /// start put them (on the ticks, with `grid`). What the producer's clock is off by shows
     /// in the buffer's depth instead (measured as for `depth_tau`, without network delay,
-    /// against the depth the session settled at); when that is off by most of a tick, the
-    /// map moves by one whole tick, at
-    /// [`LOCK_SLEW_PPM`], and is locked again: the frame clock repeats or drops one picture
+    /// against the depth the session settled at); when that is off by most of a picture of
+    /// the input (one tick for an input at the ticks' rate, two for one at half of it), the
+    /// map moves by one whole picture, at [`LOCK_SLEW_PPM`], and is locked again: the frame clock repeats or drops one picture
     /// on the way, as it must for such a producer, and the sound is resampled across it.
     pub lock: Option<Ticks27>,
 }
@@ -172,6 +172,8 @@ struct Session {
     lock_depth: Option<i64>,
     /// Buckets in a row that said the depth is off, signed.
     lock_votes: i8,
+    /// The input time from the picture before to the last one.
+    frame_in: i64,
     /// How far from that line a locked map is to be: whole ticks.
     lock_target: i64,
     /// The estimator's bucket the depth was last looked at for.
@@ -206,6 +208,7 @@ impl Session {
                 start: (pts, out),
                 lock_depth: None,
                 lock_votes: 0,
+                frame_in: 0,
                 lock_target: 0,
                 lock_seen: None,
             },
@@ -260,7 +263,15 @@ impl Session {
     /// `MapperConfig::lock`: holds the map to the line of rate 1 through the session's start,
     /// `lock_target` away from it, and moves the target by a tick when the depth says so.
     /// `out` is the map's time for `pts`, the frame at hand.
-    fn lock(&mut self, unit: i128, jitter: i64, pts: i64, out: i64) {
+    fn lock(&mut self, tick: i128, jitter: i64, pts: i64, out: i64) {
+        // The map moves by a picture of the input, in whole ticks: a 29.97 Hz input's
+        // pictures take two ticks each, and one moved by a single tick would begin on an
+        // interlaced program's second field, where the program does not start a picture (it
+        // was shown a tick late for as long as the map stayed there: measured, 17 ms).
+        let unit = tick
+            * (i128::from(self.frame_in) + tick / 2)
+                .div_euclid(tick)
+                .clamp(1, 4);
         let (in0, out0) = self.start;
         // where the map is from the line
         let dev = i128::from(out) - (i128::from(out0) + i128::from(pts) - i128::from(in0));
@@ -343,6 +354,9 @@ impl Session {
             return Ok(out);
         }
         self.suspects = 0;
+        if d_in > 0 {
+            self.frame_in = sat(d_in);
+        }
         self.ref_in = pts;
         self.ref_arrival = arrival;
         self.ref_out = out;
@@ -559,8 +573,8 @@ mod tests {
 
     /// A locked session keeps its pictures on the output's ticks: all of them for a producer
     /// on our clock, and all but the moves from tick to tick for one that is off (a move
-    /// every tick of drift: 5.5 minutes at 50 parts per million, 55 s at 300; each takes
-    /// half a minute). The depth stays within a tick and a half of where it started, no
+    /// every picture of drift, two ticks: 11 minutes at 50 parts per million, 2 at 300; each
+    /// takes a minute). The depth stays within a picture and a half of where it started, no
     /// output time ever moves faster than the slew, and no session ends.
     #[test]
     fn a_locked_session_stays_on_the_output_ticks() {
@@ -578,9 +592,9 @@ mod tests {
             assert_eq!(end, None, "{ppm} ppm");
             assert!(on >= least_on, "{ppm} ppm: on a tick {on}");
             // (the start is put on the grid: up to a frame period deeper than J)
-            assert!(dmin > j - UNIT * 3 / 2, "{ppm} ppm: depth {dmin}..{dmax}");
+            assert!(dmin > j - UNIT * 3, "{ppm} ppm: depth {dmin}..{dmax}");
             assert!(
-                dmax < j + 900_900 + UNIT * 3 / 2,
+                dmax < j + 900_900 + UNIT * 3,
                 "{ppm} ppm: depth {dmin}..{dmax}"
             );
             assert!(step <= LOCK_SLEW_PPM + 1, "{ppm} ppm: step {step}");
