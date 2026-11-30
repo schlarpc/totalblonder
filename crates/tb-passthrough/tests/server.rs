@@ -140,32 +140,61 @@ fn coded_vbv(n: usize) -> Vec<Vec<(Vec<u8>, u16, u8)>> {
 }
 
 #[test]
-fn coded_vbv_delay_is_refused_when_strict_and_passes_when_accepted() {
+fn coded_vbv_delay_is_checked_and_accepted_unless_strict() {
     let gs = coded_vbv(40);
     let sent = produce_m2v(&gs, P5994, 0.0, HZ / 10);
-    let mut strict = gate(target_720p());
+    let strict = VideoTarget {
+        m2v_vbv_delay: VbvDelay::Strict,
+        ..target_720p()
+    };
+    let mut g = gate(strict);
     let mut log = Log::default();
-    run_video(&mut strict, &sent, &mut log);
+    run_video(&mut g, &sent, &mut log);
     assert!(log.switches.is_empty());
-    assert!(log.rules().iter().any(|r| r == "PT-M2V-VBV-DELAY"));
+    assert!(log.rules().iter().any(|r| r == "PT-M2V-VBV-STRICT"));
     // said when the stream became eligible and when the reason first came: not every group
     assert!(log.events.len() <= 3, "{}", log.events.len());
 
-    let t = VideoTarget {
-        m2v_vbv_delay: VbvDelay::Accept,
-        ..target_720p()
-    };
-    let mut g = gate(t);
+    // the default: consistent values pass, bytes and all
+    let mut g = gate(target_720p());
     let mut log = Log::default();
     run_video(&mut g, &sent, &mut log);
     assert_eq!(g.mode(), Mode::Passing, "{:?}", log.rules());
-    // the bytes are the input's, vbv_delay and all
     let first = log.released.first().unwrap();
     let k = gs.iter().position(|g| g[0].0 == first.data).unwrap();
     for (a, b) in log.released.iter().zip(gs[k..].iter().flatten()) {
         assert_eq!(a.data, b.0);
     }
     check_claims(&log, 10_000_000);
+}
+
+#[test]
+fn coded_vbv_delay_that_disagrees_with_the_picture_sizes_is_refused() {
+    // a constant vbv_delay says every picture's bits enter in one frame period: pictures of
+    // 60 kB in a 1/60 s period need 29 Mbit/s, above the sequence's 8 Mbit/s
+    let spec = GroupSpec {
+        vbv_delay: 20_000,
+        padding: 60_000,
+        ..GroupSpec::default()
+    };
+    let gs: Vec<_> = (0..20).map(|k| m2v_group(&spec, k * 30)).collect();
+    let sent = produce_m2v(&gs, P5994, 0.0, HZ / 10);
+    let mut g = gate(target_720p());
+    let mut log = Log::default();
+    run_video(&mut g, &sent, &mut log);
+    assert!(log.switches.is_empty());
+    let r = g
+        .status()
+        .reasons
+        .into_iter()
+        .chain(log.events.iter().flat_map(|e| e.reasons.clone()))
+        .find(|r| r.rule.id == "PT-M2V-VBV-DELAY")
+        .unwrap();
+    assert!(
+        r.observed.contains("above bit_rate 8000000"),
+        "{}",
+        r.observed
+    );
 }
 
 fn target(described: Described) -> AudioTarget {

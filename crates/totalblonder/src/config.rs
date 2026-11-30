@@ -389,8 +389,8 @@ struct VideoProgFile {
     /// The live input's own video goes on air when it is compliant (`tb_passthrough`).
     #[serde(default)]
     passthrough: bool,
-    /// MPEG-2 passthrough: `strict` (default) refuses a coded vbv_delay, `accept` passes it
-    /// (`tb_passthrough::VbvDelay`).
+    /// MPEG-2 passthrough: `accept` (default) checks a coded vbv_delay and passes it, `strict`
+    /// refuses it (`tb_passthrough::VbvDelay`).
     vbv_delay: Option<String>,
 }
 
@@ -2344,9 +2344,11 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
                         )));
                     }
                     let vbv_delay = match (v, codec) {
-                        (None | Some("strict"), _) => tb_passthrough::VbvDelay::Strict,
-                        (Some("accept"), CodecPlan::Mpeg2) => tb_passthrough::VbvDelay::Accept,
-                        (Some("accept"), _) => {
+                        (None, _) | (Some("accept"), CodecPlan::Mpeg2) => {
+                            tb_passthrough::VbvDelay::Accept
+                        }
+                        (Some("strict"), CodecPlan::Mpeg2) => tb_passthrough::VbvDelay::Strict,
+                        (Some("accept" | "strict"), _) => {
                             return Err(rule(format!(
                                 "program {}: vbv_delay is MPEG-2's (H.264 has no such field)",
                                 p.number
@@ -2363,10 +2365,11 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
                 }
             };
             let mut psip = psip;
-            // The T-STD of a stream with a coded vbv_delay moves its data by the leak method
-            // only when an STD_descriptor says so (H.222.0 §2.6.32, tb_passthrough::VbvDelay).
-            psip.video.leak_valid =
-                passthrough.is_some_and(|v| v.vbv_delay == tb_passthrough::VbvDelay::Accept);
+            // An MPEG-2 stream that may pass with a coded vbv_delay is moved from MBn to EBn
+            // by the leak method only when an STD_descriptor says so (H.222.0 §2.4.2.3,
+            // §2.6.32; tb_passthrough::VbvDelay).
+            psip.video.leak_valid = codec == CodecPlan::Mpeg2
+                && passthrough.is_some_and(|v| v.vbv_delay == tb_passthrough::VbvDelay::Accept);
             let mut plan = ProgramPlan {
                 index,
                 service: p.service.clone(),
@@ -2717,10 +2720,12 @@ pub(crate) mod tests {
         assert_eq!(
             pp.passthrough,
             Some(VideoPassPlan {
-                vbv_delay: tb_passthrough::VbvDelay::Strict
+                vbv_delay: tb_passthrough::VbvDelay::Accept
             })
         );
-        assert!(!pp.psip.video.leak_valid);
+        // the default accepts a coded vbv_delay it has checked: an STD descriptor says the
+        // leak method applies
+        assert!(pp.psip.video.leak_valid);
         let gate = tb_passthrough::GateConfig::default();
         assert_eq!(p.passthrough.gate, gate);
         use tb_passthrough::{Described, DescribedChannels as C, DescribedRate as R};
@@ -2750,12 +2755,12 @@ pub(crate) mod tests {
         // vbv_delay accept: an STD descriptor with leak_valid_flag in the PMT
         let p = load(&pass_cfg(
             "",
-            ", passthrough = true, vbv_delay = \"accept\"",
+            ", passthrough = true, vbv_delay = \"strict\"",
             "{ kbps = 192 }",
             "",
         ))
         .unwrap();
-        assert!(p.carriers[0].programs[0].psip.video.leak_valid);
+        assert!(!p.carriers[0].programs[0].psip.video.leak_valid);
         // refused, each with its reason
         let err = |head: &str, video: &str, audio: &str, second: &str| {
             load(&pass_cfg(head, video, audio, second))

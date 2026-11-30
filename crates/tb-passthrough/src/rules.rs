@@ -116,9 +116,12 @@ rules! {
     /// D is out of bounds.
     BufferDelay, "PT-BUFFER-DELAY", "H.222.0 §2.4.2.6 (1 s for MPEG-2 video); configured limit",
         "The buffer delay D = buffer size ÷ rate is positive and at most the configured limit.";
-    /// MPEG-2 with coded vbv_delay.
-    M2vVbvDelay, "PT-M2V-VBV-DELAY", "H.222.0 §2.4.2.3 (vbv_delay method); SCTE 43 §7.1.5",
-        "vbv_delay is 0xFFFF: a coded vbv_delay ties the transfer into the decoder's buffer to the encoder's schedule, which the multiplexer's delivery from DTS − D does not follow.";
+    /// MPEG-2: coded vbv_delay that disagrees with the stream.
+    M2vVbvDelay, "PT-M2V-VBV-DELAY", "H.262 Annex C.3.1; §6.3.9",
+        "With vbv_delay coded, the values agree with the picture sizes and bit_rate: the bits from one picture start code to the next enter the VBV at a rate R(n) with 0 < R(n) <= bit_rate; and within a sequence all or none of the values are 0xFFFF.";
+    /// MPEG-2: coded vbv_delay, refused by a strict target.
+    M2vVbvStrict, "PT-M2V-VBV-STRICT", "the program's vbv_delay = \"strict\" (tb_passthrough::VbvDelay::Strict)",
+        "vbv_delay is 0xFFFF: the program accepts no coded vbv_delay.";
     /// MPEG-2 field pictures.
     M2vFieldPictures, "PT-M2V-FIELD-PICTURES", "H.262 §6.1.1.3; this crate's scope",
         "Pictures are frame pictures: field pictures are not carried by this crate.";

@@ -143,9 +143,10 @@ destination = "udp://239.10.0.1:5000"   # udp://, rtp://, or file:/path.ts
   # audio = [ { language = "eng", layout = "stereo", kbps = 192, name = "Stereo" }, { language = "eng", codec = "eac3", layout = "5.1", kbps = 384, name = "5.1" } ]
   # Passthrough (docs/GUIDE.md §12): the live input's own video and sound go on air, untouched, while they are
   # compliant, in the codec and format above. Opt in per stream: `passthrough = true` in the video table (MPEG-2 also
-  # takes vbv_delay = "strict" (default) or "accept"), and on each track that may pass, with the dialnorm values you
+  # takes vbv_delay = "accept" (default: a coded vbv_delay is checked against Annex C.3.1 and passes, and the PMT says the
+  # leak method applies) or "strict" (only 0xFFFF passes)), and on each track that may pass, with the dialnorm values you
   # trust for the input (default 24; or a range, dialnorm = [20, 31]). Costs [passthrough] latency_ms of delay always:
-  # video = { format = "720p59.94", max_kbps = 12000, passthrough = true, vbv_delay = "strict" }
+  # video = { format = "720p59.94", max_kbps = 12000, passthrough = true, vbv_delay = "accept" }
   # audio = [ { language = "eng", layout = "stereo", kbps = 192, passthrough = true, dialnorm = 24 } ]
   captions = false            # caption service descriptors for captions the source carries
   # subtitles = "/srv/subs/wall.srt"   # SubRip/WebVTT sent as CEA-608 CC1 + CEA-708 service 1

@@ -66,35 +66,38 @@ pub struct VideoTarget {
 
 /// Whether an MPEG-2 stream whose pictures carry a coded `vbv_delay` (not 0xFFFF) may pass.
 ///
-/// A coded vbv_delay says when each picture's first bit entered the decoder's buffer in the
-/// encoder's constant-rate schedule (H.262 Annex C.3.1). The multiplexer does not follow
-/// that schedule: it delivers each access unit from `DTS − D` (D = vbv_buffer_size ÷ the
-/// rate, at most 1 s) at the rate the delivery model needs, at most the stream's bit_rate and
-/// the program's ceiling, and every access unit is complete by its DTS. What that guarantees
-/// and what it does not:
+/// vbv_delay is a statement about the elementary stream in the VBV, H.262's hypothetical
+/// decoder fed at the stream's bit_rate (Annex C.3.1). In a transport stream the decoder's
+/// buffers are the T-STD's (H.222.0 §2.4.2), timed by PCR and DTS; no rule asks the
+/// multiplexer to deliver bytes on the VBV's schedule. The one place vbv_delay reaches the
+/// T-STD is the transfer from MBn to EBn: H.222.0 §2.4.2.3 has two methods, the leak method and
+/// the vbv_delay method, and an STD_descriptor with leak_valid_flag 1 (H.222.0 §2.6.32) says
+/// the leak method applies to the stream. So a program that may pass MPEG-2 sends that
+/// descriptor (`tb_psip::lineup::Video::leak_valid`), and then:
 ///
-/// - Guaranteed, whatever vbv_delay says: the elementary stream buffer of the T-STD (H.222.0
-///   §2.4.2.3; EBn = vbv_buffer_size) never overflows, since everything in it was delivered
-///   within the last D at a rate of at most bit_rate ([`crate::delivery`]); it never
-///   underflows, since every access unit is complete by its DTS (the model is run for every
-///   group before it is released); and the stream's own Annex C buffer is checked as coded
-///   (`tb-m2v-verify`: C.3.1 with its vbv_delay values, `VBV-DELAY-RATE`, and A/53's 45000
-///   limit, `BC-VBV-DELAY`).
-/// - Not guaranteed: that the bytes arrive at the times the vbv_delay values give. A
-///   receiver that moves data from its multiplex buffer into its decoder buffer by vbv_delay
-///   (H.222.0 §2.4.2.3's "vbv_delay method") instead of by the leak method may find its
-///   multiplex buffer fuller than the T-STD's leak-method model says, by up to `D − vbv_delay`
-///   of data. The PMT of a program that accepts coded vbv_delay therefore carries an
-///   STD_descriptor with leak_valid_flag 1 (H.222.0 §2.6.32), which tells the receiver to use
-///   the leak method for this stream; the server's own MPEG-2 encoder codes 0xFFFF, for which
-///   the leak method is what H.222.0 prescribes anyway.
+/// - **Checked** for a coded vbv_delay ([`crate::Rule::M2vVbvDelay`]): the values agree with
+///   the picture sizes and bit_rate, picture by picture (Annex C.3.1: the bits from one picture
+///   start code to the next enter at R(n), 0 < R(n) ≤ bit_rate), all or none 0xFFFF in a
+///   sequence (§6.3.9), and at most 45000 (A/53-4 §6.1.5, `tb-m2v-verify`'s `BC-VBV-DELAY`).
+/// - **Guaranteed** by the delivery the gate models and the multiplexer makes, whatever
+///   vbv_delay says: EBn (vbv_buffer_size) never overflows, since everything in it was
+///   delivered within the last D at a rate of at most bit_rate ([`crate::delivery`]), and it
+///   never underflows, since every access unit is complete by its DTS.
+/// - **Not checked**: the Annex C.3.1 buffer occupancy over the sequence (overflow and
+///   underflow of the VBV on the encoder's own schedule): a live sequence has no end, and
+///   `tb_m2v_verify::StreamVerifier` does not run the buffer model. It is the encoder's claim,
+///   and the T-STD above does not depend on it.
+/// - **Not guaranteed**: bytes arriving at the times the vbv_delay values give. A receiver that
+///   ignores the STD_descriptor and moves data by the vbv_delay method may hold more in MBn
+///   than the leak model says, by up to `D − vbv_delay` of data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum VbvDelay {
-    /// Refused ([`crate::Rule::M2vVbvDelay`]): only vbv_delay 0xFFFF passes (the default).
+    /// Checked and accepted, as above (the default).
     #[default]
-    Strict,
-    /// Accepted, with the guarantees above.
     Accept,
+    /// Refused ([`crate::Rule::M2vVbvStrict`]): only vbv_delay 0xFFFF passes, for a plant whose
+    /// receivers are not trusted to honor the STD_descriptor.
+    Strict,
 }
 
 impl VideoTarget {

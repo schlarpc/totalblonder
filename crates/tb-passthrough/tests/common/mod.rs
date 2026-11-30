@@ -497,7 +497,7 @@ pub fn target_720p() -> VideoTarget {
         encoder_buffer_delay: Ticks27::from_ms(500),
         rx_bps: 96_000_000,
         pcr_ms: 30,
-        m2v_vbv_delay: tb_passthrough::VbvDelay::Strict,
+        m2v_vbv_delay: tb_passthrough::VbvDelay::Accept,
     }
 }
 

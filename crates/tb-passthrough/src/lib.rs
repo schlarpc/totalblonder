@@ -44,8 +44,9 @@
 //!
 //! - MPEG-2: `tb_m2v_verify::StreamVerifier`, down to the macroblocks, group by group with
 //!   the sequence's state carried (rules S1 to S3 block; S4 is advice). Field pictures are
-//!   refused ([`Rule::M2vFieldPictures`]), and so is a coded vbv_delay unless the target
-//!   accepts it ([`VbvDelay`], [`Rule::M2vVbvDelay`]).
+//!   refused ([`Rule::M2vFieldPictures`]). A coded vbv_delay is checked against the picture
+//!   sizes and bit_rate (H.262 Annex C.3.1, [`Rule::M2vVbvDelay`]) and passes, unless the
+//!   target is strict ([`VbvDelay`], [`Rule::M2vVbvStrict`]).
 //! - H.264: `tb_h264::verify::Verifier` on the repackaged access units (what would go on
 //!   air): headers, structure, timing and the HRD; no entropy decoding.
 //! - AC-3 and E-AC-3: `tb_ac3::inspect` (framing, header facts, CRCs),

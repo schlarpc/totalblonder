@@ -198,6 +198,10 @@ enum Clock {
         verifier: Box<StreamVerifier>,
         seq: m2v::SeqInfo,
         pictures: u32,
+        /// The run's last picture: its vbv_delay, the bytes of its access unit after its
+        /// picture start code, its decoding time (H.262 Annex C.3.1, checked picture by
+        /// picture).
+        vbv_prev: Option<(u16, usize, i64)>,
     },
     H264 {
         clock: PictureClock,
@@ -1520,6 +1524,7 @@ impl VideoGate {
                         verifier: Box::new(verifier),
                         seq,
                         pictures: 0,
+                        vbv_prev: None,
                     },
                     base,
                     next_dts: base,
@@ -1724,6 +1729,7 @@ impl VideoGate {
                 verifier,
                 seq,
                 pictures,
+                vbv_prev,
                 ..
             } => {
                 let first = g.aus.first();
@@ -1745,12 +1751,26 @@ impl VideoGate {
                         ));
                     }
                 }
-                for a in &g.aus {
+                for (k, a) in g.aus.iter().enumerate() {
                     let Facts::M2v(i) = &a.facts else { continue };
                     let at = At {
                         group: None,
                         au: Some(a.index),
                     };
+                    if let (Some(p), Some(dts)) = (i.pic, stamps.get(k).map(|s| s.0))
+                        && let Some(why) =
+                            vbv_delay_check(p.vbv_delay, &a.bytes, dts, seq.bit_rate, vbv_prev)
+                    {
+                        r.push(
+                            Reason::gate(
+                                Rule::M2vVbvDelay,
+                                why,
+                                "vbv_delay values that agree with the picture sizes and \
+                                 bit_rate (H.262 Annex C.3.1: 0 < R(n) <= bit_rate)",
+                            )
+                            .at(at),
+                        );
+                    }
                     if i.truncated {
                         r.push(
                             Reason::gate(
@@ -1765,7 +1785,7 @@ impl VideoGate {
                         if p.vbv_delay != 0xFFFF && vbv_strict {
                             r.push(
                                 Reason::gate(
-                                    Rule::M2vVbvDelay,
+                                    Rule::M2vVbvStrict,
                                     format!("vbv_delay {}", p.vbv_delay),
                                     "0xFFFF",
                                 )
@@ -1956,6 +1976,56 @@ impl VideoGate {
         }
         r
     }
+}
+
+/// H.262 Annex C.3.1, one picture at a time: with vbv_delay coded, the bits from the end of
+/// one picture start code to the end of the next enter the VBV at a constant rate R(n) between
+/// a(n) = t(n) − τ(n) and a(n + 1), and 0 < R(n) ≤ bit_rate. Read in the way most favorable to
+/// the stream for the 90 kHz rounding of τ (two ticks), as `tb-m2v-verify`'s whole-stream
+/// check does (`VBV-DELAY-RATE`). Also: within a sequence, every vbv_delay is 0xFFFF or none
+/// is (H.262 §6.3.9). `prev` is the run's last picture, updated here. Why not, if not.
+fn vbv_delay_check(
+    vbv_delay: u16,
+    au: &[u8],
+    dts: i64,
+    bit_rate: u64,
+    prev: &mut Option<(u16, usize, i64)>,
+) -> Option<String> {
+    let psc = au
+        .windows(4)
+        .position(|w| w == [0, 0, 1, 0])
+        .map(|o| o + 4)?;
+    let last = prev.replace((vbv_delay, au.len().saturating_sub(psc), dts));
+    let (pv, tail, pdts) = last?;
+    let coded = vbv_delay != 0xFFFF;
+    if (pv != 0xFFFF) != coded {
+        return Some(format!(
+            "vbv_delay {pv} then {vbv_delay} in one sequence (all or none must be 0xFFFF, \
+             H.262 §6.3.9)"
+        ));
+    }
+    if !coded {
+        return None;
+    }
+    let bits = (tail + psc) as f64 * 8.0;
+    let a0 = pdts as f64 / HZ as f64 - f64::from(pv) / 90_000.0;
+    let a1 = dts as f64 / HZ as f64 - f64::from(vbv_delay) / 90_000.0;
+    let dt = a1 - a0;
+    let slack = 2.0 / 90_000.0;
+    if dt + slack <= 0.0 {
+        return Some(format!(
+            "vbv_delay {pv} then {vbv_delay}: the next picture start code would enter the \
+             buffer {:.2} ms before this one",
+            -dt * 1000.0
+        ));
+    }
+    let r = bits / (dt + slack);
+    (r > bit_rate as f64 + 400.0).then(|| {
+        format!(
+            "vbv_delay {pv} then {vbv_delay} imply an input rate of at least {r:.0} bit/s for \
+             these {bits:.0} bits, above bit_rate {bit_rate}"
+        )
+    })
 }
 
 fn m2v_pics(g: &Group) -> Vec<m2v::PicInfo> {
