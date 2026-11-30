@@ -442,6 +442,9 @@ struct PassthroughFile {
     max_group_mib: usize,
     /// The most access units of one group held.
     max_group_aus: usize,
+    /// Decode an opted-in program's video while it passes too (true), or leave its decoder
+    /// idle then (false: SPEC §9.4).
+    decode_while_passing: bool,
 }
 
 impl Default for PassthroughFile {
@@ -460,6 +463,7 @@ impl Default for PassthroughFile {
             max_buffer_delay_ms: 1000,
             max_group_mib: g.max_group_bytes >> 20,
             max_group_aus: g.max_group_aus,
+            decode_while_passing: false,
         }
     }
 }
@@ -843,6 +847,9 @@ pub struct PassPlan {
     pub max_group: u64,
     /// The most buffer delay D of a passed stream, 27 MHz ticks.
     pub max_buffer_delay: u64,
+    /// The video decoder decodes a passing input too (`decode_while_passing`); else it is
+    /// idle while the video passes (`tb_passthrough::DecoderFeed`).
+    pub decode_while_passing: bool,
 }
 
 impl AudioPlan {
@@ -2855,6 +2862,7 @@ fn pass_plan(f: &PassthroughFile) -> Result<PassPlan, ConfigError> {
         gate,
         max_group: f.max_group_ms * 27_000,
         max_buffer_delay: f.max_buffer_delay_ms * 27_000,
+        decode_while_passing: f.decode_while_passing,
     })
 }
 

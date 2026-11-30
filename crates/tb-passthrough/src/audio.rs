@@ -301,6 +301,7 @@ impl AudioGate {
             self.out.push_back(AudioOutput::Decode(vec![DecodeAu {
                 packet: packet.clone(),
                 arrival,
+                held_back: false,
             }]));
             return;
         }
@@ -692,6 +693,7 @@ impl AudioGate {
                 data: f.to_vec(),
             },
             arrival,
+            held_back: false,
         }]));
     }
 

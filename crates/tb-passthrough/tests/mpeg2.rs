@@ -170,6 +170,56 @@ fn bad_at_30(spec: GroupSpec, rule: &str) -> Log {
     log
 }
 
+/// With the decoder idle while the stream passes (`DecoderFeed::WhenTranscoding`, the
+/// default): what passes is not decoded until passthrough ends; then the last released group
+/// (29) and the refused one (30) are, and the input from there on; when the input ends while
+/// passing, the last released group is.
+#[test]
+fn the_decoder_rests_while_passing_and_gets_the_last_group_back() {
+    let gs = groups(
+        70,
+        Some((
+            30,
+            GroupSpec {
+                corrupt: true,
+                ..GroupSpec::default()
+            },
+        )),
+    );
+    let (_, log, sent) = run(&gs);
+    let first = |k: usize| sent.iter().position(|s| s.data == gs[k][0].0).unwrap();
+    let decoded = |i: usize| log.decoded_at.iter().find(|d| d.0 == sent[i].arrival);
+    // nothing given twice
+    let mut seen: Vec<i64> = log.decoded_at.iter().map(|d| d.0).collect();
+    seen.sort_unstable();
+    seen.dedup();
+    assert_eq!(seen.len(), log.decoded);
+    let back = log
+        .switches
+        .iter()
+        .position(|s| matches!(s.1, SwitchPlan::ToEncoder { .. }))
+        .unwrap();
+    let entry = log.switches[0].0;
+    // before the entry: as it came; groups passed and not last: never
+    assert!(decoded(0).is_some_and(|d| d.1 == 0));
+    let idle: Vec<usize> = (0..sent.len())
+        .filter(|&i| sent[i].arrival > entry + HZ && i < first(29))
+        .collect();
+    assert!(idle.len() > 100, "{}", idle.len());
+    assert!(idle.iter().all(|&i| decoded(i).is_none()));
+    // groups 29 and 30: when passthrough ended (with the switch back, not before)
+    for i in first(29)..first(31) {
+        assert!(decoded(i).is_some_and(|d| d.1 >= back), "{i}");
+    }
+    // the input ended while passing (the second run): its last released group was given
+    let last = sent.len() - 1;
+    assert!(matches!(
+        log.switches.last().unwrap().1,
+        SwitchPlan::ToEncoder { .. }
+    ));
+    assert!(decoded(last).is_some_and(|d| d.1 >= log.switches.len() - 1));
+}
+
 #[test]
 fn rate_above_the_ceiling() {
     bad_at_30(

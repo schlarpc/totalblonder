@@ -39,6 +39,12 @@ pub enum LiveEvent {
     /// again (`false`). Between the two its pictures come a key-frame interval apart, and a
     /// picture that stays is the input as it is, not an input that is gone.
     Sparse(bool),
+    /// The input's video passes through and its decoder is idle (`true`), or the decoder is
+    /// fed again (`false`; `crate::pass`). While idle no new picture comes and the last one
+    /// stays: the input is there (its liveness is the passthrough gate's), not gone. Fed
+    /// again, the input must bring pictures as any input, or the chain moves down after
+    /// `hold` (SPEC §9.5).
+    Paused(bool),
 }
 
 /// Counters of a program's source.
@@ -113,6 +119,8 @@ struct Feed {
     /// The input's pictures are sparse ([`LiveEvent::Sparse`]) from when this is set, up to
     /// the frame of the second number if there is one (the first of every packet again).
     sparse: Option<Option<u64>>,
+    /// The input's decoder is idle while it passes through ([`LiveEvent::Paused`]).
+    paused: bool,
 }
 
 impl Feed {
@@ -125,6 +133,7 @@ impl Feed {
             frames_in,
             cc: VecDeque::new(),
             sparse: None,
+            paused: false,
         }
     }
 
@@ -133,6 +142,9 @@ impl Feed {
     /// key-frame interval away; an input that stops altogether ends its session, which ends
     /// this).
     fn ok(&mut self, sel: Selection) -> bool {
+        if self.paused && matches!(sel, Selection::Repeat(_)) {
+            return true;
+        }
         match (sel, self.sparse) {
             (Selection::New(id), Some(Some(to))) if id.0 >= to => {
                 self.sparse = None;
@@ -170,8 +182,10 @@ impl Feed {
                         self.sparse = Some(Some(self.next_id));
                     }
                 }
+                Ok(LiveEvent::Paused(p)) => self.paused = p,
                 Ok(LiveEvent::Closed) => {
                     self.sparse = None;
+                    self.paused = false;
                     return;
                 }
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => return,
@@ -500,6 +514,61 @@ mod tests {
         // Back on the slate after the input stopped (hold + one GOP).
         assert_eq!(stats.source.get(), 3);
         assert!(stats.switches.get() >= 2);
+    }
+
+    /// An input whose video passes through with its decoder idle stays the program's
+    /// picture with its last frame for as long as it is idle (here 8 s, far beyond `hold`);
+    /// fed again, it must bring pictures as any input, and without them the program goes to
+    /// the slate after `hold`.
+    #[test]
+    fn an_idle_decoder_of_a_passing_input_is_no_lost_input() {
+        let (tx, rx) = channel();
+        let cad = Cadence {
+            p0: 0,
+            period: P,
+            gop: 15,
+            phase: 0,
+            delay: 27_000_000,
+            units: 1,
+        };
+        let stats = SourceStats::default();
+        let mut p = LiveProvider::new(
+            Some(rx),
+            None,
+            Slate::new(64, 32, "T"),
+            cad,
+            FallbackTimes::default(),
+            stats.clone(),
+        );
+        let mut on = Vec::new();
+        // pictures from 2 s to 8 s, idle from 8 s to 16 s, fed again from 16 s with nothing
+        for k in 0..720u64 {
+            let t = k * P;
+            let now = t.saturating_sub(cad.delay);
+            if (60..240).contains(&k) {
+                let at = now + cad.delay + 27_000_000;
+                tx.send(LiveEvent::Frame {
+                    at,
+                    pic: picture((k % 200) as u8 + 20),
+                })
+                .unwrap();
+            }
+            if k == 240 {
+                tx.send(LiveEvent::Paused(true)).unwrap();
+            }
+            if k == 480 {
+                tx.send(LiveEvent::Paused(false)).unwrap();
+            }
+            let _ = p.scene(t);
+            on.push(stats.source.get());
+        }
+        // live through the idle time (the last picture is at about 9 s)
+        assert!(on[260..480].iter().all(|&s| s == 1), "{:?}", &on[260..480]);
+        // after it: the slate, once `hold` and a GOP have passed
+        assert_eq!(on[480], 1);
+        assert_eq!(*on.last().unwrap(), 3);
+        let down = on.iter().rposition(|&s| s == 1).unwrap();
+        assert!(down < 480 + 60, "{down}");
     }
 
     /// An input whose decoder is given key frames only (two seconds apart here) stays on the

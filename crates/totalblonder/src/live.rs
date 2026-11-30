@@ -360,6 +360,9 @@ impl TrackFormat {
 /// The card then holds 50 inputs' pictures where it held 16.
 pub const HOLD: Duration = Duration::from_millis(600);
 
+/// 27 MHz ticks a second, signed.
+const HZ_I64: i64 = 27_000_000;
+
 /// Events held at most (an input that sends faster than real time is not held to `HOLD`).
 const HELD_MAX: usize = 16_384;
 
@@ -512,13 +515,29 @@ pub fn run_decoder(
     let delay = target
         .delay
         .saturating_sub(HOLD.as_nanos() as u64 * 27 / 1000);
-    let mut held: std::collections::VecDeque<(Instant, InputEvent)> = Default::default();
+    // Every event, held with its arrival (also on the process clock, to keep the order with
+    // `vheld`).
+    let mut held: std::collections::VecDeque<(Instant, u64, InputEvent)> = Default::default();
     // An opted-in program's gates: every packet at its arrival (`crate::pass`).
     let mut pass = target.pass.clone().and_then(|s| {
         crate::pass::PassPath::new(s)
             .map_err(|e| tracing::error!(input = name, "passthrough gates: {e}"))
             .ok()
     });
+    // With a decoder idle while the video passes (`DecoderFeed::WhenTranscoding`), the video
+    // packets go to the decoder only as the video gate gives them back: held here by their
+    // own arrival, so a group given at the end of a passthrough, which arrived earlier, is
+    // decoded as soon as it is due. And whether the program was told the decoder is idle.
+    let gated = pass
+        .as_ref()
+        .is_some_and(crate::pass::PassPath::decoder_gated);
+    let mut vheld: std::collections::VecDeque<(u64, tb_media::Packet)> = Default::default();
+    let hold_ticks = u64::try_from(target.hold.as_nanos() * 27 / 1000).unwrap_or(u64::MAX);
+    let mut paused_told = false;
+    // The latest input time (27 MHz) of a packet the gate held back while the video passed
+    // and gave when passthrough ended: the decoder has those late by design, not because it
+    // is slow.
+    let mut held_back_upto: Option<i64> = None;
     // What the arriving side knows of the session (the time stamps are carried on across
     // jumps as the packets arrive, so the gates and the decoder see the same times): the
     // streams' time bases, the video stream, the streams announced and whether the session
@@ -560,6 +579,10 @@ pub fn run_decoder(
                                 if let Some(g) = pass.as_mut() {
                                     g.packet(now, p, tb, loss);
                                 }
+                                if gated && video {
+                                    // (the gate gives it back for the decoder: `vheld`)
+                                    continue;
+                                }
                             }
                         }
                         InputEvent::End(_) => {
@@ -569,7 +592,7 @@ pub fn run_decoder(
                             }
                         }
                     }
-                    held.push_back((arrived, ev));
+                    held.push_back((arrived, now, ev));
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return,
@@ -580,13 +603,57 @@ pub fn run_decoder(
             if let Some(pin) = p.pin(dec_epoch) {
                 mapper.pin(pin);
             }
+            for d in p.take_decodes() {
+                if d.held_back
+                    && let (Some(t), Some(&tb)) = (
+                        d.packet.pts.or(d.packet.dts),
+                        arr_bases.get(&d.packet.stream),
+                    )
+                {
+                    let t = to_ticks(t, tb);
+                    held_back_upto = Some(held_back_upto.map_or(t, |u| u.max(t)));
+                }
+                let at = d.arrival.0.max(0) as u64;
+                let k = vheld.partition_point(|(a, _)| *a <= at);
+                vheld.insert(k, (at, d.packet));
+            }
+            // the program is told when the decoder rests and when it is fed again
+            let rest = gated && p.video_passing();
+            if rest != paused_told && target.video.try_send(LiveEvent::Paused(rest)).is_ok() {
+                paused_told = rest;
+            }
         }
         loop {
-            let due = held
+            // the earlier of the two queues' heads, when it is due
+            let now = clock.now();
+            let h = held
                 .front()
-                .is_some_and(|(at, _)| at.elapsed() >= target.hold || held.len() > HELD_MAX);
-            match due.then(|| held.pop_front()).flatten() {
-                Some((_arrived, ev)) => {
+                .map(|(at, arr, _)| (*arr, at.elapsed() >= target.hold || held.len() > HELD_MAX));
+            let v = vheld.front().map(|(arr, _)| {
+                (
+                    *arr,
+                    now.saturating_sub(*arr) >= hold_ticks || vheld.len() > HELD_MAX,
+                )
+            });
+            let from_v = match (h, v) {
+                (Some((ha, hd)), Some((va, vd))) => {
+                    if va < ha {
+                        vd.then_some(true)
+                    } else {
+                        hd.then_some(false)
+                    }
+                }
+                (Some((_, hd)), None) => hd.then_some(false),
+                (None, Some((_, vd))) => vd.then_some(true),
+                (None, None) => None,
+            };
+            let next = match from_v {
+                Some(true) => vheld.pop_front().map(|(_, p)| InputEvent::Packet(p)),
+                Some(false) => held.pop_front().map(|(_, _, ev)| ev),
+                None => None,
+            };
+            match next {
+                Some(ev) => {
                     match &ev {
                         // the same streams again in a session that has not ended (a file
                         // played again from its start): the decoders go on
@@ -645,6 +712,9 @@ pub fn run_decoder(
                         InputEvent::End(_) => {
                             // (the program forgets with the session: it is told again)
                             dec_epoch += 1;
+                            // (a session that ends is not sparse: told again as it is, it
+                            // would keep a dead input's last picture up as if it were live)
+                            sparse = false;
                             sparse_told = false;
                             session_open = false;
                             seat = None;
@@ -838,12 +908,22 @@ pub fn run_decoder(
                     // `at − Δ`: a picture that comes after that was decoded too late.
                     let needed = (at.0.max(0) as u64).saturating_sub(target.delay);
                     let slack = needed.saturating_sub(clock.now());
-                    stats.slack_ms.set(slack / 27_000);
-                    if slack == 0 {
-                        stats.late_pictures.inc();
+                    // (a picture of a time a passed stream is shown in, decoded when the
+                    // passthrough ended, is no encoder's: not late, and not the decoder's
+                    // measure)
+                    if !pass
+                        .as_ref()
+                        .is_some_and(|p| p.passed_over(at.0.max(0) as u64))
+                        // (a frame period of slack for the snap to the input's grid)
+                        && held_back_upto.is_none_or(|u| ticks > u + HZ_I64 / 24)
+                    {
+                        stats.slack_ms.set(slack / 27_000);
+                        if slack == 0 {
+                            stats.late_pictures.inc();
+                        }
+                        load.picture(slack == 0);
+                        load.slack(slack);
                     }
-                    load.picture(slack == 0);
-                    load.slack(slack);
                     if target
                         .video
                         .try_send(LiveEvent::Frame {

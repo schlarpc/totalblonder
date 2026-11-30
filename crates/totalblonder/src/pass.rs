@@ -106,11 +106,15 @@ pub enum PassAudio {
 }
 
 /// The gates' settings in the server: the configuration's, the encoder lead of this server's
-/// `Δ` with [`SWITCH_MARGIN`], and the decoder fed always (module documentation).
+/// `Δ` with [`SWITCH_MARGIN`], and what the decoder is fed (module documentation).
 pub fn gate_config(plan: &PassPlan, delay: u64) -> GateConfig {
     GateConfig {
         encoder_lead: Ticks27((delay + SWITCH_MARGIN) as i64),
-        decoder_feed: DecoderFeed::Always,
+        decoder_feed: if plan.decode_while_passing {
+            DecoderFeed::Always
+        } else {
+            DecoderFeed::WhenTranscoding
+        },
         ..plan.gate.clone()
     }
 }
@@ -685,6 +689,14 @@ pub struct PassPath {
     half_period: i64,
     /// Input sessions announced (and ended) so far: a map is of the session it was made in.
     epoch: u64,
+    /// The video decoder gets what the video gate gives it (`DecoderFeed::WhenTranscoding`),
+    /// not every packet.
+    gated: bool,
+    /// What the video gate gave the decoder and the decoder thread has not taken.
+    decodes: Vec<tb_passthrough::DecodeAu>,
+    /// Up to when (process time) the passed streams so far are shown: the decoded pictures
+    /// of times before it are not on air (the encoder starts after it).
+    passed_until: u64,
 }
 
 /// The offset of a map: output time less input time.
@@ -740,7 +752,37 @@ impl PassPath {
             stale: false,
             half_period,
             epoch: 0,
+            gated: s.cfg.decoder_feed == DecoderFeed::WhenTranscoding,
+            decodes: Vec::new(),
+            passed_until: 0,
         })
+    }
+
+    /// Whether a decoded picture presented at `at` (process time) falls in the time a passed
+    /// stream is shown: no encoder codes it, so it is not late however late it comes (a
+    /// group decoded again when passthrough ended, `DecoderFeed::WhenTranscoding`).
+    pub fn passed_over(&self, at: u64) -> bool {
+        at < self.passed_until
+    }
+
+    /// Whether the input's video reaches its decoder only through the video gate
+    /// ([`PassPath::take_decodes`]): idle while it passes (`DecoderFeed::WhenTranscoding`).
+    pub fn decoder_gated(&self) -> bool {
+        self.gated && self.video.is_some()
+    }
+
+    /// Whether the input's video passes now.
+    pub fn video_passing(&self) -> bool {
+        self.video
+            .as_ref()
+            .is_some_and(|v| v.gate.mode() == Mode::Passing)
+    }
+
+    /// The video packets the gate gives the decoder, with their arrival times (process
+    /// time), in arrival order within each batch: everything while the program transcodes;
+    /// at the end of a passthrough, its last released group and the group refused.
+    pub fn take_decodes(&mut self) -> Vec<tb_passthrough::DecodeAu> {
+        std::mem::take(&mut self.decodes)
     }
 
     /// The input announced its streams (a new session, or new streams within one).
@@ -1022,9 +1064,22 @@ impl PassPath {
                         released = true;
                         v.backlog.push_back(PassVideo::Release(aus));
                     }
-                    VideoOutput::Switch(plan) => v.backlog.push_back(PassVideo::Switch(plan)),
-                    // the decoder has every packet already (DecoderFeed::Always)
-                    VideoOutput::Decode(_) => {}
+                    VideoOutput::Switch(plan) => {
+                        if let SwitchPlan::ToEncoder {
+                            passthrough_end, ..
+                        } = plan
+                        {
+                            self.passed_until =
+                                self.passed_until.max(passthrough_end.0.max(0) as u64);
+                        }
+                        v.backlog.push_back(PassVideo::Switch(plan));
+                    }
+                    // (with DecoderFeed::Always the decoder has every packet already)
+                    VideoOutput::Decode(d) => {
+                        if self.gated {
+                            self.decodes.extend(d);
+                        }
+                    }
                     VideoOutput::Event(ev) => {
                         // The input is no longer where the map has it: its clock left the
                         // slip bounds, or it stalled (a group late or incomplete). The next

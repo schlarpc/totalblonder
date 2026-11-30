@@ -95,6 +95,9 @@ pub struct DecodeAu {
     pub packet: Packet,
     /// When it arrived.
     pub arrival: Ticks27,
+    /// Given after its time: held while the stream passed, and given when passthrough ended
+    /// ([`DecoderFeed::WhenTranscoding`]). A decoder that has it late is not slow.
+    pub held_back: bool,
 }
 
 /// An access unit released toward the multiplexer.
@@ -286,6 +289,11 @@ pub struct VideoGate {
     last_meta: Option<(i64, Option<i64>, Option<i64>)>,
     /// The server holds passthrough off for this reason ([`VideoGate::set_block`]).
     block: Option<Reason>,
+    /// With [`DecoderFeed::WhenTranscoding`]: the input's packets of the last group released
+    /// while passing, which the decoder has not had. Given to it when passthrough ends, so
+    /// the encoder path has the pictures up to the passed stream's end: a fall back shows
+    /// them (`hold`, SPEC §9.5) when nothing follows, and the decoder starts a group early.
+    last_released: Vec<DecodeAu>,
 }
 
 fn rescale(tb: Rational, t: i64) -> i64 {
@@ -336,6 +344,7 @@ impl VideoGate {
             next_au: 0,
             last_meta: None,
             block: None,
+            last_released: Vec::new(),
         })
     }
 
@@ -513,6 +522,7 @@ impl VideoGate {
             self.out.push_back(VideoOutput::Decode(vec![DecodeAu {
                 packet: packet.clone(),
                 arrival,
+                held_back: false,
             }]));
             return;
         }
@@ -766,6 +776,7 @@ impl VideoGate {
                 data: h.orig.clone(),
             },
             arrival: h.meta.arrival,
+            held_back: false,
         }]));
     }
 
@@ -786,6 +797,7 @@ impl VideoGate {
                     data: std::mem::take(&mut h.orig),
                 },
                 arrival: h.meta.arrival,
+                held_back: true,
             });
         }
         if !v.is_empty() {
@@ -872,11 +884,16 @@ impl VideoGate {
     }
 
     /// Passthrough ends after what has been released: the tail goes out with the end of
-    /// sequence, and the encoder is told where it may start.
+    /// sequence, and the encoder is told where it may start. The decoder is given the last
+    /// released group if it has not had it.
     fn leave(&mut self, now: Ticks27) {
         let Some(run) = self.run.as_mut() else {
             return;
         };
+        let again = std::mem::take(&mut self.last_released);
+        if !again.is_empty() {
+            self.out.push_back(VideoOutput::Decode(again));
+        }
         run.passing = false;
         let pts_end = run.pts_end;
         let last_rap = run.last_rap;
@@ -1205,6 +1222,30 @@ impl VideoGate {
             out.push(t.au);
         }
         let n = g.aus.len();
+        // (the decoder is idle while the stream passes: what it has not had of this group is
+        // kept for when passthrough ends)
+        if self.cfg.decoder_feed == DecoderFeed::WhenTranscoding
+            && let Some(sess) = self.session.as_ref()
+        {
+            let stream = sess.stream;
+            self.last_released = g
+                .aus
+                .iter_mut()
+                .filter(|h| !h.decoded)
+                .map(|h| DecodeAu {
+                    packet: Packet {
+                        stream,
+                        pts: h.meta.pts,
+                        dts: h.meta.dts,
+                        duration: None,
+                        keyframe: h.rap,
+                        data: std::mem::take(&mut h.orig),
+                    },
+                    arrival: h.meta.arrival,
+                    held_back: true,
+                })
+                .collect();
+        }
         let mut tail = None;
         for (i, (a, s)) in g.aus.iter_mut().zip(&v.stamps).enumerate() {
             let au = ReleasedAu {

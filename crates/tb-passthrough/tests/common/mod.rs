@@ -519,6 +519,9 @@ pub const P5994: i64 = 450_450;
 pub struct Log {
     pub released: Vec<ReleasedAu>,
     pub decoded: usize,
+    /// The arrival of each access unit given to the decoder, in order, and how many switches
+    /// had been planned when it was.
+    pub decoded_at: Vec<(i64, usize)>,
     pub switches: Vec<(i64, SwitchPlan)>,
     pub events: Vec<ModeEvent>,
     /// (time, claims) sampled when a group was released.
@@ -537,7 +540,11 @@ impl Log {
                         }
                     }
                 }
-                VideoOutput::Decode(v) => self.decoded += v.len(),
+                VideoOutput::Decode(v) => {
+                    self.decoded += v.len();
+                    let n = self.switches.len();
+                    self.decoded_at.extend(v.iter().map(|d| (d.arrival.0, n)));
+                }
                 VideoOutput::Switch(s) => self.switches.push((now, s)),
                 VideoOutput::Event(e) => {
                     println!("{e}");
