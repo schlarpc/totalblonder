@@ -867,6 +867,124 @@ mod tests {
         }
     }
 
+    /// An `auto` track on a live source that is 5.1 and then stereo: it sends its 5.1 mode and
+    /// then its stereo mode, at their rates. AC-3 changes acmod with the mode; E-AC-3 stays in
+    /// 3/2 + LFE (its descriptor's channels) and only its frame size changes. With ffmpeg on
+    /// the path, the frames of each are decoded strictly, every one of them.
+    #[test]
+    fn an_auto_track_follows_a_live_source() {
+        use tb_ac3::Codec::{Ac3, Eac3};
+        for (audio, codec, stereo_acmod) in [
+            (
+                "{ codec = \"eac3\", layout = \"auto\", kbps = 448 }",
+                Eac3,
+                7,
+            ),
+            ("{ layout = \"auto\", kbps = 448 }", Ac3, 2),
+        ] {
+            let plan = &plans(audio)[0];
+            let (tx, rx) = sync_channel(1024);
+            let (ltx, lrx) = sync_channel(DRAIN_MAX);
+            let follow = crate::metrics::Gauge::default();
+            follow.set(1);
+            let mut t = Track::new(
+                1,
+                plan,
+                0,
+                0,
+                0,
+                P0,
+                tx,
+                [Some(lrx), None],
+                Some(follow),
+                None,
+            )
+            .unwrap();
+            let mut kernels = Kernels::new();
+            let mut rng = tb_audio::signal::Rng(5);
+            let mut channels = 6;
+            let mut made = 0u64;
+            let origin = P0 + 13_500_000;
+            ltx.try_send(LiveAudio::Format(format(48_000, channels)))
+                .unwrap();
+            const STEPS: u64 = 200;
+            for j in 0..STEPS {
+                if j == 100 {
+                    channels = 2;
+                    ltx.try_send(LiveAudio::Format(format(48_000, channels)))
+                        .unwrap();
+                }
+                // 1024-sample blocks, up to half a second ahead of the play head.
+                let head = P0 + j * FRAME_TICKS;
+                while origin + made * 27_000_000 / 48_000 < head + 13_500_000 {
+                    let planes = (0..channels)
+                        .map(|_| {
+                            (0..1024)
+                                .map(|_| rng.uniform() as f32 * 0.5 - 0.25)
+                                .collect()
+                        })
+                        .collect();
+                    let at = origin + made * 27_000_000 / 48_000;
+                    ltx.try_send(LiveAudio::Block { at, planes }).unwrap();
+                    made += 1024;
+                }
+                t.step(&mut kernels);
+            }
+            let frames: Vec<Vec<u8>> = rx
+                .try_iter()
+                .map(|m| match m {
+                    CarrierMsg::Audio(_, _, au) => au.data,
+                    _ => panic!("not audio"),
+                })
+                .collect();
+            assert_eq!(frames.len(), STEPS as usize);
+            let info: Vec<_> = frames
+                .iter()
+                .map(|f| tb_ac3::inspect::inspect(f).unwrap())
+                .collect();
+            for (j, i) in info.iter().enumerate() {
+                assert_eq!(i.codec, codec);
+                assert_eq!(tb_ac3::broadcast::check(i), Ok(()));
+                let (acmod, bytes) = match j {
+                    20..=95 => (7, 1792),
+                    110.. => (stereo_acmod, 768),
+                    _ => continue,
+                };
+                assert_eq!(
+                    (i.acmod, i.frame_bytes),
+                    (acmod, bytes),
+                    "{codec:?} frame {j}"
+                );
+            }
+            assert_eq!(t.rate.get(), 192_000);
+            assert_eq!(t.encode_failed.get(), 0);
+            if std::process::Command::new("ffmpeg")
+                .arg("-version")
+                .output()
+                .is_err()
+            {
+                eprintln!("ffmpeg not found: decode skipped");
+                continue;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("track.bin");
+            std::fs::write(&path, frames.concat()).unwrap();
+            let format = if codec == Eac3 { "eac3" } else { "ac3" };
+            let out = std::process::Command::new("ffmpeg")
+                .args(["-nostdin", "-v", "error", "-err_detect"])
+                .arg("crccheck+bitstream+buffer+explode")
+                .args(["-xerror", "-f", format, "-i"])
+                .arg(&path)
+                .args(["-ac", "2", "-f", "s16le", "-"])
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && err.is_empty(), "{codec:?}: {err}");
+            // Every frame decoded: 1536 samples of two 16-bit channels each.
+            assert_eq!(out.stdout.len(), frames.len() * 1536 * 4, "{codec:?}");
+        }
+    }
+
     /// An encoder that fails sends its configuration's silent frame instead: the stream goes
     /// on.
     #[test]
