@@ -468,6 +468,7 @@ fn write_params(w: &mut Writer<'_>, p: &SessionParams) {
     w.u8(code::preset_to(p.preset));
     w.u8(p.threads);
     w.u16(p.idr_interval);
+    w.u16(p.idr_phase);
     write_cap(w, &p.cap);
     write_cap(w, &p.ceiling);
     w.u8(p.crf);
@@ -491,6 +492,7 @@ fn read_params(r: &mut Reader<'_>) -> Result<SessionParams, WireError> {
     let preset = code::preset(r.u8()?)?;
     let threads = r.u8()?;
     let idr_interval = r.u16()?;
+    let idr_phase = r.u16()?;
     let cap = read_cap(r)?;
     let ceiling = read_cap(r)?;
     let crf = r.u8()?;
@@ -507,6 +509,7 @@ fn read_params(r: &mut Reader<'_>) -> Result<SessionParams, WireError> {
         preset,
         threads,
         idr_interval,
+        idr_phase,
         cap,
         ceiling,
         crf,

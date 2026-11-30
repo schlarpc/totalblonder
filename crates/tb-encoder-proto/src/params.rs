@@ -481,6 +481,11 @@ pub struct SessionParams {
     pub threads: u8,
     /// Frames from one IDR picture to the next (N). Default: half a second.
     pub idr_interval: u16,
+    /// Where the IDR pictures fall on the grid: at index `i` (from the program's first
+    /// picture) with `(i + idr_phase) % N == 0`, and at the first. Programs of one carrier
+    /// with different phases do not code their IDR pictures together (SPEC §8.4). Below N;
+    /// default 0.
+    pub idr_phase: u16,
     /// The cap the session starts with.
     pub cap: RateCap,
     /// The largest cap the session will ever be given ([`SessionParams::check_cap`] refuses
@@ -542,6 +547,9 @@ pub enum ParamError {
     /// IDR interval 0, or SRAPs more than a second apart (SCTE 128-2 §6.4.2.3, p.12).
     #[error("IDR interval of {0} frames: 1 to one second of frames (SCTE 128-2 §6.4.2.3)")]
     IdrInterval(u16),
+    /// An IDR phase not below the IDR interval.
+    #[error("IDR phase {0}: below the IDR interval")]
+    IdrPhase(u16),
     /// CRF outside 1 to 51.
     #[error("crf {0}: 1 to 51")]
     Crf(u8),
@@ -573,6 +581,7 @@ impl SessionParams {
             preset: Preset::Veryfast,
             threads: 2,
             idr_interval: u16::try_from(rate.frames_in_ms(500)).unwrap_or(30),
+            idr_phase: 0,
             cap,
             ceiling: cap,
             crf: 20,
@@ -618,6 +627,9 @@ impl SessionParams {
         let per_second = u64::from(n).div_ceil(u64::from(d));
         if self.idr_interval == 0 || u64::from(self.idr_interval) > per_second {
             return Err(ParamError::IdrInterval(self.idr_interval));
+        }
+        if self.idr_phase >= self.idr_interval {
+            return Err(ParamError::IdrPhase(self.idr_phase));
         }
         if !(1..=51).contains(&self.crf) {
             return Err(ParamError::Crf(self.crf));

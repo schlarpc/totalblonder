@@ -32,7 +32,7 @@
 //! # IDR cadence
 //!
 //! A picture is an IDR picture when its index on the grid (from the first picture of the
-//! program) is a multiple of N, when the caller forces one, when it is the first of a worker,
+//! program) plus the session's phase is a multiple of N, when the caller forces one, when it is the first of a worker,
 //! or when N pictures have been coded since the last one (so SRAPs are never more than N
 //! apart, SCTE 128-2 §6.4.2.3). Without forced pictures, refusals or restarts that is exactly
 //! every N frames, and the phase survives all three. The worker is told per picture; a coded
@@ -536,7 +536,7 @@ impl Program {
             return Err(SubmitError::Timestamp { pts, last });
         }
         let n = self.params.idr_interval;
-        let index = self.grid_index(pts);
+        let index = self.grid_index(pts) + i64::from(self.params.idr_phase);
         let ticket = self.ticket;
         let since = self.since_idr;
         let g = self.generation.as_mut().ok_or(SubmitError::Unavailable)?;
@@ -929,6 +929,29 @@ mod tests {
             let _ = p.on_au(&au(&p, f.seq, 10)).unwrap();
         }
         assert_eq!(idrs, [true, false, true, false, false, false, true]);
+    }
+
+    /// With a phase the IDR pictures fall where `(index + phase) % N == 0`, after the first.
+    #[test]
+    fn the_idr_phase_shifts_the_grid() {
+        let mut params = program().params().clone();
+        params.idr_phase = 3;
+        let mut p = Program::new(params, 4).unwrap();
+        p.begin_generation().unwrap();
+        p.on_opened(6, 2, 100, 30).unwrap();
+        let mut idrs = Vec::new();
+        for i in 0..10 {
+            let f = send(&mut p, i);
+            if f.idr {
+                idrs.push(i);
+            }
+            take(&mut p, &f);
+            let _ = p.on_au(&au(&p, f.seq, 10)).unwrap();
+        }
+        assert_eq!(idrs, [0, 1, 5, 9]);
+        let mut bad = program().params().clone();
+        bad.idr_phase = bad.idr_interval;
+        assert!(bad.check().is_err());
     }
 
     #[test]
