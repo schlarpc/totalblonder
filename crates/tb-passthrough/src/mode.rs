@@ -340,14 +340,27 @@ impl ModeControl {
         grew
     }
 
-    /// The input cannot be passed through. An event only when this is news.
+    /// The input cannot be passed through. An event only when this is news: the stream was
+    /// not ineligible, or for other reasons or other observed values (a new format).
     pub(crate) fn ineligible(&mut self, now: Ticks27, reasons: Vec<Reason>) -> Option<ModeEvent> {
         self.good = Ticks27(0);
         self.count(&reasons);
-        let changed = self.set_reasons(reasons);
-        if self.mode == Mode::Ineligible && !changed {
+        let same = self.mode == Mode::Ineligible
+            && self.reasons.len() == reasons.len()
+            && self
+                .reasons
+                .iter()
+                .zip(&reasons)
+                .all(|(a, b)| a.rule == b.rule && a.observed == b.observed);
+        if same {
+            for (a, b) in self.reasons.iter_mut().zip(&reasons) {
+                a.count = a.count.saturating_add(b.count);
+                a.last = b.last;
+            }
             return None;
         }
+        self.reasons = reasons;
+        self.reasons.truncate(self.max_reasons);
         Some(self.event(now, Mode::Ineligible, Cause::Ineligible))
     }
 

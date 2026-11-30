@@ -193,7 +193,14 @@ struct Session {
     front: Front,
     group: Option<Group>,
     eligible: bool,
+    /// The picture format last judged at a random access point, and whether it is the
+    /// program's: a stream in another format is not judged group by group, only again when
+    /// its format changes.
+    format: Option<(FormatKey, bool)>,
 }
+
+/// A stream's picture format as its headers give it: size, scan, frame rate (reduced).
+type FormatKey = ((u32, u32), Option<Scan>, Option<(u64, u64)>);
 
 #[derive(Debug)]
 enum Clock {
@@ -294,6 +301,13 @@ pub struct VideoGate {
     /// the encoder path has the pictures up to the passed stream's end: a fall back shows
     /// them (`hold`, SPEC §9.5) when nothing follows, and the decoder starts a group early.
     last_released: Vec<DecodeAu>,
+}
+
+fn scan_name(s: Scan) -> &'static str {
+    match s {
+        Scan::Progressive => "progressive",
+        Scan::Interlaced => "interlaced",
+    }
 }
 
 fn rescale(tb: Rational, t: i64) -> i64 {
@@ -505,6 +519,7 @@ impl VideoGate {
             front,
             group: None,
             eligible,
+            format: None,
         });
     }
 
@@ -654,6 +669,13 @@ impl VideoGate {
             let complete_at = held.meta.arrival;
             if let Some(g) = self.session.as_mut().and_then(|s| s.group.take()) {
                 self.close_group(now, g, complete_at);
+            }
+            if !self.format_at_rap(now, &held) {
+                // another format: the decoder's, not held, not judged
+                if !held.decoded {
+                    self.decode(&mut held);
+                }
+                return;
             }
             // the mode may have changed: route this one by the new mode
             let feed_now =
@@ -953,26 +975,6 @@ impl VideoGate {
             group: Some(gi),
             au,
         };
-        // eligibility: the format
-        let fmt = self.format_reasons(&g);
-        if !fmt.is_empty() {
-            if self.run.as_ref().is_some_and(|r| r.passing) {
-                self.leave(now);
-            }
-            self.run = None;
-            let fmt: Vec<Reason> = fmt
-                .into_iter()
-                .map(|r| r.at(at(g.aus.first().map(|a| a.index))))
-                .collect();
-            if let Some(ev) = self.ctl.ineligible(now, fmt) {
-                self.out.push_back(VideoOutput::Event(ev));
-            }
-            self.decode_group(&mut g);
-            return;
-        }
-        if let Some(ev) = self.ctl.eligible(now) {
-            self.out.push_back(VideoOutput::Event(ev));
-        }
         let mut pre = Vec::new();
         if g.loss {
             pre.push(
@@ -1281,12 +1283,53 @@ impl VideoGate {
 
     // ------------------------------------------------------------------------------ verdict
 
-    fn format_reasons(&self, g: &Group) -> Vec<Reason> {
+    /// Judges the format at a random access point (`held`, which starts a group): true if
+    /// the stream is in the program's format (or its headers do not say, and it was). The
+    /// format is judged when it changes, not group by group: a stream in another format is
+    /// ineligible, said once with every mismatch (size, scan and rate together), and its
+    /// groups are not held or verified until its format changes.
+    fn format_at_rap(&mut self, now: Ticks27, held: &Held) -> bool {
+        let Some((key, reasons)) = self.format_of(held) else {
+            return self
+                .session
+                .as_ref()
+                .and_then(|s| s.format)
+                .is_none_or(|f| f.1);
+        };
+        let ok = reasons.is_empty();
+        let Some(s) = self.session.as_mut() else {
+            return ok;
+        };
+        if s.format.is_some_and(|f| f.0 == key) {
+            return ok;
+        }
+        s.format = Some((key, ok));
+        if ok {
+            if let Some(ev) = self.ctl.eligible(now) {
+                self.out.push_back(VideoOutput::Event(ev));
+            }
+            return true;
+        }
+        if self.run.as_ref().is_some_and(|r| r.passing) {
+            self.leave(now);
+        }
+        self.run = None;
+        let at = At {
+            group: Some(self.next_group),
+            au: Some(held.index),
+        };
+        let reasons = reasons.into_iter().map(|r| r.at(at)).collect();
+        if let Some(ev) = self.ctl.ineligible(now, reasons) {
+            self.out.push_back(VideoOutput::Event(ev));
+        }
+        false
+    }
+
+    /// The format of a random access point's headers and every way it is not the
+    /// program's (`None`: no headers to say).
+    fn format_of(&self, first: &Held) -> Option<(FormatKey, Vec<Reason>)> {
         let t = &self.target;
         let mut r = Vec::new();
-        let Some(first) = g.aus.first() else {
-            return r;
-        };
         let (size, scan, rate) = match &first.facts {
             Facts::M2v(i) => match i.seq {
                 Some(s) => (
@@ -1320,10 +1363,8 @@ impl VideoGate {
                 None => (None, None, None),
             },
         };
-        let Some(size) = size else {
-            // no headers: not this check's business (PT-GROUP-START says it)
-            return r;
-        };
+        // no headers: not this check's business (PT-GROUP-START says it)
+        let size = size?;
         if size != (t.width, t.height) {
             r.push(Reason::gate(
                 Rule::FormatSize,
@@ -1334,8 +1375,8 @@ impl VideoGate {
         if scan != Some(t.scan) {
             r.push(Reason::gate(
                 Rule::FormatScan,
-                format!("{scan:?}"),
-                format!("{:?}", t.scan),
+                scan.map_or("not signaled", scan_name),
+                scan_name(t.scan),
             ));
         }
         let (n, d) = t.frame_rate;
@@ -1348,7 +1389,7 @@ impl VideoGate {
                 format!("{}/{} fps", want.0, want.1),
             ));
         }
-        r
+        Some(((size, scan, rate), r))
     }
 
     /// Stamps, verifies and models a complete group. `None`: the group cannot start a run
