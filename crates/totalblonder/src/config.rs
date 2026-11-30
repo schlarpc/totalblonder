@@ -204,6 +204,7 @@ struct VideoFile {
     inputs_per_worker: u8,
     spare_cpu_cores: f64,
     placement: String,
+    input_clock: String,
 }
 
 impl Default for VideoFile {
@@ -219,6 +220,7 @@ impl Default for VideoFile {
             inputs_per_worker: 1,
             spare_cpu_cores: 0.0,
             placement: "measured".into(),
+            input_clock: "follow".into(),
         }
     }
 }
@@ -943,6 +945,10 @@ pub struct Plant {
     /// An input's first place is the card's decoder (`[video] placement = "measured"`, the
     /// default), not the capacity table's (`"table"`); the governor corrects either.
     pub placement_measured: bool,
+    /// A live input's session is locked to the output's ticks (`[video] input_clock =
+    /// "lock"`) instead of following the producer's clock by an estimate (`"follow"`, the
+    /// default): `tb_timeline::MapperConfig::lock`.
+    pub input_clock_locked: bool,
     /// Control API address.
     pub control: Option<std::net::SocketAddr>,
     /// The table version file.
@@ -1754,6 +1760,11 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
             "measured" => true,
             "table" => false,
             x => return Err(rule(format!("video placement {x:?}: measured or table"))),
+        },
+        input_clock_locked: match f.video.input_clock.as_str() {
+            "follow" => false,
+            "lock" => true,
+            x => return Err(rule(format!("video input_clock {x:?}: follow or lock"))),
         },
         spare_cpu_cores: {
             let c = f.video.spare_cpu_cores;

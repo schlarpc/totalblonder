@@ -70,7 +70,30 @@ pub struct MapperConfig {
     /// long as the session lasts. Started on the grid, its pictures are shown at their own
     /// times, and the sound, which the same map moves, is with them.
     pub grid: Option<(Ticks27, Ticks27)>,
+    /// The output's tick (the time between two of its pictures or fields), if the session is
+    /// to be *locked* to the output's clock instead of following the producer's (default:
+    /// none, the skew estimate above).
+    ///
+    /// A map that follows the producer moves all the time, by the estimate's noise if by
+    /// nothing else, and with it the input's pictures move against the output's ticks: the
+    /// frame clock shows each at a tick, the sound is where the map puts it, and the two are
+    /// apart by up to a tick, another amount every few minutes. A locked session maps input
+    /// time to output time at the rate of exactly 1, so its pictures stay where the session's
+    /// start put them (on the ticks, with `grid`). What the producer's clock is off by shows
+    /// in the buffer's depth instead (measured as for `depth_tau`, without network delay,
+    /// against the depth the session settled at); when that is off by most of a tick, the
+    /// map moves by one whole tick, at
+    /// [`LOCK_SLEW_PPM`], and is locked again: the frame clock repeats or drops one picture
+    /// on the way, as it must for such a producer, and the sound is resampled across it.
+    pub lock: Option<Ticks27>,
 }
+
+/// How fast a locked session's map moves from one tick to the next, parts per million: a tick
+/// of 16.7 ms in 33 s, and what the sound's pitch is off by meanwhile (a hundredth of a
+/// semitone).
+pub const LOCK_SLEW_PPM: i64 = 500;
+/// Time constant of the end of such a move (the last 2.5 ms), 27 MHz ticks: 5 s.
+const LOCK_TAU: i128 = 5 * 27_000_000;
 
 impl Default for MapperConfig {
     fn default() -> Self {
@@ -83,6 +106,7 @@ impl Default for MapperConfig {
             live_timeout: Ticks27::from_secs(2),
             jump_packets: 3,
             grid: None,
+            lock: None,
             depth_tau: Ticks27::from_secs(600),
             depth_max_ppm: 50.0,
         }
@@ -141,6 +165,17 @@ struct Session {
     /// Since when the depth has been out of range.
     depth_bad_since: Option<i64>,
     skew: SkewEstimator,
+    /// The session's first frame: its input time and its output time (`MapperConfig::lock`:
+    /// the line of rate 1 the map is held to).
+    start: (i64, i64),
+    /// The depth a locked session keeps, once its first bucket has said what it is.
+    lock_depth: Option<i64>,
+    /// Buckets in a row that said the depth is off, signed.
+    lock_votes: i8,
+    /// How far from that line a locked map is to be: whole ticks.
+    lock_target: i64,
+    /// The estimator's bucket the depth was last looked at for.
+    lock_seen: Option<i64>,
 }
 
 impl Session {
@@ -168,6 +203,11 @@ impl Session {
                 suspects: 0,
                 depth_bad_since: None,
                 skew,
+                start: (pts, out),
+                lock_depth: None,
+                lock_votes: 0,
+                lock_target: 0,
+                lock_seen: None,
             },
             out,
         )
@@ -217,6 +257,74 @@ impl Session {
         base.saturating_add(cfg.live_timeout.0)
     }
 
+    /// `MapperConfig::lock`: holds the map to the line of rate 1 through the session's start,
+    /// `lock_target` away from it, and moves the target by a tick when the depth says so.
+    /// `out` is the map's time for `pts`, the frame at hand.
+    fn lock(&mut self, unit: i128, jitter: i64, pts: i64, out: i64) {
+        let (in0, out0) = self.start;
+        // where the map is from the line
+        let dev = i128::from(out) - (i128::from(out0) + i128::from(pts) - i128::from(in0));
+        let left = i128::from(self.lock_target) - dev;
+        // The depth, once for each bucket the estimator closes (its fastest frame: the depth
+        // without network delay), as it will be when the map has come to its target.
+        if let Some((x, d)) = self.skew.floor()
+            && self.lock_seen != Some(x)
+        {
+            self.lock_seen = Some(x);
+            let depth = i128::from(self.map(x)) - (i128::from(x) + i128::from(d)) + left;
+            match self.lock_depth {
+                // The first bucket says what depth the session really has: a session's first
+                // picture is often slower than the ones after it (a decoder that has just
+                // been opened), and the buffer is then that much deeper than it was set up
+                // to be. That depth is kept, not worked off: the pictures stay on their
+                // ticks. Only one outside half to one and a half times `J` is brought to
+                // `J`, by whole ticks.
+                None => {
+                    let j = i128::from(jitter);
+                    let mut keep = depth;
+                    if depth * 2 < j || depth * 2 > j * 3 {
+                        let ticks = (j - depth) / unit;
+                        self.lock_target = sat(i128::from(self.lock_target) + ticks * unit);
+                        keep = depth + ticks * unit;
+                    }
+                    self.lock_depth = Some(sat(keep));
+                }
+                // Too shallow by three quarters of a tick, three buckets running: a tick
+                // later; too deep: a tick earlier. After the step the depth is a quarter of
+                // a tick off the other way, so the steps of a steady producer are a tick of
+                // its drift apart, and noise makes none.
+                Some(keep) => {
+                    let short = i128::from(keep) - depth;
+                    let vote = if short * 4 > unit * 3 {
+                        1
+                    } else if short * 4 < -unit * 3 {
+                        -1
+                    } else {
+                        0
+                    };
+                    self.lock_votes = if vote != 0 && vote == self.lock_votes.signum() {
+                        self.lock_votes + vote
+                    } else {
+                        vote
+                    };
+                    if self.lock_votes.abs() >= 3 {
+                        let step = i128::from(self.lock_votes.signum()) * unit;
+                        self.lock_target = sat(i128::from(self.lock_target) + step);
+                        self.lock_votes = 0;
+                    }
+                }
+            }
+        }
+        let left = i128::from(self.lock_target) - dev;
+        let max = i128::from(LOCK_SLEW_PPM) * 1000;
+        let ppb = sat((left * PPB / LOCK_TAU).clamp(-max, max));
+        if ppb != self.skew_ppb {
+            self.anchor_out_n = self.map_n(pts);
+            self.anchor_in = pts;
+            self.skew_ppb = ppb;
+        }
+    }
+
     fn place(&mut self, cfg: &MapperConfig, pts: i64, arrival: i64) -> Result<i64, SessionEnd> {
         let d_in = i128::from(pts) - i128::from(self.ref_in);
         // SPEC §5.3 Discontinuity: "a timestamp goes backwards".
@@ -250,7 +358,10 @@ impl Session {
             self.depth_bad_since = None;
         }
         // SPEC §5.3 Skew estimate. Re-anchor at this frame so the map stays continuous.
-        if self.skew.sample(pts, arrival) {
+        let estimated = self.skew.sample(pts, arrival);
+        if let Some(unit) = cfg.lock.filter(|u| u.0 > 0) {
+            self.lock(i128::from(unit.0), cfg.jitter.0, pts, out);
+        } else if estimated {
             let ppb = self.skew.ppb().saturating_add(self.depth_term_ppb(cfg));
             let max = (cfg.skew_max_ppm.clamp(0.0, 100_000.0) * 1000.0) as i64;
             let ppb = ppb.clamp(-max, max);
@@ -396,6 +507,83 @@ mod tests {
         for k in k0..k0 + n {
             let r = m.frame(Ticks27(pts0 + k * F30), Ticks27(arr0 + k * F30), false);
             assert!(matches!(r, Mapped::At(_)), "frame {k}: {r:?}");
+        }
+    }
+
+    /// A producer at 29.97 pictures a second of its own clock, which runs `ppm` fast, for
+    /// `secs` through a locked mapper (grid and lock on the output's ticks), with arrival
+    /// jitter of 0 to 20 ms. Returns the share of the pictures after the first minute whose
+    /// output time is on a tick (within 0.1 ms), the least and the greatest depth against the
+    /// jitter-free arrival, the greatest step of the output time away from a picture's own
+    /// 33.4 ms in parts per million, and how the session ended.
+    fn locked(ppm: i64, secs: i64) -> (f64, i64, i64, i64, Option<SessionEnd>) {
+        const P: i64 = 900_900;
+        const UNIT: i64 = 450_450;
+        let cfg = MapperConfig {
+            grid: Some((Ticks27(0), Ticks27(P))),
+            lock: Some(Ticks27(UNIT)),
+            ..MapperConfig::default()
+        };
+        let mut m = Mapper::new(cfg);
+        let n = secs * 30;
+        let mut seed = 0x9e37_79b9u64;
+        let (mut on, mut all, mut dmin, mut dmax, mut step) =
+            (0u64, 0u64, i64::MAX, i64::MIN, 0i64);
+        let mut last: Option<i64> = None;
+        for k in 0..n {
+            let real = (i128::from(k * P) * 1_000_000 / i128::from(1_000_000 + ppm)) as i64;
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let arrival = real + 1_350_000 + ((seed >> 33) % 540_000) as i64;
+            let r = m.frame(Ticks27(k * P), Ticks27(arrival), k == 0);
+            if let Some(e) = r.ended() {
+                return (0.0, dmin, dmax, step, Some(e));
+            }
+            let at = r.at().unwrap().0;
+            if let Some(l) = last {
+                step = step.max(((at - l - P) * 1_000_000 / P).abs());
+            }
+            last = Some(at);
+            if k > 30 * 60 {
+                all += 1;
+                let off = at.rem_euclid(UNIT);
+                on += u64::from(off.min(UNIT - off) < 2_700);
+                let depth = at - (real + 1_350_000);
+                dmin = dmin.min(depth);
+                dmax = dmax.max(depth);
+            }
+        }
+        (on as f64 / all as f64, dmin, dmax, step, None)
+    }
+
+    /// A locked session keeps its pictures on the output's ticks: all of them for a producer
+    /// on our clock, and all but the moves from tick to tick for one that is off (a move
+    /// every tick of drift: 5.5 minutes at 50 parts per million, 55 s at 300; each takes
+    /// half a minute). The depth stays within a tick and a half of where it started, no
+    /// output time ever moves faster than the slew, and no session ends.
+    #[test]
+    fn a_locked_session_stays_on_the_output_ticks() {
+        const UNIT: i64 = 450_450;
+        let j = MapperConfig::default().jitter.0;
+        for (ppm, least_on) in [
+            (0, 1.0),
+            (5, 0.97),
+            (50, 0.85),
+            (-50, 0.85),
+            (300, 0.2),
+            (-300, 0.2),
+        ] {
+            let (on, dmin, dmax, step, end) = locked(ppm, 3600);
+            assert_eq!(end, None, "{ppm} ppm");
+            assert!(on >= least_on, "{ppm} ppm: on a tick {on}");
+            // (the start is put on the grid: up to a frame period deeper than J)
+            assert!(dmin > j - UNIT * 3 / 2, "{ppm} ppm: depth {dmin}..{dmax}");
+            assert!(
+                dmax < j + 900_900 + UNIT * 3 / 2,
+                "{ppm} ppm: depth {dmin}..{dmax}"
+            );
+            assert!(step <= LOCK_SLEW_PPM + 1, "{ppm} ppm: step {step}");
         }
     }
 

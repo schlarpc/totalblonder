@@ -409,6 +409,16 @@ there. Three things made it, and with them gone it is within a millisecond at ev
   arrival), so the pictures of an input at the output's rate are shown at their own times.
   An input at another rate, or one whose clock drifts, still has its pictures up to half a
   tick either side of their sound: that is what showing them at another rate is.
+  And a map that follows the producer's clock moves by itself: the depth term brings the
+  buffer to `J` when the session's first picture was slower than the ones after it (a
+  decoder just opened; 30 parts per million for minutes on a quiet machine, more after an
+  overloaded start), and the pictures move off the ticks again. With `[video] input_clock =
+  "lock"` (`MapperConfig::lock`; not the default yet) a session's map has the rate of
+  exactly 1: it keeps the depth its first two seconds showed, and when the producer's clock
+  has moved that depth by three quarters of a tick (three readings running) the map moves by
+  one whole tick at 500 parts per million and is locked again. Measured with the looping
+  sync clip over 200 s: the sound 0 to 1 ms from its picture throughout, where the following
+  map was 3 ms off after 95 s.
 - The AC-3 encoder delays its input by 256 samples (5.3 ms), which nothing took off: an
   input's blocks are now put that much earlier on the track's time line.
 - A video hub that fell behind its clock left the frame periods it missed out, and the

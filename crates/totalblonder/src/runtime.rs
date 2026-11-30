@@ -328,6 +328,8 @@ fn start_live(
             delay,
             // 30000/1001 Hz: the frame of every program format, two of a 720p program's
             grid: (p0, 900_900),
+            // 59.94 Hz: a field of an interlaced program, a frame of a 720p one
+            lock: plant.input_clock_locked.then_some(450_450),
             priority: p.priority,
             card: card.as_ref().map(|c| (Arc::clone(&c.regions), decoder)),
         };
