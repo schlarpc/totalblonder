@@ -147,6 +147,12 @@ struct Entry {
     too_much_for_software: bool,
     /// Its pictures are not counted before this ([`Policy::grace`]).
     counted_from: Instant,
+    /// It goes up to the card only while the card's decoder is under this, percent:
+    /// [`Policy::card_room`], and five less each time it came down again after going up. An
+    /// input takes what its pictures take (a 1080-line one several times a 480-line one's
+    /// share), and one that filled the card from 79 % to 88 % would go up and come down for
+    /// ever at one threshold for all.
+    raise_below: f64,
 }
 
 /// A move the governor made.
@@ -221,6 +227,7 @@ impl Governor {
             hold: self.policy.clean,
             too_much_for_software: false,
             counted_from: now,
+            raise_below: self.policy.card_room,
         };
         match self.inputs.iter().position(Option::is_none) {
             Some(i) => {
@@ -480,6 +487,9 @@ impl Governor {
             _ => clean,
         };
         e.hold_until = now + e.hold;
+        if e.raised.is_some() && e.level == Level::Card {
+            e.raise_below = (e.raise_below - 5.0).max(40.0);
+        }
         e.seen.clear();
         e.counted_from = now + self.policy.grace;
         self.moves.push(Move {
@@ -497,7 +507,7 @@ impl Governor {
         let room = self.room();
         // A card that says how busy its decoder is takes another input only with room for
         // it; one that does not say is tried (the wait above).
-        let card = self.card_use().is_none_or(|p| p < self.policy.card_room);
+        let card_use = self.card_use();
         let best = self
             .inputs
             .iter()
@@ -507,6 +517,7 @@ impl Governor {
                 if e.level >= e.top || now < e.hold_until {
                     return None;
                 }
+                let card = card_use.is_none_or(|p| p < e.raise_below);
                 let to = match e.level {
                     // from key frames to where it may be: the card if it may, else software
                     Level::KeyFrames if e.top == Level::Card && card => Level::Card,
