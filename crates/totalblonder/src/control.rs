@@ -3,7 +3,9 @@
 //!
 //! - `GET /healthz` → `ok`
 //! - `GET /api/metrics` → Prometheus text (SPEC §11.3 names)
-//! - `GET /api/state` → the same values as JSON
+//! - `GET /api/state` → one JSON object: `series`, the same values as an array of
+//!   `{name, labels, value}`, and one member per document a part of the server adds
+//!   ([`Registry::add_doc`]; `passthrough`). (Until 2026-11-30 the whole answer was that array.)
 //!
 //! Deliberately small: one thread, one request per connection, a 2 s read timeout, requests
 //! over 8 KiB refused. Nothing it does can affect the stream: it only reads atomics.
