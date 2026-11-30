@@ -173,7 +173,8 @@ pub struct MuxParams {
 /// the least, at most `limit`, at which every access unit is in time and the group ends no
 /// more than `slack` after it would at `limit` from `reference` (the same end for a delivery
 /// as early as possible at `limit` since the run began; `None` for a run's first group:
-/// from its first access unit's `DTS − D`). Returns the rate, the group's end at it, and the
+/// from its first access unit's `DTS − D`), or after the next group may start anyway
+/// ([`next_free`]). Returns the rate, the group's end at it, and the
 /// reference's new end. `Err`: not in time even at `limit` from `carry` (or the
 /// reference itself is late), with the rate that would be needed from `carry` (up to 4
 /// Gbit/s).
@@ -189,7 +190,8 @@ pub(crate) fn paced_rate(
     let Ok(ref_end) = run(reference, units, d, limit) else {
         return Err(need());
     };
-    let ok = |r: u64| run(carry, units, d, r).is_ok_and(|e| e <= ref_end.saturating_add(slack));
+    let allowed = ref_end.max(next_free(units, d)).saturating_add(slack);
+    let ok = |r: u64| run(carry, units, d, r).is_ok_and(|e| e <= allowed);
     if !ok(limit) {
         return Err(need());
     }
@@ -206,17 +208,25 @@ pub(crate) fn paced_rate(
     Ok((hi, end, ref_end))
 }
 
+/// A time before which the next group's first access unit cannot start anyway: the last one's
+/// `DTS − D` (the next one's DTS is later). A group that ends by then leaves the next one as
+/// much as any delivery would.
+fn next_free(units: &[Unit], d: i64) -> i64 {
+    units.last().map_or(i64::MIN, |u| u.dts.saturating_sub(d))
+}
+
 /// The latest time the delivery of a stream's first group (`units`, buffer delay `d`) may
 /// begin at a switch: every access unit still in time at `limit`, and the group's end no more
 /// than `slack` after its end when delivered as early as possible (from the first access
-/// unit's `DTS − D`) at `limit`. A start later than that would leave the stream less in the
+/// unit's `DTS − D`) at `limit`, or after the next group may start anyway ([`next_free`]). A start later than that would leave the stream less in the
 /// decoder's buffer than its coding counted on for the groups after this one, and they would
 /// need more rate. `None` if the group does not fit `limit` even from `DTS − D`. A later start
 /// never ends earlier, so the search is a bisection.
 pub(crate) fn latest_start(units: &[Unit], d: i64, limit: u64, slack: i64) -> Option<i64> {
     let first = units.first()?.dts;
     let asap = run(None, units, d, limit).ok()?;
-    let ok = |c: i64| run(Some(c), units, d, limit).is_ok_and(|e| e <= asap.saturating_add(slack));
+    let allowed = asap.max(next_free(units, d)).saturating_add(slack);
+    let ok = |c: i64| run(Some(c), units, d, limit).is_ok_and(|e| e <= allowed);
     let mut lo = first.saturating_sub(d);
     if !ok(lo) {
         return None;
