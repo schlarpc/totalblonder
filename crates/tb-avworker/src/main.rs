@@ -682,6 +682,7 @@ impl Worker {
             hw: if gpu { self.hw.as_ref() } else { None },
             device_frames: gpu && s.device_frames && self.cfg.device_slots > 0,
             held_frames: self.cfg.device_slots,
+            no_drc: matches!(s.info.codec, CodecId::Ac3 | CodecId::Eac3),
         };
         let dec = av::Decoder::open(codec, &p).map_err(|e| {
             if e.0 == av::ENOMEM {

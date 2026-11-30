@@ -1097,7 +1097,11 @@ MPEG-2 allows 1080p at 29.97 or 30 fps, so no interlacing is needed for it (stan
   and TVs without E-AC-3 play no sound (`tb-ts-verify` rule `PMT-AUDIO-AC3-CM`, S3 on 0x02
   and 0x03).
 - Loudness: every input is normalized to −24 LKFS, with a true-peak limit of −2 dBTP, and
-  every track carries `dialnorm` −24, including silence (standards-digest §5.4). The libav
+  every track carries `dialnorm` −24, including silence (standards-digest §5.4).
+  **[changed 2026-11-30]** AC-3 and E-AC-3 inputs are decoded without their dynamic range
+  control words (libavcodec's `drc_scale` 0; its default applies them): the decoded sound is
+  the coded content at the loudness its dialnorm states (A/53-5 §5.5), which is what a
+  passed track's dialnorm is measured against (§9.4) and what the normalizer measures. The libav
   default of −31 must be overridden (software-survey §3.2). **[proposed]** For live input the
   normalizer is a slow gain driven by an `ebur128` measurement, not one-pass `loudnorm`, which
   adds up to 3 s of latency [K] (software-survey §3.2).

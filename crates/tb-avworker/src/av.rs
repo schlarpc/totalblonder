@@ -243,6 +243,11 @@ pub struct OpenParams<'a> {
     /// With `device_frames`: pictures held outside the decoder at once (added to a surface
     /// pool of fixed size).
     pub held_frames: u16,
+    /// AC-3 and E-AC-3: decode without the stream's dynamic range control words (dynrng,
+    /// A/52 §7.7.1; libavcodec's `drc_scale` 0, its default 1 applies them). The sound is then
+    /// the coded content at its own loudness, which its dialnorm states (A/53-5 §5.5) and the
+    /// server measures; the receiver applies the control words of what goes on air.
+    pub no_drc: bool,
 }
 
 /// An open decoder.
@@ -308,6 +313,17 @@ impl Decoder {
                         c.hwaccel_flags |= ffi::AV_HWACCEL_FLAG_UNSAFE_OUTPUT;
                     }
                 }
+            }
+        }
+        if p.no_drc {
+            // SAFETY: `priv_data` is the codec's private options object, which
+            // avcodec_alloc_context3 allocated with its defaults for `codec`; the name is a
+            // NUL-terminated string; the call only writes the option (or fails if the codec
+            // has no such option, which leaves the context as it was).
+            let r =
+                unsafe { ffi::av_opt_set_double((*ctx).priv_data, c"drc_scale".as_ptr(), 0.0, 0) };
+            if r < 0 {
+                return Err(AvErr(r));
             }
         }
         // SAFETY: the context was allocated for `codec`; no options dictionary.
