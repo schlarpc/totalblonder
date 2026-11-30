@@ -346,6 +346,19 @@ impl Eac3 {
             && (self.in_frame || !self.hdr.is_empty() || !self.au_blocks.is_multiple_of(6))
     }
 
+    /// Ends the input: the access unit in progress, when its frames are all complete (no
+    /// frame cut off, and independent substream 0 has all of its blocks). Its following
+    /// frames of other substreams cannot be told from missing ones; it is taken as it is.
+    pub(crate) fn finish(&mut self) -> Option<Eac3Au> {
+        if self.hunting || self.in_frame || !self.hdr.is_empty() {
+            return None;
+        }
+        if self.au_blocks == 0 || !self.au_blocks.is_multiple_of(6) {
+            return None;
+        }
+        self.au.take()
+    }
+
     /// Restarts by hunting for a syncword (after lost packets).
     pub(crate) fn resync(&mut self) {
         self.hunting = true;

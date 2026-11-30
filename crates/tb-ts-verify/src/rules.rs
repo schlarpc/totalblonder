@@ -6,8 +6,8 @@
 //! page minus 14; for every other document printed and PDF pages agree. Sources: ITU-T H.222.0
 //! (06/2012), ETSI TR 101 290 V1.4.1, ANSI/SCTE 54 2024 (and 2009 for its PID table), ATSC
 //! A/65:2013, A/53 Part 3:2013 (and its Amendment 1), A/53 Part 5:2014, A/53 Part 6:2013,
-//! A/52:2012 Annexes A, E and G, ANSI/SCTE 128-1 2020 and 128-2 2018, ITU-T H.262 (02/2000)
-//! for the video buffer constants, ITU-T H.264 (V16) for its syntax and level limits.
+//! A/52:2012 Annexes A, E and G, A/71:2012, ANSI/SCTE 128-1 2020 and 128-2 2018, ITU-T H.262
+//! (02/2000) for the video buffer constants, ITU-T H.264 (V16) for its syntax and level limits.
 
 use serde::Serialize;
 
@@ -320,8 +320,8 @@ rules! {
         "Audio components of a program with the same language and the same service type (bsmod or audio_service_type) each carry a component_name_descriptor (0xA3).";
     DescEac3, "DESC-EAC3", Descriptor, S2, Yes, "A/52 Annex G §G3.5, Tables G.1-G.6", "262-268",
         "E-AC-3_audio_descriptor: at least two bytes; reserved bits 1; the fields its flags announce fit the length; zero_bits are zero without bsid; priority is not 00; audio_service_type, full_service_flag and number_of_channels meet the restrictions of Tables G.2 and G.3 (110 and 111 are reserved); language_flag_2 only with 1+1.";
-    DescEac3Atsc, "DESC-EAC3-ATSC", Descriptor, S3, Yes, "A/53-3 §5.8.1.3; A/53-6 §5.1, §5.3, §7.1, §7.1.5, §7.2.8; A/52 §G3.5; SCTE 54 §7.9.3.3", "16; 8-9, 11, 13; 264-267; 20",
-        "E-AC-3 descriptor on ATSC/cable: bsid, when sent, is 16; audio_service_type is CM, VI or HI; number_of_channels is not 1+1. On service_type 0x02 and 0x03 (or when no VCT has given it) it is not more than 5.1 and announces no substream1-3; on 0x07 the substream flags count the independent substreams besides 0 (both judged with the stream's access units).";
+    DescEac3Atsc, "DESC-EAC3-ATSC", Descriptor, S3, Yes, "A/53-3 §5.8.1.3; A/53-6 §5.1, §5.3, §7.1, §7.1.5, §7.2, §7.2.8; A/52 §G3.5; SCTE 54 §7.9.3.3", "16; 8-9, 11-13; 264-267; 20",
+        "E-AC-3 descriptor on ATSC/cable: bsid, when sent, is 16; number_of_channels is not 1+1. On service_type 0x02 and 0x03 (or when no VCT gives it by the end) audio_service_type is CM, VI or HI, number_of_channels is not more than 5.1 and no substream1-3 is announced; on 0x07 audio_service_type is one of A/53-6 §7.2.1-7.2.7 (not E, 110) and the substream flags count the independent substreams besides 0. The service type comes from the VCT; channel counts and substream flags are judged with the stream's access units.";
     DescEac3Stream, "DESC-EAC3-STREAM", Descriptor, S3, Yes, "A/53-3 §5.8.1.3; A/52 §G3.5; H.222.0 §2.4.4", "16; 264-266; 46",
         "The E-AC-3 descriptor matches independent substream 0: audio_service_type equals its bsmod, bsid (when sent) its bsid, and number_of_channels the main service of each access unit (mono, stereo, up to 3/2 + LFE, or 101 when its dependent substream takes it beyond 5.1). Each syncframe is judged by the PMT valid when its first packet arrives: a new version is valid once its last byte has left Bsys (with the buffer model and a known rate).";
     DescAvc, "DESC-AVC", Descriptor, S2, Yes, "H.222.0 §2.6.64, Table 2-89", "96-97",
@@ -452,6 +452,20 @@ rules! {
         "modulation_mode is not reserved (0x00, 0x06 to 0x7F); ETM_location is not 11; service_type is not 0x00; source_id 0 only in a CVCT; inactive channels (program_number 0) are hidden.";
     VctSourceDup, "VCT-SOURCE-ID-DUP", Psip, S3, Yes, "A/65 §6.3.1, §6.3.2", "34, 37",
         "source_id values 0x0001 to 0x0FFF are unique within the transport stream (channels of different programs do not share one).";
+    VctClistSyntax, "VCT-CLIST-SYNTAX", Psip, S3, Yes, "A/71 §6, Table 6.1", "8-9",
+        "component_list_descriptor (tag 0xBB) of a VCT channel: descriptor_length at most 253; component_count 1 to 36; each length_of_details at most 246; the components fill the descriptor exactly.";
+    VctClistTypeDup, "VCT-CLIST-TYPE-DUP", Psip, S3, Yes, "A/71 §6.1", "9",
+        "A stream_type occurs at most once in one component_list_descriptor.";
+    VctClistInstances, "VCT-CLIST-INSTANCES", Psip, S3, Yes, "A/71 §6, §6.1", "7-9",
+        "A channel's descriptor loop holds at most two component_list_descriptors: with two, one has alternate 0 and the other alternate 1; with one, its alternate flag is 0.";
+    VctClistMissing, "VCT-CLIST-MISSING", Psip, S3, Yes, "A/71 §4; A/53-6 §7.2.9", "6; 14",
+        "An active channel of service_type 0x07 carries one or two component_list_descriptors (an E-AC-3 stream on it needs one in any case).";
+    VctClistFormatId, "VCT-CLIST-FORMAT-ID", Psip, S3, Yes, "A/71 §6", "8",
+        "In a component_list_descriptor, the stream types an ATSC standard defines (0x02, 0x1B, 0x81, 0x87) have format_identifier 0x47413934 (\"GA94\").";
+    VctClistEac3, "VCT-CLIST-EAC3", Psip, S3, Yes, "A/53-6 §7.2, §7.2.9, Table 7.1", "11, 14",
+        "On a channel of service_type 0x07, the stream_info_details of E-AC-3 (stream_type 0x87) follow Table 7.1: length_of_details 1, the reserved bit 1, max_channels 1 to 8 (at most 7.1).";
+    VctClistOther, "VCT-CLIST-OTHER", Psip, S4, Yes, "A/71 §4, §5, Annex B.1", "6-7, 12",
+        "A component_list_descriptor on a channel of a service_type other than 0x07 and 0x09: legal, but only parameterized services define it, and receivers that do not know it ignore it.";
     EitWindow, "EIT-WINDOW", Psip, S3, Yes, "A/65 §5, §6.5", "21-22, 40",
         "Every event in EIT-k overlaps the k-th 3-hour UTC window after the one containing the STT's time (checked away from window boundaries).";
     EitOrder, "EIT-ORDER", Psip, S3, Yes, "A/65 §6.5", "41, 43",
@@ -486,6 +500,10 @@ rules! {
         "A service_location_descriptor equals the PMT on air: the same PCR_PID, and every elementary stream with the same stream_type, PID and language (zeros when the PMT gives none).";
     VctSldMissing, "VCT-SLD-MISSING", CrossCheck, S3, Yes, "A/65 §6.9.5; Annex G.5.3", "71-72; 139",
         "Every active channel of a TVCT carries a service_location_descriptor (not required in a CVCT).";
+    VctClistPmt, "VCT-CLIST-PMT", CrossCheck, S3, Yes, "A/71 §4 and footnote 1, §6", "6, 7",
+        "On a channel of service_type 0x07, every AVC (0x1B) and E-AC-3 (0x87) stream of the program's PMT is listed in the primary component_list_descriptor (alternate 0). MPEG-2 video (0x02) and AC-3 (0x81) need not be listed, and listed types may be absent from the PMT.";
+    VctClistEac3Stream, "VCT-CLIST-EAC3-STREAM", CrossCheck, S3, Yes, "A/53-6 §7.2.9, Table 7.1; A/52 §G3.5, Table G.3", "14; 264-266",
+        "On a channel of service_type 0x07, the E-AC-3 stream_info_details hold for the program's E-AC-3 streams: fscod equals each access unit's, and max_channels is at least the channels of every access unit (LFE counted) and what number_of_channels of each E-AC-3 descriptor implies (101: more than 6).";
     EitInstance, "EIT-INSTANCE", CrossCheck, S3, Yes, "A/65 §6.5", "40",
         "Every virtual channel (other than data-only service_type 0x04) has an instance (its source_id) in each EIT-k the MGT lists, with num_events_in_section 0 when it has no event.";
     EitSource, "EIT-SOURCE", CrossCheck, S4, Yes, "A/65 §6.5", "40",

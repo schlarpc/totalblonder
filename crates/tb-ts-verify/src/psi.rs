@@ -437,21 +437,37 @@ pub(crate) fn eac3_desc(b: &[u8], pid: u16, sink: &mut Sink) -> Option<Eac3Desc>
     {
         atsc.push(format!("bsid {bsid} (A/53-6 §5.1: 16)"));
     }
-    if !matches!(d.service_type, 0 | 2 | 3) {
-        atsc.push(format!(
-            "audio_service_type {:03b}: only CM, VI and HI are allowed (A/53-6 §7.1)",
-            d.service_type
-        ));
-    }
     if d.channels == 1 {
         atsc.push("number_of_channels 001: 1+1 is not allowed (A/53-6 §5.3)".into());
     }
-    // number_of_channels 101 and the substream flags depend on the program's service type
-    // (A/53-6 §7.1, §7.2): they are judged with the stream (pes.rs, check_eac3_au).
+    // audio_service_type, number_of_channels 101 and the substream flags depend on the
+    // program's service type (A/53-6 §7.1, §7.2): audio_service_type is judged once the VCT
+    // gives it ([`eac3_service_type_fault`], from the checker), the others with the stream
+    // (pes.rs, check_eac3_au).
     for m in atsc {
         sink.emit(Rule::DescEac3Atsc, p, || format!("E-AC-3 descriptor: {m}"));
     }
     Some(d)
+}
+
+/// Why an E-AC-3 audio_service_type is not allowed on a channel of `service_type`, if it is
+/// not: CM, VI and HI on 0x02 and 0x03 (A/53-6 §7.1, ME prohibited by §7.1.2); on 0x07 the
+/// services of A/53-6 §7.2.1 to §7.2.7 (CM, ME, VI, HI, D, C, VO: all but E, 110).
+pub(crate) fn eac3_service_type_fault(service_type: u8, audio_service_type: u8) -> Option<String> {
+    if service_type == 0x07 {
+        (audio_service_type == 6).then(|| {
+            "audio_service_type 110 (E): service_type 0x07 allows CM, ME, VI, HI, D, C and VO \
+             (A/53-6 §7.2)"
+                .to_string()
+        })
+    } else {
+        (!matches!(audio_service_type, 0 | 2 | 3)).then(|| {
+            format!(
+                "audio_service_type {audio_service_type:03b}: service_type \
+                 0x{service_type:02X} allows only CM, VI and HI (A/53-6 §7.1)"
+            )
+        })
+    }
 }
 
 /// The fields of an AVC_video_descriptor (H.222.0 Table 2-89).

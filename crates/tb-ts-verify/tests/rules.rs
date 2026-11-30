@@ -2149,6 +2149,156 @@ static CASES: &[Case] = &[
         },
     },
     Case {
+        // Only the access unit the input ends with has the wide channels: its end is the
+        // end of the input, and it is judged there.
+        name: "E-AC-3 7.1: the last access unit carries 9.1",
+        rules: &["ES-EAC3-ATSC", "VCT-CLIST-EAC3-STREAM"],
+        make: last_au_wide,
+    },
+    // ------------------------------------------------------------------ A/71 component list
+    Case {
+        name: "service_type 0x07 without a component_list_descriptor",
+        rules: &["VCT-CLIST-MISSING"],
+        make: || {
+            avc(|p| {
+                seven_one(p, 0x07);
+                p.vct_desc.clear();
+            })
+        },
+    },
+    Case {
+        name: "three component_list_descriptors",
+        rules: &["VCT-CLIST-INSTANCES"],
+        make: || {
+            avc(|p| {
+                seven_one(p, 0x07);
+                let alt = clist(true, &[(0x1B, GA94, &[]), (0x87, GA94, &[0x18])]);
+                p.vct_desc.extend(alt.clone());
+                p.vct_desc.extend(alt);
+            })
+        },
+    },
+    Case {
+        name: "two component_list_descriptors, both primary",
+        rules: &["VCT-CLIST-INSTANCES"],
+        make: || {
+            avc(|p| {
+                seven_one(p, 0x07);
+                p.vct_desc.extend(clist_7_1());
+            })
+        },
+    },
+    Case {
+        name: "component_list_descriptor lists a stream_type twice",
+        rules: &["VCT-CLIST-TYPE-DUP"],
+        make: || {
+            avc(|p| {
+                seven_one(p, 0x07);
+                p.vct_desc = clist(
+                    false,
+                    &[(0x1B, GA94, &[]), (0x87, GA94, &[0x18]), (0x1B, GA94, &[])],
+                );
+            })
+        },
+    },
+    Case {
+        // The alternate instance has no component; the primary one is complete.
+        name: "component_list_descriptor with component_count 0",
+        rules: &["VCT-CLIST-SYNTAX"],
+        make: || {
+            avc(|p| {
+                seven_one(p, 0x07);
+                p.vct_desc.extend([0xBB, 1, 0x80]);
+            })
+        },
+    },
+    Case {
+        name: "component_list_descriptor without the PMT's E-AC-3",
+        rules: &["VCT-CLIST-PMT"],
+        make: || {
+            avc(|p| {
+                seven_one(p, 0x07);
+                p.vct_desc = clist(false, &[(0x1B, GA94, &[])]);
+            })
+        },
+    },
+    Case {
+        // Listed only in the alternate set: the primary set has to list it.
+        name: "component_list_descriptor with the PMT's AVC only in the alternate",
+        rules: &["VCT-CLIST-PMT"],
+        make: || {
+            avc(|p| {
+                seven_one(p, 0x07);
+                p.vct_desc = [
+                    clist(false, &[(0x87, GA94, &[0x18])]),
+                    clist(true, &[(0x1B, GA94, &[]), (0x87, GA94, &[0x18])]),
+                ]
+                .concat();
+            })
+        },
+    },
+    Case {
+        name: "component_list_descriptor with E-AC-3 format_identifier 0",
+        rules: &["VCT-CLIST-FORMAT-ID"],
+        make: || {
+            avc(|p| {
+                seven_one(p, 0x07);
+                p.vct_desc = clist(false, &[(0x1B, GA94, &[]), (0x87, 0, &[0x18])]);
+            })
+        },
+    },
+    Case {
+        name: "E-AC-3 stream_info_details of two bytes",
+        rules: &["VCT-CLIST-EAC3"],
+        make: || {
+            avc(|p| {
+                seven_one(p, 0x07);
+                p.vct_desc = clist(false, &[(0x1B, GA94, &[]), (0x87, GA94, &[0x18, 0x00])]);
+            })
+        },
+    },
+    Case {
+        name: "E-AC-3 stream_info_details with the reserved bit 0",
+        rules: &["VCT-CLIST-EAC3"],
+        make: || {
+            avc(|p| {
+                seven_one(p, 0x07);
+                p.vct_desc = clist(false, &[(0x1B, GA94, &[]), (0x87, GA94, &[0x08])]);
+            })
+        },
+    },
+    Case {
+        // Below the access units' eight channels and number_of_channels 101's seven.
+        name: "E-AC-3 stream_info_details max_channels 6 under 7.1",
+        rules: &["VCT-CLIST-EAC3-STREAM"],
+        make: || {
+            avc(|p| {
+                seven_one(p, 0x07);
+                p.vct_desc = clist(false, &[(0x1B, GA94, &[]), (0x87, GA94, &[0x16])]);
+            })
+        },
+    },
+    Case {
+        name: "E-AC-3 stream_info_details fscod 01 (44.1 kHz) for a 48 kHz stream",
+        rules: &["VCT-CLIST-EAC3-STREAM"],
+        make: || {
+            avc(|p| {
+                seven_one(p, 0x07);
+                p.vct_desc = clist(false, &[(0x1B, GA94, &[]), (0x87, GA94, &[0x58])]);
+            })
+        },
+    },
+    Case {
+        name: "component_list_descriptor on service_type 0x02",
+        rules: &["VCT-CLIST-OTHER"],
+        make: || avc(|p| p.vct_desc = clist_7_1()),
+    },
+    Case {
+        name: "E-AC-3 music and effects on service_type 0x02",
+        rules: &["DESC-EAC3-ATSC"],
+        make: || avc(|p| music_and_effects(p, 0x02)),
+    },
+    Case {
         name: "E-AC-3 at bsid 15",
         rules: &["ES-EAC3-ATSC"],
         make: || avc(|p| p.eac3.bsid = 15),
@@ -2334,12 +2484,91 @@ fn coverage() {
 /// 7.1 in E-AC-3 (A/53-6 §10): independent substream 0 in 3/2 with LFE, 1,536 bytes, and
 /// dependent substream 0 with Ls, Rs, Lrs/Rrs, 1,024 bytes (640 kbit/s in all), described with
 /// number_of_channels 101, on a channel of `service_type`.
+/// On service_type 0x07 the channel carries the component list of [`clist_7_1`].
 fn seven_one(p: &mut Prog, service_type: u8) {
     p.eac3.size = 1536;
     p.eac3.byte4 = 0x3F;
     p.eac3.dependent = Some((1024, SURROUNDS_7_1));
     p.audio_desc = [eac3_desc_with(0, 5, Some((0, 1)), b"eng"), iso639(b"eng")].concat();
     p.service_type = service_type;
+    if service_type == 0x07 {
+        p.vct_desc = clist_7_1();
+    }
+}
+
+/// format_identifier "GA94" (A/71 §6).
+const GA94: u32 = 0x4741_3934;
+
+/// A component_list_descriptor (A/71 Table 6.1) of (stream_type, format_identifier,
+/// stream_info_details) components.
+fn clist(alternate: bool, components: &[(u8, u32, &[u8])]) -> Vec<u8> {
+    let mut d = vec![0xBB, 0, (u8::from(alternate) << 7) | components.len() as u8];
+    for (st, f, details) in components {
+        d.push(*st);
+        d.extend_from_slice(&f.to_be_bytes());
+        d.push(details.len() as u8);
+        d.extend_from_slice(details);
+    }
+    d[1] = (d.len() - 2) as u8;
+    d
+}
+
+/// The primary component list of AVC and 7.1 E-AC-3: E-AC-3 stream_info_details (A/53-6
+/// Table 7.1) fscod 00, sourcefscod 0, reserved 1, max_channels 8.
+fn clist_7_1() -> Vec<u8> {
+    clist(false, &[(0x1B, GA94, &[]), (0x87, GA94, &[0x18])])
+}
+
+/// A 5.1 E-AC-3 music and effects main service (bsmod and audio_service_type 001,
+/// full_service_flag 0) on a channel of `service_type`; on 0x07 with its component list
+/// (max_channels 6).
+fn music_and_effects(p: &mut Prog, service_type: u8) {
+    p.eac3.byte4 = 0x3F;
+    p.eac3.bsmod = 1;
+    let mut d = eac3_desc_with(1, 4, Some((0, 1)), b"eng");
+    d[3] &= !0x40;
+    p.audio_desc = [d, iso639(b"eng")].concat();
+    p.service_type = service_type;
+    if service_type == 0x07 {
+        p.vct_desc = clist(false, &[(0x1B, GA94, &[]), (0x87, GA94, &[0x16])]);
+    }
+}
+
+/// A 7.1 program cut where its next-to-last access unit ends; that access unit's dependent
+/// substream adds Lc/Rc (A/52 Table E2.5): ten channels, above 7.1 and above max_channels 8.
+fn last_au_wide() -> (Stream, Options) {
+    let mut spec = Spec {
+        programs: vec![Prog::avc(1)],
+        ..Spec::default()
+    };
+    seven_one(&mut spec.programs[0], 0x07);
+    let a = spec.programs[0].audio_pid.unwrap();
+    let starts = |s: &Stream| -> Vec<usize> {
+        s.of_pid(a)
+            .into_iter()
+            .filter(|&i| s.packets[i][1] & 0x40 != 0)
+            .collect()
+    };
+    let n = starts(&build(&spec)).len();
+    spec.programs[0].eac3.chanmap_from = Some((n - 2, SURROUNDS_7_1 | (1 << 10)));
+    let mut s = build(&spec);
+    let cut = starts(&s)[n - 1];
+    s.packets.truncate(cut);
+    (s, opts(&spec))
+}
+
+/// E-AC-3 music and effects is a main service on service_type 0x07 (A/53-6 §7.2.2).
+#[test]
+fn music_and_effects_on_parameterized_channel_is_clean() {
+    let mut p = Prog::avc(1);
+    music_and_effects(&mut p, 0x07);
+    let spec = Spec {
+        programs: vec![p],
+        ..Spec::default()
+    };
+    let s = build(&spec);
+    let r = run(&spec, &s);
+    expect(&r, &[]);
 }
 
 /// 7.1 E-AC-3 on a service_type 0x07 channel: every access unit is independent substream 0 and

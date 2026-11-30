@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::bytes::{FNV0, fnv, lang};
 use crate::crc::crc32;
-use crate::pes::{EsState, PktCtx};
+use crate::pes::{ClistEac3, EsState, PktCtx};
 use crate::psi::{self, EsDesc, Hdr, Kind, Pmt};
 use crate::psip::{self, Channel, Event, MgtEntry, TableType};
 use crate::report::{Finding, PidStats, Position, Report, Sink, Stats};
@@ -1419,15 +1419,15 @@ impl Checker {
         self.schedule_crosscheck();
     }
 
-    /// Tells every elementary stream the service_type of its program's virtual channel.
+    /// Tells every elementary stream the service_type of its program's virtual channel and
+    /// the channel's E-AC-3 stream_info_details.
     fn note_service_types(&mut self) {
         let channels = self.channels();
         for st in &mut self.pids {
             if let Some(e) = st.es.as_deref_mut() {
-                e.service_type = channels
-                    .iter()
-                    .find(|c| c.program == e.program)
-                    .map(|c| c.service_type);
+                let ch = channels.iter().find(|c| c.program == e.program);
+                e.service_type = ch.map(|c| c.service_type);
+                e.clist_eac3 = ch.map(clist_eac3).unwrap_or_default();
             }
         }
     }
@@ -1749,10 +1749,10 @@ impl Checker {
                 es_list.push((prog, es.pid, es.stream_type, d));
             }
         }
-        let service_types: BTreeMap<u16, u8> = self
+        let service_types: BTreeMap<u16, (u8, ClistEac3)> = self
             .channels()
             .iter()
-            .map(|c| (c.program, c.service_type))
+            .map(|c| (c.program, (c.service_type, clist_eac3(c))))
             .collect();
         for (prog, pid, st_type, desc) in es_list {
             let idx = self.slot(pid, now);
@@ -1763,7 +1763,9 @@ impl Checker {
                 .is_none_or(|e| e.stream_type != st_type || e.program != prog);
             if fresh {
                 let mut e = EsState::new(prog, st_type, pid);
-                e.service_type = service_types.get(&prog).copied();
+                let ch = service_types.get(&prog).copied();
+                e.service_type = ch.map(|c| c.0);
+                e.clist_eac3 = ch.map(|c| c.1).unwrap_or_default();
                 if Kind::of(st_type).is_video() || Kind::of(st_type).is_audio() {
                     e.pts_rep.expect_from(now);
                 }
@@ -2159,6 +2161,9 @@ impl Checker {
                     }
                 }
             }
+            for ch in channels.iter().filter(|c| c.tsid == tsid) {
+                self.channel_streams(ch, &mut out);
+            }
         }
         // EIT and ETT against the VCT and the MGT.
         let eit_pids: BTreeMap<u8, u16> = self
@@ -2375,6 +2380,70 @@ impl Checker {
         }
     }
 
+    /// A channel against its program's PMT: the audio services its service type allows
+    /// (A/53-6 §7.1, §7.2), and on service_type 0x07 the component_list_descriptor (A/71 §4;
+    /// A/53-6 §7.2.9).
+    fn channel_streams(&self, ch: &Channel, out: &mut Vec<(Rule, Option<u16>, String)>) {
+        let Some(info) = self.pmts.get(&ch.program) else {
+            return;
+        };
+        let num = ch.number();
+        eac3_service_types(ch.service_type, info, out);
+        if ch.service_type != 0x07 || ch.clists.is_empty() {
+            return;
+        }
+        // The primary instance; a lone instance with alternate 1 is taken as it
+        // (VCT-CLIST-INSTANCES reports the flag).
+        let primary = ch
+            .clists
+            .iter()
+            .find(|l| !l.alternate)
+            .or(ch.clists.first());
+        for es in &info.pmt.streams {
+            let st = es.stream_type;
+            // A/71 §4 footnote 1: MPEG-2 video and AC-3 need not be listed.
+            if matches!(st, 0x1B | 0x87) && !primary.is_some_and(|l| l.has(st)) {
+                out.push((
+                    Rule::VctClistPmt,
+                    Some(0x1FFB),
+                    format!(
+                        "channel {num}: PMT stream 0x{:04X} of stream_type 0x{st:02X} is not in \
+                         the primary component_list_descriptor",
+                        es.pid
+                    ),
+                ));
+            }
+        }
+        let details = clist_eac3(ch);
+        for es in info.pmt.streams.iter().filter(|s| s.stream_type == 0x87) {
+            let Some(d) = info.desc.get(&es.pid).and_then(|d| d.eac3) else {
+                continue;
+            };
+            // The fewest channels number_of_channels allows (A/52 Table G.3): 1/0; 1+1; 2/0;
+            // 2/0 Dolby Surround; more than two; more than 5.1.
+            let least = match d.channels {
+                0 => 1,
+                1..=3 => 2,
+                4 => 3,
+                5 => 7,
+                _ => 0,
+            };
+            for m in details.into_iter().flatten() {
+                if m.max_channels < least {
+                    out.push((
+                        Rule::VctClistEac3Stream,
+                        Some(es.pid),
+                        format!(
+                            "channel {num}: E-AC-3 stream_info_details max_channels {}, but the \
+                             E-AC-3 descriptor's number_of_channels {:03b} means at least {least}",
+                            m.max_channels, d.channels
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
     /// The start of the current 3-hour window in GPS seconds, and whether now is far
     /// enough (30 s) from a window boundary to check against it.
     fn window_now(&self) -> Option<(i64, bool)> {
@@ -2529,6 +2598,23 @@ impl Checker {
                 "no PCR and no --rate: no time base, so no timing check was made".into()
             });
         }
+        // The access units still open: their end is the end of the input.
+        for st in &mut self.pids {
+            if let Some(es) = st.es.as_deref_mut() {
+                es.finish_audio(&mut self.sink);
+            }
+        }
+        // Programs no virtual channel has described are judged as service_type 0x02.
+        let channels = self.channels();
+        let mut out = Vec::new();
+        for (prog, info) in &self.pmts {
+            if !channels.iter().any(|c| c.program == *prog) {
+                eac3_service_types(0x02, info, &mut out);
+            }
+        }
+        for (rule, pid, msg) in out {
+            self.report_once(rule, pid, msg);
+        }
         self.tick(end, true);
         self.check_advisories();
         let params = PcrParams {
@@ -2562,6 +2648,41 @@ impl Checker {
             }
         }
         self.report()
+    }
+}
+
+/// The E-AC-3 stream_info_details of a channel's component_list_descriptors, the primary
+/// instance first (A/71 §6; A/53-6 §7.2.9).
+fn clist_eac3(ch: &Channel) -> ClistEac3 {
+    let mut v = [None; 2];
+    let ordered = ch
+        .clists
+        .iter()
+        .filter(|l| !l.alternate)
+        .chain(ch.clists.iter().filter(|l| l.alternate));
+    for (slot, l) in v.iter_mut().zip(ordered) {
+        *slot = l.eac3();
+    }
+    v
+}
+
+/// The audio_service_type of each E-AC-3 descriptor of a program against the service type
+/// of its channel (A/53-6 §7.1, §7.2).
+fn eac3_service_types(
+    service_type: u8,
+    info: &PmtInfo,
+    out: &mut Vec<(Rule, Option<u16>, String)>,
+) {
+    for (&pid, d) in &info.desc {
+        if let Some(e) = d.eac3
+            && let Some(m) = psi::eac3_service_type_fault(service_type, e.service_type)
+        {
+            out.push((
+                Rule::DescEac3Atsc,
+                Some(pid),
+                format!("E-AC-3 descriptor: {m}"),
+            ));
+        }
     }
 }
 

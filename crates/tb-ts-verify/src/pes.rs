@@ -7,10 +7,15 @@ use crate::avc::{self, Avc, AvcAu, Sps};
 use crate::eac3::{Eac3, Eac3Au, Eac3Header};
 use crate::es::{Ac3, EsEvent, M2v};
 use crate::psi::{EsDesc, Kind};
+use crate::psip::Eac3Details;
 use crate::report::Sink;
 use crate::rules::Rule;
 use crate::time::{Repeat, SYSTEM_CLOCK, TimeBase, pcr_diff, ts_diff};
 use crate::tstd::{self, EsModel, EsParams};
+
+/// The E-AC-3 stream_info_details of a channel's primary and alternate
+/// component_list_descriptors, when they have them.
+pub(crate) type ClistEac3 = [Option<Eac3Details>; 2];
 
 /// Limits of the PTS repetition check.
 pub(crate) static PTS_LIMITS: [(f64, Rule); 1] = [(0.7, Rule::PtsRepetition)];
@@ -291,13 +296,16 @@ pub(crate) struct EsState {
     ac3_compared: Option<(crate::es::Ac3Header, EsDesc)>,
     eac3_compared: Option<(Eac3Header, EsDesc)>,
     eac3_checked: Option<Eac3Header>,
-    eac3_au_checked: Option<(Eac3Au, EsDesc, Option<u8>)>,
+    eac3_au_checked: Option<(Eac3Au, EsDesc, Option<u8>, ClistEac3)>,
     /// The descriptor valid when the E-AC-3 access unit in progress began: the one it is
     /// judged by.
     eac3_au_desc: EsDesc,
     /// The service_type of the program's virtual channel, once a VCT has said it: it decides
     /// which E-AC-3 substreams are allowed (A/53-6 §7.1, §7.2).
     pub(crate) service_type: Option<u8>,
+    /// The E-AC-3 stream_info_details of the channel's component_list_descriptors (A/53-6
+    /// §7.2.9), each access unit is judged against on service_type 0x07.
+    pub(crate) clist_eac3: ClistEac3,
     avc_checked: Option<(Sps, EsDesc)>,
     ev: Vec<EsEvent>,
     seq_noted: bool,
@@ -358,6 +366,7 @@ impl EsState {
             eac3_au_checked: None,
             eac3_au_desc: EsDesc::default(),
             service_type: None,
+            clist_eac3: [None; 2],
             avc_checked: None,
             ev: Vec::new(),
             seq_noted: false,
@@ -395,6 +404,32 @@ impl EsState {
     pub(crate) fn tstd_stats(&self, out: &mut Vec<crate::report::BufferStats>) {
         if let Some(m) = &self.model {
             m.stats(out);
+        }
+    }
+
+    /// Judges the E-AC-3 access unit still open at the end of the input: its end is known
+    /// only when the next one starts, so the framer holds it. It is judged when its frames
+    /// are complete.
+    pub(crate) fn finish_audio(&mut self, sink: &mut Sink) {
+        if self.kind == Kind::Eac3
+            && let Some(au) = self.eac3.finish()
+        {
+            self.judge_eac3_au(au, sink);
+        }
+    }
+
+    /// Checks one whole E-AC-3 access unit (skipping a repeat of the last one judged): by the
+    /// descriptor valid at its start, the service type and the channel's stream_info_details.
+    fn judge_eac3_au(&mut self, au: Eac3Au, sink: &mut Sink) {
+        let desc = self.eac3_au_desc;
+        let key = (au, desc, self.service_type, self.clist_eac3);
+        if self.eac3_au_checked == Some(key) {
+            return;
+        }
+        self.eac3_au_checked = Some(key);
+        check_eac3_au(au, desc, self.service_type, self.pid, sink);
+        if self.service_type == Some(0x07) {
+            check_clist_eac3(au, self.clist_eac3, self.pid, sink);
         }
     }
 
@@ -1050,14 +1085,7 @@ impl EsState {
                     m.extend_end(unit(off), ctx.sink);
                 }
             }
-            EsEvent::Eac3Au(au) => {
-                let desc = self.eac3_au_desc;
-                let key = (au, desc, self.service_type);
-                if self.eac3_au_checked != Some(key) {
-                    self.eac3_au_checked = Some(key);
-                    check_eac3_au(au, desc, self.service_type, self.pid, ctx.sink);
-                }
-            }
+            EsEvent::Eac3Au(au) => self.judge_eac3_au(au, ctx.sink),
             EsEvent::AuEnd { off } => {
                 if let Some(m) = &mut self.model
                     && m.p.audio
@@ -1355,6 +1383,32 @@ fn check_eac3_au(au: Eac3Au, desc: EsDesc, service_type: Option<u8>, pid: u16, s
         sink.emit(Rule::DescEac3Atsc, Some(pid), || {
             format!("E-AC-3 descriptor: {m}")
         });
+    }
+}
+
+/// An E-AC-3 access unit against the E-AC-3 stream_info_details of the channel's
+/// component_list_descriptors (A/53-6 §7.2.9, Table 7.1): fscod is the stream's, and
+/// max_channels is at least the channels of the main service.
+fn check_clist_eac3(au: Eac3Au, details: ClistEac3, pid: u16, sink: &mut Sink) {
+    let channels = au.channels();
+    for d in details.into_iter().flatten() {
+        if d.fscod != au.main.fscod {
+            sink.emit(Rule::VctClistEac3Stream, Some(pid), || {
+                format!(
+                    "E-AC-3 stream_info_details fscod {:02b}, the stream {:02b}",
+                    d.fscod, au.main.fscod
+                )
+            });
+        }
+        if u32::from(d.max_channels) < channels {
+            sink.emit(Rule::VctClistEac3Stream, Some(pid), || {
+                format!(
+                    "E-AC-3 stream_info_details max_channels {}, but an access unit carries \
+                     {channels} channels",
+                    d.max_channels
+                )
+            });
+        }
     }
 }
 

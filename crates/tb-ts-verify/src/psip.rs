@@ -187,6 +187,57 @@ pub(crate) struct Channel {
     pub(crate) service_type: u8,
     pub(crate) source_id: u16,
     pub(crate) sld: Option<Sld>,
+    /// Its component_list_descriptors (A/71 §6), in loop order.
+    pub(crate) clists: Vec<ComponentList>,
+}
+
+/// The format_identifier of a stream type that an ATSC standard defines: "GA94" (A/71 §6).
+pub(crate) const GA94: u32 = 0x4741_3934;
+
+/// One component of a component_list_descriptor (A/71 Table 6.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Component {
+    pub(crate) stream_type: u8,
+    pub(crate) format_identifier: u32,
+    /// stream_info_details(): length_of_details bytes.
+    pub(crate) details: Vec<u8>,
+}
+
+/// A component_list_descriptor (A/71 §6, Table 6.1): the stream types a receiver needs to
+/// present a channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ComponentList {
+    /// The alternate flag: false for the primary set, true for the alternate set.
+    pub(crate) alternate: bool,
+    pub(crate) components: Vec<Component>,
+}
+
+/// The stream_info_details() of E-AC-3 (stream_type 0x87) on service_type 0x07, as far as the
+/// checks use it (A/53-6 §7.2.9, Table 7.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Eac3Details {
+    /// fscod, as in the E-AC-3 syncframes (A/52 §E2.3.1.4).
+    pub(crate) fscod: u8,
+    /// The most audio channels the service might carry, LFE counted.
+    pub(crate) max_channels: u8,
+}
+
+impl ComponentList {
+    /// Whether the list names `stream_type`.
+    pub(crate) fn has(&self, stream_type: u8) -> bool {
+        self.components.iter().any(|c| c.stream_type == stream_type)
+    }
+
+    /// The E-AC-3 stream_info_details of the list, when it lists stream_type 0x87 with at
+    /// least the byte of Table 7.1 (A/53-6 §7.2.9).
+    pub(crate) fn eac3(&self) -> Option<Eac3Details> {
+        let c = self.components.iter().find(|c| c.stream_type == 0x87)?;
+        let b = *c.details.first()?;
+        Some(Eac3Details {
+            fscod: b >> 6,
+            max_channels: b & 0x0F,
+        })
+    }
 }
 
 impl Channel {
@@ -266,6 +317,7 @@ pub(crate) fn parse_vct(d: &[u8], sink: &mut Sink) -> Option<Vec<Channel>> {
             return None;
         };
         let mut sld = None;
+        let mut clists = Vec::new();
         match descriptors(ds) {
             Err(at) => sink.emit(Rule::DescLoop, p, || {
                 format!("{what}: descriptor at offset {at} overruns the loop")
@@ -305,11 +357,17 @@ pub(crate) fn parse_vct(d: &[u8], sink: &mut Sink) -> Option<Vec<Channel>> {
                                 }),
                             }
                         }
+                        0xBB => {
+                            if let Some(l) = component_list(b, &what, service_type, sink) {
+                                clists.push(l);
+                            }
+                        }
                         _ => {}
                     }
                 }
             }
         }
+        check_clist_instances(&clists, &what, service_type, program != 0, sink);
         // Field checks.
         let mut bad: Vec<String> = Vec::new();
         let active = program != 0;
@@ -368,6 +426,7 @@ pub(crate) fn parse_vct(d: &[u8], sink: &mut Sink) -> Option<Vec<Channel>> {
             service_type,
             source_id,
             sld,
+            clists,
         });
     }
     if let Some(dl) = r.u16() {
@@ -379,6 +438,158 @@ pub(crate) fn parse_vct(d: &[u8], sink: &mut Sink) -> Option<Vec<Channel>> {
         }
     }
     Some(v)
+}
+
+/// Parses a component_list_descriptor body (A/71 §6, Table 6.1) and checks its syntax, its
+/// stream types and, on service_type 0x07, the E-AC-3 stream_info_details (A/53-6 §7.2.9).
+/// `None` when it holds no alternate/component_count byte.
+fn component_list(
+    b: &[u8],
+    what: &str,
+    service_type: u8,
+    sink: &mut Sink,
+) -> Option<ComponentList> {
+    let p = Some(0x1FFB);
+    let mut bad: Vec<String> = Vec::new();
+    if b.len() > 253 {
+        bad.push(format!("descriptor_length {} (at most 253)", b.len()));
+    }
+    let mut r = Rd::new(b);
+    let Some(first) = r.u8() else {
+        sink.emit(Rule::VctClistSyntax, p, || {
+            format!("{what}: component_list_descriptor of 0 bytes")
+        });
+        return None;
+    };
+    let alternate = first & 0x80 != 0;
+    let count = first & 0x7F;
+    if !(1..=36).contains(&count) {
+        bad.push(format!("component_count {count} (1 to 36)"));
+    }
+    let mut components = Vec::new();
+    for i in 0..count {
+        let head = (|| Some((r.u8()?, r.u32()?, r.u8()?)))();
+        let Some((stream_type, format_identifier, len)) = head else {
+            bad.push(format!("component {i} of {count} runs past the descriptor"));
+            break;
+        };
+        if len > 246 {
+            bad.push(format!(
+                "stream_type 0x{stream_type:02X}: length_of_details {len} (at most 246)"
+            ));
+        }
+        let Some(details) = r.take(usize::from(len)) else {
+            bad.push(format!(
+                "stream_type 0x{stream_type:02X}: stream_info_details run past the descriptor"
+            ));
+            break;
+        };
+        components.push(Component {
+            stream_type,
+            format_identifier,
+            details: details.to_vec(),
+        });
+    }
+    if r.left() > 0 && bad.is_empty() {
+        bad.push(format!("{} bytes after the last component", r.left()));
+    }
+    for m in bad {
+        sink.emit(Rule::VctClistSyntax, p, || {
+            format!("{what}: component_list_descriptor: {m}")
+        });
+    }
+    for (i, c) in components.iter().enumerate() {
+        let st = c.stream_type;
+        if components[..i].iter().any(|d| d.stream_type == st) {
+            sink.emit(Rule::VctClistTypeDup, p, || {
+                format!("{what}: component_list_descriptor lists stream_type 0x{st:02X} twice")
+            });
+        }
+        // Stream types whose use ATSC standards define: MPEG-2 video (A/53-4), AVC (A/72),
+        // AC-3 and E-AC-3 (A/53-3, A/52).
+        if matches!(st, 0x02 | 0x1B | 0x81 | 0x87) && c.format_identifier != GA94 {
+            let f = c.format_identifier;
+            sink.emit(Rule::VctClistFormatId, p, || {
+                format!(
+                    "{what}: component_list_descriptor stream_type 0x{st:02X} with \
+                     format_identifier 0x{f:08X} (shall be 0x47413934, \"GA94\")"
+                )
+            });
+        }
+        if st == 0x87 && service_type == 0x07 {
+            eac3_details(&c.details, what, sink);
+        }
+    }
+    Some(ComponentList {
+        alternate,
+        components,
+    })
+}
+
+/// Checks the E-AC-3 stream_info_details of a service_type 0x07 channel (A/53-6 §7.2.9,
+/// Table 7.1): one byte in this edition, reserved bit 1, max_channels 1 to 8 (at most 7.1,
+/// A/53-6 §7.2). fscod is compared with the stream (pes.rs).
+fn eac3_details(d: &[u8], what: &str, sink: &mut Sink) {
+    let mut bad: Vec<String> = Vec::new();
+    if d.len() != 1 {
+        bad.push(format!("length_of_details {} (1 in A/53-6:2013)", d.len()));
+    }
+    if let Some(&b) = d.first() {
+        if b & 0x10 == 0 {
+            bad.push("the reserved bit is 0 (shall be 1)".into());
+        }
+        let m = b & 0x0F;
+        if !(1..=8).contains(&m) {
+            bad.push(format!("max_channels {m} (1 to 8: at most 7.1)"));
+        }
+    }
+    for m in bad {
+        sink.emit(Rule::VctClistEac3, Some(0x1FFB), || {
+            format!("{what}: E-AC-3 stream_info_details: {m}")
+        });
+    }
+}
+
+/// The component_list_descriptor instances of one channel (A/71 §4, §6, §6.1): one or two on
+/// an active channel of service_type 0x07; at most two; with two, one primary and one
+/// alternate; with one, the primary. A channel of another service type (other than 0x09,
+/// which may carry them, A/71 §5) gets a note.
+fn check_clist_instances(
+    clists: &[ComponentList],
+    what: &str,
+    service_type: u8,
+    active: bool,
+    sink: &mut Sink,
+) {
+    let p = Some(0x1FFB);
+    if service_type == 0x07 && active && clists.is_empty() {
+        sink.emit(Rule::VctClistMissing, p, || {
+            format!("{what}: service_type 0x07 without a component_list_descriptor")
+        });
+    }
+    if !clists.is_empty() && !matches!(service_type, 0x07 | 0x09) {
+        sink.emit(Rule::VctClistOther, p, || {
+            format!(
+                "{what}: component_list_descriptor on service_type 0x{service_type:02X} \
+                 (receivers that do not know it ignore it)"
+            )
+        });
+    }
+    let alternates = clists.iter().filter(|l| l.alternate).count();
+    let bad = match clists.len() {
+        0 => None,
+        1 if alternates == 1 => Some("its one component_list_descriptor has alternate 1".into()),
+        1 => None,
+        2 if alternates != 1 => Some(format!(
+            "two component_list_descriptors, both with alternate {}",
+            u8::from(alternates == 2)
+        )),
+        2 => None,
+        n => Some(format!("{n} component_list_descriptors (at most 2)")),
+    };
+    if let Some(m) = bad {
+        sink.emit(Rule::VctClistInstances, p, || format!("{what}: {m}"));
+    }
 }
 
 /// The STT's fields.

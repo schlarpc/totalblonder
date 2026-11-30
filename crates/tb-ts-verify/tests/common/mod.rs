@@ -93,6 +93,8 @@ pub struct Eac3Opts {
     pub byte4: u8,
     /// A dependent substream 0 after each frame: its size in bytes and its chanmap.
     pub dependent: Option<(usize, u16)>,
+    /// From access unit `.0` on, the dependent substream has chanmap `.1`.
+    pub chanmap_from: Option<(usize, u16)>,
 }
 
 impl Default for Eac3Opts {
@@ -105,6 +107,7 @@ impl Default for Eac3Opts {
             split_at: 400,
             byte4: 0x34,
             dependent: None,
+            chanmap_from: None,
         }
     }
 }
@@ -157,6 +160,8 @@ pub struct Prog {
     pub audio_pts_shift: Option<(usize, i64)>,
     /// service_type in the VCT (0x02 digital television; 0x07 parameterized).
     pub service_type: u8,
+    /// More descriptors in the channel's VCT descriptor loop, after the service location.
+    pub vct_desc: Vec<u8>,
 }
 
 /// An AC-3 descriptor: 48 kHz, bsid 8, 192 kbit/s exact, the given bsmod, acmod 2/0, full
@@ -225,6 +230,7 @@ impl Prog {
             eac3: Eac3Opts::default(),
             audio_pts_shift: None,
             service_type: 0x02,
+            vct_desc: Vec::new(),
         }
     }
 
@@ -704,6 +710,7 @@ pub fn vct(spec: &Spec) -> Vec<u8> {
             }
             sld[1] = (sld.len() - 2) as u8;
         }
+        sld.extend_from_slice(&p.vct_desc);
         b.extend_from_slice(&(0xFC00 | sld.len() as u16).to_be_bytes());
         b.extend_from_slice(&sld);
     }
@@ -1208,7 +1215,13 @@ pub fn build(spec: &Spec) -> Stream {
                 });
                 let eac3 = st == 0x87;
                 let frame = if eac3 {
-                    eac3_frame(&p.eac3)
+                    let mut o = p.eac3.clone();
+                    if let (Some((from, chanmap)), Some(d)) = (o.chanmap_from, &mut o.dependent)
+                        && j >= from
+                    {
+                        d.1 = chanmap;
+                    }
+                    eac3_frame(&o)
                 } else {
                     ac3_frame()
                 };

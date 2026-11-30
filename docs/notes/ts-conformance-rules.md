@@ -22,6 +22,8 @@ document the two agree.
 - ATSC A/65:2013 (PSIP), A/53 Part 3:2013 and its Amendment 1, A/53 Part 5:2014, A/53 Part
   6:2013 (E-AC-3), A/52:2012 (Annex A for AC-3 in the transport stream, §5 for the
   syncframe, Annex E for the E-AC-3 syncframe, Annex G for E-AC-3 in the transport stream).
+- ATSC A/71:2012 (parameterized services: the component_list_descriptor of service_type
+  0x07), with A/53 Part 6 §7.2.9 for the E-AC-3 stream_info_details.
 - ANSI/SCTE 128-1 2020 (AVC video constraints) and ANSI/SCTE 128-2 2018 (AVC transport:
   random access points, their flags, PES rules).
 - ITU-T H.262 (02/2000) Tables 8-13 and 8-14 for the video buffer constants; ITU-T H.264
@@ -100,7 +102,20 @@ elementary stream (the framing the buffer model depends on).
   by the service_type the VCT gives the program (0x02 when no VCT has given it): one
   independent substream on 0x02 and 0x03, up to 7.1 with a dependent substream on 0x07
   (A/53-6 §7.1.5, §7.2.8). An access unit is judged when the next one begins, by the PMT
-  valid at its own start.
+  valid at its own start; the last one, when the input ends, if its frames are complete.
+- On service_type 0x07 the audio rules of A/53-6 §7.2 replace those of §7.1: music and
+  effects (audio_service_type 001), dialog, commentary and voice-over are allowed there, and
+  refused on 0x02 and 0x03. The PMT may arrive before the VCT, so audio_service_type is
+  judged once both are known (as 0x02 at the end when no channel describes the program).
+- A/71 §4 asks stream_info_details "for each essential elementary stream component", and
+  its footnote 1 says MPEG-2 video and AC-3 need not be signaled. VCT-CLIST-PMT therefore
+  requires the PMT's AVC (0x1B) and E-AC-3 (0x87) streams in the primary list, and accepts
+  0x02 and 0x81 missing; listed types may be absent from the PMT (A/71 §6). No standard
+  held defines stream_info_details for 0x02, 0x1B or 0x81, so only their length is judged.
+- A/53-6:2013 §7.2.9 sets length_of_details 1 for E-AC-3 but defines future_fields() for
+  later editions. VCT-CLIST-EAC3 reports any other length; a stream written to a later
+  edition would need it allowed. max_channels is read as counting the LFE, so 7.1 is 8
+  (inferred: the text says "the maximum number of audio channels").
 - A PMT applies to the data that arrives once it is valid, when its last byte has left Bsys
   (H.222.0 §2.4.4, p.46; SPEC §7.8). With the buffer model and a known rate, the checker
   judges each elementary stream's data by the PMT valid when its packet arrives, from its own
@@ -117,11 +132,11 @@ elementary stream (the framing the buffer model depends on).
 | descriptor | 1 | 4 | 13 | 1 | 19 | 19 |
 | PES | 3 | 6 | 8 | 0 | 17 | 17 |
 | PCR and rate | 2 | 1 | 2 | 4 | 9 | 9 |
-| PSIP | 0 | 0 | 34 | 4 | 38 | 38 |
-| cross-check | 2 | 1 | 9 | 2 | 14 | 14 |
+| PSIP | 0 | 0 | 40 | 5 | 45 | 45 |
+| cross-check | 2 | 1 | 11 | 2 | 16 | 16 |
 | buffer model | 0 | 9 | 2 | 0 | 11 | 11 |
 | elementary stream | 0 | 3 | 4 | 3 | 10 | 10 |
-| **all** | 25 | 43 | 86 | 21 | 175 | 175 |
+| **all** | 25 | 43 | 94 | 22 | 184 | 184 |
 
 ## Scope: packet
 
@@ -213,7 +228,7 @@ elementary stream (the framing the buffer model depends on).
 | `DESC-AC3-MAINID` | S3 | SCTE 54 §7.6; A/53-3 §5.4.2 | 15; 13 | Main audio services of a program (AC-3 with bsmod below 2, E-AC-3 with audio_service_type below 2 and a mainid) carry distinct mainid values, across both codecs. | yes |
 | `DESC-ISO639-ATSC` | S3 | A/53-3 §5.8.1.2; SCTE 54 §7.9.3.2 | 16; 20 | For AC-3 and E-AC-3 audio: the ISO 639 language equals the audio descriptor's language, audio_type is 0x00, and when it is used and two or more streams share a type of service every one of them carries it. | yes |
 | `DESC-COMPONENT-NAME` | S3 | SCTE 54 §7.9.3.9; A/65 §6.9.7 | 21; 74 | Audio components of a program with the same language and the same service type (bsmod or audio_service_type) each carry a component_name_descriptor (0xA3). | yes |
-| `DESC-EAC3-ATSC` | S3 | A/53-3 §5.8.1.3; A/53-6 §5.1, §5.3, §7.1, §7.1.5, §7.2.8; A/52 §G3.5; SCTE 54 §7.9.3.3 | 16; 8-9, 11, 13; 264-267; 20 | E-AC-3 descriptor on ATSC/cable: bsid, when sent, is 16; audio_service_type is CM, VI or HI; number_of_channels is not 1+1. On service_type 0x02 and 0x03 (or when no VCT has given it) it is not more than 5.1 and announces no substream1-3; on 0x07 the substream flags count the independent substreams besides 0 (both judged with the stream's access units). | yes |
+| `DESC-EAC3-ATSC` | S3 | A/53-3 §5.8.1.3; A/53-6 §5.1, §5.3, §7.1, §7.1.5, §7.2, §7.2.8; A/52 §G3.5; SCTE 54 §7.9.3.3 | 16; 8-9, 11-13; 264-267; 20 | E-AC-3 descriptor on ATSC/cable: bsid, when sent, is 16; number_of_channels is not 1+1. On service_type 0x02 and 0x03 (or when no VCT gives it by the end) audio_service_type is CM, VI or HI, number_of_channels is not more than 5.1 and no substream1-3 is announced; on 0x07 audio_service_type is one of A/53-6 §7.2.1-7.2.7 (not E, 110) and the substream flags count the independent substreams besides 0. The service type comes from the VCT; channel counts and substream flags are judged with the stream's access units. | yes |
 | `DESC-EAC3-STREAM` | S3 | A/53-3 §5.8.1.3; A/52 §G3.5; H.222.0 §2.4.4 | 16; 264-266; 46 | The E-AC-3 descriptor matches independent substream 0: audio_service_type equals its bsmod, bsid (when sent) its bsid, and number_of_channels the main service of each access unit (mono, stereo, up to 3/2 + LFE, or 101 when its dependent substream takes it beyond 5.1). Each syncframe is judged by the PMT valid when its first packet arrives: a new version is valid once its last byte has left Bsys (with the buffer model and a known rate). | yes |
 | `DESC-AVC-STREAM` | S3 | H.222.0 §2.6.65; SCTE 128-2 §6.3.2.1 | 97; 9-10 | The AVC_video_descriptor holds for the stream: every SPS has a level_idc at most the descriptor's, a profile within the descriptor's (equal, or Main or constrained Baseline under High, constrained Baseline under Main) and the constraint flags the descriptor sets; AVC_still_present and AVC_24_hour_picture_flag are 0 (the stream has no still pictures here). | yes |
 | `DESC-CAPTION` | S3 | A/65 §6.9.2, Table 6.26 | 68-70 | caption_service_descriptor: length 1 + 6 x number_of_services; number_of_services 1 to 16; caption_service_number 1 to 63 when digital_cc is 1. | yes |
@@ -288,6 +303,12 @@ elementary stream (the framing the buffer model depends on).
 | `VCT-CARRIER-FREQ` | S3 | A/65 §6.3.1 | 32 | carrier_frequency is 0. | yes |
 | `VCT-FIELDS` | S3 | A/65 §6.3.1, §6.3.2, Tables 6.5, 6.6 | 32-34, 37 | modulation_mode is not reserved (0x00, 0x06 to 0x7F); ETM_location is not 11; service_type is not 0x00; source_id 0 only in a CVCT; inactive channels (program_number 0) are hidden. | yes |
 | `VCT-SOURCE-ID-DUP` | S3 | A/65 §6.3.1, §6.3.2 | 34, 37 | source_id values 0x0001 to 0x0FFF are unique within the transport stream (channels of different programs do not share one). | yes |
+| `VCT-CLIST-SYNTAX` | S3 | A/71 §6, Table 6.1 | 8-9 | component_list_descriptor (tag 0xBB) of a VCT channel: descriptor_length at most 253; component_count 1 to 36; each length_of_details at most 246; the components fill the descriptor exactly. | yes |
+| `VCT-CLIST-TYPE-DUP` | S3 | A/71 §6.1 | 9 | A stream_type occurs at most once in one component_list_descriptor. | yes |
+| `VCT-CLIST-INSTANCES` | S3 | A/71 §6, §6.1 | 7-9 | A channel's descriptor loop holds at most two component_list_descriptors: with two, one has alternate 0 and the other alternate 1; with one, its alternate flag is 0. | yes |
+| `VCT-CLIST-MISSING` | S3 | A/71 §4; A/53-6 §7.2.9 | 6; 14 | An active channel of service_type 0x07 carries one or two component_list_descriptors (an E-AC-3 stream on it needs one in any case). | yes |
+| `VCT-CLIST-FORMAT-ID` | S3 | A/71 §6 | 8 | In a component_list_descriptor, the stream types an ATSC standard defines (0x02, 0x1B, 0x81, 0x87) have format_identifier 0x47413934 ("GA94"). | yes |
+| `VCT-CLIST-EAC3` | S3 | A/53-6 §7.2, §7.2.9, Table 7.1 | 11, 14 | On a channel of service_type 0x07, the stream_info_details of E-AC-3 (stream_type 0x87) follow Table 7.1: length_of_details 1, the reserved bit 1, max_channels 1 to 8 (at most 7.1). | yes |
 | `EIT-WINDOW` | S3 | A/65 §5, §6.5 | 21-22, 40 | Every event in EIT-k overlaps the k-th 3-hour UTC window after the one containing the STT's time (checked away from window boundaries). | yes |
 | `EIT-ORDER` | S3 | A/65 §6.5 | 41, 43 | Events of an EIT instance are in start-time order and do not overlap: each start_time is at least the previous event's start_time plus length_in_seconds. | yes |
 | `ETT-ETM-ID` | S3 | A/65 §6.6, Table 6.14 | 45 | ETM_id: a channel ETM has bits 15 to 0 zero and is on the channel ETT PID; an event ETM has bits 1 to 0 '10' and is on an event ETT PID. | yes |
@@ -296,6 +317,7 @@ elementary stream (the framing the buffer model depends on).
 | `STT-INTERVAL-1S` | S4 | A/65 Table 7.1; standards-digest §2.3 | 83 | The STT repeats more often than every 1 s (the terrestrial maximum, and what receivers are commonly designed around). | yes |
 | `EIT0-INTERVAL` | S4 | SCTE 54 §7.8.1.2; A/65 §7.1 | 17; 83 | Each section of EIT-0 repeats at most every 500 ms (recommended). | yes |
 | `STT-GPS-UTC` | S4 | A/65 §6.1; standards-digest §3.1 [K] | 25 | GPS_UTC_offset is 18 s, the value since 2017-01-01 (no leap second has been announced since). | yes |
+| `VCT-CLIST-OTHER` | S4 | A/71 §4, §5, Annex B.1 | 6-7, 12 | A component_list_descriptor on a channel of a service_type other than 0x07 and 0x09: legal, but only parameterized services define it, and receivers that do not know it ignore it. | yes |
 | `MSS-HUFFMAN` | S4 | A/65 §6.10, Annex C | 80 | A string segment is Huffman compressed (compression_type 0x01 or 0x02): legal, but this checker does not decode it (the tables of Annex C are not implemented), so its text is not checked. | yes |
 
 ## Scope: cross-check
@@ -311,6 +333,8 @@ elementary stream (the framing the buffer model depends on).
 | `VCT-COVERAGE` | S3 | SCTE 54 §7.8.1.1; A/65 §5.2 | 17; 23 | Every program of the PAT is described by a virtual channel of the VCT. | yes |
 | `VCT-SLD` | S3 | A/65 §6.9.5 | 72-73 | A service_location_descriptor equals the PMT on air: the same PCR_PID, and every elementary stream with the same stream_type, PID and language (zeros when the PMT gives none). | yes |
 | `VCT-SLD-MISSING` | S3 | A/65 §6.9.5; Annex G.5.3 | 71-72; 139 | Every active channel of a TVCT carries a service_location_descriptor (not required in a CVCT). | yes |
+| `VCT-CLIST-PMT` | S3 | A/71 §4 and footnote 1, §6 | 6, 7 | On a channel of service_type 0x07, every AVC (0x1B) and E-AC-3 (0x87) stream of the program's PMT is listed in the primary component_list_descriptor (alternate 0). MPEG-2 video (0x02) and AC-3 (0x81) need not be listed, and listed types may be absent from the PMT. | yes |
+| `VCT-CLIST-EAC3-STREAM` | S3 | A/53-6 §7.2.9, Table 7.1; A/52 §G3.5, Table G.3 | 14; 264-266 | On a channel of service_type 0x07, the E-AC-3 stream_info_details hold for the program's E-AC-3 streams: fscod equals each access unit's, and max_channels is at least the channels of every access unit (LFE counted) and what number_of_channels of each E-AC-3 descriptor implies (101: more than 6). | yes |
 | `EIT-INSTANCE` | S3 | A/65 §6.5 | 40 | Every virtual channel (other than data-only service_type 0x04) has an instance (its source_id) in each EIT-k the MGT lists, with num_events_in_section 0 when it has no event. | yes |
 | `EIT-SPAN-ID` | S3 | A/65 §6.5 | 40 | An event that extends over two EITs has the same event_id in both. | yes |
 | `ETM-MISSING` | S3 | A/65 §6.3.1 Table 6.6, §6.5 Table 6.12 | 33, 43 | A channel or event with ETM_location 01 has its ETM in this transport stream (checked once the ETT PIDs have cycled, and at the end). | yes |
