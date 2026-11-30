@@ -138,17 +138,24 @@ pub enum Layout {
     Stereo,
     /// 3/2 with LFE.
     Surround51,
-    /// Any coding mode except 1+1 (the descriptor says "at most 6 channels").
+    /// 7.1: independent substream 0 in 3/2 with LFE and a dependent substream, eight channels
+    /// in all (A/53-6 §7.2.8.4).
+    Surround71,
+    /// Any coding mode except 1+1 (the descriptor says "at most 6 channels", or follows the
+    /// mode; up to 7.1 where the service type allows it).
     Auto,
 }
 
 impl Layout {
-    /// Whether this coding mode is allowed.
-    pub fn allows(self, acmod: u8, lfeon: bool) -> bool {
+    /// Whether an access unit is allowed whose independent substream 0 has `acmod` and
+    /// `lfeon`, and whose program (with its dependent substreams) has `channels`, LFE counted.
+    pub fn allows(self, acmod: u8, lfeon: bool, channels: usize) -> bool {
+        let five_one = acmod == 7 && lfeon;
         match self {
-            Layout::Mono => acmod == 1 && !lfeon,
-            Layout::Stereo => acmod == 2 && !lfeon,
-            Layout::Surround51 => acmod == 7 && lfeon,
+            Layout::Mono => acmod == 1 && !lfeon && channels == 1,
+            Layout::Stereo => acmod == 2 && !lfeon && channels == 2,
+            Layout::Surround51 => five_one && channels == 6,
+            Layout::Surround71 => five_one && channels == 8,
             Layout::Auto => (1..=7).contains(&acmod),
         }
     }
@@ -197,6 +204,9 @@ pub struct AudioTarget {
     pub layout: Layout,
     /// The dialnorm policy (A/85, see [`DialnormPolicy`]).
     pub dialnorm: DialnormPolicy,
+    /// The service_type of the program's virtual channel: it decides the substreams an E-AC-3
+    /// access unit may have (A/53-6 §7.1, §7.2; `tb_ac3::broadcast::check_access_unit`).
+    pub service: tb_ac3::broadcast::ServiceType,
     /// The program's audio grid starts here: frame `j` is presented at `origin + j · 32 ms`.
     pub origin: Ticks27,
     /// How long before its PTS the multiplexer may start a frame (SPEC §6.3: 40 ms).
@@ -240,12 +250,14 @@ pub enum DescribedChannels {
     /// AC-3 num_channels with its high bit 1: at most this many channels, the LFE counted.
     AtMost(u8),
     /// E-AC-3 number_of_channels (A/52 Table G.3), which must match the frame's acmod and,
-    /// in 2/0, its dsurmod (A/53-3 §5.8.1.3).
+    /// in 2/0, its dsurmod (A/53-3 §5.8.1.3), and `101` an access unit of more than 5.1
+    /// (independent substream 0 with its dependent substream; §G3.5).
     Eac3(u8),
     /// E-AC-3 whose descriptor switches with the stream's mode at the frame (a track that
-    /// follows its source's channels): any of these number_of_channels values; the server
-    /// sends the PMT that says the frame's with it.
-    Eac3Any([u8; 3]),
+    /// follows its source's channels): any of these number_of_channels values, one per mode
+    /// (mono, stereo, 5.1 and, on a parameterized service, 7.1; a track without 7.1 repeats
+    /// its 5.1 value); the server sends the PMT that says the access unit's with it.
+    Eac3Any([u8; 4]),
 }
 
 /// What the decoder is given.

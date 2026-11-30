@@ -1,7 +1,9 @@
 //! An `auto` E-AC-3 track through the server's own parts, as the offline runtime drives them
 //! (one step of process time at a time): the audio thread's track, fed a live source that is
-//! 5.1, then stereo, then mono, then 5.1; the table thread's rebuild; the carrier's queue and
-//! mux. The mode changes with the frame and the PMT with it (SPEC §7.8, §8.3).
+//! 5.1, then stereo, then mono, then 5.1 (on a parameterized service: stereo, 5.1, 7.1, 5.1);
+//! the table thread's rebuild; the carrier's queue and mux. The mode changes with the access
+//! unit and the PMT with it (SPEC §7.8, §8.3); a parameterized service's CVCT keeps its
+//! component list, which announces 7.1 throughout.
 //!
 //! What is checked on the carrier's packets: every frame's acmod is the one the PMT in force
 //! says when the frame's first packet arrives; each new PMT goes after the last frame of the
@@ -147,14 +149,41 @@ fn format(channels: usize) -> InputFormat {
     }
 }
 
-/// The source's channels at track frame `j`.
-fn source_at(j: u64) -> usize {
-    match j {
-        0..60 => 6,
-        60..120 => 2,
-        120..180 => 1,
+/// The source's channels at track frame `j`: on a parameterized service stereo, 5.1, 7.1,
+/// 5.1; else 5.1, stereo, mono, 5.1.
+fn source_at(j: u64, parameterized: bool) -> usize {
+    match (j, parameterized) {
+        (0..60, false) => 6,
+        (60..120, false) => 2,
+        (120..180, false) => 1,
+        (0..60, true) => 2,
+        (60..120, true) => 6,
+        (120..180, true) => 8,
         _ => 6,
     }
+}
+
+/// The E-AC-3 component's max_channels in the component_list_descriptor of the first channel
+/// of a CVCT section (A/71 Table 6.1, A/53-6 Table 7.1), if it has one.
+fn cvct_max_channels(section: &[u8]) -> Option<u8> {
+    let ch = section.get(10..)?;
+    let len = usize::from(u16::from_be_bytes([ch[30], ch[31]]) & 0x03FF);
+    let mut d = ch.get(32..32 + len)?;
+    while d.len() >= 2 {
+        let l = usize::from(d[1]);
+        if d[0] == 0xBB {
+            let mut c = &d[3..2 + l];
+            while c.len() >= 6 {
+                let n = usize::from(c[5]);
+                if c[0] == 0x87 && n == 1 {
+                    return Some(c[6] & 0x0F);
+                }
+                c = &c[6 + n..];
+            }
+        }
+        d = &d[2 + l..];
+    }
+    None
 }
 
 /// A PMT section's version and the number_of_channels of each of its E-AC-3 descriptors, in
@@ -189,13 +218,16 @@ fn channels_of(acmod: u8) -> u8 {
     }
 }
 
-/// One audio frame on the carrier: its first and last packet, its PTS (90 kHz) and acmod.
+/// One audio access unit on the carrier: its first and last packet, its PTS (90 kHz), the
+/// acmod of independent substream 0 and the number_of_channels it needs (A/52 Table G.3:
+/// `101` with a dependent substream that makes 7.1).
 #[derive(Clone, Copy, Debug)]
 struct Frame {
     start: usize,
     end: usize,
     pts: u64,
     acmod: u8,
+    code: u8,
     /// Its last byte's arrival before its PTS, ms.
     margin: f64,
 }
@@ -206,11 +238,18 @@ struct Frame {
 /// Every check that holds for any number of tracks is made here; it returns the program's
 /// counters and, per track, the frames on the carrier.
 fn run(tracks: usize) -> (tb_mux::ProgramStats, Vec<Vec<Frame>>) {
+    run_on(tracks, false)
+}
+
+/// As [`run`], on a service of service_type 0x07 (`parameterized`): the tracks go up to 7.1
+/// at 768 kbit/s, fed stereo, 5.1, 7.1, 5.1.
+fn run_on(tracks: usize, parameterized: bool) -> (tb_mux::ProgramStats, Vec<Vec<Frame>>) {
     let langs = ["eng", "spa", "fra"];
+    let kbps = if parameterized { 768 } else { 448 };
     let audio: Vec<String> = (0..tracks)
         .map(|i| {
             format!(
-                "{{ language = \"{}\", codec = \"eac3\", layout = \"auto\", kbps = 448 }}",
+                "{{ language = \"{}\", codec = \"eac3\", layout = \"auto\", kbps = {kbps} }}",
                 langs[i]
             )
         })
@@ -220,8 +259,13 @@ fn run(tracks: usize) -> (tb_mux::ProgramStats, Vec<Vec<Frame>>) {
         [[carrier.program]]\nnumber = 1\nservice = \"s\"\n\
         video = {{ format = \"1080p\", codec = \"h264\", max_kbps = 6000 }}\n\
         audio = [ {} ]\n\
-        [[service]]\nid = \"s\"\nname = \"S\"\nchannel = \"20.1\"\nsource_id = 1\n",
-        audio.join(", ")
+        [[service]]\nid = \"s\"\nname = \"S\"\nchannel = \"20.1\"\nsource_id = 1\n{}",
+        audio.join(", "),
+        if parameterized {
+            "service_type = \"parameterized\"\n"
+        } else {
+            ""
+        }
     );
     let plant = totalblonder::config::load(&text).unwrap();
     let c = &plant.carriers[0];
@@ -323,7 +367,7 @@ fn run(tracks: usize) -> (tb_mux::ProgramStats, Vec<Vec<Frame>>) {
             let head = p0 + j * FRAME_TICKS;
             while p0 + made * HZ / 48_000 < head + HZ / 2 {
                 let at = p0 + made * HZ / 48_000;
-                let ch = source_at((at - p0) / FRAME_TICKS);
+                let ch = source_at((at - p0) / FRAME_TICKS, parameterized);
                 if ch != fed_channels {
                     feed(&feeds, &|| LiveAudio::Format(format(ch)));
                     fed_channels = ch;
@@ -369,8 +413,10 @@ fn run(tracks: usize) -> (tb_mux::ProgramStats, Vec<Vec<Frame>>) {
     assert_eq!(carrier.refused.get(), 0);
     let s = carrier.mux.program_stats(0).unwrap();
     assert_eq!((s.audio_dropped, s.video_dropped), (0, 0), "{s:?}");
-    // Per track: from the slate's stereo to 5.1, then stereo, mono and 5.1.
-    assert_eq!(s.pmt_switches, 4 * tracks as u64, "{s:?}");
+    // Per track: from the slate's stereo to 5.1, then stereo, mono and 5.1; on a
+    // parameterized service from stereo to 5.1, 7.1 and 5.1.
+    let switches: u64 = if parameterized { 3 } else { 4 };
+    assert_eq!(s.pmt_switches, switches * tracks as u64, "{s:?}");
     eprintln!(
         "{tracks} track(s): {} audio frames, {} pictures; the longest a frame waited for its \
          PMT: {:.1} ms",
@@ -384,6 +430,8 @@ fn run(tracks: usize) -> (tb_mux::ProgramStats, Vec<Vec<Frame>>) {
     let pmt_pid = prog.psip.pmt_pid.pid().get();
     let apids: Vec<u16> = prog.psip.audio.iter().map(|a| a.pid.pid().get()).collect();
     let mut pmts: Vec<(usize, u8, Vec<u8>)> = Vec::new();
+    // Each CVCT: packet, version, the E-AC-3 max_channels of its component list.
+    let mut cvcts: Vec<(usize, u8, Option<u8>)> = Vec::new();
     let mut seen: Vec<Vec<Frame>> = vec![Vec::new(); tracks];
     let mut es_bytes: Vec<Vec<u8>> = vec![Vec::new(); tracks];
     for (n, p) in bytes.as_chunks::<188>().0.iter().enumerate() {
@@ -398,6 +446,9 @@ fn run(tracks: usize) -> (tb_mux::ProgramStats, Vec<Vec<Frame>>) {
             let (v, ch) = pmt_fields(&p[off + 1..]);
             assert_eq!(ch.len(), tracks);
             pmts.push((n, v, ch));
+        } else if pid == 0x1FFB && pusi && p[off + 1 + usize::from(p[off])] == 0xC9 {
+            let sec = &p[off + 1 + usize::from(p[off])..];
+            cvcts.push((n, (sec[5] >> 1) & 0x1F, cvct_max_channels(sec)));
         } else if let Some(i) = apids.iter().position(|&a| a == pid) {
             if pusi {
                 let pl = &p[off..];
@@ -414,6 +465,7 @@ fn run(tracks: usize) -> (tb_mux::ProgramStats, Vec<Vec<Frame>>) {
                     end: n,
                     pts,
                     acmod: (es[4] >> 1) & 7,
+                    code: 0,
                     margin: 0.0,
                 });
                 es_bytes[i].extend_from_slice(es);
@@ -428,6 +480,31 @@ fn run(tracks: usize) -> (tb_mux::ProgramStats, Vec<Vec<Frame>>) {
             }
         }
     }
+    // Each access unit's number_of_channels, read from its substreams.
+    for (fs, es) in seen.iter_mut().zip(&es_bytes) {
+        let aus: Vec<&[u8]> = tb_ac3::inspect::access_units(es)
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(aus.len(), fs.len());
+        for (f, au) in fs.iter_mut().zip(aus) {
+            let a = tb_ac3::inspect::inspect_access_unit(au).unwrap();
+            let m = a.main();
+            f.code = tb_ac3::broadcast::eac3_program_descriptor_fields(
+                m.bsmod.unwrap_or(0),
+                m.acmod,
+                m.dsurmod,
+                a.program(0).unwrap().channels(),
+            )
+            .unwrap()
+            .number_of_channels;
+        }
+    }
+    // A parameterized service's CVCT says 7.1 (max_channels 8) from the first to the last,
+    // in one version: a mode switch does not change it. Another's has no component list.
+    assert!(!cvcts.is_empty());
+    let want_max = parameterized.then_some(8);
+    assert!(cvcts.iter().all(|c| c.2 == want_max), "{cvcts:?}");
+    assert!(cvcts.iter().all(|c| c.1 == cvcts[0].1), "{cvcts:?}");
     let slot_s = 188.0 * 8.0 / plant.output.rate.bps() as f64;
     // The new PMT's own packet leaving TBsys (188 bytes at 1 Mbit/s) and Bsys (184 bytes at
     // 80 kbit/s), after the slot it was sent in.
@@ -441,35 +518,37 @@ fn run(tracks: usize) -> (tb_mux::ProgramStats, Vec<Vec<Frame>>) {
                 .rev()
                 .find(|p| p.0 < f.start && (f.start - p.0) as f64 * slot_s >= valid_after)
                 .unwrap();
-            assert_eq!(
-                in_force.2[i],
-                channels_of(f.acmod),
-                "track {i}, frame at {}",
-                f.start
-            );
-            if modes.last() != Some(&f.acmod) {
-                modes.push(f.acmod);
+            assert_eq!(in_force.2[i], f.code, "track {i}, frame at {}", f.start);
+            assert_eq!(channels_of(f.acmod), f.code.min(4));
+            if modes.last() != Some(&f.code) {
+                modes.push(f.code);
             }
         }
         // The source is 5.1 from the first frame (the PMT before it, the slate's stereo,
-        // switches at it), then stereo, mono and 5.1.
-        assert_eq!(modes, vec![7, 2, 1, 7], "track {i}");
+        // switches at it), then stereo, mono and 5.1; on a parameterized service stereo, 5.1,
+        // 7.1 (`101`) and 5.1.
+        let want = if parameterized {
+            vec![2, 4, 5, 4]
+        } else {
+            vec![4, 2, 0, 4]
+        };
+        assert_eq!(modes, want, "track {i}");
         for w in fs.windows(2) {
             let (a, b) = (w[0], w[1]);
-            if a.acmod != b.acmod {
+            if a.code != b.code {
                 let (at, ..) = *pmts
                     .iter()
-                    .find(|p| p.0 > a.end && p.2[i] == channels_of(b.acmod))
+                    .find(|p| p.0 > a.end && p.2[i] == b.code)
                     .unwrap();
                 assert!(
                     pmts.iter()
-                        .all(|p| p.0 < a.end || p.0 >= at || p.2[i] == channels_of(a.acmod))
+                        .all(|p| p.0 < a.end || p.0 >= at || p.2[i] == a.code)
                 );
                 eprintln!(
-                    "track {i}: acmod {} -> {}: the PMT {:.2} ms after the last old packet, \
-                     {:.2} ms before the first new one",
-                    a.acmod,
-                    b.acmod,
+                    "track {i}: number_of_channels {} -> {}: the PMT {:.2} ms after the last \
+                     old packet, {:.2} ms before the first new one",
+                    a.code,
+                    b.code,
                     (at - a.end) as f64 * slot_s * 1000.0,
                     (b.start - at) as f64 * slot_s * 1000.0
                 );
@@ -478,9 +557,11 @@ fn run(tracks: usize) -> (tb_mux::ProgramStats, Vec<Vec<Frame>>) {
     }
     let mut versions: Vec<u8> = pmts.iter().map(|p| p.1).collect();
     versions.dedup();
-    // Version 0 (the slate's stereo) is replaced by the first switch before it is sent; then
-    // one version per switch.
-    let want: Vec<u8> = (1..=4 * tracks as u8).collect();
+    // Version 0 (the slate's stereo) is replaced by the first switch before it is sent (on a
+    // parameterized service the source starts in stereo: version 0 is sent); then one
+    // version per switch.
+    let first = u8::from(!parameterized);
+    let want: Vec<u8> = (first..=switches as u8 * tracks as u8).collect();
     assert_eq!(versions, want);
 
     let r = tb_ts_verify::check(
@@ -560,10 +641,11 @@ fn run(tracks: usize) -> (tb_mux::ProgramStats, Vec<Vec<Frame>>) {
             .collect();
         let want: Vec<u32> = fs
             .iter()
-            .map(|f| match f.acmod {
-                1 => 1,
-                2 => 2,
-                _ => 6,
+            .map(|f| match f.code {
+                0 => 1,
+                2 | 3 => 2,
+                4 => 6,
+                _ => 8,
             })
             .collect();
         assert_eq!(
@@ -583,6 +665,16 @@ fn run(tracks: usize) -> (tb_mux::ProgramStats, Vec<Vec<Frame>>) {
 #[test]
 fn an_auto_eac3_track_switches_with_its_pmt() {
     run(1);
+}
+
+/// On a parameterized service (service_type 0x07) an auto E-AC-3 track walks stereo → 5.1 →
+/// 7.1 → 5.1 with its source: each access unit (two substreams in 7.1) under the PMT that
+/// says its number_of_channels (`101` for 7.1), the CVCT's component list at max_channels 8
+/// throughout, `tb-ts-verify` clean at S1–S3 with its A/71 rules, ffprobe 2, 6, 8, 6
+/// channels.
+#[test]
+fn an_auto_track_on_a_parameterized_service_goes_to_seven_one() {
+    run_on(1, true);
 }
 
 /// Two auto E-AC-3 tracks of one program fed the same source switch on the same frame: two

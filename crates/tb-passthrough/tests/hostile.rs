@@ -220,6 +220,7 @@ fn hostile_audio() {
                 max_bps: 448_000,
                 layout: Layout::Auto,
                 dialnorm: DialnormPolicy::Range(1, 31),
+                service: tb_ac3::broadcast::ServiceType::DigitalTelevision,
                 origin: Ticks27(0),
                 lead: Ticks27::from_ms(40),
                 described: tb_passthrough::Described {

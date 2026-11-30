@@ -537,6 +537,8 @@ struct ServiceFile {
     long_name: Option<String>,
     channel: String,
     source_id: u16,
+    /// `digital_tv` (0x02, the default) or `parameterized` (0x07, A/71: 7.1 audio allowed).
+    service_type: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -769,19 +771,25 @@ pub struct AudioPlan {
     pub lang: Lang,
     /// The codec: AC-3 (the default) or E-AC-3 (SPEC §8.3).
     pub codec: tb_ac3::Codec,
-    /// Channels: 1 (1/0), 2 (2/0) or 6 (3/2 + LFE).
+    /// Channels: 1 (1/0), 2 (2/0), 6 (3/2 + LFE) or 8 (7.1: E-AC-3 3/2 + LFE with a
+    /// dependent substream, on a parameterized service only). An `auto` track's widest.
     pub channels: u8,
     /// Bit rate, kbit/s: an A/52 rate ≤ 448 for AC-3, 32..=[`EAC3_MAX_KBPS`] for E-AC-3.
     pub kbps: u32,
     /// `input_track`: an explicit 1-based position among the live input's audio streams.
     pub input_track: Option<u8>,
-    /// `layout = "auto"`: the coding mode follows the source (mono, stereo or 5.1; the
-    /// descriptor says "at most 6 channels"); `channels` is then 6.
+    /// `layout = "auto"`: the coding mode follows the source (mono, stereo or 5.1, and 7.1
+    /// for E-AC-3 on a parameterized service; an AC-3 descriptor says "at most 6 channels",
+    /// an E-AC-3 one follows the mode); `channels` is then 6, or 8 where 7.1 is allowed.
     pub auto: bool,
-    /// An auto track's rate in each mode, kbit/s: mono, stereo, 5.1 (`kbps`, the ceiling;
-    /// the others at most 96 and 192). With the statmux the difference to the ceiling goes to
-    /// video while it is not used (not for a track that may pass: it holds its ceiling).
-    pub mode_kbps: [u32; 3],
+    /// An auto track's rate in each mode, kbit/s: mono, stereo, 5.1, 7.1 (`kbps`, the
+    /// ceiling, for the widest; the others at most 96, 192 and, below a 7.1 ceiling,
+    /// [`EAC3_MAX_KBPS`]). With the statmux the difference to the ceiling goes to video while
+    /// it is not used (not for a track that may pass: it holds its ceiling).
+    pub mode_kbps: [u32; 4],
+    /// The service_type of the program's virtual channel: it decides what E-AC-3 substreams
+    /// the track may send (A/53-6 §7.1, §7.2), for its own encoder and a passed input alike.
+    pub service: tb_ac3::broadcast::ServiceType,
     /// Passthrough of the live input's syncframes (`passthrough = true`), if opted in.
     pub passthrough: Option<AudioPassPlan>,
 }
@@ -819,7 +827,8 @@ impl AudioPlan {
         match channels {
             1 => self.mode_kbps[0],
             2 => self.mode_kbps[1],
-            _ => self.mode_kbps[2],
+            3..=6 => self.mode_kbps[2],
+            _ => self.mode_kbps[3],
         }
     }
 
@@ -828,14 +837,37 @@ impl AudioPlan {
         codec_name(self.codec)
     }
 
-    /// The modes the track may send: its layout's, or for `auto` mono, stereo and 5.1.
+    /// The modes the track may send: its layout's, or for `auto` mono, stereo and 5.1, and
+    /// 7.1 where it is allowed (`channels` 8).
     pub fn modes(&self) -> &'static [usize] {
         match (self.auto, self.channels) {
+            (true, 8) => &[1, 2, 6, 8],
             (true, _) => &[1, 2, 6],
             (false, 1) => &[1],
             (false, 2) => &[2],
+            (false, 8) => &[8],
             (false, _) => &[6],
         }
+    }
+
+    /// The descriptor fields of the E-AC-3 stream of the mode for `channels` (A/53-3
+    /// §5.8.1.3; A/52 §G3.5, Table G.3: `101` for 7.1), made from its encoder configuration.
+    /// `None` for AC-3 and a mode that cannot be coded.
+    pub fn eac3_fields(&self, channels: usize) -> Option<tb_ac3::broadcast::Eac3DescriptorFields> {
+        let cfg = self.encoder_config(channels).ok()?;
+        let (core, all) = match &cfg {
+            tb_ac3::AnyConfig::Eac3(c) => (*c, c.coding_mode().nfchans() + usize::from(c.lfe())),
+            tb_ac3::AnyConfig::Eac3SevenOne(c) => (*c.core(), c.channels()),
+            tb_ac3::AnyConfig::Ac3(_) => return None,
+        };
+        let mode = core.coding_mode();
+        tb_ac3::broadcast::eac3_program_descriptor_fields(
+            core.bitstream_mode().code() as u8,
+            mode.acmod() as u8,
+            mode.dolby_surround().map(|d| d.code() as u8),
+            all,
+        )
+        .ok()
     }
 
     /// Transport bit/s of the mode for `channels` (SPEC §6.2).
@@ -848,7 +880,9 @@ impl AudioPlan {
     /// service (A/53-5 §5, A/53-6 §5). The track's encoders, its silent frames and its PMT
     /// descriptor are all made from it, so they cannot disagree.
     ///
-    /// Both codecs code each mode in its own acmod: 1/0, 2/0, 3/2 + LFE. An E-AC-3 `auto`
+    /// Both codecs code each mode in its own acmod: 1/0, 2/0, 3/2 + LFE; 7.1 (8) is E-AC-3
+    /// independent substream 0 in 3/2 + LFE with the 5.1 downmix and dependent substream 0
+    /// with the four surrounds (`tb_ac3::Eac3SevenOneConfig`; A/53-6 §7.2.8.4). An E-AC-3 `auto`
     /// track's PMT descriptor follows the mode with the frame (`crate::on_air`, SPEC §7.8),
     /// because its `number_of_channels` has no "at most" form (A/52 Table G.3) and must match
     /// the stream (A/53-3 §5.8.1.3).
@@ -860,6 +894,9 @@ impl AudioPlan {
             2 => (AudioCodingMode::STEREO, false),
             _ => (AudioCodingMode::THREE_TWO, true),
         };
+        if channels == 8 {
+            return Ok(tb_ac3::Eac3SevenOneConfig::new(kbps)?.into());
+        }
         Ok(match self.codec {
             Codec::Ac3 => {
                 let rate = tb_ac3::BitRate::from_kbps(kbps).ok_or(CodingError::Ac3Rate(kbps))?;
@@ -902,6 +939,18 @@ pub enum CodingError {
 /// treats longer frames is unmeasured. The encoder uses none of the Annex E coding tools, so
 /// above 640 kbit/s a 5.1 track gains nothing a viewer would hear for the video rate it costs.
 pub const EAC3_MAX_KBPS: u32 = 640;
+
+/// The highest rate of a 7.1 E-AC-3 track, kbit/s: 1,152. Its access unit is two syncframes,
+/// independent substream 0 with 5/9 of the rate and dependent substream 0 with the rest
+/// (`tb_ac3::eac3::split_seven_one_rate`); at 1,152 the first is 640 kbit/s, so neither frame
+/// is longer than the longest AC-3 frame the modulator was seen to carry, as
+/// [`EAC3_MAX_KBPS`] holds a 5.1 track. All substreams together stay far below A/53-6 §5.1's
+/// 3,024.
+pub const EAC3_SEVEN_ONE_MAX_KBPS: u32 = 1152;
+
+/// The lowest rate of a 7.1 E-AC-3 track, kbit/s: two substreams of at least 32 kbit/s each
+/// (64 words a frame, A/52 §E2.3.1.3).
+pub const EAC3_SEVEN_ONE_MIN_KBPS: u32 = 64;
 
 /// What the modulator's Stream Info page is expected to print for an E-AC-3 stream
 /// (stream_type 0x87). **Unknown, not seen live.** The page's labels are a fixed list in
@@ -1520,6 +1569,16 @@ fn device_plan(d: &DeviceFile, carriers: &[CarrierPlan]) -> Result<DevicePlan, C
 }
 
 /// A carrier's programs as the modulator's Stream Info page should list them.
+///
+/// A program's service_type does not change what is expected here. The page lists what the
+/// box reads from the PAT and the PMTs: PMT PID, program number and a label per stream_type.
+/// The service_type and the component_list_descriptor of a parameterized service (0x07) are
+/// in the CVCT, which the box passes through in MPTS mode (`docs/EQAM-420B.md`). A 7.1
+/// E-AC-3 track is stream_type 0x87 like any E-AC-3 track, so it is expected as
+/// [`EAC3_STREAM_INFO_LABEL`]. **Unknown, not seen live:** what the box does with an E-AC-3
+/// access unit of two syncframes, the second a dependent substream (its FPGA parses AC-3 frame
+/// sync in audio PES, SPEC §8.3), and whether Stream Info then lists the stream as expected.
+/// A difference shows as `ProgramsMismatch` with what the box printed.
 fn stream_info_programs(lineup: &Carrier) -> Vec<tb_eqam::pages::streaminfo::DetectedProgram> {
     use tb_eqam::pages::streaminfo::{DetectedEs, DetectedProgram};
     lineup
@@ -2034,6 +2093,24 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
                     p.number
                 )));
             }
+            // A/53-3 §5.1.3; A/71 §4 for 0x07.
+            let service_type = match s.service_type.as_deref() {
+                None | Some("digital_tv") => ServiceType::DigitalTv,
+                Some("parameterized") => ServiceType::Parameterized,
+                Some(x) => {
+                    return Err(rule(format!(
+                        "service {:?}: service_type {x:?}: digital_tv (0x02, the default) or \
+                         parameterized (0x07, A/71)",
+                        s.id
+                    )));
+                }
+            };
+            let parameterized = service_type == ServiceType::Parameterized;
+            let service = if parameterized {
+                tb_ac3::broadcast::ServiceType::Parameterized
+            } else {
+                tb_ac3::broadcast::ServiceType::DigitalTelevision
+            };
             let mut audio = Vec::new();
             let mut ps_audio = Vec::new();
             for (k, a) in p.audio.iter().enumerate() {
@@ -2043,6 +2120,41 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
                     "eac3" => tb_ac3::Codec::Eac3,
                     x => return Err(rule(format!("audio codec {x:?}: ac3 or eac3"))),
                 };
+                let (channels, acmod) = match a.layout.as_str() {
+                    "mono" => (1u8, 1u8),
+                    "stereo" => (2, 2),
+                    "5.1" => (6, 7),
+                    // 7.1 is E-AC-3 only, on a parameterized service (A/53-6 §7.1, §7.2)
+                    "auto" if codec == tb_ac3::Codec::Eac3 && parameterized => (8, 7),
+                    "auto" => (6, 7),
+                    "7.1" => (8, 7),
+                    x => {
+                        return Err(rule(format!(
+                            "audio layout {x:?}: mono, stereo, 5.1, 7.1 or auto"
+                        )));
+                    }
+                };
+                if a.layout == "7.1" && codec != tb_ac3::Codec::Eac3 {
+                    return Err(rule(format!(
+                        "program {}: audio {}: layout = \"7.1\" needs codec = \"eac3\": AC-3 \
+                         codes at most 5.1 (A/52 §5.4.2.3), and 7.1 is E-AC-3 independent \
+                         substream 0 with a dependent substream (A/53-6 §7.2.8.4)",
+                        p.number,
+                        k + 1
+                    )));
+                }
+                if a.layout == "7.1" && !parameterized {
+                    return Err(rule(format!(
+                        "program {}: audio {}: layout = \"7.1\" needs service_type = \
+                         \"parameterized\" on service {:?}: service_type 0x02 allows one \
+                         E-AC-3 substream of at most 5.1 (A/53-6 §7.1, §7.1.5); 7.1 is for \
+                         service_type 0x07 (A/53-6 §7.2; A/71). Receivers that do not know \
+                         0x07 do not show such a channel",
+                        p.number,
+                        k + 1,
+                        s.id
+                    )));
+                }
                 // The AC-3 descriptor's bit_rate_code (A/52 Table A4.3); E-AC-3's has none.
                 let idx = match codec {
                     tb_ac3::Codec::Ac3 => AC3_RATES
@@ -2053,23 +2165,18 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
                             rule(format!("audio kbps {} is not an A/52 rate ≤ 448", a.kbps))
                         })?,
                     tb_ac3::Codec::Eac3 => {
-                        if !(32..=EAC3_MAX_KBPS).contains(&a.kbps) {
+                        let (min, max) = if channels == 8 {
+                            (EAC3_SEVEN_ONE_MIN_KBPS, EAC3_SEVEN_ONE_MAX_KBPS)
+                        } else {
+                            (32, EAC3_MAX_KBPS)
+                        };
+                        if !(min..=max).contains(&a.kbps) {
                             return Err(rule(format!(
-                                "audio kbps {} for eac3 must be 32..={EAC3_MAX_KBPS}",
-                                a.kbps
+                                "audio kbps {} for eac3 {} must be {min}..={max}",
+                                a.kbps, a.layout
                             )));
                         }
                         0
-                    }
-                };
-                let (channels, acmod) = match a.layout.as_str() {
-                    "mono" => (1u8, 1u8),
-                    "stereo" => (2, 2),
-                    "5.1" | "auto" => (6, 7),
-                    x => {
-                        return Err(rule(format!(
-                            "audio layout {x:?}: mono, stereo, 5.1 or auto"
-                        )));
                     }
                 };
                 let auto = a.layout == "auto";
@@ -2083,11 +2190,17 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
                     kbps: a.kbps,
                     input_track: a.input_track,
                     auto,
-                    mode_kbps: if auto {
-                        [a.kbps.min(96), a.kbps.min(192), a.kbps]
-                    } else {
-                        [a.kbps; 3]
+                    mode_kbps: match (auto, channels) {
+                        (true, 8) => [
+                            a.kbps.min(96),
+                            a.kbps.min(192),
+                            a.kbps.min(EAC3_MAX_KBPS),
+                            a.kbps,
+                        ],
+                        (true, _) => [a.kbps.min(96), a.kbps.min(192), a.kbps, a.kbps],
+                        _ => [a.kbps; 4],
                     },
+                    service,
                     passthrough: None,
                 };
                 // Every mode the track may send must be one the encoder can code.
@@ -2107,15 +2220,16 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
                 }
                 let priority = if k == 0 { 1 } else { 2 };
                 let (codec_desc, described) = match widest {
-                    Some(tb_ac3::AnyConfig::Eac3(cfg)) => {
-                        // From the stream the encoder makes (A/53-3 §5.8.1.3; A/52 §G3.5).
-                        let mode = cfg.coding_mode();
-                        let f = tb_ac3::broadcast::eac3_descriptor_fields(
-                            cfg.bitstream_mode().code() as u8,
-                            mode.acmod() as u8,
-                            mode.dolby_surround().map(|d| d.code() as u8),
-                        )
-                        .map_err(|e| rule(format!("program {}: audio {}: {e}", p.number, k + 1)))?;
+                    Some(tb_ac3::AnyConfig::Eac3(_) | tb_ac3::AnyConfig::Eac3SevenOne(_)) => {
+                        // From the stream the encoder makes (A/53-3 §5.8.1.3; A/52 §G3.5,
+                        // Table G.3: '101' for 7.1).
+                        let f = plan.eac3_fields(usize::from(channels)).ok_or_else(|| {
+                            rule(format!(
+                                "program {}: audio {}: no E-AC-3 descriptor for its stream",
+                                p.number,
+                                k + 1
+                            ))
+                        })?;
                         (
                             AudioCodec::Eac3(Eac3Descriptor {
                                 audio_service_type: f.audio_service_type,
@@ -2133,25 +2247,19 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
                                 // frame (on_air): any of its three modes' values
                                 channels: if auto {
                                     let code = |c: usize| {
-                                        plan.encoder_config(c).ok().and_then(|cfg| match cfg {
-                                            tb_ac3::AnyConfig::Eac3(e) => {
-                                                let m = e.coding_mode();
-                                                tb_ac3::broadcast::eac3_descriptor_fields(
-                                                    e.bitstream_mode().code() as u8,
-                                                    m.acmod() as u8,
-                                                    m.dolby_surround().map(|d| d.code() as u8),
-                                                )
-                                                .ok()
-                                                .map(|f| f.number_of_channels)
-                                            }
-                                            _ => None,
-                                        })
+                                        plan.eac3_fields(c).map(|f| f.number_of_channels)
                                     };
                                     let n = f.number_of_channels;
+                                    let five = code(6).unwrap_or(n);
                                     tb_passthrough::DescribedChannels::Eac3Any([
                                         code(1).unwrap_or(n),
                                         code(2).unwrap_or(n),
-                                        code(6).unwrap_or(n),
+                                        five,
+                                        if channels == 8 {
+                                            code(8).unwrap_or(n)
+                                        } else {
+                                            five
+                                        },
                                     ])
                                 } else {
                                     tb_passthrough::DescribedChannels::Eac3(f.number_of_channels)
@@ -2303,7 +2411,7 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
                     short_name: ShortName::new(&s.name)?,
                     long_name: s.long_name.as_deref().map(Mss::eng),
                     source_id,
-                    service_type: ServiceType::DigitalTv,
+                    service_type,
                     hidden: false,
                     hide_guide: false,
                     etm: EtmLocation::None,
@@ -2895,7 +3003,7 @@ pub(crate) mod tests {
         // An auto track codes each mode in its own channels; the lineup's descriptor (the
         // EIT's) is that of the widest, and the PMT's follows the mode (`crate::on_air`).
         let auto = &pp.audio[2];
-        assert_eq!(auto.mode_kbps, [96, 192, 448]);
+        assert_eq!(auto.mode_kbps, [96, 192, 448, 448]);
         for m in [1, 2, 6] {
             let cfg = auto.encoder_config(m).unwrap();
             assert_eq!((cfg.codec(), cfg.channels()), (tb_ac3::Codec::Eac3, m));
@@ -2938,6 +3046,127 @@ pub(crate) mod tests {
                 .unwrap_err()
                 .contains("ac3 or eac3")
         );
+    }
+
+    /// `layout = "7.1"` on a service of `service_type = "parameterized"`: the 7.1 encoder
+    /// configuration, the descriptor's `101`, max_channels 8, the CVCT's service_type 0x07
+    /// with its component list, the passthrough layout; an `auto` E-AC-3 track there goes up
+    /// to 7.1, an AC-3 one stays at 5.1. Refused with the setting named: 7.1 on a digital_tv
+    /// service, 7.1 in AC-3, rates outside 32..=1152, an unknown service_type.
+    #[test]
+    fn seven_one_audio() {
+        let one = |audio: &str, service_type: &str| {
+            format!(
+                "[[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n[[carrier.program]]\nnumber = 1\nservice = \"s\"\nlive = \"in\"\nvideo = {{ format = \"480i\", max_kbps = 4000 }}\naudio = [ {audio} ]\n[[service]]\nid = \"s\"\nname = \"S\"\nchannel = \"20.1\"\nsource_id = 1\n{service_type}\n[[input]]\nid = \"in\"\nkind = \"rtmp\"\nbind = \"0.0.0.0:1935\"\napp = \"live\"\nkey = \"k\"\n"
+            )
+        };
+        let par = "service_type = \"parameterized\"";
+        let p = load(&one(
+            "{ codec = \"eac3\", layout = \"7.1\", kbps = 768, passthrough = true }, \
+             { language = \"spa\", codec = \"eac3\", layout = \"auto\", kbps = 768 }, \
+             { language = \"fra\", layout = \"auto\", kbps = 384 }",
+            par,
+        ))
+        .unwrap();
+        let c = &p.carriers[0];
+        let pp = &c.programs[0];
+        let fixed = &pp.audio[0];
+        assert_eq!((fixed.channels, fixed.modes()), (8, &[8][..]));
+        assert_eq!(fixed.service, tb_ac3::broadcast::ServiceType::Parameterized);
+        let cfg = fixed.encoder_config(8).unwrap();
+        assert!(matches!(cfg, tb_ac3::AnyConfig::Eac3SevenOne(_)));
+        assert_eq!((cfg.channels(), cfg.bit_rate_bps()), (8, 768_000));
+        let lp = &c.lineup.programs()[0];
+        assert_eq!(lp.channel.service_type, ServiceType::Parameterized);
+        let d = lp.audio[0].codec.eac3().unwrap();
+        assert_eq!((d.audio_service_type, d.number_of_channels), (0, 5));
+        assert_eq!(lp.audio[0].max_channels.get(), 8);
+        let pass = fixed.passthrough.unwrap();
+        assert_eq!(
+            pass.described.channels,
+            tb_passthrough::DescribedChannels::Eac3(5)
+        );
+        let target = crate::pass::audio_target(fixed, 0).unwrap();
+        assert_eq!(target.layout, tb_passthrough::Layout::Surround71);
+        // auto E-AC-3: mono, stereo, 5.1, 7.1; the lineup (EIT) says the widest, 7.1.
+        let auto = &pp.audio[1];
+        assert_eq!(auto.modes(), &[1, 2, 6, 8]);
+        assert_eq!(auto.mode_kbps, [96, 192, EAC3_MAX_KBPS, 768]);
+        assert_eq!(lp.audio[1].codec.eac3().unwrap().number_of_channels, 5);
+        let codes: Vec<u8> = [1, 2, 6, 8]
+            .iter()
+            .map(|&m| auto.eac3_fields(m).unwrap().number_of_channels)
+            .collect();
+        assert_eq!(codes, [0, 2, 4, 5]);
+        // auto AC-3 stays at most 5.1.
+        assert_eq!(
+            (pp.audio[2].channels, pp.audio[2].modes()),
+            (6, &[1, 2, 6][..])
+        );
+        assert_eq!(lp.audio[2].max_channels.get(), 6);
+        // The CVCT: service_type 7 and the component list (MPEG-2, E-AC-3 up to 8, AC-3).
+        let lists = tb_psip::tables::component_lists(lp);
+        assert_eq!(lists.len(), 1);
+        let types: Vec<u8> = lists[0]
+            .components()
+            .iter()
+            .map(|c| c.stream_type)
+            .collect();
+        assert_eq!(types, [0x02, 0x87, 0x81]);
+        // Stream Info is expected as for any program: the 7.1 track is an E-AC-3 stream.
+        let s = stream_info_programs(&c.lineup);
+        let kinds: Vec<&str> = s[0].streams.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            [
+                "MPEG-2 Video",
+                EAC3_STREAM_INFO_LABEL,
+                EAC3_STREAM_INFO_LABEL,
+                "AC3 Audio"
+            ]
+        );
+        // The same without passthrough on a digital_tv service: refused, naming the setting.
+        let err = |audio: &str, st: &str| load(&one(audio, st)).unwrap_err().to_string();
+        let e = err("{ codec = \"eac3\", layout = \"7.1\", kbps = 768 }", "");
+        assert!(
+            e.contains("service_type = \"parameterized\"") && e.contains("§7.1.5"),
+            "{e}"
+        );
+        let e = err("{ layout = \"7.1\", kbps = 448 }", par);
+        assert!(e.contains("codec = \"eac3\""), "{e}");
+        let e = err("{ codec = \"eac3\", layout = \"7.1\", kbps = 1153 }", par);
+        assert!(e.contains("64..=1152"), "{e}");
+        assert!(
+            load(&one(
+                "{ codec = \"eac3\", layout = \"7.1\", kbps = 1152 }",
+                par
+            ))
+            .is_ok()
+        );
+        assert!(
+            load(&one(
+                "{ codec = \"eac3\", layout = \"7.1\", kbps = 64 }",
+                par
+            ))
+            .is_ok()
+        );
+        assert!(
+            load(&one(
+                "{ codec = \"eac3\", layout = \"7.1\", kbps = 63 }",
+                par
+            ))
+            .is_err()
+        );
+        let e = err("{ kbps = 192 }", "service_type = \"atsc3\"");
+        assert!(e.contains("parameterized"), "{e}");
+        // On digital_tv an auto E-AC-3 track stays at 5.1, as before.
+        let p = load(&one(
+            "{ codec = \"eac3\", layout = \"auto\", kbps = 448 }",
+            "service_type = \"digital_tv\"",
+        ))
+        .unwrap();
+        assert_eq!(p.carriers[0].programs[0].audio[0].modes(), &[1, 2, 6]);
+        assert!(tb_psip::tables::component_lists(&p.carriers[0].lineup.programs()[0]).is_empty());
     }
 
     #[test]

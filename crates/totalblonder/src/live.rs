@@ -190,6 +190,7 @@ pub fn audio_tracks(p: &ProgramPlan) -> Vec<TrackWant> {
         .map(|a: &AudioPlan| TrackWant {
             language: a.lang.bytes(),
             input_track: a.input_track,
+            wide: a.channels == 8,
         })
         .collect()
 }
@@ -224,10 +225,16 @@ fn opens(
                 // pictures as decoded: the hub converts them, whatever the program's format
                 MediaKind::Video => (OutputSpec::Native, placement.decode_on()),
                 MediaKind::Audio => {
-                    routes.get(&info.index)?;
+                    let to = routes.get(&info.index)?;
+                    // 7.1 stays 7.1 for a track that may carry it (else 5.1 at most)
+                    let wide = to.iter().any(|&k| tracks.get(k).is_some_and(|t| t.wide));
                     (
                         OutputSpec::Audio(AudioSpec {
-                            layout: AudioLayout::Source,
+                            layout: if wide {
+                                AudioLayout::SourceWide
+                            } else {
+                                AudioLayout::Source
+                            },
                         }),
                         DecodeOn::Host,
                     )
@@ -870,8 +877,19 @@ pub fn run_decoder(
                             .is_some_and(|f| !f.knows(a.desc.channels))
                     }) {
                         use tb_audio::layout::{InputLayout, Speaker};
-                        // The worker resamples to mono, stereo or 5.1 (A/52 order).
+                        // The worker resamples to mono, stereo or 5.1 (A/52 order), or 7.1
+                        // (A/52 order, the rear surrounds, LFE) for a track that takes it.
                         let layout = match a.desc.channels {
+                            8 => InputLayout::new(&[
+                                Speaker::FrontLeft,
+                                Speaker::FrontCenter,
+                                Speaker::FrontRight,
+                                Speaker::SideLeft,
+                                Speaker::SideRight,
+                                Speaker::BackLeft,
+                                Speaker::BackRight,
+                                Speaker::Lfe,
+                            ]),
                             6 => InputLayout::new(&[
                                 Speaker::FrontLeft,
                                 Speaker::FrontCenter,

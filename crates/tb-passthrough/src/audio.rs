@@ -1,16 +1,24 @@
 //! The audio gate: one per audio track, for AC-3 and E-AC-3.
 //!
-//! Payloads are cut into syncframes by their length fields (`tb_ac3::inspect::frame_length`).
-//! Each frame is checked on its own: framing and CRCs (`tb_ac3::inspect::inspect`), the
-//! per-frame broadcast rules (`tb_ac3::broadcast::check`: 48 kHz, bsid, rate limits, no 1+1,
-//! dialnorm not 0, E-AC-3 six blocks and independent substream 0), the track's codec, rate
+//! Payloads are cut into syncframes by their length fields (`tb_ac3::inspect::frame_length`),
+//! and the syncframes into access units: an access unit starts at an AC-3 frame or at E-AC-3
+//! independent substream 0 and holds the substream frames that follow it (A/52 §E2.3.1.2,
+//! §G3.3), so a 7.1 access unit is independent substream 0 with dependent substream 0 (A/53-6
+//! §7.2.8.4). An access unit is known to be whole when the next one begins, or when the input
+//! packet ends with it (a PES payload holds whole access units, §G3.3).
+//!
+//! Each access unit is checked on its own: framing, CRCs and substream order
+//! (`tb_ac3::inspect::inspect_access_unit`), the broadcast rules of the program's
+//! service_type (`tb_ac3::broadcast::check_access_unit`: 48 kHz, bsid, rate limits, no 1+1,
+//! dialnorm not 0, E-AC-3 six blocks; on service_type 0x02 and 0x03 independent substream 0
+//! alone, at most 5.1; on 0x07 up to 7.1 with a dependent substream), the track's codec, rate
 //! (at most the configured rate, and constant within a run), layout and dialnorm policy, and
 //! its continuity against the input's timestamps.
 //!
-//! Frames are each decodable alone, so the unit of verification is the frame: a run starts at
-//! any compliant frame and ends at the first frame that is not. A frame `j` of a run is
+//! Access units are each decodable alone, so they are the unit of verification: a run starts
+//! at any compliant access unit and ends at the first that is not. Access unit `j` of a run is
 //! presented at `anchor + j · 32 ms` on the program's audio grid (SPEC §5.2), from its count,
-//! not from the input's timestamps.
+//! not from the input's timestamps. A released access unit is the input's bytes, whole.
 //!
 //! **Lip sync.** The anchor is the map's time of the run's first frame (the same
 //! [`InputMap`] as the video gate's, `VideoGate::map`), rounded to the nearest frame of the
@@ -41,10 +49,11 @@ pub const FRAME_TICKS: i64 = 864_000;
 /// The most bytes buffered while looking for frames (a few of the largest E-AC-3 frames).
 const MAX_BUFFER: usize = 4 * broadcast::EAC3_MAX_FRAME_BYTES;
 
-/// A syncframe released toward the multiplexer.
+/// An access unit released toward the multiplexer: one syncframe, or for 7.1 E-AC-3 the
+/// frames of independent substream 0 and its dependent substream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleasedFrame {
-    /// The syncframe, unchanged.
+    /// The access unit, unchanged.
     pub data: Vec<u8>,
     /// Presentation time on the program's timeline.
     pub pts: Ticks27,
@@ -77,6 +86,11 @@ struct Session {
     /// Input was lost: the next frame is refused.
     lost: bool,
     eligible: bool,
+    /// The access unit being put together: its frames so far, the input time and arrival of
+    /// its first, a reason found while cutting it.
+    au: Vec<u8>,
+    au_head: (Option<i64>, Ticks27),
+    au_pre: Option<Reason>,
 }
 
 #[derive(Debug)]
@@ -106,6 +120,13 @@ pub struct AudioGate {
     next_frame: u64,
     /// The server holds passthrough off for this reason ([`AudioGate::set_block`]).
     block: Option<Reason>,
+}
+
+/// The access unit put together so far, with its input time, arrival and reason; the session
+/// starts the next one empty.
+fn take_au(s: &mut Session) -> CutFrame {
+    let (pts, arrival) = s.au_head;
+    (std::mem::take(&mut s.au), pts, arrival, s.au_pre.take())
 }
 
 fn ms(t: i64) -> String {
@@ -255,6 +276,9 @@ impl AudioGate {
             head: None,
             lost: false,
             eligible,
+            au: Vec::new(),
+            au_head: (None, now),
+            au_pre: None,
         });
     }
 
@@ -284,6 +308,9 @@ impl AudioGate {
             s.buf.clear();
             s.head = None;
             s.lost = true;
+            // the access unit being put together is cut short: dropped
+            s.au.clear();
+            s.au_pre = None;
         }
         let pts = packet
             .pts
@@ -301,7 +328,7 @@ impl AudioGate {
                 .get(..room.min(packet.data.len()))
                 .unwrap_or(&[]),
         );
-        let mut frames: Vec<CutFrame> = Vec::new();
+        let mut units: Vec<CutFrame> = Vec::new();
         while let Some(s) = self.session.as_mut() {
             if s.buf.len() < inspect::HEAD_BYTES {
                 break;
@@ -309,6 +336,7 @@ impl AudioGate {
             let (head_pts, head_arrival) = s.head.unwrap_or((None, arrival));
             match inspect::frame_length(&s.buf) {
                 Ok(l) if l.bytes <= s.buf.len() => {
+                    let starts = inspect::starts_access_unit(&s.buf).unwrap_or(true);
                     let f: Vec<u8> = s.buf.drain(..l.bytes).collect();
                     let lost = std::mem::take(&mut s.lost).then(|| {
                         Reason::gate(
@@ -317,8 +345,38 @@ impl AudioGate {
                             "no loss",
                         )
                     });
-                    frames.push((f, head_pts, head_arrival, lost));
-                    s.head = Some((head_pts.map(|p| p.saturating_add(FRAME_TICKS)), arrival));
+                    if starts {
+                        if !s.au.is_empty() {
+                            units.push(take_au(s));
+                        }
+                        s.au_head = (head_pts, head_arrival);
+                        s.au_pre = lost;
+                        // the next access unit is one frame later
+                        s.head = Some((head_pts.map(|p| p.saturating_add(FRAME_TICKS)), arrival));
+                    } else if s.au.is_empty() {
+                        // a substream frame with no independent substream 0 before it
+                        units.push((
+                            Vec::new(),
+                            None,
+                            arrival,
+                            Some(Reason::gate(
+                                Rule::AudioFraming,
+                                "a substream frame without independent substream 0 before it",
+                                "an access unit that starts with independent substream 0 \
+                                 (A/52 §E2.3.1.2)",
+                            )),
+                        ));
+                        continue;
+                    } else if s.au_pre.is_none() {
+                        s.au_pre = lost;
+                    }
+                    s.au.extend_from_slice(&f);
+                    // whole once the next access unit begins
+                    if s.buf.len() >= inspect::HEAD_BYTES
+                        && inspect::starts_access_unit(&s.buf).unwrap_or(true)
+                    {
+                        units.push(take_au(s));
+                    }
                 }
                 Ok(_) => break,
                 Err(e) => {
@@ -331,20 +389,29 @@ impl AudioGate {
                         .map_or(s.buf.len(), |i| i + 1);
                     s.buf.drain(..skip);
                     s.head = Some((None, arrival));
-                    frames.push((
-                        Vec::new(),
-                        None,
-                        arrival,
-                        Some(Reason::gate(
-                            Rule::AudioFraming,
-                            format!("{e}; {skip} bytes skipped"),
-                            "a syncframe",
-                        )),
-                    ));
+                    let framing = Reason::gate(
+                        Rule::AudioFraming,
+                        format!("{e}; {skip} bytes skipped"),
+                        "a syncframe",
+                    );
+                    if s.au.is_empty() {
+                        units.push((Vec::new(), None, arrival, Some(framing)));
+                    } else {
+                        // the access unit it broke: refused, and given to the decoder
+                        s.au_pre = Some(framing);
+                        units.push(take_au(s));
+                    }
                 }
             }
         }
-        for (f, p, a, pre) in frames {
+        // A payload that ends with the access unit ends it (A/52 §G3.3).
+        if let Some(s) = self.session.as_mut()
+            && s.buf.is_empty()
+            && !s.au.is_empty()
+        {
+            units.push(take_au(s));
+        }
+        for (f, p, a, pre) in units {
             self.frame(now, f, p, a, pre);
         }
     }
@@ -390,15 +457,17 @@ impl AudioGate {
         let mut reasons: Vec<Reason> = pre.into_iter().collect();
         let mut rate = 0u32;
         if !f.is_empty() {
-            match inspect::inspect(&f) {
+            match inspect::inspect_access_unit(&f) {
                 Err(e) => reasons.push(match e {
                     InspectError::Crc1 | InspectError::Crc2 | InspectError::Crc => {
                         Reason::gate(Rule::AudioCrc, e.to_string(), "CRCs that check")
                     }
-                    _ => Reason::gate(Rule::AudioFraming, e.to_string(), "a valid syncframe"),
+                    _ => Reason::gate(Rule::AudioFraming, e.to_string(), "a valid access unit"),
                 }),
-                Ok(info) => {
-                    rate = info.bit_rate;
+                Ok(au) => {
+                    let info = *au.main();
+                    let channels = au.program(0).map_or(info.channels(), |p| p.channels());
+                    rate = au.bit_rate();
                     let codec = match info.codec {
                         Ac3Codec::Ac3 => AudioCodec::Ac3,
                         Ac3Codec::Eac3 => AudioCodec::Eac3,
@@ -410,37 +479,36 @@ impl AudioGate {
                             format!("{:?}", self.target.codec),
                         ));
                     }
-                    if let Err(v) = broadcast::check(&info) {
-                        reasons.push(Reason::gate(
-                            Rule::AudioBroadcast,
-                            v.to_string(),
-                            "the rule it cites",
-                        ));
+                    if let Err(v) = broadcast::check_access_unit(&au, self.target.service) {
+                        reasons.push(self.broadcast_reason(v, &au, channels));
                     }
-                    if info.bit_rate > self.target.max_bps {
+                    if rate > self.target.max_bps {
                         reasons.push(Reason::gate(
                             Rule::AudioBitRate,
-                            format!("{} bit/s", info.bit_rate),
+                            format!("{rate} bit/s"),
                             format!("at most {} bit/s", self.target.max_bps),
                         ));
                     }
                     if let Some(r) = self.run.as_ref()
-                        && r.bit_rate != info.bit_rate
+                        && r.bit_rate != rate
                     {
                         reasons.push(Reason::gate(
                             Rule::AudioRateChange,
-                            format!("{} bit/s", info.bit_rate),
+                            format!("{rate} bit/s"),
                             format!("{} bit/s, as the run started", r.bit_rate),
                         ));
                     }
-                    if !self.target.layout.allows(info.acmod, info.lfeon) {
+                    if !self.target.layout.allows(info.acmod, info.lfeon, channels) {
                         reasons.push(Reason::gate(
                             Rule::AudioLayout,
-                            format!("acmod {} lfeon {}", info.acmod, info.lfeon),
+                            format!(
+                                "acmod {} lfeon {}, {channels} channels",
+                                info.acmod, info.lfeon
+                            ),
                             format!("{:?}", self.target.layout),
                         ));
                     }
-                    if let Some(r) = self.descriptor_reason(&info) {
+                    if let Some(r) = self.descriptor_reason(&info, channels) {
                         reasons.push(r);
                     }
                     if !self.target.dialnorm.allows(info.dialnorm) {
@@ -626,8 +694,40 @@ impl AudioGate {
         }]));
     }
 
-    /// Why the track's PMT descriptor does not describe this frame, if it does not.
-    fn descriptor_reason(&self, info: &inspect::FrameInfo) -> Option<Reason> {
+    /// The reason for an access unit that breaks a broadcast rule of the program's service
+    /// type. More than 5.1, or a dependent substream, on service_type 0x02 or 0x03 says the
+    /// rule (A/53-6 §7.1, §7.1.5) and that a parameterized service (0x07, §7.2) allows it.
+    fn broadcast_reason(
+        &self,
+        v: broadcast::Violation,
+        au: &inspect::AccessUnitInfo,
+        channels: usize,
+    ) -> Reason {
+        let service = self.target.service;
+        let beyond = channels > broadcast::EAC3_MAX_CHANNELS_5_1 || au.dependent_substreams() > 0;
+        if beyond && service != broadcast::ServiceType::Parameterized {
+            return Reason::gate(
+                Rule::AudioBroadcast,
+                format!(
+                    "{channels} channels in {} independent and {} dependent substreams: {v}",
+                    au.independent_substreams(),
+                    au.dependent_substreams()
+                ),
+                format!(
+                    "one independent substream of at most 5.1 on service_type {:#04x} (A/53-6 \
+                     §7.1, §7.1.5); a parameterized service (service_type 0x07, A/53-6 §7.2; \
+                     `service_type = \"parameterized\"`) allows 7.1",
+                    service.code()
+                ),
+            );
+        }
+        Reason::gate(Rule::AudioBroadcast, v.to_string(), "the rule it cites")
+    }
+
+    /// Why the track's PMT descriptor does not describe this access unit (its independent
+    /// substream 0 `info`, and the program's `channels` with its dependent substreams), if it
+    /// does not.
+    fn descriptor_reason(&self, info: &inspect::FrameInfo, channels: usize) -> Option<Reason> {
         let d = self.target.described;
         let mut bad = Vec::new();
         match d.rate {
@@ -647,11 +747,8 @@ impl AudioGate {
             DescribedChannels::Acmod(a) if info.acmod != a => {
                 bad.push(format!("acmod {} where it says {a}", info.acmod));
             }
-            DescribedChannels::AtMost(n) if info.channels() > usize::from(n) => {
-                bad.push(format!(
-                    "{} channels where it says at most {n}",
-                    info.channels()
-                ));
+            DescribedChannels::AtMost(n) if channels > usize::from(n) => {
+                bad.push(format!("{channels} channels where it says at most {n}"));
             }
             DescribedChannels::Eac3(_) | DescribedChannels::Eac3Any(_) => {
                 let ok = |c: u8| match d.channels {
@@ -664,7 +761,12 @@ impl AudioGate {
                     DescribedChannels::Eac3Any(v) => format!("one of {v:?}"),
                     _ => String::new(),
                 };
-                match broadcast::eac3_descriptor_fields(bsmod, info.acmod, info.dsurmod) {
+                match broadcast::eac3_program_descriptor_fields(
+                    bsmod,
+                    info.acmod,
+                    info.dsurmod,
+                    channels,
+                ) {
                     Ok(f) if ok(f.number_of_channels) => {}
                     Ok(f) => bad.push(format!(
                         "number_of_channels {} (acmod {}) where it says {n}",

@@ -17,6 +17,7 @@ fn target() -> AudioTarget {
         max_bps: 192_000,
         layout: Layout::Stereo,
         dialnorm: DialnormPolicy::Exactly(24),
+        service: tb_ac3::broadcast::ServiceType::DigitalTelevision,
         origin: Ticks27(0),
         lead: Ticks27::from_ms(40),
         described: tb_passthrough::Described {
@@ -244,4 +245,154 @@ fn the_video_map_anchors_audio_to_the_nearest_frame() {
     // frame k of the input on the map, rounded to the nearest 32 ms: within 16 ms
     let exact = 5 * HZ + 270_000 + k * FRAME_TICKS;
     assert!((f.pts.0 - exact).abs() <= FRAME_TICKS / 2);
+}
+
+/// 7.1 E-AC-3 access units at 768 kbit/s from the `tb-ac3` encoder: independent substream 0
+/// (the 5.1 downmix) and dependent substream 0, one access unit each.
+fn seven_one_units(n: usize) -> Vec<Vec<u8>> {
+    use tb_ac3::{AnyEncoder, Eac3SevenOneConfig};
+    let mut enc = AnyEncoder::new(Eac3SevenOneConfig::new(768).unwrap());
+    (0..n)
+        .map(|k| {
+            let s: Vec<f32> = (0..1536)
+                .map(|i| ((k * 1536 + i) as f32 * 0.03).sin() * 0.1)
+                .collect();
+            let planes = [&s[..]; 8];
+            enc.encode_frame(&planes).unwrap().to_vec()
+        })
+        .collect()
+}
+
+/// A 7.1 track's target on a channel of `service`.
+fn seven_one_target(service: tb_ac3::broadcast::ServiceType) -> AudioTarget {
+    AudioTarget {
+        codec: AudioCodec::Eac3,
+        max_bps: 768_000,
+        layout: Layout::Surround71,
+        service,
+        described: tb_passthrough::Described {
+            rate: tb_passthrough::DescribedRate::AtMost(768_000),
+            bsmod: 0,
+            channels: tb_passthrough::DescribedChannels::Eac3(0b101),
+        },
+        ..target()
+    }
+}
+
+/// On a parameterized service (0x07) a 7.1 input passes: each release is one whole access
+/// unit, both substreams, byte for byte the input's, on the 32 ms grid; split across packets
+/// of 1000 bytes the same access units come out. On service_type 0x02 the same input is
+/// refused by PT-A-BROADCAST with a reason that names A/53-6 §7.1.5 and the parameterized
+/// service; nothing is released.
+#[test]
+fn seven_one_passes_on_a_parameterized_service_only() {
+    use tb_ac3::broadcast::ServiceType;
+    let units = seven_one_units(8);
+    assert!(
+        units[0].len() > 2 * 1000,
+        "two substreams: {}",
+        units[0].len()
+    );
+    let pk = packets(&units, 500);
+    let (g, log) = run(
+        seven_one_target(ServiceType::Parameterized),
+        CodecId::Eac3,
+        &pk,
+    );
+    assert_eq!(g.mode(), Mode::Passing, "{:?}", g.status().reasons);
+    assert!(!log.released.is_empty());
+    let first = pk.len() - log.released.len();
+    for (k, f) in log.released.iter().enumerate() {
+        assert_eq!(f.data, pk[first + k].0.data, "access unit {k}, whole");
+        let au = tb_ac3::inspect::inspect_access_unit(&f.data).unwrap();
+        assert_eq!(au.dependent_substreams(), 1);
+        assert_eq!(au.program(0).unwrap().channels(), 8);
+    }
+    for w in log.released.windows(2) {
+        assert_eq!(w[1].pts.0 - w[0].pts.0, FRAME_TICKS);
+    }
+
+    let stream: Vec<u8> = pk.iter().flat_map(|p| p.0.data.clone()).collect();
+    let mut gate = AudioGate::new(
+        "audio.1",
+        seven_one_target(ServiceType::Parameterized),
+        cfg(),
+    )
+    .unwrap();
+    gate.start(
+        Ticks27(0),
+        &info(CodecId::Eac3, Rational::MILLIS, Vec::new()),
+    );
+    let mut log = ALog::default();
+    let per_byte = 27_000_000 / 96_000;
+    for (k, chunk) in stream.chunks(1000).enumerate() {
+        let a = k as i64 * 1000 * per_byte + HZ / 10;
+        let p = Packet {
+            stream: StreamIndex(1),
+            pts: None,
+            dts: None,
+            duration: None,
+            keyframe: true,
+            data: chunk.to_vec(),
+        };
+        gate.push(Ticks27(a), &p, Ticks27(a), false);
+        log.drain(&mut gate);
+    }
+    assert!(!log.released.is_empty());
+    assert!(
+        log.released.iter().all(|f| units.contains(&f.data)),
+        "split input: whole access units out"
+    );
+
+    let (g, log) = run(
+        seven_one_target(ServiceType::DigitalTelevision),
+        CodecId::Eac3,
+        &pk,
+    );
+    assert_ne!(g.mode(), Mode::Passing);
+    assert!(log.released.is_empty());
+    let st = g.status();
+    let r = st
+        .reasons
+        .iter()
+        .find(|r| r.rule.id == "PT-A-BROADCAST")
+        .expect("refused by the broadcast rule");
+    let text = format!("{} / {}", r.observed, r.required);
+    assert!(text.contains("§7.1.5"), "{text}");
+    assert!(text.contains("parameterized"), "{text}");
+    assert!(text.contains("8 channels"), "{text}");
+    assert_eq!(
+        log.decoded,
+        pk.len(),
+        "every access unit goes to the decoder"
+    );
+}
+
+/// A 7.1 access unit on a track whose descriptor says 5.1 (`100`) is refused by
+/// PT-A-DESCRIPTOR, which reads `101` from the access unit; a 5.1 track's layout refuses it.
+#[test]
+fn seven_one_against_a_five_one_descriptor() {
+    use tb_ac3::broadcast::ServiceType;
+    let pk = packets(&seven_one_units(4), 20);
+    let t = AudioTarget {
+        described: tb_passthrough::Described {
+            rate: tb_passthrough::DescribedRate::AtMost(768_000),
+            bsmod: 0,
+            channels: tb_passthrough::DescribedChannels::Eac3(0b100),
+        },
+        layout: Layout::Surround51,
+        ..seven_one_target(ServiceType::Parameterized)
+    };
+    let (g, _) = run(t, CodecId::Eac3, &pk);
+    let st = g.status();
+    let ids: Vec<&str> = st.reasons.iter().map(|r| r.rule.id.as_str()).collect();
+    assert!(ids.contains(&"PT-A-DESCRIPTOR"), "{ids:?}");
+    assert!(ids.contains(&"PT-A-LAYOUT"), "{ids:?}");
+    let d = st
+        .reasons
+        .iter()
+        .find(|r| r.rule.id == "PT-A-DESCRIPTOR")
+        .map(|r| r.observed.clone())
+        .unwrap();
+    assert!(d.contains("number_of_channels 5"), "{d}");
 }

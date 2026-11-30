@@ -1,9 +1,9 @@
 //! What a carrier's streams are on air, where it differs from the lineup, and the one place
 //! its table versions are kept (SPEC §7.8, §8.3).
 //!
-//! An `auto` E-AC-3 track codes mono, stereo or 5.1 as its source is, and its PMT descriptor's
-//! `number_of_channels` must say which (A/53-3 §5.8.1.3; A/52 Table G.3 has no "at most"
-//! form). So the PMT changes with the frame where the mode does: the audio thread makes the
+//! An `auto` E-AC-3 track codes mono, stereo or 5.1 as its source is (and 7.1 on a
+//! parameterized service), and its PMT descriptor's `number_of_channels` must say which
+//! (A/53-3 §5.8.1.3; A/52 Table G.3 has no "at most" form; `101` for 7.1). So the PMT changes with the frame where the mode does: the audio thread makes the
 //! new PMT and ties it to that frame (`tb_mux::Mux::pmt_at`), and the table thread's later
 //! builds describe the same state. Both stamp versions from the same [`Versions`] under one
 //! lock, and each sends to the carrier's queue while it holds the lock, so the order of the
@@ -11,7 +11,10 @@
 //! order (a table set that comes after a switch waits for it).
 //!
 //! The EIT keeps the lineup's descriptor, the widest mode: it describes the event as
-//! planned (A/65 §6.9.1.2), and an event's source may change its layout during it.
+//! planned (A/65 §6.9.1.2), and an event's source may change its layout during it. The CVCT
+//! of a parameterized service is built from the streams on air (`tb_psip::build`), but its
+//! component_list_descriptor's E-AC-3 max_channels is the track's most
+//! (`tb_psip::lineup::Audio::max_channels`), so a mode switch leaves it as it is.
 
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -121,10 +124,10 @@ impl CarrierTables {
     }
 }
 
-/// The descriptor of a track's mode for `channels` (1, 2 or 6) when it differs by mode: an
-/// `auto` E-AC-3 track, whose `number_of_channels` is that of the mode's coding (A/52 Table
-/// G.3). `None` for every other track: its lineup descriptor holds for every frame (an AC-3
-/// `auto` track says "at most 6 channels", A/52 Table A4.5).
+/// The descriptor of a track's mode for `channels` (1, 2, 6 or 8) when it differs by mode:
+/// an `auto` E-AC-3 track, whose `number_of_channels` is that of the mode's coding (A/52 Table
+/// G.3; `101` for 7.1). `None` for every other track: its lineup descriptor holds for every
+/// frame (an AC-3 `auto` track says "at most 6 channels", A/52 Table A4.5).
 pub fn mode_codec(plan: &AudioPlan, lineup: &AudioCodec, channels: usize) -> Option<AudioCodec> {
     if !plan.auto {
         return None;
@@ -132,16 +135,7 @@ pub fn mode_codec(plan: &AudioPlan, lineup: &AudioCodec, channels: usize) -> Opt
     let AudioCodec::Eac3(d) = lineup else {
         return None;
     };
-    let Ok(tb_ac3::AnyConfig::Eac3(cfg)) = plan.encoder_config(channels) else {
-        return None;
-    };
-    let mode = cfg.coding_mode();
-    let f = tb_ac3::broadcast::eac3_descriptor_fields(
-        cfg.bitstream_mode().code() as u8,
-        mode.acmod() as u8,
-        mode.dolby_surround().map(|d| d.code() as u8),
-    )
-    .ok()?;
+    let f = plan.eac3_fields(channels)?;
     Some(AudioCodec::Eac3(Eac3Descriptor {
         audio_service_type: f.audio_service_type,
         number_of_channels: f.number_of_channels,
@@ -155,8 +149,8 @@ pub struct TrackSwitch {
     tables: Arc<CarrierTables>,
     program: usize,
     track: usize,
-    /// The descriptor of each mode: mono, stereo, 5.1.
-    codecs: [AudioCodec; 3],
+    /// Each mode (1, 2, 6 and, where 7.1 is allowed, 8 channels) with its descriptor.
+    codecs: Vec<(usize, AudioCodec)>,
 }
 
 impl TrackSwitch {
@@ -170,35 +164,46 @@ impl TrackSwitch {
         track: usize,
     ) -> Option<Self> {
         let la = &lineup.programs().get(program)?.audio.get(track)?.codec;
-        let m = |c| mode_codec(plan, la, c);
+        let codecs = plan
+            .modes()
+            .iter()
+            .map(|&c| mode_codec(plan, la, c).map(|d| (c, d)))
+            .collect::<Option<Vec<_>>>()?;
         Some(TrackSwitch {
             tables,
             program,
             track,
-            codecs: [m(1)?, m(2)?, m(6)?],
+            codecs,
         })
     }
 
-    /// The mode (1, 2 or 6 channels) whose descriptor says this E-AC-3 syncframe (its
-    /// number_of_channels, A/52 Table G.3): the mode a passed frame goes on air in.
-    pub fn mode_of(&self, frame: &[u8]) -> Option<usize> {
-        let i = tb_ac3::inspect::inspect(frame).ok()?;
-        let f = tb_ac3::broadcast::eac3_descriptor_fields(i.bsmod.unwrap_or(0), i.acmod, i.dsurmod)
-            .ok()?;
-        let k = self.codecs.iter().position(|c| match c {
-            AudioCodec::Eac3(d) => d.number_of_channels == f.number_of_channels,
-            AudioCodec::Ac3(_) => false,
-        })?;
-        Some([1, 2, 6][k])
+    /// The mode (1, 2, 6 or 8 channels) whose descriptor says this E-AC-3 access unit (its
+    /// number_of_channels, A/52 Table G.3: that of independent substream 0, or `101` with a
+    /// dependent substream that makes more than 5.1, §G3.5): the mode a passed access unit
+    /// goes on air in.
+    pub fn mode_of(&self, au: &[u8]) -> Option<usize> {
+        let a = tb_ac3::inspect::inspect_access_unit(au).ok()?;
+        let i = a.main();
+        let channels = a.program(0)?.channels();
+        let f = tb_ac3::broadcast::eac3_program_descriptor_fields(
+            i.bsmod.unwrap_or(0),
+            i.acmod,
+            i.dsurmod,
+            channels,
+        )
+        .ok()?;
+        self.codecs.iter().find_map(|(c, d)| match d {
+            AudioCodec::Eac3(d) if d.number_of_channels == f.number_of_channels => Some(*c),
+            _ => None,
+        })
     }
 
-    /// The track goes to the mode for `channels` (1, 2 or 6) from its next frame
-    /// ([`CarrierTables::switch_audio`]). False: it stays in its mode for now.
+    /// The track goes to the mode for `channels` (1, 2, 6 or 8) from its next frame
+    /// ([`CarrierTables::switch_audio`]). False: it stays in its mode for now, as it does
+    /// for a mode it does not have.
     pub fn switch(&self, channels: usize, tx: &SyncSender<CarrierMsg>) -> bool {
-        let codec = match channels {
-            1 => &self.codecs[0],
-            2 => &self.codecs[1],
-            _ => &self.codecs[2],
+        let Some((_, codec)) = self.codecs.iter().find(|(c, _)| *c == channels) else {
+            return false;
         };
         self.tables
             .switch_audio(self.program, self.track, codec.clone(), tx)
@@ -215,6 +220,43 @@ mod tests {
             "[[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n[[carrier.program]]\nnumber = 1\nservice = \"s\"\nvideo = {{ format = \"480i\", max_kbps = 4000 }}\naudio = [ {audio} ]\n[[service]]\nid = \"s\"\nname = \"S\"\nchannel = \"20.1\"\nsource_id = 1\n"
         );
         crate::config::load(&text).unwrap()
+    }
+
+    /// On a parameterized service an auto E-AC-3 track has four modes, and the mode of a
+    /// passed access unit is read from its substreams: a 7.1 access unit (independent
+    /// substream 0 in 3/2 + LFE and a dependent substream) is mode 8, its core alone mode 6,
+    /// stereo mode 2. The switch to 8 says `101`.
+    #[test]
+    fn a_passed_access_unit_has_its_mode() {
+        let text = "[[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n[[carrier.program]]\nnumber = 1\nservice = \"s\"\nvideo = { format = \"480i\", max_kbps = 4000 }\naudio = [ { codec = \"eac3\", layout = \"auto\", kbps = 768 } ]\n[[service]]\nid = \"s\"\nname = \"S\"\nchannel = \"20.1\"\nsource_id = 1\nservice_type = \"parameterized\"\n";
+        let p = crate::config::load(text).unwrap();
+        let c = &p.carriers[0];
+        let plan = &c.programs[0].audio[0];
+        let t = CarrierTables::new(c, Versions::new());
+        let s = TrackSwitch::new(t.clone(), &c.lineup, plan, 0, 0).unwrap();
+        let au = |channels: usize| {
+            let cfg = plan.encoder_config(channels).unwrap();
+            let mut e = tb_ac3::AnyEncoder::new(cfg);
+            let x = vec![0.0f32; 1536];
+            let planes = vec![&x[..]; channels];
+            e.encode_frame(&planes).unwrap().to_vec()
+        };
+        let seven = au(8);
+        assert_eq!(s.mode_of(&seven), Some(8));
+        let core = tb_ac3::inspect::frame_length(&seven).unwrap().bytes;
+        assert_eq!(s.mode_of(&seven[..core]), Some(6));
+        assert_eq!(s.mode_of(&au(2)), Some(2));
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        assert!(s.switch(8, &tx));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(CarrierMsg::PmtAt(0, Stream::Audio(0), _))
+        ));
+        let on = t.lock().on_air[0].audio[0].clone();
+        assert_eq!(
+            on.and_then(|c| c.eac3().map(|d| d.number_of_channels)),
+            Some(5)
+        );
     }
 
     /// An auto E-AC-3 track starts on air in stereo while the lineup (and so the EIT) plans

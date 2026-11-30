@@ -182,9 +182,11 @@ pub fn audio_target(a: &AudioPlan, p0: u64) -> Option<AudioTarget> {
             (true, _) => tb_passthrough::Layout::Auto,
             (false, 1) => tb_passthrough::Layout::Mono,
             (false, 2) => tb_passthrough::Layout::Stereo,
+            (false, 8) => tb_passthrough::Layout::Surround71,
             (false, _) => tb_passthrough::Layout::Surround51,
         },
         dialnorm: pass.dialnorm,
+        service: a.service,
         origin: Ticks27(p0 as i64),
         // SPEC §6.3: the mux starts a frame at most 40 ms before its PTS
         lead: Ticks27::from_ms(40),

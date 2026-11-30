@@ -130,9 +130,10 @@ pub struct Track {
     pub codec: tb_ac3::Codec,
     pipeline: TrackPipeline,
     encoder: Coder,
-    /// `layout = "auto"`: the mono and stereo encoders and the downmixes that feed them. The
-    /// pipeline runs at 5.1; all three encoders code every frame (so a change of mode has no
-    /// gap in their overlap), and the one matching the source on air is sent.
+    /// `layout = "auto"`: the mono and stereo encoders (and 5.1 for a track that may go to
+    /// 7.1) and the downmixes that feed them. The pipeline runs at the widest mode; every
+    /// encoder codes every frame (so a change of mode has no gap in their overlap), and the
+    /// one matching the source on air is sent.
     narrow: Option<Narrow>,
     /// An auto E-AC-3 track: its PMT changes with its mode, at the frame (SPEC §7.8).
     pmt_switch: Option<crate::on_air::TrackSwitch>,
@@ -148,6 +149,8 @@ pub struct Track {
     pub frames: Counter,
     /// The rate being sent, bit/s (an auto track's follows its mode).
     pub rate: crate::metrics::Gauge,
+    /// The channels of the mode on air, LFE counted: 1, 2, 6 or 8 (7.1).
+    pub channels: crate::metrics::Gauge,
     /// Frames refused by a full carrier queue.
     pub dropped: Counter,
     /// Frames the encoder failed on, sent as the pre-encoded silent frame of their mode.
@@ -535,8 +538,8 @@ impl Coder {
     }
 }
 
-/// A narrower mode of an auto track: the downmix of the 5.1 bed to its channels, and its
-/// coder.
+/// A narrower mode of an auto track: the downmix of the bed (5.1, or 7.1) to its channels,
+/// and its coder.
 struct Mode {
     mixer: Option<Mixer>,
     coder: Coder,
@@ -547,10 +550,15 @@ struct Mode {
 struct Narrow {
     mono: Mode,
     stereo: Mode,
-    /// The mode sent last (channels: 1, 2 or 6).
+    /// 5.1, for a track whose widest mode is 7.1: the bed's 7.1 → 5.1 downmix, the same as
+    /// the 7.1 encoder's core (`Ls' = 0.707·(Ls + Lrs)`), which the limiter holds.
+    five: Option<Mode>,
+    /// The widest mode: 6, or 8 for a track that may go to 7.1.
+    widest: usize,
+    /// The mode sent last (channels: 1, 2, 6 or 8).
     on: usize,
-    /// Each mode's rate, kbit/s: mono, stereo, 5.1.
-    kbps: [u32; 3],
+    /// Each mode's rate, kbit/s: mono, stereo, 5.1, 7.1.
+    kbps: [u32; 4],
     /// Its share of the carrier's flexible budget (none without the statmux: every mode may
     /// be sent at any time, the budget holding the ceiling).
     flex: Option<(std::sync::Arc<CarrierFlex>, usize)>,
@@ -561,7 +569,8 @@ impl Narrow {
         match mode {
             1 => self.kbps[0],
             2 => self.kbps[1],
-            _ => self.kbps[2],
+            3..=6 => self.kbps[2],
+            _ => self.kbps[3],
         }
     }
 
@@ -585,7 +594,7 @@ impl Narrow {
     }
 }
 
-/// Codes the 5.1 frame in a narrower mode, downmixed first if the mode has fewer channels.
+/// Codes the bed's frame in a narrower mode, downmixed first if the mode has fewer channels.
 fn code(m: &mut Mode, planes: &[&[f32]]) -> (Vec<u8>, Option<String>) {
     let Some(mixer) = &m.mixer else {
         let (f, e) = m.coder.encode(planes);
@@ -599,12 +608,15 @@ fn code(m: &mut Mode, planes: &[&[f32]]) -> (Vec<u8>, Option<String>) {
     (f, e.map(|e| e.to_string()))
 }
 
-/// The coding mode for a source of `channels`: 1 stays mono, 2 stereo, more 5.1.
-fn mode_for(channels: usize) -> usize {
+/// The coding mode for a source of `channels`: 1 stays mono, 2 stereo, up to 6 5.1, more
+/// 7.1 on a track whose widest mode (`widest`) is 7.1 and 5.1 on any other. A 5.1 or stereo
+/// source is never upmixed: an auto track codes it in its own mode.
+fn mode_for(channels: usize, widest: usize) -> usize {
     match channels {
         1 => 1,
         2 => 2,
-        _ => 6,
+        3..=6 => 6,
+        _ => widest,
     }
 }
 
@@ -643,6 +655,7 @@ impl Track {
         flex: Option<(std::sync::Arc<CarrierFlex>, usize)>,
     ) -> Result<Track, TrackError> {
         let layout = match plan.channels {
+            8 => OutputLayout::SevenPointOne,
             6 => OutputLayout::FivePointOne,
             1 => OutputLayout::Mono,
             _ => OutputLayout::Stereo,
@@ -658,14 +671,28 @@ impl Track {
         let cfg = config(usize::from(plan.channels))?;
         let narrow = if plan.auto {
             use tb_audio::layout::{DownmixScaling, InputLayout, Speaker::*};
-            // the pipeline's 5.1 in A/52 order
-            let bed =
-                InputLayout::new(&[FrontLeft, FrontCenter, FrontRight, SideLeft, SideRight, Lfe])?;
+            // the pipeline's 5.1 in A/52 order, or 7.1 in the encoder's order
+            let bed = if layout == OutputLayout::SevenPointOne {
+                InputLayout::new(&[
+                    FrontLeft,
+                    FrontCenter,
+                    FrontRight,
+                    SideLeft,
+                    SideRight,
+                    BackLeft,
+                    BackRight,
+                    Lfe,
+                ])?
+            } else {
+                InputLayout::new(&[FrontLeft, FrontCenter, FrontRight, SideLeft, SideRight, Lfe])?
+            };
+            let wide = layout == OutputLayout::SevenPointOne;
             let mode = |channels: usize| -> Result<Mode, TrackError> {
                 let cfg = config(channels)?;
                 let (mixer, out) = match cfg.channels() {
                     1 => (Some(OutputLayout::Mono), 1),
                     2 => (Some(OutputLayout::Stereo), 2),
+                    6 if wide => (Some(OutputLayout::FivePointOne), 6),
                     _ => (None, 0),
                 };
                 Ok(Mode {
@@ -677,6 +704,8 @@ impl Track {
             Some(Narrow {
                 mono: mode(1)?,
                 stereo: mode(2)?,
+                five: if wide { Some(mode(6)?) } else { None },
+                widest: if wide { 8 } else { 6 },
                 on: 2,
                 kbps: plan.mode_kbps,
                 flex,
@@ -711,6 +740,15 @@ impl Track {
                         plan.kbps
                     }) * 1000,
                 );
+                g
+            },
+            channels: {
+                let g = crate::metrics::Gauge::default();
+                g.set(if plan.auto {
+                    2
+                } else {
+                    u64::from(plan.channels)
+                });
                 g
             },
             dropped: Counter::default(),
@@ -787,10 +825,10 @@ impl Track {
         let source_wants = match (&self.narrow, info.source) {
             (None, _) => 0,
             (Some(_), Source::Slate) => 2,
-            (Some(_), s) => self
+            (Some(n), s) => self
                 .pipeline
                 .format(s)
-                .map_or(2, |f| mode_for(f.layout.channels())),
+                .map_or(2, |f| mode_for(f.layout.channels(), n.widest)),
         };
         let full = {
             let (f, e) = self.encoder.encode(&planes);
@@ -805,7 +843,10 @@ impl Track {
         if let (Some(f), Some(s), Some(n)) = (&passed, &self.pmt_switch, self.narrow.as_mut()) {
             match s.mode_of(f) {
                 Some(m) if m == n.on => {}
-                Some(m) if s.switch(m, &self.tx) => n.on = m,
+                Some(m) if s.switch(m, &self.tx) => {
+                    n.on = m;
+                    self.channels.set(m as u64);
+                }
                 _ => passed = None,
             }
         }
@@ -837,13 +878,16 @@ impl Track {
                     );
                     n.on = want;
                     self.rate.set(u64::from(n.kbps(want)) * 1000);
+                    self.channels.set(want as u64);
                 }
                 // Every encoder codes every frame, so each stays continuous.
                 let m = code(&mut n.mono, &planes);
                 let s = code(&mut n.stereo, &planes);
-                match want {
-                    1 => m,
-                    2 => s,
+                let f = n.five.as_mut().map(|five| code(five, &planes));
+                match (want, f) {
+                    (1, _) => m,
+                    (2, _) => s,
+                    (6, Some(f)) => f,
                     _ => full,
                 }
             }

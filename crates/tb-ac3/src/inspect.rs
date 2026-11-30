@@ -519,6 +519,15 @@ fn head_starts_access_unit(head: &[u8], length: FrameLength) -> bool {
     }
 }
 
+/// Whether the syncframe at the head of `head` starts an access unit: AC-3, or E-AC-3
+/// independent substream 0 (A/52 §E2.3.1.2). Reads the first [`HEAD_BYTES`] bytes only, so a
+/// reader of a stream knows that the access unit before is whole as soon as the next one
+/// begins.
+pub fn starts_access_unit(head: &[u8]) -> Result<bool, InspectError> {
+    let length = frame_length(head)?;
+    Ok(head_starts_access_unit(head, length))
+}
+
 /// The access units of a buffer, in order: see [`access_units`].
 #[derive(Debug, Clone)]
 pub struct AccessUnits<'a> {

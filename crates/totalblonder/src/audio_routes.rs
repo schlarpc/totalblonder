@@ -32,6 +32,9 @@ pub struct TrackWant {
     pub language: [u8; 3],
     /// `input_track`: an explicit 1-based position among the input's audio streams.
     pub input_track: Option<u8>,
+    /// The track may carry 7.1: its stream is decoded to 7.1 when the source has it, not to
+    /// 5.1 (`AudioLayout::SourceWide`).
+    pub wide: bool,
 }
 
 /// The stream each track takes (`None`: the input has no audio at all, or the explicit
@@ -102,6 +105,7 @@ mod tests {
         TrackWant {
             language: *lang,
             input_track: None,
+            wide: false,
         }
     }
     fn ix(v: &[Option<u16>]) -> Vec<Option<StreamIndex>> {

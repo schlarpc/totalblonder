@@ -1219,7 +1219,8 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
                     l.clone(),
                     Value::Counter(t.filled.clone()),
                 );
-                reg.add("audio_rate_bps", l, Value::Gauge(t.rate.clone()));
+                reg.add("audio_rate_bps", l.clone(), Value::Gauge(t.rate.clone()));
+                reg.add("audio_channels", l, Value::Gauge(t.channels.clone()));
             }
             let aclock = RealClock::new(epoch, stop.clone());
             let audio = crew.spawn_timely("audio".into(), RT_AUDIO, &stop, move || {
