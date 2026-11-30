@@ -228,6 +228,9 @@ rendition's `LANGUAGE` labels its audio, so a program's second audio track can t
 Segments can be MPEG-TS or fragmented MP4 (CMAF).
 
 - **Live HLS:** the input starts three target durations behind the live edge.
+  An origin that publishes slower than its own time stamps run uses that start up; when a
+  segment comes too late to be handed on in time, the session ends and starts again behind
+  the live edge (the program holds its picture, then shows its fallback for a few seconds).
 - **Low-Latency HLS:** the input uses parts, preload hints and blocking playlist reloads, and
   starts about a second behind the live edge (`PART-HOLD-BACK`).
 - **Scheduled VOD:** see below.

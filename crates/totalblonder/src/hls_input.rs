@@ -940,6 +940,13 @@ fn merge(
                                     "a packet due {secs:.0} s from now: the time stamps jumped"
                                 ));
                             }
+                            Due::Starved(secs) => {
+                                break 'session Some(format!(
+                                    "the origin is {secs:.1} s behind where its packets can be \
+                                     handed on in time: \
+                                     starting again behind the live edge"
+                                ));
+                            }
                             Due::Late => {}
                         }
                     }

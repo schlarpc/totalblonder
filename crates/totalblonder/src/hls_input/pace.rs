@@ -42,7 +42,25 @@ pub(super) enum Due {
     Late,
     /// Beyond the horizon by the clock, or at no time at all: seconds from now as computed.
     Beyond(f64),
+    /// A live session's packet that came this many seconds too late to be handed on ahead of
+    /// its time: the origin has fallen behind the session's clock, and what the session
+    /// started ahead by is used up.
+    Starved(f64),
 }
+
+/// A live session's packet that is taken with less than this to its time means the session
+/// has nothing in hand, seconds. While it has, packets are taken [`WINDOW`] ahead, and a
+/// segment that takes long to fetch is still ahead of its time; one that comes this close
+/// can no longer be handed on ahead of its time (`LEAD`, the same 0.3 s), its pictures come
+/// out of the decoder with that much less to spare, and from there every segment does. (With
+/// the session started again only when packets were past their time, the pictures had been
+/// late for ten seconds, and the governor had taken them for a slow decoder and moved the
+/// input to key frames.)
+const STARVED: f64 = 0.3;
+
+/// A session is not starved before it is this old: its lanes fill at their own pace at the
+/// start, and a packet of a lane that came late is due with the first one.
+const STARVED_AFTER: Duration = Duration::from_secs(10);
 
 /// The time `secs` seconds from `now`, when that is within the horizon. A time in the past
 /// is kept (so that packets already due leave in the order of their times), up to a
@@ -87,7 +105,16 @@ impl Timeline {
         let (first, t_0) = *self
             .origin
             .get_or_insert_with(|| (now.checked_add(START).unwrap_or(now), t));
-        from_now(now, between(now, first) + (t - t_0).max(0.0))
+        let ahead = between(now, first) + (t - t_0).max(0.0);
+        // An origin that publishes slower than its time stamps run (its clock is slow, or it
+        // stopped for a while) uses up what the session started behind the live edge by, and
+        // from then on every segment comes after its time: two seconds of packets at once,
+        // every two seconds, which no buffer downstream is made for. The session cannot get
+        // its start back by waiting; a new one starts behind the live edge again.
+        if ahead < STARVED && now.saturating_duration_since(first) > STARVED_AFTER {
+            return Due::Starved(STARVED - ahead);
+        }
+        from_now(now, ahead)
     }
 
     /// When the packet of air time `air` (seconds since the Unix epoch) is due, the wall
@@ -222,6 +249,15 @@ mod tests {
         assert!(
             due.duration_since(now + START + Duration::from_secs(30)) < Duration::from_micros(1)
         );
+        // a packet taken half a second before its time is held; one taken 0.2 s before it
+        // is an origin that has fallen behind (not at a session's start)
+        let older = now + Duration::from_secs(12);
+        assert!(matches!(tl.live(older, 1012.0), Due::At(_)));
+        assert!(matches!(tl.live(older, 1011.7), Due::Starved(_)));
+        assert!(matches!(
+            tl.live(now + Duration::from_secs(5), 1000.0),
+            Due::At(_)
+        ));
         // 59 s ahead of the clock is held, 61 s is a jump
         assert!(matches!(tl.live(later, 1000.0 + 10.0 + 59.0), Due::At(_)));
         assert!(matches!(
