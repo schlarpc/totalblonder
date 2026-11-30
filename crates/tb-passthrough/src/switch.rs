@@ -129,6 +129,10 @@ pub struct EncoderSplice {
     /// The start delay its first picture should have, at least one frame period and at most
     /// D: room for an IDR picture of any content at its rate.
     pub want: Ticks27,
+    /// The latest its first DTS may be for another rule (the old stream's last PES and the
+    /// new one's first within TR 101 290's 700 ms), if any; kept as the random access
+    /// interval is.
+    pub latest_first_dts: Option<Ticks27>,
 }
 
 /// Where a new encoder's stream starts after an old one ([`encoder_start`]).
@@ -145,8 +149,9 @@ pub struct EncoderStart {
     /// The longest the interval between the old stream's last random access point and the
     /// new stream's first can be, when a rule applies.
     pub rap_interval: Option<Ticks27>,
-    /// The interval is longer than SCTE 128-2 allows: the old stream's last random access
-    /// point was too far before its end for any start.
+    /// The interval is longer than SCTE 128-2 allows, or the first DTS later than
+    /// `latest_first_dts`: no start keeps it (the old stream's last random access point was
+    /// too far before its end, or it was delivered too early).
     pub rap_late: bool,
 }
 
@@ -181,9 +186,13 @@ pub fn encoder_start(s: &EncoderSplice) -> EncoderStart {
     let limit = s
         .old_last_rap
         .map(|rap| (rap.0, max_rap_interval(s.period).0));
-    if let Some((rap, limit)) = limit {
+    let cap = match (limit.map(|(rap, l)| rap + l), s.latest_first_dts) {
+        (Some(a), Some(b)) => Some(a.min(b.0)),
+        (a, b) => a.or(b.map(|t| t.0)),
+    };
+    if let Some(cap) = cap {
         // the first DTS is at most `first − r · shortest`
-        let latest = grid_down(rap + limit + r * s.shortest.0);
+        let latest = grid_down(cap + r * s.shortest.0);
         if first > latest {
             let least = pts_for(period);
             if least <= latest {
@@ -223,6 +232,7 @@ mod tests {
             longest: Ticks27(T),
             buffer_delay: Ticks27(HZ / 2),
             want: Ticks27(T),
+            latest_first_dts: None,
         }
     }
 
@@ -280,6 +290,15 @@ mod tests {
             ..late
         });
         assert!(!e.rap_late && e.rap_interval.is_none());
+        // another latest first DTS shortens the delay the same way
+        let e = encoder_start(&EncoderSplice {
+            old_last_rap: None,
+            latest_first_dts: Some(Ticks27(100 * T + 3 * T)),
+            want: Ticks27(HZ / 2),
+            ..splice()
+        });
+        assert!(!e.rap_late);
+        assert!(e.first_pts.0 - 2 * T <= 103 * T && e.start_delay.0 >= T);
     }
 
     /// The first picture is never before the old stream's last has been shown, nor before

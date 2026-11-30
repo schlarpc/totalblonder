@@ -1231,11 +1231,15 @@ fn pass_reconfig(
 /// frame is at `earliest`, its grid starts at `p0`. The new stream's first picture gets room
 /// for an IDR picture of any content ([`Format::h264_first_picture_bits`]) when SCTE 128-2's
 /// random access interval allows.
+///
+/// `old_d` is the old stream's buffer delay: its last PES may have come that long before its
+/// last DTS, and the new stream's first (no earlier than its DTS − D) must follow within
+/// [`PTS_GAP`] (TR 101 290 §5.2.2 item 2.5: a PTS every 700 ms).
 fn h264_start(
     plan: &ProgramPlan,
     rate: u64,
     pcr_ms: u64,
-    (old_last_dts, old_end, old_last_rap): (u64, u64, u64),
+    (old_last_dts, old_end, old_last_rap, old_d): (u64, u64, u64, u64),
     (earliest, p0, period): (u64, u64, u64),
 ) -> (tb_passthrough::EncoderStart, Start) {
     let ts = plan.ts_bps_for(rate, pcr_ms);
@@ -1254,6 +1258,7 @@ fn h264_start(
         longest: t(plan.longest_picture()),
         buffer_delay: t(d),
         want: t(want.min(d)),
+        latest_first_dts: Some(t((old_last_dts + d + PTS_GAP).saturating_sub(old_d))),
     });
     let start = Start {
         rate_bps: rate,
@@ -1347,7 +1352,12 @@ fn to_encoder<D: SurfaceDevice>(
                 &s.plan,
                 rate,
                 pcr_ms,
-                (last_dts, u(passthrough_end), u(passthrough_last_rap)),
+                (
+                    last_dts,
+                    u(passthrough_end),
+                    u(passthrough_last_rap),
+                    pass_d,
+                ),
                 (earliest, p0, ev * tick),
             );
             (u(e.first_pts), Some(st), Some(e))
@@ -2507,7 +2517,12 @@ pub fn run<D: SurfaceDevice>(
                             &new_plan,
                             es,
                             setup.pcr_ms,
-                            (old_last_dts, lt + old.longest_picture(), rap),
+                            (
+                                old_last_dts,
+                                lt + old.longest_picture(),
+                                rap,
+                                old.buffer_delay(),
+                            ),
                             (earliest, timing.p0, ev * tick),
                         ))
                     }
