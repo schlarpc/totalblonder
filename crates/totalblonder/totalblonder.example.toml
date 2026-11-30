@@ -86,6 +86,19 @@ alpha = 0.85
 max_step = 0.15
 hysteresis = 0.03
 
+[passthrough]                 # the gates of every program that opts in (docs/GUIDE.md §12); these are the defaults
+latency_ms = 4000             # the hold: an opted-in program is this far behind its input, passing or not (at least delay_ms + 1000)
+hysteresis_ms = 10000         # how long an input must be compliant before it passes
+resume_after_slip_ms = 3000   # the same after a slip (the producer's clock) or a re-anchor
+claim_notice_ms = 500         # how long before its access units enter the mux a passing stream's rate is claimed
+min_slack_ms = 250            # a slip when a group is verified less than this before its release deadline
+max_drift_ms = 500            # a slip when the hold is this much deeper than when the run started ...
+deep_groups = 3               # ... for this many groups running
+max_group_ms = 1000           # the longest group of pictures that passes (plus under two pictures, SCTE 128-2 §6.4.2.3)
+max_buffer_delay_ms = 1000    # the most buffer delay D (buffer size / rate) a passed stream may have
+max_group_mib = 32            # the most bytes of one group held
+max_group_aus = 600           # the most access units of one group held
+
 [device]                      # the modulator's supervisor; omit the section to run without one
 base_url = "http://10.42.0.184"
 credentials_file = "/run/credentials/totalblonder/eqam"   # user, password; optionally a read-only user and password on lines 3-4 (used in report mode)
@@ -128,6 +141,12 @@ destination = "udp://239.10.0.1:5000"   # udp://, rtp://, or file:/path.ts
   # codec = "ac3" (default; kbps an AC-3 rate up to 448) or "eac3" (kbps 32..=640; TVs need only decode AC-3, so keep an
   # AC-3 main track; an eac3 auto track changes its rate with the source but always sends 5.1), e.g.
   # audio = [ { language = "eng", layout = "stereo", kbps = 192, name = "Stereo" }, { language = "eng", codec = "eac3", layout = "5.1", kbps = 384, name = "5.1" } ]
+  # Passthrough (docs/GUIDE.md §12): the live input's own video and sound go on air, untouched, while they are
+  # compliant, in the codec and format above. Opt in per stream: `passthrough = true` in the video table (MPEG-2 also
+  # takes vbv_delay = "strict" (default) or "accept"), and on each track that may pass, with the dialnorm values you
+  # trust for the input (default 24; or a range, dialnorm = [20, 31]). Costs [passthrough] latency_ms of delay always:
+  # video = { format = "720p59.94", max_kbps = 12000, passthrough = true, vbv_delay = "strict" }
+  # audio = [ { language = "eng", layout = "stereo", kbps = 192, passthrough = true, dialnorm = 24 } ]
   captions = false            # caption service descriptors for captions the source carries
   # subtitles = "/srv/subs/wall.srt"   # SubRip/WebVTT sent as CEA-608 CC1 + CEA-708 service 1
   live = "studio"           # an [[input]] id; without one the program shows its slate

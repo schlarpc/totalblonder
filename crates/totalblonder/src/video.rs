@@ -922,10 +922,7 @@ struct FlexState {
 /// the old rate have left the mux by then).
 const FLEX_RELEASE: u64 = HZ;
 
-/// The elementary pool of a transport pool.
-fn pool_es(pool_ts: u64, overhead_ts: u64) -> u64 {
-    pool_ts.saturating_sub(overhead_ts) * 184 / 188
-}
+use crate::config::pool_es;
 
 impl FlexState {
     /// The transport pool when the auto tracks hold `rates`.
@@ -1035,10 +1032,8 @@ fn statmux_setup(setup: &StatmuxSetup, sessions: &[HubSession]) -> Result<Statmu
             continue;
         }
         // Elementary pool: the transport pool less each program's fixed overhead, at 184/188.
-        let overhead: u64 = progs
-            .iter()
-            .map(|s| s.plan.ts_bps_for(0, setup.pcr_ms) + 1)
-            .sum();
+        let plans: Vec<ProgramPlan> = progs.iter().map(|s| s.plan.clone()).collect();
+        let overhead = crate::config::video_overhead_ts(&plans, setup.pcr_ms);
         let mut flex = FlexState {
             flex: setup.flex.get(c).cloned().unwrap_or_default(),
             base_ts: *pool_ts,

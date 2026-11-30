@@ -93,7 +93,9 @@ fn carrier_flex(plant: &Plant) -> Vec<std::sync::Arc<crate::audio::CarrierFlex>>
                 .programs
                 .iter()
                 .flat_map(|p| p.audio.iter().enumerate().map(move |(k, a)| (p, k, a)))
-                .filter(|(_, _, a)| a.auto && plant.statmux.is_some())
+                // (a track that may pass holds its ceiling: what its input sends is not known
+                // before it is verified, and the pool must not have given it to video)
+                .filter(|(_, _, a)| a.auto && a.passthrough.is_none() && plant.statmux.is_some())
                 .map(|(p, k, a)| {
                     crate::audio::FlexTrack::new(p.index, k, a.ts_bps_for(6), a.ts_bps_for(2))
                 })

@@ -27,6 +27,8 @@ tb-sandbox.workspace = true
 tb-telemetry = { workspace = true, features = ["otlp"] }
 tb-ts-verify.workspace = true
 tb-timeline.workspace = true
+tb-passthrough.workspace = true
+tb-m2v-verify.workspace = true
 serde_json.workspace = true
 tb-device.workspace = true
 tb-device-ref.workspace = true

@@ -57,6 +57,8 @@ struct File {
     statmux: StatmuxFile,
     #[serde(default)]
     overload: OverloadFile,
+    #[serde(default)]
+    passthrough: PassthroughFile,
     device: Option<DeviceFile>,
     #[serde(default)]
     telemetry: TelemetryFile,
@@ -384,6 +386,12 @@ struct VideoProgFile {
     weight: Option<f64>,
     #[serde(default)]
     priority: i32,
+    /// The live input's own video goes on air when it is compliant (`tb_passthrough`).
+    #[serde(default)]
+    passthrough: bool,
+    /// MPEG-2 passthrough: `strict` (default) refuses a coded vbv_delay, `accept` passes it
+    /// (`tb_passthrough::VbvDelay`).
+    vbv_delay: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -402,6 +410,56 @@ impl Default for OverloadFile {
             window_s: 10.0,
             threshold: 0.02,
             recover_s: 300.0,
+        }
+    }
+}
+
+/// `[passthrough]`: how the gates of every opted-in program behave (`tb_passthrough`'s
+/// defaults).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct PassthroughFile {
+    /// The hold: from an input access unit's arrival to its decoding time on air, ms.
+    latency_ms: u64,
+    /// How long a stream must be compliant before it passes, ms.
+    hysteresis_ms: u64,
+    /// The same after a slip, ms.
+    resume_after_slip_ms: u64,
+    /// How long before an access unit may enter the mux its rate is claimed, ms.
+    claim_notice_ms: u64,
+    /// A slip when a group completes less than this before its release deadline, ms.
+    min_slack_ms: u64,
+    /// A slip when the hold is this much deeper than at its run's start, ms.
+    max_drift_ms: u64,
+    /// … for this many groups running.
+    deep_groups: u32,
+    /// The longest group of pictures that may pass, ms (plus less than two pictures, the
+    /// slack SCTE 128-2 §6.4.2.3 allows H.264's one second).
+    max_group_ms: u64,
+    /// The most buffer delay D a passed stream may have, ms (H.222.0 §2.4.2.6: 1 s).
+    max_buffer_delay_ms: u64,
+    /// The most bytes of one group held, MiB.
+    max_group_mib: usize,
+    /// The most access units of one group held.
+    max_group_aus: usize,
+}
+
+impl Default for PassthroughFile {
+    fn default() -> Self {
+        let g = tb_passthrough::GateConfig::default();
+        let ms = |t: tb_timeline::Ticks27| (t.0 / 27_000) as u64;
+        PassthroughFile {
+            latency_ms: ms(g.latency),
+            hysteresis_ms: ms(g.hysteresis),
+            resume_after_slip_ms: ms(g.resume_after_slip),
+            claim_notice_ms: ms(g.claim_notice),
+            min_slack_ms: ms(g.min_slack),
+            max_drift_ms: ms(g.max_drift),
+            deep_groups: g.deep_groups,
+            max_group_ms: 1000,
+            max_buffer_delay_ms: 1000,
+            max_group_mib: g.max_group_bytes >> 20,
+            max_group_aus: g.max_group_aus,
         }
     }
 }
@@ -442,6 +500,20 @@ struct AudioFile {
     /// Which of the live input's audio streams (1-based) feeds this track; by default the
     /// one in the track's language (`audio_routes`).
     input_track: Option<u8>,
+    /// The input's own syncframes go on air when they are compliant (`tb_passthrough`).
+    #[serde(default)]
+    passthrough: bool,
+    /// Passthrough: the dialnorm values trusted for the input, one value or `[low, high]`
+    /// (default 24, A/85's −24 LKFS).
+    dialnorm: Option<DialnormFile>,
+}
+
+/// `dialnorm = 24` or `dialnorm = [20, 31]`.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum DialnormFile {
+    One(u8),
+    Range([u8; 2]),
 }
 
 fn eng() -> String {
@@ -708,8 +780,37 @@ pub struct AudioPlan {
     pub auto: bool,
     /// An auto track's rate in each mode, kbit/s: mono, stereo, 5.1 (`kbps`, the ceiling;
     /// the others at most 96 and 192). With the statmux the difference to the ceiling goes to
-    /// video while it is not used.
+    /// video while it is not used (not for a track that may pass: it holds its ceiling).
     pub mode_kbps: [u32; 3],
+    /// Passthrough of the live input's syncframes (`passthrough = true`), if opted in.
+    pub passthrough: Option<AudioPassPlan>,
+}
+
+/// A track's passthrough: what its gate checks beyond the codec, the rate and the layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioPassPlan {
+    /// The dialnorm values trusted for the input (A/85 §5; the gate cannot measure loudness).
+    pub dialnorm: tb_passthrough::DialnormPolicy,
+    /// What the track's PMT descriptor says, made from the same fields as the descriptor.
+    pub described: tb_passthrough::Described,
+}
+
+/// A program's video passthrough (`passthrough = true` in its `video` table).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoPassPlan {
+    /// MPEG-2: whether a coded vbv_delay passes (`vbv_delay = "accept"`).
+    pub vbv_delay: tb_passthrough::VbvDelay,
+}
+
+/// `[passthrough]`: how every opted-in program's gates behave.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PassPlan {
+    /// The gates' settings (the server sets `encoder_lead` and `decoder_feed` itself).
+    pub gate: tb_passthrough::GateConfig,
+    /// The longest group that may pass, 27 MHz ticks (without the two pictures' slack).
+    pub max_group: u64,
+    /// The most buffer delay D of a passed stream, 27 MHz ticks.
+    pub max_buffer_delay: u64,
 }
 
 impl AudioPlan {
@@ -850,6 +951,8 @@ pub struct ProgramPlan {
     /// Its formats, best first: `ladder[0]` is `format` as configured, the others what it
     /// may step down to under sustained overload (SPEC §12.1).
     pub ladder: Vec<Format>,
+    /// Passthrough of the live input's video (`passthrough = true`), if opted in.
+    pub passthrough: Option<VideoPassPlan>,
     /// Which of `ladder` it is on now, shared by every copy of the plan (the video hub sets
     /// it, the program's decoder threads follow it).
     pub rung: Rung,
@@ -1265,6 +1368,8 @@ pub struct Plant {
     pub overload: OverloadPlan,
     /// Telemetry.
     pub telemetry: TelemetryPlan,
+    /// The passthrough gates' settings (`[passthrough]`).
+    pub passthrough: PassPlan,
 }
 
 /// Telemetry settings (`[telemetry]`, docs/SERVER.md "Telemetry").
@@ -1840,6 +1945,23 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
         });
     }
 
+    let pass = pass_plan(&f.passthrough)?;
+    let any_pass = f
+        .carriers
+        .iter()
+        .flat_map(|c| &c.programs)
+        .any(|p| p.video.passthrough || p.audio.iter().any(|a| a.passthrough));
+    if any_pass {
+        let need = o.delay_ms + 1000;
+        if f.passthrough.latency_ms < need {
+            return Err(rule(format!(
+                "passthrough latency_ms {} must be at least {need}: output delay_ms plus the \
+                 jitter buffer's 1000, the time the encoder path of an opted-in program takes \
+                 on its own (the hold delays its packets the rest of the way)",
+                f.passthrough.latency_ms
+            )));
+        }
+    }
     let mut carriers = Vec::new();
     let mut ids = HashSet::new();
     let mut tsids = HashSet::new();
@@ -1966,6 +2088,7 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
                     } else {
                         [a.kbps; 3]
                     },
+                    passthrough: None,
                 };
                 // Every mode the track may send must be one the encoder can code.
                 let mut widest = None;
@@ -1983,7 +2106,7 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
                     widest = Some(cfg);
                 }
                 let priority = if k == 0 { 1 } else { 2 };
-                let codec_desc = match widest {
+                let (codec_desc, described) = match widest {
                     Some(tb_ac3::AnyConfig::Eac3(cfg)) => {
                         // From the stream the encoder makes (A/53-3 §5.8.1.3; A/52 §G3.5).
                         let mode = cfg.coding_mode();
@@ -1993,28 +2116,100 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
                             mode.dolby_surround().map(|d| d.code() as u8),
                         )
                         .map_err(|e| rule(format!("program {}: audio {}: {e}", p.number, k + 1)))?;
-                        AudioCodec::Eac3(Eac3Descriptor {
-                            audio_service_type: f.audio_service_type,
-                            number_of_channels: f.number_of_channels,
-                            main: Some((k as u8, priority)),
-                            asvc: None,
+                        (
+                            AudioCodec::Eac3(Eac3Descriptor {
+                                audio_service_type: f.audio_service_type,
+                                number_of_channels: f.number_of_channels,
+                                main: Some((k as u8, priority)),
+                                asvc: None,
+                                lang,
+                            }),
+                            // what a passed frame must be for this descriptor to stay true:
+                            // the descriptor has no rate, the track's is the ceiling
+                            tb_passthrough::Described {
+                                rate: tb_passthrough::DescribedRate::AtMost(a.kbps * 1000),
+                                bsmod: f.audio_service_type,
+                                channels: tb_passthrough::DescribedChannels::Eac3(
+                                    f.number_of_channels,
+                                ),
+                            },
+                        )
+                    }
+                    _ => (
+                        AudioCodec::Ac3(Ac3Descriptor {
+                            bit_rate_index: idx as u8,
+                            surround_mode: 0,
+                            bsmod: 0,
+                            acmod,
+                            max_channels: auto.then_some(6),
+                            rate_upper_limit: auto,
+                            mainid: k as u8,
+                            priority,
+                            asvcflags: 0,
                             lang,
+                        }),
+                        tb_passthrough::Described {
+                            rate: if auto {
+                                tb_passthrough::DescribedRate::AtMost(a.kbps * 1000)
+                            } else {
+                                tb_passthrough::DescribedRate::Exactly(a.kbps * 1000)
+                            },
+                            bsmod: 0,
+                            channels: if auto {
+                                tb_passthrough::DescribedChannels::AtMost(6)
+                            } else {
+                                tb_passthrough::DescribedChannels::Acmod(acmod)
+                            },
+                        },
+                    ),
+                };
+                let passthrough = match (a.passthrough, &a.dialnorm) {
+                    (false, None) => None,
+                    (false, Some(_)) => {
+                        return Err(rule(format!(
+                            "program {}: audio {}: dialnorm is for passthrough = true",
+                            p.number,
+                            k + 1
+                        )));
+                    }
+                    (true, d) => {
+                        if p.live.is_none() {
+                            return Err(rule(format!(
+                                "program {}: audio {}: passthrough needs a live input (a \
+                                 standby input and the slate are always encoded)",
+                                p.number,
+                                k + 1
+                            )));
+                        }
+                        let dialnorm = match d {
+                            None => tb_passthrough::DialnormPolicy::Exactly(24),
+                            Some(DialnormFile::One(v)) if (1..=31).contains(v) => {
+                                tb_passthrough::DialnormPolicy::Exactly(*v)
+                            }
+                            Some(DialnormFile::Range([lo, hi]))
+                                if (1..=31).contains(lo) && (*lo..=31).contains(hi) =>
+                            {
+                                tb_passthrough::DialnormPolicy::Range(*lo, *hi)
+                            }
+                            Some(_) => {
+                                return Err(rule(format!(
+                                    "program {}: audio {}: dialnorm is 1..=31, or [low, high] \
+                                     within it (A/52 §5.4.2.8)",
+                                    p.number,
+                                    k + 1
+                                )));
+                            }
+                        };
+                        Some(AudioPassPlan {
+                            dialnorm,
+                            described,
                         })
                     }
-                    _ => AudioCodec::Ac3(Ac3Descriptor {
-                        bit_rate_index: idx as u8,
-                        surround_mode: 0,
-                        bsmod: 0,
-                        acmod,
-                        max_channels: auto.then_some(6),
-                        rate_upper_limit: auto,
-                        mainid: k as u8,
-                        priority,
-                        asvcflags: 0,
-                        lang,
-                    }),
                 };
-                audio.push(plan);
+                audio.push(AudioPlan {
+                    passthrough,
+                    ..plan
+                });
                 ps_audio.push(Audio {
                     pid: EsPid::new(base + 4 + k as u16)?,
                     codec: codec_desc,
@@ -2132,6 +2327,46 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
                     p.number
                 )));
             }
+            let passthrough = match (p.video.passthrough, p.video.vbv_delay.as_deref()) {
+                (false, None) => None,
+                (false, Some(_)) => {
+                    return Err(rule(format!(
+                        "program {}: vbv_delay is for passthrough = true",
+                        p.number
+                    )));
+                }
+                (true, v) => {
+                    if p.live.is_none() {
+                        return Err(rule(format!(
+                            "program {}: video passthrough needs a live input (a standby input \
+                             and the slate are always encoded)",
+                            p.number
+                        )));
+                    }
+                    let vbv_delay = match (v, codec) {
+                        (None | Some("strict"), _) => tb_passthrough::VbvDelay::Strict,
+                        (Some("accept"), CodecPlan::Mpeg2) => tb_passthrough::VbvDelay::Accept,
+                        (Some("accept"), _) => {
+                            return Err(rule(format!(
+                                "program {}: vbv_delay is MPEG-2's (H.264 has no such field)",
+                                p.number
+                            )));
+                        }
+                        (Some(x), _) => {
+                            return Err(rule(format!(
+                                "program {}: vbv_delay {x:?}: strict or accept",
+                                p.number
+                            )));
+                        }
+                    };
+                    Some(VideoPassPlan { vbv_delay })
+                }
+            };
+            let mut psip = psip;
+            // The T-STD of a stream with a coded vbv_delay moves its data by the leak method
+            // only when an STD_descriptor says so (H.222.0 §2.6.32, tb_passthrough::VbvDelay).
+            psip.video.leak_valid =
+                passthrough.is_some_and(|v| v.vbv_delay == tb_passthrough::VbvDelay::Accept);
             let mut plan = ProgramPlan {
                 index,
                 service: p.service.clone(),
@@ -2149,6 +2384,7 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
                 source_captions: p.captions && p.subtitles.is_none(),
                 standby: p.standby.clone(),
                 ladder,
+                passthrough,
                 rung: Rung::default(),
                 film: match p.film.as_deref() {
                     None | Some("off") => false,
@@ -2180,6 +2416,32 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
                 "carrier {}: programs need {} bit/s, {} available after the null floor",
                 c.id, budget, usable
             )));
+        }
+        // With the statmux, a passing program's need is inelastic: the floors of the others and
+        // the ceilings of every program that may pass must fit the smallest pool (every auto
+        // audio track at its ceiling), so every need can always be funded (SPEC §8.4).
+        if f.statmux.enabled && programs.iter().any(|p| p.passthrough.is_some()) {
+            let overhead = video_overhead_ts(&programs, o.pcr_interval_ms);
+            let pool = pool_es(video_pool_ts, overhead);
+            let params: Vec<tb_statmux::ProgramParams> = programs
+                .iter()
+                .map(|p| tb_statmux::ProgramParams {
+                    min_bps: p.min_bps,
+                    max_bps: p.max_bps,
+                    weight: p.weight,
+                })
+                .collect();
+            let ceilings: Vec<Option<u64>> = programs
+                .iter()
+                .map(|p| p.passthrough.map(|_| p.max_bps))
+                .collect();
+            tb_statmux::check_worst_case(pool, &params, &ceilings).map_err(|e| {
+                rule(format!(
+                    "carrier {}: with video passthrough the statmux must be able to fund every \
+                     passing program at its max_kbps beside the others' min_kbps: {e}",
+                    c.id
+                ))
+            })?;
         }
         let lineup = Carrier::new(tsid, programs.iter().map(|p| p.psip.clone()).collect())?;
         carriers.push(CarrierPlan {
@@ -2330,6 +2592,79 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
         ratings,
         overload,
         telemetry: telemetry_plan(&f.telemetry)?,
+        passthrough: pass,
+    })
+}
+
+/// The video pool's fixed transport overhead of a carrier's programs: what each program's
+/// video costs at an elementary rate of 0 (PES headers, PCRs), and one bit/s more.
+pub fn video_overhead_ts(programs: &[ProgramPlan], pcr_ms: u64) -> u64 {
+    programs.iter().map(|p| p.ts_bps_for(0, pcr_ms) + 1).sum()
+}
+
+/// The elementary pool the statmux divides, of a transport pool `pool_ts` with the programs'
+/// fixed overhead `overhead_ts` (184 bytes of payload in 188). The one place this arithmetic
+/// is done: the configuration's worst-case check and the hub's controllers use it.
+pub fn pool_es(pool_ts: u64, overhead_ts: u64) -> u64 {
+    pool_ts.saturating_sub(overhead_ts) * 184 / 188
+}
+
+/// `[passthrough]` into the gates' settings.
+fn pass_plan(f: &PassthroughFile) -> Result<PassPlan, ConfigError> {
+    use tb_timeline::Ticks27;
+    let ms = |v: u64| Ticks27((v * 27_000) as i64);
+    if f.latency_ms == 0
+        || f.claim_notice_ms == 0
+        || f.max_drift_ms == 0
+        || f.max_group_ms == 0
+        || f.max_buffer_delay_ms == 0
+        || f.max_group_mib == 0
+        || f.max_group_aus == 0
+        || f.max_group_mib > 256
+        || f.latency_ms > 30_000
+        || f.hysteresis_ms > 3_600_000
+        || f.resume_after_slip_ms > 3_600_000
+        || f.min_slack_ms > 30_000
+        || f.max_drift_ms > 30_000
+    {
+        return Err(rule(
+            "passthrough: latency_ms (at most 30000), claim_notice_ms, max_drift_ms, \
+             max_group_ms, max_buffer_delay_ms, max_group_aus and max_group_mib (at most 256) \
+             must be positive, and the times within an hour",
+        ));
+    }
+    if f.max_buffer_delay_ms > 10_000 {
+        return Err(rule(
+            "passthrough max_buffer_delay_ms is at most 10000 (H.222.0 §2.14.3.1)",
+        ));
+    }
+    let gate = tb_passthrough::GateConfig {
+        latency: ms(f.latency_ms),
+        hysteresis: ms(f.hysteresis_ms),
+        resume_after_slip: ms(f.resume_after_slip_ms),
+        claim_notice: ms(f.claim_notice_ms),
+        min_slack: ms(f.min_slack_ms),
+        max_drift: ms(f.max_drift_ms),
+        deep_groups: f.deep_groups,
+        max_group_bytes: f.max_group_mib << 20,
+        max_group_aus: f.max_group_aus,
+        ..tb_passthrough::GateConfig::default()
+    };
+    // A group is released only once it is complete and verified, the claim notice before its
+    // first access unit may enter the mux (DTS − D): the hold must leave room for that.
+    let need = f.max_group_ms + f.max_buffer_delay_ms + f.claim_notice_ms + f.min_slack_ms + 100;
+    if f.latency_ms < need {
+        return Err(rule(format!(
+            "passthrough latency_ms {} leaves no room: a group of max_group_ms must be complete \
+             and verified claim_notice_ms before DTS − D (max_buffer_delay_ms), with min_slack_ms \
+             to spare: at least {need}",
+            f.latency_ms
+        )));
+    }
+    Ok(PassPlan {
+        gate,
+        max_group: f.max_group_ms * 27_000,
+        max_buffer_delay: f.max_buffer_delay_ms * 27_000,
     })
 }
 
@@ -2347,6 +2682,159 @@ pub(crate) mod tests {
         assert_eq!(p.carriers[0].lineup.tsid(), 0x0101);
         assert_eq!(p.ratings.len(), 1);
         assert_eq!(p.ratings[0].lookup("Eirin", "R15+"), Some((0, 3)));
+    }
+
+    /// A carrier of one or two programs with a live input each, for the passthrough keys.
+    fn pass_cfg(head: &str, video: &str, audio: &str, second: &str) -> String {
+        format!(
+            "{head}\n[[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n\
+             [[carrier.program]]\nnumber = 1\nservice = \"s\"\nlive = \"in\"\n\
+             video = {{ format = \"480i\", max_kbps = 4000{video} }}\naudio = [ {audio} ]\n\
+             {second}\
+             [[service]]\nid = \"s\"\nname = \"S\"\nchannel = \"20.1\"\nsource_id = 1\n\
+             [[service]]\nid = \"t\"\nname = \"T\"\nchannel = \"20.2\"\nsource_id = 2\n\
+             [[input]]\nid = \"in\"\nkind = \"ts_udp\"\nbind = \"127.0.0.1:5000\"\n\
+             [[input]]\nid = \"in2\"\nkind = \"ts_udp\"\nbind = \"127.0.0.1:5002\"\n"
+        )
+    }
+
+    /// The passthrough keys: a program's video and a track opt in, the gates' settings have
+    /// the crate's defaults, the descriptor a passed track is held to is the PMT's, and what
+    /// cannot work is refused with a message that says why.
+    #[test]
+    fn passthrough_keys() {
+        let p = load(&pass_cfg(
+            "",
+            ", passthrough = true",
+            "{ kbps = 192, passthrough = true }, \
+             { language = \"spa\", layout = \"auto\", kbps = 384, passthrough = true, \
+               dialnorm = [20, 31] }, \
+             { language = \"fra\", codec = \"eac3\", kbps = 192, passthrough = true }",
+            "",
+        ))
+        .unwrap();
+        let pp = &p.carriers[0].programs[0];
+        assert_eq!(
+            pp.passthrough,
+            Some(VideoPassPlan {
+                vbv_delay: tb_passthrough::VbvDelay::Strict
+            })
+        );
+        assert!(!pp.psip.video.leak_valid);
+        let gate = tb_passthrough::GateConfig::default();
+        assert_eq!(p.passthrough.gate, gate);
+        use tb_passthrough::{Described, DescribedChannels as C, DescribedRate as R};
+        let a = |k: usize| pp.audio[k].passthrough.unwrap();
+        assert_eq!(a(0).dialnorm, tb_passthrough::DialnormPolicy::Exactly(24));
+        assert_eq!(
+            a(0).described,
+            Described {
+                rate: R::Exactly(192_000),
+                bsmod: 0,
+                channels: C::Acmod(2)
+            }
+        );
+        assert_eq!(a(1).dialnorm, tb_passthrough::DialnormPolicy::Range(20, 31));
+        assert_eq!(
+            a(1).described,
+            Described {
+                rate: R::AtMost(384_000),
+                bsmod: 0,
+                channels: C::AtMost(6)
+            }
+        );
+        // E-AC-3 stereo: number_of_channels '010' as in its descriptor
+        let d = pp.psip.audio[2].codec.eac3().unwrap();
+        assert_eq!(a(2).described.channels, C::Eac3(d.number_of_channels));
+        assert_eq!(a(2).described.rate, R::AtMost(192_000));
+        // vbv_delay accept: an STD descriptor with leak_valid_flag in the PMT
+        let p = load(&pass_cfg(
+            "",
+            ", passthrough = true, vbv_delay = \"accept\"",
+            "{ kbps = 192 }",
+            "",
+        ))
+        .unwrap();
+        assert!(p.carriers[0].programs[0].psip.video.leak_valid);
+        // refused, each with its reason
+        let err = |head: &str, video: &str, audio: &str, second: &str| {
+            load(&pass_cfg(head, video, audio, second))
+                .map(|_| ())
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(
+            err("", ", vbv_delay = \"accept\"", "{ kbps = 192 }", "").contains("for passthrough")
+        );
+        assert!(err("", "", "{ kbps = 192, dialnorm = 24 }", "").contains("for passthrough"));
+        assert!(
+            err(
+                "",
+                "",
+                "{ kbps = 192, passthrough = true, dialnorm = 0 }",
+                ""
+            )
+            .contains("1..=31")
+        );
+        assert!(
+            err(
+                "",
+                ", passthrough = true, codec = \"h264\", vbv_delay = \"accept\"",
+                "{ kbps = 192 }",
+                ""
+            )
+            .contains("MPEG-2's")
+        );
+        let no_live = "[[carrier.program]]\nnumber = 2\nservice = \"t\"\nstandby = \"in2\"\n\
+                       video = { format = \"480i\", max_kbps = 4000, passthrough = true }\n";
+        assert!(err("", "", "{ kbps = 192 }", no_live).contains("needs a live input"));
+        assert!(
+            err(
+                "[output]\ndelay_ms = 3500\n",
+                ", passthrough = true",
+                "{ kbps = 192 }",
+                ""
+            )
+            .contains("at least 4500")
+        );
+        assert!(
+            err(
+                "[passthrough]\nlatency_ms = 2500\n",
+                ", passthrough = true",
+                "{ kbps = 192 }",
+                ""
+            )
+            .contains("leaves no room")
+        );
+        // the statmux's worst case: both programs passing at 15 Mbit/s fill more than the
+        // pool of a 20 Mbit/s carrier
+        let two = "[[carrier.program]]\nnumber = 2\nservice = \"t\"\nlive = \"in2\"\n\
+                   video = { format = \"1080i\", max_kbps = 15000, min_kbps = 1000, \
+                   passthrough = true }\n";
+        let head = "[output]\nts_rate = 20000000\n[statmux]\nenabled = true\n";
+        let e = err(
+            head,
+            ", passthrough = true, min_kbps = 1000",
+            "{ kbps = 192 }",
+            two,
+        );
+        assert!(e.contains("worst case"), "{e}");
+        // without passthrough the same carrier loads
+        let two_off = two
+            .replace(", \npassthrough = true", "")
+            .replace("passthrough = true", "");
+        load(&pass_cfg(
+            head,
+            ", min_kbps = 1000",
+            "{ kbps = 192 }",
+            &two_off,
+        ))
+        .unwrap();
+        // the sidecar subtitles with video passthrough load: a reason in the log, not an error
+        let subs = "[[carrier.program]]\nnumber = 2\nservice = \"t\"\nlive = \"in2\"\n\
+                    subtitles = \"/nonexistent.srt\"\n\
+                    video = { format = \"480i\", max_kbps = 4000, passthrough = true }\n";
+        load(&pass_cfg("", "", "{ kbps = 192 }", subs)).unwrap();
     }
 
     /// `codec = "eac3"`: the plan, the PMT descriptor from the encoder's configuration, the
