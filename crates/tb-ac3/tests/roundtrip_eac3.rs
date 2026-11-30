@@ -333,6 +333,8 @@ fn any_encoder_holds_either_syntax() {
         assert_eq!(enc.config(), cfg);
         let frame = enc.encode_frame(&[&x, &x]).unwrap().to_vec();
         assert_eq!(frame.len(), 768);
+        let info = tb_ac3::inspect::inspect(&frame).unwrap();
+        assert_eq!(info.codec, cfg.codec());
         assert!(enc.encode_frame(&[&x]).is_err());
     }
 }

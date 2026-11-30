@@ -16,6 +16,9 @@
 //! independent substream, six blocks per syncframe, so that it keeps the AC-3 frame grid, and a
 //! bit rate free in steps of 0.5 kbit/s. [`AnyEncoder`] and [`AnyConfig`] hold either syntax.
 //!
+//! For passthrough of AC-3 and E-AC-3 from the network, [`inspect`] cuts and checks untrusted
+//! frames.
+//!
 //! What the encoder does not use: coupling, delta bit allocation, dynamic range words, 1+1 mode,
 //! and in E-AC-3 none of the Annex E tools (AHT, spectral extension, enhanced coupling,
 //! transient pre-noise processing). Constants and rules carry the clause, table and page of
@@ -37,7 +40,7 @@
 //! let mut enc = AnyEncoder::new(cfg);
 //! let silence = [0.0f32; 1536];
 //! let frame = enc.encode_frame(&[&silence, &silence]).unwrap();
-//! assert_eq!(frame.len(), 768);
+//! assert_eq!(tb_ac3::inspect::inspect(frame).unwrap().bit_rate, 192_000);
 //! ```
 #![forbid(unsafe_code)]
 
@@ -49,6 +52,7 @@ pub mod decode;
 pub mod eac3;
 pub mod encoder;
 pub mod exponents;
+pub mod inspect;
 pub mod mdct;
 pub mod parse;
 pub mod quantize;
