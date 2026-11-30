@@ -915,20 +915,20 @@ impl PassPath {
     pub fn tick(&mut self, now: u64, mapper: &tb_timeline::Mapper, decoded: u64) {
         let t = Ticks27(now as i64);
         // blocks: the source on air, the hub's refusal, the backlogs
-        let live = self.source.get() == 1;
+        // (a block is said only when it ends passthrough or keeps a compliant stream off: a
+        // stream waiting at startup for its input to go on air is not news)
+        let source = match self.source.get() {
+            1 => None,
+            2 => Some("the standby input is on air"),
+            3 => Some("the slate is on air"),
+            _ => Some("the live input is not on air yet"),
+        }
+        .map(|s| Reason::gate(Rule::SourceNotLive, s, "the live input on air"));
         let refused = self.link.refused_until.load(Ordering::Relaxed) > now;
         if let Some(v) = self.video.as_mut() {
             v.gate.tick(t);
-            let block = if !live {
-                Some(Reason::gate(
-                    Rule::SourceNotLive,
-                    match self.source.get() {
-                        2 => "the standby input is on air",
-                        3 => "the slate is on air",
-                        _ => "the live input is not on air yet",
-                    },
-                    "the live input on air",
-                ))
+            let block = if source.is_some() {
+                source.clone()
             } else if refused {
                 Some(Reason::gate(
                     Rule::SwitchRefused,
@@ -949,12 +949,8 @@ impl PassPath {
         self.sync_map(mapper, decoded);
         let waiting = self.map.now().is_none();
         for a in self.audio.iter_mut().flatten() {
-            let block = if !live {
-                Some(Reason::gate(
-                    Rule::SourceNotLive,
-                    "the live input is not on air",
-                    "the live input on air",
-                ))
+            let block = if source.is_some() {
+                source.clone()
             } else if a.backlog.len() > BACKLOG_MAX / 2 {
                 Some(Reason::gate(
                     Rule::Backlog,

@@ -193,17 +193,18 @@ impl AudioGate {
 
     /// Holds passthrough off for a reason of the server's (`None`: no longer). A passing
     /// track goes back to the encoder at the next frame ([`AudioSwitch::ToEncoder`]); the
-    /// run goes on and the hysteresis keeps counting. A block that stays is said once.
+    /// run goes on and the hysteresis keeps counting. A block is said when it ends
+    /// passthrough, or once when it is what keeps a compliant track off; a block of a track
+    /// not yet compliant is not news (the status shows it).
     pub fn set_block(&mut self, now: Ticks27, reason: Option<Reason>) {
         let Some(r) = reason else {
             if let Some(b) = self.block.take() {
-                self.ctl.unnote(&b.rule);
+                self.ctl.unblock(&b.rule);
             }
             return;
         };
-        let news = self.block.as_ref().is_none_or(|b| b.rule != r.rule);
         if let Some(old) = self.block.take().filter(|b| b.rule != r.rule) {
-            self.ctl.unnote(&old.rule);
+            self.ctl.unblock(&old.rule);
         }
         self.block = Some(r.clone());
         let passing = self.run.as_ref().is_some_and(|x| x.passing);
@@ -215,9 +216,7 @@ impl AudioGate {
                     at: Ticks27(at),
                 }));
         }
-        if (passing || news)
-            && let Some(ev) = self.ctl.block(now, r)
-        {
+        if let Some(ev) = self.ctl.block(now, r) {
             self.out.push_back(AudioOutput::Event(ev));
         }
     }
@@ -618,8 +617,8 @@ impl AudioGate {
                 pts: Ticks27(pts),
             }));
             self.ctl.released(1);
-        } else if enough && let Some(b) = self.block.clone() {
-            if let Some(ev) = self.ctl.note(now, b) {
+        } else if enough && self.block.is_some() {
+            if let Some(ev) = self.ctl.held_off(now) {
                 self.out.push_back(AudioOutput::Event(ev));
             }
         } else if enough && pts - now.0 >= self.cfg.encoder_lead.0 {

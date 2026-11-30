@@ -205,6 +205,11 @@ pub(crate) struct ModeControl {
     /// (waiting for a closed group, for the switch's room, or held off by the server). They
     /// stay until the condition goes, so a stream that waits says so once, not every group.
     notes: Vec<Reason>,
+    /// The server holds passthrough off for this reason (a block). It is said when it ends
+    /// passthrough or when it is what keeps a compliant stream from passing, not before: a
+    /// stream waiting at startup for its input to go on air is not news. The status shows
+    /// it always.
+    held: Option<Reason>,
     /// The reasons were cleared by the hysteresis running out, and no event has said so.
     cleared: bool,
     good: Ticks27,
@@ -229,6 +234,7 @@ impl ModeControl {
             since: Ticks27(0),
             reasons: Vec::new(),
             notes: Vec::new(),
+            held: None,
             cleared: false,
             good: Ticks27(0),
             need: hysteresis,
@@ -254,10 +260,16 @@ impl ModeControl {
     }
 
     pub(crate) fn status(&self) -> Status {
+        let mut reasons = self.all();
+        if let Some(h) = self.held.as_ref()
+            && !reasons.iter().any(|r| r.rule == h.rule)
+        {
+            reasons.push(h.clone());
+        }
         Status {
             mode: self.mode,
             since: self.since,
-            reasons: self.all(),
+            reasons,
             compliant_for: self.good,
             needed: self.need,
             stats: self.stats,
@@ -364,17 +376,34 @@ impl ModeControl {
         Some(self.event(now, Mode::Ineligible, Cause::Ineligible))
     }
 
-    /// The server holds passthrough off: a passing stream leaves for `reason` (an event), a
-    /// stream that is not passing notes it (an event when it is news). The hysteresis keeps
-    /// counting: the stream itself is compliant.
+    /// The server holds passthrough off: a passing stream leaves for `reason` (an event); a
+    /// stream that is not passing keeps it, silently until it would otherwise pass
+    /// ([`ModeControl::held_off`]). The hysteresis keeps counting: the stream itself is
+    /// compliant.
     pub(crate) fn block(&mut self, now: Ticks27, reason: Reason) -> Option<ModeEvent> {
+        self.held = Some(reason.clone());
         if self.mode == Mode::Passing {
             self.count(std::slice::from_ref(&reason));
             self.notes.retain(|r| r.rule != reason.rule);
             self.notes.push(reason);
             return Some(self.event(now, Mode::Transcoding, Cause::Blocked));
         }
-        self.note_with(now, reason, Cause::Blocked)
+        None
+    }
+
+    /// The block is lifted (silently: the next change says what is current).
+    pub(crate) fn unblock(&mut self, rule: &RuleId) {
+        if self.held.as_ref().is_some_and(|h| &h.rule == rule) {
+            self.held = None;
+        }
+        self.unnote(rule);
+    }
+
+    /// The stream is compliant long enough to pass and the block is what keeps it off: said
+    /// once (an event the first time).
+    pub(crate) fn held_off(&mut self, now: Ticks27) -> Option<ModeEvent> {
+        let r = self.held.clone()?;
+        self.note_with(now, r, Cause::Blocked)
     }
 
     /// The input is eligible again: back to verifying.
