@@ -233,8 +233,8 @@ pub struct Generation {
     pts_r: Option<i64>,
     last_eager: u32,
     end_sent: bool,
-    /// Interlaced: whether the last picture sent ended with a bottom field (none yet: any
-    /// parity may start).
+    /// Interlaced: whether the last picture sent ended with a bottom field; before the first
+    /// one, whether the last picture a worker before coded did (none: any parity may start).
     last_bottom: Option<bool>,
 }
 
@@ -356,6 +356,11 @@ pub struct Program {
     last_idr_half: Option<i64>,
     /// The presentation time of the last IDR picture submitted.
     last_idr_pts: Option<i64>,
+    /// Interlaced: the latest picture in display order that a worker coded (its PTS), and
+    /// whether it ended with a bottom field. A new worker's first picture follows it
+    /// (H.264 §D.2.3): the pictures in flight with the old worker are lost, the coded ones are
+    /// on air.
+    last_coded: Option<(i64, bool)>,
     /// The bits the program's first picture may take from the buffer
     /// ([`Program::set_start_fill`]); `None`: the whole buffer.
     start_fill: Option<u64>,
@@ -385,6 +390,7 @@ impl Program {
             last_half: None,
             last_idr_half: None,
             last_idr_pts: None,
+            last_coded: None,
             start_fill: None,
             ticket: 0,
             caps: VecDeque::from([(0, cap)]),
@@ -453,7 +459,8 @@ impl Program {
             pts_r: None,
             last_eager: self.ticket,
             end_sent: false,
-            last_bottom: None,
+            // (a new worker's first picture continues the field order of what is on air)
+            last_bottom: self.last_coded.map(|(_, b)| b),
         });
         Ok(lost)
     }
@@ -876,6 +883,9 @@ impl Program {
         g.ring = mirror;
         g.coded += 1;
         g.last_eager = a.ticket_eager;
+        if f.pic_struct.interlaced() && self.last_coded.is_none_or(|(p, _)| f.pts > p) {
+            self.last_coded = Some((f.pts, f.pic_struct.ends_bottom()));
+        }
         if let Some(x) = g.frame_mut(a.seq) {
             x.out = true;
         }
@@ -1216,6 +1226,36 @@ mod tests {
         assert_eq!(steps, [3003, 4504, 4505].into_iter().collect(), "{out:?}");
     }
 
+    /// A worker started again continues the field order of the last picture coded before it,
+    /// not of the pictures lost with the old worker (H.264 §D.2.3).
+    #[test]
+    fn a_new_worker_continues_the_field_order_on_air() {
+        let mut p = film(4, Scan::InterlacedTff, FrameRate::Fps29_97, 704, 480);
+        assert_eq!(p.next_bottom_first(), None);
+        // a picture of three fields, top first: it ends with a top field; it is coded
+        let slot = p.acquire().unwrap();
+        let f = p
+            .submit(slot, at_half(0), PicStruct::TopBottomTop, false, Vec::new())
+            .unwrap();
+        take(&mut p, &f);
+        let _ = p.on_au(&au(&p, 0, 100)).unwrap();
+        // a second, of two fields bottom first, is sent and lost with the worker
+        let slot = p.acquire().unwrap();
+        let _ = p
+            .submit(slot, at_half(3), PicStruct::BottomTop, false, Vec::new())
+            .unwrap();
+        assert_eq!(p.next_bottom_first(), Some(true));
+        assert_eq!(p.begin_generation().unwrap(), 1);
+        // the next starts after the coded one (a top field): bottom first
+        assert_eq!(p.next_bottom_first(), Some(true));
+        p.on_opened(6, 2, 100, 30).unwrap();
+        let slot = p.acquire().unwrap();
+        assert!(
+            p.submit(slot, at_half(5), PicStruct::TopBottom, false, Vec::new())
+                .is_err()
+        );
+    }
+
     /// The first field must follow the last field of the picture before; outside film mode
     /// only the ordinary structure; fields on a progressive session and frames on an
     /// interlaced one never; a picture may not start before the last has been shown.
@@ -1255,11 +1295,11 @@ mod tests {
         a.pic_struct = PicStruct::TopBottom;
         assert_eq!(p.on_au(&a), Err(Violation::PicStruct(f.seq)));
         let _ = p.on_au(&au(&p, f.seq, 10)).unwrap();
-        // a new worker may start with either parity
+        // a new worker continues after the last picture coded (top, bottom, top): bottom
         take(&mut p, &g);
         p.begin_generation().unwrap();
         p.on_opened(6, 2, 100, 30).unwrap();
-        assert_eq!(p.next_bottom_first(), None);
+        assert_eq!(p.next_bottom_first(), Some(true));
         let slot = p.acquire().unwrap();
         assert!(
             p.submit(slot, at_half(9), PicStruct::BottomTop, false, Vec::new())
