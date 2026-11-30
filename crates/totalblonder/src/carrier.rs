@@ -25,6 +25,9 @@ pub enum CarrierMsg {
     Tables(TableSet),
     /// Program `.0`'s video delivery rate (transport bit/s), from the statmux.
     VideoRate(usize, u64),
+    /// From the next access unit of stream `.1` of program `.0` on, the program's PMT is
+    /// `.2` (SPEC §7.8; `crate::on_air`).
+    PmtAt(usize, tb_mux::Stream, tb_psip::build::Table),
 }
 
 /// The mux configuration of a carrier.
@@ -118,6 +121,7 @@ impl CarrierState {
                     self.mux.set_video_rate(i, bps);
                     Ok(())
                 }
+                CarrierMsg::PmtAt(i, s, t) => self.mux.pmt_at(i, s, t),
             };
             if let Err(e) = r {
                 self.refused.inc();

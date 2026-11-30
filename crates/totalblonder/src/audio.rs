@@ -134,6 +134,8 @@ pub struct Track {
     /// pipeline runs at 5.1; all three encoders code every frame (so a change of mode has no
     /// gap in their overlap), and the one matching the source on air is sent.
     narrow: Option<Narrow>,
+    /// An auto E-AC-3 track: its PMT changes with its mode, at the frame (SPEC §7.8).
+    pmt_switch: Option<crate::on_air::TrackSwitch>,
     frame: AudioFrame,
     /// Live (index 0) and standby (index 1) audio.
     feeds: [Option<Feed>; 2],
@@ -458,8 +460,8 @@ impl Coder {
     }
 }
 
-/// A narrower mode of an auto track: the downmix of the 5.1 bed to its channels (none when the
-/// mode is coded in 3/2 + LFE, as E-AC-3's are: [`AudioPlan::encoder_config`]), and its coder.
+/// A narrower mode of an auto track: the downmix of the 5.1 bed to its channels, and its
+/// coder.
 struct Mode {
     mixer: Option<Mixer>,
     coder: Coder,
@@ -618,6 +620,7 @@ impl Track {
             pipeline,
             encoder: Coder::new(cfg),
             narrow,
+            pmt_switch: None,
             frame: AudioFrame::new(layout),
             feeds: feeds.map(|f| f.map(Feed::new)),
             follow,
@@ -642,6 +645,13 @@ impl Track {
             filled: Counter::default(),
             seen: (0, 0),
         })
+    }
+
+    /// The track's PMT follows its mode with `s` (an auto E-AC-3 track; `None` for any
+    /// other, whose descriptor holds for every frame).
+    pub fn with_pmt_switch(mut self, s: Option<crate::on_air::TrackSwitch>) -> Self {
+        self.pmt_switch = s;
+        self
     }
 
     /// Takes what the inputs sent: a bounded amount of work for each ([`Feed::step`]).
@@ -707,7 +717,15 @@ impl Track {
         let (data, failed) = match self.narrow.as_mut() {
             None => full,
             Some(n) => {
-                let want = n.choose(source_wants);
+                let mut want = n.choose(source_wants);
+                // The PMT that says the new mode is tied to this frame; if it cannot be sent
+                // now, the mode stays for this frame.
+                if want != n.on
+                    && let Some(s) = &self.pmt_switch
+                    && !s.switch(want, &self.tx)
+                {
+                    want = n.on;
+                }
                 if want != n.on {
                     tracing::info!(
                         carrier = self.carrier,
@@ -836,8 +854,8 @@ mod tests {
     }
 
     /// Each codec and layout sends frames of its configuration: the codec, the channels, the
-    /// size of its rate. An `auto` track on the slate sends its stereo mode: AC-3 in 2/0,
-    /// E-AC-3 in 3/2 + LFE (its descriptor's channels) at the stereo rate.
+    /// size of its rate. An `auto` track on the slate sends its stereo mode, in 2/0, in either
+    /// codec.
     #[test]
     fn tracks_send_their_codec() {
         use tb_ac3::Codec::{Ac3, Eac3};
@@ -850,7 +868,7 @@ mod tests {
         for (plan, codec, acmod, lfe, bytes) in [
             (&plans[0], Ac3, 2, false, 768),
             (&plans[1], Eac3, 7, true, 2000),
-            (&plans[2], Eac3, 7, true, 768),
+            (&plans[2], Eac3, 2, false, 768),
             (ac3_auto, Ac3, 2, false, 768),
         ] {
             let frames = frames_of(plan, 20);
@@ -868,19 +886,15 @@ mod tests {
     }
 
     /// An `auto` track on a live source that is 5.1 and then stereo: it sends its 5.1 mode and
-    /// then its stereo mode, at their rates. AC-3 changes acmod with the mode; E-AC-3 stays in
-    /// 3/2 + LFE (its descriptor's channels) and only its frame size changes. With ffmpeg on
-    /// the path, the frames of each are decoded strictly, every one of them.
+    /// then its stereo mode, at their rates and in their acmods, in either codec (the E-AC-3
+    /// track's PMT follows, `crate::on_air`). With ffmpeg on the path, the frames of each are
+    /// decoded strictly, every one of them.
     #[test]
     fn an_auto_track_follows_a_live_source() {
         use tb_ac3::Codec::{Ac3, Eac3};
-        for (audio, codec, stereo_acmod) in [
-            (
-                "{ codec = \"eac3\", layout = \"auto\", kbps = 448 }",
-                Eac3,
-                7,
-            ),
-            ("{ layout = \"auto\", kbps = 448 }", Ac3, 2),
+        for (audio, codec) in [
+            ("{ codec = \"eac3\", layout = \"auto\", kbps = 448 }", Eac3),
+            ("{ layout = \"auto\", kbps = 448 }", Ac3),
         ] {
             let plan = &plans(audio)[0];
             let (tx, rx) = sync_channel(1024);
@@ -947,7 +961,7 @@ mod tests {
                 assert_eq!(tb_ac3::broadcast::check(i), Ok(()));
                 let (acmod, bytes) = match j {
                     20..=95 => (7, 1792),
-                    110.. => (stereo_acmod, 768),
+                    110.. => (2, 768),
                     _ => continue,
                 };
                 assert_eq!(

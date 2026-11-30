@@ -79,6 +79,8 @@ struct Built {
     senders: Vec<std::sync::mpsc::SyncSender<CarrierMsg>>,
     /// Per carrier, its auto tracks' rates (empty without the statmux: nothing flexes).
     flex: Vec<std::sync::Arc<crate::audio::CarrierFlex>>,
+    /// Per carrier, its table versions and streams on air (the table and audio threads').
+    tables: Vec<Arc<crate::on_air::CarrierTables>>,
 }
 
 /// The auto tracks of each carrier, starting at their stereo rate (the slate is stereo).
@@ -140,10 +142,23 @@ fn build_carriers(plant: &Plant, unix0: i128) -> anyhow::Result<Built> {
         carriers.push(state);
         senders.push(tx);
     }
+    let tables = plant
+        .carriers
+        .iter()
+        .map(|c| {
+            let versions = plant
+                .versions
+                .as_ref()
+                .map(|p| tables::VersionFile::new(p.clone()).load(c.lineup.tsid()))
+                .unwrap_or_default();
+            crate::on_air::CarrierTables::new(c, versions)
+        })
+        .collect();
     Ok(Built {
         carriers,
         senders,
         flex: carrier_flex(plant),
+        tables,
     })
 }
 
@@ -547,9 +562,14 @@ fn audio_tracks(
                         follow,
                         flex_of(built, ci, p.index, k),
                     )
-                    .with_context(|| {
-                        format!("carrier {} program {} audio {k}", c.id, p.index + 1)
-                    })?,
+                    .with_context(|| format!("carrier {} program {} audio {k}", c.id, p.index + 1))?
+                    .with_pmt_switch(crate::on_air::TrackSwitch::new(
+                        built.tables[ci].clone(),
+                        &c.lineup,
+                        a,
+                        p.index,
+                        k,
+                    )),
                 );
             }
         }
@@ -927,16 +947,12 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
             let targets: Vec<TableTarget> = plant
                 .carriers
                 .iter()
-                .zip(&built.senders)
-                .map(|(c, tx)| TableTarget {
+                .zip(built.senders.iter().zip(&built.tables))
+                .map(|(c, (tx, tables))| TableTarget {
                     lineup: c.lineup.clone(),
                     tx: tx.clone(),
                     services: c.programs.iter().map(|p| p.service.clone()).collect(),
-                    versions: plant
-                        .versions
-                        .as_ref()
-                        .map(|p| tables::VersionFile::new(p.clone()).load(c.lineup.tsid()))
-                        .unwrap_or_default(),
+                    tables: tables.clone(),
                 })
                 .collect();
             let (guide, leap) = (plant.guide, plant.leap);
@@ -1142,16 +1158,12 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
             let targets: Vec<TableTarget> = plant
                 .carriers
                 .iter()
-                .zip(&built.senders)
-                .map(|(c, tx)| TableTarget {
+                .zip(built.senders.iter().zip(&built.tables))
+                .map(|(c, (tx, tables))| TableTarget {
                     lineup: c.lineup.clone(),
                     tx: tx.clone(),
                     services: c.programs.iter().map(|p| p.service.clone()).collect(),
-                    versions: plant
-                        .versions
-                        .as_ref()
-                        .map(|p| tables::VersionFile::new(p.clone()).load(c.lineup.tsid()))
-                        .unwrap_or_default(),
+                    tables: tables.clone(),
                 })
                 .collect();
             let (guide, leap) = (plant.guide, plant.leap);

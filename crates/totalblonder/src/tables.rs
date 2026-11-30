@@ -1,10 +1,12 @@
 //! The table builder: every carrier's PSI/PSIP rebuilt from its lineup on a fixed period and
 //! sent to its mux, so the guide windows roll and content changes reach the air (SPEC §7).
-//! Versions change only when content does (`tb_psip::version`).
+//! Versions change only when content does (`tb_psip::version`). A carrier's versions and the
+//! state of its streams on air are shared with the audio thread, which changes a PMT at a
+//! frame (`crate::on_air`, SPEC §7.8): a build and its delivery happen under that lock.
 
 use std::sync::mpsc::SyncSender;
 
-use tb_psip::build::{GuideConfig, build_with_ratings};
+use tb_psip::build::{GuideConfig, build_on_air};
 use tb_psip::gps::{GpsSeconds, LeapSeconds};
 use tb_psip::guide::{Schedule, Trimmed};
 use tb_psip::lineup::Carrier;
@@ -20,8 +22,8 @@ pub struct TableTarget {
     pub lineup: Carrier,
     /// The mux queue.
     pub tx: SyncSender<CarrierMsg>,
-    /// Versions (restored from persistence when available).
-    pub versions: Versions,
+    /// Versions (restored from persistence when available) and the streams on air.
+    pub tables: std::sync::Arc<crate::on_air::CarrierTables>,
     /// The service id of each program, in lineup order (for the schedule file).
     pub services: Vec<String>,
 }
@@ -137,103 +139,130 @@ pub fn run(
     let mut t = clock.now();
     loop {
         let unix = clock.unix_nanos_at(t).div_euclid(1_000_000_000) as i64;
-        // One wide event per rebuild: what was read, built and handed over, and how long it took.
-        let cycle = tb_telemetry::wide!("tables.cycle", carriers = targets.len());
-        if let Some(s) = schedule.as_mut() {
-            let ok = s.reload(leap);
-            cycle
-                .set("schedule.ok", ok)
-                .set("schedule.services", s.services());
-            if !ok {
-                cycle.level(tracing::Level::WARN);
-            }
-        }
-        if let Some(now) = GpsSeconds::from_unix(unix, leap) {
-            for c in &mut targets {
-                let (lineup, (schedules, trimmed)) = match &schedule {
-                    Some(s) => {
-                        let svc: Vec<(String, tb_psip::lineup::SourceId, String)> = c
-                            .services
-                            .iter()
-                            .zip(c.lineup.programs())
-                            .map(|(id, p)| (id.clone(), p.channel.source_id, id.to_uppercase()))
-                            .collect();
-                        // The PMT carries the current event's rating (SCTE 54 §7.9.3.11).
-                        let programs: Vec<_> = c
-                            .lineup
-                            .programs()
-                            .iter()
-                            .zip(&c.services)
-                            .map(|(p, id)| {
-                                let mut p = p.clone();
-                                p.rating = s.current_rating(id, now);
-                                p
-                            })
-                            .collect();
-                        let lineup = tb_psip::lineup::Carrier::new(c.lineup.tsid(), programs)
-                            .unwrap_or_else(|_| c.lineup.clone());
-                        (lineup, s.schedules(&svc, leap))
-                    }
-                    None => (
-                        c.lineup.clone(),
-                        (Vec::<Schedule>::new(), Trimmed::default()),
-                    ),
-                };
-                if trimmed != Trimmed::default() {
-                    cycle
-                        .add("guide.events_trimmed", u64::from(trimmed.events))
-                        .add(
-                            "guide.descriptions_trimmed",
-                            u64::from(trimmed.descriptions),
-                        );
-                }
-                match build_with_ratings(
-                    &lineup,
-                    &schedules,
-                    &guide,
-                    ratings,
-                    now,
-                    leap,
-                    &mut c.versions,
-                ) {
-                    Ok(set) => {
-                        report_skipped(&cycle, c.lineup.tsid(), set.skipped);
-                        if c.tx.try_send(CarrierMsg::Tables(set)).is_err() {
-                            tracing::warn!(
-                                tsid = c.lineup.tsid(),
-                                "table set not delivered: queue full"
-                            );
-                            cycle.add("queue_full", 1u64).level(tracing::Level::WARN);
-                        } else {
-                            cycle.add("delivered", 1u64);
-                        }
-                    }
-                    Err(e) => {
-                        tracing::error!(tsid = c.lineup.tsid(), "tables: {e}");
-                        cycle.add("failed", 1u64).level(tracing::Level::ERROR);
-                    }
-                }
-            }
-        }
-        if let Some(f) = &file
-            && targets.iter().any(|c| c.versions.dirty > 0)
-        {
-            let mut all: Vec<(u16, &mut Versions)> = targets
-                .iter_mut()
-                .map(|c| (c.lineup.tsid(), &mut c.versions))
-                .collect();
-            cycle.set("versions_saved", true);
-            if let Err(e) = f.save(&mut all) {
-                tracing::warn!("saving table versions: {e}");
-                cycle.error(format!("saving table versions: {e}"));
-            }
-        }
-        drop(cycle);
+        rebuild(
+            &mut targets,
+            &guide,
+            ratings,
+            leap,
+            unix,
+            file.as_ref(),
+            schedule.as_mut(),
+        );
         t += period.max(HZ);
         if !clock.sleep_until(t) {
             return;
         }
     }
+}
+
+/// One rebuild of every carrier's tables at Unix time `unix` (seconds), each set sent to its
+/// carrier, and the versions saved to `file` when one changed.
+pub fn rebuild(
+    targets: &mut [TableTarget],
+    guide: &GuideConfig,
+    ratings: &[tb_psip::rating::RatingSystem],
+    leap: LeapSeconds,
+    unix: i64,
+    file: Option<&VersionFile>,
+    mut schedule: Option<&mut crate::schedule::ScheduleFile>,
+) {
+    // One wide event per rebuild: what was read, built and handed over, and how long it took.
+    let cycle = tb_telemetry::wide!("tables.cycle", carriers = targets.len());
+    if let Some(s) = schedule.as_mut() {
+        let ok = s.reload(leap);
+        cycle
+            .set("schedule.ok", ok)
+            .set("schedule.services", s.services());
+        if !ok {
+            cycle.level(tracing::Level::WARN);
+        }
+    }
+    if let Some(now) = GpsSeconds::from_unix(unix, leap) {
+        for c in targets.iter_mut() {
+            let (lineup, (schedules, trimmed)) = match &schedule {
+                Some(s) => {
+                    let svc: Vec<(String, tb_psip::lineup::SourceId, String)> = c
+                        .services
+                        .iter()
+                        .zip(c.lineup.programs())
+                        .map(|(id, p)| (id.clone(), p.channel.source_id, id.to_uppercase()))
+                        .collect();
+                    // The PMT carries the current event's rating (SCTE 54 §7.9.3.11).
+                    let programs: Vec<_> = c
+                        .lineup
+                        .programs()
+                        .iter()
+                        .zip(&c.services)
+                        .map(|(p, id)| {
+                            let mut p = p.clone();
+                            p.rating = s.current_rating(id, now);
+                            p
+                        })
+                        .collect();
+                    let lineup = tb_psip::lineup::Carrier::new(c.lineup.tsid(), programs)
+                        .unwrap_or_else(|_| c.lineup.clone());
+                    (lineup, s.schedules(&svc, leap))
+                }
+                None => (
+                    c.lineup.clone(),
+                    (Vec::<Schedule>::new(), Trimmed::default()),
+                ),
+            };
+            if trimmed != Trimmed::default() {
+                cycle
+                    .add("guide.events_trimmed", u64::from(trimmed.events))
+                    .add(
+                        "guide.descriptions_trimmed",
+                        u64::from(trimmed.descriptions),
+                    );
+            }
+            // Built and handed over under the lock, so a PMT switch of the audio thread is
+            // either before this set in the queue, and in it, or after it (SPEC §7.8).
+            let mut shared = c.tables.lock();
+            shared.programs = lineup.programs().to_vec();
+            let crate::on_air::Inner {
+                versions, on_air, ..
+            } = &mut *shared;
+            match build_on_air(
+                &lineup, on_air, &schedules, guide, ratings, now, leap, versions,
+            ) {
+                Ok(set) => {
+                    report_skipped(&cycle, c.lineup.tsid(), set.skipped);
+                    if c.tx.try_send(CarrierMsg::Tables(set)).is_err() {
+                        tracing::warn!(
+                            tsid = c.lineup.tsid(),
+                            "table set not delivered: queue full"
+                        );
+                        cycle.add("queue_full", 1u64).level(tracing::Level::WARN);
+                    } else {
+                        cycle.add("delivered", 1u64);
+                    }
+                }
+                Err(e) => {
+                    tracing::error!(tsid = c.lineup.tsid(), "tables: {e}");
+                    cycle.add("failed", 1u64).level(tracing::Level::ERROR);
+                }
+            }
+        }
+    }
+    if let Some(f) = file
+        && targets.iter().any(|c| c.tables.lock().versions.dirty > 0)
+    {
+        let mut locked: Vec<_> = targets
+            .iter()
+            .map(|c| (c.lineup.tsid(), c.tables.lock()))
+            .collect();
+        let mut all: Vec<(u16, &mut Versions)> = locked
+            .iter_mut()
+            .map(|(t, g)| (*t, &mut g.versions))
+            .collect();
+        cycle.set("versions_saved", true);
+        if let Err(e) = f.save(&mut all) {
+            tracing::warn!("saving table versions: {e}");
+            cycle.error(format!("saving table versions: {e}"));
+        }
+    }
+    drop(cycle);
 }
 
 #[cfg(test)]

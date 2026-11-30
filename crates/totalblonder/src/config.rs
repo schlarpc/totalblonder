@@ -730,19 +730,14 @@ impl AudioPlan {
     /// service (A/53-5 §5, A/53-6 §5). The track's encoders, its silent frames and its PMT
     /// descriptor are all made from it, so they cannot disagree.
     ///
-    /// AC-3 codes each mode in its own acmod: 1/0, 2/0, 3/2 + LFE. An E-AC-3 `auto` track codes
-    /// every mode in 3/2 + LFE, because the E-AC-3 descriptor has no "at most" form of
-    /// `number_of_channels` (A/52 Table G.3) and must match the stream's acmod (A/53-3
-    /// §5.8.1.3): its narrower modes code the 5.1 bed at the narrower rate, with the bandwidth
-    /// a 2/0 stream of that rate would have (SPEC §8.3).
+    /// Both codecs code each mode in its own acmod: 1/0, 2/0, 3/2 + LFE. An E-AC-3 `auto`
+    /// track's PMT descriptor follows the mode with the frame (`crate::on_air`, SPEC §7.8),
+    /// because its `number_of_channels` has no "at most" form (A/52 Table G.3) and must match
+    /// the stream (A/53-3 §5.8.1.3).
     pub fn encoder_config(&self, channels: usize) -> Result<tb_ac3::AnyConfig, CodingError> {
-        use tb_ac3::{AudioCodingMode, Bandwidth, Codec};
+        use tb_ac3::{AudioCodingMode, Codec};
         let kbps = self.kbps_for(channels);
-        let coded = match (self.codec, self.auto) {
-            (Codec::Eac3, true) => 6,
-            _ => channels,
-        };
-        let (mode, lfe) = match coded {
+        let (mode, lfe) = match channels {
             1 => (AudioCodingMode::Mono, false),
             2 => (AudioCodingMode::STEREO, false),
             _ => (AudioCodingMode::THREE_TWO, true),
@@ -754,12 +749,9 @@ impl AudioPlan {
             }
             Codec::Eac3 => {
                 let rate = tb_ac3::Eac3BitRate::from_kbps(kbps)?;
-                let mut b = tb_ac3::Eac3ConfigBuilder::new(mode, lfe, rate);
-                if coded > channels {
-                    let stereo = tb_ac3::Eac3Config::new(AudioCodingMode::STEREO, false, rate)?;
-                    b.bandwidth = Bandwidth::Fixed(stereo.bandwidth_code());
-                }
-                b.build()?.into()
+                tb_ac3::Eac3ConfigBuilder::new(mode, lfe, rate)
+                    .build()?
+                    .into()
             }
         })
     }
@@ -2342,25 +2334,15 @@ pub(crate) mod tests {
         );
         assert_eq!(pp.psip.audio[0].codec.stream_type(), 0x87);
         assert_eq!(pp.psip.audio[1].codec.ac3().map(|d| d.mainid), Some(1));
-        // An auto track codes every mode in 3/2 + LFE, so its descriptor holds for all.
+        // An auto track codes each mode in its own channels; the lineup's descriptor (the
+        // EIT's) is that of the widest, and the PMT's follows the mode (`crate::on_air`).
         let auto = &pp.audio[2];
         assert_eq!(auto.mode_kbps, [96, 192, 448]);
         for m in [1, 2, 6] {
             let cfg = auto.encoder_config(m).unwrap();
-            assert_eq!((cfg.codec(), cfg.channels()), (tb_ac3::Codec::Eac3, 6));
+            assert_eq!((cfg.codec(), cfg.channels()), (tb_ac3::Codec::Eac3, m));
             assert_eq!(cfg.bit_rate_bps(), auto.kbps_for(m) * 1000);
         }
-        // The narrower modes have the bandwidth of 2/0 at their rate.
-        let stereo96 = tb_ac3::Eac3Config::new(
-            tb_ac3::AudioCodingMode::STEREO,
-            false,
-            tb_ac3::Eac3BitRate::from_kbps(96).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            auto.encoder_config(1).unwrap().bandwidth_code(),
-            stereo96.bandwidth_code()
-        );
         let d = pp.psip.audio[2].codec.eac3().unwrap();
         assert_eq!((d.number_of_channels, d.main), (4, Some((2, 2))));
         // The budget: 500 kbit/s is 2,000-byte frames, 11 packets: 517 kbit/s.

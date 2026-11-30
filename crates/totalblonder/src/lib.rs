@@ -15,6 +15,7 @@
 //! | [`ingest`] | Input sockets: RTMP publishers, MPEG-TS over UDP/RTP |
 //! | [`device`] | The modulator's supervisor over HTTP (report by default) |
 //! | [`live`] | A live input's decoder thread: sandboxed decoder, mapper, to the program |
+//! | [`on_air`] | Streams on air as they differ from the lineup; the tables' versions, shared |
 //! | [`control`] | Health, Prometheus metrics and state over HTTP |
 //! | [`crew`] | Supervised threads: one that ends unexpectedly stops the server or is started again |
 //! | [`decode`] | Where each live input's video is decoded: admission to the card's decoder |
@@ -40,6 +41,7 @@ pub mod hls_input;
 pub mod ingest;
 pub mod live;
 pub mod metrics;
+pub mod on_air;
 pub mod overload;
 pub mod placement;
 pub mod runtime;
