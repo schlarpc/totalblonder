@@ -7,25 +7,7 @@
 mod common;
 
 use common::*;
-use tb_media::{CodecId, Rational};
-use tb_passthrough::{Mode, SwitchPlan, VideoGate, VideoTarget};
-use tb_timeline::Ticks27;
-
-/// Runs groups through a gate of `target` (field period `field`) and ends the input.
-pub fn run_fields(target: VideoTarget, gs: &[Vec<Au>], field: i64) -> (Log, Vec<Sent>) {
-    let sent = produce_fields(gs, field, HZ / 10);
-    let mut g = VideoGate::new("video", target, cfg()).unwrap();
-    g.start(
-        Ticks27(0),
-        &info(CodecId::Mpeg2Video, Rational::MPEG_90K, Vec::new()),
-    );
-    let mut log = Log::default();
-    run_video(&mut g, &sent, &mut log);
-    let end = sent.last().unwrap().arrival + HZ / 100;
-    g.end(Ticks27(end));
-    log.drain(end, &mut g);
-    (log, sent)
-}
+use tb_passthrough::{Mode, VideoTarget};
 
 fn groups(seq: &Seq, n: u32) -> Vec<Vec<Au>> {
     (0..n)
@@ -41,29 +23,6 @@ fn groups(seq: &Seq, n: u32) -> Vec<Vec<Au>> {
             )
         })
         .collect()
-}
-
-fn entered(log: &Log) -> bool {
-    log.switches
-        .iter()
-        .any(|s| matches!(s.1, SwitchPlan::ToPassthrough { .. }))
-}
-
-/// Every released access unit is the input's, in order, from the entry on; the last has the
-/// end of sequence appended.
-fn bit_exact(log: &Log, sent: &[Sent]) {
-    let first = &log.released[0].data;
-    let start = sent.iter().position(|s| &s.data == first).unwrap();
-    let n = log.released.len();
-    for (k, a) in log.released.iter().enumerate() {
-        let input = &sent[start + k].data;
-        if k + 1 == n {
-            assert_eq!(&a.data[..a.data.len() - 4], &input[..]);
-            assert!(a.data.ends_with(&[0, 0, 1, 0xB7]));
-        } else {
-            assert_eq!(&a.data, input, "access unit {k}");
-        }
-    }
 }
 
 #[test]

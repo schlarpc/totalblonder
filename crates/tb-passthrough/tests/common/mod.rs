@@ -591,6 +591,58 @@ pub fn produce_fields(groups: &[Vec<Au>], field: i64, delay: i64) -> Vec<Sent> {
     out
 }
 
+/// Runs groups through a gate of `target` (field period `field`, 27 MHz) with `cfg` and ends
+/// the input.
+pub fn run_fields_with(
+    target: VideoTarget,
+    gc: GateConfig,
+    gs: &[Vec<Au>],
+    field: i64,
+) -> (Log, Vec<Sent>) {
+    let sent = produce_fields(gs, field, HZ / 10);
+    let mut g = VideoGate::new("video", target, gc).unwrap();
+    g.start(
+        Ticks27(0),
+        &info(CodecId::Mpeg2Video, Rational::MPEG_90K, Vec::new()),
+    );
+    let mut log = Log::default();
+    run_video(&mut g, &sent, &mut log);
+    let end = sent.last().unwrap().arrival + HZ / 100;
+    g.end(Ticks27(end));
+    log.drain(end, &mut g);
+    (log, sent)
+}
+
+/// [`run_fields_with`] with the default configuration.
+pub fn run_fields(target: VideoTarget, gs: &[Vec<Au>], field: i64) -> (Log, Vec<Sent>) {
+    run_fields_with(target, cfg(), gs, field)
+}
+
+/// Whether the gate switched into passthrough.
+pub fn entered(log: &Log) -> bool {
+    log.switches
+        .iter()
+        .any(|s| matches!(s.1, SwitchPlan::ToPassthrough { .. }))
+}
+
+/// Every released access unit is the input's, in order, from the entry on; the last has the
+/// end of sequence appended, unless the input's ends with one.
+pub fn bit_exact(log: &Log, sent: &[Sent]) {
+    let first = &log.released[0].data;
+    let start = sent.iter().position(|s| &s.data == first).unwrap();
+    let n = log.released.len();
+    for (k, a) in log.released.iter().enumerate() {
+        let input = &sent[start + k].data;
+        let own_end = input.ends_with(&[0, 0, 1, 0xB7]);
+        if k + 1 == n && !own_end {
+            assert_eq!(&a.data[..a.data.len() - 4], &input[..]);
+            assert!(a.data.ends_with(&[0, 0, 1, 0xB7]));
+        } else {
+            assert_eq!(&a.data, input, "access unit {k}");
+        }
+    }
+}
+
 // ------------------------------------------------------------------ the simulated producer
 
 /// One access unit as the producer sends it: bytes, input PTS and DTS (90 kHz), arrival.

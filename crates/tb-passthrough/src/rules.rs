@@ -134,9 +134,12 @@ rules! {
     /// The stream's headers changed within a run.
     SequenceChange, "PT-SEQUENCE-CHANGE", "H.262 §6.1.1.6; H.264 §7.4.1.2.1; SPEC §12.1",
         "The sequence header (MPEG-2) or the SPS (H.264) stays the same within a run; a new one is a new stream, entered through a switch.";
-    /// The input ended its sequence.
-    SequenceEnd, "PT-SEQUENCE-END", "H.262 §6.2.2; H.264 §7.4.1.2.3",
-        "The input does not end its sequence inside a run (a new sequence is a new stream, entered through a switch).";
+    /// The input ended its sequence where a run cannot go on.
+    SequenceEnd, "PT-SEQUENCE-END", "H.262 §6.2.2, §7.12, Annex D.14; H.222.0 Annex K.3.2; H.264 §7.4.1.2.3",
+        "MPEG-2: a sequence_end_code inside a run ends a group, and the next sequence has the same parameters (PT-SEQUENCE-CHANGE) and continues the alternation of the output fields; the run goes on through it. H.264: no end of sequence or stream inside a run.";
+    /// Caption data in a form receivers discard.
+    CaptionsForm, "PT-CAPTIONS-FORM", "SCTE 43 §7.2.1, §7.2.2; A/53-4 §6.2.2, §6.2.3",
+        "Line 21 caption data a stream carries is carried as A/53 captions ('GA94', user_data_type_code 0x03); DVD ('CC') or SCTE 20 caption user data alone is not passed, since receivers discard it and the captions would be lost (the encoder carries them as A/53 captions).";
     /// Picture order cannot be stamped.
     Order, "PT-ORDER", "H.264 §8.2.1, §C.4.5.3",
         "The pictures of a group can be put on the grid: each is presented after it is decoded and after every picture of the group before it.";

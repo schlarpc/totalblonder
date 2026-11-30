@@ -52,6 +52,7 @@ pub(crate) const SEQUENCE_HEADER: u8 = 0xB3;
 pub(crate) const EXTENSION: u8 = 0xB5;
 pub(crate) const SEQUENCE_END: u8 = 0xB7;
 pub(crate) const GOP: u8 = 0xB8;
+pub(crate) const USER_DATA: u8 = 0xB2;
 
 /// picture_coding_type values.
 pub(crate) const I: u8 = 1;
@@ -300,6 +301,47 @@ pub(crate) struct PicInfo {
     pub(crate) rff: bool,
 }
 
+/// The caption user data of an access unit, by form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Captions {
+    /// ATSC captions: user_data_identifier 'GA94' with user_data_type_code 0x03 (A/53-4
+    /// §6.2.3, Tables 6.7 to 6.9).
+    pub(crate) a53: bool,
+    /// DVD-Video line 21 captions: 'CC' 0x01 0xF8, after the GOP header. No ATSC or SCTE
+    /// standard defines it; receivers discard it (A/53-4 §6.2.2).
+    pub(crate) dvd: bool,
+    /// SCTE 20 captions: user_data_type_code 0x03 with no identifier. The next byte is
+    /// '1000 000x' as `tb-m2v-verify` reads it, or 'x000 0001' as decoders do (SCTE 20 is
+    /// not among the documents held here); either counts.
+    pub(crate) scte20: bool,
+}
+
+impl Captions {
+    fn of(payload: &[u8]) -> Captions {
+        match payload {
+            [b'G', b'A', b'9', b'4', 0x03, ..] => Captions {
+                a53: true,
+                ..Captions::default()
+            },
+            [b'C', b'C', 0x01, 0xF8, ..] => Captions {
+                dvd: true,
+                ..Captions::default()
+            },
+            [0x03, b, ..] if b & 0xFE == 0x80 || b & 0x7F == 0x01 => Captions {
+                scte20: true,
+                ..Captions::default()
+            },
+            _ => Captions::default(),
+        }
+    }
+
+    pub(crate) fn add(&mut self, o: Captions) {
+        self.a53 |= o.a53;
+        self.dvd |= o.dvd;
+        self.scte20 |= o.scte20;
+    }
+}
+
 /// What the gate knows of one access unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct AuInfo {
@@ -308,6 +350,12 @@ pub(crate) struct AuInfo {
     pub(crate) gop: Option<(bool, bool)>,
     pub(crate) pic: Option<PicInfo>,
     pub(crate) seq_end: bool,
+    /// Caption user data, anywhere in the access unit.
+    pub(crate) captions: Captions,
+    /// progressive_sequence of the sequence the access unit belongs to, as the front last
+    /// saw it (H.262 §6.3.10: repeat_first_field means three fields in an interlaced
+    /// sequence, two or three frames in a progressive one).
+    pub(crate) progressive: Option<bool>,
     /// A header was cut short.
     pub(crate) truncated: bool,
 }
@@ -413,6 +461,7 @@ pub(crate) fn parse(au: &[u8]) -> AuInfo {
                 info.truncated |= r.over;
             }
             SEQUENCE_END => info.seq_end = true,
+            USER_DATA => info.captions.add(Captions::of(payload)),
             _ => {}
         }
         cur = next;
@@ -656,6 +705,19 @@ mod tests {
         fn concat_bytes(&self) -> Vec<u8> {
             self.iter().flat_map(|c| c.bytes.clone()).collect()
         }
+    }
+
+    #[test]
+    fn zero_stuffing_after_the_end_stays_with_the_last_access_unit() {
+        let mut data = vec![0, 0, 1, SEQUENCE_HEADER, 1, 2];
+        data.extend_from_slice(&[0, 0, 1, PICTURE, 0, 8, 0xFF, 0xF8]);
+        data.extend_from_slice(&[0, 0, 1, 1, 9, 9]);
+        data.extend_from_slice(&[0, 0, 1, SEQUENCE_END, 0, 0]);
+        let mut s = Splitter::new(1 << 20);
+        let mut aus = s.push(&data);
+        aus.extend(s.finish());
+        assert_eq!(aus.len(), 1);
+        assert_eq!(aus[0].bytes, data);
     }
 
     #[test]

@@ -318,8 +318,11 @@ fn a_format_change_is_ineligible_and_comes_back() {
     assert!(log.events.iter().any(
         |e| e.to == Mode::Ineligible && e.reasons.iter().any(|r| r.rule.id == "PT-FORMAT-SIZE")
     ));
-    // group 29 ends its sequence: it is not released either (an end inside a run)
-    assert!(log.rules().iter().any(|r| r == "PT-SEQUENCE-END"));
+    // group 29 ends its sequence between groups: it passes, and passthrough ends with its
+    // own end of sequence (no second one appended)
+    assert!(!log.rules().iter().any(|r| r == "PT-SEQUENCE-END"));
+    let end = log.released.iter().position(|a| a.ends_stream).unwrap();
+    assert_eq!(log.released[end].data, gs[29].last().unwrap().0);
 }
 
 #[test]

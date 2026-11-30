@@ -41,6 +41,22 @@
 //! three frames in a progressive sequence), so film cadences are stamped by their field
 //! counts. H.264 access units are stamped by `tb_h264::order::PictureClock` from picture
 //! order counts and pic_struct. Field-picture MPEG-2 is refused ([`Rule::M2vFieldPictures`]).
+//!
+//! **MPEG-2 sequence ends inside a run.** A DVD title ends its sequence at chapter and VOB
+//! boundaries and starts the same sequence again. H.222.0 Annex K.3.2 allows a new sequence
+//! after a sequence_end_code; H.262 Annex D.14 leaves the decoder's behavior to the
+//! application and names the changes that cause trouble. A run goes on through a sequence
+//! end at the end of a group when the next sequence has the same sequence header and
+//! extension ([`Rule::SequenceChange`] otherwise), starts with a group the verifier accepts
+//! at a sequence start (no B picture predicted from before it, `GOP-OPEN-START`), and keeps
+//! the output fields alternating ([`Rule::SequenceEnd`] otherwise): then nothing a decoder
+//! sees changes, and the delivery model already bounds the buffers. A new sequence's
+//! vbv_delay values are checked on their own (H.262 §6.3.9).
+//!
+//! **Caption user data.** Receivers discard user data they do not know (A/53-4 §6.2.2).
+//! A stream whose line 21 captions are only in DVD ('CC') or SCTE 20 form would lose them
+//! on air, while the encoder carries the decoder's captions as A/53 captions; such a group is
+//! refused ([`Rule::CaptionsForm`], SCTE 43 §7.2.2). Other unknown user data passes.
 
 #![allow(
     clippy::result_large_err,
@@ -182,6 +198,8 @@ enum Front {
         packets: VecDeque<(u64, Meta)>,
         pushed: u64,
         cut: u64,
+        /// progressive_sequence of the last sequence header seen.
+        progressive: Option<bool>,
     },
     H264(Box<h264::Front<Meta>>),
 }
@@ -213,6 +231,10 @@ enum Clock {
         /// picture start code, its decoding time (H.262 Annex C.3.1, checked picture by
         /// picture).
         vbv_prev: Option<(u16, usize, i64)>,
+        /// The parity of the last output field so far (true: top), in an interlaced sequence.
+        last_field_top: Option<bool>,
+        /// The last group ended its sequence (sequence_end_code): the next one starts another.
+        ended: bool,
     },
     H264 {
         clock: PictureClock,
@@ -484,6 +506,7 @@ impl VideoGate {
                 packets: VecDeque::new(),
                 pushed: 0,
                 cut: 0,
+                progressive: None,
             }),
             VideoCodec::H264 => h264::Front::new(&info.extradata).map(|f| Front::H264(Box::new(f))),
         };
@@ -500,6 +523,7 @@ impl VideoGate {
                     packets: VecDeque::new(),
                     pushed: 0,
                     cut: 0,
+                    progressive: None,
                 }
             }
         };
@@ -612,6 +636,7 @@ impl VideoGate {
                 packets,
                 pushed,
                 cut,
+                progressive,
             } => {
                 packets.push_back((*pushed, meta));
                 *pushed = pushed.saturating_add(data.len() as u64);
@@ -628,6 +653,10 @@ impl VideoGate {
                     let rap = info.seq.is_some() && !c.oversize;
                     let mut info = info;
                     info.truncated |= c.oversize;
+                    if let Some(s) = info.seq {
+                        *progressive = Some(s.progressive);
+                    }
+                    info.progressive = *progressive;
                     out.push((c.bytes.clone(), c.bytes, m, Facts::M2v(info), rap));
                 }
             }
@@ -731,7 +760,7 @@ impl VideoGate {
                         Clock::M2v { seq, .. } => Some(seq.progressive),
                         Clock::H264 { .. } => None,
                     })
-                    .or(i.seq.map(|s| s.progressive))
+                    .or(i.progressive)
                     .unwrap_or(true);
                 i.pic.map_or(0, |p| m2v::fields(&p, prog))
             }
@@ -845,11 +874,17 @@ impl VideoGate {
             return;
         };
         let rest = match &mut s.front {
-            Front::M2v { split, packets, .. } => split
+            Front::M2v {
+                split,
+                packets,
+                progressive,
+                ..
+            } => split
                 .finish()
                 .and_then(|c| {
                     let m = packets.back().map(|p| p.1.clone())?;
-                    let info = m2v::parse(&c.bytes);
+                    let mut info = m2v::parse(&c.bytes);
+                    info.progressive = info.seq.map(|s| s.progressive).or(*progressive);
                     Some((c.bytes.clone(), c.bytes, m, Facts::M2v(info), false))
                 })
                 .into_iter()
@@ -922,7 +957,10 @@ impl VideoGate {
                 VideoCodec::Mpeg2 => &[0, 0, 1, m2v::SEQUENCE_END],
                 VideoCodec::H264 => &h264::END_OF_SEQUENCE,
             };
-            if !t.au.data.ends_with(end) {
+            // the input's own end of sequence, before any zero stuffing (H.262 §5.2.3), is
+            // kept: a second one would follow it with no sequence header (§6.2.2)
+            let body = t.au.data.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+            if !t.au.data.get(..body).is_some_and(|d| d.ends_with(end)) {
                 t.au.data.extend_from_slice(end);
             }
             t.au.ends_stream = true;
@@ -1692,6 +1730,8 @@ impl VideoGate {
                         seq,
                         pictures: 0,
                         vbv_prev: None,
+                        last_field_top: None,
+                        ended: false,
                     },
                     base,
                     next_dts: base,
@@ -1905,9 +1945,34 @@ impl VideoGate {
                 seq,
                 pictures,
                 vbv_prev,
+                last_field_top,
+                ended,
                 ..
             } => {
                 let first = g.aus.first();
+                if std::mem::take(ended) {
+                    // a new sequence: its vbv_delay values are its own (H.262 §6.3.9 and
+                    // Annex C hold within a sequence)
+                    *vbv_prev = None;
+                    // the output fields alternate across the sequence end too, since the
+                    // program's timeline goes on (H.262 §7.12 within a sequence; Annex D.14
+                    // names the parity across one as a problem for decoders)
+                    if let Some(last_top) = *last_field_top
+                        && let Some(top) = m2v_first_field_top(g, stamps)
+                        && top == last_top
+                    {
+                        let f = |t: bool| if t { "top" } else { "bottom" };
+                        r.push(Reason::gate(
+                            Rule::SequenceEnd,
+                            format!(
+                                "the new sequence's first field is {} after a {} field",
+                                f(top),
+                                f(last_top)
+                            ),
+                            "output fields that alternate across the sequence end",
+                        ));
+                    }
+                }
                 if let Some(Facts::M2v(i)) = first.map(|a| &a.facts) {
                     if i.pic.is_none_or(|p| p.ptype != m2v::I) {
                         r.push(Reason::gate(
@@ -1978,17 +2043,43 @@ impl VideoGate {
                             );
                         }
                     }
-                    if i.seq_end {
+                    if i.seq_end && k + 1 != g.aus.len() {
                         r.push(
                             Reason::gate(
                                 Rule::SequenceEnd,
-                                "sequence_end_code",
-                                "no end of sequence inside a run",
+                                "sequence_end_code inside a group",
+                                "a sequence end only before a random access point",
                             )
                             .at(at),
                         );
                     }
                 }
+                // captions in a form receivers discard (A/53-4 §6.2.2) would be lost on air
+                let mut caps = m2v::Captions::default();
+                for a in &g.aus {
+                    if let Facts::M2v(i) = &a.facts {
+                        caps.add(i.captions);
+                    }
+                }
+                if (caps.dvd || caps.scte20) && !caps.a53 {
+                    let form = match (caps.dvd, caps.scte20) {
+                        (true, true) => "DVD ('CC') and SCTE 20 caption user data",
+                        (true, false) => "DVD ('CC' 0x01 0xF8) caption user data",
+                        _ => "SCTE 20 caption user data",
+                    };
+                    r.push(Reason::gate(
+                        Rule::CaptionsForm,
+                        format!("{form} and no A/53 captions"),
+                        "line 21 captions carried as A/53 captions ('GA94', user_data_type_code 0x03)",
+                    ));
+                }
+                if !seq.progressive {
+                    *last_field_top = m2v_last_field_top(g, stamps).or(*last_field_top);
+                }
+                *ended = g.aus.last().is_some_and(|a| match &a.facts {
+                    Facts::M2v(i) => i.seq_end,
+                    Facts::H264(_) => false,
+                });
                 let data: Vec<u8> = g.aus.iter().flat_map(|a| a.bytes.iter().copied()).collect();
                 let report = verifier.push_group(&data);
                 let before = *pictures;
@@ -2206,6 +2297,34 @@ fn vbv_delay_check(
              these {bits:.0} bits, above bit_rate {bit_rate}"
         )
     })
+}
+
+/// The picture of the group shown first (`first`) or last, by its stamp.
+fn m2v_display_end(g: &Group, stamps: &[(i64, i64)], first: bool) -> Option<m2v::PicInfo> {
+    let pics = g
+        .aus
+        .iter()
+        .zip(stamps)
+        .filter_map(|(a, s)| match &a.facts {
+            Facts::M2v(i) => i.pic.map(|p| (s.1, p)),
+            Facts::H264(_) => None,
+        });
+    if first {
+        pics.min_by_key(|x| x.0).map(|x| x.1)
+    } else {
+        pics.max_by_key(|x| x.0).map(|x| x.1)
+    }
+}
+
+/// Whether the first field the group outputs is the top field (H.262 §6.3.10).
+fn m2v_first_field_top(g: &Group, stamps: &[(i64, i64)]) -> Option<bool> {
+    m2v_display_end(g, stamps, true).map(|p| p.tff)
+}
+
+/// Whether the last field the group outputs is the top field: a frame of two fields ends on
+/// the other parity than it starts, one of three (repeat_first_field) on the same.
+fn m2v_last_field_top(g: &Group, stamps: &[(i64, i64)]) -> Option<bool> {
+    m2v_display_end(g, stamps, false).map(|p| if p.rff { p.tff } else { !p.tff })
 }
 
 fn m2v_pics(g: &Group) -> Vec<m2v::PicInfo> {
