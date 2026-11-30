@@ -543,7 +543,8 @@ pub enum ConfigError {
     /// A 7.1 program that is not a complete main service: its descriptor's number_of_channels
     /// `101` requires audio_service_type `000` (A/52 Table G.3, p.266).
     #[error(
-        "7.1 must be complete main, not {0:?}: number_of_channels '101' requires it (A/52 Table G.3)"
+        "7.1 must be complete main, not {0:?}: number_of_channels '101' requires it (A/52 \
+         Table G.3)"
     )]
     SevenOneService(BitstreamMode),
     /// A total rate for 7.1 that cannot be split into two E-AC-3 substreams of 32–1024 kbit/s.

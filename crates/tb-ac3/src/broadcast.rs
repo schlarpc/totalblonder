@@ -209,7 +209,8 @@ pub enum Violation {
     },
     /// strmtyp 2 (converted from AC-3), which no service type allows.
     #[error(
-        "E-AC-3 strmtyp 2 (converted from AC-3); every substream must be strmtyp 0 or 1 (A/53 Part 6 §7.1.5, §7.2.8.1, §7.2.8.2)"
+        "E-AC-3 strmtyp 2 (converted from AC-3); every substream must be strmtyp 0 or 1 (A/53 \
+         Part 6 §7.1.5, §7.2.8.1, §7.2.8.2)"
     )]
     ConvertedSubstream,
     /// Service types 2 and 3: more than one substream.

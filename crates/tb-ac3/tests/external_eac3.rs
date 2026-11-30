@@ -631,7 +631,9 @@ fn ffmpeg_decodes_7_1() {
     // Ours L C R Ls Rs Lrs Rrs LFE at FFmpeg's FL FC FR SL SR BL BR LFE.
     let speakers = [FL, FC, FR, SL, SR, BL, BR, LFE];
     let mut table = String::from(
-        "| kbit/s | signal | AUs | ffmpeg vs reference, steady part, min over channels (dB) | ffmpeg vs input, steady part, per channel L C R Ls Rs Lrs Rrs LFE (dB) |\n|---|---|---|---|---|\n",
+        "| kbit/s | signal | AUs | ffmpeg vs reference, steady part, min over channels (dB) \
+         | ffmpeg vs input, steady part, per channel L C R Ls Rs Lrs Rrs LFE (dB) |\n\
+         |---|---|---|---|---|\n",
     );
     for kbps in [128, 384, 640, 768, 1024, 1536, 2048] {
         let cfg: AnyConfig = tb_ac3::Eac3SevenOneConfig::new(kbps).unwrap().into();

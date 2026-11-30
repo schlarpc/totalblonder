@@ -4,13 +4,13 @@
 //! for every stream type, sample rate and block count. It never panics and reads at most the
 //! bytes it is given: every loop is bounded by a field of a few bits.
 //!
-//! [`parse_frame`] reads a whole syncframe down to the mantissas, for the subset ATSC allows
-//! (A/53 Part 6:2013 §5.1, §7.1.5, §7.2.8) and that needs no tool beyond the AC-3 core:
-//! independent or dependent substreams (strmtyp 0 or 1), 48 kHz, six blocks, no adaptive hybrid transform, no coupling or
-//! enhanced coupling, no spectral extension, no transient pre-noise processing, no delta bit
-//! allocation. Everything else in the syntax is read: both exponent strategy forms, the three
-//! SNR offset strategies, the optional block switch, dither, bit allocation, fast gain and skip
-//! syntax. It checks the CRC first, with the bitwise LFSR of A/52 §7.10.1. The bit allocation
+//! [`parse_frame`] reads a whole syncframe down to the mantissas, for the subset ATSC allows (A/53
+//! Part 6:2013 §5.1, §7.1.5, §7.2.8) and that needs no tool beyond the AC-3 core: independent or
+//! dependent substreams (strmtyp 0 or 1), 48 kHz, six blocks, no adaptive hybrid transform, no
+//! coupling or enhanced coupling, no spectral extension, no transient pre-noise processing, no
+//! delta bit allocation. Everything else in the syntax is read: both exponent strategy forms, the
+//! three SNR offset strategies, the optional block switch, dither, bit allocation, fast gain and
+//! skip syntax. It checks the CRC first, with the bitwise LFSR of A/52 §7.10.1. The bit allocation
 //! uses [`crate::bitalloc`], as in [`crate::parse`].
 
 use crate::bitalloc::{
