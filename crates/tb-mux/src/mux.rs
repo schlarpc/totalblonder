@@ -117,7 +117,10 @@ impl AudioConfig {
     /// (A/53-3 §5.5.2; A/52 §G3.2), and each PES holds whole access units of 1,536 samples,
     /// the first syncframe independent substream 0 (A/52 §G3.3). The caller gives one access
     /// unit per [`AudioAu`]: with six blocks per syncframe (A/53-6 §5.1) and one independent
-    /// substream (A/53-6 §7.1.5) that is one syncframe.
+    /// substream (A/53-6 §7.1.5) that is one syncframe; for 7.1 it is the syncframe of
+    /// independent substream 0 followed by that of its dependent substream (A/53-6 §10.3), and
+    /// the mux puts both in one PES. The buffer is the same: BSdec is an access unit at the
+    /// 3,024 kbit/s limit of all substreams together (A/52 §G3.6.1).
     pub fn eac3(pid: Pid) -> Self {
         AudioConfig {
             pid,

@@ -144,6 +144,58 @@ fn eac3_frame(size: usize) -> Vec<u8> {
 
 #[test]
 fn h264_and_eac3_pass_the_checker() {
+    let r = h264_and_eac3(2, 4, |_| eac3_frame(1536));
+    let serious: Vec<&str> = r
+        .counts
+        .keys()
+        .filter(|k| k.info().severity <= Severity::S3)
+        .map(|k| k.info().id)
+        .collect();
+    assert!(serious.is_empty(), "{serious:?}\n{}", r.details());
+    // The one note: E-AC-3 is the only complete main audio (A/53-3 asks for AC-3).
+    let notes: Vec<&str> = r.counts.keys().map(|k| k.info().id).collect();
+    assert!(notes.iter().all(|n| *n == "PMT-AUDIO-AC3-CM"), "{notes:?}");
+}
+
+/// 7.1 access units from the tb-ac3 encoder (independent substream 0 and its dependent
+/// substream, 1024 kbit/s: 4,096 bytes) through the mux: each access unit goes whole into
+/// one PES packet that begins with independent substream 0 (A/52 §G3.3), the E-AC-3 buffer of
+/// 12,896 bytes holds them, and the PTS steps by one access unit. The checker parses the
+/// dependent substreams and reports what the stream is: two substreams on a service_type 0x02
+/// channel, which A/53-6 §7.1.5 does not allow, under a descriptor that says up to 5.1 (the
+/// lineup cannot say more there). Nothing else.
+#[test]
+fn seven_one_access_units_through_the_mux() {
+    let cfg = tb_ac3::Eac3SevenOneConfig::new(1024).unwrap();
+    let mut enc = tb_ac3::Eac3SevenOneEncoder::new(cfg);
+    let tones: Vec<Vec<f32>> = (0..8)
+        .map(|c| {
+            (0..1536 * 130)
+                .map(|n| 0.1 * (n as f32 * 0.01 * (c + 1) as f32).sin())
+                .collect()
+        })
+        .collect();
+    let aus: Vec<Vec<u8>> = (0..130)
+        .map(|j| {
+            let refs: Vec<&[f32]> = tones.iter().map(|t| &t[j * 1536..(j + 1) * 1536]).collect();
+            enc.encode_frame(&refs).unwrap().to_vec()
+        })
+        .collect();
+    assert!(aus.iter().all(|a| a.len() == 4096));
+    let r = h264_and_eac3(4, 4, |j| aus[j as usize].clone());
+    let mut ids: Vec<&str> = r.counts.keys().map(|k| k.info().id).collect();
+    ids.sort_unstable();
+    assert_eq!(
+        ids,
+        vec!["DESC-EAC3-STREAM", "ES-EAC3-ATSC", "PMT-AUDIO-AC3-CM"],
+        "{}",
+        r.details()
+    );
+}
+
+/// An H.264 program with E-AC-3 audio described with `channels` (A/52 Table G.3), muxed for
+/// `seconds` with access unit `au(j)` every 32 ms, and the checker's report.
+fn h264_and_eac3(channels: u8, seconds: u64, au: impl Fn(u64) -> Vec<u8>) -> tb_ts_verify::Report {
     let mut p = program(1);
     p.video.codec = tb_psip::lineup::VideoCodec::H264 {
         profile_idc: 100,
@@ -152,7 +204,7 @@ fn h264_and_eac3_pass_the_checker() {
     };
     p.audio[0].codec = AudioCodec::Eac3(Eac3Descriptor {
         audio_service_type: 0,
-        number_of_channels: 2,
+        number_of_channels: channels,
         main: Some((0, 1)),
         asvc: None,
         lang: Lang::ENG,
@@ -203,7 +255,6 @@ fn h264_and_eac3_pass_the_checker() {
     });
 
     let t0 = m.clock().stc(0).0 + D;
-    let seconds = 4;
     for k in 0..(seconds * 30) {
         let dts = t0 + k * FRAME;
         m.push_video(
@@ -223,7 +274,7 @@ fn h264_and_eac3_pass_the_checker() {
             0,
             0,
             AudioAu {
-                data: eac3_frame(1536),
+                data: au(j),
                 pts: Stc(t0 + j * AC3),
                 reconfig: None,
             },
@@ -242,24 +293,14 @@ fn h264_and_eac3_pass_the_checker() {
         (s.video_dropped, s.audio_dropped, s.srap_slice_late),
         (0, 0, 0)
     );
-    let r = check(
+    check(
         &bytes,
         &Options {
             rate: Some(TsRate::DEFAULT.bps() as f64),
             tsid: Some(0x0101),
             ..Options::default()
         },
-    );
-    let serious: Vec<&str> = r
-        .counts
-        .keys()
-        .filter(|k| k.info().severity <= Severity::S3)
-        .map(|k| k.info().id)
-        .collect();
-    assert!(serious.is_empty(), "{serious:?}\n{}", r.details());
-    // The one note: E-AC-3 is the only complete main audio (A/53-3 asks for AC-3).
-    let notes: Vec<&str> = r.counts.keys().map(|k| k.info().id).collect();
-    assert!(notes.iter().all(|n| *n == "PMT-AUDIO-AC3-CM"), "{notes:?}");
+    )
 }
 
 /// An E-AC-3 syncframe of `size` bytes in `acmod` (with the LFE for 3/2), otherwise as

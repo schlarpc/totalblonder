@@ -206,9 +206,10 @@ pub const AC3_BUFFER_BYTES: u64 = 2_592;
 /// BSmux 736 + BSpad 64 + BSdec 12,096, the 1,536 samples of the 3,024 kbit/s maximum).
 pub const EAC3_BUFFER_BYTES: u64 = 12_896;
 
-/// The transport-level rate of an audio stream of 1,536-sample frames at 48 kHz (AC-3, and
-/// E-AC-3 with six blocks per frame, A/53-6 §5.1) of at most `frame_bytes` each, one frame per
-/// PES with a 14-byte header: whole packets per frame, 31.25 frames a second.
+/// The transport-level rate of an audio stream of 1,536-sample access units at 48 kHz (AC-3,
+/// and E-AC-3 with six blocks per frame, A/53-6 §5.1) of at most `frame_bytes` each, one
+/// access unit per PES with a 14-byte header: whole packets per access unit, 31.25 a second.
+/// For E-AC-3 7.1 `frame_bytes` is the access unit: both substreams' syncframes (A/52 §G3.3).
 pub const fn audio_ts_rate_for(frame_bytes: u64) -> u64 {
     let packets = (frame_bytes + 14).div_ceil(184);
     packets * 1504 * 125 / 4
@@ -262,11 +263,19 @@ mod tests {
     }
 
     /// 192 kbit/s AC-3: 768 bytes, five packets a frame, 235 kbit/s (SPEC §6.2); 640 kbit/s
-    /// E-AC-3: 2,560 bytes, fourteen packets, 658 kbit/s.
+    /// E-AC-3: 2,560 bytes, fourteen packets, 658 kbit/s. 7.1 at 768 kbit/s: 3,072 bytes in
+    /// two syncframes, seventeen packets, 799 kbit/s; at 2048 kbit/s, the most two substreams
+    /// can say (two frames of 2,048 words), 8,192 bytes, 45 packets.
     #[test]
     fn audio_rates() {
         assert_eq!(audio_ts_rate_for(768), 235_000);
         assert_eq!(audio_ts_rate_for(2560), 658_000);
+        assert_eq!(audio_ts_rate_for(3072), 799_000);
+        assert_eq!(audio_ts_rate_for(8192), 2_115_000);
         assert_eq!(EAC3_BUFFER_BYTES, 736 + 64 + 12_096);
+        // The largest access unit within A/53-6 §5.1 (3,024 kbit/s) is BSdec: an E-AC-3 buffer
+        // holds it with BSmux and BSpad to spare, whatever its substreams.
+        assert_eq!(3_024_000 / 8 * 1536 / 48_000, 12_096);
+        const { assert!(8192 + 736 + 64 <= EAC3_BUFFER_BYTES) };
     }
 }

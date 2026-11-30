@@ -2001,6 +2001,7 @@ dependencies = [
 name = "tb-mux"
 version = "0.0.0"
 dependencies = [
+ "tb-ac3",
  "tb-psip",
  "tb-ts",
  "tb-ts-verify",
