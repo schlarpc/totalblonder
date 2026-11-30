@@ -789,10 +789,6 @@ fn program_audio_checks(prog: u16, audios: &[AudioInfo], pid: u16, sink: &mut Si
         sink.emit(Rule::PmtAudioCm, p, || {
             format!("program {prog}: no AC-3 or E-AC-3 stream is a complete main service")
         });
-    } else if !with.is_empty() && !with.iter().any(|(_, d)| d.kind == 0 && !d.eac3) {
-        sink.emit(Rule::PmtAudioAc3Cm, p, || {
-            format!("program {prog}: its complete main audio is E-AC-3 only, no AC-3")
-        });
     }
     let primaries = with.iter().filter(|(_, d)| d.primary).count();
     if primaries > 1 {

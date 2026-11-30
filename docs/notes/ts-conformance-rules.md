@@ -128,15 +128,15 @@ elementary stream (the framing the buffer model depends on).
 |---|---|---|---|---|---|---|
 | packet | 6 | 9 | 3 | 2 | 20 | 20 |
 | section | 5 | 7 | 1 | 1 | 14 | 14 |
-| PSI | 6 | 3 | 10 | 4 | 23 | 23 |
+| PSI | 6 | 3 | 11 | 3 | 23 | 23 |
 | descriptor | 1 | 4 | 13 | 1 | 19 | 19 |
 | PES | 3 | 6 | 8 | 0 | 17 | 17 |
 | PCR and rate | 2 | 1 | 2 | 4 | 9 | 9 |
-| PSIP | 0 | 0 | 40 | 5 | 45 | 45 |
+| PSIP | 0 | 0 | 40 | 6 | 46 | 46 |
 | cross-check | 2 | 1 | 11 | 2 | 16 | 16 |
 | buffer model | 0 | 9 | 2 | 0 | 11 | 11 |
 | elementary stream | 0 | 3 | 4 | 3 | 10 | 10 |
-| **all** | 25 | 43 | 94 | 22 | 184 | 184 |
+| **all** | 25 | 43 | 95 | 22 | 185 | 185 |
 
 ## Scope: packet
 
@@ -205,9 +205,9 @@ elementary stream (the framing the buffer model depends on).
 | `PMT-AUDIO-CM` | S3 | SCTE 54 §7.3; A/53-3 §5.1.3.1 | 14; 10-11 | A program with AC-3 or E-AC-3 audio has at least one complete main service (bsmod 0 in an AC-3 audio descriptor, or audio_service_type 0 in an E-AC-3 one). | yes |
 | `PMT-DSA` | S3 | A/53-3 §5.4.1; A/53-3 Amendment 1 §5.4.1 | 12; 4-5 | Every MPEG-2 video (0x02) and AVC video (0x1B) elementary stream has a data_stream_alignment_descriptor of length 1 with alignment_type 0x02. | yes |
 | `PMT-AUDIO-DESC` | S3 | A/53-3 §5.8.1.1, §5.8.1.3; SCTE 54 §7.9.3.1, §7.9.3.3 | 15-16; 19-20 | Every AC-3 (0x81) elementary stream has an AC-3_audio_stream_descriptor (0x81) and every E-AC-3 (0x87) one an E-AC-3 descriptor (0xCC) in its ES_info loop. | yes |
+| `PMT-AUDIO-AC3-CM` | S3 | A/53-3 §5.1.3.1, §5.1.3.2; A/53-6 §7.1 note, §7.2; SCTE 54 §7.3 | 10-11; 11; 13-14 | On a channel of service_type 0x02 or 0x03 (or when no VCT gives the program a type by the end), a program whose complete main audio is E-AC-3 only has no AC-3 complete main service, which A/53 Part 3 requires; SCTE 54 holds E-AC-3 to A/53 Part 6, which adds it beside that AC-3 one. Not checked on 0x07 and 0x09, where E-AC-3 alone is allowed (A/53-6 §7.2). The service type comes from the VCT. | yes |
 | `PAT-NIT` | S4 | A/53-3 §5.4.1; A/65 §5 footnote 7 | 12; 20 | program_number 0 (network_PID) should be avoided: ATSC defines no NIT. | yes |
 | `PMT-STREAM-TYPE` | S4 | SCTE 54 §7.9.2, Table 3 | 19 | stream_type is one of those SCTE 54 lists (0x01, 0x02, 0x05, 0x06, 0x0F, 0x11, 0x1B, 0x24, 0x2D, 0x2E, 0x80, 0x81, 0x87, 0x88) or user private; others are worth a look. | yes |
-| `PMT-AUDIO-AC3-CM` | S4 | A/53-3 §5.1.3.1; A/53-6 §7.1 note; SCTE 54 §7.3 | 10; 11; 14 | The program's complete main audio is E-AC-3 only: legal on cable (SCTE 54 asks for a complete main service of any codec), but A/53 Part 3 asks service_type 0x02 programs for an AC-3 one, and receivers without E-AC-3 play no sound. | yes |
 | `PMT-AVC-DESC` | S4 | H.222.0 §2.14.2; SCTE 128-2 §6.3.2.1 | 136; 9 | An AVC (0x1B) elementary stream has no AVC_video_descriptor (tag 0x28): required only for still or 24-hour pictures, but H.222.0 says the profile and highest level should be signaled with it. | yes |
 
 ## Scope: descriptor
@@ -317,6 +317,7 @@ elementary stream (the framing the buffer model depends on).
 | `STT-INTERVAL-1S` | S4 | A/65 Table 7.1; standards-digest §2.3 | 83 | The STT repeats more often than every 1 s (the terrestrial maximum, and what receivers are commonly designed around). | yes |
 | `EIT0-INTERVAL` | S4 | SCTE 54 §7.8.1.2; A/65 §7.1 | 17; 83 | Each section of EIT-0 repeats at most every 500 ms (recommended). | yes |
 | `STT-GPS-UTC` | S4 | A/65 §6.1; standards-digest §3.1 [K] | 25 | GPS_UTC_offset is 18 s, the value since 2017-01-01 (no leap second has been announced since). | yes |
+| `VCT-CLIST-AVC-DETAILS` | S4 | A/71 §6 | 9 | On a channel of service_type 0x07, AVC video (stream_type 0x1B) listed with length_of_details 0: the details for 0x1B are undefined in the held texts; A/72 Part 2, which may define them, was not checked. | yes |
 | `VCT-CLIST-OTHER` | S4 | A/71 §4, §5, Annex B.1 | 6-7, 12 | A component_list_descriptor on a channel of a service_type other than 0x07 and 0x09: legal, but only parameterized services define it, and receivers that do not know it ignore it. | yes |
 | `MSS-HUFFMAN` | S4 | A/65 §6.10, Annex C | 80 | A string segment is Huffman compressed (compression_type 0x01 or 0x02): legal, but this checker does not decode it (the tables of Annex C are not implemented), so its text is not checked. | yes |
 

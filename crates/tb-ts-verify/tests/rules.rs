@@ -10,7 +10,7 @@ mod common;
 
 use common::*;
 use tb_ts_verify::rules::{ALL_RULES, Check};
-use tb_ts_verify::{Options, check};
+use tb_ts_verify::{Options, Rule, Severity, check};
 
 struct Case {
     name: &'static str,
@@ -2116,7 +2116,7 @@ static CASES: &[Case] = &[
     },
     Case {
         name: "E-AC-3 7.1 described as up to 5.1",
-        rules: &["DESC-EAC3-STREAM"],
+        rules: &["DESC-EAC3-STREAM", "VCT-CLIST-AVC-DETAILS"],
         make: || {
             avc(|p| {
                 seven_one(p, 0x07);
@@ -2127,7 +2127,7 @@ static CASES: &[Case] = &[
     },
     Case {
         name: "E-AC-3 7.1 with a core of 3/2 without LFE",
-        rules: &["ES-EAC3-ATSC"],
+        rules: &["ES-EAC3-ATSC", "VCT-CLIST-AVC-DETAILS"],
         make: || {
             avc(|p| {
                 seven_one(p, 0x07);
@@ -2139,7 +2139,7 @@ static CASES: &[Case] = &[
         // The PES of independent substream 0 ends where its access unit goes on; the next
         // begins with the dependent substream, has a PTS and starts no access unit.
         name: "E-AC-3 7.1 access unit split between its substreams",
-        rules: &["PES-EAC3-AU", "PES-PTS-NO-AU"],
+        rules: &["PES-EAC3-AU", "PES-PTS-NO-AU", "VCT-CLIST-AVC-DETAILS"],
         make: || {
             avc(|p| {
                 seven_one(p, 0x07);
@@ -2152,7 +2152,11 @@ static CASES: &[Case] = &[
         // Only the access unit the input ends with has the wide channels: its end is the
         // end of the input, and it is judged there.
         name: "E-AC-3 7.1: the last access unit carries 9.1",
-        rules: &["ES-EAC3-ATSC", "VCT-CLIST-EAC3-STREAM"],
+        rules: &[
+            "ES-EAC3-ATSC",
+            "VCT-CLIST-EAC3-STREAM",
+            "VCT-CLIST-AVC-DETAILS",
+        ],
         make: last_au_wide,
     },
     // ------------------------------------------------------------------ A/71 component list
@@ -2168,7 +2172,7 @@ static CASES: &[Case] = &[
     },
     Case {
         name: "three component_list_descriptors",
-        rules: &["VCT-CLIST-INSTANCES"],
+        rules: &["VCT-CLIST-INSTANCES", "VCT-CLIST-AVC-DETAILS"],
         make: || {
             avc(|p| {
                 seven_one(p, 0x07);
@@ -2180,7 +2184,7 @@ static CASES: &[Case] = &[
     },
     Case {
         name: "two component_list_descriptors, both primary",
-        rules: &["VCT-CLIST-INSTANCES"],
+        rules: &["VCT-CLIST-INSTANCES", "VCT-CLIST-AVC-DETAILS"],
         make: || {
             avc(|p| {
                 seven_one(p, 0x07);
@@ -2190,7 +2194,7 @@ static CASES: &[Case] = &[
     },
     Case {
         name: "component_list_descriptor lists a stream_type twice",
-        rules: &["VCT-CLIST-TYPE-DUP"],
+        rules: &["VCT-CLIST-TYPE-DUP", "VCT-CLIST-AVC-DETAILS"],
         make: || {
             avc(|p| {
                 seven_one(p, 0x07);
@@ -2204,7 +2208,7 @@ static CASES: &[Case] = &[
     Case {
         // The alternate instance has no component; the primary one is complete.
         name: "component_list_descriptor with component_count 0",
-        rules: &["VCT-CLIST-SYNTAX"],
+        rules: &["VCT-CLIST-SYNTAX", "VCT-CLIST-AVC-DETAILS"],
         make: || {
             avc(|p| {
                 seven_one(p, 0x07);
@@ -2214,7 +2218,7 @@ static CASES: &[Case] = &[
     },
     Case {
         name: "component_list_descriptor without the PMT's E-AC-3",
-        rules: &["VCT-CLIST-PMT"],
+        rules: &["VCT-CLIST-PMT", "VCT-CLIST-AVC-DETAILS"],
         make: || {
             avc(|p| {
                 seven_one(p, 0x07);
@@ -2225,7 +2229,7 @@ static CASES: &[Case] = &[
     Case {
         // Listed only in the alternate set: the primary set has to list it.
         name: "component_list_descriptor with the PMT's AVC only in the alternate",
-        rules: &["VCT-CLIST-PMT"],
+        rules: &["VCT-CLIST-PMT", "VCT-CLIST-AVC-DETAILS"],
         make: || {
             avc(|p| {
                 seven_one(p, 0x07);
@@ -2239,7 +2243,7 @@ static CASES: &[Case] = &[
     },
     Case {
         name: "component_list_descriptor with E-AC-3 format_identifier 0",
-        rules: &["VCT-CLIST-FORMAT-ID"],
+        rules: &["VCT-CLIST-FORMAT-ID", "VCT-CLIST-AVC-DETAILS"],
         make: || {
             avc(|p| {
                 seven_one(p, 0x07);
@@ -2249,7 +2253,7 @@ static CASES: &[Case] = &[
     },
     Case {
         name: "E-AC-3 stream_info_details of two bytes",
-        rules: &["VCT-CLIST-EAC3"],
+        rules: &["VCT-CLIST-EAC3", "VCT-CLIST-AVC-DETAILS"],
         make: || {
             avc(|p| {
                 seven_one(p, 0x07);
@@ -2259,7 +2263,7 @@ static CASES: &[Case] = &[
     },
     Case {
         name: "E-AC-3 stream_info_details with the reserved bit 0",
-        rules: &["VCT-CLIST-EAC3"],
+        rules: &["VCT-CLIST-EAC3", "VCT-CLIST-AVC-DETAILS"],
         make: || {
             avc(|p| {
                 seven_one(p, 0x07);
@@ -2270,7 +2274,7 @@ static CASES: &[Case] = &[
     Case {
         // Below the access units' eight channels and number_of_channels 101's seven.
         name: "E-AC-3 stream_info_details max_channels 6 under 7.1",
-        rules: &["VCT-CLIST-EAC3-STREAM"],
+        rules: &["VCT-CLIST-EAC3-STREAM", "VCT-CLIST-AVC-DETAILS"],
         make: || {
             avc(|p| {
                 seven_one(p, 0x07);
@@ -2280,7 +2284,7 @@ static CASES: &[Case] = &[
     },
     Case {
         name: "E-AC-3 stream_info_details fscod 01 (44.1 kHz) for a 48 kHz stream",
-        rules: &["VCT-CLIST-EAC3-STREAM"],
+        rules: &["VCT-CLIST-EAC3-STREAM", "VCT-CLIST-AVC-DETAILS"],
         make: || {
             avc(|p| {
                 seven_one(p, 0x07);
@@ -2345,6 +2349,28 @@ static CASES: &[Case] = &[
         name: "complete main audio in E-AC-3 only",
         rules: &["PMT-AUDIO-AC3-CM"],
         make: || avc(|p| p.extra.clear()),
+    },
+    Case {
+        name: "complete main audio in E-AC-3 only on service_type 0x03",
+        rules: &["PMT-AUDIO-AC3-CM"],
+        make: || {
+            avc(|p| {
+                p.extra.clear();
+                p.service_type = 0x03;
+            })
+        },
+    },
+    Case {
+        // Allowed on 0x07 (A/53-6 §7.2); the AVC component has no stream_info_details.
+        name: "complete main audio in E-AC-3 only on service_type 0x07",
+        rules: &["VCT-CLIST-AVC-DETAILS"],
+        make: || {
+            avc(|p| {
+                p.extra.clear();
+                p.service_type = 0x07;
+                p.vct_desc = clist(false, &[(0x1B, GA94, &[]), (0x87, GA94, &[0x16])]);
+            })
+        },
     },
     Case {
         name: "E-AC-3 and AC-3 tracks both labeled primary",
@@ -2568,13 +2594,13 @@ fn music_and_effects_on_parameterized_channel_is_clean() {
     };
     let s = build(&spec);
     let r = run(&spec, &s);
-    expect(&r, &[]);
+    expect(&r, &["VCT-CLIST-AVC-DETAILS"]);
 }
 
 /// 7.1 E-AC-3 on a service_type 0x07 channel: every access unit is independent substream 0 and
 /// its dependent substream in one PES, the descriptor says more than 5.1, and the buffer model
-/// counts the dependent frames in their access unit. Only the A/53-3 advice about an AC-3
-/// complete main service for service_type 0x02 programs is gone with the service type.
+/// counts the dependent frames in their access unit. The one note is about the AVC
+/// component's stream_info_details, which the held texts do not define.
 #[test]
 fn seven_one_program_is_clean() {
     let mut p = Prog::avc(1);
@@ -2585,7 +2611,41 @@ fn seven_one_program_is_clean() {
     };
     let s = build(&spec);
     let r = run(&spec, &s);
-    expect(&r, &[]);
+    expect(&r, &["VCT-CLIST-AVC-DETAILS"]);
+}
+
+/// E-AC-3 as the only complete main audio: PMT-AUDIO-AC3-CM (S3) when no VCT gives the
+/// program a service type, nothing on 0x07 or 0x09 (A/53-6 §7.2), and no note about the AVC
+/// component when it carries stream_info_details.
+#[test]
+fn eac3_only_audio_by_service_type() {
+    let eac3_only = |service_type: u8| {
+        let mut p = Prog::avc(1);
+        p.extra.clear();
+        p.service_type = service_type;
+        p.vct_desc = clist(false, &[(0x1B, GA94, &[0x00]), (0x87, GA94, &[0x16])]);
+        p
+    };
+    for st in [0x07, 0x09] {
+        let spec = Spec {
+            programs: vec![eac3_only(st)],
+            ..Spec::default()
+        };
+        let r = run(&spec, &build(&spec));
+        assert!(
+            !ids(&r).contains(&"PMT-AUDIO-AC3-CM") && !ids(&r).contains(&"VCT-CLIST-AVC-DETAILS"),
+            "service_type 0x{st:02X}:\n{}",
+            r.details()
+        );
+    }
+    let spec = Spec {
+        programs: vec![eac3_only(0x02)],
+        psip: false,
+        ..Spec::default()
+    };
+    let r = run(&spec, &build(&spec));
+    assert!(ids(&r).contains(&"PMT-AUDIO-AC3-CM"), "{}", r.details());
+    assert_eq!(Rule::PmtAudioAc3Cm.info().severity, Severity::S3);
 }
 
 #[test]

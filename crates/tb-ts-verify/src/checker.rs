@@ -2389,6 +2389,13 @@ impl Checker {
         };
         let num = ch.number();
         eac3_service_types(ch.service_type, info, out);
+        ac3_main_service(
+            ch.service_type,
+            ch.program,
+            self.pat.programs.get(&ch.program),
+            info,
+            out,
+        );
         if ch.service_type != 0x07 || ch.clists.is_empty() {
             return;
         }
@@ -2610,6 +2617,7 @@ impl Checker {
         for (prog, info) in &self.pmts {
             if !channels.iter().any(|c| c.program == *prog) {
                 eac3_service_types(0x02, info, &mut out);
+                ac3_main_service(0x02, *prog, self.pat.programs.get(prog), info, &mut out);
             }
         }
         for (rule, pid, msg) in out {
@@ -2683,6 +2691,40 @@ fn eac3_service_types(
                 format!("E-AC-3 descriptor: {m}"),
             ));
         }
+    }
+}
+
+/// A program on a channel of service_type 0x02 or 0x03 (or one no VCT has described) whose
+/// complete main audio is E-AC-3 only: A/53-3 §5.1.3.1 and §5.1.3.2 ask for an AC-3 one
+/// (bsmod 0). A program with no complete main service at all is PMT-AUDIO-CM's. Parameterized
+/// services (0x07, 0x09) may carry any audio (A/53-6 §7.2), so nothing is said there.
+fn ac3_main_service(
+    service_type: u8,
+    program: u16,
+    pmt_pid: Option<&u16>,
+    info: &PmtInfo,
+    out: &mut Vec<(Rule, Option<u16>, String)>,
+) {
+    if !matches!(service_type, 0x02 | 0x03) {
+        return;
+    }
+    let ac3_cm = info
+        .desc
+        .values()
+        .any(|d| d.ac3.is_some_and(|a| a.bsmod == 0));
+    let eac3_cm = info
+        .desc
+        .values()
+        .any(|d| d.eac3.is_some_and(|e| e.service_type == 0));
+    if eac3_cm && !ac3_cm {
+        out.push((
+            Rule::PmtAudioAc3Cm,
+            pmt_pid.copied(),
+            format!(
+                "program {program}: its complete main audio is E-AC-3 only, no AC-3, on \
+                 service_type 0x{service_type:02X}"
+            ),
+        ));
     }
 }
 

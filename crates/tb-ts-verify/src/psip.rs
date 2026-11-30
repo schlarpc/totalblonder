@@ -519,6 +519,17 @@ fn component_list(
         if st == 0x87 && service_type == 0x07 {
             eac3_details(&c.details, what, sink);
         }
+        // A/71 §6: length_of_details is that of the stream_info_details() "defined for the
+        // associated stream_type value". None of the held texts defines one for AVC; A/72
+        // Part 2 (not held) may.
+        if st == 0x1B && service_type == 0x07 && c.details.is_empty() {
+            sink.emit(Rule::VctClistAvcDetails, p, || {
+                format!(
+                    "{what}: stream_type 0x1B with length_of_details 0: details for 0x1B \
+                     undefined in the held texts; A/72 Part 2 not checked"
+                )
+            });
+        }
     }
     Some(ComponentList {
         alternate,

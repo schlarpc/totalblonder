@@ -282,8 +282,8 @@ rules! {
         "Every MPEG-2 video (0x02) and AVC video (0x1B) elementary stream has a data_stream_alignment_descriptor of length 1 with alignment_type 0x02.";
     PmtAudioDesc, "PMT-AUDIO-DESC", Psi, S3, Yes, "A/53-3 §5.8.1.1, §5.8.1.3; SCTE 54 §7.9.3.1, §7.9.3.3", "15-16; 19-20",
         "Every AC-3 (0x81) elementary stream has an AC-3_audio_stream_descriptor (0x81) and every E-AC-3 (0x87) one an E-AC-3 descriptor (0xCC) in its ES_info loop.";
-    PmtAudioAc3Cm, "PMT-AUDIO-AC3-CM", Psi, S4, Yes, "A/53-3 §5.1.3.1; A/53-6 §7.1 note; SCTE 54 §7.3", "10; 11; 14",
-        "The program's complete main audio is E-AC-3 only: legal on cable (SCTE 54 asks for a complete main service of any codec), but A/53 Part 3 asks service_type 0x02 programs for an AC-3 one, and receivers without E-AC-3 play no sound.";
+    PmtAudioAc3Cm, "PMT-AUDIO-AC3-CM", Psi, S3, Yes, "A/53-3 §5.1.3.1, §5.1.3.2; A/53-6 §7.1 note, §7.2; SCTE 54 §7.3", "10-11; 11; 13-14",
+        "On a channel of service_type 0x02 or 0x03 (or when no VCT gives the program a type by the end), a program whose complete main audio is E-AC-3 only has no AC-3 complete main service, which A/53 Part 3 requires; SCTE 54 holds E-AC-3 to A/53 Part 6, which adds it beside that AC-3 one. Not checked on 0x07 and 0x09, where E-AC-3 alone is allowed (A/53-6 §7.2). The service type comes from the VCT.";
     PmtAvcDesc, "PMT-AVC-DESC", Psi, S4, Yes, "H.222.0 §2.14.2; SCTE 128-2 §6.3.2.1", "136; 9",
         "An AVC (0x1B) elementary stream has no AVC_video_descriptor (tag 0x28): required only for still or 24-hour pictures, but H.222.0 says the profile and highest level should be signaled with it.";
     PmtAvcTiming, "PMT-AVC-TIMING", Psi, S2, Yes, "H.222.0 §2.6.66; SCTE 128-1 §7.2.1.2 Table 7", "97; 12",
@@ -464,6 +464,8 @@ rules! {
         "In a component_list_descriptor, the stream types an ATSC standard defines (0x02, 0x1B, 0x81, 0x87) have format_identifier 0x47413934 (\"GA94\").";
     VctClistEac3, "VCT-CLIST-EAC3", Psip, S3, Yes, "A/53-6 §7.2, §7.2.9, Table 7.1", "11, 14",
         "On a channel of service_type 0x07, the stream_info_details of E-AC-3 (stream_type 0x87) follow Table 7.1: length_of_details 1, the reserved bit 1, max_channels 1 to 8 (at most 7.1).";
+    VctClistAvcDetails, "VCT-CLIST-AVC-DETAILS", Psip, S4, Yes, "A/71 §6", "9",
+        "On a channel of service_type 0x07, AVC video (stream_type 0x1B) listed with length_of_details 0: the details for 0x1B are undefined in the held texts; A/72 Part 2, which may define them, was not checked.";
     VctClistOther, "VCT-CLIST-OTHER", Psip, S4, Yes, "A/71 §4, §5, Annex B.1", "6-7, 12",
         "A component_list_descriptor on a channel of a service_type other than 0x07 and 0x09: legal, but only parameterized services define it, and receivers that do not know it ignore it.";
     EitWindow, "EIT-WINDOW", Psip, S3, Yes, "A/65 §5, §6.5", "21-22, 40",
