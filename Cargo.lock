@@ -2003,6 +2003,7 @@ version = "0.0.0"
 dependencies = [
  "tb-psip",
  "tb-ts",
+ "tb-ts-verify",
  "thiserror 2.0.21",
 ]
 

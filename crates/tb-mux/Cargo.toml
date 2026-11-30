@@ -12,5 +12,8 @@ tb-ts.workspace = true
 tb-psip.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+tb-ts-verify.workspace = true
+
 [lints]
 workspace = true

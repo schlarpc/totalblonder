@@ -50,10 +50,11 @@ pub struct VideoConfig {
     /// earlier than `DTS − D`. At most [`VideoCodec::max_buffer_delay`] (1 s for MPEG-2, 10 s
     /// for H.264).
     pub buffer_delay: u64,
-    /// Set `elementary_stream_priority_indicator` at key frames. For MPEG-2 it goes on the
-    /// key frame's first packet. For H.264 it goes on the packet that carries the first slice
-    /// of the random access picture (SCTE 128-2 §6.4.2.1, p.11), which is the first packet
-    /// or the one after it when the access unit's leading NAL units are short enough.
+    /// Set `elementary_stream_priority_indicator` at key frames, on the packet that carries the
+    /// key picture's first slice: H.222.0 allows the flag only on packets with bytes of an
+    /// intra-coded slice (Rec. §2.4.3.5, p.26), and SCTE 128-2 §6.4.2.1 (p.11) asks for it
+    /// there for H.264, which is the first packet or the one after it when the access unit's
+    /// leading NAL units are short enough.
     pub es_priority_on_key: bool,
     /// The codec: decides where `elementary_stream_priority_indicator` goes and the longest
     /// buffer delay.
@@ -181,15 +182,20 @@ pub fn ts_rate_for(es_bps: u64, au_num: u64, au_den: u64, pcr_ms: u64) -> u64 {
     (payload + per_au + pcr) as u64
 }
 
-/// The offset in an H.264 access unit (byte stream format, Annex B) of the NAL header byte of
-/// its first slice: the first NAL unit of type 1 to 5 (H.264 Table 7-1) after a start code
-/// prefix 0x000001.
-fn first_slice(data: &[u8]) -> Option<usize> {
+/// The offset in an access unit of the byte after the start code prefix 0x000001 of its first
+/// slice: for H.264 (byte stream format, Annex B) the NAL header of the first NAL unit of type
+/// 1 to 5 (H.264 Table 7-1); for MPEG-2 the first slice_start_code 0x01 to 0xAF (H.262
+/// Table 6-1).
+fn first_slice(data: &[u8], codec: VideoCodec) -> Option<usize> {
     let mut i = 0;
     while i + 3 < data.len() {
         if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
             let h = data[i + 3];
-            if h & 0x80 == 0 && (1..=5).contains(&(h & 0x1F)) {
+            let slice = match codec {
+                VideoCodec::H264 => h & 0x80 == 0 && (1..=5).contains(&(h & 0x1F)),
+                VideoCodec::Mpeg2 => (0x01..=0xAF).contains(&h),
+            };
+            if slice {
                 return Some(i + 3);
             }
             i += 3;
@@ -698,7 +704,7 @@ impl Mux {
                 p
             })
             .or_else(|| self.audio(now))
-            .or_else(|| self.video(now, None))
+            .or_else(|| self.video(now, None, pcr))
             .unwrap_or_else(|| {
                 self.stats.null_packets += 1;
                 Packet::null()
@@ -720,7 +726,7 @@ impl Mux {
             })
             .min()?;
         let i = due.1;
-        let pkt = self.video(now, Some((i, pcr))).or_else(|| {
+        let pkt = self.video(now, Some(i), pcr).or_else(|| {
             let p = &mut self.programs[i];
             if !p.video.tb.admits(now, 188) {
                 return None;
@@ -811,16 +817,16 @@ impl Mux {
         Some(pkt)
     }
 
-    /// A video packet: of program `only.0` with a PCR when `only` is given, else of the
+    /// A video packet: of program `only` with the PCR `pcr` when `only` is given, else of the
     /// eligible program with the earliest DTS.
-    fn video(&mut self, now: u64, only: Option<(usize, Stc)>) -> Option<Packet> {
+    fn video(&mut self, now: u64, only: Option<usize>, pcr: Stc) -> Option<Packet> {
         // Among eligible programs the one with the most credit goes first, then the earliest
         // DTS: a program near its bucket's cap would otherwise lose rate it is owed while
         // others take the slot, and fall behind its delivery rate under contention.
         let slot = self.clock.slot_ticks();
         let mut best: Option<(std::cmp::Reverse<u128>, Stc, usize)> = None;
         for (i, p) in self.programs.iter_mut().enumerate() {
-            if only.is_some_and(|(o, _)| o != i) {
+            if only.is_some_and(|o| o != i) {
                 continue;
             }
             let v = &mut p.video;
@@ -917,16 +923,11 @@ impl Mux {
             )
             .ok()?;
             let priority_at = if au.keyframe && v.cfg.es_priority_on_key {
-                match v.cfg.codec {
-                    VideoCodec::Mpeg2 => Some(0),
-                    VideoCodec::H264 => {
-                        let at = first_slice(&au.data).map(|k| h.as_bytes().len() + k);
-                        if at.is_none() {
-                            p.stats.srap_slice_late += 1;
-                        }
-                        at
-                    }
+                let at = first_slice(&au.data, v.cfg.codec).map(|k| h.as_bytes().len() + k);
+                if at.is_none() && v.cfg.codec == VideoCodec::H264 {
+                    p.stats.srap_slice_late += 1;
                 }
+                at
             } else {
                 None
             };
@@ -939,9 +940,14 @@ impl Mux {
             });
         }
         let c = v.cur.as_mut()?;
+        let random_access = c.cursor.at_start() && c.key;
+        // On the PCR_PID, random_access_indicator only in a packet with a PCR (Rec.
+        // §2.4.3.5, p.26): the video PID is the PCR PID, so a key frame's first packet
+        // carries the slot's PCR too.
+        let extra_pcr = random_access && only.is_none();
         let mut af = Adaptation {
-            random_access: c.cursor.at_start() && c.key,
-            pcr: only.map(|(_, pcr)| pcr.pcr()),
+            random_access,
+            pcr: (only.is_some() || random_access).then(|| pcr.pcr()),
             ..Adaptation::default()
         };
         // elementary_stream_priority_indicator on the packet whose payload reaches the byte
@@ -962,6 +968,12 @@ impl Mux {
         }
         let pkt = c.cursor.next_packet(v.cfg.pid, &mut v.cc, &af)?;
         c.packets += 1;
+        if extra_pcr {
+            if let Some(l) = v.last_pcr {
+                p.stats.max_pcr_gap = p.stats.max_pcr_gap.max(pcr.0 - l);
+            }
+            v.last_pcr = Some(pcr.0);
+        }
         if c.cursor.done() {
             let dts = c.dts;
             let end = now + self.clock.slot_ticks();
