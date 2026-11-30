@@ -1,6 +1,6 @@
 # Status: what is built and what is needed
 
-As of 2026-11-28.
+As of 2026-11-30.
 
 The goal is a server that takes video from the network, makes compliant MPEG-2 transport
 streams from it, and feeds a Blonder Tongue EQAM-420B so that cable-ready TVs show numbered
@@ -38,6 +38,44 @@ Crates: `tb-m2v-syntax`, `tb-m2v-rate`, `tb-m2v-encoder`, `tb-device`, `tb-devic
 | Active Format Description and bar data | `DTG1` in every picture and `bar_data()` with every boxed one, from the rectangle the converter fitted the source into, numbered per SMPTE ST 2016-1 Table 2 (SPEC §7.7) | ST 2016-1 Annex B examples as tests; on nixark 4:3, 16:9 and 2.39:1 sources give 1001, 1010 and 0100 with their bars, `tb-m2v-verify` clean |
 | Capacity, card to itself | 67 × 1080i, 75 × 1080p, 90 × 720p, 400 × 480i | `docs/SPEC.md` §14.x |
 | AMD cards (HIP) | Same kernels, same output: golden cases and float parity identical on an RX 7900 XTX; a kernel fault is `Lost` as on CUDA (core files turned off for that); capacity not measured | `docs/ARCHITECTURE.md` §5.2, §7.3 |
+
+### 1.1b Video encode (H.264, libx264 in a sandboxed worker)
+
+A program's video may be H.264 (`codec = "h264"`) beside MPEG-2 programs on the same carrier.
+Crates: `tb-h264`, `tb-encoder-proto`, `tb-encoder-client`, `tb-encworker`; in the server
+`encode::x264` behind the same `ProgramEncoder` trait as the MPEG-2 sessions (`encode`).
+
+| Capability | State | Evidence |
+|---|---|---|
+| Formats | The four of the server: High profile, level 4.0 (1080i, 1080p29.97, 720p59.94) and 3.0 (480i), SCTE 128-1 Tables 9A-9C; AUD in every AU, SPS and PPS with every IDR, VUI timing, no NAL HRD | config tests; offline runs below |
+| Rate | Capped VBR (CRF 20 under a cap at D = 0.5 s); the statmux changes the cap at any picture; a ceiling within the level and what H.222.0 §2.14.3.1's MBn drains (11.49 Mbit/s at 480i, 23.24 at 1080 and 720p) | refused at load above; real time below |
+| Pictures | Slate, black and live pictures (converted on the card by the MPEG-2 path's kernels, then downloaded), one copy into the worker | devconv test; real time with two live inputs |
+| Captions, AFD, bar data | T.35 SEI on every picture | SEI test; offline: cc_data and AFD on every picture, the text read back in display order; ffmpeg reads the 720p program's captions with their times |
+| Step-down | New worker first, old one drained, `end_of_seq`, the MPEG-2 path's gap and `VideoReconfig` | real time: a 1080i program that could not keep up stepped to 480i; 181 frames of 1080i, `end_of_seq`, then 988 of 704 × 480; `tb_h264::verify` and ffmpeg's strict decode find nothing |
+| Failures | Worker crash: pictures in flight lost, restart with an IDR; circuit breaker logged at ERROR and in `encoder_circuit_open` | real time: SIGKILL at 20 s, open again 128 ms later, 11 pictures lost, the other program untouched |
+| Not supported | Film mode (refused at load), NVENC and VA-API (the trait has room) | |
+
+Measured on bagel (Ryzen 7 5800X, no GPU: the reference device, release builds), 2026-11-30:
+
+- Offline, 8 s, carrier 1 H.264 1080i + MPEG-2 480i, carrier 2 H.264 720p59.94 + H.264 480i +
+  MPEG-2 480i, subtitles on four programs, statmux off and on: `tb-ts-verify` finds nothing at
+  any severity on any of the four carriers; every H.264 stream passes `tb_h264::verify` with no blocking
+  finding (with its PES times; `VUI-CHROMA-LOC` is x264's and expected), has every picture
+  (204 at 29.97, 408 at 59.94), an IDR every half second, AFD and `cc_data` on every picture,
+  and ends with `end_of_seq`; ffmpeg 9.0.2 decodes each elementary stream with
+  `-xerror -err_detect explode`: every frame, no error.
+- MPEG-2-only configurations give byte-identical carriers before and after the change
+  (static and statmux, 480i programs with subtitles, `TB_OFFLINE_UNIX0`).
+- Real time, two H.264 480i programs from looping files, statmux on a 10 Mbit/s carrier: the
+  statmux moved the rates (2.15 to 5.90 Mbit/s); no picture shed or late at the hub; x264
+  holds 11 frames (367 ms) and the delay from submission to access unit is 491 ms at most
+  (555 ms with the bound one frame period looser, which left too little room).
+- ffmpeg reads the 720p H.264 program's captions with their times; it reads none from
+  interlaced programs, H.264 or MPEG-2 alike (known, `tools/rfprobe/sync.py`).
+- A worker killed offline (by accident, on another run): 13 pictures lost, the next worker
+  started 81 ms later with an IDR; the stream still passes `tb_h264::verify`.
+- Not measured: real time on nixark's CPU next to the live server, capacity (how many x264
+  programs a host carries), H.264 on TVs (§3).
 
 ### 1.2 Input pipeline (on the GPU) and timeline
 
@@ -106,7 +144,8 @@ on their `PROGRAM-DATE-TIME` and give the guide from `DATERANGE`), and looping f
 | RF probe adapter | `hdhomerun_config` driver and captures, when the HDHomeRun arrives |
 | Defect D mitigation | Being measured on the plant first (`EQAM-420B.md`) |
 | Emergency alerts | Not designed beyond the digest |
-| H.264 output | Not designed |
+| H.264 on the card | NVENC or VA-API behind `encode::ProgramEncoder` (the trait is codec- and place-neutral) |
+| Film mode in H.264 | Refused at load: x264 codes one picture per frame period |
 
 ## 3. Open questions
 

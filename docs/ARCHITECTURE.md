@@ -64,6 +64,11 @@ needs a measurement or the owner. Work packages (`E4`, `K3`, …) are the steps 
    tb-media ── tb-decoder-proto (pure) ──┬── tb-decoder-client (server side; no libav)
                                          └── tb-avworker (binary; the only libav)
                        tb-sandbox (process confinement, shm, ipc) ──┘ both
+
+   The sandboxed H.264 encoder (the same design, the other way):
+   tb-decoder-proto ── tb-encoder-proto (pure) ──┬── tb-encoder-client (server side; no x264)
+                                                 └── tb-encworker (binary; the only libx264)
+   tb-h264 (pure): H.264 parsing, access units, the cable verifier, the SEI writers
 ```
 
 | Crate | Kind | Responsibility | Ported from (C++ spike, §10) |
@@ -83,6 +88,10 @@ needs a measurement or the owner. Work packages (`E4`, `K3`, …) are the steps 
 | `tb-sandbox` | adapter | Spawns a confined child (namespaces, minimal root, rlimits, Landlock, seccomp; each layer reported), supervises it by pidfd; sealed memfds; the SEQPACKET channel (§5.5) | none |
 | `tb-avworker` | binary | The decoder worker: the only program that links libav (libavcodec, libavutil, libswscale, libswresample) | none |
 | `tb-decoder-client` | adapter | The server's handle: `DecoderPool`, `Decoder` (`try_send`, `poll`, `events`), zero-copy frames (§5.5) | none |
+| `tb-h264` | pure | H.264 for cable: Annex B and length-prefixed framing, SPS/PPS/slice/SEI syntax, access units, picture order and times, the verifier of SCTE 128-1/128-2 and H.222.0 §2.14 rules (`docs/notes/h264-conformance-rules.md`), and the writers of the SEI payloads for captions, AFD and bar data | none |
+| `tb-encoder-proto` | pure | The H.264 encoder worker's sans-io core: session parameters checked against SCTE 128-1 (formats, levels, rate caps, the latency bound, the IDR phase), the wire messages, the parent's accounting of one program (slots, output ring, IDR cadence, rate tickets, decoding times) and the validation of everything the worker says | none |
+| `tb-encoder-client` | adapter | The server's handle: `EncoderPool`, `Encoder` (`slot`/`submit`, `poll`, `set_rate`, `events`), supervision, restarts and a circuit breaker; nothing blocks | none |
+| `tb-encworker` | binary | The H.264 encoder worker: the only program that links libx264 (GPL-2.0-or-later, so this binary is); one program per process, in the same sandbox as the decoder | none |
 | `tb-golden` | pure | Embeds and parses `crates/tb-golden/vectors/*.jsonl`; the record writer (`write`) of the encoder's golden recorder | none |
 | `tb-engine` | adapter | The device-owning loop: `Engine` (an adapter, the encoder and the plan; one tick at a time), `TickDevice` (what the loop needs of an adapter), `Guarded` (the host-arena rule around any adapter), the drivers' random sequences | the driver's loop |
 | `tb-ac3` | pure | AC-3 (A/52 main body) encoder at 48 kHz: MDCT with block switching, exponents, the decoder's parametric bit allocation, SNR offset search per block, mantissa quantization, syncframe packing with both CRCs; a strict frame parser and a reference decoder for tests | none (new; written from A/52:2012) |

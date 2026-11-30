@@ -122,6 +122,27 @@ The video formats are 1080i and 1080p at 29.97 frames/s, 720p at 59.94 and 480i 
 Every source is scaled and fitted to the program's format. Active Format Description and bar
 data tell the TV which part of the frame is picture.
 
+**The video codec.** A program's video is MPEG-2 by default, coded on the GPU. It can be
+H.264 instead:
+
+```toml
+  video = { format = "720p59.94", codec = "h264", max_kbps = 8000, preset = "veryfast", threads = 2 }
+```
+
+- H.264 is coded by libx264 in a separate sandboxed process per program (`tb-encworker`, see
+  §5.1), on the CPU: about one core for a 1080i program at `veryfast` (0.82 cores measured on a
+  Ryzen 7 5800X), less for 720p and 480i. Set `TB_ENCWORKER` to the binary, or put it beside
+  `totalblonder` (the NixOS module does this).
+- `preset` is x264's: `ultrafast`, `superfast`, `veryfast` (the default), `faster`, `fast` or
+  `medium`. Slower presets look better at the same rate and need more CPU.
+- `threads` (default 2) is x264's frame threads. Each adds about a frame of delay, which must
+  fit in `[output] delay_ms`; the server refuses a number that does not fit.
+- `max_kbps` is at most 11494 at 480i and 23239 at 1080i, 1080p and 720p: what the decoder
+  model of H.264 transport streams allows at the level the format has (3.0 or 4.0).
+- MPEG-2 and H.264 programs can share a carrier; the statmux divides the rate between them.
+- `film = "auto"` is for MPEG-2 programs only, and is refused with H.264.
+- Check first that the TVs on the plant decode H.264 over clear QAM. Not all do.
+
 Each program falls back on its own: live input, then standby input, then a generated slate
 with the channel's name. When the live input comes back, the program switches back to it.
 
@@ -289,6 +310,12 @@ namespaces. The worker also runs under Landlock, a seccomp filter that kills it 
 unexpected system call, and resource limits. Packets and frames cross through shared memory.
 If a worker crashes, it is restarted with back-off and the program falls back meanwhile.
 
+The H.264 encoder runs the same way: libx264 is only in `tb-encworker`, one process per H.264
+program, in the same sandbox. Pictures go to it and coded pictures come back through shared
+memory. If it crashes, the program shows its last picture for a moment (the pictures in the
+encoder are lost), and a new worker starts with a key frame. `tb-encworker` is GPL-2.0-or-later
+because it links libx264; the rest is MIT.
+
 ## 6. Audio
 
 A program has one to three audio tracks. Each is encoded to AC-3 (the default) or E-AC-3,
@@ -433,11 +460,15 @@ enabled = true
 
 A program showing its slate is held at its floor. The sum of the programs' rates never
 exceeds the carrier: a program's rate is lowered before another's is raised. `weight` in a
-program's `video` table gives it a larger or smaller share.
+program's `video` table gives it a larger or smaller share. H.264 programs take part as
+MPEG-2 ones do; their quantizer is mapped onto MPEG-2's scale, so the two codecs are compared
+at about equal quality, not equal rate.
 
 **Overload.** When the GPU cannot keep up, the lowest-priority program (`priority` in `video`;
 lower numbers step down first) steps down to a smaller format (by default 480i), and steps back up after five minutes without
 loss. `[overload]` sets the thresholds; `ladder` in a program sets the formats it may use.
+An H.264 encoder that cannot keep up on the CPU counts the same way: pictures it had no room
+for, and coded pictures that came too late, step the lowest-priority program down.
 
 ## 9. The modulator
 
@@ -527,6 +558,12 @@ Each audio track's series carry `carrier`, `program`, `track` and `codec` (`ac3`
 labels. `audio_encode_failed_total` counts frames the encoder failed on; each was sent as a
 silent frame, so the sound has a gap but the stream does not.
 
+Every encoder series (`encoder_*`) has a `service` and a `codec` label (`mpeg2`, `h264`). For
+H.264 programs watch `encoder_shed_total` and `encoder_late_total` (the CPU does not keep
+up), `encoder_delay_ms` (from a picture to its coded picture; it must stay well under
+`delay_ms` − 600), `encoder_worker_restarts_total` and `encoder_circuit_open` (1: the worker
+keeps failing and is paused).
+
 **Built-in stream checker.** With `[output] self_check = true` (the default), an independent
 checker (`tb-ts-verify`) reads every carrier's output as it is sent. Its findings appear in the
 metrics and the log. The same checker runs on files:
@@ -563,7 +600,8 @@ The flake provides a NixOS module:
 
 `settings` is the configuration file as Nix values; `configFile` uses a file instead. The
 module runs the server as a confined systemd service with access to the GPU's device nodes,
-and sets `TB_AVWORKER`. `openFirewall` opens the ports of the configured RTMP, SRT and
+and sets `TB_AVWORKER` and `TB_ENCWORKER` (`encoderWorkerPackage`, `null` for a plant without
+H.264 programs). `openFirewall` opens the ports of the configured RTMP, SRT and
 MPEG-TS inputs; the control API is never opened, as it has no authentication.
 `firewallInterfaces` names the interfaces those ports are opened on: set it, so that they are
 not open toward the modulator's networks.

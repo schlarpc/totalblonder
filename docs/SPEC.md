@@ -794,7 +794,7 @@ its buffer model may not be used.
 | Implementation | Status | Rate change | Captions | Interlace | Source |
 |---|---|---|---|---|---|
 | `mpeg2video` (libav, CPU) | Reference, default codec **[decided]** | Close and reopen at a closed-GOP boundary with the tracked buffer fullness as `rc_initial_buffer_occupancy`; `bit_rate` is latched at init | Yes (`a53cc`) | Yes | software-survey §3.2, §5.1 |
-| `libx264` (CPU) | Reference **[decided]** | `x264_encoder_reconfig` through libav when `rc_max_rate`/`rc_buffer_size` change; no IDR; lands about lookahead + threads frames later | Yes | Yes | software-survey §3.2, §5.1 |
+| `libx264` (CPU) | **[built 2026-11-30]** in a sandboxed worker (`tb-encworker`), the server's `encode::x264` | `x264_encoder_reconfig` of the VBV in the worker (libav is not used); no IDR; an access unit reports the newest ticket at its submission | Yes (T.35 SEI) | Yes (MBAFF) | software-survey §3.2, §5.1 |
 | NVENC H.264 (RTX 2000 Ada) | Later candidate | Each change forces an IDR, so only at GOP boundaries | Yes | No on Ada | software-survey §9.2 |
 | Friend's CUDA MPEG-2 encoder | Later candidate, unseen [unknown] | Unknown | Unknown | Unknown | design-inputs "Facts from the owner" |
 
@@ -830,6 +830,27 @@ H.264 (standards-digest §4.6, §5.2): High Profile, Level 4.0 (4.2 for 1080p60)
 delimiter in every AU; SPS and PPS in-band at every keyframe; VUI with timing information;
 at most 30 Mbit/s. The TS packet that starts a keyframe's PES sets `random_access_indicator`,
 and the packet with its first slice sets `elementary_stream_priority_indicator`.
+
+**[built 2026-11-30]** What the server's H.264 programs are (`codec = "h264"`,
+`crates/totalblonder/src/encode/x264.rs`):
+
+- The four formats of the server, at the lowest level SCTE 128-1 Tables 9A-9C give: 4.0 for
+  1080i, 1080p29.97 and 720p59.94, 3.0 for 480i. MBAFF, top field first, for the interlaced
+  ones. The PMT's `AVC_video_descriptor` says High at the highest level of the program's
+  ladder (a stream may use a lower one, H.222.0 §2.6.65).
+- An IDR picture every half second (the MPEG-2 GOP), at the program's GOP phase (SPEC §8.4),
+  closed, no scene cuts. `D` = 0.5 s; no NAL HRD (x264 cannot change the buffer of a stream
+  that signals one, and the statmux must), so the T-STD is the leak method (H.222.0
+  §2.14.3.1) and the mux keeps MBn (`tb_mux::VideoTstd::h264`). The ceiling is within the
+  level's rate and what MBn drains: 11.49 Mbit/s at 480i, 23.24 at 1080 and 720p.
+- The encoder's delay is bounded by what `Δ` leaves (§5.2): `Δ − D − 0.1 s − 4` frame periods,
+  in whole frames (11 frames at 29.97 Hz, 26 at 59.94 with `Δ` = 1.1 s). x264 cuts its
+  lookahead to it; a thread count it cannot fit is refused at load.
+- Captions, AFD and bar data go in `user_data_registered_itu_t_t35` SEI messages (SCTE 128-1
+  Tables 12-18) on every picture. x264's version string (a `user_data_unregistered` SEI in a
+  worker's first IDR) is dropped: it put the first slice past the second packet.
+- The last access unit of a stream (the end of a run, a step-down) ends with `end_of_seq`.
+- Film mode is MPEG-2 only: x264 codes one picture per frame period.
 
 The producer delivers 1920×1080 at 30 fps progressive.
 MPEG-2 allows 1080p at 29.97 or 30 fps, so no interlacing is needed for it (standards-digest
@@ -967,7 +988,9 @@ ticket; the encoder wrapper resolves it to the PTS of the first frame coded unde
 - libx264: the change applies to "whichever frame is encoded next", about look-ahead plus
   thread delay after the frame being submitted (software-survey §5.1). The wrapper resolves
   the ticket conservatively to the frame submitted at the time of the call; the decrease is
-  complete when that frame's AU has left the encoder plus `D`.
+  complete when that frame's AU has left the encoder plus `D`. **[built]** Each access unit
+  carries the newest ticket at its submission (`tb-encoder-client`); the server reports a
+  lowering's ticket with the first access unit whose ticket is that one or newer.
 - mpeg2video: the encoder is closed and reopened at the next closed-GOP boundary with
   `rc_initial_buffer_occupancy` set from the wrapper's own model of buffer fullness, so the
   buffer model is continuous across the reopen (software-survey §5.1, §11 item 2). The ticket
@@ -1474,6 +1497,8 @@ over OTLP/HTTP **[built]** (SERVER.md §6 "Telemetry").
 | Encoder thread panics or libav returns a fatal error | Freeze of a few seconds | Same restart path. A crash of the whole process inside libav is systemd's to restart; see next row | Same |
 | Process crash or restart | All carriers lose input for the restart time; TVs show their no-signal behavior or a frozen picture [unknown, M0] | systemd restarts the service; slot counters and STC start fresh (a time-base jump the TV sees as a new stream); table versions and `source_id`s continue from SQLite | systemd, uptime metric |
 | CPU overload, encoders late | Occasional freeze of up to one GOP on the affected programs; under sustained overload one program at a time re-syncs (about a second of freeze or black on that channel) and continues at 480i | The deadline policy gives up pictures, lower priority first; if at least 2 % of pictures are given up over 10 s, the lowest-priority program steps one rung down its ladder, and steps back up after 5 min without loss (§12.1) **[built]** | `late_au_total`, `video_format_rung`, `video_format_switches_total` |
+| H.264 encoder worker crashes, hangs or lies | The program's last picture for a moment (the pictures in flight are lost), then a picture from an IDR | The client kills a hung or lying worker, restarts with back-off and an IDR; after repeated failures the circuit opens (ERROR log, `encoder.circuit_open`, `encoder_circuit_open` 1) and the program shows its last picture until it closes. Other programs are not touched **[built]** | `encoder_worker_exits_total`, `encoder_worker_restarts_total`, `encoder_failed_total` |
+| CPU overload, H.264 encoders late | As for the GPU: freezes, then the program steps down | A picture with no free slot of its worker is given up (`encoder_shed_total`); an access unit that reaches the hub after DTS − D counts as late (`encoder_late_total`); both feed the overload governor **[built]** | `encoder_shed_total`, `encoder_late_total`, `encoder_delay_ms` |
 | CPU overload, mux thread late | Brief glitch on that carrier | Pacer sends null datagrams for the missed slots; PCRs stay exact; mux skips ahead | `mux_underrun_slots_total` |
 | Output socket error | Carrier content missing for the duration | Datagram skipped, socket reopened after repeated errors, timing unchanged | `send_errors_total` |
 | Network path to the box lost | Carrier carries no programs; the box reports "assigned but not streaming" (device §11.4) | Nothing changes on our side; supervisor and probe alarm | Supervisor status poll, probe |
@@ -1516,6 +1541,10 @@ The hub carries a switch out (`video.rs`):
    rate; its decoder threads give the worker the new spec and announce the streams again, and
    the worker converts at the new size from the next key frame. Captions carry over (every
    format has the same field rate).
+
+An H.264 program steps the same way **[built 2026-11-30]**: a new worker at the new format
+first, the old one drained (its last access unit with `end_of_seq`), the same gap, and the
+mux's parameters of the new stream from `VideoTstd::h264` of its level.
 
 Viewers see the program freeze or go black for the gap and the TV's re-sync (about a second,
 depending on the TV), then the new format. Not updated: the `wide_aspect_ratio` flag of the
@@ -1925,6 +1954,12 @@ from measurements with real content, including AC-3 and scaling costs.
 
 The `libx264` implementation of the encoder trait on one test carrier, with the H.264 PMT
 descriptors and transport flags of §8.2.
+
+**[built 2026-11-30, except the TV record]** Any program can be H.264 (`codec = "h264"`),
+mixed with MPEG-2 programs on one carrier, with the statmux, captions, step-down and the
+self-check. Checked offline and in real time on bagel (STATUS §1.1b); `tb-ts-verify` checks
+the AUD, the SPS and PPS at each IDR, the IDR interval and both flags. The TV record and the
+default per channel are open.
 
 Exit criteria: our checker and `ffprobe` confirm an access unit delimiter in every AU, SPS
 and PPS at every IDR, an IDR every 0.5 s, and the random-access and priority flags; each TV

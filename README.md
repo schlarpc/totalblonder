@@ -97,5 +97,8 @@ nix flake check
 
 ## License
 
-MIT, see [`LICENSE`](LICENSE). Vendor firmware, manuals and standards are not included;
+MIT, see [`LICENSE`](LICENSE), except `tb-encworker`, the H.264 encoder worker: it links
+libx264, so that one program is GPL-2.0-or-later. The server does not link x264; it starts the
+worker as a separate process and talks to it over a socket and shared memory. A build without
+H.264 programs needs no worker. Vendor firmware, manuals and standards are not included;
 [`docs/external/README.md`](docs/external/README.md) says where they come from.

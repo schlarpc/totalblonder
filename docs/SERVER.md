@@ -35,6 +35,15 @@ the untrusted parts are isolated.
                                                                            at their slot times
 ```
 
+A program whose video is H.264 (`codec = "h264"`) has its own encoder: libx264 in a sandboxed
+worker process (`tb-encworker`), one per program. The hub drives it like an MPEG-2 session,
+through the same trait (`encode::ProgramEncoder`): the same pictures, captions, times, statmux
+commands and step-down. Its pictures are converted on the card like MPEG-2's, then copied to
+host memory with the conversion plan, and from there into the worker's shared memory. The
+workers' CPU time is seen by the decoder placement (`placement.rs`), which measures the idle
+time of every core: an input moves to software decoding only while the cores the H.264
+encoders leave are idle.
+
 Pictures of an input decoded on the card's video decoder (NVDEC, VA-API) take a shorter way
 than the arrow from the worker suggests: they never come to host memory. The worker leaves
 each one on the card as decoded, the decoder thread passes on a handle, the program source
@@ -62,6 +71,8 @@ program's size through shared host memory, and the hub uploads them, as the slat
 | `tb-ts-verify` | pure + CLI | Independent transport stream checker (TR 101 290, cable table rules, PSIP cross-checks, T-STD) |
 | `tb-eqam` | pure | The modulator's web forms: refusal screen, typed pages, whole-form writes, supervisor |
 | `tb-sandbox`, `tb-decoder-proto`, `tb-avworker` | adapter / pure / binary | The decoder worker: a confined child process running libavcodec, its wire protocol and shared-memory rings, and supervision |
+| `tb-h264` | pure | H.264 parsing, access units, the cable verifier (SCTE 128-1/128-2, H.222.0 §2.14), and the SEI writers for captions, AFD and bar data |
+| `tb-encoder-proto`, `tb-encoder-client`, `tb-encworker` | pure / adapter / binary | The H.264 encoder worker: session parameters checked against SCTE 128-1, the wire protocol, the frame pool and output ring, supervision; the only program that links libx264 |
 | `totalblonder` | binary | Configuration, threads, clocks, inputs, slate, video hub, control API |
 
 The encoder crates (`tb-m2v-*`, `tb-device*`, `tb-engine`, `tb-convert`, `tb-timeline`) are
@@ -87,7 +98,7 @@ described in `docs/ARCHITECTURE.md`.
 
 | Thread | Count | Blocks on | Owns |
 |---|---|---|---|
-| video hub | 1 | the device (GPU waits) | `Engine` (CUDA or reference adapter), sessions, frame providers |
+| video hub | 1 | the device (GPU waits) | `Engine` (CUDA or reference adapter), sessions, frame providers, the H.264 encoder workers' handles (never blocks on them in real time) |
 | audio | 1 | nothing | per-track `tb-audio` pipelines and `tb-ac3` encoders (AC-3 or E-AC-3) |
 | tables | 1 | nothing | lineups, version state |
 | mux | 1 per carrier | nothing (1 ms sleep) | `Mux`, the carrier's queue, its gauges, the self-check (`tb-ts-verify` on every packet, SPEC §11.2) |
@@ -99,7 +110,7 @@ Queues are bounded and never block a producer: a full queue drops and counts. Th
 waits for the mux: a datagram whose block has not arrived is sent as nulls, and the mux skips
 the slots it missed (SPEC §4.3).
 
-## 5. Isolation of libav
+## 5. Isolation of libav and libx264
 
 libav is not linked into the server. The decoder runs in `tb-avworker`, a child process
 started by `tb-sandbox` in its own user, mount, PID, network, IPC and UTS namespaces, with a
@@ -109,6 +120,17 @@ frames in sealed `memfd` rings; the parent validates every descriptor before tou
 kills a worker that lies. A crash, hang or protocol violation becomes a typed event and a restart
 with backoff; the program falls to its slate meanwhile. Containers and network protocols are
 parsed in Rust, so the worker only ever sees elementary stream packets.
+
+libx264 is isolated the same way, in a second kind of worker: `tb-encworker`, one process per
+H.264 program, started by `tb-sandbox` with the same strict policy (every layer required; the
+server does not start H.264 programs on a system without them). It takes planar 4:2:0 pictures
+from sealed slots of shared memory and writes access units into a ring the parent reads. The
+parent (`tb-encoder-client`) computes every time stamp itself and checks each access unit
+against what it sent (slot, IDR flag, ticket, reordering and latency bounds, NAL structure); a
+lie kills the worker. A crash, a hang or a violation is an event and a restart with back-off;
+after repeated failures a circuit breaker pauses the worker, which is logged at ERROR.
+`tb-encworker` is GPL-2.0-or-later because it links libx264; the server, which only talks to
+it, and every other crate are MIT.
 
 ## 6. Running it
 
@@ -121,7 +143,10 @@ tb-ts-verify --rate 38800000 DIR/carrier-1.ts          # the independent checker
 ```
 
 Live inputs need the decoder worker: `TB_AVWORKER=/path/to/tb-avworker` (the NixOS module
-sets it), or `tb-avworker` beside the `totalblonder` binary.
+sets it), or `tb-avworker` beside the `totalblonder` binary. H.264 programs need the encoder
+worker: `TB_ENCWORKER=/path/to/tb-encworker` (the NixOS module sets it too), or
+`tb-encworker` beside the binary. An offline run waits for the encoder workers, so its files
+are the same each time (with `TB_OFFLINE_UNIX0` set, byte for byte).
 
 `crates/totalblonder/totalblonder.example.toml` lists every key. The control API (default
 `127.0.0.1:8090`) serves `/healthz`, `/api/metrics` (Prometheus) and `/api/state`.
@@ -156,12 +181,14 @@ reports an instant one.
 | `rtmp.connection` | an RTMP publisher's connection | `peer`, `rtmp.app`, `rtmp.close` |
 | `decoder.worker` | a sandboxed decoder's life | generation, confinement, pictures, audio blocks, `exit` |
 | `decoder.circuit_open`, `decoder.violation` | the worker keeps failing; it lies | pause, what |
+| `encoder.worker` | an H.264 encoder worker's life | codec, generation, confinement, latency, pictures, access units, x264 warnings, `exit` |
+| `encoder.circuit_open`, `encoder.violation` | the H.264 worker keeps failing; it lies | codec, pause, what |
 | `source.switch` | a program changes source | `from`, `to` (live, standby, slate), `held_s`, health of each feed; WARN going down |
 | `video.step` | the overload governor steps a program | direction, from and to format, rung, starting rate |
 | `device.request` | one HTTP exchange with the modulator | method, request kind, status, `outcome` |
 | `device.alarm`, `device.alarm_cleared`, `device.write` | the supervisor's actions | alarm, detail |
 | `tables.cycle` | each table rebuild (10 s) | schedule reloaded, sets delivered, queue full, failed, versions saved |
-| `carrier.interval`, `service.interval`, `input.interval`, `process.interval` | every `summary_interval_s` | every series of that entity: a counter's gain over the interval (name without `_total`), a gauge's value; `service.interval` adds its `format`, `source` and each audio track's `audio_codec.<track>` (`ac3` or `eac3`), `process.interval` the CPU share of each thread |
+| `carrier.interval`, `service.interval`, `input.interval`, `process.interval` | every `summary_interval_s` | every series of that entity: a counter's gain over the interval (name without `_total`), a gauge's value; `service.interval` adds its `format`, `codec`, `source` and each audio track's `audio_codec.<track>` (`ac3` or `eac3`), `process.interval` the CPU share of each thread (not the H.264 workers': they are processes of their own) |
 
 The interval events are on by default only when logs are exported. Without a logs URL, wide
 events are written to stderr as one line each; with one, only those at WARN or worse are.
@@ -211,6 +238,16 @@ event.name:input.session -outcome:closed | fields _time, input, peer, outcome, r
   or audio, every track with its language and layout, PCR every 30 ms; the in-process
   self-check reports 0 findings at every severity on all three carriers; the whole server uses
   about 15 % of one core (the video encode is on the card).
+- H.264 on bagel (2026-11-30, reference adapter, no GPU): offline, carriers mixing H.264
+  1080i, 720p59.94 and 480i with MPEG-2 480i, subtitles, statmux on and off: `tb-ts-verify`
+  finds nothing; each H.264 stream passes `tb_h264::verify` and ffmpeg's strict decode with
+  every frame. MPEG-2-only configurations give byte-identical files before and after. In real
+  time, two H.264 programs from looping files: the statmux moves their rates; a worker killed
+  with SIGKILL is open again 128 ms later, 11 pictures lost, the other program untouched; a
+  1080i program that could not keep up stepped to 480i (181 frames of 1080i, then 704 × 480,
+  `end_of_seq` between, the stream passes `tb_h264::verify` and ffmpeg). On this loaded
+  machine without real-time priority the mux thread skips slots in real time whatever the
+  codec, so the real-time files there are not a compliance result.
 - Offline on bagel with the reference adapter (one 480i program with a stereo and a 5.1 track,
   subtitles, a schedule): the stream ends on a whole GOP with `sequence_end_code`;
   `tb-m2v-verify` and `tb-ts-verify` find nothing; ffmpeg and CCExtractor read the captions back;
