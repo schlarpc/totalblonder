@@ -928,6 +928,7 @@ impl VideoGate {
         };
         let slack0 = *run.slack0.get_or_insert(v.slack);
         let drift = v.slack - slack0;
+        self.ctl.depth = Some((Ticks27(v.slack), Ticks27(drift)));
         let reason = if v.slack < self.cfg.min_slack.0 {
             Some(Reason::gate(
                 Rule::SlipShallow,
@@ -1847,8 +1848,10 @@ impl VideoGate {
         let mut last = run.last_pts;
         for (inp, ours, idx) in pairs {
             if let Some((li, lo)) = last {
-                let dev = (inp - li) - (ours - lo);
-                if dev.abs() > tol && worst.is_none_or(|w| dev.abs() > w.0.abs()) {
+                let dev = inp.saturating_sub(li).saturating_sub(ours - lo);
+                if dev.saturating_abs() > tol
+                    && worst.is_none_or(|w| dev.saturating_abs() > w.0.saturating_abs())
+                {
                     worst = Some((dev, idx));
                 }
             }

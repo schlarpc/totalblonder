@@ -245,7 +245,7 @@ impl AudioGate {
                         )
                     });
                     frames.push((f, head_pts, head_arrival, lost));
-                    s.head = Some((head_pts.map(|p| p + FRAME_TICKS), arrival));
+                    s.head = Some((head_pts.map(|p| p.saturating_add(FRAME_TICKS)), arrival));
                 }
                 Ok(_) => break,
                 Err(e) => {
@@ -381,9 +381,9 @@ impl AudioGate {
         if let (Some(r), Some(p)) = (self.run.as_ref(), in_pts)
             && let Some((li, lj)) = r.last_in
         {
-            let expect = li + (r.frames - lj) * FRAME_TICKS;
-            let dev = p - expect;
-            if dev.abs() > FRAME_TICKS / 2 {
+            let expect = li.saturating_add((r.frames - lj).saturating_mul(FRAME_TICKS));
+            let dev = p.saturating_sub(expect);
+            if dev.saturating_abs() > FRAME_TICKS / 2 {
                 reasons.push(Reason::gate(
                     Rule::AudioContinuity,
                     format!("timestamp {} from the frame count's", ms(dev)),
@@ -434,6 +434,7 @@ impl AudioGate {
             return;
         }
         let drift = slack - run.slack0;
+        self.ctl.depth = Some((Ticks27(slack), Ticks27(drift)));
         let slip = if slack < self.cfg.min_slack.0 {
             Some(format!("slack {}", ms(slack)))
         } else if drift > self.cfg.max_drift.0 {
@@ -545,16 +546,22 @@ impl AudioGate {
     }
 
     fn grid_down(&self, t: i64) -> i64 {
-        let o = self.target.origin.0;
-        o + (t - o).div_euclid(FRAME_TICKS) * FRAME_TICKS
+        let o = i128::from(self.target.origin.0);
+        let f = i128::from(FRAME_TICKS);
+        let g = o + (i128::from(t) - o).div_euclid(f) * f;
+        i64::try_from(g).unwrap_or(if g < 0 { i64::MIN } else { i64::MAX })
     }
 
     fn grid_up(&self, t: i64) -> i64 {
         let g = self.grid_down(t);
-        if g < t { g + FRAME_TICKS } else { g }
+        if g < t {
+            g.saturating_add(FRAME_TICKS)
+        } else {
+            g
+        }
     }
 
     fn grid_near(&self, t: i64) -> i64 {
-        self.grid_down(t + FRAME_TICKS / 2)
+        self.grid_down(t.saturating_add(FRAME_TICKS / 2))
     }
 }

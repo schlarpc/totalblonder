@@ -91,7 +91,7 @@ impl Seq {
             h: 48,
             aspect: 1,
             frc: 7,
-            pli: 0x48,
+            pli: 0x44,
             vbv: 20,
             bit_rate: 2_500, // 1 Mbit/s: D = 0.33 s
             ..Self::default()

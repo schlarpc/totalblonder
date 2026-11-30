@@ -164,6 +164,12 @@ pub struct Status {
     pub needed: Ticks27,
     /// Counters.
     pub stats: Stats,
+    /// The hold's slack at the last unit verified in a run: how long before its release
+    /// deadline it was complete (a slip comes below `min_slack`).
+    pub slack: Option<Ticks27>,
+    /// How much deeper the hold is than at its run's start (a slip comes above `max_drift`;
+    /// negative: shallower).
+    pub drift: Option<Ticks27>,
 }
 
 /// The mode, the reasons and the hysteresis.
@@ -179,6 +185,8 @@ pub(crate) struct ModeControl {
     resume: Ticks27,
     max_reasons: usize,
     pub(crate) stats: Stats,
+    /// (slack, drift) of the last unit verified in a run.
+    pub(crate) depth: Option<(Ticks27, Ticks27)>,
 }
 
 impl ModeControl {
@@ -194,6 +202,7 @@ impl ModeControl {
             resume,
             max_reasons: max.max(1),
             stats: Stats::default(),
+            depth: None,
         }
     }
 
@@ -209,6 +218,8 @@ impl ModeControl {
             compliant_for: self.good,
             needed: self.need,
             stats: self.stats,
+            slack: self.depth.map(|d| d.0),
+            drift: self.depth.map(|d| d.1),
         }
     }
 
