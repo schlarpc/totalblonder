@@ -465,6 +465,12 @@ the current set of PSI/PSIP sections with their repetition periods (§7).
   is due and the video queue has nothing to send, the mux emits an adaptation-only packet
   (which does not advance the continuity counter). PAT and PMT packets never carry an
   adaptation field (standards-digest §1.1).
+- A key frame's first packet sets `random_access_indicator` and, because the video PID is
+  the PCR PID, carries a PCR (H.222.0 §2.4.3.5 allows the flag on a PCR PID only with one).
+  For H.264, `elementary_stream_priority_indicator` goes on the packet with the random access
+  picture's first slice (SCTE 128-2 §6.4.2.1) **[built]**.
+- E-AC-3 is carried as AC-3 is: `stream_id` 0xBD, one access unit (1,536 samples) per PES,
+  the PES starting with independent substream 0 (A/52 Annex G §G3.2–§G3.3) **[built]**.
 - Null packets are `47 1F FF 10` followed by 184 bytes of 0xFF (standards-digest §1.5).
 
 Audio overhead: a 192 kbit/s AC-3 frame is 768 bytes; with a 14-byte PES header it needs five
@@ -525,6 +531,8 @@ and refuses any packet that would break it; the packet waits one slot. The quant
 | System buffer (PAT plus one program's PMT) | 1,536 bytes | 80 kbit/s | PAT and each PMT are scheduled within this |
 | PSIP PID smoothing buffer (0x1FFB, each EIT PID, each ETT PID) | 1,024 bytes | 250 kbit/s | Large sections are spread across slots, never sent back to back (standards-digest §2.3) |
 | AC-3 audio main buffer | 2,592 bytes | Decoder removes one frame per 32 ms | Bounds `audio_lead` |
+| E-AC-3 audio main buffer | 12,896 bytes (A/52 §G3.6.1) | One access unit per 32 ms | Bounds `audio_lead` |
+| H.264 MBn | BSmux + BSoh with Rbx = 1200 × MaxBR (H.222.0 §2.14.3.1) | Leak method | Video packets wait for room (`tb_mux::VideoTstd`) |
 | Video elementary buffer | The encoder's `vbv_bits` | Decoder removes one AU at each DTS | Guaranteed by the encoder if delivery is at `r_p`; the mux models it and counts violations |
 
 For MPEG-2 Main Profile at High Level the transport buffer drains far faster than the carrier
@@ -640,6 +648,11 @@ PAT: the carrier's TSID and its programs. PMT per program (standards-digest §4.
   through the language field (required); registration descriptor `AC-3`;
   `ISO_639_language_descriptor`; `component_name_descriptor` when two tracks share language
   and service type (standards-digest §4.3, §4.4).
+- An E-AC-3 stream **[built in `tb-psip`]**: `stream_type` 0x87; `E-AC-3_audio_descriptor`
+  (tag 0xCC, A/52 Table G.1) with `bsid` 16, full service, the service type, the channels, the
+  mainid and priority and the language; registration descriptor `AC-3` (SCTE 54 §7.2.3 uses
+  it for both codecs); `ISO_639_language_descriptor`. mainid values are unique across both
+  codecs, and at most one stream of either is primary (A/53-3 §5.4.2, §5.8.1.4).
 
 A changed table gets `version_number + 1 mod 32`. Version counters are stored in SQLite so
 they keep incrementing across restarts (standards-digest §1.3).
