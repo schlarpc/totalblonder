@@ -300,6 +300,71 @@ over UDP:
   capture: PCR accuracy (the capture's timing), and 5 CC errors with a T-STD overflow where
   the capture lost packets at 40 s (the self-check saw nothing there).
 
+**DVD-sourced MPEG-2, 720×480 on a 480i program (2026-11-30, bagel, RX 7900 XTX, real
+time; SPEC §9.4.1, §9.4.2).** A 480i MPEG-2 program, video `passthrough = true`, statmux
+off, fed over UDP (`tools/drift/ts_udp/sender.py`, `LOOP=jump`); the carrier written to a
+file and checked after; the server's self-check on.
+
+- **A DVD-like stream** (120 s, synthetic pictures; the cycle of
+  `crates/tb-passthrough/tests/fixtures/dvd_like.sh` at longer length: mpeg2enc 3:2 soft
+  telecine with 18-picture open GOPs, ffmpeg interlaced video with 15-picture open GOPs,
+  720×480 4:3 MP@ML, a sequence header per GOP, a sequence end every 6–8 s; 5 video packets
+  dropped at 52 s, 40 bytes of a picture overwritten at 82 s). Into passthrough at the first
+  closed GOP after 10 s of compliance (`PT-ENTRY-OPEN` said while it waited); back at the
+  loss (`PT-M2V-TIMING`, `PIC-TEMPORAL-REF`, `SLICE-ROW-OVERRUN`, …) and at the corruption
+  (`BLK-OVERRUN`); in again after 16.4 s each time; out when the input ended. 6 switches;
+  the picture held 133.5 or 100.1 ms going in, 333.7 ms going back. Self-check: nothing at
+  S1–S3. `tb-ts-verify` on the 133 s capture: S1–S3 0. `tb-m2v-verify --profile
+  scte43-256qam` on the program's elementary stream: S1–S3 0 (15 sequences, 3,754
+  pictures). ffmpeg `-err_detect crccheck+buffer+explode -xerror`, video and sound: 0
+  errors. 1,950 access units identical to the input's, in three runs of consecutive
+  units (942, 366, 642), across two sequence ends and four cadence changes each. Timing
+  from the decoded pictures: 3,741 steps, each the picture before's 2 or 3 fields (375
+  pictures of 3), 0 short steps, 0 field parity breaks, 6 gaps (the switches).
+- **The two real DVD clips** (stream copies, 210 s each; on nixark, analyzed here):
+  - `dvd1` (720×480i 4:3, 6 Mbit/s, vbv 112, coded vbv_delay, closed GOPs, no film flags, no
+    user data, no display extension): **passes** from 10.1 s after its start to its end:
+    6,000 access units identical to the input's (input units 303–6302). Before the delivery
+    model fix below it was refused for every group, `PT-RATE-STREAM`: observed 6.3 to
+    7.6 Mbit/s (D 305.8 ms), required at most the stream's 6.000 Mbit/s. At its start
+    and end the clip's own cut gives `PT-TIMESTAMPS` (observed −33.4 and +33.6 ms, required
+    within 18.7 ms).
+  - `dvd2` (720×480i 4:3, 9 Mbit/s, vbv 112, vbv_delay 0xFFFF, open GOPs with 2 closed ones
+    in 546, at 72 s and 139 s): **passes** from its second closed GOP (139 s) to its end:
+    2,142 access units identical to the input's. Before it: `PT-ENTRY-OPEN` (observed the
+    group refers to pictures before it, required a closed group to start a run at or to
+    switch at). Its end: `PT-TIMESTAMPS` (observed 66.6 ms, required within 18.7 ms; the
+    clip's cut).
+  - Both: self-check and `tb-ts-verify` S1–S3 0 on the 223 s captures; `tb-m2v-verify
+    --profile scte43-256qam` S1–S3 0; ffmpeg crccheck+buffer+explode 0 errors; every
+    picture step by its fields (6,654 and 6,661), the switches 367 / 133.5 ms in and 333.7
+    ms out. Under `--profile a53` both clips are refused by `BC-FORMAT` (720 wide) and
+    `BC-COLOR-EXPLICIT` (no colorimetry, which SCTE 43 §7.1.4 allows at 480i29.97).
+- **ffmpeg's `+bitstream`** flags almost every picture of both DVD clips' own input (5,488
+  and 5,426 pictures) and some of mpeg2enc's and ffmpeg's: "end mismatch … 0", zero bits
+  after a picture's last macroblock, which H.262 §5.2.3 allows (zero stuffing before a start
+  code; `tb-m2v-verify`'s `STUFF-NONZERO` checks they are zero). The same count appears on
+  air for the passed pictures, so the strict decode above leaves out `+bitstream`.
+- **DVD captions.** The DVD-like video with DVD `CC` user data after every GOP header (the
+  text "HI"): refused `PT-CAPTIONS-FORM` for every group, transcoded; with `captions = true`
+  the output carries A/53 caption data in 1,057 pictures (libav reads the DVD form);
+  without it, none.
+- **Found and fixed by these runs:** the delivery model's account (`tb_passthrough::delivery`,
+  above, SPEC §9.4 Pacing); `tb-ts-verify` reported "at least 0 bytes" EB underflows at the
+  last access unit before each switch (f64 rounding with PCR-only packets after it; now half
+  a byte of tolerance); before a run an 18-picture film GOP was counted as 1,017 ms
+  (`PT-GROUP-DURATION`).
+- **Gate tests** (`tb-passthrough` `tests/formats.rs`, `tests/dvd.rs`): every 480i SCTE 43
+  width passes bit for bit, 1440×1080i at High-1440 with Rx 72 Mbit/s; other sizes refused
+  with the legal list; the fixture `dvd_like.m2v` passes bit for bit through two sequence
+  ends and cadence changes, and with mpeg2enc's own video_format 2 is refused
+  `BC-VIDEO-FORMAT`.
+- **Unchanged without it.** Offline, no program with passthrough: see the commit.
+
+Not verified: a TV at a 704 ↔ 720 switch (SPEC §9.4.1 says what the standards leave open);
+16:9 DVD material and pan-scan in real time (gate tests only); DVD streams with field
+pictures or with a parity break at a VOB boundary from a real disc; nixark.
+
 Not verified: the rate fault for H.264 (the spliced 9 Mbit/s program is refused first by
 `PT-TIMESTAMPS`, its time stamps not following the input's); a switch back when the new
 x264 worker is slow to start (its first pictures are shed: seen once before the floor fix,

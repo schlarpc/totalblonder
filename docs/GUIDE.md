@@ -685,17 +685,47 @@ video = { format = "1080i29.97", max_kbps = 15000, passthrough = true }
 audio = [ { language = "eng", layout = "5.1", kbps = 384, passthrough = true, dialnorm = 24 } ]
 ```
 
-**What passes.** Only an input in the program's own codec and format: the `codec`, size, scan
-and frame rate of `format` (the top of the ladder), and for a track its `codec`, at most its
-`kbps`, a coding mode its `layout` allows, and a stream the track's descriptor in the PMT
-describes. The PMT never changes. An input in another codec or format is always encoded, and
-says so once.
+**What passes.** Only an input in the program's own codec and format class: the `codec`,
+scan, frame rate and line count of `format` (the top of the ladder), and for a track its
+`codec`, at most its `kbps`, a coding mode its `layout` allows, and a stream the track's
+descriptor in the PMT describes. The PMT never changes. An input in another codec or format is
+always encoded, and says so once.
+
+**What video can pass.** MPEG-2 may have any picture size cable allows for the format (SCTE 43
+Table 3), so DVD video passes on a 480i program:
+
+| `format` | MPEG-2 sizes that pass | Aspect ratios |
+|---|---|---|
+| `480i29.97` | 720×480, 704×480 | 4:3, 16:9 |
+| | 640×480 | 4:3 (square samples or 4:3) |
+| | 544×480, 528×480, 352×480 | 4:3 |
+| `720p59.94` | 1280×720 | 16:9 (or square samples) |
+| `1080i29.97`, `1080p29.97` | 1920×1080 | 16:9 (or square samples) |
+| | 1440×1080 | 16:9 |
+
+The scan and frame rate must be the format's (480i: interlaced, 29.97 Hz). H.264 must be the
+format's own size. A picture of another size is refused with `PT-FORMAT-SIZE`, which lists
+the sizes that pass. At a switch between our 704×480 and a passed 720×480 the TV starts a new
+sequence; some TVs show the passed picture about 2 % wider (SPEC §9.4.1).
+
+DVD video (from a DVD, stream-copied) passes when it is otherwise compliant: film (3:2
+pulldown flags), video, open GOPs, a sequence header per GOP, chapter breaks that end and
+restart the sequence, and `vbv_delay` all pass. Passthrough starts only at a closed GOP;
+a DVD with few of them (some have one every minute or two) waits for one, with
+`PT-ENTRY-OPEN`. These are refused, and the program is transcoded instead:
+
+| What | Rule | Why |
+|---|---|---|
+| `video_format` 2 (NTSC) in the sequence display extension, as many DVD encoders write | `BC-VIDEO-FORMAT` | SCTE 43 Table 5 allows only 0 |
+| DVD captions (`CC` user data) and no ATSC captions | `PT-CAPTIONS-FORM` | TVs ignore DVD captions, so they would be lost; the encoder sends them as ATSC captions when the program has `captions = true` |
+| A new sequence of another size, aspect ratio or bit rate (a menu, another title) | `PT-SEQUENCE-CHANGE` | A new stream: it passes again after `hysteresis_ms` |
+| Field pictures | `PT-M2V-FIELD-PICTURES` | Not supported |
 
 **What "compliant" covers.**
 
 | Stream | Checked | Not checked |
 |---|---|---|
-| MPEG-2 | Every header and every macroblock (`tb-m2v-verify`, A/53 Part 4 rules), group length, the decoder buffer in the transport stream (T-STD) at the rate the mux will use, `vbv_delay` against the picture sizes (H.262 Annex C.3.1) | Annex C's buffer over the whole sequence (the T-STD is what governs a transport stream); field pictures are refused |
+| MPEG-2 | Every header and every macroblock (`tb-m2v-verify`, SCTE 43 rules for cable), group length, the decoder buffer in the transport stream (T-STD) at the rate the mux will use, `vbv_delay` against the picture sizes (H.262 Annex C.3.1) | Annex C's buffer over the whole sequence (the T-STD is what governs a transport stream); field pictures are refused |
 | H.264 | Headers, picture order and timing, the buffer model and the cable rules (`tb_h264::verify`, SCTE 128), profile and level against the PMT | The slice data itself (no entropy decoding) |
 | AC-3, E-AC-3 | Framing, both CRCs, A/53's rules (48 kHz, bsid, rate; one substream of at most 5.1, or 7.1 on a `parameterized` service), constant rate, the descriptor, dialnorm against `dialnorm`. Checked and passed by whole access unit (7.1: both substreams) | Loudness: it is not measured. `dialnorm` says which values you trust the input to carry correctly (default 24, A/85's −24 LKFS; `[low, high]` for a range) |
 

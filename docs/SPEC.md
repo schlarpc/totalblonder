@@ -1350,11 +1350,13 @@ while, and only while, they are compliant (`passthrough = true` in its `video` t
 each audio track; GUIDE §12). The checks are `tb-passthrough`'s gates (its crate documentation
 has the design); this section is how the server runs them.
 
-- **What passes.** Only the codec and format the program is configured for, so the PMT never
-  changes: MPEG-2 or H.264 at the program's size, scan and frame rate (the top of its ladder),
+- **What passes.** Only the codec and format class the program is configured for, so the PMT
+  never changes: MPEG-2 at the program's scan, frame rate and line count and a width of its
+  class (§9.4.1: 720×480 passes on a 480i program), H.264 at the program's size, scan and
+  frame rate (the top of its ladder),
   AC-3 or E-AC-3 as the track's codec, within its rate and layout, described by the track's
   descriptor as it is in the PMT. Verified group by group (MPEG-2 down to the macroblocks with
-  `tb-m2v-verify`; H.264 headers, structure, timing and buffer model with `tb_h264::verify`,
+  `tb-m2v-verify` under SCTE 43's rules, 256-QAM; H.264 headers, structure, timing and buffer model with `tb_h264::verify`,
   without entropy decoding; AC-3 and E-AC-3 framing, CRCs and the A/53 rules; loudness by the
   track's `dialnorm` policy only). A coded MPEG-2 `vbv_delay` is checked against the stream's
   sizes and rate (H.262 Annex C.3.1) and passes; the PMT then carries an STD_descriptor with
@@ -1442,8 +1444,13 @@ has the design); this section is how the server runs them.
   the run delivered as early as possible at the ceiling (or ends before the next group may
   start anyway): delivered group by group at their least rates, a stream coded for a buffer
   ends each group as late as it can and needs ever more (a 480i stream that 3.73 Mbit/s
-  carries needed 13.5 Mbit/s that way). The model counts packets as the mux's lateness test
-  does, so nothing the gate plans is given up by the mux.
+  carries needed 13.5 Mbit/s that way). The model makes the mux's lateness test at each access
+  unit's start (every packet as if with a PCR, and one more), so nothing the gate plans is
+  given up by the mux; the unit then takes the packets the mux sends (184 bytes each, an
+  adaptation field in a key frame's first packet, the PCRs as a loss of rate) **[changed
+  2026-11-30]**: with the test's count as each unit's length too, its 4.5 % grew from unit to
+  unit, and a DVD stream coded to its own 6 Mbit/s at its buffer's limit needed 6.5 to 7.6
+  (`PT-RATE-STREAM`). A claim lasts until the test's end of its last unit.
 - **Access units, by service type.** The audio gate cuts the input into access units, not
   syncframes: an AC-3 frame, or E-AC-3 independent substream 0 with the substream frames
   after it (A/52 §E2.3.1.2, §G3.3). An access unit is whole when the next one starts or when
@@ -1466,6 +1473,100 @@ has the design); this section is how the server runs them.
   `PT-REANCHOR`) is said when it ends passthrough, or once when it keeps a compliant stream
   off; a stream waiting at startup for its input is not news. Every refused unit is counted
   by rule in the metrics, also those no line said.
+
+#### 9.4.1 MPEG-2 rasters on cable **[built 2026-11-30]**
+
+A program's format names one raster, but cable allows more for each class of format. SCTE
+43 §7.1.2 Table 3 (the cable MPEG-2 table) lists these rows; A/53 Part 4 §6.1.2 Table 6.2
+(broadcast) has only the rows marked A/53. Aspect ratio codes: 1 square samples, 2 4:3
+display, 3 16:9 display. Frame rate codes: 1 23.976, 2 24, 4 29.97, 5 30, 7 59.94, 8 60 Hz.
+[V: read from both PDFs and `tb_m2v_verify::format_widths`, which is the verifier's own table]
+
+| Our class | vertical_size_value | horizontal_size_value | aspect_ratio_information | Scan, frame_rate_code | A/53 | Level (lowest, SCTE 43 §7.1.3.1) |
+|---|---|---|---|---|---|---|
+| 480i29.97 | 480 | 720 | 2, 3 | interlaced 4, 5; progressive 1, 2, 4, 5, 7, 8 | no | Main |
+| 480i29.97 | 480 | 704 | 2, 3 | as 720 | yes | Main |
+| 480i29.97 | 480 | 640 | 1, 2 | as 720 | yes | Main |
+| 480i29.97 | 480 | 544 | 2 | interlaced 4; progressive 1 | no | Main |
+| 480i29.97 | 480 | 528 | 2 | interlaced 4; progressive 1 | no | Main |
+| 480i29.97 | 480 | 352 | 2 | interlaced 4; progressive 1 | no | Main |
+| 720p59.94 | 720 | 1280 | 1, 3 | progressive 1, 2, 4, 5, 7, 8 | yes | High |
+| 1080i29.97, 1080p29.97 | 1080 | 1920 | 1, 3 | interlaced 4, 5; progressive 1, 2, 4, 5 | yes | High |
+| 1080i29.97, 1080p29.97 | 1080 | 1440 | 3 | interlaced 4, 5; progressive 1, 2, 4, 5 | no | High-1440 |
+
+Other rules of the same clause that a passed stream meets: bit_rate_value at most 97000 on
+256-QAM (67500 on 64-QAM) and vbv_buffer_size_value at most 488 (Table 2); chroma 4:2:0 and
+no size, rate or frame rate extensions (Table 4); the lowest profile and level that hold the
+stream (§7.1.3.1); video_format '000' when a sequence_display_extension is sent (Table 5);
+colorimetry explicit in that extension except for the "NTSC formats" (480 lines, frame_rate_code
+4, interlaced), which may omit it and then are SMPTE ST 170 (§7.1.4); vbv_delay at most 45000
+or 0xFFFF (§7.1.5); frame_pred_frame_dct 1 with progressive_frame 1 (§7.1.6).
+
+- **No 1280×1080.** Neither table has it for MPEG-2 (SCTE 128-1 Table 9B has 1440×1080 for
+  H.264, not 1280×1080). A 1280×1080 input is refused `PT-FORMAT-SIZE`.
+- **No rule for a 720-wide picture's display extension.** SCTE 43 and A/53 Part 4 ask
+  nothing of a sequence_display_extension or pan-scan for 720×480. A stream may send one
+  (display_horizontal_size 704 says the 4:3 or 16:9 picture is the middle 704 samples; it then
+  also sets the source aspect ratio AFD refers to, A/53-4 §6.2.4.2), or none. Both pass.
+- **Which tables we use.** The server checks passed MPEG-2 against SCTE 43 (verifier profile
+  `scte43-256qam`: every carrier is 256-QAM, §2) and takes the class from the same table.
+  Our own encoder still makes the A/53 raster of its format (704×480 at 480i). Note: SCTE 54
+  2024 §7.4 says MPEG-2 video on cable "shall comply with" A/53 Part 4, whose table has only
+  704 and 640 at 480 lines; SCTE 43 2015 (R2021) is the cable MPEG-2 video standard and allows
+  the rest. The owner asked for 720×480; a plant that follows SCTE 54 2024 to the letter would
+  set A/53 (the gate then lists 704 and 640 in `PT-FORMAT-SIZE`). [V, both texts]
+
+**Matching.** An MPEG-2 input passes when its scan, frame rate and vertical size are the
+program's and its width is a row of the table at them (`tb_m2v_verify::format_widths`);
+`BC-FORMAT` then checks its aspect ratio against that row (544×480 at 16:9 is refused there).
+`PT-FORMAT-SIZE` names the legal widths. Every class is enabled. Tested at the gate: all six
+480i widths, 720 and 704 at 4:3 and 16:9, 1440×1080i; in real time: 720×480i.
+
+**The T-STD of the passed stream** is its own: D from its own vbv_buffer_size and bit_rate,
+Rx = 1.2 × Rmax of its own profile_and_level_indication (H.222.0 §2.4.2.3): 18 Mbit/s at
+Main level (a 720×480 or 704×480 stream), 72 Mbit/s at High-1440 (1440×1080), whatever level
+the program's encoder uses. MBn is not modeled for MPEG-2, as for the encoder's own streams.
+
+**At a switch between 704 and 720.** Each switch is a stream change (§12.1): sequence_end_code,
+then a new sequence header with the new size and aspect ratio. The PMT and PSIP do not change
+(the PMT has no MPEG-2 level or size; the caption service descriptor's wide_aspect_ratio stays
+as configured, as at a step-down). AFD does not carry over: after a sequence header the area
+of interest is the sequence's own until an AFD comes (A/53-4 §6.2.4). Our encoder writes the
+AFD of its own fit; a passed stream carries its own or none. What a receiver sees:
+
+- H.262 §6.3.3 gives the display aspect ratio of the whole coded width when there is no
+  display extension: 720×480 at 4:3 has samples 8:9 wide, 704×480 at 4:3 10:11. Our encoder
+  takes the decoder's sample shape for a 720×480 input (8:9, libav's reading of the same
+  rule) and scales the whole 720 into 704. A receiver that reads H.262 that way sees the same
+  picture geometry on both sides of the switch, sharper while passed.
+- BT.601 and SMPTE RP 202 (cited by SCTE 43 §6 and Table 1, informative) treat 704 as the
+  middle of the 720 samples, 8 on each side being the analog blanking edge; SCTE 128-1 Table
+  9A gives 720×480 and 704×480 the same sample aspect (10:11 at 4:3, 40:33 at 16:9), so for
+  H.264 on cable they are the same active picture. A receiver that works that way sees the
+  passed picture about 2.3 % wider (720/704) than the encoded one, the 8 extra samples on
+  each side mostly in its overscan, and the change at each switch.
+- So the standards do not agree that the rasters are the same active picture: H.262's
+  aspect ratio says no (each coded width is the whole picture), the production standards and
+  SCTE 128-1 say yes. [V, the texts; what a given TV does is unknown until a TV test]
+
+#### 9.4.2 DVD-sourced MPEG-2 **[built 2026-11-30]**
+
+What DVD video has, against the gate's rules and the standards:
+
+| Property | Standard | The gate |
+|---|---|---|
+| 720×480, 4:3 or 16:9, MP@ML | SCTE 43 Table 3 | Passes (§9.4.1) |
+| 3:2 soft telecine: repeat_first_field, top_field_first on progressive_frame 1 pictures | H.262 §6.3.10, Table 6-18; §7.12 (fields alternate) | Passes; each picture is stamped at the end of the one before by its 2 or 3 fields (H.262 Annex C), across cadence changes; `OUT-FIELD-PARITY` and the PCE rules checked by the verifier |
+| Open GOPs after the first, closed_gop 0, leading B pictures | H.262 §6.3.8 | Pass inside a run; a run starts and passthrough enters only at a closed group (`PT-ENTRY-OPEN`), since after a switch the decoder has no earlier picture |
+| broken_link 1 | H.262 §6.3.8 (an edit; a decoder may skip the leading B pictures) | Legal: passes inside a run (`GOP-BROKEN-LINK` is S4); not an entry point (its leading B pictures cannot be decoded) |
+| GOPs of up to 18 pictures, 45 fields with repeats (0.75 s) | DVD-Video; no MPEG-2 rule (SCTE 54 §9.2 informative) | Within `max_group_ms` (1 s). Before a run, repeat_first_field was counted as a progressive sequence's frame tripling and an 18-picture film GOP was refused `PT-GROUP-DURATION`; fixed |
+| Coded vbv_delay | H.262 §6.3.9, Annex C.3.1; SCTE 43 §7.1.5 (at most 45000) | Checked and passed (`PT-M2V-VBV-DELAY`, `vbv_delay = "accept"`); a new sequence's values are checked on their own |
+| A sequence header per GOP | H.262 §6.1.1.6 (repeats identical but the matrices) | Passes; a different one is `PT-SEQUENCE-CHANGE` |
+| sequence_display_extension | H.262 §6.3.6; SCTE 43 Table 5 | Passes with video_format 0; DVD encoders often write 2 (NTSC), which Table 5 does not allow: `BC-VIDEO-FORMAT` (S3) refuses it. Colorimetry may be absent at 480i29.97 (§7.1.4) |
+| sequence_end_code at chapter or VOB boundaries, then the same sequence again | H.222.0 Annex K.3.2; H.262 Annex D.14 (concatenation; decoder behavior left to the application) | Passes inside a run when it ends a group, the next sequence has the same header and extension, starts without B pictures from before it (`GOP-OPEN-START`), and its first field continues the alternation; otherwise `PT-SEQUENCE-CHANGE` or `PT-SEQUENCE-END` ends the run there with the input's own end. A new sequence with other parameters is a new stream: transcoded, then entered at a switch |
+| DVD captions: user data 'CC' 0x01 0xF8 after the GOP header | Not ATSC or SCTE; A/53-4 §6.2.2 (receivers discard unknown user data); SCTE 43 §7.2.2 (line 21 captions shall be carried per A/53, may also be SCTE 20) | Not passed without A/53 captions (`PT-CAPTIONS-FORM`): on air they would be lost. The decoder (libav) turns them into A/53 caption data, which the encoder carries when the program has `captions = true` (measured, §STATUS 1.6b). Likewise SCTE 20 alone. With A/53 captions beside them, passes |
+| Other user data (an authoring tool's own) | A/53-4 §6.2.2 (receivers skip it) | Passes |
+| Field pictures | H.262 §6.1.1.3 | Refused (`PT-M2V-FIELD-PICTURES`), as before |
 
 ### 9.5 Fallback chain **[decided]**
 
