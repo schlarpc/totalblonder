@@ -183,6 +183,12 @@ pub struct Governor {
     /// How busy the card's decoder was, in percent, at each reading of the last
     /// [`Policy::clean`].
     card_use: VecDeque<(Instant, f64)>,
+    /// The mean of those readings as it was at each reading of the last ten times
+    /// [`Policy::clean`]: an input goes up only when none of them was at the limit. The
+    /// decoder's work rises and falls with what the inputs show (five points and more with
+    /// the test clips), and a minute's mean under the limit is often a quiet minute, not
+    /// room: an input went up on one and came down four minutes later, six times an hour.
+    card_means: VecDeque<(Instant, f64)>,
     moves: Vec<Move>,
     /// Cores idle over the last second, as last told ([`Governor::set_idle`]).
     idle_cores: f64,
@@ -198,6 +204,7 @@ impl Governor {
             wait: policy.clean,
             tried: None,
             card_use: VecDeque::new(),
+            card_means: VecDeque::new(),
             moves: Vec::new(),
             idle_cores: f64::INFINITY,
             policy,
@@ -256,6 +263,29 @@ impl Governor {
         {
             self.card_use.pop_front();
         }
+        if let Some(mean) = self.card_use() {
+            self.card_means.push_back((now, mean));
+        }
+        while self
+            .card_means
+            .front()
+            .is_some_and(|(t, _)| now.duration_since(*t) > self.policy.clean * 10)
+        {
+            self.card_means.pop_front();
+        }
+    }
+
+    /// The highest the minute's mean of the card's decoder has been in the last ten
+    /// minutes; `None` where the card does not say; all of it (100) while there are not yet
+    /// five minutes of means.
+    fn card_use_high(&self) -> Option<f64> {
+        self.card_use()?;
+        let (first, _) = self.card_means.front()?;
+        let (last, _) = self.card_means.back()?;
+        if last.duration_since(*first) < self.policy.clean * 5 {
+            return Some(100.0);
+        }
+        Some(self.card_means.iter().map(|(_, m)| *m).fold(0.0, f64::max))
     }
 
     /// The card's decoder over the last [`Policy::clean`], in percent: `None` where the card
@@ -507,7 +537,7 @@ impl Governor {
         let room = self.room();
         // A card that says how busy its decoder is takes another input only with room for
         // it; one that does not say is tried (the wait above).
-        let card_use = self.card_use();
+        let card_use = self.card_use_high();
         let best = self
             .inputs
             .iter()
@@ -729,10 +759,14 @@ mod tests {
             run(&mut g, &ids, t0, s, 1, |_, _| false);
         }
         assert!(g.take_moves().is_empty());
-        // at 70 % they go up, one a minute, once the minute's readings say so
-        for s in 500..600 {
+        // at 70 % they go up, one a minute, once ten minutes' readings say so
+        for s in 500..1200 {
             g.set_card_use(70.0, secs(t0, f64::from(s)));
             run(&mut g, &ids, t0, s, 1, |_, _| false);
+            // (not while the ten minutes still hold a mean of 84 %)
+            if s < 1050 {
+                assert!(g.take_moves().is_empty(), "{s}");
+            }
         }
         let m = g.take_moves();
         assert!(
