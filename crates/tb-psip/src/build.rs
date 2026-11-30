@@ -3,6 +3,12 @@
 //! versions and byte counts are right by construction). The STT is not here: its content
 //! depends on the moment it is sent, so the mux makes it ([`crate::tables::stt`]).
 //!
+//! A program's PMT and the CVCT describe its streams as they are on air ([`OnAir`]), which may
+//! differ from the lineup (an `auto` E-AC-3 track's channels follow its source, SPEC §8.3);
+//! the EIT describes the event as the lineup plans it (A/65 §6.9.1). [`pmt_table`] makes a
+//! program's PMT alone, stamped from the same versions, for a switch tied to an access unit
+//! (SPEC §7.8).
+//!
 //! The guide cannot stop the set. Its text and times are bounded by their types
 //! ([`crate::guide`]); what can still fail for one event (its descriptors) costs that event,
 //! and what can fail for one table costs that table, each counted in [`Skipped`]. The PAT, the
@@ -16,7 +22,7 @@ use crate::Error;
 use crate::descriptor::Descriptor;
 use crate::gps::{GpsSeconds, LeapSeconds};
 use crate::guide::{Schedule, Window, events_in};
-use crate::lineup::{Carrier, Program, ProgramNumber};
+use crate::lineup::{AudioCodec, Carrier, Program, ProgramNumber, VideoCodec};
 use crate::tables::{self, EtmId, MgtEntry, TableType};
 use crate::text::Description;
 use crate::version::{Key, Versions};
@@ -87,6 +93,73 @@ impl Table {
     pub fn bytes(&self) -> u32 {
         self.sections.iter().map(|s| s.len() as u32).sum()
     }
+}
+
+/// What a program's streams are on air where it differs from the lineup: the PMT and the CVCT
+/// describe this; the EIT keeps the lineup's plan for the event (A/65 §6.9.1.1, §6.9.1.2:
+/// the audio "planned for or present as an element of the event").
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct OnAir {
+    /// The video's codec and its signaling, if not the lineup's.
+    pub video: Option<VideoCodec>,
+    /// Per audio track (in the lineup's order), its codec and descriptor, if not the
+    /// lineup's. A track beyond the vector is the lineup's.
+    pub audio: Vec<Option<AudioCodec>>,
+}
+
+impl OnAir {
+    /// `p` as it is on air. The PIDs, languages and the rest stay the lineup's.
+    pub fn apply(&self, p: &Program) -> Program {
+        let mut q = p.clone();
+        if let Some(v) = self.video {
+            q.video.codec = v;
+        }
+        for (a, on) in q.audio.iter_mut().zip(&self.audio) {
+            if let Some(c) = on {
+                a.codec = c.clone();
+            }
+        }
+        q
+    }
+}
+
+/// The PMT of `p` (a program as on air, [`OnAir::apply`]) with its version from `versions`,
+/// under the key a build uses, so a PMT made here and one a later build makes for the same
+/// content have the same version. A rating the PMT cannot carry is left out (the second value
+/// is then true), as a build does.
+pub fn pmt_table(p: &Program, versions: &mut Versions) -> Result<(Table, bool), Error> {
+    let pid = p.pmt_pid.pid();
+    let key = Key {
+        pid: pid.get(),
+        table_id: 0x02,
+        extension: Some(p.number.get()),
+    };
+    // The rating is the one part of a PMT that comes from the schedule. The lineup holds
+    // every PMT to its section for the ratings it was checked with (`Carrier::new`,
+    // `Carrier::check_ratings`); a rating outside those is left out here.
+    let fits = |p: &Program| {
+        tables::pmt(p, Version::new(0)).is_ok_and(|s| s.len() <= crate::lineup::PMT_MAX)
+    };
+    let bare;
+    let (p, skipped) = if p.rating.is_some() && !fits(p) {
+        bare = Program {
+            rating: None,
+            ..p.clone()
+        };
+        (&bare, true)
+    } else {
+        (p, false)
+    };
+    let (v, s) = versions.stamp(key, |v| tables::pmt(p, v).map(|s| vec![s]))?;
+    Ok((
+        Table {
+            pid,
+            kind: TableKind::Pmt(p.number),
+            version: v,
+            sections: s,
+        },
+        skipped,
+    ))
 }
 
 /// What a build left out because it could not be written. All zero in a healthy plant; the
@@ -172,6 +245,32 @@ pub fn build_with_ratings(
     leap: LeapSeconds,
     versions: &mut Versions,
 ) -> Result<TableSet, Error> {
+    build_on_air(carrier, &[], schedules, guide, ratings, now, leap, versions)
+}
+
+/// [`build_with_ratings`] with the programs' streams as `on_air` says (one per program, in
+/// the carrier's order; a program beyond it is as the lineup says): the PMTs and the CVCT's
+/// service location descriptors describe them, the EIT the lineup.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the whole input of a carrier's tables"
+)]
+pub fn build_on_air(
+    carrier: &Carrier,
+    on_air: &[OnAir],
+    schedules: &[Schedule],
+    guide: &GuideConfig,
+    ratings: &[crate::rating::RatingSystem],
+    now: GpsSeconds,
+    leap: LeapSeconds,
+    versions: &mut Versions,
+) -> Result<TableSet, Error> {
+    let aired: Vec<Program> = carrier
+        .programs()
+        .iter()
+        .enumerate()
+        .map(|(i, p)| on_air.get(i).map_or_else(|| p.clone(), |o| o.apply(p)))
+        .collect();
     if guide.windows == 0 || guide.windows > 128 {
         return Err(Error::Invalid("guide windows must be 1..=128"));
     }
@@ -195,37 +294,10 @@ pub fn build_with_ratings(
         sections: s,
     });
 
-    for p in carrier.programs() {
-        let pid = p.pmt_pid.pid();
-        let key = Key {
-            pid: pid.get(),
-            table_id: 0x02,
-            extension: Some(p.number.get()),
-        };
-        // The rating is the one part of a PMT that comes from the schedule. The lineup holds
-        // every PMT to its section for the ratings it was checked with (`Carrier::new`,
-        // `Carrier::check_ratings`); a rating outside those is left out here.
-        let fits = |p: &Program| {
-            tables::pmt(p, Version::new(0)).is_ok_and(|s| s.len() <= crate::lineup::PMT_MAX)
-        };
-        let bare;
-        let p = if p.rating.is_some() && !fits(p) {
-            skipped.pmt_ratings += 1;
-            bare = Program {
-                rating: None,
-                ..p.clone()
-            };
-            &bare
-        } else {
-            p
-        };
-        let (v, s) = versions.stamp(key, |v| tables::pmt(p, v).map(one))?;
-        out.push(Table {
-            pid,
-            kind: TableKind::Pmt(p.number),
-            version: v,
-            sections: s,
-        });
+    for p in &aired {
+        let (t, bare) = pmt_table(p, versions)?;
+        skipped.pmt_ratings += u32::from(bare);
+        out.push(t);
     }
 
     let mut mgt = Vec::new();
@@ -234,7 +306,11 @@ pub fn build_with_ratings(
         table_id: TableId::CVCT.get(),
         extension: Some(tsid),
     };
-    let (v, s) = versions.stamp(key, |v| tables::cvct(carrier, v, guide.service_location))?;
+    // The service location descriptors name each stream's stream_type (A/65 §6.9.5): as on air.
+    let aired_carrier = Carrier::new(tsid, aired.clone())?;
+    let (v, s) = versions.stamp(key, |v| {
+        tables::cvct(&aired_carrier, v, guide.service_location)
+    })?;
     let cvct = Table {
         pid: Pid::PSIP_BASE,
         kind: TableKind::Cvct,
@@ -613,6 +689,73 @@ mod tests {
                 .all(|t| t.sections.len() == 1 && t.sections[0].packets() == 1)
         );
         assert_eq!(pmts.count(), 6);
+    }
+
+    /// An E-AC-3 descriptor in `channels` (A/52 Table G.3).
+    fn eac3(channels: u8) -> crate::lineup::AudioCodec {
+        crate::lineup::AudioCodec::Eac3(crate::descriptor::Eac3Descriptor {
+            audio_service_type: 0,
+            number_of_channels: channels,
+            main: Some((0, 1)),
+            asvc: None,
+            lang: crate::text::Lang::ENG,
+        })
+    }
+
+    /// A stream's state on air changes the PMT alone: a switch's PMT made by `pmt_table` gets
+    /// the next version, a build with the same state afterwards makes the same table with
+    /// that version, and the EIT, the CVCT and the MGT keep theirs (the EIT describes the
+    /// lineup's plan). With no override the PMT is the lineup's (here the same content as the
+    /// switch's); a change after that takes the version after.
+    #[test]
+    fn on_air_streams_change_the_pmt_alone() {
+        let mut ps = carrier().programs().to_vec();
+        ps[0].audio[0].codec = eac3(4);
+        let c = Carrier::new(0x0101, ps).unwrap();
+        let cfg = GuideConfig::default();
+        let mut v = Versions::new();
+        let stereo = OnAir {
+            video: None,
+            audio: vec![Some(eac3(2))],
+        };
+        let a = build_on_air(
+            &c,
+            std::slice::from_ref(&stereo),
+            &[],
+            &cfg,
+            &[],
+            now(),
+            LEAP,
+            &mut v,
+        )
+        .unwrap();
+        let table = |s: &TableSet, k: TableKind| s.tables.iter().find(|t| t.kind == k).cloned();
+        let pmt1 = TableKind::Pmt(c.programs()[0].number);
+        assert_eq!(table(&a, pmt1).unwrap().version.get(), 0);
+        let surround = OnAir {
+            video: None,
+            audio: vec![Some(eac3(4))],
+        };
+        let (switch, bare) = pmt_table(&surround.apply(&c.programs()[0]), &mut v).unwrap();
+        assert!(!bare);
+        assert_eq!(switch.version.get(), 1);
+        let b = build_on_air(&c, &[surround], &[], &cfg, &[], now(), LEAP, &mut v).unwrap();
+        assert_eq!(table(&b, pmt1), Some(switch));
+        for t in &a.tables {
+            if t.kind != pmt1 {
+                assert_eq!(table(&b, t.kind).as_ref(), Some(t), "{:?}", t.kind);
+            }
+        }
+        // The EIT's audio descriptor is the lineup's (more than two channels).
+        let eit = table(&b, TableKind::Eit(0)).unwrap();
+        let d = crate::descriptor::write_all(&[eac3(4).descriptor()]).unwrap();
+        let bytes = eit.sections[0].bytes();
+        assert!(bytes.windows(d.len()).any(|w| w == d.as_slice()));
+        // No override: the lineup's content, which is the switch's.
+        let c2 = build_on_air(&c, &[], &[], &cfg, &[], now(), LEAP, &mut v).unwrap();
+        assert_eq!(table(&c2, pmt1).unwrap().version.get(), 1);
+        let d2 = build_on_air(&c, &[stereo], &[], &cfg, &[], now(), LEAP, &mut v).unwrap();
+        assert_eq!(table(&d2, pmt1).unwrap().version.get(), 2);
     }
 
     #[test]
