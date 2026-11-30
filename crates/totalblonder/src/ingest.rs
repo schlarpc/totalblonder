@@ -700,13 +700,27 @@ pub fn run_ts_file(
         let mut origin: Option<(Instant, i64)> = None;
         let mut buf = vec![0u8; 188 * 512];
         let start = goes_on.unwrap_or_else(Instant::now);
-        // the first stream's last packet of this pass: when it was due, and its step
-        let mut first: Option<(tb_media::StreamIndex, Instant, Duration)> = None;
+        // The stream the passes are joined by, which is the one the input's time stamps are
+        // carried on by across the loop (`continuity`: the video, if the file has one): when
+        // its first and its last packet of this pass were due, and its step. A file whose
+        // sound is shorter than its pictures (or begins before them) is as long as its
+        // pictures to the time stamps; paced by another stream it ran that much off them,
+        // every pass: 8 ms in 24 s, a clock 333 parts per million fast.
+        let mut video: Option<tb_media::StreamIndex> = None;
+        let mut has_streams = false;
+        let mut first: Option<(tb_media::StreamIndex, Instant, Instant, Duration)> = None;
         let mut deliver = |events: Vec<tb_tsin::TsEvent>,
                            sink: &mut dyn EventSink,
                            origin: &mut Option<(Instant, i64)>|
          -> bool {
             for e in events {
+                if let InputEvent::Streams(list) = &e.event {
+                    has_streams = true;
+                    video = list
+                        .iter()
+                        .find(|i| i.codec.kind() == tb_media::MediaKind::Video)
+                        .map(|i| i.index);
+                }
                 if let InputEvent::Packet(p) = &e.event
                     && let Some(t) = p.dts.or(p.pts)
                 {
@@ -714,7 +728,7 @@ pub fn run_ts_file(
                     let (o_wall, o_t) = *origin.get_or_insert((start, t));
                     let due = o_wall + Duration::from_nanos((t - o_t).max(0) as u64 * 1000 / 27);
                     match &mut first {
-                        Some((s, was, step)) if *s == p.stream => {
+                        Some((s, _, was, step)) if *s == p.stream => {
                             let d = due.saturating_duration_since(*was);
                             if !d.is_zero() && d <= Duration::from_millis(200) {
                                 *step = d;
@@ -722,7 +736,11 @@ pub fn run_ts_file(
                             *was = (*was).max(due);
                         }
                         Some(_) => {}
-                        None => first = Some((p.stream, due, Duration::from_nanos(33_366_667))),
+                        // (a file with no video, or none announced: its first stream)
+                        None if video.is_none_or(|v| v == p.stream) || !has_streams => {
+                            first = Some((p.stream, due, due, Duration::from_nanos(33_366_667)));
+                        }
+                        None => {}
                     }
                     while Instant::now() + lead < due {
                         if clock.stopping() {
@@ -760,11 +778,16 @@ pub fn run_ts_file(
         }
         // A file that is behind the wall clock (a slow disk, a stopped machine) starts its
         // next pass now, not in the past.
-        goes_on = first.map(|(_, was, step)| was + step).filter(|t| {
-            t.checked_duration_since(Instant::now()).is_some() || {
-                Instant::now().duration_since(*t) < Duration::from_secs(1)
-            }
-        });
+        // The next pass begins so that the joining stream's first packet comes one step
+        // after its last: as far before that as its first packet was after this pass's
+        // start.
+        goes_on = first
+            .map(|(_, began, was, step)| was + step - began.saturating_duration_since(start))
+            .filter(|t| {
+                t.checked_duration_since(Instant::now()).is_some() || {
+                    Instant::now().duration_since(*t) < Duration::from_secs(1)
+                }
+            });
     }
     sink.event(InputEvent::End(EndReason::Closed));
 }
