@@ -232,7 +232,8 @@ impl Eac3 {
     /// Framing is established and the next byte is not where an access unit is due: inside a
     /// frame, or between the frames of one access unit.
     pub(crate) fn mid_au(&self) -> bool {
-        !self.hunting && (self.in_frame || !self.hdr.is_empty() || !self.au_blocks.is_multiple_of(6))
+        !self.hunting
+            && (self.in_frame || !self.hdr.is_empty() || !self.au_blocks.is_multiple_of(6))
     }
 
     /// Restarts by hunting for a syncword (after lost packets).

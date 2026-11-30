@@ -1390,7 +1390,10 @@ mod inelastic_tests {
                 }
             }
         }
-        assert!(done.iter().all(|&d| d >= 20), "too few events took place: {done:?}");
+        assert!(
+            done.iter().all(|&d| d >= 20),
+            "too few events took place: {done:?}"
+        );
     }
 
     #[test]
