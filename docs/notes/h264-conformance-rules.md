@@ -102,10 +102,10 @@ it feeds the next.
 | format | 0 | 6 | 1 | 1 | 8 | 8 |
 | SEI and timing | 6 | 0 | 0 | 1 | 7 | 7 |
 | captions, AFD, bars | 0 | 7 | 0 | 4 | 11 | 11 |
-| random access | 0 | 6 | 1 | 2 | 9 | 9 |
+| random access | 0 | 6 | 0 | 3 | 9 | 9 |
 | picture order | 1 | 0 | 2 | 0 | 3 | 3 |
 | HRD | 4 | 1 | 1 | 1 | 7 | 7 |
-| **all** | 55 | 34 | 6 | 11 | 106 | 104 |
+| **all** | 55 | 34 | 5 | 12 | 106 | 104 |
 
 ## Scope: NAL unit
 
@@ -241,7 +241,7 @@ it feeds the next.
 | 93 | `SRAP-INITIAL-DELAY-FAST` | advisory | SCTE 128-2 §6.4.2.2 | For fast channel change the initial video buffering delay should be at most 1 s. | yes |
 | 94 | `SRAP-PTS` | advisory | SCTE 128-2 §6.4.2.2 | For fast channel change PTS of the SRAP picture should be at most its DTS + 0.5 s. | yes |
 | 95 | `SRAP-RECONSTRUCT` | cable | SCTE 128-2 §6.4.2.2 | Every picture with PTS ≥ DTS of the SRAP + 0.5 s is fully reconstructable when decoding starts at the SRAP. | partly: an IDR SRAP satisfies it; for an I SRAP only leading pictures are checked, references of later pictures to pictures before the SRAP need the macroblock layer |
-| 96 | `GROUP-OPEN` | operational | operating model; H.264 §D.2.8 | A group that starts with a non-IDR I picture and no recovery point SEI (recovery_frame_cnt 0, exact_match_flag 1) may refer to pictures before it; switching into passthrough there is not known to be clean. | yes |
+| 96 | `GROUP-OPEN` | advisory | operating model; H.264 §D.2.8 | A group that starts with a non-IDR I picture and no recovery point SEI (recovery_frame_cnt 0, exact_match_flag 1) may refer to pictures before it: switching into passthrough there is not known to be clean (GroupVerdict::entry says so; inside a passthrough run it does not matter). | yes |
 
 ## Scope: picture order
 

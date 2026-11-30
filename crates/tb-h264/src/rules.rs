@@ -347,8 +347,8 @@ rules! {
         "For fast channel change PTS of the SRAP picture should be at most its DTS + 0.5 s.";
     SrapReconstruct, "SRAP-RECONSTRUCT", RandomAccess, Cable, Check::Partly("an IDR SRAP satisfies it; for an I SRAP only leading pictures are checked, references of later pictures to pictures before the SRAP need the macroblock layer"), "SCTE 128-2 §6.4.2.2",
         "Every picture with PTS ≥ DTS of the SRAP + 0.5 s is fully reconstructable when decoding starts at the SRAP.";
-    GroupOpen, "GROUP-OPEN", RandomAccess, Operational, Check::Yes, "operating model; H.264 §D.2.8",
-        "A group that starts with a non-IDR I picture and no recovery point SEI (recovery_frame_cnt 0, exact_match_flag 1) may refer to pictures before it; switching into passthrough there is not known to be clean.";
+    GroupOpen, "GROUP-OPEN", RandomAccess, Advisory, Check::Yes, "operating model; H.264 §D.2.8",
+        "A group that starts with a non-IDR I picture and no recovery point SEI (recovery_frame_cnt 0, exact_match_flag 1) may refer to pictures before it: switching into passthrough there is not known to be clean (GroupVerdict::entry says so; inside a passthrough run it does not matter).";
 
     ReorderDepth, "REORDER-DEPTH", Order, Error, Check::Yes, "H.264 §E.2.1",
         "No frame shall be preceded in decoding order and followed in output order by more than max_num_reorder_frames frames (inferred as MaxDpbFrames when absent).";
