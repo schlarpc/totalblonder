@@ -62,6 +62,119 @@ pub enum Descriptor {
         /// level_idc.
         level_idc: u8,
     },
+    /// `component_list_descriptor()` (A/71 §6 Table 6.1, p.8), tag 0xBB, in the VCT entry of a
+    /// channel of service_type 0x07: the stream types a receiver must decode to present the
+    /// channel. Made by [`crate::tables::component_lists`].
+    ComponentList(ComponentList),
+}
+
+/// The `format_identifier` of a component: `GA94`, since every stream type we send is one
+/// whose use ATSC standardizes (A/71 §6, p.8: "0x4741 3934 ... unless the applicable ATSC
+/// standard specifies a different value").
+pub const GA94: [u8; 4] = *b"GA94";
+
+/// A/71 §6 (p.8): at most 36 components in one component_list_descriptor.
+pub const MAX_COMPONENTS: usize = 36;
+
+/// One `component_list_descriptor()`: the set of stream types that, if a receiver supports
+/// them, let it present the channel (A/71 §6). Valid by construction: 1 to
+/// [`MAX_COMPONENTS`] components, each stream_type once (§6.1).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ComponentList {
+    alternate: bool,
+    components: Vec<Component>,
+}
+
+impl ComponentList {
+    /// The list, or `None` when it is empty, too long, or names a stream_type twice
+    /// (A/71 §6, §6.1). `alternate` marks the second, "alternate" set of a channel that has two
+    /// (§6: one alone has it `0`).
+    pub fn new(alternate: bool, components: Vec<Component>) -> Option<Self> {
+        let n = components.len();
+        let unique = components.iter().enumerate().all(|(i, c)| {
+            components[..i]
+                .iter()
+                .all(|d| d.stream_type != c.stream_type)
+        });
+        ((1..=MAX_COMPONENTS).contains(&n) && unique).then_some(ComponentList {
+            alternate,
+            components,
+        })
+    }
+
+    /// The alternate flag.
+    pub fn alternate(&self) -> bool {
+        self.alternate
+    }
+
+    /// The components, in order.
+    pub fn components(&self) -> &[Component] {
+        &self.components
+    }
+}
+
+/// One component of a [`ComponentList`]: a stream_type with format_identifier [`GA94`] and its
+/// `stream_info_details()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Component {
+    /// stream_type.
+    pub stream_type: u8,
+    /// stream_info_details(), as the standard of the stream_type defines it.
+    pub details: StreamInfoDetails,
+}
+
+/// A component's `stream_info_details()` (A/71 §6, p.9: "as specified in the standard
+/// defining the meaning of the value in the stream_type field").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StreamInfoDetails {
+    /// None: length_of_details 0. No ATSC standard we hold defines a structure for MPEG-2
+    /// video (0x02), AVC video (0x1B) or AC-3 (0x81); A/71 §4 note 1 says MPEG-2 video and
+    /// AC-3 as A/53 constrains them need no signaling at all.
+    None,
+    /// E-AC-3, stream_type 0x87 on service_type 7 (A/53-6 §7.2.9 Table 7.1, p.14): one byte
+    /// of fscod '00' (48 kHz, the only rate A/53-6 §5.1 allows), sourcefscod, reserved '1'
+    /// and max_channels.
+    Eac3 {
+        /// sourcefscod (A/52 §E2.3.1.63): the source was sampled at twice 48 kHz. Our encoder
+        /// codes 48 kHz sources: false.
+        sourcefscod: bool,
+        /// max_channels: the most channels the service might carry, LFE counted.
+        max_channels: MaxChannels,
+    },
+}
+
+/// A channel count 1..=8 (mono to 7.1, LFE counted as one), the most an E-AC-3 main service
+/// carries (A/53-6 §7.2, p.11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct MaxChannels(u8);
+
+impl MaxChannels {
+    /// `n` if in 1..=8.
+    pub const fn new(n: u8) -> Option<Self> {
+        if n >= 1 && n <= 8 {
+            Some(Self(n))
+        } else {
+            None
+        }
+    }
+
+    /// The count.
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+
+    /// The channels an E-AC-3 descriptor's number_of_channels says at most (A/52 Table G.3):
+    /// 1 for mono, 2 for stereo, 6 for up to 3/2 + LFE, 8 for more (7.1 is the most A/53-6
+    /// §7.2 allows). `None` for 1+1 and reserved codes.
+    pub const fn of_eac3_code(number_of_channels: u8) -> Option<Self> {
+        match number_of_channels {
+            0 => Some(Self(1)),
+            2 | 3 => Some(Self(2)),
+            4 => Some(Self(6)),
+            5 => Some(Self(8)),
+            _ => None,
+        }
+    }
 }
 
 /// The fields of an AC-3 audio descriptor that vary (A/52 Table A4.1; values for us in
@@ -202,6 +315,7 @@ impl Descriptor {
             Descriptor::ExtendedChannelName(_) => 0xA0,
             Descriptor::ServiceLocation { .. } => 0xA1,
             Descriptor::ComponentName(_) => 0xA3,
+            Descriptor::ComponentList(_) => 0xBB,
         }
     }
 
@@ -356,6 +470,30 @@ impl Descriptor {
                     b.extend_from_slice(&lang.map_or([0; 3], Lang::bytes));
                 }
             }
+            Descriptor::ComponentList(l) => {
+                // alternate, component_count (1..=36 by construction).
+                b.push((u8::from(l.alternate) << 7) | (l.components.len() as u8 & 0x7F));
+                for c in &l.components {
+                    b.push(c.stream_type);
+                    b.extend_from_slice(&GA94);
+                    match c.details {
+                        StreamInfoDetails::None => b.push(0),
+                        StreamInfoDetails::Eac3 {
+                            sourcefscod,
+                            max_channels,
+                        } => {
+                            // length_of_details 1 (A/53-6 §7.2.9); fscod '00', sourcefscod,
+                            // reserved '1', max_channels.
+                            b.push(1);
+                            b.push((u8::from(sourcefscod) << 5) | 0x10 | max_channels.get());
+                        }
+                    }
+                }
+                // descriptor_length at most 253 (A/71 §6).
+                if b.len() > 253 {
+                    return Err(Error::TooLong("component_list_descriptor"));
+                }
+            }
         }
         let len = u8::try_from(b.len()).map_err(|_| Error::TooLong("descriptor"))?;
         out.push(self.tag());
@@ -383,6 +521,56 @@ mod tests {
         let mut v = Vec::new();
         d.write(&mut v).unwrap();
         v
+    }
+
+    /// A/71 Table 6.1 with A/53-6 Table 7.1: H.264 with no details, E-AC-3 of at most 7.1.
+    #[test]
+    fn component_list() {
+        let l = ComponentList::new(
+            false,
+            vec![
+                Component {
+                    stream_type: 0x1B,
+                    details: StreamInfoDetails::None,
+                },
+                Component {
+                    stream_type: 0x87,
+                    details: StreamInfoDetails::Eac3 {
+                        sourcefscod: false,
+                        max_channels: MaxChannels::new(8).unwrap(),
+                    },
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            bytes(Descriptor::ComponentList(l)),
+            vec![
+                0xBB, 14, 0x02, 0x1B, b'G', b'A', b'9', b'4', 0, 0x87, b'G', b'A', b'9', b'4', 1,
+                0x18
+            ]
+        );
+        let alt = ComponentList::new(
+            true,
+            vec![Component {
+                stream_type: 0x81,
+                details: StreamInfoDetails::None,
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            bytes(Descriptor::ComponentList(alt)),
+            vec![0xBB, 7, 0x81, 0x81, b'G', b'A', b'9', b'4', 0]
+        );
+        let c = Component {
+            stream_type: 0x87,
+            details: StreamInfoDetails::None,
+        };
+        assert!(ComponentList::new(false, vec![]).is_none());
+        assert!(ComponentList::new(false, vec![c, c]).is_none());
+        assert!(MaxChannels::new(0).is_none() && MaxChannels::new(9).is_none());
+        assert_eq!(MaxChannels::of_eac3_code(5).map(MaxChannels::get), Some(8));
+        assert_eq!(MaxChannels::of_eac3_code(1), None);
     }
 
     /// H.222.0 §2.6.32: tag 17, one byte of '1111111' and leak_valid_flag.

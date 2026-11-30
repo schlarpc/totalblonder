@@ -46,6 +46,7 @@ pub fn program(n: u16) -> Program {
             }),
             audio_type: 0,
             component_name: None,
+            max_channels: tb_psip::descriptor::MaxChannels::new(6).unwrap(),
         }],
         rating: None,
         channel: Channel {

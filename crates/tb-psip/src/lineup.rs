@@ -12,6 +12,9 @@
 //!   the main services of both codecs (A/53-3 §5.4.2; SCTE 54 §7.6, p.15); audio streams that
 //!   share language and service type (bsmod or audio_service_type) carry a component name
 //!   (A/65 §6.9.7, p.74; SCTE 54 §7.9.3.9);
+//! - E-AC-3 of more than 5.1 only on a channel of service_type 0x07 (A/53-6 §7.1, §7.2;
+//!   [`check_service_channels`]), and no track's descriptor saying more channels than its
+//!   [`Audio::max_channels`], which the component_list_descriptor of a 0x07 channel announces;
 //! - H.264 video at High or Main profile, Level 3.0, 4.0 or 4.2 (SCTE 128-1 §7.2, Table 6,
 //!   p.10-11);
 //! - every PMT one section of at most 1,024 bytes ([`PMT_MAX`]) with the longest rating its program can
@@ -24,7 +27,7 @@ use tb_ts::Pid;
 use tb_ts::section::Version;
 
 use crate::Error;
-use crate::descriptor::{Ac3Descriptor, CaptionService, Descriptor, Eac3Descriptor};
+use crate::descriptor::{Ac3Descriptor, CaptionService, Descriptor, Eac3Descriptor, MaxChannels};
 use crate::rating::{Advisory, RatingSystem, UsRating};
 use crate::text::{Lang, Mss, ShortName};
 
@@ -128,6 +131,13 @@ pub enum ServiceType {
     DigitalTv,
     /// 0x03: ATSC audio only.
     AudioOnly,
+    /// 0x07: parameterized service (A/71 §4; A/53-3 §5.1.3.3). Its VCT entry carries
+    /// component_list_descriptor()s naming the stream types a receiver must decode
+    /// ([`crate::tables::component_lists`]); an E-AC-3 main service may be up to 7.1, as
+    /// independent substream 0 (a 5.1 downmix) with dependent substream 0 (A/53-6 §7.2,
+    /// §7.2.8.4). A receiver that does not know 0x07, or lacks a decoder the descriptor names,
+    /// does not offer the channel (A/71 Annex B.1).
+    Parameterized,
 }
 
 impl ServiceType {
@@ -136,6 +146,16 @@ impl ServiceType {
         match self {
             ServiceType::DigitalTv => 0x02,
             ServiceType::AudioOnly => 0x03,
+            ServiceType::Parameterized => 0x07,
+        }
+    }
+
+    /// The most channels of an E-AC-3 main service, LFE counted: 6 (5.1) on 0x02 and 0x03
+    /// (A/53-6 §7.1, p.11), 8 (7.1) on 0x07 (§7.2).
+    pub const fn max_audio_channels(self) -> u8 {
+        match self {
+            ServiceType::DigitalTv | ServiceType::AudioOnly => 6,
+            ServiceType::Parameterized => 8,
         }
     }
 }
@@ -285,6 +305,12 @@ pub struct Audio {
     pub audio_type: u8,
     /// A component name, required when two tracks share language and service type.
     pub component_name: Option<Mss>,
+    /// The most channels the track may carry in any of its modes, LFE counted. On a channel
+    /// of service_type 0x07 it is the max_channels of the E-AC-3 component (A/53-6 §7.2.9
+    /// Table 7.1: "the maximum number of audio channels which might be carried"), so it stays
+    /// as configured while an `auto` track changes its mode. Every descriptor of the track,
+    /// the lineup's and each one on air, says at most this many.
+    pub max_channels: MaxChannels,
 }
 
 /// Where the extended text of a channel or event is (A/65 Table 6.6, p.33).
@@ -369,23 +395,52 @@ pub struct Carrier {
 /// A/71's component_list_descriptor in the VCT (§7.2.9), which this crate does not make. The
 /// lineup ([`Carrier::new`]) and every PMT made for a stream on air
 /// ([`crate::build::pmt_table`]) are checked with it.
+///
+/// It also refuses a track whose descriptor says more channels than its
+/// [`Audio::max_channels`] (what the VCT of a 0x07 channel announces), or whose
+/// `max_channels` is more than the service type allows.
 pub fn check_service_channels(p: &Program) -> Result<(), Error> {
+    let n = p.number.get();
+    let st = p.channel.service_type;
     let beyond_5_1 = p
         .audio
         .iter()
         .any(|a| a.codec.eac3().is_some_and(|e| e.number_of_channels == 5));
-    match p.channel.service_type {
-        ServiceType::DigitalTv | ServiceType::AudioOnly if beyond_5_1 => {
-            Err(Error::Lineup(format!(
-                "program {}: E-AC-3 of more than 5.1 channels on service_type 0x{:02X}, which \
-                 allows one independent substream of at most 5.1 (A/53-6 §7.1, §7.1.5); 7.1 \
-                 needs service_type 0x07 (A/53-6 §7.2)",
-                p.number.get(),
-                p.channel.service_type.code()
-            )))
-        }
-        _ => Ok(()),
+    if beyond_5_1 && st != ServiceType::Parameterized {
+        return Err(Error::Lineup(format!(
+            "program {n}: E-AC-3 of more than 5.1 channels on service_type 0x{:02X}, which \
+             allows one independent substream of at most 5.1 (A/53-6 §7.1, §7.1.5); 7.1 \
+             needs service_type 0x07 (A/53-6 §7.2)",
+            st.code()
+        )));
     }
+    for a in &p.audio {
+        let max = a.max_channels.get();
+        if max > st.max_audio_channels() {
+            return Err(Error::Lineup(format!(
+                "program {n}: an audio track of up to {max} channels on service_type \
+                 0x{:02X}, which allows {} (A/53-6 §7.1, §7.2)",
+                st.code(),
+                st.max_audio_channels()
+            )));
+        }
+        let says = match &a.codec {
+            AudioCodec::Eac3(e) => MaxChannels::of_eac3_code(e.number_of_channels),
+            // acmod 1..=7 with LFE at most 3/2 + LFE; "at most n" forms say n (Table A4.5).
+            AudioCodec::Ac3(d) => MaxChannels::new(d.max_channels.unwrap_or(match d.acmod {
+                1 => 1,
+                2 => 2,
+                _ => 6,
+            })),
+        };
+        if says.is_some_and(|c| c > a.max_channels) {
+            return Err(Error::Lineup(format!(
+                "program {n}: an audio descriptor says more channels than the track's most, \
+                 {max} (A/53-6 §7.2.9)"
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl Carrier {

@@ -718,6 +718,45 @@ mod tests {
         assert!(pmt_table(&ps[0], &mut Versions::new()).is_ok());
     }
 
+    /// On a channel of service_type 0x07 the CVCT's component list follows the codecs on
+    /// air, and an `auto` track's change of mode, which keeps its most channels, leaves the
+    /// CVCT as it was (A/53-6 §7.2.9: max_channels is what the service "might" carry).
+    #[test]
+    fn a_parameterized_channel_cvct_follows_its_codecs() {
+        let mut ps = carrier().programs().to_vec();
+        ps[0].channel.service_type = crate::lineup::ServiceType::Parameterized;
+        ps[0].audio[0].codec = eac3(5);
+        ps[0].audio[0].max_channels = crate::descriptor::MaxChannels::new(8).unwrap();
+        let c = Carrier::new(0x0101, ps).unwrap();
+        let cfg = GuideConfig::default();
+        let mut v = Versions::new();
+        let cvct = |on: OnAir, v: &mut Versions| {
+            build_on_air(&c, &[on], &[], &cfg, &[], now(), LEAP, v)
+                .unwrap()
+                .tables
+                .into_iter()
+                .find(|t| t.kind == TableKind::Cvct)
+                .unwrap()
+        };
+        let a = cvct(OnAir::default(), &mut v);
+        let stereo = OnAir {
+            video: None,
+            audio: vec![Some(eac3(2))],
+        };
+        assert_eq!(cvct(stereo, &mut v), a);
+        let h264 = OnAir {
+            video: Some(VideoCodec::H264 {
+                profile_idc: 100,
+                constraint_flags: 0,
+                level_idc: 40,
+            }),
+            audio: vec![],
+        };
+        let b = cvct(h264, &mut v);
+        assert_eq!(b.version.get(), a.version.get() + 1);
+        assert_ne!(b.sections, a.sections);
+    }
+
     /// A stream's state on air changes the PMT alone: a switch's PMT made by `pmt_table` gets
     /// the next version, a build with the same state afterwards makes the same table with
     /// that version, and the EIT, the CVCT and the MGT keep theirs (the EIT describes the

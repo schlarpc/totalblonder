@@ -140,6 +140,79 @@ pub fn service_location(p: &Program) -> Descriptor {
     }
 }
 
+/// The component_list_descriptor()s of a program on a channel of service_type 0x07 (A/71 §4,
+/// §6; A/53-6 §7.2.9), made from the program as on air, so that they follow its streams:
+///
+/// - the primary list (alternate `0`) names every stream type of the PMT: the video, then each
+///   audio codec once (A/71 §6.1), in the PMT's order. MPEG-2 video and AC-3 are named
+///   though A/71 §4 note 1 lets them be left out, so the list is the whole set a receiver
+///   needs. E-AC-3 carries Table 7.1's details with max_channels the most of the program's
+///   E-AC-3 tracks' [`Audio::max_channels`](crate::lineup::Audio::max_channels); the other
+///   types carry none (length_of_details 0: no ATSC standard we hold defines theirs);
+/// - an alternate list (alternate `1`) of the video and AC-3 alone, when the program has
+///   E-AC-3 tracks and each has an AC-3 track of the same language and service type: the
+///   E-AC-3 content is then also sent in another codec (A/71 §6: a second instance "when
+///   content ... is simulcast on a second program element ... using a different codec"), so a
+///   receiver that decodes AC-3 but not E-AC-3 may still present the channel (Annex B.1).
+///
+/// Empty for every other service type.
+pub fn component_lists(p: &Program) -> Vec<descriptor::ComponentList> {
+    use descriptor::{Component, ComponentList, StreamInfoDetails};
+    if p.channel.service_type != crate::lineup::ServiceType::Parameterized {
+        return Vec::new();
+    }
+    let video = Component {
+        stream_type: p.video.codec.stream_type(),
+        details: StreamInfoDetails::None,
+    };
+    let eac3_max = p
+        .audio
+        .iter()
+        .filter(|a| a.codec.eac3().is_some())
+        .map(|a| a.max_channels)
+        .max();
+    let mut primary = vec![video];
+    for a in &p.audio {
+        let st = a.codec.stream_type();
+        if primary.iter().any(|c| c.stream_type == st) {
+            continue;
+        }
+        let details = match (a.codec.eac3(), eac3_max) {
+            (Some(_), Some(max_channels)) => StreamInfoDetails::Eac3 {
+                sourcefscod: false,
+                max_channels,
+            },
+            _ => StreamInfoDetails::None,
+        };
+        primary.push(Component {
+            stream_type: st,
+            details,
+        });
+    }
+    let mut out: Vec<ComponentList> = ComponentList::new(false, primary).into_iter().collect();
+    let eac3: Vec<_> = p
+        .audio
+        .iter()
+        .filter(|a| a.codec.eac3().is_some())
+        .collect();
+    let simulcast = !eac3.is_empty()
+        && eac3.iter().all(|e| {
+            p.audio.iter().any(|a| {
+                a.codec.ac3().is_some()
+                    && a.codec.lang() == e.codec.lang()
+                    && a.codec.service_type() == e.codec.service_type()
+            })
+        });
+    if simulcast {
+        let ac3 = Component {
+            stream_type: 0x81,
+            details: StreamInfoDetails::None,
+        };
+        out.extend(ComponentList::new(true, vec![video, ac3]));
+    }
+    out
+}
+
 fn cvct_channel(c: &Carrier, p: &Program, with_location: bool) -> Result<Vec<u8>, Error> {
     let ch = &p.channel;
     let mut b = Vec::with_capacity(64);
@@ -167,6 +240,11 @@ fn cvct_channel(c: &Carrier, p: &Program, with_location: bool) -> Result<Vec<u8>
     if with_location {
         ds.push(service_location(p));
     }
+    ds.extend(
+        component_lists(p)
+            .into_iter()
+            .map(Descriptor::ComponentList),
+    );
     let d = descriptor::write_all(&ds)?;
     b.extend_from_slice(&len10(d.len(), "descriptors_length")?);
     b.extend_from_slice(&d);
@@ -175,7 +253,8 @@ fn cvct_channel(c: &Carrier, p: &Program, with_location: bool) -> Result<Vec<u8>
 
 /// The CVCT (A/65 §6.3.2 Table 6.8, p.36) of the carrier's own programs (SPEC §7.1), in as
 /// many sections as needed (at most 1,024 bytes each; a channel never spans sections).
-/// `with_location` adds service location descriptors, optional on cable.
+/// `with_location` adds service location descriptors, optional on cable. A channel of
+/// service_type 0x07 carries its [`component_lists`] (A/71 §4).
 pub fn cvct(c: &Carrier, version: Version, with_location: bool) -> Result<Vec<Section>, Error> {
     // Header 8 + protocol_version 1 + num_channels 1, trailer 2 + CRC 4.
     const FIXED: usize = 8 + 2 + 2 + 4;
@@ -587,6 +666,7 @@ pub(crate) mod tests {
                 }),
                 audio_type: 0,
                 component_name: None,
+                max_channels: crate::descriptor::MaxChannels::new(6).unwrap(),
             }],
             rating: None,
             channel: Channel {
@@ -751,6 +831,84 @@ pub(crate) mod tests {
         let mut vi = program(1);
         vi.audio[0].codec = eac3(Lang::ENG, None, 2);
         assert!(Carrier::new(1, vec![vi]).is_err());
+    }
+
+    /// The descriptor loop of the first channel of a CVCT section.
+    fn first_channel_descriptors(sec: &Section) -> Vec<u8> {
+        let p = Parsed::parse(sec.bytes()).unwrap();
+        let ch = &p.body[2..];
+        let len = usize::from(u16::from_be_bytes([ch[30] & 0x03, ch[31]]));
+        ch[32..32 + len].to_vec()
+    }
+
+    /// A channel of service_type 0x07 (A/71 §4): service_type 7 in the CVCT and one
+    /// component_list_descriptor naming the video and each audio codec once, E-AC-3 with
+    /// Table 7.1's details (A/53-6 §7.2.9); a second, alternate one when every E-AC-3 track is
+    /// also sent as AC-3; none on 0x02. 7.1 is accepted there, and a descriptor saying more
+    /// than the track's most, or a most above 5.1 on 0x02, is refused.
+    #[test]
+    fn parameterized_channel() {
+        use crate::descriptor::MaxChannels;
+        use crate::lineup::ServiceType;
+        let mut p = program(1);
+        p.channel.service_type = ServiceType::Parameterized;
+        p.audio[0].codec = eac3(Lang::ENG, Some((0, 1)), 0);
+        if let AudioCodec::Eac3(d) = &mut p.audio[0].codec {
+            d.number_of_channels = 5;
+        }
+        p.audio[0].max_channels = MaxChannels::new(8).unwrap();
+        let c = Carrier::new(1, vec![p.clone()]).unwrap();
+        let secs = cvct(&c, Version::new(0), false).unwrap();
+        let ch = &Parsed::parse(secs[0].bytes()).unwrap().body[2..];
+        assert_eq!(ch[27] & 0x3F, 0x07);
+        let d = first_channel_descriptors(&secs[0]);
+        // The extended channel name first, then the list.
+        let at = 2 + usize::from(d[1]);
+        assert_eq!(
+            &d[at..],
+            &[
+                0xBB, 14, 0x02, 0x02, b'G', b'A', b'9', b'4', 0, 0x87, b'G', b'A', b'9', b'4', 1,
+                0x18
+            ]
+        );
+        // An AC-3 track of the same language and service: the alternate set.
+        let mut q = p.clone();
+        q.audio.push(program(1).audio[0].clone());
+        q.audio[1].pid = EsPid::new(0x35).unwrap();
+        second_main(&mut q.audio[1], 1);
+        q.audio[0].component_name = Some(Mss::eng("7.1"));
+        q.audio[1].component_name = Some(Mss::eng("5.1"));
+        let lists = component_lists(&q);
+        assert_eq!(lists.len(), 2);
+        assert!(!lists[0].alternate() && lists[1].alternate());
+        let types = |l: &crate::descriptor::ComponentList| {
+            l.components()
+                .iter()
+                .map(|c| c.stream_type)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(types(&lists[0]), vec![0x02, 0x87, 0x81]);
+        assert_eq!(types(&lists[1]), vec![0x02, 0x81]);
+        // In another language it is not the same content: no alternate.
+        if let AudioCodec::Ac3(d) = &mut q.audio[1].codec {
+            d.lang = Lang::SPA;
+        }
+        assert_eq!(component_lists(&q).len(), 1);
+        assert!(component_lists(&program(1)).is_empty());
+        // The track's most is less than its descriptor says.
+        let mut r = p.clone();
+        r.audio[0].max_channels = MaxChannels::new(6).unwrap();
+        assert!(Carrier::new(1, vec![r]).is_err());
+        // 7.1 and a most of 8 are refused on 0x02.
+        let mut r = p.clone();
+        r.channel.service_type = ServiceType::DigitalTv;
+        assert!(Carrier::new(1, vec![r.clone()]).is_err());
+        if let AudioCodec::Eac3(d) = &mut r.audio[0].codec {
+            d.number_of_channels = 4;
+        }
+        assert!(Carrier::new(1, vec![r.clone()]).is_err());
+        r.audio[0].max_channels = MaxChannels::new(6).unwrap();
+        assert!(Carrier::new(1, vec![r]).is_ok());
     }
 
     /// H.264 on cable: High or Main at level 3.0, 4.0 or 4.2 (SCTE 128-1 §7.2).

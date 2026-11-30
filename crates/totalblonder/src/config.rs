@@ -2239,6 +2239,8 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
                     codec: codec_desc,
                     audio_type: 0,
                     component_name: a.name.as_deref().map(Mss::eng),
+                    max_channels: tb_psip::descriptor::MaxChannels::new(channels)
+                        .ok_or_else(|| rule("audio channels"))?,
                 });
                 budget += audio_ts_bps(a.kbps);
             }
