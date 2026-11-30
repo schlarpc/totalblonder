@@ -51,7 +51,7 @@ Crates: `tb-h264`, `tb-encoder-proto`, `tb-encoder-client`, `tb-encworker`; in t
 | Rate | Capped VBR (CRF 20 under a cap at D = 0.5 s); the statmux changes the cap at any picture; a ceiling within the level and what H.222.0 §2.14.3.1's MBn drains (11.49 Mbit/s at 480i, 23.24 at 1080 and 720p) | refused at load above; real time below |
 | Pictures | Slate, black and live pictures (converted on the card by the MPEG-2 path's kernels, then downloaded), one copy into the worker | devconv test; real time with two live inputs |
 | Captions, AFD, bar data | T.35 SEI on every picture | SEI test; offline: cc_data and AFD on every picture, the text read back in display order; ffmpeg reads the 720p program's captions with their times |
-| Step-down | New worker first, old one drained, `end_of_seq`, the MPEG-2 path's gap and `VideoReconfig` | real time: a 1080i program that could not keep up stepped to 480i; 181 frames of 1080i, `end_of_seq`, then 988 of 704 × 480; `tb_h264::verify` and ffmpeg's strict decode find nothing |
+| Step-down | New worker first (at the statmux's restart rate), old one drained, `end_of_seq`, the splice of SPEC §9.4 (new stream from the old one's last DTS, x264 started with the buffer the time allows), `VideoReconfig` | real time: a 1080i program that could not keep up stepped to 480i; 181 frames of 1080i, `end_of_seq`, then 988 of 704 × 480; `tb_h264::verify` and ffmpeg's strict decode find nothing. 2026-11-30 with the splice (bagel, six 1080i programs, `medium`, one thread each): two stepped to 480i, each with a DTS step of 66.7 ms and one picture missing (before: D + 3 periods, 534 ms), SRAPs 167 and 234 ms apart, self-check nothing at S1-S3, `tb_h264::verify` no blocking finding on all six, ffmpeg strict 0 errors |
 | Failures | Worker crash: pictures in flight lost, restart with an IDR; circuit breaker logged at ERROR and in `encoder_circuit_open` | real time: SIGKILL at 20 s, open again 128 ms later, 11 pictures lost, the other program untouched |
 | Film mode | `film = "auto"` as for MPEG-2: `pic_struct` 5/6 (three fields) on 1080i and 480i, 7/8 (frame doubling and tripling) on 720p, each picture's field order given to x264; film with the NAL HRD refused (x264's CPB timing would contradict the PES times) | worker tests (`tb-encworker/tests/film.rs`); offline and real-time runs below |
 | Not supported | NVENC and VA-API (the trait has room) | |
@@ -217,12 +217,56 @@ Found and fixed by these runs: an MPEG-2 loss inside an access unit left the gat
 stamps off for good (`tb-passthrough` splitter); sound anchored before the picture's map
 was not anchored again (383 ms off).
 
-Not verified: H.264 runs on this machine shared the CPU with other builds (late encoder
-ticks, capture losses), so their checker results are not a compliance result; in one of them
-the self-check found, at one of two H.264 switches into passthrough, a 1-byte EB underflow
-and SCTE 128-2's random access interval exceeded (1.50 s: the encoder's last IDR, then the
-gap of the passed stream's D, up to 1 s). Not run: a format change mid-stream on the real
-server (the gate's tests cover it), the statmux with an H.264 passed stream, nixark, TVs.
+**Switches, the decoder at rest, final evidence (2026-11-30, bagel, after `main`'s 7.1 work
+was merged).** Inputs: the server's own carriers made from the sync clip with its sound
+5.1, stereo, 5.1 (`layout.ts`: 480i H.264 or MPEG-2 at 4 Mbit/s with AC-3 stereo and an
+E-AC-3 `auto` track; a 720p program and a 480i program of a real clip beside it), sent
+over UDP with faults at 40 s (5 packets lost), 65 s (AC-3 CRC), 80 s (H.264: 4 s of a 9
+Mbit/s program spliced in; MPEG-2: 60 stuffing packets a picture), 110 s (a 3 s stall),
+140 s (10 s of the 720p program spliced in: a format change) and 175 s (8 s without input:
+the session ends and the input returns). 245 s each, statmux on (a 9.9 Mbit/s pool), the
+passing program beside an MPEG-2 and an H.264 program encoding the sync clip, the decoder at
+rest while passing (the default).
+
+- **H.264.** 11 switches (6 into passthrough, 5 back). Into passthrough: DTS step 534 ms
+  (the passed stream's start: H.264 without HRD is taken as 1 s of buffer, the sync clip's
+  groups 0.5 s); back: 66.7 ms, one picture missing (before: 534 ms back, 1,101 ms in).
+  Longest SRAP interval 533.9 ms (before: 1.27 and 1.50 s). Self-check: nothing at S1-S3
+  until the run's stop (PTS-REPETITION and PID-MISSING after the server stopped sending).
+  `tb_h264::verify`: no blocking finding on the passing program, 7,305 access units, 495
+  IDR. ffmpeg strict decode: 0 errors in video and both tracks. 6,514 access units NAL-unit
+  equal to the input's. The E-AC-3 track's channels on air 2, 6, 2, 6, ... (encoded and
+  passed), decoded without error. Lip sync (beep minus flash, 169 beeps): −17 to +15 ms
+  apart from the format-change splice (38 to 104 ms while the 720p input was on) and one
+  beep at a switch. The statmux: committed never above the pool, the claim up to 4.0 Mbit/s,
+  the encoders 1.3 to 6.2 Mbit/s; the passing program held at least its floor.
+- **MPEG-2.** 9 switches: into passthrough 66.7 ms (before 534 ms), back 534 ms (the GPU
+  encoder needs its whole buffer); self-check nothing at S1-S3 to the stop; ffmpeg strict 0
+  errors in video and both tracks; 4,793 access units equal to the input's; lip sync −18 to
+  +73 ms, median −4 (193 beeps). (The stuffing fault fitted the ceiling with the new pacing
+  and passed.)
+- **The decoder at rest.** 2,639 pictures decoded for the passing input against 6,884 when
+  decoding always (same run otherwise); the fallback chain kept the input on air through
+  every passthrough; when the input stopped, the last passed picture, then the slate after
+  `hold`. Pictures decoded again when passthrough ended had first ended the mapper's session
+  and re-anchored the program (14 re-anchors in a run, fixed: 10, as many as the faults
+  cause); with decoding always, the same run showed a 440 ms sound offset for a minute after
+  the loss at 40 s, which the run with the decoder at rest does not (not explained).
+- **The 1-byte EB underflow** of the earlier runs was the checker's: it began an AVC access
+  unit at its delimiter's start code, not at the zero_byte before it (H.264 §B.1.2), and a
+  splice with a gap made the access unit before look one byte short. Fixed in `tb-ts-verify`.
+- **Passed E-AC-3 `auto`.** End to end (`tests/eac3_auto.rs`): a passed stream 5.1, stereo,
+  5.1 switches its PMT at the frame, versions 1 to 3, every frame under the PMT that
+  describes it, ffmpeg strict decode of 240 frames, channels 6, 2, 6. In real time the gate
+  refuses a passed stream whose rate changes within a run (`PT-A-RATE-CHANGE`, 448 to 192
+  kbit/s): the layout change goes through the encoder, then the new layout passes again.
+- **A format change** (720p spliced into a 480i program): `PT-FORMAT-SIZE`, ineligible,
+  transcoded (the decoder takes the new size), back to passthrough 10 s after 480i returned.
+
+Not verified: the rate fault for H.264 (the spliced 9 Mbit/s program is refused first by
+`PT-TIMESTAMPS`, its time stamps not following the input's); a switch back when the new
+x264 worker is slow to start (its first pictures are shed: seen once before the floor fix,
+a 667 ms step); nixark; TVs.
 
 ### 1.7 The modulator
 
