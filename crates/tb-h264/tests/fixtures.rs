@@ -301,3 +301,68 @@ fn mp4_length_prefixed_matches_annex_b() {
         assert!(a.nals.iter().any(|n| n.nal_type() == NalType::AUD));
     }
 }
+
+#[test]
+fn repackage_restores_delimiter_and_parameter_sets() {
+    use tb_h264::write::{Repackage, repackage};
+    let data = common::read("hd720p_baseline.264");
+    let aus = common::assemble(&data);
+    let sps = aus[0].nals[0].bytes.clone();
+    let pps = aus[0].nals[1].bytes.clone();
+    // Strip the parameter sets from the IDR access unit, then repackage the stream.
+    let mut stripped = Vec::new();
+    for au in &aus {
+        let nals: Vec<&[u8]> = au
+            .nals
+            .iter()
+            .filter(|n| !matches!(n.nal_type(), NalType::SPS | NalType::PPS))
+            .map(|n| n.bytes.as_slice())
+            .collect();
+        tb_h264::write::annex_b_access_unit(nals, &mut stripped);
+    }
+    let mut asm = tb_h264::au::Assembler::new();
+    for ps in [&sps, &pps] {
+        asm.add_out_of_band(&Nal::new(ps.clone()).unwrap()).unwrap();
+    }
+    let (nals, _) = split_annex_b(&stripped);
+    let mut stripped_aus = Vec::new();
+    for n in nals {
+        stripped_aus.extend(asm.push(Nal::new(n.to_vec()).unwrap()));
+    }
+    stripped_aus.extend(asm.finish());
+    let mut out = Vec::new();
+    let sets = [sps.as_slice(), pps.as_slice()];
+    for au in &stripped_aus {
+        repackage(
+            au,
+            &Repackage {
+                insert_aud: true,
+                parameter_sets: &sets,
+            },
+            &mut out,
+        );
+    }
+    let back = common::assemble(&out);
+    assert_eq!(back.len(), aus.len());
+    for (a, b) in back.iter().zip(aus.iter()) {
+        assert!(a.starts_with_aud());
+        let slices = |au: &tb_h264::au::AccessUnit| {
+            au.nals
+                .iter()
+                .filter(|n| n.nal_type().is_vcl())
+                .map(|n| n.bytes.clone())
+                .collect::<Vec<_>>()
+        };
+        // coded slices untouched
+        assert_eq!(slices(a), slices(b));
+    }
+    // AUD, SPS, PPS, then the original SEI and slice, in that order
+    let types: Vec<u8> = back[0].nals.iter().map(|n| n.nal_type().0).collect();
+    assert_eq!(types, [9, 7, 8, 6, 5]);
+    assert_eq!(back[0].aud, Some(0));
+    assert_eq!(back[1].aud, Some(1));
+    // and the AU-AUD findings are gone
+    let ids = common::rule_counts(&common::verify(&out, Config::default()));
+    assert!(!ids.contains_key("AU-AUD"));
+    assert!(!ids.contains_key("SRAP-PARAMS"));
+}
