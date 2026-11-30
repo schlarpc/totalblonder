@@ -229,7 +229,7 @@ pub struct Eac3Descriptor {
     /// its dependent substream, A/52 §G3.5 p.265), which Table G.3 allows only for a complete
     /// main service. 1 (1+1) is prohibited (A/53-6 §5.3). 5 is not allowed on service_type
     /// 0x02 and 0x03 (A/53-6 §7.1, §7.1.5, p.11): the lineup refuses it there
-    /// ([`crate::lineup::check_service_channels`]).
+    /// ([`crate::lineup::check_service_audio`]).
     pub number_of_channels: u8,
     /// `mainid_flag` 1 with this mainid (0..=7) and priority (1 primary, 2 other,
     /// 3 unspecified; A/52 Table A4.6). A program with several E-AC-3 streams shall send it

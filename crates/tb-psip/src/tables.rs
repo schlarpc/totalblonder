@@ -833,6 +833,30 @@ pub(crate) mod tests {
         assert!(Carrier::new(1, vec![vi]).is_err());
     }
 
+    /// On service_type 0x02 a program with audio needs an AC-3 complete main service (A/53-3
+    /// §5.1.3.1): E-AC-3 alone, or E-AC-3 beside an AC-3 VI track, is refused; on 0x07 E-AC-3
+    /// alone is accepted (A/53-6 §7.2).
+    #[test]
+    fn an_ordinary_channel_needs_an_ac3_main_service() {
+        use crate::lineup::ServiceType;
+        let mut p = program(1);
+        p.audio[0].codec = eac3(Lang::ENG, Some((0, 1)), 0);
+        let e = Carrier::new(1, vec![p.clone()]).unwrap_err().to_string();
+        assert!(e.contains("A/53-3 §5.1.3.1") && e.contains("0x07"), "{e}");
+        // An AC-3 visually impaired track does not count.
+        let mut q = p.clone();
+        q.audio.push(program(1).audio[0].clone());
+        q.audio[1].pid = EsPid::new(0x35).unwrap();
+        if let AudioCodec::Ac3(d) = &mut q.audio[1].codec {
+            d.bsmod = 2;
+            d.priority = 2;
+        }
+        let e = Carrier::new(1, vec![q]).unwrap_err().to_string();
+        assert!(e.contains("A/53-3 §5.1.3.1"), "{e}");
+        p.channel.service_type = ServiceType::Parameterized;
+        assert!(Carrier::new(1, vec![p]).is_ok());
+    }
+
     /// The descriptor loop of the first channel of a CVCT section.
     fn first_channel_descriptors(sec: &Section) -> Vec<u8> {
         let p = Parsed::parse(sec.bytes()).unwrap();
@@ -907,8 +931,11 @@ pub(crate) mod tests {
             d.number_of_channels = 4;
         }
         assert!(Carrier::new(1, vec![r.clone()]).is_err());
+        // 5.1 passes the channel rules, but E-AC-3 alone lacks the AC-3 complete main
+        // service 0x02 needs (A/53-3 §5.1.3.1).
         r.audio[0].max_channels = MaxChannels::new(6).unwrap();
-        assert!(Carrier::new(1, vec![r]).is_ok());
+        let e = Carrier::new(1, vec![r]).unwrap_err().to_string();
+        assert!(e.contains("A/53-3 §5.1.3.1"), "{e}");
     }
 
     /// H.264 on cable: High or Main at level 3.0, 4.0 or 4.2 (SCTE 128-1 §7.2).

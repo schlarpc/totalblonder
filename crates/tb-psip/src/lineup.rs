@@ -12,8 +12,10 @@
 //!   the main services of both codecs (A/53-3 §5.4.2; SCTE 54 §7.6, p.15); audio streams that
 //!   share language and service type (bsmod or audio_service_type) carry a component name
 //!   (A/65 §6.9.7, p.74; SCTE 54 §7.9.3.9);
+//! - on service_type 0x02 and 0x03, an AC-3 complete main service in every program with
+//!   audio (A/53-3 §5.1.3.1, §5.1.3.2, p.10-11; [`check_service_audio`]);
 //! - E-AC-3 of more than 5.1 only on a channel of service_type 0x07 (A/53-6 §7.1, §7.2;
-//!   [`check_service_channels`]), and no track's descriptor saying more channels than its
+//!   [`check_service_audio`]), and no track's descriptor saying more channels than its
 //!   [`Audio::max_channels`], which the component_list_descriptor of a 0x07 channel announces;
 //! - H.264 video at High or Main profile, Level 3.0, 4.0 or 4.2 (SCTE 128-1 §7.2, Table 6,
 //!   p.10-11);
@@ -125,11 +127,12 @@ impl std::fmt::Display for ChannelNumber {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ServiceType {
     /// 0x02: ATSC digital television: MPEG-2 or AVC video (A/53-3 Amendment 1 §1.2-1.3) with
-    /// AC-3 or E-AC-3 audio. On cable a program with audio needs one complete main service of
-    /// either codec (SCTE 54 §7.3). A/53-3 §5.1.3.1 asks terrestrial programs for an AC-3
-    /// one, so a program whose only main service is E-AC-3 may be silent on older receivers.
+    /// AC-3 or E-AC-3 audio. A program with audio "shall" have an AC-3 complete main
+    /// service (A/53-3 §5.1.3.1, p.10). The clause is not limited to terrestrial use, and
+    /// cable takes it too: SCTE 54 §7.3 holds E-AC-3 to A/53-6, whose §7.1 adds E-AC-3 only
+    /// beside that AC-3 one. E-AC-3 alone needs [`ServiceType::Parameterized`].
     DigitalTv,
-    /// 0x03: ATSC audio only.
+    /// 0x03: ATSC audio only. The same AC-3 complete main rule (A/53-3 §5.1.3.2, p.11).
     AudioOnly,
     /// 0x07: parameterized service (A/71 §4; A/53-3 §5.1.3.3). Its VCT entry carries
     /// component_list_descriptor()s naming the stream types a receiver must decode
@@ -388,6 +391,8 @@ pub struct Carrier {
     programs: Vec<Program>,
 }
 
+/// Checks a program's audio against its service_type.
+///
 /// Refuses an E-AC-3 stream of more than 5.1 channels (descriptor number_of_channels `101`,
 /// a dependent substream) on a program whose service_type does not allow it: on 0x02 and
 /// 0x03 an E-AC-3 stream "shall consist of a single independent substream" and a main service
@@ -399,7 +404,13 @@ pub struct Carrier {
 /// It also refuses a track whose descriptor says more channels than its
 /// [`Audio::max_channels`] (what the VCT of a 0x07 channel announces), or whose
 /// `max_channels` is more than the service type allows.
-pub fn check_service_channels(p: &Program) -> Result<(), Error> {
+///
+/// On 0x02 and 0x03 it refuses a program with audio but no AC-3 complete main service (bsmod
+/// 0): "There shall be at least one audio elementary stream that is an AC-3 complete main
+/// audio service (CM)" (A/53-3 §5.1.3.1, §5.1.3.2, p.10-11; A/53-6 §7.1 note). A VI or HI
+/// AC-3 track does not count. On 0x07 any number of audio services of either codec is
+/// allowed (A/53-6 §7.2).
+pub fn check_service_audio(p: &Program) -> Result<(), Error> {
     let n = p.number.get();
     let st = p.channel.service_type;
     let beyond_5_1 = p
@@ -439,6 +450,18 @@ pub fn check_service_channels(p: &Program) -> Result<(), Error> {
                  {max} (A/53-6 §7.2.9)"
             )));
         }
+    }
+    let ac3_main = p
+        .audio
+        .iter()
+        .any(|a| a.codec.ac3().is_some() && a.codec.complete_main());
+    if st != ServiceType::Parameterized && !p.audio.is_empty() && !ac3_main {
+        return Err(Error::Lineup(format!(
+            "program {n}: no AC-3 complete main audio service on service_type 0x{:02X}, \
+             which needs one (A/53-3 §5.1.3.1, §5.1.3.2); a parameterized service (0x07) \
+             may carry E-AC-3-only audio (A/53-6 §7.2)",
+            st.code()
+        )));
     }
     Ok(())
 }
@@ -508,7 +531,7 @@ impl Carrier {
                     "program {n} has two primary audio streams"
                 )));
             }
-            check_service_channels(p)?;
+            check_service_audio(p)?;
             let mut mainids = HashSet::new();
             for (i, a) in p.audio.iter().enumerate() {
                 if let AudioCodec::Ac3(d) = &a.codec

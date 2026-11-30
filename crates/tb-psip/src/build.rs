@@ -128,7 +128,7 @@ impl OnAir {
 /// content have the same version. A rating the PMT cannot carry is left out (the second value
 /// is then true), as a build does.
 pub fn pmt_table(p: &Program, versions: &mut Versions) -> Result<(Table, bool), Error> {
-    crate::lineup::check_service_channels(p)?;
+    crate::lineup::check_service_audio(p)?;
     let pid = p.pmt_pid.pid();
     let key = Key {
         pid: pid.get(),
@@ -704,7 +704,8 @@ mod tests {
     }
 
     /// 7.1 E-AC-3 (number_of_channels 101) is refused on a service_type 0x02 program, in the
-    /// lineup and in a PMT for a stream on air (A/53-6 §7.1, §7.1.5).
+    /// lineup and in a PMT for a stream on air (A/53-6 §7.1, §7.1.5), and so is E-AC-3 with
+    /// no AC-3 complete main service (A/53-3 §5.1.3.1).
     #[test]
     fn seven_one_is_refused_on_service_type_2() {
         let mut ps = carrier().programs().to_vec();
@@ -714,7 +715,14 @@ mod tests {
             Err(Error::Lineup(m)) if m.contains("A/53-6 §7.1")
         ));
         assert!(pmt_table(&ps[0], &mut Versions::new()).is_err());
+        // 5.1 E-AC-3 alone on 0x02 lacks the AC-3 complete main service (A/53-3 §5.1.3.1);
+        // on 0x07 it is fine.
         ps[0].audio[0].codec = eac3(4);
+        assert!(matches!(
+            pmt_table(&ps[0], &mut Versions::new()),
+            Err(Error::Lineup(m)) if m.contains("A/53-3 §5.1.3.1")
+        ));
+        ps[0].channel.service_type = crate::lineup::ServiceType::Parameterized;
         assert!(pmt_table(&ps[0], &mut Versions::new()).is_ok());
     }
 
@@ -765,6 +773,8 @@ mod tests {
     #[test]
     fn on_air_streams_change_the_pmt_alone() {
         let mut ps = carrier().programs().to_vec();
+        // E-AC-3 alone needs service_type 0x07 (A/53-3 §5.1.3.1).
+        ps[0].channel.service_type = crate::lineup::ServiceType::Parameterized;
         ps[0].audio[0].codec = eac3(4);
         let c = Carrier::new(0x0101, ps).unwrap();
         let cfg = GuideConfig::default();

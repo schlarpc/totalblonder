@@ -370,7 +370,7 @@ fn eac3_frames_fit_the_eac3_buffer() {
 fn a_switch_on_a_late_frame_moves_to_the_next() {
     let mut p = program(1);
     if let tb_psip::lineup::AudioCodec::Ac3(d) = &mut p.audio[0].codec {
-        d.bsmod = 2;
+        d.surround_mode = 2;
     }
     let mut versions = tb_psip::version::Versions::new();
     tb_psip::build::pmt_table(&program(1), &mut versions).unwrap();

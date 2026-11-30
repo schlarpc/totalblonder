@@ -152,18 +152,21 @@ fn h264_and_eac3_pass_the_checker() {
         .map(|k| k.info().id)
         .collect();
     assert!(serious.is_empty(), "{serious:?}\n{}", r.details());
-    // The one note: E-AC-3 is the only complete main audio (A/53-3 asks for AC-3).
+    // The one note: the AVC component of the 0x07 channel has no stream_info_details.
     let notes: Vec<&str> = r.counts.keys().map(|k| k.info().id).collect();
-    assert!(notes.iter().all(|n| *n == "PMT-AUDIO-AC3-CM"), "{notes:?}");
+    assert!(
+        notes.iter().all(|n| *n == "VCT-CLIST-AVC-DETAILS"),
+        "{notes:?}"
+    );
 }
 
 /// 7.1 access units from the tb-ac3 encoder (independent substream 0 and its dependent
 /// substream, 1024 kbit/s: 4,096 bytes) through the mux: each access unit goes whole into
 /// one PES packet that begins with independent substream 0 (A/52 §G3.3), the E-AC-3 buffer of
-/// 12,896 bytes holds them, and the PTS steps by one access unit. The checker parses the
-/// dependent substreams and reports what the stream is: two substreams on a service_type 0x02
-/// channel, which A/53-6 §7.1.5 does not allow, under a descriptor that says up to 5.1 (the
-/// lineup cannot say more there). Nothing else.
+/// 12,896 bytes holds them, and the PTS steps by one access unit. The program is on a
+/// service_type 0x07 channel described as 7.1 (number_of_channels 101, max_channels 8): the
+/// checker parses the dependent substreams and finds them as described. The one note is the
+/// AVC component's empty stream_info_details.
 #[test]
 fn seven_one_access_units_through_the_mux() {
     let cfg = tb_ac3::Eac3SevenOneConfig::new(1024).unwrap();
@@ -182,19 +185,14 @@ fn seven_one_access_units_through_the_mux() {
         })
         .collect();
     assert!(aus.iter().all(|a| a.len() == 4096));
-    let r = h264_and_eac3(4, 4, |j| aus[j as usize].clone());
-    let mut ids: Vec<&str> = r.counts.keys().map(|k| k.info().id).collect();
-    ids.sort_unstable();
-    assert_eq!(
-        ids,
-        vec!["DESC-EAC3-STREAM", "ES-EAC3-ATSC", "PMT-AUDIO-AC3-CM"],
-        "{}",
-        r.details()
-    );
+    let r = h264_and_eac3(5, 4, |j| aus[j as usize].clone());
+    let ids: Vec<&str> = r.counts.keys().map(|k| k.info().id).collect();
+    assert_eq!(ids, vec!["VCT-CLIST-AVC-DETAILS"], "{}", r.details());
 }
 
 /// An H.264 program with E-AC-3 audio described with `channels` (A/52 Table G.3), muxed for
-/// `seconds` with access unit `au(j)` every 32 ms, and the checker's report.
+/// `seconds` with access unit `au(j)` every 32 ms, and the checker's report. E-AC-3 alone
+/// needs a parameterized channel (0x07; A/53-3 §5.1.3.1, A/53-6 §7.2).
 fn h264_and_eac3(channels: u8, seconds: u64, au: impl Fn(u64) -> Vec<u8>) -> tb_ts_verify::Report {
     let mut p = program(1);
     p.video.codec = tb_psip::lineup::VideoCodec::H264 {
@@ -209,6 +207,10 @@ fn h264_and_eac3(channels: u8, seconds: u64, au: impl Fn(u64) -> Vec<u8>) -> tb_
         asvc: None,
         lang: Lang::ENG,
     });
+    p.channel.service_type = tb_psip::lineup::ServiceType::Parameterized;
+    if channels == 5 {
+        p.audio[0].max_channels = tb_psip::descriptor::MaxChannels::new(8).unwrap();
+    }
     let carrier = Carrier::new(0x0101, vec![p]).unwrap();
     let leap = LeapSeconds(18);
     let now = GpsSeconds::from_unix(UNIX0, leap).unwrap();
@@ -400,6 +402,8 @@ fn switching(script: impl Fn(u64) -> Vec<Push>) -> Switched {
     };
     // The lineup plans 5.1; what is on air is the mode's.
     p.audio[0].codec = eac3(7);
+    // E-AC-3 alone needs a parameterized channel (A/53-3 §5.1.3.1; A/53-6 §7.2).
+    p.channel.service_type = tb_psip::lineup::ServiceType::Parameterized;
     let carrier = Carrier::new(0x0101, vec![p]).unwrap();
     let on_air = |acmod: u8| OnAir {
         video: None,
