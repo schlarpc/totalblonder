@@ -51,11 +51,18 @@ pub struct MapperConfig {
     pub jump_packets: u32,
     /// Time constant of the depth term (default 10 minutes; zero: no depth term). The skew
     /// estimate corrects the slope of the buffer depth, not the depth: its estimation noise
-    /// integrates into a random walk. The depth term adds `(J − depth) / depth_tau` to the
-    /// skew, depth being measured without network delay on the fastest frame of the newest
-    /// skew bucket, so the depth returns to `J` with this time constant instead of wandering
-    /// (the video analog of the audio clock's "small proportional correction on the audio
-    /// buffer depth", SPEC §5.4). [choice: the SPEC leaves it open]
+    /// integrates into a random walk. The depth term adds `(settled − depth) / depth_tau` to
+    /// the skew, so the depth returns to the depth the session settled at with this time
+    /// constant instead of wandering (the video analog of the audio clock's "small
+    /// proportional correction on the audio buffer depth", SPEC §5.4). Both depths are
+    /// measured without network delay, on the fastest frame of a skew bucket. The settled
+    /// depth is that of the first bucket after the session's first four seconds, brought into
+    /// `[J/2, 3J/2]`; it grows (within that) when a later bucket is deeper by 10 ms or more,
+    /// as when the decoder was slow for the session's first seconds. It is not `J`: a session's first
+    /// picture is often slower than the ones after it (a decoder just opened), so its buffer
+    /// is that much deeper than it was set up to be, and working that off moved the map, and
+    /// the sound with it, by tens of milliseconds over half an hour (a locked session keeps
+    /// that depth too). [choice: the SPEC leaves it open]
     pub depth_tau: Ticks27,
     /// Clamp of the depth term alone, parts per million (default 50): it stays weak beside
     /// the estimate, and the sum is clamped to `skew_max_ppm`.
@@ -92,6 +99,11 @@ pub struct MapperConfig {
 /// of 16.7 ms in 33 s, and what the sound's pitch is off by meanwhile (a hundredth of a
 /// semitone).
 pub const LOCK_SLEW_PPM: i64 = 500;
+/// How much deeper than the depth a following session keeps the buffer must be found before
+/// that depth is kept instead (`MapperConfig::depth_tau`): 10 ms, more than a producer at the
+/// clamp of the depth term's ±50 parts per million moves it while the first skew estimate
+/// settles (about a minute: 3 ms), less than a decoder that was slow at the start leaves.
+const DEPTH_GROWTH: i128 = 270_000;
 /// Time constant of the end of such a move (the last 2.5 ms), 27 MHz ticks: 5 s.
 const LOCK_TAU: i128 = 5 * 27_000_000;
 
@@ -170,6 +182,9 @@ struct Session {
     start: (i64, i64),
     /// The depth a locked session keeps, once its first bucket has said what it is.
     lock_depth: Option<i64>,
+    /// The depth a following session keeps (`MapperConfig::depth_tau`), once the first
+    /// bucket after its first four seconds has said what it is.
+    depth_ref: Option<i64>,
     /// Buckets in a row that said the depth is off, signed.
     lock_votes: i8,
     /// The input time from the picture before to the last one.
@@ -209,6 +224,7 @@ impl Session {
                 skew,
                 start: (pts, out),
                 lock_depth: None,
+                depth_ref: None,
                 lock_votes: 0,
                 frame_in: 0,
                 lock_target: 0,
@@ -240,6 +256,7 @@ impl Session {
         self.start = (self.anchor_in, sat(self.anchor_out_n.div_euclid(PPB)));
         self.lock_target = 0;
         self.lock_depth = None;
+        self.depth_ref = None;
         self.lock_votes = 0;
         self.lock_seen = None;
     }
@@ -254,25 +271,58 @@ impl Session {
         sat(self.map_n(pts).div_euclid(PPB))
     }
 
-    /// The depth term of the skew in parts per billion: `(J − depth) / depth_tau`, clamped to
-    /// `depth_max_ppm`. `depth` is how long the fastest frame of the newest closed skew bucket
-    /// waits before it is due (`out − arrival` at the transit floor: network delay only ever
-    /// makes a frame later, so this is the depth the jitter buffer was set up with, `J` at the
-    /// session start). A buffer shallower than `J` raises the skew (output times move later),
-    /// a deeper one lowers it. Integer arithmetic: the term is exact and has no state.
+    /// The depth of the fastest frame of the newest closed skew bucket: how long it waits
+    /// before it is due (`out − arrival` at the transit floor: network delay and a slow
+    /// decoder only ever make a frame later, so this is the depth the jitter buffer really
+    /// has), with that frame's input time.
+    fn floor_depth(&self) -> Option<(i64, i128)> {
+        let (x, d) = self.skew.floor()?;
+        Some((x, i128::from(self.map(x)) - (i128::from(x) + i128::from(d))))
+    }
+
+    /// Notes the depth the session keeps (`MapperConfig::depth_tau`): that of the first
+    /// bucket after the session's first four seconds (a source that starts with what it has
+    /// in hand delivers those all at once, each earlier against its time than anything after),
+    /// brought into `[J/2, 3J/2]`; then a bucket deeper by [`DEPTH_GROWTH`] or more (within
+    /// `3J/2`): the depth was measured while the frames came late.
+    fn settle_depth(&mut self, cfg: &MapperConfig) {
+        let Some((x, depth)) = self.floor_depth() else {
+            return;
+        };
+        if i128::from(x) < i128::from(self.start.0) + 4 * 27_000_000 {
+            return;
+        }
+        let j = i128::from(cfg.jitter.0);
+        let keep = match self.depth_ref.map(i128::from) {
+            None => depth.clamp(j / 2, j * 3 / 2),
+            Some(r) if depth - r >= DEPTH_GROWTH && depth * 2 <= j * 3 => depth,
+            Some(r) => r,
+        };
+        self.depth_ref = Some(sat(keep));
+    }
+
+    /// The depth term of the skew in parts per billion: `(settled − depth) / depth_tau`,
+    /// clamped to `depth_max_ppm` (`MapperConfig::depth_tau`), `depth` that of the newest
+    /// bucket ([`Session::floor_depth`]) and `settled` what [`Session::settle_depth`] keeps.
+    /// A buffer shallower than it settled at raises the skew (output times move later), a
+    /// deeper one lowers it. Integer arithmetic: the term is exact and has no state.
     fn depth_term_ppb(&self, cfg: &MapperConfig) -> i64 {
         let tau = i128::from(cfg.depth_tau.0);
-        let Some((x, d)) = self.skew.floor() else {
-            return 0;
-        };
         if tau <= 0 || cfg.depth_max_ppm.is_nan() || cfg.depth_max_ppm <= 0.0 {
             return 0;
         }
-        let depth = i128::from(self.map(x)) - (i128::from(x) + i128::from(d));
-        let err = i128::from(cfg.jitter.0) - depth;
+        let (Some((_, depth)), Some(keep)) = (self.floor_depth(), self.depth_ref) else {
+            return 0;
+        };
+        let err = i128::from(keep) - depth;
         let max = (cfg.depth_max_ppm.min(100_000.0) * 1000.0) as i128;
         // |err| < 2^65 and PPB < 2^30: the product fits i128
         sat((err * PPB / tau).clamp(-max, max))
+    }
+
+    /// The depth the session keeps (`MapperConfig::depth_tau`), once known.
+    fn settled_depth(&self) -> Option<i64> {
+        self.depth_ref
     }
 
     /// Stall deadline: output time of the last consistent frame clamped to its buffer, plus the
@@ -446,6 +496,9 @@ impl Session {
         }
         // SPEC §5.3 Skew estimate. Re-anchor at this frame so the map stays continuous.
         let estimated = self.skew.sample(pts, arrival);
+        if !self.pinned && cfg.lock.is_none() {
+            self.settle_depth(cfg);
+        }
         if self.pinned {
             // the caller's map: nothing moves it
         } else if let Some(unit) = cfg.lock.filter(|u| u.0 > 0) {
@@ -595,6 +648,15 @@ impl Mapper {
     /// Whether a session is running.
     pub fn in_session(&self) -> bool {
         self.session.is_some()
+    }
+
+    /// The buffer depth a following session keeps (`MapperConfig::depth_tau`): `None` without
+    /// a session or until the first skew bucket after its first four seconds.
+    pub fn settled_depth(&self) -> Option<Ticks27> {
+        self.session
+            .as_ref()
+            .and_then(Session::settled_depth)
+            .map(Ticks27)
     }
 
     /// The session's current skew in parts per million (`None` without a session). Positive
@@ -863,9 +925,13 @@ mod tests {
             if let Some(at) = r.at()
                 && k > n - 30 * 600
             {
-                // depth against the jitter-free arrival
+                // depth against the jitter-free arrival, from the depth the session keeps
+                // (that of its first bucket after four seconds)
                 let depth = at.0 - (real + 1_350_000);
-                depth_err = depth_err.max((depth - MapperConfig::default().jitter.0).abs());
+                let keep = m
+                    .settled_depth()
+                    .map_or(MapperConfig::default().jitter.0, |t| t.0);
+                depth_err = depth_err.max((depth - keep).abs());
                 dmin = dmin.min(depth);
                 dmax = dmax.max(depth);
                 skew_err = skew_err.max((m.skew_ppm().unwrap_or(0.0) - expected).abs());
@@ -892,8 +958,9 @@ mod tests {
         assert_eq!(r.end, None);
         assert!(r.skew_err < 0.05, "skew error {}", r.skew_err);
         // the depth term brings back the few ms the depth moved while the first window filled
-        // (time constant 10 minutes): in the last 10 of the 30 minutes it is within 1 ms of J
-        // and still closing in
+        // (time constant 10 minutes): in the last 10 of the 30 minutes it is within 1 ms of
+        // the depth the session settled at (`J` and the 0.5 ms the producer's clock moved it
+        // in the session's first seconds) and still closing in
         assert!(
             r.depth_spread < Ticks27::from_ms(1).0,
             "depth drift {}",
@@ -927,8 +994,9 @@ mod tests {
         assert_eq!(r.end, None);
         assert!(r.skew_err < 0.05, "skew error {}", r.skew_err);
         // the depth term brings back the few ms the depth moved while the first window filled
-        // (time constant 10 minutes): in the last 10 of the 30 minutes it is within 1 ms of J
-        // and still closing in
+        // (time constant 10 minutes): in the last 10 of the 30 minutes it is within 1 ms of
+        // the depth the session settled at (`J` and the 0.5 ms the producer's clock moved it
+        // in the session's first seconds) and still closing in
         assert!(
             r.depth_spread < Ticks27::from_ms(1).0,
             "depth drift {}",
@@ -1197,5 +1265,44 @@ mod tests {
             (r.m.skew_ppb(), r.depth_err, r.end)
         };
         assert_eq!(go(), go());
+    }
+
+    /// A producer on our own clock (a file read by this machine) whose first picture comes
+    /// 100 ms late, as the first picture of a decoder just opened does, then every picture
+    /// within 0 to 20 ms of its time. The buffer is then 100 ms deeper than `J`, and that is
+    /// the depth the session keeps: the map does not move to work it off. Until 2026-11-30
+    /// the depth term pulled the depth to `J`, and the map moved at its 50 parts per million
+    /// (3 ms a minute) for half an hour, the sound with it. Over half an hour after the first
+    /// minute the map stays within a millisecond.
+    #[test]
+    fn a_slow_first_picture_is_kept_not_worked_off() {
+        const P: i64 = 900_900;
+        let mut m = mapper();
+        let mut seed = 0x1234_5678u64;
+        let (mut lo, mut hi) = (i64::MAX, i64::MIN);
+        for k in 0..30 * 60 * 31 {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let late = if k == 0 { 2_700_000 } else { 0 };
+            let arrival = k * P + 1_350_000 + ((seed >> 33) % 540_000) as i64 + late;
+            let at = m
+                .frame(Ticks27(k * P), Ticks27(arrival), k == 0)
+                .at()
+                .unwrap()
+                .0;
+            if k > 30 * 60 {
+                lo = lo.min(at - k * P);
+                hi = hi.max(at - k * P);
+            }
+        }
+        assert!(hi - lo < 27_000, "the map moved {} µs", (hi - lo) / 27);
+        let settled = m.settled_depth().unwrap().0;
+        let j = MapperConfig::default().jitter.0;
+        assert!(
+            settled > j + 90 * 27_000,
+            "settled at {} ms",
+            settled / 27_000
+        );
     }
 }

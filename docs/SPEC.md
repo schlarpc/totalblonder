@@ -359,10 +359,18 @@ from input timestamps to carrier STC time.
   relative to ours. `skew` follows the estimate through a
   slow filter and is clamped to ±500 ppm. It moves audio and video together, so it never
   changes their relative timing. The estimate corrects the slope of the buffer depth only, so
-  a weak depth term is added to it: `(J − depth) / 10 min`, at most 50 ppm, with the depth
-  measured on the fastest frame of the newest window bucket. Without it the estimation noise
-  integrates into a random walk of the depth (tens of ms in a month); with it the depth stays
-  within a few ms of `J` (`crates/tb-timeline/tests/long_run.rs`).
+  a weak depth term is added to it: `(settled − depth) / 10 min`, at most 50 ppm, with the
+  depth measured on the fastest frame of the newest window bucket. Without it the estimation
+  noise integrates into a random walk of the depth (tens of ms in a month); with it the depth
+  stays within a few ms of where it settled (`crates/tb-timeline/tests/long_run.rs`).
+  **[changed 2026-11-30]** `settled` is the depth of the first bucket after the session's
+  first 4 s, brought into `[J/2, 3J/2]`, and a later bucket's when it is 10 ms or more deeper
+  (a decoder that was slow at the start). It was `J`. A session's first picture is often
+  slower than the ones after it (a decoder just opened), so the buffer is that much deeper
+  than `J`, and the term worked that off at its 50 ppm: the map moved 3 ms a minute for half
+  an hour and more, and passed sound with a fixed anchor slipped out of its lip-sync window
+  every 10 to 11 minutes (§9.4; STATUS §1.6b). A locked session already kept its settled
+  depth.
 - **Discontinuity.** A session ends, and the next packet starts a new one, when any of these
   holds: the transport connection closed; a timestamp goes backwards; the difference between
   the input timestamp step and the arrival-time step exceeds `reset_threshold` (default
