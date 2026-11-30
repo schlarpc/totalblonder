@@ -1796,7 +1796,10 @@ pub fn run<D: SurfaceDevice>(
                             // inelastic from now: its need rises at once (funded before any
                             // other program is raised); the encoder's rate is released only
                             // once its last access unit has left the mux
-                            match ctl.set_inelastic(s.plan.index, params.es_bps.max(1), last) {
+                            // (never below the program's floor: the encoder that takes over
+                            // again starts at what the program holds, and must have its floor)
+                            let need = params.es_bps.max(s.plan.min_bps);
+                            match ctl.set_inelastic(s.plan.index, need, last) {
                                 Ok(c) => cmds = c,
                                 Err(e) => refused = Some(format!("the statmux: {e}")),
                             }
@@ -2350,6 +2353,7 @@ pub fn run<D: SurfaceDevice>(
             let s = &sessions[i];
             let Some(hp) = s.pass.as_ref() else { continue };
             let (idx, c) = (s.plan.index, s.carrier);
+            let need = need.map(|n| n.max(s.plan.min_bps));
             let mut cmds = Vec::new();
             if let Some(ctl) = sm
                 .as_mut()
