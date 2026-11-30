@@ -89,6 +89,11 @@ impl SkewEstimator {
         self.done.back().map(|p| (p.x, p.d))
     }
 
+    /// The minimum of every closed bucket of the window, oldest first (as [`Self::floor`]).
+    pub(crate) fn floors(&self) -> impl Iterator<Item = (i64, i64)> + '_ {
+        self.done.iter().map(|p| (p.x, p.d))
+    }
+
     /// One frame of the session (input time, arrival time, arrival never decreasing). Returns
     /// true when the filtered skew was updated.
     pub(crate) fn sample(&mut self, x: i64, arrival: i64) -> bool {

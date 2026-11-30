@@ -282,7 +282,29 @@ impl Session {
             && self.lock_seen != Some(x)
         {
             self.lock_seen = Some(x);
-            let depth = i128::from(self.map(x)) - (i128::from(x) + i128::from(d)) + left;
+            // The fastest frame of the whole window (half a minute), not of the last bucket:
+            // a frame's arrival is when it came out of the decoder, and a decoder in
+            // software is tens of milliseconds slower for seconds on end when the pictures
+            // are hard or the machine is busy. That is not the producer's clock, and one
+            // frame in half a minute that came through as fast as ever says so. (By the
+            // last bucket alone, an input decoded in software was moved a picture a minute.)
+            //
+            // Not the session's first four seconds either: a source that starts with what
+            // it has in hand (a file, a connection that begins with its last group of
+            // pictures) delivers those all at once, each earlier against its time than
+            // anything after them will be.
+            let _ = (x, d);
+            let settled = i128::from(in0) + 4 * 27_000_000;
+            let Some(depth) = self
+                .skew
+                .floors()
+                .filter(|&(x, _)| i128::from(x) >= settled)
+                .map(|(x, d)| i128::from(self.map(x)) - (i128::from(x) + i128::from(d)))
+                .max()
+            else {
+                return self.hold(pts, left);
+            };
+            let depth = depth + left;
             match self.lock_depth {
                 // The first bucket says what depth the session really has: a session's first
                 // picture is often slower than the ones after it (a decoder that has just
@@ -340,6 +362,11 @@ impl Session {
             }
         }
         let left = i128::from(self.lock_target) - dev;
+        self.hold(pts, left);
+    }
+
+    /// The rate that takes a locked map the `left` it has to go to its target.
+    fn hold(&mut self, pts: i64, left: i128) {
         let max = i128::from(LOCK_SLEW_PPM) * 1000;
         let ppb = sat((left * PPB / LOCK_TAU).clamp(-max, max));
         if ppb != self.skew_ppb {
