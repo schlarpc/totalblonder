@@ -28,7 +28,11 @@
 //!    whose path drops or repeats pictures) and anchors anew. This is the video analog of the
 //!    mapper's locked session (`tb_timeline::MapperConfig::lock`), which keeps a rate of
 //!    exactly 1 and moves by a whole picture when the depth has moved; here the move is a
-//!    slip, because coded pictures cannot be dropped or repeated.
+//!    slip, because coded pictures cannot be dropped or repeated. The program's map has one
+//!    owner ([`ProgramMap`]: the video gate's run map, else the input's mapper's), defined
+//!    once the input is on air whatever the video does; the audio gates anchor on it and keep
+//!    their anchor while their sound is within ATSC IS-191's lip-sync window of it
+//!    ([`Rule::AudioSync`]).
 //! 4. **Switching is a stream change** (SPEC §12.1): the old stream ends cleanly, no byte of
 //!    the new one enters the decoder's buffers before the old one's last decoding time, and
 //!    the new one starts at a random access point with new multiplexer parameters, a start

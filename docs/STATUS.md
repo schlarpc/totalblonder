@@ -263,6 +263,43 @@ rest while passing (the default).
 - **A format change** (720p spliced into a 480i program): `PT-FORMAT-SIZE`, ineligible,
   transcoded (the decoder takes the new size), back to passthrough 10 s after 480i returned.
 
+**Library content, sound passing beside refused video (2026-11-30, bagel, RX 7900 XTX).**
+A run of eight real clips found the sound held off for good when the video gate refused every
+group (`PT-REANCHOR` "the program's map is not known yet"), slips every couple of minutes on a
+following map, and 45 lines in 195 s from one stream. Fixed: one owner of the program's map
+(`tb_passthrough::ProgramMap`: the pictures' run map, else the mapper's), the sound kept within
+IS-191's window of it (`PT-A-SYNC`), reasons aggregated over the hysteresis, a format judged
+once at a key frame with every mismatch, server holds said only when they keep a compliant
+stream off, and an audio run's depth taken from its fastest frame of its first 4 s. Checked in
+real time with looping sync clips (flash and beep every 1.001 s; H.264 with groups of 250
+pictures), the video transcoded, 330 s and 360 s, three programs on one carrier captured
+over UDP:
+
+- **720p59.94 H.264 input, E-AC-3 2.0 128 kbit/s track.** The video eligible and refused
+  every group (`PT-GROUP-DURATION`, one line). The sound passed 13 s after start and stayed
+  passing to the end: 9,811 frames, every one the input's bytes. Lip sync on air (beep minus
+  flash, 323 beeps): −0.4 ms encoded, 8.6 ms passing, 25.3 ms after 280 s (the transcoded
+  pictures one 16.7 ms tick earlier as the map moved). The gate's own measure against the
+  map: 8.0 to 23.2 ms; the map (the mapper following) moved about 15 ms in five minutes.
+- **1080p23.976 H.264 input into a 1080i program, AC-3 5.1 384 kbit/s.** The video ineligible
+  in one line with `PT-FORMAT-SCAN` and `PT-FORMAT-RATE`, nothing more. The sound passed from
+  16 s to the end: 9,806 frames the input's (one more cut short by a packet the capture
+  lost). In the 360 s run, on air 14.5 ms, then 47.8 to 48.8 ms after 175 s: a 29.97 Hz tick
+  (33.4 ms) of frame-rate conversion on top of a 23 ms offset against the map, 3.8 ms past
+  IS-191's 45 ms. The window counts the map, not where the transcoded pictures land.
+- **Loops.** The two clips are 64.064 s, a whole number of pictures and of audio frames: a loop
+  leaves no gap, and the sound passed across five loops untouched. A third clip of 30 s whose
+  sound is 28 ms longer than its pictures shows what a loop does otherwise: the input's stamps
+  are carried on by the video (`continuity`), so the sound's stamps step back 27.7 ms at each
+  loop, the gate refuses that frame (`PT-A-CONTINUITY`), and the track passes again after the
+  10 s hysteresis: 20 s passing, 10 s encoded, two lines per loop.
+- **The log.** Four `passthrough.mode` lines for the two programs in 330 s (six in the
+  360 s run, with an audio slip the depth fix since removed); nothing at startup about the
+  input not being on air. Self-check: nothing at S1 to S3 until the stop (PCR accuracy, a
+  T-STD overflow and an audio PTS step at 330.1 s, the server stopping). `tb-ts-verify` on the
+  capture: PCR accuracy (the capture's timing), and 5 CC errors with a T-STD overflow where
+  the capture lost packets at 40 s (the self-check saw nothing there).
+
 Not verified: the rate fault for H.264 (the spliced 9 Mbit/s program is refused first by
 `PT-TIMESTAMPS`, its time stamps not following the input's); a switch back when the new
 x264 worker is slow to start (its first pictures are shed: seen once before the floor fix,

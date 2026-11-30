@@ -727,7 +727,19 @@ at most 1 s (and under two pictures) apart across every switch, as SCTE 128-2 as
 encoder's last picture before passthrough is an IDR picture, and a switch that could not keep
 that waits for a later group (`PT-SWITCH-RAP`). Sound switches at a frame boundary without a
 gap. Video and each track pass on their own: the picture may pass while the sound is encoded,
-and the reverse, on one timeline.
+and the reverse, on one timeline. A track can pass whatever the video does (also when the
+video is refused or in another format).
+
+**Lip sync of passed sound.** Passed sound is put on the program's timeline, where its
+pictures are (passed or encoded), within ATSC IS-191's window: at most 15 ms ahead of its
+pictures and at most 45 ms behind. It starts in the middle (1 ms ahead to 31 ms behind) and
+stays as long as the timeline moves less than the rest of the window. When the timeline moves
+further (an input whose clock drifts far from ours), the track goes through the encoder for
+3 s and then passes again in the middle of the window (`PT-A-SYNC`). `sync_ms` in
+`/api/state` and the metrics `passthrough_sound_late_ms` and `passthrough_sound_early_ms`
+show where it is. Encoded pictures from an input at another frame rate are shown on the
+output's frame ticks, up to about a frame from their time, and that adds to what you measure
+on air (measured: 48.8 ms behind at 29.97 Hz from a 23.976 Hz input).
 
 **The decoder while the video passes.** A passing program's video is not decoded (its decoder,
 often the card's, is free for other inputs). When the video stops passing, the decoder takes
@@ -754,9 +766,24 @@ WARN passthrough.mode service=pt carrier=1 program=1 channel=50.1 stream=video c
 ```
 
 Each reason names its rule (`PT-…` for the gates' own, or the verifier's id such as
-`SLICE-GAP`), the clause, what was seen and what is required, and where. A reason that stays
-is said once, with a count, not for every group. The same is in `/api/state` under
-`passthrough`, and in the metrics (labels `service`, `codec`, `stream`):
+`SLICE-GAP`), the clause, what was seen and what is required, and where. A line comes when the
+mode changes or a new rule joins the reasons, not for every group:
+
+- The reasons are every rule that refused the stream since it last passed or was compliant
+  for the whole hysteresis. A reason that comes and goes (a refused frame now and then) is
+  said once and then counted, with the first and last group it was seen in (`group`,
+  `last_group`). The line into passthrough says the reasons have cleared.
+- A video stream in another format (size, scan or frame rate) is ineligible from its first
+  key frame, in one line with every mismatch, and stays so, without a line per group, until
+  its format changes.
+- A hold of the server's (`PT-SOURCE`: the standby input or the slate is on air, or the live
+  input is not on air yet; `PT-SWITCH-REFUSED`; `PT-BACKLOG`; `PT-REANCHOR`) is said when it
+  ends passthrough, or once when it is what keeps a compliant stream off. A stream that waits
+  at startup for its input is not news.
+
+The same, and the holds not said, are in `/api/state` under `passthrough`, and in the metrics
+(labels `service`, `codec`, `stream`; every refused unit counted by rule, also those no line
+said):
 
 | Metric | What |
 |---|---|
@@ -765,6 +792,7 @@ is said once, with a count, not for every group. The same is in `/api/state` und
 | `passthrough_events_total{cause}` | Events by cause (compliant: into passthrough; refused, slip, blocked, input_ended, …) |
 | `passthrough_refusals_total{rule}` | Refused groups (frames) by rule id |
 | `passthrough_slips_total`, `passthrough_hold_slack_ms`, `passthrough_hold_deeper_ms`, `passthrough_hold_shallower_ms` | The producer's clock against ours |
+| `passthrough_sound_late_ms`, `passthrough_sound_early_ms` | Audio: how far the sound is behind (late) or ahead of (early) its pictures, at the last frame verified |
 | `passthrough_claim_bps`, `passthrough_granted_bps` | The passed stream's rate need and what the statmux grants |
 | `passthrough_grant_waits_total`, `passthrough_grant_late_total` | Access units that waited for the grant (should stay 0) |
 | `passthrough_switch_refused_total`, `passthrough_audio_missing_total` | Switches the hub could not make in time; passed audio frames that did not come in time |

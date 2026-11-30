@@ -1379,10 +1379,30 @@ has the design); this section is how the server runs them.
   of a time a passed stream covers, or decoded late because the gate held them, do not count
   against the decoder in the governor's measure. `decode_while_passing = true` decodes
   always, as before 2026-11-30.
-- **One map.** The video gate anchors a run on the program's frame grid; the input's mapper is
-  pinned to that map (`tb_timeline::Mapper::pin`, 1 ms early) and the audio gates anchor on
-  it. A slip, a late or incomplete group (a stall), or a slip of the sound re-anchors the
-  program: the video gate anchors afresh and every stream follows (`PT-REANCHOR`).
+- **One map [revised 2026-11-30].** `tb_passthrough::ProgramMap` is the one owner of the
+  program's map now. While the video gate has a run (passing, or verifying in the shadow), it
+  is that run's map, on the program's frame grid, and the input's mapper is pinned to it
+  (`tb_timeline::Mapper::pin`, 1 ms early). Otherwise (the video is ineligible or refused, or
+  anchors anew after a slip) it is the mapper's own map, the transcoded pictures'. So it is
+  known as soon as the input's first pictures are decoded, whatever the video gate does, and
+  the sound can pass on it. A slip, a late or incomplete group (a stall), or a slip of the
+  sound's hold re-anchors the program: the video gate anchors afresh and every stream follows
+  (`PT-REANCHOR`).
+- **Lip sync of passed sound [built 2026-11-30].** Passed audio frames are on our exact 32 ms
+  grid: they cannot follow a map that moves, and a mapper that follows the producer's clock
+  (§5.3) moves in small steps. So an audio run keeps its anchor while each frame is within
+  ATSC IS-191's window of its place on the program's map (the sound at most 15 ms ahead of
+  its pictures, at most 45 ms behind; standards-digest §5.5; `GateConfig::max_sound_lead`,
+  `max_sound_lag`). A run anchors on the grid frame nearest the middle of the window, so a new
+  anchor is 1 ms ahead to 31 ms behind. Beyond the window the track goes to the encoder at the
+  next frame and passes again after `resume_after_slip` (3 s), anchored on the map now
+  (`PT-A-SYNC`). The offset is measured on every frame: `sync_ms` in `/api/state`, the metrics
+  `passthrough_sound_late_ms` and `passthrough_sound_early_ms`. Measured on looping files with
+  the video transcoded (STATUS §1.6b): the following map moved about 15 ms in five minutes,
+  no slip. The window is against the map; transcoded pictures are shown on the output's frame
+  ticks, up to about a frame period from their map time, so the sound on air was 8.6 to
+  25.3 ms behind its pictures at 59.94 Hz, and 14.5 to 48.8 ms at 29.97 Hz from a 23.976 Hz
+  input (3.8 ms past IS-191's 45 ms there). The window does not yet count that tick.
 - **Switching** is a stream change (§12.1), carried out by the hub as the gate plans it: into
   passthrough, the encoder codes up to the plan's last picture and ends its stream, then the
   input's access units with the mux parameters of their stream; back, the passed stream's
@@ -1435,9 +1455,17 @@ has the design); this section is how the server runs them.
 - **Not passed** while the program's source is not its live input (`PT-SOURCE`). A passing
   program costs no encoder: the overload governor neither steps it nor counts it.
 - **Why a channel transcodes.** One `passthrough.mode` event per change of a stream's mode or
-  of its reasons, with every field of every reason (rule id, clause, observed, required,
-  group, access unit, count); metrics per service, codec and stream; `/api/state` field
-  `passthrough`.
+  when a rule joins its reasons, with every field of every reason (rule id, clause, observed,
+  required, group, access unit, count, last group); metrics per service, codec and stream;
+  `/api/state` field `passthrough`. The reasons are every rule that refused the stream since
+  it last passed or was compliant for the hysteresis: a reason that comes and goes within the
+  hysteresis is counted, not said again, and the set clears in the line into passthrough. A
+  video stream in another format is ineligible from its first random access point, said once
+  with every mismatch (size, scan, rate), and its groups are not judged until its format
+  changes. A block of the server's (`PT-SOURCE`, `PT-SWITCH-REFUSED`, `PT-BACKLOG`,
+  `PT-REANCHOR`) is said when it ends passthrough, or once when it keeps a compliant stream
+  off; a stream waiting at startup for its input is not news. Every refused unit is counted
+  by rule in the metrics, also those no line said.
 
 ### 9.5 Fallback chain **[decided]**
 
