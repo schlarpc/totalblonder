@@ -523,6 +523,7 @@ pub fn run_decoder(
                             // the previous session's share first, so it is not in the way
                             drop(seat.take());
                             cont.announced();
+                            load.session();
                             session_open = true;
                             fell_back = false;
                             video_info = s
@@ -561,6 +562,8 @@ pub fn run_decoder(
                                 .collect();
                         }
                         InputEvent::End(_) => {
+                            // (the program forgets with the session: it is told again)
+                            sparse_told = false;
                             session_open = false;
                             seat = None;
                             let _ = mapper.closed();
@@ -828,6 +831,7 @@ pub fn run_decoder(
                     stats.worker_exits.inc();
                     tracing::warn!(input = name, "decoder worker exited: {class:?}");
                     let _ = target.video.try_send(LiveEvent::Closed);
+                    sparse_told = false;
                     let (ev, pictures, blocks) = worker.take().unwrap_or_else(|| {
                         (
                             tb_telemetry::wide!("decoder.worker", generation = generation),

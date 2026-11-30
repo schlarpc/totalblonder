@@ -395,6 +395,21 @@ impl Place {
         self.admission.publish_levels(&g);
     }
 
+    /// The input starts a session: what was counted of the one before is forgotten, and the
+    /// governor does not count this one's first pictures ([`Governor::session`]).
+    pub fn session(&mut self) {
+        self.pictures = 0;
+        self.late = 0;
+        self.behind = false;
+        if let Some(id) = self.id {
+            self.admission
+                .governor
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .session(id, Instant::now());
+        }
+    }
+
     /// A picture came out of the decoder, `late` if after the hub needed it.
     pub fn picture(&mut self, late: bool) {
         self.pictures += 1;

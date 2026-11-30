@@ -267,6 +267,18 @@ impl Governor {
         }
     }
 
+    /// The input starts a session: the pictures of its first [`Policy::grace`] are not
+    /// counted. They are late when the session before ended in trouble of the input's own
+    /// (a source that fell behind, a connection that came back), which is no word on the
+    /// place they are decoded in.
+    pub fn session(&mut self, id: usize, now: Instant) {
+        let grace = self.policy.grace;
+        if let Some(Some(e)) = self.inputs.get_mut(id) {
+            e.seen.clear();
+            e.counted_from = now + grace;
+        }
+    }
+
     /// What the input takes in software, once its kind is known.
     pub fn set_cost(&mut self, id: usize, cost: f64) {
         if let Some(Some(e)) = self.inputs.get_mut(id) {
