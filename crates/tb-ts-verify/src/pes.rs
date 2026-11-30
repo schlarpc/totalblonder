@@ -4,7 +4,7 @@
 //! §6.4, §6.5) and E-AC-3 access units (A/52 Annex G §G3.3).
 
 use crate::avc::{self, Avc, AvcAu, Sps};
-use crate::eac3::{Eac3, Eac3Header};
+use crate::eac3::{Eac3, Eac3Au, Eac3Header};
 use crate::es::{Ac3, EsEvent, M2v};
 use crate::psi::{EsDesc, Kind};
 use crate::report::Sink;
@@ -291,6 +291,13 @@ pub(crate) struct EsState {
     ac3_compared: Option<(crate::es::Ac3Header, EsDesc)>,
     eac3_compared: Option<(Eac3Header, EsDesc)>,
     eac3_checked: Option<Eac3Header>,
+    eac3_au_checked: Option<(Eac3Au, EsDesc, Option<u8>)>,
+    /// The descriptor valid when the E-AC-3 access unit in progress began: the one it is
+    /// judged by.
+    eac3_au_desc: EsDesc,
+    /// The service_type of the program's virtual channel, once a VCT has said it: it decides
+    /// which E-AC-3 substreams are allowed (A/53-6 §7.1, §7.2).
+    pub(crate) service_type: Option<u8>,
     avc_checked: Option<(Sps, EsDesc)>,
     ev: Vec<EsEvent>,
     seq_noted: bool,
@@ -348,6 +355,9 @@ impl EsState {
             ac3_compared: None,
             eac3_compared: None,
             eac3_checked: None,
+            eac3_au_checked: None,
+            eac3_au_desc: EsDesc::default(),
+            service_type: None,
             avc_checked: None,
             ev: Vec::new(),
             seq_noted: false,
@@ -979,6 +989,7 @@ impl EsState {
         let unit = |off: u64| unit_base + (off as f64 - es_base as f64);
         match e {
             EsEvent::AuStart { off } => {
+                self.eac3_au_desc = self.desc;
                 let first_in_pes = self.au_in_pes == 0;
                 self.au_in_pes += 1;
                 if self.kind == Kind::Avc {
@@ -1030,6 +1041,21 @@ impl EsState {
                         }
                     }
                     m.au_start(u.max(0.0), time, arrival, sink);
+                }
+            }
+            EsEvent::AuMore { off } => {
+                if let Some(m) = &mut self.model
+                    && m.p.audio
+                {
+                    m.extend_end(unit(off), ctx.sink);
+                }
+            }
+            EsEvent::Eac3Au(au) => {
+                let desc = self.eac3_au_desc;
+                let key = (au, desc, self.service_type);
+                if self.eac3_au_checked != Some(key) {
+                    self.eac3_au_checked = Some(key);
+                    check_eac3_au(au, desc, self.service_type, self.pid, ctx.sink);
                 }
             }
             EsEvent::AuEnd { off } => {
@@ -1184,7 +1210,8 @@ fn check_sps(s: Sps, desc: EsDesc, pid: u16, sink: &mut Sink) {
     }
 }
 
-/// An E-AC-3 syncframe against A/53 Part 6 (§5.1, §5.3, §7.1.5).
+/// An E-AC-3 syncframe against A/53 Part 6 (§5.1, §5.3, §7.1.5, §7.2.8.1–2). The rules on the
+/// substreams together are [`check_eac3_au`]'s.
 fn check_eac3_atsc(h: Eac3Header, pid: u16, sink: &mut Sink) {
     let mut bad: Vec<String> = Vec::new();
     if h.fscod != 0 {
@@ -1202,18 +1229,132 @@ fn check_eac3_atsc(h: Eac3Header, pid: u16, sink: &mut Sink) {
     if h.bsid > 10 && h.acmod == 0 {
         bad.push("acmod 0 (1+1) is prohibited".into());
     }
-    if h.strmtyp != 0 || h.substreamid != 0 {
-        bad.push(format!(
-            "strmtyp {} substreamid {}: the stream is one independent substream 0",
-            h.strmtyp, h.substreamid
-        ));
-    }
-    let kbps = h.size as f64 * 8.0 * f64::from(h.rate) / (256.0 * f64::from(h.blocks)) / 1000.0;
-    if h.primary() && !(32.0..=3024.0).contains(&kbps) {
-        bad.push(format!("{kbps:.0} kbit/s (shall be 32 to 3,024)"));
+    if h.bsid > 10 && h.strmtyp == 2 {
+        bad.push("strmtyp 2 (converted from AC-3): substreams are strmtyp 0 or 1".into());
     }
     for m in bad {
         sink.emit(Rule::EsEac3Atsc, Some(pid), || format!("E-AC-3: {m}"));
+    }
+}
+
+/// An E-AC-3 access unit, all its substreams, against A/53 Part 6 for the program's service
+/// type (§5.1, §7.1, §7.1.5, §7.2.8), and the E-AC-3 descriptor's number_of_channels and
+/// substream flags against it (A/52 §G3.5, Table G.3; A/53-3 §5.8.1.3). A program whose
+/// service type is not known yet is judged as service_type 0x02, what a cable channel is.
+fn check_eac3_au(au: Eac3Au, desc: EsDesc, service_type: Option<u8>, pid: u16, sink: &mut Sink) {
+    let mut bad: Vec<String> = Vec::new();
+    let kbps = au.kbps();
+    if !(32.0..=3024.0).contains(&kbps) {
+        bad.push(format!(
+            "{kbps:.0} kbit/s in all substreams (shall be 32 to 3,024, A/53-6 §5.1)"
+        ));
+    }
+    if au.ac3_inside && au.independent + au.dependent > 1 {
+        bad.push("an AC-3 frame in a stream of several substreams (bsid shall be 16)".into());
+    }
+    let channels = au.channels();
+    let parameterized = service_type == Some(0x07);
+    if parameterized {
+        if au.independent > 4 {
+            bad.push(format!(
+                "{} independent substreams (at most 4, A/53-6 §7.2.8)",
+                au.independent
+            ));
+        }
+        if au.dependent > 1 {
+            bad.push(format!(
+                "{} dependent substreams (at most 1, A/53-6 §7.2.8)",
+                au.dependent
+            ));
+        }
+        if let Some(id) = au.dependent_of {
+            bad.push(format!(
+                "a dependent substream of independent substream {id} (only of substream 0, \
+                 A/53-6 §7.2.8)"
+            ));
+        }
+        if channels > 8 {
+            bad.push(format!(
+                "a main service of {channels} channels (at most 7.1, A/53-6 §7.2)"
+            ));
+        }
+        if au.dependent > 0 && au.dependent_of.is_none() {
+            if channels <= 6 {
+                bad.push(format!(
+                    "a dependent substream on a main service of {channels} channels (none up to \
+                     5.1, A/53-6 §7.2.8.3)"
+                ));
+            }
+            if au.main.acmod != 7 || !au.main.lfeon {
+                bad.push(format!(
+                    "more than 5.1 with independent substream 0 in acmod {} lfeon {} (3/2 with \
+                     LFE, A/53-6 §7.2.8.4)",
+                    au.main.acmod,
+                    u8::from(au.main.lfeon)
+                ));
+            }
+        }
+    } else if au.independent != 1 || au.dependent != 0 {
+        bad.push(format!(
+            "{} independent and {} dependent substreams: service_type 0x{:02X} allows \
+             independent substream 0 alone (A/53-6 §7.1.5)",
+            au.independent,
+            au.dependent,
+            service_type.unwrap_or(0x02)
+        ));
+    }
+    for m in bad {
+        sink.emit(Rule::EsEac3Atsc, Some(pid), || format!("E-AC-3: {m}"));
+    }
+    let Some(d) = desc.eac3 else {
+        return;
+    };
+    if au.main.bsid > 10 {
+        let fits = match au.main.acmod {
+            _ if channels > 6 => d.channels == 5,
+            0 => d.channels == 1,
+            1 => d.channels == 0,
+            2 => matches!(d.channels, 2 | 3),
+            _ => d.channels == 4,
+        };
+        if !fits {
+            sink.emit(Rule::DescEac3Stream, Some(pid), || {
+                format!(
+                    "E-AC-3 descriptor: number_of_channels {:03b} but the main service has \
+                     acmod {} and {channels} channels",
+                    d.channels, au.main.acmod
+                )
+            });
+        }
+    }
+    let mut atsc: Vec<String> = Vec::new();
+    if parameterized {
+        let associated = au.independent.saturating_sub(1);
+        if d.substreams != associated {
+            atsc.push(format!(
+                "{} substream flags for {associated} independent substreams besides 0 (A/52 \
+                 §G3.5)",
+                d.substreams
+            ));
+        }
+    } else {
+        if d.channels == 5 {
+            atsc.push(format!(
+                "number_of_channels 101 (more than 5.1) on service_type 0x{:02X} (A/53-6 §7.1)",
+                service_type.unwrap_or(0x02)
+            ));
+        }
+        if d.substreams > 0 {
+            atsc.push(
+                "substreams announced: the stream is one independent substream (A/53-6 §7.1.5)"
+                    .into(),
+            );
+        }
+    }
+    for m in atsc {
+        sink.emit(Rule::DescEac3Atsc, Some(pid), || {
+            format!("E-AC-3 descriptor: {m}")
+        });
     }
 }
 
@@ -1235,20 +1376,8 @@ fn compare_eac3(h: Eac3Header, d: crate::psi::Eac3Desc, pid: u16, sink: &mut Sin
             h.bsid
         ));
     }
-    if h.bsid > 10 {
-        let fits = match h.acmod {
-            0 => d.channels == 1,
-            1 => d.channels == 0,
-            2 => matches!(d.channels, 2 | 3),
-            _ => matches!(d.channels, 4 | 5),
-        };
-        if !fits {
-            bad.push(format!(
-                "number_of_channels {:03b} but the stream's acmod is {}",
-                d.channels, h.acmod
-            ));
-        }
-    }
+    // number_of_channels describes the main service with its dependent substreams: it is
+    // compared with the whole access unit (check_eac3_au).
     for m in bad {
         sink.emit(Rule::DescEac3Stream, Some(pid), || {
             format!("E-AC-3 descriptor: {m}")

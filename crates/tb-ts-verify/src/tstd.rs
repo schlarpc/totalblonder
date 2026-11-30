@@ -259,6 +259,38 @@ impl EsModel {
         }
     }
 
+    /// The last access unit, whose end was set, goes on to unit offset `end`: an E-AC-3 frame
+    /// of another substream of it ended there (A/52 §G3.3). If it was already removed, the
+    /// bytes that arrived after its decoding time were not in the buffer then.
+    pub(crate) fn extend_end(&mut self, end: f64, sink: &mut Sink) {
+        let low_delay = self.p.low_delay;
+        let pid = self.pid;
+        let Some(last) = self.aus.back_mut() else {
+            return;
+        };
+        let Some(old) = last.end else {
+            return;
+        };
+        if end <= old {
+            return;
+        }
+        last.end = Some(end);
+        if last.removed {
+            if let Some(had) = last.in_at_time
+                && had + 1e-6 < end
+                && !low_delay
+            {
+                let short = end - had;
+                sink.emit(Rule::TstdBUnderflow, Some(pid), || {
+                    format!(
+                        "{short:.0} bytes of the access unit were not in the buffer at its decoding time"
+                    )
+                });
+            }
+            self.removed_upto = self.removed_upto.max(end);
+        }
+    }
+
     /// Fullness of EBn / Bn.
     fn e(&self) -> f64 {
         if self.pending {
@@ -352,6 +384,8 @@ impl EsModel {
                         format!("{short:.0} bytes of the access unit were not in the buffer at its decoding time {t:.6} s")
                     });
                 }
+                // For an end that grows later (extend_end).
+                a.in_at_time = Some(e_in.max(end));
                 self.removed_upto = self.removed_upto.max(end);
             }
             None => {

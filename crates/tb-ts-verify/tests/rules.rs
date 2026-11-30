@@ -2110,6 +2110,45 @@ static CASES: &[Case] = &[
         },
     },
     Case {
+        name: "E-AC-3 7.1 on service_type 0x02 (one independent substream allowed)",
+        rules: &["ES-EAC3-ATSC", "DESC-EAC3-ATSC"],
+        make: || avc(|p| seven_one(p, 0x02)),
+    },
+    Case {
+        name: "E-AC-3 7.1 described as up to 5.1",
+        rules: &["DESC-EAC3-STREAM"],
+        make: || {
+            avc(|p| {
+                seven_one(p, 0x07);
+                p.audio_desc =
+                    [eac3_desc_with(0, 4, Some((0, 1)), b"eng"), iso639(b"eng")].concat();
+            })
+        },
+    },
+    Case {
+        name: "E-AC-3 7.1 with a core of 3/2 without LFE",
+        rules: &["ES-EAC3-ATSC"],
+        make: || {
+            avc(|p| {
+                seven_one(p, 0x07);
+                p.eac3.byte4 = 0x3E;
+            })
+        },
+    },
+    Case {
+        // The PES of independent substream 0 ends where its access unit goes on; the next
+        // begins with the dependent substream, has a PTS and starts no access unit.
+        name: "E-AC-3 7.1 access unit split between its substreams",
+        rules: &["PES-EAC3-AU", "PES-PTS-NO-AU"],
+        make: || {
+            avc(|p| {
+                seven_one(p, 0x07);
+                p.eac3.split = true;
+                p.eac3.split_at = p.eac3.size;
+            })
+        },
+    },
+    Case {
         name: "E-AC-3 at bsid 15",
         rules: &["ES-EAC3-ATSC"],
         make: || avc(|p| p.eac3.bsid = 15),
@@ -2292,6 +2331,34 @@ fn coverage() {
 /// carried as SCTE 128-2, A/52 Annex G and A/53 Parts 3 and 6 ask passes every rule, and its
 /// buffer model holds the codecs' buffers: AVC's MBn and EBn, E-AC-3's Bn of 12,896 bytes
 /// (its 3,072-byte frames would overflow AC-3's 2,592).
+/// 7.1 in E-AC-3 (A/53-6 §10): independent substream 0 in 3/2 with LFE, 1,536 bytes, and
+/// dependent substream 0 with Ls, Rs, Lrs/Rrs, 1,024 bytes (640 kbit/s in all), described with
+/// number_of_channels 101, on a channel of `service_type`.
+fn seven_one(p: &mut Prog, service_type: u8) {
+    p.eac3.size = 1536;
+    p.eac3.byte4 = 0x3F;
+    p.eac3.dependent = Some((1024, SURROUNDS_7_1));
+    p.audio_desc = [eac3_desc_with(0, 5, Some((0, 1)), b"eng"), iso639(b"eng")].concat();
+    p.service_type = service_type;
+}
+
+/// 7.1 E-AC-3 on a service_type 0x07 channel: every access unit is independent substream 0 and
+/// its dependent substream in one PES, the descriptor says more than 5.1, and the buffer model
+/// counts the dependent frames in their access unit. Only the A/53-3 advice about an AC-3
+/// complete main service for service_type 0x02 programs is gone with the service type.
+#[test]
+fn seven_one_program_is_clean() {
+    let mut p = Prog::avc(1);
+    seven_one(&mut p, 0x07);
+    let spec = Spec {
+        programs: vec![p],
+        ..Spec::default()
+    };
+    let s = build(&spec);
+    let r = run(&spec, &s);
+    expect(&r, &[]);
+}
+
 #[test]
 fn avc_and_eac3_program_is_clean() {
     let mut spec = Spec {

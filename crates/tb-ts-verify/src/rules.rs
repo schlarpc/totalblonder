@@ -320,10 +320,10 @@ rules! {
         "Audio components of a program with the same language and the same service type (bsmod or audio_service_type) each carry a component_name_descriptor (0xA3).";
     DescEac3, "DESC-EAC3", Descriptor, S2, Yes, "A/52 Annex G §G3.5, Tables G.1-G.6", "262-268",
         "E-AC-3_audio_descriptor: at least two bytes; reserved bits 1; the fields its flags announce fit the length; zero_bits are zero without bsid; priority is not 00; audio_service_type, full_service_flag and number_of_channels meet the restrictions of Tables G.2 and G.3 (110 and 111 are reserved); language_flag_2 only with 1+1.";
-    DescEac3Atsc, "DESC-EAC3-ATSC", Descriptor, S3, Yes, "A/53-3 §5.8.1.3; A/53-6 §5.1, §5.3, §7.1, §7.1.5; SCTE 54 §7.9.3.3", "16; 8-9, 11; 20",
-        "E-AC-3 descriptor on ATSC/cable: bsid, when sent, is 16; audio_service_type is CM, VI or HI; number_of_channels is not 1+1 nor more than 5.1; no substream1-3 (one independent substream).";
+    DescEac3Atsc, "DESC-EAC3-ATSC", Descriptor, S3, Yes, "A/53-3 §5.8.1.3; A/53-6 §5.1, §5.3, §7.1, §7.1.5, §7.2.8; A/52 §G3.5; SCTE 54 §7.9.3.3", "16; 8-9, 11, 13; 264-267; 20",
+        "E-AC-3 descriptor on ATSC/cable: bsid, when sent, is 16; audio_service_type is CM, VI or HI; number_of_channels is not 1+1. On service_type 0x02 and 0x03 (or when no VCT has given it) it is not more than 5.1 and announces no substream1-3; on 0x07 the substream flags count the independent substreams besides 0 (both judged with the stream's access units).";
     DescEac3Stream, "DESC-EAC3-STREAM", Descriptor, S3, Yes, "A/53-3 §5.8.1.3; A/52 §G3.5; H.222.0 §2.4.4", "16; 264-266; 46",
-        "The E-AC-3 descriptor matches independent substream 0: audio_service_type equals its bsmod, bsid (when sent) its bsid, and number_of_channels its acmod (mono, stereo, more than two channels). Each syncframe is judged by the PMT valid when its first packet arrives: a new version is valid once its last byte has left Bsys (with the buffer model and a known rate).";
+        "The E-AC-3 descriptor matches independent substream 0: audio_service_type equals its bsmod, bsid (when sent) its bsid, and number_of_channels the main service of each access unit (mono, stereo, up to 3/2 + LFE, or 101 when its dependent substream takes it beyond 5.1). Each syncframe is judged by the PMT valid when its first packet arrives: a new version is valid once its last byte has left Bsys (with the buffer model and a known rate).";
     DescAvc, "DESC-AVC", Descriptor, S2, Yes, "H.222.0 §2.6.64, Table 2-89", "96-97",
         "AVC_video_descriptor has four bytes after its length.";
     DescAvcStream, "DESC-AVC-STREAM", Descriptor, S3, Yes, "H.222.0 §2.6.65; SCTE 128-2 §6.3.2.1", "97; 9-10",
@@ -536,8 +536,8 @@ rules! {
         "Each AVC sequence parameter set: profile_idc 100 (constraint_set1 0) or 77 (constraint_set1 1), constraint_set0, 2 and 3 0, level_idc 30, 40 or 42, chroma_format_idc 1, gaps_in_frame_num_value_allowed_flag 0, VUI present with timing information and fixed_frame_rate_flag 1.";
     EsEac3Sync, "ES-EAC3-SYNC", Elementary, S2, Yes, "A/52 Annex E §E2.2.2, Table E1.2, §E2.3.1; H.222.0 §2.4.3.7", "139-143, 160-161; 37",
         "E-AC-3 syncframes follow each other: each starts with syncword 0x0B77 where the previous one's frmsiz (or, for an AC-3 frame with bsid up to 10, frmsizecod) ends it; strmtyp is not 11, bsid at most 16, and fscod2 is not 11 when fscod is 11.";
-    EsEac3Atsc, "ES-EAC3-ATSC", Elementary, S3, Yes, "A/53-6 §5.1, §5.3, §7.1.5", "8-9, 11",
-        "E-AC-3 on ATSC/cable: fscod 00 (48 kHz), bsid 16, numblkscod 11 (six blocks), acmod not 0, one independent substream (strmtyp 00, substreamid 000), and a data rate of 32 to 3,024 kbit/s.";
+    EsEac3Atsc, "ES-EAC3-ATSC", Elementary, S3, Yes, "A/53-6 §5.1, §5.3, §7.1.5, §7.2.8", "8-9, 11, 13",
+        "E-AC-3 on ATSC/cable: every syncframe fscod 00 (48 kHz), bsid 16, numblkscod 11 (six blocks), acmod not 0, strmtyp 0 or 1; all substreams of an access unit together 32 to 3,024 kbit/s. On service_type 0x02 and 0x03 (or when no VCT has given it) one independent substream (strmtyp 00, substreamid 000); on 0x07 at most four independent substreams and one dependent substream, of substream 0, which only a main service beyond 5.1 has, with substream 0 in 3/2 + LFE, at most 7.1.";
     EsAudioPtsStep, "ES-AUDIO-PTS-STEP", Elementary, S4, Yes, "H.222.0 §2.7.4; A/52 §5.4.1, Annex E §E2.3.1", "109; 37",
         "The PTS of successive AC-3 or E-AC-3 PES packets (with a frame at their start) differ by the duration of the frames sent between them, to within one 90 kHz tick: a gap or overlap is legal but audible.";
 }

@@ -443,17 +443,11 @@ pub(crate) fn eac3_desc(b: &[u8], pid: u16, sink: &mut Sink) -> Option<Eac3Desc>
             d.service_type
         ));
     }
-    if matches!(d.channels, 1 | 5) {
-        atsc.push(format!(
-            "number_of_channels {:03b}: 1+1 and more than 5.1 are not allowed (A/53-6 §5.3, §7.1)",
-            d.channels
-        ));
+    if d.channels == 1 {
+        atsc.push("number_of_channels 001: 1+1 is not allowed (A/53-6 §5.3)".into());
     }
-    if d.substreams > 0 {
-        atsc.push(
-            "substreams announced: the stream is one independent substream (A/53-6 §7.1.5)".into(),
-        );
-    }
+    // number_of_channels 101 and the substream flags depend on the program's service type
+    // (A/53-6 §7.1, §7.2): they are judged with the stream (pes.rs, check_eac3_au).
     for m in atsc {
         sink.emit(Rule::DescEac3Atsc, p, || format!("E-AC-3 descriptor: {m}"));
     }

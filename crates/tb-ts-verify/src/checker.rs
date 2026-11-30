@@ -1415,7 +1415,21 @@ impl Checker {
         vct.tsid = h.ext;
         vct.version = h.version;
         vct.sections.insert(h.number, channels);
+        self.note_service_types();
         self.schedule_crosscheck();
+    }
+
+    /// Tells every elementary stream the service_type of its program's virtual channel.
+    fn note_service_types(&mut self) {
+        let channels = self.channels();
+        for st in &mut self.pids {
+            if let Some(e) = st.es.as_deref_mut() {
+                e.service_type = channels
+                    .iter()
+                    .find(|c| c.program == e.program)
+                    .map(|c| c.service_type);
+            }
+        }
     }
 
     fn on_rrt(&mut self, sec: &SectionOut, h: &Hdr) {
@@ -1735,6 +1749,11 @@ impl Checker {
                 es_list.push((prog, es.pid, es.stream_type, d));
             }
         }
+        let service_types: BTreeMap<u16, u8> = self
+            .channels()
+            .iter()
+            .map(|c| (c.program, c.service_type))
+            .collect();
         for (prog, pid, st_type, desc) in es_list {
             let idx = self.slot(pid, now);
             let st = &mut self.pids[idx];
@@ -1744,6 +1763,7 @@ impl Checker {
                 .is_none_or(|e| e.stream_type != st_type || e.program != prog);
             if fresh {
                 let mut e = EsState::new(prog, st_type, pid);
+                e.service_type = service_types.get(&prog).copied();
                 if Kind::of(st_type).is_video() || Kind::of(st_type).is_audio() {
                     e.pts_rep.expect_from(now);
                 }

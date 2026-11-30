@@ -12,12 +12,18 @@ pub(crate) enum EsEvent {
     AuStart { off: u64 },
     /// The access unit begun last ends at this offset (AC-3 only: its size is in its header).
     AuEnd { off: u64 },
+    /// The access unit begun last, which had ended, goes on to this offset: an E-AC-3 frame of
+    /// another substream of the same access unit (A/52 §G3.3) ended here.
+    AuMore { off: u64 },
     /// The last MPEG-2 picture is a field picture (picture_coding_extension).
     FieldPicture,
     /// A sequence header with its extension was parsed (MPEG-2).
     Sequence,
     /// An E-AC-3 (or AC-3, in an E-AC-3 stream) syncframe was read.
     Eac3Frame(crate::eac3::Eac3Header),
+    /// An E-AC-3 access unit is complete: all its substreams were read (reported when the next
+    /// access unit begins).
+    Eac3Au(crate::eac3::Eac3Au),
     /// AC-3 framing was lost at this offset (no syncword where one was due, or a bad header).
     Ac3SyncLost { off: u64, why: &'static str },
 }

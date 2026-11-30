@@ -85,8 +85,14 @@ pub struct Eac3Opts {
     pub size: usize,
     pub bsid: u8,
     pub bsmod: u8,
-    /// Each frame in two PES packets, both with a PTS.
+    /// Each frame in two PES packets, both with a PTS, the first `split_at` bytes in the first.
     pub split: bool,
+    pub split_at: usize,
+    /// Byte 4 of independent substream 0: fscod, numblkscod, acmod, lfeon (0x34: 48 kHz, six
+    /// blocks, 2/0; 0x3F: 3/2 with LFE).
+    pub byte4: u8,
+    /// A dependent substream 0 after each frame: its size in bytes and its chanmap.
+    pub dependent: Option<(usize, u16)>,
 }
 
 impl Default for Eac3Opts {
@@ -96,9 +102,15 @@ impl Default for Eac3Opts {
             bsid: 16,
             bsmod: 0,
             split: false,
+            split_at: 400,
+            byte4: 0x34,
+            dependent: None,
         }
     }
 }
+
+/// The chanmap of the four surrounds of home 7.1: Ls, Rs, Lrs/Rrs (A/52 Table E2.5).
+pub const SURROUNDS_7_1: u16 = (1 << 12) | (1 << 11) | (1 << 9);
 
 /// Description of one program.
 #[derive(Clone, Debug)]
@@ -143,6 +155,8 @@ pub struct Prog {
     pub eac3: Eac3Opts,
     /// Audio frame `.0` of the main audio gets its PTS moved by `.1` ticks.
     pub audio_pts_shift: Option<(usize, i64)>,
+    /// service_type in the VCT (0x02 digital television; 0x07 parameterized).
+    pub service_type: u8,
 }
 
 /// An AC-3 descriptor: 48 kHz, bsid 8, 192 kbit/s exact, the given bsmod, acmod 2/0, full
@@ -210,6 +224,7 @@ impl Prog {
             avc: AvcOpts::default(),
             eac3: Eac3Opts::default(),
             audio_pts_shift: None,
+            service_type: 0x02,
         }
     }
 
@@ -368,16 +383,49 @@ pub fn avc_frame(p: &Prog, k: usize) -> (Vec<u8>, usize) {
     (v, slice)
 }
 
-/// One E-AC-3 syncframe of `o` (A/52 Table E1.2): independent substream 0, 48 kHz, six
-/// blocks, acmod 2/0, informational metadata with bsmod.
+/// One E-AC-3 access unit of `o` (A/52 Table E1.2): independent substream 0, 48 kHz, six
+/// blocks, acmod 2/0 (or `byte4`), informational metadata with bsmod; then the dependent
+/// substream when `o` has one.
 pub fn eac3_frame(o: &Eac3Opts) -> Vec<u8> {
+    let mut f = eac3_core(o);
+    if let Some((size, chanmap)) = o.dependent {
+        f.extend(eac3_dependent(size, chanmap));
+    }
+    f
+}
+
+/// Dependent substream 0 (A/52 Table E1.2): 48 kHz, six blocks, 2/2, compre with compr 0,
+/// chanmape with `chanmap`, no metadata.
+pub fn eac3_dependent(size: usize, chanmap: u16) -> Vec<u8> {
+    let mut f = vec![0u8; size];
+    f[0] = 0x0B;
+    f[1] = 0x77;
+    let frmsiz = size / 2 - 1;
+    f[2] = 0x40 | ((frmsiz >> 8) as u8 & 7);
+    f[3] = frmsiz as u8;
+    f[4] = 0x3C;
+    let mut b = Bits::default();
+    b.put(16, 5)
+        .put(24, 5)
+        .put(1, 1)
+        .put(0, 8)
+        .put(1, 1)
+        .put(u64::from(chanmap), 16)
+        .put(0, 1)
+        .put(0, 1)
+        .put(0, 4);
+    f[5..5 + b.out.len()].copy_from_slice(&b.out);
+    f
+}
+
+fn eac3_core(o: &Eac3Opts) -> Vec<u8> {
     let mut f = vec![0u8; o.size];
     f[0] = 0x0B;
     f[1] = 0x77;
     let frmsiz = o.size / 2 - 1;
     f[2] = (frmsiz >> 8) as u8 & 7;
     f[3] = frmsiz as u8;
-    f[4] = 0x34;
+    f[4] = o.byte4;
     let mut b = Bits::default();
     b.put(u64::from(o.bsid), 5)
         .put(24, 5)
@@ -634,9 +682,9 @@ pub fn vct(spec: &Spec) -> Vec<u8> {
         b.extend_from_slice(&spec.tsid.to_be_bytes());
         b.extend_from_slice(&p.number.to_be_bytes());
         // ETM_location 00, access 0, hidden 0, path 0, oob 0, hide_guide 1, reserved 1;
-        // reserved 11, service_type 0x02.
+        // reserved 11, service_type.
         b.push(0x03);
-        b.push(0xC2);
+        b.push(0xC0 | p.service_type);
         b.extend_from_slice(&p.source_id.to_be_bytes());
         let mut sld = Vec::new();
         if p.sld {
@@ -1166,8 +1214,9 @@ pub fn build(spec: &Spec) -> Stream {
                 };
                 let mut pes_list = Vec::new();
                 if p.audio_split || (eac3 && p.eac3.split) {
-                    pes_list.push(pes(0xBD, false, pts, None, true, &frame[..400]));
-                    pes_list.push(pes(0xBD, false, pts, None, false, &frame[400..]));
+                    let at = if eac3 { p.eac3.split_at } else { 400 };
+                    pes_list.push(pes(0xBD, false, pts, None, true, &frame[..at]));
+                    pes_list.push(pes(0xBD, false, pts, None, false, &frame[at..]));
                 } else {
                     pes_list.push(pes(0xBD, false, pts, None, true, &frame));
                 }
