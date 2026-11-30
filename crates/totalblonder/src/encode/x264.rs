@@ -23,7 +23,7 @@
 //! gave up (no free slot) or lost to a failure leaves a gap, after which the next picture may
 //! start with the wrong field: it is then shown for one field more or less, starting a field
 //! earlier (into the gap) or later, so that it keeps its end and the field order goes on
-//! ([`refit`]).
+//! ([`refit`]); its captions then carry the `cc_count` of its new length ([`refit_cc`]).
 //!
 //! **Side data.** Captions (A/53 `cc_data()`), the Active Format Description and bar data go
 //! in user_data_registered_itu_t_t35 SEI messages of every picture (SCTE 128-1 §8.1, §8.2,
@@ -96,7 +96,8 @@ enum Holds {
 struct Waiting {
     pts: i64,
     shown: PicStruct,
-    sei: Vec<Sei>,
+    afd: ActiveFormat,
+    cc: Vec<u8>,
 }
 
 /// How an H.264 encoder's stream starts right after another one (a switch, SPEC §12.1): no
@@ -266,15 +267,31 @@ impl X264 {
         (w as usize, h as usize, Pictures::bytes(self.format))
     }
 
-    /// Sends the picture memory as the picture presented at `pts`, shown as `shown`.
+    /// Sends the picture memory as the picture presented at `pts`, shown as `shown`, with the
+    /// Active Format Description `afd` and the `cc_data()` constructs `cc`.
     fn send<D: SurfaceDevice>(
         &mut self,
         cx: &mut Cx<'_, D>,
         pts: i64,
         shown: PicStruct,
-        sei: Vec<Sei>,
+        afd: ActiveFormat,
+        cc: &[u8],
     ) {
-        let (pts, shown) = refit(pts, shown, self.enc.next_bottom_first(), self.format.fps());
+        let (pts, refitted) = refit(pts, shown, self.enc.next_bottom_first(), self.format.fps());
+        let sei = if refitted == shown {
+            side_data(afd, cc)
+        } else {
+            let (cc, lost) = refit_cc(cc, shown.units(), refitted.units());
+            if lost > 0 {
+                let _g = self.ctx.enter();
+                tracing::warn!(
+                    constructs = lost,
+                    "captions of a picture shortened by a field after a lost one: data dropped"
+                );
+            }
+            side_data(afd, &cc)
+        };
+        let shown = refitted;
         let (w, h, len) = self.sizes();
         let Some(src) = self
             .pics
@@ -583,11 +600,17 @@ impl<D: SurfaceDevice> ProgramEncoder<D> for X264 {
             Some(s) => PicStruct::of_units(il, s.units, s.top_first || !il)
                 .ok_or_else(|| format!("a picture shown for {} units", s.units))?,
         };
-        let sei = side_data(self.afd, cc);
         match frame {
             // (a repeat is the picture in memory again: the worker codes every frame)
-            Frame::Again | Frame::Written => self.send(cx, pts, shown, sei),
-            Frame::Converted { .. } => self.waiting = Some(Waiting { pts, shown, sei }),
+            Frame::Again | Frame::Written => self.send(cx, pts, shown, self.afd, cc),
+            Frame::Converted { .. } => {
+                self.waiting = Some(Waiting {
+                    pts,
+                    shown,
+                    afd: self.afd,
+                    cc: cc.to_vec(),
+                });
+            }
         }
         Ok(())
     }
@@ -598,7 +621,7 @@ impl<D: SurfaceDevice> ProgramEncoder<D> for X264 {
             if !cx.dc.as_deref().is_some_and(|d| d.downloaded()) {
                 self.holds = Holds::Other;
             }
-            self.send(cx, w.pts, w.shown, w.sei);
+            self.send(cx, w.pts, w.shown, w.afd, &w.cc);
         }
         self.service();
     }
@@ -717,6 +740,34 @@ pub fn refit(
     }
 }
 
+/// The `cc_data()` constructs `cc` of a picture of `from` display units, for the same picture
+/// shown for `to` ([`refit`]): A/53 Part 4 §6.2.3.1 gives a picture the constructs of its
+/// display time, ten a field period (`tb_captions::ccdata::PER_FIELD_PERIOD`). A longer one
+/// gets padding (`cc_valid` 0) at the end; a shorter one loses padding first, from the end,
+/// then constructs from the start (the first field is the one it no longer shows). Returns the
+/// constructs and how many of those dropped carried data.
+pub fn refit_cc(cc: &[u8], from: u8, to: u8) -> (Vec<u8>, usize) {
+    let mut v: Vec<[u8; 3]> = cc.as_chunks::<3>().0.to_vec();
+    let want = v.len() * usize::from(to) / usize::from(from.max(1));
+    let mut lost = 0;
+    while v.len() < want {
+        v.push(tb_captions::ccdata::PAD_DTVCC);
+    }
+    while v.len() > want {
+        // cc_valid is bit 2 of the first byte (A/53 Part 4 Table 6.10)
+        match v.iter().rposition(|c| c[0] & 0x04 == 0) {
+            Some(i) => {
+                v.remove(i);
+            }
+            None => {
+                v.remove(0);
+                lost += 1;
+            }
+        }
+    }
+    (v.concat(), lost)
+}
+
 /// The access unit without SEI NAL units whose first message is user_data_unregistered
 /// (payloadType 5, H.264 §D.1.7): x264 writes its version and settings there, about 700
 /// bytes, in the first IDR picture of every worker. Nothing on air reads it, and before the
@@ -782,6 +833,36 @@ pub fn side_data(afd: ActiveFormat, cc: &[u8]) -> Vec<Sei> {
 mod tests {
     use super::*;
     use tb_h264::sei::T35;
+
+    /// A picture refitted by a field keeps ten constructs a field: padding added at the end
+    /// for a longer one, padding taken first (then the first constructs) for a shorter one.
+    #[test]
+    fn refitted_captions_take_the_new_length() {
+        let pad = tb_captions::ccdata::PAD_DTVCC;
+        let f1 = [0xFC, 0x41, 0x42]; // valid CEA-608, field 1
+        let d = [0xFE, 0x01, 0x02]; // valid DTVCC
+        // two fields: 20 constructs, one of them data
+        let mut two: Vec<[u8; 3]> = vec![pad; 20];
+        two[0] = f1;
+        let (three, lost) = refit_cc(&two.concat(), 2, 3);
+        assert_eq!((three.len(), lost), (90, 0));
+        assert_eq!(&three[..3], &f1);
+        // three fields with data in 28 of 30: two padding constructs go, then eight from the
+        // start
+        let mut v: Vec<[u8; 3]> = vec![d; 30];
+        v[29] = pad;
+        v[5] = pad;
+        let (shorter, lost) = refit_cc(&v.concat(), 3, 2);
+        assert_eq!((shorter.len(), lost), (60, 8));
+        assert!(shorter.chunks(3).all(|c| c == d));
+        // mostly padding: nothing of value lost
+        let mut v = [pad; 30];
+        v[0] = f1;
+        v[1] = d;
+        let (shorter, lost) = refit_cc(&v.concat(), 3, 2);
+        assert_eq!((shorter.len(), lost), (60, 0));
+        assert_eq!(&shorter[..6], &[f1, d].concat()[..]);
+    }
 
     /// The first picture's room at a switch: what the mux's lateness test lets through in the
     /// start delay, and the cap that keeps x264's least start fill within it.
