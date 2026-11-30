@@ -493,6 +493,13 @@ impl Mapper {
         self.session.as_ref().map(|s| s.skew.skew_ppm())
     }
 
+    /// How far a locked session's map is to be from the line it started on, 27 MHz ticks
+    /// (whole pictures of the input; `MapperConfig::lock`). It changes when the map is moved
+    /// for a producer whose clock is off. `None` without a session.
+    pub fn lock_target(&self) -> Option<i64> {
+        self.session.as_ref().map(|s| s.lock_target)
+    }
+
     /// The skew the map applies, in parts per billion (the filtered skew quantized).
     pub fn skew_ppb(&self) -> Option<i64> {
         self.session.as_ref().map(|s| s.skew_ppb)

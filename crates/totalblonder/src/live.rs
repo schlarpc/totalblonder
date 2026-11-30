@@ -140,6 +140,9 @@ pub struct LiveStats {
     pub behind_packets: Counter,
     /// Jumps of the input's time stamps that were carried over (`continuity`).
     pub jumps: Counter,
+    /// Moves of a locked session's map by a picture (`MapperConfig::lock`): one for each
+    /// picture's time the producer's clock has drifted.
+    pub clock_moves: Counter,
 }
 
 /// Where a live input's output goes and in what form.
@@ -692,7 +695,14 @@ pub fn run_decoder(
                     if let Some(g) = grids.get_mut(&stream) {
                         ticks = g.snap(ticks);
                     }
+                    let was = mapper.lock_target();
                     let m = mapper.frame(Ticks27(ticks), arrival, true);
+                    if let (Some(a), Some(b)) = (was, mapper.lock_target())
+                        && a != b
+                        && m.ended().is_none()
+                    {
+                        stats.clock_moves.inc();
+                    }
                     if matches!(m, tb_timeline::Mapped::Started { .. }) {
                         stats.sessions.inc();
                     }
