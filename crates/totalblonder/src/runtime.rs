@@ -817,9 +817,15 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
     let out_start = p0.saturating_sub(HZ / 2);
     match mode {
         Mode::Offline { duration, dir } => {
-            let unix0 = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos() as i128);
+            // The run's start in Unix time: now, or `TB_OFFLINE_UNIX0` (seconds) for a run
+            // that gives the same files byte for byte (the STC offsets and the STT follow it).
+            let unix0 = match std::env::var("TB_OFFLINE_UNIX0").ok().map(|s| s.parse::<i64>()) {
+                Some(Ok(s)) => i128::from(s) * 1_000_000_000,
+                Some(Err(_)) => bail!("TB_OFFLINE_UNIX0: seconds since 1970"),
+                None => std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos() as i128),
+            };
             let vclock = VirtualClock::new(unix0);
             let mut built = build_carriers(&plant, unix0)?;
             if plant
