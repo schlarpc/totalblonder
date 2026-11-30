@@ -89,6 +89,9 @@ impl DecoderUse {
         // SAFETY: the library is initialized; the out-pointers are to locals.
         let found = unsafe {
             match count(&mut n) {
+                // TODO: one card only. With more, the card CUDA uses has to be found by its UUID
+                // (cuDeviceGetUuid, nvmlDeviceGetHandleByUUID), and the governor is back to trying
+                // until then. Nothing reads the decoder of an AMD card either.
                 0 if n == 1 => match handle(0, &mut device) {
                     0 => Ok(()),
                     r => Err(format!("nvmlDeviceGetHandleByIndex_v2: {r}")),

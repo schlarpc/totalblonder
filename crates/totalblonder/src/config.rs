@@ -220,6 +220,12 @@ impl Default for VideoFile {
             inputs_per_worker: 1,
             spare_cpu_cores: 0.0,
             placement: "measured".into(),
+            // TODO: "lock" is the better map by every measurement so far (lip sync at 0 ms
+            // where "follow" drifts to 17 ms; the 50-program hour gate; RTMP, SRT, UDP and HLS
+            // producers 50 and 300 parts per million off, over a network with jitter and
+            // loss). It stays off until the owner turns it on, and until the lock's reference
+            // is the packets' arrival (TODO in `live`). Then "follow" and the skew estimator
+            // behind it can go.
             input_clock: "follow".into(),
         }
     }

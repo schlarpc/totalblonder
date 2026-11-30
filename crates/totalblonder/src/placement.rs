@@ -118,6 +118,12 @@ impl Policy {
             clean: Duration::from_secs(60),
             hold_max: Duration::from_secs(1800),
             grace: Duration::from_secs(10),
+            // TODO: 80 and 88 are from one card (RTX 2000 Ada) and one mix of test clips, and
+            // so are the ten minutes of `card_use_high`. The numbers that matter are how much
+            // one input takes of the decoder and how far its work swings with the pictures,
+            // and both can be measured as inputs come and go. Late ticks rose from 5 to 55 an
+            // hour over one evening with 10 to 12 inputs in software, and whether the cores
+            // kept idle (`spare_cores`) are enough for the hub's thread was not looked at.
             card_room: 80.0,
             card_full: 88.0,
         }

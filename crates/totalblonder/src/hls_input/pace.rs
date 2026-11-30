@@ -56,6 +56,13 @@ pub(super) enum Due {
 /// the session started again only when packets were past their time, the pictures had been
 /// late for ten seconds, and the governor had taken them for a slow decoder and moved the
 /// input to key frames.)
+// TODO: tried with live HLS of two-second segments only. Low-Latency HLS runs about a second
+// behind the live edge by design and takes its parts as they are made: whether its packets
+// are ever taken with less than this in a healthy session has not been measured, and if they
+// are, the session would start again in a loop. And the other direction is untested too: an
+// origin that publishes faster than its time stamps run makes the held backlog grow until the
+// position falls off the playlist, where the planner starts again at the live edge and this
+// time line keeps its origin.
 const STARVED: f64 = 0.3;
 
 /// A session is not starved before it is this old: its lanes fill at their own pace at the

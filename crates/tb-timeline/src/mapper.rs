@@ -294,6 +294,11 @@ impl Session {
             // pictures) delivers those all at once, each earlier against its time than
             // anything after them will be.
             let _ = (x, d);
+            // TODO: half a minute's fastest frame is still the decoder's output, and a decoder
+            // that is slow for longer than that moves the map (see the TODO at the arrival time
+            // in `totalblonder::live`). And a producer that is fast fills the buffer to one and a
+            // half times `J` before the map moves: half a second more delay, for good. Whether
+            // that is wanted, or the depth should come back to `J` by whole pictures, is open.
             let settled = i128::from(in0) + 4 * 27_000_000;
             let Some(depth) = self
                 .skew
@@ -476,6 +481,13 @@ impl Mapper {
         }
         if key {
             // SPEC §5.3 Session start: due J after its arrival, skew 0.
+            // TODO: the session's depth is set by this one frame. The first picture after a
+            // decoder is opened is slower than the ones after it, and a source that starts with
+            // what it has in hand delivers its first pictures early: the depth the session then
+            // really has is off `J` by tens to hundreds of milliseconds. A following map works
+            // that off at 50 parts per million and moves the sound off its pictures meanwhile; a
+            // locked one keeps it (to one and a half times `J`). Better to place the session by
+            // the arrivals of its first second, not its first frame.
             let (s, at) = Session::start(&self.cfg, pts.0, arrival);
             self.session = Some(s);
             Mapped::Started {

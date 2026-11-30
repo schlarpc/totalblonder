@@ -542,6 +542,13 @@ pub fn run_decoder(
                                         admission.seat_at(kind, decode::placement_of(l))
                                     }
                                     _ => {
+                                        // TODO: with `placement = "measured"` every input starts on the card, and 50 of them
+                                        // overload its decoder for the first minute and a half (late pictures, sound filled
+                                        // in) until the governor has moved ten to software, one every 4 s. The server now
+                                        // knows how busy the decoder is (`Governor::card_use`) and what each kind of input
+                                        // took of it: an input should start in software when the card is at
+                                        // `Policy::card_full`, or by the places of the last run. This is the largest fault a
+                                        // viewer sees at 50 programs, and the scale gate's settling time hides it.
                                         let st = admission.seat_with(kind, on_card);
                                         load.admitted(st.placement(), kind);
                                         st
@@ -620,6 +627,18 @@ pub fn run_decoder(
         let mut reannounce = false;
         for d in dec.frames(deadline) {
             let now = clock.now();
+            // TODO: this is when the picture came out of the decoder, not when the input sent it, and
+            // the time line takes it for the input's clock. A decoder in software is tens of
+            // milliseconds slower for a minute at a time under load, and a locked session
+            // (`MapperConfig::lock`) is then moved by a picture though no clock drifted: on nixark
+            // with 50 inputs, the six 10-bit HEVC inputs in software were moved 38 to 54 times an
+            // hour (`input_clock_moves_total`), each move up to 17 ms of lip sync for a minute. The
+            // reference should be the packet's arrival (the instant it is held with, `held`). Tried
+            // once and taken out: with every picture's arrival its packet's, a source that starts
+            // with a burst (a file, a GOP cache) put the session's first pictures up to half a
+            // second early, the depth read one and a half times J, and the lock began by slewing
+            // half a second. It needs the packet times for the lock's depth only, beside the real
+            // ones for the session's start and the mapper's depth checks.
             let arrival = Ticks27((now + delay) as i64);
             let Some(&(tb, _)) = bases.get(&d.stream()) else {
                 continue;
@@ -655,6 +674,11 @@ pub fn run_decoder(
                                 fell_back = true;
                                 tracing::warn!(
                                     input = name,
+                                    // TODO: the governor still counts this input as on the card (its place is where it was
+                                    // admitted, not where its pictures are decoded): it is no candidate to come down when
+                                    // the card is full and is one to go up when it has room, and neither means anything
+                                    // for it. On nixark this is the 10-bit HEVC clip, which the card's decoder never takes.
+                                    // Its place should be software from the first picture that says so.
                                     "admitted to the video decoder, decoded in software: the \
                                      decoder did not take the stream"
                                 );

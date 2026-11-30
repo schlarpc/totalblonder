@@ -9,6 +9,11 @@
 #
 # usage (on nixark): gate.sh NAME [SECONDS=240] [SETTLE=120]   (config ~/zc-test/scale/NAME.toml;
 #   BIN and AVW as for run.sh)
+# TODO: the default of 240 s leaves a window of 100 s, which passed a governor that broke
+# three programs every two or three minutes. A run that gates a change is an hour (3600 120);
+# make that the default, or refuse a window under ten minutes. And the settling time hides
+# the overloaded first minute and a half, the worst a viewer sees (TODO in live.rs, where an
+# input is first placed).
 set -u
 N=$1; S=${2:-240}; SETTLE=${3:-120}; D=$(dirname "$0")
 snap(){ curl -s -m 2 127.0.0.1:8191/api/metrics > "/tmp/gate_$1"; }

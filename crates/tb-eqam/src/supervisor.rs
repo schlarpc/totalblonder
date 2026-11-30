@@ -415,6 +415,10 @@ pub struct Supervisor {
     applies: BTreeMap<(WriteKind, Vec<Mismatch>), u32>,
     /// The drift each in-flight write is meant to fix.
     writing: BTreeMap<WriteKind, Vec<Mismatch>>,
+    // TODO: kept in memory, in time since this process started: a server that is started
+    // again has its three writes a day again, and one that restarts in a loop in `apply`
+    // mode writes at every start that lasts two polls. The times should be in the service's
+    // state directory, by the wall clock.
     reconciles: VecDeque<Duration>,
     halted: Option<HaltReason>,
     active: BTreeSet<AlarmKey>,

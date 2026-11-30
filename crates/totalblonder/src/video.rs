@@ -1397,6 +1397,10 @@ pub fn run<D: SurfaceDevice>(
                         .as_ref()
                         .filter(|_| first_unit.idx >> 48 == 0)
                         .and_then(|p| p.media);
+                    // TODO: seen through the modulator and a tuner on one 1080i program of five
+                    // (carrier 5 program 1, the sync clip): in about one capture in three a caption
+                    // came up one or two frames after its cue's flash (33 or 67 ms), on the others
+                    // never. Not looked into; `tools/rfprobe/sync.py` prints "caption minus flash".
                     capt.picture(media, (count / 10) as u8, tf, &mut cc);
                 } else if let Some((carrier, _)) = carried[i].as_mut() {
                     // up to the newest frame the picture shows (the slate: whatever waits)
@@ -1560,6 +1564,12 @@ pub fn run<D: SurfaceDevice>(
                     encode_us = encoded.duration_since(submitted).as_micros() as u64,
                     convert_finish_us = ended.duration_since(encoded).as_micros() as u64,
                     period_us = tick / 27,
+                    // TODO: not explained at 50 programs on nixark: 5 to 55 of these an hour, each
+                    // with `woke_late_us` of 5 to 9 ms (the thread is SCHED_FIFO and was simply not
+                    // run) and a few dozen pictures not coded. Nothing in the server happens at
+                    // those times. The machine is a KVM guest that shares its cores (Plex, jellyfin);
+                    // that it is the host has been assumed, not shown (`perf sched` on the guest, steal
+                    // time in /proc/stat around a late tick).
                     "video tick ended after its deadline"
                 );
             }
