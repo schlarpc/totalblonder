@@ -25,7 +25,7 @@ use crate::config::{Format, ProgramPlan};
 use crate::devconv::{self, ConvStats, DevConv, Part};
 use crate::encode::mpeg2::Mpeg2;
 use crate::encode::pass::Passthrough;
-use crate::encode::x264::{Pictures, Start, X264};
+use crate::encode::x264::{Pictures, Start};
 use crate::encode::{Coded, Counters, Cx, Frame, ProgramEncoder};
 use crate::metrics::{Counter, Gauge};
 use crate::overload::{Candidate, Governor, Step};
@@ -439,8 +439,9 @@ impl EncoderStats {
 /// What the hub needs for its H.264 programs: the pool their sandboxed encoder workers are
 /// started from.
 pub struct H264Setup {
-    /// The workers' pool.
-    pub pool: tb_encoder_client::EncoderPool,
+    /// The workers' pool; `None` when it could not be made at start (the encoders make it
+    /// when they try again: `encode::x264::Retry`).
+    pub pool: Option<tb_encoder_client::EncoderPool>,
 }
 
 /// Step-down settings and what the hub needs to carry a switch out.
@@ -1184,18 +1185,18 @@ fn open_encoder<D: SurfaceDevice>(
             Ok(Box::new(Mpeg2::new(sid, plan.format)))
         }
         CodecPlan::H264 { .. } => {
-            let setup = h264.ok_or("no H.264 encoder worker (TB_ENCWORKER)")?;
             let pics = pics.ok_or("no picture memory for the H.264 encoder")?;
-            Ok(Box::new(X264::open(
-                &setup.pool,
+            // (an encoder that cannot open now tries again: the program has no picture
+            // meanwhile, and nothing else stops)
+            Ok(Box::new(crate::encode::x264::Retry::open(
+                h264.and_then(|h| h.pool.clone()),
                 plan,
                 cfg.gop_phase,
                 pics,
-                s.encoder.clone(),
-                s.ctx.clone(),
+                (s.encoder.clone(), s.ctx.clone()),
                 offline,
                 start,
-            )?))
+            )))
         }
     }
 }

@@ -211,7 +211,7 @@ fn worker_path() -> anyhow::Result<PathBuf> {
 
 /// The H.264 encoder worker binary: `TB_ENCWORKER`, else `tb-encworker` beside this program
 /// or one directory up (Cargo's `target/<profile>/` for a test binary in its `deps/`).
-fn encworker_path() -> anyhow::Result<PathBuf> {
+pub fn encworker_path() -> anyhow::Result<PathBuf> {
     if let Some(p) = std::env::var_os("TB_ENCWORKER") {
         return Ok(PathBuf::from(p));
     }
@@ -228,22 +228,41 @@ fn encworker_path() -> anyhow::Result<PathBuf> {
     }
 }
 
-/// The pool the H.264 programs' encoder workers start from, if there are such programs:
-/// every worker in the strict sandbox (SERVER.md §5). A system without it refuses to start.
-fn h264_setup(plant: &Plant) -> anyhow::Result<Option<video::H264Setup>> {
+/// The pool H.264 encoder workers start from: every worker in the strict sandbox (SERVER.md
+/// §5), from [`encworker_path`].
+pub fn h264_pool() -> anyhow::Result<tb_encoder_client::EncoderPool> {
+    let path = encworker_path()?;
+    tb_encoder_client::EncoderPool::new(tb_encoder_client::EncoderConfig::new(&path))
+        .map_err(|e| anyhow::anyhow!("H.264 encoder workers ({}): {e}", path.display()))
+}
+
+/// The pool the H.264 programs' encoder workers start from, if there are such programs. A
+/// pool that cannot be made (no worker binary, a system without the strict sandbox) does not
+/// stop the server: the H.264 programs have no picture, and their encoders try again
+/// (`encode::x264::Retry`), loudly logged (degrade, never refuse).
+fn h264_setup(plant: &Plant) -> Option<video::H264Setup> {
     let any = plant
         .carriers
         .iter()
         .flat_map(|c| &c.programs)
         .any(|p| p.codec != crate::config::CodecPlan::Mpeg2);
     if !any {
-        return Ok(None);
+        return None;
     }
-    let path = encworker_path()?;
-    let pool = tb_encoder_client::EncoderPool::new(tb_encoder_client::EncoderConfig::new(&path))
-        .map_err(|e| anyhow::anyhow!("H.264 encoder workers ({}): {e}", path.display()))?;
-    tracing::info!(worker = %path.display(), "H.264 programs: x264 in sandboxed workers");
-    Ok(Some(video::H264Setup { pool }))
+    let pool = match h264_pool() {
+        Ok(p) => {
+            tracing::info!("H.264 programs: x264 in sandboxed workers");
+            Some(p)
+        }
+        Err(e) => {
+            tracing::error!(
+                "{e:#}: the H.264 programs have no picture until the encoder workers can start; \
+                 trying again"
+            );
+            None
+        }
+    };
+    Some(video::H264Setup { pool })
 }
 
 /// Starts every live input that a program uses: its socket thread and its decoder thread,
@@ -874,7 +893,7 @@ fn start_video(
         .as_ref()
         .map_or((0, 0), |c| (c.conv_bytes, c.stage_bytes));
     let pictures = video::h264_picture_bytes(&plans, card.is_some());
-    let h264 = h264_setup(plant)?;
+    let h264 = h264_setup(plant);
     let arenas = video::arena_sizes(&cfgs, conv_bytes, stage_bytes, pictures)
         .map_err(|e| anyhow::anyhow!("sessions: {e}"))?;
     tracing::info!(

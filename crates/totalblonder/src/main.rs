@@ -56,6 +56,26 @@ fn real_main() -> anyhow::Result<()> {
             path.display(),
             plant.carriers.len()
         );
+        // The H.264 programs' encoder worker: a server without it runs, but those programs
+        // have no picture until it is there.
+        let h264 = plant
+            .carriers
+            .iter()
+            .flat_map(|c| &c.programs)
+            .filter(|p| p.codec != config::CodecPlan::Mpeg2)
+            .count();
+        if h264 > 0 {
+            match runtime::h264_pool() {
+                Ok(_) => println!(
+                    "H.264 encoder worker: {}",
+                    runtime::encworker_path()?.display()
+                ),
+                Err(e) => bail!(
+                    "{e:#}: the {h264} H.264 programs would have no picture (the server runs, \
+                     and keeps trying to start the encoder workers)"
+                ),
+            }
+        }
         return Ok(());
     }
     // Telemetry starts once the configuration says where it goes; nothing logs before.

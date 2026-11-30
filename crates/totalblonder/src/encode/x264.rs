@@ -510,19 +510,26 @@ impl X264 {
     }
 }
 
+impl X264 {
+    /// How an ordinary frame of `format` is shown: one frame period, top field first when
+    /// interlaced.
+    fn shown_of(format: Format) -> Option<Shown> {
+        let il = format.interlaced();
+        Some(Shown {
+            units: if il { 2 } else { 1 },
+            top_first: il,
+            progressive: false,
+        })
+    }
+}
+
 impl<D: SurfaceDevice> ProgramEncoder<D> for X264 {
     fn codec(&self) -> Codec {
         Codec::H264
     }
 
     fn shown(&self, _cx: &Cx<'_, D>) -> Option<Shown> {
-        // every picture is one frame period, top field first when interlaced
-        let il = self.format.interlaced();
-        Some(Shown {
-            units: if il { 2 } else { 1 },
-            top_first: il,
-            progressive: false,
-        })
+        X264::shown_of(self.format)
     }
 
     fn slate(
@@ -827,6 +834,284 @@ pub fn side_data(afd: ActiveFormat, cc: &[u8]) -> Vec<Sei> {
         });
     }
     v
+}
+
+/// An H.264 encoder that opens when it can: a pool that could not be made (no worker binary, a
+/// system without the strict sandbox) or a session the client refused does not stop the
+/// server (the owner's rule: degrade, never refuse). Until it opens, the program's pictures
+/// are not coded (counted as failed), so the mux sends none for it and the receiver keeps its
+/// last picture, while its sound, its tables and every other program go on; each try that
+/// fails is logged at ERROR, the circuit gauge is 1, and the next try comes after a back-off
+/// that doubles from one second to a minute. Once open it is the [`X264`] it wraps, whose
+/// workers have their own restarts and circuit breaker.
+pub struct Retry {
+    inner: Option<X264>,
+    pool: Option<EncoderPool>,
+    plan: ProgramPlan,
+    phase: u32,
+    pics: Pictures,
+    stats: EncoderStats,
+    ctx: tracing::Span,
+    offline: bool,
+    start: Option<Start>,
+    /// The rate the statmux set meanwhile.
+    rate: Option<u64>,
+    next_try: Instant,
+    backoff: Duration,
+    tries: u32,
+    failed: u64,
+    closing: bool,
+}
+
+/// The first back-off of [`Retry`], and the longest.
+const RETRY_FIRST: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(60);
+
+impl Retry {
+    /// Opens `plan`'s encoder as [`X264::open`] does, now if it can, else later.
+    pub fn open(
+        pool: Option<EncoderPool>,
+        plan: &ProgramPlan,
+        phase: u32,
+        pics: Pictures,
+        (stats, ctx): (EncoderStats, tracing::Span),
+        offline: bool,
+        start: Option<Start>,
+    ) -> Self {
+        let mut r = Self {
+            inner: None,
+            pool,
+            plan: plan.clone(),
+            phase,
+            pics,
+            stats,
+            ctx,
+            offline,
+            start,
+            rate: None,
+            next_try: Instant::now(),
+            backoff: RETRY_FIRST,
+            tries: 0,
+            failed: 0,
+            closing: false,
+        };
+        r.try_open();
+        r
+    }
+
+    /// The wrapped encoder, opening it first if a try is due.
+    fn ready(&mut self) -> Option<&mut X264> {
+        if self.inner.is_none() && !self.closing && Instant::now() >= self.next_try {
+            self.try_open();
+        }
+        self.inner.as_mut()
+    }
+
+    fn try_open(&mut self) {
+        self.tries += 1;
+        let r = match self.pool.clone() {
+            Some(p) => Ok(p),
+            None => crate::runtime::h264_pool().map_err(|e| format!("{e:#}")),
+        }
+        .and_then(|pool| {
+            let e = X264::open(
+                &pool,
+                &self.plan,
+                self.phase,
+                self.pics,
+                self.stats.clone(),
+                self.ctx.clone(),
+                self.offline,
+                // (a stream that opens late starts with its whole buffer)
+                if self.tries == 1 { self.start } else { None },
+            );
+            self.pool = Some(pool);
+            e
+        });
+        let _g = self.ctx.enter();
+        match r {
+            Ok(mut e) => {
+                if self.tries > 1 {
+                    tracing::info!(tries = self.tries, "the H.264 encoder opened");
+                }
+                if let Some(bps) = self.rate
+                    && let Err(err) = e.enc.set_rate(RateCap::with_standard_delay(bps))
+                {
+                    tracing::warn!("H.264 set_rate after opening: {err}");
+                }
+                self.stats.circuit_open.set(0);
+                self.inner = Some(e);
+            }
+            Err(e) => {
+                self.stats.circuit_open.set(1);
+                tracing::error!(
+                    tries = self.tries,
+                    retry_in_ms = self.backoff.as_millis() as u64,
+                    "the H.264 encoder cannot open: {e}; the program has no picture until it does"
+                );
+                tb_telemetry::Wide::child_of(&self.ctx, "encoder.open_failed")
+                    .with("codec", "h264")
+                    .with("tries", self.tries)
+                    .with("error", e)
+                    .level(tracing::Level::ERROR);
+                self.next_try = Instant::now() + self.backoff;
+                self.backoff = (self.backoff * 2).min(RETRY_MAX);
+            }
+        }
+    }
+}
+
+impl<D: SurfaceDevice> ProgramEncoder<D> for Retry {
+    fn codec(&self) -> Codec {
+        Codec::H264
+    }
+
+    fn shown(&self, cx: &Cx<'_, D>) -> Option<Shown> {
+        match &self.inner {
+            Some(e) => e.shown(cx),
+            None => X264::shown_of(self.plan.format),
+        }
+    }
+
+    fn slate(
+        &mut self,
+        cx: &mut Cx<'_, D>,
+        provider: &mut dyn FrameProvider,
+        t: u64,
+        whole: bool,
+    ) -> Result<bool, String> {
+        match self.ready() {
+            Some(e) => e.slate(cx, provider, t, whole),
+            None => Ok(false),
+        }
+    }
+
+    fn black(&mut self, cx: &mut Cx<'_, D>) -> Result<(), String> {
+        match self.ready() {
+            Some(e) => e.black(cx),
+            None => Ok(()),
+        }
+    }
+
+    fn convert(&mut self, cx: &mut Cx<'_, D>, parts: &[Part]) -> bool {
+        match self.ready() {
+            Some(e) => e.convert(cx, parts),
+            None => false,
+        }
+    }
+
+    fn submit(
+        &mut self,
+        cx: &mut Cx<'_, D>,
+        frame: Frame,
+        pts: i64,
+        cc: &[u8],
+        shown: Option<Shown>,
+    ) -> Result<(), String> {
+        match self.ready() {
+            Some(e) => e.submit(cx, frame, pts, cc, shown),
+            None => {
+                self.failed += 1;
+                Ok(())
+            }
+        }
+    }
+
+    fn after_tick(&mut self, cx: &mut Cx<'_, D>) {
+        if let Some(e) = self.inner.as_mut() {
+            e.after_tick(cx);
+        }
+        // a client that stopped for good (a sandbox the system no longer offers): a new one
+        // is tried after the back-off, as at the start
+        if !self.closing
+            && self
+                .inner
+                .as_ref()
+                .is_some_and(|e| e.fatal && e.ready.is_empty())
+            && let Some(e) = self.inner.take()
+        {
+            Box::new(e).release(cx);
+            self.stats.circuit_open.set(1);
+            self.next_try = Instant::now() + self.backoff;
+            self.backoff = (self.backoff * 2).min(RETRY_MAX);
+        }
+    }
+
+    fn take(&mut self, cx: &mut Cx<'_, D>) -> Option<Coded> {
+        self.inner.as_mut()?.take(cx)
+    }
+
+    fn set_rate(&mut self, cx: &mut Cx<'_, D>, bps: u64) -> Result<u32, String> {
+        match self.inner.as_mut() {
+            Some(e) => e.set_rate(cx, bps),
+            None => {
+                // (applied when it opens; the ticket is resolved by nothing coded meanwhile)
+                self.rate = Some(bps);
+                Ok(0)
+            }
+        }
+    }
+
+    fn hold(&mut self, cx: &mut Cx<'_, D>, on: bool) {
+        if let Some(e) = self.inner.as_mut() {
+            e.hold(cx, on);
+        }
+    }
+
+    fn close(&mut self, cx: &mut Cx<'_, D>) -> Result<(), String> {
+        self.closing = true;
+        match self.inner.as_mut() {
+            Some(e) => e.close(cx),
+            None => Ok(()),
+        }
+    }
+
+    fn closed(&self, cx: &Cx<'_, D>) -> bool {
+        match &self.inner {
+            Some(e) => e.closed(cx),
+            None => self.closing,
+        }
+    }
+
+    fn release(self: Box<Self>, cx: &mut Cx<'_, D>) {
+        if let Some(e) = self.inner {
+            Box::new(e).release(cx);
+        }
+    }
+
+    fn counters(&self, cx: &Cx<'_, D>) -> Option<Counters> {
+        let mut c = match &self.inner {
+            Some(e) => e.counters(cx)?,
+            None => Counters::default(),
+        };
+        c.failed += self.failed;
+        Some(c)
+    }
+
+    fn wait(&mut self, cx: &mut Cx<'_, D>, until: Instant) {
+        if let Some(e) = self.inner.as_mut() {
+            e.wait(cx, until);
+        }
+    }
+
+    fn reorder(&self) -> u32 {
+        match &self.inner {
+            Some(e) => <X264 as ProgramEncoder<D>>::reorder(e),
+            None => self.plan.codec.reorder(),
+        }
+    }
+
+    fn force_key(&mut self) {
+        if let Some(e) = self.inner.as_mut() {
+            <X264 as ProgramEncoder<D>>::force_key(e);
+        }
+    }
+
+    fn last_key_pts(&self) -> Option<i64> {
+        self.inner
+            .as_ref()
+            .and_then(<X264 as ProgramEncoder<D>>::last_key_pts)
+    }
 }
 
 #[cfg(test)]
