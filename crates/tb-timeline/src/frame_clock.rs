@@ -20,7 +20,8 @@
 //!   half a period from the boundary: `o += (target − o) / 8`. Per-frame jitter is averaged out,
 //!   and moving `o` toward its target only moves the boundary away from the frames, so it never
 //!   causes a drop or repeat by itself.
-//! - **Wrap.** `o` is kept in `[−P/2 − H, P/2 + H]` with `H = P/4`. When a source drifts against
+//! - **Wrap.** `o` is kept in `[−H, P + H]` with `H = P/4` (around `P/2`, where a frame is
+//!   shown at its own time). When a source drifts against
 //!   the output (30.000 into 29.97, a producer 100 ppm slow), `o` follows the drift until it
 //!   leaves that band and is moved by one period `P`: that is exactly one drop or one repeat, and
 //!   the next one comes only after the phase has drifted another period. The 2·H overlap is the
@@ -30,7 +31,7 @@
 //!   (3:2 for 23.976 into 59.94).
 //!
 //! Consequence: a frame may be shown up to `P/2 + H = 3P/4` before or after its output time
-//! (the plain rule shows it up to `P` after). Frames are only ever shown after they were pushed,
+//! (the plain rule shows it up to `P` after), and a frame on a tick is shown at that tick. Frames are only ever shown after they were pushed,
 //! so showing one early never shows a frame that is not there.
 //!
 //! Other choices:
@@ -129,7 +130,8 @@ impl FrameClock {
         if !self.snapped
             && let (Some(p), Some(&(_, at))) = (p, self.pending.front())
         {
-            self.offset = target(self.offset, at.saturating_sub(t), p);
+            // (within half a period of P/2, the middle of the band)
+            self.offset = target(p / 2, at.saturating_sub(t), p);
             self.snapped = true;
         }
         let bound = t.saturating_add(self.offset);
@@ -211,11 +213,16 @@ impl FrameClock {
         }
         let tgt = target(self.offset, e, p);
         self.offset += (tgt - self.offset) / FOLLOW;
+        // The band is around P/2, the offset at which a frame is shown at its own time: a
+        // frame that sits on a tick has one offset in it (P/2), not two. (Around zero it had
+        // −P/2 as well, where the frame is shown a tick late: an input locked to the ticks
+        // came out of a move of its map either way, by chance, and one that came out late
+        // stayed 17 ms behind its sound.)
         let h = p / 4;
-        let hi = p / 2 + h;
+        let (lo, hi) = (-h, p + h);
         if self.offset > hi {
             self.offset -= p;
-        } else if self.offset < -hi {
+        } else if self.offset < lo {
             self.offset += p;
         }
     }

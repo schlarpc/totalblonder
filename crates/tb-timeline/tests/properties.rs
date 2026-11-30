@@ -184,7 +184,8 @@ fn frame_clock_invariants_on_random_input() {
                         }
                         Selection::Nothing => assert!(!since_reset_shown),
                     }
-                    let o = fc.offset().0.abs();
+                    // (the band is around P/2: within 3P/4 of it)
+                    let o = (fc.offset().0 - P / 2).abs();
                     assert!(
                         o <= 3 * P / 4 + 1 || seed % 3 == 0,
                         "seed {seed}: offset {o}"
