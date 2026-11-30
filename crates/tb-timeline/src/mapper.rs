@@ -304,6 +304,19 @@ impl Session {
                 // later; too deep: a tick earlier. After the step the depth is a quarter of
                 // a tick off the other way, so the steps of a steady producer are a tick of
                 // its drift apart, and noise makes none.
+                // A depth that has grown, to one and a half times `J`, is the depth kept from
+                // then on: a session that starts while its pictures come late (a machine
+                // that is overloaded for its first minute and a half) finds its real depth
+                // when they come on time again, and working that off, a picture a minute,
+                // took half an hour in which its sound was off.
+                // (By half a picture or more: the quarter a step leaves is not growth.)
+                Some(keep)
+                    if (depth - i128::from(keep)) * 2 >= unit
+                        && depth * 2 <= i128::from(jitter) * 3 =>
+                {
+                    self.lock_depth = Some(sat(depth));
+                    self.lock_votes = 0;
+                }
                 Some(keep) => {
                     let short = i128::from(keep) - depth;
                     let vote = if short * 4 > unit * 3 {
@@ -574,7 +587,8 @@ mod tests {
     /// A locked session keeps its pictures on the output's ticks: all of them for a producer
     /// on our clock, and all but the moves from tick to tick for one that is off (a move
     /// every picture of drift, two ticks: 11 minutes at 50 parts per million, 2 at 300; each
-    /// takes a minute). The depth stays within a picture and a half of where it started, no
+    /// takes a minute; a producer that is fast first fills the buffer to one and a half
+    /// times `J`). The depth stays within a picture and a half of that range, no
     /// output time ever moves faster than the slew, and no session ends.
     #[test]
     fn a_locked_session_stays_on_the_output_ticks() {
@@ -594,7 +608,7 @@ mod tests {
             // (the start is put on the grid: up to a frame period deeper than J)
             assert!(dmin > j - UNIT * 3, "{ppm} ppm: depth {dmin}..{dmax}");
             assert!(
-                dmax < j + 900_900 + UNIT * 3,
+                dmax < j * 3 / 2 + 900_900 + UNIT * 3,
                 "{ppm} ppm: depth {dmin}..{dmax}"
             );
             assert!(step <= LOCK_SLEW_PPM + 1, "{ppm} ppm: step {step}");
