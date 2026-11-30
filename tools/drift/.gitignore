@@ -1,0 +1,11 @@
+sync.ts
+sync.srt
+out_*/
+lan_*/
+*/sync.ts
+*/out_*/
+rtmp/loop_*
+srt/loop.ts
+hls/seg/
+hls/pub/
+hls/access.log

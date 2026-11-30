@@ -1,0 +1,6 @@
+[[input]]
+id = "in0"
+kind = "rtmp"
+bind = "127.0.0.1:19350"
+app = "live"
+key = "sync"
