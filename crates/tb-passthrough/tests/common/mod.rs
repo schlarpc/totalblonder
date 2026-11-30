@@ -591,6 +591,59 @@ pub fn produce_fields(groups: &[Vec<Au>], field: i64, delay: i64) -> Vec<Sent> {
     out
 }
 
+/// Cuts an interlaced MPEG-2 elementary stream into groups (from one access unit with a
+/// sequence header to the next) of access units (a picture with the headers before it and
+/// the sequence end after it), with temporal_reference, picture_coding_type and the fields
+/// each picture is shown for (three with repeat_first_field).
+pub fn split_m2v(es: &[u8]) -> Vec<Vec<Au>> {
+    let starts: Vec<usize> = (0..es.len().saturating_sub(3))
+        .filter(|&i| es[i] == 0 && es[i + 1] == 0 && es[i + 2] == 1)
+        .collect();
+    let mut groups: Vec<Vec<Au>> = Vec::new();
+    let mut au_start = 0;
+    let mut seq = false;
+    let mut pic: Option<(u16, u8, i64)> = None;
+    let flush = |end: usize, seq: bool, pic: (u16, u8, i64), from: usize, gs: &mut Vec<Vec<Au>>| {
+        if seq || gs.is_empty() {
+            gs.push(Vec::new());
+        }
+        gs.last_mut()
+            .unwrap()
+            .push((es[from..end].to_vec(), pic.0, pic.1, pic.2));
+    };
+    for &s in &starts {
+        let code = es[s + 3];
+        if matches!(code, 0xB3 | 0xB8 | 0x00)
+            && let Some(p) = pic
+        {
+            flush(s, seq, p, au_start, &mut groups);
+            au_start = s;
+            seq = false;
+            pic = None;
+        }
+        match code {
+            0xB3 => seq = true,
+            0x00 => {
+                let tr = (u16::from(es[s + 4]) << 2) | u16::from(es[s + 5] >> 6);
+                let t = (es[s + 5] >> 3) & 7;
+                pic = Some((tr, t, 2));
+            }
+            // picture coding extension: top_field_first and repeat_first_field
+            0xB5 if es[s + 4] >> 4 == 8 => {
+                if let Some(p) = pic.as_mut() {
+                    let rff = es[s + 7] & 0x02 != 0;
+                    p.2 = if rff { 3 } else { 2 };
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(p) = pic {
+        flush(es.len(), seq, p, au_start, &mut groups);
+    }
+    groups
+}
+
 /// Runs groups through a gate of `target` (field period `field`, 27 MHz) with `cfg` and ends
 /// the input.
 pub fn run_fields_with(

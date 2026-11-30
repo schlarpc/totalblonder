@@ -267,3 +267,74 @@ fn eighteen_picture_film_groups_fit_the_group_limit() {
     bit_exact(&log, &sent);
     timed_by_fields(&log, &gs);
 }
+
+// ------------------------------------------------------------------ real encoders' streams
+
+fn dvd_like() -> Vec<u8> {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dvd_like.m2v");
+    std::fs::read(p).unwrap()
+}
+
+fn quick() -> GateConfig {
+    GateConfig {
+        hysteresis: Ticks27::from_secs(1),
+        ..cfg()
+    }
+}
+
+/// `fixtures/dvd_like.sh`: mpeg2enc's 3:2 soft telecine and ffmpeg's interlaced video, open
+/// groups, a sequence header per group, four sequences. After the hysteresis the gate enters
+/// at the first closed group (the video sequence's start) and passes everything after it bit
+/// for bit, through two sequence ends and two cadence changes, each picture starting when the
+/// one before has shown its fields.
+#[test]
+fn mpeg2enc_film_and_ffmpeg_video_pass_bit_for_bit() {
+    let gs = split_m2v(&dvd_like());
+    assert_eq!(gs.iter().map(Vec::len).sum::<usize>(), 300);
+    assert!(gs.iter().flatten().filter(|a| a.3 == 3).count() >= 60);
+    let (log, sent) = run_fields_with(target_480i(), quick(), &gs, FIELD);
+    println!("{:?}", log.rules());
+    assert!(entered(&log), "{:?}", log.rules());
+    assert!(
+        log.rules()
+            .iter()
+            .all(|r| r == "PT-INPUT-ENDED" || r == "PT-ENTRY-OPEN"),
+        "{:?}",
+        log.rules()
+    );
+    bit_exact(&log, &sent);
+    // entered at the start of the video sequence (group 4: a has four groups)
+    assert_eq!(log.released[0].data, gs[4][0].0);
+    // from there to the last complete group
+    let last_group: usize = gs[4..gs.len() - 1].iter().map(Vec::len).sum();
+    assert_eq!(log.released.len(), last_group);
+    // two sequence ends inside the run
+    let ends = log.released[..log.released.len() - 1]
+        .iter()
+        .filter(|a| a.data.ends_with(&[0, 0, 1, 0xB7]))
+        .count();
+    assert_eq!(ends, 2);
+    timed_by_fields(&log, &gs);
+}
+
+/// The same stream as a DVD authoring tool writes it, video_format 2 (NTSC) in the sequence
+/// display extension: SCTE 43 Table 5 allows 0 only, so it is refused, saying so.
+#[test]
+fn a_dvd_video_format_is_refused_by_scte43() {
+    let mut es = dvd_like();
+    for i in 0..es.len() - 4 {
+        if es[i..i + 5] == [0, 0, 1, 0xB5, 0x21] {
+            es[i + 4] = 0x25;
+        }
+    }
+    let gs = split_m2v(&es);
+    let (log, _) = run_fields_with(target_480i(), quick(), &gs, FIELD);
+    assert!(
+        log.rules().iter().any(|r| r == "BC-VIDEO-FORMAT"),
+        "{:?}",
+        log.rules()
+    );
+    // every film sequence is refused; a run starts again at each video sequence, whose only
+    // closed group is its first, so nothing is passed
+    assert!(!entered(&log));
+}
