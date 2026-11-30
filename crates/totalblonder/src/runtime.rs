@@ -319,6 +319,17 @@ fn start_live(
                 vec![("service", p.service.clone())],
                 Value::Counter(entry.stats.switches.clone()),
             );
+            // (totals kept by the frame clock: gauges that only grow)
+            reg.add(
+                "source_pictures_dropped_total",
+                vec![("service", p.service.clone())],
+                Value::Gauge(entry.stats.drops.clone()),
+            );
+            reg.add(
+                "source_ticks_repeated_total",
+                vec![("service", p.service.clone())],
+                Value::Gauge(entry.stats.repeats.clone()),
+            );
         }
         let l = vec![("input", id.to_owned())];
         let target = crate::live::LiveTarget {

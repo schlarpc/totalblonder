@@ -278,6 +278,16 @@ impl LiveProvider {
         });
         if let Some(f) = &self.feeds[0] {
             self.stats.repeats.set(f.clock.repeats);
+            let before = self.stats.drops.get();
+            if f.clock.drops > before {
+                // A picture of the input that is never shown: one now and then is an input
+                // that runs faster than the output (or a session that starts); many are an
+                // input in trouble. Either way it is said, not only seen.
+                tb_telemetry::Wide::child_of(&self.ctx, "source.dropped")
+                    .with("pictures", f.clock.drops - before)
+                    .with("total", f.clock.drops)
+                    .emit();
+            }
             self.stats.drops.set(f.clock.drops);
         }
         let c = self.cadence;
