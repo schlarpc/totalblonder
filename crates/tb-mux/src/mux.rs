@@ -241,8 +241,8 @@ pub struct VideoAu {
     /// The first access unit of a stream in another format (a program stepped to another
     /// resolution): the video stream's parameters from this access unit on. Applied when it
     /// reaches the head of the queue, so every access unit before it has been sent or dropped
-    /// under the old ones. The caller leaves a gap of at least the new buffer delay before
-    /// its DTS, so nothing of the old stream is in the decoder's buffer when it enters.
+    /// under the old ones. Its [`VideoReconfig::not_before`] keeps the new stream's bytes out
+    /// of the decoder's buffers until the old stream has left them.
     pub reconfig: Option<VideoReconfig>,
 }
 
@@ -264,9 +264,17 @@ pub struct VideoReconfig {
     /// The codec from here on ([`VideoConfig::codec`]). A change also sets
     /// [`VideoConfig::es_priority_on_key`] as [`VideoConfig::new`] does.
     pub codec: VideoCodec,
-    /// MBn from here on ([`VideoConfig::mb`]). It starts empty: the caller's gap of at least
-    /// the new buffer delay before the first DTS lets the old stream's bytes leave.
+    /// MBn from here on ([`VideoConfig::mb`]). It starts empty: nothing of the old stream is
+    /// in the buffers when the new one enters them ([`VideoReconfig::not_before`]).
     pub mb: Option<Multiplex>,
+    /// No byte of the new stream is delivered before this time (each access unit starts at
+    /// `max(DTS − D, not_before)` at the earliest). The caller sets it at or after the old
+    /// stream's last DTS: the old stream's last access unit has then left the decoder's
+    /// buffer (EBn) and MBn before the new stream's first byte enters them, so the two never
+    /// share a buffer (H.222.0 Annex K.3.3: no more bytes in the T-STD than either stream
+    /// alone puts there), whatever their levels and rates. The new stream's encoder or
+    /// verifier counts on delivery from this time (SPEC §12.1). `None`: from `DTS − D`.
+    pub not_before: Option<Stc>,
 }
 
 impl VideoReconfig {
@@ -279,6 +287,7 @@ impl VideoReconfig {
             rate_bps: Some(rate_bps),
             codec: tstd.codec,
             mb: Some(tstd.mb),
+            not_before: None,
         }
     }
 }
@@ -641,6 +650,8 @@ struct VideoState {
     /// when the one before it ended and sent at the delivery rate: the channel the encoder's
     /// buffer model counts on.
     model_end: u64,
+    /// The stream's access units start no earlier than this ([`VideoReconfig::not_before`]).
+    not_before: u64,
 }
 
 struct AudioState {
@@ -737,6 +748,7 @@ impl Mux {
                     dropping: false,
                     last_dts: None,
                     model_end: 0,
+                    not_before: 0,
                 },
                 audio: p
                     .audio
@@ -1151,6 +1163,8 @@ impl Mux {
                         v.cfg.mb = r.mb.filter(|m| m.rbx_bps > 0);
                         v.mb = v.cfg.mb.map(|m| Leaky::new(m.bytes, m.rbx_bps, now));
                         v.tb.set_rate(now, r.rx_bps);
+                        v.not_before = r.not_before.map_or(0, |t| t.0);
+                        v.model_end = v.model_end.max(v.not_before);
                         p.stats.reconfigs += 1;
                     }
                     // Discard what can no longer be decoded in time, up to a key frame.
@@ -1196,7 +1210,7 @@ impl Mux {
                         now,
                         slot,
                     );
-                    if now + v.cfg.buffer_delay < h.dts.0 {
+                    if now + v.cfg.buffer_delay < h.dts.0 || now < v.not_before {
                         v.tokens.set_owed(now, false);
                         continue;
                     }
@@ -1317,7 +1331,7 @@ impl Mux {
             let next = v
                 .queue
                 .front()
-                .is_some_and(|h| now + v.cfg.buffer_delay >= h.dts.0);
+                .is_some_and(|h| now + v.cfg.buffer_delay >= h.dts.0 && now >= v.not_before);
             v.tokens.set_owed(now, next);
         }
         v.tb.add(now, 188);

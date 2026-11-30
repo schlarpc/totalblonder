@@ -254,7 +254,22 @@ impl EncoderPool {
     /// An encoder for one program; its worker starts now (it is ready some milliseconds
     /// later: [`Event::Opened`], [`Encoder::is_ready`]).
     pub fn open(&self, name: &str, params: SessionParams) -> Result<Encoder, EncoderError> {
-        let program = Program::new(params, self.cfg.slots)?;
+        self.open_starting(name, params, None)
+    }
+
+    /// An encoder whose stream follows another one (a switch, SPEC §12.1): its first picture
+    /// may take at most `start_fill` bits of the buffer ([`Program::set_start_fill`]), so the
+    /// encoder starts with its buffer that full. `None`: full, as [`EncoderPool::open`].
+    pub fn open_starting(
+        &self,
+        name: &str,
+        params: SessionParams,
+        start_fill: Option<u64>,
+    ) -> Result<Encoder, EncoderError> {
+        let mut program = Program::new(params, self.cfg.slots)?;
+        if let Some(f) = start_fill {
+            program.set_start_fill(f);
+        }
         Encoder::new(Arc::clone(&self.cfg), Arc::clone(&self.gate), name, program)
     }
 }
@@ -609,6 +624,11 @@ impl Encoder {
     /// The current worker's delay, once it has opened.
     pub fn latency(&self) -> Option<Latency> {
         self.latency
+    }
+
+    /// The presentation time of the last IDR picture submitted.
+    pub fn last_idr_pts(&self) -> Option<i64> {
+        self.program.last_idr_pts()
     }
 
     /// Interlaced: whether the next picture must start with the bottom field, the one after

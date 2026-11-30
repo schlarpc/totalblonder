@@ -298,6 +298,7 @@ mod tests {
                 rx_bps: 1,
                 ts_bps: 1,
                 es_bps: 1,
+                not_before: Ticks27(dts - HZ as i64 / 2),
             }),
             ends_stream: false,
         }

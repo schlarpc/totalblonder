@@ -335,36 +335,13 @@ fn a_stream_in_another_format_starts_under_its_own_parameters() {
                 rate_bps: Some(tb_mux::ts_rate_for(4_000_000, 30_000, 1001, 30)),
                 codec: tb_mux::VideoCodec::Mpeg2,
                 mb: None,
+                not_before: None,
             });
         }
         m.push_video(0, au).unwrap();
     }
     // Run until both GOPs are out, noting when each PES starts on the video PID.
-    let mut starts: Vec<(u64, u64)> = Vec::new(); // (slot STC, DTS)
-    for _ in 0..(38_800_000 / 1504 * 3) {
-        let (n, p) = m.next_slot();
-        let b = &p.0;
-        let pid = (u16::from(b[1] & 0x1F) << 8) | u16::from(b[2]);
-        if pid == 0x31 && b[1] & 0x40 != 0 {
-            let afc = (b[3] >> 4) & 3;
-            let off = if afc == 3 { 5 + usize::from(b[4]) } else { 4 };
-            let h = &b[off..];
-            if h[..3] == [0, 0, 1] && h[7] & 0x80 != 0 {
-                // the DTS follows the PTS; without one it equals the PTS
-                let t = if h[7] & 0x40 != 0 {
-                    &h[14..19]
-                } else {
-                    &h[9..14]
-                };
-                let dts = (u64::from(t[0] >> 1 & 7) << 30)
-                    | (u64::from(t[1]) << 22)
-                    | (u64::from(t[2] >> 1) << 15)
-                    | (u64::from(t[3]) << 7)
-                    | u64::from(t[4] >> 1);
-                starts.push((m.clock().stc(n).0, dts * 300));
-            }
-        }
-    }
+    let starts = pes_starts(&mut m, 3);
     let s = m.program_stats(0).unwrap();
     assert_eq!(
         (s.video_aus, s.video_dropped, s.reconfigs),
@@ -388,6 +365,95 @@ fn a_stream_in_another_format_starts_under_its_own_parameters() {
             at >= last_old_dts,
             "a new AU entered before the old stream's last DTS"
         );
+    }
+}
+
+/// Runs the mux for `seconds` (at 38.8 Mbit/s) and notes when each PES starts on PID 0x31:
+/// (slot STC, DTS), both in 27 MHz ticks.
+fn pes_starts(m: &mut tb_mux::Mux, seconds: u64) -> Vec<(u64, u64)> {
+    let mut starts = Vec::new();
+    for _ in 0..(38_800_000 / 1504 * seconds) {
+        let (n, p) = m.next_slot();
+        let b = &p.0;
+        let pid = (u16::from(b[1] & 0x1F) << 8) | u16::from(b[2]);
+        if pid == 0x31 && b[1] & 0x40 != 0 {
+            let afc = (b[3] >> 4) & 3;
+            let off = if afc == 3 { 5 + usize::from(b[4]) } else { 4 };
+            let h = &b[off..];
+            if h[..3] == [0, 0, 1] && h[7] & 0x80 != 0 {
+                // the DTS follows the PTS; without one it equals the PTS
+                let t = if h[7] & 0x40 != 0 {
+                    &h[14..19]
+                } else {
+                    &h[9..14]
+                };
+                let dts = (u64::from(t[0] >> 1 & 7) << 30)
+                    | (u64::from(t[1]) << 22)
+                    | (u64::from(t[2] >> 1) << 15)
+                    | (u64::from(t[3]) << 7)
+                    | u64::from(t[4] >> 1);
+                starts.push((m.clock().stc(n).0, dts * 300));
+            }
+        }
+    }
+    starts
+}
+
+/// A splice with a short gap (SPEC §12.1): the new stream's first DTS five frame periods after
+/// the old stream's last, its delivery held until the old stream's last DTS (`not_before`).
+/// Nothing is dropped, no byte of the new stream is sent before the old stream's last access
+/// unit has left the buffer, and each new access unit still starts no earlier than its
+/// `DTS − D`.
+#[test]
+fn a_new_stream_waits_for_not_before() {
+    use tb_mux::VideoReconfig;
+    use tb_ts::Stc;
+    let mut m = mux(1, 4_000_000);
+    let now = m.clock().stc(0).0;
+    let mut old = FakeVideo {
+        t0: now + D,
+        coded: 0,
+        es_bps: 4_000_000,
+    };
+    let mut last_old_dts = 0;
+    for _ in 0..15 {
+        let au = old.next_au();
+        last_old_dts = au.dts.0;
+        m.push_video(0, au).unwrap();
+    }
+    let mut new = FakeVideo {
+        t0: last_old_dts + 5 * FRAME,
+        coded: 0,
+        es_bps: 4_000_000,
+    };
+    let first_new_dts = new.t0;
+    for k in 0..15 {
+        let mut au = new.next_au();
+        if k == 0 {
+            au.reconfig = Some(VideoReconfig {
+                rx_bps: 18_000_000,
+                buffer_delay: D,
+                rate_bps: Some(tb_mux::ts_rate_for(4_000_000, 30_000, 1001, 30)),
+                codec: tb_mux::VideoCodec::Mpeg2,
+                mb: None,
+                not_before: Some(Stc(last_old_dts)),
+            });
+        }
+        m.push_video(0, au).unwrap();
+    }
+    let starts = pes_starts(&mut m, 3);
+    let s = m.program_stats(0).unwrap();
+    assert_eq!((s.video_aus, s.video_dropped), (30, 0), "{s:?}");
+    let news: Vec<_> = starts
+        .iter()
+        .filter(|(_, dts)| *dts + 300 > first_new_dts)
+        .collect();
+    assert_eq!(news.len(), 15);
+    // without the hold the first would start D before its DTS, long before the old one ends
+    assert!(news[0].0 >= last_old_dts && news[0].0 < last_old_dts + FRAME);
+    for &&(at, dts) in &news {
+        assert!(at >= last_old_dts, "a new AU entered before not_before");
+        assert!(at + D >= dts, "a new AU entered before DTS − D");
     }
 }
 

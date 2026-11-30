@@ -163,6 +163,31 @@ pub fn video_target(p: &ProgramPlan, plan: &PassPlan, p0: u64, pcr_ms: u64) -> O
         sidecar_captions: p.subtitles.is_some(),
         origin: Ticks27(p0 as i64),
         encoder_buffer_delay: Ticks27(enc_d as i64),
+        // H.264: the hub lets the encoder code up to R frame periods past `not_before` and
+        // makes its last picture an IDR picture (`video::key_before_pass`), decoded at most R
+        // of its longest pictures before it is presented (SPEC §12.1). That picture starts
+        // within a frame period of the last frame the encoder may code; in film mode within
+        // four (the last two frame periods are forced, as one may bring no picture, and a
+        // picture is decided up to two frame periods after its first field). The largest
+        // over the ladder.
+        encoder_rap_slack: matches!(top.codec, CodecPlan::H264 { .. }).then(|| {
+            let r = u64::from(p.codec.reorder());
+            let slack = p
+                .ladder
+                .iter()
+                .map(|&f| {
+                    let q = p.at(f);
+                    let (long, short) = (q.longest_picture(), q.period());
+                    if long > short {
+                        4 * short + r * (long - short)
+                    } else {
+                        short
+                    }
+                })
+                .max()
+                .unwrap_or(0);
+            Ticks27(slack as i64)
+        }),
         rx_bps: top.format.rx_bps(),
         pcr_ms,
         m2v_vbv_delay: pass.vbv_delay,

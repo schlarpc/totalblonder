@@ -99,6 +99,57 @@ struct Waiting {
     sei: Vec<Sei>,
 }
 
+/// How an H.264 encoder's stream starts right after another one (a switch, SPEC §12.1): no
+/// byte of it is delivered before the old stream's last DTS, and its first picture is
+/// removed `delay` after that, not its whole buffer delay D after.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Start {
+    /// Its rate (elementary, bit/s): the statmux's for it, or its ceiling.
+    pub rate_bps: u64,
+    /// The mux's delivery rate for it (transport, bit/s).
+    pub ts_bps: u64,
+    /// From the time its bytes may first be delivered to its first DTS, 27 MHz ticks.
+    pub delay: u64,
+}
+
+/// Bits in a transport packet.
+const PACKET_BITS: u128 = 1504;
+
+impl Start {
+    /// The most bits its first picture may have: the mux gives an access unit up as late
+    /// unless `⌈(bytes + 19) / 176⌉ + 1` packets (each as if it carried a PCR, and one more:
+    /// `tb_mux::Mux`) can be sent by its DTS, so these packets, with one more to spare, must
+    /// take no longer than `delay` at `ts_bps`.
+    pub fn first_bits(&self) -> u64 {
+        let packets = u128::from(self.delay) * u128::from(self.ts_bps)
+            / (PACKET_BITS * u128::from(crate::time::HZ));
+        let bytes = (packets.saturating_sub(2) * 176).saturating_sub(19);
+        u64::try_from(bytes * 8).unwrap_or(u64::MAX)
+    }
+
+    /// The cap the worker opens at: the rate, or less where x264's least start fill (one
+    /// frame period of its cap: `x264_ratecontrol_init_reconfigurable` raises
+    /// `vbv_buffer_init` to it) would be more than [`Start::first_bits`]. The rate itself is
+    /// set right after (a raise keeps the fill, in bits).
+    pub fn open_cap(&self, period: u64) -> u64 {
+        let by_fill =
+            u128::from(self.first_bits()) * u128::from(crate::time::HZ) / u128::from(period.max(1));
+        u64::try_from(by_fill)
+            .unwrap_or(u64::MAX)
+            .min(self.rate_bps)
+            .max(tb_encoder_client::proto::params::MIN_RATE_BPS)
+    }
+}
+
+/// The start delay that leaves a first picture of `bits` room at `ts_bps` (the inverse of
+/// [`Start::first_bits`]), 27 MHz ticks.
+pub fn delay_for_bits(bits: u64, ts_bps: u64) -> u64 {
+    let packets = (u128::from(bits) / 8 + 19).div_ceil(176) + 2;
+    let t =
+        (packets * PACKET_BITS * u128::from(crate::time::HZ)).div_ceil(u128::from(ts_bps.max(1)));
+    u64::try_from(t).unwrap_or(u64::MAX)
+}
+
 /// One program's H.264 encoder.
 pub struct X264 {
     enc: Encoder,
@@ -135,12 +186,20 @@ pub struct X264 {
     shed_logged: Option<Instant>,
     /// Time waits for the worker (`--offline`): a picture waits for a free slot.
     offline: bool,
+    /// The reordering depth its preset gives ([`crate::config::CodecPlan::reorder`]), until
+    /// the worker reports its own.
+    reorder: u32,
+    /// The next picture is an IDR picture ([`ProgramEncoder::force_key`]).
+    force: bool,
 }
 
 impl X264 {
     /// Starts the worker of `plan`'s H.264 encoder, its IDR pictures at `phase`, with the
     /// program's picture memory `pics`, counters `stats` and context `ctx`. `offline`: time
     /// waits for the worker, so a picture waits for a free slot instead of being given up.
+    /// `start`: the stream follows another one at a switch, and starts as [`Start`] says
+    /// (`None`: with a full buffer, at the ceiling).
+    #[allow(clippy::too_many_arguments, reason = "the encoder's whole setup")]
     pub fn open(
         pool: &EncoderPool,
         plan: &ProgramPlan,
@@ -149,16 +208,28 @@ impl X264 {
         stats: EncoderStats,
         ctx: tracing::Span,
         offline: bool,
+        start: Option<Start>,
     ) -> Result<Self, String> {
-        let params = plan
+        let mut params = plan
             .h264_params(phase)
             .ok_or_else(|| format!("{}: not an H.264 program", plan.service))?;
         if pics.host.len < Pictures::bytes(plan.format) {
             return Err(format!("{}: picture memory too small", plan.service));
         }
-        let enc = pool
-            .open(&plan.service, params)
+        let mut rate = plan.max_bps;
+        let fill = start.map(|st| {
+            params.cap = RateCap::with_standard_delay(st.open_cap(plan.period()));
+            rate = st.rate_bps;
+            st.first_bits()
+        });
+        let opened_at = params.cap.max_bps;
+        let mut enc = pool
+            .open_starting(&plan.service, params, fill)
             .map_err(|e| e.to_string())?;
+        if rate != opened_at {
+            enc.set_rate(RateCap::with_standard_delay(rate))
+                .map_err(|e| e.to_string())?;
+        }
         Ok(Self {
             enc,
             format: plan.format,
@@ -169,7 +240,7 @@ impl X264 {
             ready: VecDeque::new(),
             lowering: None,
             latency: None,
-            rate: plan.max_bps,
+            rate,
             sent: 0,
             out: 0,
             lost: 0,
@@ -185,6 +256,8 @@ impl X264 {
             worker: None,
             shed_logged: None,
             offline,
+            reorder: plan.codec.reorder(),
+            force: false,
         })
     }
 
@@ -227,14 +300,17 @@ impl X264 {
                     y.copy_from_slice(&src[..ly]);
                     u.copy_from_slice(&src[ly..ly + lc]);
                     v.copy_from_slice(&src[ly + lc..ly + 2 * lc]);
-                    slot.submit_shown(pts, shown, false, sei)
+                    slot.submit_shown(pts, shown, self.force, sei)
                 }
                 None => Err(SubmitError::Unavailable),
             },
             Err(e) => Err(e),
         };
         match r {
-            Ok(()) => self.sent += 1,
+            Ok(()) => {
+                self.sent += 1;
+                self.force = false;
+            }
             Err(SubmitError::Full) => {
                 self.shed += 1;
                 if self
@@ -299,6 +375,14 @@ impl X264 {
                     latency_ms = ms,
                     "H.264 encoder open"
                 );
+                if u32::from(latency.reorder) != self.reorder {
+                    // a switch planned with the preset's depth would be off by the difference
+                    tracing::error!(
+                        reorder = latency.reorder,
+                        expected = self.reorder,
+                        "the H.264 encoder reorders by another depth than its preset gives"
+                    );
+                }
                 self.latency = Some(latency);
                 self.stats.latency_ms.set(ms);
                 self.stats.circuit_open.set(0);
@@ -590,6 +674,18 @@ impl<D: SurfaceDevice> ProgramEncoder<D> for X264 {
                 .wait(until.min(Instant::now() + Duration::from_millis(20)));
         }
     }
+
+    fn reorder(&self) -> u32 {
+        self.latency.map_or(self.reorder, |l| u32::from(l.reorder))
+    }
+
+    fn force_key(&mut self) {
+        self.force = true;
+    }
+
+    fn last_key_pts(&self) -> Option<i64> {
+        self.enc.last_idr_pts()
+    }
 }
 
 /// The picture to send in place of `shown` at `pts` when the session wants the first field
@@ -686,6 +782,46 @@ pub fn side_data(afd: ActiveFormat, cc: &[u8]) -> Vec<Sei> {
 mod tests {
     use super::*;
     use tb_h264::sei::T35;
+
+    /// The first picture's room at a switch: what the mux's lateness test lets through in the
+    /// start delay, and the cap that keeps x264's least start fill within it.
+    #[test]
+    fn a_start_fits_the_mux_and_x264() {
+        let period = 900_900; // 29.97 Hz
+        let rate = 4_000_000;
+        let ts = tb_mux::ts_rate_for(rate, 30_000, 1001, 30);
+        let st = Start {
+            rate_bps: rate,
+            ts_bps: ts,
+            delay: period,
+        };
+        let bits = st.first_bits();
+        // the lateness test's packets for a picture of that size fit the delay
+        let packets = (bits / 8 + 19).div_ceil(176) + 1;
+        let need = (u128::from(packets) * 1504 * 27_000_000).div_ceil(u128::from(ts));
+        assert!(need <= u128::from(period), "{need} > {period}");
+        // a frame period of the rate does not fit: x264 opens a little lower
+        assert!(bits < rate * period / 27_000_000);
+        let cap = st.open_cap(period);
+        assert!(cap < rate && cap * period / 27_000_000 <= bits);
+        // a longer delay: the rate itself
+        let long = Start {
+            delay: 4 * period,
+            ..st
+        };
+        assert_eq!(long.open_cap(period), rate);
+        // the inverse: a delay that leaves room for `bits`
+        let d = delay_for_bits(300_000, ts);
+        assert!(Start { delay: d, ..st }.first_bits() >= 300_000);
+        assert!(
+            Start {
+                delay: d - 60_000,
+                ..st
+            }
+            .first_bits()
+                < 300_000
+        );
+    }
 
     /// A picture that starts with the wrong field after a gap keeps its end and its last
     /// field: three fields lose the first, two gain one before.

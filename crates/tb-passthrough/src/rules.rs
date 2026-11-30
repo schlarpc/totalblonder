@@ -161,6 +161,9 @@ rules! {
     /// A switch into passthrough would not fit.
     SwitchLatency, "PT-SWITCH-LATENCY", "SPEC §12.1 step 3 (the gap)",
         "The encoder's stream can end, with the gap before the passthrough stream, after what the encoder has already been given.";
+    /// A switch into passthrough would leave too long between random access points.
+    SwitchRapInterval, "PT-SWITCH-RAP", "SCTE 128-2 §6.4.2.3",
+        "H.264: the start delay the first passed group needs, with the encoder's last IDR picture before it, keeps the random access points at most 1 s (plus less than two pictures) apart.";
     /// Audio: the codec is not the track's.
     AudioCodec, "PT-A-CODEC", "design: the configured codec is on air",
         "The input audio's codec (AC-3 or E-AC-3) equals the track's.";

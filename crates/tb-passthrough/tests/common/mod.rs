@@ -495,6 +495,7 @@ pub fn target_720p() -> VideoTarget {
         sidecar_captions: false,
         origin: Ticks27(0),
         encoder_buffer_delay: Ticks27::from_ms(500),
+        encoder_rap_slack: None,
         rx_bps: 96_000_000,
         pcr_ms: 30,
         m2v_vbv_delay: tb_passthrough::VbvDelay::Accept,

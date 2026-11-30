@@ -354,6 +354,11 @@ pub struct Program {
     /// the origin.
     last_half: Option<i64>,
     last_idr_half: Option<i64>,
+    /// The presentation time of the last IDR picture submitted.
+    last_idr_pts: Option<i64>,
+    /// The bits the program's first picture may take from the buffer
+    /// ([`Program::set_start_fill`]); `None`: the whole buffer.
+    start_fill: Option<u64>,
     /// The newest ticket and the caps of tickets not yet left behind.
     ticket: u32,
     caps: VecDeque<(u32, RateCap)>,
@@ -379,6 +384,8 @@ impl Program {
             last_dts: None,
             last_half: None,
             last_idr_half: None,
+            last_idr_pts: None,
+            start_fill: None,
             ticket: 0,
             caps: VecDeque::from([(0, cap)]),
             bucket: Bucket {
@@ -456,9 +463,33 @@ impl Program {
         self.generation.take().map_or(0, |g| g.in_flight())
     }
 
+    /// The stream starts after another one (a switch, SPEC §12.1): its first picture is
+    /// removed from the decoder's buffer soon after its first byte may arrive, not the
+    /// buffer delay D after, and may take at most `bits`. A worker started before any picture
+    /// was submitted opens with its buffer that full (x264's `vbv_buffer_init`, rounded
+    /// down), and the parent's model of the mux's queue starts with the rest of the buffer
+    /// taken. (x264 starts with at least one frame period of its rate in the buffer: the
+    /// caller opens it at a cap low enough for that to be within `bits`.)
+    pub fn set_start_fill(&mut self, bits: u64) {
+        self.start_fill = Some(bits);
+    }
+
+    /// The presentation time of the last IDR picture submitted, if any.
+    pub fn last_idr_pts(&self) -> Option<i64> {
+        self.last_idr_pts
+    }
+
     /// The buffer fullness a new encoder starts with, per mille: what the parent's model of
-    /// the mux's queue says at the earliest decoding time the next picture can have.
+    /// the mux's queue says at the earliest decoding time the next picture can have, or the
+    /// start fill before the first picture ([`Program::set_start_fill`]).
     pub fn vbv_init_permille(&self, next_pts: Option<i64>) -> u16 {
+        if self.last_pts.is_none()
+            && let Some(bits) = self.start_fill
+        {
+            let size = self.cap().vbv_bits.max(1);
+            return u16::try_from((u128::from(bits) * 1000 / u128::from(size)).clamp(1, 1000))
+                .unwrap_or(1000);
+        }
         let cap = self.cap();
         let to = next_pts
             .or(self.last_pts.map(|p| p + self.period_floor()))
@@ -652,6 +683,7 @@ impl Program {
         self.last_half = Some(half);
         if idr {
             self.last_idr_half = Some(half);
+            self.last_idr_pts = Some(pts);
         }
         Ok(FrameIn {
             seq,
@@ -688,6 +720,7 @@ impl Program {
             self.last_halves = prev.last_halves;
             self.last_half = prev.last_half;
             self.last_idr_half = prev.last_idr_half;
+            self.last_idr_pts = prev.last_idr_pts;
         }
     }
 
@@ -699,6 +732,7 @@ impl Program {
             last_halves: self.last_halves,
             last_half: self.last_half,
             last_idr_half: self.last_idr_half,
+            last_idr_pts: self.last_idr_pts,
             last_bottom: self.generation.as_ref().and_then(|g| g.last_bottom),
         }
     }
@@ -887,7 +921,15 @@ impl Program {
             .rev()
             .find(|c| c.0 <= meta.ticket)
             .map_or(self.params.cap.max_bps, |c| c.1.max_bps);
-        let q = self.bucket.drained(rate, meta.dts);
+        let q = match (self.bucket.at_dts, self.start_fill) {
+            // the first access unit after a start with less than a full buffer: the rest of
+            // the buffer is taken (as if by the stream before)
+            (None, Some(bits)) => {
+                let vbv = self.caps.front().map_or(self.params.cap, |c| c.1).vbv_bits;
+                vbv.saturating_sub(bits) as f64
+            }
+            _ => self.bucket.drained(rate, meta.dts),
+        };
         self.bucket = Bucket {
             queue_bits: q + (bytes as f64) * 8.0,
             at_dts: Some(meta.dts),
@@ -908,6 +950,7 @@ pub struct Snapshot {
     last_halves: u8,
     last_half: Option<i64>,
     last_idr_half: Option<i64>,
+    last_idr_pts: Option<i64>,
     last_bottom: Option<bool>,
 }
 
@@ -1508,5 +1551,28 @@ mod tests {
         // lost pictures are counted when the worker goes
         let _ = send(&mut p, 1);
         assert_eq!(p.begin_generation().unwrap(), 1);
+    }
+
+    /// A stream that starts right after another (a switch) opens with the buffer its first
+    /// picture may take, and the model of the mux's queue counts the rest as taken.
+    #[test]
+    fn a_start_after_a_switch_opens_with_part_of_the_buffer() {
+        let mut p = program();
+        // 4 Mbit/s, a 2 Mbit buffer: 120 kbit for the first picture
+        p.set_start_fill(120_000);
+        assert_eq!(p.vbv_init_permille(None), 60);
+        let f = send(&mut p, 0);
+        assert!(f.idr);
+        assert!(p.last_idr_pts().is_some());
+        take(&mut p, &f);
+        let (v, _) = p.on_au(&au(&p, 0, 10)).unwrap();
+        // the first picture takes its 120 kbit: the queue is then full (a worker started
+        // again at once gets the least fullness the model gives, 10 %)
+        p.count_bits(&v.meta, 120_000 / 8);
+        assert_eq!(p.vbv_init_permille(Some(v.meta.dts + 2 * T)), 100);
+        // drained at 4 Mbit/s for half a second: empty again
+        assert_eq!(p.vbv_init_permille(Some(v.meta.dts + 2 * T + 45_000)), 1000);
+        // once a picture was sent, the start fill no longer applies
+        assert_ne!(p.vbv_init_permille(None), 60);
     }
 }

@@ -93,6 +93,8 @@ fn target() -> VideoTarget {
         max_bps: 6_000_000,
         h264_profile_idc: 100,
         h264_level_idc: 30,
+        // (the server's: its last picture an IDR, one frame period's slack)
+        encoder_rap_slack: Some(Ticks27(900_900)),
         ..target_720p()
     }
 }
@@ -146,7 +148,37 @@ fn a_compliant_h264_stream_passes_with_its_nal_units() {
     assert_eq!(got, want);
     assert!(log.released.iter().all(|a| a.pts.0 >= a.dts.0));
     check_claims(&log, 6_000_000);
+    check_splices(&log);
     assert_eq!(g.status().stats.slips, 0);
+}
+
+/// An encoder whose last IDR picture could lie too far before the passed stream's first
+/// random access point keeps the program: the gate says why and does not switch.
+#[test]
+fn no_switch_that_would_space_random_access_points_too_far() {
+    let sent = produce(1, 0.0);
+    let mut g = VideoGate::new(
+        "video",
+        VideoTarget {
+            encoder_rap_slack: Some(Ticks27::from_ms(1070)),
+            ..target()
+        },
+        fast(),
+    )
+    .unwrap();
+    g.start(
+        Ticks27(0),
+        &info(CodecId::H264, Rational::MPEG_90K, Vec::new()),
+    );
+    let mut log = Log::default();
+    run_video(&mut g, &sent, &mut log);
+    assert!(log.switches.is_empty());
+    assert!(log.released.is_empty());
+    assert!(
+        log.rules().iter().any(|r| r == "PT-SWITCH-RAP"),
+        "{:?}",
+        log.rules()
+    );
 }
 
 #[test]
@@ -232,13 +264,59 @@ fn a_corrupt_h264_group_stops_at_the_last_good_one() {
         log.rules()
     );
     assert!(log.rules().iter().any(|r| r == "HRD-GRID"));
+    // in at the first compliant group and after each refusal's hysteresis (the short start
+    // delay lets the encoder stop late enough each time)
     assert_eq!(
         log.switches
             .iter()
             .filter(|s| matches!(s.1, SwitchPlan::ToPassthrough { .. }))
             .count(),
-        2
+        3
     );
+    check_splices(&log);
+}
+
+/// Every plan's splice (SPEC §12.1): the passed stream is delivered from `not_before`, no
+/// earlier than its first `DTS − D` and before its first DTS; the encoder stops by then; the
+/// encoder's last IDR picture and the passed stream's first random access point are at most
+/// SCTE 128-2's interval apart; out of passthrough, the last random access point is the last
+/// group's first access unit.
+fn check_splices(log: &Log) {
+    let t = target();
+    let limit = tb_passthrough::max_rap_interval(Ticks27(900_900)).0;
+    for (_, s) in &log.switches {
+        match *s {
+            SwitchPlan::ToPassthrough {
+                encoder_last_pts,
+                not_before,
+                first_dts,
+                params,
+                ..
+            } => {
+                assert_eq!(params.not_before, not_before);
+                assert!(not_before.0 < first_dts.0);
+                assert!(not_before.0 >= first_dts.0 - params.buffer_delay.0);
+                assert!(encoder_last_pts.0 <= not_before.0);
+                let slack = t.encoder_rap_slack.unwrap().0;
+                assert!(first_dts.0 - not_before.0 + slack <= limit);
+            }
+            SwitchPlan::ToEncoder {
+                passthrough_last_dts,
+                passthrough_last_rap,
+                ..
+            } => {
+                assert!(passthrough_last_rap.0 <= passthrough_last_dts.0);
+                assert!(passthrough_last_dts.0 - passthrough_last_rap.0 < t.max_group.0);
+                let rap = log
+                    .released
+                    .iter()
+                    .filter(|a| a.keyframe && a.dts.0 <= passthrough_last_dts.0)
+                    .map(|a| a.dts.0)
+                    .max();
+                assert_eq!(rap, Some(passthrough_last_rap.0));
+            }
+        }
+    }
 }
 
 #[test]

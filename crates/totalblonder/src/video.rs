@@ -25,7 +25,7 @@ use crate::config::{Format, ProgramPlan};
 use crate::devconv::{self, ConvStats, DevConv, Part};
 use crate::encode::mpeg2::Mpeg2;
 use crate::encode::pass::Passthrough;
-use crate::encode::x264::{Pictures, X264};
+use crate::encode::x264::{Pictures, Start, X264};
 use crate::encode::{Coded, Counters, Cx, Frame, ProgramEncoder};
 use crate::metrics::{Counter, Gauge};
 use crate::overload::{Candidate, Governor, Step};
@@ -365,6 +365,10 @@ pub struct EncoderStats {
     pub violations: Counter,
     /// 1 while no encoder worker is started because they keep failing (H.264).
     pub circuit_open: Gauge,
+    /// H.264 stream changes whose random access points are further apart than SCTE 128-2
+    /// §6.4.2.3 allows, because the old stream's last one was too far before its end
+    /// (`tb_passthrough::EncoderStart::rap_late`).
+    pub rap_late: Counter,
 }
 
 impl EncoderStats {
@@ -398,6 +402,11 @@ impl EncoderStats {
         );
         reg.add("encoder_violations_total", l(), C(self.violations.clone()));
         reg.add("encoder_circuit_open", l(), G(self.circuit_open.clone()));
+        reg.add(
+            "encoder_switch_rap_late_total",
+            l(),
+            C(self.rap_late.clone()),
+        );
     }
 
     /// Adds what an encoder's counters gained since `last` (that encoder's values when last
@@ -1156,7 +1165,9 @@ fn film_cfg(format: crate::config::Format) -> tb_timeline::film::FilmCfg {
 
 /// Opens the encoder of `s`'s program for `plan` (its rung now), with the MPEG-2 session
 /// configuration `cfg` (whose GOP phase an H.264 encoder's IDR pictures take), and for H.264
-/// the workers' pool and the program's picture memory.
+/// the workers' pool, the program's picture memory and how its stream starts after another
+/// one (`start`, a switch; `None`: a full buffer).
+#[allow(clippy::too_many_arguments, reason = "the encoder's whole setup")]
 fn open_encoder<D: SurfaceDevice>(
     eng: &mut Engine<D>,
     s: &HubSession,
@@ -1165,6 +1176,7 @@ fn open_encoder<D: SurfaceDevice>(
     h264: Option<&H264Setup>,
     pics: Option<Pictures>,
     offline: bool,
+    start: Option<Start>,
 ) -> Result<Box<dyn ProgramEncoder<D>>, String> {
     match plan.codec {
         CodecPlan::Mpeg2 => {
@@ -1182,20 +1194,23 @@ fn open_encoder<D: SurfaceDevice>(
                 s.encoder.clone(),
                 s.ctx.clone(),
                 offline,
+                start,
             )?))
         }
     }
 }
 
 /// The mux's parameters from a passed stream's first access unit on: its buffer delay and
-/// Rx, the codec's T-STD of the program's format at the top of its ladder (H.264's MBn), and
-/// its rate: the statmux's grant as it goes (`None`), or without the statmux the top
-/// format's ceiling (a program stepped down has a lower rate set).
+/// Rx, the codec's T-STD of the program's format at the top of its ladder (H.264's MBn), its
+/// rate (the statmux's grant as it goes, `None`; without the statmux the top format's
+/// ceiling: a program stepped down has a lower rate set), and the time before which none of
+/// it is delivered (the gate's `not_before`, on the carrier's STC: `stc0` + process time).
 fn pass_reconfig(
     top: &ProgramPlan,
     params: &Option<tb_passthrough::MuxParams>,
     statmux: bool,
     pcr_ms: u64,
+    stc0: u64,
 ) -> VideoReconfig {
     let v = top.mux_video(top.video_ts_bps(pcr_ms));
     VideoReconfig {
@@ -1204,15 +1219,60 @@ fn pass_reconfig(
         rate_bps: (!statmux).then(|| top.video_ts_bps(pcr_ms)),
         codec: v.codec,
         mb: v.mb,
+        not_before: params.map(|p| Stc(stc0 + p.not_before.0.max(0) as u64)),
     }
+}
+
+/// Where a new H.264 encoder's stream starts after an old one (SPEC §12.1): `plan` is the
+/// new stream's program at its rung, starting at elementary rate `rate`; the old stream
+/// ended at `old_last_dts` (a bound at or after it), was shown until `old_end` (at or after),
+/// and had its last random access point at `old_last_rap` (at or before); the hub's next
+/// frame is at `earliest`, its grid starts at `p0`. The new stream's first picture gets room
+/// for an IDR picture of any content ([`Format::h264_first_picture_bits`]) when SCTE 128-2's
+/// random access interval allows.
+fn h264_start(
+    plan: &ProgramPlan,
+    rate: u64,
+    pcr_ms: u64,
+    (old_last_dts, old_end, old_last_rap): (u64, u64, u64),
+    (earliest, p0, period): (u64, u64, u64),
+) -> (tb_passthrough::EncoderStart, Start) {
+    let ts = plan.ts_bps_for(rate, pcr_ms);
+    let d = plan.buffer_delay();
+    let want = crate::encode::x264::delay_for_bits(plan.format.h264_first_picture_bits(), ts);
+    let t = |x: u64| tb_timeline::Ticks27(x as i64);
+    let e = tb_passthrough::encoder_start(&tb_passthrough::EncoderSplice {
+        old_last_dts: t(old_last_dts),
+        old_end: t(old_end),
+        old_last_rap: Some(t(old_last_rap)),
+        earliest: t(earliest),
+        origin: t(p0),
+        period: t(period),
+        reorder: plan.codec.reorder(),
+        shortest: t(plan.period()),
+        longest: t(plan.longest_picture()),
+        buffer_delay: t(d),
+        want: t(want.min(d)),
+    });
+    let start = Start {
+        rate_bps: rate,
+        ts_bps: ts,
+        delay: e.start_delay.0.max(0) as u64,
+    };
+    (e, start)
 }
 
 /// The switch back from the passed stream to a new encoder, as the gate planned it: the
 /// passed stream ends with what it holds (its last access unit carries the end of sequence),
-/// a new encoder of the program's current format starts with a key frame at the first frame
-/// period presented at or after `encoder_first_pts`, and its first access unit carries the
-/// mux's parameters of its stream. The statmux takes the program back as elastic and keeps
-/// its rate until the passed stream's last access unit has left the mux.
+/// and a new encoder of the program's current format starts with a key frame. No byte of the
+/// new stream is delivered before the passed stream's last DTS (the mux's `not_before`), so
+/// the two never share the decoder's buffer. An H.264 encoder starts right after the passed
+/// stream's last picture with a buffer filled for the time it has ([`h264_start`]); an MPEG-2
+/// one, whose rate control counts on its whole buffer delay for its first picture, at the
+/// gate's `encoder_first_pts` (the passed stream's last DTS, D and three frame periods). Its
+/// first access unit carries the mux's parameters of its stream. The statmux takes the
+/// program back as elastic and keeps its rate until the passed stream's last access unit has
+/// left the mux.
 #[allow(clippy::too_many_arguments, reason = "the hub's state of one program")]
 fn to_encoder<D: SurfaceDevice>(
     i: usize,
@@ -1224,24 +1284,76 @@ fn to_encoder<D: SurfaceDevice>(
     resume: &mut [Option<u64>],
     reconfig: &mut [Option<VideoReconfig>],
     enc_last: &mut [[u64; 6]],
-    sm: Option<&mut Statmux>,
+    mut sm: Option<&mut Statmux>,
     cx: &mut Cx<'_, D>,
     (phases, h264, pics, offline): (&[u32], Option<&H264Setup>, Option<Pictures>, bool),
     capacity_of: &dyn Fn(Format) -> u32,
 ) {
     let tb_passthrough::SwitchPlan::ToEncoder {
         passthrough_last_dts,
+        passthrough_end,
+        passthrough_last_rap,
         encoder_first_pts,
-        ..
     } = plan
     else {
         return;
     };
     let statmux = sm.is_some();
+    let ev = every.max(1);
     let s = &sessions[i];
     let pcr_ms = s.pass.as_ref().map_or(30, |p| p.pcr_ms);
     let cfg = session_config(&s.plan, phases[i], capacity_of(s.plan.format));
-    let new_enc = match open_encoder(cx.eng, s, &s.plan, &cfg, h264, pics, offline) {
+    let at_tick = |pts: u64| pts.saturating_sub(p0).div_ceil(tick.max(1));
+    let u = |t: tb_timeline::Ticks27| t.0.max(0) as u64;
+    let last_dts = u(passthrough_last_dts);
+    // The passed stream's buffer delay: its last access units may have been delivered that
+    // long before their DTS.
+    let pass_d = encs[i]
+        .as_pass()
+        .and_then(|p| p.params())
+        .map_or(0, |p| u(p.buffer_delay));
+    // The statmux first: the rate the new stream starts at.
+    let mut rate = s.plan.max_bps;
+    let mut cmds = Vec::new();
+    if let Some(m) = sm.as_mut() {
+        let params = tb_statmux::ProgramParams {
+            min_bps: s.plan.min_bps,
+            max_bps: s.plan.max_bps,
+            weight: s.plan.weight,
+        };
+        match m
+            .ctl
+            .get_mut(s.carrier)
+            .and_then(Option::as_mut)
+            .map(|ctl| ctl.set_elastic(s.plan.index, params, last_dts))
+        {
+            Some(Ok(c)) => {
+                for cmd in &c {
+                    if let tb_statmux::Command::Encoder { bps, .. } = cmd {
+                        rate = *bps;
+                    }
+                }
+                cmds = c;
+            }
+            Some(Err(e)) => tracing::warn!("passthrough: back to elastic: {e}"),
+            None => {}
+        }
+    }
+    let (first, start, splice) = match s.plan.codec {
+        CodecPlan::H264 { .. } => {
+            let earliest = p0 + (k + 1).div_ceil(ev) * ev * tick;
+            let (e, st) = h264_start(
+                &s.plan,
+                rate,
+                pcr_ms,
+                (last_dts, u(passthrough_end), u(passthrough_last_rap)),
+                (earliest, p0, ev * tick),
+            );
+            (u(e.first_pts), Some(st), Some(e))
+        }
+        CodecPlan::Mpeg2 => (u(encoder_first_pts), None, None),
+    };
+    let new_enc = match open_encoder(cx.eng, s, &s.plan, &cfg, h264, pics, offline, start) {
         Ok(e) => e,
         Err(e) => {
             // The arenas have room for every program's encoder at every rung, so this does
@@ -1254,39 +1366,14 @@ fn to_encoder<D: SurfaceDevice>(
     let _ = pass.close(cx);
     closing.push((i, pass));
     enc_last[i] = [0; 6];
-    let first = encoder_first_pts.0.max(0) as u64;
-    let at = first.saturating_sub(p0).div_ceil(tick.max(1));
-    let ev = every.max(1);
-    resume[i] = Some((at.max(k + 1)).div_ceil(ev) * ev);
+    resume[i] = Some((at_tick(first).max(k + 1)).div_ceil(ev) * ev);
     let s = &mut sessions[i];
-    let mut rate = s.plan.max_bps;
     if let Some(hp) = s.pass.as_mut() {
         hp.on = false;
     }
+    let c = s.carrier;
     if let Some(m) = sm {
-        let params = tb_statmux::ProgramParams {
-            min_bps: s.plan.min_bps,
-            max_bps: s.plan.max_bps,
-            weight: s.plan.weight,
-        };
-        let c = s.carrier;
-        match m
-            .ctl
-            .get_mut(c)
-            .and_then(Option::as_mut)
-            .map(|ctl| ctl.set_elastic(s.plan.index, params, passthrough_last_dts.0.max(0) as u64))
-        {
-            Some(Ok(cmds)) => {
-                for cmd in &cmds {
-                    if let tb_statmux::Command::Encoder { bps, .. } = cmd {
-                        rate = *bps;
-                    }
-                }
-                run_commands(cmds, c, m, sessions, encs, cx);
-            }
-            Some(Err(e)) => tracing::warn!("passthrough: back to elastic: {e}"),
-            None => {}
-        }
+        run_commands(cmds, c, m, sessions, encs, cx);
     }
     let s = &sessions[i];
     let mut r = s.plan.mux_reconfig(s.plan.ts_bps_for(rate, pcr_ms));
@@ -1295,12 +1382,57 @@ fn to_encoder<D: SurfaceDevice>(
     if statmux {
         r.rate_bps = None;
     }
+    // No byte of the new stream before the passed stream's last DTS. Except H.264 in the
+    // passed stream's own format, when the passed stream's last access units may have gone
+    // more than 0.6 s before it (its D is up to 1 s): a PES with a PTS is due on the PID at
+    // least every 700 ms (TR 101 290 §5.2.2 item 2.5), so the new stream may begin that much
+    // earlier. Both streams then share the decoder's buffer for a while, and it holds them:
+    // every byte in it arrived within the longer D (at most 1 s), at most at the level's
+    // rate, and the level's buffer is that rate for at least 1 s (`tb_passthrough::delivery`;
+    // H.222.0 Annex K.3.3). The encoder's start fill counts on delivery from the last DTS
+    // only, so an earlier start leaves its first picture more time, never less.
+    let same_level = s
+        .pass
+        .as_ref()
+        .is_some_and(|hp| hp.top.format == s.plan.format);
+    let nb = match s.plan.codec {
+        CodecPlan::H264 { .. } if same_level && pass_d <= HZ => {
+            last_dts.saturating_sub(pass_d.saturating_sub(PTS_GAP))
+        }
+        _ => last_dts,
+    };
+    r.not_before = Some(Stc(s.stc0 + nb));
     reconfig[i] = Some(r);
-    tb_telemetry::Wide::child_of(&s.ctx, "passthrough.switch")
+    let mut w = tb_telemetry::Wide::child_of(&s.ctx, "passthrough.switch")
         .with("to", "encoder")
         .with("first_pts_ms", first / 27_000)
-        .with("start_bps", rate)
-        .emit();
+        .with("gap_ms", first.saturating_sub(u(passthrough_end)) / 27_000)
+        .with("start_bps", rate);
+    if let Some(e) = splice {
+        w = w.with("start_delay_ms", e.start_delay.0 / 27_000).with(
+            "rap_interval_ms",
+            e.rap_interval.map_or(0, |r| r.0 / 27_000),
+        );
+        if e.rap_late {
+            // (the passed stream's last group was too long for any start: counted, and said)
+            s.encoder.rap_late.inc();
+            w.set("rap_late", true).level(tracing::Level::WARN);
+        }
+    }
+    w.emit();
+}
+
+/// The longest a video PID may go without a PES that starts with a PTS at a switch, with
+/// room under TR 101 290's 700 ms (§5.2.2 item 2.5), 27 MHz ticks.
+const PTS_GAP: u64 = HZ * 6 / 10;
+
+/// Whether the picture of the frame at `t` is one of the last an H.264 encoder codes before
+/// a planned switch to passthrough: within `periods` frame periods of the encoder's last. Its
+/// last picture is then an IDR picture, so the random access points across the switch are at
+/// most the gap apart (SCTE 128-2 §6.4.2.3; the gate checks the gap, `PT-SWITCH-RAP`).
+fn key_before_pass(state: &PassState, plan: &ProgramPlan, t: u64, periods: u64) -> bool {
+    matches!(plan.codec, CodecPlan::H264 { .. })
+        && matches!(state, PassState::Entering { last, .. } if t + periods * plan.period() > *last)
 }
 
 /// How long an offline run waits for an encoder worker at most, at one point in time.
@@ -1326,7 +1458,7 @@ pub fn run<D: SurfaceDevice>(
     for (s, c) in sessions.iter().zip(&cfgs) {
         opened.push(match s.plan.codec {
             CodecPlan::Mpeg2 => Some(
-                open_encoder(&mut eng, s, &s.plan, c, None, None, false)
+                open_encoder(&mut eng, s, &s.plan, c, None, None, false, None)
                     .map_err(|e| format!("open session: {e}"))?,
             ),
             CodecPlan::H264 { .. } => None,
@@ -1418,6 +1550,7 @@ pub fn run<D: SurfaceDevice>(
                     h264.as_ref(),
                     pics[i],
                     timing.epoch.is_none(),
+                    None,
                 )
                 .map_err(|e| format!("{}: open the H.264 encoder: {e}", s.plan.service))?
             }
@@ -1612,16 +1745,24 @@ pub fn run<D: SurfaceDevice>(
                     PassVideo::Switch(plan @ tb_passthrough::SwitchPlan::ToPassthrough { .. }) => {
                         let tb_passthrough::SwitchPlan::ToPassthrough {
                             encoder_last_pts,
+                            not_before,
                             first_dts,
+                            first_pts,
                             params,
-                            ..
                         } = plan
                         else {
                             continue;
                         };
                         let s = &mut sessions[i];
                         let Some(hp) = s.pass.as_mut() else { continue };
-                        let last = encoder_last_pts.0.max(0) as u64;
+                        // The encoder's last picture: its last DTS at or before `not_before`
+                        // (an encoder decodes its last access unit `reorder` frame periods or
+                        // more before the last picture's PTS), and shown whole before the
+                        // passed stream's first picture (SPEC §12.1).
+                        let u = |t: tb_timeline::Ticks27| t.0.max(0) as u64;
+                        let last = u(encoder_last_pts)
+                            .max(u(not_before) + u64::from(encs[i].reorder()) * s.plan.period())
+                            .min(u(first_pts).saturating_sub(s.plan.longest_picture()));
                         // The plan comes too late if the encoder was already given a picture
                         // after its last one (or another switch is in progress): the encoder
                         // goes on, and the gate is told to leave.
@@ -1738,6 +1879,7 @@ pub fn run<D: SurfaceDevice>(
                         &params,
                         sm.is_some(),
                         sessions[i].pass.as_ref().map_or(30, |p| p.pcr_ms),
+                        sessions[i].stc0,
                     ));
                 }
                 tb_telemetry::Wide::child_of(&s.ctx, "passthrough.switch")
@@ -1919,6 +2061,11 @@ pub fn run<D: SurfaceDevice>(
                 }
                 record(&mut sent_at[i], pts90);
                 last_t[i] = t;
+                // H.264 before passthrough: the encoder ends on an IDR picture (one of the
+                // next two frame periods may bring no picture in film mode)
+                if key_before_pass(&pass_state[i], &s.plan, t, 2) {
+                    enc.force_key();
+                }
                 if let Err(e) = enc.submit(&mut cx, src, pts90, &cc, Some(shown)) {
                     // (captions the encoder refuses must not cost the picture)
                     if cc.is_empty() || enc.submit(&mut cx, src, pts90, &[], Some(shown)).is_err() {
@@ -2017,6 +2164,10 @@ pub fn run<D: SurfaceDevice>(
             }
             record(&mut sent_at[i], pts90);
             last_t[i] = t;
+            // H.264 before passthrough: the encoder ends on an IDR picture
+            if key_before_pass(&pass_state[i], &s.plan, t, 1) {
+                enc.force_key();
+            }
             if let Err(e) = enc.submit(&mut cx, src, pts90, &cc, None) {
                 // (captions the encoder refuses must not cost the picture)
                 if cc.is_empty() || enc.submit(&mut cx, src, pts90, &[], None).is_err() {
@@ -2315,6 +2466,52 @@ pub fn run<D: SurfaceDevice>(
                 } else {
                     tracing::Level::INFO
                 });
+                let params_of = |p: &ProgramPlan| tb_statmux::ProgramParams {
+                    min_bps: p.min_bps,
+                    max_bps: p.max_bps,
+                    weight: p.weight,
+                };
+                // The rate the new stream starts at (an H.264 encoder opens at it): what the
+                // program had, within the new limits (`Controller::restart`), given back if
+                // the new encoder cannot be opened.
+                let (index, carrier) = (sessions[i].plan.index, sessions[i].carrier);
+                let es = match sm
+                    .as_mut()
+                    .and_then(|m| m.ctl.get_mut(carrier))
+                    .and_then(Option::as_mut)
+                {
+                    Some(ctl) => ctl
+                        .restart(index, params_of(&new_plan))
+                        .unwrap_or(new_plan.min_bps),
+                    None => new_plan.max_bps,
+                };
+                // Where the old stream ends: its last DTS at most the time of the last frame
+                // it was given, less its reordering (SPEC §12.1).
+                let per = period(new_plan.format);
+                let ev = (per / tick).max(1);
+                let old = &sessions[i].plan;
+                let lt = last_t[i];
+                let old_last_dts = lt.saturating_sub(u64::from(encs[i].reorder()) * old.period());
+                // H.264: the new stream starts right after the old one, with a buffer filled
+                // for the time it has; its last random access point was its last IDR picture
+                let splice = match (old.codec, new_plan.codec) {
+                    (CodecPlan::H264 { .. }, CodecPlan::H264 { .. }) => {
+                        let rap = encs[i].last_key_pts().map_or(0, |p| {
+                            (p.max(0) as u64 * 300).saturating_sub(
+                                u64::from(encs[i].reorder()) * old.longest_picture(),
+                            )
+                        });
+                        let earliest = timing.p0 + (k + 1).div_ceil(ev) * ev * tick;
+                        Some(h264_start(
+                            &new_plan,
+                            es,
+                            setup.pcr_ms,
+                            (old_last_dts, lt + old.longest_picture(), rap),
+                            (earliest, timing.p0, ev * tick),
+                        ))
+                    }
+                    _ => None,
+                };
                 match open_encoder(
                     cx.eng,
                     &sessions[i],
@@ -2323,9 +2520,20 @@ pub fn run<D: SurfaceDevice>(
                     h264.as_ref(),
                     pics[i],
                     offline,
+                    splice.map(|(_, st)| st),
                 ) {
                     Err(e) => {
                         step_ev.error(format!("the new session was refused: {e}"));
+                        let old_params = params_of(&sessions[i].plan);
+                        if let Some(Ok(r)) = sm
+                            .as_mut()
+                            .and_then(|m| m.ctl.get_mut(carrier))
+                            .and_then(Option::as_mut)
+                            .map(|ctl| ctl.restart(index, old_params))
+                            && let Err(e) = encs[i].set_rate(&mut cx, r)
+                        {
+                            tracing::warn!("step refused: set_rate: {e}");
+                        }
                     }
                     Ok(new_enc) => {
                         let s = &mut sessions[i];
@@ -2335,40 +2543,50 @@ pub fn run<D: SurfaceDevice>(
                             tracing::warn!("closing the old session: {e}");
                         }
                         closing.push((i, old));
-                        // the rate the new stream starts at, and its mux parameters
-                        let es = match sm
-                            .as_mut()
-                            .and_then(|m| m.ctl.get_mut(s.carrier))
-                            .and_then(Option::as_mut)
-                        {
-                            Some(ctl) => ctl
-                                .restart(
-                                    s.plan.index,
-                                    tb_statmux::ProgramParams {
-                                        min_bps: new_plan.min_bps,
-                                        max_bps: new_plan.max_bps,
-                                        weight: new_plan.weight,
-                                    },
-                                )
-                                .unwrap_or(new_plan.min_bps),
-                            None => new_plan.max_bps,
-                        };
-                        if es != new_plan.max_bps
+                        // (an H.264 encoder opened at its starting rate)
+                        if splice.is_none()
+                            && es != new_plan.max_bps
                             && let Err(e) = encs[i].set_rate(&mut cx, es)
                         {
                             tracing::warn!("step: set_rate: {e}");
                         }
                         let d_new = new_plan.buffer_delay();
-                        reconfig[i] =
-                            Some(new_plan.mux_reconfig(new_plan.ts_bps_for(es, setup.pcr_ms)));
-                        // The gap: the new stream's first picture enters the decoder's buffer
-                        // no earlier than its DTS − D (the mux's rule), which must not come
-                        // before the old stream's last DTS (at most the time just submitted):
-                        // D, two frame periods between the first PTS and DTS, and one more.
-                        let per = period(new_plan.format);
-                        let ev = (per / tick).max(1);
-                        let after = (d_new + 3 * per).div_ceil(tick);
-                        resume[i] = Some((k + after + 1).div_ceil(ev) * ev);
+                        let mut r = new_plan.mux_reconfig(new_plan.ts_bps_for(es, setup.pcr_ms));
+                        // nothing of the new stream in the decoder's buffer before the old
+                        // stream has left it
+                        r.not_before = Some(Stc(s.stc0 + old_last_dts));
+                        reconfig[i] = Some(r);
+                        resume[i] = Some(match splice {
+                            Some((e, _)) => {
+                                let first = e.first_pts.0.max(0) as u64;
+                                step_ev
+                                    .set(
+                                        "gap_ms",
+                                        first.saturating_sub(lt + per.min(e.first_pts.0 as u64))
+                                            / 27_000,
+                                    )
+                                    .set("start_delay_ms", e.start_delay.0 / 27_000)
+                                    .set(
+                                        "rap_interval_ms",
+                                        e.rap_interval.map_or(0, |r| r.0 / 27_000),
+                                    );
+                                if e.rap_late {
+                                    s.encoder.rap_late.inc();
+                                    step_ev.set("rap_late", true);
+                                }
+                                (first.saturating_sub(timing.p0).div_ceil(tick).max(k + 1))
+                                    .div_ceil(ev)
+                                    * ev
+                            }
+                            // MPEG-2: its rate control counts on its whole buffer delay for
+                            // its first picture, which enters the decoder's buffer no earlier
+                            // than its DTS − D: D, two frame periods between the first PTS
+                            // and DTS, and one more after the old stream's last DTS.
+                            None => {
+                                let after = (d_new + 3 * per).div_ceil(tick);
+                                (k + after + 1).div_ceil(ev) * ev
+                            }
+                        });
                         every[i] = ev;
                         chans[i] = channel(new_plan.format);
                         carried[i] = None;

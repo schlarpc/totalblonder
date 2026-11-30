@@ -199,4 +199,22 @@ pub trait ProgramEncoder<D: SurfaceDevice> {
     fn as_pass(&mut self) -> Option<&mut pass::Passthrough> {
         None
     }
+
+    /// The pictures by which its last access unit's decoding time lies before the
+    /// presentation time of the last picture submitted, at least (H.264: x264's reordering
+    /// depth R, each picture at least a frame period long; 0 where nothing better is known:
+    /// no picture is decoded after it is presented). For a switch (SPEC §12.1).
+    fn reorder(&self) -> u32 {
+        0
+    }
+
+    /// The next picture submitted is a random access point (H.264: an IDR picture), so the
+    /// stream's last random access point is late enough before a switch (SCTE 128-2
+    /// §6.4.2.3). Encoders without the rule ignore it.
+    fn force_key(&mut self) {}
+
+    /// The presentation time (90 kHz) of the last random access point submitted, if known.
+    fn last_key_pts(&self) -> Option<i64> {
+        None
+    }
 }

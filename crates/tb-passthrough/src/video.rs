@@ -58,13 +58,14 @@ use tb_timeline::Ticks27;
 
 use crate::config::{ConfigError, DecoderFeed, GateConfig, HZ, Scan, VideoCodec, VideoTarget};
 use crate::delivery::{
-    ClaimBook, ClaimInterval, MuxParams, RateClaim, Unit, es_rate_for, least_rate, ts_rate_for,
+    ClaimBook, ClaimInterval, MuxParams, RateClaim, Unit, es_rate_for, latest_start, least_rate,
+    ts_rate_for,
 };
 use crate::h264;
 use crate::m2v;
 use crate::mode::{Cause, Mode, ModeControl, ModeEvent, Status};
 use crate::rules::{At, Reason, Rule, RuleId, Source};
-use crate::switch::SwitchPlan;
+use crate::switch::{SwitchPlan, max_rap_interval};
 
 /// The relation between the input's timestamps and the program's timeline: input time `t`
 /// (27 MHz ticks, from the stream's own time base) is presented at
@@ -230,6 +231,9 @@ struct Run {
     last_pts: Option<(i64, i64)>,
     /// The end of presentation so far.
     pts_end: i64,
+    /// Decoding time of the last released group's first access unit (its random access
+    /// point).
+    last_rap: i64,
     /// Anchor: an input time and its output time.
     map: Option<InputMap>,
     /// On air.
@@ -872,6 +876,7 @@ impl VideoGate {
         };
         run.passing = false;
         let pts_end = run.pts_end;
+        let last_rap = run.last_rap;
         if let Some(mut t) = self.tail.take() {
             let end: &[u8] = match self.target.codec {
                 VideoCodec::Mpeg2 => &[0, 0, 1, m2v::SEQUENCE_END],
@@ -892,6 +897,7 @@ impl VideoGate {
                 .push_back(VideoOutput::Switch(SwitchPlan::ToEncoder {
                     passthrough_last_dts: Ticks27(last_dts),
                     passthrough_end: Ticks27(t.pts_end.max(pts_end)),
+                    passthrough_last_rap: Ticks27(last_rap),
                     encoder_first_pts: Ticks27(first),
                 }));
         }
@@ -1073,7 +1079,15 @@ impl VideoGate {
         let Some(run) = self.run.as_ref() else {
             return;
         };
-        let last_enc = self.grid_down(v.first_dts - run.d - self.period);
+        // The latest start of delivery from which the group fits the ceiling: nothing of the
+        // passed stream is delivered before it, and the encoder's stream is decoded by then
+        // (the switch module's splice).
+        let units = self.units(g, &v.stamps);
+        let ts_cap = self.ts_rate(run.es_cap);
+        let Some((not_before, ts, end)) = latest_start(&units, run.d, ts_cap) else {
+            return;
+        };
+        let last_enc = self.grid_down(not_before);
         let mut need = now.0 + self.cfg.encoder_lead.0;
         if let Some(f) = self.encoder_from {
             need = need.max(f + self.period);
@@ -1090,24 +1104,42 @@ impl VideoGate {
             return;
         }
         self.ctl.unnote(&RuleId::gate(Rule::SwitchLatency));
-        // a fresh stream: the delivery model starts empty
-        let units = self.units(g, &v.stamps);
-        let ts_cap = self.ts_rate(run.es_cap);
-        let Ok((ts, end)) = least_rate(None, &units, run.d, ts_cap) else {
-            return;
-        };
+        if let Some(slack) = self.target.encoder_rap_slack {
+            // the encoder's last picture is an IDR picture decoded at most `slack` before
+            // `not_before`; the first passed one is decoded at the group's first DTS
+            let interval = v.first_dts - not_before + slack.0;
+            let limit = max_rap_interval(Ticks27(self.period)).0;
+            if interval > limit {
+                note(
+                    self,
+                    Reason::gate(
+                        Rule::SwitchRapInterval,
+                        format!(
+                            "random access points up to {} apart (a start delay of {})",
+                            ms(interval),
+                            ms(v.first_dts - not_before)
+                        ),
+                        format!("at most {}", ms(limit)),
+                    ),
+                );
+                return;
+            }
+            self.ctl.unnote(&RuleId::gate(Rule::SwitchRapInterval));
+        }
         let es = self.es_rate(ts);
         let params = MuxParams {
             buffer_delay: Ticks27(run.d),
             rx_bps: run.rx,
             ts_bps: ts,
             es_bps: es,
+            not_before: Ticks27(not_before),
         };
         let ev = self.ctl.enter(now);
         self.out.push_back(VideoOutput::Event(ev));
         self.out
             .push_back(VideoOutput::Switch(SwitchPlan::ToPassthrough {
                 encoder_last_pts: Ticks27(last_enc),
+                not_before: Ticks27(not_before),
                 first_dts: Ticks27(v.first_dts),
                 first_pts: Ticks27(v.first_pts),
                 params,
@@ -1197,6 +1229,7 @@ impl VideoGate {
         });
         if let Some(r) = self.run.as_mut() {
             r.pts_end = r.pts_end.max(v.pts_end);
+            r.last_rap = v.first_dts;
         }
     }
 
@@ -1537,6 +1570,7 @@ impl VideoGate {
                     deep: 0,
                     last_pts: None,
                     pts_end: anchor,
+                    last_rap: base,
                     map: first_display_in.map(|i| InputMap {
                         input: i,
                         output: Ticks27(anchor),
@@ -1640,6 +1674,7 @@ impl VideoGate {
                     deep: 0,
                     last_pts: None,
                     pts_end: anchor,
+                    last_rap: start_dts,
                     map: first_display_in.map(|i| InputMap {
                         input: i,
                         output: Ticks27(anchor),

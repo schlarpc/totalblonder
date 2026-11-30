@@ -55,6 +55,12 @@ pub struct VideoTarget {
     pub origin: Ticks27,
     /// The buffer delay D of the program's own encoder, ticks (for switch plans).
     pub encoder_buffer_delay: Ticks27,
+    /// H.264: how long before a switch's `not_before` the encoder's last random access point
+    /// may be decoded at most (its last picture is an IDR picture, whose decoding time lies
+    /// up to its reordering depth of its longest pictures before its presentation time, which
+    /// is up to a picture before the encoder's last one may be: `longest + R · (longest −
+    /// shortest)` past the frame period). `None`: no random access interval rule (MPEG-2).
+    pub encoder_rap_slack: Option<Ticks27>,
     /// The transport buffer's drain rate Rx for this format, bit/s (1.2 × Rmax of the profile
     /// and level for MPEG-2; 1.2 × the CPB rate for H.264 is computed from the stream).
     pub rx_bps: u64,

@@ -1,17 +1,21 @@
 //! The multiplexer's delivery model, the rate a held group needs, and rate claims.
 //!
-//! The multiplexer (tb-mux, SPEC §6.3) lets a video access unit start at `DTS − D`, never
-//! earlier, and sends it through a token bucket at the program's transport rate. It models
-//! the end of each access unit as
+//! The multiplexer (tb-mux, SPEC §6.3) lets a video access unit start at `DTS − D` (and not
+//! before the stream's `not_before`, at a switch), never earlier, and sends it through a token
+//! bucket at the program's transport rate. When an access unit reaches the head of its queue,
+//! the multiplexer gives it up as late if `⌈(bytes + 19) / 176⌉ + 1` packets (every packet
+//! with a PCR's adaptation field, and one more) cannot be sent by its DTS. This module models
+//! the end of each access unit with that same count,
 //!
 //! ```text
-//! end(n) = max(end(n − 1), DTS(n) − D) + ticks for ⌈(bytes(n) + 19) / 184⌉ packets at the rate
+//! end(n) = max(end(n − 1), DTS(n) − D) + ticks for ⌈(bytes(n) + 19) / 176⌉ + 1 packets at the rate
 //! ```
 //!
-//! and counts an access unit whose `end` is after its DTS as late. This module runs the same
-//! model over a held group to find the least rate at which nothing is late. The formulas are
-//! copied from tb-mux (`Mux` and `ts_rate_for`), which this crate does not depend on; a test
-//! there and here pins the same numbers.
+//! and runs it over a held group to find the least rate at which nothing is late. So an
+//! access unit the model delivers in time is one the multiplexer does not give up: the model
+//! is never more hopeful than the multiplexer's test. The formulas are copied from tb-mux
+//! (`Mux` and `ts_rate_for`), which this crate does not depend on; a test there and here pins
+//! the same numbers.
 //!
 //! Why delivery at a rate `r ≤ B ÷ D` never overflows the decoder's buffer `B`: an access unit
 //! in the buffer at time `t` has its DTS after `t`, so it started after `t − D`; everything in
@@ -30,6 +34,16 @@ pub const PACKET_BITS: u64 = 1504;
 /// payload per packet), as the multiplexer counts them.
 pub fn packets(bytes: usize) -> u64 {
     (bytes as u64).saturating_add(19).div_ceil(184)
+}
+
+/// Transport packets the multiplexer's lateness test counts for an access unit of `bytes`
+/// (tb-mux `Mux::video`): as if every packet carried a PCR (8 bytes of adaptation field, 176
+/// bytes of payload), and one more.
+pub fn packets_bound(bytes: usize) -> u64 {
+    (bytes as u64)
+        .saturating_add(19)
+        .div_ceil(176)
+        .saturating_add(1)
 }
 
 /// Ticks to send `packets` at `bps`, rounded up (tb-mux `SlotClock::ticks_for`).
@@ -87,7 +101,7 @@ pub(crate) fn run(
     let mut end = carry.unwrap_or(i64::MIN);
     for (i, u) in units.iter().enumerate() {
         let from = end.max(u.dts.saturating_sub(d));
-        end = from.saturating_add(ticks_for(packets(u.bytes), rate));
+        end = from.saturating_add(ticks_for(packets_bound(u.bytes), rate));
         if end > u.dts {
             return Err((i, end - u.dts));
         }
@@ -138,6 +152,36 @@ pub struct MuxParams {
     pub ts_bps: u64,
     /// The same as an elementary rate (what the statmux divides), bit/s.
     pub es_bps: u64,
+    /// No byte of the stream is delivered before this (tb-mux `VideoReconfig::not_before`):
+    /// the latest start at which its first group still fits the ceiling
+    /// ([`latest_start`]). The stream before it ends with a DTS at or before this time.
+    pub not_before: Ticks27,
+}
+
+/// The latest time the delivery of a stream's first group (`units`, buffer delay `d`) may
+/// begin so that a rate of at most `limit` delivers every access unit in time, with that
+/// least rate and the model's end: `(start, rate, end)`. `None` if it does not fit even from
+/// the first access unit's `DTS − D`. A later start never helps (each access unit starts at
+/// `max(start, DTS − D)` at the earliest), so the search is a bisection.
+pub(crate) fn latest_start(units: &[Unit], d: i64, limit: u64) -> Option<(i64, u64, i64)> {
+    let first = units.first()?.dts;
+    let fits = |c: i64| least_rate(Some(c), units, d, limit).ok();
+    let mut lo = first.saturating_sub(d);
+    let (r, e) = fits(lo)?;
+    let mut best = (lo, r, e);
+    // (from the first DTS itself nothing fits: an access unit takes time)
+    let mut hi = first;
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        match fits(mid) {
+            Some((r, e)) => {
+                lo = mid;
+                best = (mid, r, e);
+            }
+            None => hi = mid,
+        }
+    }
+    Some(best)
 }
 
 /// A program's delivery needs at one moment.
@@ -223,6 +267,8 @@ mod tests {
         assert_eq!(ticks_for(1, 38_800_000), 1047);
         assert_eq!(packets(165), 1);
         assert_eq!(packets(166), 2);
+        assert_eq!(packets_bound(157), 2);
+        assert_eq!(packets_bound(158), 3);
         let ts = ts_rate_for(8_000_000, 30000, 1001, 30);
         assert!(ts > 8_000_000 * 188 / 184);
         let es = es_rate_for(ts, 30000, 1001, 30);
@@ -246,6 +292,30 @@ mod tests {
         // under the limit: the rate it would need
         let need = least_rate(None, &units, d, r - 1).unwrap_err();
         assert_eq!(need, Some(r));
+    }
+
+    /// The latest start is the last tick from which the group still fits the limit; at the
+    /// limit itself the first unit's own size decides it.
+    #[test]
+    fn latest_start_is_latest() {
+        let p = 900_900;
+        let d = HZ / 2;
+        let units: Vec<Unit> = (0..15)
+            .map(|k| Unit {
+                bytes: if k == 0 { 40_000 } else { 8_000 },
+                dts: 10 * HZ + k * p,
+            })
+            .collect();
+        let limit = 8_000_000;
+        let (c, r, end) = latest_start(&units, d, limit).unwrap();
+        assert!(r <= limit && end <= units[14].dts);
+        assert!(run(Some(c), &units, d, r).is_ok());
+        assert!(least_rate(Some(c + 1), &units, d, limit).is_err());
+        // the first unit alone needs its packets' time at the limit
+        assert!(units[0].dts - c >= ticks_for(packets_bound(40_000), limit));
+        assert!(units[0].dts - c < d);
+        // a group too big for the limit from DTS − D does not fit at all
+        assert!(latest_start(&units, d, 100_000).is_none());
     }
 
     #[test]

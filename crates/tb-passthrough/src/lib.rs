@@ -29,10 +29,11 @@
 //!    mapper's locked session (`tb_timeline::MapperConfig::lock`), which keeps a rate of
 //!    exactly 1 and moves by a whole picture when the depth has moved; here the move is a
 //!    slip, because coded pictures cannot be dropped or repeated.
-//! 4. **Switching is a stream change** (SPEC §12.1): the old stream ends cleanly, a gap of at
-//!    least the new stream's buffer delay follows, the new stream starts at a random access
-//!    point with new multiplexer parameters ([`SwitchPlan`], [`MuxParams`]). Audio switches
-//!    at any frame boundary ([`AudioSwitch`]).
+//! 4. **Switching is a stream change** (SPEC §12.1): the old stream ends cleanly, no byte of
+//!    the new one enters the decoder's buffers before the old one's last decoding time, and
+//!    the new one starts at a random access point with new multiplexer parameters, a start
+//!    delay after that ([`SwitchPlan`], [`MuxParams`], [`encoder_start`]). Audio switches at
+//!    any frame boundary ([`AudioSwitch`]).
 //! 5. **Rate claims.** The gate knows the sizes and decoding times of what it releases, so it
 //!    gives the rate the multiplexer needs as a claim ([`RateClaim`], [`VideoGate::claim_at`])
 //!    that rises at least [`GateConfig::claim_notice`] before an access unit may enter the
@@ -91,5 +92,7 @@ pub use config::{
 pub use delivery::{ClaimInterval, MuxParams, RateClaim};
 pub use mode::{Cause, Mode, ModeEvent, Stats, Status};
 pub use rules::{At, Reason, Rule, RuleId, Source};
-pub use switch::{AudioSwitch, SwitchPlan};
+pub use switch::{
+    AudioSwitch, EncoderSplice, EncoderStart, SwitchPlan, encoder_start, max_rap_interval,
+};
 pub use video::{DecodeAu, InputMap, ReleasedAu, VideoGate, VideoOutput};

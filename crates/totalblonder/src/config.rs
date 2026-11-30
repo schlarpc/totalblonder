@@ -677,6 +677,21 @@ impl Format {
             tb_encoder_client::proto::params::Scan::Progressive
         }
     }
+    /// Bits of the largest IDR picture x264 makes of a picture of this size at its highest
+    /// quantizer (QP 51, preset `veryfast`, a picture of uniform luma noise), measured
+    /// 2026-11-30: 704×480 33,941 bytes, 1280×720 90,643, 1920×1080 204,181. The first
+    /// picture of an H.264 stream that starts after another (a switch, SPEC §12.1) is given
+    /// at least this much room when its rate and the random access interval allow: then its
+    /// rate control can fit any ordinary picture into its start.
+    pub fn h264_first_picture_bits(self) -> u64 {
+        let (_, h) = self.size();
+        8 * match h {
+            480 => 33_941,
+            720 => 90_643,
+            _ => 204_181,
+        }
+    }
+
     /// Pictures per GOP: 0.5 s (SPEC §8.2).
     pub fn gop(self) -> u32 {
         match self {
@@ -1083,6 +1098,18 @@ impl ProgramPlan {
         self.vbv_bits * crate::time::HZ / self.max_bps
     }
 
+    /// The program's frame period, 27 MHz ticks.
+    pub fn period(&self) -> u64 {
+        let (n, d) = self.format.fps();
+        crate::time::HZ * u64::from(d) / u64::from(n)
+    }
+
+    /// Its longest picture, 27 MHz ticks: a frame period, or in film mode three fields or
+    /// three frame periods where the format allows ([`Format::longest_halves`]).
+    pub fn longest_picture(&self) -> u64 {
+        self.period() * self.format.longest_halves(self.film) / 2
+    }
+
     /// The mux's parameters of this program's video stream delivered at `rate_bps`
     /// (transport): the decoder model of its codec and format (H.222.0 §2.4.2.3 for MPEG-2,
     /// §2.14.3.1 for H.264, `tb_mux::VideoTstd`) and its buffer delay.
@@ -1113,6 +1140,7 @@ impl ProgramPlan {
             rate_bps: Some(rate_bps),
             codec: v.codec,
             mb: v.mb,
+            not_before: None,
         }
     }
 }
@@ -1178,6 +1206,22 @@ impl CodecPlan {
         match self {
             CodecPlan::Mpeg2 => crate::encode::Codec::Mpeg2,
             CodecPlan::H264 { .. } => crate::encode::Codec::H264,
+        }
+    }
+
+    /// H.264: x264's reordering depth R, the pictures by which a decoding time lies before
+    /// its presentation time (`tb_encoder_client::Latency::reorder`, which a worker reports
+    /// when it opens): 2 for the presets with B pictures (three, in x264's default pyramid),
+    /// 0 for `ultrafast` (none). The server needs it before the worker opens, to plan a
+    /// switch (SPEC §12.1); the encoder checks it against the worker's. MPEG-2: 0.
+    pub fn reorder(self) -> u32 {
+        match self {
+            CodecPlan::H264 {
+                preset: X264Preset::Ultrafast,
+                ..
+            } => 0,
+            CodecPlan::H264 { .. } => 2,
+            CodecPlan::Mpeg2 => 0,
         }
     }
 
