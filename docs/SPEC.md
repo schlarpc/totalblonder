@@ -675,9 +675,10 @@ they keep incrementing across restarts (standards-digest §1.3).
   an EIT-0 containing empty instances **[proposed]**.
 - CVCT (standards-digest §3.3, §10.1): one entry per program with `short_name` (up to 7
   UTF-16 units), two-part number, `modulation_mode` 0x03, `carrier_frequency` 0,
-  `channel_TSID` equal to the PAT's TSID, `service_type` 0x02, `source_id`, and the optional
-  `service_location` and `extended_channel_name` descriptors. The service-location descriptor
-  must equal the PMT, so both are generated from one structure.
+  `channel_TSID` equal to the PAT's TSID, `service_type` 0x02 (0x07 for a parameterized
+  service, §7.9), `source_id`, and the optional `service_location` and
+  `extended_channel_name` descriptors. The service-location descriptor must equal the PMT, so
+  both are generated from one structure.
 - STT (standards-digest §3.1): GPS seconds, `GPS_UTC_offset` from configuration (18 s [K]),
   daylight-saving fields from a configured rule. The value in each STT is computed for the
   slot in which its last byte is sent, so it is exact to well under the ±1 s requirement.
@@ -744,6 +745,67 @@ section boundary. A PMT change tied to an access unit is sent at once, outside t
   sources are fitted into it.
 - Emergency alert sections (SCTE 18) are not planned; standards-digest §9.3 gives the reasons
   and recommends program substitution.
+
+### 7.9 Parameterized services (service_type 0x07) **[built 2026-11-30]**
+
+A/53 Part 6 allows an E-AC-3 main service of more than 5.1 channels only on a virtual channel
+of service_type 0x07, a parameterized service (A/53-6 §7.1, §7.2; A/71 §4). A service opts in
+with `service_type = "parameterized"` (GUIDE §6); the default stays 0x02. What the standards
+ask of such a channel, and how the server meets each:
+
+- **The VCT entry** (A/71 §4): service_type 0x07, and one or two `component_list_descriptor()`s
+  (tag 0xBB, A/71 Table 6.1) in its descriptor loop, with `stream_info_details()` for each
+  essential component. `tb_psip::tables::component_lists` makes them from the program as on
+  air, so they follow the PMT; the CVCT is a carousel table whose version changes only with
+  its content.
+- **The primary list** (alternate `0`) names the video (0x02 or 0x1B) and each audio codec
+  once (A/71 §6.1: a stream_type at most once per descriptor), format_identifier `GA94`
+  (A/71 §6). A/71 §4 note 1 lets MPEG-2 video and AC-3 be left out; they are named anyway,
+  so the list is the whole set a receiver needs. E-AC-3 carries A/53-6 Table 7.1's one byte:
+  fscod `00` (48 kHz, the only rate A/53-6 §5.1 allows), sourcefscod 0 (the encoder codes
+  48 kHz sources), reserved `1`, max_channels; length_of_details 1 (§7.2.9). max_channels is
+  "the maximum number of audio channels which might be carried": the most of the program's
+  E-AC-3 tracks (`tb_psip::lineup::Audio::max_channels`, LFE counted, 8 for 7.1). It is the
+  track's configured most, not its mode on air, so an `auto` track's switch changes the PMT
+  (§7.8) and not the CVCT. H.264 and AC-3 carry no details (length 0): no ATSC standard we
+  hold defines a structure for 0x1B, 0x02 or 0x81 [V: A/53-3, A/53-4, A/53-5, A/72-1,
+  searched].
+- **An alternate list** (alternate `1`, A/71 §6, §6.1): the video and AC-3 alone, sent when
+  every E-AC-3 track of the program has an AC-3 track of the same language and service type.
+  That is A/71's case of content "simulcast on a second program element ... using a different
+  codec": a receiver that decodes AC-3 but not E-AC-3 may then present the channel (Annex
+  B.1, Figure B.2). Without such a simulcast there is one list.
+- **The PMT** is as on any channel (§7.3): A/71 asks nothing of it. The E-AC-3 descriptor of
+  a 7.1 track says number_of_channels `101` (A/52 Table G.3: more than 5.1, complete main
+  only; it describes independent substream 0 with its dependent substreams, §G3.5).
+- **The audio** (A/53-6 §7.2): a main service of up to 7.1; the stream has at most four
+  independent substreams and one dependent substream, of independent substream 0 (§7.2.8);
+  more than 5.1 is independent substream 0 in 3/2 + LFE carrying a downmix of the whole
+  program, plus dependent substream 0 with the added channels, lfeon 1 (§7.2.8.4). The 7.1
+  encoder (`tb_ac3::Eac3SevenOneConfig`) makes exactly that. A receiver that wants up to 5.1
+  decodes independent substream 0 and ignores the dependent one (§7.2.8.4), so a 7.1 track
+  needs no separate 5.1 track beside it. A/53-6 §7.2 says "zero or more audio services are
+  permissible", and A/53-3 §5.1.3.1's AC-3 complete main service is a rule of service_type
+  0x02 [V]; SCTE 54 §7.3's complete main service of either codec still applies (the lineup
+  keeps it). Music and effects and the other §7.2 service types are legal on 0x07; the server
+  makes complete main, visually impaired and hearing impaired only, as on 0x02.
+- **Validation at load** (`tb_psip::lineup::check_service_channels`, also for every PMT made
+  for a stream on air): number_of_channels `101` only on 0x07; a track's most above 5.1 only on
+  0x07; no descriptor saying more than its track's most. The configuration refuses
+  `layout = "7.1"` with AC-3 or on a `digital_tv` service, naming the setting and the clause.
+- **What receivers do** (A/71 Annex B.1): a receiver checks every stream_type of a list, its
+  `stream_info_details()` and its length_of_details; if any is unknown or unsupported, the list
+  fails, and the channel is offered only if the other list (when there is one) passes.
+  Receivers that do not know service_type 0x07 at all are expected not to offer the channel.
+  **[unmeasured]** Which clear-QAM TVs tune a 0x07 channel, whether they accept a list with
+  length_of_details 0 for 0x02, 0x1B and 0x81, and whether a 5.1-only E-AC-3 decoder accepts
+  max_channels 8, are not known. So a program that matters keeps an ordinary 0x02 channel too
+  (GUIDE §6).
+- **The checker** (`tb-ts-verify`, independent of the writer): `VCT-CLIST-*` rules for the
+  descriptor's syntax, instances and alternate flags, its presence on 0x07, the PMT's 0x1B and
+  0x87 streams in the primary list, Table 7.1's details, and max_channels and fscod against
+  every access unit; §7.2's audio rules in place of §7.1's on 0x07
+  (`docs/notes/ts-conformance-rules.md`).
 
 ### 7.8 A PMT change at an access unit **[built]**
 
@@ -1050,6 +1112,30 @@ MPEG-2 allows 1080p at 29.97 or 30 fps, so no interlacing is needed for it (stan
   steps and its mono mode about 2 against 2/0 and 1/0 at the same rate, and a mono source
   came out 1.5 dB lower on a stereo TV. The rates, the statmux and the give-back are those of
   an AC-3 `auto` track (§8.5).
+- **[built 2026-11-30] 7.1** (`layout = "7.1"`, E-AC-3 only, on a parameterized service
+  only, §7.9). Each access unit is independent substream 0 in 3/2 + LFE carrying the 5.1
+  downmix (`Ls' = 0.707·(Ls + Lrs)`, the same as `tb_audio`'s 7.1 → 5.1) and dependent
+  substream 0 with Ls, Rs, Lrs, Rrs (A/53-6 §7.2.8.4, §10; `tb_ac3::Eac3SevenOneConfig`),
+  both in one PES (A/52 §G3.3). The rate is for both: 64 to 1,152 kbit/s, split 5/9 to the
+  core; at 1,152 the core is 640, so no syncframe is longer than the longest the modulator
+  was seen to carry, as for 5.1 (`EAC3_SEVEN_ONE_MAX_KBPS`). The budget is that of an access
+  unit of `kbps` × 4 bytes, the same formula as one frame. The descriptor's
+  number_of_channels is `101` (`eac3_program_descriptor_fields` with 8 channels). The
+  pipeline runs at 7.1; the decoder worker keeps a 7.1 source at 7.1 for such a track
+  (`AudioLayout::SourceWide`: L C R Ls Rs Lrs Rrs LFE, the side pair as Ls/Rs, the back pair
+  as Lrs/Rrs). **No upmix:** a 5.1 or stereo source on a fixed 7.1 track keeps its layout
+  inside 7.1, the rears silent (the mixer puts a lone surround pair in Ls/Rs); the silent
+  rears cost few bits. The limiter holds the 5.1 downmix below −2 dBTP as well as the eight
+  channels (`tb_audio::limiter::Limiter::with_sums`): correlated Ls and Lrs near full scale
+  sum to +3 dB in the core and would clip at the encoder's input. Its silent access unit (two
+  frames) is pre-encoded like any mode's.
+- **7.1 `auto`.** An E-AC-3 `auto` track on a parameterized service has four modes: 1/0, 2/0,
+  3/2 + LFE and 7.1 (sources of seven channels or more), at most 96, 192 and 640 kbit/s and
+  the ceiling. The pipeline runs at 7.1 and the 5.1 mode codes the mixer's 7.1 → 5.1, the
+  same mix as the 7.1 core. The PMT switches at the access unit as for the other modes
+  (§7.8); a passed access unit's mode is read from its substreams (`TrackSwitch::mode_of`).
+  The statmux gives back the difference to the ceiling per mode as before. An AC-3 `auto`
+  track stays at most 5.1 everywhere.
 - **AC-3 `auto` keeps "at most 6 channels".** A/52 Table A4.5 defines the "at most" form
   (MSB 1) and A/53-3 §5.8.1.1 allows `num_channels` 1 to 13, so its descriptor is true of every
   frame and its PMT does not change. A receiver may restart its audio on a new PMT version,
@@ -1277,6 +1363,14 @@ has the design); this section is how the server runs them.
   current rung from a key frame. A plan that reaches the hub after the encoder was given a
   later picture is refused and the gate held off (`PT-SWITCH-REFUSED`). Audio switches at a
   frame boundary with no gap; the codec is the track's, so the mux's audio parameters stay.
+- **Access units, by service type.** The audio gate cuts the input into access units, not
+  syncframes: an AC-3 frame, or E-AC-3 independent substream 0 with the substream frames
+  after it (A/52 §E2.3.1.2, §G3.3). An access unit is whole when the next one starts or when
+  the input packet ends with it. It is checked with `tb_ac3::broadcast::check_access_unit`
+  under the program's service_type and released whole, so a 7.1 input passes, bit for bit,
+  on a parameterized service (§7.9), against a descriptor of `101`. On service_type 0x02 a
+  7.1 input is refused (`PT-A-BROADCAST`): the reason cites A/53-6 §7.1 and §7.1.5 and says
+  that a parameterized service (`service_type = "parameterized"`) allows 7.1.
 - **Not passed** while the program's source is not its live input (`PT-SOURCE`). A passing
   program costs no encoder: the overload governor neither steps it nor counts it.
 - **Why a channel transcodes.** One `passthrough.mode` event per change of a stream's mode or

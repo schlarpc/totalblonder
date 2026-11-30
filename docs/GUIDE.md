@@ -161,7 +161,12 @@ name = "WALL"            # short name, at most 7 characters
 long_name = "Live Wall"
 channel = "20.1"         # the number the TV shows; unique across the plant
 source_id = 1            # 1..=4095; unique and never reused (the guide is keyed on it)
+# service_type = "parameterized"   # only for 7.1 sound: see §6, "7.1 sound"
 ```
+
+`service_type` is `digital_tv` (the default: an ordinary TV channel, ATSC service type 0x02)
+or `parameterized` (service type 0x07). Use `parameterized` only for a channel with 7.1 sound
+(§6). Many TVs do not show such a channel at all.
 
 **Captions.** `subtitles = "file.srt"` (SubRip or WebVTT) sends the text as CEA-608 and
 CEA-708 captions. `captions = true` announces captions that the source itself carries.
@@ -340,7 +345,7 @@ audio = [
 | `codec` | What is sent | `kbps` |
 |---|---|---|
 | `ac3` (the default) | AC-3 (Dolby Digital) | An AC-3 rate: 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384 or 448 |
-| `eac3` | E-AC-3 (Dolby Digital Plus) | Any whole number from 32 to 640 |
+| `eac3` | E-AC-3 (Dolby Digital Plus) | Any whole number from 32 to 640; for 7.1, 64 to 1152 |
 
 Use AC-3 unless you know your TVs decode E-AC-3. Cable TVs are only required to decode AC-3.
 A TV that cannot decode E-AC-3 plays no sound on that track. If a program's only main track is
@@ -360,7 +365,8 @@ E-AC-3 track may use: more costs video rate and adds nothing you would hear.
 | `mono` | 1/0 |
 | `stereo` | 2/0 (the default) |
 | `5.1` | 3/2 with LFE |
-| `auto` | Follows the source: mono stays mono, stereo stays stereo, anything wider becomes 5.1. The slate is stereo. |
+| `7.1` | E-AC-3 only, on a `parameterized` service only: 3/2 with LFE plus two rear surrounds |
+| `auto` | Follows the source: mono stays mono, stereo stays stereo, anything wider becomes 5.1 (7.1 for E-AC-3 on a `parameterized` service). The slate is stereo. |
 
 With `auto`, `kbps` is the rate for 5.1; stereo uses at most 192 kbit/s and mono at most 96.
 With the statmux on (§8), what an `auto` track does not use goes to video. An E-AC-3 `auto`
@@ -368,7 +374,50 @@ track works the same way, mono, stereo and 5.1 included. One difference: E-AC-3 
 "up to 5.1" in the channel's tables, as AC-3 can, so when an E-AC-3 track changes its layout
 the server sends a new version of the program's PMT, timed to the first frame in the new
 layout. Some TVs may restart their sound for a moment when the PMT changes (not yet tried on
-a TV here). The guide (EIT) always lists such a track as 5.1.
+a TV here). The guide (EIT) always lists such a track as 5.1 (as 7.1 on a `parameterized`
+service).
+
+**7.1 sound.** The ATSC rules allow more than 5.1 channels only on a channel of service type
+0x07, a "parameterized service". To make one:
+
+```toml
+[[service]]
+id = "movies71"
+name = "MOV71"
+channel = "20.3"
+source_id = 3
+service_type = "parameterized"
+
+  [[carrier.program]]
+  number = 3
+  service = "movies71"
+  live = "studio"
+  video = { format = "1080i", max_kbps = 12000 }
+  audio = [
+    { language = "eng", codec = "eac3", layout = "7.1", kbps = 768, name = "7.1" },
+    { language = "eng", layout = "5.1", kbps = 448, name = "5.1" },
+  ]
+```
+
+- `layout = "7.1"` needs `codec = "eac3"` and a `parameterized` service; the server refuses
+  it otherwise and says why. `auto` E-AC-3 tracks on such a service go up to 7.1 too.
+- The track is sent as E-AC-3 in two parts: a 5.1 mix of the whole program, which every E-AC-3
+  decoder plays, and the extra rear channels, which only a 7.1 decoder uses. The limiter keeps
+  the 5.1 mix below −2 dBTP as well as the eight channels.
+- `kbps` is for both parts together: 64 to 1152. 768 is a good start. The 5.1 part gets 5/9 of
+  it.
+- A 7.1 source fills all eight channels. A 5.1 or stereo source is not spread out: a fixed
+  7.1 track sends its rear channels silent, and an `auto` track sends the source's own layout.
+- **Warning: many receivers do not tune a service type 0x07 channel.** A TV that does not know
+  the service type, or does not decode a codec the channel lists, is expected to leave the
+  channel out (ATSC A/71 Annex B). Most clear-QAM TVs decode only AC-3. So if the program
+  matters, keep an ordinary `digital_tv` channel with the same program in AC-3 as well. An
+  AC-3 track of the same language on the 7.1 channel (as above) also lets a TV that knows
+  service type 0x07 but not E-AC-3 show the channel: the server then lists AC-3 as a second,
+  "alternate" set in the channel map. None of this has been tried on a TV here yet.
+- On a channel of service type 0x02 a 7.1 input cannot be passed through (§12): it is refused
+  with rule `PT-A-BROADCAST`, and the reason says that a `parameterized` service would allow
+  it.
 
 **Second audio (SAP).** Each track takes the input's audio stream in its own language. If the
 input has no stream in that language, the track carries the main audio, as a station without a
@@ -562,7 +611,7 @@ starts at the box's next boot.
 | `/api/state` | JSON: `series`, the same values as the metrics; `passthrough`, each opted-in stream's mode and reasons (§12) |
 
 Each audio track's series carry `carrier`, `program`, `track` and `codec` (`ac3` or `eac3`)
-labels. `audio_encode_failed_total` counts frames the encoder failed on; each was sent as a
+labels. `audio_channels` is the layout on air: 1, 2, 6 or 8 (7.1). `audio_encode_failed_total` counts frames the encoder failed on; each was sent as a
 silent frame, so the sound has a gap but the stream does not.
 
 Every encoder series (`encoder_*`) has a `service` and a `codec` label (`mpeg2`, `h264`). For
@@ -640,7 +689,7 @@ says so once.
 |---|---|---|
 | MPEG-2 | Every header and every macroblock (`tb-m2v-verify`, A/53 Part 4 rules), group length, the decoder buffer in the transport stream (T-STD) at the rate the mux will use, `vbv_delay` against the picture sizes (H.262 Annex C.3.1) | Annex C's buffer over the whole sequence (the T-STD is what governs a transport stream); field pictures are refused |
 | H.264 | Headers, picture order and timing, the buffer model and the cable rules (`tb_h264::verify`, SCTE 128), profile and level against the PMT | The slice data itself (no entropy decoding) |
-| AC-3, E-AC-3 | Framing, both CRCs, A/53's rules (48 kHz, bsid, rate), constant rate, the descriptor, dialnorm against `dialnorm` | Loudness: it is not measured. `dialnorm` says which values you trust the input to carry correctly (default 24, A/85's −24 LKFS; `[low, high]` for a range) |
+| AC-3, E-AC-3 | Framing, both CRCs, A/53's rules (48 kHz, bsid, rate; one substream of at most 5.1, or 7.1 on a `parameterized` service), constant rate, the descriptor, dialnorm against `dialnorm`. Checked and passed by whole access unit (7.1: both substreams) | Loudness: it is not measured. `dialnorm` says which values you trust the input to carry correctly (default 24, A/85's −24 LKFS; `[low, high]` for a range) |
 
 A stream also stops passing when input is lost (a TS continuity gap), when the input stalls or
 ends, when its producer's clock drifts too far from ours, and while the program shows its
