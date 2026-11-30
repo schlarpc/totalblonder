@@ -448,8 +448,12 @@ pub fn sar_of_idc(idc: u8) -> Option<(u16, u16)> {
 
 /// Longest encoder latency a session may report, in milliseconds of frames: the server
 /// presents a picture about 1.1 s after it submits it, and the encoder's share is bounded
-/// well inside that.
+/// well inside that. A session may ask for less ([`SessionParams::max_latency_ms`]).
 pub const MAX_LATENCY_MS: u64 = 600;
+
+/// The shortest latency bound a session may ask for: x264 needs its B pictures and a frame
+/// of lookahead.
+pub const MIN_LATENCY_MS: u64 = 100;
 
 /// The most threads one session's encoder may use.
 pub const MAX_THREADS: u8 = 16;
@@ -489,6 +493,11 @@ pub struct SessionParams {
     /// x264 cannot change the buffer of a stream that signals one, so a session with this on
     /// has a fixed rate: `set_rate` is refused.
     pub hrd: bool,
+    /// The most the encoder may hold pictures back, in milliseconds of frames
+    /// ([`MIN_LATENCY_MS`] to [`MAX_LATENCY_MS`]): the caller's budget for the encoder's
+    /// delay. The worker cuts its lookahead to fit, and the parent kills a worker whose
+    /// access units come later than this.
+    pub max_latency_ms: u64,
 }
 
 /// Why a session's parameters are refused. Each names the rule.
@@ -527,6 +536,9 @@ pub enum ParamError {
     /// Threads outside 1 to [`MAX_THREADS`].
     #[error("{0} threads: 1 to {MAX_THREADS}")]
     Threads(u8),
+    /// A latency bound outside [`MIN_LATENCY_MS`] to [`MAX_LATENCY_MS`].
+    #[error("latency bound of {0} ms: {MIN_LATENCY_MS} to {MAX_LATENCY_MS} ms")]
+    Latency(u64),
     /// IDR interval 0, or SRAPs more than a second apart (SCTE 128-2 §6.4.2.3, p.12).
     #[error("IDR interval of {0} frames: 1 to one second of frames (SCTE 128-2 §6.4.2.3)")]
     IdrInterval(u16),
@@ -547,7 +559,8 @@ pub enum ParamError {
 
 impl SessionParams {
     /// A session with the defaults: x264, the format's aspect and color, `veryfast`, two
-    /// threads, an IDR every half second, `crf` 20, no HRD, the ceiling equal to the cap.
+    /// threads, an IDR every half second, `crf` 20, no HRD, the ceiling equal to the cap, a
+    /// latency of at most [`MAX_LATENCY_MS`].
     pub fn new(width: u32, height: u32, rate: FrameRate, scan: Scan, cap: RateCap) -> Self {
         Self {
             backend: Backend::X264,
@@ -564,6 +577,7 @@ impl SessionParams {
             ceiling: cap,
             crf: 20,
             hrd: false,
+            max_latency_ms: MAX_LATENCY_MS,
         }
     }
 
@@ -607,6 +621,9 @@ impl SessionParams {
         }
         if !(1..=51).contains(&self.crf) {
             return Err(ParamError::Crf(self.crf));
+        }
+        if !(MIN_LATENCY_MS..=MAX_LATENCY_MS).contains(&self.max_latency_ms) {
+            return Err(ParamError::Latency(self.max_latency_ms));
         }
         self.check_rate(&self.ceiling, format.level)?;
         self.check_cap(&self.cap)?;
@@ -663,9 +680,11 @@ impl SessionParams {
         Ok(())
     }
 
-    /// The most frames the encoder may hold back ([`MAX_LATENCY_MS`] of frames).
+    /// The most frames the encoder may hold back: [`SessionParams::max_latency_ms`] of
+    /// frames (at most [`MAX_LATENCY_MS`]), rounded up.
     pub fn max_latency_frames(&self) -> u16 {
-        u16::try_from(self.rate.frames_in_ms(MAX_LATENCY_MS)).unwrap_or(u16::MAX)
+        let ms = self.max_latency_ms.min(MAX_LATENCY_MS);
+        u16::try_from(self.rate.frames_in_ms(ms)).unwrap_or(u16::MAX)
     }
 
     /// Bytes of one input picture: planar 8-bit 4:2:0, rows unpadded (Y, then U, then V).
@@ -930,6 +949,14 @@ mod tests {
         });
         assert!(s.check().is_err());
         assert_eq!(base.max_latency_frames(), 36);
+        let mut s = base.clone();
+        s.max_latency_ms = 350;
+        assert_eq!(s.max_latency_frames(), 21);
+        s.check().unwrap();
+        s.max_latency_ms = MIN_LATENCY_MS - 1;
+        assert!(s.check().is_err());
+        s.max_latency_ms = MAX_LATENCY_MS + 1;
+        assert!(s.check().is_err());
     }
 
     #[test]

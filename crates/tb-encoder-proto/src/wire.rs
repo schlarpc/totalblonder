@@ -14,7 +14,7 @@ use tb_decoder_proto::wire::SeccompMode;
 /// First four bytes of every message.
 pub const MAGIC: [u8; 4] = *b"TBEN";
 /// Protocol version. Both sides refuse any other.
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 /// Bytes of the header.
 pub const HEADER_LEN: usize = 12;
 /// Largest message, header included.
@@ -472,6 +472,7 @@ fn write_params(w: &mut Writer<'_>, p: &SessionParams) {
     write_cap(w, &p.ceiling);
     w.u8(p.crf);
     w.bool(p.hrd);
+    w.u16(u16::try_from(p.max_latency_ms).unwrap_or(u16::MAX));
 }
 
 fn read_params(r: &mut Reader<'_>) -> Result<SessionParams, WireError> {
@@ -494,6 +495,7 @@ fn read_params(r: &mut Reader<'_>) -> Result<SessionParams, WireError> {
     let ceiling = read_cap(r)?;
     let crf = r.u8()?;
     let hrd = r.bool("hrd")?;
+    let max_latency_ms = u64::from(r.u16()?);
     let p = SessionParams {
         backend,
         width,
@@ -509,6 +511,7 @@ fn read_params(r: &mut Reader<'_>) -> Result<SessionParams, WireError> {
         ceiling,
         crf,
         hrd,
+        max_latency_ms,
     };
     // a session that does not check is refused at the wire: neither side opens one
     if p.check().is_err() {
