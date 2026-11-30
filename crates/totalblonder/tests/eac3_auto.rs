@@ -256,7 +256,9 @@ struct Frame {
 }
 
 /// A program of synthetic H.264 and `tracks` auto E-AC-3 tracks at 448 kbit/s, all fed the
-/// same live source (5.1, stereo, mono, 5.1), through the track, the table rebuild every
+/// same live source (5.1, stereo, mono, 5.1), beside a fixed AC-3 stereo track (the AC-3
+/// main service service_type 0x02 needs, A/53-3 §5.1.3.1, not looked at further), through
+/// the track, the table rebuild every
 /// 250 ms and the carrier's mux, stepped by 1 ms of process time as the offline runtime does.
 /// Every check that holds for any number of tracks is made here; it returns the program's
 /// counters and, per track, the frames on the carrier.
@@ -274,7 +276,7 @@ fn run_on(
 ) -> (tb_mux::ProgramStats, Vec<Vec<Frame>>) {
     let langs = ["eng", "spa", "fra"];
     let kbps = if parameterized { 768 } else { 448 };
-    let audio: Vec<String> = (0..tracks)
+    let mut audio: Vec<String> = (0..tracks)
         .map(|i| {
             format!(
                 "{{ language = \"{}\", codec = \"eac3\", layout = \"auto\", kbps = {kbps} }}",
@@ -282,6 +284,10 @@ fn run_on(
             )
         })
         .collect();
+    // service_type 0x02 needs an AC-3 main track (A/53-3 §5.1.3.1): a fixed one, last.
+    if !parameterized {
+        audio.push("{ language = \"deu\" }".into());
+    }
     let text = format!(
         "[[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n\
         [[carrier.program]]\nnumber = 1\nservice = \"s\"\n\
@@ -336,7 +342,7 @@ fn run_on(
         let follow = totalblonder::metrics::Gauge::default();
         follow.set(1);
         let switch = TrackSwitch::new(shared.clone(), &c.lineup, plan, 0, k);
-        assert!(switch.is_some());
+        assert_eq!(switch.is_some(), k < tracks);
         let track = Track::new(
             c.id,
             plan,
@@ -496,7 +502,13 @@ fn run_on(
     // The carrier's packets: each PMT (packet, version, channels per track) and each track's
     // frames, and its elementary stream.
     let pmt_pid = prog.psip.pmt_pid.pid().get();
-    let apids: Vec<u16> = prog.psip.audio.iter().map(|a| a.pid.pid().get()).collect();
+    let apids: Vec<u16> = prog
+        .psip
+        .audio
+        .iter()
+        .take(tracks)
+        .map(|a| a.pid.pid().get())
+        .collect();
     let mut pmts: Vec<(usize, u8, Vec<u8>)> = Vec::new();
     // Each CVCT: packet, version, the E-AC-3 max_channels of its component list.
     let mut cvcts: Vec<(usize, u8, Option<u8>)> = Vec::new();

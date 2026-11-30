@@ -2412,6 +2412,17 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
                 });
                 budget += audio_ts_bps(a.kbps);
             }
+            // Every track here is a complete main service (bsmod 0); 0x02 needs an AC-3 one.
+            if !parameterized && !p.audio.is_empty() && !p.audio.iter().any(|a| a.codec == "ac3") {
+                return Err(rule(format!(
+                    "program {}: every audio track is E-AC-3; service {:?} is an ordinary \
+                     channel (service_type 0x02), which needs an AC-3 main track (A/53-3 \
+                     §5.1.3.1). Add a track with codec = \"ac3\", or set service_type = \
+                     \"parameterized\" on the service (0x07 allows E-AC-3-only audio, A/53-6 \
+                     §7.2)",
+                    p.number, s.id
+                )));
+            }
             let number_ch = ChannelNumber::parse(&s.channel).ok_or_else(|| {
                 rule(format!(
                     "service {:?}: channel {:?} is not major.minor",
@@ -3085,10 +3096,12 @@ pub(crate) mod tests {
                 "Unknown"
             ]
         );
-        // The range, and the rates AC-3 does not have.
+        // The range, and the rates AC-3 does not have (beside an AC-3 main track, which
+        // service_type 0x02 needs).
         let rate = |codec: &str, layout: &str, kbps: u32| {
             load(&one(&format!(
-                "{{ codec = \"{codec}\", layout = \"{layout}\", kbps = {kbps} }}"
+                "{{ codec = \"{codec}\", layout = \"{layout}\", kbps = {kbps} }}, \
+                 {{ language = \"spa\" }}"
             )))
             .map(|_| ())
             .map_err(|e| e.to_string())
@@ -3106,6 +3119,17 @@ pub(crate) mod tests {
             rate("dts", "stereo", 192)
                 .unwrap_err()
                 .contains("ac3 or eac3")
+        );
+        // E-AC-3 alone on an ordinary channel: the message names both fixes (A/53-3
+        // §5.1.3.1).
+        let e = load(&one("{ codec = \"eac3\", layout = \"5.1\", kbps = 384 }"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("codec = \"ac3\"")
+                && e.contains("service_type = \"parameterized\"")
+                && e.contains("A/53-3 §5.1.3.1"),
+            "{e}"
         );
     }
 
@@ -3220,9 +3244,10 @@ pub(crate) mod tests {
         );
         let e = err("{ kbps = 192 }", "service_type = \"atsc3\"");
         assert!(e.contains("parameterized"), "{e}");
-        // On digital_tv an auto E-AC-3 track stays at 5.1, as before.
+        // On digital_tv an auto E-AC-3 track stays at 5.1, as before; beside it the AC-3
+        // main track 0x02 needs (A/53-3 §5.1.3.1).
         let p = load(&one(
-            "{ codec = \"eac3\", layout = \"auto\", kbps = 448 }",
+            "{ codec = \"eac3\", layout = \"auto\", kbps = 448 }, { language = \"spa\" }",
             "service_type = \"digital_tv\"",
         ))
         .unwrap();

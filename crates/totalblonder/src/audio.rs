@@ -971,10 +971,17 @@ mod tests {
         }
     }
 
-    /// The audio plans of a program with these tracks, as the configuration makes them.
+    /// The audio plans of a program with these tracks, as the configuration makes them. When
+    /// every track is E-AC-3 a German AC-3 track goes last: the AC-3 main service
+    /// service_type 0x02 needs (A/53-3 §5.1.3.1).
     fn plans(audio: &str) -> Vec<AudioPlan> {
+        let ac3 = if audio.matches('{').count() == audio.matches("\"eac3\"").count() {
+            ", { language = \"deu\" }"
+        } else {
+            ""
+        };
         let text = format!(
-            "[[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n[[carrier.program]]\nnumber = 1\nservice = \"s\"\nvideo = {{ format = \"480i\", max_kbps = 4000 }}\naudio = [ {audio} ]\n[[service]]\nid = \"s\"\nname = \"S\"\nchannel = \"20.1\"\nsource_id = 1\n"
+            "[[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n[[carrier.program]]\nnumber = 1\nservice = \"s\"\nvideo = {{ format = \"480i\", max_kbps = 4000 }}\naudio = [ {audio}{ac3} ]\n[[service]]\nid = \"s\"\nname = \"S\"\nchannel = \"20.1\"\nsource_id = 1\n"
         );
         let mut p = crate::config::load(&text).unwrap();
         p.carriers.remove(0).programs.remove(0).audio
