@@ -358,10 +358,11 @@ E-AC-3 track may use: more costs video rate and adds nothing you would hear.
 
 With `auto`, `kbps` is the rate for 5.1; stereo uses at most 192 kbit/s and mono at most 96.
 With the statmux on (§8), what an `auto` track does not use goes to video. An E-AC-3 `auto`
-track changes its rate the same way, but always sends 5.1: a stereo or mono source is sent as
-5.1 with the other channels silent. (E-AC-3 cannot say "up to 5.1" in the channel's tables,
-as AC-3 can.) A stereo TV plays it as stereo; a mono source sounds 1.5 dB quieter than it
-would from AC-3.
+track works the same way, mono, stereo and 5.1 included. One difference: E-AC-3 cannot say
+"up to 5.1" in the channel's tables, as AC-3 can, so when an E-AC-3 track changes its layout
+the server sends a new version of the program's PMT, timed to the first frame in the new
+layout. Some TVs may restart their sound for a moment when the PMT changes (not yet tried on
+a TV here). The guide (EIT) always lists such a track as 5.1.
 
 **Second audio (SAP).** Each track takes the input's audio stream in its own language. If the
 input has no stream in that language, the track carries the main audio, as a station without a

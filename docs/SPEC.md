@@ -658,9 +658,10 @@ PAT: the carrier's TSID and its programs. PMT per program (standards-digest §4.
   mainid and priority and the language; registration descriptor `AC-3` (SCTE 54 §7.2.3 uses
   it for both codecs); `ISO_639_language_descriptor`. mainid values are unique across both
   codecs, and at most one stream of either is primary (A/53-3 §5.4.2, §5.8.1.4). The server
-  fills the service type and the channels from the encoder's configuration of the track's
-  widest mode (`tb_ac3::broadcast::eac3_descriptor_fields`), so they match the stream
-  (A/53-3 §5.8.1.3); mainid is the track's index, as for AC-3.
+  fills the service type and the channels from the encoder's configuration of the mode on
+  air (`tb_ac3::broadcast::eac3_descriptor_fields`), so they match the stream
+  (A/53-3 §5.8.1.3); mainid is the track's index, as for AC-3. For an `auto` track the PMT's
+  channels change with the frame (§7.8, §8.3); the EIT's are those of its widest mode.
 
 A changed table gets `version_number + 1 mod 32`. Version counters are stored in SQLite so
 they keep incrementing across restarts (standards-digest §1.3).
@@ -968,19 +969,31 @@ MPEG-2 allows 1080p at 29.97 or 30 fps, so no interlacing is needed for it (stan
   6 channels" (A/52 Table A4.5). All three modes are encoded every frame from the 5.1 bed
   (the narrower ones by the A/52 downmix) so a change has no gap; the one matching the
   source is sent.
-- **[built]** An E-AC-3 `auto` track follows its source in rate only. The E-AC-3 descriptor
-  has no "at most" form of `number_of_channels` (A/52 Table G.3), and it must match the
-  stream's acmod (A/53-3 §5.8.1.3). A change of acmod would need a new PMT at exactly the
-  frame where the mode changes, and receivers often restart their audio on a new PMT. So every
-  mode is coded in 3/2 + LFE: the mono and stereo modes code the 5.1 bed as it is (a stereo
-  source has silent center, surrounds and LFE) at 96 and 192 kbit/s, with the bandwidth a 2/0
-  stream of that rate gets. The descriptor says "more than two channels" and is true of every
-  frame. A decoder that downmixes to stereo gives a stereo source back exactly; a mono source
-  (in the center) comes out 1.5 dB lower than from a 1/0 frame (the center mix level is
-  −4.5 dB, against −3 dB for 1/0). The silent channels cost bits: in a test with noise, a
-  stereo source coded in 3/2 at 192 kbit/s got an SNR offset about 1.5 coarse steps lower than
-  in 2/0 at the same rate, and a mono source at 96 kbit/s about 2 steps lower than in 1/0.
-  The rates, the statmux and the give-back are those of an AC-3 `auto` track (§8.5).
+- **[built 2026-11-30]** An E-AC-3 `auto` track codes its source's channels too: 1/0, 2/0 or
+  3/2 + LFE, as an AC-3 one does. Its descriptor cannot say "at most": `number_of_channels`
+  has no such form (A/52 Table G.3), and it must match independent substream 0 (A/53-3
+  §5.8.1.3). So the PMT changes with the frame where the mode changes, by the rule of §7.8:
+  the new PMT goes after the last frame of the old mode and is valid (out of Bsys) before the
+  first byte of the first frame of the new one, with the next version. The audio thread
+  decides the mode of each frame, so it stamps the PMT and ties it to that frame
+  (`totalblonder::on_air`); the table thread's builds describe the same state, from the same
+  versions, under the same lock. The EIT keeps the descriptor of the widest mode, "more than
+  two channels": A/65 §6.9.1.2 asks for the E-AC-3 descriptor of the audio "planned for or
+  present as an element of the event", and a source may change its layout during an event;
+  a guide that changed with every switch would also churn the EIT and MGT versions. The CVCT's
+  service location descriptor names stream_type, PID and language only (A/65 §6.9.5), so it
+  does not change. Until 2026-11-30 the track coded every mode in 3/2 + LFE (a stereo
+  source with silent center, surrounds and LFE): its stereo mode lost about 1.5 coarse SNR
+  steps and its mono mode about 2 against 2/0 and 1/0 at the same rate, and a mono source
+  came out 1.5 dB lower on a stereo TV. The rates, the statmux and the give-back are those of
+  an AC-3 `auto` track (§8.5).
+- **AC-3 `auto` keeps "at most 6 channels".** A/52 Table A4.5 defines the "at most" form
+  (MSB 1) and A/53-3 §5.8.1.1 allows `num_channels` 1 to 13, so its descriptor is true of every
+  frame and its PMT does not change. A receiver may restart its audio on a new PMT version,
+  so a change that is not needed is not made.
+- **Receivers [unmeasured].** Some receivers restart their audio decoder when the PMT
+  changes; a mode change already changes the decoder's output channels. How the TVs on the
+  plant handle a PMT version change mid-program has not been tested.
 
 ### 8.4 Statmux control loop
 
