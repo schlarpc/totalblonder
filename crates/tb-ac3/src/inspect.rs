@@ -14,7 +14,7 @@
 //!   the one CRC for E-AC-3 (A/52 §E3.2).
 //! - [`inspect`] does all three.
 //!
-//! Whether the facts meet the broadcast rules is a question for the `broadcast` module.
+//! Whether the facts meet the broadcast rules is [`crate::broadcast`]'s question.
 
 use crate::bits::{BitReader, OutOfData};
 use crate::config::Codec;

@@ -17,7 +17,7 @@
 //! bit rate free in steps of 0.5 kbit/s. [`AnyEncoder`] and [`AnyConfig`] hold either syntax.
 //!
 //! For passthrough of AC-3 and E-AC-3 from the network, [`inspect`] cuts and checks untrusted
-//! frames.
+//! frames, and [`broadcast`] holds the rules a stream must meet on air.
 //!
 //! What the encoder does not use: coupling, delta bit allocation, dynamic range words, 1+1 mode,
 //! and in E-AC-3 none of the Annex E tools (AHT, spectral extension, enhanced coupling,
@@ -46,6 +46,7 @@
 
 pub mod bitalloc;
 pub mod bits;
+pub mod broadcast;
 pub mod config;
 pub mod crc;
 pub mod decode;

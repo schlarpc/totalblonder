@@ -322,3 +322,55 @@ fn ac3_at_44_1_khz() {
     );
     assert_eq!((info.acmod, info.dialnorm), (1, 31));
 }
+
+/// Frames of both encoders meet the per-frame broadcast rules, and the E-AC-3 descriptor
+/// fields follow from their facts. Frames that break a rule are refused with it.
+#[test]
+fn encoded_frames_meet_the_broadcast_rules() {
+    use tb_ac3::broadcast::{self, Violation};
+    for cfg in configs() {
+        for frame in frames_of(cfg, 2) {
+            let info = inspect::inspect(&frame).unwrap();
+            assert_eq!(broadcast::check(&info), Ok(()), "{cfg:?}");
+            if cfg.codec() == Codec::Eac3 {
+                let d = broadcast::eac3_descriptor_fields(
+                    info.bsmod.unwrap(),
+                    info.acmod,
+                    info.dsurmod,
+                )
+                .unwrap();
+                assert_eq!((d.bsid, d.audio_service_type), (16, 0));
+                assert!(d.full_service_flag && !d.mixinfoexists);
+                let channels = match info.acmod {
+                    1 => 0,
+                    2 => 2,
+                    _ => 4,
+                };
+                assert_eq!(d.number_of_channels, channels);
+            }
+        }
+    }
+    // The hand-built frames are 64 bytes: 16 kbit/s at six blocks, below the floor.
+    let small = inspect::inspect(&eac3_header(0, 0, 3)).unwrap();
+    assert_eq!(
+        broadcast::check(&small),
+        Err(Violation::Eac3BitRate(16_000))
+    );
+    let legal_rate = |f: &[u8]| inspect::FrameInfo {
+        bit_rate: 192_000,
+        ..inspect::inspect(f).unwrap()
+    };
+    assert_eq!(broadcast::check(&legal_rate(&eac3_header(0, 0, 3))), Ok(()));
+    assert!(matches!(
+        broadcast::check(&legal_rate(&eac3_header(1, 0, 3))),
+        Err(Violation::Eac3Substream { .. })
+    ));
+    assert!(matches!(
+        broadcast::check(&legal_rate(&eac3_header(0, 1, 3))),
+        Err(Violation::Eac3Substream { .. })
+    ));
+    assert_eq!(
+        broadcast::check(&legal_rate(&eac3_header(0, 0, 0))),
+        Err(Violation::Eac3Blocks(1))
+    );
+}
