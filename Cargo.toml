@@ -45,6 +45,7 @@ tb-decoder-client = { path = "crates/tb-decoder-client" }
 tb-telemetry = { path = "crates/tb-telemetry" }
 tb-h264 = { path = "crates/tb-h264" }
 tb-encoder-proto = { path = "crates/tb-encoder-proto" }
+tb-encoder-client = { path = "crates/tb-encoder-client" }
 
 bytemuck = { version = "1", features = ["derive", "min_const_generics"] }
 thiserror = "2"

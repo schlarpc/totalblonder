@@ -79,6 +79,8 @@ dependencies = [
  "cexpr",
  "clang-sys",
  "itertools",
+ "log",
+ "prettyplease",
  "proc-macro2",
  "quote",
  "regex",
@@ -1085,6 +1087,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "prettyplease"
+version = "0.2.37"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "479ca8adacdd7ce8f1fb39ce9ecccbfe93a3f1344b3d0d97f20bc0196208f62b"
+dependencies = [
+ "proc-macro2",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1827,11 +1839,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "tb-encoder-client"
+version = "0.0.0"
+dependencies = [
+ "rustix",
+ "tb-decoder-proto",
+ "tb-encoder-proto",
+ "tb-sandbox",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "tb-encoder-proto"
 version = "0.0.0"
 dependencies = [
  "tb-decoder-proto",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "tb-encworker"
+version = "0.0.0"
+dependencies = [
+ "bindgen",
+ "libc",
+ "pkg-config",
+ "rustix",
+ "tb-decoder-proto",
+ "tb-encoder-client",
+ "tb-encoder-proto",
+ "tb-sandbox",
 ]
 
 [[package]]

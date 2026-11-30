@@ -88,6 +88,18 @@ in
     ];
     inputs = p: [ p.ffmpeg-headless ];
   };
+  # libx264 for tb-encworker, the sandboxed H.264 encoder and the only unit that links it
+  # (GPL-2.0-or-later: the crate's license says so). The build script finds it with pkg-config
+  # and runs bindgen on x264.h (bindgenHook: libclang and the C include paths); x264's
+  # parameter structure changes between its builds, so its layout comes from this header.
+  # The worker's tests spawn the binary itself (sandboxed, best effort in the build sandbox).
+  packages.tb-encworker = {
+    nativeInputs = p: [
+      p.pkg-config
+      p.rustPlatform.bindgenHook
+    ];
+    inputs = p: [ p.x264 ];
+  };
   # tb-decode declares AVCUDADeviceContext itself (libavutil/hwcontext_cuda.h needs NVIDIA's
   # headers, so bindgen does not see it). This compiles static assertions on the declaration
   # against that header, with the nv-codec-headers this ffmpeg was built with.

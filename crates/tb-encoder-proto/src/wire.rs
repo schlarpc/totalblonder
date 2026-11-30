@@ -136,6 +136,8 @@ pub enum ToWorker {
         /// The fullness of the decoder's buffer at the start, per mille of the buffer (1000:
         /// the mux's queue is empty).
         vbv_init_permille: u16,
+        /// The newest rate ticket, whose cap `params.cap` is: the next `SetRate` is one more.
+        ticket: u32,
     },
     /// A picture is in a slot.
     Frame(FrameIn),
@@ -572,9 +574,11 @@ impl ToWorker {
             Self::Open {
                 params,
                 vbv_init_permille,
+                ticket,
             } => {
                 write_params(&mut w, params);
                 w.u16(*vbv_init_permille);
+                w.u32(*ticket);
             }
             Self::Frame(f) => {
                 if f.sei.len() > MAX_SEI {
@@ -632,6 +636,7 @@ impl ToWorker {
                 Self::Open {
                     params,
                     vbv_init_permille: v,
+                    ticket: r.u32()?,
                 }
             }
             kind::FRAME => {
@@ -836,6 +841,7 @@ mod tests {
         round_to(ToWorker::Open {
             params: p,
             vbv_init_permille: 1000,
+            ticket: 4,
         });
         round_to(ToWorker::Frame(FrameIn {
             seq: 7,
@@ -989,6 +995,7 @@ mod tests {
         ToWorker::Open {
             params: p,
             vbv_init_permille: 500,
+            ticket: 0,
         }
         .encode(&mut b)
         .unwrap();
@@ -996,6 +1003,7 @@ mod tests {
         ToWorker::Open {
             params: params(),
             vbv_init_permille: 0,
+            ticket: 0,
         }
         .encode(&mut b)
         .unwrap();

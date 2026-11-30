@@ -1,0 +1,33 @@
+[package]
+name = "tb-encworker"
+description = "The sandboxed H.264 encoder worker: the only program that links libx264; reads pictures from shared-memory slots, writes access units into a ring"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# The program links libx264, which is GPL-2.0-or-later, so the binary is distributed under
+# that license. Nothing else in the workspace links x264 (the server talks to this program
+# over a socket).
+license = "GPL-2.0-or-later"
+publish.workspace = true
+
+[[bin]]
+name = "tb-encworker"
+path = "src/main.rs"
+
+[dependencies]
+libc.workspace = true
+rustix.workspace = true
+tb-decoder-proto.workspace = true
+tb-encoder-proto.workspace = true
+tb-sandbox.workspace = true
+
+[build-dependencies]
+# the same versions the decoder's -sys crate uses
+bindgen = "0.72.1"
+pkg-config = "0.3.34"
+
+[dev-dependencies]
+tb-encoder-client.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,19 @@
+[package]
+name = "tb-encoder-client"
+description = "The server's side of the sandboxed H.264 encoder: start and supervise tb-encworker processes, hand them pictures through shared memory without blocking, take access units back, validate everything they say"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rustix.workspace = true
+tb-decoder-proto.workspace = true
+tb-encoder-proto.workspace = true
+tb-sandbox.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

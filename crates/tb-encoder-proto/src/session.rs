@@ -149,6 +149,10 @@ pub enum SubmitError {
     /// The slot is not one this generation handed out.
     #[error("stale slot")]
     Stale,
+    /// The picture's planes are smaller than the session's size, or a stride is shorter than
+    /// a row.
+    #[error("picture smaller than the session's size")]
+    Picture,
 }
 
 /// A slot of the frame pool.
