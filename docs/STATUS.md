@@ -166,6 +166,63 @@ Inputs: RTMP and Enhanced RTMP (multitrack audio included), SRT, MPEG-TS over UD
 HLS and Low-Latency HLS (multivariant with audio renditions; scheduled VOD playlists that play
 on their `PROGRAM-DATE-TIME` and give the guide from `DATERANGE`), and looping files.
 
+### 1.6b Passthrough (opt-in, per program and track)
+
+A program's live input goes on air as it came, while its gates find it compliant (SPEC §9.4,
+GUIDE §12): MPEG-2 and H.264 video, AC-3 and E-AC-3 audio, in the program's configured codec
+and format. Crates: `tb-passthrough` (the gates), in the server `pass` and `encode::pass`.
+
+Measured on bagel (RX 7900 XTX, HIP; 2026-11-30), real time, a 480i program opted in (MPEG-2
+or H.264, an AC-3 and an E-AC-3 stereo track), fed over UDP by a Python sender from the sync
+clip transcoded by the server itself (so the input is compliant by construction), with faults
+injected; carriers sent over UDP and captured, and the server's own self-check:
+
+- **Passes, bit for bit.** MPEG-2: 4,301 access units in four runs equal to the input's
+  (each run consecutive input units, one map); AC-3 and E-AC-3 syncframes likewise. H.264:
+  3,634 access units NAL-unit-equal to the input's. Into passthrough 10.0 s after the input
+  was compliant (the hysteresis).
+- **Leaves at the last good group, says why, comes back.** Five TS packets dropped
+  (`PT-LOSS`), an AC-3 CRC flipped (`PT-A-CRC`: that track only, the picture passing on), 60
+  stuffing packets per picture for 2 s (`PT-RATE-CEILING`, observed 4.890 Mbit/s, required at
+  most 4.000), a 3 s stall (`PT-INCOMPLETE`, the program re-anchored, the fallback chain to
+  the slate and back through the encoder): each time back to passthrough after 10 s of
+  compliance. A stream stopped (`PT-INPUT-ENDED`).
+- **Checker and decoder.** Quiet machine (MPEG-2, eight switches; and the drift run, five):
+  the self-check found nothing on the passing program; `tb-ts-verify` on the capture found
+  nothing but PCR accuracy from the capture (both programs alike) and, in the drift run, one
+  S2 on the encoded neighbor at the stop. ffmpeg decodes the program with `-err_detect
+  explode`: no error; picture times increase, one frame apart except a gap of 533.9 ms at
+  each switch (D + three frame periods, SPEC §12.1). The same timeline across switches: one
+  map for every passing run until the stall.
+- **Lip sync** (`tools/rfprobe/sync.py`, beep minus flash, per beep): −9.3 ms throughout,
+  passing both, encoding both, and the picture passing while the sound was encoded; after the
+  stall's re-anchor −0.3 to −4.3 ms. The passed sound is on the 32 ms grid nearest the
+  video's map (±16 ms by design).
+- **Statmux** (10.37 Mbit/s pool; the passing program beside an MPEG-2 and an H.264 program
+  encoding the sync clip; sampled once a second for 140 s): committed never above the pool.
+  When the passed stream's claim rose from 1.30 to 3.43 Mbit/s the encoders were lowered
+  first (5.21 → 3.97 and 3.66 → 2.90) and the grant came after; the claim fell and they got
+  their rate back. First run: 27 access units waited for the grant, 26 past DTS − D (the
+  funding took 4 s at 15 % a step); with an inelastic need funded in one step, 0 and 0. The
+  mux's own late counters stayed 0 for the passing program.
+- **Drift.** A producer 1,500 ppm fast, `max_drift_ms = 100`: a slip after 60 s
+  (`PT-SLIP-DEEP`, 104.9 ms deeper), the encoder for 1.4 s, passthrough again on a map 100.1 ms
+  earlier; the second time the sound slipped first (`PT-A-SLIP`) and took the picture with it
+  (`PT-REANCHOR`). Lip sync −12.3, −8.2, −4.1 ms on the three maps.
+- **Unchanged without it.** Offline (8 s, MPEG-2 and H.264 programs with AC-3 and E-AC-3
+  `auto` tracks, statmux on and off): carriers byte-identical to `main`'s.
+
+Found and fixed by these runs: an MPEG-2 loss inside an access unit left the gate's time
+stamps off for good (`tb-passthrough` splitter); sound anchored before the picture's map
+was not anchored again (383 ms off).
+
+Not verified: H.264 runs on this machine shared the CPU with other builds (late encoder
+ticks, capture losses), so their checker results are not a compliance result; in one of them
+the self-check found, at one of two H.264 switches into passthrough, a 1-byte EB underflow
+and SCTE 128-2's random access interval exceeded (1.50 s: the encoder's last IDR, then the
+gap of the passed stream's D, up to 1 s). Not run: a format change mid-stream on the real
+server (the gate's tests cover it), the statmux with an H.264 passed stream, nixark, TVs.
+
 ### 1.7 The modulator
 
 | Item | State |
