@@ -73,9 +73,22 @@ pub struct Series {
 }
 
 /// Every series of the process, registered at start.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Registry {
     series: Vec<Series>,
+    docs: Vec<(&'static str, Doc)>,
+}
+
+/// A document of the state API made when it is asked for (`/api/state` field `name`).
+pub type Doc = Arc<dyn Fn() -> serde_json::Value + Send + Sync>;
+
+impl std::fmt::Debug for Registry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Registry")
+            .field("series", &self.series)
+            .field("docs", &self.docs.iter().map(|d| d.0).collect::<Vec<_>>())
+            .finish()
+    }
 }
 
 impl Registry {
@@ -113,6 +126,11 @@ impl Registry {
     /// Every series, in registration order.
     pub fn series(&self) -> &[Series] {
         &self.series
+    }
+
+    /// Adds a document to `/api/state` under `name`, made when it is asked for.
+    pub fn add_doc(&mut self, name: &'static str, doc: Doc) {
+        self.docs.push((name, doc));
     }
 
     /// Prometheus text exposition.
@@ -157,7 +175,12 @@ impl Registry {
                 serde_json::json!({"name": s.name, "labels": labels, "value": s.value.get()})
             })
             .collect();
-        serde_json::Value::Array(v).to_string()
+        let mut doc = serde_json::Map::new();
+        doc.insert("series".to_owned(), serde_json::Value::Array(v));
+        for (name, d) in &self.docs {
+            doc.insert((*name).to_owned(), d());
+        }
+        serde_json::Value::Object(doc).to_string()
     }
 }
 

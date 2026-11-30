@@ -67,11 +67,15 @@ fn event_bytes(ev: &InputEvent) -> usize {
     }
 }
 
+/// An event as it waits for the decoder thread: whether data of its stream was lost just
+/// before it.
+pub type Queued = (InputEvent, bool);
+
 /// The ingest thread's sink: a queue to the decoder thread bounded in events and in bytes
 /// (full: drop and count).
 #[derive(Clone)]
 pub struct ChannelSink {
-    tx: SyncSender<InputEvent>,
+    tx: SyncSender<Queued>,
     /// Bytes in the queue (shared with the [`InputQueue`], which gives them back).
     bytes: Arc<AtomicUsize>,
     /// Events dropped because the decoder thread was behind.
@@ -80,10 +84,14 @@ pub struct ChannelSink {
 
 impl EventSink for ChannelSink {
     fn event(&mut self, ev: InputEvent) {
+        self.event_after_loss(ev, false);
+    }
+
+    fn event_after_loss(&mut self, ev: InputEvent, after_loss: bool) {
         let n = event_bytes(&ev);
         // reserve the bytes first: the receiver can only give back what was added
         if self.bytes.fetch_add(n, Ordering::AcqRel) + n > INPUT_QUEUE_BYTES
-            || self.tx.try_send(ev).is_err()
+            || self.tx.try_send((ev, after_loss)).is_err()
         {
             self.bytes.fetch_sub(n, Ordering::AcqRel);
             self.dropped.inc();
@@ -94,15 +102,15 @@ impl EventSink for ChannelSink {
 /// The decoder thread's end of the queue. Taking an event is the only way to receive one,
 /// and it gives the event's bytes back to the sink's budget.
 pub struct InputQueue {
-    rx: Receiver<InputEvent>,
+    rx: Receiver<Queued>,
     bytes: Arc<AtomicUsize>,
 }
 
 impl InputQueue {
-    /// The next event, if one waits.
-    pub fn try_recv(&self) -> Result<InputEvent, TryRecvError> {
+    /// The next event, if one waits, with whether data was lost just before it.
+    pub fn try_recv(&self) -> Result<Queued, TryRecvError> {
         let ev = self.rx.try_recv()?;
-        self.bytes.fetch_sub(event_bytes(&ev), Ordering::AcqRel);
+        self.bytes.fetch_sub(event_bytes(&ev.0), Ordering::AcqRel);
         Ok(ev)
     }
 }
@@ -168,6 +176,11 @@ pub struct LiveTarget {
     /// decoder's exported region if the device works with regions), and this decoder's index.
     /// `None`: every picture comes through host memory.
     pub card: Option<(Arc<Regions>, usize)>,
+    /// How long packets wait before the decoder ([`HOLD`]; an opted-in program's is longer,
+    /// `crate::pass::decoder_hold`).
+    pub hold: Duration,
+    /// The program's passthrough gates, if it opted in (`crate::pass`).
+    pub pass: Option<crate::pass::PassSetup>,
 }
 
 /// What each of a program's tracks asks of a live input.
@@ -493,29 +506,80 @@ pub fn run_decoder(
         .delay
         .saturating_sub(HOLD.as_nanos() as u64 * 27 / 1000);
     let mut held: std::collections::VecDeque<(Instant, InputEvent)> = Default::default();
+    // An opted-in program's gates: every packet at its arrival (`crate::pass`).
+    let mut pass = target.pass.clone().and_then(|s| {
+        crate::pass::PassPath::new(s)
+            .map_err(|e| tracing::error!(input = name, "passthrough gates: {e}"))
+            .ok()
+    });
+    // What the arriving side knows of the session (the time stamps are carried on across
+    // jumps as the packets arrive, so the gates and the decoder see the same times): the
+    // streams' time bases, the video stream, the streams announced and whether the session
+    // is open; and the input sessions announced on each side, so the mapper is held to a map
+    // only from the session it was made in.
+    let mut arr_bases: HashMap<StreamIndex, Rational> = HashMap::new();
+    let mut arr_video: Option<StreamIndex> = None;
+    let mut arr_streams: Option<Vec<tb_media::StreamInfo>> = None;
+    let mut arr_open = false;
+    let mut dec_epoch: u64 = 0;
     while !clock.stopping() {
         // Everything the socket delivered waits its turn here (never blocking the socket's
         // thread), and goes to the worker when it has been held long enough.
         loop {
             match rx.try_recv() {
-                Ok(ev) => held.push_back((Instant::now(), ev)),
+                Ok((mut ev, loss)) => {
+                    let arrived = Instant::now();
+                    let now = clock.now();
+                    match &mut ev {
+                        InputEvent::Streams(s) if arr_open && arr_streams.as_ref() == Some(s) => {}
+                        InputEvent::Streams(s) => {
+                            cont.announced();
+                            arr_open = true;
+                            arr_streams = Some(s.clone());
+                            arr_bases = s.iter().map(|i| (i.index, i.time_base)).collect();
+                            arr_video = s
+                                .iter()
+                                .find(|i| i.codec.kind() == MediaKind::Video)
+                                .map(|i| i.index);
+                            if let Some(p) = pass.as_mut() {
+                                p.streams(now, s);
+                            }
+                        }
+                        InputEvent::Packet(p) => {
+                            if let Some(&tb) = arr_bases.get(&p.stream) {
+                                let video = arr_video == Some(p.stream);
+                                cont.stamp(p, tb, video, arr_video.is_some(), arrived);
+                                stats.jumps.add(std::mem::take(&mut cont.jumps));
+                                if let Some(g) = pass.as_mut() {
+                                    g.packet(now, p, tb, loss);
+                                }
+                            }
+                        }
+                        InputEvent::End(_) => {
+                            arr_open = false;
+                            if let Some(p) = pass.as_mut() {
+                                p.end(now);
+                            }
+                        }
+                    }
+                    held.push_back((arrived, ev));
+                }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return,
+            }
+        }
+        if let Some(p) = pass.as_mut() {
+            p.tick(clock.now(), &mapper);
+            if let Some(pin) = p.pin(dec_epoch) {
+                mapper.pin(pin);
             }
         }
         loop {
             let due = held
                 .front()
-                .is_some_and(|(at, _)| at.elapsed() >= HOLD || held.len() > HELD_MAX);
+                .is_some_and(|(at, _)| at.elapsed() >= target.hold || held.len() > HELD_MAX);
             match due.then(|| held.pop_front()).flatten() {
-                Some((arrived, mut ev)) => {
-                    if let InputEvent::Packet(p) = &mut ev
-                        && let Some(&(tb, _)) = bases.get(&p.stream)
-                    {
-                        let video = video_info.as_ref().is_some_and(|i| i.index == p.stream);
-                        cont.stamp(p, tb, video, video_info.is_some(), arrived);
-                        stats.jumps.add(std::mem::take(&mut cont.jumps));
-                    }
+                Some((_arrived, ev)) => {
                     match &ev {
                         // the same streams again in a session that has not ended (a file
                         // played again from its start): the decoders go on
@@ -525,7 +589,7 @@ pub fn run_decoder(
                         InputEvent::Streams(s) => {
                             // the previous session's share first, so it is not in the way
                             drop(seat.take());
-                            cont.announced();
+                            dec_epoch += 1;
                             load.session();
                             session_open = true;
                             fell_back = false;
@@ -573,6 +637,7 @@ pub fn run_decoder(
                         }
                         InputEvent::End(_) => {
                             // (the program forgets with the session: it is told again)
+                            dec_epoch += 1;
                             sparse_told = false;
                             session_open = false;
                             seat = None;
@@ -720,7 +785,16 @@ pub fn run_decoder(
                         ticks = g.snap(ticks);
                     }
                     let was = mapper.lock_target();
+                    let pinned = mapper.pinned().is_some();
                     let m = mapper.frame(Ticks27(ticks), arrival, true);
+                    if pinned
+                        && m.ended().is_some()
+                        && let Some(p) = pass.as_mut()
+                    {
+                        // the decoded input left the program's map (its depth, a jump, a
+                        // stall): the program anchors anew
+                        p.mapper_ended(clock.now());
+                    }
                     if let (Some(a), Some(b)) = (was, mapper.lock_target())
                         && a != b
                         && m.ended().is_none()

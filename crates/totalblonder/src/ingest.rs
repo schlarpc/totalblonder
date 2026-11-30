@@ -25,6 +25,14 @@ use crate::time::Clock;
 pub trait EventSink: Send {
     /// One event, in order. Must not block for long (a full decoder queue drops and counts).
     fn event(&mut self, ev: InputEvent);
+
+    /// One event, and whether data of its stream was lost just before it (a continuity gap
+    /// of an MPEG-TS input, `tb_tsin::TsEvent::after_loss`): a passthrough gate must not pass
+    /// a group with a hole in it. Sinks that do not care take it as [`EventSink::event`].
+    fn event_after_loss(&mut self, ev: InputEvent, after_loss: bool) {
+        let _ = after_loss;
+        self.event(ev);
+    }
 }
 
 /// Counters of an input (SPEC §11.3 timeline/ingest rows).
@@ -103,7 +111,20 @@ impl<S> Drop for SessionReporter<S> {
 
 impl<S: EventSink> EventSink for SessionReporter<S> {
     fn event(&mut self, ev: InputEvent) {
-        match &ev {
+        self.tally(&ev);
+        self.inner.event(ev);
+    }
+
+    fn event_after_loss(&mut self, ev: InputEvent, after_loss: bool) {
+        self.tally(&ev);
+        self.inner.event_after_loss(ev, after_loss);
+    }
+}
+
+impl<S> SessionReporter<S> {
+    /// The session's wide event, from what passes through.
+    fn tally(&mut self, ev: &InputEvent) {
+        match ev {
             InputEvent::Streams(list) => {
                 let t = self.session.get_or_insert_with(|| SessionTally {
                     ev: tb_telemetry::Wide::new("input.session"),
@@ -142,7 +163,6 @@ impl<S: EventSink> EventSink for SessionReporter<S> {
                 self.end(Some(&r));
             }
         }
-        self.inner.event(ev);
     }
 }
 
@@ -574,11 +594,11 @@ pub fn run_ts_udp(
             if matches!(e.event, InputEvent::Packet(_)) {
                 st.packets.inc();
             }
-            sink.event(e.event);
+            sink.event_after_loss(e.event, e.after_loss);
         }
     }
     for e in input.finish(t0.elapsed()) {
-        sink.event(e.event);
+        sink.event_after_loss(e.event, e.after_loss);
     }
 }
 
@@ -656,12 +676,12 @@ pub fn run_srt(
                     if matches!(e.event, InputEvent::Packet(_)) {
                         st.packets.inc();
                     }
-                    sink.event(e.event);
+                    sink.event_after_loss(e.event, e.after_loss);
                 }
             }
             tracing::info!(%bind, "SRT caller gone");
             for e in input.finish(t0.elapsed()) {
-                sink.event(e.event);
+                sink.event_after_loss(e.event, e.after_loss);
             }
         }
     });
@@ -752,7 +772,7 @@ pub fn run_ts_file(
                     }
                     st.packets.inc();
                 }
-                sink.event(e.event);
+                sink.event_after_loss(e.event, e.after_loss);
             }
             true
         };

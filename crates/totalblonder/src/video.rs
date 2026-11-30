@@ -24,10 +24,12 @@ use crate::config::CodecPlan;
 use crate::config::{Format, ProgramPlan};
 use crate::devconv::{self, ConvStats, DevConv, Part};
 use crate::encode::mpeg2::Mpeg2;
+use crate::encode::pass::Passthrough;
 use crate::encode::x264::{Pictures, X264};
 use crate::encode::{Coded, Counters, Cx, Frame, ProgramEncoder};
 use crate::metrics::{Counter, Gauge};
 use crate::overload::{Candidate, Governor, Step};
+use crate::pass::{PassLink, PassStats, PassVideo};
 use crate::surface::{CardMode, DevicePicture, Regions, SurfaceDevice};
 use crate::time::{Clock, HZ};
 
@@ -286,6 +288,45 @@ pub struct HubSession {
     pub encoder: EncoderStats,
     /// The program's context (service, carrier, program, channel) for its wide events.
     pub ctx: tracing::Span,
+    /// Its passthrough, if its video opted in (`crate::pass`).
+    pub pass: Option<HubPass>,
+}
+
+/// A program's passthrough as the hub sees it: what its live input's decoder thread sends,
+/// what they share, the program at the top of its ladder (the format a passed stream is in).
+pub struct HubPass {
+    /// From the decoder thread: switch plans, released access units, claims.
+    pub rx: std::sync::mpsc::Receiver<PassVideo>,
+    /// Shared with it: the hub's refusal of a switch it could not carry out.
+    pub link: Arc<PassLink>,
+    /// The metrics.
+    pub stats: PassStats,
+    /// The program at the top of its ladder.
+    pub top: ProgramPlan,
+    /// The passed stream is on air or about to be (the statmux counts the program inelastic
+    /// and its transport rate is the top format's).
+    pub on: bool,
+    /// The PCR interval, ms (for transport rates).
+    pub pcr_ms: u64,
+}
+
+/// Where a program's coded pictures come from, as far as passthrough goes.
+enum PassState {
+    /// Its encoder.
+    Off,
+    /// A switch to the passed stream is planned: the encoder codes pictures presented up to
+    /// `last` (process time), then the passed stream follows; `then` is a switch back that
+    /// came before the first one was carried out.
+    Entering {
+        last: u64,
+        pass: Box<Passthrough>,
+        then: Option<tb_passthrough::SwitchPlan>,
+    },
+    /// The passed stream (the program's `ProgramEncoder` is its `Passthrough`).
+    On,
+    /// The hub could not carry out a switch in time: what the gate sends until its switch
+    /// back is dropped (the encoder never stopped).
+    Refusing,
 }
 
 /// A program's encoder counters, over every encoder it has had (SPEC §11.3 "Program"), of
@@ -835,6 +876,10 @@ fn finish<D: SurfaceDevice>(
 ) -> Result<(), String> {
     let mut cx = Cx { eng, dc: None };
     for e in encs.iter_mut() {
+        if let Some(p) = e.as_pass() {
+            // everything it holds, now
+            p.set_grant(u64::MAX, None);
+        }
         e.close(&mut cx)?;
     }
     for _ in 0..64 {
@@ -896,7 +941,12 @@ fn run_commands<D: SurfaceDevice>(
                     continue;
                 };
                 let s = &sessions[si];
-                let ts = s.plan.ts_bps_for(bps, sm.pcr_ms);
+                // (a passed stream is in the format at the top of the ladder)
+                let plan = match &s.pass {
+                    Some(p) if p.on => &p.top,
+                    _ => &s.plan,
+                };
+                let ts = plan.ts_bps_for(bps, sm.pcr_ms);
                 if s.tx.try_send(CarrierMsg::VideoRate(program, ts)).is_err() {
                     tracing::error!("statmux: rate change not delivered (queue full)");
                 }
@@ -1125,6 +1175,122 @@ fn open_encoder<D: SurfaceDevice>(
     }
 }
 
+/// The mux's parameters from a passed stream's first access unit on: its buffer delay and
+/// Rx, the codec's T-STD of the program's format at the top of its ladder (H.264's MBn), and
+/// its rate: the statmux's grant as it goes (`None`), or without the statmux the top
+/// format's ceiling (a program stepped down has a lower rate set).
+fn pass_reconfig(
+    top: &ProgramPlan,
+    params: &Option<tb_passthrough::MuxParams>,
+    statmux: bool,
+    pcr_ms: u64,
+) -> VideoReconfig {
+    let v = top.mux_video(top.video_ts_bps(pcr_ms));
+    VideoReconfig {
+        rx_bps: params.map_or(v.rx_bps, |p| p.rx_bps),
+        buffer_delay: params.map_or(v.buffer_delay, |p| p.buffer_delay.0.max(0) as u64),
+        rate_bps: (!statmux).then(|| top.video_ts_bps(pcr_ms)),
+        codec: v.codec,
+        mb: v.mb,
+    }
+}
+
+/// The switch back from the passed stream to a new encoder, as the gate planned it: the
+/// passed stream ends with what it holds (its last access unit carries the end of sequence),
+/// a new encoder of the program's current format starts with a key frame at the first frame
+/// period presented at or after `encoder_first_pts`, and its first access unit carries the
+/// mux's parameters of its stream. The statmux takes the program back as elastic and keeps
+/// its rate until the passed stream's last access unit has left the mux.
+#[allow(clippy::too_many_arguments, reason = "the hub's state of one program")]
+fn to_encoder<D: SurfaceDevice>(
+    i: usize,
+    plan: tb_passthrough::SwitchPlan,
+    (k, tick, p0, every): (u64, u64, u64, u64),
+    sessions: &mut [HubSession],
+    encs: &mut [Box<dyn ProgramEncoder<D>>],
+    closing: &mut Vec<(usize, Box<dyn ProgramEncoder<D>>)>,
+    resume: &mut [Option<u64>],
+    reconfig: &mut [Option<VideoReconfig>],
+    enc_last: &mut [[u64; 6]],
+    sm: Option<&mut Statmux>,
+    cx: &mut Cx<'_, D>,
+    (phases, h264, pics, offline): (&[u32], Option<&H264Setup>, Option<Pictures>, bool),
+    capacity_of: &dyn Fn(Format) -> u32,
+) {
+    let tb_passthrough::SwitchPlan::ToEncoder {
+        passthrough_last_dts,
+        encoder_first_pts,
+        ..
+    } = plan
+    else {
+        return;
+    };
+    let statmux = sm.is_some();
+    let s = &sessions[i];
+    let pcr_ms = s.pass.as_ref().map_or(30, |p| p.pcr_ms);
+    let cfg = session_config(&s.plan, phases[i], capacity_of(s.plan.format));
+    let new_enc = match open_encoder(cx.eng, s, &s.plan, &cfg, h264, pics, offline) {
+        Ok(e) => e,
+        Err(e) => {
+            // The arenas have room for every program's encoder at every rung, so this does
+            // not happen; if it does, the program has no picture until it is fixed.
+            tracing::error!(parent: &s.ctx, "passthrough: the encoder to go back to: {e}");
+            return;
+        }
+    };
+    let mut pass = std::mem::replace(&mut encs[i], new_enc);
+    let _ = pass.close(cx);
+    closing.push((i, pass));
+    enc_last[i] = [0; 6];
+    let first = encoder_first_pts.0.max(0) as u64;
+    let at = first.saturating_sub(p0).div_ceil(tick.max(1));
+    let ev = every.max(1);
+    resume[i] = Some((at.max(k + 1)).div_ceil(ev) * ev);
+    let s = &mut sessions[i];
+    let mut rate = s.plan.max_bps;
+    if let Some(hp) = s.pass.as_mut() {
+        hp.on = false;
+    }
+    if let Some(m) = sm {
+        let params = tb_statmux::ProgramParams {
+            min_bps: s.plan.min_bps,
+            max_bps: s.plan.max_bps,
+            weight: s.plan.weight,
+        };
+        let c = s.carrier;
+        match m
+            .ctl
+            .get_mut(c)
+            .and_then(Option::as_mut)
+            .map(|ctl| ctl.set_elastic(s.plan.index, params, passthrough_last_dts.0.max(0) as u64))
+        {
+            Some(Ok(cmds)) => {
+                for cmd in &cmds {
+                    if let tb_statmux::Command::Encoder { bps, .. } = cmd {
+                        rate = *bps;
+                    }
+                }
+                run_commands(cmds, c, m, sessions, encs, cx);
+            }
+            Some(Err(e)) => tracing::warn!("passthrough: back to elastic: {e}"),
+            None => {}
+        }
+    }
+    let s = &sessions[i];
+    let mut r = s.plan.mux_reconfig(s.plan.ts_bps_for(rate, pcr_ms));
+    // with the statmux, the rate is the controller's (it may keep the passed stream's until
+    // its last access unit has left the mux)
+    if statmux {
+        r.rate_bps = None;
+    }
+    reconfig[i] = Some(r);
+    tb_telemetry::Wide::child_of(&s.ctx, "passthrough.switch")
+        .with("to", "encoder")
+        .with("first_pts_ms", first / 27_000)
+        .with("start_bps", rate)
+        .emit();
+}
+
 /// How long an offline run waits for an encoder worker at most, at one point in time.
 const OFFLINE_WAIT: Duration = Duration::from_secs(30);
 
@@ -1334,6 +1500,13 @@ pub fn run<D: SurfaceDevice>(
         }
     }
     let mut first = vec![true; sessions.len()];
+    // Passthrough: where each program's coded pictures come from, and the presentation time
+    // of the last frame its encoder was given (a switch planned before it is too late).
+    let mut pass_state: Vec<PassState> = sessions.iter().map(|_| PassState::Off).collect();
+    let mut last_t: Vec<u64> = vec![0; sessions.len()];
+    // … and until when the encoder before a passed stream still has access units in the mux
+    // (the statmux keeps its rate until then).
+    let mut encoder_until: Vec<u64> = vec![0; sessions.len()];
     let mut cc: Vec<u8> = Vec::with_capacity(96);
     // Film mode: per program the assembler of display units (fields of an interlaced output,
     // frame periods of a progressive one) into pictures with their display durations.
@@ -1394,11 +1567,190 @@ pub fn run<D: SurfaceDevice>(
             }
         }
         let woke = Instant::now();
+        // Passthrough: what each opted-in program's decoder thread sent, carried out.
+        for i in 0..sessions.len() {
+            let msgs: Vec<PassVideo> = match &sessions[i].pass {
+                Some(p) => p.rx.try_iter().take(4096).collect(),
+                None => continue,
+            };
+            for m in msgs {
+                let mut cx = Cx {
+                    eng: &mut eng,
+                    dc: dc.as_mut(),
+                };
+                match m {
+                    PassVideo::Release(aus) => match &mut pass_state[i] {
+                        PassState::Entering { pass, .. } => pass.push(aus),
+                        PassState::On => {
+                            if let Some(p) = encs[i].as_pass() {
+                                p.push(aus);
+                            }
+                        }
+                        PassState::Off | PassState::Refusing => {}
+                    },
+                    PassVideo::Claims(c) => match &mut pass_state[i] {
+                        PassState::Entering { pass, .. } => pass.set_claims(c),
+                        PassState::On => {
+                            if let Some(p) = encs[i].as_pass() {
+                                p.set_claims(c);
+                            }
+                        }
+                        PassState::Off | PassState::Refusing => {}
+                    },
+                    PassVideo::Switch(plan @ tb_passthrough::SwitchPlan::ToPassthrough { .. }) => {
+                        let tb_passthrough::SwitchPlan::ToPassthrough {
+                            encoder_last_pts,
+                            first_dts,
+                            params,
+                            ..
+                        } = plan
+                        else {
+                            continue;
+                        };
+                        let s = &mut sessions[i];
+                        let Some(hp) = s.pass.as_mut() else { continue };
+                        let last = encoder_last_pts.0.max(0) as u64;
+                        // The plan comes too late if the encoder was already given a picture
+                        // after its last one (or another switch is in progress): the encoder
+                        // goes on, and the gate is told to leave.
+                        let late = last < last_t[i]
+                            || !matches!(pass_state[i], PassState::Off | PassState::Refusing);
+                        let mut refused = late.then(|| {
+                            format!(
+                                "the encoder was given the picture of {} ms, the plan's last is {} ms",
+                                last_t[i] / 27_000,
+                                last / 27_000
+                            )
+                        });
+                        let mut cmds = Vec::new();
+                        if refused.is_none()
+                            && let Some(ctl) = sm
+                                .as_mut()
+                                .and_then(|m| m.ctl.get_mut(s.carrier))
+                                .and_then(Option::as_mut)
+                        {
+                            // inelastic from now: its need rises at once (funded before any
+                            // other program is raised); the encoder's rate is released only
+                            // once its last access unit has left the mux
+                            match ctl.set_inelastic(s.plan.index, params.es_bps.max(1), last) {
+                                Ok(c) => cmds = c,
+                                Err(e) => refused = Some(format!("the statmux: {e}")),
+                            }
+                        }
+                        if let Some(why) = refused {
+                            hp.stats.switch_refused.inc();
+                            hp.link
+                                .refused_until
+                                .store(wake + 10 * HZ, std::sync::atomic::Ordering::Relaxed);
+                            tb_telemetry::Wide::child_of(&s.ctx, "passthrough.switch_refused")
+                                .with("why", why)
+                                .with("first_dts_ms", first_dts.0 / 27_000)
+                                .level(tracing::Level::WARN);
+                            if matches!(pass_state[i], PassState::Off) {
+                                pass_state[i] = PassState::Refusing;
+                            }
+                            continue;
+                        }
+                        hp.on = true;
+                        encoder_until[i] = last;
+                        let codec = hp.top.codec.codec();
+                        pass_state[i] = PassState::Entering {
+                            last,
+                            pass: Box::new(Passthrough::new(
+                                codec,
+                                hp.stats.clone(),
+                                s.ctx.clone(),
+                            )),
+                            then: None,
+                        };
+                        let c = s.carrier;
+                        if let Some(m) = sm.as_mut() {
+                            run_commands(cmds, c, m, &sessions, &mut encs, &mut cx);
+                        }
+                    }
+                    PassVideo::Switch(plan @ tb_passthrough::SwitchPlan::ToEncoder { .. }) => {
+                        match &mut pass_state[i] {
+                            PassState::Refusing => pass_state[i] = PassState::Off,
+                            PassState::Off => {}
+                            PassState::Entering { then, .. } => *then = Some(plan),
+                            PassState::On => {
+                                to_encoder(
+                                    i,
+                                    plan,
+                                    (k, tick, timing.p0, every[i]),
+                                    &mut sessions,
+                                    &mut encs,
+                                    &mut closing,
+                                    &mut resume,
+                                    &mut reconfig,
+                                    &mut enc_last,
+                                    sm.as_mut(),
+                                    &mut cx,
+                                    (&phases, h264.as_ref(), pics[i], offline),
+                                    &capacity_of,
+                                );
+                                pass_state[i] = PassState::Off;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mut any = !closing.is_empty();
         // The programs take turns at being first: what a tick has only so much of (the upload
         // of pictures in host memory) does not always run out for the same ones.
         let turn = (k % sessions.len().max(1) as u64) as usize;
         for i in (turn..sessions.len()).chain(0..turn) {
+            // A planned switch to the passed stream: the encoder's last picture was the one
+            // presented at `last`; from here on the passed stream is the program's.
+            if matches!(&pass_state[i], PassState::Entering { last, .. } if t > *last)
+                && let PassState::Entering { pass, then, .. } =
+                    std::mem::replace(&mut pass_state[i], PassState::On)
+            {
+                let mut cx = Cx {
+                    eng: &mut eng,
+                    dc: dc.as_mut(),
+                };
+                let mut old = std::mem::replace(&mut encs[i], pass);
+                if let Err(e) = old.close(&mut cx) {
+                    tracing::warn!("closing the encoder for passthrough: {e}");
+                }
+                closing.push((i, old));
+                enc_last[i] = [0; 6];
+                resume[i] = None;
+                let s = &sessions[i];
+                if let Some(hp) = s.pass.as_ref() {
+                    let params = encs[i].as_pass().and_then(|p| p.params());
+                    reconfig[i] = Some(pass_reconfig(
+                        &hp.top,
+                        &params,
+                        sm.is_some(),
+                        sessions[i].pass.as_ref().map_or(30, |p| p.pcr_ms),
+                    ));
+                }
+                tb_telemetry::Wide::child_of(&s.ctx, "passthrough.switch")
+                    .with("to", "passthrough")
+                    .with("at_ms", t / 27_000)
+                    .emit();
+                if let Some(plan) = then {
+                    to_encoder(
+                        i,
+                        plan,
+                        (k, tick, timing.p0, every[i]),
+                        &mut sessions,
+                        &mut encs,
+                        &mut closing,
+                        &mut resume,
+                        &mut reconfig,
+                        &mut enc_last,
+                        sm.as_mut(),
+                        &mut cx,
+                        (&phases, h264.as_ref(), pics[i], offline),
+                        &capacity_of,
+                    );
+                    pass_state[i] = PassState::Off;
+                }
+            }
             let s = &mut sessions[i];
             if let Some(r) = resume[i] {
                 if k < r {
@@ -1554,6 +1906,7 @@ pub fn run<D: SurfaceDevice>(
                     carrier.take_shown(up_to, pic.units, il.then_some(pic.top_first), &mut cc);
                 }
                 record(&mut sent_at[i], pts90);
+                last_t[i] = t;
                 if let Err(e) = enc.submit(&mut cx, src, pts90, &cc, Some(shown)) {
                     // (captions the encoder refuses must not cost the picture)
                     if cc.is_empty() || enc.submit(&mut cx, src, pts90, &[], Some(shown)).is_err() {
@@ -1651,6 +2004,7 @@ pub fn run<D: SurfaceDevice>(
                 carrier.take(shown_idx, &mut cc);
             }
             record(&mut sent_at[i], pts90);
+            last_t[i] = t;
             if let Err(e) = enc.submit(&mut cx, src, pts90, &cc, None) {
                 // (captions the encoder refuses must not cost the picture)
                 if cc.is_empty() || enc.submit(&mut cx, src, pts90, &[], None).is_err() {
@@ -1724,7 +2078,24 @@ pub fn run<D: SurfaceDevice>(
                 if offline {
                     enc.wait(&mut cx, Instant::now() + OFFLINE_WAIT);
                 }
+                // A stream's access units go after every one of the stream before it.
+                if closing.iter().any(|(o, _)| *o == i) {
+                    continue;
+                }
+                let passed = enc.as_pass().is_some();
+                if let Some(p) = enc.as_pass() {
+                    let granted = sm
+                        .as_ref()
+                        .and_then(|m| m.ctl.get(s.carrier))
+                        .and_then(Option::as_ref)
+                        .and_then(|c| c.granted(s.plan.index));
+                    p.set_grant(wake, granted);
+                }
                 while let Some(au) = enc.take(&mut cx) {
+                    if passed {
+                        deliver(s, au, reconfig[i].take());
+                        continue;
+                    }
                     // how long it took, and whether it came after its delivery should begin
                     if let Some(k) = sent_at[i].iter().position(|(p, _)| *p == au.pts)
                         && let Some((_, at)) = sent_at[i].remove(k)
@@ -1764,6 +2135,14 @@ pub fn run<D: SurfaceDevice>(
             // ending its stream, then they go.
             let mut still = Vec::new();
             for (o, mut enc) in std::mem::take(&mut closing) {
+                if let (Some(p), Some(s)) = (enc.as_pass(), sessions.get(o)) {
+                    let granted = sm
+                        .as_ref()
+                        .and_then(|m| m.ctl.get(s.carrier))
+                        .and_then(Option::as_ref)
+                        .and_then(|c| c.granted(s.plan.index));
+                    p.set_grant(wake, granted);
+                }
                 enc.after_tick(&mut cx);
                 if offline {
                     enc.wait(&mut cx, Instant::now() + OFFLINE_WAIT);
@@ -1785,6 +2164,50 @@ pub fn run<D: SurfaceDevice>(
             eng: &mut eng,
             dc: dc.as_mut(),
         };
+        // Passthrough's claims: a passing program's need is the largest claim of what it has
+        // released and not yet delivered (the claim rises as soon as a group is released,
+        // well before its access units may enter the mux).
+        for i in 0..sessions.len() {
+            let need = match &mut pass_state[i] {
+                PassState::Entering { pass, .. } => pass.need(wake),
+                PassState::On => encs[i].as_pass().and_then(|p| p.need(wake)),
+                PassState::Off | PassState::Refusing => continue,
+            };
+            let s = &sessions[i];
+            let Some(hp) = s.pass.as_ref() else { continue };
+            let (idx, c) = (s.plan.index, s.carrier);
+            let mut cmds = Vec::new();
+            if let Some(ctl) = sm
+                .as_mut()
+                .and_then(|m| m.ctl.get_mut(c))
+                .and_then(Option::as_mut)
+                && let Some(n) = need
+                && ctl.need(idx).is_some_and(|had| had != n)
+            {
+                // (a lower need keeps the rate the encoder's last access units need)
+                match ctl.set_inelastic(idx, n, wake.max(encoder_until[i])) {
+                    Ok(x) => cmds = x,
+                    Err(e) => tracing::warn!(
+                        parent: &s.ctx,
+                        "passthrough: the statmux refused a need of {n} bit/s: {e}"
+                    ),
+                }
+            }
+            if !cmds.is_empty()
+                && let Some(m) = sm.as_mut()
+            {
+                run_commands(cmds, c, m, &sessions, &mut encs, &mut cx);
+            }
+            let granted = match sm
+                .as_ref()
+                .and_then(|m| m.ctl.get(c))
+                .and_then(Option::as_ref)
+            {
+                Some(ctl) => ctl.granted(idx).unwrap_or(0),
+                None => hp.top.max_bps,
+            };
+            hp.stats.granted_bps.set(granted);
+        }
         // The statmux: lowerings complete as the mux reaches them; allocation once per 0.5 s.
         if let Some(m) = sm.as_mut() {
             let tick_now = wake >= m.next_tick;
@@ -1850,7 +2273,8 @@ pub fn run<D: SurfaceDevice>(
                         rungs: s.ladder.len(),
                         mbs: u64::from(w.div_ceil(16) * h.div_ceil(16)) * u64::from(n)
                             / u64::from(d),
-                        switching: resume[i].is_some(),
+                        // (a passing program costs no encoder: neither step it nor count it)
+                        switching: resume[i].is_some() || !matches!(pass_state[i], PassState::Off),
                     }
                 })
                 .collect();

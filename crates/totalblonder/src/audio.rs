@@ -162,6 +162,81 @@ pub struct Track {
     pub filled: Counter,
     /// The clock's counts when they were last added to the two above.
     seen: (u64, u64),
+    /// The live input's own syncframes, when the track passes them (`crate::pass`).
+    pass: Option<PassFrames>,
+}
+
+/// A track's passed syncframes: what its gate released, and from which frame they replace
+/// the encoder's ([`AudioSwitch`]). Both come on the program's 32 ms grid, which is the
+/// track's own, so a passed frame goes out at the step whose PTS is its own. The encoder
+/// codes every frame all the same (its state stays continuous for the switch back), and its
+/// frame goes out whenever there is no passed one for the step: before a switch, after one,
+/// while the program's source is not the live input, and if a passed frame did not come in
+/// time (counted: `passthrough_audio_missing_total`). The codec is the track's either way
+/// (the gate refuses another), so the mux's buffer and lead stay as they are: no
+/// `AudioAu::reconfig`; frames of another size or rate need none (`tb_mux::AudioAu`).
+pub struct PassFrames {
+    rx: Receiver<crate::pass::PassAudio>,
+    switches: VecDeque<tb_passthrough::AudioSwitch>,
+    on: bool,
+    frames: VecDeque<tb_passthrough::ReleasedFrame>,
+    missing: Counter,
+}
+
+/// Passed frames waiting at most: 16 s of them (they come about the passthrough latency less
+/// `Δ` early).
+const PASS_FRAMES_MAX: usize = 512;
+
+impl PassFrames {
+    /// The passed frames of a track, from `rx`; `missing` counts the steps that had none.
+    pub fn new(rx: Receiver<crate::pass::PassAudio>, missing: Counter) -> Self {
+        PassFrames {
+            rx,
+            switches: VecDeque::new(),
+            on: false,
+            frames: VecDeque::new(),
+            missing,
+        }
+    }
+
+    /// The passed frame of the step presented at `pts`, if the track passes then.
+    fn frame_at(&mut self, pts: u64, live: bool) -> Option<Vec<u8>> {
+        use tb_passthrough::AudioSwitch;
+        for _ in 0..DRAIN_MAX {
+            match self.rx.try_recv() {
+                Ok(crate::pass::PassAudio::Switch(s)) => self.switches.push_back(s),
+                Ok(crate::pass::PassAudio::Frame(f)) => {
+                    self.frames.push_back(f);
+                    while self.frames.len() > PASS_FRAMES_MAX {
+                        self.frames.pop_front();
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let at = |s: &AudioSwitch| match s {
+            AudioSwitch::ToPassthrough { at } | AudioSwitch::ToEncoder { at } => at.0,
+        };
+        while self.switches.front().is_some_and(|s| at(s) <= pts as i64) {
+            self.on = matches!(
+                self.switches.pop_front(),
+                Some(AudioSwitch::ToPassthrough { .. })
+            );
+        }
+        while self.frames.front().is_some_and(|f| f.pts.0 < pts as i64) {
+            self.frames.pop_front();
+        }
+        if !self.on || !live {
+            return None;
+        }
+        match self.frames.front() {
+            Some(f) if f.pts.0 == pts as i64 => self.frames.pop_front().map(|f| f.data),
+            _ => {
+                self.missing.inc();
+                None
+            }
+        }
+    }
 }
 
 /// The resampler kernel tables of the audio thread (one table per input rate serves every
@@ -644,6 +719,7 @@ impl Track {
             underruns: Counter::default(),
             filled: Counter::default(),
             seen: (0, 0),
+            pass: None,
         })
     }
 
@@ -651,6 +727,12 @@ impl Track {
     /// other, whose descriptor holds for every frame).
     pub fn with_pmt_switch(mut self, s: Option<crate::on_air::TrackSwitch>) -> Self {
         self.pmt_switch = s;
+        self
+    }
+
+    /// The track passes its live input's syncframes when its gate says so ([`PassFrames`]).
+    pub fn with_pass(mut self, pass: Option<PassFrames>) -> Self {
+        self.pass = pass;
         self
     }
 
@@ -760,9 +842,16 @@ impl Track {
                 "audio encode failed, sent a silent frame: {e}"
             );
         }
+        // A passed syncframe of this step replaces the encoder's.
+        let live = self.on == Source::Live;
+        let pts = info.pts.0.max(0) as u64;
+        let data = match self.pass.as_mut().and_then(|p| p.frame_at(pts, live)) {
+            Some(f) => f,
+            None => data,
+        };
         let au = AudioAu {
             data,
-            pts: Stc(self.stc0 + info.pts.0.max(0) as u64),
+            pts: Stc(self.stc0 + pts),
             reconfig: None,
         };
         self.frames.inc();
@@ -851,6 +940,84 @@ mod tests {
                 _ => panic!("not audio"),
             })
             .collect()
+    }
+
+    /// A passing track sends the gate's frames from its switch to passthrough to its switch
+    /// back, each at its own PTS, and the encoder's otherwise; only while the program's live
+    /// input is on air; a passed frame that did not come in time is the encoder's, counted.
+    #[test]
+    fn passed_frames_replace_the_encoders_between_the_switches() {
+        use crate::pass::PassAudio;
+        use tb_passthrough::{AudioSwitch, ReleasedFrame};
+        let plan = &plans("{ kbps = 192 }")[0];
+        let (tx, rx) = sync_channel(64);
+        let (ptx, prx) = sync_channel(64);
+        let source = crate::metrics::Gauge::default();
+        source.set(1);
+        let (ltx, lrx) = sync_channel(16);
+        let missing = Counter::default();
+        let mut t = Track::new(
+            1,
+            plan,
+            0,
+            0,
+            0,
+            P0,
+            tx,
+            [Some(lrx), None],
+            Some(source.clone()),
+            None,
+        )
+        .unwrap()
+        .with_pass(Some(PassFrames::new(prx, missing.clone())));
+        ltx.try_send(LiveAudio::Format(format(48_000, 2))).unwrap();
+        let f = FRAME_TICKS;
+        let at = |j: u64| Ticks27((P0 + j * f) as i64);
+        // passed from frame 3 to frame 7 (not 7), frame 5 missing
+        ptx.try_send(PassAudio::Switch(AudioSwitch::ToPassthrough { at: at(3) }))
+            .unwrap();
+        for j in [3u64, 4, 6] {
+            ptx.try_send(PassAudio::Frame(ReleasedFrame {
+                data: vec![j as u8; 7],
+                pts: at(j),
+            }))
+            .unwrap();
+        }
+        ptx.try_send(PassAudio::Switch(AudioSwitch::ToEncoder { at: at(7) }))
+            .unwrap();
+        let mut kernels = Kernels::new();
+        for _ in 0..10 {
+            t.step(&mut kernels);
+        }
+        let sent: Vec<Vec<u8>> = rx
+            .try_iter()
+            .map(|m| match m {
+                CarrierMsg::Audio(_, _, au) => au.data,
+                _ => panic!("not audio"),
+            })
+            .collect();
+        let passed: Vec<usize> = (0..10).filter(|&j| sent[j].len() == 7).collect();
+        assert_eq!(passed, vec![3, 4, 6]);
+        assert_eq!(missing.get(), 1);
+        // the slate on air: the encoder's frames even while passing
+        let (tx, rx) = sync_channel(64);
+        let (ptx, prx) = sync_channel(64);
+        source.set(3);
+        let mut t = Track::new(1, plan, 0, 0, 0, P0, tx, [None, None], Some(source), None)
+            .unwrap()
+            .with_pass(Some(PassFrames::new(prx, Counter::default())));
+        ptx.try_send(PassAudio::Switch(AudioSwitch::ToPassthrough { at: at(0) }))
+            .unwrap();
+        ptx.try_send(PassAudio::Frame(ReleasedFrame {
+            data: vec![0; 7],
+            pts: at(0),
+        }))
+        .unwrap();
+        t.step(&mut kernels);
+        assert!(rx.try_iter().all(|m| match m {
+            CarrierMsg::Audio(_, _, au) => au.data.len() == 768,
+            _ => false,
+        }));
     }
 
     /// Each codec and layout sends frames of its configuration: the codec, the channels, the

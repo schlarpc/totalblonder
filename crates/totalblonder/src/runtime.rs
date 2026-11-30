@@ -171,6 +171,10 @@ struct LiveProg {
     /// Per role, one queue per audio track.
     audio: [Vec<Option<std::sync::mpsc::Receiver<crate::audio::LiveAudio>>>; 2],
     stats: crate::source::SourceStats,
+    /// Passthrough: the hub's end of the video gate's queue, if its video opted in.
+    pass_video: Option<video::HubPass>,
+    /// … each opted-in track's end of its gate's queue.
+    pass_audio: Vec<Option<crate::audio::PassFrames>>,
 }
 
 type LiveMap = std::collections::HashMap<(usize, usize), LiveProg>;
@@ -251,7 +255,7 @@ fn start_live(
     delay: u64,
     epoch: Instant,
     (crew, stop): (&Crew, &Arc<AtomicBool>),
-    reg: &mut Registry,
+    (reg, board): (&mut Registry, &crate::pass::PassBoard),
 ) -> anyhow::Result<(LiveMap, Vec<std::thread::JoinHandle<()>>, Option<CardLink>)> {
     let mut map = LiveMap::new();
     let mut threads = Vec::new();
@@ -354,7 +358,65 @@ fn start_live(
             video: [None, None],
             audio: [Vec::new(), Vec::new()],
             stats: crate::source::SourceStats::default(),
+            pass_video: None,
+            pass_audio: Vec::new(),
         });
+        // Passthrough: the live input of a program that opted in has the gates (the standby
+        // input is always encoded), and its packets wait the longer hold.
+        let opted = p.passthrough.is_some() || p.audio.iter().any(|a| a.passthrough.is_some());
+        let pass = if role == 0 && opted {
+            let link = Arc::new(crate::pass::PassLink::default());
+            board.add(link.clone());
+            let stats = crate::pass::PassStats::register(p, reg);
+            let ctx = program_span(plant.carriers[ci].id, p);
+            let video =
+                crate::pass::video_target(p, &plant.passthrough, p0, plant.output.pcr_interval_ms)
+                    .map(|t| {
+                        let (tx, rx) = std::sync::mpsc::sync_channel(1024);
+                        entry.pass_video = Some(video::HubPass {
+                            rx,
+                            link: link.clone(),
+                            stats: stats.clone(),
+                            top: p.at(p.ladder.first().copied().unwrap_or(p.format)),
+                            on: false,
+                            pcr_ms: plant.output.pcr_interval_ms,
+                        });
+                        (t, tx)
+                    });
+            let mut audio = Vec::new();
+            entry.pass_audio = Vec::new();
+            for a in &p.audio {
+                match crate::pass::audio_target(a, p0) {
+                    Some(t) => {
+                        let (tx, rx) = std::sync::mpsc::sync_channel(1024);
+                        entry.pass_audio.push(Some(crate::audio::PassFrames::new(
+                            rx,
+                            stats.audio_missing.clone(),
+                        )));
+                        audio.push(Some((t, tx)));
+                    }
+                    None => {
+                        entry.pass_audio.push(None);
+                        audio.push(None);
+                    }
+                }
+            }
+            Some(crate::pass::PassSetup {
+                ctx,
+                service: p.service.clone(),
+                video,
+                audio,
+                cfg: crate::pass::gate_config(&plant.passthrough, delay),
+                link,
+                stats,
+                vcodec: p.codec.codec().name(),
+                acodecs: p.audio.iter().map(|a| a.codec_name()).collect(),
+                tracks: crate::live::audio_tracks(p),
+                source: entry.stats.source.clone(),
+            })
+        } else {
+            None
+        };
         entry.video[role] = Some(vrx);
         entry.audio[role] = arx.into_iter().map(Some).collect();
         if role == 0 || p.live.is_none() {
@@ -392,6 +454,12 @@ fn start_live(
             lock: plant.input_clock_locked.then_some(450_450),
             priority: p.priority,
             card: card.as_ref().map(|c| (Arc::clone(&c.regions), decoder)),
+            hold: if pass.is_some() {
+                crate::pass::decoder_hold(&plant.passthrough, delay)
+            } else {
+                crate::live::HOLD
+            },
+            pass,
         };
         let lstats = crate::live::LiveStats::default();
         reg.add(
@@ -543,13 +611,15 @@ fn audio_tracks(
             for (k, a) in p.audio.iter().enumerate() {
                 // Every track follows the program's source; one its input does not feed stays
                 // on the slate's audio.
-                let (rx, follow) = match live.get_mut(&(ci, p.index)) {
+                let (rx, follow, pass) = match live.get_mut(&(ci, p.index)) {
                     Some(l) => {
                         let mut take =
                             |role: usize| l.audio[role].get_mut(k).and_then(Option::take);
-                        ([take(0), take(1)], Some(l.stats.source.clone()))
+                        let rx = [take(0), take(1)];
+                        let pass = l.pass_audio.get_mut(k).and_then(Option::take);
+                        (rx, Some(l.stats.source.clone()), pass)
                     }
-                    None => ([None, None], None),
+                    None => ([None, None], None, None),
                 };
                 v.push(
                     crate::audio::Track::new(
@@ -571,7 +641,8 @@ fn audio_tracks(
                         a,
                         p.index,
                         k,
-                    )),
+                    ))
+                    .with_pass(pass),
                 );
             }
         }
@@ -645,6 +716,9 @@ fn hub_sessions(
                 switches: Counter::default(),
                 encoder: video::EncoderStats::default(),
                 ctx,
+                pass: live
+                    .get_mut(&(ci, p.index))
+                    .and_then(|l| l.pass_video.take()),
             });
         }
     }
@@ -1042,9 +1116,21 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
             let unix0 = RealClock::new(epoch, stop.clone()).unix_nanos_at(0);
             let built = build_carriers(&plant, unix0)?;
             let mut reg = Registry::default();
+            let board = crate::pass::PassBoard::default();
+            reg.add_doc("passthrough", {
+                let b = board.clone();
+                Arc::new(move || b.json())
+            });
             let feeds = crate::schedule::Feeds::default();
-            let (mut live, live_threads, card_link) =
-                start_live(&plant, &feeds, p0, delay, epoch, (&crew, &stop), &mut reg)?;
+            let (mut live, live_threads, card_link) = start_live(
+                &plant,
+                &feeds,
+                p0,
+                delay,
+                epoch,
+                (&crew, &stop),
+                (&mut reg, &board),
+            )?;
             let sessions = hub_sessions(&plant, &built, &mut live, p0, delay);
             for s in &sessions {
                 let l = vec![("service", s.plan.service.clone())];

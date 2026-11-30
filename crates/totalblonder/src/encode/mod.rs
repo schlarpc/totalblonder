@@ -8,6 +8,8 @@
 //! | Kind | Codec | Where | Module |
 //! |---|---|---|---|
 //! | A session of the hub's own encoder | MPEG-2 | the card (or the reference kernels) | [`mpeg2`] |
+//! | libx264 in a sandboxed worker | H.264 | a process of its own | [`x264`] |
+//! | The live input's own access units, verified (not an encoder) | either | the decoder thread's gates | [`pass`] |
 //!
 //! Every kind gives the same things back: access units on the program's 90 kHz clock
 //! ([`Coded`]), the ticket of a rate change, counters for the metrics and the overload
@@ -19,6 +21,7 @@
 //! [`ProgramEncoder::take`] until it has nothing.
 
 pub mod mpeg2;
+pub mod pass;
 pub mod x264;
 
 use tb_engine::Engine;
@@ -190,4 +193,10 @@ pub trait ProgramEncoder<D: SurfaceDevice> {
     /// pictures it was sent (all of them once closed). The hub's own encoder owes nothing
     /// between ticks. Used where time waits for the work (`--offline`, the end of a run).
     fn wait(&mut self, _cx: &mut Cx<'_, D>, _until: std::time::Instant) {}
+
+    /// The passed stream, if this is one ([`pass::Passthrough`]): the hub gives it what it
+    /// releases, the time and the grant.
+    fn as_pass(&mut self) -> Option<&mut pass::Passthrough> {
+        None
+    }
 }

@@ -21,7 +21,8 @@
 //! | [`decode`] | Where each live input's video is decoded: admission to the card's decoder |
 //! | [`surface`] | Decoded pictures that stay on the card: shared device memory, the hand-over to the hub |
 //! | [`devconv`] | The hub's conversion of pictures on the card into the encoder's planes |
-//! | [`encode`] | A program's video encoder as the hub drives it: one trait, a kind per codec and place |
+//! | [`encode`] | A program's video encoder as the hub drives it: one trait, a kind per codec and place, and passthrough |
+//! | [`pass`] | Verified passthrough: the gates in a live input's decoder thread, the hold, one map, the log and state |
 //! | [`runtime`] | Threads, queues and clocks from a plant, real-time or offline |
 //! | [`telemetry`] | Metrics over OpenTelemetry, interval summaries, process statistics |
 #![forbid(unsafe_code)]
@@ -43,6 +44,7 @@ pub mod live;
 pub mod metrics;
 pub mod on_air;
 pub mod overload;
+pub mod pass;
 pub mod placement;
 pub mod runtime;
 pub mod schedule;
