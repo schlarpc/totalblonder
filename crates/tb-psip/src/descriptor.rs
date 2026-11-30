@@ -101,7 +101,8 @@ pub struct Ac3Descriptor {
 ///
 /// What is written: `bsid_flag` 1 with `bsid` 16; `full_service_flag` 1 (A/53-6 §7.1.1-§7.1.4
 /// make CM, VI and HI complete mixes); no `mixinfoexists` and no substream fields (one
-/// independent substream); `language_flag` 1 with the language, always sent on cable
+/// independent substream; the dependent substream of 7.1 has none either: substream1–3
+/// describe independent substreams 1–3, A/52 §G3.5 p.264); `language_flag` 1 with the language, always sent on cable
 /// (SCTE 54 §7.9.3.6; A/53-3 §5.8.1.4); `language_flag_2` 0 (no 1+1 mode, A/53-6 §5.3).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Eac3Descriptor {
@@ -111,8 +112,11 @@ pub struct Eac3Descriptor {
     /// (A/53-3 §5.8.1.3, p.16).
     pub audio_service_type: u8,
     /// number_of_channels (Table G.3): 0 mono, 2 stereo, 3 Dolby Surround stereo, 4 more
-    /// than two and up to 3/2 + LFE. 1 (1+1) is prohibited (A/53-6 §5.3) and 5 (more than
-    /// 5.1) is not allowed for service_type 0x02 and 0x03 (A/53-6 §7.1, p.11).
+    /// than two and up to 3/2 + LFE, 5 more than 3/2 + LFE (7.1: independent substream 0 with
+    /// its dependent substream, A/52 §G3.5 p.265), which Table G.3 allows only for a complete
+    /// main service. 1 (1+1) is prohibited (A/53-6 §5.3). 5 is not allowed on service_type
+    /// 0x02 and 0x03 (A/53-6 §7.1, §7.1.5, p.11): the lineup refuses it there
+    /// ([`crate::lineup::check_service_channels`]).
     pub number_of_channels: u8,
     /// `mainid_flag` 1 with this mainid (0..=7) and priority (1 primary, 2 other,
     /// 3 unspecified; A/52 Table A4.6). A program with several E-AC-3 streams shall send it
@@ -256,8 +260,12 @@ impl Descriptor {
                 b.extend_from_slice(&a.lang.bytes());
             }
             Descriptor::Eac3(e) => {
+                // number_of_channels 101 only for complete main (A/52 Table G.3).
                 if !matches!(e.audio_service_type, 0 | 2 | 3)
-                    || !matches!(e.number_of_channels, 0 | 2 | 3 | 4)
+                    || !matches!(
+                        (e.number_of_channels, e.audio_service_type),
+                        (0 | 2 | 3 | 4, _) | (5, 0)
+                    )
                     || e.main.is_some_and(|(m, p)| m > 7 || !(1..=3).contains(&p))
                 {
                     return Err(Error::Invalid("E-AC-3 descriptor field out of range"));
@@ -469,7 +477,16 @@ mod tests {
             bytes(Descriptor::Eac3(vi)),
             vec![0xCC, 7, 0xD0, 0xD4, 0xB0, 0x01, b'e', b'n', b'g']
         );
-        // ME, 1+1, more than 5.1 and a bad priority are refused.
+        // More than 5.1 (7.1) in a complete main service: number_of_channels 101.
+        let seven = Eac3Descriptor {
+            number_of_channels: 5,
+            ..e.clone()
+        };
+        assert_eq!(
+            bytes(Descriptor::Eac3(seven)),
+            vec![0xCC, 7, 0xE0, 0xC5, 0xB0, 0xE9, b'e', b'n', b'g']
+        );
+        // ME, 1+1, more than 5.1 other than complete main, and a bad priority are refused.
         for bad in [
             Eac3Descriptor {
                 audio_service_type: 1,
@@ -481,6 +498,7 @@ mod tests {
             },
             Eac3Descriptor {
                 number_of_channels: 5,
+                audio_service_type: 2,
                 ..e.clone()
             },
             Eac3Descriptor {

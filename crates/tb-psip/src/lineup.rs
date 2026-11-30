@@ -362,6 +362,32 @@ pub struct Carrier {
     programs: Vec<Program>,
 }
 
+/// Refuses an E-AC-3 stream of more than 5.1 channels (descriptor number_of_channels `101`,
+/// a dependent substream) on a program whose service_type does not allow it: on 0x02 and
+/// 0x03 an E-AC-3 stream "shall consist of a single independent substream" and a main service
+/// has at most 5.1 (A/53-6 §7.1, §7.1.5, p.11). 7.1 needs service_type 0x07 (A/53-6 §7.2) with
+/// A/71's component_list_descriptor in the VCT (§7.2.9), which this crate does not make. The
+/// lineup ([`Carrier::new`]) and every PMT made for a stream on air
+/// ([`crate::build::pmt_table`]) are checked with it.
+pub fn check_service_channels(p: &Program) -> Result<(), Error> {
+    let beyond_5_1 = p
+        .audio
+        .iter()
+        .any(|a| a.codec.eac3().is_some_and(|e| e.number_of_channels == 5));
+    match p.channel.service_type {
+        ServiceType::DigitalTv | ServiceType::AudioOnly if beyond_5_1 => {
+            Err(Error::Lineup(format!(
+                "program {}: E-AC-3 of more than 5.1 channels on service_type 0x{:02X}, which \
+                 allows one independent substream of at most 5.1 (A/53-6 §7.1, §7.1.5); 7.1 \
+                 needs service_type 0x07 (A/53-6 §7.2)",
+                p.number.get(),
+                p.channel.service_type.code()
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
 impl Carrier {
     /// Validates and builds the lineup: numbers, channels, source ids and PIDs used once, at
     /// most three audio streams with one primary, names where streams share a language, and a
@@ -427,6 +453,7 @@ impl Carrier {
                     "program {n} has two primary audio streams"
                 )));
             }
+            check_service_channels(p)?;
             let mut mainids = HashSet::new();
             for (i, a) in p.audio.iter().enumerate() {
                 if let AudioCodec::Ac3(d) = &a.codec

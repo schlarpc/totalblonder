@@ -128,6 +128,7 @@ impl OnAir {
 /// content have the same version. A rating the PMT cannot carry is left out (the second value
 /// is then true), as a build does.
 pub fn pmt_table(p: &Program, versions: &mut Versions) -> Result<(Table, bool), Error> {
+    crate::lineup::check_service_channels(p)?;
     let pid = p.pmt_pid.pid();
     let key = Key {
         pid: pid.get(),
@@ -700,6 +701,21 @@ mod tests {
             asvc: None,
             lang: crate::text::Lang::ENG,
         })
+    }
+
+    /// 7.1 E-AC-3 (number_of_channels 101) is refused on a service_type 0x02 program, in the
+    /// lineup and in a PMT for a stream on air (A/53-6 §7.1, §7.1.5).
+    #[test]
+    fn seven_one_is_refused_on_service_type_2() {
+        let mut ps = carrier().programs().to_vec();
+        ps[0].audio[0].codec = eac3(5);
+        assert!(matches!(
+            Carrier::new(0x0101, ps.clone()),
+            Err(Error::Lineup(m)) if m.contains("A/53-6 §7.1")
+        ));
+        assert!(pmt_table(&ps[0], &mut Versions::new()).is_err());
+        ps[0].audio[0].codec = eac3(4);
+        assert!(pmt_table(&ps[0], &mut Versions::new()).is_ok());
     }
 
     /// A stream's state on air changes the PMT alone: a switch's PMT made by `pmt_table` gets
