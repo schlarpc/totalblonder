@@ -65,28 +65,40 @@ pub fn field_ticks(au: &AccessUnit) -> i64 {
 /// Verifies a stream group by group with the picture clock; returns the verdicts.
 pub fn verify(stream: &[u8], cfg: Config) -> Vec<GroupVerdict> {
     let aus = assemble(stream);
-    let first = aus.iter().find(|a| a.sps.is_some()).expect("a picture");
-    let ft = field_ticks(first);
+    let first = aus.iter().find(|a| a.sps.is_some());
+    let ft = first.map_or(450_450, field_ticks);
     let reorder = first
-        .sps
-        .as_ref()
+        .and_then(|a| a.sps.as_ref())
         .and_then(|s| s.vui.as_ref())
         .and_then(|v| v.restriction)
         .map_or(2, |r| r.max_num_reorder_frames);
-    let mut clock = PictureClock::new(ft, 2 * reorder, 0);
+    // At least two frames of delay, so a stream that understates its reorder depth is still
+    // stamped and the verifier can report it.
+    let mut clock = PictureClock::new(ft, 2 * reorder.max(2), 0);
     let mut v = Verifier::new(cfg);
     let mut out = Vec::new();
     for g in groups(aus) {
         let keys: Vec<OrderKey> = g.iter().filter_map(OrderKey::of).collect();
-        let stamps = clock.stamp_run(&keys).expect("stamps");
-        for (au, s) in g.iter().zip(stamps) {
-            v.push(
-                au,
-                AuTiming {
+        let mut stamps = clock.stamp_run(&keys).expect("stamps").into_iter();
+        // An access unit without a readable picture has no key: it gets the last times plus
+        // one tick, so the verifier still sees it.
+        let mut last = AuTiming {
+            dts: clock.next_dts(),
+            pts: clock.next_dts(),
+        };
+        for au in &g {
+            let t = match OrderKey::of(au).and_then(|_| stamps.next()) {
+                Some(s) => AuTiming {
                     dts: s.dts,
                     pts: s.pts,
                 },
-            );
+                None => AuTiming {
+                    dts: last.dts + 1,
+                    pts: last.pts + 1,
+                },
+            };
+            last = t;
+            v.push(au, t);
         }
         out.push(v.end_group(Some(clock.next_dts())));
     }
@@ -152,12 +164,9 @@ impl Bits {
         self.u(len, x)
     }
     pub fn se(&mut self, v: i32) -> &mut Self {
-        let k = if v > 0 {
-            2 * v as u32 - 1
-        } else {
-            (-2 * v) as u32
-        };
-        self.ue(k)
+        let v = i64::from(v);
+        let k = if v > 0 { 2 * v - 1 } else { -2 * v };
+        self.ue(u32::try_from(k).unwrap())
     }
     /// rbsp_trailing_bits, then the NAL unit with header and emulation prevention.
     pub fn nal(&mut self, header: u8) -> Vec<u8> {
@@ -365,4 +374,312 @@ pub fn join(aus: &[Vec<Vec<u8>>]) -> Vec<u8> {
         tb_h264::write::annex_b_access_unit(au.iter().map(|n| n.as_slice()), &mut out);
     }
     out
+}
+
+/// One picture of a synthetic stream.
+#[derive(Clone, Debug)]
+pub struct Pic {
+    /// 0 frame, 1 top field, 2 bottom field.
+    pub field: u8,
+    /// slice_type (0 P, 1 B, 2 I, 3 SP, 4 SI).
+    pub slice_type: u32,
+    pub idr: bool,
+    pub nal_ref_idc: u8,
+    pub frame_num: u32,
+    pub poc_lsb: u32,
+    pub delta_bottom: i32,
+    pub pic_struct: Option<u8>,
+    /// (cpb_removal_delay, dpb_output_delay) for the picture timing SEI.
+    pub delays: Option<(u32, u32)>,
+    /// (initial_cpb_removal_delay, offset) for a buffering period SEI.
+    pub bp: Option<(u32, u32)>,
+    pub recovery_point: bool,
+    pub slices: u32,
+    pub pps_id: u32,
+    pub first_mb: u32,
+    /// Extra SEI payloads (type, bytes) in a separate SEI NAL unit.
+    pub extra_sei: Vec<(u32, Vec<u8>)>,
+    /// Bytes of fake slice data.
+    pub data_bytes: usize,
+}
+
+impl Pic {
+    pub fn new(
+        field: u8,
+        slice_type: u32,
+        idr: bool,
+        ref_idc: u8,
+        frame_num: u32,
+        poc_lsb: u32,
+    ) -> Pic {
+        Pic {
+            field,
+            slice_type,
+            idr,
+            nal_ref_idc: ref_idc,
+            frame_num,
+            poc_lsb,
+            delta_bottom: 0,
+            pic_struct: None,
+            delays: None,
+            bp: None,
+            recovery_point: false,
+            slices: 1,
+            pps_id: 0,
+            first_mb: 0,
+            extra_sei: Vec::new(),
+            data_bytes: 16,
+        }
+    }
+}
+
+/// A synthetic SPS: High profile, the given size and level, POC type 0 with 8-bit lsb,
+/// 8-bit frame_num, VUI with every element SCTE 128-1 wants.
+pub fn synth_sps(width_mbs: u32, height_map_units: u32, frame_mbs_only: bool, level: u8) -> Sps {
+    use tb_h264::sps::BitstreamRestriction;
+    Sps {
+        profile_idc: 100,
+        constraint_flags: 0,
+        level_idc: level,
+        id: 0,
+        chroma_format_idc: 1,
+        separate_colour_plane: false,
+        bit_depth_luma_minus8: 0,
+        bit_depth_chroma_minus8: 0,
+        qpprime_y_zero_transform_bypass: false,
+        seq_scaling_matrix_present: false,
+        high_profile_syntax: true,
+        log2_max_frame_num: 8,
+        poc: PocType::Type0 {
+            log2_max_poc_lsb: 8,
+        },
+        max_num_ref_frames: 4,
+        gaps_in_frame_num_allowed: false,
+        pic_width_in_mbs: width_mbs,
+        pic_height_in_map_units: height_map_units,
+        frame_mbs_only,
+        mb_adaptive_frame_field: false,
+        direct_8x8_inference: true,
+        crop: None,
+        vui: Some(Vui {
+            aspect_ratio_idc: Some(1),
+            sar: None,
+            overscan_appropriate: None,
+            video_format: Some(5),
+            video_full_range: false,
+            colour: Some((1, 1, 1)),
+            chroma_loc: Some((0, 0)),
+            timing: Some((1001, 60000)),
+            fixed_frame_rate: true,
+            nal_hrd: None,
+            vcl_hrd: None,
+            low_delay_hrd: None,
+            pic_struct_present: true,
+            restriction: Some(BitstreamRestriction {
+                motion_vectors_over_pic_boundaries: true,
+                max_bytes_per_pic_denom: 0,
+                max_bits_per_mb_denom: 0,
+                log2_max_mv_length_horizontal: 11,
+                log2_max_mv_length_vertical: 9,
+                max_num_reorder_frames: 1,
+                max_dec_frame_buffering: 4,
+            }),
+        }),
+    }
+}
+
+/// The PPS of synthetic streams: CAVLC, no weighted prediction, no deblocking control.
+pub fn synth_pps(id: u8) -> Pps {
+    Pps {
+        id,
+        sps_id: 0,
+        entropy_coding_mode: false,
+        bottom_field_pic_order_in_frame_present: true,
+        num_slice_groups: 1,
+        slice_group_map_type: None,
+        slice_group_change_rate: None,
+        num_ref_idx_l0_default_active_minus1: 0,
+        num_ref_idx_l1_default_active_minus1: 0,
+        weighted_pred: false,
+        weighted_bipred_idc: 0,
+        pic_init_qp_minus26: 0,
+        pic_init_qs_minus26: 0,
+        chroma_qp_index_offset: 0,
+        deblocking_filter_control_present: false,
+        constrained_intra_pred: false,
+        redundant_pic_cnt_present: false,
+        high: None,
+    }
+}
+
+/// A slice NAL unit of a synthetic picture (header as the SPS and PPS say, then fake data).
+pub fn synth_slice(sps: &Sps, p: &Pic, first_mb: u32) -> Vec<u8> {
+    let mut b = Bits::default();
+    b.ue(first_mb).ue(p.slice_type).ue(p.pps_id);
+    b.u(u32::from(sps.log2_max_frame_num), u64::from(p.frame_num));
+    if !sps.frame_mbs_only {
+        b.bit(p.field != 0);
+        if p.field != 0 {
+            b.bit(p.field == 2);
+        }
+    }
+    if p.idr {
+        b.ue(0);
+    }
+    if let PocType::Type0 { log2_max_poc_lsb } = sps.poc {
+        b.u(u32::from(log2_max_poc_lsb), u64::from(p.poc_lsb));
+        if p.field == 0 {
+            b.se(p.delta_bottom);
+        }
+    }
+    let kind = p.slice_type % 5;
+    if kind == 1 {
+        b.bit(true); // direct_spatial_mv_pred_flag
+    }
+    if kind == 0 || kind == 1 || kind == 3 {
+        b.bit(false); // num_ref_idx_active_override_flag
+    }
+    if kind != 2 && kind != 4 {
+        b.bit(false); // ref_pic_list_modification_flag_l0
+    }
+    if kind == 1 {
+        b.bit(false); // _l1
+    }
+    if p.nal_ref_idc != 0 {
+        if p.idr {
+            b.bit(false).bit(false);
+        } else {
+            b.bit(false);
+        }
+    }
+    b.se(0); // slice_qp_delta
+    if kind == 3 || kind == 4 {
+        if kind == 3 {
+            b.bit(false);
+        }
+        b.se(0);
+    }
+    for _ in 0..p.data_bytes {
+        b.u(8, 0xA5);
+    }
+    let t = if p.idr { 5 } else { 1 };
+    b.nal((p.nal_ref_idc << 5) | t)
+}
+
+/// The SEI NAL units of a synthetic picture.
+fn synth_sei(sps: &Sps, p: &Pic) -> Vec<Vec<u8>> {
+    let mut msgs: Vec<(u32, Vec<u8>)> = Vec::new();
+    if let Some((d, o)) = p.bp {
+        let h = sps.nal_hrd().unwrap();
+        let mut b = Bits::default();
+        b.ue(u32::from(sps.id));
+        let n = u32::from(h.initial_cpb_removal_delay_length);
+        b.u(n, u64::from(d)).u(n, u64::from(o));
+        msgs.push((0, finish_payload(b)));
+    }
+    if sps.cpb_dpb_delays_present() || sps.pic_struct_present() {
+        let mut b = Bits::default();
+        if let Some(h) = sps.timing_hrd() {
+            let (c, d) = p.delays.unwrap_or((0, 0));
+            b.u(u32::from(h.cpb_removal_delay_length), u64::from(c));
+            b.u(u32::from(h.dpb_output_delay_length), u64::from(d));
+        }
+        if sps.pic_struct_present() {
+            let ps = p.pic_struct.unwrap_or(p.field);
+            b.u(4, u64::from(ps));
+            for _ in 0..tb_h264::sei::num_clock_ts(ps) {
+                b.bit(false);
+            }
+        }
+        msgs.push((1, finish_payload(b)));
+    }
+    if p.recovery_point {
+        let mut b = Bits::default();
+        b.ue(0).bit(true).bit(false).u(2, 0);
+        msgs.push((6, finish_payload(b)));
+    }
+    let mut out = Vec::new();
+    if !msgs.is_empty() {
+        let refs: Vec<(u32, &[u8])> = msgs.iter().map(|(t, v)| (*t, v.as_slice())).collect();
+        out.push(tb_h264::write::sei_nal(&refs));
+    }
+    if !p.extra_sei.is_empty() {
+        let refs: Vec<(u32, &[u8])> = p
+            .extra_sei
+            .iter()
+            .map(|(t, v)| (*t, v.as_slice()))
+            .collect();
+        out.push(tb_h264::write::sei_nal(&refs));
+    }
+    out
+}
+
+/// A payload: the bits, then one bit and zero bits to the byte boundary when not aligned
+/// (sei_payload's bit_equal_to_one and bit_equal_to_zero, D.1.1).
+pub fn finish_payload(mut b: Bits) -> Vec<u8> {
+    if b.n != 0 {
+        b.bit(true);
+        while b.n != 0 {
+            b.bit(false);
+        }
+    }
+    b.out
+}
+
+/// The NAL units of each access unit of a synthetic stream: AUD, SPS and PPS at IDR and I
+/// pictures, SEI, slices.
+pub fn synth_aus(sps: &Sps, pps: &Pps, pics: &[Pic]) -> Vec<Vec<Vec<u8>>> {
+    let sps_nal = write_sps(sps);
+    let pps_nal = write_pps(pps);
+    pics.iter()
+        .map(|p| {
+            let mut au = Vec::new();
+            let ppt = match p.slice_type % 5 {
+                2 => 0,
+                0 => 1,
+                1 => 2,
+                _ => 7,
+            };
+            au.push(tb_h264::write::aud_nal(ppt).unwrap().to_vec());
+            if p.idr || (p.slice_type % 5 == 2 && p.field != 2) {
+                au.push(sps_nal.clone());
+                au.push(pps_nal.clone());
+            }
+            au.extend(synth_sei(sps, p));
+            let field_mbs = sps.frame_size_in_mbs() as u32 / if p.field != 0 { 2 } else { 1 };
+            for s in 0..p.slices {
+                let first = p.first_mb + s * (field_mbs / p.slices.max(1));
+                au.push(synth_slice(sps, p, first));
+            }
+            au
+        })
+        .collect()
+}
+
+/// A field-coded (PAFF) 1080i group: I/P field pair, P pair, two B pairs (non-reference).
+pub fn paff_pics(start_frame_num: u32, idr: bool) -> Vec<Pic> {
+    let f = start_frame_num;
+    let mut first = Pic::new(1, 2, idr, 3, f, 0);
+    first.pic_struct = Some(1);
+    let mut v = vec![
+        first,
+        Pic::new(2, 0, false, 2, f, 1),
+        Pic::new(1, 0, false, 2, f + 1, 6),
+        Pic::new(2, 0, false, 2, f + 1, 7),
+        Pic::new(1, 1, false, 0, f + 2, 2),
+        Pic::new(2, 1, false, 0, f + 2, 3),
+        Pic::new(1, 1, false, 0, f + 2, 4),
+        Pic::new(2, 1, false, 0, f + 2, 5),
+    ];
+    for p in &mut v {
+        p.pic_struct = Some(p.field);
+    }
+    v
+}
+
+/// The SPS of the synthetic 1080i field stream.
+pub fn paff_sps() -> Sps {
+    let mut s = synth_sps(120, 34, false, 40);
+    s.crop = Some((0, 0, 0, 2));
+    s
 }

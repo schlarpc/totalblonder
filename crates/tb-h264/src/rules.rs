@@ -179,7 +179,7 @@ rules! {
         "An access unit delimiter, when present, shall be the first NAL unit of the access unit; there shall be at most one.";
     AuDelimiterType, "AU-AUD-TYPE", AccessUnit, Error, Check::Yes, "H.264 §7.4.2.4, Table 7-5",
         "The slice types of the primary coded picture shall be in the set that primary_pic_type of the access unit delimiter allows.";
-    AuSeiOrder, "AU-SEI-ORDER", AccessUnit, Error, Check::Implied("an SEI NAL unit after the slices starts a new access unit (§7.4.1.2.3), which then has no picture: AU-NO-PICTURE"), "H.264 §7.4.1.2.3",
+    AuSeiOrder, "AU-SEI-ORDER", AccessUnit, Error, Check::Implied("an SEI NAL unit after the slices begins the next access unit (§7.4.1.2.3): with delimiters it shows as AU-AUD-FIRST, at the end of the stream as AU-NO-PICTURE"), "H.264 §7.4.1.2.3",
         "SEI NAL units shall precede the primary coded picture.";
     AuBufferingPeriodFirst, "AU-BP-FIRST", AccessUnit, Error, Check::Yes, "H.264 §7.4.1.2.3",
         "A buffering period SEI message shall be the first SEI message payload of the first SEI NAL unit of the access unit.";

@@ -1085,8 +1085,8 @@ impl Verifier {
         let size = (sps.pic_width_in_mbs, sps.pic_height_in_map_units);
         if let Some((prev, at)) = self.last_size {
             if prev != size {
-                if timing.dts - at < TICKS_PER_SECOND {
-                    let dt = timing.dts - at;
+                if timing.dts.saturating_sub(at) < TICKS_PER_SECOND {
+                    let dt = timing.dts.saturating_sub(at);
                     self.emit(Rule::FormatSizeChange, i, || {
                         format!(
                             "size changes {:?} → {:?} {:.3} s after the previous change; required: at least 1 s",
@@ -1751,7 +1751,7 @@ impl Verifier {
                 }
                 lo = lo.min(key.poc);
                 hi = hi.max(key.poc);
-                if hi - lo > i64::from(i16::MAX) {
+                if hi.saturating_sub(lo) > i64::from(i16::MAX) {
                     let (l, h) = (lo, hi);
                     self.emit(Rule::PocRange, first.index, || {
                         format!(

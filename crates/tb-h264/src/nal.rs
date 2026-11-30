@@ -298,7 +298,11 @@ impl AnnexBSplitter {
         let mut data = data;
         while !data.is_empty() {
             // Bound the buffer: take at most what fits under the limit (plus a start code).
-            let room = (self.limit + 4).saturating_sub(self.buf.len()).max(4);
+            let room = self
+                .limit
+                .saturating_add(4)
+                .saturating_sub(self.buf.len())
+                .max(4);
             let take = room.min(data.len());
             self.buf.extend_from_slice(data.get(..take).unwrap_or(&[]));
             data = data.get(take..).unwrap_or(&[]);

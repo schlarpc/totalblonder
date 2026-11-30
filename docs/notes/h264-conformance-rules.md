@@ -130,7 +130,7 @@ it feeds the next.
 | 12 | `AU-AUD` | cable | H.222.0 §2.14.1; SCTE 128-2 §6.4.1 Figure 1 | Each AVC access unit shall contain an access unit delimiter NAL unit. | yes |
 | 13 | `AU-AUD-FIRST` | error | H.264 §7.4.1.2.3 | An access unit delimiter, when present, shall be the first NAL unit of the access unit; there shall be at most one. | yes |
 | 14 | `AU-AUD-TYPE` | error | H.264 §7.4.2.4, Table 7-5 | The slice types of the primary coded picture shall be in the set that primary_pic_type of the access unit delimiter allows. | yes |
-| 15 | `AU-SEI-ORDER` | error | H.264 §7.4.1.2.3 | SEI NAL units shall precede the primary coded picture. | implied: an SEI NAL unit after the slices starts a new access unit (§7.4.1.2.3), which then has no picture: AU-NO-PICTURE |
+| 15 | `AU-SEI-ORDER` | error | H.264 §7.4.1.2.3 | SEI NAL units shall precede the primary coded picture. | implied: an SEI NAL unit after the slices begins the next access unit (§7.4.1.2.3): with delimiters it shows as AU-AUD-FIRST, at the end of the stream as AU-NO-PICTURE |
 | 16 | `AU-BP-FIRST` | error | H.264 §7.4.1.2.3 | A buffering period SEI message shall be the first SEI message payload of the first SEI NAL unit of the access unit. | yes |
 | 17 | `AU-EOS-ORDER` | error | H.264 §7.4.1.2.3 | An end of sequence NAL unit shall follow the primary coded picture; an end of stream NAL unit shall be the last NAL unit. | yes |
 | 18 | `AU-BEFORE-SLICE` | error | H.264 §7.4.1.2.3 | NAL units of type 0, 12 (filler data) and 20 to 31 shall not precede the first slice of the primary coded picture. | yes |
