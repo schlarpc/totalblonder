@@ -4,18 +4,23 @@
 //! before the stream's `not_before`, at a switch), never earlier, and sends it through a token
 //! bucket at the program's transport rate. When an access unit reaches the head of its queue,
 //! the multiplexer gives it up as late if `⌈(bytes + 19) / 176⌉ + 1` packets (every packet
-//! with a PCR's adaptation field, and one more) cannot be sent by its DTS. This module models
-//! the end of each access unit with that same count,
+//! with a PCR's adaptation field, and one more) cannot be sent by its DTS; then it sends the
+//! packets the unit has, 184 bytes of payload each but for an adaptation field in a key
+//! frame's first packet and one in a packet every PCR interval. This module does the same:
 //!
 //! ```text
-//! end(n) = max(end(n − 1), DTS(n) − D) + ticks for ⌈(bytes(n) + 19) / 176⌉ + 1 packets at the rate
+//! start(n) = max(end(n − 1), DTS(n) − D)
+//! late     if start(n) + ticks for ⌈(bytes(n) + 19) / 176⌉ + 1 packets at the rate > DTS(n)
+//! end(n)   = start(n) + ticks for ⌈(bytes(n) + 19 + 8) / 184⌉ packets at the rate less the PCRs'
 //! ```
 //!
 //! and runs it over a held group to find the rate it needs. So an access unit the model
-//! delivers in time is one the multiplexer does not give up: the model is never more hopeful
-//! than the multiplexer's test. The formulas are copied from tb-mux (`Mux` and
-//! `ts_rate_for`), which this crate does not depend on; a test there and here pins the same
-//! numbers.
+//! delivers in time is one the multiplexer does not give up: the model makes the
+//! multiplexer's own test at the same moment. (Until 2026-11-30 the model also ended each unit
+//! after the test's count of packets; the 4.5 % it adds then grew from unit to unit, and a
+//! DVD stream coded to its own 6 Mbit/s at its buffer's limit needed 6.5 to 7.6 Mbit/s.) The
+//! formulas are copied from tb-mux (`Mux` and `ts_rate_for`), which this crate does not depend
+//! on; a test there and here pins the same numbers.
 //!
 //! **The rate of each group** ([`paced_rate`]). A stream coded for a buffer model fills the
 //! decoder's buffer ahead in its light stretches for its heavy ones (an IDR picture). A group
@@ -45,6 +50,20 @@ pub const PACKET_BITS: u64 = 1504;
 /// payload per packet), as the multiplexer counts them.
 pub fn packets(bytes: usize) -> u64 {
     (bytes as u64).saturating_add(19).div_ceil(184)
+}
+
+/// Transport packets the multiplexer sends for an access unit of `bytes` (tb-mux
+/// `Mux::video`): a PES header of 19 bytes, an adaptation field of 8 bytes in the first packet
+/// of a key frame (random_access_indicator with a PCR), 184 bytes of payload per packet. The
+/// PCR packets of the PCR interval are a loss of rate instead ([`pcr_loss`]).
+pub fn packets_sent(bytes: usize) -> u64 {
+    (bytes as u64).saturating_add(19 + 8).div_ceil(184)
+}
+
+/// The transport rate, bit/s, that the PCR packets of a video PID (the PCR PID) take from
+/// its payload at one PCR every `pcr_ms`: 8 bytes of adaptation field, of a packet's 184.
+pub fn pcr_loss(pcr_ms: u64) -> u64 {
+    (8 * PACKET_BITS * 1000).div_ceil(184 * pcr_ms.max(1))
 }
 
 /// Transport packets the multiplexer's lateness test counts for an access unit of `bytes`
@@ -101,23 +120,50 @@ pub(crate) struct Unit {
     pub(crate) dts: i64,
 }
 
-/// Runs the model at `rate` from `carry` (the end of the previous access unit). Returns the
-/// end of the last one, or the index of the first late one and by how much.
+/// The model's account of a delivery: where it ended, and by when the multiplexer's test
+/// counted on the last unit being sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Delivered {
+    /// The end of the last unit's packets (where the next unit may start).
+    pub(crate) end: i64,
+    /// The last unit's start plus the test's count of packets: the latest it may end in the
+    /// multiplexer without being given up (a claim must last until then).
+    pub(crate) by: i64,
+}
+
+/// Runs the model at `rate` from `carry` (the end of the previous access unit), with a PCR
+/// every `pcr_ms`. Returns the delivery, or the index of the first unit the multiplexer's test
+/// would give up and by how much it would be late.
+pub(crate) fn run_full(
+    carry: Option<i64>,
+    units: &[Unit],
+    d: i64,
+    rate: u64,
+    pcr_ms: u64,
+) -> Result<Delivered, (usize, i64)> {
+    let payload = rate.saturating_sub(pcr_loss(pcr_ms)).max(1);
+    let mut end = carry.unwrap_or(i64::MIN);
+    let mut by = end;
+    for (i, u) in units.iter().enumerate() {
+        let from = end.max(u.dts.saturating_sub(d));
+        by = from.saturating_add(ticks_for(packets_bound(u.bytes), rate));
+        if by > u.dts {
+            return Err((i, by - u.dts));
+        }
+        end = from.saturating_add(ticks_for(packets_sent(u.bytes), payload));
+    }
+    Ok(Delivered { end, by })
+}
+
+/// [`run_full`]'s end of delivery.
 pub(crate) fn run(
     carry: Option<i64>,
     units: &[Unit],
     d: i64,
     rate: u64,
+    pcr_ms: u64,
 ) -> Result<i64, (usize, i64)> {
-    let mut end = carry.unwrap_or(i64::MIN);
-    for (i, u) in units.iter().enumerate() {
-        let from = end.max(u.dts.saturating_sub(d));
-        end = from.saturating_add(ticks_for(packets_bound(u.bytes), rate));
-        if end > u.dts {
-            return Err((i, end - u.dts));
-        }
-    }
-    Ok(end)
+    run_full(carry, units, d, rate, pcr_ms).map(|x| x.end)
 }
 
 /// The least transport rate (bit/s, at most `limit`) at which no unit is late, with the end
@@ -127,14 +173,15 @@ pub(crate) fn least_rate(
     units: &[Unit],
     d: i64,
     limit: u64,
+    pcr_ms: u64,
 ) -> Result<(u64, i64), Option<u64>> {
     const CEILING: u64 = 4_000_000_000;
     let search = |hi: u64| -> Option<u64> {
-        run(carry, units, d, hi).ok()?;
+        run(carry, units, d, hi, pcr_ms).ok()?;
         let (mut lo, mut hi) = (0u64, hi);
         while lo + 1 < hi {
             let mid = lo + (hi - lo) / 2;
-            if run(carry, units, d, mid).is_ok() {
+            if run(carry, units, d, mid, pcr_ms).is_ok() {
                 hi = mid;
             } else {
                 lo = mid;
@@ -144,7 +191,7 @@ pub(crate) fn least_rate(
     };
     match search(limit.max(1)) {
         Some(r) => {
-            let end = run(carry, units, d, r).unwrap_or(i64::MAX);
+            let end = run(carry, units, d, r, pcr_ms).unwrap_or(i64::MAX);
             Ok((r, end))
         }
         None => Err(search(CEILING)),
@@ -182,16 +229,16 @@ pub(crate) fn paced_rate(
     carry: Option<i64>,
     reference: Option<i64>,
     units: &[Unit],
-    d: i64,
+    (d, pcr_ms): (i64, u64),
     limit: u64,
     slack: i64,
 ) -> Result<(u64, i64, i64), Option<u64>> {
-    let need = || least_rate(carry, units, d, limit).err().flatten();
-    let Ok(ref_end) = run(reference, units, d, limit) else {
+    let need = || least_rate(carry, units, d, limit, pcr_ms).err().flatten();
+    let Ok(ref_end) = run(reference, units, d, limit, pcr_ms) else {
         return Err(need());
     };
     let allowed = ref_end.max(next_free(units, d)).saturating_add(slack);
-    let ok = |r: u64| run(carry, units, d, r).is_ok_and(|e| e <= allowed);
+    let ok = |r: u64| run(carry, units, d, r, pcr_ms).is_ok_and(|e| e <= allowed);
     if !ok(limit) {
         return Err(need());
     }
@@ -204,7 +251,7 @@ pub(crate) fn paced_rate(
             lo = mid;
         }
     }
-    let end = run(carry, units, d, hi).unwrap_or(ref_end);
+    let end = run(carry, units, d, hi, pcr_ms).unwrap_or(ref_end);
     Ok((hi, end, ref_end))
 }
 
@@ -222,11 +269,16 @@ fn next_free(units: &[Unit], d: i64) -> i64 {
 /// decoder's buffer than its coding counted on for the groups after this one, and they would
 /// need more rate. `None` if the group does not fit `limit` even from `DTS − D`. A later start
 /// never ends earlier, so the search is a bisection.
-pub(crate) fn latest_start(units: &[Unit], d: i64, limit: u64, slack: i64) -> Option<i64> {
+pub(crate) fn latest_start(
+    units: &[Unit],
+    (d, pcr_ms): (i64, u64),
+    limit: u64,
+    slack: i64,
+) -> Option<i64> {
     let first = units.first()?.dts;
-    let asap = run(None, units, d, limit).ok()?;
+    let asap = run(None, units, d, limit, pcr_ms).ok()?;
     let allowed = asap.max(next_free(units, d)).saturating_add(slack);
-    let ok = |c: i64| run(Some(c), units, d, limit).is_ok_and(|e| e <= allowed);
+    let ok = |c: i64| run(Some(c), units, d, limit, pcr_ms).is_ok_and(|e| e <= allowed);
     let mut lo = first.saturating_sub(d);
     if !ok(lo) {
         return None;
@@ -335,6 +387,50 @@ mod tests {
         assert_eq!(es, 8_000_000);
     }
 
+    /// The test's count of packets decides lateness at each unit's start; the unit then takes
+    /// the packets it has. A stream that uses 98 % of the rate for 20 s passes; with every
+    /// unit ending after the test's count (the model before 2026-11-30) it fell behind by 4 %
+    /// a picture and was late after about 9 s.
+    #[test]
+    fn the_test_decides_and_the_packets_sent_take_the_time() {
+        let p = 900_900; // 29.97 Hz
+        let d = HZ * 3 / 10;
+        let units: Vec<Unit> = (0..600)
+            .map(|k| Unit {
+                bytes: 20_000,
+                dts: 10 * HZ + k * p,
+            })
+            .collect();
+        // 109 packets a unit (20,027 bytes over 184) and the PCRs: 4.915 Mbit/s
+        assert_eq!(packets_sent(20_000), 109);
+        let rate = 5_000_000;
+        let x = run_full(None, &units, d, rate, 30).unwrap();
+        assert!(x.end <= x.by && x.by <= units[599].dts);
+        // the old account: 115 packets a unit at the same rate falls behind
+        let mut end = i64::MIN;
+        let late = units.iter().position(|u| {
+            end = end.max(u.dts - d) + ticks_for(packets_bound(u.bytes), rate);
+            end > u.dts
+        });
+        assert!(late.is_some_and(|k| (200..300).contains(&k)), "{late:?}");
+        // one unit: ends after its packets at the rate less the PCRs', the test at the bound
+        let one = [Unit {
+            bytes: 20_000,
+            dts: 10 * HZ,
+        }];
+        let x = run_full(None, &one, d, rate, 30).unwrap();
+        assert_eq!(x.end, 10 * HZ - d + ticks_for(109, rate - pcr_loss(30)));
+        assert_eq!(x.by, 10 * HZ - d + ticks_for(115, rate));
+        // a unit whose bound does not fit is late even if its packets would
+        let tight = rate * (d as u64) / HZ as u64 / 8 * 184 / 188 - 1_000;
+        let big = [Unit {
+            bytes: tight as usize,
+            dts: 10 * HZ,
+        }];
+        assert!(ticks_for(packets_sent(big[0].bytes), rate - pcr_loss(30)) <= d);
+        assert!(run(None, &big, d, rate, 30).is_err());
+    }
+
     #[test]
     fn least_rate_is_least() {
         let p = 900_900; // 29.97 Hz
@@ -345,12 +441,12 @@ mod tests {
             })
             .collect();
         let d = HZ / 2;
-        let (r, end) = least_rate(None, &units, d, 100_000_000).unwrap();
-        assert!(run(None, &units, d, r).is_ok());
-        assert!(run(None, &units, d, r - 1).is_err());
+        let (r, end) = least_rate(None, &units, d, 100_000_000, 30).unwrap();
+        assert!(run(None, &units, d, r, 30).is_ok());
+        assert!(run(None, &units, d, r - 1, 30).is_err());
         assert!(end <= units[14].dts);
         // under the limit: the rate it would need
-        let need = least_rate(None, &units, d, r - 1).unwrap_err();
+        let need = least_rate(None, &units, d, r - 1, 30).unwrap_err();
         assert_eq!(need, Some(r));
     }
 
@@ -368,11 +464,11 @@ mod tests {
                 dts: 10 * HZ + k * p,
             })
             .collect();
-        let asap = run(None, &units, d, limit).unwrap();
-        let c = latest_start(&units, d, limit, p).unwrap();
-        let end = run(Some(c), &units, d, limit).unwrap();
+        let asap = run(None, &units, d, limit, 30).unwrap();
+        let c = latest_start(&units, (d, 30), limit, p).unwrap();
+        let end = run(Some(c), &units, d, limit, 30).unwrap();
         assert!(end <= asap + p);
-        assert!(run(Some(c + 1), &units, d, limit).is_ok_and(|e| e > asap + p));
+        assert!(run(Some(c + 1), &units, d, limit, 30).is_ok_and(|e| e > asap + p));
         // the first unit alone needs its packets' time at the limit
         assert!(units[0].dts - c >= ticks_for(packets_bound(40_000), limit));
         assert!(units[0].dts - c < d / 2);
@@ -383,10 +479,10 @@ mod tests {
                 dts: 10 * HZ + k * p,
             })
             .collect();
-        let c = latest_start(&busy, d, limit, p).unwrap();
+        let c = latest_start(&busy, (d, 30), limit, p).unwrap();
         assert!(busy[0].dts - c > d - 2 * p, "{}", busy[0].dts - c);
         // a group too big for the limit from DTS − D does not fit at all
-        assert!(latest_start(&units, d, 100_000, p).is_none());
+        assert!(latest_start(&units, (d, 30), 100_000, p).is_none());
     }
 
     /// A light group then a heavy one that the ceiling carries only with the light one
@@ -412,22 +508,22 @@ mod tests {
             .collect();
         // least rate group by group: the light group ends as late as it can, the heavy one
         // then needs more than the limit
-        let (_, end) = least_rate(None, &light, d, limit).unwrap();
-        assert!(least_rate(Some(end), &heavy, d, limit).is_err());
+        let (_, end) = least_rate(None, &light, d, limit, 30).unwrap();
+        assert!(least_rate(Some(end), &heavy, d, limit, 30).is_err());
         // paced: the heavy group fits
-        let (r1, c1, ref1) = paced_rate(None, None, &light, d, limit, p).unwrap();
+        let (r1, c1, ref1) = paced_rate(None, None, &light, (d, 30), limit, p).unwrap();
         assert!(r1 < limit / 2, "{r1}");
         assert!(c1 <= ref1 + p);
-        let (r2, c2, ref2) = paced_rate(Some(c1), Some(ref1), &heavy, d, limit, p).unwrap();
+        let (r2, c2, ref2) = paced_rate(Some(c1), Some(ref1), &heavy, (d, 30), limit, p).unwrap();
         assert!(r2 <= limit && c2 <= ref2 + p);
-        assert!(run(Some(c1), &heavy, d, r2).is_ok());
+        assert!(run(Some(c1), &heavy, d, r2, 30).is_ok());
         // and a group the limit cannot carry from the reference is refused with its need
         let huge: Vec<Unit> = vec![Unit {
             bytes: 900_000,
             dts: 10 * HZ + 30 * p,
         }];
         assert!(matches!(
-            paced_rate(Some(c2), Some(ref2), &huge, d, limit, p),
+            paced_rate(Some(c2), Some(ref2), &huge, (d, 30), limit, p),
             Err(Some(n)) if n > limit
         ));
     }

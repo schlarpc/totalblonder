@@ -75,7 +75,7 @@ use tb_timeline::Ticks27;
 use crate::config::{ConfigError, DecoderFeed, GateConfig, HZ, Scan, VideoCodec, VideoTarget};
 use crate::delivery::{
     ClaimBook, ClaimInterval, MuxParams, RateClaim, Unit, es_rate_for, latest_start, paced_rate,
-    ts_rate_for,
+    run_full, ts_rate_for,
 };
 use crate::h264;
 use crate::m2v;
@@ -289,7 +289,8 @@ struct Verdict {
     first_dts: i64,
     first_pts: i64,
     closed: bool,
-    /// Rate needed (ts, es) and the model's end, delivered on from the run.
+    /// Rate needed (ts, es) and when its claim may end (the multiplexer's test of the last
+    /// unit, `delivery::Delivered::by`), delivered on from the run.
     rate: Option<(u64, u64, i64)>,
     slack: i64,
     duration: i64,
@@ -1139,15 +1140,18 @@ impl VideoGate {
         // splice).
         let units = self.units(g, &v.stamps);
         let ts_cap = self.ts_rate(run.es_cap);
-        let Some(not_before) = latest_start(&units, run.d, ts_cap, self.period) else {
+        let link = (run.d, self.target.pcr_ms);
+        let Some(not_before) = latest_start(&units, link, ts_cap, self.period) else {
             return;
         };
         // its rate, paced from there against the run's start at DTS − D
         let Ok((ts, end, reference)) =
-            paced_rate(Some(not_before), None, &units, run.d, ts_cap, self.period)
+            paced_rate(Some(not_before), None, &units, link, ts_cap, self.period)
         else {
             return;
         };
+        let until =
+            run_full(Some(not_before), &units, link.0, ts, link.1).map_or(end, |x| x.by.max(x.end));
         let last_enc = self.grid_down(not_before);
         let mut need = now.0 + self.cfg.encoder_lead.0;
         if let Some(f) = self.encoder_from {
@@ -1210,7 +1214,7 @@ impl VideoGate {
             r.carry = Some(end);
             r.reference = Some(reference);
         }
-        self.release(g, v, Some((params, ts, es, end)));
+        self.release(g, v, Some((params, ts, es, until)));
     }
 
     fn ts_rate(&self, es: u64) -> u64 {
@@ -1553,8 +1557,21 @@ impl VideoGate {
         let units = self.units(g, &stamps);
         let d = run.d;
         let ts_cap = self.ts_rate(run.es_cap);
-        let rate = match paced_rate(run.carry, run.reference, &units, d, ts_cap, self.period) {
-            Ok((ts, end, reference)) => Some((ts, self.es_rate(ts), end, reference)),
+        let pcr_ms = self.target.pcr_ms;
+        let rate = match paced_rate(
+            run.carry,
+            run.reference,
+            &units,
+            (d, pcr_ms),
+            ts_cap,
+            self.period,
+        ) {
+            Ok((ts, end, reference)) => {
+                // the claim lasts until the multiplexer's test counted on the last unit
+                let until =
+                    run_full(run.carry, &units, d, ts, pcr_ms).map_or(end, |x| x.by.max(x.end));
+                Some((ts, self.es_rate(ts), end, reference, until))
+            }
             Err(need) => {
                 let need_es = need.map(|t| self.es_rate(t));
                 let observed = need_es.map_or("more than 4 Gbit/s".to_string(), mbps);
@@ -1597,12 +1614,12 @@ impl VideoGate {
         }
         let duration = g.fields.saturating_mul(field);
         if let Some(r) = self.run.as_mut()
-            && let Some((_, _, end, reference)) = rate
+            && let Some((_, _, end, reference, _)) = rate
         {
             r.carry = Some(end);
             r.reference = Some(reference);
         }
-        let rate = rate.map(|(ts, es, end, _)| (ts, es, end));
+        let rate = rate.map(|(ts, es, _, _, until)| (ts, es, until));
         Some(Verdict {
             reasons,
             stamps,
