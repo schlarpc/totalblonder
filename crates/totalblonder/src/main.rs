@@ -186,6 +186,7 @@ fn real_main() -> anyhow::Result<()> {
         Some(s) => runtime::Mode::Offline {
             duration: Duration::from_secs_f64(s),
             dir: out.context("--offline needs --out DIR")?,
+            unix0: None,
         },
         None => runtime::Mode::Realtime {
             duration: duration.map(Duration::from_secs_f64),
@@ -195,7 +196,8 @@ fn real_main() -> anyhow::Result<()> {
         path: Some(path.clone()),
         text,
         at: reload_at,
-        skip_env: false,
+        host: None,
+        reports: None,
     };
     let r = runtime::run_with(plant, mode, reloads, &tel);
     if let Err(e) = &r {

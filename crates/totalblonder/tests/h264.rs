@@ -213,6 +213,7 @@ fn h264_programs_offline() {
         totalblonder::runtime::Mode::Offline {
             duration: Duration::from_secs(3),
             dir: out.clone(),
+            unix0: None,
         },
         &tel,
     )

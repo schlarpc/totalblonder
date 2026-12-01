@@ -223,9 +223,8 @@ pub struct Reloader {
     targets: Targets,
     status: SharedStatus,
     stats: ReloadStats,
-    /// Check the host as `--check --env` does (off in tests that run without the files a
-    /// plan names).
-    pub check_env: bool,
+    /// The host plans are loaded for (`None`: this one, read at each reload).
+    pub host: Option<Host>,
 }
 
 impl Reloader {
@@ -254,7 +253,7 @@ impl Reloader {
             targets,
             status,
             stats,
-            check_env: true,
+            host: None,
         }
     }
 
@@ -325,14 +324,15 @@ impl Reloader {
                 return r;
             }
         };
-        let new = match crate::config::load_with(&text, &Host::from_env()) {
+        let host = self.host.clone().unwrap_or_else(Host::from_env);
+        let new = match crate::config::load_with(&text, &host) {
             Ok(p) => p,
             Err(e) => {
                 r.error = Some(format!("{}: {e}", path.display()));
                 return r;
             }
         };
-        if self.check_env {
+        {
             let failed: Vec<String> = crate::check::environment_while_running(&new, &self.plant)
                 .into_iter()
                 .filter(|f| !f.ok)

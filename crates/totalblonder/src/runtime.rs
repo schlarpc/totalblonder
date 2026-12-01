@@ -71,6 +71,9 @@ pub enum Mode {
         duration: Duration,
         /// Where the files go (`carrier-<id>.ts`).
         dir: PathBuf,
+        /// The run's start, Unix seconds (`None`: `TB_OFFLINE_UNIX0`, else now): a run with a
+        /// fixed start gives the same files byte for byte.
+        unix0: Option<i64>,
     },
 }
 
@@ -1047,8 +1050,11 @@ pub struct Reloads {
     pub text: String,
     /// Offline: reloads at stream times, each from its file (`--reload-at SECONDS FILE`).
     pub at: Vec<(Duration, PathBuf)>,
-    /// Skip the host checks of `--check --env` in a reload (tests).
-    pub skip_env: bool,
+    /// The host the plan was loaded for (`None`: this one, `config::Host::from_env`, read
+    /// again at each reload, so a host that changed is a change of the plan).
+    pub host: Option<crate::config::Host>,
+    /// Each reload's report is added here as well (tests).
+    pub reports: Option<Arc<std::sync::Mutex<Vec<crate::reload::Report>>>>,
 }
 
 /// What the main thread's reload hands the control API: a request, answered with the report.
@@ -1147,13 +1153,18 @@ pub fn run_with(
         ),
     }
     match mode {
-        Mode::Offline { duration, dir } => {
+        Mode::Offline {
+            duration,
+            dir,
+            unix0: fixed,
+        } => {
             // The run's start in Unix time: now, or `TB_OFFLINE_UNIX0` (seconds) for a run
             // that gives the same files byte for byte (the STC offsets and the STT follow it).
-            let unix0 = match std::env::var("TB_OFFLINE_UNIX0")
-                .ok()
-                .map(|s| s.parse::<i64>())
-            {
+            let unix0 = match fixed.map(Ok).or_else(|| {
+                std::env::var("TB_OFFLINE_UNIX0")
+                    .ok()
+                    .map(|s| s.parse::<i64>())
+            }) {
                 Some(Ok(s)) => i128::from(s) * 1_000_000_000,
                 Some(Err(_)) => bail!("TB_OFFLINE_UNIX0: seconds since 1970"),
                 None => std::time::SystemTime::now()
@@ -1252,7 +1263,7 @@ pub fn run_with(
                 crate::reload::SharedStatus::default(),
                 vclock.unix_nanos_at(0).div_euclid(1_000_000_000) as i64,
             );
-            reloader.check_env = !reloads.skip_env;
+            reloader.host = reloads.host.clone();
             std::fs::create_dir_all(&dir)?;
             let mut files: Vec<FileSink> = Vec::new();
             for c in &built.carriers {
@@ -1275,6 +1286,9 @@ pub fn run_with(
                         let unix = vclock.unix_nanos_at(t).div_euclid(1_000_000_000) as i64;
                         let r = reloader.reload(&path, unix);
                         tracing::info!(at_ms = t / 27_000, "{}", r.text());
+                        if let Some(v) = &reloads.reports {
+                            v.lock().unwrap_or_else(|e| e.into_inner()).push(r);
+                        }
                     }
                 }
                 for (c, f) in built.carriers.iter_mut().zip(files.iter_mut()) {
@@ -1576,7 +1590,7 @@ pub fn run_with(
                 status,
                 unix_now(),
             );
-            reloader.check_env = !reloads.skip_env;
+            reloader.host = reloads.host.clone();
             let (reload_tx, reload_rx) = std::sync::mpsc::sync_channel::<ReloadRequest>(4);
             reg.set_reload(Arc::new(move || {
                 let (tx, rx) = std::sync::mpsc::sync_channel(1);

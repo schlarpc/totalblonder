@@ -245,6 +245,7 @@ fn film_programs_keep_going_through_switches() {
         totalblonder::runtime::Mode::Offline {
             duration: Duration::from_secs_f64(seconds),
             dir: out.clone(),
+            unix0: None,
         },
         &tel,
     )
