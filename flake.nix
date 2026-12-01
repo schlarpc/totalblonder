@@ -174,11 +174,21 @@
               };
             };
             svc = c: c.systemd.services.totalblonder.serviceConfig;
-            conf = c: lib.last (lib.splitString " " (svc c).ExecStart);
+            conf = c: c.environment.etc."totalblonder/config.toml".source;
+            noControl = eval {
+              settings = {
+                tuning.gpu.kind = "ref";
+                control.enabled = false;
+              };
+            };
             check = cond: msg: lib.optionalString (!cond) "echo FAIL: ${msg}; exit 1";
           in
           pkgs.runCommand "module-eval" { } ''
-            echo ${lib.escapeShellArg (svc plain).ExecStart} | grep -q -- '--config /nix/store/.*totalblonder.toml'
+            echo ${lib.escapeShellArg (svc plain).ExecStart} | grep -q -- '--config /etc/totalblonder/config.toml$'
+            echo ${lib.escapeShellArg "${conf plain}"} | grep -q -- '^/nix/store/.*totalblonder.toml$'
+            ${check (plain.systemd.services.totalblonder.reloadTriggers == [ (conf plain) ]) "a new configuration reloads"}
+            echo ${lib.escapeShellArg (svc plain).ExecReload} | grep -q -- '--config /etc/totalblonder/config.toml --reload$'
+            echo ${lib.escapeShellArg (svc noControl).ExecReload} | grep -q -- 'kill -HUP \$MAINPID$'
             grep -q 'credentials_file = "/run/credentials/totalblonder.service/eqam"' ${conf creds}
             grep -q 'credentials_file = "/etc/eqam"' ${conf own}
             ! grep -q credentials_file ${conf plain}

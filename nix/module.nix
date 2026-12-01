@@ -63,6 +63,11 @@ let
       ${lib.getExe' cfg.package "totalblonder"} --config ${raw} --check
       cp ${raw} $out
     '';
+  # Where the unit reads it: a stable path (environment.etc), so that the unit's own text does
+  # not change with the configuration.
+  configPath = "/etc/totalblonder/config.toml";
+  # The control API serves `POST /api/reload` unless the file turns it off.
+  controlEnabled = (settings.control.enabled or true) != false;
   # TasksMax: the server's threads (docs/SERVER.md §4: four, one per carrier, one per interface,
   # two per input a program uses), a decoder worker's limit (64 tasks decoding on the GPU, 8 in
   # software) for each group of inputs_per_worker inputs, an H.264 encoder worker per H.264
@@ -291,13 +296,31 @@ in
       else
         { interfaces = lib.genAttrs cfg.firewallInterfaces (_: ports); }
     );
+    # The checked file at a stable path: the unit names the path, and only the link changes
+    # when the configuration does.
+    environment.etc."totalblonder/config.toml".source = configFile;
     systemd.services.totalblonder = {
       description = "totalblonder MPTS server";
+      # A new configuration, and nothing else of the unit, reloads the server (SIGHUP's
+      # transaction, docs/SPEC.md §13.4) instead of restarting it.
+      reloadTriggers = [ configFile ];
       wantedBy = [ "multi-user.target" ];
       wants = [ "network-online.target" ];
       after = [ "network-online.target" ];
       serviceConfig = {
-        ExecStart = "${lib.getExe' cfg.package "totalblonder"} --config ${configFile}";
+        # The configuration at a path that stays the same (below), so a change of it alone is
+        # a reload (reloadTriggers), not a restart.
+        ExecStart = "${lib.getExe' cfg.package "totalblonder"} --config ${configPath}";
+        # A reload asks the server through its control API and waits for its report: one the
+        # server refuses (a key that needs a restart) or finds invalid fails the reload, so
+        # `nixos-rebuild switch` says so, and the server goes on with the plan it had
+        # (docs/GUIDE.md, "Reloading the configuration"). Without the control API, SIGHUP,
+        # whose outcome is only in the log.
+        ExecReload =
+          if controlEnabled then
+            "${lib.getExe' cfg.package "totalblonder"} --config ${configPath} --reload"
+          else
+            "${pkgs.coreutils}/bin/kill -HUP $MAINPID";
         Restart = "always";
         RestartSec = 1;
         DynamicUser = true;
