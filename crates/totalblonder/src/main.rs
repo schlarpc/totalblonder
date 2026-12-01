@@ -70,6 +70,9 @@ fn ask_reload(text: &str) -> anyhow::Result<()> {
 }
 
 fn main() -> ExitCode {
+    // First of all: SIGHUP asks for a reload, and must never end the process (its default),
+    // even in the first milliseconds (SPEC §13.4).
+    let _ = runtime::sighup();
     match real_main() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

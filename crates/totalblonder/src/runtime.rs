@@ -1150,6 +1150,27 @@ fn unix_now() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
+/// The process's `SIGHUP` flag (SPEC §13.4): set by the signal, taken by the main thread's
+/// reload. The handler is installed by the first call, which `main` makes before anything
+/// else: the default action of `SIGHUP` ends the process, so a signal that came during the
+/// start (reading the file, telemetry, the GPU) would kill a server that was asked to reload.
+/// Later calls return the same flag.
+pub fn sighup() -> Arc<AtomicBool> {
+    static HUP: std::sync::OnceLock<Arc<AtomicBool>> = std::sync::OnceLock::new();
+    HUP.get_or_init(|| {
+        let hup = Arc::new(AtomicBool::new(false));
+        if let Err(e) = signal_hook::flag::register(signal_hook::consts::SIGHUP, hup.clone()) {
+            // (nothing logs yet when main makes the first call)
+            #[allow(clippy::print_stderr, reason = "before the log exists")]
+            {
+                eprintln!("totalblonder: SIGHUP not handled (no reload by signal): {e}");
+            }
+        }
+        hup
+    })
+    .clone()
+}
+
 /// Runs the plant, without reloads.
 pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::Result<()> {
     run_with(plant, mode, Reloads::default(), tel)
@@ -1388,10 +1409,7 @@ pub fn run_with(
             // SIGHUP reloads the configuration file (SPEC §13.4), as `POST /api/reload` does:
             // both are carried out by this thread once everything runs, one at a time. Taken
             // first, so a SIGHUP during the start (whose default would end the process) waits.
-            let hup = Arc::new(AtomicBool::new(false));
-            if let Err(e) = signal_hook::flag::register(signal_hook::consts::SIGHUP, hup.clone()) {
-                tracing::warn!("SIGHUP not handled (no reload by signal): {e}");
-            }
+            let hup = sighup();
             // A configured supervisor that cannot start stops the start: its credentials and
             // the modulator's address, before anything else is started.
             let device = match plant.device.clone() {
