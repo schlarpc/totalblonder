@@ -2883,10 +2883,10 @@ inherited keys are named under `defaults`.
 | `carrier[].destination` | restart | carriers are added, removed or changed only at start (mux and pacer threads, sockets, the self-check, the modulator) |
 | `carrier[].tsid` | restart | carriers are added, removed or changed only at start (mux and pacer threads, sockets, the self-check, the modulator) |
 | `carrier[].interface_address` | restart | carriers are added, removed or changed only at start (mux and pacer threads, sockets, the self-check, the modulator) |
-| `carrier[].program` | restart | programs are added, removed or moved only at start (PAT, PMT and VCT entries, PIDs, mux and statmux membership) |
-| `carrier[].program[]` | restart | programs are added, removed or moved only at start (PAT, PMT and VCT entries, PIDs, mux and statmux membership) |
-| `carrier[].program[].number` | restart | it is part of the program's identity on air (PIDs, channel number, source_id, service_type) |
-| `carrier[].program[].id` | restart | programs are added, removed or moved only at start (PAT, PMT and VCT entries, PIDs, mux and statmux membership) |
+| `carrier[].program` | member |  |
+| `carrier[].program[]` | member |  |
+| `carrier[].program[].number` | member |  |
+| `carrier[].program[].id` | member |  |
 | `carrier[].program[].short_name` | tables |  |
 | `carrier[].program[].long_name` | tables |  |
 | `carrier[].program[].virtual_channel` | restart | it is part of the program's identity on air (the VCT, the slate's text, the summaries) |

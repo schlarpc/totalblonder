@@ -233,6 +233,19 @@ impl InputSet {
         }
     }
 
+    /// A program a reload adds (SPEC §13.4): its ends, which the next [`InputSet::apply`]
+    /// attaches to its inputs.
+    pub fn add_ends(&mut self, ends: ProgramEnds) {
+        self.programs.insert(ends.program, ends);
+    }
+
+    /// A program a reload took off: its ends go (after the [`InputSet::apply`] that detached
+    /// it from its inputs).
+    pub fn remove_ends(&mut self, program: ProgramId) {
+        self.programs.remove(&program);
+        self.uses.remove(&program);
+    }
+
     /// The runners `plant` wants, by key, with the programs each feeds.
     fn wants(&self, plant: &Plant, ids: &[(String, InputId)]) -> Vec<Want> {
         let mut out: Vec<Want> = Vec::new();

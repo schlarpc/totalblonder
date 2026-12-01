@@ -40,6 +40,13 @@ pub enum Effect {
     /// back up transcoding its input, and the new gates may pass again after their settle
     /// time. Other programs are not touched.
     Gates,
+    /// Programs added to a running carrier, taken off one, or moved (to another carrier, or
+    /// to another number on its carrier: one taken off and one added, the service's channel
+    /// and `source_id` the same), SPEC §13.4. A new program's tables go with its first
+    /// picture, a key frame; one taken off ends its streams cleanly, then its tables go, and
+    /// its PIDs rest 5 s before another program takes them. The other programs' streams are
+    /// not touched (with the statmux, their rates make room for a new program first).
+    Member,
     /// Not applied while running: the reload is refused, nothing changes, and the key is
     /// named with this reason. A restart applies it.
     Restart(&'static str),
@@ -55,6 +62,7 @@ impl Effect {
             Effect::Track => "track",
             Effect::Input => "input",
             Effect::Gates => "gates",
+            Effect::Member => "member",
             Effect::Restart(_) => "restart",
         }
     }
@@ -73,7 +81,7 @@ const fn r(key: &'static str, effect: Effect) -> KeyRule {
     KeyRule { key, effect }
 }
 
-use Effect::{Gates, InPlace, Input, Restart, Switch, Tables, Track};
+use Effect::{Gates, InPlace, Input, Member, Restart, Switch, Tables, Track};
 
 const TIME_BASE: Effect = Restart("it moves the output time base (every program's Δ)");
 const SOCKETS: Effect = Restart("the output's sockets and pacers are made at start");
@@ -86,10 +94,6 @@ const TELEMETRY: Effect = Restart("the exporters are set up at start");
 const CARRIERS: Effect = Restart(
     "carriers are added, removed or changed only at start (mux and pacer threads, sockets, the \
      self-check, the modulator)",
-);
-const PROGRAMS: Effect = Restart(
-    "programs are added, removed or moved only at start (PAT, PMT and VCT entries, PIDs, mux and \
-     statmux membership)",
 );
 const INPUT_CLOCK: Effect =
     Restart("every input's mapper sessions are made with it (`MapperConfig::lock`)");
@@ -182,10 +186,10 @@ pub const KEYS: &[KeyRule] = &[
     r("carrier[].tsid", CARRIERS),
     r("carrier[].interface_address", CARRIERS),
     // [[carrier.program]]
-    r("carrier[].program", PROGRAMS),
-    r("carrier[].program[]", PROGRAMS),
-    r("carrier[].program[].number", IDENTITY),
-    r("carrier[].program[].id", PROGRAMS),
+    r("carrier[].program", Member),
+    r("carrier[].program[]", Member),
+    r("carrier[].program[].number", Member),
+    r("carrier[].program[].id", Member),
     r("carrier[].program[].short_name", Tables),
     r("carrier[].program[].long_name", Tables),
     r(
@@ -482,7 +486,7 @@ mod tests {
                 "carrier[].program[].video.weight",
                 "in place",
             ),
-            ("carrier[1].program[c]", "carrier[].program[]", "restart"),
+            ("carrier[1].program[c]", "carrier[].program[]", "member"),
         ];
         let want: Vec<(String, String, &str)> = want
             .iter()

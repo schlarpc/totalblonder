@@ -1058,10 +1058,80 @@ pub struct AudioStep {
 /// well before the next is sent.
 const STEP_GAP: u64 = 4;
 
+/// What a reload sends the audio thread (SPEC §13.4).
+pub enum AudioMsg {
+    /// A change of one program's tracks.
+    Change(AudioChange),
+    /// A program added: its tracks.
+    Join(AudioJoin),
+    /// A program taken off: its tracks end.
+    Leave(AudioLeave),
+}
+
+/// A program a reload adds, for the audio thread: its tracks are made at the first frame at
+/// which the statmux has made room for each (with the statmux; at once without), and their
+/// frames go to the mux, which holds them until the program is announced (its PAT and PMT
+/// valid: `tb_mux::Mux::add_program`) and drops those whose time has passed by then.
+pub struct AudioJoin {
+    /// The program.
+    pub program: crate::ids::ProgramId,
+    /// Its number.
+    pub number: tb_psip::lineup::ProgramNumber,
+    /// Its carrier.
+    pub carrier: crate::ids::CarrierId,
+    /// The carrier's tables (an auto E-AC-3 track's PMT switches).
+    pub tables: std::sync::Arc<crate::on_air::CarrierTables>,
+    /// The carrier's queue.
+    pub tx: SyncSender<CarrierMsg>,
+    /// The carrier's STC offset.
+    pub stc0: u64,
+    /// The program's source decision, which its tracks follow.
+    pub follow: Option<crate::metrics::Gauge>,
+    /// Its tracks.
+    pub tracks: Vec<JoinTrack>,
+    /// Set while the tracks are not yet made.
+    pub busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// One track of an [`AudioJoin`].
+pub struct JoinTrack {
+    /// The track.
+    pub id: crate::ids::TrackId,
+    /// Its place in the program's list.
+    pub slot: usize,
+    /// Its plan and its planned PMT entry.
+    pub plan: AudioPlan,
+    /// Its planned PMT entry.
+    pub entry: tb_psip::lineup::Audio,
+    /// Its audio from the live and standby inputs.
+    pub feeds: [Option<Receiver<LiveAudio>>; 2],
+    /// Its share of the carrier's flexible budget and the transport rate it needs (with the
+    /// statmux).
+    pub flex: Option<(std::sync::Arc<CarrierFlex>, usize, u64)>,
+}
+
+/// A program a reload takes off, for the audio thread: its tracks take no more frames from
+/// the next one, the mux is told each has ended (`tb_mux::Mux::audio_done`), their routes from
+/// the inputs are retired, their rate goes back once their frames have left the mux.
+pub struct AudioLeave {
+    /// The program.
+    pub program: crate::ids::ProgramId,
+    /// The carrier's queue.
+    pub tx: SyncSender<CarrierMsg>,
+    /// Its tracks' routes from the inputs.
+    pub retire: Vec<(crate::live::AudioWiring, u64)>,
+    /// The carrier's flexible audio budget (with the statmux): the tracks' rate goes back.
+    pub flex: Option<std::sync::Arc<CarrierFlex>>,
+}
+
 /// The audio thread's part of reloads: the changes on their way and when each may step next.
 struct Changes {
-    rx: Receiver<AudioChange>,
+    rx: Receiver<AudioMsg>,
     on: Vec<(AudioChange, u64)>,
+    /// Programs added whose tracks are not yet made.
+    joins: Vec<AudioJoin>,
+    /// Tracks whose end the mux has not yet been told of (its queue was full).
+    done: Vec<(SyncSender<CarrierMsg>, crate::ids::TrackId)>,
     /// Rates to give back once the frames at the old rate have left the mux: (from the
     /// presentation time, the track's share, the rate).
     release: Vec<(u64, std::sync::Arc<FlexTrack>, u64)>,
@@ -1073,9 +1143,16 @@ impl Changes {
     /// presentation time `pts`; `delay` is Δ).
     fn step(&mut self, tracks: &mut Vec<Track>, j: u64, pts: u64, delay: u64) {
         use std::sync::atomic::Ordering::Relaxed;
-        while let Ok(c) = self.rx.try_recv() {
-            self.on.push((c, j));
+        while let Ok(m) = self.rx.try_recv() {
+            match m {
+                AudioMsg::Change(c) => self.on.push((c, j)),
+                AudioMsg::Join(c) => self.joins.push(c),
+                AudioMsg::Leave(c) => self.leave(tracks, c, pts),
+            }
         }
+        self.done
+            .retain(|(tx, id)| tx.try_send(CarrierMsg::AudioDone(*id)).is_err());
+        self.join(tracks, pts);
         // (a frame made now is presented at `pts`: the old frames, presented by `due`, have
         // left the mux once `pts - delay >= due`)
         self.release.retain(|(due, t, ts)| {
@@ -1110,6 +1187,11 @@ impl Changes {
                     continue;
                 }
             }
+            // (the carrier's table slot first: the track is made at the frame its step goes
+            // at, never one that waits for the slot, `on_air`)
+            let Some(tag) = c.tables.reserve() else {
+                continue;
+            };
             let made = match &st.new {
                 Some((plan, entry)) => {
                     let track = match st.made.take() {
@@ -1131,6 +1213,7 @@ impl Changes {
                         Err(e) => {
                             // (checked by the reload before: not met)
                             tracing::error!(program = c.number.get(), "audio track: {e}");
+                            c.tables.release(tag);
                             c.steps.pop_front();
                             continue;
                         }
@@ -1157,8 +1240,9 @@ impl Changes {
                         st.after.clone(),
                         mode,
                         last,
-                        &c.tx,
+                        (Some(tag), &c.tx),
                     ) {
+                        c.tables.release(tag);
                         st.made = Some(Box::new(track));
                         continue;
                     }
@@ -1172,8 +1256,9 @@ impl Changes {
                         st.after.clone(),
                         None,
                         last,
-                        &c.tx,
+                        (Some(tag), &c.tx),
                     ) {
+                        c.tables.release(tag);
                         continue;
                     }
                     None
@@ -1231,6 +1316,108 @@ impl Changes {
     }
 }
 
+impl Changes {
+    /// A program taken off: its tracks go now (their last frame was the one before), the mux
+    /// is told, their routes and series retired, their rate given back once their frames
+    /// have left the mux (by `pts`).
+    fn leave(&mut self, tracks: &mut Vec<Track>, c: AudioLeave, pts: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (gone, kept): (Vec<Track>, Vec<Track>) = std::mem::take(tracks)
+            .into_iter()
+            .partition(|t| t.id.program == c.program);
+        *tracks = kept;
+        for t in gone {
+            if c.tx.try_send(CarrierMsg::AudioDone(t.id)).is_err() {
+                self.done.push((c.tx.clone(), t.id));
+            }
+            if let Some(g) = &self.series {
+                let l = t.labels();
+                g.retire(|x| x == l.as_slice());
+            }
+            if let Some(ft) = c
+                .flex
+                .as_ref()
+                .and_then(|f| f.tracks().into_iter().find(|x| x.id == t.id))
+            {
+                ft.want_ts.store(0, Relaxed);
+                self.release.push((pts, ft, 0));
+            }
+        }
+        for (w, id) in c.retire {
+            w.retire(id);
+        }
+        // (a join of the program not yet made is given up)
+        self.joins.retain(|j| j.program != c.program);
+        tracing::info!(
+            program = c.program.get(),
+            "audio tracks of a program taken off ended"
+        );
+    }
+
+    /// Makes the tracks of each program added whose rate the statmux has made room for.
+    fn join(&mut self, tracks: &mut Vec<Track>, pts: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut i = 0;
+        while i < self.joins.len() {
+            let c = &mut self.joins[i];
+            // (each track's rate first, SPEC §8.5: it is granted once video has been lowered)
+            let mut room = true;
+            for t in &c.tracks {
+                if let Some((f, k, need)) = &t.flex
+                    && let Some(ft) = f.track(*k)
+                {
+                    if ft.want_ts.load(Relaxed) < *need {
+                        ft.want_ts.store(*need, Relaxed);
+                    }
+                    if ft.granted_ts.load(Relaxed) < *need {
+                        room = false;
+                    }
+                }
+            }
+            if !room {
+                i += 1;
+                continue;
+            }
+            let c = self.joins.remove(i);
+            for t in c.tracks {
+                let made = Track::new(
+                    c.carrier,
+                    &t.plan,
+                    (t.id, c.number.get(), t.slot),
+                    c.stc0,
+                    pts,
+                    c.tx.clone(),
+                    t.feeds,
+                    c.follow.clone(),
+                    t.flex.as_ref().map(|(f, k, _)| (f.clone(), *k)),
+                );
+                match made {
+                    Ok(track) => {
+                        let track = track.with_pmt_switch(crate::on_air::TrackSwitch::for_track(
+                            c.tables.clone(),
+                            &t.plan,
+                            &t.entry.codec,
+                            t.id,
+                            c.number,
+                        ));
+                        if let Some(g) = &self.series {
+                            g.add(track.series());
+                        }
+                        tracks.push(track);
+                    }
+                    Err(e) => tracing::error!(program = c.number.get(), "audio track: {e}"),
+                }
+            }
+            c.busy.store(false, Relaxed);
+            tracing::info!(
+                carrier = c.carrier.get(),
+                program = c.number.get(),
+                "audio tracks of a program added made"
+            );
+        }
+    }
+}
+
 /// The mux's configuration of a track of `plan` on `pid`.
 pub fn tb_mux_audio_config(plan: &AudioPlan, pid: tb_ts::Pid) -> tb_mux::AudioConfig {
     match plan.codec {
@@ -1248,7 +1435,7 @@ pub fn run(
     mut tracks: Vec<Track>,
     (p0, delay, end): (u64, u64, Option<u64>),
     clock: &dyn Clock,
-    changes: Option<Receiver<AudioChange>>,
+    changes: Option<Receiver<AudioMsg>>,
     series: Option<crate::control::SeriesGroup>,
 ) {
     let mut j: u64 = 0;
@@ -1256,6 +1443,8 @@ pub fn run(
     let mut changes = changes.map(|rx| Changes {
         rx,
         on: Vec::new(),
+        joins: Vec::new(),
+        done: Vec::new(),
         release: Vec::new(),
         series,
     });

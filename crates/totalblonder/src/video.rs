@@ -300,6 +300,9 @@ pub struct HubSession {
     /// Its carrier's table versions and streams on air: a switch that changes the PMT's
     /// video entry ties the new PMT to its new stream's first access unit (SPEC §7.8).
     pub tables: Arc<crate::on_air::CarrierTables>,
+    /// What goes with the program when a reload has taken it off and it has left the hub
+    /// (its metric series), SPEC §13.4.
+    pub on_gone: Option<Box<dyn FnOnce() + Send>>,
 }
 
 /// A program's passthrough as the hub sees it: what its live input's decoder thread sends,
@@ -710,7 +713,9 @@ pub fn session_configs(plans: &[&ProgramPlan]) -> Vec<SessionConfig> {
 /// switch_every_s` (`switching`, per program); and per format of the MPEG-2 programs' ladders,
 /// `1 + spare` more: one for a switch (the new session opened while the old one ends; the hub
 /// makes one at a time), and `spare` (`[tuning.gpu] spare_sessions`) for programs a reload
-/// makes MPEG-2 (`crate::reload::Limits`, which counts the same way).
+/// adds or makes MPEG-2 (`crate::reload::Limits`, which counts the same way); and per raster
+/// a program may follow its input to that no ladder has, `spare` more, for the reserve of a
+/// program a reload adds (SPEC §9.4.3, §13.4).
 pub fn arena_configs(
     plans: &[&ProgramPlan],
     switching: &[bool],
@@ -750,6 +755,16 @@ pub fn arena_configs(
             if !formats.contains(&f) {
                 formats.push(f);
                 for _ in 0..=spare {
+                    cfgs.push((f, session_config(&p.at(f), 0, 1)));
+                }
+            }
+        }
+    }
+    for p in plans.iter().filter(|p| mpeg2(p)) {
+        for f in p.reserved_rasters() {
+            if !formats.contains(&f) {
+                formats.push(f);
+                for _ in 0..spare {
                     cfgs.push((f, session_config(&p.at(f), 0, 1)));
                 }
             }
@@ -990,6 +1005,10 @@ pub struct HubReload {
     pub statmux: Option<crate::config::StatmuxPlan>,
     /// The overload governor's settings.
     pub overload: Option<crate::config::OverloadPlan>,
+    /// Programs added, each started when its turn comes ([`Join`]).
+    pub add: Vec<Join>,
+    /// Programs taken off, by id, each ended when its turn comes.
+    pub remove: Vec<crate::ids::ProgramId>,
 }
 
 /// The program `want` codes the same stream as `have`: no encoder switch is needed to go from
@@ -1079,7 +1098,7 @@ fn finish<D: SurfaceDevice>(
 /// One carrier's statmux.
 struct SmCarrier {
     id: CarrierId,
-    /// Its controller (`None`: a carrier without programs).
+    /// Its controller (`None` only where one could not be made).
     ctl: Option<tb_statmux::Controller>,
     /// The flexible audio budget and its bookkeeping.
     flex: FlexState,
@@ -1271,21 +1290,8 @@ fn statmux_setup(setup: &StatmuxSetup, sessions: &[HubSession]) -> Result<Statmu
         next_tick: 0,
     };
     for (id, pool_ts, carrier_flex) in &setup.carriers {
+        // (a carrier with no program has a controller too: a reload may add one)
         let progs: Vec<&HubSession> = sessions.iter().filter(|s| s.carrier == *id).collect();
-        if progs.is_empty() {
-            sm.carriers.push(SmCarrier {
-                id: *id,
-                ctl: None,
-                flex: FlexState {
-                    flex: Default::default(),
-                    base_ts: *pool_ts,
-                    overhead_ts: 0,
-                    down_since: Vec::new(),
-                    requested: 0,
-                },
-            });
-            continue;
-        }
         // Elementary pool: the transport pool less each program's fixed overhead, at 184/188.
         let plans: Vec<ProgramPlan> = progs.iter().map(|s| s.plan.clone()).collect();
         let overhead = crate::config::video_overhead_ts(&plans, setup.pcr_ms);
@@ -2018,6 +2024,314 @@ fn key_before_pass(state: &PassState, plan: &ProgramPlan, t: u64, periods: u64) 
 /// How long an offline run waits for an encoder worker at most, at one point in time.
 const OFFLINE_WAIT: Duration = Duration::from_secs(30);
 
+/// A program a reload takes off, in the hub (SPEC §13.4): its encoder is closed (its last GOP
+/// whole, its end code), its last access units delivered, then its stream ends, its statmux
+/// share goes back once its last access unit has left, and its tables go.
+struct Leave {
+    /// The carrier's table slot it holds (`on_air::CarrierTables::reserve`).
+    tag: u64,
+    /// The largest DTS delivered, process time.
+    last_dts: u64,
+    /// The tick at which its encoder was seen closed: one tick later every access unit has
+    /// been taken, its stream ends, and its tables go when they can.
+    closed_at: Option<u64>,
+    /// Its stream has ended (and its statmux share is being released).
+    ended: bool,
+}
+
+/// What the hub keeps per program besides its session and its encoder, one vector per kind,
+/// by the session's place. A program a reload adds or takes off is added to or removed from
+/// every vector at once ([`Per::push`], [`Per::remove`]: each names every field, so a new
+/// field cannot be left out).
+struct Per {
+    /// When the pictures in flight were submitted, and the longest time one took to come out
+    /// in this second, µs.
+    sent_at: Vec<VecDeque<(i64, Instant)>>,
+    delay_max: Vec<u64>,
+    /// The program is due every `every` ticks.
+    every: Vec<u64>,
+    /// GOP phases, kept across switches.
+    phases: Vec<u32>,
+    /// A reload changed its stream, and from when its switch may be made.
+    reload_switch: Vec<Option<u64>>,
+    /// Its PMT's video entry on air; the program whose entry goes on air with the next
+    /// access unit of its new stream (SPEC §7.8), with the carrier's table slot it holds; a
+    /// reload's captions, taken with the next switch.
+    on_air_video: Vec<tb_psip::lineup::Video>,
+    pmt_pending: Vec<Option<tb_psip::lineup::Program>>,
+    pmt_tag: Vec<Option<u64>>,
+    capt_pending: Vec<Option<Option<Subtitles>>>,
+    /// The presentation time before which a reload does not switch it again.
+    settled: Vec<u64>,
+    /// Each encoder's counters when last copied out.
+    enc_last: Vec<[u64; 6]>,
+    /// The tick index at which its new encoder starts, while switching.
+    resume: Vec<Option<u64>>,
+    /// The mux parameters to send with the new encoder's first access unit.
+    reconfig: Vec<Option<VideoReconfig>>,
+    first: Vec<bool>,
+    /// Passthrough: where its coded pictures come from, the presentation time of the last
+    /// frame its encoder was given, until when the encoder before a passed stream still has
+    /// access units in the mux, and `[experiment]`'s earlier start of the passed stream.
+    pass_state: Vec<PassState>,
+    last_t: Vec<u64>,
+    encoder_until: Vec<u64>,
+    pass_nb: Vec<Option<u64>>,
+    /// The raster it follows (SPEC §9.4.3): its live input's newest picture's size, the raster
+    /// it should be at and since when, and a raster whose session was refused.
+    src_size: Vec<Option<(u32, u32)>>,
+    raster_want: Vec<Option<(Format, u64)>>,
+    raster_refused: Vec<Option<Format>>,
+    /// Outgoing encoders going on with repeats, the bytes the outgoing stream delivered after
+    /// a switch, the switch into passthrough's last repeat, and `[experiment]`'s pauses.
+    fill: Vec<Option<Fill>>,
+    fill_tail: Vec<Option<Vec<(u64, usize)>>>,
+    pass_fill_until: Vec<Option<u64>>,
+    pause: Vec<Option<Pause>>,
+    pause_next: Vec<Option<u64>>,
+    /// `[experiment] switch_every_s`: when its encoder is switched next.
+    exp_next: Vec<Option<u64>>,
+    /// Film mode's assembler of display units into pictures.
+    film: Vec<Option<FilmTrack<FieldSrc>>>,
+    /// Which rows of which picture make each frame when not in film mode.
+    chans: Vec<tb_timeline::select::Channel>,
+    /// The live input's own captions on their way into it, and the feed they are of.
+    carried: Vec<Option<(tb_timeline::captions::CaptionCarrier, i64)>>,
+    /// A reload takes it off ([`Leave`]).
+    leaving: Vec<Option<Leave>>,
+    /// A reload's new program, not yet announced: its mux configuration and the carrier's
+    /// table slot it holds (`on_air::CarrierTables::announce` with its first access unit).
+    announce: Vec<Option<(tb_mux::ProgramConfig, u64)>>,
+}
+
+impl Per {
+    /// Nothing yet.
+    fn empty() -> Self {
+        Per {
+            sent_at: Vec::new(),
+            delay_max: Vec::new(),
+            every: Vec::new(),
+            phases: Vec::new(),
+            reload_switch: Vec::new(),
+            on_air_video: Vec::new(),
+            pmt_pending: Vec::new(),
+            pmt_tag: Vec::new(),
+            capt_pending: Vec::new(),
+            settled: Vec::new(),
+            enc_last: Vec::new(),
+            resume: Vec::new(),
+            reconfig: Vec::new(),
+            first: Vec::new(),
+            pass_state: Vec::new(),
+            last_t: Vec::new(),
+            encoder_until: Vec::new(),
+            pass_nb: Vec::new(),
+            src_size: Vec::new(),
+            raster_want: Vec::new(),
+            raster_refused: Vec::new(),
+            fill: Vec::new(),
+            fill_tail: Vec::new(),
+            pass_fill_until: Vec::new(),
+            pause: Vec::new(),
+            pause_next: Vec::new(),
+            exp_next: Vec::new(),
+            film: Vec::new(),
+            chans: Vec::new(),
+            carried: Vec::new(),
+            leaving: Vec::new(),
+            announce: Vec::new(),
+        }
+    }
+
+    /// The state of a program `s` that starts at process time `t` (`p0` is frame 0's),
+    /// due every `every` ticks, at GOP phase `phase`.
+    fn push(&mut self, s: &HubSession, (p0, t, every, phase): (u64, u64, u64, u32)) {
+        let Per {
+            sent_at,
+            delay_max,
+            every: every_v,
+            phases,
+            reload_switch,
+            on_air_video,
+            pmt_pending,
+            pmt_tag,
+            capt_pending,
+            settled,
+            enc_last,
+            resume,
+            reconfig,
+            first,
+            pass_state,
+            last_t,
+            encoder_until,
+            pass_nb,
+            src_size,
+            raster_want,
+            raster_refused,
+            fill,
+            fill_tail,
+            pass_fill_until,
+            pause,
+            pause_next,
+            exp_next,
+            film,
+            chans,
+            carried,
+            leaving,
+            announce,
+        } = self;
+        // (`[experiment]`'s schedules count from frame 0 for the programs of the start, from
+        // its start for one a reload adds)
+        let from = if t == p0 { p0 } else { t };
+        sent_at.push(VecDeque::new());
+        delay_max.push(0);
+        every_v.push(every);
+        phases.push(phase);
+        reload_switch.push(None);
+        on_air_video.push(s.plan.psip.video.clone());
+        pmt_pending.push(None);
+        pmt_tag.push(None);
+        capt_pending.push(None);
+        settled.push(0);
+        enc_last.push([0; 6]);
+        resume.push(None);
+        reconfig.push(None);
+        first.push(true);
+        pass_state.push(PassState::Off);
+        last_t.push(0);
+        encoder_until.push(0);
+        pass_nb.push(None);
+        src_size.push(None);
+        raster_want.push(None);
+        raster_refused.push(None);
+        fill.push(None);
+        fill_tail.push(None);
+        pass_fill_until.push(None);
+        pause.push(None);
+        pause_next.push(s.exp.as_ref().and_then(|e| e.pause).map(|(e, _)| from + e));
+        exp_next.push(
+            s.exp
+                .as_ref()
+                .and_then(|e| e.switch_every)
+                .map(|e| from + e),
+        );
+        film.push(s.plan.film.then(|| FilmTrack::new(s.plan.format, p0, t)));
+        chans.push(channel(s.plan.format));
+        carried.push(None);
+        leaving.push(None);
+        announce.push(None);
+    }
+
+    /// Takes the program at place `i` out of every vector.
+    fn remove(&mut self, i: usize) {
+        let Per {
+            sent_at,
+            delay_max,
+            every,
+            phases,
+            reload_switch,
+            on_air_video,
+            pmt_pending,
+            pmt_tag,
+            capt_pending,
+            settled,
+            enc_last,
+            resume,
+            reconfig,
+            first,
+            pass_state,
+            last_t,
+            encoder_until,
+            pass_nb,
+            src_size,
+            raster_want,
+            raster_refused,
+            fill,
+            fill_tail,
+            pass_fill_until,
+            pause,
+            pause_next,
+            exp_next,
+            film,
+            chans,
+            carried,
+            leaving,
+            announce,
+        } = self;
+        if i >= sent_at.len() {
+            return;
+        }
+        sent_at.remove(i);
+        delay_max.remove(i);
+        every.remove(i);
+        phases.remove(i);
+        reload_switch.remove(i);
+        on_air_video.remove(i);
+        pmt_pending.remove(i);
+        pmt_tag.remove(i);
+        capt_pending.remove(i);
+        settled.remove(i);
+        enc_last.remove(i);
+        resume.remove(i);
+        reconfig.remove(i);
+        first.remove(i);
+        pass_state.remove(i);
+        last_t.remove(i);
+        encoder_until.remove(i);
+        pass_nb.remove(i);
+        src_size.remove(i);
+        raster_want.remove(i);
+        raster_refused.remove(i);
+        fill.remove(i);
+        fill_tail.remove(i);
+        pass_fill_until.remove(i);
+        pause.remove(i);
+        pause_next.remove(i);
+        exp_next.remove(i);
+        film.remove(i);
+        chans.remove(i);
+        carried.remove(i);
+        leaving.remove(i);
+        announce.remove(i);
+    }
+}
+
+/// A program a reload adds whose encoder is open, joining the sessions at the next tick: its
+/// session, encoder, picture memory, mux configuration and the carrier's table slot it holds.
+type Joined<D> = (
+    HubSession,
+    Box<dyn ProgramEncoder<D>>,
+    Option<Pictures>,
+    tb_mux::ProgramConfig,
+    u64,
+);
+
+/// A program a reload adds, waiting in the hub for its start (SPEC §13.4): with the statmux,
+/// its floor funded first (the other programs lowered); then its encoder opened, holding the
+/// carrier's table slot, and it joins the sessions; its tables go with its first access unit.
+pub struct Join {
+    /// Its session.
+    pub session: HubSession,
+    /// Its mux configuration (the video's rate is the statmux's grant, with the statmux).
+    pub mux: tb_mux::ProgramConfig,
+    /// It was added to its carrier's statmux.
+    asked: bool,
+    /// Not tried again before this process time.
+    next_try: u64,
+}
+
+impl Join {
+    /// A program `session` to add, with its mux configuration `mux`.
+    pub fn new(session: HubSession, mux: tb_mux::ProgramConfig) -> Self {
+        Join {
+            session,
+            mux,
+            asked: false,
+            next_try: 0,
+        }
+    }
+}
+
 /// Runs the hub until the clock stops. Returns why it ended.
 #[allow(clippy::too_many_arguments, reason = "the hub thread's whole setup")]
 pub fn run<D: SurfaceDevice>(
@@ -2171,11 +2485,6 @@ pub fn run<D: SurfaceDevice>(
     }
     // An offline run's time waits for the encoders that work outside this thread.
     let offline = timing.epoch.is_none();
-    // Per program: when the pictures in flight were submitted, and the longest time one took
-    // to come out in this second, µs.
-    let mut sent_at: Vec<VecDeque<(i64, Instant)>> =
-        sessions.iter().map(|_| VecDeque::new()).collect();
-    let mut delay_max: Vec<u64> = vec![0; sessions.len()];
     // The tick is the shortest frame period; slower programs are due every `every` ticks.
     let period = |f: Format| {
         let (n, d) = f.fps();
@@ -2184,13 +2493,21 @@ pub fn run<D: SurfaceDevice>(
     // (over every format a program may step to: the tick must divide them all; a reload may
     // bring no shorter one, `crate::reload::Limits`)
     let tick = hub_tick(&sessions.iter().map(|s| &s.plan).collect::<Vec<_>>());
-    let mut every: Vec<u64> = sessions
-        .iter()
-        .map(|s| period(s.plan.format) / tick)
-        .collect();
-    // Step-down: GOP phases kept across switches, batch capacities per format (every program
-    // that may use it), the governor, and the switches in progress.
-    let phases: Vec<u32> = cfgs.iter().map(|c| c.gop_phase).collect();
+    // Per program: everything but its session and encoder (`Per`), from its configuration.
+    let mut per = Per::empty();
+    for (s, c) in sessions.iter().zip(&cfgs) {
+        per.push(
+            s,
+            (
+                timing.p0,
+                timing.p0,
+                period(s.plan.format) / tick,
+                c.gop_phase,
+            ),
+        );
+    }
+    // Step-down: batch capacities per format (every program that may use it), the governor,
+    // and the switches in progress.
     let capacity_of = {
         let mut v: Vec<(Format, u32)> = Vec::new();
         for s in sessions.iter().filter(|s| s.plan.codec == CodecPlan::Mpeg2) {
@@ -2212,27 +2529,10 @@ pub fn run<D: SurfaceDevice>(
     // (made whether or not it is on, or any program has a ladder: a reload may change both;
     // off, or with nothing to step, it decides nothing)
     let mut gov = overload.as_ref().map(|o| Governor::new(o.plan, timing.p0));
-    // per program: a reload changed its stream, and from when its switch may be made
-    let mut reload_switch: Vec<Option<u64>> = vec![None; sessions.len()];
-    // per program: its PMT's video entry on air; the program whose entry goes on air with the
-    // next access unit of its new stream (SPEC §7.8); a reload's captions, taken with the
-    // next switch
-    let mut on_air_video: Vec<tb_psip::lineup::Video> =
-        sessions.iter().map(|s| s.plan.psip.video.clone()).collect();
-    let mut pmt_pending: Vec<Option<tb_psip::lineup::Program>> = vec![None; sessions.len()];
-    let mut capt_pending: Vec<Option<Option<Subtitles>>> = sessions.iter().map(|_| None).collect();
-    // per program: the presentation time before which a reload does not switch it again
-    let mut settled: Vec<u64> = vec![0; sessions.len()];
     let mut next_sample = timing.p0 + HZ;
-    // the encoder counters: each encoder's values when last copied out
     let mut next_stats = timing.p0 + HZ;
-    let mut enc_last: Vec<[u64; 6]> = vec![[0; 6]; sessions.len()];
     // encoders of earlier formats still delivering their last access units, with their program
     let mut closing: Vec<(usize, Box<dyn ProgramEncoder<D>>)> = Vec::new();
-    // per program: the tick index at which its new encoder starts, while switching
-    let mut resume: Vec<Option<u64>> = vec![None; sessions.len()];
-    // per program: the mux parameters to send with the new encoder's first access unit
-    let mut reconfig: Vec<Option<VideoReconfig>> = vec![None; sessions.len()];
     // The statmux: controllers made, their starting rates set before the first picture.
     let mut sm = match &statmux {
         Some(setup) => Some(statmux_setup(setup, &sessions)?),
@@ -2259,67 +2559,16 @@ pub fn run<D: SurfaceDevice>(
             run_commands(cmds, c, sm, &sessions, &mut encs, &mut cx);
         }
     }
-    let mut first = vec![true; sessions.len()];
-    // Passthrough: where each program's coded pictures come from, and the presentation time
-    // of the last frame its encoder was given (a switch planned before it is too late).
-    let mut pass_state: Vec<PassState> = sessions.iter().map(|_| PassState::Off).collect();
-    let mut last_t: Vec<u64> = vec![0; sessions.len()];
-    // … and until when the encoder before a passed stream still has access units in the mux
-    // (the statmux keeps its rate until then).
-    let mut encoder_until: Vec<u64> = vec![0; sessions.len()];
-    // … and `[experiment]`: the passed stream's earlier start for the least lead
-    let mut pass_nb: Vec<Option<u64>> = vec![None; sessions.len()];
-    // The raster each program follows (SPEC §9.4.3): the size of its live input's newest
-    // picture, the raster it should be at and since when, and a raster whose session was
-    // refused (not tried again until the input's size changes).
-    let mut src_size: Vec<Option<(u32, u32)>> = vec![None; sessions.len()];
-    let mut raster_want: Vec<Option<(Format, u64)>> = vec![None; sessions.len()];
-    let mut raster_refused: Vec<Option<Format>> = vec![None; sessions.len()];
-    // `[experiment]`: outgoing encoders going on with repeats, the bytes the outgoing stream
-    // delivered after a switch to a new encoder (for its start), the switch into passthrough's
-    // last repeat, and the pauses
-    let mut fill: Vec<Option<Fill>> = vec![None; sessions.len()];
-    let mut fill_tail: Vec<Option<Vec<(u64, usize)>>> = vec![None; sessions.len()];
-    let mut pass_fill_until: Vec<Option<u64>> = vec![None; sessions.len()];
-    let mut pause: Vec<Option<Pause>> = vec![None; sessions.len()];
-    let mut pause_next: Vec<Option<u64>> = sessions
-        .iter()
-        .map(|s| {
-            s.exp
-                .as_ref()
-                .and_then(|e| e.pause)
-                .map(|(e, _)| timing.p0 + e)
-        })
-        .collect();
-    // `[experiment] switch_every_s`: when each program's encoder is switched next
-    let mut exp_next: Vec<Option<u64>> = sessions
-        .iter()
-        .map(|s| {
-            s.exp
-                .as_ref()
-                .and_then(|e| e.switch_every)
-                .map(|e| timing.p0 + e)
-        })
-        .collect();
     let mut cc: Vec<u8> = Vec::with_capacity(96);
-    // Film mode: per program the assembler of display units (fields of an interlaced output,
-    // frame periods of a progressive one) into pictures with their display durations.
-    let mut film: Vec<Option<FilmTrack<FieldSrc>>> = sessions
-        .iter()
-        .map(|s| {
-            s.plan
-                .film
-                .then(|| FilmTrack::new(s.plan.format, timing.p0, timing.p0))
-        })
-        .collect();
-    // Which rows of which picture make each frame of a program that is not in film mode.
-    let mut chans: Vec<tb_timeline::select::Channel> =
-        sessions.iter().map(|s| channel(s.plan.format)).collect();
     let mut units: Vec<tb_timeline::film::Unit<FieldSrc>> = Vec::new();
-    // The live input's own captions on their way into each program that carries them
-    // (`captions = true`, no subtitle file), and the feed they are of.
-    let mut carried: Vec<Option<(tb_timeline::captions::CaptionCarrier, i64)>> =
-        sessions.iter().map(|_| None).collect();
+    // Membership (SPEC §13.4): programs a reload adds, waiting for their start; programs it
+    // takes off, waiting for their turn; the programs whose plans the statmux's overhead
+    // counts; and what the last tick decided to add or remove, carried out at the next.
+    let mut joining: Vec<Join> = Vec::new();
+    let mut to_remove: Vec<crate::ids::ProgramId> = Vec::new();
+    let mut sm_plans: Vec<ProgramPlan> = sessions.iter().map(|s| s.plan.clone()).collect();
+    let mut adds: Vec<Joined<D>> = Vec::new();
+    let mut drops: Vec<crate::ids::ProgramId> = Vec::new();
     timing.stats.period_us.set(tick / 27);
     let mut tick_max_us = 0u64;
     let mut k: u64 = 0;
@@ -2331,6 +2580,85 @@ pub fn run<D: SurfaceDevice>(
         if !clock.sleep_until(wake) || timing.end.is_some_and(|e| t >= e) {
             return finish(&mut eng, &mut sessions, &mut encs);
         }
+        // Membership decided at the last tick (SPEC §13.4): a program whose tables have gone
+        // leaves every vector at once (its encoder released, its pictures back in the pool,
+        // its series retired); a new one, its encoder open, joins them.
+        for id in std::mem::take(&mut drops) {
+            let Some(i) = sessions.iter().position(|s| s.plan.id == id) else {
+                continue;
+            };
+            let mut cx = Cx {
+                eng: &mut eng,
+                dc: dc.as_mut(),
+            };
+            let mut s = sessions.remove(i);
+            let e = encs.remove(i);
+            e.release(&mut cx);
+            if let Some(p) = pics.remove(i) {
+                pic_pool.push((p.host.len, p));
+            }
+            per.remove(i);
+            for (o, _) in closing.iter_mut() {
+                if *o > i {
+                    *o -= 1;
+                }
+            }
+            if let Some(g) = gov.as_mut() {
+                g.forget(id);
+            }
+            tb_telemetry::Wide::child_of(&s.ctx, "program.removed")
+                .with("at_ms", t / 27_000)
+                .emit();
+            if let Some(f) = s.on_gone.take() {
+                f();
+            }
+        }
+        for (s, e, p, cfg, tag) in std::mem::take(&mut adds) {
+            per.push(&s, (timing.p0, t, period(s.plan.format) / tick, 0));
+            if let Some(a) = per.announce.last_mut() {
+                *a = Some((cfg, tag));
+            }
+            tb_telemetry::Wide::child_of(&s.ctx, "program.added")
+                .with("at_ms", t / 27_000)
+                .emit();
+            sessions.push(s);
+            encs.push(e);
+            pics.push(p);
+        }
+        let Per {
+            sent_at,
+            delay_max,
+            every,
+            phases,
+            reload_switch,
+            on_air_video,
+            pmt_pending,
+            pmt_tag,
+            capt_pending,
+            settled,
+            enc_last,
+            resume,
+            reconfig,
+            first,
+            pass_state,
+            last_t,
+            encoder_until,
+            pass_nb,
+            src_size,
+            raster_want,
+            raster_refused,
+            fill,
+            fill_tail,
+            pass_fill_until,
+            pause,
+            pause_next,
+            exp_next,
+            film,
+            chans,
+            carried,
+            leaving,
+            announce,
+        } = &mut per;
         // (in real time only: an offline run's clock waits for the hub)
         if timing.epoch.is_some() {
             let behind = clock.now().saturating_sub(wake) / tick;
@@ -2381,6 +2709,8 @@ pub fn run<D: SurfaceDevice>(
             if let (Some(p), Some(g)) = (r.overload, gov.as_mut()) {
                 g.set_plan(p);
             }
+            joining.extend(r.add);
+            to_remove.extend(r.remove);
             for (c, capt) in r.programs {
                 let Some(i) = sessions.iter().position(|s| s.plan.id == c.plan.id) else {
                     tracing::error!(service = c.service, "reload: no such program in the hub");
@@ -2600,14 +2930,14 @@ pub fn run<D: SurfaceDevice>(
                                     &mut sessions,
                                     &mut encs,
                                     &mut closing,
-                                    &mut resume,
-                                    &mut reconfig,
-                                    &mut enc_last,
+                                    resume,
+                                    reconfig,
+                                    enc_last,
                                     sm.as_mut(),
                                     &mut cx,
-                                    (&phases, h264.as_ref(), pics[i], offline),
+                                    (phases, h264.as_ref(), pics[i], offline),
                                     &capacity_of,
-                                    &mut fill_tail,
+                                    fill_tail,
                                 );
                                 pass_state[i] = PassState::Off;
                             }
@@ -2616,11 +2946,15 @@ pub fn run<D: SurfaceDevice>(
                 }
             }
         }
-        let mut any = !closing.is_empty();
+        let mut any = !closing.is_empty() || leaving.iter().any(Option::is_some);
         // The programs take turns at being first: what a tick has only so much of (the upload
         // of pictures in host memory) does not always run out for the same ones.
         let turn = (k % sessions.len().max(1) as u64) as usize;
         for i in (turn..sessions.len()).chain(0..turn) {
+            // (a program being taken off: its encoder is closed, it takes no more pictures)
+            if leaving[i].is_some() {
+                continue;
+            }
             // A planned switch to the passed stream: the encoder's last picture was the one
             // presented at `last`; from here on the passed stream is the program's.
             if matches!(&pass_state[i], PassState::Entering { last, .. } if t > *last)
@@ -2680,14 +3014,14 @@ pub fn run<D: SurfaceDevice>(
                         &mut sessions,
                         &mut encs,
                         &mut closing,
-                        &mut resume,
-                        &mut reconfig,
-                        &mut enc_last,
+                        resume,
+                        reconfig,
+                        enc_last,
                         sm.as_mut(),
                         &mut cx,
-                        (&phases, h264.as_ref(), pics[i], offline),
+                        (phases, h264.as_ref(), pics[i], offline),
                         &capacity_of,
-                        &mut fill_tail,
+                        fill_tail,
                     );
                     pass_state[i] = PassState::Off;
                 }
@@ -3203,11 +3537,30 @@ pub fn run<D: SurfaceDevice>(
                     if r.is_some() {
                         fill_tail[i] = None;
                     }
+                    // a new program's tables go with its first access unit (SPEC §13.4): until
+                    // they can, its access units are not sent (it starts at a later key frame)
+                    if let Some((cfg, tag)) = announce[i].as_ref() {
+                        if s.tables.announce(
+                            s.plan.id,
+                            s.plan.psip.number,
+                            cfg.clone(),
+                            *tag,
+                            &s.tx,
+                        ) {
+                            announce[i] = None;
+                        } else {
+                            continue;
+                        }
+                    }
+                    if let Some(l) = leaving[i].as_mut() {
+                        l.last_dts = l.last_dts.max(au.dts.max(0) as u64 * 300);
+                    }
                     // a new PMT video entry goes on air with the new stream's first access
                     // unit (SPEC §7.8); if the carrier's queue is full, with the next
                     if let Some(p) = pmt_pending[i].as_ref() {
-                        if s.tables.switch_video(s.plan.id, p, &s.tx) {
+                        if s.tables.switch_video(s.plan.id, p, pmt_tag[i], &s.tx) {
                             pmt_pending[i] = None;
+                            pmt_tag[i] = None;
                         } else {
                             tracing::error!(
                                 parent: &s.ctx,
@@ -3259,6 +3612,38 @@ pub fn run<D: SurfaceDevice>(
                 }
             }
             closing = still;
+            // Programs taken off (SPEC §13.4): once the encoder has closed and its last access
+            // units are delivered, the stream ends (no repeat after it), the statmux takes the
+            // share back once its last access unit has left the mux (by its DTS), and the
+            // tables without it go once its last byte has (`on_air::CarrierTables::retire`).
+            for i in 0..sessions.len() {
+                let closed = encs[i].closed(&cx);
+                let Some(l) = leaving[i].as_mut() else {
+                    continue;
+                };
+                let s = &sessions[i];
+                match l.closed_at {
+                    None if closed => l.closed_at = Some(k),
+                    Some(c) if c < k && !l.ended => {
+                        if s.tx.try_send(CarrierMsg::VideoEnd(s.plan.id)).is_err() {
+                            continue;
+                        }
+                        if let Some(ctl) = sm.as_mut().and_then(|m| m.ctl_mut(s.carrier))
+                            && let Err(e) = ctl.remove_program(s.plan.id.statmux(), l.last_dts)
+                        {
+                            tracing::warn!(parent: &s.ctx, "statmux: {e}");
+                        }
+                        l.ended = true;
+                    }
+                    _ => {}
+                }
+                if l.ended
+                    && !drops.contains(&s.plan.id)
+                    && s.tables.retire(s.plan.id, s.plan.psip.number, l.tag, &s.tx)
+                {
+                    drops.push(s.plan.id);
+                }
+            }
         }
         let mut cx = Cx {
             eng: &mut eng,
@@ -3317,6 +3702,42 @@ pub fn run<D: SurfaceDevice>(
                 };
                 if !cmds.is_empty() {
                     run_commands(cmds, c, m, &sessions, &mut encs, &mut cx);
+                }
+                // A program taken off counts in the overhead until its share has come back
+                // (SPEC §13.4): then the pool grows by it.
+                if let Some(SmCarrier {
+                    ctl: Some(ctl),
+                    flex,
+                    ..
+                }) = m.carriers.get_mut(k)
+                {
+                    let gone: Vec<crate::ids::ProgramId> = sm_plans
+                        .iter()
+                        .filter(|p| {
+                            !ctl.programs().any(|x| x == p.id.statmux())
+                                && !sessions.iter().any(|s| s.plan.id == p.id)
+                                && !joining.iter().any(|j| j.session.plan.id == p.id)
+                                && !adds.iter().any(|a| a.0.plan.id == p.id)
+                        })
+                        .map(|p| p.id)
+                        .collect();
+                    if !gone.is_empty() {
+                        sm_plans.retain(|p| !gone.contains(&p.id));
+                        let on: Vec<ProgramPlan> = sm_plans
+                            .iter()
+                            .filter(|p| {
+                                sessions.iter().any(|s| s.plan.id == p.id && s.carrier == c)
+                                    || adds.iter().any(|a| a.0.plan.id == p.id && a.0.carrier == c)
+                                    || joining.iter().any(|j| {
+                                        j.asked
+                                            && j.session.plan.id == p.id
+                                            && j.session.carrier == c
+                                    })
+                            })
+                            .cloned()
+                            .collect();
+                        flex.overhead_ts = crate::config::video_overhead_ts(&on, m.pcr_ms);
+                    }
                 }
                 // After the commands: a grant is made only once the mux has been lowered.
                 if let Some(SmCarrier {
@@ -3388,6 +3809,8 @@ pub fn run<D: SurfaceDevice>(
                         // film-mode program switches where its pictures end on a frame)
                         switching: resume[i].is_some()
                             || pmt_pending[i].is_some()
+                            || leaving[i].is_some()
+                            || announce[i].is_some()
                             || !matches!(pass_state[i], PassState::Off)
                             || !film_at_frame(film[i].as_ref()),
                     }
@@ -3410,6 +3833,163 @@ pub fn run<D: SurfaceDevice>(
                 }
             }
         }
+        // A reload's programs taken off and added (SPEC §13.4), one at a time, when no switch
+        // is in progress (the arenas keep room for one session more of a format, for a
+        // switch): first every program taken off, so a new program on its carrier finds its
+        // budget free; then each new one, funded by the statmux before it starts.
+        let membership_idle = step.is_none()
+            && closing.is_empty()
+            && adds.is_empty()
+            && drops.is_empty()
+            && resume.iter().all(Option::is_none)
+            && pmt_pending.iter().all(Option::is_none)
+            && leaving.iter().all(Option::is_none)
+            && announce.iter().all(Option::is_none);
+        if membership_idle && let Some(&id) = to_remove.first() {
+            match sessions.iter().position(|s| s.plan.id == id) {
+                None => {
+                    to_remove.remove(0);
+                }
+                Some(i) => {
+                    // (at a frame of a film-mode program; the carrier's table slot held from
+                    // here to its tables' end)
+                    let ready =
+                        matches!(pass_state[i], PassState::Off) && film_at_frame(film[i].as_ref());
+                    if let Some(tag) = ready.then(|| sessions[i].tables.reserve()).flatten() {
+                        if let Err(e) = encs[i].close(&mut cx) {
+                            tracing::warn!(parent: &sessions[i].ctx, "closing the encoder: {e}");
+                        }
+                        leaving[i] = Some(Leave {
+                            tag,
+                            last_dts: 0,
+                            closed_at: None,
+                            ended: false,
+                        });
+                        reload_switch[i] = None;
+                        exp_next[i] = None;
+                        pause_next[i] = None;
+                        to_remove.remove(0);
+                        tb_telemetry::Wide::child_of(&sessions[i].ctx, "program.ending")
+                            .with("at_ms", t / 27_000)
+                            .emit();
+                    }
+                }
+            }
+        } else if membership_idle && let Some(jx) = joining.iter().position(|j| wake >= j.next_try)
+        {
+            let jn = &mut joining[jx];
+            let (c, key) = (jn.session.carrier, jn.session.plan.id.statmux());
+            let plan = jn.session.plan.clone();
+            let params = tb_statmux::ProgramParams {
+                min_bps: plan.min_bps,
+                max_bps: plan.max_bps,
+                weight: plan.weight,
+            };
+            // with the statmux: its overhead first (the pool shrinks), then its floor funded
+            // by lowering the others first; it starts once the whole floor is granted
+            let funded = match sm.as_mut() {
+                None => true,
+                Some(m) => {
+                    if !jn.asked {
+                        sm_plans.push(plan.clone());
+                        let on: Vec<ProgramPlan> = sm_plans
+                            .iter()
+                            .filter(|p| {
+                                sessions.iter().any(|s| s.plan.id == p.id && s.carrier == c)
+                                    || p.id == plan.id
+                            })
+                            .cloned()
+                            .collect();
+                        let pcr_ms = m.pcr_ms;
+                        let asked = match m.carriers.iter_mut().find(|x| x.id == c) {
+                            Some(SmCarrier {
+                                ctl: Some(ctl),
+                                flex,
+                                ..
+                            }) => {
+                                flex.overhead_ts = crate::config::video_overhead_ts(&on, pcr_ms);
+                                flex.step(ctl, wake);
+                                ctl.add_program(key, params)
+                            }
+                            _ => Err(tb_statmux::ConfigError::Key(key)),
+                        };
+                        match asked {
+                            Ok(cmds) => {
+                                jn.asked = true;
+                                run_commands(cmds, c, m, &sessions, &mut encs, &mut cx);
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    parent: &jn.session.ctx,
+                                    "statmux: the new program does not fit yet: {e}"
+                                );
+                                sm_plans.retain(|p| p.id != plan.id);
+                                jn.next_try = wake + HZ;
+                            }
+                        }
+                    }
+                    m.ctl(c)
+                        .and_then(|ctl| ctl.granted(key))
+                        .is_some_and(|g| g >= plan.min_bps)
+                }
+            };
+            let tables = jn.session.tables.clone();
+            let number = plan.psip.number;
+            if funded
+                && tables.can_announce(number, None)
+                && let Some(tag) = tables.reserve()
+            {
+                let cfg = session_config(&plan, 0, capacity_of(plan.format));
+                // (an H.264 program takes picture memory from the spare slots)
+                let need = h264_picture_bytes_of(&plan);
+                let pic = (plan.codec != CodecPlan::Mpeg2)
+                    .then(|| pic_pool.iter().position(|(b, _)| *b >= need))
+                    .flatten()
+                    .map(|k| pic_pool.remove(k).1);
+                match open_encoder(
+                    cx.eng,
+                    &jn.session,
+                    &plan,
+                    &cfg,
+                    h264.as_ref(),
+                    pic,
+                    offline,
+                    None,
+                ) {
+                    Ok(mut enc) => {
+                        let mut mux = jn.mux.clone();
+                        if let Some(m) = sm.as_mut() {
+                            let g = m
+                                .ctl(c)
+                                .and_then(|ctl| ctl.granted(key))
+                                .unwrap_or(plan.min_bps);
+                            match enc.set_rate(&mut cx, g) {
+                                Ok(tk) => {
+                                    if let Some(ctl) = m.ctl_mut(c) {
+                                        ctl.ticket(key, tk);
+                                    }
+                                }
+                                Err(e) => tracing::warn!("statmux set_rate: {e}"),
+                            }
+                            mux.video.rate_bps = plan.ts_bps_for(g, m.pcr_ms);
+                        }
+                        let j = joining.remove(jx);
+                        adds.push((j.session, enc, pic, mux, tag));
+                    }
+                    Err(e) => {
+                        tables.release(tag);
+                        if let Some(p) = pic {
+                            pic_pool.push((p.host.len, p));
+                        }
+                        tracing::warn!(
+                            parent: &jn.session.ctx,
+                            "the new program's session was refused (tried again in a second): {e}"
+                        );
+                        jn.next_try = wake + HZ;
+                    }
+                }
+            }
+        }
         // A reload that changed a program's stream (SPEC §13.4): a switch to its new plan at
         // its rung (the last of a shorter ladder), at the input's raster, when no switch of
         // any program is in progress (the arenas keep room for one more session of each
@@ -3422,6 +4002,9 @@ pub fn run<D: SurfaceDevice>(
                 let Some(from) = reload_switch[i] else {
                     continue;
                 };
+                if leaving[i].is_some() || announce[i].is_some() {
+                    continue;
+                }
                 // (a new PMT video entry goes with the MGT and CVCT that describe it: the
                 // switch waits, however long, until they can be built; it never goes without)
                 let tables_ready = {
@@ -3429,7 +4012,7 @@ pub fn run<D: SurfaceDevice>(
                     let r = s.plan.rung.get().min(s.ladder.len().saturating_sub(1));
                     let want = s.ladder.get(r).map(|p| &p.psip);
                     want.is_none_or(|w| {
-                        w.video == on_air_video[i] || s.tables.can_switch(w.number, &w.video)
+                        w.video == on_air_video[i] || s.tables.can_switch(w.number, &w.video, None)
                     })
                 };
                 if wake < from
@@ -3469,6 +4052,8 @@ pub fn run<D: SurfaceDevice>(
             for i in 0..sessions.len() {
                 let busy = resume[i].is_some()
                     || pmt_pending[i].is_some()
+                    || leaving[i].is_some()
+                    || announce[i].is_some()
                     || !matches!(pass_state[i], PassState::Off)
                     || closing.iter().any(|(o, _)| *o == i)
                     || !film_at_frame(film[i].as_ref());
@@ -3503,6 +4088,8 @@ pub fn run<D: SurfaceDevice>(
                 let want = base.with_raster(src_size[i]);
                 let busy = resume[i].is_some()
                     || pmt_pending[i].is_some()
+                    || leaving[i].is_some()
+                    || announce[i].is_some()
                     || !matches!(pass_state[i], PassState::Off)
                     || closing.iter().any(|(o, _)| *o == i)
                     || !film_at_frame(film[i].as_ref());
@@ -3525,15 +4112,27 @@ pub fn run<D: SurfaceDevice>(
         // A step that changes the PMT's video entry starts its stream only when the MGT and
         // CVCT of the new entry can be built: its PMT goes with them (SPEC §7.8). Else it
         // waits (a reload's is tried again at the next tick).
+        // (it holds the carrier's table slot from here to the switch: no other table change
+        // of the carrier goes between, `on_air`)
+        let mut step_tag: Option<(u64, Arc<crate::on_air::CarrierTables>)> = None;
         let step = match step {
-            Some((i, p, _, why))
-                if p.psip.video != on_air_video[i]
-                    && !sessions[i].tables.can_switch(p.psip.number, &p.psip.video) =>
-            {
-                if why == "reload" {
-                    reload_switch[i] = Some(wake);
+            Some((i, p, x, why)) if p.psip.video != on_air_video[i] => {
+                let tables = sessions[i].tables.clone();
+                match tables.reserve() {
+                    Some(tag) if tables.can_switch(p.psip.number, &p.psip.video, Some(tag)) => {
+                        step_tag = Some((tag, tables));
+                        Some((i, p, x, why))
+                    }
+                    other => {
+                        if let Some(tag) = other {
+                            tables.release(tag);
+                        }
+                        if why == "reload" {
+                            reload_switch[i] = Some(wake);
+                        }
+                        None
+                    }
                 }
-                None
             }
             s => s,
         };
@@ -3802,6 +4401,7 @@ pub fn run<D: SurfaceDevice>(
                         if new_plan.psip.video != on_air_video[i] {
                             on_air_video[i] = new_plan.psip.video.clone();
                             pmt_pending[i] = Some(new_plan.psip.clone());
+                            pmt_tag[i] = step_tag.take().map(|(tag, _)| tag);
                             step_ev.set("pmt_video", true);
                         }
                         if let Some(c) = capt_pending[i].take() {
@@ -3821,6 +4421,10 @@ pub fn run<D: SurfaceDevice>(
                 }
                 step_ev.emit();
             }
+        }
+        // (a slot taken for a step not made goes back)
+        if let Some((tag, tables)) = step_tag.take() {
+            tables.release(tag);
         }
         k += 1;
     }

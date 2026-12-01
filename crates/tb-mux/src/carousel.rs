@@ -605,7 +605,17 @@ impl Carousel {
                 e.last_start = Some(now);
             }
         }
-        let pkt = head.cursor.next_packet(q.pid, &mut q.cc)?;
+        // (an instance with nothing to send, a table with no section: a carrier's EIT with no
+        // channel, once its last program is gone, SPEC §13.4. It goes at once, or it would
+        // stay at the head of its PID and hold every table behind it)
+        let Some(pkt) = head.cursor.next_packet(q.pid, &mut q.cc) else {
+            let entry = head.entry;
+            q.pending.pop_front();
+            if let Some(e) = self.entries.get_mut(entry) {
+                e.queued = false;
+            }
+            return None;
+        };
         self.budget.spend(now);
         q.held = false;
         q.tb.add(now, 188);

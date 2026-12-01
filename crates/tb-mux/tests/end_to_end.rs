@@ -1105,3 +1105,111 @@ fn a_program_is_added_and_taken_off_while_the_mux_runs() {
     // (its PCR goes on until the PAT that drops it; its PIDs are silent after)
     assert!(own.iter().all(|&k| k > pmt2 && k < dropped));
 }
+
+/// The last program of a carrier taken off: the carrier goes on with its tables (an empty PAT,
+/// the PSIP) and nothing else, clean.
+#[test]
+fn the_last_program_taken_off_leaves_the_tables() {
+    let leap = LeapSeconds(18);
+    let now = GpsSeconds::from_unix(UNIX0, leap).unwrap();
+    let one = Carrier::new(0x0101, vec![avc_program(1)]).unwrap();
+    let none = Carrier::new(0x0101, vec![]).unwrap();
+    let mut versions = Versions::new();
+    let mut set_of =
+        |c: &Carrier| build(c, &[], &GuideConfig::default(), now, leap, &mut versions).unwrap();
+    let es_bps = 4_000_000;
+    let mut m = Mux::new(MuxConfig {
+        rate: TsRate::DEFAULT,
+        stc0: Stc(1_000_000_000),
+        programs: vec![avc_config(1, es_bps)],
+        periods: Periods::default(),
+        stt: Some(SttConfig {
+            leap,
+            dst: DstRule::Us,
+        }),
+        queue_limit: 512,
+        token_depth: 4,
+    })
+    .unwrap();
+    m.set_tables(&set_of(&one));
+    m.set_wall_clock(WallClock {
+        stc: 1_000_000_000,
+        unix_nanos: i128::from(UNIX0) * 1_000_000_000,
+    });
+    let k1 = tb_mux::ProgramKey(1);
+    let a = Pid::new(0x34).unwrap();
+    let t0 = m.clock().stc(0).0 + D;
+    let seconds = 6u64;
+    let end_at = t0 + 2 * STC_HZ;
+    let (mut v, mut j, mut removed) = (0u64, 0u64, false);
+    let slots = TsRate::DEFAULT.bps() * seconds / 1504;
+    let mut bytes = Vec::with_capacity(slots as usize * 188);
+    for _ in 0..slots {
+        let now = m.clock().stc(m.slot()).0;
+        while !removed && t0 + v * FRAME <= (now + STC_HZ).min(end_at) {
+            let dts = t0 + v * FRAME;
+            m.push_video(
+                k1,
+                VideoAu {
+                    data: avc_au(v, es_bps),
+                    pts: Stc(dts + FRAME),
+                    dts: Stc(dts),
+                    keyframe: v.is_multiple_of(15),
+                    reconfig: None,
+                },
+            )
+            .unwrap();
+            v += 1;
+        }
+        while !removed && t0 + j * AC3 <= (now + STC_HZ).min(end_at) {
+            m.push_audio(
+                k1,
+                a,
+                AudioAu {
+                    data: eac3_frame_in(768, 2),
+                    pts: Stc(t0 + j * AC3),
+                    reconfig: None,
+                },
+            )
+            .unwrap();
+            j += 1;
+        }
+        if !removed && end_at <= now + STC_HZ {
+            let s = set_of(&none);
+            let pat = s
+                .tables
+                .iter()
+                .find(|t| t.kind == tb_psip::build::TableKind::Pat)
+                .unwrap()
+                .clone();
+            let also = s
+                .tables
+                .iter()
+                .filter(|t| t.kind != tb_psip::build::TableKind::Pat)
+                .cloned()
+                .collect();
+            m.remove_program(k1, pat, also).unwrap();
+            m.audio_done(k1, a);
+            m.set_tables(&set_of(&none));
+            removed = true;
+        }
+        let (_, pk) = m.next_slot();
+        bytes.extend_from_slice(&pk.0);
+    }
+    assert_eq!(m.programs().count(), 0);
+    let r = check(
+        &bytes,
+        &Options {
+            rate: Some(TsRate::DEFAULT.bps() as f64),
+            tsid: Some(0x0101),
+            ..Options::default()
+        },
+    );
+    let bad: Vec<&str> = r
+        .counts
+        .keys()
+        .filter(|k| k.info().severity <= Severity::S3)
+        .map(|k| k.info().id)
+        .collect();
+    assert!(bad.is_empty(), "{bad:?}\n{}", r.details());
+}

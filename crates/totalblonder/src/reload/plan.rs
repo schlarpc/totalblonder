@@ -124,8 +124,11 @@ impl Limits {
 /// The tables' part of a reload: what the table thread builds from now on.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TablesChange {
-    /// Each carrier's lineup, by carrier id (names changed in it).
+    /// Each carrier's lineup, by carrier id (names changed in it, programs added or taken
+    /// off).
     pub lineups: Vec<(crate::ids::CarrierId, tb_psip::lineup::Carrier)>,
+    /// Each carrier's service ids, in its lineup's order (for the schedule file).
+    pub services: Vec<(crate::ids::CarrierId, Vec<String>)>,
     /// The guide's settings.
     pub guide: tb_psip::build::GuideConfig,
     /// The rating systems of our own.
@@ -191,12 +194,27 @@ pub struct TrackStepPlan {
     pub after: Vec<tb_psip::lineup::Audio>,
 }
 
+/// A program a reload adds to a running carrier, or takes off one (SPEC §13.4). A program
+/// moved to another carrier, or to another number on its carrier, is one taken off and one
+/// added, the service (its channel, `source_id` and guide) the same.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Member {
+    /// Its carrier.
+    pub carrier: crate::ids::CarrierId,
+    /// The program (the new plan's for one added, the running plan's for one taken off).
+    pub plan: ProgramPlan,
+}
+
 /// What a reload applies, in the order it is applied: the hub (programs, statmux, overload),
 /// then the tables.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Plan {
     /// The programs that change.
     pub programs: Vec<ProgramChange>,
+    /// Programs added.
+    pub added: Vec<Member>,
+    /// Programs taken off.
+    pub removed: Vec<Member>,
     /// The statmux's settings, when they change.
     pub statmux: Option<StatmuxPlan>,
     /// The overload governor's settings, when they change.
@@ -214,6 +232,8 @@ impl Plan {
     /// Nothing to apply.
     pub fn is_empty(&self) -> bool {
         self.programs.is_empty()
+            && self.added.is_empty()
+            && self.removed.is_empty()
             && self.statmux.is_none()
             && self.overload.is_none()
             && self.tables.is_none()
@@ -224,6 +244,24 @@ impl Plan {
     /// One line per action, for the reload's report.
     pub fn describe(&self) -> Vec<String> {
         let mut v = Vec::new();
+        for m in &self.removed {
+            v.push(format!(
+                "{}: taken off carrier {} (program {}): its streams end, then its tables go",
+                m.plan.service,
+                m.carrier,
+                m.plan.psip.number.get()
+            ));
+        }
+        for m in &self.added {
+            v.push(format!(
+                "{}: added to carrier {} (program {}, channel {}): its tables go with its \
+                 first picture",
+                m.plan.service,
+                m.carrier,
+                m.plan.psip.number.get(),
+                m.plan.psip.channel.number
+            ));
+        }
         for p in &self.programs {
             let mut what = Vec::new();
             if p.video {
@@ -429,13 +467,9 @@ fn program(
                  its input at start",
             ));
         }
-        if c.video {
-            return Err(refuse(
-                what,
-                "its video changes in the same reload: change the video and the audio in two \
-                 reloads",
-            ));
-        }
+        // (its video may change in the same reload: each step holds its carrier's table
+        // slot, so the video's switch and the tracks' steps go one after the other,
+        // `on_air`)
         c.audio = Some(audio_steps(old, new, tsid_lineup).map_err(|why| refuse(what, why))?);
         m.audio = new.audio.clone();
         m.psip.audio = new.psip.audio.clone();
@@ -621,6 +655,39 @@ fn permute(v: &mut Vec<usize>, k: usize, out: &mut Vec<Vec<usize>>) {
     }
 }
 
+/// Why program `p` cannot be added or taken off (`what`) while the server runs, if it cannot.
+fn member(p: &ProgramPlan, what: &str) -> Result<(), Refusal> {
+    if p.passthrough.is_some() || p.audio.iter().any(|a| a.passthrough.is_some()) {
+        return Err(refuse(
+            format!("service {:?}: {what}", p.service),
+            "it passes its input through: opting into or out of passthrough (its gates, its \
+             queues to the hub and the audio thread, its decoder's hold) is made at start",
+        ));
+    }
+    Ok(())
+}
+
+/// Why the hub cannot code `p`'s formats (its tick was set at start), if it cannot.
+fn formats_fit(p: &ProgramPlan, limits: &Limits) -> Result<(), Refusal> {
+    match p
+        .ladder
+        .iter()
+        .chain(&[p.format])
+        .find(|f| !period(**f).is_multiple_of(limits.tick.max(1)))
+    {
+        Some(f) => Err(refuse(
+            format!("service {:?}: added", p.service),
+            format!(
+                "the video hub's tick was set at start from the formats then ({:.2} Hz); {} \
+                 needs a shorter one",
+                HZ as f64 / limits.tick.max(1) as f64,
+                f.name()
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
 /// What a reload from `old` to `new` applies, or every reason it is refused. `limits` are
 /// those of the hub as it was built ([`Limits::of`] the plan at start).
 pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refusal>> {
@@ -638,17 +705,49 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
         m.overload = new.overload;
         out.overload = Some(new.overload);
     }
-    // the programs, carrier by carrier, matched by carrier id and service id
+    // the programs, carrier by carrier, matched by carrier id and program id (a program keeps
+    // its id while it stays on its carrier at its number, `ids::carry`): the others are
+    // taken off or added
     for mc in m.carriers.iter_mut() {
         let Some(nc) = new.carriers.iter().find(|c| c.id == mc.id) else {
             continue;
         };
-        if mc.programs.len() != nc.programs.len() {
-            continue;
-        }
         let mut audio_changed = false;
-        for (mp, np) in mc.programs.iter_mut().zip(&nc.programs) {
-            if mp.service != np.service {
+        let mut members = false;
+        let before = std::mem::take(&mut mc.programs);
+        for mp in &before {
+            if !nc.programs.iter().any(|np| np.id == mp.id) {
+                match member(mp, "taken off") {
+                    Ok(()) => out.removed.push(Member {
+                        carrier: mc.id,
+                        plan: mp.clone(),
+                    }),
+                    Err(r) => refused.push(r),
+                }
+                members = true;
+            }
+        }
+        for np in &nc.programs {
+            match before.iter().find(|mp| mp.id == np.id) {
+                Some(mp) => mc.programs.push(mp.clone()),
+                None => {
+                    match member(np, "added").and_then(|()| formats_fit(np, limits)) {
+                        Ok(()) => out.added.push(Member {
+                            carrier: mc.id,
+                            plan: np.clone(),
+                        }),
+                        Err(r) => refused.push(r),
+                    }
+                    mc.programs.push(np.clone());
+                    members = true;
+                }
+            }
+        }
+        for mp in mc.programs.iter_mut() {
+            let Some(np) = nc.programs.iter().find(|np| np.id == mp.id) else {
+                continue;
+            };
+            if out.added.iter().any(|a| a.plan.id == mp.id) {
                 continue;
             }
             match program(mp, np, limits, &nc.lineup) {
@@ -668,7 +767,9 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
                 }
             }
         }
-        if audio_changed {
+        // (the pool follows the programs' audio and overhead: the flexible audio budget and
+        // the hub's statmux move it, `audio::CarrierFlex`)
+        if audio_changed || members {
             mc.video_pool_ts = nc.video_pool_ts;
         }
         // the lineup is the programs' PSIP; the budget lines are an explanation
@@ -721,6 +822,11 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
                 .carriers
                 .iter()
                 .map(|c| (c.id, c.lineup.clone()))
+                .collect(),
+            services: m
+                .carriers
+                .iter()
+                .map(|c| (c.id, c.programs.iter().map(|p| p.service.clone()).collect()))
                 .collect(),
             guide: new.guide,
             ratings: new.ratings.clone(),
@@ -1076,13 +1182,18 @@ mod tests {
     #[test]
     fn what_needs_a_restart() {
         let a = base("", "");
-        // (an audio layout and the video's ceiling of one program in one reload: refused whole)
+        // (an audio layout and the video's ceiling of one program in one reload: both, each
+        // step holding the carrier's table slot in turn, `on_air`)
         let both = base("", "").replace(
             "label = \"Main\" ",
             "label = \"Main\", layout = \"5.1\", rate_kbps = 384 ",
         );
         let both = both.replacen("max_kbps = 4000", "max_kbps = 3000", 1);
-        assert!(refused(&a, &both).contains("two reloads"));
+        let p = run(&a, &both).unwrap();
+        assert!(
+            p.programs[0].video && p.programs[0].audio.is_some(),
+            "{p:?}"
+        );
         let r = refused(
             &a,
             &base("", ", format = \"720p\", max_kbps = 8000, ladder = []"),
@@ -1114,8 +1225,21 @@ mod tests {
              virtual_channel = \"20.3\"\nsource_id = 3\nvideo = { format = \"480i\", max_kbps = 2000 }\n\
              [[input.udp]]\nid = \"in\"",
         );
-        let r = refused(&a, &more);
-        assert!(r.contains("programs"), "{r}");
+        // (a program added is live, SPEC §13.4; one that opts into passthrough is not)
+        let p = run(&a, &more).unwrap();
+        assert_eq!(p.added.len(), 1, "{p:?}");
+        assert!(p.removed.is_empty() && p.tables.is_some(), "{p:?}");
+        let r = refused(
+            &a,
+            &more.replace(
+                "max_kbps = 2000 }",
+                "max_kbps = 2000, passthrough = true }\nlive_input = \"in2\"",
+            ),
+        );
+        assert!(r.contains("passthrough"), "{r}");
+        // taken off, and back
+        let p = run(&more, &a).unwrap();
+        assert_eq!((p.added.len(), p.removed.len()), (0, 1), "{p:?}");
     }
 
     /// A program's inputs, and the inputs, are live (`crate::inputs`): a live input

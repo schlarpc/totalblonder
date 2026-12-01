@@ -252,12 +252,15 @@ pub fn run(mut targets: Vec<TableTarget>, setup: TablesSetup, clock: &dyn Clock)
             .and_then(|m| m.lock().unwrap_or_else(|e| e.into_inner()).take())
         {
             for target in targets.iter_mut() {
-                if let Some((_, l)) = c
+                if let Some((id, l)) = c
                     .lineups
                     .iter()
                     .find(|(_, l)| l.tsid() == target.lineup.tsid())
                 {
                     target.lineup = l.clone();
+                    if let Some((_, s)) = c.services.iter().find(|(x, _)| x == id) {
+                        target.services = s.clone();
+                    }
                 }
             }
             guide = c.guide;
@@ -353,10 +356,28 @@ pub fn rebuild(
             // Built and handed over under the lock, so a PMT switch of the audio thread is
             // either before this set in the queue, and in it, or after it (SPEC §7.8).
             let mut shared = c.tables.lock();
+            // (the programs on air: a reload's new program is out until it is announced, one
+            // it took off in until it is retired; the lineup itself when neither waits)
+            let members = crate::on_air::CarrierTables::members(&shared, &lineup);
+            let full = lineup;
+            let lineup = if members.len() == full.programs().len()
+                && members.iter().zip(full.programs()).all(|(a, b)| a == b)
+            {
+                full.clone()
+            } else {
+                match tb_psip::lineup::Carrier::new(full.tsid(), members) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        tracing::error!(tsid = full.tsid(), "tables: the programs on air: {e}");
+                        cycle.add("failed", 1u64).level(tracing::Level::ERROR);
+                        continue;
+                    }
+                }
+            };
+            crate::on_air::CarrierTables::realign(&mut shared, lineup.programs());
             // (a video entry a reload changed stays as on air until its frame; its switch
             // builds its MGT and CVCT from this build's inputs)
             crate::on_air::CarrierTables::apply_holds(&mut shared, &lineup);
-            shared.programs = lineup.programs().to_vec();
             let crate::on_air::Inner {
                 versions, on_air, ..
             } = &mut *shared;
@@ -366,6 +387,7 @@ pub fn rebuild(
             if built.is_ok() {
                 shared.inputs = Some(crate::on_air::BuildInputs {
                     lineup,
+                    full,
                     schedules,
                     guide: *guide,
                     ratings: ratings.to_vec(),

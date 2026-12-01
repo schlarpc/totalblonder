@@ -57,6 +57,25 @@ pub enum CarrierMsg {
         tb_psip::build::Table,
         Vec<tb_psip::build::Table>,
     ),
+    /// A reload's new program `.0` (`.1`): its PAT `.2`, its PMT `.3` and the tables that
+    /// change with it `.4` go with its first video access unit (`tb_mux::Mux::add_program`).
+    AddProgram(
+        ProgramId,
+        tb_mux::ProgramConfig,
+        tb_psip::build::Table,
+        tb_psip::build::Table,
+        Vec<tb_psip::build::Table>,
+    ),
+    /// A reload takes program `.0` off: once its last byte has gone, the PAT `.1` without it
+    /// and the tables that change with it `.2` (`tb_mux::Mux::remove_program`).
+    RemoveProgram(ProgramId, tb_psip::build::Table, Vec<tb_psip::build::Table>),
+    /// Track `.0` has had its last frame (its program is being taken off,
+    /// `tb_mux::Mux::audio_done`).
+    AudioDone(TrackId),
+    /// A change of the carrier's tables that holds its slot (`crate::on_air`): the mux says
+    /// when it has taken effect, and the slot `.1` is given back then (or at once, if the mux
+    /// refuses the change).
+    Tagged(Box<CarrierMsg>, u64),
 }
 
 /// The mux configuration of a carrier.
@@ -68,41 +87,47 @@ pub fn mux_config(
     dst: DstRule,
     statmux: bool,
 ) -> MuxConfig {
-    let ms = HZ / 1000;
     MuxConfig {
         rate: c.rate,
         stc0: Stc(stc0),
         programs: c
             .programs
             .iter()
-            .map(|p| ProgramConfig {
-                key: p.id.mux(),
-                number: p.psip.number.get(),
-                // The decoder model of the program's codec and format, D = vbv / max (SPEC
-                // §8.2). With the statmux every program starts at its floor; the controller
-                // raises them from the pool at start.
-                video: p.mux_video(if statmux {
-                    p.ts_bps_for(p.min_bps, o.pcr_interval_ms)
-                } else {
-                    p.video_ts_bps(o.pcr_interval_ms)
-                }),
-                audio: p
-                    .psip
-                    .audio
-                    .iter()
-                    // The main buffer of the track's codec (A/52 §A4.4, §G3.6.1).
-                    .map(|a| match a.codec {
-                        tb_psip::lineup::AudioCodec::Ac3(_) => AudioConfig::ac3(a.pid.pid()),
-                        tb_psip::lineup::AudioCodec::Eac3(_) => AudioConfig::eac3(a.pid.pid()),
-                    })
-                    .collect(),
-                pcr_interval: o.pcr_interval_ms * ms,
-            })
+            .map(|p| program_config(p, o.pcr_interval_ms, statmux))
             .collect(),
         periods: Periods::default(),
         stt: Some(SttConfig { leap, dst }),
         queue_limit: 256,
         token_depth: 4,
+    }
+}
+
+/// The mux configuration of program `p` (a PCR every `pcr_ms`; with the statmux it starts at
+/// its floor).
+pub fn program_config(p: &crate::config::ProgramPlan, pcr_ms: u64, statmux: bool) -> ProgramConfig {
+    let ms = HZ / 1000;
+    ProgramConfig {
+        key: p.id.mux(),
+        number: p.psip.number.get(),
+        // The decoder model of the program's codec and format, D = vbv / max (SPEC
+        // §8.2). With the statmux every program starts at its floor; the controller
+        // raises them from the pool at start.
+        video: p.mux_video(if statmux {
+            p.ts_bps_for(p.min_bps, pcr_ms)
+        } else {
+            p.video_ts_bps(pcr_ms)
+        }),
+        audio: p
+            .psip
+            .audio
+            .iter()
+            // The main buffer of the track's codec (A/52 §A4.4, §G3.6.1).
+            .map(|a| match a.codec {
+                tb_psip::lineup::AudioCodec::Ac3(_) => AudioConfig::ac3(a.pid.pid()),
+                tb_psip::lineup::AudioCodec::Eac3(_) => AudioConfig::eac3(a.pid.pid()),
+            })
+            .collect(),
+        pcr_interval: pcr_ms * ms,
     }
 }
 
@@ -121,6 +146,8 @@ pub struct CarrierState {
     /// Each video stream change is logged at `info` (an `[experiment]` is on, GUIDE §13);
     /// otherwise at `debug`.
     pub switch_log: bool,
+    /// The carrier's tables, told when a change holding its slot has taken effect.
+    pub tables: Option<std::sync::Arc<crate::on_air::CarrierTables>>,
 }
 
 impl CarrierState {
@@ -136,15 +163,64 @@ impl CarrierState {
                 refused: Counter::default(),
                 last_wall: None,
                 switch_log: false,
+                tables: None,
             },
             tx,
         )
     }
 
-    /// Moves everything queued into the mux.
+    /// Moves everything queued into the mux, and tells the tables which of their changes
+    /// have taken effect.
     pub fn drain(&mut self) {
         while let Ok(m) = self.rx.try_recv() {
+            self.take(m);
+        }
+        if let Some(t) = &self.tables {
+            for tag in self.mux.take_done() {
+                t.ack(tag);
+            }
+        }
+    }
+
+    fn take(&mut self, m: CarrierMsg) {
+        {
             let r = match m {
+                CarrierMsg::Tagged(inner, tag) => {
+                    let key = match &*inner {
+                        CarrierMsg::PmtAt(p, ..)
+                        | CarrierMsg::AddAudio(p, ..)
+                        | CarrierMsg::EndAudio(p, ..)
+                        | CarrierMsg::AddProgram(p, ..)
+                        | CarrierMsg::RemoveProgram(p, ..) => Some(p.mux()),
+                        _ => None,
+                    };
+                    let before = self.refused.get();
+                    self.take(*inner);
+                    // (a change the mux refused takes no effect: its slot is free at once)
+                    let tagged = self.refused.get() == before
+                        && key.is_some_and(|k| self.mux.tag_last(k, tag));
+                    if !tagged && let Some(t) = &self.tables {
+                        t.release(tag);
+                    }
+                    return;
+                }
+                CarrierMsg::AddProgram(p, cfg, pat, pmt, also) => {
+                    self.mux.add_program(cfg, pat, pmt, also).map_err(|e| {
+                        tracing::error!(
+                            carrier = self.id.get(),
+                            program = p.get(),
+                            "the mux refused a new program: {e}"
+                        );
+                        tb_mux::PushError::NoStream
+                    })
+                }
+                CarrierMsg::RemoveProgram(p, pat, also) => {
+                    self.mux.remove_program(p.mux(), pat, also)
+                }
+                CarrierMsg::AudioDone(t) => {
+                    self.mux.audio_done(t.program.mux(), t.pid);
+                    Ok(())
+                }
                 CarrierMsg::Video(p, au) => self.mux.push_video(p.mux(), au),
                 CarrierMsg::Audio(t, au) => self.mux.push_audio(t.program.mux(), t.pid, au),
                 CarrierMsg::Tables(t) => {
@@ -235,6 +311,86 @@ pub struct CarrierGauges {
     pub tx: Option<std::sync::Arc<tb_output::pacer::TxStats>>,
     /// Self-check findings by severity S1–S4 (SPEC §11.2).
     pub findings: [Gauge; 4],
+    /// Where the programs' series are: a program a reload adds gets its own there, one it
+    /// takes off loses them (SPEC §13.4).
+    group: crate::control::SeriesGroup,
+    /// The carrier.
+    carrier: CarrierId,
+}
+
+/// The series a program's gauges make: by name and labels.
+type ProgramGauges = ([Gauge; 10], DryGauges);
+
+impl CarrierGauges {
+    /// One program's gauges, labeled with its program number, registered in `reg`.
+    fn program(
+        reg: &mut crate::control::Registry,
+        carrier: CarrierId,
+        number: u16,
+    ) -> ProgramGauges {
+        let pl = || {
+            vec![
+                ("carrier", carrier.to_string()),
+                ("program", number.to_string()),
+            ]
+        };
+        (
+            [
+                reg.gauge("video_access_units_total", pl()),
+                reg.gauge("late_au_total", pl()),
+                reg.gauge("audio_frames_total", pl()),
+                reg.gauge("late_audio_frames_total", pl()),
+                reg.gauge("pcr_interval_max_microseconds", pl()),
+                reg.gauge("video_sent_late_total", pl()),
+                reg.gauge("video_sent_late_max_microseconds", pl()),
+                reg.gauge("video_model_late_total", pl()),
+                reg.gauge("video_model_late_max_microseconds", pl()),
+                reg.gauge("video_dts_margin_min_microseconds", pl()),
+            ],
+            DryGauges::register(reg, pl()),
+        )
+    }
+
+    /// The values of a program's gauges (to retire them).
+    fn values(g: &[Gauge; 10], d: &DryGauges) -> Vec<crate::control::Value> {
+        g.iter()
+            .chain([
+                &d.margin_us,
+                &d.over,
+                &d.refused,
+                &d.resync_dropped,
+                &d.end_codes_moved,
+            ])
+            .chain(d.repeats.iter())
+            .map(|x| crate::control::Value::Gauge(x.clone()))
+            .collect()
+    }
+
+    /// Follows the mux's programs: a new one's gauges are made, a gone one's retired.
+    fn sync(&mut self, c: &CarrierState) {
+        let keys: Vec<tb_mux::ProgramKey> = c.mux.programs().collect();
+        let mut gone = Vec::new();
+        self.programs.retain(|(id, g, d)| {
+            let keep = keys.contains(&id.mux());
+            if !keep {
+                gone.extend(Self::values(g, d));
+            }
+            keep
+        });
+        if !gone.is_empty() {
+            self.group.retire_values(&gone);
+        }
+        for k in keys {
+            if self.programs.iter().any(|(id, _, _)| id.mux() == k) {
+                continue;
+            }
+            let number = c.mux.program_number(k).unwrap_or(0);
+            let mut reg = crate::control::Registry::default();
+            let (g, d) = Self::program(&mut reg, self.carrier, number);
+            self.group.add(reg.series());
+            self.programs.push((ProgramId::new(k.0), g, d));
+        }
+    }
 }
 
 /// One program's gauges of the guarantee that its video PID never runs dry (SPEC §6.6,
@@ -308,13 +464,17 @@ impl CarrierGauges {
     pub fn register(reg: &mut crate::control::Registry, c: &CarrierPlan) -> Self {
         let id = c.id;
         let l = || vec![("carrier", id.to_string())];
-        let pl = |p: &crate::config::ProgramPlan| {
-            vec![
-                ("carrier", id.to_string()),
-                ("program", p.psip.number.get().to_string()),
-            ]
-        };
+        let programs = c
+            .programs
+            .iter()
+            .map(|p| {
+                let (g, d) = Self::program(reg, id, p.psip.number.get());
+                (p.id, g, d)
+            })
+            .collect();
         CarrierGauges {
+            group: reg.handle(),
+            carrier: id,
             slots: reg.gauge("mux_slots_total", l()),
             nulls: reg.gauge("mux_null_packets_total", l()),
             skipped: reg.gauge("mux_underrun_slots_total", l()),
@@ -325,28 +485,7 @@ impl CarrierGauges {
             send_errors: reg.gauge("send_errors_total", l()),
             skipped_datagrams: reg.gauge("skipped_datagrams_total", l()),
             late_max_us: reg.gauge("send_lateness_max_microseconds", l()),
-            programs: c
-                .programs
-                .iter()
-                .map(|p| {
-                    (
-                        p.id,
-                        [
-                            reg.gauge("video_access_units_total", pl(p)),
-                            reg.gauge("late_au_total", pl(p)),
-                            reg.gauge("audio_frames_total", pl(p)),
-                            reg.gauge("late_audio_frames_total", pl(p)),
-                            reg.gauge("pcr_interval_max_microseconds", pl(p)),
-                            reg.gauge("video_sent_late_total", pl(p)),
-                            reg.gauge("video_sent_late_max_microseconds", pl(p)),
-                            reg.gauge("video_model_late_total", pl(p)),
-                            reg.gauge("video_model_late_max_microseconds", pl(p)),
-                            reg.gauge("video_dts_margin_min_microseconds", pl(p)),
-                        ],
-                        DryGauges::register(reg, pl(p)),
-                    )
-                })
-                .collect(),
+            programs,
             tx: None,
             findings: ["S1", "S2", "S3", "S4"].map(|sev| {
                 reg.gauge(
@@ -358,7 +497,8 @@ impl CarrierGauges {
     }
 
     /// Copies the current values in.
-    pub fn update(&self, c: &mut CarrierState) {
+    pub fn update(&mut self, c: &mut CarrierState) {
+        self.sync(c);
         use std::sync::atomic::Ordering::Relaxed;
         let s = c.mux.stats();
         self.slots.set(s.slots);
@@ -430,7 +570,7 @@ pub fn run_realtime(
     mut c: CarrierState,
     mut feeder: tb_output::pacer::Feeder,
     clock: &dyn Clock,
-    gauges: CarrierGauges,
+    mut gauges: CarrierGauges,
     mut checker: Option<tb_ts_verify::Checker>,
     producers_stopped: &std::sync::atomic::AtomicBool,
     drained: &std::sync::atomic::AtomicBool,

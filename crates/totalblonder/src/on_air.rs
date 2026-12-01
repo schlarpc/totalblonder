@@ -15,7 +15,26 @@
 //! of a parameterized service is built from the streams on air (`tb_psip::build`), but its
 //! component_list_descriptor's E-AC-3 max_channels is the track's most
 //! (`tb_psip::lineup::Audio::max_channels`), so a mode switch leaves it as it is.
+//!
+//! **Programs join and leave** (SPEC §13.4). A reload's new program is held out of every
+//! table until its first access unit ([`CarrierTables::hold_add`]): then the video hub
+//! announces it ([`CarrierTables::announce`]), which stamps the PAT, its PMT and every other
+//! table that changes with it under the lock and ties them to that access unit in the mux.
+//! A program a reload takes off stays in every table until its streams have ended
+//! ([`CarrierTables::hold_remove`]); then the hub retires it ([`CarrierTables::retire`]):
+//! the PAT without it and the tables that change go once its last byte has gone.
+//!
+//! **One table change in flight at a time.** A change that goes with a stream (a video entry's
+//! switch, an audio track's step, a program announced or retired) stamps the MGT and the
+//! CVCT (and the PAT) and waits in the mux for its frame. Two in flight could reach the air
+//! in the other order than stamped, a version going back. So each takes the carrier's slot
+//! ([`CarrierTables::reserve`]) and holds it until the mux says it has taken effect
+//! ([`CarrierTables::ack`], from `tb_mux::Mux::take_done`); a change that finds the slot taken
+//! waits (the audio thread tries again with its next frame, the video hub does not start the
+//! new stream). So a program's video and its audio may change in one reload: the steps go
+//! one after the other.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -55,6 +74,14 @@ pub struct Inner {
     /// switch builds its MGT and CVCT from it, for exactly the entry it puts on air. `None`
     /// until the first build.
     pub inputs: Option<BuildInputs>,
+    /// Programs a reload added, by number, not yet announced: out of every table until
+    /// [`CarrierTables::announce`]; with their streams as on air at their start.
+    pub adding: std::collections::BTreeMap<u16, OnAir>,
+    /// Programs a reload took off, by number, still on air: in every table (as last built)
+    /// until [`CarrierTables::retire`].
+    pub removing: std::collections::BTreeMap<u16, Program>,
+    /// The tag of the next change that takes the slot ([`CarrierTables::reserve`]).
+    next_tag: u64,
 }
 
 /// The inputs of a carrier's table build but the streams on air and the versions: the
@@ -67,6 +94,9 @@ pub struct BuildInputs {
     pub lineup: Carrier,
     /// The guide's schedules.
     pub schedules: Vec<tb_psip::guide::Schedule>,
+    /// The table thread's lineup with every program a reload gave it (the programs on air
+    /// are `lineup`'s): an added program's entry is taken from it when it is announced.
+    pub full: Carrier,
     /// The guide's settings.
     pub guide: tb_psip::build::GuideConfig,
     /// The rating systems.
@@ -144,11 +174,74 @@ impl BuildInputs {
     }
 }
 
+/// A change of the carrier's programs, built under the lock: the tables before and after.
+struct Membership {
+    /// The tables after the change, with the versions they took.
+    after: tb_psip::build::TableSet,
+    /// The versions after it.
+    versions: Versions,
+    /// The tables whose content the change makes new (not the PAT nor a PMT): MGT, CVCT, the
+    /// guide's tables of the program's source.
+    changed: Vec<tb_psip::build::Table>,
+}
+
+impl BuildInputs {
+    /// The tables of the programs `members` (the on-air entries `on_air`, by place) built on
+    /// a copy of `versions`, and which of them differ from the tables of `before`
+    /// (`before_air`): what a program announced or taken off changes. `None` when either
+    /// build fails.
+    fn membership(
+        &self,
+        before: (&[Program], &[OnAir]),
+        after: (&[Program], &[OnAir]),
+        versions: &Versions,
+    ) -> Option<Membership> {
+        let build = |programs: &[Program], air: &[OnAir], v: &mut Versions| {
+            let lineup = Carrier::new(self.lineup.tsid(), programs.to_vec()).ok()?;
+            tb_psip::build::build_on_air(
+                &lineup,
+                air,
+                &self.schedules,
+                &self.guide,
+                &self.ratings,
+                self.now,
+                self.leap,
+                v,
+            )
+            .ok()
+        };
+        let old = build(before.0, before.1, &mut versions.clone())?;
+        let mut v = versions.clone();
+        let after = build(after.0, after.1, &mut v)?;
+        let changed = after
+            .tables
+            .iter()
+            .filter(|t| {
+                !matches!(
+                    t.kind,
+                    tb_psip::build::TableKind::Pat | tb_psip::build::TableKind::Pmt(_)
+                ) && !old
+                    .tables
+                    .iter()
+                    .any(|o| o.pid == t.pid && o.kind == t.kind && o.version == t.version)
+            })
+            .cloned()
+            .collect();
+        Some(Membership {
+            after,
+            versions: v,
+            changed,
+        })
+    }
+}
+
 /// A carrier's table versions and the state of its streams on air, shared by the table thread
 /// and the audio thread.
 #[derive(Debug)]
 pub struct CarrierTables {
     inner: Mutex<Inner>,
+    /// The tag of the change in flight (0: none): see the module's documentation.
+    inflight: AtomicU64,
 }
 
 impl CarrierTables {
@@ -179,8 +272,301 @@ impl CarrierTables {
                 held_video: std::collections::BTreeMap::new(),
                 held_audio: std::collections::BTreeMap::new(),
                 inputs: None,
+                adding: std::collections::BTreeMap::new(),
+                removing: std::collections::BTreeMap::new(),
+                next_tag: 1,
             }),
+            inflight: AtomicU64::new(0),
         })
+    }
+
+    /// Takes the carrier's slot for one change that goes with a stream (the module's
+    /// documentation): its tag, or `None` while another change is in flight. The holder
+    /// gives it to the change ([`CarrierTables::switch_video`], [`CarrierTables::announce`],
+    /// [`CarrierTables::retire`]), or back with [`CarrierTables::release`].
+    pub fn reserve(&self) -> Option<u64> {
+        let tag = {
+            let mut g = self.lock();
+            let t = g.next_tag;
+            g.next_tag += 1;
+            t
+        };
+        self.inflight
+            .compare_exchange(0, tag, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| tag)
+    }
+
+    /// Gives the slot back: the change tagged `tag` was not made, or has taken effect in the
+    /// mux (the carrier thread's [`CarrierTables::ack`]).
+    pub fn release(&self, tag: u64) {
+        let _ = self
+            .inflight
+            .compare_exchange(tag, 0, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    /// The change tagged `tag` has taken effect in the mux (`tb_mux::Mux::take_done`).
+    pub fn ack(&self, tag: u64) {
+        self.release(tag);
+    }
+
+    /// Whether a change is in flight.
+    pub fn busy(&self) -> bool {
+        self.inflight.load(Ordering::Acquire) != 0
+    }
+
+    /// The slot for a change: `tag` if the caller holds it, else a new one if it is free.
+    fn slot(&self, tag: Option<u64>) -> Option<u64> {
+        match tag {
+            Some(t) if self.inflight.load(Ordering::Acquire) == t => Some(t),
+            Some(_) => None,
+            None => self.reserve(),
+        }
+    }
+
+    /// Holds a reload's new program numbered `number` out of every table until it is
+    /// announced ([`CarrierTables::announce`]), with its streams as they will be on air at
+    /// its start (`on`). The reload sets it before the table thread hears of the program.
+    pub fn hold_add(&self, number: ProgramNumber, on: OnAir) {
+        self.lock().adding.insert(number.get(), on);
+    }
+
+    /// Keeps the program numbered `number`, which a reload took off, in every table as last
+    /// built until it is retired ([`CarrierTables::retire`]). The reload sets it before the
+    /// table thread hears of the change.
+    pub fn hold_remove(&self, number: ProgramNumber) {
+        let mut g = self.lock();
+        if let Some(p) = g.programs.iter().find(|p| p.number == number).cloned() {
+            g.removing.insert(number.get(), p);
+        }
+    }
+
+    /// The programs on air of a build whose lineup is `full`: its programs but those not yet
+    /// announced, and those being taken off in the places they had. `full` itself when no
+    /// program is being added or taken off.
+    pub fn members(inner: &Inner, full: &Carrier) -> Vec<Program> {
+        let mut v: Vec<Program> = full
+            .programs()
+            .iter()
+            .filter(|p| {
+                !inner.adding.contains_key(&p.number.get())
+                    && !inner.removing.contains_key(&p.number.get())
+            })
+            .cloned()
+            .collect();
+        for (n, p) in &inner.removing {
+            // (after the program before it on air, if that one is still there)
+            let before: Vec<u16> = inner
+                .programs
+                .iter()
+                .map(|q| q.number.get())
+                .take_while(|m| m != n)
+                .collect();
+            let at = before
+                .iter()
+                .rev()
+                .find_map(|m| v.iter().position(|q| q.number.get() == *m).map(|k| k + 1))
+                .unwrap_or(0);
+            v.insert(at.min(v.len()), p.clone());
+        }
+        v
+    }
+
+    /// Makes the state's programs `members`: each keeps its streams on air (by number), a new
+    /// one takes its own from when it was held ([`CarrierTables::hold_add`]).
+    pub fn realign(inner: &mut Inner, members: &[Program]) {
+        if inner.programs.len() == members.len()
+            && inner
+                .programs
+                .iter()
+                .zip(members)
+                .all(|(a, b)| a.number == b.number)
+        {
+            inner.programs = members.to_vec();
+            return;
+        }
+        let old: Vec<(u16, OnAir)> = inner
+            .programs
+            .iter()
+            .map(|p| p.number.get())
+            .zip(std::mem::take(&mut inner.on_air))
+            .collect();
+        inner.on_air = members
+            .iter()
+            .map(|p| {
+                let n = p.number.get();
+                old.iter()
+                    .find(|(m, _)| *m == n)
+                    .map(|(_, o)| o.clone())
+                    .or_else(|| inner.adding.get(&n).cloned())
+                    .unwrap_or_default()
+            })
+            .collect();
+        inner.programs = members.to_vec();
+    }
+
+    /// Whether the program numbered `number` can be announced now: the table thread has
+    /// built with a lineup that has it, and no other change is in flight (or the caller holds
+    /// the slot, `tag`).
+    pub fn can_announce(&self, number: ProgramNumber, tag: Option<u64>) -> bool {
+        let slot = match tag {
+            Some(t) => self.inflight.load(Ordering::Acquire) == t,
+            None => !self.busy(),
+        };
+        let g = self.lock();
+        slot && g.adding.contains_key(&number.get())
+            && g.inputs
+                .as_ref()
+                .is_some_and(|i| i.full.programs().iter().any(|p| p.number == number))
+    }
+
+    /// Announces program `program` (numbered `number`), held out until now
+    /// ([`CarrierTables::hold_add`]): with the tables of the carrier with it, stamped under
+    /// the lock, the mux adds it (`cfg`) and ties its PAT, its PMT and the tables that change
+    /// with it to its first access unit (`tb_mux::Mux::add_program`); every later build has
+    /// it. `tag`: the slot the caller holds ([`CarrierTables::reserve`]), given back by the
+    /// mux's acknowledgment. False, with nothing changed, when the tables cannot be built,
+    /// the lineup the table thread built last does not have the program yet, the caller
+    /// does not hold the slot, or the carrier's queue is full: the caller tries again.
+    pub fn announce(
+        &self,
+        program: crate::ids::ProgramId,
+        number: ProgramNumber,
+        cfg: tb_mux::ProgramConfig,
+        tag: u64,
+        tx: &SyncSender<CarrierMsg>,
+    ) -> bool {
+        if self.inflight.load(Ordering::Acquire) != tag {
+            return false;
+        }
+        let mut g = self.lock();
+        let (Some(inputs), Some(on)) = (g.inputs.clone(), g.adding.get(&number.get()).cloned())
+        else {
+            return false;
+        };
+        let Some(p) = inputs
+            .full
+            .programs()
+            .iter()
+            .find(|p| p.number == number)
+            .cloned()
+        else {
+            return false;
+        };
+        // (in the place the lineup gives it, after the programs before it there)
+        let mut members = g.programs.clone();
+        let place = inputs
+            .full
+            .programs()
+            .iter()
+            .take_while(|q| q.number != number)
+            .filter_map(|q| members.iter().position(|m| m.number == q.number))
+            .max()
+            .map_or(0, |k| k + 1);
+        members.insert(place, p);
+        let mut air = g.on_air.clone();
+        air.insert(place.min(air.len()), on);
+        let Some(m) = inputs.membership((&g.programs, &g.on_air), (&members, &air), &g.versions)
+        else {
+            tracing::error!(
+                program = number.get(),
+                "announce: the tables cannot be built"
+            );
+            return false;
+        };
+        let pick = |k: tb_psip::build::TableKind| m.after.tables.iter().find(|t| t.kind == k);
+        let (Some(pat), Some(pmt)) = (
+            pick(tb_psip::build::TableKind::Pat).cloned(),
+            pick(tb_psip::build::TableKind::Pmt(number)).cloned(),
+        ) else {
+            return false;
+        };
+        let msg = CarrierMsg::Tagged(
+            Box::new(CarrierMsg::AddProgram(program, cfg, pat, pmt, m.changed)),
+            tag,
+        );
+        if tx.try_send(msg).is_err() {
+            return false;
+        }
+        g.versions = m.versions;
+        g.programs = members;
+        g.on_air = air;
+        g.adding.remove(&number.get());
+        true
+    }
+
+    /// Whether the program numbered `number` can be retired now: it is held on air
+    /// ([`CarrierTables::hold_remove`]), the table thread has built, and the caller holds
+    /// the slot (`tag`).
+    pub fn can_retire(&self, number: ProgramNumber, tag: u64) -> bool {
+        let g = self.lock();
+        self.inflight.load(Ordering::Acquire) == tag
+            && g.removing.contains_key(&number.get())
+            && g.inputs.is_some()
+    }
+
+    /// Retires program `program` (numbered `number`), whose streams have ended: the PAT
+    /// without it and the tables that change with it are stamped under the lock and go once
+    /// its last byte has gone (`tb_mux::Mux::remove_program`); every later build is without
+    /// it. `tag` as for [`CarrierTables::announce`]. False, with nothing changed, as there.
+    pub fn retire(
+        &self,
+        program: crate::ids::ProgramId,
+        number: ProgramNumber,
+        tag: u64,
+        tx: &SyncSender<CarrierMsg>,
+    ) -> bool {
+        if self.inflight.load(Ordering::Acquire) != tag {
+            return false;
+        }
+        let mut g = self.lock();
+        let Some(inputs) = g.inputs.clone() else {
+            return false;
+        };
+        if !g.removing.contains_key(&number.get()) {
+            return false;
+        }
+        let keep: Vec<bool> = g.programs.iter().map(|p| p.number != number).collect();
+        let members: Vec<Program> = g
+            .programs
+            .iter()
+            .zip(&keep)
+            .filter(|(_, k)| **k)
+            .map(|(p, _)| p.clone())
+            .collect();
+        let air: Vec<OnAir> = g
+            .on_air
+            .iter()
+            .zip(&keep)
+            .filter(|(_, k)| **k)
+            .map(|(o, _)| o.clone())
+            .collect();
+        let Some(m) = inputs.membership((&g.programs, &g.on_air), (&members, &air), &g.versions)
+        else {
+            tracing::error!(program = number.get(), "retire: the tables cannot be built");
+            return false;
+        };
+        let Some(pat) = m
+            .after
+            .tables
+            .iter()
+            .find(|t| t.kind == tb_psip::build::TableKind::Pat)
+            .cloned()
+        else {
+            return false;
+        };
+        let msg = CarrierMsg::Tagged(
+            Box::new(CarrierMsg::RemoveProgram(program, pat, m.changed)),
+            tag,
+        );
+        if tx.try_send(msg).is_err() {
+            return false;
+        }
+        g.versions = m.versions;
+        g.programs = members;
+        g.on_air = air;
+        g.removing.remove(&number.get());
+        true
     }
 
     /// The state, locked. A thread that panicked while holding it left nothing half-made
@@ -218,11 +604,31 @@ impl CarrierTables {
     /// changed, when they cannot be built or the carrier's queue is full, and the caller
     /// tries again with its next access unit. A video hub asks
     /// [`CarrierTables::can_switch`] before it starts the new stream, so this does not fail
-    /// for want of tables.
+    /// for want of tables. `tag`: the carrier's slot the hub holds for the switch
+    /// ([`CarrierTables::reserve`]; `None`: taken here if it is free), given back by the mux
+    /// once the switch has taken effect.
     pub fn switch_video(
         &self,
         program: crate::ids::ProgramId,
         base: &Program,
+        tag: Option<u64>,
+        tx: &SyncSender<CarrierMsg>,
+    ) -> bool {
+        let Some(slot) = self.slot(tag) else {
+            return false;
+        };
+        let sent = self.switch_video_in(program, base, slot, tx);
+        if !sent && tag.is_none() {
+            self.release(slot);
+        }
+        sent
+    }
+
+    fn switch_video_in(
+        &self,
+        program: crate::ids::ProgramId,
+        base: &Program,
+        slot: u64,
         tx: &SyncSender<CarrierMsg>,
     ) -> bool {
         let mut g = self.lock();
@@ -258,7 +664,10 @@ impl CarrierTables {
         let sent = match (also, pmt_table(&p, versions)) {
             (Some((also, stamps)), Ok((t, _))) => {
                 let ok = tx
-                    .try_send(CarrierMsg::PmtAt(program, Stream::Video, t, also))
+                    .try_send(CarrierMsg::Tagged(
+                        Box::new(CarrierMsg::PmtAt(program, Stream::Video, t, also)),
+                        slot,
+                    ))
                     .is_ok();
                 if ok {
                     for (k, s) in stamps {
@@ -295,7 +704,14 @@ impl CarrierTables {
     /// A video hub asks this before it starts the new stream, and waits while it is false
     /// (before the table thread's first build, or while a build would fail); it never starts
     /// a new entry's stream without them.
-    pub fn can_switch(&self, number: ProgramNumber, video: &Video) -> bool {
+    pub fn can_switch(&self, number: ProgramNumber, video: &Video, tag: Option<u64>) -> bool {
+        let free = match tag {
+            Some(t) => self.inflight.load(Ordering::Acquire) == t,
+            None => !self.busy(),
+        };
+        if !free {
+            return false;
+        }
         let g = self.lock();
         let Some(inputs) = g.inputs.as_ref() else {
             return false;
@@ -389,6 +805,29 @@ impl CarrierTables {
         after: Vec<tb_psip::lineup::Audio>,
         mode: Option<AudioCodec>,
         last: bool,
+        (tag, tx): (Option<u64>, &SyncSender<CarrierMsg>),
+    ) -> bool {
+        let Some(slot) = self.slot(tag) else {
+            return false;
+        };
+        let sent = self.switch_track_in(program, number, (step, after, mode, last), slot, tx);
+        if !sent && tag.is_none() {
+            self.release(slot);
+        }
+        sent
+    }
+
+    fn switch_track_in(
+        &self,
+        program: crate::ids::ProgramId,
+        number: ProgramNumber,
+        (step, after, mode, last): (
+            TrackStep,
+            Vec<tb_psip::lineup::Audio>,
+            Option<AudioCodec>,
+            bool,
+        ),
+        slot: u64,
         tx: &SyncSender<CarrierMsg>,
     ) -> bool {
         let mut g = self.lock();
@@ -403,6 +842,7 @@ impl CarrierTables {
             held_video,
             held_audio,
             inputs,
+            ..
         } = &mut *g;
         let (Some(base), Some(o)) = (programs.get(i), on_air.get_mut(i)) else {
             return false;
@@ -441,7 +881,7 @@ impl CarrierTables {
                     }
                     TrackStep::Remove(pid) => CarrierMsg::EndAudio(program, pid, t, also),
                 };
-                let ok = tx.try_send(msg).is_ok();
+                let ok = tx.try_send(CarrierMsg::Tagged(Box::new(msg), slot)).is_ok();
                 if ok {
                     for (k, s) in stamps {
                         versions.put(k, s);
@@ -811,8 +1251,8 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::sync_channel(4);
         t.hold_video(new.number, c.lineup.programs()[0].video.clone());
         // no build yet: refused, nothing sent, nothing changed
-        assert!(!t.can_switch(new.number, &new.video));
-        assert!(!t.switch_video(id, &new, &tx));
+        assert!(!t.can_switch(new.number, &new.video, None));
+        assert!(!t.switch_video(id, &new, None, &tx));
         assert!(rx.try_recv().is_err());
         assert_eq!(t.lock().on_air[0].video_entry, None);
         assert_eq!(t.lock().held_video.get(&1).map(|h| h.1), Some(false));
@@ -838,6 +1278,7 @@ mod tests {
             .unwrap();
             g.inputs = Some(BuildInputs {
                 lineup: lineup.clone(),
+                full: lineup.clone(),
                 schedules: Vec::new(),
                 guide: p.guide,
                 ratings: Vec::new(),
@@ -855,9 +1296,18 @@ mod tests {
         let lineup = &h264.carriers[0].lineup;
         let first = build(&t, lineup);
         let cvct0 = version(&first.tables, tb_psip::build::TableKind::Cvct).unwrap();
-        assert!(t.can_switch(new.number, &new.video));
-        assert!(t.switch_video(id, &new, &tx));
-        match rx.try_recv().unwrap() {
+        assert!(t.can_switch(new.number, &new.video, None));
+        assert!(t.switch_video(id, &new, None, &tx));
+        // (it holds the carrier's slot until the mux says it has taken effect)
+        assert!(t.busy());
+        let (msg, tag) = match rx.try_recv().unwrap() {
+            CarrierMsg::Tagged(m, tag) => (*m, tag),
+            _ => panic!("not tagged"),
+        };
+        assert!(!t.can_switch(new.number, &new.video, None));
+        t.ack(tag);
+        assert!(!t.busy());
+        match msg {
             CarrierMsg::PmtAt(_, Stream::Video, pmt, also) => {
                 assert_eq!(pmt.version.get(), 1);
                 assert_eq!(

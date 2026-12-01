@@ -90,7 +90,9 @@ pub struct Series {
 /// Every series of the process, registered at start.
 #[derive(Default)]
 pub struct Registry {
-    series: Vec<Series>,
+    /// The series registered at start, and those of programs a reload adds (a program's go
+    /// when it goes: [`Registry::handle`]).
+    series: SeriesGroup,
     /// Series that come and go with what a reload changes ([`SeriesGroup`]).
     groups: Vec<SeriesGroup>,
     docs: Vec<(&'static str, Doc)>,
@@ -132,6 +134,36 @@ impl SeriesGroup {
     pub fn series(&self) -> Vec<Series> {
         self.lock().clone()
     }
+
+    /// Retires every series whose value is one of `values` (the same counter or gauge, not an
+    /// equal one): a program's series, which another program with the same labels (a moved
+    /// one) may have beside them for a while.
+    pub fn retire_values(&self, values: &[Value]) {
+        self.lock()
+            .retain(|s| !values.iter().any(|v| v.same(&s.value)));
+    }
+
+    /// How many series it has.
+    pub fn len(&self) -> usize {
+        self.lock().len()
+    }
+
+    /// It has no series.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl Value {
+    /// The same value: the same counter or gauge (not an equal one).
+    pub fn same(&self, other: &Value) -> bool {
+        match (self, other) {
+            (Value::Counter(a), Value::Counter(b)) => a.same(b),
+            (Value::Gauge(a), Value::Gauge(b)) => a.same(b),
+            (Value::Probe(a), Value::Probe(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
 }
 
 /// A `POST` request's handler: given the query string, the status line and the body.
@@ -149,7 +181,7 @@ pub type Doc = Arc<dyn Fn() -> serde_json::Value + Send + Sync>;
 impl std::fmt::Debug for Registry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Registry")
-            .field("series", &self.series)
+            .field("series", &self.series.series().len())
             .field("docs", &self.docs.iter().map(|d| d.0).collect::<Vec<_>>())
             .finish()
     }
@@ -159,32 +191,39 @@ impl Registry {
     /// Adds a counter and returns it.
     pub fn counter(&mut self, name: &'static str, labels: Vec<(&'static str, String)>) -> Counter {
         let c = Counter::default();
-        self.series.push(Series {
+        self.series.add([Series {
             name,
             labels,
             value: Value::Counter(c.clone()),
-        });
+        }]);
         c
     }
 
     /// Adds a gauge and returns it.
     pub fn gauge(&mut self, name: &'static str, labels: Vec<(&'static str, String)>) -> Gauge {
         let g = Gauge::default();
-        self.series.push(Series {
+        self.series.add([Series {
             name,
             labels,
             value: Value::Gauge(g.clone()),
-        });
+        }]);
         g
     }
 
     /// Adds an existing value.
     pub fn add(&mut self, name: &'static str, labels: Vec<(&'static str, String)>, value: Value) {
-        self.series.push(Series {
+        self.series.add([Series {
             name,
             labels,
             value,
-        });
+        }]);
+    }
+
+    /// The registry's own series, to add to and retire from while the server runs: a
+    /// program a reload adds registers its series here, and they are retired by value when it
+    /// goes ([`SeriesGroup::retire_values`]).
+    pub fn handle(&self) -> SeriesGroup {
+        self.series.clone()
     }
 
     /// Adds a group of series that come and go ([`SeriesGroup`]).
@@ -195,7 +234,7 @@ impl Registry {
     /// Every series now: those registered at start, then the groups', each name's series
     /// together (in the order its first series was registered).
     pub fn series(&self) -> Vec<Series> {
-        let mut all = self.series.clone();
+        let mut all = self.series.series();
         for g in &self.groups {
             all.extend(g.series());
         }

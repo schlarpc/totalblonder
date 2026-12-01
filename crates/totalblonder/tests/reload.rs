@@ -1051,3 +1051,231 @@ fn a_shared_input_attaches_and_detaches_programs() {
         "sh-beside: b did not change: {diff:x?}"
     );
 }
+
+/// A plant of two carriers with the programs `c1` and `c2` (number, id), each 480i with a
+/// stereo AC-3 track, its channel `20.<the id's first byte>` and its source_id the same
+/// number wherever it is (a program moved keeps its service: SPEC §13.4).
+fn plant_of(gpu: &str, statmux: bool, c1: &[(u16, &str)], c2: &[(u16, &str)]) -> String {
+    let program = |(n, id): &(u16, &str)| {
+        format!(
+            "[[carrier.program]]\nnumber = {n}\nid = \"{id}\"\nshort_name = \"{u}\"\n\
+             virtual_channel = \"20.{s}\"\nsource_id = {s}\nvideo = {{ {B480} }}\n\
+             audio = [ {{ rate_kbps = 192 }} ]\n",
+            s = u16::from(id.as_bytes()[0]),
+            u = id.to_uppercase(),
+        )
+    };
+    let all = |v: &[(u16, &str)]| v.iter().map(program).collect::<String>();
+    format!(
+        "[tuning.gpu]\nkind = \"{gpu}\"\nspare_sessions = 2\n[statmux]\nenabled = {statmux}\n\
+         [[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n{}\
+         [[carrier]]\nid = 2\ndestination = \"udp://239.1.1.2:5000\"\n{}",
+        all(c1),
+        all(c2)
+    )
+}
+
+/// A program's PIDs by its number (SPEC §7.1): PMT, video, its first audio track.
+fn pids_of(n: u16) -> [u16; 3] {
+    let base = 0x30 + 0x10 * (n - 1);
+    [base, base + 1, base + 4]
+}
+
+/// The PES of `pid` (data and time stamps) are the same in both runs.
+fn same_es(a: &[u8], b: &[u8], pid: u16) -> bool {
+    let (x, y) = (demux(a, pid), demux(b, pid));
+    x.len() == y.len()
+        && x.iter()
+            .zip(&y)
+            .all(|(p, q)| p.data == q.data && p.pts == q.pts && p.dts == q.dts)
+}
+
+/// The packets of `pid` that differ between two runs, of how many, and how many carry a PCR
+/// (the PCR is stamped by the slot a packet goes in, so a program added or taken off moves
+/// it, and the PES bytes after an adaptation field move with it).
+fn packet_diff(a: &Pids, b: &Pids, pid: u16) -> (usize, usize, usize) {
+    let empty = Vec::new();
+    let (x, y) = (a.get(&pid).unwrap_or(&empty), b.get(&pid).unwrap_or(&empty));
+    let pcr = |p: &[u8; 188]| p[3] & 0x20 != 0 && p[4] > 0 && p[5] & 0x10 != 0;
+    let differ = x.iter().zip(y).filter(|(p, q)| p != q).count() + x.len().abs_diff(y.len());
+    let with_pcr = y.iter().filter(|p| pcr(p)).count();
+    (differ, x.len().max(y.len()), with_pcr)
+}
+
+/// The first packet of `pid` (with `version` of a section starting in it, when given).
+fn first_packet(ts: &[u8], pid: u16, version: Option<u8>) -> Option<usize> {
+    ts.as_chunks::<188>().0.iter().position(|p| {
+        let x = (u16::from(p[1] & 0x1F) << 8) | u16::from(p[2]);
+        x == pid
+            && version.is_none_or(|v| {
+                p[1] & 0x40 != 0 && p[3] & 0x20 == 0 && (p[10 + usize::from(p[4])] >> 1) & 0x1F == v
+            })
+    })
+}
+
+/// Programs added to running carriers, taken off and moved by reload (SPEC §13.4).
+///
+/// - Added (d, carrier 1 number 3): its PAT and PMT go before its first packet, the PAT's
+///   and CVCT's versions step by one; its video starts at a sequence header and decodes
+///   strictly; its audio is on air and decodes.
+/// - Taken off (b): its streams end (the end code, the last frame), then its tables; its
+///   PIDs are silent after; its streams decode strictly to their last picture and frame.
+/// - Moved (c from carrier 2 to carrier 1 number 3, its channel and source_id the same).
+/// - Its PIDs given again within the guard: refused. With the statmux: added, then another
+///   taken off.
+///
+/// Always: carrier 2 (when untouched) byte-identical to no reload; the other programs'
+/// elementary streams identical (their transport packets differ where PCRs land: printed);
+/// `tb-ts-verify` nothing at S1-S3 (`EQAM-VIDEO-DRY` among them) on every carrier.
+#[test]
+#[ignore = "slow on the reference kernels (minutes): run by hand, see the module documentation"]
+fn programs_join_and_leave_running_carriers() {
+    let gpu = std::env::var("TB_RELOAD_TEST_GPU").unwrap_or_else(|_| "ref".into());
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let secs = 7.0;
+    let base = plant_of(&gpu, false, &[(1, "a"), (2, "b")], &[(1, "c")]);
+    let none = run(d, "m-none", &base, &[], secs);
+    let n1 = pids(&none.ts[0]);
+    for (k, ts) in none.ts.iter().enumerate() {
+        clean(ts, &format!("no reload, carrier {}", k + 1));
+    }
+    let pat = |ts: &[u8]| section_versions(ts, 0, 0x00);
+    assert_eq!(pat(&none.ts[0]), vec![0]);
+
+    // added
+    let added = plant_of(&gpu, false, &[(1, "a"), (2, "b"), (3, "d")], &[(1, "c")]);
+    let r = run(d, "m-add", &base, &[(2.0, added)], secs);
+    assert_eq!(r.results, vec!["applied"]);
+    assert!(r.ts[1] == none.ts[1], "carrier 2 differs");
+    clean(&r.ts[0], "added, carrier 1");
+    let r1 = pids(&r.ts[0]);
+    for pid in [0x31, 0x34, 0x41, 0x44] {
+        assert!(
+            same_es(&none.ts[0], &r.ts[0], pid),
+            "PID {pid:#x}: its PES differ"
+        );
+        let (differ, of, pcr) = packet_diff(&n1, &r1, pid);
+        eprintln!("added: PID {pid:#x}: {differ} of {of} packets differ, {pcr} carry a PCR");
+    }
+    assert_eq!(pat(&r.ts[0]), vec![0, 1], "the PAT's version steps by one");
+    let cv = cvct_versions(&r.ts[0]);
+    assert_eq!(cv.len(), 2, "the CVCT: {cv:?}");
+    assert_eq!((cv[0] + 1) % 32, cv[1]);
+    let [pmt_d, vid_d, aud_d] = pids_of(3);
+    let pat1 = first_packet(&r.ts[0], 0, Some(1)).unwrap();
+    let pmt = first_packet(&r.ts[0], pmt_d, None).unwrap();
+    assert!(pat1 < pmt, "the PAT before the new PMT");
+    assert!(pmt < first_packet(&r.ts[0], vid_d, None).unwrap());
+    assert!(pmt < first_packet(&r.ts[0], aud_d, None).unwrap());
+    m2v_clean(&r.ts[0], vid_d, 1);
+    let es: Vec<u8> = demux(&r.ts[0], vid_d)
+        .into_iter()
+        .flat_map(|p| p.data)
+        .collect();
+    assert!(
+        es.starts_with(&[0, 0, 1, 0xB3]),
+        "the new video starts at a sequence header"
+    );
+    assert!(
+        ffmpeg_clean(d, "added.m2v", &es, "mpegvideo"),
+        "the new video decodes"
+    );
+    assert!(ffmpeg_clean(
+        d,
+        "added.ac3",
+        &audio_es(&r.ts[0], aud_d),
+        "ac3"
+    ));
+
+    // taken off
+    let removed = plant_of(&gpu, false, &[(1, "a")], &[(1, "c")]);
+    let r = run(d, "m-remove", &base, &[(2.0, removed)], secs);
+    assert_eq!(r.results, vec!["applied"]);
+    assert!(r.ts[1] == none.ts[1], "carrier 2 differs");
+    clean(&r.ts[0], "taken off, carrier 1");
+    let r1 = pids(&r.ts[0]);
+    for pid in [0x31, 0x34] {
+        assert!(
+            same_es(&none.ts[0], &r.ts[0], pid),
+            "PID {pid:#x}: its PES differ"
+        );
+        let (differ, of, pcr) = packet_diff(&n1, &r1, pid);
+        eprintln!("taken off: PID {pid:#x}: {differ} of {of} packets differ, {pcr} carry a PCR");
+    }
+    assert_eq!(pat(&r.ts[0]), vec![0, 1]);
+    let [_, vid_b, aud_b] = pids_of(2);
+    let es: Vec<u8> = demux(&r.ts[0], vid_b)
+        .into_iter()
+        .flat_map(|p| p.data)
+        .collect();
+    assert!(
+        es.ends_with(&[0, 0, 1, 0xB7]),
+        "b's video ends with its end code"
+    );
+    m2v_clean(&r.ts[0], vid_b, 1);
+    assert!(ffmpeg_clean(d, "removed.m2v", &es, "mpegvideo"));
+    assert!(ffmpeg_clean(
+        d,
+        "removed.ac3",
+        &audio_es(&r.ts[0], aud_b),
+        "ac3"
+    ));
+    let last_b = r.ts[0]
+        .as_chunks::<188>()
+        .0
+        .iter()
+        .rposition(|p| {
+            let pid = (u16::from(p[1] & 0x1F) << 8) | u16::from(p[2]);
+            pid == vid_b || pid == aud_b
+        })
+        .unwrap();
+    let packets = r.ts[0].len() / 188;
+    assert!(
+        last_b < packets * 5 / 7,
+        "b's PIDs are silent after it is taken off ({last_b} of {packets})"
+    );
+
+    // moved: c to carrier 1 as program 3, its channel and source_id the same
+    let moved = plant_of(&gpu, false, &[(1, "a"), (2, "b"), (3, "c")], &[]);
+    let r = run(d, "m-move", &base, &[(2.0, moved)], secs);
+    assert_eq!(r.results, vec!["applied"]);
+    clean(&r.ts[0], "moved, carrier 1");
+    clean(&r.ts[1], "moved, carrier 2");
+    for pid in [0x31, 0x34, 0x41, 0x44] {
+        assert!(
+            same_es(&none.ts[0], &r.ts[0], pid),
+            "PID {pid:#x}: its PES differ"
+        );
+    }
+    assert!(!demux(&r.ts[0], 0x51).is_empty(), "c on carrier 1");
+    assert_eq!(pat(&r.ts[1]), vec![0, 1], "carrier 2's PAT drops c");
+
+    // its PIDs again within the guard: refused
+    let back = plant_of(&gpu, false, &[(1, "a"), (2, "e")], &[(1, "c")]);
+    let r = run(
+        d,
+        "m-guard",
+        &base,
+        &[
+            (2.0, plant_of(&gpu, false, &[(1, "a")], &[(1, "c")])),
+            (3.0, back),
+        ],
+        secs,
+    );
+    assert_eq!(r.results, vec!["applied", "refused"]);
+    clean(&r.ts[0], "guard, carrier 1");
+
+    // with the statmux: added, then another taken off
+    let sm_base = plant_of(&gpu, true, &[(1, "a"), (2, "b")], &[(1, "c")]);
+    let sm_add = plant_of(&gpu, true, &[(1, "a"), (2, "b"), (3, "d")], &[(1, "c")]);
+    let sm_off = plant_of(&gpu, true, &[(1, "a"), (3, "d")], &[(1, "c")]);
+    let r = run(d, "m-sm", &sm_base, &[(1.5, sm_add), (4.0, sm_off)], 8.0);
+    assert_eq!(r.results, vec!["applied", "applied"]);
+    clean(&r.ts[0], "statmux add and remove, carrier 1");
+    clean(&r.ts[1], "statmux add and remove, carrier 2");
+    assert!(
+        !demux(&r.ts[0], 0x51).is_empty(),
+        "d on air with the statmux"
+    );
+}

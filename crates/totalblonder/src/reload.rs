@@ -18,7 +18,7 @@ pub mod keys;
 pub mod plan;
 
 pub use keys::{Effect, KEYS, KeyChange, changed_keys};
-pub use plan::{Limits, Plan, ProgramChange, Refusal, TablesChange};
+pub use plan::{Limits, Member, Plan, ProgramChange, Refusal, TablesChange};
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -219,6 +219,40 @@ pub struct Targets {
     pub audio: Option<AudioTargets>,
     /// The live inputs (`None`: inputs are not run, offline).
     pub inputs: Option<Arc<Mutex<crate::inputs::InputSet>>>,
+    /// What makes a program a reload adds (`None`: programs are added only at start).
+    pub factory: Option<Box<dyn ProgramFactory>>,
+    /// The services the summaries know (`telemetry::Summaries`).
+    pub services: Option<Arc<Mutex<Vec<crate::telemetry::ServiceInfo>>>>,
+}
+
+/// What a program a reload adds is made of, made before anything of the reload is applied
+/// (SPEC §13.4): its session for the video hub (its frames from its input's ends, or its
+/// slate), its ends for the input set, its audio tracks' feeds and plans for the audio thread,
+/// its wiring, and its metric series, registered only when the reload is applied.
+pub struct Made {
+    /// For the video hub.
+    pub join: crate::video::Join,
+    /// For the input set.
+    pub ends: crate::inputs::ProgramEnds,
+    /// Its tracks, for the audio thread.
+    pub tracks: Vec<crate::audio::JoinTrack>,
+    /// Its audio wiring from its inputs.
+    pub wiring: crate::runtime::ProgramAudioWiring,
+    /// Its importance, as its decoder placement reads it.
+    pub priority: crate::decode::Priority,
+    /// Registers its metric series (the reload is applied).
+    pub register: Box<dyn FnOnce() + Send>,
+}
+
+/// Makes what a program a reload adds needs ([`Made`]); the runtime has the threads' ends.
+pub trait ProgramFactory: Send {
+    /// Program `plan` on carrier `carrier` of `plant`, or why it cannot be made.
+    fn make(
+        &mut self,
+        carrier: crate::ids::CarrierId,
+        plan: &crate::config::ProgramPlan,
+        plant: &Plant,
+    ) -> Result<Made, String>;
 }
 
 /// A removed audio track's PID is not given to a new track of its program for this long
@@ -231,7 +265,7 @@ pub const PID_GUARD_S: i64 = 5;
 /// Where a reload's change of a program's audio tracks goes (SPEC §13.4).
 pub struct AudioTargets {
     /// The audio thread's mailbox.
-    pub tx: std::sync::mpsc::Sender<crate::audio::AudioChange>,
+    pub tx: std::sync::mpsc::Sender<crate::audio::AudioMsg>,
     /// Each carrier's queue, STC offset and flexible audio budget (with the statmux).
     pub carriers: Vec<AudioCarrier>,
     /// Each program's audio wiring from its inputs (programs with an input).
@@ -265,6 +299,11 @@ pub struct Reloader {
     stats: ReloadStats,
     /// The ids new programs take (`crate::ids`): never one given before.
     ids: crate::ids::IdAlloc,
+    /// Programs taken off: carrier, program number, Unix time of the reload. Their PIDs are
+    /// not given to another program for [`PID_GUARD_S`].
+    gone: Vec<(crate::ids::CarrierId, u16, i64)>,
+    /// The programs added by the reload being applied, for the video hub.
+    joins: Vec<crate::video::Join>,
     /// The host plans are loaded for (`None`: this one, read at each reload).
     pub host: Option<Host>,
 }
@@ -290,6 +329,8 @@ impl Reloader {
         let limits = Limits::of(&plant);
         Reloader {
             ids: crate::ids::IdAlloc::after(&plant),
+            gone: Vec::new(),
+            joins: Vec::new(),
             text,
             plant,
             limits,
@@ -429,6 +470,7 @@ impl Reloader {
         // again)
         if let Some(p) = &p {
             r.refused.extend(self.audio_refusals(p, now));
+            r.refused.extend(self.member_refusals(p, now));
         }
         // 3. anything that needs a restart: nothing is applied
         let p = match p {
@@ -463,6 +505,67 @@ impl Reloader {
         self.stats.generation.set(st.generation);
         r.result = Outcome::Applied;
         r
+    }
+
+    /// Why `p`'s programs added and taken off cannot be now: the threads that would take
+    /// them, a program's change still on its way, a program's PIDs given again too soon.
+    fn member_refusals(&self, p: &Plan, now: i64) -> Vec<String> {
+        let mut v = Vec::new();
+        if p.added.is_empty() && p.removed.is_empty() {
+            return v;
+        }
+        let what = |m: &Member, how: &str| format!("service {:?}: {how}", m.plan.service);
+        if self.targets.hub.is_none() || self.targets.audio.is_none() {
+            v.push(
+                "programs added or taken off: the video hub or the audio thread takes no \
+                 reloads"
+                    .into(),
+            );
+        }
+        if !p.added.is_empty() && self.targets.factory.is_none() {
+            v.push("programs added: this server makes programs only at start".into());
+        }
+        for m in &p.removed {
+            let busy = self.targets.audio.as_ref().is_some_and(|a| {
+                a.busy
+                    .get(&m.plan.id)
+                    .is_some_and(|b| b.load(std::sync::atomic::Ordering::Relaxed))
+            });
+            if busy {
+                v.push(format!(
+                    "{}: a change of its audio is still going on air; reload again in a few \
+                     seconds",
+                    what(m, "taken off")
+                ));
+            }
+        }
+        for m in &p.added {
+            let n = m.plan.psip.number.get();
+            let taken = p
+                .removed
+                .iter()
+                .any(|r| r.carrier == m.carrier && r.plan.psip.number.get() == n);
+            let recent = self
+                .gone
+                .iter()
+                .rev()
+                .find(|(c, x, _)| *c == m.carrier && *x == n)
+                .filter(|(_, _, at)| now < at + PID_GUARD_S);
+            if taken || recent.is_some() {
+                v.push(format!(
+                    "{}: program {n} on carrier {} was taken off {}; its PIDs are given to \
+                     another program {PID_GUARD_S} s after (receivers must have let the old \
+                     streams go)",
+                    what(m, "added"),
+                    m.carrier,
+                    match recent {
+                        Some((_, _, at)) => format!("{} s ago", now - at),
+                        None => "in the same reload".into(),
+                    }
+                ));
+            }
+        }
+        v
     }
 
     /// Why `p`'s changes of audio tracks cannot be made now.
@@ -502,6 +605,111 @@ impl Reloader {
             }
         }
         v
+    }
+
+    /// The programs added and taken off (SPEC §13.4), after the inputs: the tables hold each
+    /// new program out until its first picture and each one taken off in until its streams
+    /// have ended; the audio thread is told; their series, wiring and importance are
+    /// registered or retired. The video hub's part goes with the hub's message.
+    fn apply_members(&mut self, p: &Plan, made: Vec<Made>, now: i64) -> Result<(), String> {
+        let tables = |c: crate::ids::CarrierId| {
+            self.targets
+                .carriers
+                .iter()
+                .find(|(id, _)| *id == c)
+                .map(|(_, t)| t.clone())
+                .ok_or_else(|| format!("no tables for carrier {c}"))
+        };
+        for m in &p.removed {
+            tables(m.carrier)?.hold_remove(m.plan.psip.number);
+        }
+        for (m, x) in p.added.iter().zip(&made) {
+            let on = tb_psip::build::OnAir {
+                audio: m
+                    .plan
+                    .audio
+                    .iter()
+                    .zip(&m.plan.psip.audio)
+                    .map(|(a, la)| crate::on_air::mode_codec(a, &la.codec, 2))
+                    .collect(),
+                ..Default::default()
+            };
+            tables(m.carrier)?.hold_add(m.plan.psip.number, on);
+            let _ = x;
+        }
+        let a = self
+            .targets
+            .audio
+            .as_mut()
+            .ok_or("the audio thread takes no reloads")?;
+        for m in &p.removed {
+            let car = a.carriers.iter().find(|x| x.id == m.carrier);
+            let retire = a
+                .wiring
+                .remove(&m.plan.id)
+                .map(|w| {
+                    w.roles
+                        .into_iter()
+                        .flatten()
+                        .flat_map(|(aw, ids)| ids.into_iter().map(move |id| (aw.clone(), id)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(car) = car {
+                a.tx.send(crate::audio::AudioMsg::Leave(crate::audio::AudioLeave {
+                    program: m.plan.id,
+                    tx: car.tx.clone(),
+                    retire,
+                    flex: car.flex.clone(),
+                }))
+                .map_err(|_| "the audio thread is gone".to_owned())?;
+            }
+            a.busy.remove(&m.plan.id);
+            a.removed.retain(|(id, _, _)| *id != m.plan.id);
+            self.targets.priorities.remove(&m.plan.service);
+            self.gone.push((m.carrier, m.plan.psip.number.get(), now));
+        }
+        for (m, x) in p.added.iter().zip(made) {
+            let car = a
+                .carriers
+                .iter()
+                .find(|c| c.id == m.carrier)
+                .ok_or("no audio for the carrier")?;
+            let busy = a.busy.entry(m.plan.id).or_default().clone();
+            busy.store(true, std::sync::atomic::Ordering::Relaxed);
+            a.tx.send(crate::audio::AudioMsg::Join(crate::audio::AudioJoin {
+                program: m.plan.id,
+                number: m.plan.psip.number,
+                carrier: m.carrier,
+                tables: tables(m.carrier)?,
+                tx: car.tx.clone(),
+                stc0: car.stc0,
+                follow: Some(x.wiring.follow.clone()),
+                tracks: x.tracks,
+                busy,
+            }))
+            .map_err(|_| "the audio thread is gone".to_owned())?;
+            a.wiring.insert(m.plan.id, x.wiring);
+            self.targets
+                .priorities
+                .insert(m.plan.service.clone(), x.priority);
+            (x.register)();
+            self.joins.push(x.join);
+        }
+        // (a program's PIDs rest for the guard time; older records go)
+        self.gone.retain(|(_, _, at)| now < at + 2 * PID_GUARD_S);
+        if let Some(s) = &self.targets.services {
+            let mut s = s.lock().unwrap_or_else(|e| e.into_inner());
+            s.retain(|x| {
+                !p.removed
+                    .iter()
+                    .any(|m| m.plan.service == x.service && m.carrier.get() == x.carrier)
+            });
+            for m in &p.added {
+                s.push(crate::telemetry::ServiceInfo::of(m.carrier, &m.plan));
+            }
+        }
+        Ok(())
     }
 
     /// Sends a program's change of audio tracks to the audio thread: the tables hold the
@@ -626,7 +834,7 @@ impl Reloader {
         }
         let busy = a.busy.entry(c.plan.id).or_default().clone();
         busy.store(true, std::sync::atomic::Ordering::Relaxed);
-        a.tx.send(crate::audio::AudioChange {
+        a.tx.send(crate::audio::AudioMsg::Change(crate::audio::AudioChange {
             program: c.plan.id,
             number,
             carrier: cid,
@@ -636,7 +844,7 @@ impl Reloader {
             follow: wiring.map(|w| w.follow),
             steps,
             busy,
-        })
+        }))
         .map_err(|_| "the audio thread is gone".to_owned())
     }
 
@@ -647,18 +855,47 @@ impl Reloader {
         now: i64,
         actions: &mut Vec<String>,
     ) -> Result<(), String> {
-        // the inputs first: on an error the input set has changed nothing
-        if (p.inputs || p.gates || p.programs.iter().any(|c| c.gates))
+        // the programs added are made first: on an error nothing has been applied
+        let mut made = Vec::new();
+        for m in &p.added {
+            let factory = self
+                .targets
+                .factory
+                .as_mut()
+                .ok_or("this server makes programs only at start")?;
+            made.push(
+                factory
+                    .make(m.carrier, &m.plan, new)
+                    .map_err(|e| format!("service {:?}: {e}", m.plan.service))?,
+            );
+        }
+        // the inputs then: on an error the input set has changed nothing
+        if (p.inputs || p.gates || !made.is_empty() || p.programs.iter().any(|c| c.gates))
             && let Some(i) = &self.targets.inputs
         {
-            let done = i
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .apply(new)
-                .map_err(|e| format!("the inputs could not be changed: {e:#}"))?;
-            actions.extend(done);
+            let mut set = i.lock().unwrap_or_else(|e| e.into_inner());
+            for x in &made {
+                set.add_ends(x.ends.clone());
+            }
+            match set.apply(new) {
+                Ok(done) => actions.extend(done),
+                Err(e) => {
+                    for x in &made {
+                        set.remove_ends(x.ends.program);
+                    }
+                    return Err(format!("the inputs could not be changed: {e:#}"));
+                }
+            }
+            for m in &p.removed {
+                set.remove_ends(m.plan.id);
+            }
         }
-        let hub_part = !p.programs.is_empty() || p.statmux.is_some() || p.overload.is_some();
+        self.apply_members(p, made, now)?;
+        let hub_part = !p.programs.is_empty()
+            || p.statmux.is_some()
+            || p.overload.is_some()
+            || !p.added.is_empty()
+            || !p.removed.is_empty();
         let hub = self
             .targets
             .hub
@@ -681,6 +918,8 @@ impl Reloader {
         }
         if hub_part {
             let msg = crate::video::HubReload {
+                add: std::mem::take(&mut self.joins),
+                remove: p.removed.iter().map(|m| m.plan.id).collect(),
                 programs: p
                     .programs
                     .iter()

@@ -179,14 +179,29 @@ pub struct ServiceInfo {
     pub inputs: [Option<String>; 2],
 }
 
+impl ServiceInfo {
+    /// The service of program `p` on carrier `carrier`.
+    pub fn of(carrier: crate::ids::CarrierId, p: &crate::config::ProgramPlan) -> Self {
+        ServiceInfo {
+            service: p.service.clone(),
+            carrier: carrier.get(),
+            program: usize::from(p.psip.number.get()),
+            channel: p.psip.channel.number.to_string(),
+            ladder: p.ladder.iter().map(|f| f.name().to_owned()).collect(),
+            codec: p.codec.codec().name(),
+            inputs: [p.live.clone(), p.standby.clone()],
+        }
+    }
+}
+
 /// Settings of the summary thread.
 pub struct Summaries {
     /// Every series.
     pub registry: Arc<Registry>,
     /// How often.
     pub every: Duration,
-    /// The services.
-    pub services: Vec<ServiceInfo>,
+    /// The services (a reload adds and takes off programs).
+    pub services: Arc<std::sync::Mutex<Vec<ServiceInfo>>>,
 }
 
 impl Summaries {
@@ -212,8 +227,11 @@ impl Summaries {
         if let (Some(c), Some(p)) = (get("carrier"), get("program")) {
             let svc = self
                 .services
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
                 .iter()
-                .find(|s| s.carrier.to_string() == c && s.program.to_string() == p);
+                .find(|s| s.carrier.to_string() == c && s.program.to_string() == p)
+                .map(|s| s.service.clone());
             if let Some(s) = svc {
                 // A track's codec is a field of its own (`audio_codec.<track>`), not part of
                 // every field's name.
@@ -221,7 +239,7 @@ impl Summaries {
                 if let Some(t) = get("track") {
                     r.push(t);
                 }
-                return (Entity::Service(s.service.clone()), r);
+                return (Entity::Service(s), r);
             }
         }
         if let Some(c) = get("carrier") {
@@ -308,6 +326,11 @@ impl Summaries {
             by.entry(Entity::Process).or_default().extend(cpu);
             prev_threads = threads;
 
+            let services = self
+                .services
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             for (entity, fields) in by {
                 let ev = Wide::new(entity.event()).with("interval_s", interval.as_secs_f64());
                 match &entity {
@@ -317,8 +340,7 @@ impl Summaries {
                     }
                     Entity::Input(i) => {
                         ev.set("input", i.clone());
-                        if let Some(s) = self
-                            .services
+                        if let Some(s) = services
                             .iter()
                             .find(|s| s.inputs.iter().flatten().any(|x| x == i))
                         {
@@ -327,7 +349,7 @@ impl Summaries {
                     }
                     Entity::Service(name) => {
                         ev.set("service", name.clone());
-                        if let Some(s) = self.services.iter().find(|s| &s.service == name) {
+                        if let Some(s) = services.iter().find(|s| &s.service == name) {
                             ev.set("carrier", u64::from(s.carrier))
                                 .set("program", s.program)
                                 .set("channel", s.channel.clone())
@@ -404,7 +426,7 @@ mod tests {
         let s = Summaries {
             registry: Arc::new(Registry::default()),
             every: Duration::from_secs(10),
-            services: vec![ServiceInfo {
+            services: Arc::new(std::sync::Mutex::new(vec![ServiceInfo {
                 service: "bars".into(),
                 carrier: 1,
                 program: 2,
@@ -412,7 +434,7 @@ mod tests {
                 ladder: vec!["720p".into()],
                 codec: "h264",
                 inputs: [Some("cam".into()), None],
-            }],
+            }])),
         };
         let l = |v: &[(&'static str, &str)]| -> Vec<(&'static str, String)> {
             v.iter().map(|(k, v)| (*k, (*v).to_owned())).collect()

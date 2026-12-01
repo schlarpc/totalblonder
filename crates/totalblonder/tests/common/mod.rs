@@ -82,6 +82,17 @@ pub fn ts_findings(ts: &[u8], rate: u64) -> (u64, Vec<String>) {
         .into_iter()
         .map(|r| format!("{} ({:?})", r.info().id, r.info().severity))
         .collect();
+    // (what was found, where: for whoever reads a failure)
+    if n > 0 {
+        for l in report
+            .details()
+            .lines()
+            .filter(|l| l.starts_with("S1") || l.starts_with("S2") || l.starts_with("S3"))
+            .take(20)
+        {
+            eprintln!("{l}");
+        }
+    }
     (n, rules)
 }
 
