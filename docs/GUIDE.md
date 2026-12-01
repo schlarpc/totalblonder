@@ -1032,7 +1032,7 @@ a DVD with few of them (some have one every minute or two) waits for one, with
 | Stream | Checked | Not checked |
 |---|---|---|
 | MPEG-2 | Every header and every macroblock (`tb-m2v-verify`, SCTE 43 rules for cable), group length, the decoder buffer in the transport stream (T-STD) at the rate the mux will use, `vbv_delay` against the picture sizes (H.262 Annex C.3.1) | Annex C's buffer over the whole sequence (the T-STD is what governs a transport stream); field pictures are refused |
-| H.264 | Headers, picture order and timing, the buffer model and the cable rules (`tb_h264::verify`, SCTE 128), profile and level against the PMT | The slice data itself (no entropy decoding) |
+| H.264 | Headers, picture order and timing, the buffer model and the cable rules (`tb_h264::verify`, SCTE 128), profile and level against the PMT; that the mux can fill a gap in it with repeats of its last picture (`PT-H264-REPEAT`: no `pic_order_cnt_type` 1, slice groups or memory management operation 5) | The slice data itself (no entropy decoding) |
 | AC-3, E-AC-3 | Framing, both CRCs, A/53's rules (48 kHz, bsid, rate; one substream of at most 5.1, or 7.1 on a `parameterized` program), constant rate, the descriptor; dialnorm against the loudness measured (below). Checked and passed by whole access unit (7.1: both substreams) | The dialog alone: the loudness measured is that of the whole mix |
 
 A stream also stops passing when input is lost (a TS continuity gap), when the input stalls or

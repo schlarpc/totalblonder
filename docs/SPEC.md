@@ -544,8 +544,25 @@ and refuses any packet that would break it; the packet waits one slot. The quant
 | PSIP PID smoothing buffer (0x1FFB, each EIT PID, each ETT PID) | 1,024 bytes | 250 kbit/s | Large sections are spread across slots, never sent back to back (standards-digest §2.3) |
 | AC-3 audio main buffer | 2,592 bytes | Decoder removes one frame per 32 ms | Bounds `audio_lead` |
 | E-AC-3 audio main buffer | 12,896 bytes (A/52 §G3.6.1) | One access unit per 32 ms | Bounds `audio_lead` |
-| H.264 MBn | BSmux + BSoh with Rbx = 1200 × MaxBR (H.222.0 §2.14.3.1) | Leak method | Video packets wait for room (`tb_mux::VideoTstd`) |
+| Video MBn | MPEG-2: BSmux + BSoh (+ VBVmax − vbv_buffer_size at Main level), Rbx = Rmax (H.222.0 §2.4.2.3); H.264: BSmux + BSoh with Rbx = 1200 × MaxBR (§2.14.3.1) | Leak method: into EBn at Rbx, *only while EBn is not full* | Video packets wait for room in a model of MBn and EBn together (`tb_mux::bucket::LeakMb`) **[changed 2026-12-01]** |
 | Video elementary buffer | The encoder's `vbv_bits` | Decoder removes one AU at each DTS | Guaranteed by the encoder if delivery is at `r_p`; the mux models it and counts violations |
+
+MBn drains into EBn only while EBn has room (H.222.0 §2.4.2.3: "If EBn is full, data are not
+removed from MBn"), and EBn empties only as access units are decoded. A stream delivered
+faster than the schedule its encoder counted on fills EBn and then MBn, so the mux models the
+two together: each video packet's PES payload enters MBn, MBn leaks at Rbx while EBn has
+room, each access unit leaves EBn at its DTS, and a packet waits while MBn has no room for
+184 bytes **[built 2026-12-01]**. Until then the mux modeled H.264's MBn alone (draining at
+Rbx always) and MPEG-2's not at all. A passed 6 Mbit/s CBR stream whose vbv_buffer_size is
+Main level's largest (D 306 ms, MBn 10,000 bytes) runs EBn about full; when its delivery rate
+rose before a switch out of passthrough (the grant for the encoder that takes over), the mux
+sent it ahead of its schedule, and `tb-ts-verify` found `TSTD-MB-OVERFLOW` by up to 78 bytes
+in the two seconds before every switch out (48 to 104 findings in 150 s on bagel, 36 in
+100 s with this build before the fix). The checker was right: its model is the clause's. The
+passed MPEG-2 stream's own buffers (its level, vbv_buffer_size and bit_rate) go to the mux
+with the switch (`tb_passthrough::MuxParams::mpeg2`); our MPEG-2 encoder's are its format's
+level, its vbv and its ceiling. With our encoders MBn never binds: the output is
+byte-identical to before where nothing switches.
 
 For MPEG-2 Main Profile at High Level the transport buffer drains far faster than the carrier
 rate, so video bursts are harmless (software-survey §5.3 item 6). The token bucket in §6.3
@@ -644,6 +661,20 @@ the pictures after it up to the next keyframe, and counts them (`late_au_total`)
 filled with repeats. The viewer sees a freeze of at most one GOP, as before, now without a
 carrier drop.
 
+**Repeats of film pictures [built 2026-12-01].** A repeat is presented where the picture shown
+last ends: its PTS and the fields it is shown for (three for a film picture with
+repeat_first_field or pic_struct 5 or 6), later by the frame periods its DTS was put off, so
+the time stamps stay on the stream's field grid. When the access unit that is to follow the
+repeats is queued (a key frame that may follow), the repeat is three fields long if two would
+end on the field that access unit begins with (MPEG-2: repeat_first_field with
+progressive_frame, where H.262 Table 8-7 allows it; H.264: pic_struct 5 or 6, where the stream
+is coded with fields and sends pic_struct): the field order goes on into it (H.262 §7.12,
+H.264 §D.2.3). Before, a repeat after a picture of three fields was presented a field early
+(over the picture before), and the key frame a 3:2 stream went on at could begin on the field
+the repeats ended on. When the access unit is not there yet the repeat is two fields; a key
+frame that comes later may then still begin on the other field (the case is rarer: the
+hub's own switches no longer need the mux's repeats in film mode, §12.1).
+
 **Repeats in the buffer models.** A repeat is a few hundred bytes at most (MPEG-2 480i: 288; H.264
 less). It goes through TBn, MBn and the token bucket like any access unit (its first
 packet from the urgent class, which spends credit the bucket may not have, a packet or two).
@@ -664,11 +695,13 @@ the output independently (`EQAM-VIDEO-DRY`, S1, 50 ms; §11.2).
 skips slots (`mux_underrun_slots_total`, the mux thread behind), the first packet goes late
 with every other packet. A stream whose syntax allows no repeat (H.264 `pic_order_cnt_type`
 1, memory management operation 5, slice groups, no VUI timing; anything before its first
-sequence header or SPS) is counted and left. A passed stream that ends back to back with its
-DTS keeps only the stream's own margin (above). In a 3:2 film stream, the key frame the
-stream goes on at may begin on the other field parity than the repeats end on (the encoder's
-cadence counted the pictures that were dropped): `tb-m2v-verify` says `OUT-FIELD-PARITY`
-there, as it did for the hole before.
+sequence header or SPS) is counted and left; such an H.264 stream is never passed through
+**[built 2026-12-01]**: the gate refuses it (`PT-H264-REPEAT`, with the same test the repeat
+maker uses, `tb_h264::repeat::syntax_allows`; a stream without VUI timing is already
+ineligible, its frame rate unknown, `PT-FORMAT-RATE`), and the server's own x264 streams never
+have it (the encoder's tests check every access unit). A passed stream that ends back to back
+with its DTS keeps only the stream's own margin (above). A 3:2 film stream that goes on at a
+key frame that came after the last repeat was made may begin it on the other field (above).
 
 For audio, the mux substitutes the pre-encoded silent AC-3 frame for each missing frame at
 once, because a silent frame is always valid in place of any other (software-survey §1). If a
@@ -1582,6 +1615,11 @@ has the design); this section is how the server runs them.
   channel. `dialnorm = 24` and `dialnorm = [low, high]` stay as the operator's word for an
   input (A/85 §7.3.5: content delivered at a loudness agreed with its originator), checked
   frame by frame (`PT-A-DIALNORM`), not measured.
+- **A stream the mux cannot keep alive is not passed [built 2026-12-01].** An H.264 group
+  with an SPS or PPS that a repeat cannot follow (`pic_order_cnt_type` 1, slice groups,
+  separate colour planes, no VUI timing) or a picture with memory_management_control_operation
+  5 is refused (`PT-H264-REPEAT`, SPEC §6.6): the mux could not fill a gap in it, and a gap
+  drops the carrier (§10.5).
 - **Switching** is a stream change (§12.1), carried out by the hub as the gate plans it: into
   passthrough, the encoder codes up to the plan's last picture and ends its stream, then the
   input's access units with the mux parameters of their stream; back, the passed stream's
@@ -2324,6 +2362,23 @@ An H.264 program steps the same way **[built 2026-11-30]**: a new worker at the 
 first (at the rate the statmux restarts it with), the old one drained (its last access unit
 with `end_of_seq`), the splice of step 3, and the mux's parameters of the new stream from
 `VideoTstd::h264` of its level.
+
+**Film mode across a switch [built 2026-12-01].** A film-mode program's pictures (of two and
+three fields, `tb_timeline::film`) are placed on the program's grid of display units, whichever
+session codes them: each picture's presentation time is that of its first unit since the
+program's start, and its first field the parity of that unit. A new session's pictures start
+where it starts; a session that missed frame periods (the gap of a switch, passthrough) starts
+anew where it is (`FilmTrack`, video.rs). Until 2026-12-01 a new session counted its pictures
+from 0: their times were the program's start, the mux refused them all, and a film-mode
+program showed nothing after its first switch (with §6.6, the PID was kept alive with repeats:
+3,674 in 150 s). The MPEG-2 switch fill of a film session starts where its last picture ended,
+each repeat with the parity of its unit, and is made three fields long where needed to end
+where the next session starts (`tb_timeline::film::bridge_units`): no gap in display time, the
+fields alternating into the next session (before, its frame-period repeats, top field first,
+were refused by the encoder after a picture of three fields, and the mux filled). A step of a
+film-mode program waits for a frame period at which its pictures end on a frame (about every
+other one with 3:2; a governor's step to its next decision), so that the next session, which
+starts on one, follows with the other field where nothing fills between (H.264).
 
 Viewers see the program freeze or go black for the gap and the TV's re-sync (about a second,
 depending on the TV), then the new format. Not updated: the `wide_aspect_ratio` flag of the

@@ -514,20 +514,81 @@ is the production default; H.264 splices enter 76.7 ms early. `tb-ts-verify` che
   for pt, m3`, `experiment_active` 1. `main` on the same input: 16 `EQAM-VIDEO-DRY` (dry up
   to +137.7 ms at the switches out, +33.9 ms at the worker kill).
 
-Not clean, and open:
-- **`TSTD-MB-OVERFLOW` (S2) on the passed CBR stream**, 48 to 104 a run, by 12 to 78 bytes,
-  in the 4 s around each switch out of passthrough. Not in `main`'s run on the same input
-  nor in this build's with `switch_fill = "none"`; why is not found. The passed stream enters
-  at `DTS − D` with `D` its VBV at the level's maximum, so its buffer runs full.
-- **A film-mode program stops after a session switch** (`film = "auto"`, `switch_every_s`;
-  both codecs; offline and real time): its new session delivers no picture. On `main` too
-  (offline, byte-identical without the fill); with this build the mux keeps the PID alive with
-  repeats (3,674 in 150 s), so the program freezes instead of vanishing. Not looked into.
+Not clean, and open (2026-11-30; the first two closed 2026-12-01, below):
+- ~~`TSTD-MB-OVERFLOW` (S2) on the passed CBR stream~~, 48 to 104 a run, by 12 to 78 bytes,
+  in the 2 s before each switch out of passthrough. Cause: the mux's model of MBn.
+- ~~A film-mode program stops after a session switch~~ (both codecs; offline and real time).
+  Cause: the new session's pictures had the program start's times.
 - The capture of the real-time run lost packets at 80 s (the machine was loaded): CC errors
   and decode errors there that the self-check did not see.
 - 296 of 4,516 PES of the passed CBR stream began within 66.7 ms of the edge, all back to
   back (the stream at its cap; none after it).
 - Not verified: the plant (the runs to make are in the report of this change), nixark, TVs.
+
+**Film switches, MBn with EBn, H.264 streams with no repeat (2026-12-01, bagel, RX 7900
+XTX).** SPEC §6.4, §6.6, §9.4, §12.1.
+
+- **A film-mode program after a switch.** The new session's film assembler counted display
+  units from 0, so its pictures had the presentation times of the program's start and the
+  mux refused them all (the carrier's `refused` count: 243 in 12 s offline). Now every
+  picture is placed on the program's grid whichever session codes it (`FilmTrack`,
+  `tb_timeline::film`, "Position"), the MPEG-2 switch fill of a film session goes on from
+  where its last picture ended to where the next starts with the parity of each field, and a
+  step waits for a frame period at which the pictures end on a frame. Offline, 12 s,
+  `switch_every_s = 3`, film MPEG-2 and H.264 480i with 720p MPEG-2 and H.264: refused 243
+  → 0; the film MPEG-2 PID 222 pictures with 0 parity breaks, 0 presentation times off the
+  field grid, 0 gaps in display time; the H.264 verifier 0 blocking; `tb-m2v-verify` S1–S3 0;
+  ffmpeg strict 0 errors. Tests: `tb_timeline::film` (a switch at every frame period of a 3:2
+  cadence and of the slate, with and without the fill), the hub's `film_tests` (same format,
+  1080i → 720p → 1080i, a raster change, into and out of passthrough, both codecs, every
+  phase), and `tests/film.rs` end to end (ignored by default: the reference kernels take 3
+  minutes; on HIP 1.3 s; pictures to the end, the field grid within a tick, fields
+  alternating through every switch, a caption cued after the switches read back).
+- **The mux's film repeats.** A repeat after a picture of three fields was presented a field
+  early, over that picture (seen at an H.264 switch offline), and a key frame after repeats
+  could begin on the field the repeats ended on. Now a repeat starts where the last picture
+  ends, and the last repeat before a queued key frame is three fields where needed. A tb-mux
+  test stalls a 3:2 stream at 16 phases: no overlap, whole frame periods between, the fields
+  alternating into the key frame (it fails with either part removed).
+- **`TSTD-MB-OVERFLOW` at switches out of passthrough.** The capture of a 100 s run of the
+  previous agent's setup (this build before the fix: 36 findings) showed it begins in the
+  last 2 s of the passed stream, not at the switch: from the gate's decision to leave, the
+  passed 6 Mbit/s stream (vbv_buffer_size the Main level's largest, D 306 ms, MBn 10,000
+  bytes) entered at exactly `DTS − D` back to back, ahead of the schedule of its vbv_delay
+  (in steady state 245 to 287 ms before its DTS). EBn ran full, and MBn, which drains only
+  while EBn is not full (H.222.0 §2.4.2.3), overflowed. The checker was right; the mux
+  modeled H.264's MBn draining always and MPEG-2's not at all. Now the mux models MBn with
+  EBn (`tb_mux::bucket::LeakMb`) for both codecs, with a passed MPEG-2 stream's own buffers.
+  A tb-mux test replays the transition and runs `tb-ts-verify`: 0 (6 with the old model).
+- **Real time, 150 s**, the previous agent's setup (a 480i MPEG-2 program passing the
+  6 Mbit/s CBR DVD-like stream over UDP, held off 10 s of every 30; an H.264 480i program
+  whose worker was killed at 70 s; a film MPEG-2 program switched every 20 s). Self-check:
+  0 findings. `tb-ts-verify` on the capture: S1 0, S3 0, S2 one `PTS-REPETITION` at the run's
+  last packet (the stop). No `EQAM-VIDEO-DRY`; the PES within 66.7 ms of the edge (619 on
+  the passed stream, 28 on the film program) all back to back. `tb-m2v-verify
+  --profile scte43-256qam` S1–S3 0 on both MPEG-2 PIDs; ffmpeg strict 0 errors on all three
+  video PIDs; the film program 3,574 pictures in 150 s (before: 3,674 repeats), 0 parity
+  breaks, 0 off the field grid, 10 gaps in display time of 2 to 12 fields (whole frames).
+- **Unchanged where nothing switches.** Offline, 20 s, the four programs above with no
+  `[experiment]`: the carrier is byte-identical to `main`'s (92,640,008 bytes), with the new
+  MBn model on for MPEG-2.
+- **H.264 streams with no repeat** are refused by the gate (`PT-H264-REPEAT`, the repeat
+  maker's own test `tb_h264::repeat::syntax_allows` and MMCO 5); a stream without VUI timing
+  is already ineligible (`PT-FORMAT-RATE`). The encoder's tests and the server's offline
+  H.264 test check that x264's streams never have them.
+
+Open:
+- **The film program's switch fill does not show in the real-time capture.** Offline (the
+  slate) the old MPEG-2 session's film repeats bridge to the new session with no gap. In the
+  real-time run the old session's last real pictures are followed by the mux's repeats (3 to
+  6 a switch, `waiting`), not the hub's; the new session's first access units then start
+  later than `DTS − D` (110 to 260 ms before their DTS), and at 3 of 7 switches a large first
+  picture (57 to 172 kB at 6 Mbit/s) was dropped as late with the pictures to the next key
+  frame (29 in all; the gaps above). The same happened in a 100 s run before the MBn change
+  (15 mux repeats, no drop). Not found why; the PID never ran dry and the field order held.
+- Not verified: nixark, the plant, TVs; H.264 film content in real time (offline slate
+  only); a raster change and a step-down of a film program in real time (unit tests only).
+
 ### 1.7 The modulator
 
 | Item | State |
