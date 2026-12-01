@@ -416,6 +416,40 @@ server's own 480i H.264 program as an input whose video passes.
 Not verified: dialnorm against real programs with dialog, music and effects (only beeps and
 tones); a frame-clock wrap under passed sound (none in these runs); nixark; TVs.
 
+**The encoder follows the source's raster (2026-11-30, bagel, RX 7900 XTX; SPEC §9.4.3).**
+A 480i MPEG-2 program (8 Mbit/s) fed over UDP with a DVD-like stream made by ffmpeg
+(720×480i 4:3, MP@ML, closed 15-picture GOPs, 5–6 Mbit/s, AC-3; on the left of rows
+100–299 single-pixel vertical lines, luma 16/235 by column). The input stopped at 70 s and
+came back 15 s later as a new session.
+
+- **Passthrough on, 140 s.** The raster on air was 704×480 for the first 7.0 s (the slate,
+  then the input's first half second through the class raster), then 720×480 to the end:
+  4,000 pictures. That includes passthrough in at 14.5 s, out when the input ended, the slate,
+  the input back, and passthrough in again at 100 s. There was one raster switch, at 7 s:
+  a 400 ms gap. The switches into passthrough had 100 ms gaps; the switch out had 567 ms.
+  `tb-m2v-verify --profile scte43-256qam`: no S1–S3 except the last picture, which the stop
+  cut. ffmpeg strict decode of the video and sound to 140 s: 0 errors.
+- **Passthrough off, 90 s.** 720×480 from 6.9 s to the end, also across the slate and back.
+- **Sharpness.** The mean difference between adjacent columns in the line pattern, per second
+  of output: 253.9 on every transcoded and passed second with this build. On `main`, where
+  the same input is scaled to 704, it was 148.4. The 720 samples are not resampled.
+- **Not clean, and why.** During these runs the machine was also running a game (154 to 260 %
+  of a core). The hub had late ticks, and the file output lost packets. In the 140 s run
+  `tb-ts-verify` found one CC error on the PSIP PID at 110 s, and the self-check found PCR
+  accuracy (S2) in two bursts. The 90 s run and a run of `main` at the same time had dozens
+  of CC errors. These runs show the raster and the sharpness, not timing; a run on a quiet
+  machine is still to be made.
+- **Encoder at each raster** (`tb-m2venc` on HIP, 60 interlaced pictures each): 720, 704,
+  640, 544, 528 and 352 × 480, 1440 and 1920 × 1080. `tb-m2v-verify scte43-256qam`: S1–S3 0.
+  ffmpeg strict: 0 errors. Sample aspect as decoded: 8:9, 10:11, 1:1, 20:17, 40:33, 20:11,
+  4:3, 1:1.
+- **Unchanged without it.** Offline, 8 s, a 480i MPEG-2, a 480i H.264 and a 720p MPEG-2
+  program: the carrier is byte-identical to `main`'s (offline has no live input, so the
+  class raster is used).
+
+Not verified: H.264 at 720×480 in real time (unit tests only); 1440×1080 sources in real time;
+a 16:9 DVD source; TVs at 720 against 704; nixark.
+
 ### 1.7 The modulator
 
 | Item | State |

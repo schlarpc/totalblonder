@@ -1598,7 +1598,8 @@ or 0xFFFF (§7.1.5); frame_pred_frame_dct 1 with progressive_frame 1 (§7.1.6).
   also sets the source aspect ratio AFD refers to, A/53-4 §6.2.4.2), or none. Both pass.
 - **Which tables we use.** The server checks passed MPEG-2 against SCTE 43 (verifier profile
   `scte43-256qam`: every carrier is 256-QAM, §2) and takes the class from the same table.
-  Our own encoder still makes the A/53 raster of its format (704×480 at 480i). Note: SCTE 54
+  Our own encoder codes the live input's raster when it is in the table (§9.4.3), else the
+  A/53 raster of its format (704×480 at 480i). Note: SCTE 54
   2024 §7.4 says MPEG-2 video on cable "shall comply with" A/53 Part 4, whose table has only
   704 and 640 at 480 lines; SCTE 43 2015 (R2021) is the cable MPEG-2 video standard and allows
   the rest. The owner asked for 720×480; a plant that follows SCTE 54 2024 to the letter would
@@ -1655,6 +1656,49 @@ What DVD video has, against the gate's rules and the standards:
 | DVD captions: user data 'CC' 0x01 0xF8 after the GOP header | Not ATSC or SCTE; A/53-4 §6.2.2 (receivers discard unknown user data); SCTE 43 §7.2.2 (line 21 captions shall be carried per A/53, may also be SCTE 20) | Not passed without A/53 captions (`PT-CAPTIONS-FORM`): on air they would be lost. The decoder (libav) turns them into A/53 caption data, which the encoder carries when the program has `captions = true` (measured, §STATUS 1.6b). Likewise SCTE 20 alone. With A/53 captions beside them, passes |
 | Other user data (an authoring tool's own) | A/53-4 §6.2.2 (receivers skip it) | Passes |
 | Field pictures | H.262 §6.1.1.3 | Refused (`PT-M2V-FIELD-PICTURES`), as before |
+
+#### 9.4.3 The encoder follows the source's raster **[built 2026-11-30]**
+
+Until 2026-11-30 a 720×480 source was scaled to 704 whenever it was transcoded, and every
+passthrough switch changed the raster. The owner asked why an input whose size is legal is
+rescaled. Now a program codes its live input's raster when that raster is legal on cable for
+the program's class, with the program's display aspect (`Format::raster_of`):
+
+| Class | MPEG-2 (SCTE 43 Table 3) | H.264 (SCTE 128-1 Tables 9A-9C) |
+|---|---|---|
+| 480i29.97 | 720, 704, 640, 544, 528, 352 × 480, aspect_ratio_information 2 (4:3) | the same six, aspect_ratio_idc of the row's 4:3 (10:11 at 720 and 704, 1:1 at 640, 40:33 at 544 and 528, 20:11 at 352) |
+| 1080i29.97, 1080p29.97 | 1920 and 1440 × 1080, 16:9 (1440 at High-1440 level) | 1920 and 1440 × 1080 (1440 with 4:3 samples) |
+| 720p59.94 | 1280 × 720 only | 1280 × 720 only |
+
+- **Who decides, and when.** The video hub, from the live input's own pictures (feed 0; the
+  standby input and the slate never decide). When the input's pictures have had another legal
+  raster (or no longer have one) for half a second, the program switches to a session at the
+  new raster through the step-down machinery (§12.1), at the same rung: a stream switch with
+  its sequence_end_code and new sequence header, the mux's parameters of the new stream, the
+  slate redrawn at the new raster. A new input session at another raster is the same. A step
+  of the overload governor lands on the input's raster at the new rung. Nothing is decided
+  while the program is passing or switching.
+- **What stays.** The slate and the standby input are made at the raster on air, so a fall
+  back does not switch the stream. A passed 720×480 stream and the encoder at 720×480 have the
+  same raster: a passthrough switch no longer changes it. PSIP and the PMT do not change. The
+  T-STD is MP@ML for every 480-line raster (Rx 18 Mbit/s); 1440×1080 has High-1440's (Rx 72
+  Mbit/s, vbv_buffer_size at most 448 units, the ceiling 14.68 Mbit/s at D = 0.5 s).
+- **The picture.** A picture at the frame's own raster whose shape is within 3 % of the
+  frame's is copied sample for sample (`devconv::fit`): 720×480 4:3 is 8:9 samples by H.262
+  §6.3.3 and 10:11 by BT.601 and SCTE 128-1, and neither reading is worth resampling every
+  line for. A 16:9 DVD picture (720×480, 32:27) in the 4:3 program is letterboxed, every
+  column kept. The H.264 stream at 720 says 10:11 (SCTE 128-1); the MPEG-2 stream says 4:3
+  over 720 (8:9). AFD is written at 720 and 704 (ST 2016-1 numbers no other 480-line raster);
+  at 640, 544, 528 and 352 a fitted picture has no AFD.
+- **Refused or scaled.** A raster outside the table (1280×1080, 720×576, 960×720) is scaled
+  to the class's raster as before. A session at a raster the arenas have no room for is
+  refused: the program keeps the class's raster, scaled, and the raster is not tried again
+  until the input's size changes. The arenas keep room for one 720×480 session per following
+  480i MPEG-2 program; other rasters open in what the arenas have to spare.
+- **`raster = "fixed"`** pins the class's A/53 raster. SCTE 54 2024 §7.4 asks MPEG-2 video on
+  cable to comply with A/53 Part 4, whose table has only 704 and 640 at 480 lines and no
+  1440×1080; SCTE 43 allows the rest (§9.4.1). A plant that follows SCTE 54 to the letter sets
+  `fixed` (and then 720×480 still passes, as SCTE 43 allows, unless the gate's table is A/53).
 
 ### 9.5 Fallback chain **[decided]**
 

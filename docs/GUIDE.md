@@ -153,6 +153,22 @@ H.264 instead:
 Each program falls back on its own: live input, then standby input, then a generated slate
 with the channel's name. When the live input comes back, the program switches back to it.
 
+**The raster follows the live input.** A program codes its live input's own picture size
+when cable allows that size for the program's format, so the picture is not scaled
+(SPEC §9.4.3). At 480i: 720, 704, 640, 544, 528 or 352 × 480; at 1080i and 1080p: 1920 or
+1440 × 1080; 720p is always 1280 × 720. A DVD source (720 × 480) goes out at 720 × 480,
+passed or transcoded. Any other size is scaled to the format's own raster (704 × 480 at
+480i), as before. A change of the input's size is a stream switch (a short freeze); the
+standby input and the slate are made at the size on air. To pin the format's own raster:
+
+```toml
+video = { format = "480i", max_kbps = 6000, raster = "fixed" }   # default "source"
+```
+
+Use `fixed` on a plant that follows SCTE 54 2024 to the letter: it asks for A/53's sizes
+(704 and 640 at 480 lines, no 1440 × 1080). SCTE 43, the cable MPEG-2 standard, allows all of
+the above. The metrics `video_raster_width` and `video_raster_height` say the size on air.
+
 A **service** gives a program its identity on the TV:
 
 ```toml
@@ -706,8 +722,11 @@ Table 3), so DVD video passes on a 480i program:
 
 The scan and frame rate must be the format's (480i: interlaced, 29.97 Hz). H.264 must be the
 format's own size. A picture of another size is refused with `PT-FORMAT-SIZE`, which lists
-the sizes that pass. At a switch between our 704×480 and a passed 720×480 the TV starts a new
-sequence; some TVs show the passed picture about 2 % wider (SPEC §9.4.1).
+the sizes that pass. A program whose encoder follows its input's raster (the default, §4)
+codes a 720×480 input at 720×480 too, so a switch does not change the size. With
+`raster = "fixed"` the encoder makes 704×480; at a switch between that and a passed 720×480
+the TV starts a new sequence, and some TVs show the passed picture about 2 % wider
+(SPEC §9.4.1).
 
 DVD video (from a DVD, stream-copied) passes when it is otherwise compliant: film (3:2
 pulldown flags), video, open GOPs, a sequence header per GOP, chapter breaks that end and
