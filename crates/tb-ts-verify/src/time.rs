@@ -475,6 +475,9 @@ pub(crate) struct Repeat {
     latched: u8,
     pub(crate) count: u64,
     max_gap: f64,
+    /// The longest gap from the moment it became expected to its first occurrence, s, when
+    /// longer than the limits ([`Repeat::expect_first_within`]).
+    first: f64,
 }
 
 impl Repeat {
@@ -487,6 +490,7 @@ impl Repeat {
             latched: 0,
             count: 0,
             max_gap: 0.0,
+            first: 0.0,
         }
     }
 
@@ -494,6 +498,24 @@ impl Repeat {
     pub(crate) fn expect_from(&mut self, pos: u64) {
         if self.last.is_none() {
             self.last = Some(pos);
+        }
+    }
+
+    /// Starts the clock without an occurrence, as [`Repeat::expect_from`], the first
+    /// occurrence allowed up to `secs` (or the limits, if longer) after `pos`: a stream's
+    /// start (`Options::stream_start_s`).
+    pub(crate) fn expect_first_within(&mut self, pos: u64, secs: f64) {
+        self.expect_from(pos);
+        self.first = secs;
+    }
+
+    /// The limit `lim` for the gap now running: before the first occurrence, at least the
+    /// start's allowance.
+    fn limit(&self, lim: f64) -> f64 {
+        if self.count == 0 {
+            lim.max(self.first)
+        } else {
+            lim
         }
     }
 
@@ -517,6 +539,7 @@ impl Repeat {
                 self.max_gap = gap;
             }
             for (i, &(lim, rule)) in self.limits.iter().enumerate() {
+                let lim = self.limit(lim);
                 if gap > lim && self.latched & (1 << i) == 0 {
                     let name = &self.name;
                     sink.emit(rule, Some(self.pid), || {
@@ -546,6 +569,7 @@ impl Repeat {
             return;
         };
         for (i, &(lim, rule)) in self.limits.iter().enumerate() {
+            let lim = self.limit(lim);
             if gap > lim && self.latched & (1 << i) == 0 {
                 self.latched |= 1 << i;
                 let name = &self.name;

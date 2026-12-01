@@ -2679,3 +2679,63 @@ fn avc_and_eac3_program_is_clean() {
         "{b:?}"
     );
 }
+
+/// A stream that starts with a preamble: before `t` s, the audio PID carries nothing and the
+/// video PID only its PCR-only packets; both streams begin at a PES start after it.
+fn preamble(spec: &Spec, t: f64) -> Stream {
+    let mut s = build(spec);
+    let at = s.at(spec, t);
+    let pcr = s.pcr_packets(0x31);
+    for pid in [0x31, 0x34] {
+        let from = s.starts(pid).into_iter().find(|&i| i >= at).unwrap();
+        // (an adaptation-only packet repeats the counter of the packet before: the one
+        // before the stream's first)
+        let cc = (s.packets[from][3].wrapping_sub(1)) & 0x0F;
+        for i in s.of_pid(pid) {
+            if i < from && pcr.contains(&i) {
+                s.packets[i][3] = (s.packets[i][3] & 0xF0) | cc;
+            } else if i < from {
+                s.null(i);
+            }
+        }
+    }
+    s
+}
+
+/// TR 101 290 §5.2.1 item 1.6 leaves the period to the user and item 2.5 begins with the
+/// first PTS: a start preamble of 1.5 s is within the start allowance (3 s by default), and
+/// found with an allowance of 1 s.
+#[test]
+fn a_start_preamble_is_within_the_start_allowance() {
+    let spec = Spec::default();
+    let s = preamble(&spec, 1.5);
+    let default = Options {
+        stream_start_s: Options::default().stream_start_s,
+        ..opts(&spec)
+    };
+    expect(&check(&s.bytes(), &default), &[]);
+    let strict = Options {
+        stream_start_s: 1.0,
+        ..opts(&spec)
+    };
+    let r = check(&s.bytes(), &strict);
+    let mut got: Vec<&str> = r.counts.keys().map(|r| r.info().id).collect();
+    got.sort_unstable();
+    assert_eq!(got, ["PID-MISSING", "PTS-REPETITION"], "{}", r.details());
+    // (once a stream has begun, its gaps have the usual limits)
+    let spec = Spec::default();
+    let mut s = preamble(&spec, 0.2);
+    let a = s.at(&spec, 1.0);
+    let b = s.at(&spec, 2.2);
+    for i in s.of_pid(0x34) {
+        if (a..b).contains(&i) {
+            s.null(i);
+        }
+    }
+    let r = check(&s.bytes(), &opts(&spec));
+    assert!(
+        r.counts.keys().any(|r| r.info().id == "PID-MISSING"),
+        "{}",
+        r.details()
+    );
+}

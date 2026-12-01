@@ -23,6 +23,8 @@ options:
   --pcr-target-ms M   PCR interval target for PCR-INTERVAL-TARGET (30)
   --pid-timeout S     PID-MISSING period for elementary and PCR PIDs, s (1)
   --psip-pid-timeout S  PID-MISSING period for EIT and ETT PIDs, s (60)
+  --stream-start-s S  how long a PID the PMT names may take to its first packet, and a
+                      video or audio PID to its first PTS, s (3: a start preamble)
   --no-buffer-model   do not run the T-STD and PSIP smoothing-buffer model
   --max-examples N    findings kept per rule with position and message (8)
   --details           print every kept finding
@@ -112,6 +114,10 @@ fn parse_args(args: &[String]) -> Result<Cli, CliError> {
             "--psip-pid-timeout" => {
                 let v = value(&mut it, a)?;
                 cli.options.psip_pid_timeout_s = float(&v, a)?;
+            }
+            "--stream-start-s" => {
+                let v = value(&mut it, a)?;
+                cli.options.stream_start_s = float(&v, a)?;
             }
             "--no-buffer-model" => cli.options.buffer_model = false,
             "--max-examples" => {

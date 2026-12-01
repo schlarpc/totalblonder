@@ -29,6 +29,14 @@ pub struct Options {
     pub pid_timeout_s: f64,
     /// How long an EIT or ETT PID named in the MGT may go without packets, s.
     pub psip_pid_timeout_s: f64,
+    /// How long after a PMT first names it an elementary or PCR PID may go before its first
+    /// packet, and a video or audio PID before its first PTS, s (when longer than
+    /// `pid_timeout_s` and 0.7 s). TR 101 290 §5.2.1 item 1.6 leaves the period to the user
+    /// (at most 5 s for video and audio), and item 2.5 is a repetition period, which begins
+    /// with the first PTS; this bounds a stream's start, such as a server's start preamble of
+    /// tables and PCR alone (1.5 s by default in this project, the audio beginning about
+    /// half a second after the video).
+    pub stream_start_s: f64,
     /// Run the buffer model (T-STD and PSIP smoothing buffer).
     pub buffer_model: bool,
     /// Keep up to this many recent findings for [`Checker::drain_events`] (0: none).
@@ -44,6 +52,7 @@ impl Default for Options {
             pcr_target_ms: 30.0,
             pid_timeout_s: 1.0,
             psip_pid_timeout_s: 60.0,
+            stream_start_s: 3.0,
             buffer_model: true,
             events_capacity: 0,
         }
@@ -229,6 +238,8 @@ struct SttState {
 struct RefInfo {
     since: u64,
     timeout: f64,
+    /// The period before the PID's first packet since `since` ([`Options::stream_start_s`]).
+    start: f64,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -1711,6 +1722,7 @@ impl Checker {
                     RefInfo {
                         since: now,
                         timeout: self.opts.pid_timeout_s,
+                        start: self.opts.stream_start_s,
                     },
                 );
             }
@@ -1720,6 +1732,7 @@ impl Checker {
                     RefInfo {
                         since: now,
                         timeout: self.opts.pid_timeout_s,
+                        start: self.opts.stream_start_s,
                     },
                 );
             }
@@ -1730,6 +1743,7 @@ impl Checker {
                     refs.entry(e.pid).or_insert(RefInfo {
                         since: now,
                         timeout: self.opts.psip_pid_timeout_s,
+                        start: self.opts.psip_pid_timeout_s,
                     });
                 }
             }
@@ -1787,7 +1801,7 @@ impl Checker {
                 e.service_type = ch.map(|c| c.0);
                 e.clist_eac3 = ch.map(|c| c.1).unwrap_or_default();
                 if Kind::of(st_type).is_video() || Kind::of(st_type).is_audio() {
-                    e.pts_rep.expect_from(now);
+                    e.pts_rep.expect_first_within(now, self.opts.stream_start_s);
                 }
                 st.es = Some(Box::new(e));
             }
@@ -1863,9 +1877,17 @@ impl Checker {
                 continue;
             }
             let since = last.map_or(r.since, |l| l.max(r.since));
+            // (before its first packet since it was named, the PID may take the start's
+            // period)
+            let started = last.is_some_and(|l| l >= r.since);
+            let limit = if started {
+                r.timeout
+            } else {
+                r.timeout.max(r.start)
+            };
             if now > since
                 && let Some(gap) = self.tb.dur(now - since)
-                && gap > r.timeout
+                && gap > limit
             {
                 if idx != u16::MAX {
                     self.pids[usize::from(idx)].missing_latched = true;
@@ -1874,7 +1896,7 @@ impl Checker {
                     self.pids[i].missing_latched = true;
                     self.pids[i].packets = 0;
                 }
-                let to = r.timeout;
+                let to = limit;
                 self.sink.emit(Rule::PidMissing, Some(pid), || {
                     format!("no packet for {gap:.2} s on a PID the tables reference (limit {to} s)")
                 });

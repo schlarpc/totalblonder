@@ -1423,6 +1423,9 @@ pub fn opts(spec: &Spec) -> Options {
         rate: Some(spec.rate as f64),
         tsid: Some(spec.tsid),
         max_examples: 4,
+        // (these streams begin at once, and are a few seconds long: a PID that never comes
+        // is found as before the start allowance)
+        stream_start_s: 0.7,
         ..Options::default()
     }
 }

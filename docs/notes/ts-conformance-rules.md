@@ -246,7 +246,7 @@ elementary stream (the framing the buffer model depends on).
 | `PES-DTS-REDUNDANT` | S2 | H.222.0 §2.7.5 | 110 | A DTS appears only when the decoding time differs from the presentation time: a DTS equal to the PTS is not coded. | yes |
 | `PES-DTS-ORDER` | S2 | H.222.0 §2.4.2.4 | 18 | The decoding time is not after the presentation time (DTS <= PTS, modulo 2^33). | yes |
 | `PES-PTS-NO-AU` | S2 | H.222.0 §2.7.5 | 110 | A PTS is coded only in a PES packet in which a picture start code (MPEG-2 video), an access unit (AVC) or an audio frame (AC-3, E-AC-3) begins (for audio, once the stream's framing is found). | yes |
-| `PTS-REPETITION` | S2 | TR 101 290 §5.2.2 item 2.5; H.222.0 §2.7.4 | 23-24; 109 | PES packets with a PTS arrive at most 700 ms apart on every video and audio PID. | yes |
+| `PTS-REPETITION` | S2 | TR 101 290 §5.2.2 item 2.5; H.222.0 §2.7.4 | 23-24; 109 | PES packets with a PTS arrive at most 700 ms apart on every video and audio PID; the first within --stream-start-s (3 s) of the PMT that names the PID (the period is a repetition, which begins with the first PTS). | yes |
 | `PES-LENGTH-VIDEO` | S3 | A/53-3 §5.5.1 | 13 | MPEG-2 video (stream_type 0x02) PES packets have PES_packet_length 0x0000. | yes |
 | `PES-STREAM-ID` | S3 | A/52 Annex A §A4.2; A/53-3 §5.5.2; SCTE 54 §7.7.1; H.222.0 Table 2-22 | 115; 14; 16; 36 | AC-3 and E-AC-3 PES packets use stream_id 0xBD (private_stream_1); MPEG-2 and AVC video use 0xE0 to 0xEF. | yes |
 | `PES-FLAGS` | S3 | A/53-3 §5.5; SCTE 54 §7.7 | 13; 15-16 | PES_scrambling_control is 00 and ESCR_flag, ES_rate_flag, PES_CRC_flag, PES_private_data_flag, pack_header_field_flag, program_packet_sequence_counter_flag and P-STD_buffer_flag are 0. | yes |
@@ -325,7 +325,7 @@ elementary stream (the framing the buffer model depends on).
 
 | ID | Sev | Clause | Page | Rule | Checked |
 |---|---|---|---|---|---|
-| `PID-MISSING` | S1 | TR 101 290 §5.2.1 item 1.6 | 22-23 | A PID referenced by a PMT (elementary and PCR PIDs) or by the MGT carries packets: elementary and PCR PIDs at least every --pid-timeout (1 s), MGT PIDs at least every --psip-pid-timeout (60 s). | yes |
+| `PID-MISSING` | S1 | TR 101 290 §5.2.1 item 1.6 | 22-23 | A PID referenced by a PMT (elementary and PCR PIDs) or by the MGT carries packets: elementary and PCR PIDs at least every --pid-timeout (1 s), the first within --stream-start-s (3 s) of the PMT that names it, MGT PIDs at least every --psip-pid-timeout (60 s). | yes |
 | `CAT-ERROR` | S1 | TR 101 290 §5.2.2 item 2.6 | 24 | Scrambled packets (transport_scrambling_control not 00) appear only with a CAT present; PID 0x0001 carries only table_id 0x01. | yes |
 | `PID-CONFLICT` | S2 | H.222.0 §2.4.3.3, §2.4.4.5, §2.4.4.9 | 21, 48, 51 | A PID has one role: it is not both a PMT PID and an elementary PID, nor an elementary PID of two stream types, nor a PSI or PSIP PID used for PES. | yes |
 | `PID-UNREFERENCED` | S3 | TR 101 290 §5.2.3 item 3.4a | 25 | Every PID other than 0x0000 to 0x001F, 0x1FFB and 0x1FFF is referenced by the PAT, a PMT, the CAT or the MGT within 0.5 s of appearing. | yes |

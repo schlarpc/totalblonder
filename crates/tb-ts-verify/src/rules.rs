@@ -365,7 +365,7 @@ rules! {
     PesEac3Au, "PES-EAC3-AU", Pes, S3, Yes, "A/52 Annex G §G3.3", "259-260",
         "An E-AC-3 PES payload begins with a syncframe of independent substream 0 that starts an access unit, and ends where an access unit ends: no access unit spans two PES packets (checked once the framing is found).";
     PtsRepetition, "PTS-REPETITION", Pes, S2, Yes, "TR 101 290 §5.2.2 item 2.5; H.222.0 §2.7.4", "23-24; 109",
-        "PES packets with a PTS arrive at most 700 ms apart on every video and audio PID.";
+        "PES packets with a PTS arrive at most 700 ms apart on every video and audio PID; the first within --stream-start-s (3 s) of the PMT that names the PID (the period is a repetition, which begins with the first PTS).";
 
     // ------------------------------------------------------------------ PCR and rate
     PcrRepetition, "PCR-REPETITION", Pcr, S1, Yes, "TR 101 290 §5.2.2 item 2.3a; H.222.0 §2.7.2", "23; 109",
@@ -483,7 +483,7 @@ rules! {
 
     // ------------------------------------------------------------------ cross-checks
     PidMissing, "PID-MISSING", CrossCheck, S1, Yes, "TR 101 290 §5.2.1 item 1.6", "22-23",
-        "A PID referenced by a PMT (elementary and PCR PIDs) or by the MGT carries packets: elementary and PCR PIDs at least every --pid-timeout (1 s), MGT PIDs at least every --psip-pid-timeout (60 s).";
+        "A PID referenced by a PMT (elementary and PCR PIDs) or by the MGT carries packets: elementary and PCR PIDs at least every --pid-timeout (1 s), the first within --stream-start-s (3 s) of the PMT that names it, MGT PIDs at least every --psip-pid-timeout (60 s).";
     PidUnreferenced, "PID-UNREFERENCED", CrossCheck, S3, Yes, "TR 101 290 §5.2.3 item 3.4a", "25",
         "Every PID other than 0x0000 to 0x001F, 0x1FFB and 0x1FFF is referenced by the PAT, a PMT, the CAT or the MGT within 0.5 s of appearing.";
     PidConflict, "PID-CONFLICT", CrossCheck, S2, Yes, "H.222.0 §2.4.3.3, §2.4.4.5, §2.4.4.9", "21, 48, 51",
