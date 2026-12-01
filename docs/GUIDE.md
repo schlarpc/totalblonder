@@ -853,7 +853,7 @@ read-only, with no authentication):
 
 | Path | What |
 |---|---|
-| `/healthz` | `ok` |
+| `/healthz` | `ok`; `degraded: ` and why while an `[experiment]` table is set (§13) |
 | `/api/metrics` | Prometheus text: per carrier, program, input, audio track and the modulator |
 | `/api/state` | JSON: `series`, the same values as the metrics; `passthrough`, each opted-in stream's mode and reasons (§12) |
 | `/api/config` | JSON: the plan the server runs, as `--check --explain` prints it (§3) |
@@ -871,6 +871,23 @@ H.264 programs watch `encoder_shed_total` and `encoder_late_total` (the CPU does
 up), `encoder_delay_ms` (from a picture to its coded picture; it must stay well under
 `delay_ms` − 600), `encoder_worker_restarts_total` and `encoder_circuit_open` (1: the worker
 keeps failing and is paused).
+
+**A video PID never runs dry.** The modulator drops a whole carrier for about half a second
+when a video PID runs dry by its reckoning (SPEC §10.5). The server keeps every video PES at
+least 66.7 ms clear of that: when no picture of a program is ready in time it sends a repeat
+of the last picture, and the program goes on at its next key frame (SPEC §6.6). Watch, per
+program (`carrier`, `program` labels):
+
+| Metric | What |
+|---|---|
+| `video_buffer_dry_margin_microseconds` | The least margin of the last half second: how long before the video buffer would have run dry by the modulator's rule the PES began. About 400,000 for our encoders; 76,700 while repeats fill; below 66,700 only for a passed stream that runs at its cap |
+| `video_buffer_dry_over_total` | PES that began less than 66.7 ms from that edge |
+| `video_repeats_total{cause}` | Repeats sent: `missing` (the encoder or passed stream had not delivered), `waiting` (the next picture may not enter the buffers yet, at a switch), `late` (it came too late and was dropped), `resync` (pictures up to a key frame were being dropped) |
+| `video_repeats_refused_total` | A repeat was due and the stream's syntax allowed none (a warning in the log): the carrier may drop |
+| `video_resync_dropped_total` | Pictures dropped after repeats until a key frame |
+| `video_end_codes_moved_total` | End codes taken off a stream's last access unit and sent on the last repeat (a switch whose new stream came late) |
+
+The checker's rule `EQAM-VIDEO-DRY` (S1) says the same from the output alone.
 
 **Built-in stream checker.** With `[output] self_check = true` (the default), an independent
 checker (`tb-ts-verify`) reads every carrier's output as it is sent. Its findings appear in the
@@ -1170,12 +1187,14 @@ The `[experiment]` table changes how video switches are made and makes switches 
 schedule. It is for an investigation on the real plant: which property of a video switch the
 modulator objects to (SPEC §10.5: it drops about half a second of a whole carrier when a
 stream reaches it late by its own reckoning). It is absent by default. When it is in the file
-the server says so at start, as a warning, with every value. Do not leave it in a production
+the server says so at start, as a warning, with every value; the gauge `experiment_active` is
+1 and `/healthz` answers `degraded: ...` while it is set. Do not leave it in a production
 configuration.
 
 ```toml
 [experiment]
-services = ["dvd"]            # the program ids it applies to; empty or absent: every program
+services = ["dvd"]            # the program ids it applies to (required: an empty or absent
+                              # list is refused, so the table never applies to every program)
 switch_every_s = 20           # every 20 s the program's encoder is switched to a new session
                               # of the format it is on (the step-down machinery, SPEC §12.1):
                               # a plain switch, with no passthrough and no raster change
@@ -1191,10 +1210,15 @@ switch_end_code = true        # false: the outgoing stream ends without sequence
                               # (MPEG-2) or end of sequence (H.264)
 switch_keep_mux_rate = false  # true: the mux keeps the old stream's delivery rate
 switch_keep_buffer_delay = false # true: the mux keeps the old stream's D and Rx
-switch_fill = "none"          # "repeats": an MPEG-2 switch keeps the picture cadence (below)
+switch_fill = "repeats"       # the default, as in production; "none": no fill (below)
+switch_overlap_ms = 50        # MPEG-2: the new session enters 50 ms before the old stream's
+                              # last DTS, with no fill (0 to 1000; below)
 switch_gop_timecode = "restart" # "continue": a new MPEG-2 session's GOP time codes go on
 video_pause_every_s = 30      # every 30 s the encoder's pictures are dropped ...
 video_pause_ms = 200          # ... for 200 ms (1 to 5000), then a key frame (below)
+video_pause_fill = "repeats"  # the default, as in production; "none": the hole is left
+video_pause_key_ms = 33       # the key frame is asked for this long after the pause (0 to
+                              # 2000; default one frame period)
 ```
 
 The switch settings apply to every video switch of the programs named: into and out of
@@ -1212,11 +1236,21 @@ gap settings do to each kind of switch:
 buffer: the new stream's buffer model is then not the one its encoder counted on, and the
 checkers may say so. It is there to tell the change of D apart from everything else.
 
-**`switch_fill = "repeats"`** (MPEG-2 only): no switch leaves a hole in the picture cadence.
-The outgoing stream goes on with repeats of its last picture, one each frame period, and the
-incoming stream's first picture follows the last repeat by one frame period, in PTS and in
-DTS. A repeat is a P picture whose macroblocks all copy the picture before (the pictures the
-encoder makes when it sheds or holds a picture): a few hundred bytes.
+**The fill and the guarantee.** Since 2026-11-30 the server never lets a video PID run dry
+(SPEC §6.6): at an MPEG-2 switch the outgoing stream's cadence goes on with repeats (below),
+and whatever does not come in time the mux fills with repeats of its own. Three settings take
+that away for one program, to show the modulator the old hole for comparison:
+`switch_fill = "none"`, `video_pause_fill = "none"` and `switch_overlap_ms`. With any of
+them the mux's guarantee is off for the program (`dry_guard=false` in the start line), the
+H.264 splices enter at the old stream's last DTS again, and `EQAM-VIDEO-DRY` findings are
+expected.
+
+**`switch_fill`** (MPEG-2; `"repeats"` is the default and production): no switch leaves a
+hole in the picture cadence. The outgoing stream goes on with repeats of its last picture,
+one each frame period, and the incoming stream's first picture follows the last repeat by
+one frame period, in PTS and in DTS. A repeat is a P picture whose macroblocks all copy the
+picture before (the pictures the encoder makes when it sheds or holds a picture): a few
+hundred bytes.
 
 - Between two encoder sessions (a step, `switch_every_s`), and into passthrough, the outgoing
   session codes the repeats. The gap before the new stream is what it was (about D), now
@@ -1225,12 +1259,19 @@ encoder makes when it sheds or holds a picture): a few hundred bytes.
   (`tb_m2v_syntax::tail`): temporal_reference counts on, the field parity goes on, vbv_delay
   0xFFFF. A stream that ends half a frame period off the program's grid (soft telecine) gets a
   first repeat of three fields, which brings it back to the grid and to the top field the
-  encoder starts with. Not possible, and the switch is made as before with a warning
-  (`switch_fill: the passed stream cannot go on with repeats`), when the stream codes
-  vbv_delay, has field pictures, or its parity does not meet the grid.
+  encoder starts with. Where that is not possible (the stream codes vbv_delay, has field
+  pictures, or its parity does not meet the grid; `switch fill: the passed stream cannot go
+  on with repeats here` at `info`), the mux's repeats fill instead (SPEC §6.6), with a
+  vbv_delay of their own.
 - The new encoder's first bytes enter the mux D before its first DTS, as always, plus the time
   the repeats still in the decoder's buffer take at its rate, so the two streams together
   never hold more than the new one alone (H.222.0 Annex K.3.3).
+
+**`switch_overlap_ms = N`** (MPEG-2 session switches: a step, `switch_every_s`, a raster
+change): no fill; the new session's first access unit may enter N ms before the old stream's
+last DTS (its first DTS that much earlier, so it keeps its whole D). To learn whether the box
+minds two streams overlapping in its buffer model. With N = 0 the new stream's first PES
+begins at the old stream's last DTS (`dry` 0, the H.264 splice's case before 2026-11-30).
 
 **`switch_gop_timecode = "continue"`**: a new MPEG-2 session's GOP time codes count the
 program's frame periods from its start, as the first session's do, so successive sessions
@@ -1241,7 +1282,12 @@ its own.
 the program's encoder (either codec) delivers no pictures from the first I or P picture
 after a point two frame periods ahead, for M ms, and goes on with a key frame, as the mux's
 late-drop rule would. One line per pause: `[experiment] video pause`, with the pictures
-dropped and the DTS gap.
+dropped and the DTS gap. With `video_pause_fill = "repeats"` (the default) the mux fills the
+hole with repeats and the key frame follows them. With `"none"` the hole is left: the key
+frame's PES begins at its DTS less D, so its `dry` (SPEC §10.5) is the DTS gap less D. The
+gap is about the pause, two frame periods and `video_pause_key_ms`; so with `video_pause_ms`
+about D less three frame periods, `video_pause_key_ms` from 0 to 70 sets `dry` from about
+−30 to +40 ms, to find the box's edge for a stream (the log line gives the gap).
 
 **One line per switch.** Each video switch on the carrier is logged once its new stream's
 first five access units have gone (`video switch on the carrier`; at `info` with an
