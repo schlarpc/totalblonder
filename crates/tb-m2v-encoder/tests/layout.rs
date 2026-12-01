@@ -28,6 +28,7 @@ fn config(o: &Record) -> SessionConfig {
         gop_phase: int("gop_phase").try_into().unwrap(),
         max_bitrate: int("max_bitrate").try_into().unwrap(),
         vbv_bits: int("vbv_bits").try_into().unwrap(),
+        vbv_reserve_bits: 0,
         bitrate: int("bitrate").try_into().unwrap(),
         fixed_q: [
             int("qi").try_into().unwrap(),

@@ -27,6 +27,15 @@ pub struct SessionConfig {
     pub max_bitrate: u64,
     /// vbv_buffer_size in bits; the buffer delay is `vbv_bits / max_bitrate`.
     pub vbv_bits: u64,
+    /// Bits of the buffer the rate control keeps free (0: none). The rate control runs with a
+    /// buffer delay of `(vbv_bits − vbv_reserve_bits) / max_bitrate`, while the stream (its
+    /// vbv_buffer_size) and the multiplexer (which starts each picture at `DTS − D`) keep
+    /// `D = vbv_bits / max_bitrate`: delivered at its rate, every picture is then all in the
+    /// decoder's buffer `vbv_reserve_bits / max_bitrate` before its decoding time, so the PES
+    /// that follows it back to back begins that long before its DTS (the modulator's margin,
+    /// SPEC §6.6). Not applied when the session's rate could not then carry its first picture
+    /// (`tb_m2v_rate::control::first_min`): the session opens with its whole buffer.
+    pub vbv_reserve_bits: u64,
     /// Initial target (at most `max_bitrate`); 0 = fixed quantizer.
     pub bitrate: u64,
     /// Fixed quantiser_scale_code per picture type (I, P, B) when `bitrate == 0`.
@@ -82,6 +91,7 @@ impl Default for SessionConfig {
             gop_phase: 0,
             max_bitrate: 0,
             vbv_bits: 0,
+            vbv_reserve_bits: 0,
             bitrate: 0,
             fixed_q: [6, 6, 8],
             aq: true,

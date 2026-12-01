@@ -768,7 +768,15 @@ impl Encoder {
         };
         let rc = match rc {
             Some(rc) => rc,
-            None => RateControl::new(c.bitrate, c.max_bitrate, c.vbv_bits, nmb, mbh, fps)?,
+            None => {
+                let open = |vbv| RateControl::new(c.bitrate, c.max_bitrate, vbv, nmb, mbh, fps);
+                // (the reserve where the rate still carries the first picture with it)
+                match open(c.vbv_bits.saturating_sub(c.vbv_reserve_bits)) {
+                    Ok(rc) => rc,
+                    Err(_) if c.vbv_reserve_bits > 0 => open(c.vbv_bits)?,
+                    Err(e) => return Err(e.into()),
+                }
+            }
         };
         let bi = match found {
             Some(bi) => bi,

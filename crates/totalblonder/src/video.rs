@@ -655,8 +655,18 @@ pub fn captioner(p: &ProgramPlan) -> Option<Subtitles> {
 }
 
 /// The encoder session of a program (SPEC §8.2): closed GOPs of 0.5 s, two B pictures, the
-/// ceiling in the sequence header, the buffer at `D = vbv / max`, constant target.
+/// ceiling in the sequence header, the buffer at `D = vbv / max`, constant target. A program
+/// that may pass its input's video keeps `tb_mux::VIDEO_DRY_MARGIN` of its buffer free in
+/// its rate control (SPEC §6.6, §9.4): at its cap after a switch out of passthrough the
+/// encoder's PES began as little as 19 ms before the largest DTS before them, back to back
+/// (measured on the plant, 2026-12-01).
 pub fn session_config(p: &ProgramPlan, phase: u32, capacity: u32) -> SessionConfig {
+    let reserve = if p.passthrough.is_some() {
+        let m = u128::from(tb_mux::VIDEO_DRY_MARGIN) * u128::from(p.max_bps);
+        u64::try_from(m.div_ceil(u128::from(crate::time::HZ))).unwrap_or(u64::MAX)
+    } else {
+        0
+    };
     let (w, h) = p.format.size();
     let (fps_n, fps_d) = p.format.fps();
     SessionConfig {
@@ -671,6 +681,7 @@ pub fn session_config(p: &ProgramPlan, phase: u32, capacity: u32) -> SessionConf
         gop_phase: phase,
         max_bitrate: p.max_bps,
         vbv_bits: p.vbv_bits,
+        vbv_reserve_bits: reserve,
         bitrate: p.max_bps,
         capacity,
         priority: p.priority,
@@ -1018,6 +1029,7 @@ fn same_stream(want: &ProgramPlan, have: &ProgramPlan) -> bool {
     want.format == have.format
         && want.max_bps == have.max_bps
         && want.vbv_bits == have.vbv_bits
+        && want.passthrough.is_some() == have.passthrough.is_some()
         && want.film == have.film
         && want.codec == have.codec
         && want.raster_source == have.raster_source
@@ -4915,6 +4927,39 @@ mod subtitle_tests {
                 assert!(g.abs_diff(*w) <= 4, "{fields}: {at:?} {want:?}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod reserve_tests {
+    use super::*;
+
+    /// A program that may pass its input's video keeps the modulator's margin of its buffer
+    /// free in its encoder's rate control (`vbv_reserve_bits`, 66.7 ms at its ceiling); one
+    /// that may not keeps its whole buffer, as before.
+    #[test]
+    fn a_passthrough_program_s_encoder_keeps_the_margin_free() {
+        let program = |n: u16, pass: &str| {
+            format!(
+                "[[carrier.program]]\nnumber = {n}\nid = \"p{n}\"\nshort_name = \"P{n}\"\n\
+                 virtual_channel = \"20.{n}\"\nsource_id = {n}\nlive_input = \"in{n}\"\n\
+                 video = {{ format = \"480i\", max_kbps = 8000{pass} }}\n\
+                 audio = [ {{ language = \"eng\" }} ]\n"
+            )
+        };
+        let text = format!(
+            "[[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n{}{}\
+             [[input.file]]\nid = \"in1\"\npath = \"/a.ts\"\n\
+             [[input.file]]\nid = \"in2\"\npath = \"/b.ts\"\n",
+            program(1, ", passthrough = true"),
+            program(2, "")
+        );
+        let plant = crate::config::load(&text).unwrap();
+        let ps = &plant.carriers[0].programs;
+        let (passing, plain) = (session_config(&ps[0], 0, 1), session_config(&ps[1], 0, 1));
+        assert_eq!(passing.vbv_reserve_bits, 533_867);
+        assert_eq!(plain.vbv_reserve_bits, 0);
+        assert_eq!(passing.vbv_bits, plain.vbv_bits);
     }
 }
 
