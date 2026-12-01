@@ -179,7 +179,7 @@ Verified: the unit tests of the loader and the supervisor; offline output byte f
 same before and after the rewrite for four configurations (the example, nixark's production
 settings, 16 carriers of 6 programs converted, and the same written by hand with [defaults]
 and one shared standby file; TB_OFFLINE_UNIX0 fixed, the reference kernels). Not yet: control
-endpoints other than the reload, a live network input shared by several programs.
+endpoints other than the reload and the source force, a live network input shared by several programs.
 
 **Reload [built 2026-12-01]** (SPEC §13.4, GUIDE §15). `SIGHUP`, `POST /api/reload` and
 `totalblonder --reload` run one transaction: every check of `--check` and `--check --env`, a
@@ -265,11 +265,55 @@ switch` a reload. Evidence:
   75 of them changing the video entry): both carriers nothing at S1–S3 (S4 only
   `SECT-VERSION-NOOP`); threads 10, file descriptors 9 (15 with the worker), resident memory
   362.8 → 364.5 MB, GPU memory 5,095–5,111 MB, metric series 199 throughout.
-- **Not built (2026-12-01), refused with the key and why:** audio tracks added, removed or
-  changed; passthrough opted in or out and video changes of a passthrough program; programs
-  and carriers added, removed or moved; inputs added, removed or re-addressed and a
-  program's `live_input` or `standby_input`; `POST /api/program/<id>/source`; a live network
-  input feeding several programs; `--experiment FILE`; reconsidering the restart-only keys.
+- **Audio tracks by reload [built 2026-12-01]** (SPEC §13.4, GUIDE §15). A track added,
+  taken off, or coded anew (codec, layout, rate, language, `input_track`), one track at a
+  time, each at its frame, in an order whose every state passes the lineup's rules (an AC-3
+  complete main track on an ordinary service at every instant) within the old or new audio
+  rate. Offline (HIP, `tests/reload.rs`): `audio_tracks_change_at_their_frames` (add a
+  second track, remove it, 2.0 stereo 192 → 5.1 384): carrier 2, program a, b's video
+  (0x41) and b's other track byte-identical to a run without the reload; only b's PMT, the
+  stepped PID, the PSIP (the EIT describes the event's audio, the CVCT the PIDs) and nulls
+  differ; PMT one version on, CVCT one on where its service location changes (not for the
+  recode, whose stream_type and language stay); `tb-ts-verify` nothing at S1–S3; ffmpeg
+  strict decode of each track. `a_wider_track_waits_for_the_statmux`: with the statmux each
+  step is granted from the video pool before it goes (logged grants 0 → 235,000 and
+  235,000 → 470,000 bit/s); taking the track off and adding it again 0.5 s later is refused
+  by the PID guard (5 s). Plan test: AC-3 → E-AC-3 with an AC-3 track added goes add-first.
+  `tb-mux` test: a track added, taken off and added again: every packet of the PID between
+  the PMT that lists it and the one that drops it, the continuity counter kept, PMT 0–3.
+  Without a reload the offline files (statmux, auto E-AC-3 and AC-3 tracks) are
+  byte-identical to main's. **Storm** (bagel, HIP, real time, statmux on, program b on a
+  looping file input: 160 reloads 0.5 s apart cycling a track added, a recode to 5.1, both
+  back, a name, a codec switch, a refused passthrough file and an invalid one; 80 applied,
+  40 refused (the passthrough file, and adds within the PID guard), 20 invalid, 20
+  unchanged; 115 track steps, 40 video entry switches): threads 12 throughout, file
+  descriptors 78 (84 with the x264 worker), resident memory 414 → 428 MB after warm-up and
+  flat (a run of the same plant without reloads: 415 MB), GPU memory 5,290–5,302 MB (without
+  reloads 5,275–5,288), metric series 235 at each sample; `/dev/shm` unchanged. Both
+  carriers nothing at S1–S3 after start-up (one start-up stall of both pacers, 8,575 slots
+  at 0.18 s, before any reload, as without reloads when the machine is loaded); ffmpeg
+  strict decode of both tracks' whole streams (3.6 MB and 0.3 MB) clean. Two faults found by
+  the storm and fixed: a CVCT version that never aired (S2 `SECT-VERSION-STEP`, a kept
+  table replaced before a switch carrying the same table), and GPU memory rising about
+  200 MB over 160 reloads (every change of the routes re-announced the input's streams to
+  its decoder worker; now only when the streams to open change). A first storm also had one
+  `CC-ERROR` on a video PID with 63 slots skipped while an x264 worker started (the machine
+  has no real-time priority); not seen in the second. **Not built:** a change of a program
+  that passes anything through (`passthrough`, `trusted_dialnorm`, or any track of such a
+  program): refused, its gates are made with its input; video and audio of one program in
+  one reload (two reloads).
+- **The operator's force [built 2026-12-01]** (SPEC §9.5, GUIDE §14).
+  `POST /api/program/<id>/source?force=standby|slate|auto`; `program_source_forced`,
+  `/api/state` `forced`, `/healthz` degraded while forced; kept across a reload, not across
+  a restart. Unit test (slate within `hold` and a GOP, live back within `promote_after` and
+  a GOP). Real time on bagel (file input): slate 1.27 s after the POST, kept by a reload,
+  `standby` with none configured stays on the slate, `auto` back to live 3.4 s later, a bad
+  value 400; `tb-ts-verify` nothing at S1–S3.
+- **Not built (2026-12-01), refused with the key and why:** passthrough opted in or out,
+  and video or audio changes of a passthrough program; programs and carriers added, removed
+  or moved; inputs added, removed or re-addressed and a program's `live_input` or
+  `standby_input` (the brief's item 3 beyond the force); a live network input feeding
+  several programs (item 4); `--experiment FILE`; reconsidering the restart-only keys.
 - Found and fixed on the way: a changed table kept its carousel schedule, so an MGT announced
   EIT-4..7 versions up to 30 s before they were sent (`MGT-VERSION`, any guide change); a
   switch from a shorter frame period to a longer one (720p → 480i, also a step down a 720p

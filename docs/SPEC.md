@@ -1874,6 +1874,22 @@ Rules **[proposed]**:
   keyframe cadence. Audio crosses over with a 20 ms fade at the same instant.
 - Below level 3 there is one more layer, inside the mux, for encoder failure: §6.6.
 
+**The operator's force [built 2026-12-01].** `POST /api/program/<id>/source?force=standby`
+(or `slate`, or `auto` to give the decision back) forces a program down its chain: the
+sources above the forced level count as unavailable to the selector
+(`source::LiveProvider`, `source::Force`), so it moves at the first GOP after `hold` (within
+about 1.5 s) by the chain's own rules, sound and picture together (the audio tracks follow
+the program's source), and back to `auto` the live input returns once it has delivered for
+`promote_after`. Forced to standby, a program whose standby fails still goes to the slate.
+It is the control to reach for when a channel's input is bad (a wrong feed, a frozen
+picture the input still sends). The force is shown in the metric
+`program_source_forced{service}` (0 none, 2 standby, 3 slate), in `/api/state` (member
+`forced`), and in `/healthz` (degraded while any program is forced: what airs is not what
+the inputs and the file say). It belongs to the program, so a reload keeps it. A restart
+starts every program on `auto`: a force answers an incident, and what a restart runs is
+the file (a channel that must stay on its standby belongs in the file: its `live_input`).
+A program with no input shows the slate whatever the force.
+
 ## 10. Modulator control and firmware defects
 
 The modulator is managed through CGI forms on a Boa web server, with root FTP and telnet on
@@ -2397,7 +2413,8 @@ capacity: the lowest-priority program stepped to 480i after 7 s, then one progra
 Plain HTTP/1.1 on `[control] bind`, default `127.0.0.1:8090`. No authentication; the bind
 address is the access control. **Built:** `GET /healthz`, `GET /api/metrics`, `GET /api/state`
 and `GET /api/config` (the plan the server runs, as `--check --explain` prints it, §13.2, with
-its reload generation and the last reload's report), `POST /api/reload` (§13.4), and
+its reload generation and the last reload's report), `POST /api/reload` (§13.4),
+`POST /api/program/<id>/source?force=standby|slate|auto` (§9.5), and
 `POST /api/modulator/pause` and `/resume` (§10.1) (`control.rs`). **Proposed:** the rest of the list below, among them
 the other control endpoints.
 
@@ -2529,7 +2546,8 @@ session first, the old stream ended cleanly with repeats to the new one (MPEG-2)
 (H.264), the mux's parameters with the new stream's first access unit, the statmux's
 `Controller::restart` (never above what the program had). One program switches at a time, when
 no other switch is in progress; a program whose switch is refused (no room) tries again a
-second later. *restart*: refused.
+second later. *track*: a program's audio tracks change one track at a time, each at its
+frame (below). *restart*: refused.
 
 **What is live, and its limits.**
 
@@ -2596,7 +2614,45 @@ second later. *restart*: refused.
   hold; a plan that does not fit is refused with the numbers (`reload::Limits::fit`). Measured
   on bagel: the default adds 116 MB of device memory to a plant of three formats (364 to
   480 MB).
-- Refused, needing a restart: audio tracks, inputs and their wiring
+- **Audio tracks [built 2026-12-01]** (`audio`: a track added or taken off, a track's codec,
+  layout, rate, language and `input_track`; class *track*). Tracks are matched by PID (a
+  track's PID is its place: `base + 4 + k`). Each track that changes is a step
+  (`reload::plan::audio_steps`): added, coded anew, or taken off. The steps go on air one at
+  a time, at least 4 frames (128 ms) apart, in an order in which every state on the way
+  passes the lineup's rules (`tb_psip::lineup::Carrier::new`: one primary track, a complete
+  main track, an AC-3 complete main track on an ordinary 0x02 service, so that rule holds at
+  every instant, not only before and after) and needs no more audio rate than the old or
+  the new tracks (the steps that lower the rate first, then each other order; none fits:
+  refused). The reload holds the program's tracks as on air in the tables
+  (`on_air::CarrierTables::hold_audio`, `tb_psip::build::OnAir::audio_entries`: the PMT and
+  the CVCT describe them, the EIT the lineup's); the audio thread makes each step at a frame
+  (`audio::AudioChange`): the new track is made then (its encoders, its loudness state, its
+  silent frames, its own PMT switch if it is an auto E-AC-3 track), and
+  `CarrierTables::switch_track` stamps the PMT with the MGT and CVCT of the same tracks (the
+  CVCT's service location descriptor lists every elementary PID, A/65 §6.9.5; a
+  parameterized service's component list its codecs) under the tables' lock. A new track's
+  stream is added to the mux with the PMT tied to its first frame, which the mux sends only
+  once that frame may start (`tb_mux::Mux::add_audio`); a recoded track's PMT is tied to its
+  first new frame on the same PID, which carries the mux's new buffer and lead
+  (`AudioAu::reconfig`); a removed track takes no more frames, and its PMT goes once its last
+  frame has gone whole, then the stream is gone (`Mux::end_audio`; its continuity counter
+  is kept for the PID). A removed PID is not given to a new track for `reload::PID_GUARD_S`
+  (5 s) after the reload that took it off, once that change is done: by then its PMT
+  without the PID has been repeated more than a dozen times and the old stream's last frame
+  has been presented, so no receiver joins the old stream to the new. **Rate**: with the
+  statmux every track that does not pass its input is in the carrier's flexible budget
+  (`audio::CarrierFlex`; a fixed track holds its rate, so the pool is unchanged without a
+  reload), so a step that needs more rate waits until the statmux has lowered video and
+  granted it, and one that needs less gives its rate back once its frames at the old rate
+  have left the mux and `FLEX_RELEASE` (1 s) has passed (§8.5). The carrier's budget is
+  checked for the new file by the load, as at start. **Routes**: a new track's routes from
+  the program's inputs are added when the reload is applied (`live::AudioWiring`; its queue
+  fills while it waits for its frame) and the old track's retired with it; the decoder
+  thread announces the streams again. **Series**: a track's metric series are added and
+  retired with it (`control::SeriesGroup`). Refused: a program that passes anything through
+  (its gates and queues are made with its input), video and audio of one program in one
+  reload, a change while the program's last one is still on its way.
+- Refused, needing a restart: inputs and their wiring
   (`live_input`, `standby_input`), programs and carriers added, removed or moved, identities on
   air (program number, channel number, source_id, service_type), the output's time base and
   sockets (`output`, carrier rate, pacing, interfaces), the GPU, the decoder pool, the state
@@ -2634,7 +2690,10 @@ invalid or failed: the file on disk is not what runs), in `GET /api/config`'s `r
 | A changed table keeps its carousel schedule (an EIT-4 30 s late against its MGT) | A changed table is sent at once |
 | A switch fill ends one old frame period before the new stream | It ends one period of the longer format before it (720p to 480i was refused as out of order) |
 | `/api/config` prints the plan at start; `/healthz` its reasons at start | Both read the running plan and the reload status when asked |
-| `on_air`, the audio thread's tracks and flexible budget, passthrough's program map, the hub sessions' channels, the pacers' groups, telemetry's series and service infos, the supervisor's desired state, the offline virtual clock's workers, the stop order | Unchanged by a reload by construction: everything that would change them (audio, passthrough, programs, inputs, carriers, the modulator, telemetry) is refused |
+| The audio thread's tracks, a program's tracks in `on_air`, the flexible budget's tracks, the decoder threads' audio queues and routes, the tracks' metric series | **Change with a reload** (2026-12-01): the audio thread takes `AudioChange`s; `on_air` holds a program's tracks as on air until each step; `CarrierFlex` takes new tracks (every track is in it); `live::AudioWiring`; `control::SeriesGroup` |
+| A switch's MGT and CVCT are prepared by the table thread, and the switch waits up to 2 s for them | **Built by the switch** from the table thread's last build's inputs (`on_air::BuildInputs`), under the lock; the hub waits, with no timeout, until they can be built (`can_switch`) |
+| Two table sets kept back while a switch waits: the later replaces the earlier | Every kept version airs, in order (`tb_mux` `settle`, `Carousel::send_now`) |
+| passthrough's program map, the hub sessions' channels, the pacers' groups, service infos, the supervisor's desired state, the offline virtual clock's workers, the stop order | Unchanged by a reload by construction: everything that would change them (passthrough, programs, inputs, carriers, the modulator, telemetry) is refused |
 
 **The classes of every key.** `totalblonder --reload-classes-md` prints the table; the check
 `reload-classes` holds this copy to it, and a test (`config::tests::every_key_has_a_reload_class`)

@@ -1342,11 +1342,27 @@ These changes do not need a rescan: `short_name`, `long_name`, and the guide (th
 file, an HLS input's events, `[guide] length_h`). TVs pick them up from the tables.
 
 **What needs a restart.** Many changes apply with a reload, live (§15): names, the guide,
-the statmux's floors and weights, importance, a program's format, rate, codec and captions. Others need a
+the statmux's floors and weights, importance, a program's format, rate, codec and captions,
+its audio tracks. Others need a
 restart, and a reload says which, and changes nothing. Check the file first with `--check`.
 A restart keeps the table versions and the source ids in the state file (`[state]`, §3), so
 TVs see the new tables as new. The schedule file is not configuration: the server reads it
 again every 10 seconds, with no reload.
+
+**When a channel's input is bad**, force the program off it, then fix the input at leisure:
+
+```sh
+curl -X POST 'http://127.0.0.1:8090/api/program/news/source?force=standby'  # or force=slate
+curl -X POST 'http://127.0.0.1:8090/api/program/news/source?force=auto'     # give it back
+```
+
+The program cuts to its standby input (or the slate) within about a second and a half,
+picture and sound together, and stays there whatever the input does. `force=auto` gives the
+decision back to the fallback chain: the live input returns once it has run cleanly for
+3 seconds. `/healthz` says `degraded` while any program is forced, `/api/state` lists each
+program's force (member `forced`), and the metric `program_source_forced` is 2 (standby) or
+3 (slate). A reload keeps the force; a restart does not (every program starts on `auto`):
+to keep a channel off its input for good, change its `live_input` in the file.
 
 **When a channel is bad, look here:**
 
@@ -1355,6 +1371,7 @@ again every 10 seconds, with no reload.
 | `totalblonder --config FILE --check --explain` | The plan: every value and where it came from, and each carrier's budget |
 | `/api/metrics` `program_source` | What a program shows: 1 its live input, 2 its standby input, 3 the slate |
 | `/api/metrics` `source_switches_total` | How often a program changed source: a live input that comes and goes |
+| `/api/metrics` `program_source_forced` | A program the operator forced to its standby (2) or the slate (3) |
 | `/api/metrics` `decoded_late_pictures_total` | Pictures an input's decoder delivered too late: a decoder or a CPU that does not keep up |
 | `/api/metrics` `audio_tracks_on_main_audio` | Tracks that carry the main audio because the input has none in their language (§6) |
 | `/api/metrics` `device_*`, and the modulator's alarms in the log | What the box reports: reachable, RF locked, TS sync errors, active alarms (§9.3) |
@@ -1402,6 +1419,7 @@ the generation, when it was loaded, the last report) and in the metrics
 | `video.format`, `max_kbps`, `film`, `raster`, `ladder`, `preset`, `threads` | That program freezes or goes black for about a second (the TV re-syncs to the new stream), as when the overload governor steps it down. Other programs are not touched. Programs change one at a time |
 | `video.codec` (MPEG-2 to H.264 or back), a format change that changes an H.264 program's level | As above, and the program's PMT names the new codec from the new stream's first picture. The TV restarts its video decoder there: expect it to re-acquire the picture (a second or two of black or a frozen picture on some sets). No rescan: the channel, its PIDs and its number stay. A TV that cannot decode H.264 loses the picture of that channel (MPEG-2-only sets) |
 | `captions.from` (on, off, from the input), `captions.language` | As for a format change: a new stream whose first picture carries the new captions, and the PMT's caption service descriptor changes with it. TVs show the new caption service once they read the new PMT (some only when the viewer selects captions again) |
+| `audio` (a track added or taken off; a track's `codec`, `layout`, `rate_kbps`, `language`, `input_track`) | The picture and the other tracks are not touched. Each changed track changes at one audio frame (32 ms), one track at a time: the PMT (and the channel's entry in the guide's table of channels) names the new track from its first frame, or drops a removed one after its last. A TV playing that track restarts its sound decoder there: expect a short gap or click, and some sets switch to the main track or need the viewer to pick the language again. A track added appears in the TV's audio menu; one taken off disappears (a TV on it falls back to the main track). With the statmux, a wider or added track starts only once video has given up its rate (a fraction of a second); a narrower or removed one gives it back a second after its last frame. No rescan |
 
 **What is refused, and why.** The server refuses a change it cannot make without a gap or an
 error on air, and names it:
@@ -1413,8 +1431,13 @@ error on air, and names it:
   one more program of each format MPEG-2, and one more H.264). The report gives the numbers;
   raise `spare_sessions` (a restart) to have more room;
 - a change of a program that passes its input through, other than its names, floor, weight
-  and importance;
-- audio tracks, inputs and which program uses them,
+  and importance (its audio tracks included), and `passthrough` and `trusted_dialnorm`;
+- a program's video and its audio tracks in one reload (make two reloads), a change of a
+  program's tracks while its last change is still going on air (a few seconds; reload
+  again), and a new track on a PID taken off less than 5 seconds ago (the old stream must be
+  gone from every TV first; tracks have PIDs by their place, so removing the last track and
+  adding one at once is refused);
+- inputs and which program uses them,
   programs and carriers added, removed or moved, a program's number, channel, source_id or
   service type;
 - the output (`[output]`, `[tuning.output]`), the GPU, the decoders, the state file, the
@@ -1433,6 +1456,7 @@ seconds.
 | Give a program more bit rate | `min_kbps` or `weight` (statmux), reload; `max_kbps` reloads too, with a short freeze |
 | Change a program's format | `video.format` within its ladder, reload (a short freeze); otherwise restart |
 | Change a program's codec, or its captions | `video.codec`, `captions`, reload (the TV re-acquires the picture; no rescan) |
+| Add, remove or change an audio track | `audio`, reload (that track's sound restarts at the change; keep a track's place to keep its PID: add at the end, remove from the end) |
 | Change the guide | the schedule file (read every 10 s, no reload), or `[guide]`, reload |
 | Add a program, an input or a carrier | restart |
 | Know what runs | `GET /api/config`: the plan, its generation, the last reload |
