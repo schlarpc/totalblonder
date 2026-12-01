@@ -145,12 +145,24 @@ fn stream(
 /// own D; the mux's counters; and how the passed stream's last access units left. With
 /// `planned`, the passed stream's access units carry the rate their delivery was planned at
 /// (`VideoAu::max_bps`), and MBn and EBn are kept within its vbv_buffer_size together
-/// (`Multiplex::within_bytes`), as the server gives a passed stream since 2026-12-01.
+/// (`Multiplex::within_bytes`), as the server gives a passed stream since 2026-12-01. Each
+/// access unit is queued `ahead` before its DTS.
 fn replay(
     boost: u64,
     gap: u64,
     planned: bool,
 ) -> (Vec<(Rule, u64)>, ProgramStats, Vec<AuDelivery>) {
+    let (found, s, r) = replay_ahead(boost, gap, planned, STC_HZ);
+    (found, s, r.map(|r| r.old).unwrap_or_default())
+}
+
+/// [`replay`], with every access unit queued `ahead` before its DTS, and the switch's report.
+fn replay_ahead(
+    boost: u64,
+    gap: u64,
+    planned: bool,
+    ahead: u64,
+) -> (Vec<(Rule, u64)>, ProgramStats, Option<SwitchReport>) {
     let vbv = 112 * 16_384; // VBVmax at Main level
     let rate = 6_000_000;
     let passed = seq(vbv, rate);
@@ -238,12 +250,12 @@ fn replay(
     for _ in 0..slots {
         let now = m.clock().stc(m.slot()).0;
         // each access unit is there well before it may go (`DTS − D`)
-        while next < aus.len() && aus[next].dts.0 <= now + STC_HZ {
+        while next < aus.len() && aus[next].dts.0 <= now + ahead {
             m.push_video(tb_mux::ProgramKey(0), aus[next].clone())
                 .unwrap();
             next += 1;
         }
-        if !boosted && now >= t0 + 3 * STC_HZ {
+        if boost > 0 && !boosted && now >= t0 + 3 * STC_HZ {
             boosted = true;
             m.set_video_rate(tb_mux::ProgramKey(0), ts_rate + boost);
         }
@@ -265,12 +277,44 @@ fn replay(
     .into_iter()
     .map(|r| (r, report.count(r)))
     .collect();
-    let old = m
-        .take_switch_reports()
-        .first()
-        .map(|r| r.old.clone())
-        .unwrap_or_default();
-    (found, m.program_stats(tb_mux::ProgramKey(0)).unwrap(), old)
+    let report = m.take_switch_reports().into_iter().next();
+    (
+        found,
+        m.program_stats(tb_mux::ProgramKey(0)).unwrap(),
+        report,
+    )
+}
+
+/// A rate set while a new stream's first access unit waits in the queue is newer than the
+/// rate that access unit's parameters carry (made when its switch was decided): the new
+/// stream keeps it (found on the plant, 2026-12-01: a statmux raise undone by the switch,
+/// the encoder at the raised rate, its pictures dropped as late two seconds later). Without
+/// a rate set meanwhile the new stream takes its own.
+#[test]
+fn a_rate_set_while_a_new_stream_waits_is_kept() {
+    let ts_rate = ts_rate_for(6_000_000, 30_000, 1001, 30);
+    let own = ts_rate_for(4_000_000, 30_000, 1001, 30);
+    // queued as they come (a second ahead): the boost at 3 s is before the new stream's
+    // first access unit is queued, and the new stream's own rate applies (the server gives
+    // the access unit the grant of that time)
+    let (_, s, r) = replay_ahead(3_000_000, 0, false, STC_HZ);
+    let r = r.unwrap();
+    assert_eq!(r.rate_bps, (ts_rate + 3_000_000, own), "{s:?}");
+    // all queued at once: the boost comes while the new stream waits, and is kept
+    let (found, s, r) = replay_ahead(3_000_000, 0, false, 20 * STC_HZ);
+    let r = r.unwrap();
+    assert_eq!(
+        r.rate_bps,
+        (ts_rate + 3_000_000, ts_rate + 3_000_000),
+        "{s:?}"
+    );
+    for (rule, n) in &found {
+        assert_eq!(*n, 0, "{} {n} times; {s:?}", rule.info().id);
+    }
+    assert_eq!(s.video_dropped + s.resync_dropped + s.video_sent_late, 0);
+    // and with no rate set, its own
+    let (_, _, r) = replay_ahead(0, 0, false, 20 * STC_HZ);
+    assert_eq!(r.unwrap().rate_bps, (ts_rate, own));
 }
 
 /// The replay with the grant raised by 3 Mbit/s for the last two seconds of the passed

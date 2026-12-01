@@ -347,7 +347,9 @@ pub struct VideoReconfig {
     /// rate [`Mux::set_video_rate`] set last. A stream whose rate the statmux grants as it goes
     /// (a passed-through input, whose rate rises before its access units need it) takes
     /// `None`, so that a grant made while the access unit waited in the queue is not undone
-    /// when it reaches the head.
+    /// when it reaches the head. A rate set while the access unit waits in the queue
+    /// ([`Mux::set_video_rate`]) is newer, and replaces this one; the caller gives the rate of
+    /// the time it queues the access unit, not of the time it decided the switch.
     pub rate_bps: Option<u64>,
     /// The codec from here on ([`VideoConfig::codec`]). A change also sets
     /// [`VideoConfig::es_priority_on_key`] as [`VideoConfig::new`] does.
@@ -1791,11 +1793,16 @@ impl Mux {
     }
 
     /// Changes program `i`'s video delivery rate from the current slot on (SPEC §8.5 says
-    /// in which order relative to the encoder).
+    /// in which order relative to the encoder). It is newer than the rate of any stream
+    /// waiting in the queue to start ([`VideoReconfig::rate_bps`], made when its switch was
+    /// decided): that stream keeps this one.
     pub fn set_video_rate(&mut self, key: ProgramKey, bps: u64) {
         let now = self.clock.stc(self.slot).0;
         if let Some(p) = find_mut(&mut self.programs, key) {
             let v = &mut p.video;
+            for r in v.queue.iter_mut().filter_map(|q| q.au.reconfig.as_mut()) {
+                r.rate_bps = None;
+            }
             v.cfg.rate_bps = bps;
             let cap = match &v.cur {
                 Some(c) => c.max_bps,

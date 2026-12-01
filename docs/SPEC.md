@@ -1550,6 +1550,20 @@ order differs by direction (software-survey §5.3 item 4):
 - **Increase.** Raise `r_p` first, then the encoder's cap.
 - **Funding.** An increase may use only rate released by decreases that have completed. In
   between, the released rate is sent as nulls.
+- **A new stream** (a step, a raster change, a reload's switch: `Controller::restart`) takes
+  the mux's rate with its first access unit, a second or more after the switch was decided.
+  It takes the grant of the time its first access unit is queued (the hub reads the
+  controller's mux rate then), and a grant made while that access unit waits in the mux's
+  queue replaces it there (`tb_mux::Mux::set_video_rate`) **[fixed 2026-12-01]**. Until then
+  it carried the rate of the decision: a raise the statmux made meanwhile (the encoder already
+  at the raised rate) was undone when the new stream started, and the mux delivered below the
+  encoder's rate until the next grant. On the plant the program was raised to its 8 Mbit/s
+  ceiling within a tick of a raster switch and stayed at 7.47 Mbit/s in the mux (its ceiling
+  allowed no further grant); with the switch fill's full-size pictures (GUIDE §13) 14 pictures
+  were dropped as late about two seconds later (the first late one a 67 kB P picture).
+  Offline (`tests/reload.rs` `a_switch_drops_no_picture_as_late`, a 10 % ceiling raise by
+  reload with the statmux): 28 pictures dropped before, none after; `tb-mux` test
+  `a_rate_set_while_a_new_stream_waits_is_kept`.
 
 **Audio that follows its source [built].** An `auto` audio track (§8.3) codes mono at most
 96, stereo at most 192 and 5.1 at its `kbps` (the descriptor's `bit_rate_code` says "at most

@@ -1185,6 +1185,14 @@ impl Statmux {
             .find(|x| x.id == c)
             .and_then(|x| x.ctl.as_mut())
     }
+
+    /// The transport rate the mux is to deliver the encoder's stream of `s` at now, as the
+    /// controller has it: its last grant, or what a restart gave a new stream (SPEC §8.5).
+    /// `None` without a controller for the program.
+    fn mux_ts(&self, s: &HubSession) -> Option<u64> {
+        let (_, mux) = self.ctl(s.carrier)?.rates(s.plan.id.statmux())?;
+        Some(s.plan.ts_bps_for(mux, self.pcr_ms))
+    }
 }
 
 /// The session of the program a statmux command of carrier `carrier` names.
@@ -3637,9 +3645,23 @@ pub fn run<D: SurfaceDevice>(
                             p.last_kept = Some(d);
                         }
                     }
-                    let r = reconfig[i].take().map(|r| match fill_tail[i].as_mut() {
-                        Some(tail) => after_repeats(r, tail, au.dts, s.stc0, min_ts),
-                        None => r,
+                    // A new stream's rate is the grant of the time its first access unit is
+                    // queued, not of the switch's decision a second or more before: the
+                    // statmux may have raised the program since, and the encoder codes at
+                    // the raised rate. (On the plant the mux went back to the rate of the
+                    // decision, below the encoder's, and dropped pictures as late two seconds
+                    // on.) A grant made while the access unit waits in the mux's queue
+                    // replaces this one there (`tb_mux::Mux::set_video_rate`).
+                    let r = reconfig[i].take().map(|mut r| {
+                        if r.rate_bps.is_some()
+                            && let Some(ts) = sm.as_ref().and_then(|m| m.mux_ts(s))
+                        {
+                            r.rate_bps = Some(ts);
+                        }
+                        match fill_tail[i].as_mut() {
+                            Some(tail) => after_repeats(r, tail, au.dts, s.stc0, min_ts),
+                            None => r,
+                        }
                     });
                     if r.is_some() {
                         fill_tail[i] = None;
