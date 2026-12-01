@@ -504,18 +504,18 @@ is the production default; H.264 splices enter 76.7 ms early. `tb-ts-verify` che
   pauses (MPEG-2 `OUT-FIELD-PARITY` 5, H.264 `FIELD-PARITY` 12) are the same with and without
   the fill: the pause's cut, not the repeats. The 720p H.264 program's 4 ffmpeg errors ("co
   located POCs unavailable") are there without the fill too (the pause's cut).
-- **Real time, 150 s** (three programs: a 480i MPEG-2 program passing a 6 Mbit/s CBR
+- **Real time, 150 s, three runs, the last after the rebase onto the new configuration** (three programs: a 480i MPEG-2 program passing a 6 Mbit/s CBR
   720×480i stream that codes vbv_delay, over UDP, held off 10 s of every 30; an H.264 480i
   program whose x264 worker was killed at 70 s; a film-mode MPEG-2 program switched every
   20 s). Self-check: no `EQAM-VIDEO-DRY`; the capture's largest `dry` outside back-to-back
-  PES −76.7 ms. The four switches out of the passed stream were filled by the mux (12
+  PES −76.7 ms. The four switches out of the passed stream were filled by the mux (12 to 22
   repeats with coded vbv_delay, the end code moved to the last repeat 4 times); the killed
   worker: 1 to 7 repeats, back at its IDR; `/healthz` said `degraded: [experiment] is set
   for pt, m3`, `experiment_active` 1. `main` on the same input: 16 `EQAM-VIDEO-DRY` (dry up
   to +137.7 ms at the switches out, +33.9 ms at the worker kill).
 
 Not clean, and open:
-- **`TSTD-MB-OVERFLOW` (S2) on the passed CBR stream**, 57 to 104 a run, by 12 to 78 bytes,
+- **`TSTD-MB-OVERFLOW` (S2) on the passed CBR stream**, 48 to 104 a run, by 12 to 78 bytes,
   in the 4 s around each switch out of passthrough. Not in `main`'s run on the same input
   nor in this build's with `switch_fill = "none"`; why is not found. The passed stream enters
   at `DTS − D` with `D` its VBV at the level's maximum, so its buffer runs full.
