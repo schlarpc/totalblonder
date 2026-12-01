@@ -156,6 +156,16 @@ fn m2v_clean(ts: &[u8], pid: u16, sequences: usize) {
     );
 }
 
+/// The longest time between two pictures of `pid` in presentation order, ms (each PES one
+/// picture).
+fn pts_gap_ms(ts: &[u8], pid: u16) -> f64 {
+    let mut pts: Vec<i64> = demux(ts, pid).iter().map(|p| p.pts).collect();
+    pts.sort_unstable();
+    pts.windows(2)
+        .map(|w| (w[1] - w[0]) as f64 / 90.0)
+        .fold(0.0, f64::max)
+}
+
 /// The versions of the CVCT (table 0xC9 on 0x1FFB) in the order they first appear.
 fn cvct_versions(ts: &[u8]) -> Vec<u8> {
     let mut v: Vec<u8> = Vec::new();
@@ -286,7 +296,7 @@ fn reloads_change_only_what_they_name() {
         "A",
         "format = \"480i\", max_kbps = 4000, ladder = []",
     );
-    let r = run(d, "format", &base_hd, &[(at, down)], secs);
+    let r = run(d, "format", &base_hd, &[(at, down.clone())], secs);
     assert_eq!(r.results, vec!["applied"]);
     let diff = differing(&pids(&none_hd.ts[0]), &pids(&r.ts[0]));
     assert!(
@@ -295,6 +305,24 @@ fn reloads_change_only_what_they_name() {
     );
     clean(&r.ts[0], "format, carrier 1");
     m2v_clean(&r.ts[0], 0x41, 2);
+    assert!(
+        pts_gap_ms(&r.ts[0], 0x41) < 70.0,
+        "format: a hole in b's pictures"
+    );
+    // … from a shorter frame period to a longer one, 720p to 480i: the switch fill ends a
+    // 480i period before the new stream (until 2026-12-01 it ended one 720p period before,
+    // the new stream's first access unit was refused as out of order, and with it the mux's
+    // new parameters, and its first half second was lost)
+    let base_720 = plant(&gpu, false, "", "A", "format = \"720p\", max_kbps = 8000");
+    let r = run(d, "format-720", &base_720, &[(at, down)], secs);
+    assert_eq!(r.results, vec!["applied"]);
+    clean(&r.ts[0], "720p to 480i, carrier 1");
+    m2v_clean(&r.ts[0], 0x41, 2);
+    let gap = pts_gap_ms(&r.ts[0], 0x41);
+    assert!(
+        gap < 70.0,
+        "720p to 480i: a hole of {gap:.1} ms in b's pictures"
+    );
     // … and a format it has no room for, refused
     let up = plant(
         &gpu,

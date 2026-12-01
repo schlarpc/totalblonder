@@ -3517,15 +3517,21 @@ pub fn run<D: SurfaceDevice>(
                             }
                         });
                         let t_new = timing.p0 + resume[i].unwrap_or(k + 1) * tick;
+                        // The fill's last repeat (DTS = PTS) is decoded before the new
+                        // stream's first picture, whose DTS is a frame period of the new format
+                        // before t_new: from a shorter period to a longer one (720p to 480i) one
+                        // old period is not enough, and the new stream's first access unit,
+                        // with the mux's new parameters, was refused as out of order.
+                        let until = t_new.saturating_sub(old_period.max(per));
                         if fills {
                             fill[i] = Some(Fill {
-                                until: t_new.saturating_sub(old_period),
+                                until,
                                 every: old_every,
                                 period: old_period,
                                 film: film[i].as_ref().map(FilmTrack::fill),
                             });
                             fill_tail[i] = Some(Vec::new());
-                            step_ev.set("fill_until_ms", t_new.saturating_sub(old_period) / 27_000);
+                            step_ev.set("fill_until_ms", until / 27_000);
                         }
                         if s.exp.as_ref().is_some_and(|e| e.continue_timecode) {
                             encs[i].set_time_code_start(&mut cx, (t_new - timing.p0) / per);
