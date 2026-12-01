@@ -41,7 +41,7 @@ pub fn mux_config(
 ) -> MuxConfig {
     let ms = HZ / 1000;
     MuxConfig {
-        rate: o.rate,
+        rate: c.rate,
         stc0: Stc(stc0),
         programs: c
             .programs

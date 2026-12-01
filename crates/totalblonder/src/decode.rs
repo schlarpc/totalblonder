@@ -9,12 +9,11 @@
 //! correction that moves the input (to the host, or out) makes the thread announce its streams
 //! again with the new placement. A seat gives its share back when it is dropped.
 //!
-//! - **NVDEC** (CUDA): [`tb_timeline::admission::DecoderBudget::place`], the decoder's
-//!   capacity measured on the reference card. Over the share, inputs go to software, whatever
-//!   they cost there.
-//! - **VA-API** (HIP, AMD): no capacity has been measured, so every input goes to the device.
-//! - **Host** (`decode = "host"`, or the reference device): every input in software, without
-//!   a budget, as before admission control.
+//! - **NVDEC** (CUDA) and **VA-API** (HIP, AMD): every input the card has memory for starts
+//!   on the card's decoder, and the governor moves those that make it late
+//!   ([`crate::placement`]). (A first place from a capacity table measured on one card, the
+//!   old `placement = "table"`, was never used by default and is gone.)
+//! - **Host** (`[input] decode = "cpu"`, or the reference device): every input in software.
 //!
 //! Whatever the placement, libav decodes on the host when the device does not take a stream
 //! (its profile, or no decoder session left); the worker says so in every picture, and the
@@ -24,7 +23,7 @@ use std::sync::{Arc, Mutex};
 
 use tb_decoder_client::proto::wire::HwDecode;
 use tb_media::{CodecId, DecodeOn, Rational, SourcePicture, StreamInfo};
-use tb_timeline::admission::{Codec, DecoderBudget, Grant, InputKind, Route};
+use tb_timeline::admission::{Codec, InputKind};
 
 use std::time::{Duration, Instant};
 
@@ -74,17 +73,11 @@ pub struct AdmissionGauges {
     /// How busy the card's video decoder was over the last minute, in percent (0 where the
     /// card does not say).
     pub card_use: Gauge,
-    /// Millionths of the decoder's planned capacity admitted (NVDEC only).
-    pub device_ppm: Gauge,
-    /// Thousandths of a core the inputs the decoder had no room for take in software (NVDEC
-    /// only; an estimate from the measured table).
-    pub host_millicores: Gauge,
 }
 
 enum Policy {
     Host,
-    Unmeasured,
-    Budget(DecoderBudget),
+    Device,
 }
 
 /// The server's admission to the video decoder.
@@ -94,8 +87,6 @@ pub struct Admission {
     gauges: AdmissionGauges,
     /// The places as measured ([`crate::placement`]).
     governor: Mutex<Governor>,
-    /// The first place of an input is the card, not the table's.
-    measured: bool,
     /// The machine's idle time as last read from `/proc/stat`: (when, idle and total ticks).
     cpu: Mutex<Option<(Instant, u64, u64)>>,
     /// The card's own word on how busy its decoder is, where it gives one.
@@ -110,32 +101,19 @@ impl std::fmt::Debug for Admission {
 
 impl Admission {
     /// From the configuration.
-    pub fn new(
-        plan: DecodePlan,
-        gauges: AdmissionGauges,
-        cpu_cores: f64,
-        measured: bool,
-    ) -> Arc<Self> {
+    pub fn new(plan: DecodePlan, gauges: AdmissionGauges, cpu_cores: f64) -> Arc<Self> {
         let (policy, hw) = match plan {
             DecodePlan::Host => (Policy::Host, HwDecode::Off),
-            DecodePlan::Device {
-                hw: HwDecode::Cuda,
-                share,
-            } => (
-                // no CPU budget: `place` never consults it
-                Policy::Budget(DecoderBudget::new(share, 0.0)),
-                HwDecode::Cuda,
-            ),
-            DecodePlan::Device { hw, .. } => (
+            DecodePlan::Device { hw } => (
                 if hw == HwDecode::Off {
                     Policy::Host
                 } else {
-                    Policy::Unmeasured
+                    Policy::Device
                 },
                 hw,
             ),
         };
-        let card_use = (hw == HwDecode::Cuda && measured)
+        let card_use = (hw == HwDecode::Cuda)
             .then(|| match tb_device_gpu::nvml::DecoderUse::open() {
                 Ok(u) => Some(u),
                 Err(e) => {
@@ -156,7 +134,6 @@ impl Admission {
                 crate::placement::Policy::new(cpu_cores),
                 Instant::now(),
             )),
-            measured,
             cpu: Mutex::new(None),
         })
     }
@@ -176,31 +153,19 @@ impl Admission {
     /// at all: one the card has no memory for (`surface::card_plan`) is decoded in software
     /// whatever the decoder's own capacity says.
     pub fn seat_with(self: &Arc<Self>, kind: Option<InputKind>, card: bool) -> Seat {
-        let mut p = self.policy.lock().unwrap_or_else(|e| e.into_inner());
-        let (placement, grant) = match (&mut *p, kind) {
-            _ if !card => (Placement::Host, None),
-            (Policy::Host, _) => (Placement::Host, None),
-            // Measured placement: every input the card has memory for starts on its decoder,
-            // and the governor moves those that make it late (`crate::placement`). The
-            // table's capacity is a sum of kinds measured one at a time; on nixark it put 15
-            // of 50 inputs on a decoder that then stood half idle.
-            (Policy::Budget(_), _) if self.measured => (Placement::Device, None),
-            (Policy::Unmeasured, _) | (Policy::Budget(_), None) => (Placement::Device, None),
-            (Policy::Budget(b), Some(k)) => {
-                let g = b.place(&k);
-                let p = match g.route() {
-                    Route::Hardware => Placement::Device,
-                    Route::Software => Placement::Host,
-                };
-                (p, Some(g))
-            }
+        let p = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+        // Every input the card has memory for starts on its decoder, and the governor moves
+        // those that make it late (`crate::placement`). (A capacity table measured one kind
+        // at a time put 15 of 50 inputs on nixark's decoder, which then stood half idle.)
+        let placement = match &*p {
+            _ if !card => Placement::Host,
+            Policy::Host => Placement::Host,
+            Policy::Device => Placement::Device,
         };
-        self.publish(&p);
         Seat {
             admission: self.clone(),
             kind,
             placement,
-            grant,
             card,
             fixed: false,
         }
@@ -213,7 +178,6 @@ impl Admission {
             admission: self.clone(),
             kind,
             placement,
-            grant: None,
             card: placement == Placement::Device,
             fixed: true,
         }
@@ -237,25 +201,6 @@ impl Admission {
             skipped: 0,
         }
     }
-
-    fn release(&self, grant: Grant) {
-        let mut p = self.policy.lock().unwrap_or_else(|e| e.into_inner());
-        if let Policy::Budget(b) = &mut *p {
-            b.release(grant);
-        }
-        self.publish(&p);
-    }
-
-    fn publish(&self, p: &Policy) {
-        if let Policy::Budget(b) = p {
-            self.gauges
-                .device_ppm
-                .set((b.hardware_used() * 1e6).round() as u64);
-            self.gauges
-                .host_millicores
-                .set((b.software_used() * 1e3).round() as u64);
-        }
-    }
 }
 
 /// One input's place: given back when dropped.
@@ -264,7 +209,6 @@ pub struct Seat {
     admission: Arc<Admission>,
     kind: Option<InputKind>,
     placement: Placement,
-    grant: Option<Grant>,
     /// The input may use the card's decoder.
     card: bool,
     /// The placement is the governor's: the table does not change it.
@@ -289,19 +233,8 @@ impl Seat {
             self.kind = kind;
             return;
         }
-        if let Some(g) = self.grant.take() {
-            self.admission.release(g);
-        }
         let new = self.admission.seat_with(kind, self.card);
         *self = new;
-    }
-}
-
-impl Drop for Seat {
-    fn drop(&mut self) {
-        if let Some(g) = self.grant.take() {
-            self.admission.release(g);
-        }
     }
 }
 
@@ -637,21 +570,17 @@ mod tests {
         }
     }
 
-    fn cuda(share: f64) -> Arc<Admission> {
+    fn cuda() -> Arc<Admission> {
         Admission::new(
-            DecodePlan::Device {
-                hw: HwDecode::Cuda,
-                share,
-            },
+            DecodePlan::Device { hw: HwDecode::Cuda },
             AdmissionGauges::default(),
             4.0,
-            false,
         )
     }
 
     #[test]
     fn a_decoder_with_no_time_to_spare_gets_key_frames_until_it_is_ahead() {
-        let mut p = cuda(1.0).enter("a", 0, true);
+        let mut p = cuda().enter("a", 0, true);
         let ms = |v: u64| v * 27_000;
         // on time: every packet
         p.slack(ms(400));
@@ -692,55 +621,31 @@ mod tests {
         assert!(tb_timeline::admission::hardware_cost(&k).unwrap() < 0.01);
     }
 
+    /// Every input the card has memory for starts on its decoder (the governor moves it),
+    /// on NVIDIA and AMD alike; without the card, in software.
     #[test]
-    fn seats_hold_the_budget_until_dropped_and_readmission_does_not_count_twice() {
-        let a = cuda(0.10);
-        let k = InputKind::new(Codec::H264, 1920, 1080, 60000.0 / 1001.0); // 6.4 %
-        let mut s1 = a.seat(Some(k));
-        assert_eq!(s1.placement(), Placement::Device);
-        // a second one does not fit in 10 %: it is decoded in software
-        let s2 = a.seat(Some(k));
-        assert_eq!(s2.placement(), Placement::Host);
-        drop(s2);
-        // the same input again: its own share is not in the way
-        s1.readmit(Some(k));
-        assert_eq!(s1.placement(), Placement::Device);
-        drop(s1);
-        assert_eq!(a.seat(Some(k)).placement(), Placement::Device);
-        assert_eq!(a.gauges.device_ppm.get(), 0);
+    fn inputs_start_on_the_card() {
+        let k = InputKind::new(Codec::H264, 1920, 1080, 60000.0 / 1001.0);
+        let a = cuda();
+        let seats: Vec<Seat> = (0..50).map(|_| a.seat(Some(k))).collect();
+        assert!(seats.iter().all(|s| s.placement() == Placement::Device));
+        assert_eq!(a.seat_with(Some(k), false).placement(), Placement::Host);
     }
 
     #[test]
-    fn a_full_decoder_sends_everything_else_to_the_cpu() {
-        let a = cuda(0.05);
-        let sd = InputKind::new(Codec::Mpeg2, 704, 480, 30000.0 / 1001.0).interlaced();
-        let big = InputKind::new(Codec::Hevc, 3840, 2160, 30000.0 / 1001.0);
-        // 0.9 % each: five fit in 5 %
-        let on: Vec<Seat> = (0..5).map(|_| a.seat(Some(sd))).collect();
-        assert!(on.iter().all(|s| s.placement() == Placement::Device));
-        assert_eq!(a.seat(Some(sd)).placement(), Placement::Host);
-        // even 2160p HEVC, a core of software decode: never refused
-        let host = a.seat(Some(big));
-        assert_eq!(host.placement(), Placement::Host);
-        assert!(a.gauges.host_millicores.get() > 1000);
-    }
-
-    #[test]
-    fn amd_and_host_plans_have_no_budget() {
+    fn amd_and_host_plans() {
         let k = InputKind::new(Codec::Hevc, 3840, 2160, 60.0);
         let amd = Admission::new(
             DecodePlan::Device {
                 hw: HwDecode::Vaapi,
-                share: 0.01,
             },
             AdmissionGauges::default(),
             4.0,
-            false,
         );
         assert_eq!(amd.hw(), HwDecode::Vaapi);
         let seats: Vec<Seat> = (0..50).map(|_| amd.seat(Some(k))).collect();
         assert!(seats.iter().all(|s| s.placement() == Placement::Device));
-        let host = Admission::new(DecodePlan::Host, AdmissionGauges::default(), 4.0, false);
+        let host = Admission::new(DecodePlan::Host, AdmissionGauges::default(), 4.0);
         assert_eq!(host.hw(), HwDecode::Off);
         assert_eq!(host.seat(Some(k)).placement(), Placement::Host);
     }

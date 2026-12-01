@@ -981,7 +981,7 @@ mod tests {
             ""
         };
         let text = format!(
-            "[[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n[[carrier.program]]\nnumber = 1\nservice = \"s\"\nvideo = {{ format = \"480i\", max_kbps = 4000 }}\naudio = [ {audio}{ac3} ]\n[[service]]\nid = \"s\"\nname = \"S\"\nchannel = \"20.1\"\nsource_id = 1\n"
+            "[[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n[[carrier.program]]\nnumber = 1\nid = \"s\"\nshort_name = \"S\"\nvirtual_channel = \"20.1\"\nsource_id = 1\nvideo = {{ format = \"480i\", max_kbps = 4000 }}\naudio = [ {audio}{ac3} ]\n"
         );
         let mut p = crate::config::load(&text).unwrap();
         p.carriers.remove(0).programs.remove(0).audio
@@ -1011,7 +1011,7 @@ mod tests {
     fn passed_frames_replace_the_encoders_between_the_switches() {
         use crate::pass::PassAudio;
         use tb_passthrough::{AudioSwitch, ReleasedFrame};
-        let plan = &plans("{ kbps = 192 }")[0];
+        let plan = &plans("{ rate_kbps = 192 }")[0];
         let (tx, rx) = sync_channel(64);
         let (ptx, prx) = sync_channel(64);
         let source = crate::metrics::Gauge::default();
@@ -1089,11 +1089,11 @@ mod tests {
     fn tracks_send_their_codec() {
         use tb_ac3::Codec::{Ac3, Eac3};
         let plans = plans(
-            "{ kbps = 192 }, \
-             { language = \"spa\", codec = \"eac3\", layout = \"5.1\", kbps = 500 }, \
-             { language = \"fra\", codec = \"eac3\", layout = \"auto\", kbps = 448 }",
+            "{ rate_kbps = 192 }, \
+             { language = \"spa\", codec = \"eac3\", layout = \"5.1\", rate_kbps = 500 }, \
+             { language = \"fra\", codec = \"eac3\", layout = \"auto\", rate_kbps = 448 }",
         );
-        let ac3_auto = &self::plans("{ layout = \"auto\", kbps = 384 }")[0];
+        let ac3_auto = &self::plans("{ layout = \"auto\", rate_kbps = 384 }")[0];
         for (plan, codec, acmod, lfe, bytes) in [
             (&plans[0], Ac3, 2, false, 768),
             (&plans[1], Eac3, 7, true, 2000),
@@ -1122,8 +1122,11 @@ mod tests {
     fn an_auto_track_follows_a_live_source() {
         use tb_ac3::Codec::{Ac3, Eac3};
         for (audio, codec) in [
-            ("{ codec = \"eac3\", layout = \"auto\", kbps = 448 }", Eac3),
-            ("{ layout = \"auto\", kbps = 448 }", Ac3),
+            (
+                "{ codec = \"eac3\", layout = \"auto\", rate_kbps = 448 }",
+                Eac3,
+            ),
+            ("{ layout = \"auto\", rate_kbps = 448 }", Ac3),
         ] {
             let plan = &plans(audio)[0];
             let (tx, rx) = sync_channel(1024);
@@ -1232,7 +1235,7 @@ mod tests {
     /// on.
     #[test]
     fn a_failed_encode_sends_the_silent_frame() {
-        let plan = &plans("{ codec = \"eac3\", layout = \"5.1\", kbps = 384 }")[0];
+        let plan = &plans("{ codec = \"eac3\", layout = \"5.1\", rate_kbps = 384 }")[0];
         let cfg = plan.encoder_config(6).unwrap();
         let mut c = Coder::new(cfg);
         let short = [0.0f32; 100];

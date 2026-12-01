@@ -238,7 +238,9 @@ impl<'de> MapAccess<'de> for Spanned<'_> {
         .get(self.at)
         .copied();
         match key {
-            Some(k) => seed.deserialize(k.into_deserializer()).map(Some),
+            Some(k) => seed
+                .deserialize(de::value::BorrowedStrDeserializer::<Error>::new(k))
+                .map(Some),
             None => Ok(None),
         }
     }

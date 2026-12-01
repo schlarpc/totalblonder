@@ -1,0 +1,413 @@
+//! The configuration file's schema: what `serde` reads, before any rule. Every table refuses
+//! unknown keys. A key that has a default is an `Option` here, and the loader applies the
+//! default (and says so in the explained plan), so the loader alone knows the defaults. Values
+//! that errors point at are `Spanned`: an error names the key's line and column.
+//!
+//! The operator's keys come first; `[tuning]` holds what is internal tuning, a restated
+//! standard or measured on one machine. `[defaults]`, `[[carrier]]` and `[[carrier.program]]`
+//! share the keys a program inherits ([`Inherit`]).
+
+use std::collections::BTreeMap;
+
+use serde::Deserialize;
+use toml::Spanned;
+
+/// A key's value and where the file gives it.
+pub(super) type S<T> = Spanned<T>;
+/// An optional key.
+pub(super) type O<T> = Option<Spanned<T>>;
+
+/// The whole file.
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub(super) struct File {
+    pub output: OutputKeys,
+    pub guide: GuideKeys,
+    pub gpu: GpuKeys,
+    pub control: ControlKeys,
+    pub state: StateKeys,
+    pub statmux: StatmuxKeys,
+    pub overload: OverloadKeys,
+    pub modulator: ModulatorKeys,
+    pub telemetry: TelemetryKeys,
+    pub defaults: Inherit,
+    pub carrier: Vec<S<CarrierKeys>>,
+    pub input: InputKeys,
+    pub rating_system: Vec<S<super::RatingSystemFile>>,
+    pub tuning: TuningKeys,
+    /// Experimental settings for an investigation on the plant (GUIDE §13); not for
+    /// production.
+    pub experiment: Option<super::ExperimentFile>,
+}
+
+/// `[output]`.
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub(super) struct OutputKeys {
+    /// Δ, ms (SPEC §5.2).
+    pub delay_ms: O<u64>,
+    /// tb-ts-verify on every carrier's output.
+    pub self_check: O<bool>,
+    pub interface: Vec<S<InterfaceKeys>>,
+}
+
+/// `[[output.interface]]`: a local address carriers leave from.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct InterfaceKeys {
+    pub address: S<String>,
+    /// The modulator's GigE port this interface reaches: 1 (slots 1-8) or 2 (slots 9-16).
+    pub modulator_port: O<u8>,
+    pub multicast_ttl: O<u32>,
+}
+
+/// `[guide]`.
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub(super) struct GuideKeys {
+    pub schedule_file: O<String>,
+    pub length_h: O<u32>,
+    pub daylight_saving: O<String>,
+}
+
+/// `[gpu]`.
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub(super) struct GpuKeys {
+    pub index: O<u32>,
+}
+
+/// `[control]`.
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub(super) struct ControlKeys {
+    pub enabled: O<bool>,
+    pub bind: O<String>,
+}
+
+/// `[state]`.
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub(super) struct StateKeys {
+    pub file: O<String>,
+}
+
+/// `[statmux]`.
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub(super) struct StatmuxKeys {
+    pub enabled: O<bool>,
+}
+
+/// `[overload]`.
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub(super) struct OverloadKeys {
+    pub enabled: O<bool>,
+    pub recover_s: O<f64>,
+}
+
+/// `[modulator]`.
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub(super) struct ModulatorKeys {
+    pub enabled: O<bool>,
+    pub url: O<String>,
+    pub credentials_file: O<String>,
+    pub mode: O<String>,
+    pub owner: O<String>,
+    pub clear_slots: O<Vec<u8>>,
+    pub write_rf_plan: O<bool>,
+    pub level_dbmv: O<u8>,
+    pub defect_d_limit_h: O<u64>,
+    pub rf_module: Vec<S<RfModuleKeys>>,
+}
+
+/// `[[modulator.rf_module]]`: modules 1 to 4, in order.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RfModuleKeys {
+    pub first_rf_channel: S<u8>,
+    pub modulation: O<String>,
+    pub channel_plan: O<String>,
+    pub carriers_on: O<[bool; 4]>,
+}
+
+/// `[telemetry]`.
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub(super) struct TelemetryKeys {
+    pub enabled: O<bool>,
+    pub logs_url: O<String>,
+    pub metrics_url: O<String>,
+    pub log_level: O<String>,
+    pub service_name: O<String>,
+    pub instance_name: O<String>,
+    pub resource: BTreeMap<String, String>,
+    pub headers: BTreeMap<String, String>,
+}
+
+/// The keys a program inherits: `[defaults]`, a `[[carrier]]` and a `[[carrier.program]]` each
+/// may give them, the nearest wins. A table (`video`, `captions`) inherits key by key; a list
+/// (`audio`) whole.
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub(super) struct Inherit {
+    pub video: Option<VideoKeys>,
+    pub audio: Option<Vec<S<AudioKeys>>>,
+    pub standby_input: O<String>,
+    pub captions: Option<CaptionsKeys>,
+    pub passthrough: O<bool>,
+    pub importance: O<i32>,
+}
+
+/// `[[carrier]]`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CarrierKeys {
+    pub id: S<u8>,
+    pub destination: S<String>,
+    pub tsid: O<u16>,
+    pub interface_address: O<String>,
+    #[serde(default)]
+    pub program: Vec<S<ProgramKeys>>,
+    // inherited by the carrier's programs (Inherit's keys)
+    pub video: Option<VideoKeys>,
+    pub audio: Option<Vec<S<AudioKeys>>>,
+    pub standby_input: O<String>,
+    pub captions: Option<CaptionsKeys>,
+    pub passthrough: O<bool>,
+    pub importance: O<i32>,
+}
+
+/// `[[carrier.program]]`: one channel, its identity, its inputs and what it inherits.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ProgramKeys {
+    pub number: S<u16>,
+    pub id: S<String>,
+    pub short_name: S<String>,
+    pub long_name: O<String>,
+    pub virtual_channel: S<String>,
+    pub source_id: S<u16>,
+    pub service_type: O<String>,
+    pub live_input: O<String>,
+    // inherited (Inherit's keys)
+    pub video: Option<VideoKeys>,
+    pub audio: Option<Vec<S<AudioKeys>>>,
+    pub standby_input: O<String>,
+    pub captions: Option<CaptionsKeys>,
+    pub passthrough: O<bool>,
+    pub importance: O<i32>,
+}
+
+/// A program's `video` table (inherited key by key).
+#[derive(Debug, Deserialize, Default, Clone)]
+#[serde(deny_unknown_fields, default)]
+pub(super) struct VideoKeys {
+    pub format: O<String>,
+    pub codec: O<String>,
+    pub max_kbps: O<u64>,
+    pub min_kbps: O<u64>,
+    pub weight: O<f64>,
+    pub preset: O<String>,
+    pub threads: O<u8>,
+    pub raster: O<String>,
+    pub film: O<bool>,
+    pub ladder: O<Vec<String>>,
+    pub passthrough: O<bool>,
+    pub vbv_delay: O<String>,
+}
+
+/// One audio track.
+#[derive(Debug, Deserialize, Default, Clone)]
+#[serde(deny_unknown_fields, default)]
+pub(super) struct AudioKeys {
+    pub language: O<String>,
+    pub codec: O<String>,
+    pub layout: O<String>,
+    pub rate_kbps: O<u32>,
+    pub label: O<String>,
+    pub input_track: O<u8>,
+    pub passthrough: O<bool>,
+    pub trusted_dialnorm: O<[u8; 2]>,
+}
+
+/// A program's `captions` table (inherited key by key).
+#[derive(Debug, Deserialize, Default, Clone)]
+#[serde(deny_unknown_fields, default)]
+pub(super) struct CaptionsKeys {
+    pub from: O<String>,
+    pub file: O<String>,
+    pub language: O<String>,
+}
+
+/// `[[input.KIND]]`: one array per kind, each with only its own keys.
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub(super) struct InputKeys {
+    /// Where live inputs' video is decoded: `gpu` or `cpu`.
+    pub decode: O<String>,
+    /// How a live input's time is matched to the output's: `follow` or `lock`.
+    pub clock: O<String>,
+    pub rtmp: Vec<S<RtmpKeys>>,
+    pub udp: Vec<S<UdpKeys>>,
+    pub srt: Vec<S<SrtKeys>>,
+    pub hls: Vec<S<HlsKeys>>,
+    pub file: Vec<S<FileKeys>>,
+}
+
+/// `[[input.rtmp]]`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RtmpKeys {
+    pub id: S<String>,
+    pub bind: S<String>,
+    pub app: O<String>,
+    pub key: S<String>,
+}
+
+/// `[[input.udp]]`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct UdpKeys {
+    pub id: S<String>,
+    pub bind: S<String>,
+    pub sender: O<String>,
+}
+
+/// `[[input.srt]]`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SrtKeys {
+    pub id: S<String>,
+    pub bind: S<String>,
+    pub passphrase: O<String>,
+    pub buffer_ms: O<u64>,
+}
+
+/// `[[input.hls]]`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct HlsKeys {
+    pub id: S<String>,
+    pub url: S<String>,
+    pub max_variant_kbps: O<u64>,
+}
+
+/// `[[input.file]]`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FileKeys {
+    pub id: S<String>,
+    pub path: S<String>,
+}
+
+/// `[tuning]`: internal tuning, restated standards, values measured on one machine. Every key
+/// has a default; the operator's keys are elsewhere.
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub(super) struct TuningKeys {
+    pub output: TuneOutput,
+    pub gpu: TuneGpu,
+    pub decode: TuneDecode,
+    pub statmux: TuneStatmux,
+    pub overload: TuneOverload,
+    pub passthrough: TunePassthrough,
+    pub guide: TuneGuide,
+    pub telemetry: TuneTelemetry,
+    pub modulator: TuneModulator,
+}
+
+/// `[tuning.output]`.
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub(super) struct TuneOutput {
+    pub carrier_rate_bps: O<u64>,
+    pub null_floor_share: O<f64>,
+    pub packets_per_datagram: O<u8>,
+    pub pcr_interval_ms: O<u64>,
+    pub mux_lead_ms: O<u64>,
+    pub pacing: O<String>,
+}
+
+/// `[tuning.gpu]`.
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub(super) struct TuneGpu {
+    pub kind: O<String>,
+    pub transform_blocks: O<String>,
+}
+
+/// `[tuning.decode]`.
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub(super) struct TuneDecode {
+    pub keep_decoded_on_gpu: O<bool>,
+    pub decode_pool_mib: O<u64>,
+    pub inputs_per_worker: O<u8>,
+    pub spare_cpu_cores: O<f64>,
+}
+
+/// `[tuning.statmux]`.
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub(super) struct TuneStatmux {
+    pub alpha: O<f64>,
+    pub max_step_share: O<f64>,
+    pub min_change_share: O<f64>,
+}
+
+/// `[tuning.overload]`.
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub(super) struct TuneOverload {
+    pub window_s: O<f64>,
+    pub threshold_share: O<f64>,
+}
+
+/// `[tuning.passthrough]`: the gates of every program that passes.
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub(super) struct TunePassthrough {
+    pub hold_ms: O<u64>,
+    pub settle_ms: O<u64>,
+    pub resume_after_slip_ms: O<u64>,
+    pub claim_notice_ms: O<u64>,
+    pub min_slack_ms: O<u64>,
+    pub max_drift_ms: O<u64>,
+    pub deep_groups: O<u32>,
+    pub max_group_ms: O<u64>,
+    pub max_buffer_delay_ms: O<u64>,
+    pub max_group_mib: O<usize>,
+    pub max_group_aus: O<usize>,
+    pub max_sound_lead_ms: O<u64>,
+    pub max_sound_lag_ms: O<u64>,
+    pub decode_while_passing: O<bool>,
+}
+
+/// `[tuning.guide]`: PSIP details receivers differ on, and the leap seconds.
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub(super) struct TuneGuide {
+    pub gps_leap_seconds: O<u8>,
+    pub ett_unique_extension: O<bool>,
+    pub service_location: O<bool>,
+    pub placeholders: O<bool>,
+}
+
+/// `[tuning.telemetry]`.
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub(super) struct TuneTelemetry {
+    pub metrics_interval_s: O<u64>,
+    pub summary_interval_s: O<u64>,
+    pub timeout_s: O<u64>,
+}
+
+/// `[tuning.modulator]`.
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub(super) struct TuneModulator {
+    pub status_interval_s: O<u64>,
+}

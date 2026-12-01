@@ -1,654 +1,503 @@
+[defaults]
+audio = [{ language = "eng", layout = "stereo", rate_kbps = 192 }]
+
 [output]
 self_check = true
 
-[video]
-device = "cuda"
-gpu = 0
-transform_blocks = "usual"
-decode_pictures = "device"
-inputs_per_worker = 8
-
-[control]
-bind = "127.0.0.1:8191"
+[gpu]
+index = 0
 
 [statmux]
 enabled = true
 
+[control]
+bind = "127.0.0.1:8191"
+
 [[carrier]]
 id = 1
 destination = "udp://127.0.0.1:21001"
+
   [[carrier.program]]
   number = 1
-  service = "s0"
+  id = "s0"
+  short_name = "S0"
+  virtual_channel = "100.1"
+  source_id = 1
+  live_input = "in0"
   video = { format = "1080i", max_kbps = 12000, min_kbps = 4000 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in0"
+
   [[carrier.program]]
   number = 2
-  service = "s1"
+  id = "s1"
+  short_name = "S1"
+  virtual_channel = "100.2"
+  source_id = 2
+  live_input = "in1"
   video = { format = "720p", max_kbps = 8000, min_kbps = 3000 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in1"
+
   [[carrier.program]]
   number = 3
-  service = "s2"
+  id = "s2"
+  short_name = "S2"
+  virtual_channel = "100.3"
+  source_id = 3
+  live_input = "in2"
   video = { format = "720p", max_kbps = 8000, min_kbps = 3000 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in2"
+
   [[carrier.program]]
   number = 4
-  service = "s3"
+  id = "s3"
+  short_name = "S3"
+  virtual_channel = "100.4"
+  source_id = 4
+  live_input = "in3"
   video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in3"
+
   [[carrier.program]]
   number = 5
-  service = "s4"
+  id = "s4"
+  short_name = "S4"
+  virtual_channel = "100.5"
+  source_id = 5
+  live_input = "in4"
   video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in4"
+
   [[carrier.program]]
   number = 6
-  service = "s5"
+  id = "s5"
+  short_name = "S5"
+  virtual_channel = "100.6"
+  source_id = 6
+  live_input = "in5"
   video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in5"
 
 [[carrier]]
 id = 2
 destination = "udp://127.0.0.1:21002"
+
   [[carrier.program]]
   number = 1
-  service = "s6"
+  id = "s6"
+  short_name = "S6"
+  virtual_channel = "101.1"
+  source_id = 7
+  live_input = "in6"
   video = { format = "1080i", max_kbps = 12000, min_kbps = 4000 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in6"
+
   [[carrier.program]]
   number = 2
-  service = "s7"
+  id = "s7"
+  short_name = "S7"
+  virtual_channel = "101.2"
+  source_id = 8
+  live_input = "in7"
   video = { format = "720p", max_kbps = 8000, min_kbps = 3000 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in7"
+
   [[carrier.program]]
   number = 3
-  service = "s8"
+  id = "s8"
+  short_name = "S8"
+  virtual_channel = "101.3"
+  source_id = 9
+  live_input = "in8"
   video = { format = "720p", max_kbps = 8000, min_kbps = 3000 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in8"
+
   [[carrier.program]]
   number = 4
-  service = "s9"
+  id = "s9"
+  short_name = "S9"
+  virtual_channel = "101.4"
+  source_id = 10
+  live_input = "in9"
   video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in9"
+
   [[carrier.program]]
   number = 5
-  service = "s10"
+  id = "s10"
+  short_name = "S10"
+  virtual_channel = "101.5"
+  source_id = 11
+  live_input = "in10"
   video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in10"
+
   [[carrier.program]]
   number = 6
-  service = "s11"
+  id = "s11"
+  short_name = "S11"
+  virtual_channel = "101.6"
+  source_id = 12
+  live_input = "in11"
   video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in11"
 
 [[carrier]]
 id = 3
 destination = "udp://127.0.0.1:21003"
+
   [[carrier.program]]
   number = 1
-  service = "s12"
+  id = "s12"
+  short_name = "S12"
+  virtual_channel = "102.1"
+  source_id = 13
+  live_input = "in12"
   video = { format = "1080i", max_kbps = 12000, min_kbps = 4000 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in12"
+
   [[carrier.program]]
   number = 2
-  service = "s13"
+  id = "s13"
+  short_name = "S13"
+  virtual_channel = "102.2"
+  source_id = 14
+  live_input = "in13"
   video = { format = "720p", max_kbps = 8000, min_kbps = 3000 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in13"
+
   [[carrier.program]]
   number = 3
-  service = "s14"
+  id = "s14"
+  short_name = "S14"
+  virtual_channel = "102.3"
+  source_id = 15
+  live_input = "in14"
   video = { format = "720p", max_kbps = 8000, min_kbps = 3000 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in14"
+
   [[carrier.program]]
   number = 4
-  service = "s15"
+  id = "s15"
+  short_name = "S15"
+  virtual_channel = "102.4"
+  source_id = 16
+  live_input = "in15"
   video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in15"
+
   [[carrier.program]]
   number = 5
-  service = "s16"
+  id = "s16"
+  short_name = "S16"
+  virtual_channel = "102.5"
+  source_id = 17
+  live_input = "in16"
   video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in16"
+
   [[carrier.program]]
   number = 6
-  service = "s17"
+  id = "s17"
+  short_name = "S17"
+  virtual_channel = "102.6"
+  source_id = 18
+  live_input = "in17"
   video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in17"
 
 [[carrier]]
 id = 4
 destination = "udp://127.0.0.1:21004"
+
   [[carrier.program]]
   number = 1
-  service = "s18"
+  id = "s18"
+  short_name = "S18"
+  virtual_channel = "103.1"
+  source_id = 19
+  live_input = "in18"
   video = { format = "1080i", max_kbps = 12000, min_kbps = 4000 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in18"
+
   [[carrier.program]]
   number = 2
-  service = "s19"
+  id = "s19"
+  short_name = "S19"
+  virtual_channel = "103.2"
+  source_id = 20
+  live_input = "in19"
   video = { format = "720p", max_kbps = 8000, min_kbps = 3000 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in19"
+
   [[carrier.program]]
   number = 3
-  service = "s20"
+  id = "s20"
+  short_name = "S20"
+  virtual_channel = "103.3"
+  source_id = 21
+  live_input = "in20"
   video = { format = "720p", max_kbps = 8000, min_kbps = 3000 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in20"
+
   [[carrier.program]]
   number = 4
-  service = "s21"
+  id = "s21"
+  short_name = "S21"
+  virtual_channel = "103.4"
+  source_id = 22
+  live_input = "in21"
   video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in21"
+
   [[carrier.program]]
   number = 5
-  service = "s22"
+  id = "s22"
+  short_name = "S22"
+  virtual_channel = "103.5"
+  source_id = 23
+  live_input = "in22"
   video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in22"
+
   [[carrier.program]]
   number = 6
-  service = "s23"
+  id = "s23"
+  short_name = "S23"
+  virtual_channel = "103.6"
+  source_id = 24
+  live_input = "in23"
   video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in23"
 
 [[carrier]]
 id = 5
 destination = "udp://127.0.0.1:21005"
+
   [[carrier.program]]
   number = 1
-  service = "s24"
+  id = "s24"
+  short_name = "S24"
+  virtual_channel = "104.1"
+  source_id = 25
+  live_input = "in24"
   video = { format = "1080i", max_kbps = 12000, min_kbps = 4000 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in24"
+
   [[carrier.program]]
   number = 2
-  service = "s25"
+  id = "s25"
+  short_name = "S25"
+  virtual_channel = "104.2"
+  source_id = 26
+  live_input = "in25"
   video = { format = "720p", max_kbps = 8000, min_kbps = 3000 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in25"
+
   [[carrier.program]]
   number = 3
-  service = "s26"
+  id = "s26"
+  short_name = "S26"
+  virtual_channel = "104.3"
+  source_id = 27
+  live_input = "in26"
   video = { format = "720p", max_kbps = 8000, min_kbps = 3000 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in26"
+
   [[carrier.program]]
   number = 4
-  service = "s27"
+  id = "s27"
+  short_name = "S27"
+  virtual_channel = "104.4"
+  source_id = 28
+  live_input = "in27"
   video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in27"
+
   [[carrier.program]]
   number = 5
-  service = "s28"
+  id = "s28"
+  short_name = "S28"
+  virtual_channel = "104.5"
+  source_id = 29
+  live_input = "in28"
   video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in28"
+
   [[carrier.program]]
   number = 6
-  service = "s29"
+  id = "s29"
+  short_name = "S29"
+  virtual_channel = "104.6"
+  source_id = 30
+  live_input = "in29"
   video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in29"
 
 [[carrier]]
 id = 6
 destination = "udp://127.0.0.1:21006"
+
   [[carrier.program]]
   number = 1
-  service = "s30"
+  id = "s30"
+  short_name = "S30"
+  virtual_channel = "105.1"
+  source_id = 31
+  live_input = "in30"
   video = { format = "1080i", max_kbps = 12000, min_kbps = 4000 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in30"
+
   [[carrier.program]]
   number = 2
-  service = "s31"
+  id = "s31"
+  short_name = "S31"
+  virtual_channel = "105.2"
+  source_id = 32
+  live_input = "in31"
   video = { format = "720p", max_kbps = 8000, min_kbps = 3000 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in31"
+
   [[carrier.program]]
   number = 3
-  service = "s32"
+  id = "s32"
+  short_name = "S32"
+  virtual_channel = "105.3"
+  source_id = 33
+  live_input = "in32"
   video = { format = "720p", max_kbps = 8000, min_kbps = 3000 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in32"
+
   [[carrier.program]]
   number = 4
-  service = "s33"
+  id = "s33"
+  short_name = "S33"
+  virtual_channel = "105.4"
+  source_id = 34
+  live_input = "in33"
   video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in33"
+
   [[carrier.program]]
   number = 5
-  service = "s34"
+  id = "s34"
+  short_name = "S34"
+  virtual_channel = "105.5"
+  source_id = 35
+  live_input = "in34"
   video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in34"
+
   [[carrier.program]]
   number = 6
-  service = "s35"
+  id = "s35"
+  short_name = "S35"
+  virtual_channel = "105.6"
+  source_id = 36
+  live_input = "in35"
   video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in35"
 
 [[carrier]]
 id = 7
 destination = "udp://127.0.0.1:21007"
+
   [[carrier.program]]
   number = 1
-  service = "s36"
+  id = "s36"
+  short_name = "S36"
+  virtual_channel = "106.1"
+  source_id = 37
+  live_input = "in36"
   video = { format = "1080i", max_kbps = 12000, min_kbps = 4000 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in36"
+
   [[carrier.program]]
   number = 2
-  service = "s37"
+  id = "s37"
+  short_name = "S37"
+  virtual_channel = "106.2"
+  source_id = 38
+  live_input = "in37"
   video = { format = "720p", max_kbps = 8000, min_kbps = 3000 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in37"
+
   [[carrier.program]]
   number = 3
-  service = "s38"
+  id = "s38"
+  short_name = "S38"
+  virtual_channel = "106.3"
+  source_id = 39
+  live_input = "in38"
   video = { format = "720p", max_kbps = 8000, min_kbps = 3000 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in38"
+
   [[carrier.program]]
   number = 4
-  service = "s39"
+  id = "s39"
+  short_name = "S39"
+  virtual_channel = "106.4"
+  source_id = 40
+  live_input = "in39"
   video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in39"
+
   [[carrier.program]]
   number = 5
-  service = "s40"
+  id = "s40"
+  short_name = "S40"
+  virtual_channel = "106.5"
+  source_id = 41
+  live_input = "in40"
   video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in40"
+
   [[carrier.program]]
   number = 6
-  service = "s41"
+  id = "s41"
+  short_name = "S41"
+  virtual_channel = "106.6"
+  source_id = 42
+  live_input = "in41"
   video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in41"
 
 [[carrier]]
 id = 8
 destination = "udp://127.0.0.1:21008"
+
   [[carrier.program]]
   number = 1
-  service = "s42"
+  id = "s42"
+  short_name = "S42"
+  virtual_channel = "107.1"
+  source_id = 43
+  live_input = "in42"
   video = { format = "1080i", max_kbps = 12000, min_kbps = 4000 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in42"
+
   [[carrier.program]]
   number = 2
-  service = "s43"
+  id = "s43"
+  short_name = "S43"
+  virtual_channel = "107.2"
+  source_id = 44
+  live_input = "in43"
   video = { format = "720p", max_kbps = 8000, min_kbps = 3000 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in43"
+
   [[carrier.program]]
   number = 3
-  service = "s44"
+  id = "s44"
+  short_name = "S44"
+  virtual_channel = "107.3"
+  source_id = 45
+  live_input = "in44"
   video = { format = "720p", max_kbps = 8000, min_kbps = 3000 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in44"
+
   [[carrier.program]]
   number = 4
-  service = "s45"
+  id = "s45"
+  short_name = "S45"
+  virtual_channel = "107.4"
+  source_id = 46
+  live_input = "in45"
   video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in45"
+
   [[carrier.program]]
   number = 5
-  service = "s46"
+  id = "s46"
+  short_name = "S46"
+  virtual_channel = "107.5"
+  source_id = 47
+  live_input = "in46"
   video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in46"
+
   [[carrier.program]]
   number = 6
-  service = "s47"
+  id = "s47"
+  short_name = "S47"
+  virtual_channel = "107.6"
+  source_id = 48
+  live_input = "in47"
   video = { format = "480i", max_kbps = 4000, min_kbps = 1500 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in47"
 
 [[carrier]]
 id = 9
 destination = "udp://127.0.0.1:21009"
+
   [[carrier.program]]
   number = 1
-  service = "s48"
+  id = "s48"
+  short_name = "S48"
+  virtual_channel = "108.1"
+  source_id = 49
+  live_input = "in48"
   video = { format = "1080i", max_kbps = 12000, min_kbps = 4000 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in48"
+
   [[carrier.program]]
   number = 2
-  service = "s49"
+  id = "s49"
+  short_name = "S49"
+  virtual_channel = "108.2"
+  source_id = 50
+  live_input = "in49"
   video = { format = "720p", max_kbps = 8000, min_kbps = 3000 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in49"
-
-[[service]]
-id = "s0"
-name = "S0"
-channel = "100.1"
-source_id = 1
-
-[[service]]
-id = "s1"
-name = "S1"
-channel = "100.2"
-source_id = 2
-
-[[service]]
-id = "s2"
-name = "S2"
-channel = "100.3"
-source_id = 3
-
-[[service]]
-id = "s3"
-name = "S3"
-channel = "100.4"
-source_id = 4
-
-[[service]]
-id = "s4"
-name = "S4"
-channel = "100.5"
-source_id = 5
-
-[[service]]
-id = "s5"
-name = "S5"
-channel = "100.6"
-source_id = 6
-
-[[service]]
-id = "s6"
-name = "S6"
-channel = "101.1"
-source_id = 7
-
-[[service]]
-id = "s7"
-name = "S7"
-channel = "101.2"
-source_id = 8
-
-[[service]]
-id = "s8"
-name = "S8"
-channel = "101.3"
-source_id = 9
-
-[[service]]
-id = "s9"
-name = "S9"
-channel = "101.4"
-source_id = 10
-
-[[service]]
-id = "s10"
-name = "S10"
-channel = "101.5"
-source_id = 11
-
-[[service]]
-id = "s11"
-name = "S11"
-channel = "101.6"
-source_id = 12
-
-[[service]]
-id = "s12"
-name = "S12"
-channel = "102.1"
-source_id = 13
-
-[[service]]
-id = "s13"
-name = "S13"
-channel = "102.2"
-source_id = 14
-
-[[service]]
-id = "s14"
-name = "S14"
-channel = "102.3"
-source_id = 15
-
-[[service]]
-id = "s15"
-name = "S15"
-channel = "102.4"
-source_id = 16
-
-[[service]]
-id = "s16"
-name = "S16"
-channel = "102.5"
-source_id = 17
-
-[[service]]
-id = "s17"
-name = "S17"
-channel = "102.6"
-source_id = 18
-
-[[service]]
-id = "s18"
-name = "S18"
-channel = "103.1"
-source_id = 19
-
-[[service]]
-id = "s19"
-name = "S19"
-channel = "103.2"
-source_id = 20
-
-[[service]]
-id = "s20"
-name = "S20"
-channel = "103.3"
-source_id = 21
-
-[[service]]
-id = "s21"
-name = "S21"
-channel = "103.4"
-source_id = 22
-
-[[service]]
-id = "s22"
-name = "S22"
-channel = "103.5"
-source_id = 23
-
-[[service]]
-id = "s23"
-name = "S23"
-channel = "103.6"
-source_id = 24
-
-[[service]]
-id = "s24"
-name = "S24"
-channel = "104.1"
-source_id = 25
-
-[[service]]
-id = "s25"
-name = "S25"
-channel = "104.2"
-source_id = 26
-
-[[service]]
-id = "s26"
-name = "S26"
-channel = "104.3"
-source_id = 27
-
-[[service]]
-id = "s27"
-name = "S27"
-channel = "104.4"
-source_id = 28
-
-[[service]]
-id = "s28"
-name = "S28"
-channel = "104.5"
-source_id = 29
-
-[[service]]
-id = "s29"
-name = "S29"
-channel = "104.6"
-source_id = 30
-
-[[service]]
-id = "s30"
-name = "S30"
-channel = "105.1"
-source_id = 31
-
-[[service]]
-id = "s31"
-name = "S31"
-channel = "105.2"
-source_id = 32
-
-[[service]]
-id = "s32"
-name = "S32"
-channel = "105.3"
-source_id = 33
-
-[[service]]
-id = "s33"
-name = "S33"
-channel = "105.4"
-source_id = 34
-
-[[service]]
-id = "s34"
-name = "S34"
-channel = "105.5"
-source_id = 35
-
-[[service]]
-id = "s35"
-name = "S35"
-channel = "105.6"
-source_id = 36
-
-[[service]]
-id = "s36"
-name = "S36"
-channel = "106.1"
-source_id = 37
-
-[[service]]
-id = "s37"
-name = "S37"
-channel = "106.2"
-source_id = 38
-
-[[service]]
-id = "s38"
-name = "S38"
-channel = "106.3"
-source_id = 39
-
-[[service]]
-id = "s39"
-name = "S39"
-channel = "106.4"
-source_id = 40
-
-[[service]]
-id = "s40"
-name = "S40"
-channel = "106.5"
-source_id = 41
-
-[[service]]
-id = "s41"
-name = "S41"
-channel = "106.6"
-source_id = 42
-
-[[service]]
-id = "s42"
-name = "S42"
-channel = "107.1"
-source_id = 43
-
-[[service]]
-id = "s43"
-name = "S43"
-channel = "107.2"
-source_id = 44
-
-[[service]]
-id = "s44"
-name = "S44"
-channel = "107.3"
-source_id = 45
-
-[[service]]
-id = "s45"
-name = "S45"
-channel = "107.4"
-source_id = 46
-
-[[service]]
-id = "s46"
-name = "S46"
-channel = "107.5"
-source_id = 47
-
-[[service]]
-id = "s47"
-name = "S47"
-channel = "107.6"
-source_id = 48
-
-[[service]]
-id = "s48"
-name = "S48"
-channel = "108.1"
-source_id = 49
-
-[[service]]
-id = "s49"
-name = "S49"
-channel = "108.2"
-source_id = 50
 
 [[input.file]]
 id = "in0"
@@ -850,3 +699,9 @@ path = "@CLIPS@/h264_1080p30.ts"
 id = "in49"
 path = "@CLIPS@/h264_1080i.ts"
 
+[tuning.gpu]
+kind = "cuda"
+transform_blocks = "usual"
+
+[tuning.decode]
+inputs_per_worker = 8

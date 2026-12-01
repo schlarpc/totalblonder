@@ -279,7 +279,7 @@ fn run_on(
     let mut audio: Vec<String> = (0..tracks)
         .map(|i| {
             format!(
-                "{{ language = \"{}\", codec = \"eac3\", layout = \"auto\", kbps = {kbps} }}",
+                "{{ language = \"{}\", codec = \"eac3\", layout = \"auto\", rate_kbps = {kbps} }}",
                 langs[i]
             )
         })
@@ -290,10 +290,9 @@ fn run_on(
     }
     let text = format!(
         "[[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n\
-        [[carrier.program]]\nnumber = 1\nservice = \"s\"\n\
+        [[carrier.program]]\nnumber = 1\nid = \"s\"\nshort_name = \"S\"\nvirtual_channel = \"20.1\"\nsource_id = 1\n\
         video = {{ format = \"1080p\", codec = \"h264\", max_kbps = 6000 }}\n\
-        audio = [ {} ]\n\
-        [[service]]\nid = \"s\"\nname = \"S\"\nchannel = \"20.1\"\nsource_id = 1\n{}",
+        audio = [ {} ]\n{}",
         audio.join(", "),
         if parameterized {
             "service_type = \"parameterized\"\n"
@@ -588,7 +587,7 @@ fn run_on(
     let want_max = parameterized.then_some(8);
     assert!(cvcts.iter().all(|c| c.2 == want_max), "{cvcts:?}");
     assert!(cvcts.iter().all(|c| c.1 == cvcts[0].1), "{cvcts:?}");
-    let slot_s = 188.0 * 8.0 / plant.output.rate.bps() as f64;
+    let slot_s = 188.0 * 8.0 / plant.carriers[0].rate.bps() as f64;
     // The new PMT's own packet leaving TBsys (188 bytes at 1 Mbit/s) and Bsys (184 bytes at
     // 80 kbit/s), after the slot it was sent in.
     let valid_after = 188.0 * 8.0 / 1e6 + 184.0 * 8.0 / 80_000.0 + slot_s;
@@ -660,7 +659,7 @@ fn run_on(
     let r = tb_ts_verify::check(
         &bytes,
         &tb_ts_verify::Options {
-            rate: Some(plant.output.rate.bps() as f64),
+            rate: Some(plant.carriers[0].rate.bps() as f64),
             tsid: Some(c.lineup.tsid()),
             ..tb_ts_verify::Options::default()
         },

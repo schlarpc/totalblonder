@@ -269,12 +269,13 @@ fn h264_programs_offline() {
     std::fs::write(&subs, SUBS).unwrap();
     let out = dir.path().join("out");
     let text = format!(
-        "[output]\nts_rate = 38_600_000\n[video]\ndevice = \"ref\"\n[control]\nbind = \"127.0.0.1:0\"\n[statmux]\nenabled = true\n\
+        "[tuning.gpu]\nkind = \"ref\"\n[control]\nbind = \"127.0.0.1:0\"\n[statmux]\nenabled = true\n\
          [[carrier]]\nid = 1\ndestination = \"file:{d}/c1.ts\"\n\
-         [[carrier.program]]\nnumber = 1\nservice = \"a\"\nvideo = {{ format = \"480i\", codec = \"h264\", max_kbps = 4000 }}\naudio = [ {{ kbps = 192 }} ]\nsubtitles = \"{s}\"\n\
-         [[carrier.program]]\nnumber = 2\nservice = \"b\"\nvideo = {{ format = \"720p\", codec = \"h264\", max_kbps = 6000 }}\naudio = [ {{ kbps = 192 }} ]\n\
-         [[service]]\nid = \"a\"\nname = \"A\"\nchannel = \"20.1\"\nsource_id = 1\n\
-         [[service]]\nid = \"b\"\nname = \"B\"\nchannel = \"20.2\"\nsource_id = 2\n",
+         [[carrier.program]]\nnumber = 1\nid = \"a\"\nshort_name = \"A\"\nvirtual_channel = \"20.1\"\nsource_id = 1\n\
+         video = {{ format = \"480i\", codec = \"h264\", max_kbps = 4000 }}\naudio = [ {{ rate_kbps = 192 }} ]\n\
+         captions = {{ from = \"file\", file = \"{s}\" }}\n\
+         [[carrier.program]]\nnumber = 2\nid = \"b\"\nshort_name = \"B\"\nvirtual_channel = \"20.2\"\nsource_id = 2\n\
+         video = {{ format = \"720p\", codec = \"h264\", max_kbps = 6000 }}\naudio = [ {{ rate_kbps = 192 }} ]\n",
         d = dir.path().display(),
         s = subs.display()
     );

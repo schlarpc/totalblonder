@@ -23,26 +23,33 @@ let
   credentialPath = "/run/credentials/totalblonder.service/eqam";
   # [telemetry] from the module's options, under what `settings` says (settings win).
   telemetry = {
-    telemetry = lib.filterAttrs (_: v: v != null) {
-      inherit (cfg.telemetry) logs metrics;
-      instance = config.networking.hostName;
-    }
-    // {
-      resource."service.version" = cfg.telemetry.version;
-    };
+    telemetry =
+      lib.filterAttrs (_: v: v != null) {
+        logs_url = cfg.telemetry.logs;
+        metrics_url = cfg.telemetry.metrics;
+        instance_name = config.networking.hostName;
+      }
+      // lib.optionalAttrs (cfg.telemetry.logs != null || cfg.telemetry.metrics != null) {
+        enabled = true;
+      }
+      // {
+        resource."service.version" = cfg.telemetry.version;
+      };
   };
   # The configuration as written: `settings`, or `configFile` read at evaluation. Everything
   # below (credentials, telemetry, the firewall, the GPU's nodes, TasksMax) is derived from it
   # the same way, whichever of the two gives it.
   written =
     if cfg.configFile != null then builtins.fromTOML (builtins.readFile cfg.configFile) else cfg.settings;
-  # device.credentials_file filled in when the credential is given through
-  # deviceCredentialsFile and the [device] section does not name one.
+  # modulator.credentials_file filled in when the credential is given through
+  # deviceCredentialsFile and the [modulator] table does not name one.
   withCredentials =
     if
-      cfg.deviceCredentialsFile != null && written ? device && !(written.device ? credentials_file)
+      cfg.deviceCredentialsFile != null
+      && written ? modulator
+      && !(written.modulator ? credentials_file)
     then
-      lib.recursiveUpdate written { device.credentials_file = credentialPath; }
+      lib.recursiveUpdate written { modulator.credentials_file = credentialPath; }
     else
       written;
   settings = lib.recursiveUpdate telemetry withCredentials;
@@ -60,14 +67,21 @@ let
   # two per input a program uses), a decoder worker's limit (64 tasks decoding on the GPU, 8 in
   # software) for each group of inputs_per_worker inputs, an H.264 encoder worker per H.264
   # program (16), and 128 for the GPU driver and telemetry.
-  programs = lib.concatMap (c: c.program or [ ]) (settings.carrier or [ ]);
-  inputUsers = lib.length (
-    lib.concatMap (p: lib.optional (p ? live) p.live ++ lib.optional (p ? standby) p.standby) programs
-  );
-  perWorker = settings.video.inputs_per_worker or 1;
+  # (a program's keys as it inherits them: its own, its carrier's, [defaults])
+  defaults = settings.defaults or { };
+  programs = lib.concatMap (
+    c:
+    map (p: {
+      live = p ? live_input;
+      standby = p ? standby_input || c ? standby_input || defaults ? standby_input;
+      codec = p.video.codec or c.video.codec or defaults.video.codec or "mpeg2";
+    }) (c.program or [ ])
+  ) (settings.carrier or [ ]);
+  inputUsers = lib.length (lib.filter (p: p.live) programs) + lib.length (lib.filter (p: p.standby) programs);
+  perWorker = settings.tuning.decode.inputs_per_worker or 1;
   workers = (inputUsers + perWorker - 1) / perWorker;
-  workerTasks = if (settings.video.decode or "device") == "host" then 8 else 64;
-  h264 = lib.length (lib.filter (p: (p.video.codec or "mpeg2") == "h264") programs);
+  workerTasks = if (settings.input.decode or "gpu") == "cpu" then 8 else 64;
+  h264 = lib.length (lib.filter (p: p.codec == "h264") programs);
   tasksNeeded =
     4
     + lib.length (settings.carrier or [ ])
@@ -81,7 +95,7 @@ let
   vendor =
     if cfg.gpuVendor != null then
       cfg.gpuVendor
-    else if (settings.video.device or "cuda") == "hip" then
+    else if (settings.tuning.gpu.kind or "auto") == "hip" then
       "amd"
     else
       "nvidia";
@@ -139,9 +153,8 @@ in
       default = null;
       description = ''
         A file with the modulator's user name and password on two lines, passed to the unit as
-        the systemd credential `eqam`. With `settings`, `device.credentials_file` points at it
-        unless the [device] section names another file; with `configFile`, set it to
-        "/run/credentials/totalblonder.service/eqam" yourself.
+        the systemd credential `eqam`. `modulator.credentials_file` points at it unless the
+        [modulator] table names another file.
       '';
     };
     gpu = lib.mkOption {
@@ -160,7 +173,8 @@ in
       description = ''
         Whose device nodes the unit gets: NVIDIA's (`/dev/nvidia*`) or AMD's (`/dev/kfd` and
         the DRM nodes, with the `render` and `video` groups). `null`: AMD when
-        `settings.video.device` is "hip", else NVIDIA.
+        `settings.tuning.gpu.kind` is "hip", else NVIDIA (the server itself finds the card
+        it has: kind "auto").
       '';
     };
     workerPackage = lib.mkOption {
@@ -212,7 +226,8 @@ in
         default = null;
         example = "https://monitoring.example:9428/insert/opentelemetry/v1/logs";
         description = ''
-          The OTLP/HTTP logs URL, whole (`[telemetry] logs`): log lines and wide events, among
+          The OTLP/HTTP logs URL, whole (`[telemetry] logs_url`; telemetry is then enabled):
+          log lines and wide events, among
           them one per carrier, service, input and the process every 10 s. VictoriaLogs takes
           them at `/insert/opentelemetry/v1/logs`, a collector at `/v1/logs`. `null`: not
           exported (wide events then go to the journal).
@@ -223,7 +238,8 @@ in
         default = null;
         example = "https://monitoring.example:9428/opentelemetry/v1/metrics";
         description = ''
-          The OTLP/HTTP metrics URL, whole (`[telemetry] metrics`): every series of
+          The OTLP/HTTP metrics URL, whole (`[telemetry] metrics_url`; telemetry is then
+          enabled): every series of
           `/api/metrics`. VictoriaMetrics takes them at `/opentelemetry/v1/metrics`, a collector
           at `/v1/metrics`. `null`: not exported.
         '';

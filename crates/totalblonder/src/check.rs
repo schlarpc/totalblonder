@@ -172,9 +172,7 @@ pub fn environment(plant: &Plant) -> Vec<Finding> {
     }
     // the output: interfaces, their queues, files written
     for i in &plant.output.interfaces {
-        if let Some(a) = i.address {
-            v.push(local_address(&format!("interface {}", i.name), a));
-        }
+        v.push(local_address("interface", i.address));
     }
     for c in &plant.carriers {
         match &c.destination {
@@ -186,7 +184,7 @@ pub fn environment(plant: &Plant) -> Vec<Finding> {
                 let iface = c.interface.and_then(|i| plant.output.interfaces.get(i));
                 let sink = tb_output::sink::UdpSink::new(
                     *a,
-                    iface.and_then(|i| i.address),
+                    iface.map(|i| i.address),
                     iface.map_or(1, |i| i.ttl),
                 );
                 let what = format!("carrier {} pacing", c.id);
@@ -252,14 +250,14 @@ mod tests {
         let held = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = held.local_addr().unwrap().port();
         let text = format!(
-            "[video]\ndevice = \"ref\"\n[output]\npacing = \"thread\"\n\
-             [[output.interface]]\nname = \"x\"\naddress = \"192.0.2.77\"\ncarriers = [1]\n\
+            "[tuning.gpu]\nkind = \"ref\"\n[tuning.output]\npacing = \"thread\"\n\
+             [[output.interface]]\naddress = \"192.0.2.77\"\n\
              [control]\nbind = \"127.0.0.1:{port}\"\n\
-             [psip]\nschedule = \"{}/nope.json\"\n\
+             [guide]\nschedule_file = \"{}/nope.json\"\n\
              [[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n\
-             [[carrier.program]]\nnumber = 1\nservice = \"s\"\nlive = \"a\"\nstandby = \"b\"\n\
+             [[carrier.program]]\nnumber = 1\nid = \"s\"\nshort_name = \"S\"\nvirtual_channel = \"20.1\"\nsource_id = 1\nlive_input = \"a\"\nstandby_input = \"b\"\n\
              video = {{ format = \"480i\", max_kbps = 4000 }}\n\
-             [[service]]\nid = \"s\"\nname = \"S\"\nchannel = \"20.1\"\nsource_id = 1\n\
+             \
              [[input.file]]\nid = \"a\"\npath = \"{}\"\n\
              [[input.file]]\nid = \"b\"\npath = \"{}/missing.ts\"\n",
             dir.path().display(),

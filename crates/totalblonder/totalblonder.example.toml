@@ -1,254 +1,138 @@
-# totalblonder: example configuration listing every key (docs/SPEC.md §13.2).
-# Unknown keys are refused. Values shown are the defaults where a default exists.
+# totalblonder: an example configuration (docs/GUIDE.md §3).
+#
+# Every key the server reads is here, set or in a commented line, with its default. Unknown keys
+# are refused. Units are in the names (_ms, _s, _h, _kbps, _bps, _mib, _dbmv, _share).
+# `totalblonder --config FILE --check --explain` prints the plan this file gives: every value,
+# where it came from, and each carrier's budget.
+#
+# The smallest configuration is a carrier with one program:
+#
+#   [[carrier]]
+#   id = 1
+#   destination = "udp://239.10.0.1:5000"
+#     [[carrier.program]]
+#     number = 1
+#     id = "news"
+#     short_name = "NEWS"
+#     virtual_channel = "20.1"
+#     source_id = 1
+#     video = { format = "720p", max_kbps = 10000 }
+#
+# What follows is a fuller plant: the operator's settings first, the [tuning] tables last.
 
-[output]
-ts_rate = 38_600_000          # bit/s per carrier; at most 38,694,269: the modulator needs room under its 38,810,701 (256-QAM Annex B) for packets of its own
-null_floor = 0.02             # fraction of the rate kept free of programs
-packets_per_datagram = 7      # 1..=7
-pacing = "auto"               # who sends each datagram at its time. auto: the kernel where the carrier's interface has the
-                              # fq queueing discipline (tc qdisc replace dev IF root fq; the server hands datagrams over
-                              # a few ms ahead with SO_TXTIME), the pacer thread elsewhere. kernel: refuse to start
-                              # where the kernel cannot. thread: always the pacer thread
-pcr_interval_ms = 30          # at most 100
-mux_lead_ms = 20              # how far the mux runs ahead of the pacer
-delay_ms = 1100               # Δ: encode budget + decoder buffer delay + margin (SPEC §5.2)
-self_check = true             # tb-ts-verify on every carrier's output; findings in /api/metrics
+# ---------------------------------------------------------------------------------- channels
 
-[[output.interface]]          # one pacer thread each; carriers not listed share a default one
-name = "gige1"
-address = "127.0.0.1"         # local address: multicast interface or unicast source
-carriers = [1, 2]
-multicast_ttl = 1
-
-[psip]
-gps_utc_offset = 18
-dst_rule = "us"               # us | none
-eit_windows = 8               # 1..=128 three-hour windows (8 = 24 hours)
-ett_unique_extension = true
-service_location = true
-placeholders = true           # windows without events get one titled with the channel name
-# schedule = "/var/lib/totalblonder/schedule.json"   # guide events per service, re-read every 10 s
-
-[video]
-device = "cuda"               # cuda (NVIDIA) | hip (AMD) | ref (the reference kernels on the CPU: tests only)
-gpu = 0
-input_clock = "follow"        # how a live input's time is matched to the output's: "follow" (the producer's clock, by an
-                              # estimate) or "lock" (pictures held to the output's frames; moves a frame when the
-                              # producer has drifted that far)
-# transform_blocks = "auto"    # thread blocks of the transform kernel: "auto" (timed on the card at start, a few
-                              # seconds), "usual" (no timing: what the measured card of the kind ran with), "8" | "16" | "32" | "64"
-# decode = "device"            # where live inputs are decoded: "device" (NVDEC with cuda, VA-API with hip) | "host"
-# decoder_share = 0.9          # NVDEC: the share of its measured capacity inputs are put on; the rest decode in software
-# decode_pictures = "device"   # pictures decoded on the card stay on it and are converted there; "host": every picture
-                              # comes through host memory, converted in the worker (as software decoding does)
-# decode_pool_mb = 256         # the most device memory an input gets for its pictures on the card. The server shares what
-                              # the card has free between the inputs (each also has a decoder worker there, about
-                              # 240 MiB): regions down to 64 MiB, and the inputs that still do not fit decode in software
-# inputs_per_worker = 1        # inputs a decoder worker serves. 1: a sandboxed process for each input. More: inputs share
-                              # workers, which saves about 90 MiB of the card's memory and 60 MiB of host memory for
-                              # each input (one GPU context and one copy of the libraries for the group); a crash or
-                              # a kill of the worker then interrupts every input of its group until it has restarted
-# placement = "measured"      # where an input's video is decoded. measured: on the card's decoder if the card has memory
-                              # for it, then by what is measured: the server counts each input's pictures that are decoded
-                              # too late. When the inputs on the card are late it moves the one that is cheapest for the
-                              # cores to software; when the machine has no cores to spare, or software is late too, the
-                              # input of the lowest priority decodes key frames only (a picture or two a second, its sound
-                              # whole). After a minute without late pictures one input moves back up. table: the first
-                              # place by the measured capacity table (decoder_share), then corrected the same way
-# spare_cpu_cores = 4          # cores the machine keeps idle (no default value: a quarter of the machine's, 2 at least;
-                              # 0 means that default): an input moves to
-                              # software only while more than this are idle
-
-[control]
-bind = "127.0.0.1:8090"
-
-[telemetry]                   # OpenTelemetry over OTLP/HTTP (protobuf); docs/SERVER.md "Telemetry"
-# logs = "https://monitoring.example:9428/insert/opentelemetry/v1/logs"   # log lines and wide events
-# metrics = "https://monitoring.example:9428/opentelemetry/v1/metrics"    # every /api/metrics series
-log_level = "info"            # least severe log line exported: trace | debug | info | warn | error
-metrics_interval_s = 10       # how often metrics are pushed
-# summary_interval_s = 10     # a wide event per carrier, service, input and the process; 0: never
-                              # (default: 10 when logs are exported, else never)
-timeout_s = 5                 # per export request
-service_name = "totalblonder" # service.name
-# instance = "nixark"         # service.instance.id and host.name (default: the host's name)
-[telemetry.resource]          # more resource attributes on everything exported
-# "deployment.environment.name" = "production"
-[telemetry.headers]           # more HTTP headers on every export request
-# Authorization = "Basic …"
-
-[overload]                    # step a program down its ladder under sustained overload (SPEC §12.1)
-enabled = true
-window_s = 10                 # pictures given up are counted over this window
-threshold = 0.02              # the share given up that steps the lowest-priority program down
-recover_s = 300               # without loss this long, step one back up (doubles if it does not fit)
-
-[statmux]                     # divide each carrier's video pool by complexity (SPEC §8.4)
-enabled = false               # off: every program gets its max_kbps
-alpha = 0.85
-max_step = 0.15
-hysteresis = 0.03
-
-[passthrough]                 # the gates of every program that opts in (docs/GUIDE.md §12); these are the defaults
-latency_ms = 4000             # the hold: an opted-in program is this far behind its input, passing or not (at least delay_ms + 1000)
-hysteresis_ms = 10000         # how long an input must be compliant before it passes
-resume_after_slip_ms = 3000   # the same after a slip (the producer's clock) or a re-anchor
-claim_notice_ms = 500         # how long before its access units enter the mux a passing stream's rate is claimed
-min_slack_ms = 250            # a slip when a group is verified less than this before its release deadline
-max_drift_ms = 500            # a slip when the hold is this much deeper than when the run started ...
-deep_groups = 3               # ... for this many groups running
-max_group_ms = 1000           # the longest group of pictures that passes (plus under two pictures, SCTE 128-2 §6.4.2.3)
-max_buffer_delay_ms = 1000    # the most buffer delay D (buffer size / rate) a passed stream may have
-max_group_mib = 32            # the most bytes of one group held
-max_group_aus = 600           # the most access units of one group held
-decode_while_passing = false  # true: decode a passing input's video anyway (its decoder idles while it passes)
-max_sound_lead_ms = 15        # how far passed sound may be ahead of its pictures on air (ATSC IS-191)
-max_sound_lag_ms = 45         # how far it may be behind them (ATSC IS-191)
-
-[device]                      # the modulator's supervisor; omit the section to run without one
-base_url = "http://10.42.0.184"
-credentials_file = "/run/credentials/totalblonder.service/eqam"   # (not a default) the NixOS module's path; user, password; optionally a read-only user and password on lines 3-4 (used in report mode)
-reconcile = "report"          # report | apply: apply writes the slots of the carriers sent to the network (and clear_slots)
-owner = "TB"                  # the mark of this server's slots: their stream names are TB1 ... TB16. A slot named
-                              # otherwise is someone else's: never written, and the RF plan is not written then either
-clear_slots = []              # slots apply empties on purpose; every slot not named here or by a carrier is left alone
-write_rf_plan = false         # apply writes the RF plan below too (off: RF differences are reported only)
-status_interval_s = 30
-level_dbmv = 40
-# defect_d_limit_h = 24       # alarm when the box has run this long since its tables were reset (default: no alarm)
-
-  [[device.rf_module]]        # exactly four; the box's current plan (docs/notes/device.md §4)
-  module = 1
-  first_channel = 2
-  qam = "256B"
-  plan = "STD"
-  carriers_on = [true, true, true, true]
-  [[device.rf_module]]
-  module = 2
-  first_channel = 10
-  [[device.rf_module]]
-  module = 3
-  first_channel = 6
-  [[device.rf_module]]
-  module = 4
-  first_channel = 140
-
-[state]
-# file = "/var/lib/totalblonder/state.json"   # table versions and the source ids given out, kept across restarts
-                              # (default: state.json in $STATE_DIRECTORY, which systemd sets; else nothing is kept)
+# Every program inherits these; a [[carrier]] or a [[carrier.program]] overrides any of them with
+# the same key. A table (video, captions) is inherited key by key, a list (audio) whole.
+[defaults]
+video = { format = "480i", max_kbps = 4000 }
+audio = [ { language = "eng", layout = "stereo" } ]
+standby_input = "loop"        # an input shown while a program's live input is away (live, standby, slate)
+# captions = { from = "file", file = "/srv/subs/x.srt", language = "eng" }   # from: "off" (the
+                              # default), "input" (the input's own captions) or "file" (SubRip or
+                              # WebVTT, sent as CEA-608 CC1 and CEA-708 service 1); language: ISO 639-2
+# passthrough = false         # the live input's own video and sound go on air while they are compliant
+                              # (GUIDE §12); a stream opts out with its own passthrough = false
+# importance = 0              # higher is kept longer: overload steps down, and a busy decoder sheds,
+                              # the program of the lowest importance first
 
 [[carrier]]
 id = 1                        # the modulator's input slot, 1..=16
-tsid = 0x0101                 # default 0x0100 + id
-destination = "udp://239.10.0.1:5000"   # udp://, rtp://, or file:/path.ts
+destination = "udp://239.10.0.1:5000"   # udp://, rtp:// or file:/path.ts
+# tsid = 0x0101               # (default: 0x0100 + id)
+# interface_address = "10.42.20.1"   # (default: the interface of its modulator port, or the only one)
 
   [[carrier.program]]
   number = 1                  # 1..=6; PMT PID 0x30 + 0x10·(n−1), video +1, audio +4..+6
-  service = "wall"
-  # format: 1080i29.97, 1080p29.97, 720p59.94 or 480i29.97. codec: "mpeg2" (the default, on the
-  # card) or "h264" (see the program "news" below). min_kbps and weight are the statmux's.
-  video = { format = "720p59.94", max_kbps = 12000, min_kbps = 3000, weight = 1.0, priority = 0 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]   # layout: mono, stereo, 5.1 or auto (follows the source; kbps is 5.1's rate, e.g. 384, stereo at most 192, mono 96; with the statmux on, what it does not use goes to video)
-  # codec = "ac3" (default; kbps an AC-3 rate up to 448) or "eac3" (kbps 32..=640; an eac3 auto track codes the source's
-  # own layout and its PMT says which). An ordinary service (service_type 0x02) needs an AC-3 main track (A/53-3
-  # §5.1.3.1), and TVs need only decode AC-3: put eac3 beside one. E-AC-3-only audio needs a service with
-  # service_type = "parameterized". E.g.
-  # audio = [ { language = "eng", layout = "stereo", kbps = 192, name = "Stereo" }, { language = "eng", codec = "eac3", layout = "5.1", kbps = 384, name = "5.1" } ]
-  # layout = "7.1" (kbps 64..=1152) is eac3 only, on a service with service_type = "parameterized" (an eac3 auto track
-  # there goes up to 7.1 too); many TVs do not show such a channel: keep an ordinary one with AC-3 too (docs/GUIDE.md §6).
-  # Passthrough (docs/GUIDE.md §12): the live input's own video and sound go on air, untouched, while they are
-  # compliant, in the codec and format above. Opt in per stream: `passthrough = true` in the video table (MPEG-2 also
-  # takes vbv_delay = "accept" (default: a coded vbv_delay is checked against Annex C.3.1 and passes, and the PMT says the
-  # leak method applies) or "strict" (only 0xFFFF passes)), and on each track that may pass, with the dialnorm values you
-  # trust for the input (default "measured": its decoded sound is measured; or a value, dialnorm = 24, or a range,
-  # dialnorm = [20, 31]). Costs [passthrough] latency_ms of delay always:
-  # video = { format = "720p59.94", max_kbps = 12000, passthrough = true, vbv_delay = "accept" }
-  # audio = [ { language = "eng", layout = "stereo", kbps = 192, passthrough = true, dialnorm = 24 } ]
-  captions = false            # caption service descriptors for captions the source carries
-  # subtitles = "/srv/subs/wall.srt"   # SubRip/WebVTT sent as CEA-608 CC1 + CEA-708 service 1
-  live = "studio"           # an [[input]] id; without one the program shows its slate
-  standby = "loop"            # an input shown while the live one is away (live → standby → slate)
-  film = "off"                # auto: 24p sources coded as film with 3:2 display flags, in MPEG-2 and H.264 (check on
-                              # your TVs first)
-  # ladder = ["480i29.97"]    # formats to step down to under sustained overload (default: 480i above 480i; [] none)
+  id = "wall"                 # the program's id: logs, metrics, the schedule file
+  short_name = "WALL"         # the name the TV shows, at most 7 characters
+  long_name = "Live Wall"
+  virtual_channel = "20.1"    # the number the TV shows; unique across the plant
+  source_id = 1               # 1..=4095; unique and never given to another program (state file)
+  service_type = "digital_tv" # or "parameterized" (0x07, A/71): for 7.1 or E-AC-3-only sound; many TVs skip it
+  live_input = "studio"       # an input id; without one the program shows its standby, then a slate
+  importance = 1
+  # format: "1080i" (29.97), "1080p" (29.97), "720p" (59.94) or "480i" (29.97). codec: "mpeg2" (the
+  # default, on the GPU) or "h264" (program "news" below). min_kbps and weight are the statmux's
+  # (default min_kbps: a quarter of max_kbps, 1000 at least; weight 1.0).
+  video = { format = "720p", max_kbps = 12000, min_kbps = 3000, weight = 1.0 }
+  # film = true: 24p sources coded as 24 pictures a second with 3:2 display flags (MPEG-2 and H.264;
+  # check on your TVs first). raster: "input" (the default: the live input's raster where cable
+  # allows it for the format, e.g. 720x480 at 480i) or "format" (always the format's own raster).
+  # ladder: formats to step down to under sustained overload (default: ["480i"] above 480i; [] none).
+  # video = { format = "720p", max_kbps = 12000, film = false, raster = "input", ladder = ["480i"] }
+  # Passthrough of the video: vbv_delay "accept" (the default: a coded vbv_delay is checked against
+  # H.262 Annex C.3.1 and passes, and the PMT says the leak method applies) or "strict" (MPEG-2 only):
+  # video = { format = "720p", max_kbps = 12000, passthrough = true, vbv_delay = "accept" }
+  # Audio: codec "ac3" (the default; rate_kbps an AC-3 rate up to 448) or "eac3" (32..=640); layout
+  # "mono", "stereo" (the default), "5.1", "7.1" (eac3 on a "parameterized" program only) or "auto"
+  # (follows the source). rate_kbps defaults by the layout: 96, 192, 384, 768 (auto: 384, or 768 where
+  # it may reach 7.1). An ordinary program needs an AC-3 track (A/53-3 §5.1.3.1). label: the track's
+  # name in the guide. input_track = N takes the input's N-th audio stream (default: the stream in
+  # the track's language). A track that passes may name the dialnorm values to trust (default: the
+  # input's loudness is measured), e.g. trusted_dialnorm = [24, 24] or [20, 31]:
+  # audio = [ { language = "eng", codec = "ac3", layout = "stereo", rate_kbps = 192, label = "Stereo", input_track = 1, passthrough = true, trusted_dialnorm = [20, 31] } ]
+  captions = { from = "input" }
 
   [[carrier.program]]
   number = 2
-  service = "bars"
-  video = { format = "480i29.97", max_kbps = 4000 }
-  # raster: "source" (the default: the live input's raster where cable allows it for the format, e.g. 720x480 at 480i)
-  # or "fixed" (always the format's own raster):
-  # video = { format = "480i29.97", max_kbps = 4000, raster = "source" }
-  # Each track takes the live input's audio stream in its language; input_track = N picks the N-th instead, e.g.
-  # audio = [ { language = "eng", input_track = 1 } ]
-  # A track the input has no stream for carries the main track's audio (logged; gauge audio_tracks_on_main_audio).
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 },
-            { language = "spa", layout = "stereo", kbps = 192 } ]
+  id = "bars"
+  short_name = "BARS"
+  virtual_channel = "20.2"
+  source_id = 2
+  # Each track takes the live input's audio in its language; a track the input has none for carries
+  # the main track's audio (logged; gauge audio_tracks_on_main_audio).
+  audio = [ { language = "eng" }, { language = "spa" } ]
 
 [[carrier]]
 id = 2
 destination = "file:/tmp/carrier2.ts"
+video = { format = "1080i", max_kbps = 15000 }   # both programs of this carrier inherit it
 
   [[carrier.program]]
   number = 1
-  service = "slate"
-  video = { format = "1080i29.97", max_kbps = 15000 }
-  audio = [ { language = "eng", layout = "5.1", kbps = 384 } ]
+  id = "slate"
+  short_name = "SLATE"
+  virtual_channel = "21.1"
+  source_id = 3
+  audio = [ { layout = "5.1" } ]
 
   [[carrier.program]]
   number = 2
-  service = "news"
-  # H.264, High profile (level 4.0 at 1080 and 720p, 3.0 at 480i; SCTE 128-1), from libx264 in a
-  # sandboxed worker (tb-encworker: TB_ENCWORKER, or beside the server). Check first that the
-  # plant's TVs decode H.264 over QAM. max_kbps at most 23239 (1080, 720p) or 11494 (480i): what
-  # the decoder model's multiplex buffer drains. preset: ultrafast, superfast, veryfast (the
-  # default), faster, fast, medium, x264's speed against quality; threads (default 2): x264's
-  # frame threads, each about a frame of delay more, within what delay_ms leaves (film = "auto"
-  # takes more of it). The ladder steps down in H.264.
-  video = { format = "720p59.94", codec = "h264", max_kbps = 8000, preset = "veryfast", threads = 2 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
+  id = "news"
+  short_name = "NEWS"
+  virtual_channel = "21.2"
+  source_id = 4
+  # H.264, High profile (SCTE 128-1), from libx264 in a sandboxed worker (tb-encworker: TB_ENCWORKER,
+  # or beside the server). Check first that the plant's TVs decode H.264 over QAM. max_kbps at most
+  # 23239 (1080, 720p) or 11494 (480i). preset: "ultrafast", "superfast", "veryfast" (the default),
+  # "faster", "fast", "medium". threads: x264's frame threads (default: the most that fit what
+  # output.delay_ms leaves, two at most). The ladder steps down in H.264.
+  video = { format = "720p", codec = "h264", max_kbps = 8000, preset = "veryfast", threads = 2 }
 
-[[service]]
-id = "wall"
-name = "WALL"                 # short_name, at most 7 characters
-long_name = "Live Wall"
-channel = "20.1"              # two-part, unique across the plant
-source_id = 1                 # 1..=4095, unique, never reused
-# service_type = "digital_tv"   # (default, 0x02) or "parameterized" (0x07, A/71): needed for 7.1 audio and for E-AC-3
-                              # with no AC-3 main track; many TVs skip it
+# ------------------------------------------------------------------------------------ inputs
 
-[[service]]
-id = "bars"
-name = "BARS"
-channel = "20.2"
-source_id = 2
+# One array per kind; each takes only its own keys. Ids are unique across kinds. A file input may
+# be the live or standby input of several programs (each reads it on its own); a network input
+# feeds one program.
+[input]
+decode = "gpu"                # where live inputs' video is decoded: "gpu" (NVDEC or VA-API; what it has
+                              # no room for, by what is measured, decodes on the CPU) or "cpu"
+clock = "follow"              # how an input's time is matched to the output's: "follow" (the producer's
+                              # clock, by an estimate) or "lock" (held to the output's frames)
 
-[[service]]
-id = "slate"
-name = "SLATE"
-channel = "21.1"
-source_id = 3
-
-[[service]]
-id = "news"
-name = "NEWS"
-channel = "21.2"
-source_id = 4
-
-# Inputs: one array per kind, [[input.rtmp]], [[input.udp]], [[input.srt]], [[input.hls]] and
-# [[input.file]]; each takes only its own keys. Ids are unique across all kinds.
 [[input.file]]
 id = "loop"                   # an MPEG-TS file, looped, paced by its own time stamps
 path = "/srv/totalblonder/standby.ts"
 
 [[input.rtmp]]
-id = "studio"                 # an RTMP publisher
+id = "studio"                 # an RTMP publisher (rtmp://HOST:1935/live/wall)
 bind = "127.0.0.1:1935"
-app = "live"                  # the default
+app = "live"                  # (the default)
 key = "wall"                  # the stream key (printed as its length only)
 
 # [[input.udp]]
-# id = "encoder"              # MPEG-TS over UDP or RTP (unicast or multicast)
+# id = "encoder"              # MPEG-TS over UDP or RTP
 # bind = "0.0.0.0:5004"
 # sender = "10.0.0.9"         # optional: take datagrams from this address only
 #
@@ -256,38 +140,83 @@ key = "wall"                  # the stream key (printed as its length only)
 # id = "field"                # MPEG-TS over SRT, one caller at a time
 # bind = "0.0.0.0:9000"
 # passphrase = "at least ten characters"   # optional, AES-128 (printed redacted)
-# buffer_ms = 200             # SRT's receive buffer ("latency"): how long it waits for a lost packet
+# buffer_ms = 200             # SRT's receive buffer (its "latency"): how long it waits for a lost packet
 #
 # [[input.hls]]
-# id = "web"                  # HLS or Low-Latency HLS pull; audio renditions keep their LANGUAGE.
-#                             # A VOD playlist with EXT-X-PROGRAM-DATE-TIME plays on its schedule,
-#                             # and its EXT-X-DATERANGEs of CLASS="totalblonder.program" with
-#                             # X-TITLE / X-DESCRIPTION / X-RATING
-#                             # are the guide of the services airing it (X-GUIDE="NO", or under a
-#                             # minute, keeps a bumper out; the show before it covers the gap).
+# id = "web"                  # HLS or Low-Latency HLS pull (guide events from its EXT-X-DATERANGEs, GUIDE §7.2)
 # url = "https://example.com/live/master.m3u8"
 # max_variant_kbps = 8000     # optional: the highest variant bandwidth to take
 
-# [experiment]                # settings for an investigation on the plant, never for production (docs/GUIDE.md §13)
-# services = ["wall"]         # the services it applies to (default: every one)
-# switch_every_s = 60         # every this many seconds a program's encoder is switched to a new session
-# pass_block_every_s = 60     # every this many seconds video passthrough is blocked ...
-# pass_block_for_s = 10       # ... for this long
-# switch_gap = "splice"       # splice | full
-# switch_min_lead_ms = 0      # the least lead of the new stream's first access unit
-# switch_end_code = true      # the outgoing stream ends with its end code
-# switch_keep_mux_rate = false
-# switch_keep_buffer_delay = false
-# switch_fill = "none"        # none | repeats
-# switch_gop_timecode = "restart"   # restart | continue
-# video_pause_every_s = 60    # every this many seconds the encoder delivers no pictures ...
-# video_pause_ms = 200        # ... for this long
+# ------------------------------------------------------------------------------- the plant
 
-# A rating system of our own (SPEC §7.7), sent as a Rating Region Table. Receivers list it
-# among their parental controls ("downloadable" or "open V-chip" ratings); schedule events rate
-# in it with "ratings" (src/schedule.rs). Region 3..=255 (1 is the US, 2 Canada); at most
+[output]
+delay_ms = 1100               # Δ: from a frame's capture deadline to its presentation (SPEC §5.2)
+self_check = true             # tb-ts-verify on every carrier's output; findings in /api/metrics
+
+[[output.interface]]          # a local address carriers leave from (one pacer thread each)
+address = "127.0.0.1"         # the multicast interface or unicast source address
+modulator_port = 1            # (not a default) the modulator's GigE port it reaches: 1 (slots 1-8) or 2 (9-16)
+multicast_ttl = 1
+
+[guide]
+# schedule_file = "/var/lib/totalblonder/schedule.json"   # guide events per program id, re-read every 10 s
+length_h = 24                 # how far ahead the guide reaches: a multiple of 3, 3..=384
+daylight_saving = "us"        # "us" or "off"
+
+[gpu]
+index = 0                     # which card (the kind is seen on the host: [tuning.gpu] kind)
+
+[statmux]                     # divide each carrier's video by complexity (SPEC §8.4)
+enabled = true                # (not a default) the default is false: every program gets its max_kbps
+
+[overload]                    # step a program down its ladder under sustained overload (SPEC §12.1)
+enabled = true
+recover_s = 300               # without loss this long, step one back up (doubles if it does not fit)
+
+[control]
+enabled = true
+bind = "127.0.0.1:8090"       # /healthz, /api/metrics, /api/state, /api/config (no authentication)
+
+[state]
+# file = "/var/lib/totalblonder/state.json"   # table versions and the source ids given out
+                              # (default: state.json in $STATE_DIRECTORY, which systemd sets; else none)
+
+[telemetry]                   # OpenTelemetry over OTLP/HTTP (docs/SERVER.md "Telemetry")
+enabled = false
+# logs_url = "https://monitoring.example:9428/insert/opentelemetry/v1/logs"   # log lines, wide events
+# metrics_url = "https://monitoring.example:9428/opentelemetry/v1/metrics"    # every /api/metrics series
+log_level = "info"            # "trace", "debug", "info", "warn" or "error"
+service_name = "totalblonder"
+# instance_name = "nixark"    # service.instance.id and host.name (default: the host's name)
+[telemetry.resource]          # more resource attributes on everything exported
+# "deployment.environment.name" = "production"
+[telemetry.headers]           # more HTTP headers on every export request (printed redacted)
+# Authorization = "Basic …"
+
+[modulator]                   # the EQAM-420B's supervisor (SPEC §10)
+enabled = false
+# url = "http://10.42.0.184"
+# credentials_file = "/run/credentials/totalblonder.service/eqam"   # user, password; optionally a
+                              # read-only user and password on lines 3-4 (polled with in report mode)
+mode = "report"               # "report" (compare and alarm) or "apply" (write the managed slots too)
+owner = "TB"                  # this server's mark: the stream names of its slots are TB1 ... TB16. A slot
+                              # named otherwise is someone else's, never written (nor is the RF plan then)
+clear_slots = []              # slots apply empties on purpose; a slot not named here or by a carrier is
+                              # left alone
+write_rf_plan = false         # apply writes the RF plan below too (off: RF differences are reported only)
+# level_dbmv = 40             # the output level, 28..=41
+# defect_d_limit_h = 24       # alarm when the box has run this long since its tables were reset (default: none)
+
+# [[modulator.rf_module]]     # exactly four, modules 1 to 4 in order (the box's plan: notes/device.md §4)
+# first_rf_channel = 2
+# modulation = "256b"         # "256b" (the default), "64b"; Annex A ("16a" ... "256a") cannot carry a carrier
+# channel_plan = "std"        # "std" (the default), "hrc" or "irc"
+# carriers_on = [true, true, true, true]   # (default: on where a carrier is configured)
+
+# Ratings of our own (SPEC §7.7), sent as a Rating Region Table: receivers list it among their
+# parental controls. Schedule events rate in it ("ratings", src/schedule.rs). Region 3..=255; at most
 # 255 dimensions of 1..=14 values; names up to 32 (region) and 20 (dimension) characters,
-# abbreviations up to 8, texts up to 150. The whole table must fit 1024 bytes.
+# abbreviations up to 8, texts up to 150; the whole table within 1024 bytes.
 [[rating_system]]
 region = 16
 name = "Japan (Eirin)"
@@ -298,3 +227,89 @@ name = "Japan (Eirin)"
              { abbrev = "PG12", text = "Parental guidance under 12" },
              { abbrev = "R15+", text = "Restricted to 15 and over" },
              { abbrev = "R18+", text = "Restricted to 18 and over" } ]
+
+# [experiment]                # settings for an investigation on the plant, never for production (GUIDE §13)
+# services = ["wall"]         # the programs it applies to (default: every one)
+# switch_every_s = 60         # every this many seconds a program's encoder is switched to a new session
+# pass_block_every_s = 60     # every this many seconds video passthrough is blocked ...
+# pass_block_for_s = 10       # ... for this long
+# switch_gap = "splice"       # "splice" or "full"
+# switch_min_lead_ms = 0      # the least lead of the new stream's first access unit
+# switch_end_code = true      # the outgoing stream ends with its end code
+# switch_keep_mux_rate = false
+# switch_keep_buffer_delay = false
+# switch_fill = "none"        # "none" or "repeats"
+# switch_gop_timecode = "restart"   # "restart" or "continue"
+# video_pause_every_s = 60    # every this many seconds the encoder delivers no pictures ...
+# video_pause_ms = 200        # ... for this long
+
+# ------------------------------------------------------------------------------------ tuning
+# Internal tuning, restated standards and values measured on one machine. The defaults are what
+# the server was measured with; change one only for a reason you can measure.
+
+[tuning.output]
+# carrier_rate_bps = 38600000   # (default: the RF module's payload less 0.54 %, to 100 kbit/s: 38600000
+                              # at 256-QAM B, 26800000 at 64-QAM B; at most 0.3 % under the payload)
+null_floor_share = 0.02       # share of the rate kept free of programs
+packets_per_datagram = 7      # 1..=7
+pcr_interval_ms = 30          # at most 100
+mux_lead_ms = 20              # how far the mux runs ahead of the pacer
+pacing = "auto"               # who sends each datagram at its time: "auto" (the kernel where the interface
+                              # has the fq queueing discipline, SO_TXTIME; the pacer thread elsewhere),
+                              # "kernel" (refuse to start where it cannot) or "thread"
+
+[tuning.gpu]
+kind = "auto"                 # "auto" (the card the host has), "cuda", "hip" or "ref" (the reference
+                              # kernels on the CPU: tests and offline runs)
+transform_blocks = "auto"     # the transform kernel's thread blocks: "auto" (timed on the card at start),
+                              # "usual" (what the measured card of the kind ran with), "8", "16", "32", "64"
+
+[tuning.decode]
+keep_decoded_on_gpu = true    # pictures decoded on the card stay on it (false: through host memory)
+decode_pool_mib = 256         # the most device memory an input gets for its pictures on the card
+inputs_per_worker = 1         # inputs a sandboxed decoder process serves (more: less memory, a crash
+                              # interrupts the whole group)
+# spare_cpu_cores = 2         # cores kept idle: an input moves to software only while more are idle
+                              # (default: a quarter of the host's, 2 at least)
+
+[tuning.statmux]
+alpha = 0.85                  # complexity exponent
+max_step_share = 0.15         # largest change of a program's share per step
+min_change_share = 0.03       # smallest change made
+
+[tuning.overload]
+window_s = 10                 # pictures given up are counted over this window
+threshold_share = 0.02        # the share given up that steps the lowest-importance program down
+
+[tuning.passthrough]          # the gates of every program that passes (GUIDE §12)
+# hold_ms = 2850              # how far a passing program is behind its input (default: the larger of
+                              # max_group_ms + max_buffer_delay_ms + claim_notice_ms + min_slack_ms + 100
+                              # and output.delay_ms + 1000)
+settle_ms = 10000             # how long an input must be compliant before it passes
+resume_after_slip_ms = 3000   # the same after a slip (the producer's clock) or a re-anchor
+claim_notice_ms = 500         # how long before its access units enter the mux a passing stream's rate is claimed
+min_slack_ms = 250            # a slip when a group is verified less than this before its release deadline
+max_drift_ms = 500            # a slip when the hold is this much deeper than when the run started ...
+deep_groups = 3               # ... for this many groups running
+max_group_ms = 1000           # the longest group of pictures that passes (plus under two pictures)
+max_buffer_delay_ms = 1000    # the most buffer delay D a passed stream may have
+max_group_mib = 32            # the most bytes of one group held
+max_group_aus = 600           # the most access units of one group held
+max_sound_lead_ms = 15        # how far passed sound may be ahead of its pictures (ATSC IS-191)
+max_sound_lag_ms = 45         # how far it may be behind them (ATSC IS-191)
+decode_while_passing = false  # decode a passing input's video anyway
+
+[tuning.guide]                # PSIP details receivers differ on
+gps_leap_seconds = 18         # GPS − UTC (A/65 §6.1): 18 since 2017-01-01
+ett_unique_extension = true   # each ETT on a PID its own extension (A/65 §6.6); false: 0, which some need
+service_location = true       # service location descriptors in the CVCT
+placeholders = true           # guide windows without events get one titled with the channel's name
+
+[tuning.telemetry]
+metrics_interval_s = 10       # how often metrics are pushed
+# summary_interval_s = 10     # a wide event per carrier, program, input and the process; 0: never
+                              # (default: 10 when logs are exported, else never)
+timeout_s = 5                 # per export request
+
+[tuning.modulator]
+status_interval_s = 30        # status page poll interval, 10..=3600

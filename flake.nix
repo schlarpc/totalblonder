@@ -78,7 +78,7 @@
       # clippy with warnings denied, rustfmt, and the kernel builds.
       checks.${system} = repo.flake.checks // gate.checks // verify.checks // tsverify.checks // {
         # The NixOS module evaluates to a unit with the expected command line; the credential
-        # is wired into [device], AMD cards get their nodes and groups, the inputs' ports open.
+        # is wired into [modulator], AMD cards get their nodes and groups, the inputs' ports open.
         module-eval =
           let
             eval =
@@ -94,22 +94,18 @@
                   }
                 ];
               }).config;
-            plain = eval { settings.video.device = "ref"; };
+            plain = eval { settings.tuning.gpu.kind = "ref"; };
             device = {
-              base_url = "http://192.0.2.1";
+              enabled = true;
+              url = "http://192.0.2.1";
               level_dbmv = 40;
-              rf_module = map (c: { module = c.m; first_channel = c.ch; }) [
-                { m = 1; ch = 2; }
-                { m = 2; ch = 10; }
-                { m = 3; ch = 6; }
-                { m = 4; ch = 140; }
-              ];
+              rf_module = map (ch: { first_rf_channel = ch; }) [ 2 10 6 140 ];
             };
             # The same configuration given as a file: credentials, the GPU's nodes and the
             # firewall follow from it as from `settings`.
             fileCfg = (pkgs.formats.toml { }).generate "tb-test.toml" {
-              video.device = "hip";
-              inherit device;
+              tuning.gpu.kind = "hip";
+              modulator = device;
               input.rtmp = [ { id = "a"; bind = "0.0.0.0:1936"; key = "k"; } ];
             };
             fromFile = eval {
@@ -119,7 +115,7 @@
             };
             big = eval {
               settings = {
-                video.device = "ref";
+                tuning.gpu.kind = "ref";
                 input.file = lib.concatMap (k: [
                   { id = "i${toString k}"; path = "/x.ts"; }
                   { id = "j${toString k}"; path = "/x.ts"; }
@@ -130,48 +126,45 @@
                   destination = "file:/tmp/c${toString c}.ts";
                   program = map (n: {
                     number = n;
-                    service = "s${toString (c * 10 + n)}";
-                    live = "i${toString (c * 10 + n)}";
-                    standby = "j${toString (c * 10 + n)}";
+                    id = "s${toString (c * 10 + n)}";
+                    short_name = "S${toString (c * 10 + n)}";
+                    virtual_channel = "2${toString c}.${toString n}";
+                    source_id = c * 10 + n;
+                    live_input = "i${toString (c * 10 + n)}";
+                    standby_input = "j${toString (c * 10 + n)}";
                     video = { format = "480i"; max_kbps = 1000; };
                   }) (lib.range 1 6);
                 }) (lib.range 1 3);
-                service = lib.concatMap (c: map (n: {
-                  id = "s${toString (c * 10 + n)}";
-                  name = "S${toString (c * 10 + n)}";
-                  channel = "2${toString c}.${toString n}";
-                  source_id = c * 10 + n;
-                }) (lib.range 1 6)) (lib.range 1 3);
               };
             };
             creds = eval {
               deviceCredentialsFile = "/run/secrets/eqam";
               settings = {
-                video.device = "ref";
-                inherit device;
+                tuning.gpu.kind = "ref";
+                modulator = device;
               };
             };
             own = eval {
               deviceCredentialsFile = "/run/secrets/eqam";
               settings = {
-                video.device = "ref";
-                device = device // { credentials_file = "/etc/eqam"; };
+                tuning.gpu.kind = "ref";
+                modulator = device // { credentials_file = "/etc/eqam"; };
               };
             };
-            amd = eval { settings.video.device = "hip"; };
+            amd = eval { settings.tuning.gpu.kind = "hip"; };
             tel = eval {
-              settings.video.device = "ref";
+              settings.tuning.gpu.kind = "ref";
               telemetry.logs = "https://192.0.2.2/insert/opentelemetry/v1/logs";
             };
             telOwn = eval {
-              settings.video.device = "ref";
+              settings.tuning.gpu.kind = "ref";
               telemetry.logs = "https://192.0.2.2/insert/opentelemetry/v1/logs";
-              settings.telemetry.logs = "http://127.0.0.1:4318/v1/logs";
+              settings.telemetry.logs_url = "http://127.0.0.1:4318/v1/logs";
             };
             open = eval {
               openFirewall = true;
               settings = {
-                video.device = "ref";
+                tuning.gpu.kind = "ref";
                 input = {
                   rtmp = [ { id = "a"; bind = "0.0.0.0:1935"; key = "k"; } ];
                   udp = [ { id = "b"; bind = "[::]:5004"; } ];
@@ -189,10 +182,11 @@
             grep -q 'credentials_file = "/run/credentials/totalblonder.service/eqam"' ${conf creds}
             grep -q 'credentials_file = "/etc/eqam"' ${conf own}
             ! grep -q credentials_file ${conf plain}
-            grep -q 'logs = "https://192.0.2.2/insert/opentelemetry/v1/logs"' ${conf tel}
+            grep -q 'logs_url = "https://192.0.2.2/insert/opentelemetry/v1/logs"' ${conf tel}
+            grep -q 'enabled = true' ${conf tel}
             grep -q '"service.version" = ' ${conf tel}
-            grep -q 'logs = "http://127.0.0.1:4318/v1/logs"' ${conf telOwn}
-            ! grep -q '^logs' ${conf plain}
+            grep -q 'logs_url = "http://127.0.0.1:4318/v1/logs"' ${conf telOwn}
+            ! grep -q '^logs_url' ${conf plain}
             ${check (lib.elem "/dev/kfd rw" (svc amd).DeviceAllow) "AMD: /dev/kfd"}
             ${check (lib.elem "render" (svc amd).SupplementaryGroups) "AMD: render group"}
             ${check (lib.elem "/dev/nvidia0 rw" (svc plain).DeviceAllow) "NVIDIA nodes by default"}

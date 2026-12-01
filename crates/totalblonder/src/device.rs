@@ -649,7 +649,7 @@ mod tests {
                 let _ = s.write_all(format!("HTTP/1.0 200 OK\r\n\r\n{page}").as_bytes());
             }
         });
-        let d = crate::config::load(crate::config::tests::EXAMPLE)
+        let d = crate::config::load(&crate::config::tests::example_with_modulator())
             .unwrap()
             .device
             .unwrap();
@@ -690,7 +690,7 @@ mod tests {
 
     #[test]
     fn example_plan_exports_every_device_series() {
-        let plant = crate::config::load(crate::config::tests::EXAMPLE).unwrap();
+        let plant = crate::config::load(&crate::config::tests::example_with_modulator()).unwrap();
         let d = plant.device.unwrap();
         // The example's carrier 1 carries two programs: MPEG-2 video and one AC-3 track each.
         let p = &d.desired.programs[&Slot::new(1).unwrap()];

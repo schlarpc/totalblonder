@@ -1,0 +1,1489 @@
+//! The loader's rules, each with the error it gives.
+#![allow(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
+
+use super::*;
+use tb_psip::lineup::ServiceType;
+
+pub(crate) const EXAMPLE: &str = include_str!("../../totalblonder.example.toml");
+
+/// One carrier (id 1, to `udp://239.1.1.1:5000`) with a program for each body; program `n`
+/// has id `["s", "t", "u", "v", "w", "x"][n - 1]`, channel 20.n, source_id n. `head` comes
+/// before, `tail` after (inputs and the like).
+pub(crate) fn plant(head: &str, programs: &[&str], tail: &str) -> String {
+    let mut t = format!("{head}\n[[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n");
+    for (k, body) in programs.iter().enumerate() {
+        let n = k + 1;
+        t += &format!(
+            "[[carrier.program]]\nnumber = {n}\nid = \"{}\"\nshort_name = \"P{n}\"\n\
+             virtual_channel = \"20.{n}\"\nsource_id = {n}\n{body}\n",
+            ["s", "t", "u", "v", "w", "x"][k]
+        );
+    }
+    t + tail
+}
+
+/// Two UDP inputs, `in` and `in2`.
+const INPUTS: &str = "[[input.udp]]\nid = \"in\"\nbind = \"127.0.0.1:5000\"\n\
+                      [[input.udp]]\nid = \"in2\"\nbind = \"127.0.0.1:5002\"\n";
+
+/// A program on input `in`, 480i at 4 Mbit/s plus `video`, with `audio` tracks.
+fn live(video: &str, audio: &str) -> String {
+    format!(
+        "live_input = \"in\"\nvideo = {{ format = \"480i\", max_kbps = 4000{video} }}\naudio = [ {audio} ]"
+    )
+}
+
+fn err(t: &str) -> String {
+    load(t).map(|_| ()).unwrap_err().to_string()
+}
+
+/// The key paths the example names, from its TOML and from its commented-out lines (each a
+/// TOML fragment under the table it sits in): `carrier[].program[].audio[].rate_kbps`.
+pub(crate) fn example_keys(text: &str) -> std::collections::BTreeSet<String> {
+    fn walk(prefix: &str, t: &toml::Table, out: &mut std::collections::BTreeSet<String>) {
+        for (k, v) in t {
+            let p = if prefix.is_empty() {
+                k.clone()
+            } else {
+                format!("{prefix}.{k}")
+            };
+            out.insert(p.clone());
+            match v {
+                toml::Value::Table(t) => walk(&p, t, out),
+                toml::Value::Array(a) => {
+                    for e in a {
+                        if let toml::Value::Table(t) = e {
+                            out.insert(format!("{p}[]"));
+                            walk(&format!("{p}[]"), t, out);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = std::collections::BTreeSet::new();
+    walk("", &toml::from_str(text).unwrap(), &mut out);
+    let mut arrays: std::collections::BTreeSet<String> = Default::default();
+    let mut table = String::new();
+    let path_of = |name: &str, arrays: &std::collections::BTreeSet<String>| {
+        let mut p = String::new();
+        let mut so_far = String::new();
+        for part in name.split('.') {
+            if !so_far.is_empty() {
+                so_far.push('.');
+                p.push('.');
+            }
+            so_far.push_str(part);
+            p.push_str(part);
+            if arrays.contains(&so_far) {
+                p.push_str("[]");
+            }
+        }
+        p
+    };
+    for line in text.lines() {
+        let l = line.trim_start().trim_start_matches('#').trim();
+        let header = l.split('#').next().unwrap_or("").trim();
+        if let Some(name) = header.strip_prefix("[[").and_then(|h| h.strip_suffix("]]")) {
+            arrays.insert(name.to_owned());
+            table = path_of(name, &arrays);
+            out.insert(table.trim_end_matches("[]").to_owned());
+            continue;
+        }
+        if let Some(name) = header.strip_prefix('[').and_then(|h| h.strip_suffix(']'))
+            && !name.contains(' ')
+            && !name.contains('"')
+        {
+            table = path_of(name, &arrays);
+            out.insert(table.clone());
+            continue;
+        }
+        if line.trim_start().starts_with('#')
+            && let Ok(t) = toml::from_str::<toml::Table>(l)
+        {
+            walk(&table, &t, &mut out);
+        }
+    }
+    out
+}
+
+/// Every key the schema accepts is in the example file (set, or in a commented line), and
+/// every key the example sets in a settings table has its true default: taking the line out
+/// changes nothing, or the key is required (taking it out is an error), or the line says
+/// "(not a default)". The example loads without warnings.
+#[test]
+fn the_example_lists_every_key_with_its_default() {
+    // The keys a program inherits are the same at each level: each needs listing once.
+    let fold = |keys: std::collections::BTreeSet<String>| -> std::collections::BTreeSet<String> {
+        let inherited = [
+            "video",
+            "audio",
+            "standby_input",
+            "captions",
+            "passthrough",
+            "importance",
+        ];
+        keys.into_iter()
+            .map(|k| {
+                for level in ["carrier[].program[].", "carrier[]."] {
+                    if let Some(rest) = k.strip_prefix(level)
+                        && inherited.iter().any(|i| {
+                            rest == *i
+                                || rest.starts_with(&format!("{i}."))
+                                || rest.starts_with(&format!("{i}[]"))
+                        })
+                    {
+                        return format!("defaults.{rest}");
+                    }
+                }
+                k
+            })
+            .collect()
+    };
+    let schema = fold(crate::schema_keys::keys::<schema::File>());
+    let example = fold(example_keys(EXAMPLE));
+    let missing: Vec<&String> = schema.difference(&example).collect();
+    assert!(
+        missing.is_empty(),
+        "keys the example does not list: {missing:#?}"
+    );
+    let plan = |t: &str| {
+        load(t).map(|mut p| {
+            p.notes.clear();
+            format!("{p:?}")
+        })
+    };
+    let p = load(EXAMPLE).unwrap();
+    assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+    let whole = plan(EXAMPLE).unwrap();
+    let mut data = false;
+    let mut wrong = Vec::new();
+    for (n, line) in EXAMPLE.lines().enumerate() {
+        let t = line.trim_start();
+        if t.starts_with("[[") || t.starts_with("[defaults]") || t.starts_with("[telemetry.") {
+            data = true;
+        } else if t.starts_with('[') {
+            data = false;
+        }
+        let setting = !data
+            && !t.starts_with('#')
+            && !t.starts_with('[')
+            && t.contains(" = ")
+            && !line.starts_with(' ');
+        if !setting || line.contains("(not a default)") {
+            continue;
+        }
+        let without: String = EXAMPLE
+            .lines()
+            .enumerate()
+            .filter(|(k, _)| *k != n)
+            .map(|(_, l)| format!("{l}\n"))
+            .collect();
+        if let Ok(p) = plan(&without)
+            && p != whole
+        {
+            wrong.push(format!("line {}: {line}", n + 1));
+        }
+    }
+    assert!(wrong.is_empty(), "not the default: {wrong:#?}");
+}
+
+#[test]
+fn example_loads() {
+    let p = load(EXAMPLE).unwrap();
+    assert_eq!(p.carriers.len(), 2);
+    assert_eq!(p.carriers[0].programs.len(), 2);
+    assert_eq!(p.carriers[0].lineup.tsid(), 0x0101);
+    assert_eq!(p.carriers[0].rate.bps(), DEFAULT_TS_RATE);
+    assert_eq!(p.ratings.len(), 1);
+    assert_eq!(p.ratings[0].lookup("Eirin", "R15+"), Some((0, 3)));
+    // inherited from [defaults] and the carrier
+    let bars = &p.carriers[0].programs[1];
+    assert_eq!(
+        (bars.format, bars.max_bps, bars.standby.as_deref()),
+        (Format::F480i, 4_000_000, Some("loop"))
+    );
+    assert_eq!(bars.audio.len(), 2);
+    assert_eq!(p.carriers[1].programs[0].format, Format::F1080i);
+    assert_eq!(p.carriers[1].programs[0].audio[0].kbps, 384);
+    assert_eq!(p.carriers[0].interface, Some(0));
+    assert!(p.carriers[0].programs[0].source_captions);
+}
+
+/// Errors name the full key, the program's service id, the line and column, and what is legal.
+#[test]
+fn errors_carry_their_place() {
+    let t = plant(
+        "",
+        &["video = { format = \"480i\", max_kbps = 4000 }\n\
+           audio = [ { language = \"eng\" }, { rate_kbps = 500 } ]"],
+        "",
+    );
+    let e = load(&t).unwrap_err();
+    assert_eq!(e.key, "carrier.1.program.1.audio[2].rate_kbps");
+    assert_eq!(e.service.as_deref(), Some("s"));
+    let line = t
+        .lines()
+        .position(|l| l.contains("rate_kbps = 500"))
+        .unwrap()
+        + 1;
+    assert_eq!(e.at.map(|a| a.0), Some(line));
+    assert!(e.message.contains("448"), "{e}");
+    // an inherited value names where it is set
+    let t = format!(
+        "[defaults]\nvideo = {{ format = \"720x\" }}\n{}",
+        plant("", &["video = { max_kbps = 4000 }"], "")
+    );
+    let e = load(&t).unwrap_err();
+    assert!(e.key.contains("video.format (set in [defaults])"), "{e}");
+    assert_eq!(e.at, Some((2, 20)));
+    // a cross reference
+    let e = load(&plant(
+        "",
+        &["live_input = \"nope\"\nvideo = { format = \"480i\", max_kbps = 4000 }"],
+        "",
+    ))
+    .unwrap_err();
+    assert_eq!(e.key, "carrier.1.program.1.live_input");
+    assert!(e.message.contains("\"nope\""), "{e}");
+    // the parser's own errors have their line
+    let e = load("[output]\nbogus = 1\n").unwrap_err();
+    assert_eq!(e.at.map(|a| a.0), Some(2));
+    assert!(e.message.contains("bogus"), "{e}");
+}
+
+/// `[defaults]`, a carrier and a program give the same keys; the nearest wins, tables key by
+/// key, lists whole.
+#[test]
+fn programs_inherit_from_the_carrier_and_the_defaults() {
+    let t = String::from(
+        "[defaults]\nvideo = { format = \"720p\", max_kbps = 8000 }\naudio = [ { language = \"spa\" } ]\n\
+         captions = { from = \"input\", language = \"spa\" }\nimportance = 2\n\
+         [[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\nvideo = { max_kbps = 6000 }\n\
+         [[carrier.program]]\nnumber = 1\nid = \"a\"\nshort_name = \"A\"\nvirtual_channel = \"20.1\"\nsource_id = 1\n\
+         [[carrier.program]]\nnumber = 2\nid = \"b\"\nshort_name = \"B\"\nvirtual_channel = \"20.2\"\nsource_id = 2\n\
+         video = { format = \"480i\" }\naudio = [ { language = \"eng\" }, { language = \"fra\" } ]\nimportance = 0\n",
+    );
+    let p = load(&t).unwrap();
+    let (a, b) = (&p.carriers[0].programs[0], &p.carriers[0].programs[1]);
+    assert_eq!(
+        (a.format, a.max_bps, a.priority),
+        (Format::F720p, 6_000_000, 2)
+    );
+    assert_eq!(
+        (b.format, b.max_bps, b.priority),
+        (Format::F480i, 6_000_000, 0)
+    );
+    assert_eq!(a.audio.len(), 1);
+    assert_eq!(b.audio.len(), 2);
+    assert_eq!(a.audio[0].lang, Lang::new("spa").unwrap());
+    assert!(a.source_captions && b.source_captions);
+    assert_eq!(a.psip.video.captions[0].lang, Lang::new("spa").unwrap());
+}
+
+/// One file input may be the standby (or live) input of several programs; a network input
+/// feeding two programs is refused, naming both.
+#[test]
+fn a_file_input_feeds_several_programs_a_network_input_one() {
+    let file = "[[input.file]]\nid = \"loop\"\npath = \"/x.ts\"\n";
+    let v = "video = { format = \"480i\", max_kbps = 4000 }";
+    let p = load(&plant(
+        "[defaults]\nstandby_input = \"loop\"",
+        &[v, &format!("{v}\nlive_input = \"loop\"")],
+        file,
+    ))
+    .unwrap();
+    assert!(
+        p.carriers[0]
+            .programs
+            .iter()
+            .all(|p| p.standby.as_deref() == Some("loop"))
+    );
+    let e = err(&plant(
+        "",
+        &[
+            &format!("{v}\nlive_input = \"in\""),
+            &format!("{v}\nstandby_input = \"in\""),
+        ],
+        INPUTS,
+    ));
+    assert!(
+        e.contains("\"s\" as its live input")
+            && e.contains("\"t\" as its standby input")
+            && e.contains("not built yet"),
+        "{e}"
+    );
+}
+
+/// SPEC §9.4.3: the rasters of each class, which a codec may code, the level's limits of each,
+/// and the `raster` key.
+#[test]
+fn rasters_follow_the_source_where_legal() {
+    let h264 = load(&plant("", &[&live(", codec = \"h264\"", "{}")], INPUTS))
+        .unwrap()
+        .carriers[0]
+        .programs[0]
+        .codec;
+    for codec in [CodecPlan::Mpeg2, h264] {
+        for (w, want) in [
+            (720, Some(Format::F480i720)),
+            (704, Some(Format::F480i)),
+            (640, Some(Format::F480i640)),
+            (544, Some(Format::F480i544)),
+            (528, Some(Format::F480i528)),
+            (352, Some(Format::F480i352)),
+            (712, None),
+        ] {
+            assert_eq!(Format::F480i.raster_of(codec, w, 480), want, "{w}");
+            assert_eq!(Format::F480i720.raster_of(codec, w, 480), want, "{w}");
+        }
+        assert_eq!(
+            Format::F1080i.raster_of(codec, 1440, 1080),
+            Some(Format::F1080i1440)
+        );
+        assert_eq!(
+            Format::F1080p.raster_of(codec, 1440, 1080),
+            Some(Format::F1080p1440)
+        );
+        assert_eq!(Format::F1080i.raster_of(codec, 1280, 1080), None);
+        assert_eq!(Format::F720p.raster_of(codec, 960, 720), None);
+        assert_eq!(Format::F480i.raster_of(codec, 720, 576), None);
+    }
+    for f in Format::F480i.rasters() {
+        assert_eq!(
+            (f.class(), f.rx_bps(), f.max_vbv(), f.max_bps(), f.fps()),
+            (
+                Format::F480i,
+                18_000_000,
+                112 * 16_384,
+                15_000_000,
+                (30_000, 1001)
+            )
+        );
+        assert!(f.interlaced() && f.display_aspect() == (4, 3));
+    }
+    let f = Format::F1080i1440;
+    assert_eq!((f.rx_bps(), f.max_vbv()), (72_000_000, 448 * 16_384));
+    assert_eq!(
+        (Format::F1080i.rx_bps(), Format::F1080i.max_vbv()),
+        (96_000_000, 488 * 16_384)
+    );
+    assert_eq!(Format::F720p.rx_bps(), 96_000_000);
+    let p = load(&plant("", &[&live("", "{}")], INPUTS)).unwrap();
+    let pp = &p.carriers[0].programs[0];
+    assert!(pp.raster_source && pp.follows_raster());
+    assert_eq!(pp.with_raster(Some((720, 480))).format, Format::F480i720);
+    assert_eq!(pp.with_raster(Some((1920, 1080))).format, Format::F480i);
+    assert_eq!(pp.reserved_rasters(), vec![Format::F480i720]);
+    let p = load(&plant("", &[&live(", raster = \"format\"", "{}")], INPUTS)).unwrap();
+    let pp = &p.carriers[0].programs[0];
+    assert!(!pp.follows_raster());
+    assert_eq!(pp.with_raster(Some((720, 480))).format, Format::F480i);
+    assert!(pp.reserved_rasters().is_empty());
+    assert!(err(&plant("", &[&live(", raster = \"source\"", "{}")], INPUTS)).contains("\"input\""));
+}
+
+/// `[experiment]` (GUIDE §13): absent by default; its keys read and checked.
+#[test]
+fn experiment_keys() {
+    let cfg = |exp: &str| plant(exp, &[&live(", passthrough = true", "{}")], INPUTS);
+    assert_eq!(load(&cfg("")).unwrap().experiment, None);
+    let e = load(&cfg(
+        "[experiment]\nservices = [\"s\"]\nswitch_every_s = 20\npass_block_every_s = 30\n\
+         pass_block_for_s = 10\nswitch_gap = \"full\"\nswitch_min_lead_ms = 150\n\
+         switch_end_code = false\nswitch_keep_mux_rate = true\n\
+         switch_keep_buffer_delay = true\n",
+    ))
+    .unwrap()
+    .experiment
+    .unwrap();
+    assert_eq!(e.switch_every, Some(20 * crate::time::HZ));
+    assert_eq!(
+        e.pass_block,
+        Some((30 * crate::time::HZ, 10 * crate::time::HZ))
+    );
+    assert_eq!(e.gap, SwitchGap::Full);
+    assert_eq!(e.min_lead, 150 * 27_000);
+    assert!(!e.end_code && e.keep_mux_rate && e.keep_buffer_delay);
+    assert!(!e.fill_repeats && !e.continue_timecode && e.pause.is_none());
+    let f = load(&cfg(
+        "[experiment]\nswitch_fill = \"repeats\"\nswitch_gop_timecode = \"continue\"\n\
+         video_pause_every_s = 30\nvideo_pause_ms = 200\n",
+    ))
+    .unwrap()
+    .experiment
+    .unwrap();
+    assert!(f.fill_repeats && f.continue_timecode);
+    assert_eq!(f.pause, Some((30 * crate::time::HZ, 200 * 27_000)));
+    assert!(e.applies("s") && !e.applies("t"));
+    assert_eq!(e.lead(500), 500);
+    let d = load(&cfg("[experiment]\nswitch_min_lead_ms = 150\n"))
+        .unwrap()
+        .experiment
+        .unwrap();
+    assert_eq!(
+        (d.gap, d.end_code, d.keep_mux_rate),
+        (SwitchGap::Splice, true, false)
+    );
+    assert!(d.applies("anything"));
+    assert_eq!(d.lead(27_000 * 100), 27_000 * 100);
+    assert_eq!(d.lead(27_000 * 400), 27_000 * 150);
+    for bad in [
+        "services = [\"nope\"]",
+        "pass_block_every_s = 10",
+        "pass_block_every_s = 10\npass_block_for_s = 10",
+        "switch_every_s = 0.5",
+        "switch_gap = \"wide\"",
+        "switch_min_lead_ms = 2000",
+        "switch_fill = \"black\"",
+        "switch_gop_timecode = \"zero\"",
+        "video_pause_every_s = 10",
+        "video_pause_every_s = 2\nvideo_pause_ms = 3000",
+        "no_such_key = 1",
+    ] {
+        let e = load(&cfg(&format!("[experiment]\n{bad}\n"))).unwrap_err();
+        assert!(
+            e.to_string().contains("experiment") || e.at.is_some(),
+            "{bad}: {e}"
+        );
+    }
+}
+
+/// The passthrough keys: a program, its video and its tracks opt in, the gates' settings have
+/// the crate's defaults (the hold derived), the descriptor a passed track is held to is the
+/// PMT's, and what cannot work is refused with a message that says why.
+#[test]
+fn passthrough_keys() {
+    let p = load(&plant(
+        "",
+        &[&live(
+            ", passthrough = true",
+            "{ passthrough = true }, \
+             { language = \"spa\", layout = \"auto\", rate_kbps = 384, passthrough = true, \
+               trusted_dialnorm = [20, 31] }, \
+             { language = \"fra\", codec = \"eac3\", rate_kbps = 192, passthrough = true, \
+               trusted_dialnorm = [24, 24] }",
+        )],
+        INPUTS,
+    ))
+    .unwrap();
+    let pp = &p.carriers[0].programs[0];
+    assert_eq!(
+        pp.passthrough,
+        Some(VideoPassPlan {
+            vbv_delay: tb_passthrough::VbvDelay::Accept
+        })
+    );
+    assert!(pp.psip.video.leak_valid);
+    // the hold: the larger of what the gate's limits need and Δ + 1 s
+    let gate = tb_passthrough::GateConfig {
+        latency: tb_timeline::Ticks27::from_ms(2850),
+        ..tb_passthrough::GateConfig::default()
+    };
+    assert_eq!(p.passthrough.gate, gate);
+    use tb_passthrough::{Described, DescribedChannels as C, DescribedRate as R};
+    let a = |k: usize| pp.audio[k].passthrough.unwrap();
+    assert!(matches!(
+        a(0).dialnorm,
+        tb_passthrough::DialnormPolicy::Measured(_)
+    ));
+    assert_eq!(a(2).dialnorm, tb_passthrough::DialnormPolicy::Exactly(24));
+    assert_eq!(
+        a(0).described,
+        Described {
+            rate: R::Exactly(192_000),
+            bsmod: 0,
+            channels: C::Acmod(2)
+        }
+    );
+    assert_eq!(a(1).dialnorm, tb_passthrough::DialnormPolicy::Range(20, 31));
+    assert_eq!(
+        a(1).described,
+        Described {
+            rate: R::AtMost(384_000),
+            bsmod: 0,
+            channels: C::AtMost(6)
+        }
+    );
+    let d = pp.psip.audio[2].codec.eac3().unwrap();
+    assert_eq!(a(2).described.channels, C::Eac3(d.number_of_channels));
+    assert_eq!(a(2).described.rate, R::AtMost(192_000));
+    // one switch for the program, a track opting out
+    let p = load(&plant(
+        "",
+        &[&format!(
+            "passthrough = true\n{}",
+            live("", "{}, { language = \"spa\", passthrough = false }")
+        )],
+        INPUTS,
+    ))
+    .unwrap();
+    let pp = &p.carriers[0].programs[0];
+    assert!(pp.passthrough.is_some() && pp.audio[0].passthrough.is_some());
+    assert!(pp.audio[1].passthrough.is_none());
+    let p = load(&plant(
+        "",
+        &[&live(", passthrough = true, vbv_delay = \"strict\"", "{}")],
+        INPUTS,
+    ))
+    .unwrap();
+    assert!(!p.carriers[0].programs[0].psip.video.leak_valid);
+    // refused, each with its reason
+    assert!(
+        err(&plant(
+            "",
+            &[&live("", "{ trusted_dialnorm = [24, 24] }")],
+            INPUTS
+        ))
+        .contains("passes")
+    );
+    assert!(
+        err(&plant(
+            "",
+            &[&live(
+                "",
+                "{ passthrough = true, trusted_dialnorm = [0, 0] }"
+            )],
+            INPUTS
+        ))
+        .contains("1..=31")
+    );
+    assert!(
+        err(&plant(
+            "",
+            &[&live(
+                ", passthrough = true, codec = \"h264\", vbv_delay = \"accept\"",
+                "{}"
+            )],
+            INPUTS
+        ))
+        .contains("MPEG-2's")
+    );
+    let no_live = "standby_input = \"in2\"\nvideo = { format = \"480i\", max_kbps = 4000, passthrough = true }";
+    assert!(err(&plant("", &[&live("", "{}"), no_live], INPUTS)).contains("needs a live input"));
+    // inherited from [defaults]: the program without a live input is named
+    let e = err(&plant(
+        "[defaults]\npassthrough = true",
+        &[
+            &live("", "{}"),
+            "video = { format = \"480i\", max_kbps = 4000 }",
+        ],
+        INPUTS,
+    ));
+    assert!(
+        e.contains("set in [defaults]") && e.contains("program.2"),
+        "{e}"
+    );
+    assert!(
+        err(&plant(
+            "[tuning.passthrough]\nhold_ms = 3000\n[output]\ndelay_ms = 3500\n",
+            &[&live(", passthrough = true", "{}")],
+            INPUTS
+        ))
+        .contains("at least 4500")
+    );
+    assert!(
+        err(&plant(
+            "[tuning.passthrough]\nhold_ms = 2500\n",
+            &[&live(", passthrough = true", "{}")],
+            INPUTS
+        ))
+        .contains("leaves no room")
+    );
+    let p = load(&plant(
+        "[tuning.passthrough]\nmax_sound_lead_ms = 10\nmax_sound_lag_ms = 30\n",
+        &[&live(", passthrough = true", "{}")],
+        INPUTS,
+    ))
+    .unwrap();
+    assert_eq!(
+        (
+            p.passthrough.gate.max_sound_lead,
+            p.passthrough.gate.max_sound_lag
+        ),
+        (
+            tb_timeline::Ticks27::from_ms(10),
+            tb_timeline::Ticks27::from_ms(30)
+        )
+    );
+    assert!(
+        err(&plant(
+            "[tuning.passthrough]\nmax_sound_lead_ms = 10\nmax_sound_lag_ms = 20\n",
+            &[&live(", passthrough = true", "{}")],
+            INPUTS
+        ))
+        .contains("at least 32")
+    );
+    // the statmux's worst case: both programs passing at 15 Mbit/s fill more than the pool of
+    // a 20 Mbit/s carrier
+    let two = "live_input = \"in2\"\nvideo = { format = \"1080i\", max_kbps = 15000, min_kbps = 1000, passthrough = true }";
+    let head = "[tuning.output]\ncarrier_rate_bps = 20000000\n[statmux]\nenabled = true\n";
+    let e = err(&plant(
+        head,
+        &[&live(", passthrough = true, min_kbps = 1000", "{}"), two],
+        INPUTS,
+    ));
+    assert!(e.contains("worst case"), "{e}");
+    load(&plant(
+        head,
+        &[
+            &live(", min_kbps = 1000", "{}"),
+            &two.replace(", passthrough = true", ""),
+        ],
+        INPUTS,
+    ))
+    .unwrap();
+    // a caption file with video passthrough loads: a reason in the log, not an error
+    let subs = "live_input = \"in2\"\ncaptions = { from = \"file\", file = \"/nonexistent.srt\" }\n\
+                video = { format = \"480i\", max_kbps = 4000, passthrough = true }";
+    load(&plant("", &[&live("", "{}"), subs], INPUTS)).unwrap();
+}
+
+fn audio_one(audio: &str, extra: &str) -> String {
+    plant(
+        "",
+        &[&format!(
+            "{extra}\nvideo = {{ format = \"480i\", max_kbps = 4000 }}\naudio = [ {audio} ]"
+        )],
+        "",
+    )
+}
+
+/// `codec = "eac3"`: the plan, the PMT descriptor from the encoder's configuration, the
+/// codec's range, the budget and what Stream Info is expected to list.
+#[test]
+fn eac3_audio() {
+    let p = load(&audio_one(
+        "{ codec = \"eac3\", layout = \"5.1\", rate_kbps = 500 }, \
+         { language = \"spa\", rate_kbps = 192 }, \
+         { language = \"fra\", codec = \"eac3\", layout = \"auto\", rate_kbps = 448 }",
+        "",
+    ))
+    .unwrap();
+    let c = &p.carriers[0];
+    let pp = &c.programs[0];
+    assert_eq!(pp.audio[0].codec, tb_ac3::Codec::Eac3);
+    assert_eq!(pp.audio[1].codec, tb_ac3::Codec::Ac3);
+    let d = pp.psip.audio[0].codec.eac3().unwrap();
+    assert_eq!(
+        (d.audio_service_type, d.number_of_channels, d.main),
+        (0, 4, Some((0, 1)))
+    );
+    assert_eq!(pp.psip.audio[0].codec.stream_type(), 0x87);
+    assert_eq!(pp.psip.audio[1].codec.ac3().map(|d| d.mainid), Some(1));
+    let auto = &pp.audio[2];
+    assert_eq!(auto.mode_kbps, [96, 192, 448, 448]);
+    for m in [1, 2, 6] {
+        let cfg = auto.encoder_config(m).unwrap();
+        assert_eq!((cfg.codec(), cfg.channels()), (tb_ac3::Codec::Eac3, m));
+        assert_eq!(cfg.bit_rate_bps(), auto.kbps_for(m) * 1000);
+    }
+    let d = pp.psip.audio[2].codec.eac3().unwrap();
+    assert_eq!((d.number_of_channels, d.main), (4, Some((2, 2))));
+    assert_eq!(audio_ts_bps(500), 517_000);
+    let s = stream_info_programs(&c.lineup);
+    let kinds: Vec<&str> = s[0].streams.iter().map(|e| e.kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "MPEG-2 Video",
+            EAC3_STREAM_INFO_LABEL,
+            "AC3 Audio",
+            "Unknown"
+        ]
+    );
+    let rate = |codec: &str, layout: &str, kbps: u32| {
+        load(&audio_one(
+            &format!(
+                "{{ codec = \"{codec}\", layout = \"{layout}\", rate_kbps = {kbps} }}, \
+                 {{ language = \"spa\" }}"
+            ),
+            "",
+        ))
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    };
+    assert!(rate("eac3", "stereo", 100).is_ok());
+    assert!(rate("ac3", "stereo", 100).is_err());
+    assert!(rate("eac3", "5.1", EAC3_MAX_KBPS).is_ok());
+    assert!(rate("eac3", "5.1", EAC3_MAX_KBPS + 1).is_err());
+    assert!(rate("eac3", "mono", 31).is_err());
+    assert!(rate("eac3", "mono", 32).is_ok());
+    assert!(rate("eac3", "5.1", 32).is_ok());
+    assert!(rate("eac3", "auto", 32).is_ok());
+    assert!(rate("dts", "stereo", 192).unwrap_err().contains("\"eac3\""));
+    let e = err(&audio_one(
+        "{ codec = \"eac3\", layout = \"5.1\", rate_kbps = 384 }",
+        "",
+    ));
+    assert!(
+        e.contains("codec = \"ac3\"")
+            && e.contains("service_type = \"parameterized\"")
+            && e.contains("A/53-3 §5.1.3.1"),
+        "{e}"
+    );
+    // the rate defaults by the layout
+    let p = load(&audio_one(
+        "{ layout = \"mono\" }, { language = \"spa\", layout = \"5.1\" }, { language = \"fra\", layout = \"auto\" }",
+        "",
+    ))
+    .unwrap();
+    let k: Vec<u32> = p.carriers[0].programs[0]
+        .audio
+        .iter()
+        .map(|a| a.kbps)
+        .collect();
+    assert_eq!(k, [96, 384, 384]);
+}
+
+/// `layout = "7.1"` on a program with `service_type = "parameterized"`, refused elsewhere.
+#[test]
+fn seven_one_audio() {
+    let one = |audio: &str, st: &str| {
+        plant(
+            "",
+            &[&format!(
+                "{st}\nlive_input = \"in\"\nvideo = {{ format = \"480i\", max_kbps = 4000 }}\naudio = [ {audio} ]"
+            )],
+            "[[input.rtmp]]\nid = \"in\"\nbind = \"0.0.0.0:1935\"\nkey = \"k\"\n",
+        )
+    };
+    let par = "service_type = \"parameterized\"";
+    let p = load(&one(
+        "{ codec = \"eac3\", layout = \"7.1\", rate_kbps = 768, passthrough = true }, \
+         { language = \"spa\", codec = \"eac3\", layout = \"auto\", rate_kbps = 768 }, \
+         { language = \"fra\", layout = \"auto\", rate_kbps = 384 }",
+        par,
+    ))
+    .unwrap();
+    let c = &p.carriers[0];
+    let pp = &c.programs[0];
+    let fixed = &pp.audio[0];
+    assert_eq!((fixed.channels, fixed.modes()), (8, &[8][..]));
+    assert_eq!(fixed.service, tb_ac3::broadcast::ServiceType::Parameterized);
+    let cfg = fixed.encoder_config(8).unwrap();
+    assert!(matches!(cfg, tb_ac3::AnyConfig::Eac3SevenOne(_)));
+    assert_eq!((cfg.channels(), cfg.bit_rate_bps()), (8, 768_000));
+    let lp = &c.lineup.programs()[0];
+    assert_eq!(lp.channel.service_type, ServiceType::Parameterized);
+    let d = lp.audio[0].codec.eac3().unwrap();
+    assert_eq!((d.audio_service_type, d.number_of_channels), (0, 5));
+    assert_eq!(lp.audio[0].max_channels.get(), 8);
+    let pass = fixed.passthrough.unwrap();
+    assert_eq!(
+        pass.described.channels,
+        tb_passthrough::DescribedChannels::Eac3(5)
+    );
+    let target = crate::pass::audio_target(fixed, 0).unwrap();
+    assert_eq!(target.layout, tb_passthrough::Layout::Surround71);
+    let auto = &pp.audio[1];
+    assert_eq!(auto.modes(), &[1, 2, 6, 8]);
+    assert_eq!(auto.mode_kbps, [96, 192, EAC3_MAX_KBPS, 768]);
+    let codes: Vec<u8> = [1, 2, 6, 8]
+        .iter()
+        .map(|&m| auto.eac3_fields(m).unwrap().number_of_channels)
+        .collect();
+    assert_eq!(codes, [0, 2, 4, 5]);
+    assert_eq!(
+        (pp.audio[2].channels, pp.audio[2].modes()),
+        (6, &[1, 2, 6][..])
+    );
+    let lists = tb_psip::tables::component_lists(lp);
+    let types: Vec<u8> = lists[0]
+        .components()
+        .iter()
+        .map(|c| c.stream_type)
+        .collect();
+    assert_eq!(types, [0x02, 0x87, 0x81]);
+    let e = err(&one(
+        "{ codec = \"eac3\", layout = \"7.1\", rate_kbps = 768 }",
+        "",
+    ));
+    assert!(
+        e.contains("service_type = \"parameterized\"") && e.contains("§7.1.5"),
+        "{e}"
+    );
+    let e = err(&one("{ layout = \"7.1\", rate_kbps = 448 }", par));
+    assert!(e.contains("codec = \"eac3\""), "{e}");
+    let e = err(&one(
+        "{ codec = \"eac3\", layout = \"7.1\", rate_kbps = 1153 }",
+        par,
+    ));
+    assert!(e.contains("64..=1152"), "{e}");
+    assert!(load(&one("{ codec = \"eac3\", layout = \"7.1\" }", par)).is_ok());
+    let e = err(&one("{ rate_kbps = 192 }", "service_type = \"atsc3\""));
+    assert!(e.contains("\"parameterized\""), "{e}");
+}
+
+#[test]
+fn ladders() {
+    let one = |format: &str, ladder: &str, head: &str| {
+        plant(
+            head,
+            &[&format!(
+                "video = {{ format = \"{format}\", max_kbps = 15000{ladder} }}"
+            )],
+            "",
+        )
+    };
+    let p = load(&one("1080i", "", "")).unwrap();
+    let pp = &p.carriers[0].programs[0];
+    assert_eq!(pp.ladder, vec![Format::F1080i, Format::F480i]);
+    let sd = pp.at(Format::F480i);
+    assert_eq!((sd.max_bps, sd.vbv_bits), (15_000_000, 112 * 16_384));
+    assert_eq!(sd.min_bps, pp.min_bps);
+    assert_eq!(
+        load(&one("480i", "", "")).unwrap().carriers[0].programs[0].ladder,
+        vec![Format::F480i]
+    );
+    assert_eq!(
+        load(&one("1080i", ", ladder = []", "")).unwrap().carriers[0].programs[0].ladder,
+        vec![Format::F1080i]
+    );
+    assert_eq!(
+        load(&one("1080i", ", ladder = [\"720p\", \"480i\"]", ""))
+            .unwrap()
+            .carriers[0]
+            .programs[0]
+            .ladder,
+        vec![Format::F1080i, Format::F720p, Format::F480i]
+    );
+    assert!(err(&one("720p", ", ladder = [\"1080i\"]", "")).contains("smaller"));
+    assert!(err(&one("720p", "", "[tuning.overload]\nwindow_s = 0\n")).contains("window_s"));
+    let c = pp.clone();
+    pp.rung.set(1);
+    assert_eq!(c.rung.get(), 1);
+}
+
+#[test]
+fn rating_system_refusals() {
+    let sys = |region: u8, name: &str| {
+        format!(
+            "[[rating_system]]\nregion = {region}\nname = \"{name}\"\n[[rating_system.dimension]]\nname = \"D\"\nvalues = [ {{ abbrev = \"A\" }} ]\n"
+        )
+    };
+    assert!(load(&sys(16, "X")).is_ok());
+    for (t, want) in [
+        (sys(1, "X"), "CTA-766"),
+        (sys(2, "X"), "CTA-766"),
+        (sys(16, "X") + &sys(16, "Y"), "unique"),
+        (sys(16, "X") + &sys(17, "X"), "unique"),
+        (sys(16, &"n".repeat(33)), "1 to 32"),
+    ] {
+        let e = err(&t);
+        assert!(e.contains(want) && e.contains("rating_system["), "{t}: {e}");
+    }
+}
+
+/// A lineup whose PMT could outgrow its 1,024-byte section is refused when the configuration
+/// is read.
+#[test]
+fn a_pmt_that_could_outgrow_its_section_is_refused() {
+    let tracks = |names: [&str; 3]| {
+        names
+            .map(|n| format!("{{ layout = \"mono\", label = \"{n}\" }}"))
+            .join(", ")
+    };
+    let sys = |region: u8| {
+        format!(
+            "[[rating_system]]\nregion = {region}\nname = \"R{region}\"\n[[rating_system.dimension]]\nname = \"D\"\nvalues = [ {{ abbrev = \"A\" }} ]\n"
+        )
+    };
+    let one = "{ layout = \"mono\" }";
+    load(&audio_one(
+        &tracks(["Main", "Commentary", "Descriptive"]),
+        "",
+    ))
+    .unwrap();
+    let long = ["n".repeat(247), "o".repeat(247), "p".repeat(247)];
+    let long = tracks([&long[0], &long[1], &long[2]]);
+    load(&audio_one(&long, "")).unwrap();
+    let three = sys(16) + &sys(17) + &sys(18);
+    let e = err(&(audio_one(&long, "") + &three));
+    assert!(e.contains("its PMT with a rating"), "{e}");
+    load(&(audio_one(one, "") + &three)).unwrap();
+    let e = err(&(audio_one(one, "") + &sys(16) + &sys(17) + &sys(18) + &sys(19)));
+    assert!(e.contains("carrier 1") && e.contains("its PMT"), "{e}");
+}
+
+/// The budget: refused with the arithmetic, line by line, and the shortfall.
+#[test]
+fn budget_errors_show_the_arithmetic() {
+    let six = ["video = { format = \"720p\", max_kbps = 15000 }"; 6];
+    let e = err(&plant("", &six, ""));
+    assert!(
+        e.contains("carrier rate")
+            && e.contains("program 6 video 720p (15000 kbit/s ceiling)")
+            && e.contains("SHORT BY"),
+        "{e}"
+    );
+    let p = load(&plant("", &six[..2], "")).unwrap();
+    let b = &p.carriers[0].budget;
+    assert_eq!(b[0].bps, DEFAULT_TS_RATE as i64);
+    assert_eq!(
+        b.iter().map(|l| l.bps).sum::<i64>() - b.last().unwrap().bps,
+        b.last().unwrap().bps
+    );
+}
+
+#[test]
+fn refusals() {
+    for (t, want) in [
+        (
+            "[tuning.output]\ncarrier_rate_bps = 39000000\n".to_owned(),
+            "too fast",
+        ),
+        ("[output]\nbogus = 1\n".to_owned(), "unknown field"),
+        (
+            "[[carrier]]\nid = 17\ndestination = \"udp://239.1.1.1:5000\"\n".to_owned(),
+            "1..=16",
+        ),
+        (
+            "[tuning.output]\nmux_lead_ms = 0\n".to_owned(),
+            "mux_lead_ms",
+        ),
+        (
+            "[tuning.guide]\ngps_leap_seconds = 61\n".to_owned(),
+            "gps_leap_seconds",
+        ),
+        ("[tuning.statmux]\nalpha = 1.5\n".to_owned(), "alpha"),
+        (
+            "[tuning.statmux]\nmax_step_share = 1.0\n".to_owned(),
+            "max_step_share",
+        ),
+        (
+            "[tuning.statmux]\nmin_change_share = -0.1\n".to_owned(),
+            "min_change_share",
+        ),
+        (
+            "[[output.interface]]\naddress = \"127.0.0.1\"\nmulticast_ttl = 300\n".to_owned(),
+            "multicast_ttl",
+        ),
+        (
+            "[[output.interface]]\naddress = \"127.0.0.1\"\nmulticast_ttl = 0\n".to_owned(),
+            "multicast_ttl",
+        ),
+        (
+            "[telemetry.headers]\n\"Bad Name\" = \"x\"\n".to_owned(),
+            "header name",
+        ),
+        (
+            "[telemetry.headers]\nX = \"a\\nb\"\n".to_owned(),
+            "headers.X",
+        ),
+        (
+            "[telemetry]\nlogs_url = \"http://\"\n".to_owned(),
+            "telemetry.logs_url",
+        ),
+        (
+            "[telemetry]\nenabled = true\n".to_owned(),
+            "nowhere to send",
+        ),
+        ("[guide]\nlength_h = 25\n".to_owned(), "multiple of 3"),
+        (
+            "[guide]\ndaylight_saving = \"none\"\n".to_owned(),
+            "\"off\"",
+        ),
+        ("[input]\ndecode = \"device\"\n".to_owned(), "\"gpu\""),
+        ("[tuning.gpu]\nkind = \"metal\"\n".to_owned(), "\"cuda\""),
+        ("[modulator]\nenabled = true\n".to_owned(), "modulator.url"),
+    ] {
+        let e = load(&t).map(|_| ()).expect_err(&t).to_string();
+        assert!(e.contains(want), "{t}: {e}");
+    }
+}
+
+#[test]
+fn audio_overhead() {
+    assert_eq!(audio_ts_bps(192), 235_000);
+    assert_eq!(audio_ts_bps(384), 423_000);
+    for kbps in [32, 96, 192, 384, 448] {
+        let r = tb_ac3::BitRate::from_kbps(kbps).unwrap();
+        assert_eq!(r.frame_bytes(), kbps as usize * 4);
+    }
+    for kbps in [32, 97, 640] {
+        let r = tb_ac3::Eac3BitRate::from_kbps(kbps).unwrap();
+        assert_eq!(r.frame_bytes(), kbps as usize * 4);
+    }
+    assert_eq!(audio_ts_bps(640), 658_000);
+}
+
+fn h264_plant(video: &str, extra: &str) -> String {
+    plant(
+        extra,
+        &[
+            &format!("video = {{ {video} }}"),
+            "video = { format = \"480i\", max_kbps = 4000 }",
+        ],
+        "",
+    )
+}
+
+#[test]
+fn h264_programs() {
+    let p = load(&h264_plant(
+        "format = \"1080i\", codec = \"h264\", max_kbps = 12000",
+        "",
+    ))
+    .unwrap();
+    let (h, m) = (&p.carriers[0].programs[0], &p.carriers[0].programs[1]);
+    assert_eq!(m.codec, CodecPlan::Mpeg2);
+    assert_eq!(m.psip.video.codec, VideoCodec::Mpeg2);
+    let CodecPlan::H264 {
+        preset,
+        threads,
+        latency_ms,
+    } = h.codec
+    else {
+        panic!("{:?}", h.codec)
+    };
+    assert_eq!((preset, threads), (X264Preset::Veryfast, 2));
+    assert_eq!(latency_ms, 367);
+    assert_eq!(
+        h.psip.video.codec,
+        VideoCodec::H264 {
+            profile_idc: 100,
+            constraint_flags: 0,
+            level_idc: 40
+        }
+    );
+    assert_eq!(h.vbv_bits, 6_000_000);
+    assert_eq!(h.buffer_delay(), crate::time::HZ / 2);
+    let v = h.mux_video(10_000_000);
+    assert_eq!(v.codec, tb_mux::VideoCodec::H264);
+    assert!(v.es_priority_on_key && v.mb.is_some());
+    assert_eq!(v.rx_bps, 36_000_000);
+    let w = m.mux_video(5_000_000);
+    assert_eq!(
+        (w.rx_bps, w.mb, w.es_priority_on_key),
+        (18_000_000, None, false)
+    );
+    assert_eq!(h.ladder, vec![Format::F1080i, Format::F480i]);
+    let sd = h.at(Format::F480i);
+    assert_eq!(sd.codec, h.codec);
+    assert_eq!(sd.vbv_bits, sd.max_bps / 2);
+    let params = sd.h264_params(3).unwrap();
+    assert_eq!((params.width, params.height), (704, 480));
+    assert_eq!((params.idr_interval, params.idr_phase), (15, 3));
+    assert!(!params.hrd);
+    assert_eq!(params.check().unwrap().format.level.idc(), 30);
+    let p = load(&h264_plant(
+        "format = \"720p\", codec = \"h264\", max_kbps = 8000, preset = \"fast\", threads = 4",
+        "[output]\ndelay_ms = 1300",
+    ))
+    .unwrap();
+    let CodecPlan::H264 {
+        preset, threads, ..
+    } = p.carriers[0].programs[0].codec
+    else {
+        panic!()
+    };
+    assert_eq!((preset, threads), (X264Preset::Fast, 4));
+}
+
+#[test]
+fn h264_refusals() {
+    for (video, extra, want) in [
+        (
+            "format = \"1080i\", codec = \"vp9\", max_kbps = 8000",
+            "",
+            "\"h264\"",
+        ),
+        (
+            "format = \"1080i\", max_kbps = 8000, preset = \"fast\"",
+            "",
+            "x264's",
+        ),
+        (
+            "format = \"1080i\", codec = \"h264\", max_kbps = 8000, preset = \"placebo\"",
+            "",
+            "preset",
+        ),
+        (
+            "format = \"1080i\", codec = \"h264\", max_kbps = 8000, threads = 0",
+            "",
+            "threads",
+        ),
+        (
+            "format = \"480i\", codec = \"h264\", max_kbps = 12000",
+            "",
+            "max_kbps",
+        ),
+        (
+            "format = \"1080i\", codec = \"h264\", max_kbps = 24000",
+            "",
+            "max_kbps",
+        ),
+        (
+            "format = \"1080i\", codec = \"h264\", max_kbps = 8000",
+            "[output]\ndelay_ms = 700\n",
+            "delay_ms",
+        ),
+        (
+            "format = \"1080i\", codec = \"h264\", max_kbps = 8000, threads = 8",
+            "",
+            "threads",
+        ),
+    ] {
+        let e = err(&h264_plant(video, extra));
+        assert!(e.contains(want), "{video}: {e}");
+    }
+    // film mode: pictures of three fields take more of Δ; threads are derived to fit (one),
+    // and two given are refused
+    let film = |video: &str, extra: &str| h264_plant(&format!("{video}, film = true"), extra);
+    let e = err(&film(
+        "format = \"1080i\", codec = \"h264\", max_kbps = 8000, threads = 2",
+        "",
+    ));
+    assert!(e.contains("film mode") && e.contains("delay_ms"), "{e}");
+    for (video, extra) in [
+        ("format = \"1080i\", codec = \"h264\", max_kbps = 8000", ""),
+        (
+            "format = \"1080i\", codec = \"h264\", max_kbps = 8000, threads = 1",
+            "",
+        ),
+        (
+            "format = \"1080i\", codec = \"h264\", max_kbps = 8000",
+            "[output]\ndelay_ms = 1300\n",
+        ),
+        (
+            "format = \"720p\", codec = \"h264\", max_kbps = 8000",
+            "[output]\ndelay_ms = 1300\n",
+        ),
+        ("format = \"1080p\", codec = \"h264\", max_kbps = 8000", ""),
+    ] {
+        let p = load(&film(video, extra)).unwrap();
+        let plan = &p.carriers[0].programs[0];
+        assert!(plan.film, "{video}");
+        let s = plan.h264_params(0).unwrap();
+        assert_eq!(s.film, plan.format != Format::F1080p, "{video}");
+        s.check().unwrap();
+    }
+    let p = load(&film(
+        "format = \"1080i\", codec = \"h264\", max_kbps = 8000",
+        "",
+    ))
+    .unwrap();
+    assert!(matches!(
+        p.carriers[0].programs[0].codec,
+        CodecPlan::H264 { threads: 1, .. }
+    ));
+    let p = load(&h264_plant(
+        "format = \"720p\", codec = \"h264\", max_kbps = 8000",
+        "[output]\ndelay_ms = 1300\n",
+    ))
+    .unwrap();
+    let CodecPlan::H264 { latency_ms, .. } = p.carriers[0].programs[0].codec else {
+        panic!()
+    };
+    assert!(latency_ms <= tb_encoder_client::proto::params::MAX_LATENCY_MS);
+    load(&h264_plant(
+        "format = \"480i\", codec = \"h264\", max_kbps = 11400",
+        "",
+    ))
+    .unwrap();
+    load(&h264_plant(
+        "format = \"1080i\", codec = \"h264\", max_kbps = 23000",
+        "",
+    ))
+    .unwrap();
+}
+
+#[test]
+fn h264_in_the_carrier_budget() {
+    let three = |k: u32| {
+        let v = format!("video = {{ format = \"1080i\", codec = \"h264\", max_kbps = {k} }}");
+        plant("", &[&v, &v, &v], "")
+    };
+    assert!(err(&three(13000)).contains("SHORT BY"));
+    load(&three(11000)).unwrap();
+}
+
+/// The modulator manages only the slots the file names: a carrier sent to the network, and a
+/// slot in `clear_slots`. The RF plan is written only with `write_rf_plan`; `carriers_on`
+/// follows the carriers configured; the carrier rate follows the module's modulation.
+#[test]
+fn the_modulator() {
+    use tb_eqam::plan::SlotConfig;
+    use tb_eqam::types::Slot;
+    let s = |n| Slot::new(n).unwrap();
+    let modules = |m1: &str| {
+        format!(
+            "[[modulator.rf_module]]\nfirst_rf_channel = 2\n{m1}\n\
+             [[modulator.rf_module]]\nfirst_rf_channel = 10\n\
+             [[modulator.rf_module]]\nfirst_rf_channel = 6\n\
+             [[modulator.rf_module]]\nfirst_rf_channel = 140\n"
+        )
+    };
+    let m = |extra: &str, m1: &str| {
+        format!(
+            "[modulator]\nenabled = true\nurl = \"http://10.0.0.1\"\ncredentials_file = \"/x\"\n\
+             level_dbmv = 40\n{extra}\n{}",
+            modules(m1)
+        )
+    };
+    let v = "video = { format = \"480i\", max_kbps = 4000 }";
+    let two = |head: &str| {
+        format!(
+            "{}[[carrier]]\nid = 2\ndestination = \"file:/tmp/c2.ts\"\n",
+            plant(head, &[v], "")
+        )
+    };
+    let d = load(&two(&m("", ""))).unwrap().device.unwrap();
+    assert!(matches!(
+        d.desired.streams.get(s(1)),
+        Some(SlotConfig::Assigned { .. })
+    ));
+    assert_eq!(d.desired.streams.get(s(2)), None);
+    assert_eq!(d.desired.streams.get(s(3)), None);
+    assert_eq!(d.desired.streams.name_text(s(1)).as_deref(), Some("TB1"));
+    assert!(!d.supervisor.write_rf_plan);
+    // carriers_on derived: carrier 1 on, the others (file or absent) off
+    assert_eq!(
+        d.desired.rf.modules()[0].carriers_on,
+        [true, false, false, false]
+    );
+    let d = load(&two(&m(
+        "clear_slots = [3]\nowner = \"LAB\"\nwrite_rf_plan = true",
+        "",
+    )))
+    .unwrap()
+    .device
+    .unwrap();
+    assert_eq!(d.desired.streams.get(s(3)), Some(&SlotConfig::Empty));
+    assert_eq!(d.desired.streams.name_text(s(1)).as_deref(), Some("LAB1"));
+    assert!(d.supervisor.write_rf_plan);
+    assert!(err(&two(&m("clear_slots = [1]", ""))).contains("slot 1"));
+    assert!(err(&two(&m("owner = \"TB-1\"", ""))).contains("owner"));
+    // the rate by modulation, refusals by the module
+    let p = load(&two(&m("", "modulation = \"64b\""))).unwrap();
+    assert_eq!(p.carriers[0].rate.bps(), 26_800_000);
+    assert_eq!(p.carriers[0].rate.bps(), default_rate(QAM64_PAYLOAD));
+    assert_eq!(default_rate(QAM256_PAYLOAD), DEFAULT_TS_RATE);
+    assert_eq!(max_rate(QAM256_PAYLOAD), MAX_TS_RATE);
+    let e = err(&two(&format!(
+        "[tuning.output]\ncarrier_rate_bps = 38600000\n{}",
+        m("", "modulation = \"64b\"")
+    )));
+    assert!(e.contains("26970350") && e.contains("at most"), "{e}");
+    assert!(err(&two(&m("", "modulation = \"256a\""))).contains("Annex A"));
+    let e = err(&two(&m("", "carriers_on = [false, true, true, true]")));
+    assert!(e.contains("carriers_on") && e.contains("carrier 1"), "{e}");
+    assert!(
+        err(&two(&format!(
+            "[tuning.modulator]\nstatus_interval_s = 5\n{}",
+            m("", "")
+        )))
+        .contains("status_interval_s")
+    );
+    // the interface a carrier leaves on: its modulator port's
+    let p = load(&two(&format!(
+        "[[output.interface]]\naddress = \"127.0.0.2\"\nmodulator_port = 2\n\
+         [[output.interface]]\naddress = \"127.0.0.1\"\nmodulator_port = 1\n{}",
+        m("", "")
+    )))
+    .unwrap();
+    assert_eq!(p.carriers[0].interface, Some(1));
+    let e = err(&plant(
+        "[[output.interface]]\naddress = \"127.0.0.2\"\n[[output.interface]]\naddress = \"127.0.0.3\"",
+        &[v],
+        "",
+    ));
+    assert!(e.contains("leaves on no interface"), "{e}");
+}
+
+/// What the loader used to change or drop without a word is now an error, or a warning with
+/// the key named.
+#[test]
+fn silent_changes_are_errors_or_warnings() {
+    let v = "video = { format = \"480i\", max_kbps = 4000 }";
+    // captions: one setting; a file with from = "input" is refused
+    let e = err(&plant(
+        "",
+        &[&format!(
+            "{v}\ncaptions = {{ from = \"input\", file = \"/x.srt\" }}"
+        )],
+        "",
+    ));
+    assert!(e.contains("captions.file"), "{e}");
+    // a language that is not ISO 639-2
+    let e = err(&audio_one("{ language = \"xyz\" }", ""));
+    assert!(e.contains("ISO 639-2") && e.contains("\"xyz\""), "{e}");
+    load(&audio_one("{ language = \"qaa\" }", "")).unwrap();
+    // the statmux's keys with the statmux off: warnings naming them
+    let p = load(&plant(
+        "[tuning.statmux]\nalpha = 0.5",
+        &["video = { format = \"480i\", max_kbps = 4000, min_kbps = 2000, weight = 2.0 }"],
+        "",
+    ))
+    .unwrap();
+    let w = p.warnings.join("\n");
+    assert!(
+        w.contains("tuning.statmux.alpha")
+            && w.contains("video.min_kbps")
+            && w.contains("video.weight"),
+        "{w}"
+    );
+    assert!(
+        load(&plant(
+            "[statmux]\nenabled = true\n[tuning.statmux]\nalpha = 0.5",
+            &[v],
+            ""
+        ))
+        .unwrap()
+        .warnings
+        .is_empty()
+    );
+}
+
+/// Each kind of input takes its own keys and no other.
+#[test]
+fn an_input_takes_only_the_keys_of_its_kind() {
+    let ok = load(
+        "[[input.srt]]\nid = \"a\"\nbind = \"0.0.0.0:9000\"\npassphrase = \"0123456789\"\n\
+         [[input.file]]\nid = \"b\"\npath = \"/x.ts\"\n\
+         [[input.udp]]\nid = \"c\"\nbind = \"0.0.0.0:5000\"\nsender = \"10.0.0.1\"\n\
+         [[input.hls]]\nid = \"d\"\nurl = \"https://h/x.m3u8\"\nmax_variant_kbps = 8000\n\
+         [[input.rtmp]]\nid = \"e\"\nbind = \"0.0.0.0:1935\"\nkey = \"k\"\n",
+    )
+    .unwrap();
+    assert_eq!(ok.inputs.len(), 5);
+    for (bad, key) in [
+        (
+            "[[input.file]]\nid = \"b\"\npath = \"/x.ts\"\npassphrase = \"0123456789\"\n",
+            "passphrase",
+        ),
+        (
+            "[[input.hls]]\nid = \"d\"\nurl = \"https://h/x\"\nbind = \"0.0.0.0:1\"\n",
+            "bind",
+        ),
+        (
+            "[[input.udp]]\nid = \"c\"\nbind = \"0.0.0.0:5000\"\nbuffer_ms = 200\n",
+            "buffer_ms",
+        ),
+        (
+            "[[input.rtmp]]\nid = \"e\"\nbind = \"0.0.0.0:1935\"\n",
+            "key",
+        ),
+        ("[[input.tcp]]\nid = \"f\"\n", "tcp"),
+        (
+            "[[input.file]]\nid = \"b\"\npath = \"/x\"\n[[input.udp]]\nid = \"b\"\nbind = \"0.0.0.0:1\"\n",
+            "twice",
+        ),
+        (
+            "[[input.udp]]\nid = \"c\"\nbind = \"nowhere\"\n",
+            "address and port",
+        ),
+    ] {
+        let e = err(bad);
+        assert!(e.contains(key), "{bad}: {e}");
+    }
+}
+
+/// Secrets do not reach a printed plan.
+#[test]
+fn secrets_are_redacted_wherever_a_plan_is_printed() {
+    let p = load(
+        "[telemetry.headers]\nAuthorization = \"Bearer hunter2-token\"\n\
+         [[input.srt]]\nid = \"a\"\nbind = \"0.0.0.0:9000\"\npassphrase = \"correct horse battery\"\n\
+         [[input.rtmp]]\nid = \"b\"\nbind = \"0.0.0.0:1935\"\nkey = \"sekritkey\"\n",
+    )
+    .unwrap();
+    let printed = format!("{p:?}\n{}", explain::text(&p));
+    for secret in ["hunter2", "correct horse", "sekritkey"] {
+        assert!(!printed.contains(secret), "{secret} in {printed}");
+    }
+    assert!(printed.contains("<redacted: 20 characters>"), "{printed}");
+    assert_eq!(
+        p.telemetry.exporter().headers,
+        vec![(
+            "Authorization".to_owned(),
+            "Bearer hunter2-token".to_owned()
+        )]
+    );
+}
+
+/// The state file defaults to the state directory.
+#[test]
+fn the_state_file_defaults_to_the_state_directory() {
+    let host = Host {
+        state_directory: Some(PathBuf::from("/var/lib/totalblonder")),
+        ..Host::default()
+    };
+    assert_eq!(
+        load_with("", &host).unwrap().state,
+        Some(PathBuf::from("/var/lib/totalblonder/state.json"))
+    );
+    assert_eq!(
+        load_with("[state]\nfile = \"/srv/s.json\"\n", &host)
+            .unwrap()
+            .state,
+        Some(PathBuf::from("/srv/s.json"))
+    );
+    assert_eq!(load("").unwrap().state, None);
+}
+
+/// The example with its modulator on (the supervisor's tests).
+pub(crate) fn example_with_modulator() -> String {
+    let mut t = EXAMPLE.to_owned();
+    for (from, to) in [
+        ("enabled = false\n# url = ", "enabled = true\nurl = "),
+        ("\n# credentials_file = ", "\ncredentials_file = "),
+        ("\n# level_dbmv = 40 ", "\nlevel_dbmv = 40 "),
+    ] {
+        assert!(t.contains(from), "{from}");
+        t = t.replacen(from, to, 1);
+    }
+    for ch in [2, 10, 6, 140] {
+        t += &format!("[[modulator.rf_module]]\nfirst_rf_channel = {ch}\n");
+    }
+    t
+}
+
+/// The GPU kind follows the host unless set; the spare cores follow its cores.
+#[test]
+fn the_host_decides_what_the_file_leaves_open() {
+    let hip = Host {
+        gpu: Some(GpuKind::Hip),
+        cpus: 32,
+        ..Host::default()
+    };
+    let p = load_with("", &hip).unwrap();
+    assert_eq!(p.video, VideoDevice::Hip(0));
+    assert_eq!(p.spare_cpu_cores, 8.0);
+    assert!(
+        p.notes
+            .iter()
+            .any(|n| n.key == "tuning.gpu.kind" && n.why.contains("AMD"))
+    );
+    assert_eq!(
+        load_with("[tuning.gpu]\nkind = \"ref\"\n", &hip)
+            .unwrap()
+            .video,
+        VideoDevice::Ref
+    );
+}
+
+/// The explained plan says every derived value and why, and two plans compare.
+#[test]
+fn the_plan_is_explained_and_comparable() {
+    let p = load(EXAMPLE).unwrap();
+    let t = explain::text(&p);
+    for want in [
+        "tsid: 0x0101",
+        "rate_bps: 38600000",
+        "carrier.1.rate_bps = 38600000 (Qam256B (no modulator configured) payload",
+        "tuning.passthrough.hold_ms = 2850",
+        "carrier.2.program.1.audio[1].rate_kbps = 384 (the rate of layout \"5.1\")",
+        "carrier.2.program.1.audio[1].language = \"eng\" (default)",
+    ] {
+        assert!(t.contains(want), "{want} not in:\n{t}");
+    }
+    assert!(t.contains("left"), "{t}");
+    assert_eq!(load(EXAMPLE).unwrap(), p);
+    assert_ne!(
+        load(&EXAMPLE.replace("max_kbps = 8000", "max_kbps = 7000")).unwrap(),
+        p
+    );
+}

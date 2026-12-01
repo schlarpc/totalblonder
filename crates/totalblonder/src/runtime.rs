@@ -292,6 +292,12 @@ fn start_live(
                 .filter_map(move |(role, id)| id.map(|id| (ci, p, role, id)))
         })
         .collect();
+    // A file input may feed several programs, each with a reader and a decoder of its own: its
+    // series then carry the service too.
+    let mut uses: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for u in &users {
+        *uses.entry(u.3).or_default() += 1;
+    }
     if users.is_empty() {
         return Ok((map, threads, None));
     }
@@ -306,16 +312,6 @@ fn start_live(
         },
     });
     let gauges = crate::decode::AdmissionGauges::default();
-    reg.add(
-        "decoder_admitted_device_ppm",
-        vec![],
-        Value::Gauge(gauges.device_ppm.clone()),
-    );
-    reg.add(
-        "decoder_admitted_host_millicores",
-        vec![],
-        Value::Gauge(gauges.host_millicores.clone()),
-    );
     for (level, g) in ["key_frames", "software", "card"]
         .iter()
         .zip(&gauges.levels)
@@ -336,12 +332,7 @@ fn start_live(
         vec![],
         Value::Gauge(gauges.card_use.clone()),
     );
-    let admission = crate::decode::Admission::new(
-        plant.decode,
-        gauges,
-        plant.spare_cpu_cores,
-        plant.placement_measured,
-    );
+    let admission = crate::decode::Admission::new(plant.decode, gauges, plant.spare_cpu_cores);
     let mut pcfg = tb_decoder_client::PoolConfig::new(worker_path()?);
     pcfg.hw = admission.hw();
     pcfg.shared = plant.inputs_per_worker;
@@ -468,7 +459,10 @@ fn start_live(
                 Value::Gauge(entry.stats.repeats.clone()),
             );
         }
-        let l = vec![("input", id.to_owned())];
+        let mut l = vec![("input", id.to_owned())];
+        if uses.get(id).copied().unwrap_or(0) > 1 {
+            l.push(("service", p.service.clone()));
+        }
         let target = crate::live::LiveTarget {
             video: vtx,
             audio: atx,
@@ -1233,6 +1227,10 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
             reg.gauge("state_persisted", vec![])
                 .set(u64::from(plant.state.is_some()));
             let board = crate::pass::PassBoard::default();
+            reg.set_config({
+                let p = plant.clone();
+                Arc::new(move || crate::config::explain::json(&p))
+            });
             reg.add_doc("passthrough", {
                 let b = board.clone();
                 Arc::new(move || b.json())
@@ -1427,11 +1425,8 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
                 let iface = plan.interface.and_then(|i| plant.output.interfaces.get(i));
                 // A UDP socket: timed by the kernel where the interface's queue allows.
                 let udp = |a: &std::net::SocketAddrV4| -> anyhow::Result<Box<dyn Sink>> {
-                    let mut sink = UdpSink::new(
-                        *a,
-                        iface.and_then(|i| i.address),
-                        iface.map_or(1, |i| i.ttl),
-                    )?;
+                    let mut sink =
+                        UdpSink::new(*a, iface.map(|i| i.address), iface.map_or(1, |i| i.ttl))?;
                     if plant.output.pacing != crate::config::Pacing::Thread {
                         match sink.timed_by_the_kernel() {
                             Ok(()) => {}
@@ -1497,10 +1492,14 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
                     .iter()
                     .find(|p| p.id == c.id)
                     .map_or(0, |p| p.lineup.tsid());
-                let checker = plant
-                    .output
-                    .self_check
-                    .then(|| carrier::self_checker(plant.output.rate.bps(), tsid));
+                let checker = plant.output.self_check.then(|| {
+                    let rate = plant
+                        .carriers
+                        .iter()
+                        .find(|p| p.id == c.id)
+                        .map_or(crate::config::DEFAULT_TS_RATE, |p| p.rate.bps());
+                    carrier::self_checker(rate, tsid)
+                });
                 mux_threads.push(crew.spawn_timely(
                     format!("mux-{}", c.id),
                     RT_MUX,

@@ -217,7 +217,7 @@ mod tests {
 
     fn plant(audio: &str) -> crate::config::Plant {
         let text = format!(
-            "[[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n[[carrier.program]]\nnumber = 1\nservice = \"s\"\nvideo = {{ format = \"480i\", max_kbps = 4000 }}\naudio = [ {audio} ]\n[[service]]\nid = \"s\"\nname = \"S\"\nchannel = \"20.1\"\nsource_id = 1\n"
+            "[[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n[[carrier.program]]\nnumber = 1\nid = \"s\"\nshort_name = \"S\"\nvirtual_channel = \"20.1\"\nsource_id = 1\nvideo = {{ format = \"480i\", max_kbps = 4000 }}\naudio = [ {audio} ]\n"
         );
         crate::config::load(&text).unwrap()
     }
@@ -228,7 +228,7 @@ mod tests {
     /// stereo mode 2. The switch to 8 says `101`.
     #[test]
     fn a_passed_access_unit_has_its_mode() {
-        let text = "[[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n[[carrier.program]]\nnumber = 1\nservice = \"s\"\nvideo = { format = \"480i\", max_kbps = 4000 }\naudio = [ { codec = \"eac3\", layout = \"auto\", kbps = 768 } ]\n[[service]]\nid = \"s\"\nname = \"S\"\nchannel = \"20.1\"\nsource_id = 1\nservice_type = \"parameterized\"\n";
+        let text = "[[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n[[carrier.program]]\nnumber = 1\nid = \"s\"\nshort_name = \"S\"\nvirtual_channel = \"20.1\"\nsource_id = 1\nvideo = { format = \"480i\", max_kbps = 4000 }\naudio = [ { codec = \"eac3\", layout = \"auto\", rate_kbps = 768 } ]\nservice_type = \"parameterized\"\n";
         let p = crate::config::load(text).unwrap();
         let c = &p.carriers[0];
         let plan = &c.programs[0].audio[0];
@@ -265,9 +265,9 @@ mod tests {
     #[test]
     fn an_auto_eac3_track_switches_its_pmt() {
         let p = plant(
-            "{ codec = \"eac3\", layout = \"auto\", kbps = 448 }, \
-             { language = \"spa\", layout = \"auto\", kbps = 384 }, \
-             { language = \"fra\", codec = \"eac3\", layout = \"5.1\", kbps = 384 }",
+            "{ codec = \"eac3\", layout = \"auto\", rate_kbps = 448 }, \
+             { language = \"spa\", layout = \"auto\", rate_kbps = 384 }, \
+             { language = \"fra\", codec = \"eac3\", layout = \"5.1\", rate_kbps = 384 }",
         );
         let c = &p.carriers[0];
         let t = CarrierTables::new(c, Versions::new());

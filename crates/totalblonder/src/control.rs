@@ -3,6 +3,8 @@
 //!
 //! - `GET /healthz` → `ok`
 //! - `GET /api/metrics` → Prometheus text (SPEC §11.3 names)
+//! - `GET /api/config` → the plan the server runs, every default and derived value with why,
+//!   secrets redacted (`config::explain`)
 //! - `GET /api/state` → one JSON object: `series`, the same values as an array of
 //!   `{name, labels, value}`, and one member per document a part of the server adds
 //!   ([`Registry::add_doc`]; `passthrough`). (Until 2026-11-30 the whole answer was that array.)
@@ -79,6 +81,8 @@ pub struct Series {
 pub struct Registry {
     series: Vec<Series>,
     docs: Vec<(&'static str, Doc)>,
+    /// `GET /api/config`: the plan the server runs, explained (`config::explain`).
+    config: Option<Doc>,
 }
 
 /// A document of the state API made when it is asked for (`/api/state` field `name`).
@@ -133,6 +137,11 @@ impl Registry {
     /// Adds a document to `/api/state` under `name`, made when it is asked for.
     pub fn add_doc(&mut self, name: &'static str, doc: Doc) {
         self.docs.push((name, doc));
+    }
+
+    /// Sets what `GET /api/config` answers: the plan, explained.
+    pub fn set_config(&mut self, doc: Doc) {
+        self.config = Some(doc);
     }
 
     /// Prometheus text exposition.
@@ -209,6 +218,10 @@ fn respond(mut s: TcpStream, reg: &Registry) {
         ("GET", "/healthz") => ("200 OK", "text/plain", "ok\n".to_owned()),
         ("GET", "/api/metrics") => ("200 OK", "text/plain; version=0.0.4", reg.prometheus()),
         ("GET", "/api/state") => ("200 OK", "application/json", reg.json()),
+        ("GET", "/api/config") => match &reg.config {
+            Some(d) => ("200 OK", "application/json", d().to_string()),
+            None => ("404 Not Found", "text/plain", "not found\n".to_owned()),
+        },
         ("GET", _) => ("404 Not Found", "text/plain", "not found\n".to_owned()),
         _ => (
             "405 Method Not Allowed",
@@ -243,6 +256,8 @@ mod tests {
     #[test]
     fn prometheus_and_http() {
         let mut r = Registry::default();
+        let plant = crate::config::load(crate::config::tests::EXAMPLE).unwrap();
+        r.set_config(Arc::new(move || crate::config::explain::json(&plant)));
         let c = r.counter(
             "ts_packets_total",
             vec![("carrier", "1".into()), ("class", "null".into())],
@@ -263,11 +278,15 @@ mod tests {
         let addr = l.local_addr().unwrap();
         let r2 = reg.clone();
         std::thread::spawn(move || {
-            for s in l.incoming().flatten().take(2) {
+            for s in l.incoming().flatten().take(3) {
                 respond(s, &r2);
             }
         });
-        for (path, want) in [("/healthz", "ok"), ("/api/state", "\"value\":5")] {
+        for (path, want) in [
+            ("/healthz", "ok"),
+            ("/api/state", "\"value\":5"),
+            ("/api/config", "\"carriers\""),
+        ] {
             let mut s = TcpStream::connect(addr).unwrap();
             write!(s, "GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
             let mut out = String::new();

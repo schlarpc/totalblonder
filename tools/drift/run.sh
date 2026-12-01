@@ -3,8 +3,8 @@
 # machine (the server and the producer both here, over loopback).
 # usage: run.sh PROTO PPM SECONDS [FORMAT=1080i]     PROTO: rtmp | srt | ts_udp | hls
 #   env BIN: the server binary; TB_AVWORKER: the decoder worker; CLOCK=follow|lock
-#   ([video] input_clock); CTL: control port (8193); DEVICE: [video] device (hip)
-# Each PROTO directory has input.toml (the [[input]] table, id = "in0") and produce.sh
+#   ([input] clock); CTL: control port (8193); DEVICE: [tuning.gpu] kind (hip)
+# Each PROTO directory has input.toml (its [[input.KIND]] table, id = "in0") and produce.sh
 # (PPM SECONDS: sends the sync clip to the server, its clock PPM parts per million fast).
 # None of them uses ffmpeg's -readrate: it runs about 100 ppm slow whatever it is asked.
 # The clip is sync.ts here (made by ../rfprobe/make_sync_clip.sh if it is not there).
@@ -18,10 +18,10 @@ O=out_${PPM}_${CLOCK:-follow}; rm -rf $O; mkdir -p $O
 cat > $O/server.toml <<T
 [output]
 self_check = false
-[video]
-device = "${DEVICE:-hip}"
-gpu = 0
-input_clock = "${CLOCK:-follow}"
+[tuning.gpu]
+kind = "${DEVICE:-hip}"
+[input]
+clock = "${CLOCK:-follow}"
 [control]
 bind = "127.0.0.1:${CTL:-8193}"
 [[carrier]]
@@ -29,15 +29,13 @@ id = 1
 destination = "file:$PWD/$O/out.ts"
   [[carrier.program]]
   number = 1
-  service = "s0"
-  video = { format = "$FMT", max_kbps = 8000, min_kbps = 3000 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "in0"
-[[service]]
-id = "s0"
-name = "S0"
-channel = "100.1"
-source_id = 1
+  id = "s0"
+  short_name = "S0"
+  virtual_channel = "100.1"
+  source_id = 1
+  video = { format = "$FMT", max_kbps = 8000 }
+  audio = [ { language = "eng", layout = "stereo" } ]
+  live_input = "in0"
 ${EXTRA:-}
 $(cat input.toml)
 T

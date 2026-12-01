@@ -1,5 +1,5 @@
 //! `totalblonder --config FILE [--offline SECONDS --out DIR] [--duration SECONDS]
-//! [--check [--env] [--device]]`
+//! [--check [--env] [--device] [--explain]]`
 #![allow(
     clippy::print_stdout,
     clippy::print_stderr,
@@ -13,7 +13,7 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use totalblonder::{config, runtime};
 
-const USAGE: &str = "totalblonder --config FILE [--check [--env] [--device]] \
+const USAGE: &str = "totalblonder --config FILE [--check [--env] [--device] [--explain]] \
                      [--offline SECONDS --out DIR] [--duration SECONDS]";
 
 fn main() -> ExitCode {
@@ -35,6 +35,7 @@ fn real_main() -> anyhow::Result<()> {
     let mut check = false;
     let mut device = false;
     let mut env = false;
+    let mut explain = false;
     while let Some(a) = args.next() {
         let mut val = || args.next().with_context(|| format!("{a} needs a value"));
         match a.as_str() {
@@ -45,6 +46,7 @@ fn real_main() -> anyhow::Result<()> {
             "--check" => check = true,
             "--device" => device = true,
             "--env" => env = true,
+            "--explain" => explain = true,
             "--help" | "-h" => {
                 println!("{USAGE}");
                 return Ok(());
@@ -56,10 +58,13 @@ fn real_main() -> anyhow::Result<()> {
     let text = std::fs::read_to_string(&path).with_context(|| path.display().to_string())?;
     let plant = config::load_with(&text, &config::Host::from_env())
         .with_context(|| path.display().to_string())?;
-    if (device || env) && !check {
-        bail!("--device and --env go with --check\n{USAGE}");
+    if (device || env || explain) && !check {
+        bail!("--device, --env and --explain go with --check\n{USAGE}");
     }
     if check {
+        if explain {
+            print!("{}", config::explain::text(&plant));
+        }
         for w in &plant.warnings {
             println!("warning: {w}");
         }
