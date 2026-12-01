@@ -1880,11 +1880,20 @@ impl crate::reload::CarrierFactory for RtCarriers {
             Arc::new(AtomicBool::new(false)),
         );
         let (go_tx, go_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        // (its start line too, from the process's start as a carrier of the start's: SPEC §5.6)
+        let epoch_ms = self
+            .epoch
+            .saturating_duration_since(PROCESS_START.get().copied().unwrap_or(self.epoch))
+            .as_secs_f64()
+            * 1e3;
         let gauges = {
             let (series, empty, stats) = (self.series.clone(), empty.clone(), stats.clone());
             Box::new(move || {
                 let mut g = CarrierGauges::register_in(&series, &empty);
                 g.tx = Some(stats);
+                let mut reg = Registry::default();
+                g.start = Some(carrier::StartLine::register(&mut reg, &empty, epoch_ms));
+                series.add(reg.series());
                 g
             })
         };

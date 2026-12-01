@@ -356,7 +356,7 @@ pub struct CarrierGauges {
     pub tx: Option<std::sync::Arc<tb_output::pacer::TxStats>>,
     /// Self-check findings by severity S1–S4 (SPEC §11.2).
     pub findings: [Gauge; 4],
-    /// The start's time line, for a carrier of the start ([`StartLine`]).
+    /// The start's time line ([`StartLine`]): a carrier of the start, or one a reload adds.
     pub start: Option<StartLine>,
     /// Where the programs' series are: a program a reload adds gets its own there, one it
     /// takes off loses them (SPEC §13.4).
@@ -392,6 +392,11 @@ impl CarrierGauges {
         ]
         .into_iter()
         .chain(&self.findings)
+        .chain(
+            self.start
+                .iter()
+                .flat_map(|s| [&s.first_datagram, &s.first_picture]),
+        )
         .map(|g| Value::Gauge(g.clone()))
         .collect();
         for (_, g) in self.programs.drain(..) {
@@ -756,7 +761,9 @@ pub struct StartLine {
 }
 
 impl StartLine {
-    /// The start line of carrier `c` whose time base began `epoch_ms` after the process.
+    /// The start line of carrier `c` whose time base began `epoch_ms` after the process (a
+    /// carrier a reload adds: the running time base's, so its times are from the process's
+    /// start too).
     pub fn register(reg: &mut crate::control::Registry, c: &CarrierPlan, epoch_ms: f64) -> Self {
         let l = || vec![("carrier", c.id.to_string())];
         StartLine {

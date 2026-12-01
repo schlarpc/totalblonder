@@ -916,8 +916,16 @@ pub fn run_decoder(
             }
             taps = next;
             // (the worker is told again only when the streams it must open change: a
-            // program that takes streams already open needs only its routes)
-            if let (Some(list), Some(st)) = (&streams, &seat) {
+            // program that takes streams already open needs only its routes. Not when the
+            // last program has been detached: the runner ends, and the worker told again
+            // would open its decoders anew in the middle of a group and decode what follows
+            // without its parameter sets until the next key frame, seen on the plant as
+            // `non-existing PPS 0 referenced` for 0.4 s after a program on an H.264 file was
+            // taken off. The packets are whole access units either way: a reload changes the
+            // taps, never the packets on their way to the worker.)
+            if !taps.is_empty()
+                && let (Some(list), Some(st)) = (&streams, &seat)
+            {
                 let (o, _) = tap_opens(list, &mut taps, st.placement(), modes);
                 if o != announced {
                     announce(

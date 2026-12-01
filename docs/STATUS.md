@@ -1068,6 +1068,18 @@ before the first video packet on both carriers, `tb-ts-verify` clean; real time 
 907 ms, first datagram 396 ms and first video PES 1,462 ms after the process start,
 `tb-ts-verify` nothing at any severity; the eleven other GPU reload tests pass.
 
+Also from that plant run: **a carrier a reload adds had no start line** (fixed: it logs
+`start: …` and exports `start_first_datagram_milliseconds` and
+`start_first_picture_milliseconds` from the process's start, as a carrier of the start; bagel:
+carrier 2 added at about 4 s, first datagram 4,204 ms, first picture 5,309 ms; its series go
+with it). And **a program taken off made its H.264 file's decoder log `non-existing PPS 0
+referenced`** for 0.4 s. Cause, read in the code: its runner, left with no program, told the
+decoder worker its streams again (no audio stream wanted any more), and the worker opened its
+decoders anew in the middle of a group. Fixed: a runner with no program attached tells the
+worker nothing (it ends). A detach never touches packets on their way to the worker: they are
+whole access units either way. Not reproduced on bagel (there the runner was stopped before
+it saw the detach); the fix is by the code path.
+
 Plant runs wanted (each: wire and RF captured from before the stop, as in §1.6d):
 
 0. **The audio first** (the default now): the re-buffer about 200 ms after the first audio
