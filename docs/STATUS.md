@@ -1002,6 +1002,52 @@ Not covered: H.264 passthrough's entry; streams without a coded vbv_delay (0xFFF
 time; carriers with several programs where a passed stream sits beside production content;
 TVs.
 
+### 1.6e A restart's cost (2026-12-01) **[built; measured on bagel, not yet on the plant]**
+
+From the plant (§1.6d, 10 restarts): the wire was silent 2.4–2.7 s at every restart, of which
+1.1–1.5 s the transform kernel's timing, 0.4 s the GPU set up after the epoch, and 0.7 s from
+`running` to the first datagram; the modulator then drops the first ~19 ms of the input and
+re-buffers 0.6–1.4 s in (SPEC §5.6). Built:
+
+- The transform kernel's choice is kept in the state file per card, driver, kernel image and
+  formats, and timed in the background (10 s after `running`) only when none is kept, or on
+  `POST /api/gpu/calibrate` (`crate::calibration`).
+- The GPU (context, arenas, kernel image) is made before the time base; the epoch is set
+  60 ms ahead once the GPU is ready, and the carriers start at it.
+- A start preamble (`[tuning.output] start_preamble_ms`, 1500): tables and PCR alone, the PCR
+  after the PMT, every stream after it at a key frame, nothing dropped
+  (`tb_mux::Mux::hold_streams`); the same for a carrier a reload adds. `tb-ts-verify` gives a
+  stream's start `--stream-start-s` (3 s; TR 101 290 items 1.6 and 2.5).
+- One log line and two metrics per carrier: `start_first_datagram_milliseconds`,
+  `start_first_picture_milliseconds`.
+
+Measured on bagel (RX 7900 XTX, real time, 2 carriers, 3 programs, capture on the host):
+process start to first datagram 0.36–0.37 s (before: 0.90 s with `usual`, 3.18 s with
+`auto`), first video PES 1.57–1.58 s after it, audio 0.48 s after that; `tb-ts-verify` and the
+self-check find nothing at any severity. Offline (8 s, same plant, `TB_OFFLINE_UNIX0` fixed),
+against the build before: every PES of every elementary PID is there, each PTS and DTS later by
+exactly 899.71 ms (frame 0 at 2.1 s instead of 1.2 s); every audio PES is byte-identical; the
+video PES differ only where the slate's once-a-second marker, keyed to process time, moves at
+another frame. The ignored GPU tests pass run one at a time (they fail together on one card,
+before this work too: `-j 1`).
+
+Plant runs wanted (each: wire and RF captured from before the stop, as in §1.6d):
+
+1. Ten restarts with `transform_blocks = "auto"` after one start has kept the choice (look for
+   `as timed on this card before` in the log). Expected: wire silent about 0.5–0.7 s (the
+   old stop's tail, systemd, 0.4 s of GPU, the 60 ms lead); `start_first_datagram_milliseconds`
+   about 450–500; the box's ~19 ms discard and its re-buffer (378 ms stall, +408 ms PCR jump)
+   within the 1.5 s preamble, so no picture lost to them; the first picture on RF at the first
+   key frame after the preamble, about 2.1 s after the first datagram (preamble, D, the TV's
+   decode); no Timestamp Error at the start.
+2. The same with `start_preamble_ms = 0`, to see the box's discard and re-buffer land on
+   pictures again (control).
+3. If the re-buffer is seen after 1.5 s in any run: `start_preamble_ms = 2500`.
+4. A carrier added by reload: its first packet to its first picture about 1.6 s, the box's
+   input on that slot settling before the programs' streams.
+5. The 1.7 s loss on MPEG-2 carriers 2.4 s after a slow start beside an H.264 program with a
+   live input: expected gone (the start is fast now); watch for it.
+
 ### 1.7 The modulator
 
 | Item | State |
