@@ -686,7 +686,14 @@ fn run_on(
         .output()
         .is_err()
     {
-        eprintln!("ffmpeg not found: decode skipped");
+        {
+            let why = String::from("ffmpeg not found: decode skipped");
+            assert!(
+                std::env::var_os("TB_ALLOW_SKIP").is_some(),
+                "this test cannot run here: {why} (TB_ALLOW_SKIP=1 lets it skip)"
+            );
+            eprintln!("SKIPPED, NOT A PASS: {why}")
+        };
         return (s, seen);
     }
     let dir = tempfile::tempdir().unwrap();

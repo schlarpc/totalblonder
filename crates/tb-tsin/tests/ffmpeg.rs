@@ -18,7 +18,14 @@ fn have(tool: &str) -> bool {
         .status()
         .is_ok_and(|s| s.success());
     if !ok {
-        eprintln!("{tool} not found: test skipped");
+        {
+            let why = format!("{tool} not found: test skipped");
+            assert!(
+                std::env::var_os("TB_ALLOW_SKIP").is_some(),
+                "this test cannot run here: {why} (TB_ALLOW_SKIP=1 lets it skip)"
+            );
+            eprintln!("SKIPPED, NOT A PASS: {why}")
+        };
     }
     ok
 }
@@ -35,7 +42,14 @@ fn ready(probe: bool, encoders: &[&str]) -> bool {
     let list = String::from_utf8_lossy(&out.stdout);
     for e in encoders {
         if !list.contains(&format!(" {e} ")) {
-            eprintln!("ffmpeg has no {e}: test skipped");
+            {
+                let why = format!("ffmpeg has no {e}: test skipped");
+                assert!(
+                    std::env::var_os("TB_ALLOW_SKIP").is_some(),
+                    "this test cannot run here: {why} (TB_ALLOW_SKIP=1 lets it skip)"
+                );
+                eprintln!("SKIPPED, NOT A PASS: {why}")
+            };
             return false;
         }
     }

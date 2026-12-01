@@ -42,11 +42,25 @@ const SUBS: &str = "1\n00:00:00,800 --> 00:00:01,700\nHello from the first capti
 #[test]
 fn h264_programs_offline() {
     let Some(w) = worker() else {
-        eprintln!("skipped: no tb-encworker (set TB_ENCWORKER)");
+        {
+            let why = String::from("skipped: no tb-encworker (set TB_ENCWORKER)");
+            assert!(
+                std::env::var_os("TB_ALLOW_SKIP").is_some(),
+                "this test cannot run here: {why} (TB_ALLOW_SKIP=1 lets it skip)"
+            );
+            eprintln!("SKIPPED, NOT A PASS: {why}")
+        };
         return;
     };
     if let Err(e) = tb_encoder_client::EncoderPool::new(tb_encoder_client::EncoderConfig::new(&w)) {
-        eprintln!("skipped: {e}");
+        {
+            let why = format!("skipped: {e}");
+            assert!(
+                std::env::var_os("TB_ALLOW_SKIP").is_some(),
+                "this test cannot run here: {why} (TB_ALLOW_SKIP=1 lets it skip)"
+            );
+            eprintln!("SKIPPED, NOT A PASS: {why}")
+        };
         return;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -65,6 +79,7 @@ fn h264_programs_offline() {
         s = subs.display()
     );
     let plant = totalblonder::config::load(&text).unwrap();
+    let p0_s = totalblonder::runtime::StartTimes::of(&plant).p0 as f64 / 27e6;
     let tel = tb_telemetry::init(&tb_telemetry::Config::default()).unwrap();
     totalblonder::runtime::run(
         plant,
@@ -80,7 +95,7 @@ fn h264_programs_offline() {
     let ts = std::fs::read(out.join("carrier-1.ts")).unwrap();
     let (n, rules) = ts_findings(&ts, 38_600_000);
     assert_eq!(n, 0, "tb-ts-verify: {rules:?}");
-    // frames presented from P0 = Δ + 0.1 s to the end at 3 s
+    // frames presented from frame 0 (after the start's preamble, SPEC §5.6) to the end at 3 s
     for (pid, per_s, captions) in [
         (0x31, 30_000.0 / 1001.0, true),
         (0x41, 60_000.0 / 1001.0, false),
@@ -89,7 +104,7 @@ fn h264_programs_offline() {
         assert!(is_h264(&pes), "PID {pid:#x}");
         let r = check_h264(&pes);
         assert!(r.bad.is_empty(), "PID {pid:#x}:\n{}", r.bad.join("\n"));
-        let want = ((3.0 - 1.2) * per_s) as usize;
+        let want = ((3.0 - p0_s) * per_s) as usize;
         assert!(
             r.access_units.abs_diff(want) <= 1,
             "PID {pid:#x}: {} pictures, {want} wanted",
@@ -131,7 +146,14 @@ fn h264_programs_offline() {
 #[ignore = "checks the output of a run by hand: TB_H264_VERIFY_DIR"]
 fn verify_dir() {
     let Some(dir) = std::env::var_os("TB_H264_VERIFY_DIR") else {
-        println!("set TB_H264_VERIFY_DIR");
+        {
+            let why = String::from("set TB_H264_VERIFY_DIR");
+            assert!(
+                std::env::var_os("TB_ALLOW_SKIP").is_some(),
+                "this test cannot run here: {why} (TB_ALLOW_SKIP=1 lets it skip)"
+            );
+            eprintln!("SKIPPED, NOT A PASS: {why}")
+        };
         return;
     };
     let rate = std::env::var("TB_H264_VERIFY_RATE")

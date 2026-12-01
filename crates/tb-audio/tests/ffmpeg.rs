@@ -159,7 +159,14 @@ fn pipeline_output(lufs: f64) -> Vec<Vec<f32>> {
 #[ignore = "needs ffmpeg: run with --run-ignored all (see the file's header)"]
 fn meter_agrees_with_ffmpeg() {
     if Command::new("ffmpeg").arg("-version").output().is_err() {
-        eprintln!("ffmpeg not found: skipped");
+        {
+            let why = String::from("ffmpeg not found: skipped");
+            assert!(
+                std::env::var_os("TB_ALLOW_SKIP").is_some(),
+                "this test cannot run here: {why} (TB_ALLOW_SKIP=1 lets it skip)"
+            );
+            eprintln!("SKIPPED, NOT A PASS: {why}")
+        };
         return;
     }
     let dir = tempfile::tempdir().unwrap();

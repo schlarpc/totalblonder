@@ -6,8 +6,12 @@
 //! passes `tb-m2v-verify`; a CVCT that names a new name steps its version by exactly one.
 //!
 //! The MPEG-2 encoder on the reference kernels codes about a second of a 480i program in 20 s,
-//! so the test is not run by default: `cargo test --release -p totalblonder --test reload --
-//! --ignored`, with `TB_RELOAD_TEST_GPU=hip` (or `cuda`) to encode on a card (a few seconds).
+//! so the test is not run by default: `cargo nextest run --release -p totalblonder --test
+//! reload --run-ignored ignored-only`, with `TB_RELOAD_TEST_GPU=hip` (or `cuda`) to encode on a
+//! card (a few seconds each). They need `TB_ENCWORKER` (the `tb-encworker` binary: `cargo
+//! build --release -p tb-encworker`) and ffmpeg; without either they fail, unless
+//! `TB_ALLOW_SKIP` is set. On one card they must run one at a time (`-j 1`): several at once
+//! fail.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -254,7 +258,14 @@ fn ffmpeg_clean(dir: &Path, name: &str, es: &[u8], fmt: &str) -> bool {
     {
         Ok(o) => o.status.success() && o.stderr.is_empty(),
         Err(_) => {
-            eprintln!("ffmpeg not found: {name} not decoded");
+            {
+                let why = format!("ffmpeg not found: {name} not decoded");
+                assert!(
+                    std::env::var_os("TB_ALLOW_SKIP").is_some(),
+                    "this test cannot run here: {why} (TB_ALLOW_SKIP=1 lets it skip)"
+                );
+                eprintln!("SKIPPED, NOT A PASS: {why}")
+            };
             true
         }
     }
@@ -481,7 +492,14 @@ fn reloads_change_only_what_they_name() {
 fn the_video_entry_switches_at_a_frame() {
     let gpu = std::env::var("TB_RELOAD_TEST_GPU").unwrap_or_else(|_| "ref".into());
     if worker().is_none() {
-        eprintln!("skipped: no tb-encworker (set TB_ENCWORKER)");
+        {
+            let why = String::from("skipped: no tb-encworker (set TB_ENCWORKER)");
+            assert!(
+                std::env::var_os("TB_ALLOW_SKIP").is_some(),
+                "this test cannot run here: {why} (TB_ALLOW_SKIP=1 lets it skip)"
+            );
+            eprintln!("SKIPPED, NOT A PASS: {why}")
+        };
         return;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -627,7 +645,14 @@ fn the_video_entry_switches_at_a_frame() {
 fn a_switch_never_goes_without_its_tables() {
     let gpu = std::env::var("TB_RELOAD_TEST_GPU").unwrap_or_else(|_| "ref".into());
     if worker().is_none() {
-        eprintln!("skipped: no tb-encworker (set TB_ENCWORKER)");
+        {
+            let why = String::from("skipped: no tb-encworker (set TB_ENCWORKER)");
+            assert!(
+                std::env::var_os("TB_ALLOW_SKIP").is_some(),
+                "this test cannot run here: {why} (TB_ALLOW_SKIP=1 lets it skip)"
+            );
+            eprintln!("SKIPPED, NOT A PASS: {why}")
+        };
         return;
     }
     let dir = tempfile::tempdir().unwrap();

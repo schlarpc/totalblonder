@@ -708,7 +708,15 @@ mod tests {
     #[test]
     fn layout_matches_the_c_header() {
         let Some(path) = option_env!("TB_ABI_LAYOUT") else {
-            eprintln!("TB_ABI_LAYOUT not set at build time: layout comparison skipped");
+            {
+                let why =
+                    String::from("TB_ABI_LAYOUT not set at build time: layout comparison skipped");
+                assert!(
+                    std::env::var_os("TB_ALLOW_SKIP").is_some(),
+                    "this test cannot run here: {why} (TB_ALLOW_SKIP=1 lets it skip)"
+                );
+                eprintln!("SKIPPED, NOT A PASS: {why}")
+            };
             return;
         };
         let c = std::fs::read_to_string(path).unwrap();

@@ -64,7 +64,15 @@ fn tools() -> Option<Tools> {
             })
         }
         _ => {
-            println!("SKIPPED: ffmpeg or ffprobe not found (set FFMPEG, FFPROBE)");
+            {
+                let why =
+                    String::from("SKIPPED: ffmpeg or ffprobe not found (set FFMPEG, FFPROBE)");
+                assert!(
+                    std::env::var_os("TB_ALLOW_SKIP").is_some(),
+                    "this test cannot run here: {why} (TB_ALLOW_SKIP=1 lets it skip)"
+                );
+                eprintln!("SKIPPED, NOT A PASS: {why}")
+            };
             None
         }
     }

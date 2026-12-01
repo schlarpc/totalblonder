@@ -28,7 +28,14 @@ pub fn have_ffmpeg() -> bool {
         .output()
         .is_ok_and(|o| o.status.success());
     if !ok {
-        eprintln!("SKIPPED: no ffmpeg program on PATH");
+        {
+            let why = String::from("SKIPPED: no ffmpeg program on PATH");
+            assert!(
+                std::env::var_os("TB_ALLOW_SKIP").is_some(),
+                "this test cannot run here: {why} (TB_ALLOW_SKIP=1 lets it skip)"
+            );
+            eprintln!("SKIPPED, NOT A PASS: {why}")
+        };
     }
     ok
 }

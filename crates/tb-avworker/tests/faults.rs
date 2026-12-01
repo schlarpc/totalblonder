@@ -246,7 +246,14 @@ fn the_production_configuration_is_strict_or_refuses_to_start() {
             d.shutdown(Duration::from_secs(2));
         }
         Err(e) => {
-            eprintln!("SKIPPED: the strict sandbox is not available here: {e}");
+            {
+                let why = format!("SKIPPED: the strict sandbox is not available here: {e}");
+                assert!(
+                    std::env::var_os("TB_ALLOW_SKIP").is_some(),
+                    "this test cannot run here: {why} (TB_ALLOW_SKIP=1 lets it skip)"
+                );
+                eprintln!("SKIPPED, NOT A PASS: {why}")
+            };
             assert!(matches!(e, tb_decoder_client::DecoderError::Sandbox(_)));
         }
     }

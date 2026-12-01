@@ -29,6 +29,9 @@ in
       })
     ];
     memberDefaults.test.runner = breakbulk.testRunners.nextest { };
+    # The sandbox has no ffmpeg, no card, no user namespaces: a test that needs one of them
+    # says it was skipped there; anywhere else it fails (TB_ALLOW_SKIP unset).
+    memberDefaults.test.env.TB_ALLOW_SKIP = "1";
     # The bench plan (release profile, so its units are the products'): the GPU adapter's
     # protocol-cost bench, run on the card by `nix run .#gpu-bench`. In `nix flake check` it
     # runs once with --test, which measures nothing.

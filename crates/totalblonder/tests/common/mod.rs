@@ -100,12 +100,8 @@ pub fn ts_findings(ts: &[u8], rate: u64) -> (u64, Vec<String>) {
 /// directory above the test's (`target/<profile>/tb-encworker` for
 /// `target/<profile>/deps/h264-…`).
 pub fn worker() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("TB_ENCWORKER") {
-        return Some(PathBuf::from(p));
-    }
-    let me = std::env::current_exe().ok()?;
-    let p = me.parent()?.parent()?.join("tb-encworker");
-    p.is_file().then_some(p)
+    // (where the server looks for it, which a run in this process relies on)
+    totalblonder::runtime::encworker_path().ok()
 }
 
 use tb_h264::au::{AccessUnit, Assembler};

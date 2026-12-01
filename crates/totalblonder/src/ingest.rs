@@ -1243,7 +1243,14 @@ mod tests {
             .output()
             .is_err()
         {
-            eprintln!("ffmpeg not found: skipped");
+            {
+                let why = String::from("ffmpeg not found: skipped");
+                assert!(
+                    std::env::var_os("TB_ALLOW_SKIP").is_some(),
+                    "this test cannot run here: {why} (TB_ALLOW_SKIP=1 lets it skip)"
+                );
+                eprintln!("SKIPPED, NOT A PASS: {why}")
+            };
             return;
         }
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));

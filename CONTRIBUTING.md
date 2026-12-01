@@ -17,6 +17,14 @@ nix flake check                  # everything that needs no GPU: build, tests, l
 `nix flake check` is what a change must pass. It runs the tests in the Nix sandbox with no GPU,
 on the reference kernels.
 
+A test that needs something the machine may lack (ffmpeg, GStreamer, a card, the encoder
+worker `tb-encworker`, user namespaces) **fails** when it is missing, saying what is missing.
+Only with `TB_ALLOW_SKIP=1` in the environment does it skip, printing `SKIPPED, NOT A PASS`;
+the Nix checks set it, because their sandbox has none of these. A test that needs data or a
+card on purpose is `#[ignore]`d with the reason. The server's tests that encode on a card
+(`TB_RELOAD_TEST_GPU=hip` or `cuda`, `--run-ignored ignored-only`) must run one at a time
+(`-j 1`): several on one card at once fail.
+
 The GPU gate in [`tools/gate/`](tools/gate/README.md) checks the encoder and the pipeline on
 a real card: decoder conformance, buffer models, film mode, capacity. Run it for changes to
 the encoder, the kernels or the input pipeline.

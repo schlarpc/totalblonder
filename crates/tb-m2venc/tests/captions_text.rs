@@ -353,6 +353,15 @@ fn real_decoders() {
         }
     }
     if ran == 0 {
-        eprintln!("real_decoders: neither ffmpeg nor CCExtractor found; nothing checked");
+        {
+            let why = String::from(
+                "real_decoders: neither ffmpeg nor CCExtractor found; nothing checked",
+            );
+            assert!(
+                std::env::var_os("TB_ALLOW_SKIP").is_some(),
+                "this test cannot run here: {why} (TB_ALLOW_SKIP=1 lets it skip)"
+            );
+            eprintln!("SKIPPED, NOT A PASS: {why}")
+        };
     }
 }

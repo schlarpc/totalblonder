@@ -20,7 +20,14 @@ use tb_h264::verify::Config;
 #[ignore = "prints a stream given by TB_H264_DUMP"]
 fn dump() {
     let Some(path) = std::env::var_os("TB_H264_DUMP") else {
-        println!("set TB_H264_DUMP");
+        {
+            let why = String::from("set TB_H264_DUMP");
+            assert!(
+                std::env::var_os("TB_ALLOW_SKIP").is_some(),
+                "this test cannot run here: {why} (TB_ALLOW_SKIP=1 lets it skip)"
+            );
+            eprintln!("SKIPPED, NOT A PASS: {why}")
+        };
         return;
     };
     let data = std::fs::read(path).unwrap();

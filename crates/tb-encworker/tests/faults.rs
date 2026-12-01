@@ -190,7 +190,14 @@ fn under_the_strict_sandbox_where_available() {
     let pool = match tb_encoder_client::EncoderPool::new(c) {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("SKIPPED: no strict sandbox here: {e}");
+            {
+                let why = format!("SKIPPED: no strict sandbox here: {e}");
+                assert!(
+                    std::env::var_os("TB_ALLOW_SKIP").is_some(),
+                    "this test cannot run here: {why} (TB_ALLOW_SKIP=1 lets it skip)"
+                );
+                eprintln!("SKIPPED, NOT A PASS: {why}")
+            };
             return;
         }
     };

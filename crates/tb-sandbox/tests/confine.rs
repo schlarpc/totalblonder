@@ -164,14 +164,29 @@ fn every_layer_reports_and_denies() {
         denied(&r, "before ConnectUnix");
         denied(&r, "before Ptrace");
     } else {
-        eprintln!("SKIPPED: no user namespaces here; namespace layers not checked");
+        {
+            let why =
+                String::from("SKIPPED: no user namespaces here; namespace layers not checked");
+            assert!(
+                std::env::var_os("TB_ALLOW_SKIP").is_some(),
+                "this test cannot run here: {why} (TB_ALLOW_SKIP=1 lets it skip)"
+            );
+            eprintln!("SKIPPED, NOT A PASS: {why}")
+        };
     }
     if c.in_effect(Layer::Landlock) {
         assert!(r.landlock_abi >= 1);
         denied(&r, "before ReadPasswd");
         denied(&r, "before WriteFile");
     } else {
-        eprintln!("SKIPPED: no Landlock here");
+        {
+            let why = String::from("SKIPPED: no Landlock here");
+            assert!(
+                std::env::var_os("TB_ALLOW_SKIP").is_some(),
+                "this test cannot run here: {why} (TB_ALLOW_SKIP=1 lets it skip)"
+            );
+            eprintln!("SKIPPED, NOT A PASS: {why}")
+        };
     }
 }
 
@@ -277,7 +292,15 @@ fn the_strict_policy_gives_every_layer_or_no_child() {
             }
         }
         Err(e) => {
-            eprintln!("SKIPPED: this system does not offer the strict policy's layers: {e}");
+            {
+                let why =
+                    format!("SKIPPED: this system does not offer the strict policy's layers: {e}");
+                assert!(
+                    std::env::var_os("TB_ALLOW_SKIP").is_some(),
+                    "this test cannot run here: {why} (TB_ALLOW_SKIP=1 lets it skip)"
+                );
+                eprintln!("SKIPPED, NOT A PASS: {why}")
+            };
             assert!(matches!(e, tb_sandbox::SpawnError::Unavailable { .. }));
             if e.to_string().contains("user-ns") {
                 let r = tb_sandbox::spawn(&cmd, w, strict.policy());
@@ -329,7 +352,16 @@ fn the_task_limit_bounds_the_threads_of_the_sandbox() {
     let r = run(&p, &["threads"]);
     let c = r.child.confinement();
     if !c.in_effect(Layer::UserNs) {
-        eprintln!("SKIPPED: no user namespaces here; the task limit is not applied without one");
+        {
+            let why = String::from(
+                "SKIPPED: no user namespaces here; the task limit is not applied without one",
+            );
+            assert!(
+                std::env::var_os("TB_ALLOW_SKIP").is_some(),
+                "this test cannot run here: {why} (TB_ALLOW_SKIP=1 lets it skip)"
+            );
+            eprintln!("SKIPPED, NOT A PASS: {why}")
+        };
         assert_eq!(r.lines["threads"], 64);
         return;
     }

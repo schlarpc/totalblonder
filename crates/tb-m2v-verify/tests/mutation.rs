@@ -331,9 +331,17 @@ fn stream_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
 }
 
 #[test]
+#[ignore = "needs coded streams of the encoder: TB_M2V_VERIFY_STREAMS=DIR"]
 fn header_mutations_on_encoder_streams() {
     let Ok(dir) = std::env::var("TB_M2V_VERIFY_STREAMS") else {
-        eprintln!("TB_M2V_VERIFY_STREAMS is not set: no encoder streams mutated");
+        {
+            let why = String::from("TB_M2V_VERIFY_STREAMS is not set: no encoder streams mutated");
+            assert!(
+                std::env::var_os("TB_ALLOW_SKIP").is_some(),
+                "this test cannot run here: {why} (TB_ALLOW_SKIP=1 lets it skip)"
+            );
+            eprintln!("SKIPPED, NOT A PASS: {why}")
+        };
         return;
     };
     let mut files = Vec::new();

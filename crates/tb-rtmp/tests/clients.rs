@@ -25,7 +25,14 @@ fn have_ffmpeg() -> bool {
         .status()
         .is_ok_and(|s| s.success());
     if !ok {
-        eprintln!("ffmpeg not found: test skipped");
+        {
+            let why = String::from("ffmpeg not found: test skipped");
+            assert!(
+                std::env::var_os("TB_ALLOW_SKIP").is_some(),
+                "this test cannot run here: {why} (TB_ALLOW_SKIP=1 lets it skip)"
+            );
+            eprintln!("SKIPPED, NOT A PASS: {why}")
+        };
     }
     ok && have_encoder("libx264") && have_encoder("aac")
 }
@@ -37,7 +44,14 @@ fn have_encoder(name: &str) -> bool {
         .unwrap();
     let ok = String::from_utf8_lossy(&out.stdout).contains(&format!(" {name} "));
     if !ok {
-        eprintln!("ffmpeg has no {name}: test skipped");
+        {
+            let why = format!("ffmpeg has no {name}: test skipped");
+            assert!(
+                std::env::var_os("TB_ALLOW_SKIP").is_some(),
+                "this test cannot run here: {why} (TB_ALLOW_SKIP=1 lets it skip)"
+            );
+            eprintln!("SKIPPED, NOT A PASS: {why}")
+        };
     }
     ok
 }
@@ -522,7 +536,14 @@ fn have_gst(elements: &[&str]) -> bool {
             .status()
             .is_ok_and(|s| s.success());
         if !ok {
-            eprintln!("GStreamer element {e} not found: test skipped");
+            {
+                let why = format!("GStreamer element {e} not found: test skipped");
+                assert!(
+                    std::env::var_os("TB_ALLOW_SKIP").is_some(),
+                    "this test cannot run here: {why} (TB_ALLOW_SKIP=1 lets it skip)"
+                );
+                eprintln!("SKIPPED, NOT A PASS: {why}")
+            };
             return false;
         }
     }

@@ -201,11 +201,25 @@ const SUBS: &str = "1\n00:00:00,800 --> 00:00:01,700\nBefore\n\n\
 fn film_programs_keep_going_through_switches() {
     let h264_worker = worker().filter(|w| {
         tb_encoder_client::EncoderPool::new(tb_encoder_client::EncoderConfig::new(w))
-            .map_err(|e| eprintln!("H.264 program skipped: {e}"))
+            .map_err(|e| {
+                let why = format!("H.264 program skipped: {e}");
+                assert!(
+                    std::env::var_os("TB_ALLOW_SKIP").is_some(),
+                    "this test cannot run here: {why} (TB_ALLOW_SKIP=1 lets it skip)"
+                );
+                eprintln!("SKIPPED, NOT A PASS: {why}")
+            })
             .is_ok()
     });
     if h264_worker.is_none() {
-        eprintln!("H.264 program skipped: no tb-encworker (set TB_ENCWORKER)");
+        {
+            let why = String::from("H.264 program skipped: no tb-encworker (set TB_ENCWORKER)");
+            assert!(
+                std::env::var_os("TB_ALLOW_SKIP").is_some(),
+                "this test cannot run here: {why} (TB_ALLOW_SKIP=1 lets it skip)"
+            );
+            eprintln!("SKIPPED, NOT A PASS: {why}")
+        };
     }
     let dir = tempfile::tempdir().unwrap();
     let subs = dir.path().join("subs.srt");
