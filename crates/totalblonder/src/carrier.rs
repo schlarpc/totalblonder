@@ -726,11 +726,17 @@ impl CarrierGauges {
 
 /// The independent checker on a carrier's own output (SPEC §11.2): a different implementation
 /// from the mux (`tb-ts-verify`), so one misreading cannot hide in both.
-pub fn self_checker(rate: u64, tsid: u16) -> tb_ts_verify::Checker {
+pub fn self_checker(
+    rate: u64,
+    tsid: u16,
+    start: crate::runtime::StartTimes,
+) -> tb_ts_verify::Checker {
     tb_ts_verify::Checker::new(tb_ts_verify::Options {
         rate: Some(rate as f64),
         tsid: Some(tsid),
         events_capacity: 256,
+        // (a start's preamble of tables and PCR, SPEC §5.6: the streams begin after it)
+        stream_start_s: start.stream_start_s(),
         ..tb_ts_verify::Options::default()
     })
 }

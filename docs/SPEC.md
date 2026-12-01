@@ -462,8 +462,51 @@ continues the old one: each carrier's STC offset comes from the Unix time at the
 2. The GPU: the video hub's thread makes its device (context, arenas, kernel image: 0.4 s on
    the plant, 0.39 s on bagel's RX 7900 XTX) and waits (`runtime::open_video`).
 3. The transform kernel's thread blocks, from the state file (below): no timing.
-4. The time base (the epoch), then the carriers, inputs, audio, tables, the hub's sessions,
-   the muxes and the pacers; `running`.
+4. The time base (the epoch, 100 ms ahead: `runtime::EPOCH_LEAD`), then the carriers,
+   inputs, audio, tables, the hub's sessions, the muxes and the pacers; `running`. The
+   carriers' first datagrams go at the epoch, about 40 ms after `running`.
+
+**The start preamble [built 2026-12-01].** On resumption the modulator always discards the
+first ~19 ms of its input (the first I and P pictures; the screen then waits for the next key
+frame, 0.5 s later), and 0.6 to 1.4 s in it re-buffers (a 378 ms stall of its output, then an
+unflagged +408 ms jump of its own PCR), losing no content (measured on the plant, 10
+restarts). So for `[tuning.output] start_preamble_ms` (default 1500, at most 3000) each
+carrier sends only its tables (PAT, PMT, PSIP) and its programs' PCR, and every program's
+elementary streams begin after it (`tb_mux::Mux::hold_streams`): by construction no access
+unit, repeat or audio frame goes earlier, and a program's PCR goes only after its PMT's first
+packet (before, a video PID could carry PCR before any PMT named it). The time line
+(`runtime::StartTimes`, process time from the epoch):
+
+| | Process time |
+|---|---|
+| The carriers' first slot: tables, then PCR | 0 |
+| The end of the preamble | `start_preamble_ms` |
+| Frame 0 of every program presented | the preamble, the plant's longest buffer delay D and 100 ms (at least Δ and 100 ms, as before) |
+| The first access unit of each program enters the mux | its DTS − D: after the preamble, at a key frame (the first of its stream) |
+| The first audio frame | at frame 0's time less the audio lead (40 ms) |
+
+Nothing is dropped at the preamble's end: the streams are planned after it. From then on the
+output is the same as without a preamble but for the time shift (frame 0 at 2.1 s instead of
+1.2 s for D = 0.5 s): the same access units and frames, the same PES. What differs is the
+first ~1.5 s (tables and PCR alone; the PCR after the PMT) and, as the carousel and the PCR
+take other slots at first, the slots of the table and PCR packets until about half a second
+after the preamble (`tb-mux` test `a_preamble_that_holds_nothing_back_changes_nothing`).
+
+The preamble and the checkers. A PMT names PIDs whose streams begin up to the preamble, D
+and the audio's start later. TR 101 290 §5.2.1 item 1.6 (PID_error) leaves the period to the
+user, at most 5 s for video and audio, and item 2.5 (PTS_error) is a repetition period, which
+begins with the first PTS. `tb-ts-verify` gives a PID that long to its first packet and its
+first PTS after the PMT that first names it (`--stream-start-s`, 3 s by default; the
+self-check the start's own, `StartTimes::stream_start_s`), and its 1 s and 700 ms after that.
+The PCR PID carries its PCR all along, so it is never absent. The never-dry rule (§6.6) holds
+from each video PID's first PES.
+
+**A carrier a reload adds** (§13.4) has the same preamble from its first packet: its mux
+holds every stream until `start_preamble_ms` after its start. A program that joins it then
+is started by the hub so that its first access unit may go at the preamble's end
+(`video::Join::not_before`), and its announcement (PAT, PMT and PCR) goes as soon as its
+first access unit is queued, before the preamble ends (`tb_mux::Mux::hold_streams`). The
+same holds for a program a reload adds to a carrier of the start within its preamble.
 
 **The transform kernel's thread blocks** (`crate::calibration`). The fastest size of thread
 block is a property of the card, its driver, the kernels and the formats coded
@@ -2616,7 +2659,7 @@ over OTLP/HTTP **[built]** (SERVER.md §6 "Telemetry").
 | The statmux cannot grant a passing program's claim in time | Nothing if the mux catches up; else a late picture | Access units wait for the grant and go when their delivery must begin | `passthrough_grant_waits_total`, `passthrough_grant_late_total` |
 | Video encoder stalls (or a GPU tick fails, a shed burst, a full carrier queue, the late drop) | Freeze | The mux sends repeats of the last picture on the cadence so the video PID never runs dry (§6.6; the carrier would drop otherwise, §10.5), and goes on at the next key frame; encoder restarted after `encoder_timeout` (2 s), resuming with a keyframe **[changed 2026-11-30]** | `video_repeats_total`, `video_buffer_dry_margin_microseconds`, `encoder_restarts_total` |
 | Encoder thread panics or libav returns a fatal error | Freeze of a few seconds | Same restart path. A crash of the whole process inside libav is systemd's to restart; see next row | Same |
-| Process crash or restart | All carriers lose input for the restart time; TVs show their no-signal behavior or a frozen picture [unknown, M0] | systemd restarts the service; slot counters and STC start fresh (a time-base jump the TV sees as a new stream); table versions and `source_id`s continue from SQLite | systemd, uptime metric |
+| Process crash or restart | All carriers lose input for the restart time (about 1 s on the plant, §5.6); TVs show their no-signal behavior or a frozen picture [unknown, M0] | systemd restarts the service; the new time base continues the old (each STC from the wall clock); each carrier starts with its preamble of tables and PCR, its programs' streams after it at a key frame (§5.6); table versions and `source_id`s continue from the state file | systemd, uptime metric, `start_first_datagram_milliseconds` |
 | CPU overload, encoders late | Occasional freeze of up to one GOP on the affected programs; under sustained overload one program at a time re-syncs (about a second of freeze or black on that channel) and continues at 480i | The deadline policy gives up pictures, lower priority first; if at least 2 % of pictures are given up over 10 s, the lowest-priority program steps one rung down its ladder, and steps back up after 5 min without loss (§12.1) **[built]** | `late_au_total`, `video_format_rung`, `video_format_switches_total` |
 | H.264 encoder worker crashes, hangs or lies | The program's last picture for a moment (the pictures in flight are lost; the mux repeats it, §6.6), then a picture from an IDR | The client kills a hung or lying worker, restarts with back-off and an IDR; after repeated failures the circuit opens (ERROR log, `encoder.circuit_open`, `encoder_circuit_open` 1) and the program shows its last picture until it closes. Other programs are not touched **[built]** | `encoder_worker_exits_total`, `encoder_worker_restarts_total`, `encoder_failed_total` |
 | CPU overload, H.264 encoders late | As for the GPU: freezes, then the program steps down | A picture with no free slot of its worker is given up (`encoder_shed_total`); an access unit that reaches the hub after DTS − D counts as late (`encoder_late_total`); both feed the overload governor **[built]** | `encoder_shed_total`, `encoder_late_total`, `encoder_delay_ms` |
@@ -3040,7 +3083,8 @@ says (below). *restart*: refused.
   that sends ahead of time gives an untimed carrier back, so the reload fails with nothing
   applied rather than send early), its self-check, and its mux thread, waiting for its
   start. Dropped unstarted, nothing of it remains. Applied: the carrier starts (its stream
-  begins 100 ms later with nulls), the programs' factory, the audio thread's targets and the
+  begins 100 ms later with nulls and its tables: its start preamble, §5.6), the programs'
+  factory, the audio thread's targets and the
   tables learn its link (`reload::CarrierLink`), its programs are held out of its tables
   and join it as programs added, the table thread takes its target
   (`tables::TableJoins`), and with the statmux the hub makes its controller with no program
@@ -3224,6 +3268,7 @@ inherited keys are named under `defaults`.
 | `tuning.output.null_floor_share` | restart | a running carrier's socket, transport stream id or rate is made with it: take the carrier off and add it again (two reloads) |
 | `tuning.output.pcr_interval_ms` | restart | a running carrier's socket, transport stream id or rate is made with it: take the carrier off and add it again (two reloads) |
 | `tuning.output.mux_lead_ms` | restart | it moves the output time base (every program's Δ) |
+| `tuning.output.start_preamble_ms` | restart | it moves the output time base (every program's Δ) |
 | `tuning.gpu.*` | restart | the GPU and its arenas are set up at start |
 | `tuning.decode.*` | restart | the decoder pool and its placement are set up at start |
 | `tuning.statmux.*` | in place |  |

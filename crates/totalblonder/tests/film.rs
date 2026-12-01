@@ -238,6 +238,8 @@ fn film_programs_keep_going_through_switches() {
         services.join(", ")
     ));
     let plant = totalblonder::config::load(&text).unwrap();
+    // (frame 0 is presented after the start's preamble, SPEC §5.6)
+    let p0_s = totalblonder::runtime::StartTimes::of(&plant).p0 as f64 / 27e6;
     let tel = tb_telemetry::init(&tb_telemetry::Config::default()).unwrap();
     let seconds = 8.0;
     totalblonder::runtime::run(
@@ -271,13 +273,13 @@ fn film_programs_keep_going_through_switches() {
         .map(tb_ts_verify::Finding::line)
         .collect();
     assert!(bad.is_empty(), "tb-ts-verify:\n{}", bad.join("\n"));
-    // the pictures are presented from about 1.2 s (Δ and P0) to the end of the run
+    // the pictures are presented from frame 0 (`p0_s`) to the end of the run
     let end_90k = |pics: &[Shown]| {
         let first = pics.iter().map(|p| p.pts).min().unwrap();
         let last = pics.iter().map(|p| p.pts).max().unwrap();
         (last - first) as f64 / 90_000.0
     };
-    let want_s = seconds - 1.2 - 0.5;
+    let want_s = seconds - p0_s - 0.5;
     // MPEG-2: the switch fill bridges every switch, so display time has no gap
     let pes = demux(&ts, 0x31);
     let es: Vec<u8> = pes.iter().flat_map(|p| p.data.iter().copied()).collect();

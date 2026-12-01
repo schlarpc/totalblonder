@@ -180,6 +180,16 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
             )));
         }
     }
+    // A start's preamble of tables and PCR (SPEC §5.6): 1.5 s covers the modulator's discard
+    // of a resumed input and its re-buffering (measured on the plant); at most 3 s, so the
+    // streams begin within TR 101 290's 5 s (item 1.6) with the buffer delay and the audio.
+    let (preamble_ms, l) = cx.or(&to.key("start_preamble_ms"), &t.start_preamble_ms, 1500);
+    within(
+        &l,
+        preamble_ms,
+        0..=3000,
+        " ms (tables and PCR alone at a start, SPEC §5.6)",
+    )?;
     let (pacing, l) = cx.or(&to.key("pacing"), &t.pacing, "auto".to_owned());
     let pacing = match one_of(&l, &pacing, &["auto", "kernel", "thread"])? {
         "kernel" => Pacing::Kernel,
@@ -710,6 +720,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
         null_floor,
         self_check,
         pacing,
+        preamble_ms,
     };
     // The muxes refuse a configuration the rules above let through (a PID, an overbooked
     // carrier): each carrier's mux configuration is built here as the runtime builds it.

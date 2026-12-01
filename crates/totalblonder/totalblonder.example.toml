@@ -257,6 +257,9 @@ null_floor_share = 0.02       # share of the rate kept free of programs
 packets_per_datagram = 7      # 1..=7
 pcr_interval_ms = 30          # at most 100
 mux_lead_ms = 20              # how far the mux runs ahead of the pacer
+start_preamble_ms = 1500      # at a start (and for a carrier a reload adds) each carrier sends its tables
+                              # and PCR alone this long before any picture or sound (0 to 3000): the
+                              # modulator discards and re-buffers the first second or so of an input
 pacing = "auto"               # who sends each datagram at its time: "auto" (the kernel where the interface
                               # has the fq queueing discipline, SO_TXTIME; the pacer thread elsewhere),
                               # "kernel" (refuse to start where it cannot) or "thread"

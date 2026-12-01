@@ -32,6 +32,11 @@ const RT_MUX: u8 = 30;
 const RT_VIDEO: u8 = 20;
 const RT_AUDIO: u8 = 20;
 
+/// How far ahead of the moment the time base is set its epoch is: the carriers, inputs,
+/// audio, tables, hub sessions, muxes and pacers are made meanwhile (30 to 60 ms on bagel), so the
+/// first datagrams go at their slot times.
+const EPOCH_LEAD: Duration = Duration::from_millis(100);
+
 /// How long after a start without a kept choice the transform kernel's sizes are timed
 /// (`crate::calibration`): the stream has settled by then.
 const CALIBRATE_AFTER: Duration = Duration::from_secs(10);
@@ -158,6 +163,53 @@ fn stc0_for(id: crate::ids::CarrierId, unix_nanos: i128) -> u64 {
     (t + u64::from(id) * 1_000_003 * 300) % PCR_MODULUS
 }
 
+/// A start's time line, process time (SPEC §5.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartTimes {
+    /// Δ: frames are submitted this long before they are presented (SPEC §5.2).
+    pub delay: u64,
+    /// The carriers' first slot: their tables and PCR begin.
+    pub out_start: u64,
+    /// The end of the start preamble: no stream's packet goes earlier
+    /// (`tb_mux::Mux::hold_streams`).
+    pub streams_from: u64,
+    /// Frame 0 of every program is presented then.
+    pub p0: u64,
+}
+
+impl StartTimes {
+    /// The time line of `plant`: the carriers start at the epoch; after the preamble each
+    /// program's first access unit may go (its DTS − D), so frame 0 is presented the
+    /// plant's longest buffer delay D and 100 ms (the first picture's reordering and a margin)
+    /// after the preamble, and no earlier than Δ and 100 ms (its submission at about 0.1 s).
+    /// Nothing is dropped at the preamble's end; the audio begins at frame 0 too.
+    pub fn of(plant: &Plant) -> Self {
+        let delay = plant.output.delay_ms * (HZ / 1000);
+        let out_start = 0;
+        let streams_from = out_start + plant.output.preamble_ms * (HZ / 1000);
+        let d = plant
+            .carriers
+            .iter()
+            .flat_map(|c| &c.programs)
+            .map(crate::config::ProgramPlan::buffer_delay)
+            .max()
+            .unwrap_or(0);
+        StartTimes {
+            delay,
+            out_start,
+            streams_from,
+            p0: (delay + HZ / 10).max(streams_from + d + HZ / 10),
+        }
+    }
+
+    /// How long after the first PMT a stream may take to begin (`tb_ts_verify::Options::
+    /// stream_start_s`): to frame 0's presentation and 1 s, at least the checker's default.
+    pub fn stream_start_s(&self) -> f64 {
+        let s = (self.p0 - self.out_start) as f64 / HZ as f64 + 1.0;
+        s.max(tb_ts_verify::Options::default().stream_start_s)
+    }
+}
+
 /// Carrier `c`'s mux and its queue, with STC offset `stc0`.
 fn carrier_state(
     c: &crate::config::CarrierPlan,
@@ -229,8 +281,11 @@ fn added_pool_ts(c: &crate::config::CarrierPlan) -> u64 {
 fn build_carriers(plant: &Plant, unix0: i128) -> anyhow::Result<Built> {
     let mut carriers = Vec::new();
     let mut senders = Vec::new();
+    let from = StartTimes::of(plant).streams_from;
     for c in &plant.carriers {
-        let (state, tx) = carrier_state(c, plant, stc0_for(c.id, unix0))?;
+        let stc0 = stc0_for(c.id, unix0);
+        let (mut state, tx) = carrier_state(c, plant, stc0)?;
+        state.mux.hold_streams(tb_ts::Stc(stc0 + from));
         carriers.push(state);
         senders.push(tx);
     }
@@ -894,6 +949,7 @@ fn factory(
                         .get(i)
                         .filter(|_| plant.statmux.is_some())
                         .cloned(),
+                    built.carriers[i].mux.streams_from().0 - built.carriers[i].stc0,
                 )
             })
             .collect(),
@@ -1099,6 +1155,8 @@ type FactoryCarrier = (
     std::sync::mpsc::SyncSender<CarrierMsg>,
     Arc<crate::on_air::CarrierTables>,
     Option<Arc<crate::audio::CarrierFlex>>,
+    // (from when its streams may go, process time: its start preamble's end)
+    u64,
 );
 
 /// Makes what a program a reload adds needs (`reload::ProgramFactory`, SPEC §13.4): its ends
@@ -1118,7 +1176,8 @@ struct Factory {
 impl crate::reload::ProgramFactory for Factory {
     fn add_carrier(&mut self, l: crate::reload::CarrierLink) {
         self.carriers.retain(|c| c.0 != l.id);
-        self.carriers.push((l.id, l.stc0, l.tx, l.tables, l.flex));
+        self.carriers
+            .push((l.id, l.stc0, l.tx, l.tables, l.flex, l.streams_from));
     }
 
     fn forget_carrier(&mut self, id: crate::ids::CarrierId) {
@@ -1131,7 +1190,7 @@ impl crate::reload::ProgramFactory for Factory {
         p: &crate::config::ProgramPlan,
         plant: &Plant,
     ) -> Result<crate::reload::Made, String> {
-        let (_, stc0, tx, tables, flex) = self
+        let (_, stc0, tx, tables, flex, streams_from) = self
             .carriers
             .iter()
             .find(|c| c.0 == carrier)
@@ -1190,8 +1249,11 @@ impl crate::reload::ProgramFactory for Factory {
             follow: entry.stats.source.clone(),
         };
         let group = self.series.clone();
+        // (a program on a carrier in its start preamble starts so that its first access
+        // unit may go at the preamble's end, DTS − D, SPEC §5.6: none is dropped as late)
+        let first = (streams_from + p.buffer_delay() + HZ / 10).saturating_sub(self.delay);
         Ok(crate::reload::Made {
-            join: video::Join::new(session, mux),
+            join: video::Join::new(session, mux).not_before(first),
             ends,
             tracks,
             wiring,
@@ -1737,12 +1799,15 @@ impl crate::reload::CarrierFactory for RtCarriers {
         let tables = carrier_tables(&empty, plant);
         c.tables = Some(tables.clone());
         let (sink, framing) = carrier_sink(plan, plant).map_err(e)?;
-        // (its first datagram 100 ms from now: the mux fills its lead before)
+        // (its first datagram 100 ms from now: the mux fills its lead before; then its
+        // start preamble, SPEC §5.6)
         let now = (self.epoch.elapsed().as_nanos() * 27 / 1000) as u64;
         let start = c
             .mux
             .clock()
             .slot_at_or_after(tb_ts::Stc(stc0 + now + HZ / 10));
+        let streams_from = now + HZ / 10 + plant.output.preamble_ms * (HZ / 1000);
+        c.mux.hold_streams(tb_ts::Stc(stc0 + streams_from));
         let (feeder, ctx) = pacer::carrier_output(
             *c.mux.clock(),
             framing,
@@ -1781,10 +1846,9 @@ impl crate::reload::CarrierFactory for RtCarriers {
                 (j, Some(h))
             }
         };
-        let checker = plant
-            .output
-            .self_check
-            .then(|| carrier::self_checker(plan.rate.bps(), plan.lineup.tsid()));
+        let checker = plant.output.self_check.then(|| {
+            carrier::self_checker(plan.rate.bps(), plan.lineup.tsid(), StartTimes::of(plant))
+        });
         let (own, drained) = (
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
@@ -1807,6 +1871,7 @@ impl crate::reload::CarrierFactory for RtCarriers {
                 .statmux
                 .is_some()
                 .then(|| Arc::new(crate::audio::CarrierFlex::new(Vec::new()))),
+            streams_from,
         };
         let mux = spawn_mux(
             &self.crew,
@@ -1860,6 +1925,8 @@ impl crate::reload::CarrierFactory for RtCarriers {
 struct OffCarriers {
     unix0: i128,
     arrivals: Shared<(CarrierState, Arc<AtomicBool>)>,
+    /// The stream time the offline loop has reached.
+    now: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl crate::reload::CarrierFactory for OffCarriers {
@@ -1874,6 +1941,10 @@ impl crate::reload::CarrierFactory for OffCarriers {
         let (mut c, tx) = carrier_state(&empty, plant, stc0).map_err(e)?;
         let tables = carrier_tables(&empty, plant);
         c.tables = Some(tables.clone());
+        // (it starts where the offline loop is when it arrives; then its start preamble)
+        let streams_from = self.now.load(std::sync::atomic::Ordering::Relaxed)
+            + plant.output.preamble_ms * (HZ / 1000);
+        c.mux.hold_streams(tb_ts::Stc(stc0 + streams_from));
         let done = Arc::new(AtomicBool::new(false));
         let arrivals = self.arrivals.clone();
         let d = done.clone();
@@ -1887,6 +1958,7 @@ impl crate::reload::CarrierFactory for OffCarriers {
                     .statmux
                     .is_some()
                     .then(|| Arc::new(crate::audio::CarrierFlex::new(Vec::new()))),
+                streams_from,
             },
             table: TableTarget {
                 id: plan.id,
@@ -2044,13 +2116,12 @@ pub fn run_with(
     reloads: Reloads,
     tel: &tb_telemetry::Telemetry,
 ) -> anyhow::Result<()> {
-    let delay = plant.output.delay_ms * (HZ / 1000);
-    // Frame 0 is presented one Δ after start plus a little, so its submission is at t ≈ 0.
-    let p0 = delay + HZ / 10;
-    // The carriers start 0.5 s before frame 0 is presented: the tables, PCRs, the first
-    // access units (from DTS − D) and the first audio frames all begin within half a second,
-    // so no stream a PMT names is absent for longer (TR 101 290 PID_error, PTS_error).
-    let out_start = p0.saturating_sub(HZ / 2);
+    let StartTimes {
+        delay,
+        out_start,
+        streams_from: _,
+        p0,
+    } = StartTimes::of(&plant);
     if let Some(e) = &plant.experiment {
         tracing::warn!(
             services = ?e.services,
@@ -2236,6 +2307,7 @@ pub fn run_with(
                 .map(|_| Arc::new(AtomicBool::new(false)))
                 .collect();
             let arrivals = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let off_now = Arc::new(std::sync::atomic::AtomicU64::new(0));
             // Reloads at stream times (`--reload-at`), in order.
             let mut due: Vec<(u64, PathBuf)> = reloads
                 .at
@@ -2266,6 +2338,7 @@ pub fn run_with(
                     carrier_factory: Some(Box::new(OffCarriers {
                         unix0,
                         arrivals: arrivals.clone(),
+                        now: off_now.clone(),
                     })),
                     table_joins: Some(table_joins),
                     ended: plant
@@ -2299,6 +2372,7 @@ pub fn run_with(
                 if !vclock.advance_to(t) {
                     break;
                 }
+                off_now.store(t, std::sync::atomic::Ordering::Relaxed);
                 while due.last().is_some_and(|(at, _)| *at <= t) {
                     if let Some((_, path)) = due.pop() {
                         let unix = vclock.unix_nanos_at(t).div_euclid(1_000_000_000) as i64;
@@ -2408,7 +2482,9 @@ pub fn run_with(
                 (&crew, &stop),
             )?;
             let (xf_blocks, to_time) = transform_blocks(&plant, &video_start.card);
-            let epoch = Instant::now() + Duration::from_millis(200);
+            // The time base: the carriers' first datagrams go at the epoch (their tables and
+            // PCR, SPEC §5.6), as soon as everything below is made (a few milliseconds).
+            let epoch = Instant::now() + EPOCH_LEAD;
             let unix0 = RealClock::new(epoch, stop.clone()).unix_nanos_at(0);
             let built = build_carriers(&plant, unix0)?;
             let mut reg = Registry::default();
@@ -2670,12 +2746,21 @@ pub fn run_with(
                 .collect();
             let mut muxes = Vec::new();
             let mut tx_stats = Vec::new();
+            // (at the epoch, or as soon as the muxes can fill their lead if making all of
+            // the above took longer: then the preamble is that much shorter)
+            let out_at = out_start.max(
+                RealClock::new(epoch, stop.clone()).now() + plant.output.lead_ms * (HZ / 1000),
+            );
+            if out_at > out_start {
+                tracing::warn!(
+                    late_ms = (out_at - out_start) / (HZ / 1000),
+                    "the carriers start late: the plant took longer to make than the epoch \
+                     allowed"
+                );
+            }
             for (c, plan) in built.carriers.into_iter().zip(&plant.carriers) {
                 let (sink, framing) = carrier_sink(plan, &plant)?;
-                let start = c
-                    .mux
-                    .clock()
-                    .slot_at_or_after(tb_ts::Stc(c.stc0 + out_start));
+                let start = c.mux.clock().slot_at_or_after(tb_ts::Stc(c.stc0 + out_at));
                 let (feeder, tx) = pacer::carrier_output(
                     *c.mux.clock(),
                     framing,
@@ -2708,7 +2793,7 @@ pub fn run_with(
                         .iter()
                         .find(|p| p.id == c.id)
                         .map_or(crate::config::DEFAULT_TS_RATE, |p| p.rate.bps());
-                    carrier::self_checker(rate, tsid)
+                    carrier::self_checker(rate, tsid, StartTimes::of(&plant))
                 });
                 let h = spawn_mux(
                     &crew,

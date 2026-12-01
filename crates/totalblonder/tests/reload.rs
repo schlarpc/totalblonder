@@ -144,6 +144,13 @@ fn run_opt(
     }
 }
 
+/// How much later than at 1.2 s the plant of `text` presents its frame 0 (its start
+/// preamble, SPEC §5.6): times chosen against a start without one move by this much.
+fn shift(text: &str) -> f64 {
+    let p = totalblonder::config::load(text).unwrap();
+    totalblonder::runtime::StartTimes::of(&p).p0 as f64 / 27e6 - 1.2
+}
+
 fn tel() -> &'static tb_telemetry::Telemetry {
     static TEL: std::sync::OnceLock<tb_telemetry::Telemetry> = std::sync::OnceLock::new();
     TEL.get_or_init(|| tb_telemetry::init(&tb_telemetry::Config::default()).unwrap())
@@ -886,9 +893,10 @@ fn inputs_change_through_the_fallback_chain() {
     let gpu = std::env::var("TB_RELOAD_TEST_GPU").unwrap_or_else(|_| "ref".into());
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
-    let (secs, at) = (12.0, 5.0);
     let udp = "127.0.0.1:45871";
     let base = plant_inputs(&gpu, d, Some("u"), Some("x"), None, udp);
+    let s = shift(&base);
+    let (secs, at) = (12.0 + s, 5.0 + s);
     let none = run_inputs(d, "in-none", &base, &[], secs);
     clean(&none.ts[0], "inputs, no reload");
     // (a synthetic input is the same run after run: the comparisons below mean something)
@@ -961,7 +969,12 @@ fn inputs_change_through_the_fallback_chain() {
         plant_inputs(&gpu, d, Some("u"), Some("x"), None, udp),
     ];
     let storm: Vec<(f64, String)> = (0..24)
-        .map(|k| (2.0 + 0.25 * f64::from(k), bodies[k as usize % 5].clone()))
+        .map(|k| {
+            (
+                2.0 + s + 0.25 * f64::from(k),
+                bodies[k as usize % 5].clone(),
+            )
+        })
         .collect();
     let want: Vec<&str> = (0..24)
         .map(|k| ["applied", "applied", "invalid", "refused", "applied"][k % 5])
@@ -1304,12 +1317,13 @@ fn quick_membership_changes_complete() {
     let base = plant_of(&gpu, true, &[(1, "a"), (2, "b")], &[(1, "c")]);
     let with_d = plant_of(&gpu, true, &[(1, "a"), (2, "b"), (4, "d")], &[(1, "c")]);
     let moved = plant_of(&gpu, true, &[(1, "a"), (3, "b")], &[(1, "c")]);
+    let s = shift(&base);
     let r = run(
         d,
         "quick",
         &base,
-        &[(2.0, with_d), (2.1, base.clone()), (2.2, moved)],
-        8.0,
+        &[(2.0 + s, with_d), (2.1 + s, base.clone()), (2.2 + s, moved)],
+        8.0 + s,
     );
     assert_eq!(r.results, vec!["applied", "applied", "applied"]);
     clean(&r.ts[0], "quick, carrier 1");

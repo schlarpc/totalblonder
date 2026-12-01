@@ -317,6 +317,9 @@ pub struct CarrierLink {
     pub tables: Arc<crate::on_air::CarrierTables>,
     /// Its flexible audio budget (with the statmux).
     pub flex: Option<Arc<crate::audio::CarrierFlex>>,
+    /// From when its streams may go, process time: the end of its start preamble (SPEC
+    /// §5.6); a program added sooner starts so that its first access unit may go then.
+    pub streams_from: u64,
 }
 
 /// A carrier a reload adds, made before anything of the reload is applied (SPEC §13.4): its

@@ -2407,6 +2407,14 @@ impl Join {
             next_try: 0,
         }
     }
+
+    /// The program is not started before the hub's tick submitting at `wake` (process time):
+    /// its first access unit then may go no earlier than its carrier lets streams go (a
+    /// start preamble, SPEC §5.6).
+    pub fn not_before(mut self, wake: u64) -> Self {
+        self.next_try = wake;
+        self
+    }
 }
 
 /// Runs the hub until the clock stops. Returns why it ended.

@@ -329,6 +329,7 @@ pub(super) struct TuneOutput {
     pub pcr_interval_ms: O<u64>,
     pub mux_lead_ms: O<u64>,
     pub pacing: O<String>,
+    pub start_preamble_ms: O<u64>,
 }
 
 /// `[tuning.gpu]`.

@@ -1153,6 +1153,10 @@ pub struct OutputPlan {
     pub self_check: bool,
     /// Who sends each datagram at its time.
     pub pacing: Pacing,
+    /// A start's preamble, ms: each carrier's first packets are its tables and PCR alone for
+    /// this long, then every program's streams start (SPEC §5.6; a carrier a reload adds
+    /// too).
+    pub preamble_ms: u64,
 }
 
 /// Who sends each datagram at its time.
