@@ -1219,3 +1219,332 @@ fn the_last_program_taken_off_leaves_the_tables() {
         .collect();
     assert!(bad.is_empty(), "{bad:?}\n{}", r.details());
 }
+
+/// What a run with a start preamble gave.
+struct Preambled {
+    bytes: Vec<u8>,
+    /// The slot index (in `bytes`) from which the streams may go.
+    from: usize,
+    stats: ProgramStats,
+}
+
+/// Program 1 ([`avc_program`]) muxed for `seconds`: with a start preamble until `hold` s of
+/// stream time (`Mux::hold_streams`; `None`: none), its access units and audio frames from
+/// `first` s (the first DTS and PTS), each pushed a second ahead; its tables given after
+/// `tables_after` slots.
+fn preambled(hold: Option<f64>, first: f64, seconds: u64, tables_after: u64) -> Preambled {
+    let leap = LeapSeconds(18);
+    let now = GpsSeconds::from_unix(UNIX0, leap).unwrap();
+    let one = Carrier::new(0x0101, vec![avc_program(1)]).unwrap();
+    let set = build(
+        &one,
+        &[],
+        &GuideConfig::default(),
+        now,
+        leap,
+        &mut Versions::new(),
+    )
+    .unwrap();
+    let es_bps = 4_000_000;
+    let mut m = Mux::new(MuxConfig {
+        rate: TsRate::DEFAULT,
+        stc0: Stc(1_000_000_000),
+        programs: vec![avc_config(1, es_bps)],
+        periods: Periods::default(),
+        stt: Some(SttConfig {
+            leap,
+            dst: DstRule::Us,
+        }),
+        queue_limit: 512,
+        token_depth: 4,
+    })
+    .unwrap();
+    m.set_wall_clock(WallClock {
+        stc: 1_000_000_000,
+        unix_nanos: i128::from(UNIX0) * 1_000_000_000,
+    });
+    let s0 = m.clock().stc(0).0;
+    let at = |s: f64| s0 + (s * STC_HZ as f64) as u64;
+    if let Some(h) = hold {
+        m.hold_streams(Stc(at(h)));
+    }
+    let k1 = tb_mux::ProgramKey(1);
+    let t0 = at(first);
+    let (mut v, mut j) = (0u64, 0u64);
+    let slots = TsRate::DEFAULT.bps() * seconds / 1504;
+    let mut bytes = Vec::with_capacity(slots as usize * 188);
+    let mut from = None;
+    for n in 0..slots {
+        if n == tables_after {
+            m.set_tables(&set);
+        }
+        let now = m.clock().stc(m.slot()).0;
+        if from.is_none() && hold.is_none_or(|h| now >= at(h)) {
+            from = Some(n as usize);
+        }
+        while t0 + v * FRAME <= now + STC_HZ && v < seconds * 30 {
+            let dts = t0 + v * FRAME;
+            let au = VideoAu {
+                data: avc_au(v, es_bps),
+                pts: Stc(dts + FRAME),
+                dts: Stc(dts),
+                keyframe: v.is_multiple_of(15),
+                max_bps: None,
+                reconfig: None,
+            };
+            m.push_video(k1, au).unwrap();
+            v += 1;
+        }
+        while t0 + j * AC3 <= now + STC_HZ && j < seconds * 1000 / 32 {
+            let f = AudioAu {
+                data: eac3_frame_in(768, 2),
+                pts: Stc(t0 + j * AC3),
+                reconfig: None,
+            };
+            m.push_audio(k1, Pid::new(0x34).unwrap(), f).unwrap();
+            j += 1;
+        }
+        let (_, pk) = m.next_slot();
+        bytes.extend_from_slice(&pk.0);
+    }
+    Preambled {
+        bytes,
+        from: from.unwrap(),
+        stats: m.program_stats(k1).unwrap(),
+    }
+}
+
+fn pid_of(pk: &[u8; 188]) -> u16 {
+    (u16::from(pk[1] & 0x1F) << 8) | u16::from(pk[2])
+}
+
+/// The packet carries a PCR.
+fn has_pcr(pk: &[u8; 188]) -> bool {
+    pk[3] & 0x20 != 0 && pk[4] > 0 && pk[5] & 0x10 != 0
+}
+
+fn serious(bytes: &[u8], stream_start_s: f64) -> Vec<&'static str> {
+    let r = check(
+        bytes,
+        &Options {
+            rate: Some(TsRate::DEFAULT.bps() as f64),
+            tsid: Some(0x0101),
+            stream_start_s,
+            ..Options::default()
+        },
+    );
+    r.counts
+        .keys()
+        .filter(|k| k.info().severity <= Severity::S3)
+        .map(|k| k.info().id)
+        .collect()
+}
+
+/// A preamble that holds nothing back (every stream planned to start after it) changes no
+/// packet of the streams, and no packet at all from shortly after it (SPEC §5.6).
+#[test]
+fn a_preamble_that_holds_nothing_back_changes_nothing() {
+    let first = 1.5 + D as f64 / STC_HZ as f64 + 0.05;
+    let with = preambled(Some(1.5), first, 4, 0);
+    let without = preambled(None, first, 4, 0);
+    // (the PCR waits for the PMT's first packet: the tables and the PCR take other slots at
+    // first, and are in the same ones again within half a second of the preamble's end; the
+    // streams' packets are in the same slots throughout)
+    let (a, b) = (
+        with.bytes.as_chunks::<188>().0,
+        without.bytes.as_chunks::<188>().0,
+    );
+    let last_diff = a.iter().zip(b).rposition(|(x, y)| x != y).unwrap_or(0);
+    let half = (TsRate::DEFAULT.bps() / 1504 / 2) as usize;
+    assert!(last_diff < with.from + half, "{last_diff} {}", with.from);
+    assert_eq!(a.len(), b.len());
+    for pid in [0x31, 0x34] {
+        let es = |pks: &[[u8; 188]]| -> Vec<(usize, Vec<u8>)> {
+            pks.iter()
+                .enumerate()
+                .filter(|(_, pk)| pid_of(pk) == pid && pk[3] & 0x10 != 0)
+                .map(|(k, pk)| (k, pk[payload_at(pk)..].to_vec()))
+                .collect()
+        };
+        assert!(es(a) == es(b), "PID {pid:#x}: its payload differs");
+    }
+    assert_eq!(serious(&with.bytes, 3.0), Vec::<&str>::new());
+}
+
+/// In a preamble only the tables and the PCR go: no audio packet and no video payload before
+/// its end; then the video starts at a key frame and the audio at a frame whose time has
+/// not passed; the independent checker finds nothing at S1 to S3, and with a stream start
+/// allowance of 1 s it finds the preamble (TR 101 290 §5.2.1 item 1.6).
+#[test]
+fn only_tables_and_pcr_go_in_a_preamble() {
+    let r = preambled(Some(1.5), 0.6, 5, 0);
+    let pks = r.bytes.as_chunks::<188>().0;
+    let mut pcrs = 0;
+    for pk in &pks[..r.from] {
+        match pid_of(pk) {
+            0x0031 => {
+                assert_eq!(
+                    pk[3] & 0x30,
+                    0x20,
+                    "a video packet with a payload in the preamble"
+                );
+                assert!(has_pcr(pk));
+                pcrs += 1;
+            }
+            0x0034 => panic!("audio in the preamble"),
+            _ => {}
+        }
+    }
+    assert!(pcrs >= 49, "{pcrs} PCRs in 1.5 s");
+    // the first video PES is a key frame's (an IDR access unit: AUD of primary_pic_type 0)
+    let first = pks[r.from..]
+        .iter()
+        .find(|pk| pid_of(pk) == 0x31 && pk[1] & 0x40 != 0)
+        .unwrap();
+    let pes = &first[payload_at(first)..];
+    let hl = usize::from(pes[8]);
+    assert_eq!(&pes[9 + hl..9 + hl + 6], &[0, 0, 0, 1, 0x09, 0x10]);
+    assert!(r.stats.video_dropped > 0 && r.stats.audio_dropped > 0);
+    assert_eq!(serious(&r.bytes, 2.0), Vec::<&str>::new());
+    let strict = serious(&r.bytes, 1.0);
+    assert!(strict.contains(&"PID-MISSING"), "{strict:?}");
+}
+
+/// Where a packet's payload begins.
+fn payload_at(pk: &[u8; 188]) -> usize {
+    if pk[3] & 0x20 != 0 {
+        5 + usize::from(pk[4])
+    } else {
+        4
+    }
+}
+
+/// In a preamble a program's PCR waits for its PMT: none before the PMT's first packet.
+#[test]
+fn a_pcr_waits_for_its_pmt_in_a_preamble() {
+    let r = preambled(Some(1.5), 2.1, 3, 1000);
+    let pks = r.bytes.as_chunks::<188>().0;
+    let pmt = pks.iter().position(|pk| pid_of(pk) == 0x30).unwrap();
+    let pcr = pks
+        .iter()
+        .position(|pk| pid_of(pk) == 0x31 && has_pcr(pk))
+        .unwrap();
+    assert!(pmt >= 1000 && pcr > pmt, "PMT at {pmt}, PCR at {pcr}");
+    assert_eq!(serious(&r.bytes, 3.0), Vec::<&str>::new());
+    // without a preamble the PCR goes from the first slot
+    let r = preambled(None, 2.1, 1, 1000);
+    let pks = r.bytes.as_chunks::<188>().0;
+    assert!(pid_of(&pks[0]) == 0x31 && has_pcr(&pks[0]));
+}
+
+/// A program added during a preamble (a carrier a reload adds, SPEC §13.4) is announced as
+/// soon as its first access unit is queued: its PAT and PMT go, and its PCR runs, before the
+/// preamble ends; its streams start after it; the announcement is reported done.
+#[test]
+fn a_program_added_in_a_preamble_is_announced_before_its_streams() {
+    let leap = LeapSeconds(18);
+    let now = GpsSeconds::from_unix(UNIX0, leap).unwrap();
+    let one = Carrier::new(0x0101, vec![avc_program(1)]).unwrap();
+    let two = Carrier::new(0x0101, vec![avc_program(1), avc_program(2)]).unwrap();
+    let mut versions = Versions::new();
+    let mut set_of =
+        |c: &Carrier| build(c, &[], &GuideConfig::default(), now, leap, &mut versions).unwrap();
+    let es_bps = 4_000_000;
+    let mut m = Mux::new(MuxConfig {
+        rate: TsRate::DEFAULT,
+        stc0: Stc(1_000_000_000),
+        programs: vec![avc_config(1, es_bps)],
+        periods: Periods::default(),
+        stt: Some(SttConfig {
+            leap,
+            dst: DstRule::Us,
+        }),
+        queue_limit: 512,
+        token_depth: 4,
+    })
+    .unwrap();
+    m.set_tables(&set_of(&one));
+    m.set_wall_clock(WallClock {
+        stc: 1_000_000_000,
+        unix_nanos: i128::from(UNIX0) * 1_000_000_000,
+    });
+    let s0 = m.clock().stc(0).0;
+    let hold = s0 + 3 * STC_HZ / 2;
+    m.hold_streams(Stc(hold));
+    let k2 = tb_mux::ProgramKey(2);
+    let t0 = hold + D + 50 * MS;
+    let seconds = 4u64;
+    let (mut v, mut j, mut added) = (0u64, 0u64, false);
+    let slots = TsRate::DEFAULT.bps() * seconds / 1504;
+    let mut bytes = Vec::with_capacity(slots as usize * 188);
+    let mut from = None;
+    let mut done = Vec::new();
+    for n in 0..slots {
+        let now = m.clock().stc(m.slot()).0;
+        if from.is_none() && now >= hold {
+            from = Some(n as usize);
+        }
+        if !added && now >= s0 + STC_HZ / 5 {
+            let s = set_of(&two);
+            let pick = |f: &dyn Fn(&tb_psip::build::TableKind) -> bool| {
+                s.tables.iter().find(|t| f(&t.kind)).unwrap().clone()
+            };
+            use tb_psip::build::TableKind;
+            let pat = pick(&|k| *k == TableKind::Pat);
+            let pmt = pick(&|k| matches!(k, TableKind::Pmt(x) if x.get() == 2));
+            let also: Vec<_> = s
+                .tables
+                .iter()
+                .filter(|t| !matches!(t.kind, TableKind::Pat | TableKind::Pmt(_)))
+                .cloned()
+                .collect();
+            m.add_program(avc_config(2, es_bps), pat, pmt, also)
+                .unwrap();
+            assert!(m.tag_last(k2, 9));
+            m.set_tables(&s);
+            added = true;
+        }
+        while added && t0 + v * FRAME <= now + STC_HZ && v < seconds * 30 {
+            let dts = t0 + v * FRAME;
+            let au = VideoAu {
+                data: avc_au(v, es_bps),
+                pts: Stc(dts + FRAME),
+                dts: Stc(dts),
+                keyframe: v.is_multiple_of(15),
+                max_bps: None,
+                reconfig: None,
+            };
+            m.push_video(tb_mux::ProgramKey(1), au.clone()).unwrap();
+            m.push_video(k2, au).unwrap();
+            v += 1;
+        }
+        while added && t0 + j * AC3 <= now + STC_HZ && j < seconds * 1000 / 32 {
+            let f = AudioAu {
+                data: eac3_frame_in(768, 2),
+                pts: Stc(t0 + j * AC3),
+                reconfig: None,
+            };
+            m.push_audio(tb_mux::ProgramKey(1), Pid::new(0x34).unwrap(), f.clone())
+                .unwrap();
+            m.push_audio(k2, Pid::new(0x44).unwrap(), f).unwrap();
+            j += 1;
+        }
+        let (_, pk) = m.next_slot();
+        bytes.extend_from_slice(&pk.0);
+        done.extend(m.take_done());
+    }
+    assert_eq!(done, vec![9]);
+    let from = from.unwrap();
+    let pks = bytes.as_chunks::<188>().0;
+    let first = |f: &dyn Fn(&[u8; 188]) -> bool| pks.iter().position(f).unwrap();
+    let pmt2 = first(&|pk| pid_of(pk) == 0x40);
+    let pcr2 = first(&|pk| pid_of(pk) == 0x41 && has_pcr(pk));
+    let pes2 = first(&|pk| [0x41, 0x44].contains(&pid_of(pk)) && pk[3] & 0x10 != 0);
+    assert!(
+        pmt2 < pcr2 && pcr2 < from && from <= pes2,
+        "{pmt2} {pcr2} {from} {pes2}"
+    );
+    let s = m.program_stats(k2).unwrap();
+    assert_eq!((s.video_dropped, s.audio_dropped), (0, 0));
+    assert_eq!(serious(&bytes, 3.0), Vec::<&str>::new());
+}

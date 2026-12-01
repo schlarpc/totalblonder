@@ -993,6 +993,11 @@ struct ProgramState {
     removal: Option<Removal>,
     /// Tags of its changes that have taken effect ([`Mux::take_done`]).
     done: Vec<u64>,
+    /// Its PMT's PID, once a table set has named it.
+    pmt_pid: Option<Pid>,
+    /// Its PMT's first packet has gone (or goes with its announcement): with a preamble
+    /// ([`Mux::hold_streams`]) its PCR waits for it.
+    pmt_sent: bool,
 }
 
 /// A program being taken off ([`Mux::remove_program`]).
@@ -1084,6 +1089,8 @@ impl ProgramState {
             announce: None,
             removal: None,
             done: Vec::new(),
+            pmt_pid: None,
+            pmt_sent: false,
         }
     }
 
@@ -1133,6 +1140,10 @@ pub struct Mux {
     retired: Vec<(Pid, Cc)>,
     /// Tags of the removals that have taken effect ([`Mux::take_done`]).
     done: Vec<u64>,
+    /// No elementary stream packet before this STC ([`Mux::hold_streams`]); 0 for none.
+    streams_from: u64,
+    /// A program's PCR waits for its PMT ([`Mux::hold_streams`]).
+    pcr_after_pmt: bool,
 }
 
 fn find_mut(programs: &mut [ProgramState], key: ProgramKey) -> Option<&mut ProgramState> {
@@ -1201,6 +1212,8 @@ impl Mux {
             token_depth: cfg.token_depth,
             retired: Vec::new(),
             done: Vec::new(),
+            streams_from: 0,
+            pcr_after_pmt: false,
         })
     }
 
@@ -1259,6 +1272,14 @@ impl Mux {
     /// switch, as it was given after it.
     pub fn set_tables(&mut self, set: &TableSet) {
         let now = self.clock.stc(self.slot).0;
+        for p in self.programs.iter_mut() {
+            if let Some(t) = set.tables.iter().find(|t| {
+                tb_psip::lineup::ProgramNumber::new(p.number)
+                    .is_some_and(|n| t.kind == TableKind::Pmt(n))
+            }) {
+                p.pmt_pid = Some(t.pid);
+            }
+        }
         let numbers: Vec<u16> = self.programs.iter().map(|p| p.number).collect();
         let mut waiting: Vec<(Pid, TableKind)> = Vec::new();
         for p in self.programs.iter_mut() {
@@ -1533,6 +1554,8 @@ impl Mux {
             tag: None,
         });
         p.announce = Some(id);
+        // (its PMT goes with its announcement, before which it sends nothing)
+        p.pmt_sent = true;
         self.programs.push(p);
         Ok(())
     }
@@ -1859,6 +1882,30 @@ impl Mux {
         Ok(())
     }
 
+    /// A start preamble (SPEC §5.6): until STC `until` the mux sends no packet of an
+    /// elementary stream (no access unit, repeat or audio frame) but the tables, and each
+    /// program's PCR once its PMT has been given (a table set's, or its announcement's). From
+    /// `until` on, each stream starts as any stream does: video at a key frame, audio at a
+    /// frame whose time has not passed (both no earlier than they may go, so a stream
+    /// planned to start after `until` is not changed). A program added during the preamble
+    /// ([`Mux::add_program`]) is announced as soon as its first access unit has come (its
+    /// PAT and PMT valid, its PCR running), and its streams wait for `until`.
+    ///
+    /// A receiver or modulator that takes a stream that resumes (after a restart of the
+    /// server, or a carrier's first packets) as a new one gets its tables and its clock first,
+    /// with no picture or sound to lose while it settles: the modulator of this plant drops
+    /// the first ~19 ms of a resumed input and re-buffers its output within the next 1.4 s.
+    pub fn hold_streams(&mut self, until: Stc) {
+        self.streams_from = until.0;
+        self.pcr_after_pmt = true;
+    }
+
+    /// The STC before which no elementary stream packet goes ([`Mux::hold_streams`]); 0 for
+    /// none.
+    pub fn streams_from(&self) -> Stc {
+        Stc(self.streams_from)
+    }
+
     /// Starts the output at slot `n` (before the first packet is produced): the slots before
     /// it are never sent. Not counted as skipped.
     pub fn start_at(&mut self, n: u64) {
@@ -1892,8 +1939,12 @@ impl Mux {
             .or_else(|| self.video(now, None, pcr, true))
             .or_else(|| {
                 let p = self.carousel.next_packet(now, self.wall.as_ref());
-                if p.is_some() {
+                if let Some(pk) = &p {
                     self.stats.table_packets += 1;
+                    let pid = u16::from_be_bytes([pk.0[1], pk.0[2]]) & 0x1FFF;
+                    for q in self.programs.iter_mut() {
+                        q.pmt_sent |= q.pmt_pid.map(Pid::get) == Some(pid);
+                    }
                 }
                 p
             })
@@ -1912,8 +1963,9 @@ impl Mux {
             .programs
             .iter()
             .enumerate()
-            // (a program not yet announced sends nothing, a PCR neither)
-            .filter(|(_, p)| !p.unannounced())
+            // (a program not yet announced sends nothing, a PCR neither; in a preamble no
+            // PCR goes before its program's PMT)
+            .filter(|(_, p)| !p.unannounced() && (p.pmt_sent || !self.pcr_after_pmt))
             .filter_map(|(i, p)| match p.video.last_pcr {
                 None => Some((0, i)),
                 // Due one slot early, so the interval between PCR values never exceeds it.
@@ -1945,6 +1997,7 @@ impl Mux {
 
     fn audio(&mut self, now: u64) -> Option<Packet> {
         let mut best: Option<(Stc, usize, usize)> = None;
+        let streams_from = self.streams_from;
         let slot = self.clock.slot_ticks();
         let carousel = &mut self.carousel;
         for p in self.programs.iter_mut() {
@@ -1956,8 +2009,9 @@ impl Mux {
             p.audio.retain(|a| !a.ended);
         }
         for (i, p) in self.programs.iter_mut().enumerate() {
-            // (a program not yet announced sends nothing: its frames wait, or are late)
-            let quiet = p.unannounced();
+            // (a program not yet announced sends nothing: its frames wait, or are late; in a
+            // preamble no stream sends)
+            let quiet = p.unannounced() || now < streams_from;
             for (t, a) in p.audio.iter_mut().enumerate() {
                 if quiet {
                     continue;
@@ -2090,6 +2144,7 @@ impl Mux {
         let slot = self.clock.slot_ticks();
         let mut best: Option<(bool, std::cmp::Reverse<u128>, Stc, usize)> = None;
         let carousel = &mut self.carousel;
+        let streams_from = self.streams_from;
         for (i, p) in self.programs.iter_mut().enumerate() {
             if only.is_some_and(|o| o != i) {
                 continue;
@@ -2213,7 +2268,33 @@ impl Mux {
                         if h.repeat {
                             go = Some(h.dts);
                         } else {
-                            let ready = now + v.cfg.buffer_delay >= h.dts.0 && now >= v.not_before;
+                            let ready = now + v.cfg.buffer_delay >= h.dts.0
+                                && now >= v.not_before
+                                && now >= streams_from;
+                            // In a preamble a program added is announced as soon as its first
+                            // access unit is here: its tables valid and its PCR running
+                            // before its streams start (`Mux::hold_streams`).
+                            if now < streams_from
+                                && p.announce.is_some_and(|a| h.switch.contains(&a))
+                                && switches_valid(
+                                    &mut p.changes,
+                                    carousel,
+                                    (&mut p.stats, &mut p.done),
+                                    &mut h.switch,
+                                    now,
+                                    slot,
+                                )
+                            {
+                                for s in std::mem::take(&mut h.switch) {
+                                    switch_done(
+                                        &mut p.changes,
+                                        carousel,
+                                        (&mut p.stats, &mut p.done),
+                                        s,
+                                        now,
+                                    );
+                                }
+                            }
                             // A PMT switch goes as soon as the access unit before has gone
                             // whole, and the access unit may start but for it: before then
                             // the PID's repeats (pictures of the stream before, SPEC §6.6)
