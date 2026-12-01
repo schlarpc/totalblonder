@@ -73,6 +73,8 @@ const B480: &str = "format = \"480i\", max_kbps = 4000";
 struct Run {
     ts: [Vec<u8>; 2],
     results: Vec<&'static str>,
+    /// Every carrier's file, by id (carriers a reload added among them).
+    files: BTreeMap<u8, Vec<u8>>,
 }
 
 /// Runs `text` offline for `seconds`, with reloads at stream times from the given texts.
@@ -128,9 +130,17 @@ fn run_opt(
     for r in &reports {
         eprintln!("{name}: {}", r.text());
     }
+    let files: BTreeMap<u8, Vec<u8>> = (1..=16u8)
+        .filter_map(|c| {
+            std::fs::read(out.join(format!("carrier-{c}.ts")))
+                .ok()
+                .map(|b| (c, b))
+        })
+        .collect();
     Run {
-        ts: [1, 2].map(|c| std::fs::read(out.join(format!("carrier-{c}.ts"))).unwrap()),
+        ts: [1, 2].map(|c| files.get(&c).cloned().unwrap()),
         results: reports.iter().map(|r| r.result.name()).collect(),
+        files,
     }
 }
 
@@ -1318,4 +1328,119 @@ fn quick_membership_changes_complete() {
     let first_new = first_packet(&r.ts[0], 0x51, None).unwrap();
     assert!(last_old < first_new, "b's old and new streams overlap");
     assert_eq!(section_versions(&r.ts[0], 0, 0x00), vec![0, 1, 2]);
+}
+
+/// The PAT's program numbers in the last PAT section of `ts` that starts a packet.
+fn last_pat_programs(ts: &[u8]) -> Vec<u16> {
+    let mut last = Vec::new();
+    for p in ts.as_chunks::<188>().0 {
+        let pid = (u16::from(p[1] & 0x1F) << 8) | u16::from(p[2]);
+        if pid != 0 || p[1] & 0x40 == 0 || p[3] & 0x20 != 0 {
+            continue;
+        }
+        let s = &p[5 + usize::from(p[4])..];
+        let len = (usize::from(s[1] & 0x0F) << 8) | usize::from(s[2]);
+        // (the program loop: from byte 8 to the CRC)
+        last = s[8..(3 + len).saturating_sub(4)]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|e| (u16::from(e[0]) << 8) | u16::from(e[1]))
+            .filter(|n| *n != 0)
+            .collect();
+    }
+    last
+}
+
+/// Carriers added and taken off by reload (SPEC §13.4): carrier 3 added with a program at
+/// 2 s, carrier 2 taken off at 6 s.
+///
+/// - Carrier 1 (untouched) is byte-identical to a run without the reloads, with and without
+///   the statmux.
+/// - Carrier 3's file starts at the reload: its PAT lists its program, whose video starts at
+///   a sequence header and passes `tb-m2v-verify`; `tb-ts-verify` finds nothing at S1-S3.
+/// - Carrier 2's program ends cleanly (its video to its end code), then its PAT has no
+///   program, then its file ends (well before the run's end): `tb-ts-verify` finds nothing
+///   at S1-S3 on it.
+/// - Adding a carrier while one with its id is still ending is refused; once it has ended
+///   (and its PIDs have rested), it is added.
+#[test]
+#[ignore = "slow on the reference kernels (minutes): run by hand, see the module documentation"]
+fn carriers_join_and_leave() {
+    let gpu = std::env::var("TB_RELOAD_TEST_GPU").unwrap_or_else(|_| "ref".into());
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let c3 = |id: &str| {
+        format!(
+            "[[carrier]]\nid = 3\ndestination = \"udp://239.1.1.3:5000\"\n\
+             [[carrier.program]]\nnumber = 1\nid = \"{id}\"\nshort_name = \"{u}\"\n\
+             virtual_channel = \"20.{s}\"\nsource_id = {s}\nvideo = {{ {B480} }}\n\
+             audio = [ {{ rate_kbps = 192 }} ]\n",
+            s = u16::from(id.as_bytes()[0]),
+            u = id.to_uppercase(),
+        )
+    };
+    let without2 = |text: &str| text.split("[[carrier]]\nid = 2").next().unwrap().to_owned();
+    for statmux in [false, true] {
+        let base = plant_of(&gpu, statmux, &[(1, "a"), (2, "b")], &[(1, "c")]);
+        let with3 = format!("{base}{}", c3("d"));
+        let only13 = format!("{}{}", without2(&base), c3("d"));
+        let name = |n: &str| format!("{n}-{statmux}");
+        let none = run(d, &name("none"), &base, &[], 10.0);
+        let r = run(
+            d,
+            &name("carriers"),
+            &base,
+            &[(2.0, with3), (6.0, only13)],
+            10.0,
+        );
+        assert_eq!(r.results, ["applied", "applied"], "statmux {statmux}");
+        // carrier 1: not touched
+        assert!(
+            r.ts[0] == none.ts[0],
+            "statmux {statmux}: carrier 1 differs: PIDs {:?}",
+            differing(&pids(&r.ts[0]), &pids(&none.ts[0]))
+        );
+        // carrier 3: from the reload, its program on air and clean
+        let f3 = r.files.get(&3).expect("carrier 3's file");
+        clean(f3, "carrier 3");
+        assert_eq!(last_pat_programs(f3), [1], "carrier 3's PAT");
+        let [_, v3, a3] = pids_of(1);
+        m2v_clean(f3, v3, 1);
+        assert!(!demux(f3, a3).is_empty(), "carrier 3's audio");
+        let secs3 = f3.len() as f64 * 8.0 / RATE as f64;
+        assert!((7.0..8.5).contains(&secs3), "carrier 3: {secs3:.2} s");
+        // carrier 2: its program ended, then its PAT without it, then its file
+        let f2 = &r.ts[1];
+        clean(f2, "carrier 2");
+        assert_eq!(
+            last_pat_programs(f2),
+            Vec::<u16>::new(),
+            "carrier 2's last PAT"
+        );
+        let [_, v2, _] = pids_of(1);
+        m2v_clean(f2, v2, 1);
+        let secs2 = f2.len() as f64 * 8.0 / RATE as f64;
+        let all2 = none.ts[1].len() as f64 * 8.0 / RATE as f64;
+        eprintln!("statmux {statmux}: carrier 2 ends after {secs2:.2} s (whole run {all2:.2} s)");
+        assert!(secs2 > 6.0 && secs2 < all2 - 1.0, "carrier 2: {secs2:.2} s");
+    }
+    // a carrier added again while it is still ending: refused; added once it has ended and
+    // its program's PIDs have rested
+    let base = plant_of(&gpu, false, &[(1, "a")], &[(1, "c")]);
+    let r = run(
+        d,
+        "again",
+        &base,
+        &[
+            (2.0, without2(&base)),
+            (2.1, base.clone()),
+            (8.0, base.clone()),
+        ],
+        11.0,
+    );
+    assert_eq!(r.results, ["applied", "refused", "applied"]);
+    // (the file of the carrier added again: from 8 s)
+    clean(&r.ts[1], "carrier 2, added again");
+    assert_eq!(last_pat_programs(&r.ts[1]), [1]);
 }

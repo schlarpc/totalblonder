@@ -86,23 +86,105 @@ pub struct Report {
     pub error: Option<String>,
 }
 
-impl Report {
-    /// The modulator writes a reload implies (SPEC §13.4, §10.2): none, as a reload changes
-    /// nothing of `[modulator]` but what the box's Stream Info should list, which is
-    /// compared, never written. Listed in every report of a plant with a supervisor, so an
-    /// operator sees it before applying (`--reload --dry-run`).
-    pub fn modulator_line(device: bool, follows: bool) -> Option<String> {
-        match (device, follows) {
-            (false, _) => None,
-            (true, false) => Some("modulator: no write".into()),
-            (true, true) => Some(
-                "modulator: no write (the supervisor's desired state takes the programs each \
-                 stream carries, as Stream Info should list them)"
-                    .into(),
+/// The modulator writes a reload implies (SPEC §10.2, §13.4), one line each, for every report
+/// of a plant with a supervisor, so an operator sees them before applying (`--reload
+/// --dry-run`). `device` is the running plan's supervisor; `new` the desired state the
+/// reload gives it (`None`: unchanged).
+///
+/// What Stream Info should list is compared, never written. In `report` mode nothing is
+/// written. In `apply` mode the supervisor writes the stream table only for the slots the
+/// file names (a carrier sent to the network, `clear_slots`), each only while the box names
+/// it nothing or this server's owner mark, after the drift has been seen on
+/// `confirm_polls` polls and within its write limits; a slot the file no longer names is
+/// left as the box holds it. The RF plan is written only with `write_rf_plan`.
+pub fn modulator_lines(
+    device: Option<&crate::config::DevicePlan>,
+    new: Option<&tb_eqam::plan::DesiredState>,
+) -> Vec<String> {
+    use tb_eqam::plan::SlotConfig;
+    use tb_eqam::supervisor::ReconcileMode;
+    let Some(d) = device else {
+        return Vec::new();
+    };
+    let Some(n) = new else {
+        return vec!["modulator: no write".into()];
+    };
+    let old = &d.desired;
+    let mut slots = Vec::new();
+    for s in tb_eqam::types::Slot::all() {
+        let (a, b) = (old.streams.get(s), n.streams.get(s));
+        if a == b {
+            continue;
+        }
+        slots.push(match b {
+            Some(SlotConfig::Assigned { url }) => format!(
+                "slot {}: stream {url}, name {}",
+                s.get(),
+                n.streams.owner().name_for(s)
             ),
+            Some(SlotConfig::Empty) => format!("slot {}: cleared (clear_slots)", s.get()),
+            None => format!(
+                "slot {}: no longer managed: left as the box holds it (its input goes absent; \
+                 list it in clear_slots to clear it)",
+                s.get()
+            ),
+        });
+    }
+    let rf = old.rf != n.rf;
+    let mut v = Vec::new();
+    if old.programs != n.programs {
+        v.push("modulator: Stream Info compared with the new programs (never written)".into());
+    }
+    match d.supervisor.mode {
+        ReconcileMode::Report => {
+            for s in &slots {
+                v.push(format!(
+                    "modulator (report mode): no write; {s}: reported as drift"
+                ));
+            }
+            if rf {
+                v.push(
+                    "modulator (report mode): no write; the RF plan's carriers_on: reported \
+                     as drift"
+                        .into(),
+                );
+            }
+            if slots.is_empty() && !rf {
+                v.push("modulator: no write".into());
+            }
+        }
+        ReconcileMode::Apply => {
+            for s in slots {
+                v.push(format!(
+                    "modulator (apply mode): stream table write: {s} (after {} polls show the \
+                     drift, only while the box names the slot nothing or {}, within the write \
+                     limits)",
+                    d.supervisor.confirm_polls,
+                    n.streams.owner()
+                ));
+            }
+            if rf {
+                v.push(if d.supervisor.write_rf_plan {
+                    format!(
+                        "modulator (apply mode): RF plan write (write_rf_plan): carriers_on \
+                         {:?} (only while every slot is free or ours)",
+                        n.rf.modules().map(|m| m.carriers_on)
+                    )
+                } else {
+                    "modulator (apply mode): the RF plan's carriers_on differ: not written \
+                     (write_rf_plan = false), reported as drift"
+                        .into()
+                });
+            }
+            if v.is_empty() {
+                v.push("modulator: no write".into());
+            }
         }
     }
+    v
+}
 
+impl Report {
     /// The report of a reload asked of a server that was not started from a file.
     pub fn no_file(now: i64) -> Self {
         Report {
@@ -221,6 +303,51 @@ impl ReloadStats {
     }
 }
 
+/// A carrier as the threads that feed it reach it: its queue, its STC offset, its tables and
+/// its flexible audio budget.
+#[derive(Clone)]
+pub struct CarrierLink {
+    /// The carrier.
+    pub id: crate::ids::CarrierId,
+    /// Its STC offset from process time.
+    pub stc0: u64,
+    /// Its mux's queue.
+    pub tx: std::sync::mpsc::SyncSender<crate::carrier::CarrierMsg>,
+    /// Its table versions and streams on air.
+    pub tables: Arc<crate::on_air::CarrierTables>,
+    /// Its flexible audio budget (with the statmux).
+    pub flex: Option<Arc<crate::audio::CarrierFlex>>,
+}
+
+/// A carrier a reload adds, made before anything of the reload is applied (SPEC §13.4): its
+/// mux with no program (its programs join it as programs a reload adds), its output, its
+/// tables.
+pub struct MadeCarrier {
+    /// How it is reached.
+    pub link: CarrierLink,
+    /// Its tables, for the table thread: handed over once its programs are held out of them.
+    pub table: crate::tables::TableTarget,
+    /// The transport rate left for video (the statmux's pool).
+    pub pool_ts: u64,
+    /// Set once its stream has ended (a reload took it off).
+    pub done: Arc<std::sync::atomic::AtomicBool>,
+    /// Starts it: its mux thread runs and its output joins its pacer (real time), or the
+    /// offline loop takes it. Cannot fail: whatever can was done when it was made. Dropped
+    /// unstarted, nothing of it remains.
+    pub start: Box<dyn FnOnce() + Send>,
+}
+
+/// Makes what a carrier a reload adds needs ([`MadeCarrier`]); the runtime has the threads
+/// and the output.
+pub trait CarrierFactory: Send {
+    /// Carrier `plan` of `plant`, or why it cannot be made.
+    fn make(
+        &mut self,
+        plan: &crate::config::CarrierPlan,
+        plant: &Plant,
+    ) -> Result<MadeCarrier, String>;
+}
+
 /// Where a reload's changes go: the threads that apply them.
 pub struct Targets {
     /// The video hub's queue (`None`: there is none, or it is gone).
@@ -244,6 +371,12 @@ pub struct Targets {
     pub services: Option<Arc<Mutex<Vec<crate::telemetry::ServiceInfo>>>>,
     /// The modulator supervisor's desired state (`None`: no supervisor).
     pub device: Option<crate::device::DeviceDesired>,
+    /// What makes a carrier a reload adds (`None`: carriers are made only at start).
+    pub carrier_factory: Option<Box<dyn CarrierFactory>>,
+    /// Where the table thread takes the carriers a reload adds.
+    pub table_joins: Option<crate::tables::TableJoins>,
+    /// Each running carrier's flag, set once its stream has ended.
+    pub ended: Vec<(crate::ids::CarrierId, Arc<std::sync::atomic::AtomicBool>)>,
 }
 
 /// What a program a reload adds is made of, made before anything of the reload is applied
@@ -274,6 +407,12 @@ pub trait ProgramFactory: Send {
         plan: &crate::config::ProgramPlan,
         plant: &Plant,
     ) -> Result<Made, String>;
+
+    /// A carrier a reload adds: its programs are made on it from now on.
+    fn add_carrier(&mut self, link: CarrierLink);
+
+    /// A carrier taken off (or one whose reload was not applied): no program is made on it.
+    fn forget_carrier(&mut self, id: crate::ids::CarrierId);
 }
 
 /// A removed audio track's PID is not given to a new track of its program for this long
@@ -327,6 +466,12 @@ pub struct Reloader {
     joins: Vec<crate::video::Join>,
     /// The programs taken off by it, for the video hub, each with the time its audio ends.
     leaves: Vec<(crate::ids::ProgramId, Arc<std::sync::atomic::AtomicU64>)>,
+    /// Carriers taken off whose stream has not ended yet, each with its end flag: no carrier
+    /// with its id, its transport stream id or its file is added until it has.
+    ending: Vec<(
+        crate::config::CarrierPlan,
+        Arc<std::sync::atomic::AtomicBool>,
+    )>,
     /// The host plans are loaded for (`None`: this one, read at each reload).
     pub host: Option<Host>,
 }
@@ -355,6 +500,7 @@ impl Reloader {
             gone: Vec::new(),
             joins: Vec::new(),
             leaves: Vec::new(),
+            ending: Vec::new(),
             text,
             plant,
             limits,
@@ -511,6 +657,7 @@ impl Reloader {
         if let Some(p) = &p {
             r.refused.extend(self.audio_refusals(p, now));
             r.refused.extend(self.member_refusals(p, now));
+            r.refused.extend(self.carrier_refusals(p));
         }
         // 3. anything that needs a restart: nothing is applied
         let p = match p {
@@ -527,21 +674,16 @@ impl Reloader {
             }
             return r;
         }
+        let modulator = modulator_lines(self.plant.device.as_ref(), p.modulator.as_ref());
         if dry {
             r.result = Outcome::Planned;
             r.actions = p.describe();
-            r.actions.extend(Report::modulator_line(
-                self.plant.device.is_some(),
-                p.modulator.is_some(),
-            ));
+            r.actions.extend(modulator);
             return r;
         }
-        // 4. applied: the hub first (the one step that can fail), then the rest
+        // 4. applied: what is made first (the steps that can fail), then the rest
         r.actions = p.describe();
-        r.actions.extend(Report::modulator_line(
-            self.plant.device.is_some(),
-            p.modulator.is_some(),
-        ));
+        r.actions.extend(modulator);
         if let Err(e) = self.apply(&p, &new, now, &mut r.actions) {
             r.result = Outcome::Failed;
             r.error = Some(e);
@@ -569,6 +711,46 @@ impl Reloader {
         self.stats.generation.set(st.generation);
         r.result = Outcome::Applied;
         r
+    }
+
+    /// Why `p`'s carriers added cannot be now: none is made while the server runs, or one
+    /// taken off with its id, its transport stream id or its file is still ending.
+    fn carrier_refusals(&mut self, p: &Plan) -> Vec<String> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut v = Vec::new();
+        self.ending.retain(|(_, done)| !done.load(Relaxed));
+        if !p.carriers_added.is_empty() && self.targets.carrier_factory.is_none() {
+            v.push("carriers added: this server makes carriers only at start".into());
+        }
+        if !(p.carriers_added.is_empty() && p.carriers_removed.is_empty())
+            && (self.targets.hub.is_none() || self.targets.audio.is_none())
+        {
+            v.push(
+                "carriers added or taken off: the video hub or the audio thread takes no \
+                 reloads"
+                    .into(),
+            );
+        }
+        for c in &p.carriers_added {
+            for (e, _) in &self.ending {
+                let file = matches!(
+                    (&c.destination, &e.destination),
+                    (
+                        crate::config::Destination::File(a),
+                        crate::config::Destination::File(b)
+                    ) if a == b
+                );
+                if e.id == c.id || e.lineup.tsid() == c.lineup.tsid() || file {
+                    v.push(format!(
+                        "carrier {}: added while carrier {} (taken off before, with the same \
+                         id, transport stream id or file) is still ending: add it once that \
+                         one's stream has ended",
+                        c.id, e.id
+                    ));
+                }
+            }
+        }
+        v
     }
 
     /// Why `p`'s programs added and taken off cannot be now: the threads that would take
@@ -903,26 +1085,56 @@ impl Reloader {
         .map_err(|_| "the audio thread is gone".to_owned())
     }
 
-    fn apply(
+    /// Makes the carriers and the programs `p` adds, and changes the inputs: the steps that
+    /// can fail. On an error nothing has been applied (what was made is dropped unstarted).
+    fn make(
         &mut self,
         p: &Plan,
         new: &Plant,
-        now: i64,
         actions: &mut Vec<String>,
-    ) -> Result<(), String> {
-        // the programs added are made first: on an error nothing has been applied
+    ) -> Result<(Vec<MadeCarrier>, Vec<Made>), String> {
+        let mut carriers = Vec::new();
+        for c in &p.carriers_added {
+            let f = self
+                .targets
+                .carrier_factory
+                .as_mut()
+                .ok_or("this server makes carriers only at start")?;
+            carriers.push(
+                f.make(c, new)
+                    .map_err(|e| format!("carrier {}: {e}", c.id))?,
+            );
+        }
+        let forget = |t: &mut Targets, carriers: &[MadeCarrier]| {
+            if let Some(f) = t.factory.as_mut() {
+                for c in carriers {
+                    f.forget_carrier(c.link.id);
+                }
+            }
+        };
+        if let Some(f) = self.targets.factory.as_mut() {
+            for c in &carriers {
+                f.add_carrier(c.link.clone());
+            }
+        }
         let mut made = Vec::new();
         for m in &p.added {
-            let factory = self
+            let made_one = self
                 .targets
                 .factory
                 .as_mut()
-                .ok_or("this server makes programs only at start")?;
-            made.push(
-                factory
-                    .make(m.carrier, &m.plan, new)
-                    .map_err(|e| format!("service {:?}: {e}", m.plan.service))?,
-            );
+                .ok_or_else(|| "this server makes programs only at start".to_owned())
+                .and_then(|f| {
+                    f.make(m.carrier, &m.plan, new)
+                        .map_err(|e| format!("service {:?}: {e}", m.plan.service))
+                });
+            match made_one {
+                Ok(x) => made.push(x),
+                Err(e) => {
+                    forget(&mut self.targets, &carriers);
+                    return Err(e);
+                }
+            }
         }
         // the inputs then: on an error the input set has changed nothing
         if (p.inputs || p.gates || !made.is_empty() || p.programs.iter().any(|c| c.gates))
@@ -938,6 +1150,8 @@ impl Reloader {
                     for x in &made {
                         set.remove_ends(x.ends.program);
                     }
+                    drop(set);
+                    forget(&mut self.targets, &carriers);
                     return Err(format!("the inputs could not be changed: {e:#}"));
                 }
             }
@@ -945,12 +1159,85 @@ impl Reloader {
                 set.remove_ends(m.plan.id);
             }
         }
+        Ok((carriers, made))
+    }
+
+    fn apply(
+        &mut self,
+        p: &Plan,
+        new: &Plant,
+        now: i64,
+        actions: &mut Vec<String>,
+    ) -> Result<(), String> {
+        // the carriers and programs added are made first, and the inputs changed: on an
+        // error nothing has been applied
+        let (carriers, made) = self.make(p, new, actions)?;
+        // the carriers added start (their mux has no program yet: nulls until their tables)
+        let mut tables_joining = Vec::new();
+        let mut hub_carriers = Vec::new();
+        for c in carriers {
+            let l = &c.link;
+            self.targets.carriers.push((l.id, l.tables.clone()));
+            self.targets.ended.push((l.id, c.done.clone()));
+            if let Some(a) = self.targets.audio.as_mut() {
+                a.carriers.push(AudioCarrier {
+                    id: l.id,
+                    tx: l.tx.clone(),
+                    stc0: l.stc0,
+                    flex: l.flex.clone(),
+                });
+            }
+            if let Some(f) = &l.flex {
+                hub_carriers.push((l.id, c.pool_ts, f.clone()));
+            }
+            tables_joining.push(c.table);
+            (c.start)();
+        }
         self.apply_members(p, made, now)?;
+        // (the new carriers' tables: their programs are held out until announced)
+        if let Some(j) = &self.targets.table_joins {
+            j.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(tables_joining);
+        }
+        // the carriers taken off: each ends once its programs have gone
+        for c in &p.carriers_removed {
+            if let Some(car) = self
+                .targets
+                .audio
+                .as_ref()
+                .and_then(|a| a.carriers.iter().find(|x| x.id == c.id))
+                && car.tx.send(crate::carrier::CarrierMsg::End).is_err()
+            {
+                tracing::warn!(
+                    carrier = c.id.get(),
+                    "reload: the carrier has already ended"
+                );
+            }
+            let done = self
+                .targets
+                .ended
+                .iter()
+                .find(|(id, _)| *id == c.id)
+                .map(|(_, d)| d.clone())
+                .unwrap_or_default();
+            self.ending.push((c.clone(), done));
+            self.targets.ended.retain(|(id, _)| *id != c.id);
+            self.targets.carriers.retain(|(id, _)| *id != c.id);
+            if let Some(a) = self.targets.audio.as_mut() {
+                a.carriers.retain(|x| x.id != c.id);
+            }
+            if let Some(f) = self.targets.factory.as_mut() {
+                f.forget_carrier(c.id);
+            }
+        }
         let hub_part = !p.programs.is_empty()
             || p.statmux.is_some()
             || p.overload.is_some()
             || !p.added.is_empty()
-            || !p.removed.is_empty();
+            || !p.removed.is_empty()
+            || !hub_carriers.is_empty()
+            || !p.carriers_removed.is_empty();
         let hub = self
             .targets
             .hub
@@ -988,6 +1275,8 @@ impl Reloader {
                     .collect(),
                 statmux: p.statmux,
                 overload: p.overload,
+                carriers: hub_carriers,
+                carriers_gone: p.carriers_removed.iter().map(|c| c.id).collect(),
             };
             hub.try_send(msg)
                 .map_err(|e| format!("the video hub did not take the reload: {e}"))?;

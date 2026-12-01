@@ -315,6 +315,13 @@ impl CarrierTables {
         self.inflight.load(Ordering::Acquire) != 0
     }
 
+    /// No change waits: no program held to be added or taken off, none in flight. (A
+    /// carrier a reload took off ends only then, `carrier::CarrierState::finished`.)
+    pub fn settled(&self) -> bool {
+        let g = self.lock();
+        g.adding.is_empty() && g.removing.is_empty() && !self.busy()
+    }
+
     /// The slot for a change: `tag` if the caller holds it, else a new one if it is free.
     fn slot(&self, tag: Option<u64>) -> Option<u64> {
         match tag {

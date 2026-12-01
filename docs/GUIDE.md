@@ -1437,9 +1437,15 @@ totalblonder --config FILE --reload --dry-run   # what a reload would do; nothin
 ```
 
 `--dry-run` makes every check and plan a reload makes and prints what it would apply
-(result `planned`), or why it would be refused, and the modulator writes it implies (a
-reload writes nothing to the modulator today: with a supervisor it only tells it which
-programs each stream carries, which its Stream Info is compared with).
+(result `planned`), or why it would be refused, and the modulator writes it implies, one line
+each. With the supervisor in `report` mode nothing is ever written (`modulator (report
+mode): no write; …: reported as drift`). In `apply` mode a carrier added makes its slot
+managed, and the line says exactly what is written (`stream table write: slot 3: stream
+UDP://239.1.1.3:5000, name TB3`): only once the box has shown the drift on
+`confirm_polls` polls, only while the box names the slot nothing or this server's owner mark,
+and within the write limits. The RF plan (the module's `carriers_on`, which follows the
+carriers) is written only with `write_rf_plan`; otherwise the line says it is reported as
+drift. Read these lines before you reload a plant whose supervisor is in `apply` mode.
 
 `--reload` sends `POST /api/reload` to the control address the file names (`[control]
 bind`). The server reads the file again, makes every check `--check` and `--check --env`
@@ -1476,6 +1482,9 @@ the generation, when it was loaded, the last report) and in the metrics
 | A program added (`[[carrier.program]]`) | The other programs are not touched (with the statmux their rates first make room for the new program's floor, a second or two). The new program's tables (the PAT, its PMT, the channel in the CVCT, its guide) go out with its first picture, a key frame: a TV tuned to the carrier sees the new channel in its tables at once, but most TVs list it only after a **scan** (some find it when they re-tune). It shows its input, or the slate until its input has run cleanly |
 | A program taken off | Its picture holds its last frame and its sound ends (its last GOP is sent whole, with an end code); then its channel leaves the tables. A TV on it shows black or "no signal" and drops it at its next scan. The other programs are not touched (with the statmux they get its rate back once its last picture has left). Its PIDs rest 5 seconds: a program added in their place within that time is refused |
 | A program moved: to another carrier, or to another `number` on its carrier (its `virtual_channel` and `source_id` the same) | It is taken off where it was and added where it goes, as above, its guide following it. A TV on it loses it; one that re-tunes by channel number finds it on the new carrier if it updates its list from the tables there (many do; others need a scan) |
+| A carrier added (`[[carrier]]` with its programs) | The other carriers are not touched. The new carrier's stream starts at once (null packets, then its tables); each of its programs joins it as a program added (above): its tables go with its first picture, and TVs list it after a scan. With the statmux it has a pool of its own. Its modulator slot: see `--dry-run` (report mode writes nothing; the box shows the input once the slot is set) |
+| A carrier taken off | Each of its programs is taken off as above (the last picture, then its channel leaves the tables); then its PAT, with no program, goes out for half a second, and then its stream stops: the box sees its input go away, as at a stop of the server. The slot is no longer managed: it is left as the box holds it (list it in `[modulator] clear_slots` to have apply mode clear it). The other carriers are not touched. A carrier with the same id, transport stream id or file can be added again once its stream has ended (a few seconds) |
+| `[modulator] clear_slots` | Nothing on air. In `apply` mode the slot is cleared on the box (its URL and name) under the same guards as any write; in `report` mode it is reported as drift |
 | `audio` (a track added or taken off; a track's `codec`, `layout`, `rate_kbps`, `language`, `input_track`) | The picture and the other tracks are not touched. Each changed track changes at one audio frame (32 ms), one track at a time: the PMT (and the channel's entry in the guide's table of channels) names the new track from its first frame, or drops a removed one after its last. A TV playing that track restarts its sound decoder there: expect a short gap or click, and some sets switch to the main track or need the viewer to pick the language again. A track added appears in the TV's audio menu; one taken off disappears (a TV on it falls back to the main track). With the statmux, a wider or added track starts only once video has given up its rate (a fraction of a second); a narrower or removed one gives it back a second after its last frame. No rescan |
 
 **What is refused, and why.** The server refuses a change it cannot make without a gap or an
@@ -1499,13 +1508,20 @@ error on air, and names it:
   after the other;
 - a program added that passes its input through (`passthrough`), or one taken off that does
   (add or take it off without passthrough, or restart);
-- carriers added or removed, a program's channel, source_id or service type (as a change of
-  a program that stays: take it off and add it in two reloads, or restart);
+- a running carrier's `destination`, `tsid` or interface, and the output's rate settings
+  (take the carrier off and add it again, in two reloads, or restart); a carrier added
+  while one with its id, its transport stream id or its file is still ending (reload again
+  a few seconds later); a carrier added with a program that passes its input; a carrier
+  added on an interface whose sender hands datagrams to the kernel ahead of time when the new
+  carrier's socket cannot be (the result is `failed`, nothing applied; restart, or `[output]
+  pacing = "thread"`);
+- a program's channel, source_id or service type (as a change of a program that stays:
+  take it off and add it in two reloads, or restart);
   `[input] decode` and `clock`; the first HLS input of a plant with no schedule file (its
   guide reader is made at start);
 - the output (`[output]`, `[tuning.output]`), the GPU, the decoders, the state file, the
-  control API, telemetry, the modulator, turning the statmux on or off, passthrough's
-  settings, `[experiment]`.
+  control API, telemetry, the modulator's settings but `clear_slots` (its address, mode,
+  owner, RF plan), turning the statmux on or off, `[experiment]`.
 
 `docs/SPEC.md` §13.4 has the class of every key. A refused reload needs a restart:
 `systemctl restart totalblonder`. TVs see the restart as all carriers going away for a few
@@ -1523,5 +1539,5 @@ seconds.
 | Change the guide | the schedule file (read every 10 s, no reload), or `[guide]`, reload |
 | Add an input, move a program to another input, or feed a second program from an input | `[[input.*]]`, `live_input`, `standby_input`, reload (those programs fall back for a few seconds) |
 | Add a program to a carrier, take one off, or move one | `[[carrier.program]]`, reload (the new channel's tables go with its first picture; TVs need a scan to list a new channel; keep `virtual_channel` and `source_id` to move one) |
-| Add a carrier | restart |
+| Add a carrier, or take one off | `[[carrier]]`, reload (check `--dry-run`'s modulator lines first in apply mode; a carrier taken off ends after its programs) |
 | Know what runs | `GET /api/config`: the plan, its generation, the last reload |

@@ -898,3 +898,66 @@ mod live_pages {
         );
     }
 }
+
+/// A reload's desired state (SPEC §13.4): a carrier added makes its slot managed, and apply
+/// mode writes it once confirmed, posting every other slot back as the box holds it (one
+/// named by someone else among them); a carrier taken off makes its slot unmanaged, and it is
+/// left as the box holds it, never written. Report mode writes nothing and reports the drift.
+#[test]
+fn a_reloaded_desired_state_writes_only_the_slots_it_names() {
+    let two = one_stream()
+        .with(
+            Slot::new(2).unwrap(),
+            SlotConfig::Assigned {
+                url: "UDP://239.10.0.2:5000".parse().unwrap(),
+            },
+        )
+        .unwrap();
+    let desired = |streams: StreamTable| DesiredState {
+        rf: live_plan(),
+        streams,
+        programs: Default::default(),
+    };
+    let dev = || {
+        let mut d = FakeDevice::surveyed();
+        d.rows[2] = ("UDP://239.20.0.3:5000".into(), "LAB3".into());
+        d
+    };
+    let mut s = Sim::new(ReconcileMode::Apply, one_stream(), dev(), |_| {});
+    s.run_until(secs(1800), |_, _| {});
+    assert_eq!(s.dev.posts().len(), 1, "{:?}", s.dev.targets());
+    // carrier 2 added
+    let now = s.now;
+    s.ctl
+        .supervisor_mut()
+        .set_desired(desired(two.clone()), now);
+    s.run_until(secs(5400), |_, _| {});
+    let posts: Vec<_> = s.dev.posts().iter().map(|p| p.target.clone()).collect();
+    assert_eq!(posts.len(), 2, "{posts:?}");
+    assert!(
+        posts.iter().all(|p| p == "/cgi-bin/statusedit.cgi"),
+        "{posts:?}"
+    );
+    assert_eq!(
+        s.dev.rows[1],
+        ("UDP://239.10.0.2:5000".to_owned(), "TB2".to_owned())
+    );
+    assert_eq!(s.dev.rows[2].1, "LAB3");
+    // carrier 2 taken off: its slot is no longer managed, and nothing is written for it
+    let now = s.now;
+    s.ctl
+        .supervisor_mut()
+        .set_desired(desired(one_stream()), now);
+    s.run_until(secs(9000), |_, _| {});
+    assert_eq!(s.dev.posts().len(), 2, "{:?}", s.dev.targets());
+    assert_eq!(s.dev.rows[1].1, "TB2");
+    assert_eq!(s.ctl.supervisor().metrics().drift_items, 0);
+    // report mode: the added slot is drift, reported, never written
+    let mut s = Sim::new(ReconcileMode::Report, one_stream(), dev(), |_| {});
+    s.run_until(secs(600), |_, _| {});
+    let now = s.now;
+    s.ctl.supervisor_mut().set_desired(desired(two), now);
+    s.run_until(secs(3600), |_, _| {});
+    assert!(s.dev.posts().is_empty(), "{:?}", s.dev.targets());
+    assert!(s.alarms().iter().any(|a| matches!(a, Alarm::Drift(_))));
+}

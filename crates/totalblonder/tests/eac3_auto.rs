@@ -327,6 +327,7 @@ fn run_on(
     let (mut carrier, tx) = CarrierState::new(c.id, mux, stc0);
     let shared = CarrierTables::new(c, Versions::new());
     let mut targets = vec![TableTarget {
+        id: c.id,
         lineup: c.lineup.clone(),
         tx: tx.clone(),
         tables: shared.clone(),

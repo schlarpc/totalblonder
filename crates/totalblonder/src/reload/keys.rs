@@ -47,6 +47,19 @@ pub enum Effect {
     /// its PIDs rest 5 s before another program takes them. The other programs' streams are
     /// not touched (with the statmux, their rates make room for a new program first).
     Member,
+    /// Carriers added or taken off (SPEC §13.4). A new carrier's mux, its thread, its socket
+    /// on its interface's pacer, its self-check, its tables and its statmux controller are
+    /// made before anything is applied; its programs join it as programs a reload adds. A
+    /// carrier taken off has its programs taken off first (each ends its streams cleanly),
+    /// then its last tables go, then its stream stops and its socket is closed. Other
+    /// carriers are not touched. The modulator's supervisor follows (report mode writes
+    /// nothing; `--reload --dry-run` lists the writes of apply mode).
+    Carrier,
+    /// The modulator supervisor's desired state, within every guard of the supervisor (SPEC
+    /// §10.2, §13.4): report mode writes nothing; apply mode writes only the slots the file
+    /// names, never a slot named by someone else, after the drift is confirmed and within
+    /// the write limits. `--reload --dry-run` lists the writes first.
+    Modulator,
     /// Not applied while running: the reload is refused, nothing changes, and the key is
     /// named with this reason. A restart applies it.
     Restart(&'static str),
@@ -63,6 +76,8 @@ impl Effect {
             Effect::Input => "input",
             Effect::Gates => "gates",
             Effect::Member => "member",
+            Effect::Carrier => "carrier",
+            Effect::Modulator => "modulator",
             Effect::Restart(_) => "restart",
         }
     }
@@ -81,19 +96,19 @@ const fn r(key: &'static str, effect: Effect) -> KeyRule {
     KeyRule { key, effect }
 }
 
-use Effect::{Gates, InPlace, Input, Member, Restart, Switch, Tables, Track};
+use Effect::{Carrier, Gates, InPlace, Input, Member, Modulator, Restart, Switch, Tables, Track};
 
 const TIME_BASE: Effect = Restart("it moves the output time base (every program's Δ)");
 const SOCKETS: Effect = Restart("the output's sockets and pacers are made at start");
 const HARDWARE: Effect = Restart("the GPU and its arenas are set up at start");
 const MODULATOR: Effect = Restart(
-    "it changes the modulator's desired state or its supervisor; a reload never writes to the \
-     modulator",
+    "it changes how the modulator is reached or supervised, its owner mark or its RF plan \
+     (the supervisor is made with them at start)",
 );
 const TELEMETRY: Effect = Restart("the exporters are set up at start");
 const CARRIERS: Effect = Restart(
-    "carriers are added, removed or changed only at start (mux and pacer threads, sockets, the \
-     self-check, the modulator)",
+    "a running carrier's socket, transport stream id or rate is made with it: take the \
+     carrier off and add it again (two reloads)",
 );
 const INPUT_CLOCK: Effect =
     Restart("every input's mapper sessions are made with it (`MapperConfig::lock`)");
@@ -146,6 +161,7 @@ pub const KEYS: &[KeyRule] = &[
     r("overload.enabled", InPlace),
     r("overload.recover_s", InPlace),
     // [modulator]
+    r("modulator.clear_slots", Modulator),
     r("modulator.*", MODULATOR),
     // [telemetry]
     r("telemetry.*", TELEMETRY),
@@ -179,9 +195,9 @@ pub const KEYS: &[KeyRule] = &[
     r("defaults.passthrough", PASSTHROUGH),
     r("defaults.importance", InPlace),
     // [[carrier]]
-    r("carrier", CARRIERS),
-    r("carrier[]", CARRIERS),
-    r("carrier[].id", CARRIERS),
+    r("carrier", Carrier),
+    r("carrier[]", Carrier),
+    r("carrier[].id", Carrier),
     r("carrier[].destination", CARRIERS),
     r("carrier[].tsid", CARRIERS),
     r("carrier[].interface_address", CARRIERS),

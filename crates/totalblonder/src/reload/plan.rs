@@ -226,9 +226,18 @@ pub struct Plan {
     /// `[tuning.passthrough]` changes: the gates of every program that passes are made anew
     /// at a safe point.
     pub gates: bool,
-    /// The modulator supervisor's desired state, when only the programs its carriers' streams
-    /// carry change (what the box's Stream Info should list: compared, never written).
+    /// The modulator supervisor's desired state, when it changes: the programs each stream
+    /// carries (compared, never written), and the slots and the RF plan's `carriers_on` as the
+    /// carriers added and taken off and `clear_slots` make them (written only in `apply` mode,
+    /// within every guard of the supervisor: [`crate::reload::modulator_lines`]).
     pub modulator: Option<tb_eqam::plan::DesiredState>,
+    /// Carriers added (the new plan's; their programs are in [`Plan::added`]): a mux, its
+    /// thread, its socket on its interface's pacer, its self-check, its tables, its statmux
+    /// controller, made before anything is applied.
+    pub carriers_added: Vec<CarrierPlan>,
+    /// Carriers taken off (the running plan's; their programs are in [`Plan::removed`]):
+    /// each ends once its programs have gone, after its last packets.
+    pub carriers_removed: Vec<CarrierPlan>,
 }
 
 impl Plan {
@@ -243,11 +252,28 @@ impl Plan {
             && !self.inputs
             && !self.gates
             && self.modulator.is_none()
+            && self.carriers_added.is_empty()
+            && self.carriers_removed.is_empty()
     }
 
     /// One line per action, for the reload's report.
     pub fn describe(&self) -> Vec<String> {
         let mut v = Vec::new();
+        for c in &self.carriers_removed {
+            v.push(format!(
+                "carrier {}: taken off: its programs end, then its last tables, then its \
+                 stream stops (its socket closed)",
+                c.id
+            ));
+        }
+        for c in &self.carriers_added {
+            v.push(format!(
+                "carrier {} (tsid {}): added: its mux, its output and its tables start; its \
+                 programs join it",
+                c.id,
+                c.lineup.tsid()
+            ));
+        }
         for m in &self.removed {
             v.push(format!(
                 "{}: taken off carrier {} (program {}): its streams end, then its tables go",
@@ -313,11 +339,7 @@ impl Plan {
             v.push("passthrough's gate settings (every passing program's gates made anew)".into());
         }
         if self.modulator.is_some() {
-            v.push(
-                "the modulator supervisor's desired state: the programs each stream carries, as \
-                 Stream Info should list them (compared, nothing written to the box)"
-                    .into(),
-            );
+            v.push("the modulator supervisor's desired state (the writes it implies below)".into());
         }
         v
     }
@@ -716,10 +738,62 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
         m.overload = new.overload;
         out.overload = Some(new.overload);
     }
+    // carriers taken off and added (matched by id): every program of one taken off is taken
+    // off, every program of one added is added; the carrier itself is made or ended around
+    // them (`crate::reload`)
+    let gone: Vec<CarrierPlan> = m
+        .carriers
+        .iter()
+        .filter(|c| new.carriers.iter().all(|n| n.id != c.id))
+        .cloned()
+        .collect();
+    for c in &gone {
+        for p in &c.programs {
+            match member(p, "taken off with its carrier") {
+                Ok(()) => out.removed.push(Member {
+                    carrier: c.id,
+                    plan: p.clone(),
+                }),
+                Err(r) => refused.push(r),
+            }
+        }
+    }
+    m.carriers
+        .retain(|c| new.carriers.iter().any(|n| n.id == c.id));
+    out.carriers_removed = gone;
+    for nc in new
+        .carriers
+        .iter()
+        .filter(|n| old.carriers.iter().all(|c| c.id != n.id))
+    {
+        for p in &nc.programs {
+            match member(p, "added with its carrier").and_then(|()| formats_fit(p, limits)) {
+                Ok(()) => out.added.push(Member {
+                    carrier: nc.id,
+                    plan: p.clone(),
+                }),
+                Err(r) => refused.push(r),
+            }
+        }
+        out.carriers_added.push(nc.clone());
+    }
+    // (in the new plan's order, the added ones taken as they are)
+    let mut ordered = Vec::new();
+    for nc in &new.carriers {
+        match m.carriers.iter().position(|c| c.id == nc.id) {
+            Some(i) => ordered.push(m.carriers.remove(i)),
+            None => ordered.push(nc.clone()),
+        }
+    }
+    m.carriers = ordered;
     // the programs, carrier by carrier, matched by carrier id and program id (a program keeps
     // its id while it stays on its carrier at its number, `ids::carry`): the others are
     // taken off or added
-    for mc in m.carriers.iter_mut() {
+    for mc in m
+        .carriers
+        .iter_mut()
+        .filter(|c| old.carriers.iter().any(|o| o.id == c.id))
+    {
         let Some(nc) = new.carriers.iter().find(|c| c.id == mc.id) else {
             continue;
         };
@@ -815,11 +889,11 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
         ));
     }
     // the tables: what they are built from
-    let lineups_changed = m
-        .carriers
-        .iter()
-        .zip(&old.carriers)
-        .any(|(a, b)| a.lineup != b.lineup);
+    let lineups_changed = m.carriers.len() != old.carriers.len()
+        || m.carriers
+            .iter()
+            .zip(&old.carriers)
+            .any(|(a, b)| a.id != b.id || a.lineup != b.lineup);
     if lineups_changed
         || old.guide != new.guide
         || old.ratings != new.ratings
@@ -828,29 +902,50 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
         m.guide = new.guide;
         m.ratings = new.ratings.clone();
         m.schedule = new.schedule.clone();
+        // (a carrier taken off: no program from now on; its programs stay on air until
+        // each is retired, `on_air::CarrierTables::hold_remove`)
+        let emptied: Vec<(crate::ids::CarrierId, tb_psip::lineup::Carrier)> = out
+            .carriers_removed
+            .iter()
+            .filter_map(|c| {
+                tb_psip::lineup::Carrier::new(c.lineup.tsid(), Vec::new())
+                    .ok()
+                    .map(|l| (c.id, l))
+            })
+            .collect();
         out.tables = Some(TablesChange {
             lineups: m
                 .carriers
                 .iter()
                 .map(|c| (c.id, c.lineup.clone()))
+                .chain(emptied)
                 .collect(),
             services: m
                 .carriers
                 .iter()
                 .map(|c| (c.id, c.programs.iter().map(|p| p.service.clone()).collect()))
+                .chain(out.carriers_removed.iter().map(|c| (c.id, Vec::new())))
                 .collect(),
             guide: new.guide,
             ratings: new.ratings.clone(),
             schedule: new.schedule.clone(),
         });
     }
-    // the modulator's desired state: only what Stream Info should list follows a reload
-    // (programs added, taken off, a codec or track changed); anything else of it is refused
+    // the modulator's desired state: what Stream Info should list (programs added, taken off,
+    // a codec or track changed), the slots of carriers added and taken off and of
+    // `clear_slots`, and the RF plan's `carriers_on` that follow them; the owner, the RF plan
+    // otherwise and the supervisor's settings never (refused, below)
     if let (Some(a), Some(b)) = (&old.device, &new.device)
         && a != b
     {
         let mut x = a.clone();
         x.desired.programs.clone_from(&b.desired.programs);
+        if x.desired.streams.owner() == b.desired.streams.owner() {
+            x.desired.streams = b.desired.streams.clone();
+        }
+        if let Some(rf) = carriers_on_of(&x.desired.rf, &b.desired.rf) {
+            x.desired.rf = rf;
+        }
         if x == *b {
             m.device = Some(x);
             out.modulator = Some(b.desired.clone());
@@ -873,6 +968,19 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
     } else {
         Err(refused)
     }
+}
+
+/// `a` with the `carriers_on` of `b`'s modules, if that is all they differ in.
+fn carriers_on_of(
+    a: &tb_eqam::plan::RfPlan,
+    b: &tb_eqam::plan::RfPlan,
+) -> Option<tb_eqam::plan::RfPlan> {
+    let mut modules = *a.modules();
+    for (m, n) in modules.iter_mut().zip(b.modules()) {
+        m.carriers_on = n.carriers_on;
+    }
+    let x = tb_eqam::plan::RfPlan::new(a.level(), modules).ok()?;
+    (x == *b).then_some(x)
 }
 
 /// The parts of two plans that differ, named, each with why it needs a restart.
@@ -1224,6 +1332,150 @@ mod tests {
         assert!(p.modulator.is_some(), "{p:?}");
         let level = more.replace("level_dbmv = 40", "level_dbmv = 39");
         assert!(refused(&a, &level).contains("[modulator]"));
+    }
+
+    /// Carriers added and taken off (SPEC §13.4): a carrier added brings its programs as
+    /// programs added, one taken off takes its programs off, and the tables give it an empty
+    /// lineup; with a modulator, its slot and the RF plan's `carriers_on` follow, and the
+    /// report lists the writes (none in report mode; in apply mode the slot, the RF plan only
+    /// with `write_rf_plan`). A running carrier's socket or tsid, or a carrier added with a
+    /// program that passes its input, stays refused.
+    #[test]
+    fn carriers_join_and_leave() {
+        let m = |extra: &str| {
+            format!(
+                "[modulator]\nenabled = true\nurl = \"http://10.0.0.1\"\n\
+                 credentials_file = \"/x\"\nlevel_dbmv = 40\n{extra}\n\
+                 [[modulator.rf_module]]\nfirst_rf_channel = 2\n\
+                 [[modulator.rf_module]]\nfirst_rf_channel = 10\n\
+                 [[modulator.rf_module]]\nfirst_rf_channel = 6\n\
+                 [[modulator.rf_module]]\nfirst_rf_channel = 140\n"
+            )
+        };
+        let c2 = "[[carrier]]\nid = 2\ndestination = \"udp://239.1.1.2:5000\"\n\
+                  [[carrier.program]]\nnumber = 1\nid = \"y\"\nshort_name = \"Y\"\n\
+                  virtual_channel = \"20.9\"\nsource_id = 9\n\
+                  video = { format = \"480i\", max_kbps = 2000 }\n";
+        let one = |head: &str| format!("{head}{}", base("", ""));
+        let two = |head: &str| format!("{}{c2}", one(head));
+        // added: the carrier, its program, its lineup
+        let p = run(&one(""), &two("")).unwrap();
+        assert_eq!(
+            p.carriers_added
+                .iter()
+                .map(|c| c.id.get())
+                .collect::<Vec<_>>(),
+            [2]
+        );
+        assert_eq!(p.added.len(), 1);
+        assert_eq!(p.added[0].carrier.get(), 2);
+        assert!(p.carriers_removed.is_empty() && p.removed.is_empty());
+        let t = p.tables.as_ref().unwrap();
+        assert!(
+            t.lineups
+                .iter()
+                .any(|(id, l)| id.get() == 2 && l.programs().len() == 1)
+        );
+        assert!(
+            p.describe().iter().any(|l| l.contains("carrier 2 (tsid")),
+            "{p:?}"
+        );
+        // taken off: its programs, an empty lineup for it
+        let p = run(&two(""), &one("")).unwrap();
+        assert_eq!(
+            p.carriers_removed
+                .iter()
+                .map(|c| c.id.get())
+                .collect::<Vec<_>>(),
+            [2]
+        );
+        assert_eq!(p.removed.len(), 1);
+        let t = p.tables.as_ref().unwrap();
+        assert!(
+            t.lineups
+                .iter()
+                .any(|(id, l)| id.get() == 2 && l.programs().is_empty())
+        );
+        // with a modulator (report mode): the slot and carriers_on follow, nothing written
+        let p = run(&one(&m("")), &two(&m(""))).unwrap();
+        let d = p.modulator.as_ref().unwrap();
+        assert!(
+            d.streams
+                .get(tb_eqam::types::Slot::new(2).unwrap())
+                .is_some()
+        );
+        assert_eq!(d.rf.modules()[0].carriers_on, [true, true, false, false]);
+        let old = crate::config::load(&one(&m(""))).unwrap();
+        let lines = crate::reload::modulator_lines(old.device.as_ref(), Some(d));
+        assert!(
+            lines
+                .iter()
+                .all(|l| l.contains("no write") || l.contains("never written")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("slot 2: stream UDP://239.1.1.2:5000, name TB2")),
+            "{lines:?}"
+        );
+        // apply mode: the slot written; the RF plan only with write_rf_plan
+        let apply = m("mode = \"apply\"");
+        let old = crate::config::load(&one(&apply)).unwrap();
+        let p = run(&one(&apply), &two(&apply)).unwrap();
+        let lines = crate::reload::modulator_lines(old.device.as_ref(), p.modulator.as_ref());
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("stream table write: slot 2")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("not written (write_rf_plan = false)")),
+            "{lines:?}"
+        );
+        let rf = m("mode = \"apply\"\nwrite_rf_plan = true");
+        let old = crate::config::load(&one(&rf)).unwrap();
+        let p = run(&one(&rf), &two(&rf)).unwrap();
+        let lines = crate::reload::modulator_lines(old.device.as_ref(), p.modulator.as_ref());
+        assert!(
+            lines.iter().any(|l| l.contains("RF plan write")),
+            "{lines:?}"
+        );
+        // taken off in apply mode: the slot left as the box holds it, unless cleared
+        let old = crate::config::load(&two(&apply)).unwrap();
+        let p = run(&two(&apply), &one(&apply)).unwrap();
+        let lines = crate::reload::modulator_lines(old.device.as_ref(), p.modulator.as_ref());
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("slot 2: no longer managed")),
+            "{lines:?}"
+        );
+        let cleared = m("mode = \"apply\"\nclear_slots = [2]");
+        let p = run(&two(&apply), &one(&cleared)).unwrap();
+        let lines = crate::reload::modulator_lines(old.device.as_ref(), p.modulator.as_ref());
+        assert!(
+            lines.iter().any(|l| l.contains("slot 2: cleared")),
+            "{lines:?}"
+        );
+        // still refused: a running carrier's socket, its tsid; the owner mark
+        let moved = two("").replace("239.1.1.2:5000", "239.1.1.9:5000");
+        assert!(refused(&two(""), &moved).contains("carrier 2: destination"));
+        let tsid = two("").replace("id = 2\ndestination", "id = 2\ntsid = 0x0999\ndestination");
+        assert!(refused(&two(""), &tsid).contains("carrier 2: tsid"));
+        let owner = m("owner = \"LAB\"");
+        assert!(refused(&two(&m("")), &two(&owner)).contains("[modulator]"));
+        // a carrier added with a program that passes its input: refused
+        let pass = two("").replace(
+            "video = { format = \"480i\", max_kbps = 2000 }\n",
+            "live_input = \"in2\"\nvideo = { format = \"480i\", max_kbps = 2000, \
+             passthrough = true }\n",
+        );
+        let r = refused(&one(""), &pass);
+        assert!(r.contains("added with its carrier"), "{r}");
     }
 
     /// What needs a restart is refused whole, each part with its reason.

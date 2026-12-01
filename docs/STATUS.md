@@ -188,10 +188,11 @@ diff of keys and plans, all or nothing. Live: names, labels, the guide's setting
 schedule file and ratings (tables); statmux floors, weights and tuning, importance, the
 overload governor's settings, a subtitle file (in place); a program's format, ceiling, film,
 raster, ladder and x264 preset (an encoder switch, within the formats, tick and memory the hub
-was built for). Refused with the key and reason: everything else (codec, audio, inputs,
-programs and carriers added or removed, identities on air, output, GPU, modulator, telemetry,
-passthrough, `[experiment]`). The NixOS module makes a configuration-only `nixos-rebuild
-switch` a reload. Evidence:
+was built for). Refused with the key and reason: everything else (at first codec, audio,
+inputs, programs and carriers added or removed; each built since, below; still: identities
+on air, output, GPU, the modulator's settings, telemetry, opting into passthrough,
+`[experiment]`). The NixOS module makes a configuration-only `nixos-rebuild switch` a
+reload. Evidence:
 
 - `tests/reload.rs` (offline, HIP on bagel, 5.4 s): refused, invalid and unchanged reloads,
   importance and overload changes leave both carriers byte-identical to a run without them;
@@ -420,14 +421,52 @@ switch` a reload. Evidence:
     or track change was refused on a plant with a supervisor. `--reload --dry-run` (`POST
     /api/reload?dry_run=1`): the report of a reload without applying it, with the modulator
     writes it implies (none today).
+- **Carriers added and taken off by reload [built 2026-12-01]** (SPEC §13.4, GUIDE §15;
+  class *carrier*, and *modulator* for `[modulator] clear_slots`). A new carrier's mux,
+  thread, socket, place on its interface's pacer (`tb_output::pacer::Joiner`; a pacer that
+  sends ahead of time refuses an untimed socket), self-check, tables and statmux controller
+  are made before anything is applied; its programs join it as programs added. A carrier
+  taken off has its programs taken off, sends its PAT with no program for 0.5 s, then its
+  pacer sends its last queued datagrams and closes its socket; its series, table target
+  and statmux controller go; its table versions stay in the state file. The supervisor's
+  desired state follows (report mode writes nothing; apply mode writes only the slots the
+  file names under every guard; `--reload --dry-run` lists the exact writes). Found on the
+  way and fixed: a track a reload added took none of its rate from the video pool (the
+  flexible budget's pool saturated per track); now its whole rate does. Evidence:
+  - `tb-output` tests: a carrier joins a running pacer at its slot and leaves after its last
+    block with no null after it, its sink dropped; an ahead pacer refuses an untimed carrier.
+    Plan unit test `carriers_join_and_leave` (programs, empty lineup of a carrier taken off,
+    the modulator's lines in report and apply mode, `write_rf_plan`, `clear_slots`, the
+    refusals). `tb-eqam` `a_reloaded_desired_state_writes_only_the_slots_it_names` (the fake
+    box: apply mode writes the added slot once, posts a foreign slot back unchanged, never
+    writes a slot taken off; report mode writes nothing).
+  - Offline, HIP, `tests/reload.rs` `carriers_join_and_leave` (carrier 3 added at 2 s,
+    carrier 2 taken off at 6 s, with and without the statmux): carrier 1 byte-identical to a
+    run without the reloads; carrier 3's file from the reload, its PAT with its program,
+    `tb-m2v-verify` clean; carrier 2's program ends at its end code, its last PAT has no
+    program, its file ends at 6.88 s of 9.40; `tb-ts-verify` nothing at S1–S3 on every
+    file; re-adding carrier 2 0.1 s after it was taken off refused (still ending, PID guard),
+    and applied once it had ended. The other eight reload tests pass unchanged.
+  - Real time on bagel (HIP, no real-time priority, statmux on, three carriers to files,
+    `--reload --dry-run` then `--reload`): carrier 3 added at 10 s, carrier 2 taken off at
+    30 s; `tb-ts-verify` S1–S4 0 on all three files (carrier 2's 29.4 s long, its last PAT
+    with no program); the state file kept the versions of tsids 0x101–0x103. **Storm**: 300
+    reloads 0.5 s apart cycling carriers (1, 2), (1, 2, 3), (1, 3), (1, 2, 3): 62 applied,
+    179 refused (mostly a carrier re-added while still ending or within the PID guard), 59
+    unchanged; 31 carriers added and 31 ended. Back on the start's plan: threads 10, file
+    descriptors 9, metric series 235, as at start; resident memory 410 → 414 MB. Of the 31
+    carriers that ended, 31 had no skipped datagram; one had 765 underruns (its mux 0.2 s
+    behind; pacer `late_max` 207 ms) at a time the hub logged late ticks, not looked into.
+    Carrier 1's self-check had one burst of S2/S3 `PCR-ACCURACY` at 182 s (a stall of its
+    mux on this machine, as in earlier storms); its file: S1 0, S2 0, one S3 `PAT-INTERVAL`
+    at the start, two S4.
 - **Not built (2026-12-01), refused with the key and why:** opting a stream into or out of
   passthrough (the queues to the hub and the audio thread, the decoder's hold and the
   track's place in the flexible audio budget are made at start for the streams opted in
   then), video or audio track changes of a passthrough program, a program added or taken
-  off that passes its input; carriers added or removed (with what they imply for the
-  modulator: its desired streams and RF plan); `--experiment FILE`; reconsidering the
-  restart-only keys. A carrier's flexible audio budget keeps a place for every track it
-  ever had (a few bytes per track a reload adds).
+  off that passes its input; `--experiment FILE`; reconsidering the restart-only keys. A
+  carrier's flexible audio budget keeps a place for every track it ever had (a few bytes
+  per track a reload adds).
 - Found and fixed on the way: a changed table kept its carousel schedule, so an MGT announced
   EIT-4..7 versions up to 30 s before they were sent (`MGT-VERSION`, any guide change); a
   switch from a shorter frame period to a longer one (720p → 480i, also a step down a 720p

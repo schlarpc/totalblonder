@@ -154,47 +154,86 @@ fn stc0_for(id: crate::ids::CarrierId, unix_nanos: i128) -> u64 {
     (t + u64::from(id) * 1_000_003 * 300) % PCR_MODULUS
 }
 
+/// Carrier `c`'s mux and its queue, with STC offset `stc0`.
+fn carrier_state(
+    c: &crate::config::CarrierPlan,
+    plant: &Plant,
+    stc0: u64,
+) -> anyhow::Result<(CarrierState, std::sync::mpsc::SyncSender<CarrierMsg>)> {
+    let cfg = carrier::mux_config(
+        c,
+        &plant.output,
+        stc0,
+        plant.leap,
+        plant.dst,
+        plant.statmux.is_some(),
+    );
+    let mut mux = Mux::new(cfg).with_context(|| format!("carrier {}", c.id))?;
+    // the guarantee that no video PID runs dry is off only where an `[experiment]`
+    // setting asks for the hole (GUIDE §13)
+    for p in &c.programs {
+        if plant
+            .experiment
+            .as_ref()
+            .is_some_and(|e| e.applies(&p.service) && !e.dry_guard())
+        {
+            mux.set_dry_guard(p.id.mux(), false);
+        }
+    }
+    let (mut state, tx) = CarrierState::new(c.id, mux, stc0);
+    state.switch_log = plant.experiment.is_some();
+    Ok((state, tx))
+}
+
+/// Carrier `c`'s table versions (from the state file) and streams on air.
+fn carrier_tables(
+    c: &crate::config::CarrierPlan,
+    plant: &Plant,
+) -> Arc<crate::on_air::CarrierTables> {
+    let versions = plant
+        .state
+        .as_ref()
+        .map(|p| tables::StateFile::new(p.clone()).load(c.lineup.tsid()))
+        .unwrap_or_default();
+    crate::on_air::CarrierTables::new(c, versions)
+}
+
+/// Carrier `c` as a reload adds it: with no program (each joins it as a program a reload
+/// adds, its tables held back until it is announced).
+fn empty_carrier(c: &crate::config::CarrierPlan) -> anyhow::Result<crate::config::CarrierPlan> {
+    Ok(crate::config::CarrierPlan {
+        programs: Vec::new(),
+        lineup: tb_psip::lineup::Carrier::new(c.lineup.tsid(), Vec::new())
+            .map_err(|e| anyhow::anyhow!("carrier {}: {e}", c.id))?,
+        ..c.clone()
+    })
+}
+
+/// The transport pool a carrier a reload adds starts the statmux with: its video pool, with
+/// its tracks' ceilings (each track joins its flexible audio budget with none, and holds its
+/// whole rate from video, `audio::CarrierFlex`).
+fn added_pool_ts(c: &crate::config::CarrierPlan) -> u64 {
+    c.video_pool_ts
+        + c.programs
+            .iter()
+            .flat_map(|p| &p.audio)
+            .filter(|a| a.passthrough.is_none())
+            .map(|a| flex_rates(a).0)
+            .sum::<u64>()
+}
+
 fn build_carriers(plant: &Plant, unix0: i128) -> anyhow::Result<Built> {
     let mut carriers = Vec::new();
     let mut senders = Vec::new();
     for c in &plant.carriers {
-        let stc0 = stc0_for(c.id, unix0);
-        let cfg = carrier::mux_config(
-            c,
-            &plant.output,
-            stc0,
-            plant.leap,
-            plant.dst,
-            plant.statmux.is_some(),
-        );
-        let mut mux = Mux::new(cfg).with_context(|| format!("carrier {}", c.id))?;
-        // the guarantee that no video PID runs dry is off only where an `[experiment]`
-        // setting asks for the hole (GUIDE §13)
-        for p in &c.programs {
-            if plant
-                .experiment
-                .as_ref()
-                .is_some_and(|e| e.applies(&p.service) && !e.dry_guard())
-            {
-                mux.set_dry_guard(p.id.mux(), false);
-            }
-        }
-        let (mut state, tx) = CarrierState::new(c.id, mux, stc0);
-        state.switch_log = plant.experiment.is_some();
+        let (state, tx) = carrier_state(c, plant, stc0_for(c.id, unix0))?;
         carriers.push(state);
         senders.push(tx);
     }
     let tables: Vec<Arc<crate::on_air::CarrierTables>> = plant
         .carriers
         .iter()
-        .map(|c| {
-            let versions = plant
-                .state
-                .as_ref()
-                .map(|p| tables::StateFile::new(p.clone()).load(c.lineup.tsid()))
-                .unwrap_or_default();
-            crate::on_air::CarrierTables::new(c, versions)
-        })
+        .map(|c| carrier_tables(c, plant))
         .collect();
     for (c, t) in carriers.iter_mut().zip(&tables) {
         c.tables = Some(t.clone());
@@ -1058,6 +1097,15 @@ struct Factory {
 }
 
 impl crate::reload::ProgramFactory for Factory {
+    fn add_carrier(&mut self, l: crate::reload::CarrierLink) {
+        self.carriers.retain(|c| c.0 != l.id);
+        self.carriers.push((l.id, l.stc0, l.tx, l.tables, l.flex));
+    }
+
+    fn forget_carrier(&mut self, id: crate::ids::CarrierId) {
+        self.carriers.retain(|c| c.0 != id);
+    }
+
     fn make(
         &mut self,
         carrier: crate::ids::CarrierId,
@@ -1368,6 +1416,314 @@ fn start_video(
     }
 }
 
+/// The pacer timing of an interface whose carriers are all `timed` by the kernel (or not).
+fn pacer_timing(timed: bool, lead_ms: u64) -> PacerTiming {
+    PacerTiming {
+        // Ahead of time where every carrier of the interface is timed by the kernel (the
+        // pacer looks): by half the mux's lead at most, so the blocks are there.
+        ahead: if timed {
+            Duration::from_millis((lead_ms / 2).min(8))
+        } else {
+            Duration::ZERO
+        },
+        ..PacerTiming::default()
+    }
+}
+
+/// Carrier `plan`'s sink and framing: a UDP socket (timed by the kernel where the
+/// interface's queue allows and `[output] pacing` wants it), or a file.
+fn carrier_sink(
+    plan: &crate::config::CarrierPlan,
+    plant: &Plant,
+) -> anyhow::Result<(Box<dyn Sink>, Framing)> {
+    let iface = plan.interface.and_then(|i| plant.output.interfaces.get(i));
+    // A UDP socket: timed by the kernel where the interface's queue allows.
+    let udp = |a: &std::net::SocketAddrV4| -> anyhow::Result<Box<dyn Sink>> {
+        let mut sink = UdpSink::new(*a, iface.map(|i| i.address), iface.map_or(1, |i| i.ttl))?;
+        if plant.output.pacing != crate::config::Pacing::Thread {
+            match sink.timed_by_the_kernel() {
+                Ok(()) => {}
+                Err(e) if plant.output.pacing == crate::config::Pacing::Kernel => {
+                    bail!("carrier {}: pacing = \"kernel\": {e}", plan.id)
+                }
+                Err(e) => tracing::info!(
+                    carrier = plan.id.get(),
+                    "the pacer thread sends this carrier's datagrams at their times itself: {e}"
+                ),
+            }
+        }
+        Ok(Box::new(sink))
+    };
+    Ok(match &plan.destination {
+        Destination::Udp(a) => (udp(a)?, Framing::Udp),
+        Destination::Rtp(a) => (
+            udp(a)?,
+            Framing::Rtp {
+                ssrc: 0x7462_0000 | u32::from(plan.id.get()),
+            },
+        ),
+        Destination::File(p) => (
+            Box::new(FileSink::new(std::fs::File::create(p)?, 0)),
+            Framing::Udp,
+        ),
+    })
+}
+
+/// What the real-time run shares with the carriers a reload adds and takes off: the
+/// interfaces' pacers (by group: one per interface, and one for carriers on none), and what
+/// the stop waits for and logs.
+#[derive(Clone, Default)]
+struct RtShared {
+    pacers: Arc<std::sync::Mutex<Vec<Option<pacer::Joiner>>>>,
+    threads: Arc<std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>>,
+    mux_threads: Arc<std::sync::Mutex<Vec<std::thread::JoinHandle<Option<CarrierState>>>>>,
+    drained: Arc<std::sync::Mutex<Vec<Arc<AtomicBool>>>>,
+    tx_stats: Shared<(crate::ids::CarrierId, Arc<pacer::TxStats>, Arc<AtomicBool>)>,
+}
+
+impl RtShared {
+    /// Forgets what the carriers a reload took off left (their thread has ended, they are
+    /// drained, their pacer's counters were logged at their end): the lists hold the running
+    /// carriers only, however many come and go.
+    fn prune(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        locked(&self.mux_threads).retain(|h| !h.is_finished());
+        locked(&self.drained).retain(|d| !d.load(Relaxed));
+        locked(&self.tx_stats).retain(|(_, _, own)| !own.load(Relaxed));
+    }
+}
+
+/// A list the main thread and a reload's carriers share.
+type Shared<T> = Arc<std::sync::Mutex<Vec<T>>>;
+
+/// Locks `m`, a poisoned lock taken as it is (what it holds is whole).
+fn locked<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Starts a carrier's mux thread in real time: it runs [`carrier::run_realtime`] once `go`
+/// is given (it ends at once, having done nothing, if `go` is dropped), and sets `own` when
+/// it ends. Its end is a fall only by a panic: a carrier a reload takes off ends by itself.
+#[allow(clippy::too_many_arguments, reason = "one mux thread's whole setup")]
+fn spawn_mux(
+    crew: &Crew,
+    c: CarrierState,
+    feeder: pacer::Feeder,
+    (epoch, stop_out, producers_done): (Instant, &Arc<AtomicBool>, &Arc<AtomicBool>),
+    gauges: Box<dyn FnOnce() -> CarrierGauges + Send>,
+    checker: Option<tb_ts_verify::Checker>,
+    (own, drained): (&Arc<AtomicBool>, &Arc<AtomicBool>),
+    go: Option<std::sync::mpsc::Receiver<()>>,
+    tsid: u16,
+) -> std::io::Result<std::thread::JoinHandle<Option<CarrierState>>> {
+    let clock = RealClock::new(epoch, stop_out.clone());
+    let (pd, dr, o) = (producers_done.clone(), drained.clone(), own.clone());
+    let id = c.id;
+    crew.spawn_timely(format!("mux-{id}"), RT_MUX, own, move || {
+        let started = go.is_none_or(|g| g.recv().is_ok());
+        let r = if started {
+            let _ctx = tracing::info_span!("carrier", carrier = id.get(), tsid).entered();
+            carrier::run_realtime(c, feeder, &clock, gauges(), checker, &pd, &dr)
+        } else {
+            None
+        };
+        o.store(true, std::sync::atomic::Ordering::Relaxed);
+        r
+    })
+}
+
+/// Makes the carriers a reload adds in real time (`reload::CarrierFactory`, SPEC §13.4): the
+/// mux, its thread (waiting for the start), its socket, and its place on its interface's
+/// pacer, or a pacer of its own where its interface has none.
+struct RtCarriers {
+    crew: Crew,
+    stop_out: Arc<AtomicBool>,
+    producers_done: Arc<AtomicBool>,
+    epoch: Instant,
+    unix0: i128,
+    shared: RtShared,
+    series: crate::control::SeriesGroup,
+}
+
+impl crate::reload::CarrierFactory for RtCarriers {
+    fn make(
+        &mut self,
+        plan: &crate::config::CarrierPlan,
+        plant: &Plant,
+    ) -> Result<crate::reload::MadeCarrier, String> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let e = |e: anyhow::Error| format!("{e:#}");
+        let stc0 = stc0_for(plan.id, self.unix0);
+        let empty = empty_carrier(plan).map_err(e)?;
+        let (mut c, tx) = carrier_state(&empty, plant, stc0).map_err(e)?;
+        let tables = carrier_tables(&empty, plant);
+        c.tables = Some(tables.clone());
+        let (sink, framing) = carrier_sink(plan, plant).map_err(e)?;
+        // (its first datagram 100 ms from now: the mux fills its lead before)
+        let now = (self.epoch.elapsed().as_nanos() * 27 / 1000) as u64;
+        let start = c
+            .mux
+            .clock()
+            .slot_at_or_after(tb_ts::Stc(stc0 + now + HZ / 10));
+        let (feeder, ctx) = pacer::carrier_output(
+            *c.mux.clock(),
+            framing,
+            plant.output.per,
+            Duration::from_millis(plant.output.lead_ms),
+            sink,
+            start,
+        );
+        let stats = ctx.stats.clone();
+        let g = plan.interface.unwrap_or(plant.output.interfaces.len());
+        let existing = locked(&self.shared.pacers).get(g).cloned().flatten();
+        // its interface's pacer, or one of its own
+        let (joiner, new_pacer) = match existing {
+            Some(j) if j.ahead() && !ctx.timed() => {
+                return Err(
+                    "its interface's pacer hands datagrams to the kernel ahead of time \
+                     (SO_TXTIME) and this carrier's socket is not timed by the kernel: it \
+                     would be sent early (restart, or [output] pacing = \"thread\")"
+                        .into(),
+                );
+            }
+            Some(j) => (j, None),
+            None => {
+                let (grp, j) =
+                    pacer::group(Vec::new(), pacer_timing(ctx.timed(), plant.output.lead_ms));
+                let own = Arc::new(AtomicBool::new(false));
+                let (s, o, epoch) = (self.stop_out.clone(), own.clone(), self.epoch);
+                let h = self
+                    .crew
+                    .spawn_timely(format!("pacer-{g}"), RT_PACER, &own, move || {
+                        let _ctx = tracing::info_span!("pacer", pacer = g).entered();
+                        grp.run(epoch, &s);
+                        o.store(true, Relaxed);
+                    })
+                    .map_err(|e| e.to_string())?;
+                (j, Some(h))
+            }
+        };
+        let checker = plant
+            .output
+            .self_check
+            .then(|| carrier::self_checker(plan.rate.bps(), plan.lineup.tsid()));
+        let (own, drained) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (go_tx, go_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let gauges = {
+            let (series, empty, stats) = (self.series.clone(), empty.clone(), stats.clone());
+            Box::new(move || {
+                let mut g = CarrierGauges::register_in(&series, &empty);
+                g.tx = Some(stats);
+                g
+            })
+        };
+        let link = crate::reload::CarrierLink {
+            id: plan.id,
+            stc0,
+            tx: tx.clone(),
+            tables: tables.clone(),
+            flex: plant
+                .statmux
+                .is_some()
+                .then(|| Arc::new(crate::audio::CarrierFlex::new(Vec::new()))),
+        };
+        let mux = spawn_mux(
+            &self.crew,
+            c,
+            feeder,
+            (self.epoch, &self.stop_out, &self.producers_done),
+            gauges,
+            checker,
+            (&own, &drained),
+            Some(go_rx),
+            plan.lineup.tsid(),
+        )
+        .map_err(|e| e.to_string())?;
+        let shared = self.shared.clone();
+        let id = plan.id;
+        let own2 = own.clone();
+        Ok(crate::reload::MadeCarrier {
+            table: TableTarget {
+                id: plan.id,
+                lineup: plan.lineup.clone(),
+                tx,
+                services: plan.programs.iter().map(|p| p.service.clone()).collect(),
+                tables,
+            },
+            link,
+            pool_ts: added_pool_ts(plan),
+            done: own,
+            start: Box::new(move || {
+                let _ = go_tx.send(());
+                if joiner.join(ctx).is_err() {
+                    tracing::error!(carrier = id.get(), "its pacer has ended: it is not sent");
+                }
+                if let Some(h) = new_pacer {
+                    if let Some(slot) = locked(&shared.pacers).get_mut(g) {
+                        *slot = Some(joiner);
+                    }
+                    locked(&shared.threads).push(h);
+                }
+                shared.prune();
+                locked(&shared.mux_threads).push(mux);
+                locked(&shared.drained).push(drained);
+                locked(&shared.tx_stats).push((id, stats, own2));
+                tracing::info!(carrier = id.get(), "carrier added: its stream starts");
+            }),
+        })
+    }
+}
+
+/// Makes the carriers a reload adds offline (`reload::CarrierFactory`): the mux, which the
+/// offline loop takes at its start, with its file.
+struct OffCarriers {
+    unix0: i128,
+    arrivals: Shared<(CarrierState, Arc<AtomicBool>)>,
+}
+
+impl crate::reload::CarrierFactory for OffCarriers {
+    fn make(
+        &mut self,
+        plan: &crate::config::CarrierPlan,
+        plant: &Plant,
+    ) -> Result<crate::reload::MadeCarrier, String> {
+        let e = |e: anyhow::Error| format!("{e:#}");
+        let stc0 = stc0_for(plan.id, self.unix0);
+        let empty = empty_carrier(plan).map_err(e)?;
+        let (mut c, tx) = carrier_state(&empty, plant, stc0).map_err(e)?;
+        let tables = carrier_tables(&empty, plant);
+        c.tables = Some(tables.clone());
+        let done = Arc::new(AtomicBool::new(false));
+        let arrivals = self.arrivals.clone();
+        let d = done.clone();
+        Ok(crate::reload::MadeCarrier {
+            link: crate::reload::CarrierLink {
+                id: plan.id,
+                stc0,
+                tx: tx.clone(),
+                tables: tables.clone(),
+                flex: plant
+                    .statmux
+                    .is_some()
+                    .then(|| Arc::new(crate::audio::CarrierFlex::new(Vec::new()))),
+            },
+            table: TableTarget {
+                id: plan.id,
+                lineup: plan.lineup.clone(),
+                tx,
+                services: plan.programs.iter().map(|p| p.service.clone()).collect(),
+                tables,
+            },
+            pool_ts: added_pool_ts(plan),
+            done,
+            start: Box::new(move || locked(&arrivals).push((c, d))),
+        })
+    }
+}
+
 /// Where the running configuration came from, for reloads (SPEC §13.4).
 #[derive(Debug, Clone, Default)]
 pub struct Reloads {
@@ -1664,6 +2020,7 @@ pub fn run_with(
                 .iter()
                 .zip(built.senders.iter().zip(&built.tables))
                 .map(|(c, (tx, tables))| TableTarget {
+                    id: c.id,
                     lineup: c.lineup.clone(),
                     tx: tx.clone(),
                     services: c.programs.iter().map(|p| p.service.clone()).collect(),
@@ -1671,6 +2028,7 @@ pub fn run_with(
                 })
                 .collect();
             let mailbox = tables::TablesMailbox::default();
+            let table_joins = tables::TableJoins::default();
             let setup = tables::TablesSetup {
                 guide: plant.guide,
                 ratings: plant.ratings.clone(),
@@ -1684,8 +2042,16 @@ pub fn run_with(
                     source_ids(&plant).into_iter().map(|(_, s)| s).collect(),
                 ),
                 reload: Some(mailbox.clone()),
+                joins: Some(table_joins.clone()),
             };
             let tables = std::thread::spawn(move || tables::run(targets, setup, &tworker));
+            // Each carrier's end flag (a reload takes it off), and the carriers a reload adds.
+            let flags: Vec<Arc<AtomicBool>> = plant
+                .carriers
+                .iter()
+                .map(|_| Arc::new(AtomicBool::new(false)))
+                .collect();
+            let arrivals = Arc::new(std::sync::Mutex::new(Vec::new()));
             // Reloads at stream times (`--reload-at`), in order.
             let mut due: Vec<(u64, PathBuf)> = reloads
                 .at
@@ -1713,6 +2079,17 @@ pub fn run_with(
                     factory: Some(Box::new(factory(&plant, &built, (p0, delay), None))),
                     services: None,
                     device: None,
+                    carrier_factory: Some(Box::new(OffCarriers {
+                        unix0,
+                        arrivals: arrivals.clone(),
+                    })),
+                    table_joins: Some(table_joins),
+                    ended: plant
+                        .carriers
+                        .iter()
+                        .map(|c| c.id)
+                        .zip(flags.clone())
+                        .collect(),
                 },
                 crate::reload::ReloadStats::default(),
                 crate::reload::SharedStatus::default(),
@@ -1720,10 +2097,12 @@ pub fn run_with(
             );
             reloader.host = reloads.host.clone();
             std::fs::create_dir_all(&dir)?;
-            let mut files: Vec<FileSink> = Vec::new();
-            for c in &built.carriers {
+            // every carrier with its file, its end flag, and whether a reload added it (it
+            // starts where it arrived)
+            let mut live: Vec<(CarrierState, FileSink, Arc<AtomicBool>, bool)> = Vec::new();
+            for (c, done) in std::mem::take(&mut built.carriers).into_iter().zip(flags) {
                 let f = std::fs::File::create(dir.join(format!("carrier-{}.ts", c.id)))?;
-                files.push(FileSink::new(f, 0));
+                live.push((c, FileSink::new(f, 0), done, false));
             }
             // Every access unit is presented before `end`; the last ones are delivered by their
             // decoding times, so the file ends a little after.
@@ -1746,8 +2125,15 @@ pub fn run_with(
                         }
                     }
                 }
-                for (c, f) in built.carriers.iter_mut().zip(files.iter_mut()) {
-                    if c.mux.stats().slots == 0 {
+                // (carriers a reload added: from now, into their own files)
+                for (mut c, done) in std::mem::take(&mut *locked(&arrivals)) {
+                    let f = std::fs::File::create(dir.join(format!("carrier-{}.ts", c.id)))?;
+                    let n = c.mux.clock().slot_at_or_after(tb_ts::Stc(c.stc0 + t));
+                    c.mux.start_at(n);
+                    live.push((c, FileSink::new(f, 0), done, true));
+                }
+                for (c, f, _, added) in live.iter_mut() {
+                    if c.mux.stats().slots == 0 && !*added {
                         let n = c
                             .mux
                             .clock()
@@ -1767,6 +2153,19 @@ pub fn run_with(
                         bail!("writing carrier {}: {e}", c.id);
                     }
                 }
+                // (carriers a reload took off whose programs have gone: their files end)
+                let mut k = 0;
+                while k < live.len() {
+                    if live[k].0.finished(t) {
+                        let (c, mut f, done, _) = live.remove(k);
+                        f.flush()?;
+                        carrier::log_stats(&c);
+                        done.store(true, std::sync::atomic::Ordering::Relaxed);
+                        tracing::info!(carrier = c.id.get(), "carrier taken off: its file ends");
+                    } else {
+                        k += 1;
+                    }
+                }
                 if t % HZ < step {
                     tracing::info!(
                         "offline: {} s of stream in {:.1} s",
@@ -1779,13 +2178,13 @@ pub fn run_with(
             if let Some(i) = &inputs {
                 i.lock().unwrap_or_else(|e| e.into_inner()).shutdown();
             }
-            for f in &mut files {
+            for (_, f, _, _) in &mut live {
                 f.flush()?;
             }
             let _ = video.join();
             let _ = tables.join();
             let _ = audio.join();
-            for c in &built.carriers {
+            for (c, _, _, _) in &live {
                 carrier::log_stats(c);
             }
             Ok(())
@@ -1963,12 +2362,14 @@ pub fn run_with(
                 .iter()
                 .zip(built.senders.iter().zip(&built.tables))
                 .map(|(c, (tx, tables))| TableTarget {
+                    id: c.id,
                     lineup: c.lineup.clone(),
                     tx: tx.clone(),
                     services: c.programs.iter().map(|p| p.service.clone()).collect(),
                     tables: tables.clone(),
                 })
                 .collect();
+            let table_joins = tables::TableJoins::default();
             // The schedule file, and the guide events HLS inputs publish.
             let has_hls = plant
                 .inputs
@@ -1988,6 +2389,7 @@ pub fn run_with(
                     source_ids(&plant).into_iter().map(|(_, s)| s).collect(),
                 ),
                 reload: Some(mailbox.clone()),
+                joins: Some(table_joins.clone()),
             };
             let tclock = RealClock::new(epoch, stop.clone());
             let tables = crew.spawn("tables".into(), &stop, move || {
@@ -1999,6 +2401,20 @@ pub fn run_with(
             let device_desired = device
                 .as_ref()
                 .map(|(d, _)| crate::device::DeviceDesired::new(d.desired.clone()));
+            // The muxes and pacers stop last, on their own flag: after the producers have
+            // stopped and every access unit they queued has gone out (SPEC §3: "a mux and its
+            // pacer are the last things to stop").
+            let stop_out = Arc::new(AtomicBool::new(false));
+            // Set once the video and audio threads have ended: everything they made is queued.
+            let producers_done = Arc::new(AtomicBool::new(false));
+            // What the carriers a reload adds share with those of the start; each carrier's
+            // flag, set when its mux thread has ended (a reload took it off).
+            let shared = RtShared::default();
+            let flags: Vec<Arc<AtomicBool>> = plant
+                .carriers
+                .iter()
+                .map(|_| Arc::new(AtomicBool::new(false)))
+                .collect();
             let mut reloader = crate::reload::Reloader::new(
                 reloads.text.clone(),
                 plant.clone(),
@@ -2023,6 +2439,22 @@ pub fn run_with(
                     ))),
                     services: Some(services.clone()),
                     device: device_desired.clone(),
+                    carrier_factory: Some(Box::new(RtCarriers {
+                        crew: crew.clone(),
+                        stop_out: stop_out.clone(),
+                        producers_done: producers_done.clone(),
+                        epoch,
+                        unix0,
+                        shared: shared.clone(),
+                        series: handle.clone(),
+                    })),
+                    table_joins: Some(table_joins),
+                    ended: plant
+                        .carriers
+                        .iter()
+                        .map(|c| c.id)
+                        .zip(flags.clone())
+                        .collect(),
                 },
                 reload_stats,
                 status,
@@ -2046,39 +2478,7 @@ pub fn run_with(
             let mut muxes = Vec::new();
             let mut tx_stats = Vec::new();
             for (c, plan) in built.carriers.into_iter().zip(&plant.carriers) {
-                let iface = plan.interface.and_then(|i| plant.output.interfaces.get(i));
-                // A UDP socket: timed by the kernel where the interface's queue allows.
-                let udp = |a: &std::net::SocketAddrV4| -> anyhow::Result<Box<dyn Sink>> {
-                    let mut sink =
-                        UdpSink::new(*a, iface.map(|i| i.address), iface.map_or(1, |i| i.ttl))?;
-                    if plant.output.pacing != crate::config::Pacing::Thread {
-                        match sink.timed_by_the_kernel() {
-                            Ok(()) => {}
-                            Err(e) if plant.output.pacing == crate::config::Pacing::Kernel => {
-                                bail!("carrier {}: pacing = \"kernel\": {e}", plan.id)
-                            }
-                            Err(e) => tracing::info!(
-                                carrier = plan.id.get(),
-                                "the pacer thread sends this carrier's datagrams at their \
-                                 times itself: {e}"
-                            ),
-                        }
-                    }
-                    Ok(Box::new(sink))
-                };
-                let (sink, framing): (Box<dyn Sink>, Framing) = match &plan.destination {
-                    Destination::Udp(a) => (udp(a)?, Framing::Udp),
-                    Destination::Rtp(a) => (
-                        udp(a)?,
-                        Framing::Rtp {
-                            ssrc: 0x7462_0000 | u32::from(plan.id.get()),
-                        },
-                    ),
-                    Destination::File(p) => (
-                        Box::new(FileSink::new(std::fs::File::create(p)?, 0)),
-                        Framing::Udp,
-                    ),
-                };
+                let (sink, framing) = carrier_sink(plan, &plant)?;
                 let start = c
                     .mux
                     .clock()
@@ -2095,22 +2495,15 @@ pub fn run_with(
                 groups[plan.interface.unwrap_or(plant.output.interfaces.len())].push(tx);
                 muxes.push((c, feeder));
             }
-            // The muxes and pacers stop last, on their own flag: after the producers have stopped
-            // and every access unit they queued has gone out (SPEC §3: "a mux and its pacer are
-            // the last things to stop").
-            let stop_out = Arc::new(AtomicBool::new(false));
-            let mut drained: Vec<Arc<AtomicBool>> = Vec::new();
-            // Set once the video and audio threads have ended: everything they made is queued.
-            let producers_done = Arc::new(AtomicBool::new(false));
             let mut threads = Vec::new();
-            let mut mux_threads = Vec::new();
-            for ((c, feeder), (mut g, (_, txs))) in
-                muxes.into_iter().zip(gauges.into_iter().zip(&tx_stats))
+            for (((c, feeder), (mut g, (_, txs))), own) in muxes
+                .into_iter()
+                .zip(gauges.into_iter().zip(&tx_stats))
+                .zip(&flags)
             {
                 g.tx = Some(txs.clone());
-                let clock = RealClock::new(epoch, stop_out.clone());
-                let (stop2, drained2) = (producers_done.clone(), Arc::new(AtomicBool::new(false)));
-                drained.push(drained2.clone());
+                let drained2 = Arc::new(AtomicBool::new(false));
+                locked(&shared.drained).push(drained2.clone());
                 let tsid = plant
                     .carriers
                     .iter()
@@ -2124,19 +2517,27 @@ pub fn run_with(
                         .map_or(crate::config::DEFAULT_TS_RATE, |p| p.rate.bps());
                     carrier::self_checker(rate, tsid)
                 });
-                mux_threads.push(crew.spawn_timely(
-                    format!("mux-{}", c.id),
-                    RT_MUX,
-                    &stop_out,
-                    move || {
-                        let _ctx =
-                            tracing::info_span!("carrier", carrier = c.id.get(), tsid).entered();
-                        carrier::run_realtime(c, feeder, &clock, g, checker, &stop2, &drained2)
-                    },
-                )?);
+                let h = spawn_mux(
+                    &crew,
+                    c,
+                    feeder,
+                    (epoch, &stop_out, &producers_done),
+                    Box::new(move || g),
+                    checker,
+                    (own, &drained2),
+                    None,
+                    tsid,
+                )?;
+                locked(&shared.mux_threads).push(h);
             }
+            locked(&shared.tx_stats).extend(
+                tx_stats
+                    .into_iter()
+                    .zip(&flags)
+                    .map(|((id, s), own)| (id, s, own.clone())),
+            );
             if let (Some((d, creds)), Some(want)) = (device, device_desired) {
-                let g = crate::device::DeviceGauges::register(&mut reg, &d.desired);
+                let g = crate::device::DeviceGauges::register(&mut reg);
                 let clock = RealClock::new(epoch, stop.clone());
                 // `POST /api/modulator/pause` and `/resume` (SPEC §13.1)
                 let pause = crate::device::DevicePause::default();
@@ -2177,22 +2578,14 @@ pub fn run_with(
                     Err(e) => tracing::warn!(%addr, "control API not started: {e}"),
                 }
             }
+            *locked(&shared.pacers) = (0..groups.len()).map(|_| None).collect();
             for (i, g) in groups.into_iter().enumerate() {
                 if g.is_empty() {
                     continue;
                 }
                 let s = stop_out.clone();
-                // Ahead of time where every carrier of the interface is timed by the kernel
-                // (the pacer looks): by half the mux's lead at most, so the blocks are there.
                 let timed = g.iter().all(pacer::CarrierTx::timed);
-                let timing = PacerTiming {
-                    ahead: if timed {
-                        Duration::from_millis((plant.output.lead_ms / 2).min(8))
-                    } else {
-                        Duration::ZERO
-                    },
-                    ..PacerTiming::default()
-                };
+                let timing = pacer_timing(timed, plant.output.lead_ms);
                 tracing::info!(
                     pacer = i,
                     carriers = g.len(),
@@ -2204,13 +2597,18 @@ pub fn run_with(
                         "the pacer thread sends each datagram at its time"
                     }
                 );
+                // (kept, so carriers a reload adds join it; it ends with the output)
+                let (grp, joiner) = pacer::group(g, timing);
+                if let Some(slot) = locked(&shared.pacers).get_mut(i) {
+                    *slot = Some(joiner);
+                }
                 threads.push(crew.spawn_timely(
                     format!("pacer-{i}"),
                     RT_PACER,
                     &stop_out,
                     move || {
                         let _ctx = tracing::info_span!("pacer", pacer = i).entered();
-                        pacer::run(g, epoch, timing, &s)
+                        grp.run(epoch, &s)
                     },
                 )?);
             }
@@ -2279,7 +2677,7 @@ pub fn run_with(
             let give_up =
                 Instant::now() + Duration::from_nanos(delay * 1000 / 27) + Duration::from_secs(1);
             while Instant::now() < give_up
-                && !drained
+                && !locked(&shared.drained)
                     .iter()
                     .all(|d| d.load(std::sync::atomic::Ordering::Relaxed))
             {
@@ -2288,16 +2686,20 @@ pub fn run_with(
             // The pacer sends what the mux already queued (its lead) before it is told to stop.
             std::thread::sleep(Duration::from_millis(plant.output.lead_ms + 5));
             stop_out.store(true, std::sync::atomic::Ordering::Relaxed);
+            // (the pacers a reload started, then those of the start)
+            threads.extend(std::mem::take(&mut *locked(&shared.threads)));
+            locked(&shared.pacers).clear();
             for t in threads {
                 let _ = t.join();
             }
             inputs.lock().unwrap_or_else(|e| e.into_inner()).shutdown();
-            for t in mux_threads {
-                if let Ok(c) = t.join() {
+            for t in std::mem::take(&mut *locked(&shared.mux_threads)) {
+                if let Ok(Some(c)) = t.join() {
                     carrier::log_stats(&c);
                 }
             }
-            for (id, s) in &tx_stats {
+            let tx_stats = std::mem::take(&mut *locked(&shared.tx_stats));
+            for (id, s, _) in &tx_stats {
                 use std::sync::atomic::Ordering::Relaxed;
                 let h: Vec<u64> = s.late_hist.iter().map(|x| x.load(Relaxed)).collect();
                 tracing::info!(

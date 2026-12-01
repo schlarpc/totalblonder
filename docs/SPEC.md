@@ -2811,7 +2811,9 @@ session first, the old stream ended cleanly with repeats to the new one (MPEG-2)
 `Controller::restart` (never above what the program had). One program switches at a time, when
 no other switch is in progress; a program whose switch is refused (no room) tries again a
 second later. *track*: a program's audio tracks change one track at a time, each at its
-frame (below). *restart*: refused.
+frame (below). *input*, *gates*, *member*: below. *carrier*: a carrier added or taken off
+(below). *modulator*: the supervisor's desired state, written only as `--reload --dry-run`
+says (below). *restart*: refused.
 
 **What is live, and its limits.**
 
@@ -2987,21 +2989,73 @@ frame (below). *restart*: refused.
   its next frame and makes a stepped track only once it holds the slot; the hub starts no new
   stream). So a program's video and its audio tracks may change in one reload (refused until
   then): the steps go one after the other.
-- Refused, needing a restart: carriers added or removed, identities on air of a program that
-  stays (channel number, source_id, service_type), the output's time base and sockets
-  (`output`, carrier rate, pacing, interfaces), the GPU, the decoder pool, the state file,
-  the control API, telemetry's exporters, the modulator (a reload never writes to it),
-  turning the statmux on or off, opting into or out of passthrough, `[input] decode` and
-  `clock`, the first HLS input of a plant with no schedule file, `[experiment]`.
+- **Carriers added and taken off [built 2026-12-01]** (class *carrier*: `carrier`,
+  `carrier[]`; matched by id). The plan (`reload::plan::plan`): a carrier the new file adds
+  is in `Plan::carriers_added` and each of its programs in `added`; one it lacks is in
+  `carriers_removed` and each of its programs in `removed` (a program that passes its input
+  refuses both, as for a program). What is made before anything is applied
+  (`reload::CarrierFactory`, the runtime's): the carrier's mux with no program, its queue and
+  tables (`on_air::CarrierTables` with no program; its versions from the state file by tsid),
+  its socket (timed by the kernel as at start), its place on its interface's pacer, or a
+  pacer of its own where the interface has none (`tb_output::pacer::group`, `Joiner`; a pacer
+  that sends ahead of time gives an untimed carrier back, so the reload fails with nothing
+  applied rather than send early), its self-check, and its mux thread, waiting for its
+  start. Dropped unstarted, nothing of it remains. Applied: the carrier starts (its stream
+  begins 100 ms later with nulls), the programs' factory, the audio thread's targets and the
+  tables learn its link (`reload::CarrierLink`), its programs are held out of its tables
+  and join it as programs added, the table thread takes its target
+  (`tables::TableJoins`), and with the statmux the hub makes its controller with no program
+  (`video::sm_carrier`; its pool is its video pool with its tracks' ceilings, since each
+  track joins the flexible budget with none) and its series. **Taken off**: its programs are
+  taken off as programs are; its lineup in the tables becomes empty (the programs held in
+  until each is retired); the carrier is told to end (`CarrierMsg::End`). It ends once it
+  has no program and its tables have no change waiting (`CarrierState::finished`,
+  `on_air::CarrierTables::settled`), after `CarrierState::TAIL` (0.5 s) more of its tables
+  (the PAT with no program among them): the mux thread finishes its feeder
+  (`pacer::Feeder::finish`), the pacer sends what was queued at its times and then takes the
+  carrier out and closes its socket (no null datagram after the end), its series are
+  retired, the table thread drops its target when its queue is closed, and the hub drops
+  its statmux controller once none of its programs is left. Its table versions stay in the
+  state file (`StateFile::save` keeps every tsid's), so a carrier that comes back goes on
+  from them. A carrier with the id, tsid or file of one still ending is refused until that
+  one has ended. **The modulator** (`Plan::modulator`): the supervisor's desired state
+  follows (its slot managed or not, the programs Stream Info should list, the RF plan's
+  `carriers_on`, which the load derives from the carriers), and nothing else of
+  `[modulator]` may change but `clear_slots`. Report mode writes nothing. Apply mode keeps
+  every guard: only the slots the file names are written, each only while the box names it
+  nothing or the owner's mark, after `confirm_polls` polls of drift, within the write
+  limits; `clear_slots` and `write_rf_plan` stay explicit. `--reload --dry-run` lists the
+  exact writes first (`reload::modulator_lines`). **What the box sees when a carrier's input
+  goes away**: its stream's last packets (the programs' ends, then the PAT with no program
+  for half a second), then nothing, as at a stop of the server. The slot is no longer
+  managed: the supervisor neither compares nor writes it, and it stays as the box holds it
+  (its input absent), unless the new file lists it in `clear_slots`, which apply mode then
+  clears; the RF carrier stays on unless the RF plan is written (`write_rf_plan`), else the
+  `carriers_on` difference is reported as drift. Clearing a slot, or turning a carrier off,
+  is left to the operator because the slot may be reused soon and the box takes a carrier
+  off its RF only by an RF plan write, which moves every carrier. **Stays restart-only**: a
+  running carrier's destination, tsid and interface, the carrier rate, the PCR interval and
+  the null floor (its socket, its mux's clock and rate are made with it; take it off and add
+  it in two reloads), and `[output]`'s interfaces and pacing (every pacer and socket of an
+  interface is made with them). Evidence: STATUS §1.6.
+- Refused, needing a restart: identities on air of a program that stays (channel number,
+  source_id, service_type), a running carrier's socket, tsid and rate, the output's time base
+  and sockets (`output`, carrier rate, pacing, interfaces), the GPU, the decoder pool, the
+  state file, the control API, telemetry's exporters, the modulator's settings but
+  `clear_slots`, turning the statmux on or off, opting into or out of passthrough, `[input]
+  decode` and `clock`, the first HLS input of a plant with no schedule file, `[experiment]`.
 
 **The rules every applied change keeps**, and where they are shown: programs the change does
 not touch are undisturbed (offline, every packet of their PIDs is identical to a run without
-the reload: `tests/reload.rs`); the mux never stops and no video PID runs dry (the switch
+the reload: `tests/reload.rs`, also for carriers added and taken off,
+`carriers_join_and_leave`); the mux never stops and no video PID runs dry (the switch
 machinery, §6.6, and `tb-ts-verify`'s `EQAM-VIDEO-DRY` on every reload test); the statmux
 never overcommits (`set_limits`' test checks the sum after every command); PSI/PSIP stay
 consistent (`tb-ts-verify` S1 to S3, the in-process self-check); versions step by one
 (`tests/reload.rs` reads the CVCT's); source_ids are never reused (the state file's check, and
-source_id changes are refused); the modulator is not written (its keys are refused); no input
+source_id changes are refused); the modulator is written only as `--reload --dry-run` says,
+in apply mode, under the supervisor's guards (the supervisor's test
+`a_reloaded_desired_state_writes_only_the_slots_it_names`); no input
 is refused or slated for capacity (an input a reload adds, or gives another program or a
 new one, is placed as at start: on the card's decoder, in software, or at its key frames,
 never refused). Programs added and taken off (`tests/reload.rs`
@@ -3043,7 +3097,9 @@ invalid or failed: the file on disk is not what runs), in `GET /api/config`'s `r
 | The conversion path's device memory and the 720×480 raster reserve are for the programs with a live input at start | For every program (a reload may give any program an input): 32 MiB of conversion memory and one 480i720 session per 480i MPEG-2 program that follows its input's raster |
 | Programs and carriers are fixed: the mux's programs and its carousel's PMTs and Bsys, the statmux's controllers, the hub's per-program vectors, the tables' lineup on air, the audio thread's tracks, the input set's ends, the per-program series | **Change with a reload** (2026-12-01): `Mux::add_program`, `remove_program` (the carousel's dormant PMT, its Bsys by index renumbered); `Controller::add_program`, `remove_program` (and a controller for a carrier with no program at start); the hub's `Per` (one push and one remove naming every field), `Join`, `Leave`; `on_air` `hold_add`, `hold_remove`, `announce`, `retire` and `members`; `AudioJoin`, `AudioLeave`; `InputSet::add_ends`, `remove_ends`; series retired by value (`SeriesGroup::retire_values`), the carrier's per-program gauges following the mux's programs, the summaries' service list |
 | Table changes that wait for a frame (a switch's MGT and CVCT) are only ever one per program, and the table thread's sets wait behind them | **One per carrier in flight** (2026-12-01): the carrier's slot, taken at the stamp and given back by the mux's report |
-| passthrough's program map, the pacers' groups, the supervisor's desired state, the offline virtual clock's workers, the stop order | Unchanged by a reload by construction: everything that would change them (passthrough, carriers, the modulator, telemetry) is refused; the offline clock's workers come and go with synthetic inputs (each registers when it starts and lets time go when it ends) |
+| Carriers: the muxes, their threads and sockets, the pacers' carriers, the self-checks, the table thread's targets, the statmux's controllers, the state file's versions, the supervisor's desired slots | **Change with a reload** (2026-12-01): `reload::CarrierFactory` (the runtime's `RtCarriers`, offline `OffCarriers`), `tb_output::pacer::Joiner` and a carrier that leaves its pacer when its feeder is finished, `tables::TableJoins` (a target dropped when its queue closes), `video::sm_carrier`, `StateFile::save` keeping every tsid's versions, the supervisor's `set_desired`; each mux thread has its own flag, set by itself when it ends, so a carrier taken off is no fall (`crew`) |
+| A track added by a reload has no ceiling in the flexible budget, and the pool was the base plus what each track left of its ceiling (saturating): an added track's rate was not taken from video | The pool is the base plus every ceiling less every holding (`FlexState::pool_ts`): an added track's whole rate comes from video, which a new carrier's pool (its video pool with its tracks' ceilings) relies on. Without a reload every track holds no more than its ceiling, so nothing changes |
+| passthrough's program map, the offline virtual clock's workers, the stop order | Unchanged by a reload by construction: everything that would change them (passthrough, telemetry) is refused; the offline clock's workers come and go with synthetic inputs (each registers when it starts and lets time go when it ends); the stop waits for every mux thread and pacer, those a reload started among them |
 
 **The classes of every key.** `totalblonder --reload-classes-md` prints the table; the check
 `reload-classes` holds this copy to it, and a test (`config::tests::every_key_has_a_reload_class`)
@@ -3070,7 +3126,8 @@ inherited keys are named under `defaults`.
 | `statmux.enabled` | restart | turning the statmux on or off changes every carrier's rate model |
 | `overload.enabled` | in place |  |
 | `overload.recover_s` | in place |  |
-| `modulator.*` | restart | it changes the modulator's desired state or its supervisor; a reload never writes to the modulator |
+| `modulator.clear_slots` | modulator |  |
+| `modulator.*` | restart | it changes how the modulator is reached or supervised, its owner mark or its RF plan (the supervisor is made with them at start) |
 | `telemetry.*` | restart | the exporters are set up at start |
 | `defaults.video.format` | switch |  |
 | `defaults.video.codec` | switch |  |
@@ -3100,12 +3157,12 @@ inherited keys are named under `defaults`.
 | `defaults.captions.language` | switch |  |
 | `defaults.passthrough` | restart | opting in or out of passthrough changes the program's queues to the hub and the audio thread, its decoder's hold and its tracks' rate accounting, which are made at start |
 | `defaults.importance` | in place |  |
-| `carrier` | restart | carriers are added, removed or changed only at start (mux and pacer threads, sockets, the self-check, the modulator) |
-| `carrier[]` | restart | carriers are added, removed or changed only at start (mux and pacer threads, sockets, the self-check, the modulator) |
-| `carrier[].id` | restart | carriers are added, removed or changed only at start (mux and pacer threads, sockets, the self-check, the modulator) |
-| `carrier[].destination` | restart | carriers are added, removed or changed only at start (mux and pacer threads, sockets, the self-check, the modulator) |
-| `carrier[].tsid` | restart | carriers are added, removed or changed only at start (mux and pacer threads, sockets, the self-check, the modulator) |
-| `carrier[].interface_address` | restart | carriers are added, removed or changed only at start (mux and pacer threads, sockets, the self-check, the modulator) |
+| `carrier` | carrier |  |
+| `carrier[]` | carrier |  |
+| `carrier[].id` | carrier |  |
+| `carrier[].destination` | restart | a running carrier's socket, transport stream id or rate is made with it: take the carrier off and add it again (two reloads) |
+| `carrier[].tsid` | restart | a running carrier's socket, transport stream id or rate is made with it: take the carrier off and add it again (two reloads) |
+| `carrier[].interface_address` | restart | a running carrier's socket, transport stream id or rate is made with it: take the carrier off and add it again (two reloads) |
 | `carrier[].program` | member |  |
 | `carrier[].program[]` | member |  |
 | `carrier[].program[].number` | member |  |
@@ -3124,9 +3181,9 @@ inherited keys are named under `defaults`.
 | `rating_system[]` | tables |  |
 | `rating_system[].*` | tables |  |
 | `tuning.output.*` | restart | the output's sockets and pacers are made at start |
-| `tuning.output.carrier_rate_bps` | restart | carriers are added, removed or changed only at start (mux and pacer threads, sockets, the self-check, the modulator) |
-| `tuning.output.null_floor_share` | restart | carriers are added, removed or changed only at start (mux and pacer threads, sockets, the self-check, the modulator) |
-| `tuning.output.pcr_interval_ms` | restart | carriers are added, removed or changed only at start (mux and pacer threads, sockets, the self-check, the modulator) |
+| `tuning.output.carrier_rate_bps` | restart | a running carrier's socket, transport stream id or rate is made with it: take the carrier off and add it again (two reloads) |
+| `tuning.output.null_floor_share` | restart | a running carrier's socket, transport stream id or rate is made with it: take the carrier off and add it again (two reloads) |
+| `tuning.output.pcr_interval_ms` | restart | a running carrier's socket, transport stream id or rate is made with it: take the carrier off and add it again (two reloads) |
 | `tuning.output.mux_lead_ms` | restart | it moves the output time base (every program's Δ) |
 | `tuning.gpu.*` | restart | the GPU and its arenas are set up at start |
 | `tuning.decode.*` | restart | the decoder pool and its placement are set up at start |
@@ -3138,7 +3195,7 @@ inherited keys are named under `defaults`.
 | `tuning.guide.service_location` | tables |  |
 | `tuning.guide.placeholders` | tables |  |
 | `tuning.telemetry.*` | restart | the exporters are set up at start |
-| `tuning.modulator.*` | restart | it changes the modulator's desired state or its supervisor; a reload never writes to the modulator |
+| `tuning.modulator.*` | restart | it changes how the modulator is reached or supervised, its owner mark or its RF plan (the supervisor is made with them at start) |
 | `experiment` | restart | `[experiment]` is never applied live (GUIDE §13) |
 | `experiment.*` | restart | `[experiment]` is never applied live (GUIDE §13) |
 <!-- end generated -->

@@ -932,6 +932,9 @@ pub struct HubStats {
     /// Per carrier: the statmux's pool and the sum of its programs' mux rates (elementary
     /// bit/s; the second never above the first, SPEC §8.4).
     pub statmux: Vec<(CarrierId, Gauge, Gauge)>,
+    /// Where the statmux's series are: a carrier a reload adds gets its own, one it takes off
+    /// loses them.
+    pub statmux_group: Option<crate::control::SeriesGroup>,
 }
 
 impl HubStats {
@@ -974,16 +977,47 @@ impl HubStats {
         reg: &mut crate::control::Registry,
         ids: &[crate::ids::CarrierId],
     ) {
-        use crate::control::Value::Gauge as G;
-        self.statmux = ids
-            .iter()
-            .map(|&id| (id, Gauge::default(), Gauge::default()))
-            .collect();
-        for (id, pool, committed) in &self.statmux {
-            let l = || vec![("carrier", id.to_string())];
-            reg.add("statmux_pool_bps", l(), G(pool.clone()));
-            reg.add("statmux_committed_bps", l(), G(committed.clone()));
+        self.statmux_group = Some(reg.handle());
+        for &id in ids {
+            self.add_statmux(id);
         }
+    }
+
+    /// Adds carrier `id`'s statmux series (to the group of [`HubStats::register_statmux`]).
+    fn add_statmux(&mut self, id: CarrierId) {
+        use crate::control::Value::Gauge as G;
+        let (pool, committed) = (Gauge::default(), Gauge::default());
+        if let Some(g) = &self.statmux_group {
+            let l = || vec![("carrier", id.to_string())];
+            g.add([
+                crate::control::Series {
+                    name: "statmux_pool_bps",
+                    labels: l(),
+                    value: G(pool.clone()),
+                },
+                crate::control::Series {
+                    name: "statmux_committed_bps",
+                    labels: l(),
+                    value: G(committed.clone()),
+                },
+            ]);
+        }
+        self.statmux.push((id, pool, committed));
+    }
+
+    /// Retires carrier `id`'s statmux series.
+    fn retire_statmux(&mut self, id: CarrierId) {
+        use crate::control::Value::Gauge as G;
+        let gone: Vec<crate::control::Value> = self
+            .statmux
+            .iter()
+            .filter(|(c, _, _)| *c == id)
+            .flat_map(|(_, p, c)| [G(p.clone()), G(c.clone())])
+            .collect();
+        if let Some(g) = &self.statmux_group {
+            g.retire_values(&gone);
+        }
+        self.statmux.retain(|(c, _, _)| *c != id);
     }
 }
 
@@ -1021,6 +1055,12 @@ pub struct HubReload {
     /// Programs taken off, by id, each ended when its turn comes; the hub sets the time its
     /// audio ends with it (`audio::AudioLeave::until`).
     pub remove: Vec<(crate::ids::ProgramId, Arc<std::sync::atomic::AtomicU64>)>,
+    /// Carriers added (before their programs, in `add`): with the statmux, a controller each,
+    /// with the transport pool left for video and the flexible audio budget.
+    pub carriers: Vec<(CarrierId, u64, Arc<crate::audio::CarrierFlex>)>,
+    /// Carriers taken off: with the statmux, each controller goes once the carrier's
+    /// programs (in `remove`) have.
+    pub carriers_gone: Vec<CarrierId>,
 }
 
 /// The program `want` codes the same stream as `have`: no encoder switch is needed to go from
@@ -1122,6 +1162,10 @@ struct Statmux {
     carriers: Vec<SmCarrier>,
     pcr_ms: u64,
     next_tick: u64,
+    /// The settings now (a reload changes them).
+    plan: crate::config::StatmuxPlan,
+    /// Carriers a reload took off: each controller goes once the carrier's programs have.
+    leaving: Vec<CarrierId>,
 }
 
 impl Statmux {
@@ -1215,18 +1259,19 @@ const FLEX_RELEASE: u64 = HZ;
 use crate::config::pool_es;
 
 impl FlexState {
-    /// The transport pool when the auto tracks hold `rates`.
+    /// The transport pool when the tracks hold `rates`: the base, with what each track
+    /// leaves of its ceiling, less what a track holds above its ceiling (a track a reload
+    /// added has none: its whole rate comes from video).
     fn pool_ts(
         &self,
         tracks: &[std::sync::Arc<crate::audio::FlexTrack>],
         rates: impl Iterator<Item = u64>,
     ) -> u64 {
-        let spare: u64 = tracks
+        let (ceilings, held) = tracks
             .iter()
             .zip(rates)
-            .map(|(t, r)| t.ceiling_ts.saturating_sub(r))
-            .sum();
-        self.base_ts + spare
+            .fold((0u64, 0u64), |(c, h), (t, r)| (c + t.ceiling_ts, h + r));
+        (self.base_ts + ceilings).saturating_sub(held)
     }
 
     /// One pass (SPEC §8.4): a track wanting less is granted less after [`FLEX_RELEASE`] and
@@ -1302,61 +1347,80 @@ fn statmux_setup(setup: &StatmuxSetup, sessions: &[HubSession]) -> Result<Statmu
         carriers: Vec::new(),
         pcr_ms: setup.pcr_ms,
         next_tick: 0,
+        plan: setup.plan,
+        leaving: Vec::new(),
     };
     for (id, pool_ts, carrier_flex) in &setup.carriers {
         // (a carrier with no program has a controller too: a reload may add one)
         let progs: Vec<&HubSession> = sessions.iter().filter(|s| s.carrier == *id).collect();
-        // Elementary pool: the transport pool less each program's fixed overhead, at 184/188.
-        let plans: Vec<ProgramPlan> = progs.iter().map(|s| s.plan.clone()).collect();
-        let overhead = crate::config::video_overhead_ts(&plans, setup.pcr_ms);
-        let mut flex = FlexState {
-            flex: carrier_flex.clone(),
-            base_ts: *pool_ts,
-            overhead_ts: overhead,
-            down_since: Vec::new(),
-            requested: 0,
-        };
-        let tracks = flex.flex.tracks();
-        flex.down_since = vec![None; tracks.len()];
-        // The pool starts with what the auto tracks leave of their ceilings.
-        let start_ts = flex.pool_ts(
-            &tracks,
-            tracks
-                .iter()
-                .map(|t| t.granted_ts.load(std::sync::atomic::Ordering::Relaxed)),
-        );
-        let pool_es = pool_es(start_ts, overhead);
-        flex.requested = pool_es;
-        let params: Vec<(tb_statmux::ProgramKey, tb_statmux::ProgramParams)> = progs
-            .iter()
-            .map(|s| {
-                (
-                    s.plan.id.statmux(),
-                    tb_statmux::ProgramParams {
-                        min_bps: s.plan.min_bps,
-                        max_bps: s.plan.max_bps,
-                        weight: s.plan.weight,
-                    },
-                )
-            })
-            .collect();
-        let cfg = tb_statmux::Config {
-            pool_bps: pool_es,
-            alpha: setup.plan.alpha,
-            max_step: setup.plan.max_step,
-            hysteresis: setup.plan.hysteresis,
-            smoothing: 0.3,
-            delay: HZ / 2,
-        };
-        let (ctl, _) = tb_statmux::Controller::new(cfg, &params)
-            .map_err(|e| format!("statmux carrier {id}: {e}"))?;
-        sm.carriers.push(SmCarrier {
-            id: *id,
-            ctl: Some(ctl),
-            flex,
-        });
+        sm.carriers.push(sm_carrier(
+            &setup.plan,
+            setup.pcr_ms,
+            (*id, *pool_ts, carrier_flex.clone()),
+            &progs,
+        )?);
     }
     Ok(sm)
+}
+
+/// The statmux of carrier `id` with the transport pool `pool_ts` left for video and its
+/// flexible audio budget, for its programs `progs` (none for a carrier a reload adds: its
+/// programs join it as programs a reload adds).
+fn sm_carrier(
+    plan: &crate::config::StatmuxPlan,
+    pcr_ms: u64,
+    (id, pool_ts, carrier_flex): (CarrierId, u64, std::sync::Arc<crate::audio::CarrierFlex>),
+    progs: &[&HubSession],
+) -> Result<SmCarrier, String> {
+    // Elementary pool: the transport pool less each program's fixed overhead, at 184/188.
+    let plans: Vec<ProgramPlan> = progs.iter().map(|s| s.plan.clone()).collect();
+    let overhead = crate::config::video_overhead_ts(&plans, pcr_ms);
+    let mut flex = FlexState {
+        flex: carrier_flex,
+        base_ts: pool_ts,
+        overhead_ts: overhead,
+        down_since: Vec::new(),
+        requested: 0,
+    };
+    let tracks = flex.flex.tracks();
+    flex.down_since = vec![None; tracks.len()];
+    // The pool starts with what the auto tracks leave of their ceilings.
+    let start_ts = flex.pool_ts(
+        &tracks,
+        tracks
+            .iter()
+            .map(|t| t.granted_ts.load(std::sync::atomic::Ordering::Relaxed)),
+    );
+    let pool_es = pool_es(start_ts, overhead);
+    flex.requested = pool_es;
+    let params: Vec<(tb_statmux::ProgramKey, tb_statmux::ProgramParams)> = progs
+        .iter()
+        .map(|s| {
+            (
+                s.plan.id.statmux(),
+                tb_statmux::ProgramParams {
+                    min_bps: s.plan.min_bps,
+                    max_bps: s.plan.max_bps,
+                    weight: s.plan.weight,
+                },
+            )
+        })
+        .collect();
+    let cfg = tb_statmux::Config {
+        pool_bps: pool_es,
+        alpha: plan.alpha,
+        max_step: plan.max_step,
+        hysteresis: plan.hysteresis,
+        smoothing: 0.3,
+        delay: HZ / 2,
+    };
+    let (ctl, _) = tb_statmux::Controller::new(cfg, &params)
+        .map_err(|e| format!("statmux carrier {id}: {e}"))?;
+    Ok(SmCarrier {
+        id,
+        ctl: Some(ctl),
+        flex,
+    })
 }
 
 /// The film assembler's settings for a format. Pictures shown for other than one frame period
@@ -2350,7 +2414,7 @@ impl Join {
 pub fn run<D: SurfaceDevice>(
     mut eng: Engine<D>,
     mut sessions: Vec<HubSession>,
-    timing: HubTiming,
+    mut timing: HubTiming,
     statmux: Option<StatmuxSetup>,
     overload: Option<OverloadSetup>,
     card: Option<CardSetup>,
@@ -2711,7 +2775,21 @@ pub fn run<D: SurfaceDevice>(
                 eng: &mut eng,
                 dc: dc.as_mut(),
             };
+            if let Some(m) = sm.as_mut() {
+                // carriers added: a controller each, with no program yet
+                for (id, pool_ts, flex) in r.carriers {
+                    match sm_carrier(&m.plan, m.pcr_ms, (id, pool_ts, flex), &[]) {
+                        Ok(c) => {
+                            m.carriers.push(c);
+                            timing.stats.add_statmux(id);
+                        }
+                        Err(e) => tracing::error!("reload: carrier {id}'s statmux: {e}"),
+                    }
+                }
+                m.leaving.extend(r.carriers_gone);
+            }
             if let (Some(p), Some(m)) = (r.statmux, sm.as_mut()) {
+                m.plan = p;
                 for ctl in m.carriers.iter_mut().filter_map(|c| c.ctl.as_mut()) {
                     if let Err(e) = ctl.set_tuning(p.alpha, p.max_step, p.hysteresis) {
                         tracing::error!("reload: the statmux's settings: {e}");
@@ -3834,6 +3912,31 @@ pub fn run<D: SurfaceDevice>(
                         step = Some((i, p.clone(), to, why));
                     }
                 }
+            }
+        }
+        // A carrier a reload took off: its controller goes once its programs have (none in
+        // the hub, none waiting to join or to leave).
+        if let Some(m) = sm.as_mut()
+            && !m.leaving.is_empty()
+        {
+            let gone: Vec<CarrierId> = m
+                .leaving
+                .iter()
+                .copied()
+                .filter(|c| {
+                    !sessions.iter().any(|s| s.carrier == *c)
+                        && !joining.iter().any(|j| j.session.carrier == *c)
+                        && !adds.iter().any(|a| a.0.carrier == *c)
+                })
+                .collect();
+            for c in gone {
+                m.leaving.retain(|x| *x != c);
+                m.carriers.retain(|x| x.id != c);
+                timing.stats.retire_statmux(c);
+                tracing::info!(
+                    carrier = c.get(),
+                    "statmux: the carrier's controller has gone"
+                );
             }
         }
         // A reload's programs taken off and added (SPEC §13.4), one at a time, when no switch

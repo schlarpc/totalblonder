@@ -76,6 +76,10 @@ pub enum CarrierMsg {
     /// when it has taken effect, and the slot `.1` is given back then (or at once, if the mux
     /// refuses the change).
     Tagged(Box<CarrierMsg>, u64),
+    /// A reload takes the carrier off (SPEC §13.4): once its programs have gone (each taken
+    /// off as a reload takes a program off) and its tables have no change waiting, it sends
+    /// [`CarrierState::TAIL`] more of its tables and ends ([`CarrierState::finished`]).
+    End,
 }
 
 /// The mux configuration of a carrier.
@@ -148,6 +152,10 @@ pub struct CarrierState {
     pub switch_log: bool,
     /// The carrier's tables, told when a change holding its slot has taken effect.
     pub tables: Option<std::sync::Arc<crate::on_air::CarrierTables>>,
+    /// A reload takes it off ([`CarrierMsg::End`]).
+    ending: bool,
+    /// Process time since which it has had no program and no table change waiting.
+    empty_since: Option<u64>,
 }
 
 impl CarrierState {
@@ -164,9 +172,32 @@ impl CarrierState {
                 last_wall: None,
                 switch_log: false,
                 tables: None,
+                ending: false,
+                empty_since: None,
             },
             tx,
         )
+    }
+
+    /// How long a carrier taken off goes on once its programs have gone: its PAT without
+    /// them, its MGT and CVCT (each at least every 150 ms, SPEC §7.6) go out a few times.
+    pub const TAIL: u64 = HZ / 2;
+
+    /// A carrier a reload took off ([`CarrierMsg::End`]) is done at process time `t`: it has
+    /// no program, its tables have no change waiting (no program held to be added or taken
+    /// off, no change in flight) and it has gone on for [`CarrierState::TAIL`] so. Its output
+    /// then ends after what it has made.
+    pub fn finished(&mut self, t: u64) -> bool {
+        if !self.ending {
+            return false;
+        }
+        let settled = self.tables.as_ref().is_none_or(|x| x.settled());
+        if self.mux.programs().next().is_some() || !settled {
+            self.empty_since = None;
+            return false;
+        }
+        let since = *self.empty_since.get_or_insert(t);
+        t >= since + Self::TAIL
     }
 
     /// Moves everything queued into the mux, and tells the tables which of their changes
@@ -248,6 +279,10 @@ impl CarrierState {
                     self.mux.end_video(p.mux());
                     Ok(())
                 }
+                CarrierMsg::End => {
+                    self.ending = true;
+                    Ok(())
+                }
             };
             if let Err(e) = r {
                 self.refused.inc();
@@ -313,6 +348,42 @@ pub struct CarrierGauges {
     group: crate::control::SeriesGroup,
     /// The carrier.
     carrier: CarrierId,
+}
+
+impl CarrierGauges {
+    /// [`CarrierGauges::register`] into `group` (a carrier a reload adds).
+    pub fn register_in(group: &crate::control::SeriesGroup, c: &CarrierPlan) -> Self {
+        let mut reg = crate::control::Registry::default();
+        let mut g = Self::register(&mut reg, c);
+        group.add(reg.series());
+        g.group = group.clone();
+        g
+    }
+
+    /// Retires every series of the carrier and of its programs (it has ended).
+    pub fn retire(&mut self) {
+        use crate::control::Value;
+        let mut values: Vec<Value> = [
+            &self.slots,
+            &self.nulls,
+            &self.skipped,
+            &self.tables,
+            &self.table_overruns,
+            &self.table_deferrals,
+            &self.underruns,
+            &self.send_errors,
+            &self.skipped_datagrams,
+            &self.late_max_us,
+        ]
+        .into_iter()
+        .chain(&self.findings)
+        .map(|g| Value::Gauge(g.clone()))
+        .collect();
+        for (_, g) in self.programs.drain(..) {
+            values.extend(Self::values(&g));
+        }
+        self.group.retire_values(&values);
+    }
 }
 
 /// One program's series on its carrier.
@@ -674,13 +745,40 @@ pub fn run_realtime(
     mut checker: Option<tb_ts_verify::Checker>,
     producers_stopped: &std::sync::atomic::AtomicBool,
     drained: &std::sync::atomic::AtomicBool,
-) -> CarrierState {
+) -> Option<CarrierState> {
     let mut last = 0u64;
     let mut logged_in_window = 0u32;
     let mut window = 0u64;
     while !clock.stopping() {
         c.drain();
         let t = clock.now();
+        // A carrier a reload took off: its last packets are queued; the pacer sends them,
+        // then takes it out and closes its socket. Its series go.
+        if c.finished(t) {
+            gauges.update(&mut c);
+            log_stats(&c);
+            if let Some(s) = &gauges.tx {
+                use std::sync::atomic::Ordering::Relaxed;
+                tracing::info!(
+                    carrier = c.id.get(),
+                    sent = s.sent.load(Relaxed),
+                    underruns = s.underruns.load(Relaxed),
+                    stale = s.stale.load(Relaxed),
+                    skipped = s.skipped.load(Relaxed),
+                    send_errors = s.send_errors.load(Relaxed),
+                    late_max_us = s.late_max_ns.load(Relaxed) / 1000,
+                    "pacer of a carrier taken off"
+                );
+            }
+            gauges.retire();
+            drained.store(true, std::sync::atomic::Ordering::Relaxed);
+            feeder.finish();
+            tracing::info!(
+                carrier = c.id.get(),
+                "carrier taken off: its stream has ended"
+            );
+            return None;
+        }
         c.wall(t, clock.unix_nanos_at(t));
         match checker.as_mut() {
             Some(k) => feeder.pump_tap(&mut c.mux, &mut |p| k.push(p)),
@@ -718,7 +816,7 @@ pub fn run_realtime(
         }
         std::thread::sleep(Duration::from_millis(1));
     }
-    c
+    Some(c)
 }
 
 /// Logs each video stream change the mux completed (`tb_mux::SwitchReport`): one line with

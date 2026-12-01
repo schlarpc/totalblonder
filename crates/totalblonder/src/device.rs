@@ -18,7 +18,7 @@ use tb_eqam::client::{ClientConfig, Next};
 use tb_eqam::controller::Controller;
 use tb_eqam::plan::DesiredState;
 use tb_eqam::supervisor::{Action, DeviceMetrics, Sample, SupervisorConfig};
-use tb_eqam::types::Credentials;
+use tb_eqam::types::{Credentials, Slot};
 use tb_eqam::{Method, Request, Response, TransportFailure};
 
 use crate::control::Registry;
@@ -185,19 +185,21 @@ impl Http {
 type SeriesKey = (&'static str, Vec<(&'static str, String)>);
 
 /// The device metrics for the control API: every series [`tb_eqam::supervisor::DeviceMetrics`]
-/// can report for the configured slots, registered at start, plus the alarm count. A series
-/// the box has not reported yet has nothing measured, not 0 (an RF module not yet read is
-/// not "unlocked").
+/// can report, plus the alarm count. A series the box has not reported yet has nothing
+/// measured, not 0 (an RF module not yet read is not "unlocked"). The per-carrier series are
+/// registered for all 16 slots, and only those of the slots the desired state assigns a
+/// stream are set ([`DeviceGauges::set`]); the others have nothing, so a carrier a reload
+/// adds has its series and one it takes off has none.
 #[derive(Debug, Clone, Default)]
 pub struct DeviceGauges {
-    series: HashMap<SeriesKey, Reading>,
+    series: HashMap<SeriesKey, (Reading, Option<Slot>)>,
     /// `device_alarms_total`: alarms raised since start.
     alarms: Gauge,
 }
 
 impl DeviceGauges {
-    /// Registers the series. Per-carrier series exist for the slots `desired` assigns.
-    pub fn register(reg: &mut Registry, desired: &DesiredState) -> Self {
+    /// Registers the series.
+    pub fn register(reg: &mut Registry) -> Self {
         let mut all = DeviceMetrics {
             uptime_seconds: Some(0),
             rf_locked: [Some(false); 4],
@@ -205,7 +207,7 @@ impl DeviceGauges {
             temperature_tenths_f: Some(0),
             ..DeviceMetrics::default()
         };
-        for s in desired.streams.assigned() {
+        for s in Slot::all() {
             let i = s.index();
             all.input_present[i] = Some(false);
             all.bitrate_bps[i] = Some(0);
@@ -218,7 +220,13 @@ impl DeviceGauges {
             .into_iter()
             .map(|x| {
                 let g = reg.reading(x.name, x.labels.clone());
-                ((x.name, x.labels), g)
+                let slot = x
+                    .labels
+                    .iter()
+                    .find(|(k, _)| *k == "carrier")
+                    .and_then(|(_, v)| v.parse::<u8>().ok())
+                    .and_then(|n| Slot::new(n).ok());
+                ((x.name, x.labels), (g, slot))
             })
             .collect();
         DeviceGauges {
@@ -227,10 +235,18 @@ impl DeviceGauges {
         }
     }
 
-    /// Copies the samples into the registered series; others are ignored.
-    fn set(&self, samples: Vec<Sample>) {
+    /// Copies the samples into the registered series: a carrier's only for the slots
+    /// `assigned` (the desired state's), the other slots' cleared; others are ignored.
+    fn set(&self, samples: Vec<Sample>, assigned: &std::collections::BTreeSet<Slot>) {
+        for (g, slot) in self.series.values() {
+            if slot.is_some_and(|s| !assigned.contains(&s)) {
+                g.clear();
+            }
+        }
         for x in samples {
-            if let Some(g) = self.series.get(&(x.name, x.labels)) {
+            if let Some((g, slot)) = self.series.get(&(x.name, x.labels))
+                && slot.is_none_or(|s| assigned.contains(&s))
+            {
                 // Every device value is a count, a flag or a positive reading.
                 g.set(x.value.max(0.0) as u64);
             }
@@ -338,6 +354,8 @@ pub fn run(
     clock: &dyn Clock,
 ) {
     let (mut seen, desired) = want_desired.get();
+    // the slots whose series are set (a reload's carriers added and taken off move them)
+    let mut assigned = desired.streams.assigned();
     let http = match Http::new(&base) {
         Ok(h) => h,
         Err(e) => {
@@ -408,6 +426,7 @@ pub fn run(
         // (a reload's desired state: the programs each stream carries, SPEC §13.4)
         if let Some((g, d)) = want_desired.newer(seen) {
             seen = g;
+            assigned = d.streams.assigned();
             ctl.supervisor_mut().set_desired(d, now);
             tracing::info!("device: the desired state follows a reload");
         }
@@ -462,7 +481,10 @@ pub fn run(
             Next::WaitUntil(t) => Some(t.saturating_sub(now)),
             Next::Idle | Next::AwaitingResponse => Some(Duration::from_secs(1)),
         };
-        gauges.set(ctl.supervisor().metrics().samples(ctl.client().refused()));
+        gauges.set(
+            ctl.supervisor().metrics().samples(ctl.client().refused()),
+            &assigned,
+        );
         if let Some(d) = wait {
             std::thread::sleep(d.min(Duration::from_millis(500)));
         }
@@ -794,7 +816,7 @@ mod tests {
         assert_eq!(p[0].streams[0].pid, 0x31);
         assert_eq!(p[0].streams[0].kind, "MPEG-2 Video");
         let mut reg = Registry::default();
-        let g = DeviceGauges::register(&mut reg, &d.desired);
+        let g = DeviceGauges::register(&mut reg);
         // (before the first poll nothing is measured: no series reads as a 0)
         let before = reg.prometheus();
         assert!(
@@ -811,7 +833,8 @@ mod tests {
         };
         m.timestamp_errors[0] = Some(83);
         m.timestamp_errors[15] = Some(5); // slot 16 is not configured: not exported
-        g.set(m.samples(&Default::default()));
+        let assigned = d.desired.streams.assigned();
+        g.set(m.samples(&Default::default()), &assigned);
         let text = reg.prometheus();
         for line in [
             "device_reachable 1",
@@ -830,7 +853,7 @@ mod tests {
         // a later poll that reads them
         m.rf_locked[3] = Some(false);
         m.ts_sync_errors[0] = Some(0);
-        g.set(m.samples(&Default::default()));
+        g.set(m.samples(&Default::default()), &assigned);
         let text = reg.prometheus();
         for line in [
             "device_ts_sync_errors_total{carrier=\"1\"} 0",

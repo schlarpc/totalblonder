@@ -18,6 +18,8 @@ use crate::time::{Clock, HZ};
 
 /// One carrier's inputs to the builder.
 pub struct TableTarget {
+    /// The carrier.
+    pub id: crate::ids::CarrierId,
     /// The lineup.
     pub lineup: Carrier,
     /// The mux queue.
@@ -105,9 +107,16 @@ impl StateFile {
         }))
     }
 
-    /// Writes every carrier's versions (the source ids are kept as they are).
+    /// Writes the versions of the carriers in `all`; those of other carriers (one a reload
+    /// took off, one not in this run) are kept, so a carrier that comes back goes on from its
+    /// last versions (SPEC §7.3). The source ids are kept as they are.
     pub fn save(&self, all: &mut [(u16, &mut Versions)]) -> std::io::Result<()> {
-        let mut versions = serde_json::Map::new();
+        let mut root = self.read();
+        let mut versions = root
+            .get("versions")
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default();
         for (tsid, v) in all.iter_mut() {
             let rows: Vec<serde_json::Value> = v
                 .export()
@@ -124,7 +133,6 @@ impl StateFile {
                 .collect();
             versions.insert(tsid.to_string(), serde_json::Value::Array(rows));
         }
-        let mut root = self.read();
         root.insert("versions".into(), serde_json::Value::Object(versions));
         self.write(root)
     }
@@ -195,6 +203,11 @@ fn report_skipped(cycle: &tb_telemetry::Wide, tsid: u16, s: tb_psip::build::Skip
 /// thread's next second, and the tables rebuilt then.
 pub type TablesMailbox = std::sync::Arc<std::sync::Mutex<Option<crate::reload::TablesChange>>>;
 
+/// Carriers a reload adds, for the table thread (SPEC §13.4): taken before the mailbox's
+/// change, each built from then on. A carrier whose mux has gone (its queue closed: one a
+/// reload took off, ended) is dropped by the thread.
+pub type TableJoins = std::sync::Arc<std::sync::Mutex<Vec<TableTarget>>>;
+
 /// Makes the schedule file's reader for a path and the rating systems (`None`: no schedule),
 /// with the HLS inputs' guide feeds and the plant's services: at start, and when a reload
 /// changes either.
@@ -224,6 +237,8 @@ pub struct TablesSetup {
     pub make_schedule: MakeSchedule,
     /// A reload's changes, if the server takes reloads.
     pub reload: Option<TablesMailbox>,
+    /// Carriers a reload adds, if the server takes reloads.
+    pub joins: Option<TableJoins>,
 }
 
 /// Rebuilds every `period` of process time until the clock stops, saving versions to the
@@ -242,25 +257,34 @@ pub fn run(mut targets: Vec<TableTarget>, setup: TablesSetup, clock: &dyn Clock)
         file,
         make_schedule,
         reload,
+        joins,
     } = setup;
     let mut schedule = make_schedule(schedule_path.clone(), &ratings);
     let mut t = clock.now();
     let mut due = t;
     loop {
+        // (carriers a reload added: before its change, which names them)
+        let joined: Vec<TableTarget> = joins
+            .as_ref()
+            .map(|j| std::mem::take(&mut *j.lock().unwrap_or_else(|e| e.into_inner())))
+            .unwrap_or_default();
+        if !joined.is_empty() {
+            for j in &joined {
+                tracing::info!(carrier = j.id.get(), "tables: a carrier joins");
+            }
+            targets.extend(joined);
+            due = t;
+        }
         if let Some(c) = reload
             .as_ref()
             .and_then(|m| m.lock().unwrap_or_else(|e| e.into_inner()).take())
         {
             for target in targets.iter_mut() {
-                if let Some((id, l)) = c
-                    .lineups
-                    .iter()
-                    .find(|(_, l)| l.tsid() == target.lineup.tsid())
-                {
+                if let Some((_, l)) = c.lineups.iter().find(|(id, _)| *id == target.id) {
                     target.lineup = l.clone();
-                    if let Some((_, s)) = c.services.iter().find(|(x, _)| x == id) {
-                        target.services = s.clone();
-                    }
+                }
+                if let Some((_, s)) = c.services.iter().find(|(x, _)| *x == target.id) {
+                    target.services = s.clone();
                 }
             }
             guide = c.guide;
@@ -295,7 +319,7 @@ pub fn run(mut targets: Vec<TableTarget>, setup: TablesSetup, clock: &dyn Clock)
 /// One rebuild of every carrier's tables at Unix time `unix` (seconds), each set sent to its
 /// carrier, and the versions saved to `file` when one changed.
 pub fn rebuild(
-    targets: &mut [TableTarget],
+    targets: &mut Vec<TableTarget>,
     guide: &GuideConfig,
     ratings: &[tb_psip::rating::RatingSystem],
     leap: LeapSeconds,
@@ -314,6 +338,7 @@ pub fn rebuild(
             cycle.level(tracing::Level::WARN);
         }
     }
+    let mut gone = Vec::new();
     if let Some(now) = GpsSeconds::from_unix(unix, leap) {
         for c in targets.iter_mut() {
             let (lineup, (schedules, trimmed)) = match &schedule {
@@ -398,14 +423,21 @@ pub fn rebuild(
             match built {
                 Ok(set) => {
                     report_skipped(&cycle, c.lineup.tsid(), set.skipped);
-                    if c.tx.try_send(CarrierMsg::Tables(set)).is_err() {
-                        tracing::warn!(
-                            tsid = c.lineup.tsid(),
-                            "table set not delivered: queue full"
-                        );
-                        cycle.add("queue_full", 1u64).level(tracing::Level::WARN);
-                    } else {
-                        cycle.add("delivered", 1u64);
+                    match c.tx.try_send(CarrierMsg::Tables(set)) {
+                        Ok(()) => {
+                            cycle.add("delivered", 1u64);
+                        }
+                        Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                            tracing::warn!(
+                                tsid = c.lineup.tsid(),
+                                "table set not delivered: queue full"
+                            );
+                            cycle.add("queue_full", 1u64).level(tracing::Level::WARN);
+                        }
+                        // (a carrier a reload took off has ended: it is dropped below)
+                        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                            gone.push(c.id);
+                        }
                     }
                 }
                 Err(e) => {
@@ -414,6 +446,12 @@ pub fn rebuild(
                 }
             }
         }
+    }
+    if !gone.is_empty() {
+        for g in &gone {
+            tracing::info!(carrier = g.get(), "tables: a carrier has ended");
+        }
+        targets.retain(|c| !gone.contains(&c.id));
     }
     if let Some(f) = file
         && targets.iter().any(|c| c.tables.lock().versions.dirty > 0)
