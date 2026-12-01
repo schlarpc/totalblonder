@@ -39,7 +39,10 @@ impl Cx {
                 self.notes.push(Note {
                     key: loc.path().to_owned(),
                     value: format!("{default:?}"),
-                    why: "default".into(),
+                    why: match loc.origin() {
+                        Some(o) => format!("default, in the value set in {o}"),
+                        None => "default".into(),
+                    },
                 });
                 (default, loc.clone())
             }
@@ -901,7 +904,7 @@ impl<'a> Levels<'a> {
 fn inherited<T>(loc: &Loc, key: &str, v: Option<(&S<T>, &'static str)>) -> Loc {
     match v {
         Some((s, "")) => loc.key(key).at(s.span()),
-        Some((s, o)) => loc.key(format!("{key} (set in {o})")).at(s.span()),
+        Some((s, o)) => loc.key(key).at(s.span()).set_in(o),
         None => loc.key(key),
     }
 }
@@ -1338,13 +1341,7 @@ fn program(
     let mut audio = Vec::new();
     let mut ps_audio = Vec::new();
     for (k, a) in tracks.iter().enumerate() {
-        let aloc0 = ploc.key("audio").nth(k + 1).at(a.span());
-        let aloc = if aorigin.is_empty() {
-            aloc0
-        } else {
-            ploc.key(format!("audio[{}] (set in {aorigin})", k + 1))
-                .at(a.span())
-        };
+        let aloc = ploc.key("audio").nth(k + 1).at(a.span()).set_in(aorigin);
         let (plan, desc) = track(
             cx,
             &aloc,
@@ -1827,10 +1824,7 @@ fn track(
             if !has_live {
                 let at = match (&a.passthrough, pass_origin) {
                     (Some(s), _) => aloc.of("passthrough", s),
-                    (None, Some(o)) => aloc.key(format!(
-                        "passthrough (set in {})",
-                        if o.is_empty() { "the program" } else { o }
-                    )),
+                    (None, Some(o)) => aloc.key("passthrough").set_in(o),
                     (None, None) => aloc.key("passthrough"),
                 };
                 return Err(at.err("passthrough needs a live input (a standby input and the slate are always encoded)"));

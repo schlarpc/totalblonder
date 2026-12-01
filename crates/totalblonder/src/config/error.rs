@@ -14,6 +14,8 @@ pub struct ConfigError {
     pub key: String,
     /// The program's service id, where the key is a program's.
     pub service: Option<String>,
+    /// Where an inherited value is set (`[defaults]`, `carrier 2`), when not at `key` itself.
+    pub set_in: Option<String>,
     /// Line and column (1-based) of the value, or of the table that holds it.
     pub at: Option<(usize, usize)>,
     /// What is wrong, what is legal, what to change.
@@ -26,6 +28,9 @@ impl ConfigError {
         let mut detail = Vec::new();
         if let Some(svc) = &self.service {
             detail.push(format!("service {svc:?}"));
+        }
+        if let Some(o) = &self.set_in {
+            detail.push(format!("set in {o}"));
         }
         if let Some((l, c)) = self.at {
             detail.push(format!("line {l}, column {c}"));
@@ -49,6 +54,7 @@ impl ConfigError {
         ConfigError {
             key: String::new(),
             service: None,
+            set_in: None,
             at: None,
             message: message.into(),
         }
@@ -79,6 +85,7 @@ impl Lines {
 pub(crate) struct Loc {
     key: String,
     service: Option<String>,
+    set_in: Option<&'static str>,
     span: Option<Range<usize>>,
     lines: Lines,
 }
@@ -89,6 +96,7 @@ impl Loc {
         Loc {
             key: String::new(),
             service: None,
+            set_in: None,
             span: None,
             lines,
         }
@@ -136,6 +144,20 @@ impl Loc {
         }
     }
 
+    /// The same place, its value inherited from `origin` (`[defaults]`, `carrier 2`; empty:
+    /// the program's own).
+    pub(crate) fn set_in(&self, origin: &'static str) -> Self {
+        Loc {
+            set_in: (!origin.is_empty()).then_some(origin),
+            ..self.clone()
+        }
+    }
+
+    /// Where an inherited value is set, if elsewhere.
+    pub(crate) fn origin(&self) -> Option<&'static str> {
+        self.set_in
+    }
+
     /// The key path.
     pub(crate) fn path(&self) -> &str {
         &self.key
@@ -146,6 +168,7 @@ impl Loc {
         ConfigError {
             key: self.key.clone(),
             service: self.service.clone(),
+            set_in: self.set_in.map(str::to_owned),
             at: self.span.as_ref().map(|s| self.lines.at(s.start)),
             message: message.into(),
         }
@@ -172,6 +195,7 @@ pub(crate) fn parse_error(lines: &Lines, e: &toml::de::Error) -> ConfigError {
     ConfigError {
         key: String::new(),
         service: None,
+        set_in: None,
         at: e.span().map(|s| lines.at(s.start)),
         message: e.message().to_owned(),
     }

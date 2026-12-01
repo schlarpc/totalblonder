@@ -236,7 +236,10 @@ fn errors_carry_their_place() {
         plant("", &["video = { max_kbps = 4000 }"], "")
     );
     let e = load(&t).unwrap_err();
-    assert!(e.key.contains("video.format (set in [defaults])"), "{e}");
+    assert_eq!(
+        (e.key.as_str(), e.set_in.as_deref()),
+        ("carrier.1.program.1.video.format", Some("[defaults]"))
+    );
     assert_eq!(e.at, Some((2, 20)));
     // a cross reference
     let e = load(&plant(
