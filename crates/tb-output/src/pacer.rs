@@ -48,6 +48,16 @@
 //!   turn, one datagram each. So a carrier that catches up (at most `rate × (max_late +
 //!   batch) + 1` datagrams) cannot hold back the others for longer than one send per pass.
 //!
+//! # Carriers that join and leave
+//!
+//! A carrier may join a running pacer ([`Joiner::join`]) and leaves it when its mux side is
+//! done: once its [`Feeder`] is dropped ([`Feeder::finish`]) and every block it queued has
+//! been sent at its time, the carrier is taken out of the pass and its sink flushed and
+//! dropped (its socket closed). So a carrier a reload takes off sends its last packets at
+//! their times and then nothing: no null datagram follows its end. A pacer whose datagrams
+//! go to the kernel ahead of time ([`PacerTiming::ahead`]) takes only a carrier whose sink
+//! is timed too: [`Joiner::join`] gives an untimed one back, so it can never be sent early.
+//!
 //! RTP: the sequence number is a function of the datagram's index (`k` minus the first index,
 //! modulo 2¹⁶), so it advances over skipped datagrams and the receiver sees the loss as a gap.
 //! The timestamp is the STC of the datagram's first slot, as always (RFC 2250 §2); a skip
@@ -156,6 +166,22 @@ impl CarrierTx {
     pub fn timed(&self) -> bool {
         self.sink.timed()
     }
+
+    /// Its mux side is done: the [`Feeder`] is gone and every block it queued has been taken.
+    /// (A block that is here waits for its time; one in the queue is taken now.)
+    fn finished(&mut self) -> bool {
+        if self.pending.is_some() {
+            return false;
+        }
+        match self.rx.try_recv() {
+            Ok(b) => {
+                self.pending = Some(b);
+                false
+            }
+            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Disconnected) => true,
+        }
+    }
 }
 
 /// Makes the two halves of one carrier's output. `lead` is how far ahead of the pacer the mux
@@ -246,6 +272,10 @@ impl Feeder {
     pub fn position(&self) -> u64 {
         self.pos.get()
     }
+
+    /// The carrier's last block is queued: the pacer sends what is queued at its times, then
+    /// takes the carrier out and closes its sink.
+    pub fn finish(self) {}
 }
 
 /// Timing of the pacer loop.
@@ -493,21 +523,62 @@ fn pass(
 }
 
 /// Runs the pacer for `carriers` until `stop` is set. `epoch` is the instant of slot 0 of every
-/// carrier. Flushes the sinks on return.
+/// carrier. Flushes the sinks on return. A carrier whose [`Feeder`] is dropped leaves once
+/// its queue is sent; the pacer returns when none is left.
 ///
 /// Datagrams that the thread could not send within [`PacerTiming::max_late`] of their due time
 /// are skipped, never sent late in a burst; see the module documentation for the bound.
-pub fn run(
-    mut carriers: Vec<CarrierTx>,
-    epoch: Instant,
-    mut timing: PacerTiming,
-    stop: &AtomicBool,
-) {
-    // Ahead of time only if every sink sends at the time it is given: one that does not
-    // would send its datagrams `ahead` early, in bursts.
+pub fn run(carriers: Vec<CarrierTx>, epoch: Instant, timing: PacerTiming, stop: &AtomicBool) {
+    let (g, joiner) = group(carriers, timing);
+    drop(joiner);
+    g.run(epoch, stop);
+}
+
+/// A pacer's carriers and timing, to run on its thread ([`Group::run`]); carriers join it
+/// through its [`Joiner`].
+pub struct Group {
+    carriers: Vec<CarrierTx>,
+    timing: PacerTiming,
+    /// The kernel's clock base, when datagrams go ahead with their transmit time.
+    base: Option<(Instant, u64)>,
+    joins: Receiver<CarrierTx>,
+}
+
+/// Where carriers join a running pacer ([`Group`]).
+#[derive(Clone)]
+pub struct Joiner {
+    tx: std::sync::mpsc::Sender<CarrierTx>,
+    ahead: bool,
+}
+
+impl Joiner {
+    /// Hands `c` to the pacer, which sends its datagrams from its next pass. A pacer that
+    /// sends ahead of time takes only a timed sink: an untimed carrier is given back, as is
+    /// one whose pacer has ended.
+    // (the carrier given back is the error: it is not lost)
+    #[allow(clippy::result_large_err, reason = "the carrier itself is given back")]
+    pub fn join(&self, c: CarrierTx) -> Result<(), CarrierTx> {
+        if self.ahead && !c.timed() {
+            return Err(c);
+        }
+        self.tx.send(c).map_err(|e| e.0)
+    }
+
+    /// The pacer hands datagrams to the kernel ahead of time: only timed sinks join it.
+    pub fn ahead(&self) -> bool {
+        self.ahead
+    }
+}
+
+/// A pacer for `carriers` with `timing`, and where more carriers join it. Ahead of time
+/// ([`PacerTiming::ahead`]) only if every sink sends at the time it is given (one that does
+/// not would send its datagrams `ahead` early, in bursts) and the kernel's clock is read.
+pub fn group(mut carriers: Vec<CarrierTx>, mut timing: PacerTiming) -> (Group, Joiner) {
+    let mut base = None;
     if timing.ahead > Duration::ZERO {
-        let base = crate::sink::monotonic_now();
-        if carriers.iter().all(CarrierTx::timed) && base.is_some() {
+        let b = crate::sink::monotonic_now();
+        if carriers.iter().all(CarrierTx::timed) && b.is_some() {
+            base = b;
             for c in &mut carriers {
                 c.txtime = base;
             }
@@ -517,10 +588,77 @@ pub fn run(
             timing.ahead = Duration::ZERO;
         }
     }
-    while !stop.load(Ordering::Relaxed) {
-        match pass(&mut carriers, epoch, timing, &mut Instant::now) {
-            Pass::Sent => {}
-            Pass::Idle(None) => break,
+    let (tx, joins) = std::sync::mpsc::channel();
+    (
+        Group {
+            carriers,
+            timing,
+            base,
+            joins,
+        },
+        Joiner {
+            tx,
+            ahead: timing.ahead > Duration::ZERO,
+        },
+    )
+}
+
+impl Group {
+    /// Runs the pacer until `stop` is set, or until it has no carrier and no [`Joiner`] is
+    /// left. Flushes the sinks on return.
+    pub fn run(mut self, epoch: Instant, stop: &AtomicBool) {
+        let timing = self.timing;
+        let mut open = true;
+        while !stop.load(Ordering::Relaxed) {
+            self.take_joins(&mut open);
+            self.retire_finished();
+            if self.carriers.is_empty() {
+                if !open {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            self.step(epoch, timing);
+        }
+        for c in &mut self.carriers {
+            let _ = c.sink.flush();
+        }
+    }
+
+    /// The carriers that joined since the last pass.
+    fn take_joins(&mut self, open: &mut bool) {
+        loop {
+            match self.joins.try_recv() {
+                Ok(mut c) => {
+                    c.txtime = self.base;
+                    self.carriers.push(c);
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    *open = false;
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Takes out every carrier whose mux side is done and whose queue has been sent.
+    fn retire_finished(&mut self) {
+        self.carriers.retain_mut(|c| {
+            if c.finished() {
+                let _ = c.sink.flush();
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    /// One pass, and the sleep to the next datagram when nothing was due.
+    fn step(&mut self, epoch: Instant, timing: PacerTiming) {
+        match pass(&mut self.carriers, epoch, timing, &mut Instant::now) {
+            Pass::Sent | Pass::Idle(None) => {}
             Pass::Idle(Some(earliest)) => {
                 let now = Instant::now();
                 // (ahead of time: the next datagram may go `ahead` before it is due)
@@ -536,9 +674,6 @@ pub fn run(
                 }
             }
         }
-    }
-    for c in &mut carriers {
-        let _ = c.sink.flush();
     }
 }
 
@@ -572,6 +707,155 @@ mod tests {
             token_depth: 2,
         })
         .unwrap()
+    }
+
+    /// A sink that counts what it was sent, says whether it is timed, and is seen dropped.
+    struct Counted {
+        sent: Arc<Mutex<Vec<Vec<u8>>>>,
+        timed: bool,
+        _alive: Arc<()>,
+    }
+    impl Sink for Counted {
+        fn send(&mut self, d: &[u8]) -> std::io::Result<()> {
+            if let Ok(mut v) = self.sent.lock() {
+                v.push(d.to_vec());
+            }
+            Ok(())
+        }
+        fn timed(&self) -> bool {
+            self.timed
+        }
+    }
+
+    /// A carrier joins a running pacer at the slot of its time and leaves it when its feeder
+    /// is finished: every block it queued is sent, then nothing (no null datagram after its
+    /// end), and its sink is dropped. The carrier that was there all along goes on.
+    #[test]
+    fn a_carrier_joins_and_leaves_a_running_pacer() {
+        let ms = Duration::from_millis;
+        let (a_got, b_got) = (
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(Mutex::new(Vec::new())),
+        );
+        let mut ma = mux();
+        let (mut fa, ta) = carrier_output(
+            *ma.clock(),
+            Framing::Udp,
+            PerDatagram::SEVEN,
+            ms(20),
+            Box::new(Collect(a_got.clone())),
+            0,
+        );
+        let a_stats = ta.stats.clone();
+        let (g, joiner) = group(vec![ta], PacerTiming::default());
+        assert!(!joiner.ahead());
+        let stop = Arc::new(AtomicBool::new(false));
+        let epoch = Instant::now() + ms(5);
+        let s2 = stop.clone();
+        let h = std::thread::spawn(move || g.run(epoch, &s2));
+        let pump_a = |fa: &mut Feeder, ma: &mut Mux, d: Duration| {
+            let end = Instant::now() + d;
+            while Instant::now() < end {
+                fa.pump(ma);
+                std::thread::sleep(ms(1));
+            }
+        };
+        pump_a(&mut fa, &mut ma, ms(100));
+        // B joins at the slot of now
+        let alive = Arc::new(());
+        let mut mb = mux();
+        let now_stc = tb_ts::Stc((epoch.elapsed().as_nanos() * 27 / 1000) as u64 + 27_000);
+        let start = mb.clock().slot_at_or_after(now_stc);
+        let (mut fb, tb) = carrier_output(
+            *mb.clock(),
+            Framing::Udp,
+            PerDatagram::SEVEN,
+            ms(20),
+            Box::new(Counted {
+                sent: b_got.clone(),
+                timed: false,
+                _alive: alive.clone(),
+            }),
+            start,
+        );
+        let b_stats = tb.stats.clone();
+        assert!(joiner.join(tb).is_ok());
+        let end = Instant::now() + ms(150);
+        while Instant::now() < end {
+            fa.pump(&mut ma);
+            fb.pump(&mut mb);
+            std::thread::sleep(ms(1));
+        }
+        let queued_to = mb.slot();
+        fb.finish();
+        pump_a(&mut fa, &mut ma, ms(150));
+        // B has left: its sink was dropped, and nothing was sent after its last block
+        assert_eq!(Arc::strong_count(&alive), 1, "B's sink is still held");
+        let sent_b = b_got.lock().unwrap().len() as u64;
+        let (sk, un) = (
+            b_stats.skipped.load(Ordering::Relaxed),
+            b_stats.underruns.load(Ordering::Relaxed),
+        );
+        // every datagram of B from its start to its last queued slot, sent or skipped once
+        // (the first datagram starts at `start` rounded down to a datagram)
+        assert_eq!(
+            sent_b + sk,
+            (queued_to - start / 7 * 7) / 7,
+            "{un} underruns"
+        );
+        assert!(
+            b_stats.sent.load(Ordering::Relaxed) + un == sent_b,
+            "sent {sent_b}"
+        );
+        // A went on throughout
+        let a_n = a_got.lock().unwrap().len() as u64 + a_stats.skipped.load(Ordering::Relaxed);
+        assert!(a_n > 300, "A sent {a_n}");
+        stop.store(true, Ordering::Relaxed);
+        h.join().unwrap();
+    }
+
+    /// A pacer that hands datagrams to the kernel ahead of time takes no untimed carrier: it is
+    /// given back. Without a joiner left and with no carrier, the pacer ends by itself.
+    #[test]
+    fn an_ahead_pacer_refuses_an_untimed_carrier() {
+        let m = mux();
+        let sink = |timed| {
+            Box::new(Counted {
+                sent: Arc::new(Mutex::new(Vec::new())),
+                timed,
+                _alive: Arc::new(()),
+            })
+        };
+        let out = |timed| {
+            carrier_output(
+                *m.clock(),
+                Framing::Udp,
+                PerDatagram::SEVEN,
+                Duration::from_millis(20),
+                sink(timed),
+                0,
+            )
+        };
+        let (_fa, ta) = out(true);
+        let timing = PacerTiming {
+            ahead: Duration::from_millis(4),
+            ..PacerTiming::default()
+        };
+        let (g, joiner) = group(vec![ta], timing);
+        if crate::sink::monotonic_now().is_none() {
+            return;
+        }
+        assert!(joiner.ahead());
+        let (_fb, untimed) = out(false);
+        assert!(joiner.join(untimed).is_err());
+        let (_fc, timed) = out(true);
+        assert!(joiner.join(timed).is_ok());
+        drop(g);
+        // a pacer with nothing to send and no joiner ends at once
+        let (g, joiner) = group(Vec::new(), PacerTiming::default());
+        drop(joiner);
+        let stop = AtomicBool::new(false);
+        g.run(Instant::now(), &stop);
     }
 
     #[test]
