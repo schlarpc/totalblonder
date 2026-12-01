@@ -190,7 +190,7 @@ overload governor's settings, a subtitle file (in place); a program's format, ce
 raster, ladder and x264 preset (an encoder switch, within the formats, tick and memory the hub
 was built for). Refused with the key and reason: everything else (at first codec, audio,
 inputs, programs and carriers added or removed; each built since, below; still: identities
-on air, output, GPU, the modulator's settings, telemetry, opting into passthrough,
+on air, output, GPU, the modulator's settings, telemetry,
 `[experiment]`). The NixOS module makes a configuration-only `nixos-rebuild switch` a
 reload. Evidence:
 
@@ -460,11 +460,9 @@ reload. Evidence:
     Carrier 1's self-check had one burst of S2/S3 `PCR-ACCURACY` at 182 s (a stall of its
     mux on this machine, as in earlier storms); its file: S1 0, S2 0, one S3 `PAT-INTERVAL`
     at the start, two S4.
-- **Not built (2026-12-01), refused with the key and why:** opting a stream into or out of
-  passthrough (the queues to the hub and the audio thread, the decoder's hold and the
-  track's place in the flexible audio budget are made at start for the streams opted in
-  then), video or audio track changes of a passthrough program, a program added or taken
-  off that passes its input; `--experiment FILE`; reconsidering the restart-only keys. A
+- **Not built (2026-12-01), refused with the key and why:** video or audio track changes of
+  a passthrough program (opting in and out, and passing programs added and taken off, were
+  built since: §1.6k); `--experiment FILE`. A
   carrier's flexible audio budget keeps a place for every track it ever had (a few bytes
   per track a reload adds).
 - Found and fixed on the way: a changed table kept its carousel schedule, so an MGT announced
@@ -1238,6 +1236,59 @@ rule's bound. Offline (synthetic moving input, 4 Mbit/s 480i, `switch_every_s = 
 freeze from 567–634 ms (18 to 21 repeats) to 467–534 ms (15 to 18), the carrier clean, no
 picture dropped as late. The rest is D, a frame period, the grid and the frames the old
 session had been given and not yet coded when it began to hold.
+
+### 1.6k Passthrough opted in and out by reload; `[input] clock` live (2026-12-01) **[built; measured on bagel, not yet on the plant]**
+
+SPEC §9.4, §13.4; GUIDE §12, §15. `passthrough` (video, track, program), `vbv_delay`,
+`trusted_dialnorm` and `[tuning.passthrough]` reload (class *gates*): the program's
+passthrough is made anew on new queues, its runner started again with the new gates and
+hold, the program down its fallback chain and back up; the hub and the audio thread take
+the new ends once the old ones are idle; an MPEG-2 program's encoder is switched for its
+reserved margin and its PMT's STD_descriptor; a track that opts in holds its ceiling once
+granted. A passing program can be added, taken off and moved. `[input] clock` reloads too
+(every input started again).
+
+- **Offline** (`tests/reload.rs`, HIP on bagel, the suite of 14 in about 95 s):
+  `passthrough_opts_in_and_out` (synthetic inputs, which have no gates: everything around
+  the passing). Program b's video and track in then out, its track alone, a passing program
+  added and taken off, a storm of 30 reloads (invalid and refused among them): program a's
+  PES, its PMT and the PAT unchanged, carrier 2 byte-identical, carrier 1 `tb-ts-verify`
+  S1–S3 0, `tb-m2v-verify` and ffmpeg strict on b and on the added program; b's PMT three
+  versions (the STD_descriptor in, then out), not stepped when only the track opts.
+  `the_input_clock_changes_through_the_fallback_chain`: carrier 2 (no input) byte-identical,
+  carrier 1 clean, both programs' video decodes.
+- **Real time, the DVD clip** (dvd1 over UDP from `tools/drift/ts_udp/sender.py`,
+  `LOOP=jump`; a 480i MPEG-2 program p at 8 Mbit/s with one AC-3 track, a slate program q;
+  statmux and self-check on; the carrier to a file). Encoded for 20 s; reload opting p's
+  video and track in: p fell to the slate 1.3 s later (picture held 1 s), back on its input
+  3.5 s after, its encoder switched for the margin with the new PMT at 0.01 s
+  (`video.step direction=reload pmt_video=true`); the video passed 10.0 s after the slate
+  ended and entered passthrough 1.0 s later. It left at the clip's loop (the cut, as
+  always) and passed again 11 s later. The track waited for its loudness: dvd1 says
+  dialnorm 31, the measure was −19.8 LKFS over 181 s gated, so it stayed encoded
+  (`PT-A-LOUDNESS`, as it should). At 261 s the reload opting out: the video left through its
+  switch (gap 266 ms), the slate 2 s later, the encoder switched back with the PMT, the input
+  back 5 s later, encoded to the end. Self-check: S4 only. `tb-ts-verify` on the 301 s file:
+  S1–S3 0. `tb-m2v-verify` on p's video: one S2 `VBV-DELAY-RATE` inside the passed clip (its
+  own vbv_delay, §1.6b), the rest S4; on q: S1–S3 0. ffmpeg strict (`crccheck+buffer+explode
+  -xerror`): q and both tracks 0 errors; p's 8,823 pictures to the file's cut end.
+- **The same with `trusted_dialnorm = [31, 31]`** (in at 10 s, out at 70 s): video and track
+  passed 10.2 and 10.0 s after the slate ended; 1,470 AC-3 frames on air were byte-identical
+  to the input's; both left through their switches at the opt-out. `tb-ts-verify` S1–S3 0,
+  ffmpeg strict clean to the cut end.
+- **A storm of 300 reloads** every 0.5 s on the same plant (p's video and track in; out;
+  invalid; refused (`[tuning.output] mux_lead_ms`); the track alone; out): 200 applied, 50
+  refused, 50 invalid. Settled back on the start's plan, against the start: processes 3 / 3
+  (the server and its decoder worker's sandbox), threads 21 / 21, file descriptors 16 / 16,
+  sockets 4 / 4, memfds 0 / 0, `/dev/shm` 18 / 18, VRAM (fdinfo) 504,312 / 504,312 KiB,
+  metric series 184 / 184. Self-check S4 only. The pacer (no real-time scheduling here):
+  16 datagrams skipped, 1,699 sent 1 to 5 ms late, not chased.
+- **Found on the way, not from this change, not looked into:** ffmpeg with
+  `-err_detect bitstream` added stops on p's video at 5.7 s (`end mismatch`, around the
+  raster step 704 → 720 at the input's first pictures), also in a 20 s run with no reload;
+  `crccheck+buffer+explode` and `tb-m2v-verify` find nothing there.
+- **Not verified:** H.264 programs opting in or out in real time (offline plan and unit
+  tests only); the plant.
 
 ### 1.7 The modulator
 
