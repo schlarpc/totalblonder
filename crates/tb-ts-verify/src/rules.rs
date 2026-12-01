@@ -536,6 +536,8 @@ rules! {
         "Every byte of an audio frame has reached Bn by its presentation time.";
     TstdDelay, "TSTD-DELAY", BufferModel, S2, Yes, "H.222.0 §2.4.2.6; TR 101 290 §5.2.3 item 3.10", "19; 26",
         "No byte of an access unit spends more than 1 s in the buffers: the decoding time is at most 1 s after the arrival of the access unit's first byte (10 s for AVC).";
+    EqamVideoDry, "EQAM-VIDEO-DRY", BufferModel, S1, Yes, "SPEC §10.5 (a requirement of this plant's EQAM-420B, measured; not a standard)", "-",
+        "The first packet of every video PES arrives at least 50 ms before the largest decoding time of the PES before it on the PID, or, when it follows the PES before back to back, not after it: the modulator drops the whole carrier for about half a second when a video PID runs dry by its reckoning.";
     PsipSbOverflow, "PSIP-SB-OVERFLOW", BufferModel, S3, Yes, "SCTE 54 §7.8.1.2; A/65 §7.1; H.222.0 §2.6.30", "18; 83; 81",
         "The smoothing buffer of 0x1FFB and of every EIT and ETT PID (1024 bytes, whole packets in at the TS rate, out at 250,000 bit/s) never overflows.";
 

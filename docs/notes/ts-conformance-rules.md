@@ -134,9 +134,9 @@ elementary stream (the framing the buffer model depends on).
 | PCR and rate | 2 | 1 | 2 | 4 | 9 | 9 |
 | PSIP | 0 | 0 | 40 | 6 | 46 | 46 |
 | cross-check | 2 | 1 | 11 | 2 | 16 | 16 |
-| buffer model | 0 | 9 | 2 | 0 | 11 | 11 |
+| buffer model | 1 | 9 | 2 | 0 | 12 | 12 |
 | elementary stream | 0 | 3 | 4 | 3 | 10 | 10 |
-| **all** | 25 | 43 | 95 | 22 | 185 | 185 |
+| **all** | 26 | 43 | 95 | 22 | 186 | 186 |
 
 ## Scope: packet
 
@@ -346,6 +346,7 @@ elementary stream (the framing the buffer model depends on).
 
 | ID | Sev | Clause | Page | Rule | Checked |
 |---|---|---|---|---|---|
+| `EQAM-VIDEO-DRY` | S1 | SPEC §10.5 (a requirement of this plant's EQAM-420B, measured; not a standard) | - | The first packet of every video PES arrives at least 50 ms before the largest decoding time of the PES before it on the PID, or, when it follows the PES before back to back, not after it: the modulator drops the whole carrier for about half a second when a video PID runs dry by its reckoning. | yes |
 | `TSTD-TB-OVERFLOW` | S2 | H.222.0 §2.4.2.3, §2.4.2.6; TR 101 290 §5.2.3 item 3.3 | 14-15, 19; 25 | The transport buffer TBn (512 bytes, emptied at Rxn: 1.2 x Rmax for MPEG-2 video, 1.2 x BitRate for AVC (H.222.0 §2.14.3.1), 2 Mbit/s for audio) never overflows. | yes |
 | `TSTD-TBSYS-OVERFLOW` | S2 | H.222.0 §2.4.2.3, §2.4.2.6; TR 101 290 §5.2.3 item 3.3 | 14-15, 19; 25 | TBsys (512 bytes, emptied at 1 Mbit/s; fed by PIDs 0 to 3 and the program's PMT PID) never overflows. | yes |
 | `TSTD-TB-EMPTY` | S2 | H.222.0 §2.4.2.6; TR 101 290 §5.2.3 item 3.9 | 19; 26 | TBn and TBsys are empty at least once every second. | yes |

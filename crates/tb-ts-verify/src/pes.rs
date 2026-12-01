@@ -25,6 +25,17 @@ pub(crate) static PTS_LIMITS: [(f64, Rule); 1] = [(0.7, Rule::PtsRepetition)];
 pub(crate) const AF_RAI: u8 = 0x40;
 pub(crate) const AF_ESPI: u8 = 0x20;
 
+/// EQAM-VIDEO-DRY: how long before the largest decoding time already sent on a video PID the
+/// next PES must begin to arrive, s. The modulator of this plant drops the whole carrier when
+/// it arrives after that time (SPEC §10.5, measured: about 0 of slack for a stream at its
+/// cap). 50 ms: the server keeps 66.7 ms by construction, and a PES that comes within 50 ms
+/// of the edge is one picture from a drop.
+pub(crate) const DRY_MARGIN_S: f64 = 0.050;
+
+/// EQAM-VIDEO-DRY: a PES whose first packet comes within this of the last packet of the PES
+/// before it follows that one back to back (it could not have begun earlier), s.
+const BACK_TO_BACK_S: f64 = 0.001;
+
 /// A parsed PES header.
 #[derive(Debug, Clone, Copy, Default)]
 struct PesHdr {
@@ -328,6 +339,13 @@ pub(crate) struct EsState {
     /// Audio: the PTS of the last PES with a frame at its start, and the access units begun
     /// since (included).
     audio_clock: Option<(u64, u32)>,
+    /// Video (EQAM-VIDEO-DRY): the largest decoding time of the PES started so far (stream
+    /// time), the arrival of the last byte of the PES before the one in progress, and of the
+    /// last packet with payload.
+    dry_dts: Option<f64>,
+    pes_start_prev_end: Option<f64>,
+    pes_first: Option<f64>,
+    payload_end: Option<f64>,
 }
 
 impl EsState {
@@ -381,6 +399,10 @@ impl EsState {
             picture_step: None,
             level_noted: false,
             audio_clock: None,
+            dry_dts: None,
+            pes_start_prev_end: None,
+            pes_first: None,
+            payload_end: None,
         }
     }
 
@@ -458,7 +480,16 @@ impl EsState {
         }
         let mut units = 0.0;
         match payload {
-            Some(data) => units = self.payload(data, pusi, ctx),
+            Some(data) => {
+                if pusi {
+                    self.pes_start_prev_end = self.payload_end;
+                    self.pes_first = ctx.arrival.map(|a| a.0);
+                }
+                units = self.payload(data, pusi, ctx);
+                if let Some((_, t1)) = ctx.arrival {
+                    self.payload_end = Some(t1);
+                }
+            }
             None if ctx.af_flags & AF_ESPI != 0 && (self.kind.is_video()) => {
                 ctx.sink.emit(Rule::TsEspi, Some(self.pid), || {
                     "elementary_stream_priority_indicator on a packet without payload".into()
@@ -606,6 +637,7 @@ impl EsState {
             self.hdr_done = true;
             let hdr = std::mem::take(&mut self.hdr);
             self.cur = parse_header(&hdr, self.kind, self.stream_type, pid, ctx.sink);
+            self.dry_check(ctx);
             self.received = hdr.len() - 6;
             if self.cur.length != 0 {
                 self.declared = Some(usize::from(self.cur.length));
@@ -976,6 +1008,44 @@ impl EsState {
         self.model = Some(EsModel::new(params, self.pid, t0));
         self.lead_pending = timed;
         self.last_au_time = None;
+    }
+
+    /// EQAM-VIDEO-DRY, at the header of a video PES: its first packet's arrival against the
+    /// largest decoding time of the PES before it on the PID. A requirement of this plant's
+    /// modulator (SPEC §10.5), not of a standard.
+    fn dry_check(&mut self, ctx: &mut PktCtx<'_>) {
+        if !matches!(self.kind, Kind::Mpeg2Video | Kind::Avc) {
+            return;
+        }
+        let Some(ts) = self.cur.dts.or(self.cur.pts) else {
+            return;
+        };
+        let Some(time) = self.stc_to_stream(ts, ctx.clock) else {
+            return;
+        };
+        if let (Some(max), Some(first)) = (self.dry_dts, self.pes_first) {
+            let dry = first - max;
+            // (a PES that follows the one before at once is as early as that one's end
+            // allows: the rule then asks only that it is not after the decoding time)
+            let back_to_back = self
+                .pes_start_prev_end
+                .is_some_and(|e| first - e <= BACK_TO_BACK_S);
+            let limit = if back_to_back { 0.0 } else { -DRY_MARGIN_S };
+            if dry > limit {
+                ctx.sink.emit(Rule::EqamVideoDry, Some(self.pid), || {
+                    format!(
+                        "the PES's first packet arrived {:.1} ms after the largest decoding time sent before it (negative: before); required: {}",
+                        dry * 1000.0,
+                        if back_to_back {
+                            "not after it, back to back with the PES before".to_string()
+                        } else {
+                            format!("at least {:.0} ms before it", DRY_MARGIN_S * 1000.0)
+                        }
+                    )
+                });
+            }
+        }
+        self.dry_dts = Some(self.dry_dts.map_or(time, |m| m.max(time)));
     }
 
     fn stc_to_stream(&self, ts90: u64, clock: Option<(f64, u64)>) -> Option<f64> {

@@ -1913,8 +1913,17 @@ static CASES: &[Case] = &[
         },
     },
     Case {
+        name: "video PID idle until 27 ms before the last decoding time",
+        rules: &["EQAM-VIDEO-DRY"],
+        make: || {
+            let mut spec = Spec::default();
+            spec.programs[0].video_lead = 0.06;
+            std(&spec)
+        },
+    },
+    Case {
         name: "video arriving late",
-        rules: &["TSTD-EB-UNDERFLOW"],
+        rules: &["TSTD-EB-UNDERFLOW", "EQAM-VIDEO-DRY"],
         make: || {
             let mut spec = Spec::default();
             spec.programs[0].video_lead = 0.02;
