@@ -117,6 +117,12 @@ described in `docs/ARCHITECTURE.md`.
 
 ## 4. Threads
 
+Every message between threads names a program by its `ids::ProgramId` (given once per
+process, kept by a reload for a program that stays on its carrier at its number), a carrier
+by its `ids::CarrierId` and an audio track by its `ids::TrackId` (program and PID), never by
+a place in a list: `CarrierMsg`, the mux's and the statmux's calls (`ProgramKey`), the audio
+thread's tracks, the PMT switches, the overload governor.
+
 | Thread | Count | Blocks on | Owns |
 |---|---|---|---|
 | video hub | 1 | the device (GPU waits) | `Engine` (CUDA or reference adapter), sessions, frame providers, the H.264 encoder workers' handles (never blocks on them in real time) |
@@ -137,15 +143,24 @@ the slots it missed (SPEC §4.3).
 its 100 ms sleeps: it reads and checks the file, diffs it, and applies it through two queues
 made at start: the video hub's (`video::HubReload`, at most 8 waiting, taken at the hub's next
 tick: settings and in-place changes at once, a switch when no other switch is in progress) and
-the table thread's mailbox (`tables::TablesMailbox`, taken at its next second, then the tables
-are rebuilt). A program's importance is a shared value its decoder threads read
+the table thread's mailbox (`tables::TablesMailbox`, taken within 50 ms, then the tables
+are rebuilt). A change of a program's PMT video entry (its codec, level or captions) is held
+in the carrier's `on_air::CarrierTables` by the main thread before either queue hears of it;
+the hub's switch stamps the new PMT under that lock and queues it just before the new stream's
+first access unit, with the MGT and CVCT the table thread made for the new entry, which the
+mux sends right after the PMT. A program a reload makes H.264 takes a spare picture slot of the hub's
+(`[tuning.gpu] spare_sessions`), given back when its H.264 encoder is gone; its encoder
+worker is started by the same pool as any H.264 program's and ends with its encoder. A program's importance is a shared value its decoder threads read
 (`decode::Priority`). The plan `/api/config` explains, and the reload status `/healthz` and
 `/api/config` report, are shared with the control thread. Every series is registered at start
 (`config_reload_total{result}`, `config_generation` among them): no reload adds a program,
 input or carrier, so none adds a series. Measured on bagel, real time, 52 reloads (26 applied, 1
 unchanged, 14 refused, 11 invalid) in two minutes: the same 12 threads and 2 worker processes
 from start to end; over the last 40, in 6 s, file descriptors 52 to 55 and resident memory
-+1.1 MB.
++1.1 MB. With codec and caption switches (2026-12-01, 240 reloads in 110 s, 79 switches):
+10 threads throughout; the H.264 encoder worker of a program made H.264 starts with its
+encoder and ends with it (1 process, then 0); file descriptors 9, 15 with the worker;
+resident memory +2.3 MB; metric series 199 throughout.
 
 ## 5. Isolation of libav and libx264
 

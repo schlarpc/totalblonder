@@ -221,7 +221,7 @@ switch` a reload. Evidence:
   with a ladder, 5.1 and subtitles, H.264 720p with auto E-AC-3, film 480i, a two-track 480i)
   are byte-identical to the files before. A reload now changes a program's codec (MPEG-2 ↔
   H.264), an H.264 level and its captions: an encoder switch whose PMT changes at the new
-  stream's first access unit, the CVCT within 50 ms. Offline (HIP, `tests/reload.rs`
+  stream's first access unit, the MGT and CVCT right after it. Offline (HIP, `tests/reload.rs`
   `the_video_entry_switches_at_a_frame`): MPEG-2 → H.264, H.264 → MPEG-2, captions on; only
   the program's PMT, video PID, the PSIP and nulls differ; PMT and CVCT versions step by one;
   `tb-ts-verify` nothing at S1–S3; `tb-m2v-verify`, `tb_h264` verify and `ffmpeg -xerror`
@@ -230,7 +230,24 @@ switch` a reload. Evidence:
   bagel (HIP): MPEG-2 → H.264 → MPEG-2 by `--reload`, both carriers' files nothing at any
   severity. `[tuning.gpu] spare_sessions` (default 1) sizes the arenas for one more session
   per format and one more H.264 picture (plant of three formats: 364 → 480 MB of device
-  memory); a reload that does not fit is refused with the numbers.
+  memory); a reload that does not fit is refused with the numbers. **Storm** (bagel, HIP,
+  real time, `--reload` every 0.35 s for 110 s, cycling codec to H.264 and back, captions on
+  and off with and without H.264, a ceiling with a name, a weight, a refused audio layout and
+  an invalid file: 240 reloads, 180 applied, 30 refused, 30 invalid; 79 switches, 62 of
+  them changing the video entry): threads 10 from start to end, 1 encoder worker process
+  while the program is H.264 and none otherwise, file descriptors 9 (15 with the worker),
+  resident memory 365.0 → 367.3 MB, GPU memory flat (5,095–5,111 MB, other users included),
+  metric series 199. Carrier 2 nothing at any severity; carrier 1 nothing at S1 and S2, one
+  `VCT-SLD` (S3: the CVCT named MPEG-2 0.36 s before the PMT did, at one switch of 62; not
+  explained yet), S4 only `SECT-VERSION-NOOP` (the EIT note above). Earlier storms found
+  and fixed: the switch's MGT and CVCT taking a version the table thread also gave other
+  content (S2), a CVCT sent before its switch (S3), and a second switch overwriting the
+  first's pending PMT (an H.264 stream under an MPEG-2 PMT, `EQAM-VIDEO-DRY`).
+- **Not built (2026-12-01), refused with the key and why:** audio tracks added, removed or
+  changed; passthrough opted in or out and video changes of a passthrough program; programs
+  and carriers added, removed or moved; inputs added, removed or re-addressed and a
+  program's `live_input` or `standby_input`; `POST /api/program/<id>/source`; a live network
+  input feeding several programs; `--experiment FILE`; reconsidering the restart-only keys.
 - Found and fixed on the way: a changed table kept its carousel schedule, so an MGT announced
   EIT-4..7 versions up to 30 s before they were sent (`MGT-VERSION`, any guide change); a
   switch from a shorter frame period to a longer one (720p → 480i, also a step down a 720p

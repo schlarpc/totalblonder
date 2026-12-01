@@ -2554,11 +2554,21 @@ second later. *restart*: refused.
   (§7.8). The reload first holds the entry on air in the carrier's tables
   (`on_air::CarrierTables::hold_video`), so no table build makes the new entry public early;
   the hub's switch stamps the new PMT and ties it to the new stream's first access unit
-  (`switch_video`, under the tables' lock, as the audio mode switch does); the table thread
-  rebuilds within 50 ms, so the CVCT (whose service_location_descriptor names the
-  stream_type) follows well inside the second in which PMT and CVCT must agree again. The
-  mux sends a video PMT switch only once its access unit may start, and sends no repeat of
-  the old stream after it (that repeat would go under the new PMT). A codec change is filled
+  (`switch_video`, under the tables' lock, as the audio mode switch does). The held entry is
+  the program's video as on air (`tb_psip::build::OnAir::video_entry`): the PMT and the CVCT
+  describe it, the EIT the lineup's (the event as planned, A/65 §6.9). The CVCT's
+  service_location_descriptor names the video's stream_type, and the MGT names the CVCT's
+  version, so both change with the PMT: the table thread builds them for the new entry on a
+  copy of the versions (`on_air::CarrierTables::prepare_next`, the versions its next build
+  gives the same content), the switch hands them to the mux with its PMT
+  (`tb_mux::Mux::pmt_at_with`), and the mux sends them right after the PMT and keeps a table
+  set's MGT and CVCT back while the switch waits (a storm before this found `VCT-SLD` twice
+  in 89 switches: the CVCT had gone 0.6 s early). The mux sends a video PMT switch only once
+  its access unit may start, and sends no repeat of the old stream after it (that repeat
+  would go under the new PMT): with repeats running, the new stream's first PES then waits
+  the PMT's validity, about 20 ms, inside the margin (`tb-mux` test
+  `a_video_pmt_switch_goes_after_the_last_repeat`); the server's own codec switches are
+  filled and make no repeat. A codec change is filled
   from either codec (x264 codes its last picture again), the fill ending the new stream's
   reordering earlier for H.264; the new stream starts once the old has ended, so the two never
   share the decoder's buffers. The PID is the same: H.222.0 lets a PMT change a stream's
