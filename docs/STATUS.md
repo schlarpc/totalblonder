@@ -178,8 +178,47 @@ writes a slot named by someone else, and writes the RF plan only with `write_rf_
 Verified: the unit tests of the loader and the supervisor; offline output byte for byte the
 same before and after the rewrite for four configurations (the example, nixark's production
 settings, 16 carriers of 6 programs converted, and the same written by hand with [defaults]
-and one shared standby file; TB_OFFLINE_UNIX0 fixed, the reference kernels). Not yet: reload,
-control endpoints, a live network input shared by several programs.
+and one shared standby file; TB_OFFLINE_UNIX0 fixed, the reference kernels). Not yet: control
+endpoints other than the reload, a live network input shared by several programs.
+
+**Reload [built 2026-12-01]** (SPEC §13.4, GUIDE §15). `SIGHUP`, `POST /api/reload` and
+`totalblonder --reload` run one transaction: every check of `--check` and `--check --env`, a
+diff of keys and plans, all or nothing. Live: names, labels, the guide's settings, the
+schedule file and ratings (tables); statmux floors, weights and tuning, importance, the
+overload governor's settings, a subtitle file (in place); a program's format, ceiling, film,
+raster, ladder and x264 preset (an encoder switch, within the formats, tick and memory the hub
+was built for). Refused with the key and reason: everything else (codec, audio, inputs,
+programs and carriers added or removed, identities on air, output, GPU, modulator, telemetry,
+passthrough, `[experiment]`). The NixOS module makes a configuration-only `nixos-rebuild
+switch` a reload. Evidence:
+
+- `tests/reload.rs` (offline, HIP on bagel, 5.4 s): refused, invalid and unchanged reloads,
+  importance and overload changes leave both carriers byte-identical to a run without them;
+  a name change alters only the PSIP PIDs, the CVCT's version by exactly one; a ceiling
+  change and switches 1080i → 480i and 720p → 480i alter only the switched program's video
+  PID (and nulls), which passes `tb-m2v-verify` (SCTE 43) with no hole over 70 ms; a format the
+  arenas lack is refused; a statmux floor and weight change and a storm of 16 mixed reloads
+  leave the other carrier byte-identical; `tb-ts-verify` finds nothing at S1–S3 on any
+  carrier. Without a reload, the files are byte for byte those before the change.
+- Real time on bagel (RX 7900 XTX, HIP, no real-time priority; 2 carriers, a 720p program on
+  a looping H.264 file, two 480i MPEG-2 programs, a 480i H.264 program, statmux on), 120 s
+  with 52 reloads: weight and floor applied; codec, a program added, an input taken away, the
+  output delay refused (409) and an invalid file (422), each with `/healthz` degraded until
+  the next good reload; a ceiling switch, an x264 preset switch, 720p → 480i and back, a name:
+  applied in 0.01–0.11 s. `tb-ts-verify` on both carriers' files: nothing at S1–S3 (S4:
+  `SECT-VERSION-NOOP`, every EIT instance on a PID takes the PID's new version when one service's
+  name changes, A/65 §6.2). The H.264 program decodes in ffmpeg without an error across its
+  switches; the MPEG-2 programs show one concealed picture at each sequence end, as a run
+  without reloads does at its end. The same threads (12) and worker processes (2) throughout.
+  A first run, before the switch-fill fix below, had two `EQAM-VIDEO-DRY` (−44, −49 ms) on a
+  480i program's ceiling switch, and a 720p → 480i switch lost its first access unit (fixed:
+  the fill ended one 720p period before the new stream); the second run had neither. Whether
+  the dry finding returns under load on this machine without real-time priority is not known.
+- Found and fixed on the way: a changed table kept its carousel schedule, so an MGT announced
+  EIT-4..7 versions up to 30 s before they were sent (`MGT-VERSION`, any guide change); a
+  switch from a shorter frame period to a longer one (720p → 480i, also a step down a 720p
+  ladder) had its new stream's first access unit refused as out of order, with the mux's new
+  parameters (`TSTD-MB-OVERFLOW` in real time).
 
 Inputs: RTMP and Enhanced RTMP (multitrack audio included), SRT, MPEG-TS over UDP or RTP,
 HLS and Low-Latency HLS (multivariant with audio renditions; scheduled VOD playlists that play

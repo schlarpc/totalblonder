@@ -77,6 +77,24 @@
       # Every sandbox-safe check: each product, each test binary's run (nextest), doctests,
       # clippy with warnings denied, rustfmt, and the kernel builds.
       checks.${system} = repo.flake.checks // gate.checks // verify.checks // tsverify.checks // {
+        # docs/SPEC.md §13.4 carries the table of what a reload does with each key, as the
+        # server classifies them (`reload::keys::KEYS`).
+        reload-classes =
+          let
+            spec = "${
+              lib.fileset.toSource {
+                root = ./.;
+                fileset = ./docs/SPEC.md;
+              }
+            }/docs/SPEC.md";
+          in
+          pkgs.runCommand "reload-classes" { } ''
+            ${ws.packages.totalblonder}/bin/totalblonder --reload-classes-md > generated.md
+            sed -n '/^<!-- generated: totalblonder --reload-classes-md -->$/,/^<!-- end generated -->$/p' ${spec} \
+              | sed '1d;$d' > committed.md
+            cmp generated.md committed.md
+            touch $out
+          '';
         # The NixOS module evaluates to a unit with the expected command line; the credential
         # is wired into [modulator], AMD cards get their nodes and groups, the inputs' ports open.
         module-eval =

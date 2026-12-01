@@ -102,6 +102,11 @@ fn real_main() -> anyhow::Result<()> {
             "--device" => device = true,
             "--env" => env = true,
             "--explain" => explain = true,
+            "--reload-classes-md" => {
+                // what a reload does with each key (SPEC §13.4 carries this table)
+                print!("{}", totalblonder::reload::keys::table_md());
+                return Ok(());
+            }
             "--reload" => reload = true,
             "--reload-at" => {
                 let at: f64 = val()?.parse().context("--reload-at SECONDS FILE")?;

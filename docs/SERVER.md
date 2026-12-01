@@ -125,11 +125,27 @@ described in `docs/ARCHITECTURE.md`.
 | mux | 1 per carrier | nothing (1 ms sleep) | `Mux`, the carrier's queue, its gauges, the self-check (`tb-ts-verify` on every packet, SPEC §11.2) |
 | pacer | 1 per interface | the deadline of the next datagram | sockets |
 | ingest | 1 per input | the socket | the protocol session |
-| control | 1 | the listener | reads atomics only |
+| control | 1 | the listener | reads atomics only; a reload request waits for the main thread's report |
+| main | 1 | 100 ms sleeps | signals, the crew's watch, the reload transaction (`reload::Reloader`) |
 
 Queues are bounded and never block a producer: a full queue drops and counts. The pacer never
 waits for the mux: a datagram whose block has not arrived is sent as nulls, and the mux skips
 the slots it missed (SPEC §4.3).
+
+**A reload** (SPEC §13.4) starts no thread and ends none. `SIGHUP` sets a flag, and `POST
+/api/reload` queues a request with a reply channel; the main thread carries either out between
+its 100 ms sleeps: it reads and checks the file, diffs it, and applies it through two queues
+made at start: the video hub's (`video::HubReload`, at most 8 waiting, taken at the hub's next
+tick: settings and in-place changes at once, a switch when no other switch is in progress) and
+the table thread's mailbox (`tables::TablesMailbox`, taken at its next second, then the tables
+are rebuilt). A program's importance is a shared value its decoder threads read
+(`decode::Priority`). The plan `/api/config` explains, and the reload status `/healthz` and
+`/api/config` report, are shared with the control thread. Every series is registered at start
+(`config_reload_total{result}`, `config_generation` among them): no reload adds a program,
+input or carrier, so none adds a series. Measured on bagel, real time, 52 reloads (26 applied, 1
+unchanged, 14 refused, 11 invalid) in two minutes: the same 12 threads and 2 worker processes
+from start to end; over the last 40, in 6 s, file descriptors 52 to 55 and resident memory
++1.1 MB.
 
 ## 5. Isolation of libav and libx264
 
@@ -160,6 +176,8 @@ totalblonder --config FILE --check                     # validate only
 totalblonder --config FILE                             # real time, until killed
 totalblonder --config FILE --duration 60               # real time, for a minute
 totalblonder --config FILE --offline 10 --out DIR      # 10 s of stream into DIR/carrier-N.ts
+totalblonder --config FILE --offline 10 --out DIR --reload-at 4 NEW.toml   # … reloading NEW at 4 s
+totalblonder --config FILE --reload                    # ask the running server to reload FILE
 tb-ts-verify --rate 38800000 DIR/carrier-1.ts          # the independent checker on the result
 ```
 
@@ -210,6 +228,7 @@ reports an instant one.
 | `passthrough.switch`, `passthrough.switch_refused` | the hub switches a program to or from its passed stream; it cannot in time | `to`, `at_ms` / `first_pts_ms`, `start_bps`; `why` |
 | `device.request` | one HTTP exchange with the modulator | method, request kind, status, `outcome` |
 | `device.alarm`, `device.alarm_cleared`, `device.write` | the supervisor's actions | alarm, detail |
+| `config.reload` | each reload (SPEC §13.4) | `result` (applied, unchanged, refused, invalid, failed), `generation`, `key.N` (each changed key and its class), `action.N`, `refused.N` (each key that needs a restart, and why), the error; WARN unless applied or unchanged |
 | `tables.cycle` | each table rebuild (10 s) | schedule reloaded, sets delivered, queue full, failed, versions saved |
 | `carrier.interval`, `service.interval`, `input.interval`, `process.interval` | every `summary_interval_s` | every series of that entity: a counter's gain over the interval (name without `_total`), a gauge's value; `service.interval` adds its `format`, `codec`, `source` and each audio track's `audio_codec.<track>` (`ac3` or `eac3`), `process.interval` the CPU share of each thread (not the H.264 workers': they are processes of their own) |
 

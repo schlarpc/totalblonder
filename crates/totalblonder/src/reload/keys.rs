@@ -221,6 +221,25 @@ pub const KEYS: &[KeyRule] = &[
     r("experiment.*", EXPERIMENT),
 ];
 
+/// [`KEYS`] as the Markdown table SPEC §13.4 carries (`totalblonder --reload-classes-md`; a
+/// check holds the document to it).
+pub fn table_md() -> String {
+    let mut s = String::from("| Key | Class | Why a restart |\n|---|---|---|\n");
+    for r in KEYS {
+        let why = match r.effect {
+            Restart(w) => w,
+            _ => "",
+        };
+        s.push_str(&format!(
+            "| `{}` | {} | {} |\n",
+            r.key,
+            r.effect.name(),
+            why
+        ));
+    }
+    s
+}
+
 /// The keys a program inherits from its carrier and from `[defaults]`.
 const INHERITED: [&str; 6] = [
     "video",

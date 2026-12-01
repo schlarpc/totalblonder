@@ -24,6 +24,7 @@ It lists every key with its default. The design behind each feature is in [`SPEC
 12. [Passthrough](#12-passthrough)
 13. [Experiments (not for production)](#13-experiments-not-for-production)
 14. [Operator cheat sheet](#14-operator-cheat-sheet)
+15. [Reloading the configuration](#15-reloading-the-configuration)
 
 ## 1. What you need
 
@@ -952,6 +953,15 @@ treats `settings`. So everything below holds for both.
   be at least what the configuration needs; an assertion says how much.
 - **`gpuVendor`** picks the GPU's device nodes the unit gets. `null`: AMD when
   `tuning.gpu.kind` is `"hip"`, else NVIDIA.
+- **A configuration change reloads.** The unit reads the checked file from
+  `/etc/totalblonder/config.toml`, a link into the store, and the file is in the unit's
+  `reloadTriggers`. So when `nixos-rebuild switch` changes the configuration and nothing else
+  of the unit, systemd reloads the server instead of restarting it (§15). The reload runs
+  `totalblonder --reload`: if the server refuses the change (it needs a restart) or finds it
+  invalid, the reload fails, the switch says `Failed to reload totalblonder.service`, and the
+  server goes on with what it had. Then restart it yourself when the restart may happen:
+  `systemctl restart totalblonder`. A change that also changes the unit (the package, or a
+  derived `TasksMax`, which follows the number of carriers and inputs) restarts it as before.
 
 The module runs the server as a confined systemd service with access to the GPU's device
 nodes, and sets `TB_AVWORKER` and `TB_ENCWORKER` (`encoderWorkerPackage`, `null` for a plant
@@ -1319,11 +1329,12 @@ changes move a channel out of that list, and viewers must scan again to find it:
 These changes do not need a rescan: `short_name`, `long_name`, and the guide (the schedule
 file, an HLS input's events, `[guide] length_h`). TVs pick them up from the tables.
 
-**What needs a restart.** Every change to the configuration file needs a restart of the
-server. There is no reload yet. Check the file first with `--check`. A restart keeps the
-table versions and the source ids in the state file (`[state]`, §3), so TVs see the new
-tables as new. The schedule file is not configuration: the server reads it again every
-10 seconds, with no restart.
+**What needs a restart.** Many changes apply with a reload, live (§15): names, the guide,
+the statmux's floors and weights, importance, a program's format and rate. Others need a
+restart, and a reload says which, and changes nothing. Check the file first with `--check`.
+A restart keeps the table versions and the source ids in the state file (`[state]`, §3), so
+TVs see the new tables as new. The schedule file is not configuration: the server reads it
+again every 10 seconds, with no reload.
 
 **When a channel is bad, look here:**
 
@@ -1337,3 +1348,76 @@ tables as new. The schedule file is not configuration: the server reads it again
 | `/api/metrics` `device_*`, and the modulator's alarms in the log | What the box reports: reachable, RF locked, TS sync errors, active alarms (§9.3) |
 | `--check --env` | Host problems: missing files, addresses, busy ports, the GPU, the worker binaries, a reused source id |
 | `--check --device` | What the box holds now, and what `mode = "apply"` would change |
+
+## 15. Reloading the configuration
+
+Edit the file, check it, and reload:
+
+```sh
+totalblonder --config FILE --check --env        # what the server will check too
+totalblonder --config FILE --reload             # asks the running server; prints its report
+kill -HUP "$(pidof totalblonder)"               # the same, by signal (the report is in the log)
+systemctl reload totalblonder                   # on NixOS: the same as --reload
+```
+
+`--reload` sends `POST /api/reload` to the control address the file names (`[control]
+bind`). The server reads the file again, makes every check `--check` and `--check --env`
+make, and compares it with the plan it runs. Then one of these happens:
+
+| Result | What it means | Exit, HTTP |
+|---|---|---|
+| applied | Every change is live. `config_generation` goes up by one | 0, 200 |
+| unchanged | The file gives the plan that runs (a comment, a default written out) | 0, 200 |
+| refused | A change needs a restart. **Nothing** was applied; the report names each key and why | 1, 409 |
+| invalid | The file does not load, or the host lacks something it needs. Nothing was applied; the report has the error with its line | 1, 422 |
+| failed | The server could not apply it (its video thread is gone). Nothing was applied | 1, 500 |
+
+A reload is all or nothing. If one change of the file needs a restart, the others are not
+applied either: fix the file or restart. While the last reload was refused, invalid or
+failed, `/healthz` says `degraded` and why, because the file on disk is not what runs. The
+report is also in the log (event `config.reload`), in `GET /api/config` (member `reload`:
+the generation, when it was loaded, the last report) and in the metrics
+`config_reload_total{result}` and `config_generation`.
+
+**What each change does to viewers:**
+
+| Change | Viewers see |
+|---|---|
+| `short_name`, `long_name`, an audio track's `label`; `[guide]` `schedule_file`, `length_h`; `[[rating_system]]`; `[tuning.guide]` but the leap seconds | Nothing. The tables change at the next second (their versions step by one) and TVs pick them up |
+| `video.min_kbps`, `video.weight`, `[tuning.statmux]` | Nothing. The statmux takes them at its next allocation; a higher floor is given only once the other programs have been lowered |
+| `importance`, `[overload]`, `[tuning.overload]` | Nothing. They count from the next decision of the overload governor and the decoders' placement |
+| `captions.file` (a new subtitle file, captions already from a file) | Captions from the new file |
+| `video.format`, `max_kbps`, `film`, `raster`, `ladder`, `preset`, `threads` | That program freezes or goes black for about a second (the TV re-syncs to the new stream), as when the overload governor steps it down. Other programs are not touched. Programs change one at a time |
+
+**What is refused, and why.** The server refuses a change it cannot make without a gap or an
+error on air, and names it:
+
+- the codec of a program (`video.codec`): the PMT's stream type would have to change at one
+  picture, which the server does not do yet;
+- a format the server was not built for: one with a shorter frame period than every format
+  at start (720p in a plant that had none), or, for an MPEG-2 program, a format that was not
+  in its ladder at start (the GPU's memory was sized for those). A program may go down its
+  ladder, or back up to its format, by a reload;
+- a change of a program that passes its input through, other than its names, floor, weight
+  and importance;
+- audio tracks, captions on or off or their language, inputs and which program uses them,
+  programs and carriers added, removed or moved, a program's number, channel, source_id or
+  service type;
+- the output (`[output]`, `[tuning.output]`), the GPU, the decoders, the state file, the
+  control API, telemetry, the modulator, turning the statmux on or off, passthrough's
+  settings, `[experiment]`.
+
+`docs/SPEC.md` §13.4 has the class of every key. A refused reload needs a restart:
+`systemctl restart totalblonder`. TVs see the restart as all carriers going away for a few
+seconds.
+
+**Cheat sheet.**
+
+| You want to | Do |
+|---|---|
+| Rename a channel | `short_name`, reload |
+| Give a program more bit rate | `min_kbps` or `weight` (statmux), reload; `max_kbps` reloads too, with a short freeze |
+| Change a program's format | `video.format` within its ladder, reload (a short freeze); otherwise restart |
+| Change the guide | the schedule file (read every 10 s, no reload), or `[guide]`, reload |
+| Add a program, an input or a carrier | restart |
+| Know what runs | `GET /api/config`: the plan, its generation, the last reload |

@@ -2396,9 +2396,10 @@ capacity: the lowest-priority program stepped to 480i after 7 s, then one progra
 
 Plain HTTP/1.1 on `[control] bind`, default `127.0.0.1:8090`. No authentication; the bind
 address is the access control. **Built:** `GET /healthz`, `GET /api/metrics`, `GET /api/state`
-and `GET /api/config` (the plan the server runs, as `--check --explain` prints it, §13.2),
-read-only (`control.rs`). **Proposed:** the rest of the list below, among them the control
-endpoints and a reload.
+and `GET /api/config` (the plan the server runs, as `--check --explain` prints it, §13.2, with
+its reload generation and the last reload's report), and
+`POST /api/reload` (§13.4) (`control.rs`). **Proposed:** the rest of the list below, among them
+the other control endpoints.
 
 ```
 GET   /api/state                         everything below in one document
@@ -2415,7 +2416,7 @@ POST  /api/device/pause                  { "for": "30m" }   stop polling and wri
 POST  /api/device/reconcile              run one comparison now; apply only if mode = "apply"
 GET   /api/probe                         last result per carrier
 POST  /api/probe/scan                    start a rotation now
-POST  /api/config/reload
+POST  /api/reload                       reload the configuration file (§13.4) [built]
 GET   /api/config                        the plan as loaded: derived values, defaults, budgets
 GET   /api/metrics                       Prometheus text format
 GET   /healthz
@@ -2459,8 +2460,8 @@ what depends on the host is `--check --env` (GUIDE §2). An error names the full
 legal and what to change; an inherited value says where it is set. What loads but has no
 effect is a warning that names the key. `--check --explain` and `GET /api/config` print the
 resolved plan: every derived value and default with why, each carrier's budget line by line,
-secrets redacted by their types. The configuration is read once, at start: there is no reload
-yet, and any change needs a restart.
+secrets redacted by their types. The configuration is read at start, and again by a reload
+(§13.4), which applies what it can live and refuses, whole, what needs a restart.
 
 Validation at load, all fatal: unique TSIDs, channel numbers, source ids, program ids, input
 ids and destinations; at most 6 programs per carrier and 3 audio streams per program; PIDs
@@ -2485,6 +2486,206 @@ holds only what must survive a restart:
 Without a state file nothing is kept; the server warns and exports `state_persisted 0`. The
 TOML file is the source of the lineup and of all settings; the state file never overrides it.
 No media is written to disk except failed probe captures (§11.1).
+
+### 13.4 Reloading the configuration **[built 2026-12-01]**
+
+**Trigger.** `SIGHUP`, or `POST /api/reload` on the control API: the same transaction, run by
+the server's main thread, one at a time. `totalblonder --config FILE --reload` asks the server
+whose control address the file names and prints the report; it fails unless the reload was
+applied or changed nothing. The NixOS module runs the file from a stable path
+(`/etc/totalblonder/config.toml`), lists it in `reloadTriggers` and makes `--reload` the unit's
+`ExecReload`, so `nixos-rebuild switch` with a change of the configuration alone reloads the
+server, and a refused reload fails the switch (GUIDE §15). Offline, `--reload-at SECONDS FILE`
+reloads at a stream time, for tests.
+
+**The transaction** (`crate::reload`):
+
+1. Read the file. Load it (`config::load_with`: every check `--check` makes), and check the
+   host as `--check --env` does, the ports this server already holds counted as its own, and
+   the state file's source ids. Any failure: *invalid*, with the located error.
+2. Diff it against the running file, key by key (`reload::changed_keys`: list elements matched
+   by their `id`), each key with its class from the table below; and diff the plans
+   (`reload::plan::plan`, one function from a plan diff to the actions).
+3. If any key or any part of the plan needs a restart: *refused*. Nothing is applied; the
+   report names every such key and why.
+4. Else apply, in this order: the video hub (programs, statmux, overload governor), the
+   programs' importance for their decoder threads, the tables. Only the first can fail (its
+   thread gone): then nothing has been applied, *failed*. A file that gives the running plan
+   is *unchanged*.
+
+The plan diff is safe by construction: it copies into a copy of the running plan only what an
+action applies, and compares the copy with the new plan. Whatever still differs (a key it does
+not apply, a value derived from one, a host that changed) is a refusal. So a change is never
+half applied, and a key the actions do not cover cannot slip through.
+
+**Classes.** *tables*: rebuilt into the PSI/PSIP at the table thread's next second; each table
+whose content changed takes its next version (`tb_psip::version`: by content, stored), so a
+version steps by exactly one per change, and the changed table goes out at once (the carousel
+sends a changed table as a new one, so the MGT never names a version that is not on air).
+*in place*: the thread that uses it takes it now, with no viewer impact. *switch*: the program's
+encoder is switched to its new plan through the step-down's machinery (§12.1): the new
+session first, the old stream ended cleanly with repeats to the new one (MPEG-2) or the splice
+(H.264), the mux's parameters with the new stream's first access unit, the statmux's
+`Controller::restart` (never above what the program had). One program switches at a time, when
+no other switch is in progress; a program whose switch is refused (no room) tries again a
+second later. *restart*: refused.
+
+**What is live, and its limits.**
+
+- Names and labels (`short_name`, `long_name`, an audio track's `label`), the guide's settings,
+  the schedule file and the rating systems: tables.
+- A program's statmux floor and weight (`Controller::set_limits`: a raised floor is funded as an
+  inelastic need is, others lowered first, so `Σ mux rates ≤ pool` holds at every command), the
+  statmux's tuning (`set_tuning`), the overload governor's settings, a program's importance
+  (the MPEG-2 session's shed priority, the governor, the decoder placement through a shared
+  `decode::Priority`) and its subtitle file: in place.
+- A program's format, ceiling, film mode, raster, ladder and x264 preset and threads: a switch,
+  within what the hub was built for at start (`reload::Limits`): every format must be a whole
+  number of the hub's tick (the shortest frame period at start: a plant with no 720p program
+  cannot take one), an MPEG-2 program's formats must be among those its arena reservation
+  counted at start (its ladder and reserved rasters), and an H.264 program's largest picture
+  must fit the picture memory it was given. The arenas keep room for one more session of each
+  MPEG-2 format the plant uses, which a reload's switch opens while the old one ends. Not for a
+  program that passes its input through (its gates were made for its format).
+- Refused, needing a restart: a codec change (the PMT's stream_type would change at a frame: a
+  PMT switch of the video is not built), audio tracks, captions turned on or off or their
+  language (the caption service descriptor), a format change that changes the PMT's video entry
+  (an H.264 level, a captioned program's wide_aspect_ratio), inputs and their wiring
+  (`live_input`, `standby_input`), programs and carriers added, removed or moved, identities on
+  air (program number, channel number, source_id, service_type), the output's time base and
+  sockets (`output`, carrier rate, pacing, interfaces), the GPU, the decoder pool, the state
+  file, the control API, telemetry's exporters, the modulator (a reload never writes to it),
+  turning the statmux on or off, passthrough, `[experiment]`.
+
+**The rules every applied change keeps**, and where they are shown: programs the change does
+not touch are undisturbed (offline, every packet of their PIDs is identical to a run without
+the reload: `tests/reload.rs`); the mux never stops and no video PID runs dry (the switch
+machinery, §6.6, and `tb-ts-verify`'s `EQAM-VIDEO-DRY` on every reload test); the statmux
+never overcommits (`set_limits`' test checks the sum after every command); PSI/PSIP stay
+consistent (`tb-ts-verify` S1 to S3, the in-process self-check); versions step by one
+(`tests/reload.rs` reads the CVCT's); source_ids are never reused (the state file's check, and
+source_id changes are refused); the modulator is not written (its keys are refused); no input
+is refused or slated for capacity (no reload adds a program or an input).
+
+**Reported** as one wide event, `config.reload` (`result`, `generation`, each `key.N`,
+`action.N`, `refused.N`, the error), in `/healthz` (degraded while the last reload was refused,
+invalid or failed: the file on disk is not what runs), in `GET /api/config`'s `reload` member
+(the generation, when it was loaded, the last report) and in the metrics
+`config_reload_total{result}` and `config_generation`.
+
+**What a plant fixed at start assumed**, and how each assumption is now safe:
+
+| Assumption | Now |
+|---|---|
+| Programs and carriers are vectors indexed by place, in threads and metric labels (the hub's sessions, the statmux's programs, the mux's programs, the audio tracks, the table thread's lineups) | The plan diff refuses any change of a carrier's programs or of the carriers; a reload's program changes are found by service id (`ProgramChange::service`), its lineups by TSID |
+| The hub's tick is the shortest period of the formats at start | `Limits::tick`: a format that is not a whole number of ticks is refused |
+| The GPU arenas are sized at start for every rung and reserved raster | `Limits::mpeg2_formats`, `h264_bytes`: a format outside them is refused; one more session per format is reserved for a reload's switch, which is serialized |
+| The statmux controller's program list, floors and weights | Membership never changes; limits through `set_limits` (floors checked against the pool), tuning through `set_tuning` |
+| The overload governor exists only with a ladder and `enabled` | It is always made (off, or with nothing to step, it decides nothing), and takes new settings (`set_plan`) |
+| A program's importance is copied into the decoder placement at the input's first admission | A shared `decode::Priority`, read at each placement decision |
+| The table thread's lineups, guide settings, ratings and schedule file | Replaced by a reload (`tables::TablesMailbox`); `on_air`'s programs follow the table thread's build, so an audio thread's PMT switch uses the new names |
+| A changed table keeps its carousel schedule (an EIT-4 30 s late against its MGT) | A changed table is sent at once |
+| A switch fill ends one old frame period before the new stream | It ends one period of the longer format before it (720p to 480i was refused as out of order) |
+| `/api/config` prints the plan at start; `/healthz` its reasons at start | Both read the running plan and the reload status when asked |
+| `on_air`, the audio thread's tracks and flexible budget, passthrough's program map, the hub sessions' channels, the pacers' groups, telemetry's series and service infos, the supervisor's desired state, the offline virtual clock's workers, the stop order | Unchanged by a reload by construction: everything that would change them (audio, passthrough, programs, inputs, carriers, the modulator, telemetry) is refused |
+
+**The classes of every key.** `totalblonder --reload-classes-md` prints the table; the check
+`reload-classes` holds this copy to it, and a test (`config::tests::every_key_has_a_reload_class`)
+holds the table to the schema. A key ending in `.*` covers every key under it; a program's
+inherited keys are named under `defaults`.
+
+<!-- generated: totalblonder --reload-classes-md -->
+| Key | Class | Why a restart |
+|---|---|---|
+| `output.delay_ms` | restart | it moves the output time base (every program's Δ) |
+| `output.self_check` | restart | each carrier's self-check is made with its mux thread |
+| `output.interface` | restart | the output's sockets and pacers are made at start |
+| `output.interface[]` | restart | the output's sockets and pacers are made at start |
+| `output.interface[].address` | restart | the output's sockets and pacers are made at start |
+| `output.interface[].modulator_port` | restart | the output's sockets and pacers are made at start |
+| `output.interface[].multicast_ttl` | restart | the output's sockets and pacers are made at start |
+| `guide.schedule_file` | tables |  |
+| `guide.length_h` | tables |  |
+| `guide.daylight_saving` | restart | the STT's fields are in each mux's configuration, made at start |
+| `gpu.index` | restart | the GPU and its arenas are set up at start |
+| `control.enabled` | restart | the control API's listener is made at start |
+| `control.bind` | restart | the control API's listener is made at start |
+| `state.file` | restart | table versions and source ids are kept in the state file the server started with |
+| `statmux.enabled` | restart | turning the statmux on or off changes every carrier's rate model |
+| `overload.enabled` | in place |  |
+| `overload.recover_s` | in place |  |
+| `modulator.*` | restart | it changes the modulator's desired state or its supervisor; a reload never writes to the modulator |
+| `telemetry.*` | restart | the exporters are set up at start |
+| `defaults.video.format` | switch |  |
+| `defaults.video.codec` | restart | the PMT's stream_type of the video changes, which needs a PMT switch of the video at a frame (not built) |
+| `defaults.video.max_kbps` | switch |  |
+| `defaults.video.min_kbps` | in place |  |
+| `defaults.video.weight` | in place |  |
+| `defaults.video.preset` | switch |  |
+| `defaults.video.threads` | switch |  |
+| `defaults.video.raster` | switch |  |
+| `defaults.video.film` | switch |  |
+| `defaults.video.ladder` | switch |  |
+| `defaults.video.passthrough` | restart | passthrough's gates and queues are made with the program's input at start |
+| `defaults.video.vbv_delay` | restart | passthrough's gates and queues are made with the program's input at start |
+| `defaults.audio` | restart | a program's audio tracks are made at start (the audio thread's tracks, PIDs, the carrier budget) |
+| `defaults.audio[]` | restart | a program's audio tracks are made at start (the audio thread's tracks, PIDs, the carrier budget) |
+| `defaults.audio[].language` | restart | a program's audio tracks are made at start (the audio thread's tracks, PIDs, the carrier budget) |
+| `defaults.audio[].codec` | restart | a program's audio tracks are made at start (the audio thread's tracks, PIDs, the carrier budget) |
+| `defaults.audio[].layout` | restart | a program's audio tracks are made at start (the audio thread's tracks, PIDs, the carrier budget) |
+| `defaults.audio[].rate_kbps` | restart | a program's audio tracks are made at start (the audio thread's tracks, PIDs, the carrier budget) |
+| `defaults.audio[].label` | tables |  |
+| `defaults.audio[].input_track` | restart | a program's audio tracks are made at start (the audio thread's tracks, PIDs, the carrier budget) |
+| `defaults.audio[].passthrough` | restart | passthrough's gates and queues are made with the program's input at start |
+| `defaults.audio[].trusted_dialnorm` | restart | passthrough's gates and queues are made with the program's input at start |
+| `defaults.standby_input` | restart | a program's inputs are wired to its fallback chain at start (re-wiring live is not built) |
+| `defaults.captions.from` | restart | the PMT's caption service descriptor changes (a PMT switch at a frame) |
+| `defaults.captions.file` | in place |  |
+| `defaults.captions.language` | restart | the PMT's caption service descriptor changes (a PMT switch at a frame) |
+| `defaults.passthrough` | restart | passthrough's gates and queues are made with the program's input at start |
+| `defaults.importance` | in place |  |
+| `carrier` | restart | carriers are added, removed or changed only at start (mux and pacer threads, sockets, the self-check, the modulator) |
+| `carrier[]` | restart | carriers are added, removed or changed only at start (mux and pacer threads, sockets, the self-check, the modulator) |
+| `carrier[].id` | restart | carriers are added, removed or changed only at start (mux and pacer threads, sockets, the self-check, the modulator) |
+| `carrier[].destination` | restart | carriers are added, removed or changed only at start (mux and pacer threads, sockets, the self-check, the modulator) |
+| `carrier[].tsid` | restart | carriers are added, removed or changed only at start (mux and pacer threads, sockets, the self-check, the modulator) |
+| `carrier[].interface_address` | restart | carriers are added, removed or changed only at start (mux and pacer threads, sockets, the self-check, the modulator) |
+| `carrier[].program` | restart | programs are added, removed or moved only at start (PAT, PMT and VCT entries, PIDs, mux and statmux membership) |
+| `carrier[].program[]` | restart | programs are added, removed or moved only at start (PAT, PMT and VCT entries, PIDs, mux and statmux membership) |
+| `carrier[].program[].number` | restart | it is part of the program's identity on air (PIDs, channel number, source_id, service_type) |
+| `carrier[].program[].id` | restart | programs are added, removed or moved only at start (PAT, PMT and VCT entries, PIDs, mux and statmux membership) |
+| `carrier[].program[].short_name` | tables |  |
+| `carrier[].program[].long_name` | tables |  |
+| `carrier[].program[].virtual_channel` | restart | it is part of the program's identity on air (the VCT, the slate's text, the summaries) |
+| `carrier[].program[].source_id` | restart | it is part of the program's identity on air (PIDs, channel number, source_id, service_type) |
+| `carrier[].program[].service_type` | restart | it is part of the program's identity on air (PIDs, channel number, source_id, service_type) |
+| `carrier[].program[].live_input` | restart | a program's inputs are wired to its fallback chain at start (re-wiring live is not built) |
+| `input.decode` | restart | the decoder pool and its placement are set up at start |
+| `input.clock` | restart | inputs (listeners, ingest and decoder threads, the decoder pool) are made at start |
+| `input.*` | restart | inputs (listeners, ingest and decoder threads, the decoder pool) are made at start |
+| `rating_system` | tables |  |
+| `rating_system.*` | tables |  |
+| `rating_system[]` | tables |  |
+| `rating_system[].*` | tables |  |
+| `tuning.output.*` | restart | the output's sockets and pacers are made at start |
+| `tuning.output.carrier_rate_bps` | restart | carriers are added, removed or changed only at start (mux and pacer threads, sockets, the self-check, the modulator) |
+| `tuning.output.null_floor_share` | restart | carriers are added, removed or changed only at start (mux and pacer threads, sockets, the self-check, the modulator) |
+| `tuning.output.pcr_interval_ms` | restart | carriers are added, removed or changed only at start (mux and pacer threads, sockets, the self-check, the modulator) |
+| `tuning.output.mux_lead_ms` | restart | it moves the output time base (every program's Δ) |
+| `tuning.gpu.*` | restart | the GPU and its arenas are set up at start |
+| `tuning.decode.*` | restart | the decoder pool and its placement are set up at start |
+| `tuning.statmux.*` | in place |  |
+| `tuning.overload.*` | in place |  |
+| `tuning.passthrough.*` | restart | passthrough's gates and queues are made with the program's input at start |
+| `tuning.guide.gps_leap_seconds` | restart | the STT's fields are in each mux's configuration, made at start |
+| `tuning.guide.ett_unique_extension` | tables |  |
+| `tuning.guide.service_location` | tables |  |
+| `tuning.guide.placeholders` | tables |  |
+| `tuning.telemetry.*` | restart | the exporters are set up at start |
+| `tuning.modulator.*` | restart | it changes the modulator's desired state or its supervisor; a reload never writes to the modulator |
+| `experiment` | restart | `[experiment]` is never applied live (GUIDE §13) |
+| `experiment.*` | restart | `[experiment]` is never applied live (GUIDE §13) |
+<!-- end generated -->
 
 ## 14. Capacity estimates
 
