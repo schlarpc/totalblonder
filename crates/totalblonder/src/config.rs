@@ -1638,6 +1638,50 @@ pub enum Pacing {
     Thread,
 }
 
+/// A value that must not be printed: a passphrase, an HTTP header that may carry a token. Its
+/// `Debug` and `Display` show only its length, so a plan can be printed (`--check`, logs, the
+/// API) without it; [`Secret::expose`] is the one way to the text.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(String);
+
+impl Secret {
+    /// The secret text, for the one place that uses it.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "<redacted: {} characters>", self.0.chars().count())
+    }
+}
+
+impl std::fmt::Display for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self, f)
+    }
+}
+
+/// An SRT passphrase: 10 to 79 characters (SRT's limits; its socket builder panics on any
+/// other length), redacted when printed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SrtPassphrase(Secret);
+
+impl SrtPassphrase {
+    /// `text` if it is 10 to 79 characters long.
+    pub fn new(text: String) -> Option<Self> {
+        (10..=79)
+            .contains(&text.chars().count())
+            .then_some(SrtPassphrase(Secret(text)))
+    }
+
+    /// The passphrase, for the SRT socket.
+    pub fn expose(&self) -> &str {
+        self.0.expose()
+    }
+}
+
 /// A live input.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputPlan {
@@ -1668,7 +1712,7 @@ pub enum InputPlan {
         /// Where to listen.
         bind: std::net::SocketAddr,
         /// The passphrase callers must use (AES-128), if any.
-        passphrase: Option<String>,
+        passphrase: Option<SrtPassphrase>,
         /// The receive latency.
         latency: std::time::Duration,
     },
@@ -1932,10 +1976,26 @@ impl ExperimentPlan {
 /// Telemetry settings (`[telemetry]`, docs/SERVER.md "Telemetry").
 #[derive(Debug, Clone, PartialEq)]
 pub struct TelemetryPlan {
-    /// The exporters.
-    pub export: tb_telemetry::Config,
+    /// The exporters, without their headers.
+    export: tb_telemetry::Config,
+    /// More HTTP headers on every export request (redacted when printed).
+    pub headers: Vec<(String, Secret)>,
     /// How often the carrier, service, input and process summaries are reported; `None`: never.
     pub summaries: Option<std::time::Duration>,
+}
+
+impl TelemetryPlan {
+    /// The exporters' configuration, headers and all (the one place they are exposed).
+    pub fn exporter(&self) -> tb_telemetry::Config {
+        tb_telemetry::Config {
+            headers: self
+                .headers
+                .iter()
+                .map(|(k, v)| (k.clone(), v.expose().to_owned()))
+                .collect(),
+            ..self.export.clone()
+        }
+    }
 }
 
 fn telemetry_plan(t: &TelemetryFile) -> Result<TelemetryPlan, ConfigError> {
@@ -1996,13 +2056,18 @@ fn telemetry_plan(t: &TelemetryFile) -> Result<TelemetryPlan, ConfigError> {
         service_name: t.service_name.clone(),
         instance: t.instance.clone(),
         resource: t.resource.clone().into_iter().collect(),
-        headers: t.headers.clone().into_iter().collect(),
+        headers: Vec::new(),
     };
     // Summaries by default only when there is somewhere for them to go.
     let every = t
         .summary_interval_s
         .unwrap_or(if export.logs.is_some() { 10 } else { 0 });
     Ok(TelemetryPlan {
+        headers: t
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), Secret(v.clone())))
+            .collect(),
         summaries: (every > 0).then(|| std::time::Duration::from_secs(every)),
         export,
     })
@@ -2592,14 +2657,15 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
             });
         }
         for x in &i.srt {
-            if let Some(p) = &x.passphrase
-                && !(10..=79).contains(&p.chars().count())
-            {
-                return Err(rule(format!(
-                    "input.srt {:?}: passphrase must be 10 to 79 characters",
-                    x.id
-                )));
-            }
+            let passphrase = match &x.passphrase {
+                None => None,
+                Some(p) => Some(SrtPassphrase::new(p.clone()).ok_or_else(|| {
+                    rule(format!(
+                        "input.srt {:?}: passphrase must be 10 to 79 characters",
+                        x.id
+                    ))
+                })?),
+            };
             if !(20..=5000).contains(&x.buffer_ms) {
                 return Err(rule(format!(
                     "input.srt {:?}: buffer_ms {} must be 20..=5000 (default 200)",
@@ -2609,7 +2675,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
             inputs.push(InputPlan::Srt {
                 id: x.id.clone(),
                 bind: x.bind,
-                passphrase: x.passphrase.clone(),
+                passphrase,
                 latency: std::time::Duration::from_millis(x.buffer_ms),
             });
         }
@@ -3773,6 +3839,30 @@ pub(crate) mod tests {
                 .unwrap()
                 .warnings
                 .is_empty()
+        );
+    }
+
+    /// Secrets do not reach a printed plan: an SRT passphrase and telemetry headers print as
+    /// their length, an RTMP key too; the exporter still gets the header.
+    #[test]
+    fn secrets_are_redacted_wherever_a_plan_is_printed() {
+        let p = load(
+            "[telemetry.headers]\nAuthorization = \"Bearer hunter2-token\"\n\
+             [[input.srt]]\nid = \"a\"\nbind = \"0.0.0.0:9000\"\npassphrase = \"correct horse battery\"\n\
+             [[input.rtmp]]\nid = \"b\"\nbind = \"0.0.0.0:1935\"\nkey = \"sekritkey\"\n",
+        )
+        .unwrap();
+        let printed = format!("{p:?}");
+        for secret in ["hunter2", "correct horse", "sekritkey"] {
+            assert!(!printed.contains(secret), "{secret} in {printed}");
+        }
+        assert!(printed.contains("<redacted: 20 characters>"), "{printed}");
+        assert_eq!(
+            p.telemetry.exporter().headers,
+            vec![(
+                "Authorization".to_owned(),
+                "Bearer hunter2-token".to_owned()
+            )]
         );
     }
 

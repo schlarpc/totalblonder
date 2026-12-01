@@ -94,7 +94,7 @@ fn real_main() -> anyhow::Result<()> {
         return Ok(());
     }
     // Telemetry starts once the configuration says where it goes; nothing logs before.
-    let tel = tb_telemetry::init(&plant.telemetry.export)?;
+    let tel = tb_telemetry::init(&plant.telemetry.exporter())?;
     let run = tb_telemetry::wide!(
         "server.run",
         config = path.as_path(),

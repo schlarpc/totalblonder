@@ -609,7 +609,7 @@ pub fn run_ts_udp(
 /// TS packets (usually 7 per datagram), read like a UDP input's.
 pub fn run_srt(
     bind: SocketAddr,
-    passphrase: Option<String>,
+    passphrase: Option<crate::config::SrtPassphrase>,
     latency: Duration,
     mut sink: Box<dyn EventSink>,
     st: InputStats,
@@ -628,11 +628,11 @@ pub fn run_srt(
     let t0 = Instant::now();
     rt.block_on(async {
         use futures_util::StreamExt;
-        // The passphrase was checked to be 10 to 79 characters (the builder panics otherwise).
+        // A passphrase is 10 to 79 characters by its type (the builder panics otherwise).
         let builder = || {
             let b = srt_tokio::SrtSocket::builder().latency(latency);
             match &passphrase {
-                Some(p) => b.encryption(16, p.clone()),
+                Some(p) => b.encryption(16, p.expose().to_owned()),
                 None => b,
             }
         };
