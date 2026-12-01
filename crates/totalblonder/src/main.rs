@@ -23,7 +23,12 @@ const USAGE: &str = "totalblonder --config FILE [--check [--env] [--device] [--e
 /// not load still reaches the server, which reports why.
 fn ask_reload(text: &str) -> anyhow::Result<()> {
     use std::io::{Read, Write};
-    let t: toml::Table = toml::from_str(text).context("the file is not TOML")?;
+    // (a file that is not TOML still reaches the server, at the default address: the server
+    // reports it invalid, and /healthz says so)
+    let t: toml::Table = toml::from_str(text).unwrap_or_else(|e| {
+        eprintln!("totalblonder: the file is not TOML ({e}); asking 127.0.0.1:8090");
+        toml::Table::new()
+    });
     let control = t.get("control").and_then(toml::Value::as_table);
     if control
         .and_then(|c| c.get("enabled"))
