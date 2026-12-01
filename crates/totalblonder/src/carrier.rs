@@ -25,6 +25,12 @@ pub enum CarrierMsg {
     Tables(TableSet),
     /// Program `.0`'s video delivery rate (transport bit/s), from the statmux.
     VideoRate(usize, u64),
+    /// Program `.0`'s video stream ends with what was sent before (the end of the run): no
+    /// repeat follows it (`tb_mux::Mux::end_video`).
+    VideoEnd(usize),
+    /// An access unit of program `.0` was lost on its way: the next one waits for a key frame
+    /// (`tb_mux::Mux::video_lost`).
+    VideoLost(usize),
     /// From the next access unit of stream `.1` of program `.0` on, the program's PMT is
     /// `.2` (SPEC §7.8; `crate::on_air`).
     PmtAt(usize, tb_mux::Stream, tb_psip::build::Table),
@@ -126,6 +132,14 @@ impl CarrierState {
                     Ok(())
                 }
                 CarrierMsg::PmtAt(i, s, t) => self.mux.pmt_at(i, s, t),
+                CarrierMsg::VideoLost(i) => {
+                    self.mux.video_lost(i);
+                    Ok(())
+                }
+                CarrierMsg::VideoEnd(i) => {
+                    self.mux.end_video(i);
+                    Ok(())
+                }
             };
             if let Err(e) = r {
                 self.refused.inc();
@@ -184,10 +198,79 @@ pub struct CarrierGauges {
     /// sent late, by how much, model late, by how much, the least DTS margin since the last
     /// update µs.
     pub programs: Vec<[Gauge; 10]>,
+    /// Per program: how far its video PID came from running dry, and the repeats the mux sent
+    /// so that it did not (SPEC §6.6).
+    pub dry: Vec<DryGauges>,
     /// The pacer's counters.
     pub tx: Option<std::sync::Arc<tb_output::pacer::TxStats>>,
     /// Self-check findings by severity S1–S4 (SPEC §11.2).
     pub findings: [Gauge; 4],
+}
+
+/// One program's gauges of the guarantee that its video PID never runs dry (SPEC §6.6,
+/// §10.5).
+pub struct DryGauges {
+    /// The least margin since the last update: the largest DTS sent before a video PES less
+    /// the slot of its first packet, µs (0: at or past the modulator's edge).
+    margin_us: Gauge,
+    /// PES that started less than `tb_mux::VIDEO_DRY_MARGIN` before it.
+    over: Gauge,
+    /// Repeats by cause: missing, waiting, late, resync.
+    repeats: [Gauge; 4],
+    /// Repeats the stream's syntax did not allow.
+    refused: Gauge,
+    /// Access units dropped after repeats up to a key frame.
+    resync_dropped: Gauge,
+    /// End codes moved to the next sequence's start.
+    end_codes_moved: Gauge,
+}
+
+impl DryGauges {
+    fn register(reg: &mut crate::control::Registry, labels: Vec<(&'static str, String)>) -> Self {
+        let with = |cause: &str| {
+            let mut l = labels.clone();
+            l.push(("cause", cause.to_string()));
+            l
+        };
+        DryGauges {
+            margin_us: reg.gauge("video_buffer_dry_margin_microseconds", labels.clone()),
+            over: reg.gauge("video_buffer_dry_over_total", labels.clone()),
+            repeats: ["missing", "waiting", "late", "resync"]
+                .map(|c| reg.gauge("video_repeats_total", with(c))),
+            refused: reg.gauge("video_repeats_refused_total", labels.clone()),
+            resync_dropped: reg.gauge("video_resync_dropped_total", labels.clone()),
+            end_codes_moved: reg.gauge("video_end_codes_moved_total", labels),
+        }
+    }
+
+    fn update(&self, c: &mut CarrierState, i: usize) {
+        if let Some(p) = c.mux.program_stats(i) {
+            let r = p.repeats;
+            for (g, n) in self
+                .repeats
+                .iter()
+                .zip([r.missing, r.waiting, r.late, r.resync])
+            {
+                g.set(n);
+            }
+            if p.repeats_refused > self.refused.get() {
+                tracing::warn!(
+                    carrier = c.id,
+                    program = i + 1,
+                    refused = p.repeats_refused - self.refused.get(),
+                    "video: a repeat was due and the stream's syntax allowed none: the PID ran dry"
+                );
+            }
+            self.over.set(p.dry_over);
+            self.refused.set(p.repeats_refused);
+            self.resync_dropped.set(p.resync_dropped);
+            self.end_codes_moved.set(p.end_codes_moved);
+        }
+        // (kept when no PES started since the last update)
+        if let Some(d) = c.mux.take_dry(i) {
+            self.margin_us.set((-d).max(0) as u64 / 27);
+        }
+    }
 }
 
 impl CarrierGauges {
@@ -228,6 +311,9 @@ impl CarrierGauges {
                 })
                 .collect(),
             tx: None,
+            dry: (0..programs)
+                .map(|p| DryGauges::register(reg, pl(p)))
+                .collect(),
             findings: ["S1", "S2", "S3", "S4"].map(|sev| {
                 reg.gauge(
                     "selfcheck_findings_total",
@@ -286,6 +372,9 @@ impl CarrierGauges {
             // none was sent)
             if let Some(m) = c.mux.take_dts_margin(i) {
                 g[9].set(m / 27);
+            }
+            if let Some(d) = self.dry.get(i) {
+                d.update(c, i);
             }
         }
     }

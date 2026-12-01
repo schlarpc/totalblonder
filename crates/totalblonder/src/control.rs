@@ -1,7 +1,7 @@
 //! The control API (SPEC §13.1), first part: health and metrics over plain HTTP/1.1 on a
 //! configured address (the bind address is the access control). Read-only.
 //!
-//! - `GET /healthz` → `ok`
+//! - `GET /healthz` → `ok`, or `degraded: ` and why (an `[experiment]` table is set)
 //! - `GET /api/metrics` → Prometheus text (SPEC §11.3 names)
 //! - `GET /api/config` → the plan the server runs, every default and derived value with why,
 //!   secrets redacted (`config::explain`)
@@ -83,6 +83,8 @@ pub struct Registry {
     docs: Vec<(&'static str, Doc)>,
     /// `GET /api/config`: the plan the server runs, explained (`config::explain`).
     config: Option<Doc>,
+    /// Why the server is degraded, said by `/healthz` ([`Registry::degraded`]).
+    degraded: Vec<String>,
 }
 
 /// A document of the state API made when it is asked for (`/api/state` field `name`).
@@ -132,6 +134,21 @@ impl Registry {
     /// Every series, in registration order.
     pub fn series(&self) -> &[Series] {
         &self.series
+    }
+
+    /// Marks the server degraded for `why`: `/healthz` answers `degraded: ` and the reasons
+    /// instead of `ok` (still 200: the service runs).
+    pub fn degraded(&mut self, why: impl Into<String>) {
+        self.degraded.push(why.into());
+    }
+
+    /// The answer of `/healthz`.
+    pub fn health(&self) -> String {
+        if self.degraded.is_empty() {
+            "ok\n".to_owned()
+        } else {
+            format!("degraded: {}\n", self.degraded.join("; "))
+        }
     }
 
     /// Adds a document to `/api/state` under `name`, made when it is asked for.
@@ -215,7 +232,7 @@ fn respond(mut s: TcpStream, reg: &Registry) {
     let mut parts = req.split_whitespace();
     let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
     let (status, ctype, body) = match (method, path) {
-        ("GET", "/healthz") => ("200 OK", "text/plain", "ok\n".to_owned()),
+        ("GET", "/healthz") => ("200 OK", "text/plain", reg.health()),
         ("GET", "/api/metrics") => ("200 OK", "text/plain; version=0.0.4", reg.prometheus()),
         ("GET", "/api/state") => ("200 OK", "application/json", reg.json()),
         ("GET", "/api/config") => match &reg.config {
@@ -294,5 +311,14 @@ mod tests {
             assert!(out.starts_with("HTTP/1.1 200"), "{out}");
             assert!(out.contains(want), "{out}");
         }
+    }
+
+    /// `/healthz` says why the server is degraded (an `[experiment]` table is set).
+    #[test]
+    fn degraded_health() {
+        let mut r = Registry::default();
+        assert_eq!(r.health(), "ok\n");
+        r.degraded("[experiment] is set for e1");
+        assert_eq!(r.health(), "degraded: [experiment] is set for e1\n");
     }
 }

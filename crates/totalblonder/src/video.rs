@@ -294,6 +294,9 @@ pub struct HubSession {
     pub pass: Option<HubPass>,
     /// `[experiment]`, when it applies to the program (GUIDE §13; not for production).
     pub exp: Option<crate::config::ExperimentPlan>,
+    /// An access unit could not be handed to the carrier (its queue was full): the next one
+    /// may refer to it, and the carrier is told before it (`CarrierMsg::VideoLost`).
+    pub lost: std::cell::Cell<bool>,
 }
 
 /// A program's passthrough as the hub sees it: what its live input's decoder thread sends,
@@ -897,9 +900,17 @@ fn deliver(s: &HubSession, c: Coded, reconfig: Option<VideoReconfig>) {
         keyframe: c.keyframe,
         reconfig,
     };
+    // (an access unit lost before: the carrier is told first, so this one waits for a key
+    // frame if it is not one)
+    if s.lost.get() && s.tx.try_send(CarrierMsg::VideoLost(s.plan.index)).is_ok() {
+        s.lost.set(false);
+    }
     match s.tx.try_send(CarrierMsg::Video(s.plan.index, v)) {
         Ok(()) => s.delivered.inc(),
-        Err(_) => s.dropped.inc(),
+        Err(_) => {
+            s.lost.set(true);
+            s.dropped.inc()
+        }
     }
 }
 
@@ -911,6 +922,10 @@ fn finish<D: SurfaceDevice>(
     encs: &mut [Box<dyn ProgramEncoder<D>>],
 ) -> Result<(), String> {
     let mut cx = Cx { eng, dc: None };
+    // (the streams end here: the mux sends no repeat after their last access units)
+    for s in sessions.iter() {
+        let _ = s.tx.try_send(CarrierMsg::VideoEnd(s.plan.index));
+    }
     for e in encs.iter_mut() {
         if let Some(p) = e.as_pass() {
             // everything it holds, now
@@ -1380,11 +1395,11 @@ fn to_encoder<D: SurfaceDevice>(
         }
         CodecPlan::Mpeg2 => (u(encoder_first_pts), None, None),
     };
-    // `[experiment] switch_fill`: the passed stream goes on with repeats of its last picture,
+    // MPEG-2 (SPEC §12.1, the switch fill): the passed stream goes on with repeats of its last picture,
     // and the encoder's first picture follows the last by a frame period
     let mut first = first;
     let mut filled = None;
-    if s.exp.as_ref().is_some_and(|e| e.fill_repeats) && s.plan.codec == CodecPlan::Mpeg2 {
+    if s.exp.as_ref().is_none_or(|e| e.fill_repeats) && s.plan.codec == CodecPlan::Mpeg2 {
         let ts = s.plan.ts_bps_for(rate, pcr_ms);
         let earliest = p0 + (k + 1).div_ceil(ev) * ev * tick;
         let planned = encs[i].as_pass().map(|p| {
@@ -1403,9 +1418,9 @@ fn to_encoder<D: SurfaceDevice>(
                     filled = Some(n);
                 }
             }
-            Some(Err(why)) => tracing::warn!(
+            Some(Err(why)) => tracing::info!(
                 parent: &s.ctx,
-                "[experiment] switch_fill: the passed stream cannot go on with repeats: {why}"
+                "switch fill: the passed stream cannot go on with repeats here (the mux fills): {why}"
             ),
             None => {}
         }
@@ -1472,11 +1487,20 @@ fn to_encoder<D: SurfaceDevice>(
         .exp
         .as_ref()
         .is_some_and(|e| e.gap == crate::config::SwitchGap::Full);
+    // H.264 enters at least SPLICE_MARGIN before it in any case, so the PID does not run dry
+    // at the splice; MPEG-2 is kept from it by the fill, or by the mux's repeats. (Not where
+    // an `[experiment]` setting asks for the hole.)
+    let margin = if s.exp.as_ref().is_none_or(|e| e.dry_guard()) {
+        SPLICE_MARGIN
+    } else {
+        0
+    };
     let nb = match s.plan.codec {
-        CodecPlan::H264 { .. } if same_level && pass_d <= HZ && !full => {
-            last_dts.saturating_sub(pass_d.saturating_sub(PTS_GAP))
-        }
-        _ => last_dts,
+        CodecPlan::H264 { .. } if same_level && pass_d <= HZ && !full => last_dts
+            .saturating_sub(pass_d.saturating_sub(PTS_GAP))
+            .min(last_dts.saturating_sub(margin)),
+        CodecPlan::H264 { .. } => last_dts.saturating_sub(margin),
+        CodecPlan::Mpeg2 => last_dts,
     };
     r.not_before = Some(Stc(s.stc0 + nb));
     reconfig[i] = Some(r);
@@ -1504,7 +1528,18 @@ fn to_encoder<D: SurfaceDevice>(
 /// room under TR 101 290's 700 ms (§5.2.2 item 2.5), 27 MHz ticks.
 const PTS_GAP: u64 = HZ * 6 / 10;
 
-/// `[experiment] switch_fill = "repeats"` (GUIDE §13): an outgoing MPEG-2 encoder whose
+/// How long before the outgoing stream's last DTS an incoming stream's first access unit may
+/// enter the buffers at a switch (an H.264 splice out of or into passthrough or at a step; a
+/// passed stream after an MPEG-2 encoder's fill), 27 MHz ticks: the mux's margin and its
+/// urgent window (76.7 ms), so it starts before the PID runs dry (SPEC §6.6) and the mux has
+/// no repeat to send. Both streams share the decoder's buffer for that long: the outgoing
+/// stream's last two or three pictures (after a fill, repeats of a few hundred bytes) and as
+/// much of the incoming one as arrives in 77 ms at its rate (77 kB at 8 Mbit/s), which the
+/// buffer of the levels the plant uses holds beside them (H.222.0 Annex K.3.3; H.264 Level 3
+/// has 10 Mbit of CPB).
+const SPLICE_MARGIN: u64 = tb_mux::VIDEO_DRY_MARGIN + tb_mux::URGENT_WINDOW;
+
+/// The switch fill (SPEC §12.1; off with `[experiment] switch_fill = "none"`): an outgoing MPEG-2 encoder whose
 /// stream goes on with repeats of its last picture, one each frame period, until the incoming
 /// stream's first picture.
 #[derive(Debug, Clone, Copy)]
@@ -1566,7 +1601,7 @@ fn after_repeats(
 /// A repeat picture of a passed stream: its bytes, PTS and DTS (process time).
 type RepeatAu = (Vec<u8>, u64, u64);
 
-/// A passed MPEG-2 stream's repeats before a new encoder (`[experiment] switch_fill`, GUIDE
+/// A passed MPEG-2 stream's repeats before a new encoder (the switch fill, SPEC §12.1, GUIDE
 /// §13): the repeats of its last picture (bytes, PTS, DTS, process time) and the new stream's
 /// first PTS, one frame period after the last repeat's. The passed stream's last picture `A`
 /// is shown until `end`; the first repeat is decoded when `A` is shown and shown at `end`, each
@@ -2105,12 +2140,11 @@ pub fn run<D: SurfaceDevice>(
                         }
                         hp.on = true;
                         encoder_until[i] = last;
-                        pass_nb[i] = (nb != u(not_before)).then_some(nb);
-                        // `[experiment] switch_fill`: the encoder's repeats go on to the frame
-                        // before the passed stream's first picture, its last DTS before the
-                        // passed stream's first
+                        // MPEG-2 (SPEC §12.1): the encoder's repeats go on to the frame before
+                        // the passed stream's first picture, its last DTS before the passed
+                        // stream's first (not with `[experiment] switch_fill = "none"`)
                         pass_fill_until[i] = None;
-                        if s.exp.as_ref().is_some_and(|e| e.fill_repeats)
+                        if s.exp.as_ref().is_none_or(|e| e.fill_repeats)
                             && s.plan.codec == CodecPlan::Mpeg2
                         {
                             let per = s.plan.period();
@@ -2119,6 +2153,22 @@ pub fn run<D: SurfaceDevice>(
                             let until = p0 + cap.saturating_sub(p0) / per * per;
                             pass_fill_until[i] = (until > last).then_some(until);
                         }
+                        // The passed stream's first access unit enters SPLICE_MARGIN before
+                        // the encoder's last DTS at the latest (at least the last picture's
+                        // presentation less its reordering, or the fill's last repeat's less
+                        // three frame periods), so the PID does not run dry (SPEC §6.6).
+                        let enc_last_dts = last
+                            .saturating_sub(u64::from(encs[i].reorder()) * s.plan.longest_picture())
+                            .max(
+                                pass_fill_until[i]
+                                    .map_or(0, |t| t.saturating_sub(3 * s.plan.period())),
+                            );
+                        let nb = if s.exp.as_ref().is_none_or(|e| e.dry_guard()) {
+                            nb.min(enc_last_dts.saturating_sub(SPLICE_MARGIN))
+                        } else {
+                            nb
+                        };
+                        pass_nb[i] = (nb != u(not_before)).then_some(nb);
                         let codec = hp.top.codec.codec();
                         pass_state[i] = PassState::Entering {
                             last,
@@ -2238,7 +2288,7 @@ pub fn run<D: SurfaceDevice>(
                     pass_state[i] = PassState::Off;
                 }
             }
-            // `[experiment] switch_fill`: the outgoing encoder's repeats, the last closing it
+            // the switch fill: the outgoing encoder's repeats, the last closing it
             if let Some(f) = fill[i]
                 && k.is_multiple_of(f.every)
             {
@@ -2286,7 +2336,13 @@ pub fn run<D: SurfaceDevice>(
                     from,
                     started: false,
                     to: from + len,
-                    key_at: from + len + per,
+                    key_at: from
+                        + len
+                        + sessions[i]
+                            .exp
+                            .as_ref()
+                            .and_then(|e| e.pause_key)
+                            .unwrap_or(per),
                     keyed: false,
                     dropped: 0,
                     last_kept: None,
@@ -3073,9 +3129,14 @@ pub fn run<D: SurfaceDevice>(
                     Ok(new_enc) => {
                         let s = &mut sessions[i];
                         enc_last[i] = [0; 6];
-                        // `[experiment] switch_fill`: MPEG-2 to MPEG-2, the old session goes on
-                        // with repeats to the frame before the new one's first (below)
-                        let fills = s.exp.as_ref().is_some_and(|e| e.fill_repeats)
+                        // MPEG-2 to MPEG-2 (SPEC §12.1): the old session goes on with repeats to
+                        // the frame before the new one's first (below); not with `[experiment]
+                        // switch_fill = "none"` or `switch_overlap_ms`
+                        let overlap = s.exp.as_ref().and_then(|e| e.overlap).filter(|_| {
+                            s.plan.codec == CodecPlan::Mpeg2 && new_plan.codec == CodecPlan::Mpeg2
+                        });
+                        let fills = s.exp.as_ref().is_none_or(|e| e.fill_repeats)
+                            && overlap.is_none()
                             && s.plan.codec == CodecPlan::Mpeg2
                             && new_plan.codec == CodecPlan::Mpeg2;
                         let (old_period, old_every) = (s.plan.period(), every[i]);
@@ -3093,9 +3154,21 @@ pub fn run<D: SurfaceDevice>(
                         }
                         let d_new = new_plan.buffer_delay();
                         let mut r = new_plan.mux_reconfig(new_plan.ts_bps_for(es, setup.pcr_ms));
-                        // nothing of the new stream in the decoder's buffer before the old
-                        // stream has left it
-                        r.not_before = Some(Stc(s.stc0 + old_last_dts));
+                        // MPEG-2: nothing of the new stream in the decoder's buffer before the
+                        // old stream has left it (the fill keeps the PID from running dry);
+                        // H.264: the new stream's first access unit enters SPLICE_MARGIN before
+                        // the old stream's last DTS, so the PID does not run dry at the splice
+                        // (the two share the buffer for that long, `SPLICE_MARGIN`);
+                        // `[experiment] switch_overlap_ms`: N ms before it, MPEG-2, no fill
+                        let nb = match (splice.is_some(), overlap) {
+                            (true, _) if s.exp.as_ref().is_none_or(|e| e.dry_guard()) => {
+                                old_last_dts.saturating_sub(SPLICE_MARGIN)
+                            }
+                            (true, _) => old_last_dts,
+                            (false, Some(n)) => old_last_dts.saturating_sub(n),
+                            (false, None) => old_last_dts,
+                        };
+                        r.not_before = Some(Stc(s.stc0 + nb));
                         let was = s.plan.mux_video(0);
                         exp_reconfig(s.exp.as_ref(), &mut r, Some((was.rx_bps, was.buffer_delay)));
                         reconfig[i] = Some(r);
@@ -3125,8 +3198,12 @@ pub fn run<D: SurfaceDevice>(
                             // its first picture, which enters the decoder's buffer no earlier
                             // than its DTS − D: D, two frame periods between the first PTS
                             // and DTS, and one more after the old stream's last DTS.
+                            // (`switch_overlap_ms`: N ms earlier, so it enters N ms before the
+                            // old stream's last DTS)
                             None => {
-                                let after = (d_new + 3 * per).div_ceil(tick);
+                                let after = (d_new + 3 * per)
+                                    .saturating_sub(overlap.map_or(0, |n| n + per))
+                                    .div_ceil(tick);
                                 (k + after + 1).div_ceil(ev) * ev
                             }
                         });

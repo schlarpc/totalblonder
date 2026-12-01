@@ -92,7 +92,7 @@ impl Passthrough {
         &self.tail
     }
 
-    /// MPEG-2 (`[experiment] switch_fill`): the stream goes on after its last access unit with
+    /// MPEG-2 (the switch fill, SPEC §12.1): the stream goes on after its last access unit with
     /// `aus` (bytes, PTS, DTS on the program's timeline, 27 MHz), the repeats of its last
     /// picture ([`tb_m2v_syntax::tail::Tail::repeats`]); the end of sequence moves to the last
     /// of them. False, and nothing changes, when the last access unit was already handed.

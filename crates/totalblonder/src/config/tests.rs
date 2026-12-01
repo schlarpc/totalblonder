@@ -409,29 +409,46 @@ fn experiment_keys() {
     assert_eq!(e.gap, SwitchGap::Full);
     assert_eq!(e.min_lead, 150 * 27_000);
     assert!(!e.end_code && e.keep_mux_rate && e.keep_buffer_delay);
-    assert!(!e.fill_repeats && !e.continue_timecode && e.pause.is_none());
+    // production: the fill on, the mux's guard on
+    assert!(e.fill_repeats && e.pause_fill && e.dry_guard());
+    assert!(!e.continue_timecode && e.pause.is_none());
+    assert_eq!((e.overlap, e.pause_key), (None, None));
     let f = load(&cfg(
-        "[experiment]\nswitch_fill = \"repeats\"\nswitch_gop_timecode = \"continue\"\n\
-         video_pause_every_s = 30\nvideo_pause_ms = 200\n",
+        "[experiment]\nservices = [\"s\"]\nswitch_fill = \"none\"\n\
+         switch_gop_timecode = \"continue\"\nvideo_pause_every_s = 30\nvideo_pause_ms = 200\n\
+         video_pause_fill = \"none\"\nvideo_pause_key_ms = 40\nswitch_overlap_ms = 50\n",
     ))
     .unwrap()
     .experiment
     .unwrap();
-    assert!(f.fill_repeats && f.continue_timecode);
+    assert!(!f.fill_repeats && !f.pause_fill && f.continue_timecode && !f.dry_guard());
     assert_eq!(f.pause, Some((30 * crate::time::HZ, 200 * 27_000)));
+    assert_eq!(
+        (f.pause_key, f.overlap),
+        (Some(40 * 27_000), Some(50 * 27_000))
+    );
     assert!(e.applies("s") && !e.applies("t"));
     assert_eq!(e.lead(500), 500);
-    let d = load(&cfg("[experiment]\nswitch_min_lead_ms = 150\n"))
-        .unwrap()
-        .experiment
-        .unwrap();
+    let d = load(&cfg(
+        "[experiment]\nservices = [\"s\"]\nswitch_min_lead_ms = 150\n",
+    ))
+    .unwrap()
+    .experiment
+    .unwrap();
     assert_eq!(
         (d.gap, d.end_code, d.keep_mux_rate),
         (SwitchGap::Splice, true, false)
     );
-    assert!(d.applies("anything"));
+    assert!(!d.applies("anything"));
     assert_eq!(d.lead(27_000 * 100), 27_000 * 100);
     assert_eq!(d.lead(27_000 * 400), 27_000 * 150);
+    // the table names its services: without them it is refused
+    for bad in ["", "services = []"] {
+        assert!(
+            load(&cfg(&format!("[experiment]\n{bad}\n"))).is_err(),
+            "{bad}"
+        );
+    }
     for bad in [
         "services = [\"nope\"]",
         "pass_block_every_s = 10",
@@ -443,9 +460,17 @@ fn experiment_keys() {
         "switch_gop_timecode = \"zero\"",
         "video_pause_every_s = 10",
         "video_pause_every_s = 2\nvideo_pause_ms = 3000",
+        "video_pause_fill = \"black\"",
+        "video_pause_key_ms = 3000",
+        "switch_overlap_ms = 2000",
         "no_such_key = 1",
     ] {
-        let e = load(&cfg(&format!("[experiment]\n{bad}\n"))).unwrap_err();
+        let services = if bad.starts_with("services") {
+            ""
+        } else {
+            "services = [\"s\"]"
+        };
+        let e = load(&cfg(&format!("[experiment]\n{bad}\n{services}\n"))).unwrap_err();
         assert!(
             e.to_string().contains("experiment") || e.at.is_some(),
             "{bad}: {e}"

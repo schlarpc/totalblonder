@@ -139,7 +139,18 @@ fn build_carriers(plant: &Plant, unix0: i128) -> anyhow::Result<Built> {
             plant.dst,
             plant.statmux.is_some(),
         );
-        let mux = Mux::new(cfg).with_context(|| format!("carrier {}", c.id))?;
+        let mut mux = Mux::new(cfg).with_context(|| format!("carrier {}", c.id))?;
+        // the guarantee that no video PID runs dry is off only where an `[experiment]`
+        // setting asks for the hole (GUIDE §13)
+        for (i, p) in c.programs.iter().enumerate() {
+            if plant
+                .experiment
+                .as_ref()
+                .is_some_and(|e| e.applies(&p.service) && !e.dry_guard())
+            {
+                mux.set_dry_guard(i, false);
+            }
+        }
         let (mut state, tx) = CarrierState::new(c.id, mux, stc0);
         state.switch_log = plant.experiment.is_some();
         carriers.push(state);
@@ -754,6 +765,7 @@ fn hub_sessions(
                     .get_mut(&(ci, p.index))
                     .and_then(|l| l.pass_video.take()),
                 exp: plant.experiment.clone().filter(|e| e.applies(&p.service)),
+                lost: std::cell::Cell::new(false),
             });
         }
     }
@@ -1034,6 +1046,10 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
             switch_fill = if e.fill_repeats { "repeats" } else { "none" },
             switch_gop_timecode = if e.continue_timecode { "continue" } else { "restart" },
             video_pause = ?e.pause.map(|(a, b)| (a as f64 / HZ as f64, b / (HZ / 1000))),
+            video_pause_fill = if e.pause_fill { "repeats" } else { "none" },
+            video_pause_key_ms = e.pause_key.map(|k| k / (HZ / 1000)),
+            switch_overlap_ms = e.overlap.map(|o| o / (HZ / 1000)),
+            dry_guard = e.dry_guard(),
             "[experiment] is set: EXPERIMENTAL SETTINGS, NOT FOR PRODUCTION (GUIDE §13)"
         );
     }
@@ -1226,6 +1242,15 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
             // 1 when table versions and source ids are kept across restarts ([state])
             reg.gauge("state_persisted", vec![])
                 .set(u64::from(plant.state.is_some()));
+            // `[experiment]` is never for production: a gauge and /healthz say it is set
+            reg.gauge("experiment_active", vec![])
+                .set(u64::from(plant.experiment.is_some()));
+            if let Some(e) = &plant.experiment {
+                reg.degraded(format!(
+                    "[experiment] is set for {} (GUIDE §13; not for production)",
+                    e.services.join(", ")
+                ));
+            }
             let board = crate::pass::PassBoard::default();
             reg.set_config({
                 let p = plant.clone();

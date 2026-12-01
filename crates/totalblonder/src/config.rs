@@ -135,7 +135,7 @@ pub fn render_budget(lines: &[BudgetLine]) -> String {
 #[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
 struct ExperimentFile {
-    /// The services it applies to (empty: every one).
+    /// The services it applies to (at least one).
     services: Vec<String>,
     /// Every this many seconds a program's encoder is switched to a new session of its format.
     switch_every_s: Option<f64>,
@@ -153,8 +153,17 @@ struct ExperimentFile {
     switch_keep_mux_rate: Option<bool>,
     /// The mux keeps the old stream's buffer delay D and Rx across a switch.
     switch_keep_buffer_delay: Option<bool>,
-    /// `none` (the default) or `repeats`: an MPEG-2 switch keeps the picture cadence.
+    /// `repeats` (the default, as in production) or `none`: an MPEG-2 switch keeps the
+    /// picture cadence.
     switch_fill: Option<String>,
+    /// MPEG-2: the new session's first access unit enters this many ms before the old
+    /// stream's last DTS, with no fill.
+    switch_overlap_ms: Option<u64>,
+    /// `repeats` (the default, as in production) or `none`: a pause's hole is filled.
+    video_pause_fill: Option<String>,
+    /// The key frame after a pause is asked for this many ms after the pause's end (default:
+    /// one frame period).
+    video_pause_key_ms: Option<u64>,
     /// `restart` (the default) or `continue`: a new MPEG-2 session's GOP time codes.
     switch_gop_timecode: Option<String>,
     /// Every this many seconds the program's encoder delivers no pictures ...
@@ -1329,7 +1338,8 @@ pub enum SwitchGap {
 /// table is in the file.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ExperimentPlan {
-    /// The services it applies to (empty: every one).
+    /// The services it applies to (at least one: an empty list is refused, so the table cannot
+    /// apply to every service unnoticed).
     pub services: Vec<String>,
     /// Every this many process ticks the program's encoder is switched to a new session of
     /// the format it is on, through the step-down machinery (SPEC §12.1).
@@ -1358,12 +1368,29 @@ pub struct ExperimentPlan {
     /// The encoder's pictures are dropped for `.1` ticks every `.0` ticks, then it goes on
     /// with a key frame (`video_pause_every_s`, `video_pause_ms`).
     pub pause: Option<(u64, u64)>,
+    /// A pause's hole is filled with repeats (`video_pause_fill = "repeats"`, the default,
+    /// as in production).
+    pub pause_fill: bool,
+    /// The key frame after a pause is asked for this long after its end, ticks (`None`: one
+    /// frame period).
+    pub pause_key: Option<u64>,
+    /// MPEG-2: a switch's new stream enters this long before the old stream's last DTS,
+    /// with no fill (`switch_overlap_ms`), ticks.
+    pub overlap: Option<u64>,
 }
 
 impl ExperimentPlan {
     /// Whether it applies to `service`.
     pub fn applies(&self, service: &str) -> bool {
-        self.services.is_empty() || self.services.iter().any(|s| s == service)
+        self.services.iter().any(|s| s == service)
+    }
+
+    /// Whether the mux keeps the program's video PID from running dry (production: always).
+    /// Off when a setting asks for the hole for comparison: `switch_fill = "none"`,
+    /// `video_pause_fill = "none"` or `switch_overlap_ms` (which must show what the box does
+    /// with the overlap alone).
+    pub fn dry_guard(&self) -> bool {
+        self.fill_repeats && self.pause_fill && self.overlap.is_none()
     }
 
     /// The least lead the new stream's first access unit must have, for a stream of buffer
@@ -1378,6 +1405,12 @@ impl ExperimentPlan {
     /// The settings of the file's table, checked: services that are configured, positive
     /// periods, a block shorter than its period.
     fn from_file(f: &ExperimentFile, services: &[&str]) -> Result<Self, ConfigError> {
+        if f.services.is_empty() {
+            return Err(rule(
+                "experiment: services must name the services it applies to (it is never for \
+                 production, GUIDE §13)",
+            ));
+        }
         for s in &f.services {
             if !services.contains(&s.as_str()) {
                 return Err(rule(format!("experiment: no service {s:?}")));
@@ -1429,8 +1462,8 @@ impl ExperimentPlan {
             keep_mux_rate: f.switch_keep_mux_rate.unwrap_or(false),
             keep_buffer_delay: f.switch_keep_buffer_delay.unwrap_or(false),
             fill_repeats: match f.switch_fill.as_deref() {
-                None | Some("none") => false,
-                Some("repeats") => true,
+                None | Some("repeats") => true,
+                Some("none") => false,
                 Some(x) => {
                     return Err(rule(format!(
                         "experiment: switch_fill {x:?}: none or repeats"
@@ -1460,6 +1493,25 @@ impl ExperimentPlan {
                          pause 1 to 5000 ms and shorter than its period",
                     ));
                 }
+            },
+            pause_fill: match f.video_pause_fill.as_deref() {
+                None | Some("repeats") => true,
+                Some("none") => false,
+                Some(x) => {
+                    return Err(rule(format!(
+                        "experiment: video_pause_fill {x:?}: repeats or none"
+                    )));
+                }
+            },
+            pause_key: match f.video_pause_key_ms {
+                None => None,
+                Some(ms) if ms <= 2000 => Some(ms * 27_000),
+                Some(_) => return Err(rule("experiment: video_pause_key_ms at most 2000")),
+            },
+            overlap: match f.switch_overlap_ms {
+                None => None,
+                Some(ms) if ms <= 1000 => Some(ms * 27_000),
+                Some(_) => return Err(rule("experiment: switch_overlap_ms at most 1000")),
             },
         })
     }
