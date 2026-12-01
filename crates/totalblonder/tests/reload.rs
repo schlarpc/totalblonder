@@ -8,10 +8,11 @@
 //! The MPEG-2 encoder on the reference kernels codes about a second of a 480i program in 20 s,
 //! so the test is not run by default: `cargo nextest run --release -p totalblonder --test
 //! reload --run-ignored ignored-only`, with `TB_RELOAD_TEST_GPU=hip` (or `cuda`) to encode on a
-//! card (a few seconds each). They need `TB_ENCWORKER` (the `tb-encworker` binary: `cargo
-//! build --release -p tb-encworker`) and ffmpeg; without either they fail, unless
-//! `TB_ALLOW_SKIP` is set. On one card they must run one at a time (`-j 1`): several at once
-//! fail.
+//! card (a few seconds each). They need the encoder worker `tb-encworker` (found as the server
+//! finds it, and built beside the test binary when it is not there: `common::worker`) and
+//! ffmpeg; without either they fail, unless `TB_ALLOW_SKIP` is set. Each run takes the card
+//! for itself (`common::card`, a lock the test processes share), so they run together with
+//! the default runner: several at once on one card stalled it.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -100,6 +101,8 @@ fn run_opt(
     seconds: f64,
     synthetic_inputs: bool,
 ) -> Run {
+    // (the encoder worker built if it is not: a reload may make a program H.264)
+    let _ = worker();
     let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let at: Vec<(Duration, PathBuf)> = reloads
         .iter()
@@ -154,6 +157,14 @@ fn run_opt(
 fn shift(text: &str) -> f64 {
     let p = totalblonder::config::load(text).unwrap();
     totalblonder::runtime::StartTimes::of(&p).p0 as f64 / 27e6 - 1.2
+}
+
+/// Where the test encodes (`TB_RELOAD_TEST_GPU`: "hip", "cuda", or "ref", the default), and
+/// the card for the whole test when on one (`common::card`): held until the test's end.
+fn gpu() -> (String, Option<std::fs::File>) {
+    let gpu = std::env::var("TB_RELOAD_TEST_GPU").unwrap_or_else(|_| "ref".into());
+    let card = common::card(gpu != "ref");
+    (gpu, card)
 }
 
 fn tel() -> &'static tb_telemetry::Telemetry {
@@ -307,7 +318,7 @@ fn psip(pid: u16) -> bool {
 #[test]
 #[ignore = "slow on the reference kernels (minutes): run by hand, see the module documentation"]
 fn reloads_change_only_what_they_name() {
-    let gpu = std::env::var("TB_RELOAD_TEST_GPU").unwrap_or_else(|_| "ref".into());
+    let (gpu, _card) = gpu();
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let secs = 6.0;
@@ -491,7 +502,7 @@ fn reloads_change_only_what_they_name() {
 #[test]
 #[ignore = "slow on the reference kernels (minutes): run by hand, see the module documentation"]
 fn the_video_entry_switches_at_a_frame() {
-    let gpu = std::env::var("TB_RELOAD_TEST_GPU").unwrap_or_else(|_| "ref".into());
+    let (gpu, _card) = gpu();
     if worker().is_none() {
         {
             let why = String::from("skipped: no tb-encworker (set TB_ENCWORKER)");
@@ -644,7 +655,7 @@ fn the_video_entry_switches_at_a_frame() {
 #[test]
 #[ignore = "slow on the reference kernels (minutes): run by hand, see the module documentation"]
 fn a_switch_never_goes_without_its_tables() {
-    let gpu = std::env::var("TB_RELOAD_TEST_GPU").unwrap_or_else(|_| "ref".into());
+    let (gpu, _card) = gpu();
     if worker().is_none() {
         {
             let why = String::from("skipped: no tb-encworker (set TB_ENCWORKER)");
@@ -720,7 +731,7 @@ fn audio_es(ts: &[u8], pid: u16) -> Vec<u8> {
 #[test]
 #[ignore = "slow on the reference kernels (minutes): run by hand, see the module documentation"]
 fn audio_tracks_change_at_their_frames() {
-    let gpu = std::env::var("TB_RELOAD_TEST_GPU").unwrap_or_else(|_| "ref".into());
+    let (gpu, _card) = gpu();
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let secs = 6.0;
@@ -789,7 +800,7 @@ fn audio_tracks_change_at_their_frames() {
 #[test]
 #[ignore = "slow on the reference kernels (minutes): run by hand, see the module documentation"]
 fn a_wider_track_waits_for_the_statmux() {
-    let gpu = std::env::var("TB_RELOAD_TEST_GPU").unwrap_or_else(|_| "ref".into());
+    let (gpu, _card) = gpu();
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let base = plant(&gpu, true, "", "A", B480);
@@ -902,7 +913,7 @@ fn first_packet_s(ts: &[u8], pid: u16) -> Option<f64> {
 #[test]
 #[ignore = "slow on the reference kernels (minutes): run by hand, see the module documentation"]
 fn a_start_begins_with_the_audio() {
-    let gpu = std::env::var("TB_RELOAD_TEST_GPU").unwrap_or_else(|_| "ref".into());
+    let (gpu, _card) = gpu();
     let dir = tempfile::tempdir().unwrap();
     let r = run(
         dir.path(),
@@ -943,7 +954,7 @@ fn a_start_begins_with_the_audio() {
 #[test]
 #[ignore = "slow on the reference kernels (minutes): run by hand, see the module documentation"]
 fn a_switch_drops_no_picture_as_late() {
-    let gpu = std::env::var("TB_RELOAD_TEST_GPU").unwrap_or_else(|_| "ref".into());
+    let (gpu, _card) = gpu();
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     std::fs::write(d.join("x.ts"), b"").unwrap();
@@ -1083,7 +1094,7 @@ fn input_change_kept(dir: &Path, name: &str, none: &Run, r: &Run, want: &[&str])
 #[test]
 #[ignore = "slow on the reference kernels (minutes): run by hand, see the module documentation"]
 fn inputs_change_through_the_fallback_chain() {
-    let gpu = std::env::var("TB_RELOAD_TEST_GPU").unwrap_or_else(|_| "ref".into());
+    let (gpu, _card) = gpu();
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let udp = "127.0.0.1:45871";
@@ -1205,7 +1216,7 @@ fn plant_shared(
 #[test]
 #[ignore = "slow on the reference kernels (minutes): run by hand, see the module documentation"]
 fn a_shared_input_attaches_and_detaches_programs() {
-    let gpu = std::env::var("TB_RELOAD_TEST_GPU").unwrap_or_else(|_| "ref".into());
+    let (gpu, _card) = gpu();
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let (secs, at) = (14.0, 5.0);
@@ -1346,7 +1357,7 @@ fn first_packet(ts: &[u8], pid: u16, version: Option<u8>) -> Option<usize> {
 #[test]
 #[ignore = "slow on the reference kernels (minutes): run by hand, see the module documentation"]
 fn programs_join_and_leave_running_carriers() {
-    let gpu = std::env::var("TB_RELOAD_TEST_GPU").unwrap_or_else(|_| "ref".into());
+    let (gpu, _card) = gpu();
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let secs = 7.0;
@@ -1504,7 +1515,7 @@ fn programs_join_and_leave_running_carriers() {
 #[test]
 #[ignore = "slow on the reference kernels (minutes): run by hand, see the module documentation"]
 fn quick_membership_changes_complete() {
-    let gpu = std::env::var("TB_RELOAD_TEST_GPU").unwrap_or_else(|_| "ref".into());
+    let (gpu, _card) = gpu();
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let base = plant_of(&gpu, true, &[(1, "a"), (2, "b")], &[(1, "c")]);
@@ -1574,7 +1585,7 @@ fn last_pat_programs(ts: &[u8]) -> Vec<u16> {
 #[test]
 #[ignore = "slow on the reference kernels (minutes): run by hand, see the module documentation"]
 fn carriers_join_and_leave() {
-    let gpu = std::env::var("TB_RELOAD_TEST_GPU").unwrap_or_else(|_| "ref".into());
+    let (gpu, _card) = gpu();
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let c3 = |id: &str| {

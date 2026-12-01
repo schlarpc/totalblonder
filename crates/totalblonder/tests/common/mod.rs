@@ -96,12 +96,111 @@ pub fn ts_findings(ts: &[u8], rate: u64) -> (u64, Vec<String>) {
     (n, rules)
 }
 
+/// The card, for a test that encodes on it (`on`; off for the reference kernels on the CPU,
+/// which hold nothing): an exclusive lock on a file the test processes of this machine share,
+/// held until the guard is dropped. A test takes it before it first touches the card and
+/// keeps it to its end, so the GPU tests run one at a time on the card whatever the runner
+/// (nextest's process per test, `cargo test`'s threads in one process), with no flag. Why:
+/// several test processes on one card (an RX 7900 XTX, HIP) stalled it. Plans did not
+/// finish within the hub's 5 s, their pictures became repeats and the plans after them
+/// failed ("host region overlaps one named by a plan still in flight"), so two runs of one
+/// plant differed; with no limit they did not finish in six minutes, the card 8 % busy. A
+/// lock taken per run was not enough: a process that had run once kept the card slow for
+/// the others (its runtime's queues stay until the process ends; with ten such processes a
+/// 5 s test took minutes), so the lock is per test, and the process ends with it.
+pub fn card(on: bool) -> Option<std::fs::File> {
+    if !on {
+        return None;
+    }
+    // (`/tmp`, not the temporary directory: a Nix shell gives each shell its own)
+    let dir = PathBuf::from("/tmp");
+    let path = if dir.is_dir() {
+        dir
+    } else {
+        std::env::temp_dir()
+    }
+    .join("totalblonder-gpu-tests.lock");
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    f.lock()
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    Some(f)
+}
+
 /// The worker binary as the server finds it: `TB_ENCWORKER`, else `tb-encworker` in the
 /// directory above the test's (`target/<profile>/tb-encworker` for
-/// `target/<profile>/deps/h264-…`).
+/// `target/<profile>/deps/h264-…`). Cargo does not build another package's binary for a
+/// test, so when it is not there it is built there first (`cargo build -p tb-encworker`, the
+/// test's profile and target; once per process, the build serialized by Cargo's own lock):
+/// a test that needs the worker finds it without `TB_ENCWORKER` set by hand.
 pub fn worker() -> Option<PathBuf> {
+    static BUILT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     // (where the server looks for it, which a run in this process relies on)
+    if let Ok(p) = totalblonder::runtime::encworker_path() {
+        return Some(p);
+    }
+    // (not in the Nix checks' sandbox, which sets TB_ALLOW_SKIP: it has no registry to build
+    // from, and its tests skip what needs the worker)
+    if std::env::var_os("TB_ALLOW_SKIP").is_some() {
+        return None;
+    }
+    BUILT.get_or_init(build_worker);
     totalblonder::runtime::encworker_path().ok()
+}
+
+/// Builds `tb-encworker` into the directory above the test binary's (see [`worker`]); what
+/// went wrong is said on stderr (the caller then finds no worker).
+fn build_worker() {
+    let Ok(me) = std::env::current_exe() else {
+        return;
+    };
+    // target[/<triple>]/<profile>/deps/<test>
+    let Some(profile_dir) = me.parent().and_then(|d| d.parent()) else {
+        return;
+    };
+    let profile = profile_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("debug")
+        .to_owned();
+    let triple = std::env::var("CARGO_BUILD_TARGET").ok();
+    let mut target_dir = profile_dir.parent().map(PathBuf::from);
+    if let (Some(t), Some(d)) = (&triple, &target_dir)
+        && d.file_name().and_then(|n| n.to_str()) == Some(t.as_str())
+    {
+        target_dir = d.parent().map(PathBuf::from);
+    }
+    let Some(target_dir) = target_dir else {
+        return;
+    };
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut cmd = std::process::Command::new(cargo);
+    cmd.args(["build", "-p", "tb-encworker", "--bin", "tb-encworker"])
+        .arg("--target-dir")
+        .arg(&target_dir)
+        .current_dir(env!("CARGO_MANIFEST_DIR"));
+    match profile.as_str() {
+        "debug" => {}
+        "release" => {
+            cmd.arg("--release");
+        }
+        p => {
+            cmd.args(["--profile", p]);
+        }
+    }
+    if let Some(t) = &triple {
+        cmd.args(["--target", t]);
+    }
+    eprintln!("tb-encworker not built: building it ({cmd:?})");
+    match cmd.status() {
+        Ok(s) if s.success() => {}
+        Ok(s) => eprintln!("building tb-encworker failed: {s}"),
+        Err(e) => eprintln!("building tb-encworker: {e}"),
+    }
 }
 
 use tb_h264::au::{AccessUnit, Assembler};

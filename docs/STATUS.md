@@ -1042,7 +1042,7 @@ against the build before: every PES of every elementary PID is there, each PTS a
 exactly 899.71 ms (frame 0 at 2.1 s instead of 1.2 s); every audio PES is byte-identical; the
 video PES differ only where the slate's once-a-second marker, keyed to process time, moves at
 another frame. The ignored GPU tests pass run one at a time (they fail together on one card,
-before this work too: `-j 1`).
+before this work too: `-j 1`; fixed below, §1.6g).
 
 **Measured on the plant after this (11 starts with the choice kept, the build at main):**
 the modulator's re-buffer (378 ms stall, +407.8 ms PCR jump, no content lost) came 191 to
@@ -1137,6 +1137,27 @@ steps, past the new stream's start); with a floor of 7 Mbit/s (the raise in one 
 dropped before (dry down to −15.2 ms, 11 PES within 66.7 ms of the edge) and 0 after (least
 margin 79.7 ms, dry −76.7 ms). The other ten GPU reload tests pass unchanged. Not yet run on
 the plant.
+
+### 1.6g The GPU tests as a suite (2026-12-01) **[fixed]**
+
+The ignored GPU tests (`tests/reload.rs`, `tests/film.rs` with a card) failed when run
+together on one card and passed one at a time. Cause, from their logs: with several test
+processes on the card (an RX 7900 XTX, HIP) plans did not finish within the hub's 5 s
+(`the device did not finish a plan … within 5 s`), their pictures became repeats and the
+plans after them failed (`host region overlaps one named by a plan still in flight`, about
+2,000 times), so two runs of one plant differed (carrier 2's video PID, the nulls). Not the
+CPU (sixteen busy loops beside them: they passed), not another process using the card (a
+real-time server beside them: they passed), not a port or the state file. With no limit the
+plans did not finish in six minutes, the card 8 % busy. A lock taken per run was not enough:
+a process that had used the card kept it slow for the others until it ended. Now each GPU
+test takes the card for its whole length (`common::card`: an exclusive lock on
+`/tmp/totalblonder-gpu-tests.lock`, which the test processes share), so the default runner
+runs them as a suite with no flag: `cargo nextest run --release -p totalblonder --test reload
+--run-ignored ignored-only` (12 passed, 70 s) and `cargo test --release -p totalblonder
+--test reload -- --ignored` (12 passed, 71 s). The encoder worker is found as the server
+finds it, and built beside the test binary when it is not there (`common::worker`, `cargo
+build -p tb-encworker` with the test's profile and target), so `TB_ENCWORKER` need not be
+set: checked with the binary deleted.
 
 ### 1.7 The modulator
 

@@ -236,6 +236,8 @@ fn film_programs_keep_going_through_switches() {
         )
     };
     let gpu = std::env::var("TB_FILM_TEST_GPU").unwrap_or_else(|_| "ref".into());
+    // (the card for the whole test: several processes on it at once stall it)
+    let _card = common::card(gpu != "ref");
     let mut text = format!(
         "[tuning.gpu]\nkind = \"{gpu}\"\n[control]\nbind = \"127.0.0.1:0\"\n[statmux]\nenabled = false\n\
          [[carrier]]\nid = 1\ndestination = \"file:{d}/c1.ts\"\n{m}",
