@@ -409,6 +409,56 @@ pub struct DryGauges {
     resync_dropped: Gauge,
     /// End codes moved to the next sequence's start.
     end_codes_moved: Gauge,
+    /// The distribution of the margin over the last minute ([`DryWindow`]), of a passed
+    /// stream's PES and of the encoders': its least, its first percentile, and the PES
+    /// counted.
+    window: DryWindow,
+    passed: [Gauge; 3],
+    encoded: [Gauge; 3],
+}
+
+/// The margins of a program's PES over the last minute (SPEC §6.6, §11.3), from the mux's
+/// histograms ([`tb_mux::Mux::take_dry_histograms`]) kept in buckets of
+/// [`DryWindow::BUCKET_UPDATES`] updates (5 s at the gauges' two a second): a passed stream's
+/// and the encoders' apart, so an operator sees how close a passed channel runs to the
+/// modulator's edge (its first percentile) and how close it came (its least).
+#[derive(Default)]
+pub struct DryWindow {
+    /// Full buckets, oldest first; each the passed stream's and the encoders' histograms.
+    buckets: std::collections::VecDeque<[tb_mux::DryHistogram; 2]>,
+    /// The bucket being filled, and how many updates it holds.
+    current: [tb_mux::DryHistogram; 2],
+    updates: u32,
+}
+
+impl DryWindow {
+    /// Updates per bucket: 5 s at two a second.
+    pub const BUCKET_UPDATES: u32 = 10;
+    /// Buckets kept: with the one being filled, about a minute.
+    pub const BUCKETS: usize = 11;
+
+    /// Adds one update's histograms (the passed stream's, the encoders').
+    pub fn push(&mut self, h: (tb_mux::DryHistogram, tb_mux::DryHistogram)) {
+        self.current[0].merge(&h.0);
+        self.current[1].merge(&h.1);
+        self.updates += 1;
+        if self.updates >= Self::BUCKET_UPDATES {
+            if self.buckets.len() >= Self::BUCKETS {
+                self.buckets.pop_front();
+            }
+            self.buckets.push_back(std::mem::take(&mut self.current));
+            self.updates = 0;
+        }
+    }
+
+    /// The window's histogram of kind `k` (0: passed, 1: encoded).
+    pub fn total(&self, k: usize) -> tb_mux::DryHistogram {
+        let mut out = tb_mux::DryHistogram::new();
+        for b in self.buckets.iter().chain(std::iter::once(&self.current)) {
+            out.merge(&b[k]);
+        }
+        out
+    }
 }
 
 impl DryGauges {
@@ -425,11 +475,28 @@ impl DryGauges {
                 .map(|c| reg.gauge("video_repeats_total", with(c))),
             refused: reg.gauge("video_repeats_refused_total", labels.clone()),
             resync_dropped: reg.gauge("video_resync_dropped_total", labels.clone()),
-            end_codes_moved: reg.gauge("video_end_codes_moved_total", labels),
+            end_codes_moved: reg.gauge("video_end_codes_moved_total", labels.clone()),
+            window: DryWindow::default(),
+            passed: Self::kind(reg, &labels, "passed"),
+            encoded: Self::kind(reg, &labels, "encoded"),
         }
     }
 
-    fn update(&self, c: &mut CarrierState, id: ProgramId, number: u16) {
+    fn kind(
+        reg: &mut crate::control::Registry,
+        labels: &[(&'static str, String)],
+        stream: &str,
+    ) -> [Gauge; 3] {
+        let mut l = labels.to_vec();
+        l.push(("stream", stream.to_string()));
+        [
+            reg.gauge("video_dry_margin_least_microseconds", l.clone()),
+            reg.gauge("video_dry_margin_p1_microseconds", l.clone()),
+            reg.gauge("video_dry_pes", l),
+        ]
+    }
+
+    fn update(&mut self, c: &mut CarrierState, id: ProgramId, number: u16) {
         if let Some(p) = c.mux.program_stats(id.mux()) {
             let r = p.repeats;
             for (g, n) in self
@@ -455,6 +522,16 @@ impl DryGauges {
         // (kept when no PES started since the last update)
         if let Some(d) = c.mux.take_dry(id.mux()) {
             self.margin_us.set((-d).max(0) as u64 / 27);
+        }
+        if let Some(h) = c.mux.take_dry_histograms(id.mux()) {
+            self.window.push(h);
+        }
+        for (k, g) in [&self.passed, &self.encoded].into_iter().enumerate() {
+            let h = self.window.total(k);
+            // (no PES in the window: the gauges say nothing of a margin)
+            g[0].set(h.worst().map_or(0, |w| (-w).max(0) as u64 / 27));
+            g[1].set(h.margin_quantile(0.01).map_or(0, |m| m / 27));
+            g[2].set(h.count());
         }
     }
 }
@@ -513,7 +590,7 @@ impl CarrierGauges {
             self.skipped_datagrams.set(tx.skipped.load(Relaxed));
             self.late_max_us.set(tx.late_max_ns.load(Relaxed) / 1000);
         }
-        for (id, g, dry) in &self.programs {
+        for (id, g, dry) in &mut self.programs {
             let number = c.mux.program_number(id.mux()).unwrap_or(0);
             if let Some(p) = c.mux.program_stats(id.mux()) {
                 g[0].set(p.video_aus);
@@ -728,4 +805,31 @@ pub fn log_stats(c: &CarrierState) {
 /// An audio frame for the queue (helper for producers).
 pub fn audio_msg(track: TrackId, au: AudioAu) -> CarrierMsg {
     CarrierMsg::Audio(track, au)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The window keeps about a minute: a PES 5 ms from the edge is seen for that long, then
+    /// forgotten; the passed stream's and the encoders' stay apart.
+    #[test]
+    fn the_dry_window_keeps_a_minute() {
+        let ms = 27_000i64;
+        let mut w = DryWindow::default();
+        let mut close = tb_mux::DryHistogram::new();
+        close.record(-5 * ms);
+        let mut far = tb_mux::DryHistogram::new();
+        far.record(-200 * ms);
+        w.push((close, far.clone()));
+        let per = DryWindow::BUCKET_UPDATES as usize;
+        let updates = per * (DryWindow::BUCKETS + 1);
+        for k in 1..updates {
+            assert_eq!(w.total(0).worst(), Some(-5 * ms), "update {k}");
+            assert_eq!(w.total(1).worst(), Some(-200 * ms));
+            w.push((tb_mux::DryHistogram::new(), far.clone()));
+        }
+        assert_eq!(w.total(0).worst(), None);
+        assert_eq!(w.total(1).count(), (updates - per) as u64);
+    }
 }
