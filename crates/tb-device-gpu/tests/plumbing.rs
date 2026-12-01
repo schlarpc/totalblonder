@@ -298,19 +298,53 @@ fn plans_in_flight_complete_in_any_order<R: Card>() {
         dst: quick_dst,
         src: DevBuf::new(0, 4096),
     });
+    // Which plan the card finishes first is its own scheduling, not the adapter's: with
+    // another process on the card, the quick plan's fill waited for the compute queue while
+    // the copy engine finished the upload (RX 7900 XTX beside the server's GPU tests: the
+    // quick plan 78 to 145 ms; the upload done first in 41 of 600 rounds beside one test,
+    // in 96 to 99 of 100 beside the suite). The test asserted that the upload was still
+    // running once the quick plan had finished, and failed then. What the adapter promises
+    // holds in either order and is checked: plans are waited for in any order, a wait with
+    // no time left on a plan that cannot have finished reports it running and keeps its
+    // ticket, each completion is its own plan's, and a ticket is spent once waited for.
+    let mut quick_first = 0;
     for _ in 0..10 {
         quick_dst.of_mut(dev.host_mut()).unwrap().fill(0);
+        let t0 = std::time::Instant::now();
         let ts = dev.submit(&slow).unwrap();
+        let first = dev.wait(ts, Some(Nanos(0)));
+        // (64 MiB take more than 2 ms over a PCIe 4 x16 bus: within 1 ms of the submit the
+        // upload cannot have finished)
+        if t0.elapsed() < std::time::Duration::from_millis(1) {
+            assert_eq!(first.status, Err(DeviceError::Timeout));
+        }
         let tq = dev.submit(&quick).unwrap();
-        // The quick plan completes while the slow copy is still running.
-        assert_eq!(dev.wait(tq, None).status, Ok(()));
+        // The later plan is waited for first, the earlier one (as a rule) not yet waited for.
+        let cq = dev.wait(tq, None);
+        assert_eq!(cq.status, Ok(()), "{cq:?}");
         assert!(quick_dst.of(dev.host()).unwrap().iter().all(|b| *b == 0x5a));
-        let early = dev.wait(ts, Some(Nanos(0)));
-        assert_eq!(early.status, Err(DeviceError::Timeout));
-        let c = dev.wait(ts, None);
-        assert_eq!(c.status, Ok(()));
+        let c = if first.status == Err(DeviceError::Timeout) {
+            let early = dev.wait(ts, Some(Nanos(0)));
+            match early.status {
+                Err(DeviceError::Timeout) => {
+                    quick_first += 1;
+                    dev.wait(ts, None)
+                }
+                _ => early,
+            }
+        } else {
+            first
+        };
+        assert_eq!(c.status, Ok(()), "{c:?}");
+        assert_eq!(c.ticket, ts);
         assert!(c.finished.0 - c.submitted.0 > 1_000_000, "{c:?}");
+        assert_eq!(
+            dev.wait(ts, Some(Nanos(0))).status,
+            Err(DeviceError::UnknownTicket)
+        );
+        assert_eq!(dev.wait(tq, None).status, Err(DeviceError::UnknownTicket));
     }
+    println!("the quick plan finished while the upload ran in {quick_first} of 10 rounds");
 }
 
 fn timing_events_report_device_time<R: Card>() {
