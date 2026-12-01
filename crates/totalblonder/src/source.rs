@@ -66,6 +66,58 @@ pub struct SourceStats {
     /// Where the live input's pictures are shown against their times on its map (the frame
     /// clock's placement), for the lip sync of passed sound (`crate::pass`).
     pub placement: Placement,
+    /// The operator's force (`POST /api/program/<id>/source`, [`Force`]): 0 none (the
+    /// fallback chain decides), 2 standby, 3 slate.
+    pub force: Gauge,
+}
+
+/// What the operator forces a program's source to (`POST /api/program/<id>/source`, SPEC
+/// §9.5): the control to reach for when a channel's input is bad. The chain still runs
+/// below it: forced to standby, a program whose standby input fails shows the slate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Force {
+    /// The fallback chain decides (live, standby, slate).
+    Auto,
+    /// Never the live input: the standby input, else the slate.
+    Standby,
+    /// The slate and silence.
+    Slate,
+}
+
+impl Force {
+    /// As kept in [`SourceStats::force`].
+    pub fn code(self) -> u64 {
+        match self {
+            Force::Auto => 0,
+            Force::Standby => 2,
+            Force::Slate => 3,
+        }
+    }
+
+    /// From [`SourceStats::force`].
+    pub fn of(code: u64) -> Force {
+        match code {
+            2 => Force::Standby,
+            3 => Force::Slate,
+            _ => Force::Auto,
+        }
+    }
+
+    /// Its name in the API: `auto`, `standby`, `slate`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Force::Auto => "auto",
+            Force::Standby => "standby",
+            Force::Slate => "slate",
+        }
+    }
+
+    /// From its name.
+    pub fn parse(s: &str) -> Option<Force> {
+        [Force::Auto, Force::Standby, Force::Slate]
+            .into_iter()
+            .find(|f| f.name() == s)
+    }
 }
 
 /// Where a program's frame clock shows its live input's new pictures against their output
@@ -382,7 +434,15 @@ impl LiveProvider {
             t.saturating_sub(c.p0) % c.period.max(1) < c.period / u64::from(c.units.max(1));
         let gop_start =
             first_unit && (k + u64::from(c.phase)).is_multiple_of(u64::from(c.gop.max(1)));
-        let ok: [bool; 2] = [0, 1].map(|i| self.feeds[i].as_mut().is_some_and(|f| f.ok(sel[i])));
+        let mut ok: [bool; 2] =
+            [0, 1].map(|i| self.feeds[i].as_mut().is_some_and(|f| f.ok(sel[i])));
+        // (the operator's force: the sources above it count as unavailable, so the chain
+        // moves down at the next GOP and stays there)
+        match Force::of(self.stats.force.get()) {
+            Force::Auto => {}
+            Force::Standby => ok[0] = false,
+            Force::Slate => ok = [false, false],
+        }
         let src = self.fallback.tick(tt, ok[0], ok[1], gop_start);
         let code = match src {
             Source::Live => 1,
@@ -585,6 +645,59 @@ mod tests {
         // Back on the slate after the input stopped (hold + one GOP).
         assert_eq!(stats.source.get(), 3);
         assert!(stats.switches.get() >= 2);
+    }
+
+    /// The operator's force (`POST /api/program/<id>/source`): a program on its live input
+    /// goes to the slate within `hold` and a GOP of `force=slate` and stays there while the
+    /// input still delivers; back to `auto`, live returns once it has delivered for
+    /// `promote_after`.
+    #[test]
+    fn a_forced_program_leaves_its_live_input_and_comes_back() {
+        let (tx, rx) = channel();
+        let cad = Cadence {
+            p0: 0,
+            period: P,
+            gop: 15,
+            phase: 0,
+            delay: 27_000_000,
+            units: 1,
+        };
+        let stats = SourceStats::default();
+        let mut p = LiveProvider::new(
+            Some(rx),
+            None,
+            Slate::new(64, 32, "T"),
+            cad,
+            FallbackTimes::default(),
+            stats.clone(),
+        );
+        let mut seen: Vec<(u64, u64)> = Vec::new();
+        for k in 0..900u64 {
+            let t = k * P;
+            let now = t.saturating_sub(cad.delay);
+            let at = now + cad.delay + 27_000_000;
+            tx.send(LiveEvent::Frame {
+                at,
+                pic: picture((k % 200) as u8 + 20),
+            })
+            .unwrap();
+            if k == 300 {
+                stats.force.set(Force::Slate.code());
+            }
+            if k == 600 {
+                stats.force.set(Force::Auto.code());
+            }
+            let _ = p.scene(t);
+            if seen.last().is_none_or(|l| l.1 != stats.source.get()) {
+                seen.push((k, stats.source.get()));
+            }
+        }
+        let codes: Vec<u64> = seen.iter().map(|s| s.1).collect();
+        assert_eq!(codes, vec![3, 1, 3, 1], "{seen:?}");
+        // the slate within hold (1 s) and a GOP (0.5 s) of the force; live back within
+        // promote_after (3 s) and a GOP of auto
+        assert!(seen[2].0 > 300 && seen[2].0 <= 300 + 46, "{seen:?}");
+        assert!(seen[3].0 > 600 && seen[3].0 <= 600 + 106, "{seen:?}");
     }
 
     /// An input whose video passes through with its decoder idle stays the program's

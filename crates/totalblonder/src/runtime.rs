@@ -750,6 +750,101 @@ fn audio_tracks(
     Ok(v)
 }
 
+/// `POST /api/program/<id>/source?force=standby|slate|auto` for every program (SPEC §9.5,
+/// §13.1): the operator forces a program down its fallback chain, the control to reach for
+/// when a channel's input is bad, and back to `auto`. The force is the program's
+/// (`SourceStats::force`), so a reload keeps it; a restart starts every program on `auto`
+/// (the force answers an incident; the file is what a restart runs). Shown in the metric
+/// `program_source_forced{service}` (0 none, 2 standby, 3 slate), in `/api/state` (member
+/// `forced`) and in `/healthz` (degraded while any program is forced: what airs is not what
+/// the file and the inputs say).
+fn register_source_control(plant: &Plant, live: &LiveMap, reg: &mut Registry) {
+    let mut all: Vec<(String, crate::metrics::Gauge)> = Vec::new();
+    for p in plant.carriers.iter().flat_map(|c| &c.programs) {
+        let g = live
+            .get(&p.id)
+            .map(|l| l.stats.force.clone())
+            .unwrap_or_default();
+        reg.add(
+            "program_source_forced",
+            vec![("service", p.service.clone())],
+            Value::Gauge(g.clone()),
+        );
+        let has_input = live.contains_key(&p.id);
+        let (service, gauge) = (p.service.clone(), g.clone());
+        // (one path per program, made once at start: programs are not added by a reload)
+        let path: &'static str =
+            Box::leak(format!("/api/program/{}/source", p.service).into_boxed_str());
+        reg.add_action(
+            path,
+            Arc::new(move |query: &str| {
+                let want = query
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix("force="))
+                    .and_then(crate::source::Force::parse);
+                let Some(f) = want else {
+                    return (
+                        "400 Bad Request",
+                        "give force=standby, force=slate or force=auto\n".to_owned(),
+                    );
+                };
+                let before = crate::source::Force::of(gauge.get());
+                gauge.set(f.code());
+                let ev = tb_telemetry::wide!(
+                    "source.force",
+                    service = service.as_str(),
+                    from = before.name(),
+                    to = f.name()
+                );
+                ev.level(tracing::Level::WARN);
+                ev.emit();
+                let note = if has_input {
+                    "the program moves at its next GOP once its sources above are given up \
+                     (about a second); back to auto, its live input returns once it has \
+                     delivered for 3 s"
+                } else {
+                    "the program has no input: it shows the slate whatever the force"
+                };
+                (
+                    "200 OK",
+                    format!("{service}: source {}; {note}\n", f.name()),
+                )
+            }),
+        );
+        all.push((p.service.clone(), g));
+    }
+    let forced = Arc::new(all);
+    let f2 = forced.clone();
+    reg.add_health(Arc::new(move || {
+        let on: Vec<String> = f2
+            .iter()
+            .filter_map(|(s, g)| match crate::source::Force::of(g.get()) {
+                crate::source::Force::Auto => None,
+                f => Some(format!("{s} {}", f.name())),
+            })
+            .collect();
+        (!on.is_empty()).then(|| format!("source forced by the operator: {}", on.join(", ")))
+    }));
+    reg.add_doc(
+        "forced",
+        Arc::new(move || {
+            serde_json::Value::Object(
+                forced
+                    .iter()
+                    .map(|(s, g)| {
+                        (
+                            s.clone(),
+                            serde_json::Value::String(
+                                crate::source::Force::of(g.get()).name().to_owned(),
+                            ),
+                        )
+                    })
+                    .collect(),
+            )
+        }),
+    );
+}
+
 /// Each program's audio wiring from its inputs (before the tracks take their queues).
 fn audio_wiring(
     live: &LiveMap,
@@ -1578,6 +1673,7 @@ pub fn run_with(
                 (&crew, &stop),
                 (&mut reg, &board, &prio),
             )?;
+            register_source_control(&plant, &live, &mut reg);
             let sessions = hub_sessions(&plant, &built, &mut live, p0, delay);
             for s in &sessions {
                 let l = vec![("service", s.plan.service.clone())];
