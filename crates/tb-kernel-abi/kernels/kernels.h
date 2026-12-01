@@ -90,8 +90,15 @@ __global__ void k_set_mode(MbInfo *info, int nmb, const int *list, int na, int m
 // ---- packed-pixel helpers (four pixels per 32-bit word; rows of all planes are 4-byte aligned
 // because the padded width is a multiple of 16; the planes are allocated with guard bytes on
 // both sides so that an aligned load may start up to 4 bytes before a row and end 8 after it).
-__device__ inline unsigned sad4w(const uint32_t *a, const uint32_t *b) {
-  return __vsadu4(a[0], b[0]) + __vsadu4(a[1], b[1]) + __vsadu4(a[2], b[2]) + __vsadu4(a[3], b[3]);
+__device__ inline unsigned sad4w(const uint32_t *a, const uint32_t *b, unsigned acc = 0) {
+#ifdef __CUDA_ARCH__
+  #pragma unroll
+  for (int i = 0; i < 4; i++)
+    asm("vabsdiff4.u32.u32.u32.add %0, %1, %2, %0;" : "+r"(acc) : "r"(a[i]), "r"(b[i]));
+  return acc;
+#else
+  return acc + __vsadu4(a[0], b[0]) + __vsadu4(a[1], b[1]) + __vsadu4(a[2], b[2]) + __vsadu4(a[3], b[3]);
+#endif
 }
 __device__ inline void avg4w(const uint32_t *a, const uint32_t *b, uint32_t *o) {
   o[0] = __vavgu4(a[0], b[0]); o[1] = __vavgu4(a[1], b[1]); o[2] = __vavgu4(a[2], b[2]); o[3] = __vavgu4(a[3], b[3]);
@@ -114,8 +121,8 @@ __global__ void k_mbstat(Geo g, const uint8_t *ring_y, size_t ring_stride, const
   for (int j = 0; j < 16; j++) {
     const uint32_t *rp = (const uint32_t *)(p + (size_t)j * g.w);
     uint32_t r[4] = {rp[0], rp[1], rp[2], rp[3]};
-    if (j >= 1) dframe += sad4w(r, r1);
-    if (j >= 2) dfield += sad4w(r, r2);
+    if (j >= 1) dframe = sad4w(r, r1, dframe);
+    if (j >= 2) dfield = sad4w(r, r2, dfield);
 #pragma unroll
     for (int hb = 0; hb < 2; hb++) {
       unsigned sm = __vsadu4(r[2 * hb], 0) + __vsadu4(r[2 * hb + 1], 0);
@@ -204,13 +211,13 @@ __device__ inline unsigned field_refine(const uint8_t *cur, const uint8_t *ref, 
     if (i >= 0 && i <= 7) {
       const uint32_t *cp = (const uint32_t *)(cur + (size_t)(2 * i) * w);
       cw[0] = cp[0]; cw[1] = cp[1]; cw[2] = cp[2]; cw[3] = cp[3];
-      acc[0] += sad4w(cw, hL); acc[1] += sad4w(cw, hR);
+      acc[0] = sad4w(cw, hL, acc[0]); acc[1] = sad4w(cw, hR, acc[1]);
     }
     if (i >= 0) {
       uint32_t V[4], DL[4], DR[4];
       avg4w(pC, C, V); avg4w(pL, hL, DL); avg4w(pR, hR, DR);
-      if (i <= 7) { acc[2] += sad4w(cw, V); acc[4] += sad4w(cw, DL); acc[5] += sad4w(cw, DR); }
-      if (i >= 1) { acc[3] += sad4w(cprev, V); acc[6] += sad4w(cprev, DL); acc[7] += sad4w(cprev, DR); }
+      if (i <= 7) { acc[2] = sad4w(cw, V, acc[2]); acc[4] = sad4w(cw, DL, acc[4]); acc[5] = sad4w(cw, DR, acc[5]); }
+      if (i >= 1) { acc[3] = sad4w(cprev, V, acc[3]); acc[6] = sad4w(cprev, DL, acc[6]); acc[7] = sad4w(cprev, DR, acc[7]); }
     }
     for (int q = 0; q < 4; q++) { pC[q] = C[q]; pL[q] = hL[q]; pR[q] = hR[q]; cprev[q] = cw[q]; }
   }
@@ -252,9 +259,9 @@ __device__ inline bool field_seed(const uint8_t *cur, const uint8_t *ref, int w,
 #pragma unroll
       for (int q = 0; q < 4; q++) t[q] = __funnelshift_r(A[q], A[q + 1], 8 * dx);
       // reference line i serves current line i - dy for dy = -1, 0, 1
-      if (i + 1 <= 7) acc[dx] += sad4w(cn, t);
-      if (i >= 0 && i <= 7) acc[3 + dx] += sad4w(cc, t);
-      if (i - 1 >= 0) acc[6 + dx] += sad4w(cm, t);
+      if (i + 1 <= 7) acc[dx] = sad4w(cn, t, acc[dx]);
+      if (i >= 0 && i <= 7) acc[3 + dx] = sad4w(cc, t, acc[3 + dx]);
+      if (i - 1 >= 0) acc[6 + dx] = sad4w(cm, t, acc[6 + dx]);
     }
 #pragma unroll
     for (int q = 0; q < 4; q++) { cm[q] = cc[q]; cc[q] = cn[q]; }
@@ -286,7 +293,7 @@ __device__ inline unsigned field_bi_sad(const uint8_t *cur, const uint8_t *rf, c
       la = iclamp(lb >> 1, 0, hf - 1); la2 = iclamp((lb >> 1) + (lb & 1), 0, hf - 1);
       hp16x(rb + (size_t)(2 * la + b.sel[fld]) * w, rb + (size_t)(2 * la2 + b.sel[fld]) * w, 2 * px + b.mvx[fld], lb, c);
       avg4w(a, c, a);
-      sad += sad4w((const uint32_t *)(cur + (size_t)(py + 2 * r + fld) * w + px), a);
+      sad = sad4w((const uint32_t *)(cur + (size_t)(py + 2 * r + fld) * w + px), a, sad);
     }
   }
   return sad;
@@ -402,9 +409,9 @@ __device__ inline unsigned me_search(const Geo &g, const uint8_t *y0, const uint
 #pragma unroll
         for (int q = 0; q < 4; q++) t[q] = __funnelshift_r(A[q], A[q + 1], 8 * dx);
         // reference row i serves current row i - dy
-        if (i + 1 <= 15) { if ((i + 1) & 1) ao[dx] += sad4w(cn, t); else ae[dx] += sad4w(cn, t); }                    // dy = -1
-        if (i >= 0 && i <= 15) { if (i & 1) ao[3 + dx] += sad4w(cc, t); else ae[3 + dx] += sad4w(cc, t); }             // dy = 0
-        if (i - 1 >= 0) { if ((i - 1) & 1) ao[6 + dx] += sad4w(cm, t); else ae[6 + dx] += sad4w(cm, t); }              // dy = 1
+        if (i + 1 <= 15) { if ((i + 1) & 1) ao[dx] = sad4w(cn, t, ao[dx]); else ae[dx] = sad4w(cn, t, ae[dx]); }                    // dy = -1
+        if (i >= 0 && i <= 15) { if (i & 1) ao[3 + dx] = sad4w(cc, t, ao[3 + dx]); else ae[3 + dx] = sad4w(cc, t, ae[3 + dx]); }             // dy = 0
+        if (i - 1 >= 0) { if ((i - 1) & 1) ao[6 + dx] = sad4w(cm, t, ao[6 + dx]); else ae[6 + dx] = sad4w(cm, t, ae[6 + dx]); }              // dy = 1
       }
 #pragma unroll
       for (int q = 0; q < 4; q++) { cm[q] = cc[q]; cc[q] = cn[q]; }
@@ -489,15 +496,15 @@ __device__ inline unsigned me_search(const Geo &g, const uint8_t *y0, const uint
       if (i >= 0 && i <= 15) {
         const uint32_t *cp = (const uint32_t *)(curp + (size_t)i * w);
         cw[0] = cp[0]; cw[1] = cp[1]; cw[2] = cp[2]; cw[3] = cp[3];
-        acc[0] += sad4w(cw, hL); acc[1] += sad4w(cw, hR);
+        acc[0] = sad4w(cw, hL, acc[0]); acc[1] = sad4w(cw, hR, acc[1]);
       }
       if (i >= 0) {
         uint32_t V[4], DL[4], DR[4];
         avg4w(pC, C, V);
 #pragma unroll
         for (int q = 0; q < 4; q++) { DL[q] = avg4x(pL[q], pC[q], L[q], C[q]); DR[q] = avg4x(pC[q], pR[q], C[q], R[q]); }
-        if (i <= 15) { acc[2] += sad4w(cw, V); acc[4] += sad4w(cw, DL); acc[5] += sad4w(cw, DR); }
-        if (i >= 1) { acc[3] += sad4w(cprev, V); acc[6] += sad4w(cprev, DL); acc[7] += sad4w(cprev, DR); }
+        if (i <= 15) { acc[2] = sad4w(cw, V, acc[2]); acc[4] = sad4w(cw, DL, acc[4]); acc[5] = sad4w(cw, DR, acc[5]); }
+        if (i >= 1) { acc[3] = sad4w(cprev, V, acc[3]); acc[6] = sad4w(cprev, DL, acc[6]); acc[7] = sad4w(cprev, DR, acc[7]); }
       }
 #pragma unroll
       for (int q = 0; q < 4; q++) { pL[q] = L[q]; pC[q] = C[q]; pR[q] = R[q]; cprev[q] = cw[q]; }
@@ -518,7 +525,7 @@ __device__ inline unsigned me_search(const Geo &g, const uint8_t *y0, const uint
   if (mvx != 0 || mvy != 0) {
     unsigned sad0 = 0;
     for (int j = 0; j < 16; j++)
-      sad0 += sad4w((const uint32_t *)(curp + (size_t)j * w), (const uint32_t *)(y0 + (size_t)(py + j) * w + px));
+      sad0 = sad4w((const uint32_t *)(curp + (size_t)j * w), (const uint32_t *)(y0 + (size_t)(py + j) * w + px), sad0);
     if (sad0 <= best + 16 + 6 * lam) { best = sad0; mvx = mvy = 0; }   // a zero vector saves about 6 bits (and lets P macroblocks be skipped)
   }
   mv[0] = mvx; mv[1] = mvy;
@@ -596,7 +603,7 @@ __global__ void k_me(Geo g, Bufs B, const SessPar *par, const int *list, int na,
       hp16x(ra, ra + w, 2 * mbx * 16 + mvs[0][0], yf, a);
       hp16x(rb, rb + w, 2 * mbx * 16 + mvs[1][0], yb, b);
       avg4w(a, b, a);
-      sbi += sad4w((const uint32_t *)(curp + (size_t)j * w), a);
+      sbi = sad4w((const uint32_t *)(curp + (size_t)j * w), a, sbi);
     }
     if (sb < bestsad) { bestsad = sb; mode = MODE_BWD; field = 0; }
     unsigned bipen = (unsigned)(8 + 6 * lam);   // the second vector
@@ -646,7 +653,7 @@ __device__ inline unsigned frame_pred_sad(const uint8_t *cur, const uint8_t *rf,
       if (have) avg4w(a, b, a);
       have = true;
     }
-    sad += sad4w((const uint32_t *)(cur + (size_t)(py + j) * w + px), a);
+    sad = sad4w((const uint32_t *)(cur + (size_t)(py + j) * w + px), a, sad);
   }
   return sad;
 }

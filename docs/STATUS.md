@@ -23,6 +23,12 @@ Terms used below:
 
 ## 1. Built
 
+On an RTX 3090 (sm_86), accumulating packed-byte motion-search differences in the CUDA
+instruction increased aggregate encoder throughput for seven staggered 1080i29.97 sessions.
+Two short clips went from 4,209 to 4,606 and from 4,492 to 4,853 pictures/s (medians
+from separate benchmark rounds). Both ran at 15 Mbit/s per session, GOP 15, two B pictures,
+with input on the card. The saved MPEG-2 streams matched across each change.
+
 ### 1.1 Video encode (MPEG-2, on the GPU)
 
 Crates: `tb-m2v-syntax`, `tb-m2v-rate`, `tb-m2v-encoder`, `tb-device`, `tb-device-gpu`,
