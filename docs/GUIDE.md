@@ -1334,8 +1334,14 @@ one frame period, in PTS and in DTS. A repeat is a P picture whose macroblocks a
 picture before (the pictures the encoder makes when it sheds or holds a picture): a few
 hundred bytes.
 
-- Between two encoder sessions (a step, `switch_every_s`), the outgoing session codes the
-  repeats. The gap before the new stream is what it was (about D), now filled. Into
+- Between two encoder sessions (a step, `switch_every_s`, a raster change), the outgoing
+  session codes the repeats: it holds from the switch on, so every picture it codes after it is
+  one (the frames it was given and had not coded yet among them: the picture freezes up to a
+  few hundred milliseconds earlier than the switch). The gap before the new stream is what it
+  was (about D), now filled. Until 2026-12-01 the outgoing session coded its last frame again
+  instead: after a B picture that is a P picture against the anchor before it, full size at its
+  cap, and the new stream's first group, queued behind those pictures, was dropped as late (14
+  pictures on the plant after the 704-to-720 raster switch at a start). Into
   passthrough the mux makes them (since 2026-12-01): the outgoing encoder's own were its last
   frame coded again, full size at its cap, and the passed stream queued behind them began late
   (SPEC §9.4).

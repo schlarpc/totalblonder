@@ -1061,6 +1061,38 @@ Plant runs wanted (each: wire and RF captured from before the stop, as in §1.6d
 5. The 1.7 s loss on MPEG-2 carriers 2.4 s after a slow start beside an H.264 program with a
    live input: expected gone (the start is fast now); watch for it.
 
+### 1.6f Pictures dropped as late after a switch (2026-12-01) **[fixed; measured on bagel]**
+
+On the plant (§1.6d's carrier 4, the DVD clip passed with statmux), 14 pictures were dropped
+as late about 7 s after each start, before the first entry into passthrough: two seconds after
+the 704-to-720 raster switch, the first late one a 67 kB P picture with the mux at 7.69 Mbit/s
+(the transport rate of 7.47 Mbit/s, where the statmux had the program at its 8 Mbit/s ceiling).
+Two causes, both at every MPEG-2 session switch (a raster change, a step, a reload's switch):
+
+- **The switch fill was not repeats.** The old session went on to the new stream by coding
+  its last frame again: after a B picture that is a P picture against the anchor before it,
+  full size at the cap. The new stream's first group queued behind those pictures and was
+  dropped. Now the old session holds from the switch (every picture it codes is a repeat, a
+  few hundred bytes); the picture freezes up to a few hundred ms earlier than before.
+- **The statmux's grant was undone.** The new stream's mux rate was the one of the switch's
+  decision, applied with its first access unit a second or more later, over any raise the
+  statmux had made meanwhile (the encoder at the raised rate). Now it is the controller's rate
+  when the access unit is queued, and a grant made while it waits in the mux replaces it
+  (SPEC §8.5).
+
+Evidence: offline (HIP, `tests/reload.rs` `a_switch_drops_no_picture_as_late`: program b at
+1080i near its 2.5 Mbit/s ceiling on a synthetic input, the ceiling raised 10 % by reload):
+without the statmux 10 pictures dropped before, 0 after; with the statmux and only the fill
+fixed 28 dropped and `PTS-REPETITION`, 0 with both; the carrier clean, `tb-m2v-verify` clean,
+no hole over 70 ms, every picture whole 61.8 ms or more before its DTS. `tb-mux` test
+`a_rate_set_while_a_new_stream_waits_is_kept` (fails without the change). Real time on bagel
+(the DVD clip copied from nixark, the plant's carrier 4 alone, 25 s): with the plant's floor of
+1.5 Mbit/s nothing was dropped before or after (the statmux raised the program in several
+steps, past the new stream's start); with a floor of 7 Mbit/s (the raise in one tick) 15 were
+dropped before (dry down to −15.2 ms, 11 PES within 66.7 ms of the edge) and 0 after (least
+margin 79.7 ms, dry −76.7 ms). The other ten GPU reload tests pass unchanged. Not yet run on
+the plant.
+
 ### 1.7 The modulator
 
 | Item | State |

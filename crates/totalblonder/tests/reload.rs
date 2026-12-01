@@ -819,6 +819,117 @@ fn a_wider_track_waits_for_the_statmux() {
     clean(&back.ts[0], "statmux back");
 }
 
+/// For each PES of `pid`: its DTS less the STC at its last packet, ms (how long before its
+/// decoding time it was in the decoder's buffer whole). The STC is the last PCR's (on any PID)
+/// carried on at the carrier's rate.
+fn end_margins_ms(ts: &[u8], pid: u16) -> Vec<(i64, f64)> {
+    let tick = 188.0 * 8.0 * 27e6 / RATE as f64;
+    let mut pcr: Option<(usize, f64)> = None;
+    let mut out = Vec::new();
+    let mut open: Option<i64> = None;
+    let mut last_at = 0.0;
+    for (i, p) in ts.as_chunks::<188>().0.iter().enumerate() {
+        let afc = (p[3] >> 4) & 3;
+        if afc & 2 != 0 && p[4] >= 7 && p[5] & 0x10 != 0 {
+            let b = &p[6..12];
+            let base = (u64::from(b[0]) << 25)
+                | (u64::from(b[1]) << 17)
+                | (u64::from(b[2]) << 9)
+                | (u64::from(b[3]) << 1)
+                | (u64::from(b[4]) >> 7);
+            let ext = (u64::from(b[4] & 1) << 8) | u64::from(b[5]);
+            pcr = Some((i, (base * 300 + ext) as f64));
+        }
+        if ((u16::from(p[1] & 0x1F) << 8) | u16::from(p[2])) != pid || afc & 1 == 0 {
+            continue;
+        }
+        let Some((i0, c0)) = pcr else { continue };
+        let at = c0 + (i - i0) as f64 * tick;
+        if p[1] & 0x40 != 0 {
+            if let Some(dts) = open.take() {
+                out.push((dts, (dts * 300) as f64 / 27_000.0 - last_at / 27_000.0));
+            }
+            let off = if afc & 2 != 0 {
+                5 + usize::from(p[4])
+            } else {
+                4
+            };
+            if let Ok(h) = tb_ts::pes::parse(&p[off..]) {
+                open = h.dts.or(h.pts).map(|t| t.get() as i64);
+            }
+        }
+        last_at = at;
+    }
+    if let Some(dts) = open {
+        out.push((dts, (dts * 300) as f64 / 27_000.0 - last_at / 27_000.0));
+    }
+    out
+}
+
+/// No picture of a switch's new stream is dropped as late (found on the plant, 2026-12-01: 14
+/// pictures dropped about 7 s after the start, after the 704-to-720 raster switch of a
+/// passthrough program's DVD input, before its first entry into passthrough). Two causes,
+/// each shown here by program b, live on a synthetic input at 1080i near its ceiling, whose
+/// ceiling a reload raises 10 % (a switch):
+///
+/// - The switch fill. The old session went on to the new stream's first picture by coding its
+///   last frame again: after a B picture that is a P picture against the anchor before it,
+///   full size at the cap, and the new stream's first group waited behind those pictures.
+///   Without the statmux: 10 pictures dropped. Now the old session holds (its pictures are
+///   repeats, a few hundred bytes).
+/// - The statmux's grant. The mux took the rate the program had when the switch was decided
+///   with the new stream's first access unit, a second or more later, and so undid the raise
+///   the statmux had made meanwhile: the encoder coded at 2.75 Mbit/s, the mux delivered at
+///   2.5. With the statmux and the fill fixed: 28 pictures dropped, `PTS-REPETITION`.
+///
+/// Now, with and without the statmux: the carrier clean, the stream clean, every picture whole
+/// in the decoder's buffer before its DTS, no hole in the pictures.
+#[test]
+#[ignore = "slow on the reference kernels (minutes): run by hand, see the module documentation"]
+fn a_switch_drops_no_picture_as_late() {
+    let gpu = std::env::var("TB_RELOAD_TEST_GPU").unwrap_or_else(|_| "ref".into());
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::write(d.join("x.ts"), b"").unwrap();
+    let input = format!(
+        "[[input.file]]\nid = \"x\"\npath = \"{}\"\n",
+        d.join("x.ts").display()
+    );
+    for statmux in [false, true] {
+        // (1080i at a low ceiling: the synthetic picture fills the encoder's rate)
+        let with = |kbps: u32| {
+            plant(
+                &gpu,
+                statmux,
+                &input,
+                "A",
+                &format!(
+                    "format = \"1080i\", max_kbps = {kbps}, min_kbps = 1000, raster = \"format\""
+                ),
+            )
+            .replace("id = \"b\"\n", "id = \"b\"\nlive_input = \"x\"\n")
+        };
+        let name = format!("raise-{statmux}");
+        let r = run_inputs(d, &name, &with(2500), &[(7.0, with(2750))], 14.0);
+        assert_eq!(r.results, vec!["applied"]);
+        let margins = end_margins_ms(&r.ts[0], 0x41);
+        let worst = margins.iter().map(|m| m.1).fold(f64::INFINITY, f64::min);
+        eprintln!(
+            "{name}: b: {} PES, least end margin {worst:.1} ms",
+            margins.len()
+        );
+        clean(&r.ts[0], &name);
+        m2v_clean(&r.ts[0], 0x41, 2);
+        assert!(
+            worst > 0.0,
+            "{name}: a picture of b was not whole by its DTS"
+        );
+        // no picture lost (a late one is dropped up to the next key frame)
+        let gap = pts_gap_ms(&r.ts[0], 0x41);
+        assert!(gap <= 70.0, "{name}: {gap:.1} ms between two pictures of b");
+    }
+}
+
 /// The plant of [`plant`] with inputs: two files `x` and `y` and a UDP input `u` (none of
 /// them read: offline, every input is a synthetic source, distinct by its name), program b
 /// on `b_live` (and `b_standby`), program a on `a_live`. `dir` holds the files the host

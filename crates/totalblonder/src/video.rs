@@ -4478,6 +4478,18 @@ pub fn run<D: SurfaceDevice>(
                         if !fills && let Err(e) = old.close(&mut cx) {
                             tracing::warn!("closing the old session: {e}");
                         }
+                        // The fill's pictures are repeats: the old session holds from here
+                        // (`ProgramEncoder::hold`: each picture it codes from now on, those of
+                        // frames it was given and has not coded yet among them, a copy of
+                        // its last reference, a few hundred bytes). Its last frame submitted
+                        // again is not one: after a B picture it is a P picture against the
+                        // anchor before, at the encoder's cap as large as any (on the plant:
+                        // 67 kB at 8 Mbit/s after the 704-to-720 raster switch of a DVD input,
+                        // 14 pictures of the new stream dropped as late behind them; offline:
+                        // 10 at a 1080i ceiling switch, `tests/reload.rs`).
+                        if fills && s.plan.codec == CodecPlan::Mpeg2 {
+                            old.hold(&mut cx, true);
+                        }
                         closing.push((i, old));
                         // (an H.264 encoder opened at its starting rate)
                         if splice.is_none()
