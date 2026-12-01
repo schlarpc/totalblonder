@@ -343,6 +343,8 @@ pub struct CarrierGauges {
     pub tx: Option<std::sync::Arc<tb_output::pacer::TxStats>>,
     /// Self-check findings by severity S1–S4 (SPEC §11.2).
     pub findings: [Gauge; 4],
+    /// The start's time line, for a carrier of the start ([`StartLine`]).
+    pub start: Option<StartLine>,
     /// Where the programs' series are: a program a reload adds gets its own there, one it
     /// takes off loses them (SPEC §13.4).
     group: crate::control::SeriesGroup,
@@ -657,6 +659,7 @@ impl CarrierGauges {
             late_max_us: reg.gauge("send_lateness_max_microseconds", l()),
             programs,
             tx: None,
+            start: None,
             findings: ["S1", "S2", "S3", "S4"].map(|sev| {
                 reg.gauge(
                     "selfcheck_findings_total",
@@ -669,6 +672,9 @@ impl CarrierGauges {
     /// Copies the current values in.
     pub fn update(&mut self, c: &mut CarrierState) {
         self.sync(c);
+        if let Some(s) = &mut self.start {
+            s.update(c);
+        }
         use std::sync::atomic::Ordering::Relaxed;
         let s = c.mux.stats();
         self.slots.set(s.slots);
@@ -721,6 +727,54 @@ impl CarrierGauges {
             }
             pg.dry.update(c, *id, number);
         }
+    }
+}
+
+/// A carrier's start, from the process's start (SPEC §5.6): when its first datagram and its
+/// first picture (the first packet of its first video PES) went, by their slot times. Logged
+/// once both are known, and exported as `start_first_datagram_milliseconds` and
+/// `start_first_picture_milliseconds`.
+pub struct StartLine {
+    /// The process time 0 (the epoch), ms after the process started.
+    epoch_ms: f64,
+    first_datagram: Gauge,
+    first_picture: Gauge,
+    logged: bool,
+}
+
+impl StartLine {
+    /// The start line of carrier `c` whose time base began `epoch_ms` after the process.
+    pub fn register(reg: &mut crate::control::Registry, c: &CarrierPlan, epoch_ms: f64) -> Self {
+        let l = || vec![("carrier", c.id.to_string())];
+        StartLine {
+            epoch_ms,
+            first_datagram: reg.gauge("start_first_datagram_milliseconds", l()),
+            first_picture: reg.gauge("start_first_picture_milliseconds", l()),
+            logged: false,
+        }
+    }
+
+    fn update(&mut self, c: &CarrierState) {
+        if self.logged {
+            return;
+        }
+        let s = c.mux.stats();
+        let at = |slot: u64| {
+            let t = c.mux.clock().stc(slot).0.saturating_sub(c.stc0);
+            self.epoch_ms + t as f64 / (HZ / 1000) as f64
+        };
+        let (Some(d), Some(p)) = (s.first_slot.map(at), s.first_video_slot.map(at)) else {
+            return;
+        };
+        self.first_datagram.set(d.round() as u64);
+        self.first_picture.set(p.round() as u64);
+        self.logged = true;
+        tracing::info!(
+            carrier = c.id.get(),
+            first_datagram_ms = (d * 10.0).round() / 10.0,
+            first_picture_ms = (p * 10.0).round() / 10.0,
+            "start: from the process's start to the carrier's first datagram and first picture"
+        );
     }
 }
 

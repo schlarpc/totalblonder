@@ -32,10 +32,20 @@ const RT_MUX: u8 = 30;
 const RT_VIDEO: u8 = 20;
 const RT_AUDIO: u8 = 20;
 
+/// When the process started ([`mark_process_start`]).
+static PROCESS_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// Notes the process's start, for the start's time line (SPEC §5.6): the first thing `main`
+/// does. Later calls change nothing.
+pub fn mark_process_start() {
+    let _ = PROCESS_START.set(Instant::now());
+}
+
 /// How far ahead of the moment the time base is set its epoch is: the carriers, inputs,
-/// audio, tables, hub sessions, muxes and pacers are made meanwhile (30 to 60 ms on bagel), so the
+/// audio, tables, hub sessions, muxes and pacers are made meanwhile (about 27 ms on bagel) and the
+/// muxes fill their lead (`[tuning.output] mux_lead_ms`, 20 ms), so the
 /// first datagrams go at their slot times.
-const EPOCH_LEAD: Duration = Duration::from_millis(100);
+const EPOCH_LEAD: Duration = Duration::from_millis(60);
 
 /// How long after a start without a kept choice the transform kernel's sizes are timed
 /// (`crate::calibration`): the stream has settled by then.
@@ -2604,10 +2614,16 @@ pub fn run_with(
                     Some(audio_series),
                 )
             })?;
+            let started = PROCESS_START.get().copied().unwrap_or(epoch);
+            let epoch_ms = epoch.saturating_duration_since(started).as_secs_f64() * 1e3;
             let gauges: Vec<CarrierGauges> = plant
                 .carriers
                 .iter()
-                .map(|c| CarrierGauges::register(&mut reg, c))
+                .map(|c| {
+                    let mut g = CarrierGauges::register(&mut reg, c);
+                    g.start = Some(carrier::StartLine::register(&mut reg, c, epoch_ms));
+                    g
+                })
                 .collect();
             let (hub_tx, hub_rx) = std::sync::mpsc::sync_channel(8);
             let video = video_start.start(
@@ -2748,12 +2764,12 @@ pub fn run_with(
             let mut tx_stats = Vec::new();
             // (at the epoch, or as soon as the muxes can fill their lead if making all of
             // the above took longer: then the preamble is that much shorter)
-            let out_at = out_start.max(
-                RealClock::new(epoch, stop.clone()).now() + plant.output.lead_ms * (HZ / 1000),
-            );
-            if out_at > out_start {
+            let ready = Instant::now() + Duration::from_millis(plant.output.lead_ms);
+            let late = ready.saturating_duration_since(epoch);
+            let out_at = out_start + (late.as_nanos() * 27 / 1000) as u64;
+            if !late.is_zero() {
                 tracing::warn!(
-                    late_ms = (out_at - out_start) / (HZ / 1000),
+                    late_ms = late.as_millis() as u64,
                     "the carriers start late: the plant took longer to make than the epoch \
                      allowed"
                 );

@@ -625,6 +625,10 @@ pub struct MuxStats {
     pub table_packets: u64,
     /// Null packets.
     pub null_packets: u64,
+    /// The first slot produced.
+    pub first_slot: Option<u64>,
+    /// The slot of the first video PES's first packet (a picture of any program).
+    pub first_video_slot: Option<u64>,
 }
 
 /// An access unit in a queue, and the PMT switches it starts, in order (ids in its program's
@@ -1929,6 +1933,7 @@ impl Mux {
         let n = self.slot;
         self.slot += 1;
         self.stats.slots += 1;
+        self.stats.first_slot.get_or_insert(n);
         let now = self.clock.stc(n).0;
         let pcr = self.clock.pcr_stc(n);
         if self.programs.iter().any(|p| p.removal.is_some()) {
@@ -1954,6 +1959,12 @@ impl Mux {
                 self.stats.null_packets += 1;
                 Packet::null()
             });
+        if self.stats.first_video_slot.is_none() && pkt.0[1] & 0x40 != 0 {
+            let pid = u16::from_be_bytes([pkt.0[1], pkt.0[2]]) & 0x1FFF;
+            if self.programs.iter().any(|p| p.video.cfg.pid.get() == pid) {
+                self.stats.first_video_slot = Some(n);
+            }
+        }
         (n, pkt)
     }
 

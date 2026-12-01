@@ -462,9 +462,9 @@ continues the old one: each carrier's STC offset comes from the Unix time at the
 2. The GPU: the video hub's thread makes its device (context, arenas, kernel image: 0.4 s on
    the plant, 0.39 s on bagel's RX 7900 XTX) and waits (`runtime::open_video`).
 3. The transform kernel's thread blocks, from the state file (below): no timing.
-4. The time base (the epoch, 100 ms ahead: `runtime::EPOCH_LEAD`), then the carriers,
+4. The time base (the epoch, 60 ms ahead: `runtime::EPOCH_LEAD`), then the carriers,
    inputs, audio, tables, the hub's sessions, the muxes and the pacers; `running`. The
-   carriers' first datagrams go at the epoch, about 40 ms after `running`.
+   carriers' first datagrams go at the epoch, 30 to 40 ms after `running`.
 
 **The start preamble [built 2026-12-01].** On resumption the modulator always discards the
 first ~19 ms of its input (the first I and P pictures; the screen then waits for the next key
@@ -500,6 +500,32 @@ first PTS after the PMT that first names it (`--stream-start-s`, 3 s by default;
 self-check the start's own, `StartTimes::stream_start_s`), and its 1 s and 700 ms after that.
 The PCR PID carries its PCR all along, so it is never absent. The never-dry rule (§6.6) holds
 from each video PID's first PES.
+
+**Reported.** Each carrier of the start logs one line once its first picture has gone (`start:
+from the process's start to the carrier's first datagram and first picture`, with
+`first_datagram_ms` and `first_picture_ms`, by the slot times of its first packet and of its
+first video PES's first packet, from `main`'s first instruction), and exports them as
+`start_first_datagram_milliseconds{carrier}` and `start_first_picture_milliseconds{carrier}`.
+
+Measured on bagel (real time, RX 7900 XTX, the transform kernel's choice kept, 2 carriers, 3
+programs; a capture on the same host, the process start taken by the shell just before it):
+
+| | Before (`usual`) | Before (`auto`) | Now (3 runs) |
+|---|---|---|---|
+| Process start → `running` | 0.38 s | 2.62 s | 0.33 to 0.34 s |
+| Process start → first datagram | 0.90 s | 3.18 s | 0.36 to 0.37 s |
+| First datagram → first video PES | 0.02 s | 0.02 s | 1.57 to 1.58 s |
+| First video PES → first audio PES | 0.44 s | 0.44 s | 0.48 s |
+| The server's own line against the capture | | | within 2.8 ms |
+
+The first datagram now follows `running` by 30 to 40 ms (the epoch's lead, 60 ms, less the
+plant's making, about 27 ms). Before, a PCR could go out before any PMT (both captures: PCR at
+the first datagram, PAT 20 ms later); now the PAT goes first and the PCR 7 ms later, after the
+PMT (once the PAT came 20 ms after the first datagram, nulls before it: the table thread's
+first build). `tb-ts-verify` finds nothing at any severity on the captures; with
+`--stream-start-s 1` it finds the preamble (PID-MISSING, PTS-REPETITION), as it should. The
+pacer thread ran without real-time priority here (no `LimitRTPRIO`): 1 to 2 % of datagrams
+more than 250 µs late, none over 5 ms, no underrun; not chased.
 
 **A carrier a reload adds** (§13.4) has the same preamble from its first packet: its mux
 holds every stream until `start_preamble_ms` after its start. A program that joins it then

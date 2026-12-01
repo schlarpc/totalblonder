@@ -1399,8 +1399,10 @@ again every 10 seconds, with no reload.
 to the new one's first (about 1 s on the plant with the GPU's choices kept). Then each carrier
 sends its tables and clock alone for `[tuning.output] start_preamble_ms` (1.5 s), while the
 modulator settles (it drops the first moments of a new input and re-buffers), and the
-pictures and sound start after it at a key frame: about 2 s after the first packet (SPEC
-§5.6). The transform kernel's thread
+pictures and sound start after it at a key frame: about 1.6 s after the first packet (SPEC
+§5.6). The log says it for each carrier (`start: from the process's start to the carrier's
+first datagram and first picture`), and so do the metrics
+`start_first_datagram_milliseconds` and `start_first_picture_milliseconds`. The transform kernel's thread
 blocks (`[tuning.gpu] transform_blocks = "auto"`) are timed on the card once and kept in the
 state file; after a new GPU driver, card, server build or set of formats the first start runs
 with the card's usual size and times them in the background 10 seconds after `running` (the

@@ -1226,6 +1226,7 @@ struct Preambled {
     /// The slot index (in `bytes`) from which the streams may go.
     from: usize,
     stats: ProgramStats,
+    mux: MuxStats,
 }
 
 /// Program 1 ([`avc_program`]) muxed for `seconds`: with a start preamble until `hold` s of
@@ -1311,6 +1312,7 @@ fn preambled(hold: Option<f64>, first: f64, seconds: u64, tables_after: u64) -> 
         bytes,
         from: from.unwrap(),
         stats: m.program_stats(k1).unwrap(),
+        mux: m.stats(),
     }
 }
 
@@ -1397,10 +1399,15 @@ fn only_tables_and_pcr_go_in_a_preamble() {
     }
     assert!(pcrs >= 49, "{pcrs} PCRs in 1.5 s");
     // the first video PES is a key frame's (an IDR access unit: AUD of primary_pic_type 0)
-    let first = pks[r.from..]
-        .iter()
-        .find(|pk| pid_of(pk) == 0x31 && pk[1] & 0x40 != 0)
-        .unwrap();
+    let at = r.from
+        + pks[r.from..]
+            .iter()
+            .position(|pk| pid_of(pk) == 0x31 && pk[1] & 0x40 != 0)
+            .unwrap();
+    let first = &pks[at];
+    // (the mux says where its first slot and its first picture were)
+    assert_eq!(r.mux.first_slot, Some(0));
+    assert_eq!(r.mux.first_video_slot, Some(at as u64));
     let pes = &first[payload_at(first)..];
     let hl = usize::from(pes[8]);
     assert_eq!(&pes[9 + hl..9 + hl + 6], &[0, 0, 0, 1, 0x09, 0x10]);
