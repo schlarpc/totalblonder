@@ -28,33 +28,62 @@ pub struct TableTarget {
     pub services: Vec<String>,
 }
 
-/// Table versions kept across restarts (SPEC §7.3: versions keep incrementing, so a receiver
-/// never sees an old version number with new content). One JSON file, replaced atomically.
-pub struct VersionFile {
+/// What the server keeps across restarts, in one JSON file replaced atomically:
+///
+/// - `versions`: every carrier's table versions (SPEC §7.3: versions keep incrementing, so a
+///   receiver never sees an old version number with new content);
+/// - `source_ids`: the service each source_id was given to. A source_id keys the guide in
+///   receivers (A/65 §6.3), so one that served another service is never given out again
+///   ([`StateFile::claim_source_ids`]).
+///
+/// The file is `[state] file`, by default `$STATE_DIRECTORY/state.json` (the NixOS module's
+/// unit has a state directory). Without one nothing is kept, and the server says so.
+#[derive(Debug, Clone)]
+pub struct StateFile {
     path: std::path::PathBuf,
 }
 
-impl VersionFile {
+/// The default name of the state file in the service's state directory.
+pub const STATE_FILE_NAME: &str = "state.json";
+
+impl StateFile {
     /// The file at `path` (it need not exist yet).
     pub fn new(path: std::path::PathBuf) -> Self {
-        VersionFile { path }
+        StateFile { path }
     }
 
-    /// The stored versions of the carrier with `tsid` (empty when there are none or the file
-    /// cannot be read; a damaged file is reported and ignored).
-    pub fn load(&self, tsid: u16) -> Versions {
+    /// The file's path.
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    /// The whole file: an empty object when there is none; a damaged one is reported and
+    /// taken as empty (versions then start again; source ids are checked from scratch).
+    fn read(&self) -> serde_json::Map<String, serde_json::Value> {
         let Ok(text) = std::fs::read_to_string(&self.path) else {
-            return Versions::new();
+            return serde_json::Map::new();
         };
-        let v: serde_json::Value = match serde_json::from_str(&text) {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!(path = %self.path.display(), "version file unreadable: {e}");
-                return Versions::new();
+        match serde_json::from_str(&text) {
+            Ok(serde_json::Value::Object(m)) => m,
+            Ok(_) | Err(_) => {
+                tracing::warn!(path = %self.path.display(), "state file unreadable: ignored");
+                serde_json::Map::new()
             }
-        };
-        let entries = v
-            .get(tsid.to_string())
+        }
+    }
+
+    fn write(&self, root: serde_json::Map<String, serde_json::Value>) -> std::io::Result<()> {
+        let tmp = self.path.with_extension("tmp");
+        std::fs::write(&tmp, serde_json::Value::Object(root).to_string())?;
+        std::fs::rename(&tmp, &self.path)
+    }
+
+    /// The stored versions of the carrier with `tsid` (empty when there are none).
+    pub fn load(&self, tsid: u16) -> Versions {
+        let root = self.read();
+        let entries = root
+            .get("versions")
+            .and_then(|v| v.get(tsid.to_string()))
             .and_then(|e| e.as_array())
             .cloned()
             .unwrap_or_default();
@@ -76,9 +105,9 @@ impl VersionFile {
         }))
     }
 
-    /// Writes every carrier's versions.
+    /// Writes every carrier's versions (the source ids are kept as they are).
     pub fn save(&self, all: &mut [(u16, &mut Versions)]) -> std::io::Result<()> {
-        let mut root = serde_json::Map::new();
+        let mut versions = serde_json::Map::new();
         for (tsid, v) in all.iter_mut() {
             let rows: Vec<serde_json::Value> = v
                 .export()
@@ -93,11 +122,50 @@ impl VersionFile {
                     ])
                 })
                 .collect();
-            root.insert(tsid.to_string(), serde_json::Value::Array(rows));
+            versions.insert(tsid.to_string(), serde_json::Value::Array(rows));
         }
-        let tmp = self.path.with_extension("tmp");
-        std::fs::write(&tmp, serde_json::Value::Object(root).to_string())?;
-        std::fs::rename(&tmp, &self.path)
+        let mut root = self.read();
+        root.insert("versions".into(), serde_json::Value::Object(versions));
+        self.write(root)
+    }
+
+    /// The source ids given out before that the plant would give to another service now:
+    /// `(source_id, the service it had, the service that wants it)`.
+    pub fn reused_source_ids(&self, plant: &[(u16, String)]) -> Vec<(u16, String, String)> {
+        let root = self.read();
+        let had = root.get("source_ids").and_then(|v| v.as_object());
+        plant
+            .iter()
+            .filter_map(|(sid, svc)| {
+                let before = had?.get(&sid.to_string())?.as_str()?;
+                (before != svc).then(|| (*sid, before.to_owned(), svc.clone()))
+            })
+            .collect()
+    }
+
+    /// Records the plant's source ids, after checking that none of them served another service
+    /// before (A/65 §6.3: receivers key the guide on it; the docs promise "never reused").
+    /// Source ids no longer in the plant stay recorded: they are never given out again.
+    pub fn claim_source_ids(&self, plant: &[(u16, String)]) -> Result<(), String> {
+        if let Some((sid, before, now)) = self.reused_source_ids(plant).into_iter().next() {
+            return Err(format!(
+                "source_id {sid} was service {before:?}'s, and is now given to {now:?}: a \
+                 source_id is never reused (receivers keep the guide by it). Give {now:?} a \
+                 source_id that no service had, or give {before:?} back its own ({})",
+                self.path.display()
+            ));
+        }
+        let mut root = self.read();
+        let ids = root
+            .entry("source_ids")
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        if let serde_json::Value::Object(m) = ids {
+            for (sid, svc) in plant {
+                m.insert(sid.to_string(), serde_json::Value::String(svc.clone()));
+            }
+        }
+        self.write(root)
+            .map_err(|e| format!("{}: {e}", self.path.display()))
     }
 }
 
@@ -133,7 +201,7 @@ pub fn run(
     leap: LeapSeconds,
     period: u64,
     clock: &dyn Clock,
-    file: Option<VersionFile>,
+    file: Option<StateFile>,
     mut schedule: Option<crate::schedule::ScheduleFile>,
 ) {
     let mut t = clock.now();
@@ -163,7 +231,7 @@ pub fn rebuild(
     ratings: &[tb_psip::rating::RatingSystem],
     leap: LeapSeconds,
     unix: i64,
-    file: Option<&VersionFile>,
+    file: Option<&StateFile>,
     mut schedule: Option<&mut crate::schedule::ScheduleFile>,
 ) {
     // One wide event per rebuild: what was read, built and handed over, and how long it took.
@@ -272,7 +340,7 @@ mod tests {
     #[test]
     fn versions_survive_a_restart() {
         let dir = tempfile::tempdir().unwrap();
-        let f = VersionFile::new(dir.path().join("versions.json"));
+        let f = StateFile::new(dir.path().join("state.json"));
         let mut v = Versions::new();
         let k = Key {
             pid: 0x1FFB,
@@ -303,5 +371,35 @@ mod tests {
         assert_eq!(w.stamp(k, build(2)).unwrap().0.get(), 1);
         assert_eq!(w.stamp(k, build(3)).unwrap().0.get(), 2);
         assert!(f.load(0x999).export().is_empty());
+    }
+
+    /// A source_id once given to a service is never given to another (it was not recorded
+    /// anywhere). Its own service may keep it, and the versions are kept beside it.
+    #[test]
+    fn a_source_id_is_never_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = StateFile::new(dir.path().join("state.json"));
+        let plant = |v: &[(u16, &str)]| -> Vec<(u16, String)> {
+            v.iter().map(|(s, n)| (*s, (*n).to_owned())).collect()
+        };
+        f.claim_source_ids(&plant(&[(1, "wall"), (2, "bars")]))
+            .unwrap();
+        let mut v = Versions::new();
+        f.save(&mut [(0x101, &mut v)]).unwrap();
+        // bars goes away; news takes its source_id: refused, naming both
+        let e = f
+            .claim_source_ids(&plant(&[(1, "wall"), (2, "news")]))
+            .unwrap_err();
+        assert!(e.contains("\"bars\"") && e.contains("\"news\""), "{e}");
+        // news with a new one is fine, and bars's stays reserved
+        f.claim_source_ids(&plant(&[(1, "wall"), (3, "news")]))
+            .unwrap();
+        assert_eq!(
+            f.reused_source_ids(&plant(&[(2, "other")])),
+            vec![(2, "bars".to_owned(), "other".to_owned())]
+        );
+        // saving versions keeps the source ids
+        f.save(&mut [(0x101, &mut v)]).unwrap();
+        assert!(!f.reused_source_ids(&plant(&[(2, "x")])).is_empty());
     }
 }

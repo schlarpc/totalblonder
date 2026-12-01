@@ -128,8 +128,9 @@ defect_d_limit_h = 24         # alarm when the box has run this long since its t
   module = 4
   first_channel = 140
 
-[persistence]
-versions = "/var/lib/totalblonder/versions.json"   # table versions kept across restarts
+[state]
+# file = "/var/lib/totalblonder/state.json"   # table versions and the source ids given out, kept across restarts
+                              # (default: state.json in $STATE_DIRECTORY, which systemd sets; else nothing is kept)
 
 [[carrier]]
 id = 1                        # the modulator's input slot, 1..=16

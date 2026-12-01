@@ -150,9 +150,9 @@ fn build_carriers(plant: &Plant, unix0: i128) -> anyhow::Result<Built> {
         .iter()
         .map(|c| {
             let versions = plant
-                .versions
+                .state
                 .as_ref()
-                .map(|p| tables::VersionFile::new(p.clone()).load(c.lineup.tsid()))
+                .map(|p| tables::StateFile::new(p.clone()).load(c.lineup.tsid()))
                 .unwrap_or_default();
             crate::on_air::CarrierTables::new(c, versions)
         })
@@ -774,6 +774,16 @@ fn program_span(carrier: u8, p: &crate::config::ProgramPlan) -> tracing::Span {
     )
 }
 
+/// Every program's source_id and service, for the state file.
+pub fn source_ids(plant: &Plant) -> Vec<(u16, String)> {
+    plant
+        .carriers
+        .iter()
+        .flat_map(|c| &c.programs)
+        .map(|p| (p.psip.channel.source_id.get(), p.service.clone()))
+        .collect()
+}
+
 /// What the summaries need to know of each service.
 fn service_infos(plant: &Plant) -> Vec<crate::telemetry::ServiceInfo> {
     plant
@@ -1028,6 +1038,18 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
             "[experiment] is set: EXPERIMENTAL SETTINGS, NOT FOR PRODUCTION (GUIDE §13)"
         );
     }
+    // Source ids: none may be one that served another service before (it keys receivers'
+    // guides). Without a state file nothing is kept, and that is said loudly.
+    match plant.state.clone().map(tables::StateFile::new) {
+        Some(f) => f
+            .claim_source_ids(&source_ids(&plant))
+            .map_err(|e| anyhow::anyhow!(e))?,
+        None => tracing::warn!(
+            "no state file ([state] file, or a state directory such as systemd's \
+             StateDirectory=): table versions start again at every restart, so a receiver may \
+             keep an old table, and source ids are not checked against those given out before"
+        ),
+    }
     match mode {
         Mode::Offline { duration, dir } => {
             // The run's start in Unix time: now, or `TB_OFFLINE_UNIX0` (seconds) for a run
@@ -1096,7 +1118,7 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
                 })
                 .collect();
             let (guide, leap) = (plant.guide, plant.leap);
-            let vfile = plant.versions.clone().map(tables::VersionFile::new);
+            let vfile = plant.state.clone().map(tables::StateFile::new);
             let ratings = plant.ratings.clone();
             let sfile = plant
                 .schedule
@@ -1181,6 +1203,9 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
             let unix0 = RealClock::new(epoch, stop.clone()).unix_nanos_at(0);
             let built = build_carriers(&plant, unix0)?;
             let mut reg = Registry::default();
+            // 1 when table versions and source ids are kept across restarts ([state])
+            reg.gauge("state_persisted", vec![])
+                .set(u64::from(plant.state.is_some()));
             let board = crate::pass::PassBoard::default();
             reg.add_doc("passthrough", {
                 let b = board.clone();
@@ -1335,7 +1360,7 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
                 })
                 .collect();
             let (guide, leap) = (plant.guide, plant.leap);
-            let vfile = plant.versions.clone().map(tables::VersionFile::new);
+            let vfile = plant.state.clone().map(tables::StateFile::new);
             let ratings = plant.ratings.clone();
             // The schedule file, and the guide events HLS inputs publish.
             let has_hls = plant

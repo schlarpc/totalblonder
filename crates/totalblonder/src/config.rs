@@ -52,7 +52,7 @@ struct File {
     #[serde(default)]
     control: ControlFile,
     #[serde(default)]
-    persistence: PersistenceFile,
+    state: StateFileKeys,
     #[serde(default)]
     statmux: StatmuxFile,
     #[serde(default)]
@@ -372,11 +372,32 @@ fn all_on() -> [bool; 4] {
     [true; 4]
 }
 
+/// `[state]`: what is kept across restarts (`tables::StateFile`).
 #[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
-struct PersistenceFile {
-    /// Where table versions are kept across restarts.
-    versions: Option<PathBuf>,
+struct StateFileKeys {
+    /// The state file (default: `state.json` in the service's state directory, [`Host`]).
+    file: Option<PathBuf>,
+}
+
+/// What the loader takes from the host besides the file: given to [`load_with`], so loading
+/// is a function of its arguments (no global state), and the same file gives the same plan.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Host {
+    /// The service's state directory (`$STATE_DIRECTORY`, which systemd sets for a unit with
+    /// `StateDirectory=`): the state file's default place.
+    pub state_directory: Option<PathBuf>,
+}
+
+impl Host {
+    /// This process's host: `$STATE_DIRECTORY` (its first entry, when systemd lists several).
+    pub fn from_env() -> Self {
+        Host {
+            state_directory: std::env::var_os("STATE_DIRECTORY")
+                .and_then(|v| std::env::split_paths(&v).next())
+                .filter(|p| !p.as_os_str().is_empty()),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1663,8 +1684,9 @@ pub struct Plant {
     pub input_clock_locked: bool,
     /// Control API address.
     pub control: Option<std::net::SocketAddr>,
-    /// The table version file.
-    pub versions: Option<PathBuf>,
+    /// The state file: table versions and the source ids given out (`[state] file`, by
+    /// default in the state directory); `None`: nothing is kept across restarts.
+    pub state: Option<PathBuf>,
     /// The modulator's supervisor, if configured.
     pub device: Option<DevicePlan>,
     /// The guide's schedule file.
@@ -2284,8 +2306,15 @@ impl ProgramPlan {
     }
 }
 
-/// Parses and validates a configuration.
+/// Parses and validates a configuration, on a host without a state directory
+/// ([`load_with`]).
 pub fn load(text: &str) -> Result<Plant, ConfigError> {
+    load_with(text, &Host::default())
+}
+
+/// Parses and validates a configuration into the plan the server runs: a function of the text
+/// and of what [`Host`] says, nothing else.
+pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
     let f: File = toml::from_str(text)?;
     let o = &f.output;
     let rate = TsRate::new(o.ts_rate).ok_or_else(|| rule("ts_rate out of range"))?;
@@ -3273,7 +3302,11 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
             }
         },
         control: f.control.bind,
-        versions: f.persistence.versions.clone(),
+        state: f.state.file.clone().or_else(|| {
+            host.state_directory
+                .as_ref()
+                .map(|d| d.join(crate::tables::STATE_FILE_NAME))
+        }),
         schedule: f.psip.schedule.clone(),
         statmux: f.statmux.enabled.then_some(StatmuxPlan {
             alpha: f.statmux.alpha,
@@ -3433,6 +3466,27 @@ pub(crate) mod tests {
         assert!(d.supervisor.write_rf_plan);
         assert!(with(&[("clear_slots = []", "clear_slots = [1]")]).is_err());
         assert!(with(&[("owner = \"TB\"", "owner = \"TB-1\"")]).is_err());
+    }
+
+    /// Table versions and source ids are kept by default where systemd gives the service a
+    /// state directory (the NixOS module does); `[state] file` puts them elsewhere. Without
+    /// either nothing is kept (the server warns and exports `state_persisted 0`).
+    #[test]
+    fn the_state_file_defaults_to_the_state_directory() {
+        let host = Host {
+            state_directory: Some(PathBuf::from("/var/lib/totalblonder")),
+        };
+        assert_eq!(
+            load_with("", &host).unwrap().state,
+            Some(PathBuf::from("/var/lib/totalblonder/state.json"))
+        );
+        assert_eq!(
+            load_with("[state]\nfile = \"/srv/s.json\"\n", &host)
+                .unwrap()
+                .state,
+            Some(PathBuf::from("/srv/s.json"))
+        );
+        assert_eq!(load("").unwrap().state, None);
     }
 
     /// A carrier of one or two programs with a live input each, for the passthrough keys.

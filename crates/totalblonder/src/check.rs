@@ -155,8 +155,20 @@ pub fn environment(plant: &Plant) -> Vec<Finding> {
             Err(e) => Finding::fail(format!("modulator {}: {e}", d.base_url)),
         });
     }
-    if let Some(path) = &plant.versions {
-        v.push(writable_dir("table versions", path));
+    match &plant.state {
+        Some(path) => {
+            v.push(writable_dir("state file", path));
+            let f = crate::tables::StateFile::new(path.clone());
+            for (sid, before, now) in f.reused_source_ids(&crate::runtime::source_ids(plant)) {
+                v.push(Finding::fail(format!(
+                    "source_id {sid}: service {before:?}'s before, now {now:?}'s (never reused)"
+                )));
+            }
+        }
+        None => v.push(Finding::ok(
+            "state file: none (no [state] file and no $STATE_DIRECTORY): nothing is kept \
+             across restarts",
+        )),
     }
     // the output: interfaces, their queues, files written
     for i in &plant.output.interfaces {

@@ -54,7 +54,8 @@ fn real_main() -> anyhow::Result<()> {
     }
     let path = cfg.with_context(|| format!("no configuration\n{USAGE}"))?;
     let text = std::fs::read_to_string(&path).with_context(|| path.display().to_string())?;
-    let plant = config::load(&text).with_context(|| path.display().to_string())?;
+    let plant = config::load_with(&text, &config::Host::from_env())
+        .with_context(|| path.display().to_string())?;
     if (device || env) && !check {
         bail!("--device and --env go with --check\n{USAGE}");
     }
