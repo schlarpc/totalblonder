@@ -575,7 +575,7 @@ fn start_live(
     reg.add(
         "decoder_card_use_percent",
         vec![],
-        Value::Gauge(gauges.card_use.clone()),
+        Value::Reading(gauges.card_use.clone()),
     );
     let admission = crate::decode::Admission::new(plant.decode, gauges, plant.spare_cpu_cores);
     // (the worker's path is looked up when the first input starts: a plant with none at

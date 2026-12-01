@@ -924,13 +924,23 @@ program (`carrier`, `program` labels):
 | `video_buffer_dry_over_total` | PES that began less than 66.7 ms from that edge |
 | `video_dry_margin_least_microseconds{stream}` | Over the last minute, the least margin of the PES of a passed stream (`stream="passed"`) and of the encoders (`"encoded"`). A passed stream is planned to keep 66,700 or more wherever its own rate allows; less means its own coding leaves less, and the carrier depends on the box's slack (about 0 for a stream at its cap) |
 | `video_dry_margin_p1_microseconds{stream}` | The first percentile of the same: how close the channel runs, not only its worst moment |
-| `video_dry_pes{stream}` | PES counted in that minute (0: the two above say nothing) |
+| `video_dry_pes{stream}` | PES counted in that minute. With 0 (an encoder's minute while its program passes) the two above are not exported for that stream: no data, not a margin of 0 |
 | `video_repeats_total{cause}` | Repeats sent: `missing` (the encoder or passed stream had not delivered), `waiting` (the next picture may not enter the buffers yet, at a switch), `late` (it came too late and was dropped), `resync` (pictures up to a key frame were being dropped) |
 | `video_repeats_refused_total` | A repeat was due and the stream's syntax allowed none (a warning in the log): the carrier may drop |
 | `video_resync_dropped_total` | Pictures dropped after repeats until a key frame |
 | `video_end_codes_moved_total` | End codes taken off a stream's last access unit and sent on the last repeat (a switch whose new stream came late) |
 
 The checker's rule `EQAM-VIDEO-DRY` (S1) says the same from the output alone.
+
+**A missing series means no data.** A series whose value would be "nothing measured" is
+left out of `/api/metrics`, `/api/state` and the OpenTelemetry export until there is a value,
+rather than shown as 0: the margins above before a program's first PES or in a minute with no
+PES of that kind, `pcr_interval_max_microseconds` before two PCRs,
+`video_dts_margin_min_microseconds` before the first access unit, `decoder_card_use_percent`
+where the card does not report it, `decoded_picture_spare_ms` before the first picture, a
+passed stream's hold, sync and loudness gauges before they are measured, and each `device_*`
+series until the modulator has reported it. In a dashboard, an absent value is a gap, not a
+zero.
 
 **Built-in stream checker.** With `[output] self_check = true` (the default), an independent
 checker (`tb-ts-verify`) reads every carrier's output as it is sent. Its findings appear in the

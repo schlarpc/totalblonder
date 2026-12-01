@@ -22,7 +22,7 @@ use tb_eqam::types::Credentials;
 use tb_eqam::{Method, Request, Response, TransportFailure};
 
 use crate::control::Registry;
-use crate::metrics::Gauge;
+use crate::metrics::{Gauge, Reading};
 use crate::time::Clock;
 
 /// The most bytes of a response that are read: the largest body the page reader accepts
@@ -185,10 +185,12 @@ impl Http {
 type SeriesKey = (&'static str, Vec<(&'static str, String)>);
 
 /// The device metrics for the control API: every series [`tb_eqam::supervisor::DeviceMetrics`]
-/// can report for the configured slots, registered at start, plus the alarm count.
+/// can report for the configured slots, registered at start, plus the alarm count. A series
+/// the box has not reported yet has nothing measured, not 0 (an RF module not yet read is
+/// not "unlocked").
 #[derive(Debug, Clone, Default)]
 pub struct DeviceGauges {
-    series: HashMap<SeriesKey, Gauge>,
+    series: HashMap<SeriesKey, Reading>,
     /// `device_alarms_total`: alarms raised since start.
     alarms: Gauge,
 }
@@ -215,7 +217,7 @@ impl DeviceGauges {
             .samples(&Default::default())
             .into_iter()
             .map(|x| {
-                let g = reg.gauge(x.name, x.labels.clone());
+                let g = reg.reading(x.name, x.labels.clone());
                 ((x.name, x.labels), g)
             })
             .collect();
@@ -793,6 +795,15 @@ mod tests {
         assert_eq!(p[0].streams[0].kind, "MPEG-2 Video");
         let mut reg = Registry::default();
         let g = DeviceGauges::register(&mut reg, &d.desired);
+        // (before the first poll nothing is measured: no series reads as a 0)
+        let before = reg.prometheus();
+        assert!(
+            before
+                .lines()
+                .filter(|l| !l.starts_with('#'))
+                .all(|l| l == "device_alarms_total 0"),
+            "{before}"
+        );
         let mut m = DeviceMetrics {
             reachable: true,
             temperature_tenths_f: Some(804),
@@ -805,8 +816,6 @@ mod tests {
         for line in [
             "device_reachable 1",
             "device_timestamp_errors_total{carrier=\"1\"} 83",
-            "device_ts_sync_errors_total{carrier=\"1\"} 0",
-            "device_rf_locked{module=\"4\"} 0",
             "device_refused_total{rule=\"admin_page\"} 0",
             "device_temperature_decifahrenheit 804",
             "device_alarms_active 0",
@@ -815,5 +824,19 @@ mod tests {
             assert!(text.lines().any(|l| l == line), "{line} missing:\n{text}");
         }
         assert!(!text.contains("carrier=\"16\""));
+        // (not read from the box: not exported, rather than an unlocked module or 0 errors)
+        assert!(!text.contains("device_rf_locked"), "{text}");
+        assert!(!text.contains("device_ts_sync_errors_total"), "{text}");
+        // a later poll that reads them
+        m.rf_locked[3] = Some(false);
+        m.ts_sync_errors[0] = Some(0);
+        g.set(m.samples(&Default::default()));
+        let text = reg.prometheus();
+        for line in [
+            "device_ts_sync_errors_total{carrier=\"1\"} 0",
+            "device_rf_locked{module=\"4\"} 0",
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line} missing:\n{text}");
+        }
     }
 }

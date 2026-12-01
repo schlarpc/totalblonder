@@ -65,7 +65,7 @@ use tb_timeline::Ticks27;
 use crate::audio_routes::{InputAudio, TrackWant, assign};
 use crate::config::{AudioPlan, CodecPlan, PassPlan, ProgramPlan};
 use crate::control::{Registry, Value};
-use crate::metrics::{Counter, Gauge};
+use crate::metrics::{Counter, Gauge, Reading};
 use crate::time::HZ;
 
 /// The jitter buffer of a live input's mapper, `J` (`tb_timeline::MapperConfig::jitter`).
@@ -254,23 +254,25 @@ pub struct StreamMetrics {
     pub refusals: Vec<(String, Counter)>,
     /// Slips (and re-anchors).
     pub slips: Counter,
-    /// The hold's slack at the last verified unit, ms.
-    pub slack_ms: Gauge,
-    /// How much deeper the hold is than at its run's start, ms (0 when shallower).
-    pub deeper_ms: Gauge,
-    /// How much shallower, ms (0 when deeper).
-    pub shallower_ms: Gauge,
-    /// Audio: how far the sound is behind its place on the program's map, ms (0 when ahead).
-    pub sound_late_ms: Gauge,
-    /// … ahead of it, ms (0 when behind).
-    pub sound_early_ms: Gauge,
-    /// Audio: the stream's dialnorm (0: none seen yet).
-    pub dialnorm: Gauge,
+    /// The hold's slack at the last verified unit, ms (nothing until one was verified).
+    pub slack_ms: Reading,
+    /// How much deeper the hold is than at its run's start, ms (0 when shallower; nothing
+    /// until measured).
+    pub deeper_ms: Reading,
+    /// How much shallower, ms (0 when deeper; nothing until measured).
+    pub shallower_ms: Reading,
+    /// Audio: how far the sound is behind its place on the program's map, ms (0 when ahead;
+    /// nothing until measured).
+    pub sound_late_ms: Reading,
+    /// … ahead of it, ms (0 when behind; nothing until measured).
+    pub sound_early_ms: Reading,
+    /// Audio: the stream's dialnorm (nothing until one was seen).
+    pub dialnorm: Reading,
     /// Audio, a measured dialnorm policy: the measured loudness as a dialnorm, tenths of a
-    /// dB (241: −24.1 LKFS; 0: no measure yet).
-    pub measured_tenths: Gauge,
-    /// … gated audio in the measure's window, seconds.
-    pub measured_s: Gauge,
+    /// dB (241: −24.1 LKFS; nothing while there is no measure).
+    pub measured_tenths: Reading,
+    /// … gated audio in the measure's window, seconds (nothing until measured).
+    pub measured_s: Reading,
     /// Units (groups, frames) released.
     pub released: Counter,
 }
@@ -467,43 +469,43 @@ impl StreamMetrics {
         reg.add(
             "passthrough_hold_slack_ms",
             l(),
-            Value::Gauge(m.slack_ms.clone()),
+            Value::Reading(m.slack_ms.clone()),
         );
         reg.add(
             "passthrough_hold_deeper_ms",
             l(),
-            Value::Gauge(m.deeper_ms.clone()),
+            Value::Reading(m.deeper_ms.clone()),
         );
         reg.add(
             "passthrough_hold_shallower_ms",
             l(),
-            Value::Gauge(m.shallower_ms.clone()),
+            Value::Reading(m.shallower_ms.clone()),
         );
         if stream.starts_with("audio") {
             reg.add(
                 "passthrough_sound_late_ms",
                 l(),
-                Value::Gauge(m.sound_late_ms.clone()),
+                Value::Reading(m.sound_late_ms.clone()),
             );
             reg.add(
                 "passthrough_sound_early_ms",
                 l(),
-                Value::Gauge(m.sound_early_ms.clone()),
+                Value::Reading(m.sound_early_ms.clone()),
             );
             reg.add(
                 "passthrough_dialnorm",
                 l(),
-                Value::Gauge(m.dialnorm.clone()),
+                Value::Reading(m.dialnorm.clone()),
             );
             reg.add(
                 "passthrough_loudness_measured_tenths",
                 l(),
-                Value::Gauge(m.measured_tenths.clone()),
+                Value::Reading(m.measured_tenths.clone()),
             );
             reg.add(
                 "passthrough_loudness_gated_seconds",
                 l(),
-                Value::Gauge(m.measured_s.clone()),
+                Value::Reading(m.measured_s.clone()),
             );
         }
         reg.add(
@@ -567,7 +569,7 @@ impl StreamMetrics {
         if let Some(l) = st.loudness {
             self.dialnorm.set(u64::from(l.dialnorm));
             self.measured_tenths
-                .set(l.lkfs.map_or(0, |v| (-v * 10.0).round().max(0.0) as u64));
+                .set_opt(l.lkfs.map(|v| (-v * 10.0).round().max(0.0) as u64));
             self.measured_s.set(l.gated_s as u64);
         }
         let had = self.slips.get();

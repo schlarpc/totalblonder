@@ -866,7 +866,7 @@ fn runner_series(
     ));
     v.push(s(
         "decoded_picture_spare_ms",
-        Value::Gauge(l.slack_ms.clone()),
+        Value::Reading(l.slack_ms.clone()),
     ));
     v.push(s(
         "input_events_dropped_total",

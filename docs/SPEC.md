@@ -730,8 +730,9 @@ stream whose syntax allows no repeat; a warning, and the PID then runs dry),
 buckets of 5 s, the distribution of the margin of a passed stream's PES and of the encoders'
 (`stream=passed|encoded`, from the mux's histograms of 1 ms, `tb_mux::DryHistogram`):
 `video_dry_margin_least_microseconds` (the least), `video_dry_margin_p1_microseconds` (the
-first percentile) and `video_dry_pes` (PES counted; 0: the two above say nothing)
-**[built 2026-12-01]**. `tb-ts-verify` checks the rule on the output independently
+first percentile) and `video_dry_pes` (PES counted) **[built 2026-12-01]**. A minute with no
+PES of a kind (the encoder of a program that passes) has no least and no first percentile:
+those two series are not exported for it, rather than read 0 (§11.3). `tb-ts-verify` checks the rule on the output independently
 (`EQAM-VIDEO-DRY`, S1, 50 ms; §11.2).
 
 **What it does not cover.** The mux cannot send what it is not given time for: if the pacer
@@ -2534,6 +2535,16 @@ before the largest DTS of the PES before it on its PID (or, back to back, not af
 
 `tracing` with spans per carrier, program and input. Metrics are atomic counters and gauges
 per component, rendered by hand as Prometheus text at `/api/metrics`. The names below are the first set.
+
+**Nothing measured is not a number [built 2026-12-01].** A value that may not exist (a
+margin over a window with no PES in it, the least margin before the first PES, the longest
+PCR interval before two PCRs, the card's decoder use where the card does not say, a passed
+stream's hold slack, drift, lip-sync, dialnorm and loudness before they are measured,
+the decoder's spare time before its first picture, any modulator series before the box
+reported it) is a `metrics::Reading`, whose value is an `Option`. A series whose reading is
+`None` is left out of every export (`Registry::samples`: `/api/metrics`, `/api/state`,
+OpenTelemetry, the summaries), so "no data" never reads as 0. Counts, commanded rates and
+flags stay gauges: they always have a value.
 With `[telemetry]` the same series, the log lines and one wide event per unit of work go out
 over OTLP/HTTP **[built]** (SERVER.md §6 "Telemetry").
 

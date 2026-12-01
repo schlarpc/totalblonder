@@ -894,6 +894,24 @@ encoder keeping the margin free (`vbv_reserve_bits`), the minute's margin metric
 Verified on the plant since (§1.6d). Not verified: TVs;
 H.264 passthrough's entry and its x264 encoder (no reserve); 0xFFFF streams in real time.
 
+**No data is not 0 [fixed 2026-12-01]** (SPEC §11.3, GUIDE §10). The gauges
+`video_dry_margin_least_microseconds` and `video_dry_margin_p1_microseconds` read 0 in a
+minute with no PES of their kind (an encoder while its program passes), which reads as "zero
+margin". A value that may not exist is now a `metrics::Reading` (an `Option`), and a series
+with nothing measured is left out of every export. The same class, found by a sweep of every
+gauge the server registers, and converted: `video_buffer_dry_margin_microseconds` and
+`video_dts_margin_min_microseconds` before the first PES, `pcr_interval_max_microseconds`
+before two PCRs (`tb_mux::ProgramStats::max_pcr_gap` is now an `Option`),
+`decoder_card_use_percent` where the card does not say, `decoded_picture_spare_ms` before the
+first picture, a passed stream's hold slack, drift, lip-sync, dialnorm and loudness gauges
+before they are measured (the loudness read 0, that is 0 LKFS, while unmeasured), and every
+`device_*` series before the modulator reported it (`device_rf_locked` read 0, unlocked,
+before the first poll). Counts, commanded rates and flags stay gauges. Tests:
+`carrier::tests::an_empty_window_exports_no_margin`,
+`control::tests::a_reading_with_nothing_measured_is_not_exported`,
+`metrics::tests::a_reading_starts_empty_and_clears`, and the device series test (nothing
+before the first poll but the alarm count).
+
 ### 1.6d On the plant: passthrough, the margin, a reload (2026-12-01) **[measured]**
 
 Validated on the real EQAM-420B and an HDHomeRun on 2026-12-01 with the build at commit

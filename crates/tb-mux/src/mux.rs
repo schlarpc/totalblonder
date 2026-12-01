@@ -464,8 +464,8 @@ pub struct ProgramStats {
     pub video_aus: u64,
     /// Audio frames fully sent.
     pub audio_aus: u64,
-    /// Longest PCR interval, ticks.
-    pub max_pcr_gap: u64,
+    /// Longest PCR interval, ticks: `None` until two PCRs were sent.
+    pub max_pcr_gap: Option<u64>,
     /// Smallest margin between the end of an access unit's delivery and its DTS, ticks.
     pub min_dts_margin: Option<u64>,
     /// Video streams started in another format ([`VideoAu::reconfig`]).
@@ -1937,7 +1937,7 @@ impl Mux {
         })?;
         let p = &mut self.programs[i];
         if let Some(l) = p.video.last_pcr {
-            p.stats.max_pcr_gap = p.stats.max_pcr_gap.max(pcr.0 - l);
+            p.stats.max_pcr_gap = Some(p.stats.max_pcr_gap.unwrap_or(0).max(pcr.0 - l));
         }
         p.video.last_pcr = Some(pcr.0);
         Some(pkt)
@@ -2479,7 +2479,7 @@ impl Mux {
         c.packets += 1;
         if extra_pcr {
             if let Some(l) = v.last_pcr {
-                p.stats.max_pcr_gap = p.stats.max_pcr_gap.max(pcr.0 - l);
+                p.stats.max_pcr_gap = Some(p.stats.max_pcr_gap.unwrap_or(0).max(pcr.0 - l));
             }
             v.last_pcr = Some(pcr.0);
         }

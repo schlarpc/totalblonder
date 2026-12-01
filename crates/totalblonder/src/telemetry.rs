@@ -112,13 +112,13 @@ pub fn export_metrics(meter: &Meter, reg: &Arc<Registry>) -> Vec<Box<dyn std::an
         // (the series of the name as they are at each export: a reload's track adds some
         // and retires others, `control::SeriesGroup`)
         let observe = move |o: &dyn tb_telemetry::opentelemetry::metrics::AsyncInstrument<u64>| {
-            for s in r.series().iter().filter(|s| s.name == name) {
+            for (s, v) in r.samples().iter().filter(|(s, _)| s.name == name) {
                 let a: Vec<KeyValue> = s
                     .labels
                     .iter()
                     .map(|(k, v)| KeyValue::new(*k, v.clone()))
                     .collect();
-                o.observe(s.value.get(), &a);
+                o.observe(*v, &a);
             }
         };
         if cumulative {
@@ -258,9 +258,9 @@ impl Summaries {
         type SeriesKey = (&'static str, Vec<(&'static str, String)>);
         let mut prev: std::collections::HashMap<SeriesKey, u64> = self
             .registry
-            .series()
-            .iter()
-            .map(|s| ((s.name, s.labels.clone()), s.value.get()))
+            .samples()
+            .into_iter()
+            .map(|(s, v)| ((s.name, s.labels), v))
             .collect();
         let mut prev_threads = thread_ticks();
         let mut last = Instant::now();
@@ -277,10 +277,10 @@ impl Summaries {
             let mut by: std::collections::BTreeMap<Entity, Vec<(String, Val)>> =
                 std::collections::BTreeMap::new();
             let mut codecs = HashSet::new();
-            let series = self.registry.series();
+            let series = self.registry.samples();
             let mut seen = std::collections::HashMap::new();
-            for s in series.iter() {
-                let now = s.value.get();
+            for (s, now) in series.iter() {
+                let now = *now;
                 let key = (s.name, s.labels.clone());
                 let before = prev.get(&key).copied().unwrap_or(0);
                 seen.insert(key, now);

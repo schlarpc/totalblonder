@@ -142,8 +142,9 @@ pub struct LiveStats {
     /// Pictures that came out of the decoder after the hub had made the frame they were for:
     /// decoded too late to be shown at their time.
     pub late_pictures: Counter,
-    /// How long before the hub needs it the last picture came, ms (0 for a late one).
-    pub slack_ms: crate::metrics::Gauge,
+    /// How long before the hub needs it the last picture came, ms (0 for a late one;
+    /// nothing until a picture was measured).
+    pub slack_ms: crate::metrics::Reading,
     /// Video packets not given to the decoder because it was behind (`decode::Place::slack`).
     pub behind_packets: Counter,
     /// Jumps of the input's time stamps that were carried over (`continuity`).

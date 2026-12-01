@@ -13,7 +13,7 @@ use tb_ts::{Packet, Stc};
 
 use crate::config::{CarrierPlan, OutputPlan};
 use crate::ids::{CarrierId, ProgramId, TrackId};
-use crate::metrics::{Counter, Gauge};
+use crate::metrics::{Counter, Gauge, Reading};
 use crate::time::{Clock, HZ};
 
 /// What reaches a carrier's mux. Programs and tracks are named by their ids (`crate::ids`).
@@ -302,11 +302,8 @@ pub struct CarrierGauges {
     pub skipped_datagrams: Gauge,
     /// Worst pacer lateness, µs.
     pub late_max_us: Gauge,
-    /// Per program, by id: video AUs, video dropped, audio AUs, audio dropped, max PCR gap
-    /// µs, sent late, by how much, model late, by how much, the least DTS margin since the
-    /// last update µs; and how far its video PID came from running dry, and the repeats the
-    /// mux sent so that it did not (SPEC §6.6).
-    pub programs: Vec<(ProgramId, [Gauge; 10], DryGauges)>,
+    /// Per program, by id ([`ProgramGauges`]).
+    pub programs: Vec<(ProgramId, ProgramGauges)>,
     /// The pacer's counters.
     pub tx: Option<std::sync::Arc<tb_output::pacer::TxStats>>,
     /// Self-check findings by severity S1–S4 (SPEC §11.2).
@@ -318,8 +315,20 @@ pub struct CarrierGauges {
     carrier: CarrierId,
 }
 
-/// The series a program's gauges make: by name and labels.
-type ProgramGauges = ([Gauge; 10], DryGauges);
+/// One program's series on its carrier.
+pub struct ProgramGauges {
+    /// Video AUs, video dropped, audio AUs, audio dropped, sent late, by how much (µs),
+    /// model late, by how much (µs).
+    counts: [Gauge; 8],
+    /// The longest PCR interval, µs: nothing until two PCRs were sent.
+    pcr_gap_max_us: Reading,
+    /// The least DTS margin of the access units sent since the last update, µs: nothing
+    /// until one was sent (then kept while none is).
+    dts_margin_min_us: Reading,
+    /// How far its video PID came from running dry, and the repeats the mux sent so that it
+    /// did not (SPEC §6.6).
+    dry: DryGauges,
+}
 
 impl CarrierGauges {
     /// One program's gauges, labeled with its program number, registered in `reg`.
@@ -334,35 +343,39 @@ impl CarrierGauges {
                 ("program", number.to_string()),
             ]
         };
-        (
-            [
+        ProgramGauges {
+            counts: [
                 reg.gauge("video_access_units_total", pl()),
                 reg.gauge("late_au_total", pl()),
                 reg.gauge("audio_frames_total", pl()),
                 reg.gauge("late_audio_frames_total", pl()),
-                reg.gauge("pcr_interval_max_microseconds", pl()),
                 reg.gauge("video_sent_late_total", pl()),
                 reg.gauge("video_sent_late_max_microseconds", pl()),
                 reg.gauge("video_model_late_total", pl()),
                 reg.gauge("video_model_late_max_microseconds", pl()),
-                reg.gauge("video_dts_margin_min_microseconds", pl()),
             ],
-            DryGauges::register(reg, pl()),
-        )
+            pcr_gap_max_us: reg.reading("pcr_interval_max_microseconds", pl()),
+            dts_margin_min_us: reg.reading("video_dts_margin_min_microseconds", pl()),
+            dry: DryGauges::register(reg, pl()),
+        }
     }
 
-    /// The values of a program's gauges (to retire them).
-    fn values(g: &[Gauge; 10], d: &DryGauges) -> Vec<crate::control::Value> {
-        g.iter()
-            .chain([
-                &d.margin_us,
-                &d.over,
-                &d.refused,
-                &d.resync_dropped,
-                &d.end_codes_moved,
-            ])
+    /// The values of a program's series (to retire them).
+    fn values(g: &ProgramGauges) -> Vec<crate::control::Value> {
+        use crate::control::Value;
+        let d = &g.dry;
+        g.counts
+            .iter()
+            .chain([&d.over, &d.refused, &d.resync_dropped, &d.end_codes_moved])
             .chain(d.repeats.iter())
-            .map(|x| crate::control::Value::Gauge(x.clone()))
+            .chain(d.passed.1.iter().chain(d.encoded.1.iter()))
+            .map(|x| Value::Gauge(x.clone()))
+            .chain(
+                [&g.pcr_gap_max_us, &g.dts_margin_min_us, &d.margin_us]
+                    .into_iter()
+                    .chain(d.passed.0.iter().chain(d.encoded.0.iter()))
+                    .map(|x| Value::Reading(x.clone())),
+            )
             .collect()
     }
 
@@ -370,10 +383,10 @@ impl CarrierGauges {
     fn sync(&mut self, c: &CarrierState) {
         let keys: Vec<tb_mux::ProgramKey> = c.mux.programs().collect();
         let mut gone = Vec::new();
-        self.programs.retain(|(id, g, d)| {
+        self.programs.retain(|(id, g)| {
             let keep = keys.contains(&id.mux());
             if !keep {
-                gone.extend(Self::values(g, d));
+                gone.extend(Self::values(g));
             }
             keep
         });
@@ -381,14 +394,14 @@ impl CarrierGauges {
             self.group.retire_values(&gone);
         }
         for k in keys {
-            if self.programs.iter().any(|(id, _, _)| id.mux() == k) {
+            if self.programs.iter().any(|(id, _)| id.mux() == k) {
                 continue;
             }
             let number = c.mux.program_number(k).unwrap_or(0);
             let mut reg = crate::control::Registry::default();
-            let (g, d) = Self::program(&mut reg, self.carrier, number);
+            let g = Self::program(&mut reg, self.carrier, number);
             self.group.add(reg.series());
-            self.programs.push((ProgramId::new(k.0), g, d));
+            self.programs.push((ProgramId::new(k.0), g));
         }
     }
 }
@@ -397,8 +410,9 @@ impl CarrierGauges {
 /// §10.5).
 pub struct DryGauges {
     /// The least margin since the last update: the largest DTS sent before a video PES less
-    /// the slot of its first packet, µs (0: at or past the modulator's edge).
-    margin_us: Gauge,
+    /// the slot of its first packet, µs (0: at or past the modulator's edge). Nothing until
+    /// a PES started; then kept while none starts.
+    margin_us: Reading,
     /// PES that started less than `tb_mux::VIDEO_DRY_MARGIN` before it.
     over: Gauge,
     /// Repeats by cause: missing, waiting, late, resync.
@@ -410,12 +424,16 @@ pub struct DryGauges {
     /// End codes moved to the next sequence's start.
     end_codes_moved: Gauge,
     /// The distribution of the margin over the last minute ([`DryWindow`]), of a passed
-    /// stream's PES and of the encoders': its least, its first percentile, and the PES
-    /// counted.
+    /// stream's PES and of the encoders'.
     window: DryWindow,
-    passed: [Gauge; 3],
-    encoded: [Gauge; 3],
+    passed: MarginGauges,
+    encoded: MarginGauges,
 }
+
+/// One kind's margin over the window: its least and its first percentile, µs (nothing when
+/// the window has no PES of the kind: an encoder's minute while its program passes is no
+/// "zero margin"), and the PES counted.
+type MarginGauges = ([Reading; 2], [Gauge; 1]);
 
 /// The margins of a program's PES over the last minute (SPEC §6.6, §11.3), from the mux's
 /// histograms ([`tb_mux::Mux::take_dry_histograms`]) kept in buckets of
@@ -469,7 +487,7 @@ impl DryGauges {
             l
         };
         DryGauges {
-            margin_us: reg.gauge("video_buffer_dry_margin_microseconds", labels.clone()),
+            margin_us: reg.reading("video_buffer_dry_margin_microseconds", labels.clone()),
             over: reg.gauge("video_buffer_dry_over_total", labels.clone()),
             repeats: ["missing", "waiting", "late", "resync"]
                 .map(|c| reg.gauge("video_repeats_total", with(c))),
@@ -486,14 +504,16 @@ impl DryGauges {
         reg: &mut crate::control::Registry,
         labels: &[(&'static str, String)],
         stream: &str,
-    ) -> [Gauge; 3] {
+    ) -> MarginGauges {
         let mut l = labels.to_vec();
         l.push(("stream", stream.to_string()));
-        [
-            reg.gauge("video_dry_margin_least_microseconds", l.clone()),
-            reg.gauge("video_dry_margin_p1_microseconds", l.clone()),
-            reg.gauge("video_dry_pes", l),
-        ]
+        (
+            [
+                reg.reading("video_dry_margin_least_microseconds", l.clone()),
+                reg.reading("video_dry_margin_p1_microseconds", l.clone()),
+            ],
+            [reg.gauge("video_dry_pes", l)],
+        )
     }
 
     fn update(&mut self, c: &mut CarrierState, id: ProgramId, number: u16) {
@@ -526,12 +546,17 @@ impl DryGauges {
         if let Some(h) = c.mux.take_dry_histograms(id.mux()) {
             self.window.push(h);
         }
-        for (k, g) in [&self.passed, &self.encoded].into_iter().enumerate() {
+        self.publish_window();
+    }
+
+    /// Sets the window's series from the window.
+    fn publish_window(&self) {
+        for (k, (m, n)) in [&self.passed, &self.encoded].into_iter().enumerate() {
             let h = self.window.total(k);
-            // (no PES in the window: the gauges say nothing of a margin)
-            g[0].set(h.worst().map_or(0, |w| (-w).max(0) as u64 / 27));
-            g[1].set(h.margin_quantile(0.01).map_or(0, |m| m / 27));
-            g[2].set(h.count());
+            // (no PES in the window: nothing measured, not a margin of 0)
+            m[0].set_opt(h.worst().map(|w| (-w).max(0) as u64 / 27));
+            m[1].set_opt(h.margin_quantile(0.01).map(|m| m / 27));
+            n[0].set(h.count());
         }
     }
 }
@@ -544,10 +569,7 @@ impl CarrierGauges {
         let programs = c
             .programs
             .iter()
-            .map(|p| {
-                let (g, d) = Self::program(reg, id, p.psip.number.get());
-                (p.id, g, d)
-            })
+            .map(|p| (p.id, Self::program(reg, id, p.psip.number.get())))
             .collect();
         CarrierGauges {
             group: reg.handle(),
@@ -590,7 +612,8 @@ impl CarrierGauges {
             self.skipped_datagrams.set(tx.skipped.load(Relaxed));
             self.late_max_us.set(tx.late_max_ns.load(Relaxed) / 1000);
         }
-        for (id, g, dry) in &mut self.programs {
+        for (id, pg) in &mut self.programs {
+            let g = &pg.counts;
             let number = c.mux.program_number(id.mux()).unwrap_or(0);
             if let Some(p) = c.mux.program_stats(id.mux()) {
                 g[0].set(p.video_aus);
@@ -614,18 +637,18 @@ impl CarrierGauges {
                 g[1].set(p.video_dropped);
                 g[2].set(p.audio_aus);
                 g[3].set(p.audio_dropped);
-                g[4].set(p.max_pcr_gap / 27);
-                g[5].set(p.video_sent_late);
-                g[6].set(p.max_sent_late / 27);
-                g[7].set(p.video_model_late);
-                g[8].set(p.max_model_late / 27);
+                pg.pcr_gap_max_us.set_opt(p.max_pcr_gap.map(|t| t / 27));
+                g[4].set(p.video_sent_late);
+                g[5].set(p.max_sent_late / 27);
+                g[6].set(p.video_model_late);
+                g[7].set(p.max_model_late / 27);
             }
             // (the least margin of the access units sent since the last update; kept when
             // none was sent)
             if let Some(m) = c.mux.take_dts_margin(id.mux()) {
-                g[9].set(m / 27);
+                pg.dts_margin_min_us.set(m / 27);
             }
-            dry.update(c, *id, number);
+            pg.dry.update(c, *id, number);
         }
     }
 }
@@ -785,7 +808,7 @@ pub fn log_stats(c: &CarrierState) {
                 audio_aus = p.audio_aus,
                 audio_dropped = p.audio_dropped,
                 pcr_only = p.pcr_only_packets,
-                max_pcr_gap_ms = p.max_pcr_gap as f64 / 27_000.0,
+                max_pcr_gap_ms = p.max_pcr_gap.map(|t| t as f64 / 27_000.0),
                 min_dts_margin_ms = p.min_dts_margin.map(|m| m as f64 / 27_000.0),
                 dry_max_ms = p.dry_max.map(|d| d as f64 / 27_000.0),
                 dry_over = p.dry_over,
@@ -831,5 +854,59 @@ mod tests {
         }
         assert_eq!(w.total(0).worst(), None);
         assert_eq!(w.total(1).count(), (updates - per) as u64);
+    }
+
+    /// A minute with no PES of a kind (an encoder while its program passes) exports no
+    /// margin for it: no series, not a margin of 0. Its PES count is 0.
+    #[test]
+    fn an_empty_window_exports_no_margin() {
+        let ms = 27_000i64;
+        let mut reg = crate::control::Registry::default();
+        let mut d = DryGauges::register(&mut reg, vec![("program", "1".to_owned())]);
+        let line = |text: &str, name: &str, stream: &str| {
+            text.lines()
+                .find(|l| l.starts_with(&format!("{name}{{program=\"1\",stream=\"{stream}\"}}")))
+                .map(str::to_owned)
+        };
+        // nothing yet: no margin series at all, the counts 0
+        d.publish_window();
+        let text = reg.prometheus();
+        for s in ["passed", "encoded"] {
+            assert_eq!(line(&text, "video_dry_margin_least_microseconds", s), None);
+            assert_eq!(line(&text, "video_dry_margin_p1_microseconds", s), None);
+            assert!(line(&text, "video_dry_pes", s).is_some_and(|l| l.ends_with(" 0")));
+        }
+        assert!(!text.contains("video_buffer_dry_margin_microseconds"));
+        // a minute of passed PES only
+        let mut passed = tb_mux::DryHistogram::new();
+        passed.record(-80 * ms);
+        d.window.push((passed, tb_mux::DryHistogram::new()));
+        d.publish_window();
+        let text = reg.prometheus();
+        let least = line(&text, "video_dry_margin_least_microseconds", "passed");
+        assert!(least.is_some_and(|l| l.ends_with(" 80000")), "{text}");
+        assert!(line(&text, "video_dry_margin_p1_microseconds", "passed").is_some());
+        assert_eq!(
+            line(&text, "video_dry_margin_least_microseconds", "encoded"),
+            None
+        );
+        assert_eq!(
+            line(&text, "video_dry_margin_p1_microseconds", "encoded"),
+            None
+        );
+        assert!(line(&text, "video_dry_pes", "encoded").is_some_and(|l| l.ends_with(" 0")));
+        // the passed PES age out: the passed margin goes too
+        let updates = DryWindow::BUCKET_UPDATES as usize * (DryWindow::BUCKETS + 1);
+        for _ in 0..updates {
+            d.window
+                .push((tb_mux::DryHistogram::new(), tb_mux::DryHistogram::new()));
+        }
+        d.publish_window();
+        let text = reg.prometheus();
+        assert_eq!(
+            line(&text, "video_dry_margin_least_microseconds", "passed"),
+            None
+        );
+        assert!(!reg.json().contains("video_dry_margin_least"));
     }
 }

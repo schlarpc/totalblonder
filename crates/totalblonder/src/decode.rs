@@ -70,9 +70,9 @@ pub struct AdmissionGauges {
     pub levels: [Gauge; 3],
     /// Inputs moved from one of those places to another.
     pub moves: crate::metrics::Counter,
-    /// How busy the card's video decoder was over the last minute, in percent (0 where the
-    /// card does not say).
-    pub card_use: Gauge,
+    /// How busy the card's video decoder was over the last minute, in percent (nothing
+    /// where the card does not say, or before a minute of samples).
+    pub card_use: crate::metrics::Reading,
 }
 
 enum Policy {
@@ -405,7 +405,7 @@ impl Place {
             self.admission
                 .gauges
                 .card_use
-                .set(g.card_use().map_or(0, |p| p.round() as u64));
+                .set_opt(g.card_use().map(|p| p.round() as u64));
         }
         let level = g.report(id, pictures, late, now);
         for m in g.take_moves() {

@@ -29,7 +29,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::metrics::{Counter, Gauge};
+use crate::metrics::{Counter, Gauge, Reading};
 
 /// A metric's value source.
 #[derive(Clone)]
@@ -38,6 +38,9 @@ pub enum Value {
     Counter(Counter),
     /// A gauge.
     Gauge(Gauge),
+    /// A measured value that may not exist: the series is not exported while it does not
+    /// ([`Reading`]).
+    Reading(Reading),
     /// Read when asked (process statistics): a counter when the name ends in `_total`.
     Probe(Arc<dyn Fn() -> u64 + Send + Sync>),
 }
@@ -47,24 +50,27 @@ impl std::fmt::Debug for Value {
         match self {
             Value::Counter(c) => f.debug_tuple("Counter").field(&c.get()).finish(),
             Value::Gauge(g) => f.debug_tuple("Gauge").field(&g.get()).finish(),
+            Value::Reading(r) => f.debug_tuple("Reading").field(&r.get()).finish(),
             Value::Probe(p) => f.debug_tuple("Probe").field(&p()).finish(),
         }
     }
 }
 
 impl Value {
-    /// The value now.
-    pub fn get(&self) -> u64 {
+    /// The value now; `None` for a [`Reading`] with nothing measured, which no reader
+    /// exports.
+    pub fn get(&self) -> Option<u64> {
         match self {
-            Value::Counter(c) => c.get(),
-            Value::Gauge(g) => g.get(),
-            Value::Probe(p) => p(),
+            Value::Counter(c) => Some(c.get()),
+            Value::Gauge(g) => Some(g.get()),
+            Value::Reading(r) => r.get(),
+            Value::Probe(p) => Some(p()),
         }
     }
     fn kind(&self) -> &'static str {
         match self {
             Value::Counter(_) => "counter",
-            Value::Gauge(_) | Value::Probe(_) => "gauge",
+            Value::Gauge(_) | Value::Reading(_) | Value::Probe(_) => "gauge",
         }
     }
 }
@@ -161,6 +167,7 @@ impl Value {
         match (self, other) {
             (Value::Counter(a), Value::Counter(b)) => a.same(b),
             (Value::Gauge(a), Value::Gauge(b)) => a.same(b),
+            (Value::Reading(a), Value::Reading(b)) => a.same(b),
             (Value::Probe(a), Value::Probe(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
@@ -212,6 +219,17 @@ impl Registry {
         g
     }
 
+    /// Adds a reading (nothing measured until it is set) and returns it.
+    pub fn reading(&mut self, name: &'static str, labels: Vec<(&'static str, String)>) -> Reading {
+        let r = Reading::default();
+        self.series.add([Series {
+            name,
+            labels,
+            value: Value::Reading(r.clone()),
+        }]);
+        r
+    }
+
     /// Adds an existing value.
     pub fn add(&mut self, name: &'static str, labels: Vec<(&'static str, String)>, value: Value) {
         self.series.add([Series {
@@ -234,7 +252,8 @@ impl Registry {
     }
 
     /// Every series now: those registered at start, then the groups', each name's series
-    /// together (in the order its first series was registered).
+    /// together (in the order its first series was registered). A [`Reading`] with nothing
+    /// measured is among them; [`Registry::samples`] leaves it out.
     pub fn series(&self) -> Vec<Series> {
         let mut all = self.series.series();
         for g in &self.groups {
@@ -248,6 +267,18 @@ impl Registry {
         }
         all.sort_by_key(|s| names.iter().position(|n| *n == s.name));
         all
+    }
+
+    /// Every series that has a value now, with it: what every exporter reads. A [`Reading`]
+    /// with nothing measured is left out, so "no data" is never a number.
+    pub fn samples(&self) -> Vec<(Series, u64)> {
+        self.series()
+            .into_iter()
+            .filter_map(|s| {
+                let v = s.value.get()?;
+                Some((s, v))
+            })
+            .collect()
     }
 
     /// Marks the server degraded for `why`: `/healthz` answers `degraded: ` and the reasons
@@ -319,7 +350,7 @@ impl Registry {
     pub fn prometheus(&self) -> String {
         let mut out = String::new();
         let mut typed: Vec<&str> = Vec::new();
-        for s in &self.series() {
+        for (s, v) in &self.samples() {
             if !typed.contains(&s.name) {
                 out.push_str(&format!("# TYPE {} {}\n", s.name, s.value.kind()));
                 typed.push(s.name);
@@ -338,7 +369,7 @@ impl Registry {
                 }
                 out.push('}');
             }
-            out.push_str(&format!(" {}\n", s.value.get()));
+            out.push_str(&format!(" {v}\n"));
         }
         out
     }
@@ -346,15 +377,15 @@ impl Registry {
     /// JSON: an array of `{name, labels, value}`.
     pub fn json(&self) -> String {
         let v: Vec<serde_json::Value> = self
-            .series()
+            .samples()
             .iter()
-            .map(|s| {
+            .map(|(s, value)| {
                 let labels: serde_json::Map<String, serde_json::Value> = s
                     .labels
                     .iter()
                     .map(|(k, v)| ((*k).to_owned(), serde_json::Value::String(v.clone())))
                     .collect();
-                serde_json::json!({"name": s.name, "labels": labels, "value": s.value.get()})
+                serde_json::json!({"name": s.name, "labels": labels, "value": value})
             })
             .collect();
         let mut doc = serde_json::Map::new();
@@ -483,6 +514,31 @@ mod tests {
             assert!(out.starts_with("HTTP/1.1 200"), "{out}");
             assert!(out.contains(want), "{out}");
         }
+    }
+
+    /// A reading with nothing measured is in no export: not in the Prometheus text, not in
+    /// `/api/state`, not among the samples every exporter reads; once set (0 included) it
+    /// is, and cleared it goes again.
+    #[test]
+    fn a_reading_with_nothing_measured_is_not_exported() {
+        let mut r = Registry::default();
+        let m = r.reading("margin_microseconds", vec![("program", "1".into())]);
+        r.gauge("count", vec![]).set(0);
+        assert_eq!(r.series().len(), 2);
+        assert_eq!(r.samples().len(), 1);
+        assert!(!r.prometheus().contains("margin_microseconds"));
+        assert!(!r.json().contains("margin_microseconds"));
+        assert!(r.prometheus().contains("count 0"));
+        m.set(0);
+        assert!(
+            r.prometheus().contains(
+                "# TYPE margin_microseconds gauge\nmargin_microseconds{program=\"1\"} 0\n"
+            )
+        );
+        assert!(r.json().contains("\"margin_microseconds\""));
+        m.clear();
+        assert!(!r.prometheus().contains("margin_microseconds"));
+        assert_eq!(r.samples().len(), 1);
     }
 
     /// `POST` reaches its action with the query string; health reasons that come and go are
