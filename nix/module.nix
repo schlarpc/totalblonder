@@ -31,26 +31,57 @@ let
       resource."service.version" = cfg.telemetry.version;
     };
   };
-  # The settings as written, with device.credentials_file filled in when the credential is
-  # given through deviceCredentialsFile and the [device] section does not name one.
+  # The configuration as written: `settings`, or `configFile` read at evaluation. Everything
+  # below (credentials, telemetry, the firewall, the GPU's nodes, TasksMax) is derived from it
+  # the same way, whichever of the two gives it.
+  written =
+    if cfg.configFile != null then builtins.fromTOML (builtins.readFile cfg.configFile) else cfg.settings;
+  # device.credentials_file filled in when the credential is given through
+  # deviceCredentialsFile and the [device] section does not name one.
   withCredentials =
     if
-      cfg.deviceCredentialsFile != null
-      && cfg.settings ? device
-      && !(cfg.settings.device ? credentials_file)
+      cfg.deviceCredentialsFile != null && written ? device && !(written.device ? credentials_file)
     then
-      lib.recursiveUpdate cfg.settings { device.credentials_file = credentialPath; }
+      lib.recursiveUpdate written { device.credentials_file = credentialPath; }
     else
-      cfg.settings;
+      written;
   settings = lib.recursiveUpdate telemetry withCredentials;
+  # The file the unit runs, checked at build time: `totalblonder --check` refuses whatever the
+  # server would refuse about its values, and depends on nothing but the file.
   configFile =
-    if cfg.configFile != null then cfg.configFile else toml.generate "totalblonder.toml" settings;
+    let
+      raw = toml.generate "totalblonder-unchecked.toml" settings;
+    in
+    pkgs.runCommand "totalblonder.toml" { } ''
+      ${lib.getExe' cfg.package "totalblonder"} --config ${raw} --check
+      cp ${raw} $out
+    '';
+  # TasksMax: the server's threads (docs/SERVER.md §4: four, one per carrier, one per interface,
+  # two per input a program uses), a decoder worker's limit (64 tasks decoding on the GPU, 8 in
+  # software) for each group of inputs_per_worker inputs, an H.264 encoder worker per H.264
+  # program (16), and 128 for the GPU driver and telemetry.
+  programs = lib.concatMap (c: c.program or [ ]) (settings.carrier or [ ]);
+  inputUsers = lib.length (
+    lib.concatMap (p: lib.optional (p ? live) p.live ++ lib.optional (p ? standby) p.standby) programs
+  );
+  perWorker = settings.video.inputs_per_worker or 1;
+  workers = (inputUsers + perWorker - 1) / perWorker;
+  workerTasks = if (settings.video.decode or "device") == "host" then 8 else 64;
+  h264 = lib.length (lib.filter (p: (p.video.codec or "mpeg2") == "h264") programs);
+  tasksNeeded =
+    4
+    + lib.length (settings.carrier or [ ])
+    + lib.length (settings.output.interface or [ ])
+    + 2 * inputUsers
+    + workers * workerTasks
+    + 16 * h264
+    + 128;
   # The GPU's device nodes: NVIDIA's (CUDA, NVDEC), or AMD's (HIP through /dev/kfd, VA-API and
   # HIP through the DRM render nodes).
   vendor =
     if cfg.gpuVendor != null then
       cfg.gpuVendor
-    else if (cfg.settings.video.device or "cuda") == "hip" then
+    else if (settings.video.device or "cuda") == "hip" then
       "amd"
     else
       "nvidia";
@@ -71,7 +102,7 @@ let
     .${vendor};
   # The listeners' ports, for openFirewall: [[input.rtmp]] binds (TCP), [[input.udp]] and
   # [[input.srt]] binds (UDP).
-  inputs = cfg.settings.input or { };
+  inputs = settings.input or { };
   portOf = i: lib.toInt (lib.last (lib.splitString ":" i.bind));
   portsOf = kind: map portOf (inputs.${kind} or [ ]);
 in
@@ -88,14 +119,20 @@ in
       default = { };
       description = ''
         The configuration, as the TOML file takes it
-        (crates/totalblonder/totalblonder.example.toml lists every key). Ignored when
-        `configFile` is set.
+        (crates/totalblonder/totalblonder.example.toml lists every key). It is checked at
+        build time (`totalblonder --check`). Ignored when `configFile` is set. Table versions
+        and source ids are kept in the unit's state directory unless `state.file` says
+        otherwise.
       '';
     };
     configFile = lib.mkOption {
       type = lib.types.nullOr lib.types.path;
       default = null;
-      description = "A configuration file to use instead of `settings`.";
+      description = ''
+        A configuration file to use instead of `settings`. It is read when the system is
+        evaluated, and then treated exactly as `settings` would be: the credential, telemetry,
+        firewall, GPU and TasksMax derivations, and the build-time check.
+      '';
     };
     deviceCredentialsFile = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
@@ -140,8 +177,8 @@ in
       '';
     };
     tasksMax = lib.mkOption {
-      type = lib.types.ints.positive;
-      default = 1024;
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
       description = ''
         `TasksMax=` of the unit: the most threads and processes of the server and its decoder
         workers together. The server's own threads (docs/SERVER.md §4) are four, one per
@@ -149,7 +186,10 @@ in
         those of the GPU driver and of telemetry; a decoder worker has at most 8 tasks (64
         when it decodes on the GPU), by its own limit. Sixteen carriers, eight interfaces and
         twenty-four inputs come to about 500. systemd's default is 15 % of the kernel's
-        limit of process ids, which bounds nothing.
+        limit of process ids, which bounds nothing. `null` (the default): derived from the
+        configuration (with an H.264 encoder worker of 16 tasks per H.264 program and 128 for
+        the driver and telemetry), at least 1024. A value must be at least what the
+        configuration needs; an assertion says how much.
       '';
     };
     memoryMax = lib.mkOption {
@@ -217,6 +257,12 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = cfg.tasksMax == null || cfg.tasksMax >= tasksNeeded;
+        message = "services.totalblonder.tasksMax = ${toString cfg.tasksMax} is below the ${toString tasksNeeded} tasks the configuration needs (or set it to null)";
+      }
+    ];
     networking.firewall = lib.mkIf cfg.openFirewall (
       let
         ports = {
@@ -250,7 +296,7 @@ in
         # The unit as a whole: threads and memory of the server and its workers. Inside it
         # each worker has its own limits (tasks, address space, scheduling below the server),
         # set by the sandbox; there is no cgroup per worker.
-        TasksMax = cfg.tasksMax;
+        TasksMax = if cfg.tasksMax != null then cfg.tasksMax else lib.max 1024 tasksNeeded;
         MemoryMax = cfg.memoryMax;
         # Hardening.
         NoNewPrivileges = true;

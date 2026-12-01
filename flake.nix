@@ -97,7 +97,52 @@
             plain = eval { settings.video.device = "ref"; };
             device = {
               base_url = "http://192.0.2.1";
-              rf_module = [ ];
+              level_dbmv = 40;
+              rf_module = map (c: { module = c.m; first_channel = c.ch; }) [
+                { m = 1; ch = 2; }
+                { m = 2; ch = 10; }
+                { m = 3; ch = 6; }
+                { m = 4; ch = 140; }
+              ];
+            };
+            # The same configuration given as a file: credentials, the GPU's nodes and the
+            # firewall follow from it as from `settings`.
+            fileCfg = (pkgs.formats.toml { }).generate "tb-test.toml" {
+              video.device = "hip";
+              inherit device;
+              input.rtmp = [ { id = "a"; bind = "0.0.0.0:1936"; key = "k"; } ];
+            };
+            fromFile = eval {
+              configFile = fileCfg;
+              deviceCredentialsFile = "/run/secrets/eqam";
+              openFirewall = true;
+            };
+            big = eval {
+              settings = {
+                video.device = "ref";
+                input.file = lib.concatMap (k: [
+                  { id = "i${toString k}"; path = "/x.ts"; }
+                  { id = "j${toString k}"; path = "/x.ts"; }
+                ]) (lib.concatMap (c: map (n: c * 10 + n) (lib.range 1 6)) (lib.range 1 3));
+                # three carriers of six programs, each with a live and a standby input
+                carrier = map (c: {
+                  id = c;
+                  destination = "file:/tmp/c${toString c}.ts";
+                  program = map (n: {
+                    number = n;
+                    service = "s${toString (c * 10 + n)}";
+                    live = "i${toString (c * 10 + n)}";
+                    standby = "j${toString (c * 10 + n)}";
+                    video = { format = "480i"; max_kbps = 1000; };
+                  }) (lib.range 1 6);
+                }) (lib.range 1 3);
+                service = lib.concatMap (c: map (n: {
+                  id = "s${toString (c * 10 + n)}";
+                  name = "S${toString (c * 10 + n)}";
+                  channel = "2${toString c}.${toString n}";
+                  source_id = c * 10 + n;
+                }) (lib.range 1 6)) (lib.range 1 3);
+              };
             };
             creds = eval {
               deviceCredentialsFile = "/run/secrets/eqam";
@@ -155,6 +200,11 @@
             ${check (lib.elem 5004 open.networking.firewall.allowedUDPPorts) "TS/UDP port"}
             ${check (lib.elem 9000 open.networking.firewall.allowedUDPPorts) "SRT port"}
             ${check (!lib.elem 1935 plain.networking.firewall.allowedTCPPorts) "closed by default"}
+            grep -q 'credentials_file = "/run/credentials/totalblonder.service/eqam"' ${conf fromFile}
+            ${check (lib.elem "/dev/kfd rw" (svc fromFile).DeviceAllow) "configFile: AMD nodes"}
+            ${check (lib.elem 1936 fromFile.networking.firewall.allowedTCPPorts) "configFile: RTMP port"}
+            ${check ((svc plain).TasksMax == 1024) "TasksMax: 1024 for a small plant"}
+            ${check ((svc big).TasksMax > 1024) "TasksMax: derived for a large plant"}
             echo ${lib.escapeShellArg plain.systemd.services.totalblonder.environment.TB_AVWORKER} | grep -q tb-avworker
             echo ${lib.escapeShellArg plain.systemd.services.totalblonder.environment.TB_ENCWORKER} | grep -q tb-encworker
             touch $out
