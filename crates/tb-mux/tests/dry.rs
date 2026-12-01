@@ -401,7 +401,7 @@ fn a_clean_stop_ends_the_stream() {
 /// the stream again at its next IDR picture.
 #[test]
 fn h264_stall_is_filled() {
-    let stream = include_bytes!("../../tb-h264/tests/fixtures/sd_ibbp_hrd.264");
+    let stream = include_bytes!("fixtures/sd_ibbp_hrd.264");
     let (nals, _) = tb_h264::nal::split_annex_b(stream);
     let mut asm = tb_h264::au::Assembler::new();
     let mut units = Vec::new();
