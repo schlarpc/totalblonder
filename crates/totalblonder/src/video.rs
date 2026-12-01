@@ -290,6 +290,8 @@ pub struct HubSession {
     pub ctx: tracing::Span,
     /// Its passthrough, if its video opted in (`crate::pass`).
     pub pass: Option<HubPass>,
+    /// `[experiment]`, when it applies to the program (GUIDE §13; not for production).
+    pub exp: Option<crate::config::ExperimentPlan>,
 }
 
 /// A program's passthrough as the hub sees it: what its live input's decoder thread sends,
@@ -1235,16 +1237,21 @@ fn pass_reconfig(
 /// `old_d` is the old stream's buffer delay: its last PES may have come that long before its
 /// last DTS, and the new stream's first (no earlier than its DTS − D) must follow within
 /// [`PTS_GAP`] (TR 101 290 §5.2.2 item 2.5: a PTS every 700 ms).
+///
+/// `exp` is the program's `[experiment]`, if any: its least lead raises the start delay
+/// (GUIDE §13).
 fn h264_start(
     plan: &ProgramPlan,
     rate: u64,
     pcr_ms: u64,
     (old_last_dts, old_end, old_last_rap, old_d): (u64, u64, u64, u64),
     (earliest, p0, period): (u64, u64, u64),
+    exp: Option<&crate::config::ExperimentPlan>,
 ) -> (tb_passthrough::EncoderStart, Start) {
     let ts = plan.ts_bps_for(rate, pcr_ms);
     let d = plan.buffer_delay();
-    let want = crate::encode::x264::delay_for_bits(plan.format.h264_first_picture_bits(), ts);
+    let want = crate::encode::x264::delay_for_bits(plan.format.h264_first_picture_bits(), ts)
+        .max(exp.map_or(0, |e| e.lead(d)));
     let t = |x: u64| tb_timeline::Ticks27(x as i64);
     let e = tb_passthrough::encoder_start(&tb_passthrough::EncoderSplice {
         old_last_dts: t(old_last_dts),
@@ -1314,10 +1321,8 @@ fn to_encoder<D: SurfaceDevice>(
     let last_dts = u(passthrough_last_dts);
     // The passed stream's buffer delay: its last access units may have been delivered that
     // long before their DTS.
-    let pass_d = encs[i]
-        .as_pass()
-        .and_then(|p| p.params())
-        .map_or(0, |p| u(p.buffer_delay));
+    let pass_params = encs[i].as_pass().and_then(|p| p.params());
+    let pass_d = pass_params.map_or(0, |p| u(p.buffer_delay));
     // The statmux first: the rate the new stream starts at.
     let mut rate = s.plan.max_bps;
     let mut cmds = Vec::new();
@@ -1359,6 +1364,7 @@ fn to_encoder<D: SurfaceDevice>(
                     pass_d,
                 ),
                 (earliest, p0, ev * tick),
+                s.exp.as_ref(),
             );
             (u(e.first_pts), Some(st), Some(e))
         }
@@ -1393,6 +1399,11 @@ fn to_encoder<D: SurfaceDevice>(
     if statmux {
         r.rate_bps = None;
     }
+    exp_reconfig(
+        s.exp.as_ref(),
+        &mut r,
+        pass_params.map(|p| (p.rx_bps, u(p.buffer_delay))),
+    );
     // No byte of the new stream before the passed stream's last DTS. Except H.264 in the
     // passed stream's own format, when the passed stream's last access units may have gone
     // more than 0.6 s before it (its D is up to 1 s): a PES with a PTS is due on the PID at
@@ -1406,8 +1417,12 @@ fn to_encoder<D: SurfaceDevice>(
         .pass
         .as_ref()
         .is_some_and(|hp| hp.top.format == s.plan.format);
+    let full = s
+        .exp
+        .as_ref()
+        .is_some_and(|e| e.gap == crate::config::SwitchGap::Full);
     let nb = match s.plan.codec {
-        CodecPlan::H264 { .. } if same_level && pass_d <= HZ => {
+        CodecPlan::H264 { .. } if same_level && pass_d <= HZ && !full => {
             last_dts.saturating_sub(pass_d.saturating_sub(PTS_GAP))
         }
         _ => last_dts,
@@ -1436,6 +1451,39 @@ fn to_encoder<D: SurfaceDevice>(
 /// The longest a video PID may go without a PES that starts with a PTS at a switch, with
 /// room under TR 101 290's 700 ms (§5.2.2 item 2.5), 27 MHz ticks.
 const PTS_GAP: u64 = HZ * 6 / 10;
+
+/// The end codes a stream's last access unit carries: H.262 §6.2.2 `sequence_end_code`,
+/// H.264 §7.4.1.2.3 end of sequence (nal_unit_type 10) after a three-byte start code. Neither
+/// can occur at the end of coded data otherwise (no start code prefix inside a slice).
+const END_CODES: [[u8; 4]; 2] = [[0, 0, 1, 0xB7], [0, 0, 1, 0x0A]];
+
+/// `[experiment] switch_end_code = false` (GUIDE §13): the end code at the end of an outgoing
+/// stream's access unit is taken off.
+fn strip_end_code(data: &mut Vec<u8>) {
+    if END_CODES.iter().any(|e| data.ends_with(e)) {
+        data.truncate(data.len() - 4);
+    }
+}
+
+/// `[experiment]` (GUIDE §13): the mux's parameters of a switch's new stream, as the
+/// experiment asks. `keep_mux_rate`: the rate set last stays (the statmux may change it as
+/// before); `keep_buffer_delay`: the old stream's D and Rx (`old`) stay.
+fn exp_reconfig(
+    exp: Option<&crate::config::ExperimentPlan>,
+    r: &mut VideoReconfig,
+    old: Option<(u64, u64)>,
+) {
+    let Some(e) = exp else { return };
+    if e.keep_mux_rate {
+        r.rate_bps = None;
+    }
+    if e.keep_buffer_delay
+        && let Some((rx, d)) = old
+    {
+        r.rx_bps = rx;
+        r.buffer_delay = d;
+    }
+}
 
 /// Whether the picture of the frame at `t` is one of the last an H.264 encoder codes before
 /// a planned switch to passthrough: within `periods` frame periods of the encoder's last. Its
@@ -1663,6 +1711,18 @@ pub fn run<D: SurfaceDevice>(
     // … and until when the encoder before a passed stream still has access units in the mux
     // (the statmux keeps its rate until then).
     let mut encoder_until: Vec<u64> = vec![0; sessions.len()];
+    // … and `[experiment]`: the passed stream's earlier start for the least lead
+    let mut pass_nb: Vec<Option<u64>> = vec![None; sessions.len()];
+    // `[experiment] switch_every_s`: when each program's encoder is switched next
+    let mut exp_next: Vec<Option<u64>> = sessions
+        .iter()
+        .map(|s| {
+            s.exp
+                .as_ref()
+                .and_then(|e| e.switch_every)
+                .map(|e| timing.p0 + e)
+        })
+        .collect();
     let mut cc: Vec<u8> = Vec::with_capacity(96);
     // Film mode: per program the assembler of display units (fields of an interlaced output,
     // frame periods of a progressive one) into pictures with their display durations.
@@ -1771,8 +1831,18 @@ pub fn run<D: SurfaceDevice>(
                         // more before the last picture's PTS), and shown whole before the
                         // passed stream's first picture (SPEC §12.1).
                         let u = |t: tb_timeline::Ticks27| t.0.max(0) as u64;
+                        // `[experiment]`: the passed stream's first access unit may enter the
+                        // mux at least the least lead before its DTS; the encoder ends earlier
+                        // for it (GUIDE §13)
+                        let nb = match s.exp.as_ref() {
+                            Some(e) => u(not_before)
+                                .min(u(first_dts).saturating_sub(e.lead(u(params.buffer_delay)))),
+                            None => u(not_before),
+                        };
+                        let encoder_last_pts =
+                            encoder_last_pts.min(tb_timeline::Ticks27(nb as i64));
                         let last = u(encoder_last_pts)
-                            .max(u(not_before) + u64::from(encs[i].reorder()) * s.plan.period())
+                            .max(nb + u64::from(encs[i].reorder()) * s.plan.period())
                             .min(u(first_pts).saturating_sub(s.plan.longest_picture()));
                         // The plan comes too late if the encoder was already given a picture
                         // after its last one (or another switch is in progress): the encoder
@@ -1820,6 +1890,7 @@ pub fn run<D: SurfaceDevice>(
                         }
                         hp.on = true;
                         encoder_until[i] = last;
+                        pass_nb[i] = (nb != u(not_before)).then_some(nb);
                         let codec = hp.top.codec.codec();
                         pass_state[i] = PassState::Entering {
                             last,
@@ -1888,13 +1959,19 @@ pub fn run<D: SurfaceDevice>(
                 let s = &sessions[i];
                 if let Some(hp) = s.pass.as_ref() {
                     let params = encs[i].as_pass().and_then(|p| p.params());
-                    reconfig[i] = Some(pass_reconfig(
+                    let mut r = pass_reconfig(
                         &hp.top,
                         &params,
                         sm.is_some(),
                         sessions[i].pass.as_ref().map_or(30, |p| p.pcr_ms),
                         sessions[i].stc0,
-                    ));
+                    );
+                    if let Some(nb) = pass_nb[i].take() {
+                        r.not_before = Some(Stc(s.stc0 + nb));
+                    }
+                    let old = s.plan.mux_video(0);
+                    exp_reconfig(s.exp.as_ref(), &mut r, Some((old.rx_bps, old.buffer_delay)));
+                    reconfig[i] = Some(r);
                 }
                 tb_telemetry::Wide::child_of(&s.ctx, "passthrough.switch")
                     .with("to", "passthrough")
@@ -2324,8 +2401,11 @@ pub fn run<D: SurfaceDevice>(
                 if offline {
                     enc.wait(&mut cx, Instant::now() + OFFLINE_WAIT);
                 }
-                while let Some(au) = enc.take(&mut cx) {
+                while let Some(mut au) = enc.take(&mut cx) {
                     if let Some(s) = sessions.get(o) {
+                        if s.exp.as_ref().is_some_and(|e| !e.end_code) {
+                            strip_end_code(&mut au.data);
+                        }
                         deliver(s, au, None);
                     }
                 }
@@ -2427,7 +2507,10 @@ pub fn run<D: SurfaceDevice>(
             }
         }
         // Step-down: once a second, the counters to the governor, and its decision carried out.
-        if let (Some(g), Some(setup)) = (gov.as_mut(), overload.as_ref())
+        // A switch to make: the program, its plan after it, the rung, and why ("down", "up",
+        // "experiment").
+        let mut step: Option<(usize, ProgramPlan, usize, &'static str)> = None;
+        if let Some(g) = gov.as_mut()
             && wake >= next_sample
         {
             next_sample = wake + HZ;
@@ -2462,17 +2545,46 @@ pub fn run<D: SurfaceDevice>(
                     }
                 })
                 .collect();
-            if let Some(step) = g.decide(wake, &cands) {
-                let (i, to) = match step {
-                    Step::Down(i) => (i, sessions[i].plan.rung.get() + 1),
-                    Step::Up(i) => (i, sessions[i].plan.rung.get().saturating_sub(1)),
+            if let Some(st) = g.decide(wake, &cands) {
+                let (i, to, why) = match st {
+                    Step::Down(i) => (i, sessions[i].plan.rung.get() + 1, "down"),
+                    Step::Up(i) => (i, sessions[i].plan.rung.get().saturating_sub(1), "up"),
                 };
+                if let Some(p) = sessions[i].ladder.get(to) {
+                    step = Some((i, p.clone(), to, why));
+                }
+            }
+        }
+        // `[experiment] switch_every_s` (GUIDE §13): a new session of the format the program is
+        // on, when it is not switching already (else at the next tick).
+        if step.is_none() {
+            for i in 0..sessions.len() {
+                let busy = resume[i].is_some()
+                    || !matches!(pass_state[i], PassState::Off)
+                    || closing.iter().any(|(o, _)| *o == i);
+                if let Some(due) = exp_next[i]
+                    && wake >= due
+                    && !busy
+                {
+                    let every = sessions[i]
+                        .exp
+                        .as_ref()
+                        .and_then(|e| e.switch_every)
+                        .unwrap_or(HZ);
+                    exp_next[i] = Some(wake + every);
+                    let s = &sessions[i];
+                    step = Some((i, s.plan.clone(), s.plan.rung.get(), "experiment"));
+                    break;
+                }
+            }
+        }
+        if let (Some((i, new_plan, to, why)), Some(setup)) = (step, overload.as_ref()) {
+            {
                 // the new encoder first: if it cannot be opened, nothing changes
-                let new_plan = sessions[i].ladder[to].clone();
                 let cfg = session_config(&new_plan, phases[i], capacity_of(new_plan.format));
-                let down = matches!(step, Step::Down(_));
+                let down = why == "down";
                 let step_ev = tb_telemetry::Wide::child_of(&sessions[i].ctx, "video.step")
-                    .with("direction", if down { "down" } else { "up" })
+                    .with("direction", why)
                     .with("from", sessions[i].plan.format.name())
                     .with("to", new_plan.format.name())
                     .with("rung", to);
@@ -2528,6 +2640,7 @@ pub fn run<D: SurfaceDevice>(
                                 old.buffer_delay(),
                             ),
                             (earliest, timing.p0, ev * tick),
+                            sessions[i].exp.as_ref(),
                         ))
                     }
                     _ => None,
@@ -2575,6 +2688,8 @@ pub fn run<D: SurfaceDevice>(
                         // nothing of the new stream in the decoder's buffer before the old
                         // stream has left it
                         r.not_before = Some(Stc(s.stc0 + old_last_dts));
+                        let was = s.plan.mux_video(0);
+                        exp_reconfig(s.exp.as_ref(), &mut r, Some((was.rx_bps, was.buffer_delay)));
                         reconfig[i] = Some(r);
                         resume[i] = Some(match splice {
                             Some((e, _)) => {
@@ -2632,7 +2747,9 @@ pub fn run<D: SurfaceDevice>(
                         s.plan.rung.set(to);
                         s.rung_gauge.set(to as u64);
                         s.switches.inc();
-                        g.reset(i);
+                        if let Some(g) = gov.as_mut() {
+                            g.reset(i);
+                        }
                     }
                 }
                 step_ev.emit();
@@ -2842,5 +2959,51 @@ mod subtitle_tests {
                 assert!(g.abs_diff(*w) <= 4, "{fields}: {at:?} {want:?}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod experiment_tests {
+    use super::*;
+
+    /// `switch_end_code = false`: the end code of either codec comes off; nothing else does.
+    #[test]
+    fn end_codes_come_off() {
+        let mut m = vec![0, 0, 1, 0x00, 9, 9, 0, 0, 1, 0xB7];
+        strip_end_code(&mut m);
+        assert_eq!(m, [0, 0, 1, 0x00, 9, 9]);
+        let mut h = vec![0, 0, 0, 1, 0x09, 0xF0, 7, 0, 0, 1, 0x0A];
+        strip_end_code(&mut h);
+        assert_eq!(h, [0, 0, 0, 1, 0x09, 0xF0, 7]);
+        let mut x = vec![0, 0, 1, 0xB3, 1, 2];
+        strip_end_code(&mut x);
+        assert_eq!(x, [0, 0, 1, 0xB3, 1, 2]);
+    }
+
+    /// The mux parameters a switch's new stream gets: unchanged without an experiment, the
+    /// rate and D kept when it asks.
+    #[test]
+    fn kept_mux_parameters() {
+        let r0 = VideoReconfig {
+            rx_bps: 18_000_000,
+            buffer_delay: 13_500_000,
+            rate_bps: Some(4_000_000),
+            codec: tb_mux::VideoCodec::Mpeg2,
+            mb: None,
+            not_before: Some(Stc(5)),
+        };
+        let mut r = r0;
+        exp_reconfig(None, &mut r, Some((1, 2)));
+        assert_eq!(r, r0);
+        let e = crate::config::ExperimentPlan {
+            keep_mux_rate: true,
+            keep_buffer_delay: true,
+            ..Default::default()
+        };
+        exp_reconfig(Some(&e), &mut r, Some((15_000_000, 8_000_000)));
+        assert_eq!(
+            (r.rate_bps, r.rx_bps, r.buffer_delay, r.not_before),
+            (None, 15_000_000, 8_000_000, Some(Stc(5)))
+        );
     }
 }

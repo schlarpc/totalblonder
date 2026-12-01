@@ -140,7 +140,8 @@ fn build_carriers(plant: &Plant, unix0: i128) -> anyhow::Result<Built> {
             plant.statmux.is_some(),
         );
         let mux = Mux::new(cfg).with_context(|| format!("carrier {}", c.id))?;
-        let (state, tx) = CarrierState::new(c.id, mux, stc0);
+        let (mut state, tx) = CarrierState::new(c.id, mux, stc0);
+        state.switch_log = plant.experiment.is_some();
         carriers.push(state);
         senders.push(tx);
     }
@@ -433,6 +434,11 @@ fn start_live(
                 tracks: crate::live::audio_tracks(p),
                 source: entry.stats.source.clone(),
                 placement: entry.stats.placement.clone(),
+                block: plant
+                    .experiment
+                    .as_ref()
+                    .filter(|e| e.applies(&p.service))
+                    .and_then(|e| e.pass_block),
             })
         } else {
             None
@@ -739,6 +745,7 @@ fn hub_sessions(
                 pass: live
                     .get_mut(&(ci, p.index))
                     .and_then(|l| l.pass_video.take()),
+                exp: plant.experiment.clone().filter(|e| e.applies(&p.service)),
             });
         }
     }
@@ -889,6 +896,10 @@ fn start_video(
                 .count() as u32;
             cfgs.push(video::session_config(p, all[i].gop_phase, n));
         }
+        // `[experiment] switch_every_s`: a second session of the format it is on
+        if s.exp.as_ref().is_some_and(|e| e.switch_every.is_some()) {
+            cfgs.push(video::session_config(&s.plan, all[i].gop_phase, 1));
+        }
     }
     let (conv_bytes, stage_bytes) = card
         .as_ref()
@@ -984,6 +995,19 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
     // access units (from DTS − D) and the first audio frames all begin within half a second,
     // so no stream a PMT names is absent for longer (TR 101 290 PID_error, PTS_error).
     let out_start = p0.saturating_sub(HZ / 2);
+    if let Some(e) = &plant.experiment {
+        tracing::warn!(
+            services = ?e.services,
+            switch_every_s = e.switch_every.map(|t| t as f64 / HZ as f64),
+            pass_block = ?e.pass_block.map(|(a, b)| (a as f64 / HZ as f64, b as f64 / HZ as f64)),
+            switch_gap = ?e.gap,
+            switch_min_lead_ms = e.min_lead / (HZ / 1000),
+            switch_end_code = e.end_code,
+            switch_keep_mux_rate = e.keep_mux_rate,
+            switch_keep_buffer_delay = e.keep_buffer_delay,
+            "[experiment] is set: EXPERIMENTAL SETTINGS, NOT FOR PRODUCTION (GUIDE §13)"
+        );
+    }
     match mode {
         Mode::Offline { duration, dir } => {
             // The run's start in Unix time: now, or `TB_OFFLINE_UNIX0` (seconds) for a run
@@ -1103,6 +1127,7 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
                             err = Some(e);
                         }
                     });
+                    carrier::log_switches(c, &|t| vclock.unix_nanos_at(t));
                     if let Some(e) = err {
                         bail!("writing carrier {}: {e}", c.id);
                     }

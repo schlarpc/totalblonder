@@ -88,6 +88,9 @@ pub struct CarrierState {
     /// Access units the mux refused.
     pub refused: Counter,
     last_wall: Option<u64>,
+    /// Each video stream change is logged at `info` (an `[experiment]` is on, GUIDE §13);
+    /// otherwise at `debug`.
+    pub switch_log: bool,
 }
 
 impl CarrierState {
@@ -102,6 +105,7 @@ impl CarrierState {
                 rx,
                 refused: Counter::default(),
                 last_wall: None,
+                switch_log: false,
             },
             tx,
         )
@@ -176,8 +180,10 @@ pub struct CarrierGauges {
     pub skipped_datagrams: Gauge,
     /// Worst pacer lateness, µs.
     pub late_max_us: Gauge,
-    /// Per program: video AUs, video dropped, audio AUs, audio dropped, max PCR gap µs.
-    pub programs: Vec<[Gauge; 9]>,
+    /// Per program: video AUs, video dropped, audio AUs, audio dropped, max PCR gap µs,
+    /// sent late, by how much, model late, by how much, the least DTS margin since the last
+    /// update µs.
+    pub programs: Vec<[Gauge; 10]>,
     /// The pacer's counters.
     pub tx: Option<std::sync::Arc<tb_output::pacer::TxStats>>,
     /// Self-check findings by severity S1–S4 (SPEC §11.2).
@@ -217,6 +223,7 @@ impl CarrierGauges {
                         reg.gauge("video_sent_late_max_microseconds", pl(p)),
                         reg.gauge("video_model_late_total", pl(p)),
                         reg.gauge("video_model_late_max_microseconds", pl(p)),
+                        reg.gauge("video_dts_margin_min_microseconds", pl(p)),
                     ]
                 })
                 .collect(),
@@ -231,7 +238,7 @@ impl CarrierGauges {
     }
 
     /// Copies the current values in.
-    pub fn update(&self, c: &CarrierState) {
+    pub fn update(&self, c: &mut CarrierState) {
         use std::sync::atomic::Ordering::Relaxed;
         let s = c.mux.stats();
         self.slots.set(s.slots);
@@ -275,6 +282,11 @@ impl CarrierGauges {
                 g[7].set(p.video_model_late);
                 g[8].set(p.max_model_late / 27);
             }
+            // (the least margin of the access units sent since the last update; kept when
+            // none was sent)
+            if let Some(m) = c.mux.take_dts_margin(i) {
+                g[9].set(m / 27);
+            }
         }
     }
 }
@@ -313,7 +325,8 @@ pub fn run_realtime(
             None => feeder.pump(&mut c.mux),
         };
         if t >= last + HZ / 2 {
-            gauges.update(&c);
+            gauges.update(&mut c);
+            log_switches(&mut c, &|t| clock.unix_nanos_at(t));
             if let Some(k) = checker.as_mut() {
                 let mut by = [0u64; 4];
                 for (rule, n) in k.counts() {
@@ -344,6 +357,69 @@ pub fn run_realtime(
         std::thread::sleep(Duration::from_millis(1));
     }
     c
+}
+
+/// Logs each video stream change the mux completed (`tb_mux::SwitchReport`): one line with
+/// what is needed to find it in a capture of the RF and to correlate it with what the
+/// modulator or a receiver did. `wall` maps process time to Unix nanoseconds. Times on the
+/// line: `*_wall_ms` Unix milliseconds of the slot a packet was scheduled in (the pacer sends
+/// it then); PTS, DTS and the slot's STC (the PCR a packet there carries) in ms of the 27 MHz
+/// STC; leads (DTS less the end of the access unit's last packet) in ms.
+pub fn log_switches(c: &mut CarrierState, wall: &dyn Fn(u64) -> i128) {
+    let reports = c.mux.take_switch_reports();
+    let ms = |t: u64| t as f64 / 27_000.0;
+    let lead = |a: &tb_mux::AuDelivery| (a.lead() as f64 / 27_000.0 * 10.0).round() / 10.0;
+    let entry = |a: &tb_mux::AuDelivery| (a.entry_lead() as f64 / 27_000.0 * 10.0).round() / 10.0;
+    for r in reports {
+        let wall_ms = |stc: u64| wall(stc.saturating_sub(c.stc0)) as f64 / 1e6;
+        let (old, new) = (r.old.last(), r.new.first());
+        let leads =
+            |v: &[tb_mux::AuDelivery]| format!("{:?}", v.iter().map(lead).collect::<Vec<_>>());
+        let entries =
+            |v: &[tb_mux::AuDelivery]| format!("{:?}", v.iter().map(entry).collect::<Vec<_>>());
+        macro_rules! line {
+            ($lvl:expr) => {
+                tracing::event!(
+                    $lvl,
+                    carrier = c.id,
+                    program = r.program + 1,
+                    old_last_wall_ms = old.map(|a| wall_ms(a.last.0)),
+                    new_first_wall_ms = new.map(|a| wall_ms(a.first.0)),
+                    old_last_pts_ms = old.map(|a| ms(a.pts.0)),
+                    old_last_dts_ms = old.map(|a| ms(a.dts.0)),
+                    old_last_pcr_ms = old.map(|a| ms(a.last.0)),
+                    new_first_pts_ms = new.map(|a| ms(a.pts.0)),
+                    new_first_dts_ms = new.map(|a| ms(a.dts.0)),
+                    new_first_pcr_ms = new.map(|a| ms(a.first.0)),
+                    gap_dts_ms = match (old, new) {
+                        (Some(o), Some(n)) => Some(ms(n.dts.0.saturating_sub(o.dts.0))),
+                        _ => None,
+                    },
+                    gap_packets_ms = match (old, new) {
+                        (Some(o), Some(n)) => Some(ms(n.first.0.saturating_sub(o.last.0))),
+                        _ => None,
+                    },
+                    old_leads_ms = %leads(&r.old),
+                    new_leads_ms = %leads(&r.new),
+                    old_entry_leads_ms = %entries(&r.old),
+                    new_entry_leads_ms = %entries(&r.new),
+                    rate_before_bps = r.rate_bps.0,
+                    rate_after_bps = r.rate_bps.1,
+                    d_before_ms = ms(r.buffer_delay.0),
+                    d_after_ms = ms(r.buffer_delay.1),
+                    rx_before_bps = r.rx_bps.0,
+                    rx_after_bps = r.rx_bps.1,
+                    not_before_ms = r.not_before.map(|t| ms(t.0)),
+                    "video switch on the carrier"
+                )
+            };
+        }
+        if c.switch_log {
+            line!(tracing::Level::INFO);
+        } else {
+            line!(tracing::Level::DEBUG);
+        }
+    }
 }
 
 /// Logs a carrier's counters.

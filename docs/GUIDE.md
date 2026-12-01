@@ -22,6 +22,7 @@ It lists every key with its default. The design behind each feature is in [`SPEC
 10. [Monitoring](#10-monitoring)
 11. [NixOS](#11-nixos)
 12. [Passthrough](#12-passthrough)
+13. [Experiments (not for production)](#13-experiments-not-for-production)
 
 ## 1. What you need
 
@@ -870,3 +871,64 @@ said):
 
 The rules: `tb_passthrough::rules` (the gates' catalog), `docs/notes/m2v-conformance-rules.md`
 and `docs/notes/h264-conformance-rules.md` (the verifiers').
+
+## 13. Experiments (not for production)
+
+The `[experiment]` table changes how video switches are made and makes switches happen on a
+schedule. It is for an investigation on the real plant: which property of a video switch the
+modulator objects to (SPEC §10.5: it drops about half a second of a whole carrier when a
+stream reaches it late by its own reckoning). It is absent by default. When it is in the file
+the server says so at start, as a warning, with every value. Do not leave it in a production
+configuration.
+
+```toml
+[experiment]
+services = ["dvd"]            # the services it applies to; empty or absent: every one
+switch_every_s = 20           # every 20 s the program's encoder is switched to a new session
+                              # of the format it is on (the step-down machinery, SPEC §12.1):
+                              # a plain switch, with no passthrough and no raster change
+pass_block_every_s = 30       # video passthrough is held off (PT-EXPERIMENT) ...
+pass_block_for_s = 10         # ... for the first 10 s of every 30 s of process time
+switch_gap = "splice"         # how a switch's new stream starts: "splice" (production: it may
+                              # enter the mux only a picture's worth before its DTS) or "full"
+                              # (its first access unit enters its whole D before its DTS; no
+                              # picture is shown for about D)
+switch_min_lead_ms = 0        # the least time the new stream's first access unit has from the
+                              # first slot it may enter the mux in to its DTS (at most its D)
+switch_end_code = true        # false: the outgoing stream ends without sequence_end_code
+                              # (MPEG-2) or end of sequence (H.264)
+switch_keep_mux_rate = false  # true: the mux keeps the old stream's delivery rate
+switch_keep_buffer_delay = false # true: the mux keeps the old stream's D and Rx
+```
+
+The switch settings apply to every video switch of the programs named: into and out of
+passthrough, a step of the overload governor, and the switches of `switch_every_s`. What the
+gap settings do to each kind of switch:
+
+| Switch | `switch_gap = "full"`, `switch_min_lead_ms` |
+|---|---|
+| Into passthrough | The encoder ends earlier, so the passed stream's first access unit may enter the mux the lead before its DTS |
+| Out of passthrough, MPEG-2 | No change: the encoder's first picture already enters its whole D before its DTS |
+| Out of passthrough or a step, H.264 | The new x264 session's start delay is at least the lead (all of D for `full`), and it does not start early in the passed stream's format |
+| A step or `switch_every_s`, MPEG-2 | No change (as out of passthrough) |
+
+`switch_keep_buffer_delay` makes the mux deliver the new stream as if it had the old one's
+buffer: the new stream's buffer model is then not the one its encoder counted on, and the
+checkers may say so. It is there to tell the change of D apart from everything else.
+
+**One line per switch.** Each video switch on the carrier is logged once its new stream's
+first five access units have gone (`video switch on the carrier`; at `info` with an
+`[experiment]` table, `debug` without):
+
+| Field | What |
+|---|---|
+| `old_last_wall_ms`, `new_first_wall_ms` | Unix ms of the slot the old stream's last packet and the new stream's first packet were sent in |
+| `old_last_pts_ms`, `old_last_dts_ms`, `old_last_pcr_ms`, `new_first_pts_ms`, `new_first_dts_ms`, `new_first_pcr_ms` | Their time stamps and the PCR at those packets (the slot's STC), ms of the 27 MHz STC |
+| `old_leads_ms`, `new_leads_ms` | DTS less the PCR at the last byte, of the old stream's last five and the new stream's first five access units |
+| `old_entry_leads_ms`, `new_entry_leads_ms` | DTS less the PCR at the first byte, of the same |
+| `gap_dts_ms`, `gap_packets_ms` | From the old stream's last DTS to the new one's first; from the old stream's last packet to the new one's first |
+| `rate_before_bps`, `rate_after_bps`, `d_before_ms`, `d_after_ms`, `rx_before_bps`, `rx_after_bps`, `not_before_ms` | The mux's parameters on each side of the switch |
+
+The metric `video_dts_margin_min_microseconds{carrier, program}` is the least margin (DTS less
+the end of delivery) of the access units sent since the gauges were last updated (every half
+second).

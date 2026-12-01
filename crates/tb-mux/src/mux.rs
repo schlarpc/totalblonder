@@ -427,6 +427,61 @@ pub struct LateAu {
     pub queued: usize,
 }
 
+/// How one video access unit left the mux, for a [`SwitchReport`]. Times are the STC of
+/// the slots (the PCR a packet in that slot would carry).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuDelivery {
+    /// Presentation time.
+    pub pts: Stc,
+    /// Decoding time.
+    pub dts: Stc,
+    /// Bytes of the PES packet.
+    pub bytes: usize,
+    /// The slot of its first packet.
+    pub first: Stc,
+    /// The end of the slot of its last packet (its last byte has arrived).
+    pub last: Stc,
+}
+
+impl AuDelivery {
+    /// Its lead: DTS less the end of its last packet, ticks (negative: late).
+    pub fn lead(&self) -> i64 {
+        self.dts.0 as i64 - self.last.0 as i64
+    }
+
+    /// Its lead at entry: DTS less its first packet's slot, ticks.
+    pub fn entry_lead(&self) -> i64 {
+        self.dts.0 as i64 - self.first.0 as i64
+    }
+}
+
+/// How many access units of each side a [`SwitchReport`] holds.
+pub const SWITCH_REPORT_AUS: usize = 5;
+
+/// What the mux saw of one video stream change ([`VideoAu::reconfig`]): the old stream's last
+/// access units and the new stream's first, as they left, and the parameters on each side.
+/// Kept for correlation with what a receiver or the modulator does at the switch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwitchReport {
+    /// The program's index.
+    pub program: usize,
+    /// The old stream's last access units ([`SWITCH_REPORT_AUS`] at most), in order.
+    pub old: Vec<AuDelivery>,
+    /// The new stream's first access units ([`SWITCH_REPORT_AUS`] at most), in order.
+    pub new: Vec<AuDelivery>,
+    /// Delivery rate before and after the change, bit/s (transport).
+    pub rate_bps: (u64, u64),
+    /// Buffer delay D before and after, ticks.
+    pub buffer_delay: (u64, u64),
+    /// Rx before and after, bit/s.
+    pub rx_bps: (u64, u64),
+    /// The new stream's [`VideoReconfig::not_before`], if it had one.
+    pub not_before: Option<Stc>,
+}
+
+/// Switch reports a mux keeps until they are taken ([`Mux::take_switch_reports`]).
+const SWITCH_REPORTS_MAX: usize = 64;
+
 /// Counters of the carrier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MuxStats {
@@ -619,10 +674,21 @@ fn switch_done(
     settle(changes, carousel);
 }
 
+/// Keeps a complete switch report, the oldest given up beyond [`SWITCH_REPORTS_MAX`].
+fn push_report(reports: &mut VecDeque<SwitchReport>, r: SwitchReport) {
+    if reports.len() >= SWITCH_REPORTS_MAX {
+        reports.pop_front();
+    }
+    reports.push_back(r);
+}
+
 /// The access unit being sent.
 struct CurVideo {
     cursor: Cursor<Vec<u8>>,
     dts: Stc,
+    pts: Stc,
+    /// The STC of its first packet's slot.
+    first_at: u64,
     key: bool,
     /// Where `elementary_stream_priority_indicator` is still to go: the PES offset of the
     /// first slice's NAL header (H.264), or 0 for the first packet (MPEG-2).
@@ -652,6 +718,12 @@ struct VideoState {
     model_end: u64,
     /// The stream's access units start no earlier than this ([`VideoReconfig::not_before`]).
     not_before: u64,
+    /// The last access units sent ([`SWITCH_REPORT_AUS`]), for a switch report.
+    recent: VecDeque<AuDelivery>,
+    /// The report of a stream change whose new stream's first access units are still going.
+    switch: Option<SwitchReport>,
+    /// The least DTS margin since [`Mux::take_dts_margin`] was last called, ticks.
+    window_margin: Option<u64>,
 }
 
 struct AudioState {
@@ -688,6 +760,8 @@ pub struct Mux {
     stats: MuxStats,
     /// The id of the next PMT switch.
     switch_ids: u64,
+    /// Video stream changes whose reports are complete ([`Mux::take_switch_reports`]).
+    reports: VecDeque<SwitchReport>,
 }
 
 fn reserved(p: Pid) -> bool {
@@ -749,6 +823,9 @@ impl Mux {
                     last_dts: None,
                     model_end: 0,
                     not_before: 0,
+                    recent: VecDeque::new(),
+                    switch: None,
+                    window_margin: None,
                 },
                 audio: p
                     .audio
@@ -777,6 +854,7 @@ impl Mux {
             queue_limit: cfg.queue_limit.max(1),
             stats: MuxStats::default(),
             switch_ids: 0,
+            reports: VecDeque::new(),
         })
     }
 
@@ -877,6 +955,21 @@ impl Mux {
             ready: None,
         });
         Ok(())
+    }
+
+    /// The reports of video stream changes completed since the last call (each complete when
+    /// the new stream's first [`SWITCH_REPORT_AUS`] access units have gone, or the next change
+    /// came first), oldest first. The mux keeps the last 64.
+    pub fn take_switch_reports(&mut self) -> Vec<SwitchReport> {
+        self.reports.drain(..).collect()
+    }
+
+    /// The least margin between the end of an access unit's delivery and its DTS of program
+    /// `i` since the last call, ticks (`None`: none was sent).
+    pub fn take_dts_margin(&mut self, i: usize) -> Option<u64> {
+        self.programs
+            .get_mut(i)
+            .and_then(|p| p.video.window_margin.take())
     }
 
     /// Sets the STC-to-UTC relation used for the STT.
@@ -1150,6 +1243,7 @@ impl Mux {
                 None => {
                     // A stream in another format starts: its parameters from here on.
                     if let Some(r) = v.queue.front_mut().and_then(|h| h.reconfig.take()) {
+                        let before = (v.cfg.rate_bps, v.cfg.buffer_delay, v.cfg.rx_bps);
                         if r.codec != v.cfg.codec {
                             v.cfg.es_priority_on_key = r.codec == VideoCodec::H264;
                         }
@@ -1166,6 +1260,19 @@ impl Mux {
                         v.not_before = r.not_before.map_or(0, |t| t.0);
                         v.model_end = v.model_end.max(v.not_before);
                         p.stats.reconfigs += 1;
+                        // (a change before the last one's report was complete ends it)
+                        if let Some(done) = v.switch.take() {
+                            push_report(&mut self.reports, done);
+                        }
+                        v.switch = Some(SwitchReport {
+                            program: i,
+                            old: v.recent.drain(..).collect(),
+                            new: Vec::new(),
+                            rate_bps: (before.0, v.cfg.rate_bps),
+                            buffer_delay: (before.1, v.cfg.buffer_delay),
+                            rx_bps: (before.2, v.cfg.rx_bps),
+                            not_before: r.not_before,
+                        });
                     }
                     // Discard what can no longer be decoded in time, up to a key frame.
                     while let Some(h) = v.queue.front() {
@@ -1271,6 +1378,8 @@ impl Mux {
             v.cur = Some(CurVideo {
                 cursor: Cursor::new(h, au.data),
                 dts: au.dts,
+                pts: au.pts,
+                first_at: now,
                 key: au.keyframe,
                 priority_at,
                 packets: 0,
@@ -1320,6 +1429,26 @@ impl Mux {
             }
             let margin = dts.0.saturating_sub(now + self.clock.slot_ticks());
             p.stats.min_dts_margin = Some(p.stats.min_dts_margin.map_or(margin, |m| m.min(margin)));
+            v.window_margin = Some(v.window_margin.map_or(margin, |m| m.min(margin)));
+            let d = AuDelivery {
+                pts: c.pts,
+                dts,
+                bytes: c.cursor.position(),
+                first: Stc(c.first_at),
+                last: Stc(end),
+            };
+            if v.recent.len() >= SWITCH_REPORT_AUS {
+                v.recent.pop_front();
+            }
+            v.recent.push_back(d);
+            if let Some(r) = v.switch.as_mut() {
+                r.new.push(d);
+                if r.new.len() >= SWITCH_REPORT_AUS
+                    && let Some(done) = v.switch.take()
+                {
+                    push_report(&mut self.reports, done);
+                }
+            }
             p.stats.video_aus += 1;
             v.cur = None;
         }

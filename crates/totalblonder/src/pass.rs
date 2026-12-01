@@ -717,6 +717,9 @@ pub struct PassSetup {
     /// Where the program's frame clock shows the live input's pictures
     /// (`crate::source::SourceStats::placement`).
     pub placement: crate::source::Placement,
+    /// `[experiment] pass_block_every_s`, `pass_block_for_s` (GUIDE §13): video passthrough
+    /// is held off for `.1` ticks of every `.0`, from process time 0.
+    pub block: Option<(u64, u64)>,
 }
 
 struct VideoSide {
@@ -747,6 +750,7 @@ pub struct PassPath {
     tracks: Vec<TrackWant>,
     source: Gauge,
     placement: crate::source::Placement,
+    block: Option<(u64, u64)>,
     /// The program's map (its one owner).
     map: ProgramMap,
     /// The input announced a video stream.
@@ -804,6 +808,7 @@ impl PassPath {
             tracks: s.tracks,
             source: s.source,
             placement: s.placement,
+            block: s.block,
             map: ProgramMap::new(),
             has_video: false,
             latest_in: None,
@@ -1006,6 +1011,18 @@ impl PassPath {
                     Rule::Backlog,
                     format!("{} messages waiting for the hub", v.backlog.len()),
                     format!("at most {}", BACKLOG_MAX / 2),
+                ))
+            } else if let Some((every, len)) = self.block
+                && now % every.max(1) < len
+            {
+                Some(Reason::gate(
+                    Rule::Experiment,
+                    format!(
+                        "[experiment] blocks passthrough {} s of every {} s",
+                        len / HZ,
+                        every / HZ
+                    ),
+                    "no experiment",
                 ))
             } else {
                 None
@@ -1431,6 +1448,7 @@ mod tests {
             }],
             source: gauge,
             placement: crate::source::Placement::default(),
+            block: None,
         })
         .unwrap();
         (p, arx)
@@ -1494,5 +1512,20 @@ mod tests {
         assert_eq!(a.gate.mode(), Mode::Passing);
         let e = a.gate.status().sync.unwrap().0;
         assert!((-15 * 27_000..=45 * 27_000).contains(&e), "{e}");
+    }
+
+    /// `[experiment] pass_block_every_s`, `pass_block_for_s`: the video gate is held off in
+    /// the first part of every period and free in the rest; the sound is not held.
+    #[test]
+    fn an_experiment_blocks_video_passthrough_on_its_schedule() {
+        let (mut p, _arx) = path(1);
+        p.block = Some((30 * HZ, 10 * HZ));
+        let mapper = Mapper::new(MapperConfig::default());
+        for (s, blocked) in [(61, true), (69, true), (70, false), (89, false), (90, true)] {
+            p.tick(s * HZ, &mapper, 1);
+            let v = p.video.as_ref().unwrap();
+            assert_eq!(v.gate.blocked(), blocked, "{s} s");
+            assert!(!p.audio[0].as_ref().unwrap().gate.blocked(), "{s} s");
+        }
     }
 }

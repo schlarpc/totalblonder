@@ -455,6 +455,25 @@ fn a_new_stream_waits_for_not_before() {
         assert!(at >= last_old_dts, "a new AU entered before not_before");
         assert!(at + D >= dts, "a new AU entered before DTS − D");
     }
+    // the switch report: the old stream's last five, the new one's first five, as they left
+    let reports = m.take_switch_reports();
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    let r = &reports[0];
+    assert_eq!((r.old.len(), r.new.len()), (5, 5));
+    assert_eq!(r.old[4].dts.0, last_old_dts);
+    assert_eq!(r.new[0].dts.0, first_new_dts);
+    assert_eq!(r.new[0].first.0, news[0].0);
+    assert!(
+        r.new
+            .iter()
+            .chain(&r.old)
+            .all(|a| a.lead() > 0 && a.entry_lead() > a.lead())
+    );
+    assert_eq!(r.not_before, Some(Stc(last_old_dts)));
+    assert_eq!(r.buffer_delay, (D, D));
+    assert!(m.take_switch_reports().is_empty());
+    assert!(m.take_dts_margin(0).is_some());
+    assert_eq!(m.take_dts_margin(0), None);
 }
 
 /// Programs at different rates that together fill the video pool, as a statmux leaves them.

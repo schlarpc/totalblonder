@@ -1854,6 +1854,16 @@ its packets are is not known. At 38.6 Mbit/s the delay stayed where it was on bo
 38,694,269 (0.3 % under). Experiment 5 of §16 (the behavior near the ceiling) would give the
 exact figure; the supervisor could also watch the Timestamp Error counts.
 
+**At video switches [under investigation, 2026-11-30].** On the plant, each switch between a
+passed DVD stream (720×480) and its encoder (704×480) dropped 492 ms of every program on the
+carrier when it reached air, three times out of three, while PMT version switches and audio
+switches did not; the server's checkers find nothing. The `[experiment]` table (GUIDE §13,
+not for production) makes switches on a schedule and changes one property of a switch at a
+time (the new stream's lead, the gap, the end code, the mux's rate and D), and logs each
+switch on the carrier with the times needed to find it in the RF (`tb_mux::SwitchReport`).
+One property it does not change: a new session's GOP time codes start again
+(`GOP-TIMECODE-CONTINUITY`, S4, at every switch).
+
 ### 10.6 Who sends each datagram at its time **[built]**
 
 The pacer thread sent each datagram itself, at its time: a thread of a general-purpose

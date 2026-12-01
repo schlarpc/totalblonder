@@ -70,6 +70,35 @@ struct File {
     inputs: Vec<InputFile>,
     #[serde(default, rename = "rating_system")]
     rating_systems: Vec<RatingSystemFile>,
+    /// Experimental settings for an investigation on the plant (GUIDE §13); not for
+    /// production.
+    experiment: Option<ExperimentFile>,
+}
+
+/// `[experiment]`: settings that change how video switches are made and make them happen on
+/// a schedule, for investigations on the real plant (GUIDE §13). Absent by default; never for
+/// production.
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+struct ExperimentFile {
+    /// The services it applies to (empty: every one).
+    services: Vec<String>,
+    /// Every this many seconds a program's encoder is switched to a new session of its format.
+    switch_every_s: Option<f64>,
+    /// Every this many seconds video passthrough is blocked …
+    pass_block_every_s: Option<f64>,
+    /// … for this many seconds.
+    pass_block_for_s: Option<f64>,
+    /// `splice` (the default) or `full`.
+    switch_gap: Option<String>,
+    /// The least lead of the new stream's first access unit, ms.
+    switch_min_lead_ms: Option<u64>,
+    /// The outgoing stream ends with its end code (the default) or without.
+    switch_end_code: Option<bool>,
+    /// The mux keeps the old stream's delivery rate across a switch.
+    switch_keep_mux_rate: Option<bool>,
+    /// The mux keeps the old stream's buffer delay D and Rx across a switch.
+    switch_keep_buffer_delay: Option<bool>,
 }
 
 /// A rating system of our own (SPEC §7.7): sent as an RRT, used by schedule events.
@@ -1487,6 +1516,119 @@ pub struct Plant {
     pub telemetry: TelemetryPlan,
     /// The passthrough gates' settings (`[passthrough]`).
     pub passthrough: PassPlan,
+    /// `[experiment]`, if the file has it (GUIDE §13; not for production).
+    pub experiment: Option<ExperimentPlan>,
+}
+
+/// How the new stream of a video switch starts (`[experiment] switch_gap`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SwitchGap {
+    /// As in production (SPEC §9.4 "The splice"): the new stream counts on delivery from the
+    /// old stream's last DTS, so its first access unit may enter the mux only a picture's
+    /// worth before its DTS.
+    #[default]
+    Splice,
+    /// The new stream's first access unit enters the mux its whole buffer delay D before its
+    /// DTS, after the old stream's last DTS: no picture is presented for about D.
+    Full,
+}
+
+/// `[experiment]` (GUIDE §13): how video switches are made, and switches on a schedule, for an
+/// investigation on the plant. Not for production; `None` in [`Plant::experiment`] unless the
+/// table is in the file.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ExperimentPlan {
+    /// The services it applies to (empty: every one).
+    pub services: Vec<String>,
+    /// Every this many process ticks the program's encoder is switched to a new session of
+    /// the format it is on, through the step-down machinery (SPEC §12.1).
+    pub switch_every: Option<u64>,
+    /// Video passthrough is blocked for `.1` ticks every `.0` ticks (`PT-EXPERIMENT`).
+    pub pass_block: Option<(u64, u64)>,
+    /// How a switch's new stream starts.
+    pub gap: SwitchGap,
+    /// The least lead (DTS less the first slot it may enter the mux in) of a switch's new
+    /// stream's first access unit, ticks (at most its D: the mux never starts one earlier).
+    pub min_lead: u64,
+    /// The outgoing stream of a switch ends with its end code (sequence_end_code, end of
+    /// sequence).
+    pub end_code: bool,
+    /// The mux keeps the old stream's delivery rate across a switch.
+    pub keep_mux_rate: bool,
+    /// The mux keeps the old stream's buffer delay and Rx across a switch.
+    pub keep_buffer_delay: bool,
+}
+
+impl ExperimentPlan {
+    /// Whether it applies to `service`.
+    pub fn applies(&self, service: &str) -> bool {
+        self.services.is_empty() || self.services.iter().any(|s| s == service)
+    }
+
+    /// The least lead the new stream's first access unit must have, for a stream of buffer
+    /// delay `d`: `d` in [`SwitchGap::Full`], else [`ExperimentPlan::min_lead`], at most `d`.
+    pub fn lead(&self, d: u64) -> u64 {
+        match self.gap {
+            SwitchGap::Full => d,
+            SwitchGap::Splice => self.min_lead.min(d),
+        }
+    }
+
+    /// The settings of the file's table, checked: services that are configured, positive
+    /// periods, a block shorter than its period.
+    fn from_file(f: &ExperimentFile, services: &[&str]) -> Result<Self, ConfigError> {
+        for s in &f.services {
+            if !services.contains(&s.as_str()) {
+                return Err(rule(format!("experiment: no service {s:?}")));
+            }
+        }
+        let ticks = |name: &str, v: Option<f64>| -> Result<Option<u64>, ConfigError> {
+            match v {
+                None => Ok(None),
+                Some(x) if (1.0..=86_400.0).contains(&x) => {
+                    Ok(Some((x * crate::time::HZ as f64) as u64))
+                }
+                Some(_) => Err(rule(format!("experiment: {name} must be 1 to 86400"))),
+            }
+        };
+        let switch_every = ticks("switch_every_s", f.switch_every_s)?;
+        let pass_block = match (
+            ticks("pass_block_every_s", f.pass_block_every_s)?,
+            ticks("pass_block_for_s", f.pass_block_for_s)?,
+        ) {
+            (None, None) => None,
+            (Some(e), Some(b)) if b < e => Some((e, b)),
+            _ => {
+                return Err(rule(
+                    "experiment: pass_block_every_s and pass_block_for_s go together, the block \
+                     shorter than its period",
+                ));
+            }
+        };
+        let gap = match f.switch_gap.as_deref() {
+            None | Some("splice") => SwitchGap::Splice,
+            Some("full") => SwitchGap::Full,
+            Some(x) => {
+                return Err(rule(format!(
+                    "experiment: switch_gap {x:?}: splice or full"
+                )));
+            }
+        };
+        let min_lead_ms = f.switch_min_lead_ms.unwrap_or(0);
+        if min_lead_ms > 1000 {
+            return Err(rule("experiment: switch_min_lead_ms at most 1000"));
+        }
+        Ok(ExperimentPlan {
+            services: f.services.clone(),
+            switch_every,
+            pass_block,
+            gap,
+            min_lead: min_lead_ms * crate::time::HZ / 1000,
+            end_code: f.switch_end_code.unwrap_or(true),
+            keep_mux_rate: f.switch_keep_mux_rate.unwrap_or(false),
+            keep_buffer_delay: f.switch_keep_buffer_delay.unwrap_or(false),
+        })
+    }
 }
 
 /// Telemetry settings (`[telemetry]`, docs/SERVER.md "Telemetry").
@@ -2747,7 +2889,18 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
             .map_err(|e| rule(format!("carrier {}: {e}", c.id)))?;
     }
 
+    let experiment = match &f.experiment {
+        Some(e) => {
+            let services: Vec<&str> = carriers
+                .iter()
+                .flat_map(|c| c.programs.iter().map(|p| p.service.as_str()))
+                .collect();
+            Some(ExperimentPlan::from_file(e, &services)?)
+        }
+        None => None,
+    };
     Ok(Plant {
+        experiment,
         output: OutputPlan {
             rate,
             per,
@@ -2927,6 +3080,58 @@ pub(crate) mod tests {
              [[input]]\nid = \"in\"\nkind = \"ts_udp\"\nbind = \"127.0.0.1:5000\"\n\
              [[input]]\nid = \"in2\"\nkind = \"ts_udp\"\nbind = \"127.0.0.1:5002\"\n"
         )
+    }
+
+    /// `[experiment]` (GUIDE §13): absent by default; its keys read and checked.
+    #[test]
+    fn experiment_keys() {
+        let cfg = |exp: &str| pass_cfg(exp, ", passthrough = true", "{ kbps = 192 }", "");
+        assert_eq!(load(&cfg("")).unwrap().experiment, None);
+        let e = load(&cfg(
+            "[experiment]\nservices = [\"s\"]\nswitch_every_s = 20\npass_block_every_s = 30\n\
+             pass_block_for_s = 10\nswitch_gap = \"full\"\nswitch_min_lead_ms = 150\n\
+             switch_end_code = false\nswitch_keep_mux_rate = true\n\
+             switch_keep_buffer_delay = true\n",
+        ))
+        .unwrap()
+        .experiment
+        .unwrap();
+        assert_eq!(e.switch_every, Some(20 * crate::time::HZ));
+        assert_eq!(
+            e.pass_block,
+            Some((30 * crate::time::HZ, 10 * crate::time::HZ))
+        );
+        assert_eq!(e.gap, SwitchGap::Full);
+        assert_eq!(e.min_lead, 150 * 27_000);
+        assert!(!e.end_code && e.keep_mux_rate && e.keep_buffer_delay);
+        assert!(e.applies("s") && !e.applies("t"));
+        // full: the whole D; splice: the least lead, at most D
+        assert_eq!(e.lead(500), 500);
+        let d = load(&cfg("[experiment]\nswitch_min_lead_ms = 150\n"))
+            .unwrap()
+            .experiment
+            .unwrap();
+        assert_eq!(
+            (d.gap, d.end_code, d.keep_mux_rate),
+            (SwitchGap::Splice, true, false)
+        );
+        assert!(d.applies("anything"));
+        assert_eq!(d.lead(27_000 * 100), 27_000 * 100);
+        assert_eq!(d.lead(27_000 * 400), 27_000 * 150);
+        for bad in [
+            "services = [\"nope\"]",
+            "pass_block_every_s = 10",
+            "pass_block_every_s = 10\npass_block_for_s = 10",
+            "switch_every_s = 0.5",
+            "switch_gap = \"wide\"",
+            "switch_min_lead_ms = 2000",
+            "no_such_key = 1",
+        ] {
+            assert!(
+                load(&cfg(&format!("[experiment]\n{bad}\n"))).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     /// The passthrough keys: a program's video and a track opt in, the gates' settings have
