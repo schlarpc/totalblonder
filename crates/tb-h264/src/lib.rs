@@ -24,6 +24,8 @@
 //!   H.222.0 §2.14 and H.264 itself that can be decided from headers, structure, timing and
 //!   the CPB (Annex C leaky bucket, [`hrd`]), group of pictures by group of pictures. The
 //!   catalog is in `docs/notes/h264-conformance-rules.md`.
+//! - **Repeats** ([`repeat`]): an access unit of P_Skip macroblocks that shows the last
+//!   picture again, valid after any access unit of the stream.
 //! - **Writers** ([`write`]): Annex B framing, access unit delimiters, parameter sets at a
 //!   random access point, and the SEI payloads for captions, AFD and bar data. The parsing
 //!   and verifying modules do not use them.
@@ -92,6 +94,7 @@ pub mod nal;
 pub mod order;
 pub mod poc;
 pub mod pps;
+pub mod repeat;
 pub mod rules;
 pub mod sei;
 pub mod slice;
