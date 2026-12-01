@@ -266,6 +266,9 @@ kind = "auto"                 # "auto" (the card the host has), "cuda", "hip" or
                               # kernels on the CPU: tests and offline runs)
 transform_blocks = "auto"     # the transform kernel's thread blocks: "auto" (timed on the card at start),
                               # "usual" (what the measured card of the kind ran with), "8", "16", "32", "64"
+spare_sessions = 1            # room the GPU keeps for a reload (SPEC §13.4): per format of the MPEG-2
+                              # programs' ladders this many more MPEG-2 sessions, and this many more H.264
+                              # pictures of the largest format (0 to 8)
 
 [tuning.decode]
 keep_decoded_on_gpu = true    # pictures decoded on the card stay on it (false: through host memory)

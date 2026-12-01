@@ -337,6 +337,7 @@ pub(super) struct TuneOutput {
 pub(super) struct TuneGpu {
     pub kind: O<String>,
     pub transform_blocks: O<String>,
+    pub spare_sessions: O<u32>,
 }
 
 /// `[tuning.decode]`.

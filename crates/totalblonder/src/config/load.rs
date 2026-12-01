@@ -292,6 +292,16 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
             }
         },
     };
+    let (spare_sessions, l) = cx.or(
+        &tgpu.key("spare_sessions"),
+        &f.tuning.gpu.spare_sessions,
+        DEFAULT_SPARE_SESSIONS,
+    );
+    if spare_sessions > 8 {
+        return Err(l.err(format!(
+            "{spare_sessions}: at most 8 (each costs GPU memory for every format the plant uses)"
+        )));
+    }
     let li = root.key("input");
     let (decode_on, l) = cx.or(&li.key("decode"), &f.input.decode, "gpu".to_owned());
     let decode = match (one_of(&l, &decode_on, &["gpu", "cpu"])?, video) {
@@ -725,6 +735,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
         guide,
         video,
         transform_blocks,
+        spare_sessions,
         decode,
         card,
         inputs_per_worker,

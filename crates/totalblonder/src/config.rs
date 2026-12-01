@@ -215,6 +215,10 @@ fn yes() -> bool {
 /// default leaves more than twice that.
 pub const DEFAULT_TS_RATE: u64 = 38_600_000;
 
+/// `[tuning.gpu] spare_sessions` when not given: room for one program a reload makes
+/// MPEG-2 or H.264 at each format (SPEC §13.4).
+pub const DEFAULT_SPARE_SESSIONS: u32 = 1;
+
 /// The modulator's 64-QAM Annex B payload rate, bit/s (ITU-T J.83 Annex B; SCTE 07).
 pub const QAM64_PAYLOAD: u64 = 26_970_350;
 
@@ -1289,6 +1293,10 @@ pub struct Plant {
     pub video: VideoDevice,
     /// The transform kernel's thread blocks.
     pub transform_blocks: TransformBlocks,
+    /// Room the GPU's arenas keep for what a reload adds (`[tuning.gpu] spare_sessions`,
+    /// SPEC §13.4): per format of the MPEG-2 programs' ladders this many more MPEG-2
+    /// sessions, and this many more H.264 pictures of the plant's largest format.
+    pub spare_sessions: u32,
     /// Where live inputs' video is decoded.
     pub decode: DecodePlan,
     /// Pictures decoded on the card stay there (`None`: all come through host memory).

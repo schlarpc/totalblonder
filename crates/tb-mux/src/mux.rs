@@ -474,6 +474,10 @@ pub struct ProgramStats {
     pub repeats: RepeatCounts,
     /// Times a repeat was due and the stream's syntax allowed none (the PID then went dry).
     pub repeats_refused: u64,
+    /// Slots in which a repeat was due while the access unit at the head of the queue had its PMT
+    /// switch on its way (a video PMT switch, SPEC §7.8): the old stream's repeat would have
+    /// gone under the new PMT, so the access unit waited for the switch instead.
+    pub repeats_held_for_switch: u64,
     /// Access units dropped after repeats until one that resets the stream (a key frame or a
     /// new stream), or because they could no longer follow the repeats sent.
     pub resync_dropped: u64,
@@ -743,6 +747,14 @@ fn switches_valid(
     }
     list.first()
         .is_none_or(|&s| switch_valid(changes, carousel, s, now, slot))
+}
+
+/// Some switch of `list` (the switches an access unit starts) has been given to the carousel
+/// and has not taken effect.
+fn switch_sent(changes: &VecDeque<PmtChange>, list: &[u64]) -> bool {
+    changes
+        .iter()
+        .any(|c| matches!(c, PmtChange::Switch { id, sent: true, .. } if list.contains(id)))
 }
 
 /// The access unit that starts switch `s` could have gone at `now` but for the switch.
@@ -1585,17 +1597,24 @@ impl Mux {
                         if h.repeat {
                             go = Some(h.dts);
                         } else {
-                            // A PMT switch goes as soon as the access unit before has gone
-                            // whole.
-                            let valid = switches_valid(
-                                &mut p.changes,
-                                carousel,
-                                &mut p.stats,
-                                &mut h.switch,
-                                now,
-                                slot,
-                            );
                             let ready = now + v.cfg.buffer_delay >= h.dts.0 && now >= v.not_before;
+                            // A PMT switch goes as soon as the access unit before has gone
+                            // whole, and the access unit may start but for it: before then
+                            // the PID's repeats (pictures of the stream before, SPEC §6.6)
+                            // go under the PMT before it (a codec or caption change of the
+                            // video, SPEC §7.8).
+                            let valid = if ready || switch_sent(&p.changes, &h.switch) {
+                                switches_valid(
+                                    &mut p.changes,
+                                    carousel,
+                                    &mut p.stats,
+                                    &mut h.switch,
+                                    now,
+                                    slot,
+                                )
+                            } else {
+                                h.switch.is_empty()
+                            };
                             // From here it waits only for a slot (or its PMT): its rate is
                             // owed.
                             v.tokens.set_owed(now, ready);
@@ -1613,7 +1632,17 @@ impl Mux {
                     match go {
                         Some(d) => d,
                         None if urgent => {
-                            // Nothing may start by the deadline: a repeat of the last picture.
+                            // Nothing may start by the deadline: a repeat of the last picture,
+                            // unless the access unit at the head has its PMT switch on its
+                            // way (the repeat would go under the new PMT): it goes as soon
+                            // as the switch is valid.
+                            if v.queue
+                                .front()
+                                .is_some_and(|h| !h.repeat && switch_sent(&p.changes, &h.switch))
+                            {
+                                p.stats.repeats_held_for_switch += 1;
+                                continue;
+                            }
                             let Some(sent) = v.sent_dts else { continue };
                             if v.refused_for == Some(sent) {
                                 continue;

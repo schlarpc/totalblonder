@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use common::{demux, ts_findings};
+use common::{check_h264, demux, ts_findings, worker};
 
 const RATE: u64 = 38_600_000;
 
@@ -164,6 +164,65 @@ fn pts_gap_ms(ts: &[u8], pid: u16) -> f64 {
     pts.windows(2)
         .map(|w| (w[1] - w[0]) as f64 / 90.0)
         .fold(0.0, f64::max)
+}
+
+/// The versions of the PMT on `pid` in the order they first appear.
+fn pmt_versions(ts: &[u8], pid: u16) -> Vec<u8> {
+    section_versions(ts, pid, 0x02)
+}
+
+/// The versions of the sections `table_id` on `pid` (each starting a packet) in the order they
+/// first appear.
+fn section_versions(ts: &[u8], want: u16, table_id: u8) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::new();
+    for p in ts.as_chunks::<188>().0 {
+        let pid = (u16::from(p[1] & 0x1F) << 8) | u16::from(p[2]);
+        if pid != want || p[1] & 0x40 == 0 {
+            continue;
+        }
+        let af = (p[3] >> 4) & 3;
+        let mut i = 4;
+        if af & 2 != 0 {
+            i += 1 + usize::from(p[4]);
+        }
+        let Some(&ptr) = p.get(i) else { continue };
+        let s = i + 1 + usize::from(ptr);
+        if p.get(s) == Some(&table_id)
+            && let Some(b) = p.get(s + 5)
+        {
+            let ver = (b >> 1) & 0x1F;
+            if v.last() != Some(&ver) {
+                v.push(ver);
+            }
+        }
+    }
+    v
+}
+
+/// The video PES of `pid`, split where the codec changes: (MPEG-2, H.264), each in order.
+fn split_codecs(ts: &[u8], pid: u16) -> (Vec<common::Pes>, Vec<common::Pes>) {
+    demux(ts, pid).into_iter().partition(|p| {
+        !(p.data.starts_with(&[0, 0, 0, 1, 0x09]) || p.data.starts_with(&[0, 0, 1, 0x09]))
+    })
+}
+
+/// `ffmpeg -xerror` decodes `es` (an elementary stream in the format `fmt`) without an error,
+/// when ffmpeg is on the PATH (true when it is not: said on stderr).
+fn ffmpeg_clean(dir: &Path, name: &str, es: &[u8], fmt: &str) -> bool {
+    let f = dir.join(name);
+    std::fs::write(&f, es).unwrap();
+    match std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-xerror", "-f", fmt, "-i"])
+        .arg(&f)
+        .args(["-f", "null", "-"])
+        .output()
+    {
+        Ok(o) => o.status.success() && o.stderr.is_empty(),
+        Err(_) => {
+            eprintln!("ffmpeg not found: {name} not decoded");
+            true
+        }
+    }
 }
 
 /// The versions of the CVCT (table 0xC9 on 0x1FFB) in the order they first appear.
@@ -372,4 +431,152 @@ fn reloads_change_only_what_they_name() {
         Vec::<u16>::new()
     );
     clean(&r.ts[0], "storm, carrier 1");
+}
+
+/// A reload that changes program b's PMT video entry (SPEC §13.4, §7.8): its codec, MPEG-2 to
+/// H.264 and back, and its captions turned on. b switches encoders through the fill, its PMT
+/// (and the CVCT, whose service_location_descriptor names the stream_type) take the next
+/// version exactly once, the PMT at the new stream's first access unit; program a, the PAT,
+/// b's audio and carrier 2 are untouched; each carrier is clean for `tb-ts-verify` at S1 to
+/// S3 (a PMT that described a picture wrongly, or a CVCT that disagreed with it for a second,
+/// would be found); each codec's part of b's PID passes its verifier and ffmpeg's strict
+/// decode; no picture is missing for more than three frame periods.
+#[test]
+#[ignore = "slow on the reference kernels (minutes): run by hand, see the module documentation"]
+fn the_video_entry_switches_at_a_frame() {
+    let gpu = std::env::var("TB_RELOAD_TEST_GPU").unwrap_or_else(|_| "ref".into());
+    if worker().is_none() {
+        eprintln!("skipped: no tb-encworker (set TB_ENCWORKER)");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let (secs, at) = (6.0, 2.0);
+    let h264 = "format = \"480i\", max_kbps = 4000, codec = \"h264\"";
+    // (b's own PIDs, its PMT, and the CVCT; the null packets fill what the others leave)
+    let b_or_tables = |p: &u16| [0x40, 0x41, 0x1FFB, 0x1FFF].contains(p);
+    for (name, from, to) in [("to-h264", B480, h264), ("to-mpeg2", h264, B480)] {
+        let base = plant(&gpu, false, "", "A", from);
+        let none = run(d, &format!("{name}-none"), &base, &[], secs);
+        let r = run(
+            d,
+            name,
+            &base,
+            &[(at, plant(&gpu, false, "", "A", to))],
+            secs,
+        );
+        assert_eq!(r.results, vec!["applied"], "{name}");
+        let diff = differing(&pids(&none.ts[0]), &pids(&r.ts[0]));
+        assert!(diff.iter().all(b_or_tables), "{name}: {diff:x?}");
+        assert!(
+            diff.contains(&0x41) && diff.contains(&0x40),
+            "{name}: {diff:x?}"
+        );
+        assert_eq!(
+            differing(&pids(&none.ts[1]), &pids(&r.ts[1])),
+            Vec::<u16>::new(),
+            "{name}: carrier 2"
+        );
+        clean(&r.ts[0], name);
+        let (before, after) = (
+            pmt_versions(&none.ts[0], 0x40),
+            pmt_versions(&r.ts[0], 0x40),
+        );
+        assert_eq!(
+            after,
+            vec![before[0], (before[0] + 1) % 32],
+            "{name}: PMT versions"
+        );
+        let c = cvct_versions(&r.ts[0]);
+        assert_eq!(c.len(), 2, "{name}: CVCT versions {c:?}");
+        let (m2v, avc) = split_codecs(&r.ts[0], 0x41);
+        assert!(
+            !m2v.is_empty() && !avc.is_empty(),
+            "{name}: both codecs on air"
+        );
+        let m2v_es: Vec<u8> = m2v.iter().flat_map(|p| p.data.clone()).collect();
+        let avc_es: Vec<u8> = avc.iter().flat_map(|p| p.data.clone()).collect();
+        // the codec before comes first, every one of its PES before the other's
+        let kinds: Vec<bool> = demux(&r.ts[0], 0x41)
+            .iter()
+            .map(|p| p.data.starts_with(&[0, 0, 0, 1, 0x09]))
+            .collect();
+        let ordered = if name == "to-h264" {
+            kinds.windows(2).all(|w| w[0] <= w[1])
+        } else {
+            kinds.windows(2).all(|w| w[0] >= w[1])
+        };
+        assert!(ordered, "{name}: the codecs interleave");
+        let report = check_h264(&avc);
+        assert!(report.bad.is_empty(), "{name}: H.264: {:?}", report.bad);
+        let seqs = m2v_es.windows(4).filter(|w| *w == [0, 0, 1, 0xB3]).count();
+        assert!(seqs >= 1, "{name}: no MPEG-2 sequence");
+        let verify = tb_m2v_verify::verify(
+            &m2v_es,
+            &tb_m2v_verify::Options {
+                profile: tb_m2v_verify::Profile::Scte43Qam256,
+                ..tb_m2v_verify::Options::default()
+            },
+        );
+        let s123: u64 = [
+            tb_m2v_verify::Severity::S1,
+            tb_m2v_verify::Severity::S2,
+            tb_m2v_verify::Severity::S3,
+        ]
+        .into_iter()
+        .map(|s| verify.count_severity(s))
+        .sum();
+        assert_eq!(s123, 0, "{name}: tb-m2v-verify");
+        assert!(
+            ffmpeg_clean(d, &format!("{name}.m2v"), &m2v_es, "mpegvideo"),
+            "{name}: ffmpeg MPEG-2"
+        );
+        assert!(
+            ffmpeg_clean(d, &format!("{name}.h264"), &avc_es, "h264"),
+            "{name}: ffmpeg H.264"
+        );
+        let gap = pts_gap_ms(&r.ts[0], 0x41);
+        assert!(gap < 110.0, "{name}: a hole of {gap:.1} ms in b's pictures");
+        eprintln!("{name}: largest gap between pictures {gap:.1} ms; PMT {after:?}; CVCT {c:?}");
+    }
+    // Captions turned on: b's PMT takes the caption service descriptor with its new stream.
+    let srt = d.join("b.srt");
+    std::fs::write(&srt, "1\n00:00:00,500 --> 00:00:05,000\nHello\n").unwrap();
+    let base = plant(&gpu, false, "", "A", B480);
+    let none = run(d, "captions-none", &base, &[], secs);
+    let on = plant(
+        &gpu,
+        false,
+        "",
+        "A",
+        &format!(
+            "{B480} }}\ncaptions = {{ from = \"file\", file = \"{}\"",
+            srt.display()
+        ),
+    );
+    let r = run(d, "captions-on", &base, &[(at, on)], secs);
+    assert_eq!(r.results, vec!["applied"], "captions on");
+    let diff = differing(&pids(&none.ts[0]), &pids(&r.ts[0]));
+    // (and the guide: the EIT describes each event's caption services, A/65 §6.9.2)
+    assert!(
+        diff.iter()
+            .all(|p| [0x40, 0x41, 0x1FFF].contains(p) || psip(*p)),
+        "captions on: {diff:x?}"
+    );
+    assert_eq!(
+        differing(&pids(&none.ts[1]), &pids(&r.ts[1])),
+        Vec::<u16>::new(),
+        "captions on: carrier 2"
+    );
+    clean(&r.ts[0], "captions on");
+    m2v_clean(&r.ts[0], 0x41, 2);
+    let (before, after) = (
+        pmt_versions(&none.ts[0], 0x40),
+        pmt_versions(&r.ts[0], 0x40),
+    );
+    assert_eq!(
+        after,
+        vec![before[0], (before[0] + 1) % 32],
+        "captions: PMT versions"
+    );
 }

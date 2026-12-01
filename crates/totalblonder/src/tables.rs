@@ -227,7 +227,7 @@ pub struct TablesSetup {
 }
 
 /// Rebuilds every `period` of process time until the clock stops, saving versions to the
-/// state file whenever one changed. Once a second it looks for a reload's changes
+/// state file whenever one changed. Every 50 ms it looks for a reload's changes
 /// ([`TablesSetup::reload`]): the lineups' names, the guide's settings, the ratings and the
 /// schedule file are replaced and the tables rebuilt at once, so each table whose content
 /// changed takes the next version (`tb_psip::version`: versions change only with content).
@@ -269,6 +269,10 @@ pub fn run(mut targets: Vec<TableTarget>, setup: TablesSetup, clock: &dyn Clock)
             tracing::info!("tables: a reload's changes taken; rebuilt now");
             due = t;
         }
+        // (a switch that changed the CVCT's content, `crate::on_air`: rebuilt now)
+        if targets.iter().any(|c| c.tables.take_rebuild()) {
+            due = t;
+        }
         if t >= due {
             let unix = clock.unix_nanos_at(t).div_euclid(1_000_000_000) as i64;
             rebuild(
@@ -282,7 +286,7 @@ pub fn run(mut targets: Vec<TableTarget>, setup: TablesSetup, clock: &dyn Clock)
             );
             due = t + period.max(HZ);
         }
-        t = (t + HZ).min(due);
+        t = (t + HZ / 20).min(due);
         if !clock.sleep_until(t) {
             return;
         }
@@ -353,6 +357,8 @@ pub fn rebuild(
             // Built and handed over under the lock, so a PMT switch of the audio thread is
             // either before this set in the queue, and in it, or after it (SPEC §7.8).
             let mut shared = c.tables.lock();
+            // (a video entry a reload changed stays as on air until its frame)
+            let lineup = crate::on_air::CarrierTables::lineup_on_air(&mut shared, &lineup);
             shared.programs = lineup.programs().to_vec();
             let crate::on_air::Inner {
                 versions, on_air, ..

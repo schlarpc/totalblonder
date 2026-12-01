@@ -267,7 +267,8 @@ fn h264_setup(plant: &Plant) -> Option<video::H264Setup> {
         .iter()
         .flat_map(|c| &c.programs)
         .any(|p| p.codec != crate::config::CodecPlan::Mpeg2);
-    if !any {
+    // (a reload may make a program H.264: spare picture slots and the pool for it)
+    if !any && plant.spare_sessions == 0 {
         return None;
     }
     let pool = match h264_pool() {
@@ -275,15 +276,22 @@ fn h264_setup(plant: &Plant) -> Option<video::H264Setup> {
             tracing::info!("H.264 programs: x264 in sandboxed workers");
             Some(p)
         }
-        Err(e) => {
+        Err(e) if any => {
             tracing::error!(
                 "{e:#}: the H.264 programs have no picture until the encoder workers can start; \
                  trying again"
             );
             None
         }
+        Err(e) => {
+            tracing::info!("{e:#}: a reload that makes a program H.264 will try again");
+            None
+        }
     };
-    Some(video::H264Setup { pool })
+    Some(video::H264Setup {
+        pool,
+        spare: plant.spare_sessions,
+    })
 }
 
 /// Starts every live input that a program uses: its socket thread and its decoder thread,
@@ -785,6 +793,7 @@ fn hub_sessions(
                 pass: live.get_mut(&p.id).and_then(|l| l.pass_video.take()),
                 exp: plant.experiment.clone().filter(|e| e.applies(&p.service)),
                 lost: std::cell::Cell::new(false),
+                tables: built.tables[ci].clone(),
             });
         }
     }
@@ -944,54 +953,21 @@ fn start_video(
     (crew, stop): (&Crew, &Arc<AtomicBool>),
 ) -> anyhow::Result<std::thread::JoinHandle<()>> {
     let plans: Vec<_> = sessions.iter().map(|s| &s.plan).collect();
-    let all = video::session_configs(&plans);
-    let mpeg2 = |s: &HubSession| s.plan.codec == crate::config::CodecPlan::Mpeg2;
-    let mut cfgs: Vec<_> = all
+    // Room for the formats programs may step to (SPEC §12.1), the rasters they may follow
+    // (§9.4.3), a reload's switch and the spare sessions (§13.4): `video::arena_configs`,
+    // which `reload::Limits` counts too.
+    let switching: Vec<bool> = sessions
         .iter()
-        .zip(&sessions)
-        .filter(|(_, s)| mpeg2(s))
-        .map(|(c, _)| *c)
+        .map(|s| s.exp.as_ref().is_some_and(|e| e.switch_every.is_some()))
         .collect();
-    // Room for the formats programs may step to (SPEC §12.1): one more session for each lower
-    // rung, in batches of the size the hub makes; during a switch the old and the new session
-    // of a program are open together.
-    for (i, s) in sessions.iter().enumerate().filter(|(_, s)| mpeg2(s)) {
-        for p in s.ladder.iter().skip(1) {
-            let n = sessions
-                .iter()
-                .filter(|o| mpeg2(o) && o.ladder.iter().any(|q| q.format == p.format))
-                .count() as u32;
-            cfgs.push(video::session_config(p, all[i].gop_phase, n));
-        }
-        // the rasters other than its ladder's it may follow its input to (SPEC §9.4.3)
-        for f in s.plan.reserved_rasters() {
-            let n = sessions
-                .iter()
-                .filter(|o| mpeg2(o) && o.plan.reserved_rasters().contains(&f))
-                .count() as u32;
-            cfgs.push(video::session_config(&s.plan.at(f), all[i].gop_phase, n));
-        }
-        // `[experiment] switch_every_s`: a second session of the format it is on
-        if s.exp.as_ref().is_some_and(|e| e.switch_every.is_some()) {
-            cfgs.push(video::session_config(&s.plan, all[i].gop_phase, 1));
-        }
-    }
-    // A reload's switch (SPEC §13.4): one more session of each format the plant's MPEG-2
-    // programs may code, for the new session opened while the old one ends (the hub makes
-    // one such switch at a time).
-    let mut formats: Vec<crate::config::Format> = Vec::new();
-    for s in sessions.iter().filter(|s| mpeg2(s)) {
-        for p in &s.ladder {
-            if !formats.contains(&p.format) {
-                formats.push(p.format);
-                cfgs.push(video::session_config(p, 0, 1));
-            }
-        }
-    }
+    let cfgs: Vec<_> = video::arena_configs(&plans, &switching, plant.spare_sessions)
+        .into_iter()
+        .map(|(_, c)| c)
+        .collect();
     let (conv_bytes, stage_bytes) = card
         .as_ref()
         .map_or((0, 0), |c| (c.conv_bytes, c.stage_bytes));
-    let pictures = video::h264_picture_bytes(&plans, card.is_some());
+    let pictures = video::h264_picture_bytes(&plans, card.is_some(), plant.spare_sessions);
     let h264 = h264_setup(plant);
     let arenas = video::arena_sizes(&cfgs, conv_bytes, stage_bytes, pictures)
         .map_err(|e| anyhow::anyhow!("sessions: {e}"))?;
@@ -1344,6 +1320,12 @@ pub fn run_with(
                     tables: mailbox,
                     priorities: priorities(&plant),
                     running: Arc::new(std::sync::Mutex::new(plant.clone())),
+                    carriers: plant
+                        .carriers
+                        .iter()
+                        .map(|c| c.id)
+                        .zip(built.tables.iter().cloned())
+                        .collect(),
                 },
                 crate::reload::ReloadStats::default(),
                 crate::reload::SharedStatus::default(),
@@ -1675,6 +1657,12 @@ pub fn run_with(
                     tables: mailbox,
                     priorities: prio,
                     running,
+                    carriers: plant
+                        .carriers
+                        .iter()
+                        .map(|c| c.id)
+                        .zip(built.tables.iter().cloned())
+                        .collect(),
                 },
                 reload_stats,
                 status,

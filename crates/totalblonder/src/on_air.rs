@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use tb_mux::Stream;
 use tb_psip::build::{OnAir, pmt_table};
 use tb_psip::descriptor::Eac3Descriptor;
-use tb_psip::lineup::{AudioCodec, Carrier, Program, ProgramNumber};
+use tb_psip::lineup::{AudioCodec, Carrier, Program, ProgramNumber, Video};
 use tb_psip::version::Versions;
 
 use crate::carrier::CarrierMsg;
@@ -39,6 +39,17 @@ pub struct Inner {
     pub programs: Vec<Program>,
     /// Per program, its streams as on air.
     pub on_air: Vec<OnAir>,
+    /// A reload's change of a program's video entry (its codec, its level, its captions,
+    /// SPEC §13.4) waits for its frame: by program number, the video entry as on air, which
+    /// every table build uses in place of the lineup's ([`CarrierTables::lineup_on_air`]),
+    /// and whether the switch to the lineup's has been made. Taken off once the table
+    /// thread's lineup has the entry on air.
+    pub held_video: std::collections::BTreeMap<u16, (Video, bool)>,
+    /// A switch changed what the tables describe beyond the PMT (the CVCT's
+    /// service_location_descriptor names the video's stream_type): the table thread rebuilds
+    /// within its next 50 ms, well inside the second in which the PMT and the CVCT must agree
+    /// again (`tb-ts-verify`'s cross-check).
+    pub rebuild_soon: bool,
 }
 
 /// A carrier's table versions and the state of its streams on air, shared by the table thread
@@ -71,6 +82,8 @@ impl CarrierTables {
                 versions,
                 programs: plan.lineup.programs().to_vec(),
                 on_air,
+                held_video: std::collections::BTreeMap::new(),
+                rebuild_soon: false,
             }),
         })
     }
@@ -79,6 +92,108 @@ impl CarrierTables {
     /// that matters here (versions are stamped whole), so a poisoned lock is taken as is.
     pub fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Until its switch, the program numbered `number` keeps `video` (its entry as on air) in
+    /// every table, whatever the lineup says: a reload changed its video entry, and the PMT
+    /// changes at the new stream's first access unit ([`CarrierTables::switch_video`]). The
+    /// reload sets it before the table thread or the video hub hear of the change.
+    pub fn hold_video(&self, number: ProgramNumber, video: Video) {
+        let mut g = self.lock();
+        // (a hold not yet switched keeps the entry on air; a later reload's hold replaces it)
+        let on = match g.held_video.get(&number.get()) {
+            Some((v, _)) => v.clone(),
+            None => video,
+        };
+        g.held_video.insert(number.get(), (on, false));
+    }
+
+    /// From the next access unit of program `program`'s video on, its video entry is
+    /// `video`: the PMT (the program as on air with that entry) is stamped and tied to that
+    /// access unit (`CarrierMsg::PmtAt`), and the tables keep it from now on. `base` is the
+    /// program as the reload described it (the table thread may not have its lineup yet).
+    /// False when the carrier's queue is full: nothing changed, and the caller tries again
+    /// with its next access unit.
+    pub fn switch_video(
+        &self,
+        program: crate::ids::ProgramId,
+        base: &Program,
+        tx: &SyncSender<CarrierMsg>,
+    ) -> bool {
+        let mut g = self.lock();
+        let Inner {
+            versions,
+            programs,
+            on_air,
+            held_video,
+            rebuild_soon,
+        } = &mut *g;
+        let number = base.number;
+        // the program as on air: the reload's description, the current event's rating, the
+        // audio tracks' modes on air
+        let mut p = base.clone();
+        let i = programs.iter().position(|q| q.number == number);
+        if let Some(q) = i.and_then(|i| programs.get(i)) {
+            p.rating = q.rating.clone();
+        }
+        let p = match i.and_then(|i| on_air.get(i)) {
+            Some(o) => o.apply(&p),
+            None => p,
+        };
+        let saved = versions.clone();
+        let before = held_video.get(&number.get()).cloned();
+        held_video.insert(number.get(), (base.video.clone(), true));
+        let sent = match pmt_table(&p, versions) {
+            Ok((t, _)) => tx
+                .try_send(CarrierMsg::PmtAt(program, Stream::Video, t))
+                .is_ok(),
+            Err(e) => {
+                tracing::error!(program = number.get(), "PMT switch of the video: {e}");
+                false
+            }
+        };
+        if sent {
+            *rebuild_soon = true;
+        } else {
+            *versions = saved;
+            match before {
+                Some(b) => held_video.insert(number.get(), b),
+                None => held_video.remove(&number.get()),
+            };
+        }
+        sent
+    }
+
+    /// Whether a switch asked for a rebuild since the last call ([`Inner::rebuild_soon`]).
+    pub fn take_rebuild(&self) -> bool {
+        std::mem::take(&mut self.lock().rebuild_soon)
+    }
+
+    /// `lineup` as on air: each held video entry in place of the lineup's
+    /// ([`CarrierTables::hold_video`]). A switched entry the lineup now has is let go.
+    pub fn lineup_on_air(inner: &mut Inner, lineup: &Carrier) -> Carrier {
+        if inner.held_video.is_empty() {
+            return lineup.clone();
+        }
+        inner.held_video.retain(|n, (v, switched)| {
+            !(*switched
+                && lineup
+                    .programs()
+                    .iter()
+                    .any(|p| p.number.get() == *n && p.video == *v))
+        });
+        let programs: Vec<Program> = lineup
+            .programs()
+            .iter()
+            .map(|p| match inner.held_video.get(&p.number.get()) {
+                Some((v, _)) => Program {
+                    video: v.clone(),
+                    ..p.clone()
+                },
+                None => p.clone(),
+            })
+            .collect();
+        Carrier::new(lineup.tsid(), programs).unwrap_or_else(|_| lineup.clone())
     }
 
     /// From the next frame of `track` (of the program numbered `number`) on, the track is on
@@ -98,6 +213,8 @@ impl CarrierTables {
             versions,
             programs,
             on_air,
+            held_video,
+            ..
         } = &mut *g;
         let Some(i) = programs.iter().position(|p| p.number == number) else {
             return false;
@@ -113,7 +230,12 @@ impl CarrierTables {
         };
         let before = slot.replace(codec);
         let saved = versions.clone();
-        let sent = match pmt_table(&o.apply(p), versions) {
+        // (with the video entry as on air, if a reload's switch of it is pending or made)
+        let mut q = o.apply(p);
+        if let Some((v, _)) = held_video.get(&number.get()) {
+            q.video = v.clone();
+        }
+        let sent = match pmt_table(&q, versions) {
             Ok((t, _)) => tx
                 .try_send(CarrierMsg::PmtAt(
                     track.program,

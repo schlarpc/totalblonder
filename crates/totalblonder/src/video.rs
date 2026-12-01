@@ -297,6 +297,9 @@ pub struct HubSession {
     /// An access unit could not be handed to the carrier (its queue was full): the next one
     /// may refer to it, and the carrier is told before it (`CarrierMsg::VideoLost`).
     pub lost: std::cell::Cell<bool>,
+    /// Its carrier's table versions and streams on air: a switch that changes the PMT's
+    /// video entry ties the new PMT to its new stream's first access unit (SPEC §7.8).
+    pub tables: Arc<crate::on_air::CarrierTables>,
 }
 
 /// A program's passthrough as the hub sees it: what its live input's decoder thread sends,
@@ -449,6 +452,9 @@ pub struct H264Setup {
     /// The workers' pool; `None` when it could not be made at start (the encoders make it
     /// when they try again: `encode::x264::Retry`).
     pub pool: Option<tb_encoder_client::EncoderPool>,
+    /// Picture slots of the plant's largest picture kept for programs a reload makes H.264
+    /// (`[tuning.gpu] spare_sessions`, SPEC §13.4).
+    pub spare: u32,
 }
 
 /// Step-down settings and what the hub needs to carry a switch out.
@@ -698,6 +704,72 @@ pub fn session_configs(plans: &[&ProgramPlan]) -> Vec<SessionConfig> {
         .collect()
 }
 
+/// Every MPEG-2 session the hub's arenas are sized for, with its format (SPEC §12.1, §13.4):
+/// each MPEG-2 program's own; one more for each lower rung of its ladder and each raster it
+/// may follow its input to (SPEC §9.4.3); a second of its format for `[experiment]
+/// switch_every_s` (`switching`, per program); and per format of the MPEG-2 programs' ladders,
+/// `1 + spare` more: one for a switch (the new session opened while the old one ends; the hub
+/// makes one at a time), and `spare` (`[tuning.gpu] spare_sessions`) for programs a reload
+/// makes MPEG-2 (`crate::reload::Limits`, which counts the same way).
+pub fn arena_configs(
+    plans: &[&ProgramPlan],
+    switching: &[bool],
+    spare: u32,
+) -> Vec<(Format, SessionConfig)> {
+    let all = session_configs(plans);
+    let mpeg2 = |p: &ProgramPlan| p.codec == CodecPlan::Mpeg2;
+    let mut cfgs: Vec<(Format, SessionConfig)> = all
+        .iter()
+        .zip(plans)
+        .filter(|(_, p)| mpeg2(p))
+        .map(|(c, p)| (p.format, *c))
+        .collect();
+    for (i, p) in plans.iter().enumerate().filter(|(_, p)| mpeg2(p)) {
+        let phase = all.get(i).map_or(0, |c| c.gop_phase);
+        for &f in p.ladder.iter().skip(1) {
+            let n = plans
+                .iter()
+                .filter(|o| mpeg2(o) && o.ladder.contains(&f))
+                .count() as u32;
+            cfgs.push((f, session_config(&p.at(f), phase, n)));
+        }
+        for f in p.reserved_rasters() {
+            let n = plans
+                .iter()
+                .filter(|o| mpeg2(o) && o.reserved_rasters().contains(&f))
+                .count() as u32;
+            cfgs.push((f, session_config(&p.at(f), phase, n)));
+        }
+        if switching.get(i).copied().unwrap_or(false) {
+            cfgs.push((p.format, session_config(p, phase, 1)));
+        }
+    }
+    let mut formats: Vec<Format> = Vec::new();
+    for p in plans.iter().filter(|p| mpeg2(p)) {
+        for &f in &p.ladder {
+            if !formats.contains(&f) {
+                formats.push(f);
+                for _ in 0..=spare {
+                    cfgs.push((f, session_config(&p.at(f), 0, 1)));
+                }
+            }
+        }
+    }
+    cfgs
+}
+
+/// How many MPEG-2 sessions of each format [`arena_configs`] counts.
+pub fn session_counts(cfgs: &[(Format, SessionConfig)]) -> Vec<(Format, u32)> {
+    let mut m: Vec<(Format, u32)> = Vec::new();
+    for (f, _) in cfgs {
+        match m.iter_mut().find(|(g, _)| g == f) {
+            Some((_, n)) => *n += 1,
+            None => m.push((*f, 1)),
+        }
+    }
+    m
+}
+
 /// The configurations of the MPEG-2 programs among `plans` ([`session_configs`]: those the
 /// hub's encoder opens sessions for).
 pub fn mpeg2_configs(plans: &[&ProgramPlan]) -> Vec<SessionConfig> {
@@ -711,13 +783,20 @@ pub fn mpeg2_configs(plans: &[&ProgramPlan]) -> Vec<SessionConfig> {
 
 /// The picture memory of the H.264 programs among `plans` (`crate::encode::x264::Pictures`):
 /// bytes of the host arena, and of the device arena when live pictures are converted on the
-/// card (`card`). One picture of each program's largest format.
-pub fn h264_picture_bytes(plans: &[&ProgramPlan], card: bool) -> (u64, u64) {
+/// card (`card`). One picture of each program's largest format, and `spare` of the largest
+/// of all (for programs a reload makes H.264, SPEC §13.4).
+pub fn h264_picture_bytes(plans: &[&ProgramPlan], card: bool, spare: u32) -> (u64, u64) {
+    let largest = plans
+        .iter()
+        .map(|p| h264_picture_bytes_of(p))
+        .max()
+        .unwrap_or(0);
     let host: u64 = plans
         .iter()
         .filter(|p| p.codec != CodecPlan::Mpeg2)
         .map(|p| h264_picture_bytes_of(p) + 4096)
-        .sum();
+        .sum::<u64>()
+        + u64::from(spare) * (largest + 4096);
     (if card { host } else { 0 }, host)
 }
 
@@ -2012,7 +2091,7 @@ pub fn run<D: SurfaceDevice>(
         c.regions.publish(mode);
     }
     // The H.264 programs' picture memory (the arenas were sized for it), then their encoders.
-    let pics: Vec<Option<Pictures>> = sessions
+    let mut pics: Vec<Option<Pictures>> = sessions
         .iter()
         .map(|s| {
             if s.plan.codec == CodecPlan::Mpeg2 {
@@ -2028,6 +2107,27 @@ pub fn run<D: SurfaceDevice>(
             Some(Pictures { host, dev })
         })
         .collect();
+    // Picture slots for programs a reload makes H.264 (SPEC §13.4): of the plant's largest
+    // picture, given back when such a program's H.264 encoder is gone.
+    let mut pic_pool: Vec<(u64, Pictures)> = Vec::new();
+    if let Some(h) = h264.as_ref() {
+        let largest = sessions
+            .iter()
+            .map(|s| h264_picture_bytes_of(&s.plan))
+            .max()
+            .unwrap_or(0);
+        for _ in 0..h.spare {
+            let Some(host) = eng.enc_mut().reserve_host(largest) else {
+                break;
+            };
+            let dev = if dc.is_some() {
+                eng.enc_mut().reserve_device(largest)
+            } else {
+                None
+            };
+            pic_pool.push((largest, Pictures { host, dev }));
+        }
+    }
     let mut encs: Vec<Box<dyn ProgramEncoder<D>>> = Vec::new();
     for (i, e) in opened.into_iter().enumerate() {
         encs.push(match e {
@@ -2104,6 +2204,15 @@ pub fn run<D: SurfaceDevice>(
     let mut gov = overload.as_ref().map(|o| Governor::new(o.plan, timing.p0));
     // per program: a reload changed its stream, and from when its switch may be made
     let mut reload_switch: Vec<Option<u64>> = vec![None; sessions.len()];
+    // per program: its PMT's video entry on air; the program whose entry goes on air with the
+    // next access unit of its new stream (SPEC §7.8); a reload's captions, taken with the
+    // next switch
+    let mut on_air_video: Vec<tb_psip::lineup::Video> =
+        sessions.iter().map(|s| s.plan.psip.video.clone()).collect();
+    let mut pmt_pending: Vec<Option<tb_psip::lineup::Program>> = vec![None; sessions.len()];
+    let mut capt_pending: Vec<Option<Option<Subtitles>>> = sessions.iter().map(|_| None).collect();
+    // per program: the presentation time before which a reload does not switch it again
+    let mut settled: Vec<u64> = vec![0; sessions.len()];
     let mut next_sample = timing.p0 + HZ;
     // the encoder counters: each encoder's values when last copied out
     let mut next_stats = timing.p0 + HZ;
@@ -2292,7 +2401,12 @@ pub fn run<D: SurfaceDevice>(
                     encs[i].set_priority(&mut cx, c.plan.priority);
                 }
                 if c.captions {
-                    s.captioner = capt;
+                    if c.video {
+                        // (with the new stream: its pictures and its PMT entry together)
+                        capt_pending[i] = Some(capt);
+                    } else {
+                        s.captioner = capt;
+                    }
                 }
                 if c.limits
                     && let Some(ctl) = sm.as_mut().and_then(|m| m.ctl_mut(s.carrier))
@@ -3079,6 +3193,19 @@ pub fn run<D: SurfaceDevice>(
                     if r.is_some() {
                         fill_tail[i] = None;
                     }
+                    // a new PMT video entry goes on air with the new stream's first access
+                    // unit (SPEC §7.8); if the carrier's queue is full, with the next
+                    if let Some(p) = pmt_pending[i].as_ref() {
+                        if s.tables.switch_video(s.plan.id, p, &s.tx) {
+                            pmt_pending[i] = None;
+                        } else {
+                            tracing::error!(
+                                parent: &s.ctx,
+                                "the PMT switch of the video was not delivered (queue full): \
+                                 tried again with the next access unit"
+                            );
+                        }
+                    }
                     deliver(s, au, r);
                 }
             }
@@ -3110,6 +3237,13 @@ pub fn run<D: SurfaceDevice>(
                 }
                 if enc.closed(&cx) {
                     enc.release(&mut cx);
+                    // (an H.264 encoder whose program is MPEG-2 now gives its pictures back)
+                    if let Some(s) = sessions.get(o)
+                        && s.plan.codec == CodecPlan::Mpeg2
+                        && let Some(p) = pics.get_mut(o).and_then(Option::take)
+                    {
+                        pic_pool.push((p.host.len, p));
+                    }
                 } else {
                     still.push((o, enc));
                 }
@@ -3277,6 +3411,7 @@ pub fn run<D: SurfaceDevice>(
                 };
                 if wake < from
                     || !idle
+                    || t < settled[i]
                     || !matches!(pass_state[i], PassState::Off)
                     || !film_at_frame(film[i].as_ref())
                 {
@@ -3288,7 +3423,13 @@ pub fn run<D: SurfaceDevice>(
                 let Some(want) = s.ladder.get(r).map(|p| p.with_raster(src_size[i])) else {
                     continue;
                 };
-                if same_stream(&want, &s.plan) {
+                // (a new PMT video entry, or captions turned on or off, come with a new
+                // stream: its first access unit carries both)
+                if same_stream(&want, &s.plan)
+                    && want.psip.video == on_air_video[i]
+                    && want.source_captions == s.plan.source_captions
+                    && capt_pending[i].is_none()
+                {
                     s.plan = want;
                     s.plan.rung.set(r);
                     s.rung_gauge.set(r as u64);
@@ -3424,7 +3565,20 @@ pub fn run<D: SurfaceDevice>(
                     }
                     _ => None,
                 };
-                match open_encoder(
+                // A program a reload makes H.264 takes picture memory from the spare slots.
+                let took = if new_plan.codec != CodecPlan::Mpeg2
+                    && pics[i].is_none_or(|p| p.host.len < h264_picture_bytes_of(&new_plan))
+                {
+                    let need = h264_picture_bytes_of(&new_plan);
+                    pic_pool
+                        .iter()
+                        .position(|(b, _)| *b >= need)
+                        .map(|k| pic_pool.remove(k))
+                        .map(|(_, p)| pics[i].replace(p))
+                } else {
+                    None
+                };
+                let opened = open_encoder(
                     cx.eng,
                     &sessions[i],
                     &new_plan,
@@ -3433,7 +3587,14 @@ pub fn run<D: SurfaceDevice>(
                     pics[i],
                     offline,
                     splice.map(|(_, st)| st),
-                ) {
+                );
+                if opened.is_err()
+                    && let Some(before) = took
+                    && let Some(p) = std::mem::replace(&mut pics[i], before)
+                {
+                    pic_pool.push((p.host.len, p));
+                }
+                match opened {
                     Err(e) => {
                         step_ev.error(format!("the new session was refused: {e}"));
                         if why == "raster" {
@@ -3464,10 +3625,15 @@ pub fn run<D: SurfaceDevice>(
                         let overlap = s.exp.as_ref().and_then(|e| e.overlap).filter(|_| {
                             s.plan.codec == CodecPlan::Mpeg2 && new_plan.codec == CodecPlan::Mpeg2
                         });
+                        // A codec change (SPEC §13.4) is filled too, from either codec (the old
+                        // H.264 encoder codes its last picture again): the new stream starts
+                        // once the old has ended, its PMT switch with it.
+                        let codec_change = s.plan.codec.codec() != new_plan.codec.codec();
                         let fills = s.exp.as_ref().is_none_or(|e| e.fill_repeats)
                             && overlap.is_none()
-                            && s.plan.codec == CodecPlan::Mpeg2
-                            && new_plan.codec == CodecPlan::Mpeg2;
+                            && ((s.plan.codec == CodecPlan::Mpeg2
+                                && new_plan.codec == CodecPlan::Mpeg2)
+                                || codec_change);
                         let (old_period, old_every) = (s.plan.period(), every[i]);
                         let mut old = std::mem::replace(&mut encs[i], new_enc);
                         if !fills && let Err(e) = old.close(&mut cx) {
@@ -3539,12 +3705,22 @@ pub fn run<D: SurfaceDevice>(
                             }
                         });
                         let t_new = timing.p0 + resume[i].unwrap_or(k + 1) * tick;
+                        // (a reload's next switch of the program waits until this stream has
+                        // been on air for half a second: its fill and its first access units
+                        // have left the mux long before)
+                        settled[i] = t_new + HZ / 2;
                         // The fill's last repeat (DTS = PTS) is decoded before the new
                         // stream's first picture, whose DTS is a frame period of the new format
                         // before t_new: from a shorter period to a longer one (720p to 480i) one
                         // old period is not enough, and the new stream's first access unit,
                         // with the mux's new parameters, was refused as out of order.
-                        let until = t_new.saturating_sub(old_period.max(per));
+                        // (an H.264 stream's first access unit is decoded its reordering
+                        // before its first picture is shown)
+                        let new_reorder = match new_plan.codec {
+                            CodecPlan::H264 { .. } => u64::from(encs[i].reorder()) * per,
+                            CodecPlan::Mpeg2 => 0,
+                        };
+                        let until = t_new.saturating_sub(old_period.max(per) + new_reorder);
                         if fills {
                             fill[i] = Some(Fill {
                                 until,
@@ -3580,6 +3756,16 @@ pub fn run<D: SurfaceDevice>(
                             },
                         );
                         step_ev.set("start_bps", es);
+                        // the PMT's video entry changes with the new stream (SPEC §7.8), and
+                        // a reload's captions come with it
+                        if new_plan.psip.video != on_air_video[i] {
+                            on_air_video[i] = new_plan.psip.video.clone();
+                            pmt_pending[i] = Some(new_plan.psip.clone());
+                            step_ev.set("pmt_video", true);
+                        }
+                        if let Some(c) = capt_pending[i].take() {
+                            s.captioner = c;
+                        }
                         s.plan = new_plan;
                         s.plan.rung.set(to);
                         s.rung_gauge.set(to as u64);

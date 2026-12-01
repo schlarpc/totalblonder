@@ -212,6 +212,9 @@ pub struct Targets {
     pub priorities: HashMap<String, crate::decode::Priority>,
     /// The plan `GET /api/config` explains.
     pub running: Arc<Mutex<Plant>>,
+    /// Each carrier's table versions and streams on air (`crate::on_air`): a program whose
+    /// PMT video entry changes keeps it on air in every table until its switch.
+    pub carriers: Vec<(crate::ids::CarrierId, Arc<crate::on_air::CarrierTables>)>,
 }
 
 /// The reload transaction's state: the file and plan that run, the hub's limits, where
@@ -416,6 +419,26 @@ impl Reloader {
 
     fn apply(&mut self, p: &Plan) -> Result<(), String> {
         let hub_part = !p.programs.is_empty() || p.statmux.is_some() || p.overload.is_some();
+        let hub = self
+            .targets
+            .hub
+            .as_ref()
+            .ok_or("the video hub takes no reloads")?;
+        // (the video entries on air are held in the tables first: neither the table thread
+        // nor the hub may make the new entry public before its frame)
+        for c in p.programs.iter().filter(|c| c.pmt_video) {
+            let old = self
+                .plant
+                .carriers
+                .iter()
+                .flat_map(|k| k.programs.iter().map(move |q| (k.id, q)))
+                .find(|(_, q)| q.id == c.plan.id);
+            if let Some((cid, q)) = old
+                && let Some((_, t)) = self.targets.carriers.iter().find(|(id, _)| *id == cid)
+            {
+                t.hold_video(q.psip.number, q.psip.video.clone());
+            }
+        }
         if hub_part {
             let msg = crate::video::HubReload {
                 programs: p
@@ -432,11 +455,6 @@ impl Reloader {
                 statmux: p.statmux,
                 overload: p.overload,
             };
-            let hub = self
-                .targets
-                .hub
-                .as_ref()
-                .ok_or("the video hub takes no reloads")?;
             hub.try_send(msg)
                 .map_err(|e| format!("the video hub did not take the reload: {e}"))?;
         }

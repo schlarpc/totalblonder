@@ -18,7 +18,9 @@ pub enum Effect {
     InPlace,
     /// Applied through the program's encoder switch (SPEC §12.1): the new encoder first, the
     /// old stream ends cleanly, the video PID never runs dry. The program freezes for about
-    /// a second; other programs are not touched.
+    /// a second; other programs are not touched. Where the PMT's video entry changes with it
+    /// (the codec, an H.264 level, the caption service descriptor), the new PMT applies from
+    /// the new stream's first access unit (SPEC §7.8).
     Switch,
     /// Not applied while running: the reload is refused, nothing changes, and the key is
     /// named with this reason. A restart applies it.
@@ -77,10 +79,6 @@ const AUDIO: Effect = Restart(
 const WIRING: Effect = Restart(
     "a program's inputs are wired to its fallback chain at start (re-wiring live is not built)",
 );
-const STREAM_TYPE: Effect = Restart(
-    "the PMT's stream_type of the video changes, which needs a PMT switch of the video at a \
-     frame (not built)",
-);
 const PASSTHROUGH: Effect =
     Restart("passthrough's gates and queues are made with the program's input at start");
 const IDENTITY: Effect = Restart(
@@ -133,7 +131,7 @@ pub const KEYS: &[KeyRule] = &[
     r("telemetry.*", TELEMETRY),
     // what a program inherits
     r("defaults.video.format", Switch),
-    r("defaults.video.codec", STREAM_TYPE),
+    r("defaults.video.codec", Switch),
     r("defaults.video.max_kbps", Switch),
     r("defaults.video.min_kbps", InPlace),
     r("defaults.video.weight", InPlace),
@@ -155,15 +153,9 @@ pub const KEYS: &[KeyRule] = &[
     r("defaults.audio[].passthrough", PASSTHROUGH),
     r("defaults.audio[].trusted_dialnorm", PASSTHROUGH),
     r("defaults.standby_input", WIRING),
-    r(
-        "defaults.captions.from",
-        Restart("the PMT's caption service descriptor changes (a PMT switch at a frame)"),
-    ),
+    r("defaults.captions.from", Switch),
     r("defaults.captions.file", InPlace),
-    r(
-        "defaults.captions.language",
-        Restart("the PMT's caption service descriptor changes (a PMT switch at a frame)"),
-    ),
+    r("defaults.captions.language", Switch),
     r("defaults.passthrough", PASSTHROUGH),
     r("defaults.importance", InPlace),
     // [[carrier]]

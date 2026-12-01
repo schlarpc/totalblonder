@@ -7,50 +7,117 @@
 //! a refusal. So a change the server cannot make live is never half made: the reload is
 //! refused whole.
 
-use std::collections::BTreeMap;
-
 use crate::config::{
     CarrierPlan, CodecPlan, Format, OverloadPlan, Plant, ProgramPlan, StatmuxPlan,
 };
 use crate::time::HZ;
 
-/// What the hub was built for at start, which a reload must fit in: its tick, the formats
-/// its arenas have room for, the H.264 picture memory it took.
+/// What the hub was built for at start, which a reload must fit in: its tick, the MPEG-2
+/// sessions its arenas have room for, the H.264 picture memory it took.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Limits {
     /// The hub's tick, 27 MHz ticks: the shortest frame period of every format at start
     /// (`video::hub_tick`). A format must be a whole number of ticks.
     pub tick: u64,
-    /// Per service, the formats of the MPEG-2 sessions the arenas were sized for: its ladder
-    /// and the rasters it was given room for (`ProgramPlan::reserved_rasters`).
-    pub mpeg2_formats: BTreeMap<String, Vec<Format>>,
-    /// Per service, the bytes of picture memory an H.264 program was given
-    /// (`video::h264_picture_bytes_of`).
-    pub h264_bytes: BTreeMap<String, u64>,
+    /// The MPEG-2 sessions the arenas were sized for at start, per format
+    /// (`video::arena_configs`, with `[tuning.gpu] spare_sessions`).
+    pub mpeg2_sessions: Vec<(Format, u32)>,
+    /// The H.264 picture slots the hub took at start, bytes each, largest first: one for each
+    /// H.264 program's largest format (`video::h264_picture_bytes_of`), and the spare ones of
+    /// the plant's largest picture.
+    pub h264_slots: Vec<u64>,
+    /// `[tuning.gpu] spare_sessions` at start (for the reports).
+    pub spare: u32,
+}
+
+/// Per program of `plans`, whether `[experiment] switch_every_s` gives it a second session.
+fn switching(plant: &Plant, plans: &[&ProgramPlan]) -> Vec<bool> {
+    plans
+        .iter()
+        .map(|p| {
+            plant
+                .experiment
+                .as_ref()
+                .is_some_and(|e| e.applies(&p.service) && e.switch_every.is_some())
+        })
+        .collect()
 }
 
 impl Limits {
     /// The limits of the hub made for `plant`.
     pub fn of(plant: &Plant) -> Limits {
         let plans: Vec<&ProgramPlan> = plant.carriers.iter().flat_map(|c| &c.programs).collect();
-        let mut l = Limits {
+        let cfgs =
+            crate::video::arena_configs(&plans, &switching(plant, &plans), plant.spare_sessions);
+        let largest = plans
+            .iter()
+            .map(|p| crate::video::h264_picture_bytes_of(p))
+            .max()
+            .unwrap_or(0);
+        let mut h264_slots: Vec<u64> = plans
+            .iter()
+            .filter(|p| p.codec != CodecPlan::Mpeg2)
+            .map(|p| crate::video::h264_picture_bytes_of(p))
+            .chain((0..plant.spare_sessions).map(|_| largest))
+            .collect();
+        h264_slots.sort_unstable_by(|a, b| b.cmp(a));
+        Limits {
             tick: crate::video::hub_tick(&plans),
-            ..Limits::default()
-        };
-        for p in plans {
-            match p.codec {
-                CodecPlan::Mpeg2 => {
-                    let mut f: Vec<Format> = p.ladder.clone();
-                    f.extend(p.reserved_rasters());
-                    l.mpeg2_formats.insert(p.service.clone(), f);
-                }
-                CodecPlan::H264 { .. } => {
-                    l.h264_bytes
-                        .insert(p.service.clone(), crate::video::h264_picture_bytes_of(p));
-                }
+            mpeg2_sessions: crate::video::session_counts(&cfgs),
+            h264_slots,
+            spare: plant.spare_sessions,
+        }
+    }
+
+    /// Why the hub cannot hold `plant`'s programs (its arenas were sized at start), if it
+    /// cannot: the MPEG-2 sessions of each format it needs (its programs, their ladders' and
+    /// rasters' reserves, one for a switch) against those the arenas have room for, and its
+    /// H.264 programs' pictures against the slots taken at start.
+    pub fn fit(&self, plant: &Plant) -> Vec<Refusal> {
+        let plans: Vec<&ProgramPlan> = plant.carriers.iter().flat_map(|c| &c.programs).collect();
+        let mut v = Vec::new();
+        let need = crate::video::session_counts(&crate::video::arena_configs(
+            &plans,
+            &switching(plant, &plans),
+            0,
+        ));
+        for (f, n) in need {
+            let have = self
+                .mpeg2_sessions
+                .iter()
+                .find(|(g, _)| *g == f)
+                .map_or(0, |(_, n)| *n);
+            if n > have {
+                v.push(refuse(
+                    format!("MPEG-2 {} sessions", f.name()),
+                    format!(
+                        "the new plan needs {n} (its programs of the format, their ladders' and \
+                         rasters' reserves, one for a switch); the GPU's arenas were sized at \
+                         start for {have} (with [tuning.gpu] spare_sessions = {})",
+                        self.spare
+                    ),
+                ));
             }
         }
-        l
+        let mut need: Vec<u64> = plans
+            .iter()
+            .filter(|p| p.codec != CodecPlan::Mpeg2)
+            .map(|p| crate::video::h264_picture_bytes_of(p))
+            .collect();
+        need.sort_unstable_by(|a, b| b.cmp(a));
+        let fits = need.len() <= self.h264_slots.len()
+            && need.iter().zip(&self.h264_slots).all(|(n, h)| n <= h);
+        if !fits {
+            v.push(refuse(
+                "H.264 picture memory",
+                format!(
+                    "the new plan's H.264 programs need pictures of {need:?} bytes; the GPU's \
+                     arenas were sized at start for {:?} (with [tuning.gpu] spare_sessions = {})",
+                    self.h264_slots, self.spare
+                ),
+            ));
+        }
+        v
     }
 }
 
@@ -82,8 +149,13 @@ pub struct ProgramChange {
     pub limits: bool,
     /// Its importance changes.
     pub priority: bool,
-    /// Its subtitle file changes.
+    /// Its subtitle file changes, or its captions are turned on or off: the hub takes the
+    /// new captioner with the switch when `video`, else at once.
     pub captions: bool,
+    /// Its PMT's video entry changes (codec, level, caption service descriptor): the PMT
+    /// changes at the new stream's first access unit (SPEC §7.8), and until then every table
+    /// keeps the entry on air (`on_air::CarrierTables::hold_video`).
+    pub pmt_video: bool,
 }
 
 /// What a reload applies, in the order it is applied: the hub (programs, statmux, overload),
@@ -124,7 +196,10 @@ impl Plan {
                 what.push("importance");
             }
             if p.captions {
-                what.push("subtitle file");
+                what.push("captions");
+            }
+            if p.pmt_video {
+                what.push("the PMT's video entry at the new stream's first access unit");
             }
             if what.is_empty() {
                 what.push("names");
@@ -187,6 +262,7 @@ fn program(
         limits: false,
         priority: false,
         captions: false,
+        pmt_video: false,
     };
     // names: only in the tables (the CVCT, the EIT, a PMT's component names)
     m.psip.channel.short_name = new.psip.channel.short_name.clone();
@@ -198,22 +274,20 @@ fn program(
     }
     let names = m.psip != old.psip;
     // the video
+    // (captions turned on or off, or from the input: a new stream, whose PMT entry and
+    // pictures change together at its first access unit)
+    let captions_on = |p: &ProgramPlan| (p.subtitles.is_some(), p.source_captions);
     let video = old.format != new.format
         || old.max_bps != new.max_bps
         || old.vbv_bits != new.vbv_bits
         || old.film != new.film
         || old.ladder != new.ladder
         || old.raster_source != new.raster_source
-        || old.codec != new.codec;
+        || old.codec != new.codec
+        || old.psip.video != new.psip.video
+        || captions_on(old) != captions_on(new);
     if video {
         let what = format!("service {:?}: video", old.service);
-        if std::mem::discriminant(&old.codec) != std::mem::discriminant(&new.codec) {
-            return Err(refuse(
-                what,
-                "the codec changes: the PMT's stream_type changes with it, which needs a PMT \
-                 switch of the video at a frame (not built)",
-            ));
-        }
         if old.passthrough.is_some() || new.passthrough.is_some() {
             return Err(refuse(
                 what,
@@ -237,45 +311,6 @@ fn program(
                 ),
             ));
         }
-        match new.codec {
-            CodecPlan::Mpeg2 => {
-                let room = limits.mpeg2_formats.get(&old.service);
-                let need: Vec<Format> = new
-                    .ladder
-                    .iter()
-                    .copied()
-                    .chain(new.reserved_rasters())
-                    .collect();
-                if let Some(f) = need.iter().find(|f| room.is_none_or(|r| !r.contains(f))) {
-                    return Err(refuse(
-                        what,
-                        format!(
-                            "the GPU's arenas were sized at start for this program's formats \
-                             ({}); {} has no room",
-                            room.map_or(String::new(), |r| r
-                                .iter()
-                                .map(|f| f.name())
-                                .collect::<Vec<_>>()
-                                .join(", ")),
-                            f.name()
-                        ),
-                    ));
-                }
-            }
-            CodecPlan::H264 { .. } => {
-                let had = limits.h264_bytes.get(&old.service).copied().unwrap_or(0);
-                let need = crate::video::h264_picture_bytes_of(new);
-                if need > had {
-                    return Err(refuse(
-                        what,
-                        format!(
-                            "the H.264 picture memory was sized at start ({had} bytes); the new \
-                             formats need {need}"
-                        ),
-                    ));
-                }
-            }
-        }
         m.format = new.format;
         m.max_bps = new.max_bps;
         m.vbv_bits = new.vbv_bits;
@@ -283,6 +318,9 @@ fn program(
         m.ladder = new.ladder.clone();
         m.raster_source = new.raster_source;
         m.codec = new.codec;
+        m.source_captions = new.source_captions;
+        c.pmt_video = old.psip.video != new.psip.video;
+        m.psip.video = new.psip.video.clone();
         c.video = true;
     }
     if old.min_bps != new.min_bps || old.weight != new.weight {
@@ -294,7 +332,9 @@ fn program(
         m.priority = new.priority;
         c.priority = true;
     }
-    if old.subtitles != new.subtitles && old.subtitles.is_some() && new.subtitles.is_some() {
+    if old.subtitles != new.subtitles
+        && (c.video || old.subtitles.is_some() == new.subtitles.is_some())
+    {
         m.subtitles = new.subtitles.clone();
         c.captions = true;
     }
@@ -375,6 +415,8 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
             schedule: new.schedule.clone(),
         });
     }
+    // the hub's arenas, sized at start, must hold the new plan's sessions and pictures
+    refused.extend(limits.fit(new));
     // whatever is still different cannot be applied live
     m.warnings.clone_from(&new.warnings);
     m.notes.clone_from(&new.notes);
@@ -722,11 +764,10 @@ mod tests {
     #[test]
     fn what_needs_a_restart() {
         let a = base("", "");
-        let r = refused(&a, &base("", ", codec = \"h264\""));
-        assert!(r.contains("codec"), "{r}");
-        // (and with it a name change, which alone would apply: refused whole)
-        let both =
-            base("", ", codec = \"h264\"").replace("short_name = \"P1\"", "short_name = \"X\"");
+        // (an audio layout, and with it a name change, which alone would apply: refused whole)
+        let both = a
+            .replace("label = \"Main\" ", "label = \"Main\", layout = \"5.1\" ")
+            .replace("short_name = \"P1\"", "short_name = \"X\"");
         assert!(run(&a, &both).is_err());
         let r = refused(
             &a,
@@ -771,15 +812,29 @@ mod tests {
         );
         let r = refused(&a, &more);
         assert!(r.contains("programs"), "{r}");
-        let r = refused(
-            &a,
-            &a.replace("captions = { from = \"file\", file = \"/x.srt\" }\n", ""),
-        );
-        assert!(r.contains("captions"), "{r}");
+    }
+
+    /// A change of the PMT's video entry is a switch whose PMT changes at the new stream's
+    /// first access unit: the codec (in the spare H.264 picture memory), captions off.
+    #[test]
+    fn the_video_entry_switches() {
+        let a = base("", "");
+        let p = run(&a, &base("", ", codec = \"h264\"")).unwrap();
+        let c = &p.programs[0];
+        assert_eq!(c.service, "t");
+        assert!(c.video && c.pmt_video, "{p:?}");
+        let off = a.replace("captions = { from = \"file\", file = \"/x.srt\" }\n", "");
+        let p = run(&a, &off).unwrap();
+        let c = &p.programs[0];
+        assert!(c.video && c.captions && c.pmt_video, "{p:?}");
+        // without the spare picture memory, the codec change is refused with the arithmetic
+        let none = |t: &str| t.replace("[statmux]", "[tuning.gpu]\nspare_sessions = 0\n[statmux]");
+        let r = refused(&none(&a), &none(&base("", ", codec = \"h264\"")));
+        assert!(r.contains("H.264 picture memory"), "{r}");
     }
 
     /// A program may go to a format of the ladder it was built with (the arenas have room for
-    /// it); not to one another program's ladder has.
+    /// it), and to one more session of a format the plant's MPEG-2 programs use in the spare.
     #[test]
     fn the_hub_s_limits() {
         let a = base(", format = \"1080i\", max_kbps = 15000", "");
@@ -789,13 +844,14 @@ mod tests {
         )
         .unwrap();
         assert!(p.programs[0].video, "{p:?}");
-        let r = refused(
-            &a,
-            &base(
-                ", format = \"1080i\", max_kbps = 15000",
-                ", format = \"1080i\", max_kbps = 15000, ladder = []",
-            ),
+        // one more 1080i session: the spare's (`spare_sessions`, 1 by default), not without it
+        let up = base(
+            ", format = \"1080i\", max_kbps = 15000",
+            ", format = \"1080i\", max_kbps = 15000, ladder = []",
         );
-        assert!(r.contains("arenas"), "{r}");
+        assert!(run(&a, &up).is_ok());
+        let none = |t: &str| t.replace("[statmux]", "[tuning.gpu]\nspare_sessions = 0\n[statmux]");
+        let r = refused(&none(&a), &none(&up));
+        assert!(r.contains("arenas") && r.contains("1080i"), "{r}");
     }
 }
