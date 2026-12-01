@@ -196,6 +196,10 @@ struct Pending {
     started: bool,
     /// A PMT switch ([`Carousel::switch`]).
     switch: bool,
+    /// The version of a table sent at once ([`Carousel::switch`], [`Carousel::send_now`]):
+    /// a later instance of another version queues behind it rather than dropping it, so
+    /// every version given airs (A/65 §6.2: a version steps by one per change).
+    version: Option<u8>,
 }
 
 #[derive(Debug)]
@@ -445,6 +449,7 @@ impl Carousel {
                 cursor: Cursor::new(sections),
                 started: false,
                 switch: false,
+                version: None,
             };
             // Keep due order behind a started head.
             let skip = usize::from(q.pending.front().is_some_and(|h| h.started));
@@ -589,6 +594,7 @@ impl Carousel {
                 cursor: Cursor::new(table.sections.clone()),
                 started: false,
                 switch: true,
+                version: Some(table.version.get()),
             },
         );
         self.switching.retain(|s| s.0 != table.pid);
@@ -599,7 +605,8 @@ impl Carousel {
     /// Makes `table` (already in the set) the content of its entry and sends it at once, ahead
     /// of every other table of its PID not yet started (a PMT switch's companions, the MGT and
     /// CVCT that describe the program's new streams, [`crate::Mux::pmt_at_with`]). The next
-    /// regular instance is one period from `now`. False when the carousel has no such table.
+    /// regular instance is one period from `now`. An instance of another version sent at once
+    /// and not yet started stays ahead of it. False when the carousel has no such table.
     pub fn send_now(&mut self, table: &Table, now: u64) -> bool {
         let kind = EntryKind::Table(table.kind);
         let Some(i) = self
@@ -616,7 +623,9 @@ impl Carousel {
         e.sections = table.sections.clone();
         e.next_due = now + e.period;
         e.queued = true;
-        q.pending.retain(|p| p.started || p.entry != i);
+        q.pending.retain(|p| {
+            p.started || p.entry != i || p.version.is_some_and(|v| v != table.version.get())
+        });
         let at = q
             .pending
             .iter()
@@ -630,6 +639,7 @@ impl Carousel {
                 cursor: Cursor::new(table.sections.clone()),
                 started: false,
                 switch: true,
+                version: Some(table.version.get()),
             },
         );
         true

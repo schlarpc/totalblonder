@@ -580,3 +580,57 @@ fn the_video_entry_switches_at_a_frame() {
         "captions: PMT versions"
     );
 }
+
+/// A second reload that changes the video entry again while the first one's switch is still
+/// on its way (its new stream's first access unit not yet coded) must not separate any PMT
+/// from the MGT and CVCT that describe it: the storm's `VCT-SLD` (SPEC §13.4). Each switch
+/// carries its own tables, built for exactly the entry it puts on air; none proceeds without
+/// them. The second reload comes 0.05 to 0.6 s after the first: before, at and after the first
+/// H.264 access unit (x264's latency is about 0.37 s).
+#[test]
+#[ignore = "slow on the reference kernels (minutes): run by hand, see the module documentation"]
+fn a_switch_never_goes_without_its_tables() {
+    let gpu = std::env::var("TB_RELOAD_TEST_GPU").unwrap_or_else(|_| "ref".into());
+    if worker().is_none() {
+        eprintln!("skipped: no tb-encworker (set TB_ENCWORKER)");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let h264 = "format = \"480i\", max_kbps = 4000, codec = \"h264\"";
+    let base = plant(&gpu, false, "", "A", B480);
+    let none = run(d, "race-none", &base, &[], 8.0);
+    for (k, gap) in [0.05, 0.2, 0.35, 0.6].into_iter().enumerate() {
+        let name = format!("race-{k}");
+        let r = run(
+            d,
+            &name,
+            &base,
+            &[
+                (2.0, plant(&gpu, false, "", "A", h264)),
+                (2.0 + gap, plant(&gpu, false, "", "A", B480)),
+            ],
+            8.0,
+        );
+        assert_eq!(r.results, vec!["applied", "applied"], "{name}");
+        clean(&r.ts[0], &name);
+        assert_eq!(
+            differing(&pids(&none.ts[1]), &pids(&r.ts[1])),
+            Vec::<u16>::new(),
+            "{name}: carrier 2"
+        );
+        let (pmt, cvct) = (pmt_versions(&r.ts[0], 0x40), cvct_versions(&r.ts[0]));
+        // (each version one more than the last; the CVCT moves with the PMT)
+        assert!(
+            pmt.windows(2).all(|w| w[1] == (w[0] + 1) % 32),
+            "{name}: PMT {pmt:?}"
+        );
+        assert!(
+            cvct.windows(2).all(|w| w[1] == (w[0] + 1) % 32),
+            "{name}: CVCT {cvct:?}"
+        );
+        let gap_ms = pts_gap_ms(&r.ts[0], 0x41);
+        assert!(gap_ms < 110.0, "{name}: a hole of {gap_ms:.1} ms");
+        eprintln!("{name}: PMT {pmt:?} CVCT {cvct:?} largest gap {gap_ms:.1} ms");
+    }
+}

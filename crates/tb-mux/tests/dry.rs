@@ -798,3 +798,101 @@ fn a_video_pmt_switch_goes_after_the_last_repeat() {
     );
     assert!(pes[first_new..].iter().all(|p| p.first > pmt_at));
 }
+
+/// Table sets that come while a video PMT switch waits keep their MGT and CVCT back until the
+/// switch is done (SPEC §7.8); two of them with different versions must both air, in order,
+/// so every version steps by one (A/65 §6.2). Until 2026-12-01 the later replaced the
+/// earlier: a reload storm found `SECT-VERSION-STEP` (an MGT 24 -> 26).
+#[test]
+fn kept_back_tables_air_every_version() {
+    use tb_psip::build::TableKind;
+    let mut m = mux(1, 4_000_000);
+    let leap = tb_psip::gps::LeapSeconds(18);
+    let now = tb_psip::gps::GpsSeconds::from_unix(UNIX0, leap).unwrap();
+    let mut versions = tb_psip::version::Versions::new();
+    let mut set_named = |name: &str, video: Option<&tb_psip::lineup::Program>| {
+        let mut p = video.cloned().unwrap_or_else(|| program(1));
+        p.channel.short_name = tb_psip::text::ShortName::new(name).unwrap();
+        let c = tb_psip::lineup::Carrier::new(0x0101, vec![p]).unwrap();
+        tb_psip::build::build(
+            &c,
+            &[],
+            &tb_psip::build::GuideConfig::default(),
+            now,
+            leap,
+            &mut versions,
+        )
+        .unwrap()
+    };
+    m.set_tables(&set_named("A", None));
+    let t = t0(&m);
+    let old = mpeg2(t, 30, 8_000, true);
+    let last_dts = old.last().unwrap().dts.0;
+    let mut new = mpeg2(last_dts + FRAME, 60, 8_000, false);
+    let tstd = tb_mux::VideoTstd::mpeg2(tb_mux::Mpeg2Level::Main, 112 * 16_384, 4_000_000);
+    new[0].reconfig = Some(VideoReconfig::new(
+        &tstd,
+        tb_mux::ts_rate_for(4_000_000, 30_000, 1001, 30),
+        D,
+    ));
+    // the switch: the PMT of another video entry with its MGT and CVCT
+    let mut p = program(1);
+    p.video.leak_valid = true;
+    let with = set_named("B", Some(&p));
+    let pick = |s: &tb_psip::build::TableSet, k: TableKind| {
+        s.tables.iter().find(|t| t.kind == k).unwrap().clone()
+    };
+    let pmt = pick(
+        &with,
+        TableKind::Pmt(tb_psip::lineup::ProgramNumber::new(1).unwrap()),
+    );
+    let also = vec![pick(&with, TableKind::Mgt), pick(&with, TableKind::Cvct)];
+    let later = [set_named("C", Some(&p)), set_named("D", Some(&p))];
+    let n_old = old.len();
+    let aus: Vec<VideoAu> = old.into_iter().chain(new).collect();
+    let arrive = arrivals(&aus);
+    let mut next = 0;
+    let mut seen: Vec<(u8, u8)> = Vec::new();
+    for _ in 0..(4 * 38_800_000 / 1504) {
+        let now = m.clock().stc(m.slot()).0;
+        while next < aus.len() && arrive[next].is_some_and(|a| a <= now) {
+            if next == n_old {
+                m.pmt_at_with(
+                    tb_mux::ProgramKey(0),
+                    tb_mux::Stream::Video,
+                    pmt.clone(),
+                    also.clone(),
+                )
+                .unwrap();
+                // two table sets while the switch waits
+                for s in &later {
+                    m.set_tables(s);
+                }
+            }
+            m.push_video(tb_mux::ProgramKey(0), aus[next].clone())
+                .unwrap();
+            next += 1;
+        }
+        let (_, pk) = m.next_slot();
+        let v = pk.view().unwrap();
+        if v.pid().get() != 0x1FFB || !v.pusi() {
+            continue;
+        }
+        let pl = v.payload();
+        let s = 1 + usize::from(pl[0]);
+        if let (Some(&tid), Some(&b)) = (pl.get(s), pl.get(s + 5))
+            && matches!(tid, 0xC7 | 0xC9)
+            && seen
+                .iter()
+                .rev()
+                .find(|x| x.0 == tid)
+                .is_none_or(|x| x.1 != (b >> 1) & 0x1F)
+        {
+            seen.push((tid, (b >> 1) & 0x1F));
+        }
+    }
+    for tid in [0xC7u8, 0xC9] {
+        let v: Vec<u8> = seen.iter().filter(|x| x.0 == tid).map(|x| x.1).collect();
+        assert_eq!(v, vec![0, 1, 2, 3], "table 0x{tid:X}: versions as aired");
+    }
+}

@@ -45,24 +45,74 @@ pub struct Inner {
     /// and whether the switch to the lineup's has been made. Taken off once the table
     /// thread's lineup has the entry on air.
     pub held_video: std::collections::BTreeMap<u16, (Video, bool)>,
-    /// For a held video entry not yet switched, by program number: the entry the lineup has,
-    /// and the MGT and CVCT as they will be once it is on air (the CVCT's
-    /// service_location_descriptor names the video's stream_type), built by the table thread
-    /// on a copy of the versions, so their versions are those its next build gives them. The
-    /// switch sends them right after its PMT (`tb_mux::Mux::pmt_at_with`).
-    pub next_tables: std::collections::BTreeMap<u16, NextTables>,
+    /// What the table thread's last build was made of ([`BuildInputs`]): a video entry's
+    /// switch builds its MGT and CVCT from it, for exactly the entry it puts on air. `None`
+    /// until the first build.
+    pub inputs: Option<BuildInputs>,
 }
 
-/// The MGT and CVCT of a held video entry's switch ([`Inner::next_tables`]).
+/// The inputs of a carrier's table build but the streams on air and the versions: the
+/// table thread's last (`tables::rebuild`). A switch of a program's video entry builds the
+/// MGT and CVCT of its new entry from them under the lock, so its PMT and the tables that
+/// describe the same entry are made together and go together (SPEC §7.8, §13.4).
 #[derive(Debug, Clone)]
-pub struct NextTables {
-    /// The entry they describe.
-    pub video: Video,
-    /// The tables.
-    pub tables: Vec<tb_psip::build::Table>,
-    /// Their versions as stamped on the copy, recorded in the carrier's versions when the
-    /// switch sends them (so the table thread's next build of the same content keeps them).
-    pub stamps: Vec<(tb_psip::version::Key, tb_psip::version::Stored)>,
+pub struct BuildInputs {
+    /// The lineup, with each program's current rating.
+    pub lineup: Carrier,
+    /// The guide's schedules.
+    pub schedules: Vec<tb_psip::guide::Schedule>,
+    /// The guide's settings.
+    pub guide: tb_psip::build::GuideConfig,
+    /// The rating systems.
+    pub ratings: Vec<tb_psip::rating::RatingSystem>,
+    /// The build's time.
+    pub now: tb_psip::gps::GpsSeconds,
+    /// The leap seconds.
+    pub leap: tb_psip::gps::LeapSeconds,
+}
+
+/// A table's version as stamped.
+type VersionStamp = (tb_psip::version::Key, tb_psip::version::Stored);
+
+impl BuildInputs {
+    /// The MGT and CVCT with the streams `on_air`, built on a copy of `versions`, and the
+    /// versions they took (to be recorded when they are sent, so the table thread's next
+    /// build of the same content keeps them). `None` when the build fails.
+    fn video_tables(
+        &self,
+        on_air: &[OnAir],
+        versions: &Versions,
+    ) -> Option<(Vec<tb_psip::build::Table>, Vec<VersionStamp>)> {
+        let mut v = versions.clone();
+        let set = tb_psip::build::build_on_air(
+            &self.lineup,
+            on_air,
+            &self.schedules,
+            &self.guide,
+            &self.ratings,
+            self.now,
+            self.leap,
+            &mut v,
+        )
+        .ok()?;
+        let tables = set
+            .tables
+            .into_iter()
+            .filter(|t| {
+                matches!(
+                    t.kind,
+                    tb_psip::build::TableKind::Mgt | tb_psip::build::TableKind::Cvct
+                )
+            })
+            .collect();
+        // (the MGT, table_id 0xC7, and the CVCT, 0xC9, on the base PID)
+        let stamps = v
+            .export()
+            .into_iter()
+            .filter(|(k, _)| k.pid == 0x1FFB && matches!(k.table_id, 0xC7 | 0xC9))
+            .collect();
+        Some((tables, stamps))
+    }
 }
 
 /// A carrier's table versions and the state of its streams on air, shared by the table thread
@@ -97,7 +147,7 @@ impl CarrierTables {
                 programs: plan.lineup.programs().to_vec(),
                 on_air,
                 held_video: std::collections::BTreeMap::new(),
-                next_tables: std::collections::BTreeMap::new(),
+                inputs: None,
             }),
         })
     }
@@ -129,11 +179,15 @@ impl CarrierTables {
     }
 
     /// From the next access unit of program `program`'s video on, its video entry is
-    /// `video`: the PMT (the program as on air with that entry) is stamped and tied to that
-    /// access unit (`CarrierMsg::PmtAt`), and the tables keep it from now on. `base` is the
-    /// program as the reload described it (the table thread may not have its lineup yet).
-    /// False when the carrier's queue is full: nothing changed, and the caller tries again
-    /// with its next access unit.
+    /// `base`'s: the PMT (the program as on air with that entry) is stamped and tied to that
+    /// access unit (`CarrierMsg::PmtAt`) with the MGT and CVCT of the same entry, built here
+    /// from the table thread's last inputs ([`BuildInputs`]), and the tables keep it from now
+    /// on. `base` is the program as the reload described it (the table thread may not have
+    /// its lineup yet). The PMT never goes without its MGT and CVCT: false, with nothing
+    /// changed, when they cannot be built or the carrier's queue is full, and the caller
+    /// tries again with its next access unit. A video hub asks
+    /// [`CarrierTables::can_switch`] before it starts the new stream, so this does not fail
+    /// for want of tables.
     pub fn switch_video(
         &self,
         program: crate::ids::ProgramId,
@@ -146,7 +200,7 @@ impl CarrierTables {
             programs,
             on_air,
             held_video,
-            next_tables,
+            inputs,
         } = &mut *g;
         let number = base.number;
         // the program as on air: the reload's description, the current event's rating, the
@@ -156,7 +210,8 @@ impl CarrierTables {
         if let Some(q) = i.and_then(|i| programs.get(i)) {
             p.rating = q.rating.clone();
         }
-        // (the new entry is on air from here: the PMT, and every later audio switch, say it)
+        // (the new entry is on air from here: the PMT, the MGT and CVCT, and every later
+        // audio switch, say it)
         let entry_before = i
             .and_then(|i| on_air.get_mut(i))
             .map(|o| o.video_entry.replace(base.video.clone()));
@@ -165,49 +220,64 @@ impl CarrierTables {
             None => p,
         };
         let saved = versions.clone();
-        let before = held_video.get(&number.get()).cloned();
-        held_video.insert(number.get(), (base.video.clone(), true));
-        // (the MGT and CVCT of the new entry, when the table thread made them for it)
-        let next = next_tables
-            .get(&number.get())
-            .filter(|n| n.video == base.video)
-            .cloned();
-        let also = next.as_ref().map_or_else(Vec::new, |n| n.tables.clone());
-        let sent = match pmt_table(&p, versions) {
-            Ok((t, _)) => tx
-                .try_send(CarrierMsg::PmtAt(program, Stream::Video, t, also))
-                .is_ok(),
-            Err(e) => {
+        let also = inputs
+            .as_ref()
+            .and_then(|b| b.video_tables(on_air, versions));
+        let sent = match (also, pmt_table(&p, versions)) {
+            (Some((also, stamps)), Ok((t, _))) => {
+                let ok = tx
+                    .try_send(CarrierMsg::PmtAt(program, Stream::Video, t, also))
+                    .is_ok();
+                if ok {
+                    for (k, s) in stamps {
+                        versions.put(k, s);
+                    }
+                }
+                ok
+            }
+            (None, _) => {
+                tracing::error!(
+                    program = number.get(),
+                    "PMT switch of the video: its MGT and CVCT cannot be built"
+                );
+                false
+            }
+            (_, Err(e)) => {
                 tracing::error!(program = number.get(), "PMT switch of the video: {e}");
                 false
             }
         };
         if sent {
-            next_tables.remove(&number.get());
-            for (k, s) in next.into_iter().flat_map(|n| n.stamps) {
-                versions.put(k, s);
-            }
+            held_video.insert(number.get(), (base.video.clone(), true));
         } else {
             if let (Some(before), Some(o)) = (entry_before, i.and_then(|i| on_air.get_mut(i))) {
                 o.video_entry = before;
             }
             *versions = saved;
-            match before {
-                Some(b) => held_video.insert(number.get(), b),
-                None => held_video.remove(&number.get()),
-            };
         }
         sent
     }
 
-    /// Whether the table thread has made the MGT and CVCT for the program numbered `number`
-    /// with `video` on air ([`Inner::next_tables`]): its switch waits for them (a switch
-    /// without them would leave the CVCT describing the old entry until the next build).
-    pub fn prepared(&self, number: ProgramNumber, video: &Video) -> bool {
-        self.lock()
-            .next_tables
-            .get(&number.get())
-            .is_some_and(|n| n.video == *video)
+    /// Whether the program numbered `number` can switch its video entry to `video` now: the
+    /// MGT and CVCT of that entry can be built ([`CarrierTables::switch_video`] needs them).
+    /// A video hub asks this before it starts the new stream, and waits while it is false
+    /// (before the table thread's first build, or while a build would fail); it never starts
+    /// a new entry's stream without them.
+    pub fn can_switch(&self, number: ProgramNumber, video: &Video) -> bool {
+        let g = self.lock();
+        let Some(inputs) = g.inputs.as_ref() else {
+            return false;
+        };
+        let mut on = g.on_air.clone();
+        if let Some(o) = g
+            .programs
+            .iter()
+            .position(|p| p.number == number)
+            .and_then(|i| on.get_mut(i))
+        {
+            o.video_entry = Some(video.clone());
+        }
+        inputs.video_tables(&on, &g.versions).is_some()
     }
 
     /// Puts each held video entry ([`CarrierTables::hold_video`]) into the streams on air
@@ -221,75 +291,11 @@ impl CarrierTables {
                     .iter()
                     .any(|p| p.number.get() == *n && p.video == *v))
         });
-        Self::holds_into(&inner.held_video, &mut inner.on_air, lineup, None);
-    }
-
-    /// The held entries into `on_air` (in `lineup`'s order), but for the program numbered
-    /// `but`.
-    fn holds_into(
-        held: &std::collections::BTreeMap<u16, (Video, bool)>,
-        on_air: &mut [OnAir],
-        lineup: &Carrier,
-        but: Option<u16>,
-    ) {
-        for (o, p) in on_air.iter_mut().zip(lineup.programs()) {
-            o.video_entry = match held.get(&p.number.get()) {
-                Some((v, _)) if Some(p.number.get()) != but => Some(v.clone()),
-                _ => None,
-            };
-        }
-    }
-
-    /// For each held video entry not yet switched whose lineup entry differs, the MGT and
-    /// CVCT as they will be once the lineup's is on air ([`Inner::next_tables`]): `build`
-    /// makes a table set of a lineup on a copy of the versions.
-    pub fn prepare_next(
-        inner: &mut Inner,
-        lineup: &Carrier,
-        mut build: impl FnMut(
-            &[OnAir],
-            &mut tb_psip::version::Versions,
-        ) -> Option<tb_psip::build::TableSet>,
-    ) {
-        inner.next_tables.clear();
-        let pending: Vec<(u16, Video)> = lineup
-            .programs()
-            .iter()
-            .filter_map(|p| match inner.held_video.get(&p.number.get()) {
-                Some((v, false)) if *v != p.video => Some((p.number.get(), p.video.clone())),
-                _ => None,
-            })
-            .collect();
-        for (n, video) in pending {
-            let mut on = inner.on_air.clone();
-            Self::holds_into(&inner.held_video, &mut on, lineup, Some(n));
-            let mut v = inner.versions.clone();
-            if let Some(set) = build(&on, &mut v) {
-                let tables: Vec<tb_psip::build::Table> = set
-                    .tables
-                    .into_iter()
-                    .filter(|t| {
-                        matches!(
-                            t.kind,
-                            tb_psip::build::TableKind::Mgt | tb_psip::build::TableKind::Cvct
-                        )
-                    })
-                    .collect();
-                // (the MGT, table_id 0xC7, and the CVCT, 0xC9, on the base PID)
-                let stamps = v
-                    .export()
-                    .into_iter()
-                    .filter(|(k, _)| k.pid == 0x1FFB && matches!(k.table_id, 0xC7 | 0xC9))
-                    .collect();
-                inner.next_tables.insert(
-                    n,
-                    NextTables {
-                        video,
-                        tables,
-                        stamps,
-                    },
-                );
-            }
+        for (o, p) in inner.on_air.iter_mut().zip(lineup.programs()) {
+            o.video_entry = inner
+                .held_video
+                .get(&p.number.get())
+                .map(|(v, _)| v.clone());
         }
     }
 
@@ -462,8 +468,12 @@ mod tests {
     }
 
     fn plant(audio: &str) -> crate::config::Plant {
+        plant_with(audio, "format = \"480i\", max_kbps = 4000")
+    }
+
+    fn plant_with(audio: &str, video: &str) -> crate::config::Plant {
         let text = format!(
-            "[[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n[[carrier.program]]\nnumber = 1\nid = \"s\"\nshort_name = \"S\"\nvirtual_channel = \"20.1\"\nsource_id = 1\nvideo = {{ format = \"480i\", max_kbps = 4000 }}\naudio = [ {audio} ]\n"
+            "[[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n[[carrier.program]]\nnumber = 1\nid = \"s\"\nshort_name = \"S\"\nvirtual_channel = \"20.1\"\nsource_id = 1\nvideo = {{ {video} }}\naudio = [ {audio} ]\n"
         );
         crate::config::load(&text).unwrap()
     }
@@ -590,5 +600,91 @@ mod tests {
         assert!(!s.switch(2, &tx));
         assert_eq!(channels(&t.lock().on_air[0].audio[0]), Some(4));
         assert_eq!(pmt_version(&build(&t)), 2);
+    }
+
+    /// The slow-table path: a video entry's switch before the table thread has built anything
+    /// (or while its build would fail) is refused whole, so the hub does not start the new
+    /// stream; once a build has been made, the switch carries the MGT and CVCT of exactly its
+    /// entry, each one version on, and the table thread's next build keeps those versions.
+    #[test]
+    fn a_video_switch_never_goes_without_its_tables() {
+        let p = plant("{ rate_kbps = 192 }");
+        let c = &p.carriers[0];
+        let h264 = plant_with(
+            "{ rate_kbps = 192 }",
+            "format = \"480i\", max_kbps = 4000, codec = \"h264\"",
+        );
+        let new = h264.carriers[0].lineup.programs()[0].clone();
+        assert_ne!(new.video, c.lineup.programs()[0].video);
+        let t = CarrierTables::new(c, Versions::new());
+        let id = c.programs[0].id;
+        let (tx, rx) = std::sync::mpsc::sync_channel(4);
+        t.hold_video(new.number, c.lineup.programs()[0].video.clone());
+        // no build yet: refused, nothing sent, nothing changed
+        assert!(!t.can_switch(new.number, &new.video));
+        assert!(!t.switch_video(id, &new, &tx));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(t.lock().on_air[0].video_entry, None);
+        assert_eq!(t.lock().held_video.get(&1).map(|h| h.1), Some(false));
+        // the table thread's build (of the new lineup, the old entry held)
+        let build = |t: &CarrierTables, lineup: &Carrier| {
+            let mut g = t.lock();
+            CarrierTables::apply_holds(&mut g, lineup);
+            g.programs = lineup.programs().to_vec();
+            let Inner {
+                versions, on_air, ..
+            } = &mut *g;
+            let now = tb_psip::gps::GpsSeconds(1_400_000_000);
+            let set = tb_psip::build::build_on_air(
+                lineup,
+                on_air,
+                &[],
+                &p.guide,
+                &[],
+                now,
+                p.leap,
+                versions,
+            )
+            .unwrap();
+            g.inputs = Some(BuildInputs {
+                lineup: lineup.clone(),
+                schedules: Vec::new(),
+                guide: p.guide,
+                ratings: Vec::new(),
+                now,
+                leap: p.leap,
+            });
+            set
+        };
+        let version = |tables: &[tb_psip::build::Table], kind: tb_psip::build::TableKind| {
+            tables
+                .iter()
+                .find(|t| t.kind == kind)
+                .map(|t| t.version.get())
+        };
+        let lineup = &h264.carriers[0].lineup;
+        let first = build(&t, lineup);
+        let cvct0 = version(&first.tables, tb_psip::build::TableKind::Cvct).unwrap();
+        assert!(t.can_switch(new.number, &new.video));
+        assert!(t.switch_video(id, &new, &tx));
+        match rx.try_recv().unwrap() {
+            CarrierMsg::PmtAt(_, Stream::Video, pmt, also) => {
+                assert_eq!(pmt.version.get(), 1);
+                assert_eq!(
+                    version(&also, tb_psip::build::TableKind::Cvct),
+                    Some((cvct0 + 1) % 32)
+                );
+                assert!(version(&also, tb_psip::build::TableKind::Mgt).is_some());
+                assert_eq!(also.len(), 2);
+            }
+            _ => panic!("not a video switch"),
+        }
+        // the next build describes the same entry with the same versions
+        let next = build(&t, lineup);
+        assert_eq!(
+            version(&next.tables, tb_psip::build::TableKind::Cvct),
+            Some((cvct0 + 1) % 32)
+        );
+        assert!(t.lock().held_video.is_empty());
     }
 }

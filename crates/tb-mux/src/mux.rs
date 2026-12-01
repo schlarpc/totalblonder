@@ -659,11 +659,21 @@ enum PmtChange {
     Set(Table),
 }
 
-/// Applies the table sets' PMTs at the front of `changes`: no switch is waiting before them.
-fn settle(changes: &mut VecDeque<PmtChange>, carousel: &mut Carousel) {
+/// Applies the table sets' tables at the front of `changes`: no switch is waiting before
+/// them. A kept-back MGT or CVCT with a later version still queued behind it is sent at once
+/// (`now`), so its version airs: the table thread stamped it, and a version steps by one per
+/// change (A/65 §6.2).
+fn settle(changes: &mut VecDeque<PmtChange>, carousel: &mut Carousel, now: u64) {
     while matches!(changes.front(), Some(PmtChange::Set(_))) {
         if let Some(PmtChange::Set(t)) = changes.pop_front() {
-            carousel.replace(&t);
+            let later = changes
+                .iter()
+                .any(|c| matches!(c, PmtChange::Set(x) if x.pid == t.pid && x.kind == t.kind));
+            if later && !matches!(t.kind, TableKind::Pmt(_)) {
+                carousel.send_now(&t, now);
+            } else {
+                carousel.replace(&t);
+            }
         }
     }
 }
@@ -681,7 +691,7 @@ fn switch_valid(
     now: u64,
     slot: u64,
 ) -> bool {
-    settle(changes, carousel);
+    settle(changes, carousel, now);
     let Some(pos) = changes
         .iter()
         .position(|c| matches!(c, PmtChange::Switch { id, .. } if *id == s))
@@ -797,7 +807,7 @@ fn switch_done(
             stats.max_switch_wait = stats.max_switch_wait.max(now.saturating_sub(r));
         }
     }
-    settle(changes, carousel);
+    settle(changes, carousel, now);
 }
 
 /// Keeps a complete switch report, the oldest given up beyond [`SWITCH_REPORTS_MAX`].
@@ -1094,7 +1104,7 @@ impl Mux {
         let numbers: Vec<u16> = self.programs.iter().map(|p| p.number).collect();
         let mut waiting: Vec<(Pid, TableKind)> = Vec::new();
         for p in self.programs.iter_mut() {
-            settle(&mut p.changes, &mut self.carousel);
+            settle(&mut p.changes, &mut self.carousel, now);
         }
         for t in &set.tables {
             // a program's PMT, or a table a waiting switch sends with its PMT
@@ -1116,8 +1126,15 @@ impl Mux {
                 .iter()
                 .rposition(|c| matches!(c, PmtChange::Switch { .. }))
                 .map_or(0, |i| i + 1);
+            // (a kept table of another version stays: its version airs before this one's)
             match p.changes.iter_mut().skip(tail).find_map(|c| match c {
-                PmtChange::Set(x) if x.pid == t.pid && x.kind == t.kind => Some(x),
+                PmtChange::Set(x)
+                    if x.pid == t.pid
+                        && x.kind == t.kind
+                        && (x.version == t.version || matches!(t.kind, TableKind::Pmt(_))) =>
+                {
+                    Some(x)
+                }
                 _ => None,
             }) {
                 Some(x) => *x = t.clone(),

@@ -3412,15 +3412,14 @@ pub fn run<D: SurfaceDevice>(
                 let Some(from) = reload_switch[i] else {
                     continue;
                 };
-                // (a new PMT video entry waits, up to 2 s, for the MGT and CVCT the table
-                // thread makes for it, which go with its PMT)
+                // (a new PMT video entry goes with the MGT and CVCT that describe it: the
+                // switch waits, however long, until they can be built; it never goes without)
                 let tables_ready = {
                     let s = &sessions[i];
-                    let want = s.ladder.first().map(|p| &p.psip);
+                    let r = s.plan.rung.get().min(s.ladder.len().saturating_sub(1));
+                    let want = s.ladder.get(r).map(|p| &p.psip);
                     want.is_none_or(|w| {
-                        w.video == on_air_video[i]
-                            || wake >= from + 2 * HZ
-                            || s.tables.prepared(w.number, &w.video)
+                        w.video == on_air_video[i] || s.tables.can_switch(w.number, &w.video)
                     })
                 };
                 if wake < from
@@ -3513,6 +3512,21 @@ pub fn run<D: SurfaceDevice>(
                 }
             }
         }
+        // A step that changes the PMT's video entry starts its stream only when the MGT and
+        // CVCT of the new entry can be built: its PMT goes with them (SPEC §7.8). Else it
+        // waits (a reload's is tried again at the next tick).
+        let step = match step {
+            Some((i, p, _, why))
+                if p.psip.video != on_air_video[i]
+                    && !sessions[i].tables.can_switch(p.psip.number, &p.psip.video) =>
+            {
+                if why == "reload" {
+                    reload_switch[i] = Some(wake);
+                }
+                None
+            }
+            s => s,
+        };
         if let (Some((i, new_plan, to, why)), Some(setup)) = (step, overload.as_ref()) {
             {
                 // a step of the governor goes to the new rung at the input's raster

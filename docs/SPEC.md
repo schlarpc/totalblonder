@@ -2558,12 +2558,23 @@ second later. *restart*: refused.
   the program's video as on air (`tb_psip::build::OnAir::video_entry`): the PMT and the CVCT
   describe it, the EIT the lineup's (the event as planned, A/65 §6.9). The CVCT's
   service_location_descriptor names the video's stream_type, and the MGT names the CVCT's
-  version, so both change with the PMT: the table thread builds them for the new entry on a
-  copy of the versions (`on_air::CarrierTables::prepare_next`, the versions its next build
-  gives the same content), the switch hands them to the mux with its PMT
+  version, so both change with the PMT. The switch builds them itself, under the tables'
+  lock, for exactly the entry it puts on air: from the table thread's last build's inputs
+  (`on_air::BuildInputs`: the lineup, the schedules, the guide's settings, the ratings, the
+  time) on a copy of the versions, whose MGT and CVCT stamps it keeps (the versions the
+  table thread's next build gives the same content). It hands them to the mux with its PMT
   (`tb_mux::Mux::pmt_at_with`), and the mux sends them right after the PMT and keeps a table
-  set's MGT and CVCT back while the switch waits (a storm before this found `VCT-SLD` twice
-  in 89 switches: the CVCT had gone 0.6 s early). The mux sends a video PMT switch only once
+  set's MGT and CVCT back while the switch waits. A PMT never goes without them: the hub
+  starts a new entry's stream only when they can be built
+  (`on_air::CarrierTables::can_switch`, false before the table thread's first build), and
+  waits for as long as they cannot, with the old stream and the old tables on air; there
+  is no timeout that goes without them. (Until 2026-12-01 the table thread prepared the
+  tables for the lineup's newest entry, and the switch waited up to 2 s for them, then went
+  alone: a second reload during a switch's flight made the prepared tables those of the
+  other entry, the switch went without, and the table thread's next CVCT, not held back,
+  went up to the PMT's wait early. A storm found one such `VCT-SLD` in 62 switches; the
+  offline test `a_switch_never_goes_without_its_tables` made it at once with a second reload
+  0.2 s after the first.) The mux sends a video PMT switch only once
   its access unit may start, and sends no repeat of the old stream after it (that repeat
   would go under the new PMT): with repeats running, the new stream's first PES then waits
   the PMT's validity, about 20 ms, inside the margin (`tb-mux` test

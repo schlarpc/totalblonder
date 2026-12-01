@@ -353,8 +353,8 @@ pub fn rebuild(
             // Built and handed over under the lock, so a PMT switch of the audio thread is
             // either before this set in the queue, and in it, or after it (SPEC §7.8).
             let mut shared = c.tables.lock();
-            // (a video entry a reload changed stays as on air until its frame; the MGT and
-            // CVCT a pending switch sends with its PMT)
+            // (a video entry a reload changed stays as on air until its frame; its switch
+            // builds its MGT and CVCT from this build's inputs)
             crate::on_air::CarrierTables::apply_holds(&mut shared, &lineup);
             shared.programs = lineup.programs().to_vec();
             let crate::on_air::Inner {
@@ -363,11 +363,14 @@ pub fn rebuild(
             let built = build_on_air(
                 &lineup, on_air, &schedules, guide, ratings, now, leap, versions,
             );
-            // (after the build: on a copy of the versions it stamped, so the switch's tables
-            // take the versions after this build's)
-            if !shared.held_video.is_empty() {
-                crate::on_air::CarrierTables::prepare_next(&mut shared, &lineup, |on, v| {
-                    build_on_air(&lineup, on, &schedules, guide, ratings, now, leap, v).ok()
+            if built.is_ok() {
+                shared.inputs = Some(crate::on_air::BuildInputs {
+                    lineup,
+                    schedules,
+                    guide: *guide,
+                    ratings: ratings.to_vec(),
+                    now,
+                    leap,
                 });
             }
             match built {

@@ -238,11 +238,33 @@ switch` a reload. Evidence:
   while the program is H.264 and none otherwise, file descriptors 9 (15 with the worker),
   resident memory 365.0 → 367.3 MB, GPU memory flat (5,095–5,111 MB, other users included),
   metric series 199. Carrier 2 nothing at any severity; carrier 1 nothing at S1 and S2, one
-  `VCT-SLD` (S3: the CVCT named MPEG-2 0.36 s before the PMT did, at one switch of 62; not
-  explained yet), S4 only `SECT-VERSION-NOOP` (the EIT note above). Earlier storms found
+  `VCT-SLD` (S3: the CVCT named MPEG-2 0.36 s before the PMT did, at one switch of 62;
+  explained and fixed below), S4 only `SECT-VERSION-NOOP` (the EIT note above). Earlier storms found
   and fixed: the switch's MGT and CVCT taking a version the table thread also gave other
   content (S2), a CVCT sent before its switch (S3), and a second switch overwriting the
   first's pending PMT (an H.264 stream under an MPEG-2 PMT, `EQAM-VIDEO-DRY`).
+- **A switch never goes without its tables [fixed 2026-12-01]** (SPEC §13.4). Cause of the
+  storm's `VCT-SLD`: the table thread prepared the MGT and CVCT for the lineup's newest video
+  entry, and the hub waited up to 2 s for them, then switched alone. A second reload while a
+  switch was in flight (its new stream's first access unit not yet coded) made the prepared
+  tables those of the other entry, so the switch went without them, and the table thread's
+  next CVCT, not held back by the mux, aired before the PMT. Reproduced offline at once
+  (`tests/reload.rs` `a_switch_never_goes_without_its_tables`, the second reload 0.2 s after
+  the first: `VCT-SLD`). Now the switch builds its MGT and CVCT itself, under the tables'
+  lock, from the table thread's last inputs, for exactly its entry; the hub starts a new
+  entry's stream only when they can be built (`CarrierTables::can_switch`) and waits, with
+  no timeout, while they cannot (unit test `a_video_switch_never_goes_without_its_tables`:
+  before the first table build the switch is refused whole). The rerun storm then found
+  `SECT-VERSION-STEP` (S2, an MGT 24 → 26, four times): two table sets kept back while a
+  switch waited, the later replacing the earlier in the mux, so a stamped version never
+  aired. Now each version kept back airs in order (`tb-mux` test
+  `kept_back_tables_air_every_version`: 0, 1, 3 before, 0, 1, 2, 3 after). Offline: the
+  race test at 0.05, 0.2, 0.35 and 0.6 s, PMT and CVCT versions 0, 1, 2, `tb-ts-verify`
+  nothing at S1–S3, carrier 2 byte-identical, largest picture gap 100.1 ms. Storm (bagel,
+  HIP, real time, the same 240 reloads: 180 applied, 30 refused, 30 invalid; 89 switches,
+  75 of them changing the video entry): both carriers nothing at S1–S3 (S4 only
+  `SECT-VERSION-NOOP`); threads 10, file descriptors 9 (15 with the worker), resident memory
+  362.8 → 364.5 MB, GPU memory 5,095–5,111 MB, metric series 199 throughout.
 - **Not built (2026-12-01), refused with the key and why:** audio tracks added, removed or
   changed; passthrough opted in or out and video changes of a passthrough program; programs
   and carriers added, removed or moved; inputs added, removed or re-addressed and a
