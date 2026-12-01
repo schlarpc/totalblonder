@@ -175,6 +175,7 @@ impl<D: SurfaceDevice> ProgramEncoder<D> for Mpeg2 {
             q: au.avg_q,
             units: u32::from(au.units),
             ticket: au.rate_ticket,
+            max_bps: None,
         })
     }
 

@@ -251,6 +251,7 @@ impl Passthrough {
             q: 1.0,
             units: 1,
             ticket: 0,
+            max_bps: au.max_bps,
         }
     }
 }
@@ -380,6 +381,24 @@ mod tests {
         assert!(p.next_au().is_some());
         assert_eq!(stats.grant_late.get(), 0);
         assert_eq!(stats.aus.get(), 2);
+    }
+
+    /// Each access unit goes to the mux with the rate its group was planned at, and the gate
+    /// plans with the mux's margin.
+    #[test]
+    fn planned_rates_and_the_margin_reach_the_mux() {
+        let mut p = Passthrough::new(Codec::Mpeg2, PassStats::default(), tracing::Span::none());
+        let mut a = au(0, true);
+        a.max_bps = Some(6_182_299);
+        p.push(vec![a, au(900_900, false)]);
+        p.now = u64::MAX;
+        p.closing = true;
+        assert_eq!(p.next_au().unwrap().max_bps, Some(6_182_299));
+        assert_eq!(p.next_au().unwrap().max_bps, None);
+        assert_eq!(
+            tb_passthrough::delivery::DRY_MARGIN,
+            tb_mux::VIDEO_DRY_MARGIN as i64
+        );
     }
 
     #[test]

@@ -94,6 +94,10 @@ pub struct Coded {
     /// The ticket of the rate change it is the first to be coded under, else one that matches
     /// no change in progress (`tb_statmux::Controller::access_unit`).
     pub ticket: u32,
+    /// The transport rate its delivery was planned at, bit/s (a passed-through stream's,
+    /// `tb_passthrough::ReleasedAu::max_bps`): the mux sends it no faster
+    /// (`tb_mux::VideoAu::max_bps`). `None` for an encoder's.
+    pub max_bps: Option<u64>,
 }
 
 /// A program's encoder counters, over the life of one encoder (SPEC §11.3 "Program").

@@ -512,6 +512,7 @@ impl X264 {
             q: tb_statmux::h264_qp_to_quantiser_scale(au.qp),
             units: u32::from(au.pic_struct.units()),
             ticket,
+            max_bps: None,
         }
     }
 }

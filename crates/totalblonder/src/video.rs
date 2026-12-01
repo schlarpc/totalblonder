@@ -1043,7 +1043,7 @@ fn deliver(s: &HubSession, c: Coded, reconfig: Option<VideoReconfig>) {
         pts: Stc(s.stc0 + (c.pts.max(0) as u64) * 300),
         dts: Stc(s.stc0 + (c.dts.max(0) as u64) * 300),
         keyframe: c.keyframe,
-        max_bps: None,
+        max_bps: c.max_bps,
         reconfig,
     };
     // (an access unit lost before: the carrier is told first, so this one waits for a key
@@ -1511,10 +1511,15 @@ fn pass_reconfig(
         rate_bps: (!statmux).then(|| top.video_ts_bps(pcr_ms)),
         codec: v.codec,
         // a passed MPEG-2 stream's own buffers (its vbv_buffer_size, level and bit_rate:
-        // H.222.0 §2.4.2.3), which the mux models MBn and EBn with
+        // H.222.0 §2.4.2.3), which the mux models MBn and EBn with, the two together kept
+        // within its vbv_buffer_size (SPEC §6.4: what the modulator takes as its limit)
         mb: match params.and_then(|p| p.mpeg2) {
-            Some(b) => tb_mux::Mpeg2Level::of_profile_and_level(b.profile_and_level)
-                .map(|l| tb_mux::VideoTstd::mpeg2(l, b.vbv_bits, b.bit_rate).mb),
+            Some(b) => tb_mux::Mpeg2Level::of_profile_and_level(b.profile_and_level).map(|l| {
+                tb_mux::Multiplex {
+                    within_bytes: Some(b.vbv_bits / 8),
+                    ..tb_mux::VideoTstd::mpeg2(l, b.vbv_bits, b.bit_rate).mb
+                }
+            }),
             None => v.mb,
         },
         not_before: params.map(|p| Stc(stc0 + p.not_before.0.max(0) as u64)),
