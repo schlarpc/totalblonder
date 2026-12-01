@@ -1581,6 +1581,7 @@ the generation, when it was loaded, the last report) and in the metrics
 | A carrier added (`[[carrier]]` with its programs) | The other carriers are not touched. The new carrier's stream starts at once (null packets, then its tables, alone for
 `start_preamble_ms`, as at a start); each of its programs joins it as a program added (above): its tables go with its first picture, and TVs list it after a scan. With the statmux it has a pool of its own. Its modulator slot: see `--dry-run` (report mode writes nothing; the box shows the input once the slot is set) |
 | A carrier taken off | Each of its programs is taken off as above (the last picture, then its channel leaves the tables); then its PAT, with no program, goes out for half a second, and then its stream stops: the box sees its input go away, as at a stop of the server. The slot is no longer managed: it is left as the box holds it (list it in `[modulator] clear_slots` to have apply mode clear it). The other carriers are not touched. A carrier with the same id, transport stream id or file can be added again once its stream has ended (a few seconds) |
+| `[input] clock` | Every program with an input: as for a new input (a freeze, a few seconds of standby or slate, its input back), all at once. Programs without an input are not touched |
 | `[modulator] clear_slots` | Nothing on air. In `apply` mode the slot is cleared on the box (its URL and name) under the same guards as any write; in `report` mode it is reported as drift |
 | `audio` (a track added or taken off; a track's `codec`, `layout`, `rate_kbps`, `language`, `input_track`) | The picture and the other tracks are not touched. Each changed track changes at one audio frame (32 ms), one track at a time: the PMT (and the channel's entry in the guide's table of channels) names the new track from its first frame, or drops a removed one after its last. A TV playing that track restarts its sound decoder there: expect a short gap or click, and some sets switch to the main track or need the viewer to pick the language again. A track added appears in the TV's audio menu; one taken off disappears (a TV on it falls back to the main track). With the statmux, a wider or added track starts only once video has given up its rate (a fraction of a second); a narrower or removed one gives it back a second after its last frame. No rescan |
 
@@ -1612,7 +1613,7 @@ error on air, and names it:
   pacing = "thread"`);
 - a program's channel, source_id or service type (as a change of a program that stays:
   take it off and add it in two reloads, or restart);
-  `[input] decode` and `clock`; the first HLS input of a plant with no schedule file (its
+  `[input] decode`; the first HLS input of a plant with no schedule file (its
   guide reader is made at start);
 - the output (`[output]`, `[tuning.output]`), the GPU, the decoders, the state file, the
   control API, telemetry, the modulator's settings but `clear_slots` (its address, mode,

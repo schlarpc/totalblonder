@@ -844,7 +844,9 @@ fn start_live(
             delay,
             p0,
             // 59.94 Hz: a field of an interlaced program, a frame of a 720p one
-            plant.input_clock_locked.then_some(450_450),
+            plant
+                .input_clock_locked
+                .then_some(crate::inputs::LOCK_PERIOD),
         ),
         plant.passthrough.clone(),
         ends,
@@ -2339,7 +2341,13 @@ pub fn run_with(
                 let mut set = crate::inputs::InputSet::new(
                     crate::inputs::Backend::Synthetic(vclock.clone()),
                     Arc::new(AtomicBool::new(false)),
-                    (delay, p0, plant.input_clock_locked.then_some(450_450)),
+                    (
+                        delay,
+                        p0,
+                        plant
+                            .input_clock_locked
+                            .then_some(crate::inputs::LOCK_PERIOD),
+                    ),
                     plant.passthrough.clone(),
                     ends,
                     crate::control::SeriesGroup::default(),

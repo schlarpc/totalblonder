@@ -228,6 +228,9 @@ pub struct Plan {
     /// `[tuning.passthrough]` changes: the gates of every program that passes are made anew
     /// at a safe point.
     pub gates: bool,
+    /// `[input] clock` changes: every input is started again with mapper sessions that
+    /// follow or lock to the producer's clock (`crate::inputs`).
+    pub clock: bool,
     /// The modulator supervisor's desired state, when it changes: the programs each stream
     /// carries (compared, never written), and the slots and the RF plan's `carriers_on` as the
     /// carriers added and taken off and `clear_slots` make them (written only in `apply` mode,
@@ -354,6 +357,13 @@ impl Plan {
         }
         if self.gates {
             v.push("passthrough's gate settings (every passing program's gates made anew)".into());
+        }
+        if self.clock {
+            v.push(
+                "[input] clock: every input started again (each program with an input down its \
+                 fallback chain and back up)"
+                    .into(),
+            );
         }
         if self.modulator.is_some() {
             v.push("the modulator supervisor's desired state (the writes it implies below)".into());
@@ -873,6 +883,13 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
     if out.programs.iter().any(|c| c.inputs) {
         out.inputs = true;
     }
+    // `[input] clock`: every runner started again with mapper sessions of the new kind
+    // (`crate::inputs`), every program with an input down its chain and back up
+    if old.input_clock_locked != new.input_clock_locked {
+        m.input_clock_locked = new.input_clock_locked;
+        out.inputs = true;
+        out.clock = true;
+    }
     if old.passthrough != new.passthrough {
         m.passthrough = new.passthrough.clone();
         out.gates = true;
@@ -1065,11 +1082,6 @@ pub fn differences(a: &Plant, b: &Plant) -> Vec<Refusal> {
         spare_cpu_cores,
         "spare CPU cores",
         "the decoder placement is set up at start"
-    );
-    field!(
-        input_clock_locked,
-        "[input] clock",
-        "inputs' mappers are made at start"
     );
     field!(
         control,
@@ -1604,6 +1616,12 @@ mod tests {
         let hls = format!("{a}\n[[input.hls]]\nid = \"h\"\nurl = \"http://127.0.0.1:1/x.m3u8\"\n");
         let r = refused(&a, &hls);
         assert!(r.contains("HLS"), "{r}");
+        // `[input] clock`: every input started again
+        let locked = format!("{a}\n[input]\nclock = \"lock\"\n");
+        for (x, y) in [(&a, &locked), (&locked, &a)] {
+            let p = run(x, y).unwrap();
+            assert!(p.inputs && p.clock && p.programs.is_empty(), "{p:?}");
+        }
     }
 
     /// An experiment (its own file, GUIDE §13) starts, changes and ends with a reload; the

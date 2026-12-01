@@ -114,8 +114,6 @@ const CARRIERS: Effect = Restart(
     "a running carrier's socket, transport stream id or rate is made with it: take the \
      carrier off and add it again (two reloads)",
 );
-const INPUT_CLOCK: Effect =
-    Restart("every input's mapper sessions are made with it (`MapperConfig::lock`)");
 const IDENTITY: Effect = Restart(
     "it is part of the program's identity on air (PIDs, channel number, source_id, \
      service_type)",
@@ -219,7 +217,7 @@ pub const KEYS: &[KeyRule] = &[
     r("carrier[].program[].live_input", Input),
     // [input]
     r("input.decode", DECODE),
-    r("input.clock", INPUT_CLOCK),
+    r("input.clock", Input),
     r("input.*", Input),
     // [[rating_system]]
     r("rating_system", Tables),

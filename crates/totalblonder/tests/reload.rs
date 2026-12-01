@@ -1831,3 +1831,51 @@ fn passthrough_opts_in_and_out() {
     let r = run_inputs(d, "pt-storm", &base, &storm, secs);
     input_change_kept(d, "pt-storm", &none, &r, &want);
 }
+
+/// `[input] clock` changed by reload (SPEC §13.4), offline with synthetic inputs: every input
+/// is started again with mapper sessions of the new kind, so every program with an input
+/// goes down its fallback chain and back up; carrier 2, whose program has none, is
+/// byte-identical to the run without the reload; carrier 1 stays clean and its video decodes.
+#[test]
+#[ignore = "slow on the reference kernels (minutes): run by hand, see the module documentation"]
+fn the_input_clock_changes_through_the_fallback_chain() {
+    let (gpu, _card) = gpu();
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let base = plant_inputs(&gpu, d, Some("u"), Some("x"), None, "127.0.0.1:45879");
+    let s = shift(&base);
+    let (secs, at) = (12.0 + s, 4.0 + s);
+    let none = run_inputs(d, "clock-none", &base, &[], secs);
+    let locked = format!("[input]\nclock = \"lock\"\n{base}");
+    let r = run_inputs(
+        d,
+        "clock",
+        &base,
+        &[(at, locked), (at + 4.0, base.clone())],
+        secs,
+    );
+    assert_eq!(r.results, vec!["applied", "applied"]);
+    assert_eq!(
+        differing(&pids(&none.ts[1]), &pids(&r.ts[1])),
+        Vec::<u16>::new(),
+        "clock: carrier 2"
+    );
+    clean(&r.ts[0], "clock");
+    for pid in [0x31, 0x41] {
+        m2v_clean(&r.ts[0], pid, 1);
+        let es: Vec<u8> = demux(&r.ts[0], pid)
+            .into_iter()
+            .flat_map(|p| p.data)
+            .collect();
+        assert!(ffmpeg_clean(
+            d,
+            &format!("clock-{pid}.m2v"),
+            &es,
+            "mpegvideo"
+        ));
+        assert!(
+            !same_pes(&none.ts[0], &r.ts[0], pid),
+            "clock: {pid:#x} the same"
+        );
+    }
+}

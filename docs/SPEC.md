@@ -3173,12 +3173,18 @@ says (below). *restart*: refused.
   still on its way. (Video and audio of one program in one reload were refused until
   2026-12-01; each step now holds its carrier's table slot, below.)
 - **Inputs [built 2026-12-01]** (class *input*): `[[input.*]]` added, removed or changed (any
-  key but `[input] decode` and `clock`), and a program's `live_input` and `standby_input`,
+  key but `[input] decode`), and a program's `live_input` and `standby_input`,
   through the input set (§9.6): runners started and stopped, programs attached to running
   inputs and detached, each program whose input changed down its fallback chain and back up
   on the new input (§9.5). A network input may feed several programs, also by reload
   (attached without disturbing the programs it feeds: offline, their every packet is the
-  same). Programs a change does not touch are not touched.
+  same). Programs a change does not touch are not touched. **`[input] clock`** (2026-12-01;
+  a restart before): a program's mapper session follows or locks to the producer's clock
+  from its start (`MapperConfig::lock`, §5.3), so a change starts every runner again with
+  sessions of the new kind (`InputSet::apply`, `inputs::LOCK_PERIOD`), and every program
+  with an input goes down its fallback chain and back up, as for a new input. Programs
+  without an input are not touched (offline: their carrier byte-identical,
+  `tests/reload.rs` `the_input_clock_changes_through_the_fallback_chain`).
 - **Passthrough: opting in and out, and the gates' settings [built 2026-12-01]** (class
   *gates*): `passthrough` on a program's video and on each track (and at the levels it is
   inherited from), `video.vbv_delay`, a track's `trusted_dialnorm` and `[tuning.passthrough]`.
@@ -3349,9 +3355,43 @@ says (below). *restart*: refused.
   and sockets (`output`, carrier rate, pacing, interfaces), the GPU, the decoder pool, the
   state file, the control API, telemetry's exporters, the modulator's settings but
   `clear_slots`, turning the statmux on or off, `[input]
-  decode` and `clock`, the first HLS input of a plant with no schedule file. (An experiment is not configuration:
+  decode`, the first HLS input of a plant with no schedule file. (An experiment is not configuration:
   its own file, `--experiment`, is read again at each reload and applied at once, but for a
   passing program's passthrough block; GUIDE §13.)
+- **The restart-only keys, reviewed (2026-12-01).** Moved: `[input] clock` (above). Each
+  that stays, and why:
+  - *Telemetry's endpoints and intervals* (`[telemetry]`, `[tuning.telemetry]`): the
+    exporters are layers of the process's one tracing subscriber, installed once as the
+    global default (`tb_telemetry::init`, `tracing::subscriber::set_global_default`, which
+    cannot be replaced); every thread's events go through it. Making its layers swappable
+    would put a lock or a swap in every event's path, and an old exporter's shutdown blocks
+    on its network. Nothing on air depends on it; a restart costs the carriers about a
+    second.
+  - *`statmux.enabled`*: it is every carrier's rate model, not a setting of it. The
+    configuration's budget counts each program at its `min_kbps` or at its `max_kbps`
+    (`config::load`), each mux sends video at the controller's rates or at the program's
+    static ceiling (`carrier::program_config`), the flexible audio budget and the
+    passthrough worst case exist only with it. Changing all of that on running muxes means
+    every program's rate and every carrier's pool changing at once, which no step order
+    keeps within the pool (`Σ mux rates ≤ pool`) without a gap.
+  - *A running carrier's `destination`, `tsid` and interface*, as one taken off and one added
+    in one transaction: everything of a carrier is keyed by its `CarrierId` (its tables,
+    its statmux controller, the audio thread's and the programs' factory's targets, the
+    table thread's target, the state file's versions by tsid), and the carrier taken off
+    lives until its programs have ended and its last tables have gone (§13.4 "Carriers").
+    Both at once would be two carriers with one id. It stays two reloads (take it off, add
+    it a few seconds later). Viewers would see the same either way: every channel of the
+    carrier lost, its PAT empty for half a second, then nothing until the new stream starts
+    and its programs join it (a TV must re-tune; a new tsid or RF place needs a rescan).
+  - *The control API* (`[control]`): its listener answers the reload itself (`POST
+    /api/reload`, `--reload`); moving it from inside that request would end the answer's
+    connection and leave `--reload` and the NixOS unit's `ExecReload` talking to an address
+    the file no longer names until the change is done. A restart is the clean point.
+  - *`[input] decode`* and `[tuning.decode]`: the decoder placement (`decode::Admission`) is
+    made with the policy and holds every running decoder's seat and the governor's moves;
+    the decoder pool is made with its configuration. A new policy means every seat
+    released and taken again, every decoder worker started again: a fall back of every
+    program with an input at once, which a restart does in less time.
 
 **The rules every applied change keeps**, and where they are shown: programs the change does
 not touch are undisturbed (offline, every packet of their PIDs is identical to a run without
@@ -3483,7 +3523,7 @@ inherited keys are named under `defaults`.
 | `carrier[].program[].service_type` | restart | it is part of the program's identity on air (PIDs, channel number, source_id, service_type) |
 | `carrier[].program[].live_input` | input |  |
 | `input.decode` | restart | the decoder pool and its placement are set up at start |
-| `input.clock` | restart | every input's mapper sessions are made with it (`MapperConfig::lock`) |
+| `input.clock` | input |  |
 | `input.*` | input |  |
 | `rating_system` | tables |  |
 | `rating_system.*` | tables |  |

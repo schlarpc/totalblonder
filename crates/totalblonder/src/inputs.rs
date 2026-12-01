@@ -52,6 +52,10 @@ use crate::time::RealClock;
 /// tried again by its socket thread.
 const WAIT_FOR_STOPPED: Duration = Duration::from_secs(20);
 
+/// The period a locked input's mapper sessions lock to (`[input] clock = "lock"`): 59.94 Hz, a
+/// field of an interlaced program, a frame of a 720p one.
+pub const LOCK_PERIOD: u64 = 450_450;
+
 /// Threads a new runner waits for: those of the runners its reload stopped.
 type Barrier = Arc<Mutex<Stopped>>;
 
@@ -389,6 +393,12 @@ impl InputSet {
         self.reap();
         self.leap = Some(plant.leap);
         self.pass_plan = plant.passthrough.clone();
+        // `[input] clock` (SPEC §13.4): every runner is made anew, its taps' mapper sessions
+        // following or locking to the producer's clock as the plan says now
+        let lock = plant.input_clock_locked.then_some(LOCK_PERIOD);
+        let relock = lock != self.lock;
+        let lock_before = self.lock;
+        self.lock = lock;
         let mut ids = self.ids.clone();
         let carried = ids.carry(&plant.inputs);
         let wants = self.wants(plant, &carried);
@@ -399,9 +409,10 @@ impl InputSet {
             .runners
             .iter()
             .filter(|(k, r)| {
-                !wants
-                    .iter()
-                    .any(|w| w.key == **k && w.input == r.input && w.pass == r.pass)
+                relock
+                    || !wants
+                        .iter()
+                        .any(|w| w.key == **k && w.input == r.input && w.pass == r.pass)
             })
             .map(|(k, _)| *k)
             .collect();
@@ -426,6 +437,7 @@ impl InputSet {
                     for (_, r) in started {
                         self.abandon(r);
                     }
+                    self.lock = lock_before;
                     return Err(e);
                 }
             }
@@ -498,7 +510,8 @@ impl InputSet {
             let before = self.uses.get(id).cloned().unwrap_or_default();
             if let Some(ends) = self.programs.get(id) {
                 for role in 0..2 {
-                    if before[role].is_some() && before[role] != now[role] {
+                    let changed = before[role] != now[role] || relock;
+                    if before[role].is_some() && changed {
                         ends.stats.rewired[role].store(true, Ordering::Relaxed);
                     }
                 }
