@@ -163,6 +163,7 @@ impl Tail {
                     self.frame_rate_code = bits(b, 28, 4) as u8;
                     self.bit_rate = u64::from(bits(b, 32, 18)) * 400;
                     self.seq = true;
+                    ended = false;
                 }
                 0xB5 if bits(b, 0, 4) == 1 => {
                     // sequence_extension (§6.2.2.3)
@@ -182,6 +183,7 @@ impl Tail {
                         p.ext = Some((tff, rff, prog, structure));
                     }
                 }
+                // (an end code before a sequence header ends the sequence before this one)
                 0xB7 => ended = true,
                 0xB8 => self.max_tref = None,
                 0x00 => {

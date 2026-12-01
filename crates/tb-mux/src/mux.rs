@@ -20,6 +20,23 @@
 //! An access unit that can no longer be delivered by its decoding time is dropped, and with it
 //! every picture up to the next key frame (SPEC §6.6). Late audio frames are dropped alone.
 //!
+//! **A video PID never runs dry** (SPEC §6.6, §10.5). The modulator of this plant drops the
+//! whole carrier when the first packet of a video PES arrives after the largest DTS already
+//! sent on its PID. So the first byte of every video PES leaves the mux no later than that
+//! DTS less [`VIDEO_DRY_MARGIN`], by construction: from [`URGENT_WINDOW`] before that time a
+//! PID with no PES in progress is *urgent*, a class between the PCR and the tables that waits
+//! for nothing but its transport buffer models, and it starts its next access unit if that
+//! may go, else a repeat of its last picture (`crate::repeat`; an all-skipped P picture made
+//! valid in the stream's own syntax). After a repeat the stream goes on only at an access unit
+//! that resets what the repeats changed (a key frame, or the first of a new stream); the
+//! pictures before it are dropped and counted. An end code (`sequence_end_code`, end of
+//! sequence) is sent where it is only if what follows it is sure to start in time; otherwise
+//! it moves to the start of the next sequence's first access unit (H.222.0 Annex K's splice
+//! form), so a repeat never follows an end code. A PES that follows the one before back to
+//! back starts in the slot after it, so it is late only if the one before ended late.
+//! [`Mux::set_dry_guard`] turns this off for one program (`[experiment]`, GUIDE §13), and
+//! [`Mux::end_video`] at the end of a stream.
+//!
 //! **PMT switches** (SPEC §7.8). [`Mux::pmt_at`] ties a program's new PMT to the next access
 //! unit pushed on one of its streams: "from this access unit on, the program's PMT is this
 //! one". When that access unit reaches the head of its queue with the access unit before it
@@ -39,9 +56,36 @@ use tb_ts::{Cc, Packet, Pid, STC_HZ, Stc};
 use crate::bucket::{Leaky, Tokens};
 use crate::carousel::{Carousel, Periods, SttConfig, TableStat, WallClock};
 use crate::clock::{SlotClock, TsRate};
+use crate::repeat::{Tracker, end_code, resumable};
 use crate::tstd::{AC3_BUFFER_BYTES, EAC3_BUFFER_BYTES, Multiplex, VideoCodec, VideoTstd};
 
 const MS: u64 = STC_HZ / 1000;
+
+/// How long before the largest DTS already sent on a video PID the next PES's first byte has
+/// left the mux at the latest, 27 MHz ticks: 66.7 ms, two frame periods at 29.97 Hz (the
+/// longest frame period on this plant; four at 59.94 Hz).
+///
+/// The modulator drops the carrier when that first byte comes after the DTS by more than a
+/// slack of its own, measured at 121.7 ms for streams well under their rate and about 0 for a
+/// stream at its cap (SPEC §10.5), so 0 must be assumed. The margin keeps a whole picture of
+/// the stream's own cadence between the deadline and the box's edge, for what this side
+/// cannot see: the box retimes the PCR, its own packets delay ours (by up to 1.7 ms a second
+/// before `ts_rate` had room, §10.5), and the network jitters. It costs nothing in steady
+/// state: our encoders' access units enter about D (229 to 500 ms) before their DTS. A
+/// repeat is made only when no access unit may start by then.
+pub const VIDEO_DRY_MARGIN: u64 = 2 * 900_900;
+
+/// How long before its deadline ([`VIDEO_DRY_MARGIN`]) a video PID with no PES in progress
+/// becomes urgent, 27 MHz ticks: 10 ms. Urgent, its first packet waits only for the PCR
+/// class (one packet per program due, a few slots), the other urgent PIDs (one packet each),
+/// and its transport buffer models: TBn takes a packet within 512 bytes at Rx (0.35 ms at
+/// 12 Mbit/s), MBn within 184 bytes at Rbx. At 38.6 Mbit/s a slot is 39 µs, so 10 ms is
+/// over 250 slots.
+pub const URGENT_WINDOW: u64 = 10 * MS;
+
+/// How far ahead of the slot it starts in a repeat's DTS is at least: its few packets arrive
+/// before it is decoded.
+const REPEAT_AHEAD: u64 = 2 * MS;
 
 /// A program's video stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -407,6 +451,41 @@ pub struct ProgramStats {
     /// Slots in which a video packet of the program could have gone but MBn had no room for
     /// it ([`VideoConfig::mb`]).
     pub mb_waits: u64,
+    /// Repeats of the last picture sent in place of an access unit, by cause.
+    pub repeats: RepeatCounts,
+    /// Times a repeat was due and the stream's syntax allowed none (the PID then went dry).
+    pub repeats_refused: u64,
+    /// Access units dropped after repeats until one that resets the stream (a key frame or a
+    /// new stream), or because they could no longer follow the repeats sent.
+    pub resync_dropped: u64,
+    /// End codes moved from the end of a stream to the start of the next one.
+    pub end_codes_moved: u64,
+    /// The largest `dry` of a video PES so far: the slot of its first packet less the largest
+    /// DTS sent before it on the PID, ticks (negative: that much before).
+    pub dry_max: Option<i64>,
+    /// Video PES whose `dry` was above `−VIDEO_DRY_MARGIN`.
+    pub dry_over: u64,
+}
+
+/// Repeats sent, by why no access unit could start by the deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RepeatCounts {
+    /// The queue was empty: the encoder or the passed stream had not delivered.
+    pub missing: u64,
+    /// The next access unit may not enter the buffers yet (its `DTS − D`, a new stream's
+    /// `not_before`, its PMT switch).
+    pub waiting: u64,
+    /// The next access unit was dropped as late.
+    pub late: u64,
+    /// Access units were being dropped up to one that resets the stream.
+    pub resync: u64,
+}
+
+impl RepeatCounts {
+    /// All of them.
+    pub fn total(&self) -> u64 {
+        self.missing + self.waiting + self.late + self.resync
+    }
 }
 
 /// An access unit that could no longer be delivered by its decoding time.
@@ -502,6 +581,10 @@ pub struct MuxStats {
 struct Queued<T> {
     au: T,
     switch: Vec<u64>,
+    /// A repeat the mux made (video): it may go at once, whatever the stream's D.
+    repeat: bool,
+    /// An access unit pushed before it was refused (video): it waits for a key frame.
+    lost_before: bool,
 }
 
 impl<T> std::ops::Deref for Queued<T> {
@@ -724,6 +807,29 @@ struct VideoState {
     switch: Option<SwitchReport>,
     /// The least DTS margin since [`Mux::take_dts_margin`] was last called, ticks.
     window_margin: Option<u64>,
+    /// What the stream's syntax says, as it was sent: for repeats.
+    tracker: Tracker,
+    /// The largest DTS and PTS sent (the DTS of the last PES started).
+    sent_dts: Option<u64>,
+    sent_pts: u64,
+    /// Repeats were sent: the stream goes on only at an access unit that resets it.
+    resync: bool,
+    /// An end code taken off the stream's last access unit, for the next sequence's first.
+    owed_end: Option<[u8; 4]>,
+    /// The head of the queue is sure to start in time: an end code was kept for it.
+    committed: bool,
+    /// The access unit at the head starts a new stream (its parameters were applied).
+    fresh: bool,
+    /// The guarantee is on ([`Mux::set_dry_guard`]) and the stream has not ended
+    /// ([`Mux::end_video`]).
+    guard: bool,
+    ending: bool,
+    /// The `sent_dts` for which a repeat was refused (counted once).
+    refused_for: Option<u64>,
+    /// The largest `dry` since [`Mux::take_dry`] was last called, ticks.
+    window_dry: Option<i64>,
+    /// An access unit was refused since the last one queued.
+    lost: bool,
 }
 
 struct AudioState {
@@ -826,6 +932,18 @@ impl Mux {
                     recent: VecDeque::new(),
                     switch: None,
                     window_margin: None,
+                    tracker: Tracker::new(p.video.codec),
+                    sent_dts: None,
+                    sent_pts: 0,
+                    resync: false,
+                    owed_end: None,
+                    committed: false,
+                    fresh: false,
+                    guard: true,
+                    ending: false,
+                    refused_for: None,
+                    window_dry: None,
+                    lost: false,
                 },
                 audio: p
                     .audio
@@ -964,6 +1082,33 @@ impl Mux {
         self.reports.drain(..).collect()
     }
 
+    /// The largest `dry` of program `i`'s video PES since the last call: the slot of a PES's
+    /// first packet less the largest DTS sent before it on the PID, ticks (`None`: none was
+    /// started). Kept below `−VIDEO_DRY_MARGIN` by construction (module documentation).
+    pub fn take_dry(&mut self, i: usize) -> Option<i64> {
+        self.programs
+            .get_mut(i)
+            .and_then(|p| p.video.window_dry.take())
+    }
+
+    /// Turns the guarantee that program `i`'s video PID never runs dry on or off (on by
+    /// default). Off, a stream that leaves a hole is sent as it is, and end codes stay where
+    /// they are: for comparison on the plant (`[experiment]`, GUIDE §13), never in
+    /// production.
+    pub fn set_dry_guard(&mut self, i: usize, on: bool) {
+        if let Some(p) = self.programs.get_mut(i) {
+            p.video.guard = on;
+        }
+    }
+
+    /// Program `i`'s video stream ends with what is queued (a clean stop): no repeat follows
+    /// its last access unit, whose end code stays.
+    pub fn end_video(&mut self, i: usize) {
+        if let Some(p) = self.programs.get_mut(i) {
+            p.video.ending = true;
+        }
+    }
+
     /// The least margin between the end of an access unit's delivery and its DTS of program
     /// `i` since the last call, ticks (`None`: none was sent).
     pub fn take_dts_margin(&mut self, i: usize) -> Option<u64> {
@@ -1012,12 +1157,14 @@ impl Mux {
     pub fn push_video(&mut self, i: usize, au: VideoAu) -> Result<(), PushError> {
         let v = &mut self.programs.get_mut(i).ok_or(PushError::NoStream)?.video;
         if v.queue.len() >= self.queue_limit {
+            v.lost = true;
             return Err(PushError::Full);
         }
         if au.dts > au.pts
             || au.pts.0 - au.dts.0 >= STC_HZ
             || v.last_dts.is_some_and(|d| au.dts <= d)
         {
+            v.lost = true;
             return Err(PushError::Order);
         }
         if au.data.is_empty() {
@@ -1025,7 +1172,12 @@ impl Mux {
         }
         v.last_dts = Some(au.dts);
         let switch = std::mem::take(&mut v.next_switch);
-        v.queue.push_back(Queued { au, switch });
+        v.queue.push_back(Queued {
+            au,
+            switch,
+            repeat: false,
+            lost_before: std::mem::take(&mut v.lost),
+        });
         Ok(())
     }
 
@@ -1051,7 +1203,12 @@ impl Mux {
         )?;
         a.last_pts = Some(au.pts);
         let switch = std::mem::take(&mut a.next_switch);
-        a.queue.push_back(Queued { au, switch });
+        a.queue.push_back(Queued {
+            au,
+            switch,
+            repeat: false,
+            lost_before: false,
+        });
         Ok(())
     }
 
@@ -1082,6 +1239,7 @@ impl Mux {
         let pcr = self.clock.pcr_stc(n);
         let pkt = self
             .pcr(now, pcr)
+            .or_else(|| self.video(now, None, pcr, true))
             .or_else(|| {
                 let p = self.carousel.next_packet(now, self.wall.as_ref());
                 if p.is_some() {
@@ -1090,7 +1248,7 @@ impl Mux {
                 p
             })
             .or_else(|| self.audio(now))
-            .or_else(|| self.video(now, None, pcr))
+            .or_else(|| self.video(now, None, pcr, false))
             .unwrap_or_else(|| {
                 self.stats.null_packets += 1;
                 Packet::null()
@@ -1112,7 +1270,7 @@ impl Mux {
             })
             .min()?;
         let i = due.1;
-        let pkt = self.video(now, Some(i), pcr).or_else(|| {
+        let pkt = self.video(now, Some(i), pcr, false).or_else(|| {
             let p = &mut self.programs[i];
             if !p.video.tb.admits(now, 188) {
                 return None;
@@ -1199,7 +1357,7 @@ impl Mux {
         let p = &mut self.programs[i];
         let a = &mut p.audio[t];
         if a.cur.is_none() {
-            let Queued { au, switch } = a.queue.pop_front()?;
+            let Queued { au, switch, .. } = a.queue.pop_front()?;
             for s in switch {
                 switch_done(&mut p.changes, &mut self.carousel, &mut p.stats, s, now);
             }
@@ -1225,19 +1383,37 @@ impl Mux {
     }
 
     /// A video packet: of program `only` with the PCR `pcr` when `only` is given, else of the
-    /// eligible program with the earliest DTS.
-    fn video(&mut self, now: u64, only: Option<usize>, pcr: Stc) -> Option<Packet> {
-        // Among eligible programs the one with the most credit goes first, then the earliest
-        // DTS: a program near its bucket's cap would otherwise lose rate it is owed while
-        // others take the slot, and fall behind its delivery rate under contention.
+    /// eligible program with the earliest DTS. `urgent_only`: only the first packet of a PES
+    /// of a PID about to run dry (the module documentation), which waits for nothing but its
+    /// transport buffer models.
+    fn video(
+        &mut self,
+        now: u64,
+        only: Option<usize>,
+        pcr: Stc,
+        urgent_only: bool,
+    ) -> Option<Packet> {
+        // Among eligible programs an urgent one goes first, then the one with the most
+        // credit, then the earliest DTS: a program near its bucket's cap would otherwise lose
+        // rate it is owed while others take the slot, and fall behind its delivery rate under
+        // contention.
         let slot = self.clock.slot_ticks();
-        let mut best: Option<(std::cmp::Reverse<u128>, Stc, usize)> = None;
+        let mut best: Option<(bool, std::cmp::Reverse<u128>, Stc, usize)> = None;
         let carousel = &mut self.carousel;
         for (i, p) in self.programs.iter_mut().enumerate() {
             if only.is_some_and(|o| o != i) {
                 continue;
             }
             let v = &mut p.video;
+            // The PID runs dry at `sent_dts − VIDEO_DRY_MARGIN` unless a PES starts by then.
+            let urgent = v.cur.is_none()
+                && v.guard
+                && !v.ending
+                && v.sent_dts
+                    .is_some_and(|d| now + URGENT_WINDOW + VIDEO_DRY_MARGIN >= d);
+            if urgent_only && !urgent {
+                continue;
+            }
             let dts = match &v.cur {
                 Some(c) => c.dts,
                 None => {
@@ -1259,6 +1435,7 @@ impl Mux {
                         v.tb.set_rate(now, r.rx_bps);
                         v.not_before = r.not_before.map_or(0, |t| t.0);
                         v.model_end = v.model_end.max(v.not_before);
+                        v.fresh = true;
                         p.stats.reconfigs += 1;
                         // (a change before the last one's report was complete ends it)
                         if let Some(done) = v.switch.take() {
@@ -1274,15 +1451,37 @@ impl Mux {
                             not_before: r.not_before,
                         });
                     }
-                    // Discard what can no longer be decoded in time, up to a key frame.
+                    // Discard what can no longer be decoded in time, up to a key frame, and
+                    // after repeats what cannot follow them, up to one that resets the stream.
+                    let mut cause = None;
                     while let Some(h) = v.queue.front() {
+                        if h.lost_before && !h.repeat {
+                            // an access unit before it was refused: it may refer to that one
+                            v.dropping = true;
+                            if let Some(f) = v.queue.front_mut() {
+                                f.lost_before = false;
+                            }
+                            continue;
+                        }
+                        if h.repeat || v.committed {
+                            break;
+                        }
                         if v.dropping && !h.keyframe {
                             let s = v.queue.pop_front().map(|h| h.switch).unwrap_or_default();
                             pass_switch(&mut v.queue, &mut v.next_switch, s);
                             p.stats.video_dropped += 1;
+                            cause = Some(Cause::Late);
                             continue;
                         }
                         v.dropping = false;
+                        // (a stream starts at a key frame: there is nothing before it to refer to)
+                        if (v.resync && !follows(v, h)) || (v.sent_dts.is_none() && !h.keyframe) {
+                            let s = v.queue.pop_front().map(|h| h.switch).unwrap_or_default();
+                            pass_switch(&mut v.queue, &mut v.next_switch, s);
+                            p.stats.resync_dropped += 1;
+                            cause = Some(Cause::Resync);
+                            continue;
+                        }
                         let pk = (h.data.len() as u64 + 19).div_ceil(176) + 1;
                         // (the credit of an owed stream counts, it is delivered first; but
                         // no faster than a packet a slot)
@@ -1300,74 +1499,169 @@ impl Mux {
                             pass_switch(&mut v.queue, &mut v.next_switch, s);
                             v.dropping = true;
                             p.stats.video_dropped += 1;
+                            cause = Some(Cause::Late);
                             continue;
                         }
                         break;
                     }
-                    let Some(h) = v.queue.front_mut() else {
+                    let mut go = None;
+                    if let Some(h) = v.queue.front_mut() {
+                        if h.repeat {
+                            go = Some(h.dts);
+                        } else {
+                            // A PMT switch goes as soon as the access unit before has gone
+                            // whole.
+                            let valid = switches_valid(
+                                &mut p.changes,
+                                carousel,
+                                &mut p.stats,
+                                &mut h.switch,
+                                now,
+                                slot,
+                            );
+                            let ready = now + v.cfg.buffer_delay >= h.dts.0 && now >= v.not_before;
+                            // From here it waits only for a slot (or its PMT): its rate is
+                            // owed.
+                            v.tokens.set_owed(now, ready);
+                            if ready && !valid {
+                                note_wait(&mut p.changes, &h.switch, now);
+                            }
+                            if ready && valid {
+                                go = Some(h.dts);
+                            }
+                            cause = cause.or(Some(Cause::Waiting));
+                        }
+                    } else {
                         v.tokens.set_owed(now, false);
-                        continue;
-                    };
-                    // A PMT switch goes as soon as the access unit before has gone whole.
-                    let valid = switches_valid(
-                        &mut p.changes,
-                        carousel,
-                        &mut p.stats,
-                        &mut h.switch,
-                        now,
-                        slot,
-                    );
-                    if now + v.cfg.buffer_delay < h.dts.0 || now < v.not_before {
-                        v.tokens.set_owed(now, false);
-                        continue;
                     }
-                    // From here it waits only for a slot (or its PMT): its rate is owed.
-                    v.tokens.set_owed(now, true);
-                    if !valid {
-                        note_wait(&mut p.changes, &h.switch, now);
-                        continue;
+                    match go {
+                        Some(d) => d,
+                        None if urgent => {
+                            // Nothing may start by the deadline: a repeat of the last picture.
+                            let Some(sent) = v.sent_dts else { continue };
+                            if v.refused_for == Some(sent) {
+                                continue;
+                            }
+                            match v.tracker.make(sent, v.sent_pts, now, REPEAT_AHEAD) {
+                                Ok(m) => {
+                                    let c = &mut p.stats.repeats;
+                                    match cause.unwrap_or(Cause::Missing) {
+                                        Cause::Missing => c.missing += 1,
+                                        Cause::Waiting => c.waiting += 1,
+                                        Cause::Late => c.late += 1,
+                                        Cause::Resync => c.resync += 1,
+                                    }
+                                    v.queue.push_front(Queued {
+                                        au: VideoAu {
+                                            data: m.data,
+                                            pts: Stc(m.pts),
+                                            dts: Stc(m.dts),
+                                            keyframe: false,
+                                            reconfig: None,
+                                        },
+                                        switch: Vec::new(),
+                                        repeat: true,
+                                        lost_before: false,
+                                    });
+                                    v.resync = true;
+                                    Stc(m.dts)
+                                }
+                                Err(_) => {
+                                    p.stats.repeats_refused += 1;
+                                    v.refused_for = Some(sent);
+                                    continue;
+                                }
+                            }
+                        }
+                        None => continue,
                     }
-                    h.dts
                 }
             };
-            if !v.tokens.ready(now) || !v.tb.admits(now, 188) {
+            if (!urgent && !v.tokens.ready(now)) || !v.tb.admits(now, 188) {
                 continue;
             }
             if v.mb.as_mut().is_some_and(|m| !m.admits(now, 184)) {
                 p.stats.mb_waits += 1;
                 continue;
             }
-            let key = (std::cmp::Reverse(v.tokens.credit(now)), dts, i);
+            let key = (!urgent, std::cmp::Reverse(v.tokens.credit(now)), dts, i);
             if best.is_none_or(|b| key < b) {
                 best = Some(key);
             }
         }
-        let (_, _, i) = best?;
+        let (_, _, _, i) = best?;
         let p = &mut self.programs[i];
         let v = &mut p.video;
         if v.cur.is_none() {
-            let Queued { au, switch } = v.queue.pop_front()?;
+            let Queued {
+                au, switch, repeat, ..
+            } = v.queue.pop_front()?;
             for s in switch {
                 switch_done(&mut p.changes, &mut self.carousel, &mut p.stats, s, now);
             }
-            let pk = (au.data.len() as u64 + 19).div_ceil(184);
-            let from = v.model_end.max(au.dts.0.saturating_sub(v.cfg.buffer_delay));
-            v.model_end = from + SlotClock::ticks_for(pk, v.cfg.rate_bps);
-            if v.model_end > au.dts.0 {
-                p.stats.video_model_late += 1;
-                p.stats.max_model_late = p.stats.max_model_late.max(v.model_end - au.dts.0);
-                // (what is late is late once: the next one starts from this one's time)
-                v.model_end = au.dts.0;
+            v.committed = false;
+            let mut data = au.data;
+            if !repeat {
+                if v.fresh {
+                    // a new stream: its own syntax from here on
+                    v.tracker = Tracker::new(v.cfg.codec);
+                    v.fresh = false;
+                }
+                // an end code moved from the stream before (H.264's is optional before the
+                // IDR picture that follows and is left out: §7.4.1.2.3)
+                if let Some(e) = v.owed_end.take()
+                    && v.cfg.codec == VideoCodec::Mpeg2
+                {
+                    data.splice(0..0, e);
+                }
+                if v.resync {
+                    if v.cfg.codec == VideoCodec::Mpeg2 {
+                        tb_m2v_syntax::tail::mark_broken_link(&mut data);
+                    }
+                    v.resync = false;
+                }
+                let end = end_code(v.cfg.codec);
+                if v.guard && !v.ending && data.ends_with(&end) {
+                    if next_in_time(v, au.dts.0) {
+                        v.committed = true;
+                    } else {
+                        data.truncate(data.len() - end.len());
+                        v.owed_end = Some(end);
+                        v.resync = true;
+                        p.stats.end_codes_moved += 1;
+                    }
+                }
+                let pk = (data.len() as u64 + 19).div_ceil(184);
+                let from = v.model_end.max(au.dts.0.saturating_sub(v.cfg.buffer_delay));
+                v.model_end = from + SlotClock::ticks_for(pk, v.cfg.rate_bps);
+                if v.model_end > au.dts.0 {
+                    p.stats.video_model_late += 1;
+                    p.stats.max_model_late = p.stats.max_model_late.max(v.model_end - au.dts.0);
+                    // (what is late is late once: the next one starts from this one's time)
+                    v.model_end = au.dts.0;
+                }
             }
+            // how far the PID ran dry
+            if let Some(d) = v.sent_dts {
+                let dry = now as i64 - d as i64;
+                p.stats.dry_max = Some(p.stats.dry_max.map_or(dry, |m| m.max(dry)));
+                v.window_dry = Some(v.window_dry.map_or(dry, |m| m.max(dry)));
+                if dry > -(VIDEO_DRY_MARGIN as i64) {
+                    p.stats.dry_over += 1;
+                }
+            }
+            v.sent_dts = Some(v.sent_dts.map_or(au.dts.0, |d| d.max(au.dts.0)));
+            v.sent_pts = v.sent_pts.max(au.pts.0);
+            v.tracker.push(&data, au.pts.0, au.dts.0);
             let h = pes::header(
                 StreamId::Video(VideoStreamNumber::ZERO),
                 au.pts.ts90k(),
                 Some(au.dts.ts90k()),
-                au.data.len(),
+                data.len(),
             )
             .ok()?;
             let priority_at = if au.keyframe && v.cfg.es_priority_on_key {
-                let at = first_slice(&au.data, v.cfg.codec).map(|k| h.as_bytes().len() + k);
+                let at = first_slice(&data, v.cfg.codec).map(|k| h.as_bytes().len() + k);
                 if at.is_none() && v.cfg.codec == VideoCodec::H264 {
                     p.stats.srap_slice_late += 1;
                 }
@@ -1376,7 +1670,7 @@ impl Mux {
                 None
             };
             v.cur = Some(CurVideo {
-                cursor: Cursor::new(h, au.data),
+                cursor: Cursor::new(h, data),
                 dts: au.dts,
                 pts: au.pts,
                 first_at: now,
@@ -1467,4 +1761,55 @@ impl Mux {
         p.stats.video_packets += 1;
         Some(pkt)
     }
+}
+
+/// Why a repeat was sent ([`RepeatCounts`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cause {
+    Missing,
+    Waiting,
+    Late,
+    Resync,
+}
+
+/// Whether access unit `h` may follow the repeats sent: it resets what they changed (a key
+/// frame of a new stream, an MPEG-2 I picture after a GOP header, an H.264 IDR picture), it
+/// is decoded after them, and in the same MPEG-2 sequence no earlier than the last I or P
+/// picture sent is shown (that picture is output when the next one is decoded, H.262 Annex
+/// C).
+fn follows(v: &VideoState, h: &Queued<VideoAu>) -> bool {
+    let codec = if v.fresh {
+        v.cfg.codec
+    } else {
+        v.tracker.codec()
+    };
+    let resets = h.keyframe && (v.fresh || resumable(codec, h.keyframe, false, &h.data));
+    let after = v.sent_dts.is_none_or(|d| h.dts.0 > d);
+    let same_sequence = codec == VideoCodec::Mpeg2 && !v.fresh && v.owed_end.is_none();
+    resets && after && (!same_sequence || h.dts.0 >= v.sent_pts)
+}
+
+/// Whether the access unit after one decoded at `x_dts` (the head of the queue now) is sure
+/// to start before the PID runs dry: it may follow (a key frame), it may enter the buffers
+/// ([`VideoConfig::buffer_delay`], [`VideoReconfig::not_before`]) by the time the PID becomes
+/// urgent, and it is not late if it starts then. The end code of the access unit at `x_dts`
+/// may then stay where it is.
+fn next_in_time(v: &VideoState, x_dts: u64) -> bool {
+    let Some(s) = v.queue.front() else {
+        return false;
+    };
+    let (d, nb, rate) = match s.reconfig {
+        Some(r) => (
+            r.buffer_delay.min(r.codec.max_buffer_delay()),
+            r.not_before.map_or(0, |t| t.0),
+            r.rate_bps.unwrap_or(v.cfg.rate_bps),
+        ),
+        None => (v.cfg.buffer_delay, v.not_before, v.cfg.rate_bps),
+    };
+    let at = s.dts.0.saturating_sub(d).max(nb);
+    let pk = (s.data.len() as u64 + 19).div_ceil(176) + 1;
+    !s.repeat
+        && s.keyframe
+        && at + URGENT_WINDOW + VIDEO_DRY_MARGIN <= x_dts
+        && at + SlotClock::ticks_for(pk, rate) <= s.dts.0
 }

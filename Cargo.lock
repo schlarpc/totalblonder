@@ -2002,6 +2002,8 @@ name = "tb-mux"
 version = "0.0.0"
 dependencies = [
  "tb-ac3",
+ "tb-h264",
+ "tb-m2v-syntax",
  "tb-psip",
  "tb-ts",
  "tb-ts-verify",

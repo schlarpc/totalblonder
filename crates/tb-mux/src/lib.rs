@@ -16,13 +16,14 @@ pub mod bucket;
 pub mod carousel;
 pub mod clock;
 mod mux;
+mod repeat;
 pub mod tstd;
 
 pub use carousel::{Periods, SttConfig, TABLE_BUDGET_BPS, WallClock};
 pub use clock::{QAM256_PAYLOAD, SlotClock, TsRate};
 pub use mux::{
     AuDelivery, AudioAu, AudioConfig, AudioReconfig, ConfigError, LateAu, Mux, MuxConfig, MuxStats,
-    ProgramConfig, ProgramStats, PushError, SWITCH_REPORT_AUS, Stream, SwitchReport, VideoAu,
-    VideoConfig, VideoReconfig, ts_rate_for,
+    ProgramConfig, ProgramStats, PushError, RepeatCounts, SWITCH_REPORT_AUS, Stream, SwitchReport,
+    URGENT_WINDOW, VIDEO_DRY_MARGIN, VideoAu, VideoConfig, VideoReconfig, ts_rate_for,
 };
 pub use tstd::{AvcHrd, Mpeg2Level, Multiplex, VideoCodec, VideoTstd, audio_ts_rate_for};

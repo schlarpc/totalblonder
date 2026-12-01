@@ -10,6 +10,8 @@ publish.workspace = true
 [dependencies]
 tb-ts.workspace = true
 tb-psip.workspace = true
+tb-m2v-syntax.workspace = true
+tb-h264.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
