@@ -528,61 +528,73 @@ first build). `tb-ts-verify` finds nothing at any severity on the captures; with
 pacer thread ran without real-time priority here (no `LimitRTPRIO`): 1 to 2 % of datagrams
 more than 250 µs late, none over 5 ms, no underrun; not chased.
 
-**The audio first [changed 2026-12-01; awaits a plant run].** Measured on the plant over 11
-starts with the preamble above (the transform kernel's choice kept): the modulator's re-buffer
-(the 378 ms stall of its output and the +407.8 ms jump of its PCR, no content lost) is not
-timed from the carrier's first datagram. It came 191 to 208 ms after the carrier's **first
-audio packet** on every carrier in every run, whatever the preamble (0, 1500 or 3000 ms), and
-on the build before the preamble too. After the first video packet the gap varied (631 to
-667 ms), and a carrier whose video began 230 ms later re-buffered at the same moment as the
-others. With the pictures beginning about 480 ms before the audio, the stall always fell on
-the pictures, and a longer preamble only made the first picture later (time with no picture
-at a takeover: 1.1 to 1.4 s at a preamble of 0, 1.4 to 2.4 s at 1500, 2.9 to 4.3 s at 3000).
-The working hypothesis: the box re-buffers about 200 ms after it first sees an audio PES (the
-data cannot tell that apart from "its first PES of any kind once audio exists"). So a start
-now orders the streams to put the re-buffer before any picture:
+**The video first [changed 2026-12-01, from plant measurements].** History: an earlier
+build began each carrier's audio first (800 ms before the video), on the hypothesis that the
+modulator re-buffers about 200 ms after the first audio packet, so that the stall falls
+before any picture. Measured on the plant over 11 starts with that build:
+
+- The box re-buffers (a 378 ms stall of its output, a +408 ms jump of its PCR) about 150 ms
+  (126 to 179 ms) after the carrier's **first audio packet** on RF, with high confidence
+  across the 11 starts, including two video-first runs in which it ignored video that had
+  arrived up to 292 ms before the audio.
+- A video stream that begins **after** that re-buffer triggers a **second** re-buffer 200 to
+  300 ms after its first packet: in 28 of 32 carrier-starts with the audio first, with audio
+  leads of 300, 800 and 1500 ms alike. It loses 11 pictures and about 380 ms of audio.
+- With the video first (by as little as 60 ms) there was no second re-buffer (0 of 8
+  carrier-starts), and nothing was lost but at most a few pictures on two carriers in one
+  run; the single stall then shows as about 400 ms of frozen picture.
+- The time with no picture at a takeover was 1.40 to 2.13 s with the audio first, 0.96 to
+  1.28 s with the video first.
+- The preamble of tables and PCR alone (`start_preamble_ms`) has no measured benefit at any
+  length; it stays at 200 ms for the rule that a PMT goes before its streams.
+- **Unexplained:** in 2 of 11 starts an MPEG-2 480i carrier beside a live H.264 program
+  stopped for 1.33 to 1.36 s, always at a fixed time after that carrier's first video packet
+  (+2.10 s on one carrier, +2.77 s on another), whatever the re-buffer did; and the box's
+  Timestamp Error count rises about 0.7 per start on the test carriers.
+
+So the rule built: **on each carrier, no audio packet leaves before the video of every one
+of its programs has sent its first packet**, and the audio follows as soon as that is true
+(`tb_mux::StartOrder::VideoFirst`, `Mux::set_start_order`). A start's time line:
 
 | | Process time |
 |---|---|
 | The carriers' first slot: tables, then each program's PCR after its PMT | 0 |
-| The audio begins (`StartTimes::audio_from`; each track's first frame at or after it) | `start_preamble_ms` (default 200: every PMT has gone twice) |
-| The expected re-buffer | the audio's start + about 200 ms, for 378 ms |
-| The video begins (`StartTimes::video_from`), at a key frame | the audio's start + `start_audio_lead_ms` (default 800: 200 + 378 + about 200 to spare) |
-| Frame 0 of every program's video presented | the video's start, the plant's longest D and 100 ms (at least Δ and 100 ms) |
+| The video begins, each program at its first key frame, at its DTS − D | `start_preamble_ms` (default 200: every PMT has gone twice) |
+| The audio begins: once every program's video on the carrier has sent its first packet | about 450 ms later (measured offline; frame 0's DTS − D to its PTS less the audio's 40 ms lead) |
+| Frame 0 of every program's video and audio presented | the preamble's end, the plant's longest D and 100 ms (at least Δ and 100 ms) |
 
-The audio's frame 0 (`StartTimes::audio_p0`) is the video's frame 0 less a whole number of
-audio frames, the first at or after the audio's start: the same frame grid, so the sound
-from the video's frame 0 on is what it was, and the frames before it are the tracks'
-silence or their input's sound at its time (lip sync is by time, not by frame). The mux holds
-each kind of stream until its time (`tb_mux::Mux::hold_streams_split`: no audio packet
-before the audio's start, no video packet before the video's), so the PMT is valid before
-either; the never-dry rule (§6.6) holds from each video PID's first PES; the checkers' start
-period (`--stream-start-s`, `StartTimes::stream_start_s`) covers the later video. The
-preamble of tables and PCR alone has no measured benefit; it stays (default 200 ms) for the
-rule that a PMT goes before its streams. The time to the first picture is shorter than with
-the 1500 ms preamble: the video begins 1.0 s after the first datagram instead of 1.5 s.
+The audio's frame 0 (`StartTimes::audio_p0`) is the video's frame 0, so the sound begins with
+the first picture, exactly: at the gate's opening the mux leaves out every audio frame
+presented before the program's first picture (counted in `ProgramStats::audio_before_video`),
+so the first audio frame's PTS is the first picture's, or the next frame on the audio grid
+(32 ms) for a program whose tracks run on a grid of their own. **The bound:** the carrier's
+audio waits at most until a second after frame 0 is presented (`StartTimes::bound`,
+`tb_mux::START_BOUND`); a program whose video has not begun by then (an encoder that failed)
+no longer holds it, and the audio of every program goes from then, each from its frame due
+then (its earlier frames dropped as late). The never-dry rule (§6.6) is untouched (the video
+is not held). The checkers' start period covers it (`StartTimes::stream_start_s`).
 
-An experiment (GUIDE §13) tests the hypothesis on the plant: `start_audio_lead_ms` sets the
-audio's lead, and `start_video_lead_ms` reverses the order (the video first, by that much), to
-separate "the first audio" from "the first PES once both exist". Both are for the whole plant
-and are read at its start and for a carrier a reload adds.
+**A program added to a running carrier** (§13.4) keeps the same order within itself: its
+audio leaves only once its video has sent its first packet, from its first frame presented
+no earlier than its first picture; it waits at most `tb_mux::START_BOUND` (1 s) after its
+first access unit may enter (`DTS − D`), then goes. Its tracks also hold their frames until
+it is announced (§13.4). **A carrier a reload adds** starts as a carrier at the start does:
+its preamble, then the video first, with the same bound counted from its preamble's end.
 
-Checked: unit test `a_start_begins_the_audio_before_the_video` (the time line, the frame
-grid, the reversed order); offline (HIP, `tests/reload.rs` `a_start_begins_with_the_audio`):
-on both carriers the first audio packet 866 ms before the first video packet, `tb-ts-verify`
-nothing at S1 to S3; real time on bagel (one carrier, two programs): first audio packet 907 ms
-before the first video packet, first datagram 396 ms and first video PES 1,462 ms after the
-process start, `tb-ts-verify` nothing at any severity. **Not yet run on the plant**: whether
-the re-buffer now falls before the first picture, and whether the 1.33 to 1.36 s stop of an
-MPEG-2 carrier beside a live H.264 program (STATUS §1.6d) moves with it.
+**Experiments** (GUIDE §13): `start_order = "audio_first"` or `"video_first"`, with
+`start_lead_ms`: the other stream begins that long after the first one's **first packet
+actually sent** (an earlier knob, `start_video_lead_ms`, ran its timer before the video's
+key-frame wait, so at 300 ms the audio still went first on the plant). Audio first moves frame
+0 on by the lead, and the audio's frame 0 is on its grid from the preamble's end, as before.
+`[tuning.output] start_audio_lead_ms` is removed; a file that sets it is refused (an
+unknown key).
 
-**A carrier a reload adds** (§13.4) has the same order from its first packet: its mux holds
-its audio until `start_preamble_ms` after its start and its video `start_audio_lead_ms` more
-(`tb_mux::Mux::hold_streams_split`). A program that joins it then is started by the hub so
-that its first access unit may go at the video's start (`video::Join::not_before`), and its
-announcement (PAT, PMT and PCR) goes as soon as its first access unit is queued; its audio
-goes once it is announced and the audio's start has come. The same holds for a program a
-reload adds to a carrier of the start within its preamble.
+Checked: unit test `a_start_begins_the_video_before_the_audio` (the time line, the bound, the
+audio-first experiment); offline (HIP, `tests/reload.rs` `a_start_begins_with_the_video`): on
+both carriers every program's first video packet 452 ms before the first audio packet, the
+audio's first PTS equal to the video's; a program added by reload: its video's first packet
+418 ms before its audio's, its audio's first PTS 14 ms after its video's (the next audio
+frame); `tb-ts-verify` nothing at S1 to S3. **Not yet run on the plant.**
 
 **The transform kernel's thread blocks** (`crate::calibration`). The fastest size of thread
 block is a property of the card, its driver, the kernels and the formats coded
@@ -3417,7 +3429,6 @@ inherited keys are named under `defaults`.
 | `tuning.output.pcr_interval_ms` | restart | a running carrier's socket, transport stream id or rate is made with it: take the carrier off and add it again (two reloads) |
 | `tuning.output.mux_lead_ms` | restart | it moves the output time base (every program's Δ) |
 | `tuning.output.start_preamble_ms` | restart | it moves the output time base (every program's Δ) |
-| `tuning.output.start_audio_lead_ms` | restart | it moves the output time base (every program's Δ) |
 | `tuning.gpu.*` | restart | the GPU and its arenas are set up at start |
 | `tuning.decode.*` | restart | the decoder pool and its placement are set up at start |
 | `tuning.statmux.*` | in place |  |

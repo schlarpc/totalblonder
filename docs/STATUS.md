@@ -1057,7 +1057,8 @@ carrier beside a live H.264 program still occurs with the fast start (about 7 of
 re-buffer (1.73 s on one carrier, 2.17 and 2.74 s on others), our wire identical in runs with
 and without it. Not explained; not ours to solve from the wire alone.
 
-**Built from it [2026-12-01; awaits a plant run]** (SPEC §5.6): the audio first. Tables and
+**Built from it [2026-12-01; measured on the plant and replaced the same day by the video
+first, §1.6j]** (SPEC §5.6): the audio first. Tables and
 PCR alone for `start_preamble_ms` (now 200 ms: the PMT before the streams), then the audio,
 then the video `[tuning.output] start_audio_lead_ms` (800 ms) later, at a key frame
 (`tb_mux::Mux::hold_streams_split`; the audio's frame 0 on the video's frame grid, so sound
@@ -1082,11 +1083,7 @@ it saw the detach); the fix is by the code path.
 
 Plant runs wanted (each: wire and RF captured from before the stop, as in §1.6d):
 
-0. **The audio first** (the default now): the re-buffer about 200 ms after the first audio
-   packet and before the first video packet; no picture lost to it; the time with no picture
-   at a takeover (expected about 1.5 s). Then with an experiment `start_video_lead_ms = 500`:
-   does the re-buffer follow the first audio packet, or the first PES once both exist? Watch
-   whether the 1.33 to 1.36 s carrier stop moves with the re-buffer or goes.
+0. Run and replaced: see §1.6j (the video first now).
 
 1. Ten restarts with `transform_blocks = "auto"` after `totalblonder --calibrate` has kept the
    choice (look for `as timed on this card before` in the log, `gpu_transform_blocks_timed 1`). Expected: wire silent about 0.5–0.7 s (the
@@ -1188,6 +1185,59 @@ clean before the fix. The GPU reload suite passes (12 of 12).
 - `switch_overlap_ms = N` enters the new session exactly N before the old stream's last DTS
   (`tb_mux::VideoReconfig::before_last`). Offline: N = 0, 50, 200, 400 gave `dry` 0.0, −50.0,
   −200.0, −400.0 ms; before, N = 0 gave +108.5 ms and N = 50 +75 ms (GUIDE §13).
+
+### 1.6j The video first at a start; a switch's freeze (2026-12-01) **[built; measured offline, not yet on the plant]**
+
+**Measured on the plant** (11 starts on the real modulator, the audio-first build of §1.6e):
+
+- The box re-buffers (378 ms stall, +408 ms PCR jump) about 150 ms (126 to 179 ms) after the
+  carrier's **first audio packet** on RF, with high confidence across the 11 starts,
+  including two video-first runs in which it ignored video that had arrived up to 292 ms
+  earlier.
+- A video stream that begins **after** that re-buffer makes a **second** re-buffer 200 to
+  300 ms after its first packet: 28 of 32 carrier-starts with the audio first, at audio
+  leads of 300, 800 and 1500 ms alike; it loses 11 pictures and about 380 ms of audio.
+- With the video first (by as little as 60 ms): no second re-buffer (0 of 8 carrier-starts),
+  nothing lost but at most a few pictures on two carriers in one run; the one stall shows as
+  about 400 ms of frozen picture.
+- No picture at a takeover: 1.40 to 2.13 s with the audio first, 0.96 to 1.28 s with the
+  video first. The preamble's length has no benefit.
+- **Unexplained:** a 1.33 to 1.36 s stop of MPEG-2 480i carriers beside a live H.264 program
+  in 2 of 11 starts, always at a fixed time after that carrier's first video packet (+2.10 s
+  on one carrier, +2.77 s on another), whatever the re-buffer did; the box's Timestamp Error
+  count rises about 0.7 per start on the test carriers.
+- Also confirmed with that build: no `dropped as late` in 11 starts (was 11 of 11); the
+  704-to-720 raster switch clean on RF, 10 repeat pictures (334 ms repeated, the picture held
+  367 ms); scheduled same-format MPEG-2 switches held the picture 601 to 634 ms (17 to 18
+  repeats) with no RF stall; passthrough steady and cycling unchanged (passed `dry` max −73.1
+  and −75.7 ms, no late drops, no RF drops, the box's lead at exits 0 to 50 ms). The
+  experiment knob `start_video_lead_ms` did not give the video first: its timer ran before
+  the key-frame wait, so at 300 ms the audio still went first.
+
+**Built** (SPEC §5.6): on each carrier no audio packet leaves before the video of every one of
+its programs has sent its first packet (`tb_mux::StartOrder::VideoFirst`, a gate in the mux),
+and the audio follows at once, from its first frame presented no earlier than the program's
+first picture (the audio's frame 0 is the video's frame 0). Bound: a second after frame 0 is
+presented; then the audio of every program goes (a failed encoder cannot hold the sound). A
+program added to a running carrier: the same within the program, bounded 1 s after its first
+access unit may enter. `[tuning.output] start_audio_lead_ms` is removed (a file that sets it
+is refused as naming an unknown key); the experiment's `start_order` and `start_lead_ms` (from the first
+packet actually sent) test either order. Offline (HIP): every program's first video packet
+452 ms before its carrier's first audio packet, the first audio PTS equal to the first
+picture's; a program added by reload 418 ms, its audio's first PTS 14 ms after its picture's
+(the next audio frame); `tb-ts-verify` clean; the GPU reload suite passes (12 of 12).
+
+**A scheduled switch's freeze.** The raster switch measured on the plant was on the DVD
+program at 8 Mbit/s, whose buffer delay D (vbv/ceiling, about 229 ms) is half that of the
+4 Mbit/s programs of the scheduled switches (about 459 ms): the freeze is mostly D, which
+explains the factor of two. What the buffer rules ask: the new session's first byte enters
+no earlier than the old stream's last DTS and its first picture is presented D and its own
+PTS − DTS (a frame period) after that. The hub put that picture at the tick now plus D and
+three frame periods, rounded up: 67 to 100 ms more. Now it is the first on the grid at the
+rule's bound. Offline (synthetic moving input, 4 Mbit/s 480i, `switch_every_s = 2`): the
+freeze from 567–634 ms (18 to 21 repeats) to 467–534 ms (15 to 18), the carrier clean, no
+picture dropped as late. The rest is D, a frame period, the grid and the frames the old
+session had been given and not yet coded when it began to hold.
 
 ### 1.7 The modulator
 

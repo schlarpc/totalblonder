@@ -1593,3 +1593,11 @@ fn the_plan_is_explained_and_comparable() {
         p
     );
 }
+
+/// `[tuning.output] start_audio_lead_ms` is gone (SPEC §5.6: a start's video goes first): a
+/// file that sets it is refused as naming an unknown key.
+#[test]
+fn the_audio_lead_is_refused() {
+    let e = err("[tuning.output]\nstart_audio_lead_ms = 800\n");
+    assert!(e.contains("start_audio_lead_ms"), "{e}");
+}

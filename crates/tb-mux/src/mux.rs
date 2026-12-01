@@ -472,6 +472,9 @@ pub struct ProgramStats {
     pub video_dropped: u64,
     /// Audio frames dropped as late.
     pub audio_dropped: u64,
+    /// Audio frames left out at a start because they are presented before the program's
+    /// first picture (a video-first start, [`StartOrder::VideoFirst`]).
+    pub audio_before_video: u64,
     /// Video access units fully sent.
     pub video_aus: u64,
     /// Audio frames fully sent.
@@ -1014,6 +1017,16 @@ struct ProgramState {
     /// Its PMT's first packet has gone (or goes with its announcement): with a preamble
     /// ([`Mux::hold_streams`]) its PCR waits for it.
     pmt_sent: bool,
+    /// The order of its own streams' start, for a program added to a running carrier
+    /// ([`Mux::set_start_order`]): the order and its bound (STC, set once it is announced).
+    /// `None`: none (the carrier's start orders it, or it has begun).
+    gate: Option<(StartOrder, Option<u64>)>,
+    /// When its video's first packet went (STC), and that access unit's PTS.
+    video_began: Option<(u64, u64)>,
+    /// When its audio's first packet went (STC).
+    audio_began: Option<u64>,
+    /// Its audio starts at its first frame presented no earlier than its first picture.
+    trim_audio: bool,
 }
 
 /// A program being taken off ([`Mux::remove_program`]).
@@ -1044,6 +1057,10 @@ impl ProgramState {
                 .map_or(Cc::new(0), |(_, c)| *c)
         };
         ProgramState {
+            gate: None,
+            video_began: None,
+            audio_began: None,
+            trim_audio: false,
             key: p.key,
             number: p.number,
             pcr_interval: p.pcr_interval,
@@ -1162,7 +1179,49 @@ pub struct Mux {
     video_from: u64,
     /// A program's PCR waits for its PMT ([`Mux::hold_streams`]).
     pcr_after_pmt: bool,
+    /// The order of the carrier's start and its bound (STC), until it is done
+    /// ([`Mux::set_start_order`]).
+    start: Option<(StartOrder, u64)>,
+    /// The order a program added later starts its streams in.
+    order: StartOrder,
+    /// When the carrier's first audio packet went (STC).
+    first_audio: Option<u64>,
 }
+
+/// The order in which a carrier's streams begin at its start, and a program's added to a
+/// running carrier (SPEC §5.6; [`Mux::set_start_order`]). The modulator of this plant
+/// re-buffers its output about 150 ms after the first audio packet it sees; a video stream
+/// that begins after that re-buffer makes a second one. So video goes first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartOrder {
+    /// No audio packet before the video of every program (of the carrier at its start; of
+    /// the program, for one added) has sent its first packet, and `lead` ticks after the
+    /// last of those; each program's audio then begins at its first frame presented no
+    /// earlier than its first picture (lip sync from the first frame). The default, `lead`
+    /// 0.
+    VideoFirst {
+        /// Ticks from the video's first packets to the audio.
+        lead: u64,
+    },
+    /// No video packet before `lead` ticks after the first audio packet (of the carrier; of
+    /// the program, for one added). An experiment's (GUIDE §13).
+    AudioFirst {
+        /// Ticks from the first audio packet to the video.
+        lead: u64,
+    },
+}
+
+impl Default for StartOrder {
+    fn default() -> Self {
+        StartOrder::VideoFirst { lead: 0 }
+    }
+}
+
+/// How long a program added to a running carrier waits, after it is announced and its
+/// first access unit may enter (`DTS − D`), for the stream its other stream waits for
+/// ([`StartOrder`]); then that one goes anyway (an encoder that delivers nothing does not
+/// hold its program's sound for ever).
+pub const START_BOUND: u64 = STC_HZ;
 
 fn find_mut(programs: &mut [ProgramState], key: ProgramKey) -> Option<&mut ProgramState> {
     programs.iter_mut().find(|p| p.key == key)
@@ -1232,6 +1291,9 @@ impl Mux {
             done: Vec::new(),
             streams_from: 0,
             video_from: 0,
+            start: None,
+            order: StartOrder::default(),
+            first_audio: None,
             pcr_after_pmt: false,
         })
     }
@@ -1556,6 +1618,10 @@ impl Mux {
             .collect();
         self.retired.retain(|(x, _)| !seen.contains(x));
         let mut p = ProgramState::new(&cfg, now, self.token_depth, &ccs);
+        if self.start.is_none() {
+            p.gate = Some((self.order, None));
+            p.trim_audio = matches!(self.order, StartOrder::VideoFirst { .. });
+        }
         let i = self.carousel.add_program();
         debug_assert_eq!(i, self.programs.len());
         self.carousel.add_dormant(&pmt, now, i);
@@ -1934,6 +2000,16 @@ impl Mux {
         self.pcr_after_pmt = true;
     }
 
+    /// The order of the carrier's start (after [`Mux::hold_streams`]'s preamble), and of
+    /// each program added later (SPEC §5.6, [`StartOrder`]). The carrier's start waits at
+    /// most until STC `bound` for the stream the other waits for: then both go (a program
+    /// whose encoder delivers nothing does not hold the carrier's sound for ever). A program
+    /// added later waits at most [`START_BOUND`] after its first access unit may enter.
+    pub fn set_start_order(&mut self, order: StartOrder, bound: Stc) {
+        self.start = Some((order, bound.0));
+        self.order = order;
+    }
+
     /// The STC before which no audio packet goes ([`Mux::hold_streams`]); 0 for none.
     pub fn streams_from(&self) -> Stc {
         Stc(self.streams_from)
@@ -2040,9 +2116,67 @@ impl Mux {
         Some(pkt)
     }
 
+    /// Opens the start's gates whose condition is met or whose bound has passed
+    /// ([`StartOrder`]).
+    fn start_gates(&mut self, now: u64) {
+        if let Some((order, bound)) = self.start {
+            let open = now >= bound
+                || match order {
+                    StartOrder::VideoFirst { lead } => {
+                        let began: Option<Vec<u64>> = self
+                            .programs
+                            .iter()
+                            .filter(|p| !p.unannounced())
+                            .map(|p| p.video_began.map(|(at, _)| at))
+                            .collect();
+                        began.is_some_and(|b| !b.is_empty() && b.iter().all(|&at| now >= at + lead))
+                    }
+                    StartOrder::AudioFirst { lead } => {
+                        self.first_audio.is_some_and(|at| now >= at + lead)
+                    }
+                };
+            if open {
+                self.start = None;
+                for p in self.programs.iter_mut() {
+                    p.trim_audio = matches!(order, StartOrder::VideoFirst { .. });
+                }
+            }
+        }
+        for p in self.programs.iter_mut() {
+            let Some((order, mut bound)) = p.gate else {
+                continue;
+            };
+            if p.unannounced() {
+                continue;
+            }
+            // (its bound: from when its first access unit may enter, once it is announced)
+            let enter = p
+                .video
+                .queue
+                .front()
+                .map_or(now, |h| h.dts.0.saturating_sub(p.video.cfg.buffer_delay));
+            let bound = *bound.get_or_insert(enter.max(now) + START_BOUND);
+            p.gate = Some((order, Some(bound)));
+            let open = now >= bound
+                || match order {
+                    StartOrder::VideoFirst { lead } => {
+                        p.video_began.is_some_and(|(at, _)| now >= at + lead)
+                    }
+                    StartOrder::AudioFirst { lead } => {
+                        p.audio_began.is_some_and(|at| now >= at + lead)
+                    }
+                };
+            if open {
+                p.gate = None;
+            }
+        }
+    }
+
     fn audio(&mut self, now: u64) -> Option<Packet> {
+        self.start_gates(now);
         let mut best: Option<(Stc, usize, usize)> = None;
         let streams_from = self.streams_from;
+        let carrier_waits = matches!(self.start, Some((StartOrder::VideoFirst { .. }, _)));
         let slot = self.clock.slot_ticks();
         let carousel = &mut self.carousel;
         for p in self.programs.iter_mut() {
@@ -2056,7 +2190,21 @@ impl Mux {
         for (i, p) in self.programs.iter_mut().enumerate() {
             // (a program not yet announced sends nothing: its frames wait, or are late; in a
             // preamble no stream sends)
-            let quiet = p.unannounced() || now < streams_from;
+            let own_waits = matches!(p.gate, Some((StartOrder::VideoFirst { .. }, _)));
+            let quiet = p.unannounced() || now < streams_from || carrier_waits || own_waits;
+            // (a video-first start: the sound begins with the first picture)
+            if !quiet
+                && p.trim_audio
+                && let Some((_, first)) = p.video_began
+            {
+                for a in p.audio.iter_mut().filter(|a| a.cur.is_none()) {
+                    while a.queue.front().is_some_and(|h| h.pts.0 < first) {
+                        let s = a.queue.pop_front().map(|h| h.switch).unwrap_or_default();
+                        pass_switch(&mut a.queue, &mut a.next_switch, s);
+                        p.stats.audio_before_video += 1;
+                    }
+                }
+            }
             for (t, a) in p.audio.iter_mut().enumerate() {
                 if quiet {
                     continue;
@@ -2159,6 +2307,9 @@ impl Mux {
             .ok()?;
             a.held.push_back((au.pts.0, au.data.len() as u64));
             a.cur = Some((Cursor::new(h, au.data), au.pts));
+            p.audio_began.get_or_insert(now);
+            p.trim_audio = false;
+            self.first_audio.get_or_insert(now);
         }
         let (cur, _) = a.cur.as_mut()?;
         let pkt = cur.next_packet(a.cfg.pid, &mut a.cc, &Adaptation::default())?;
@@ -2188,12 +2339,16 @@ impl Mux {
         // contention.
         let slot = self.clock.slot_ticks();
         let mut best: Option<(bool, std::cmp::Reverse<u128>, Stc, usize)> = None;
+        self.start_gates(now);
         let carousel = &mut self.carousel;
         let streams_from = self.video_from;
+        let carrier_waits = matches!(self.start, Some((StartOrder::AudioFirst { .. }, _)));
         for (i, p) in self.programs.iter_mut().enumerate() {
             if only.is_some_and(|o| o != i) {
                 continue;
             }
+            // (an audio-first start: no video packet yet)
+            let gated = carrier_waits || matches!(p.gate, Some((StartOrder::AudioFirst { .. }, _)));
             let v = &mut p.video;
             if let Some(c) = &v.cur {
                 pace(&mut v.tokens, v.cfg.rate_bps, c.max_bps, now);
@@ -2318,7 +2473,8 @@ impl Mux {
                         } else {
                             let ready = now + v.cfg.buffer_delay >= h.dts.0
                                 && now >= v.not_before
-                                && now >= streams_from;
+                                && now >= streams_from
+                                && !gated;
                             // In a preamble a program added is announced as soon as its first
                             // access unit is here: its tables valid and its PCR running
                             // before its streams start (`Mux::hold_streams`).
@@ -2561,6 +2717,9 @@ impl Mux {
                 }
             }
             v.sent_dts = Some(v.sent_dts.map_or(au.dts.0, |d| d.max(au.dts.0)));
+            if !repeat {
+                p.video_began.get_or_insert((now, au.pts.0));
+            }
             v.sent_pts = v.sent_pts.max(au.pts.0);
             v.tracker.push(&data, au.pts.0, au.dts.0);
             let h = pes::header(

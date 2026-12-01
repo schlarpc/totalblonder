@@ -25,8 +25,8 @@ pub use clock::{QAM256_PAYLOAD, SlotClock, TsRate};
 pub use dry::DryHistogram;
 pub use mux::{
     AuDelivery, AudioAu, AudioConfig, AudioReconfig, ConfigError, LateAu, Mux, MuxConfig, MuxStats,
-    ProgramConfig, ProgramKey, ProgramStats, PushError, RepeatCounts, SWITCH_REPORT_AUS, Stream,
-    SwitchReport, URGENT_WINDOW, VIDEO_DRY_MARGIN, VideoAu, VideoConfig, VideoReconfig,
-    ts_rate_for,
+    ProgramConfig, ProgramKey, ProgramStats, PushError, RepeatCounts, START_BOUND,
+    SWITCH_REPORT_AUS, StartOrder, Stream, SwitchReport, URGENT_WINDOW, VIDEO_DRY_MARGIN, VideoAu,
+    VideoConfig, VideoReconfig, ts_rate_for,
 };
 pub use tstd::{AvcHrd, Mpeg2Level, Multiplex, VideoCodec, VideoTstd, audio_ts_rate_for};

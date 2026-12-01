@@ -240,10 +240,8 @@ packets_per_datagram = 7      # 1..=7
 pcr_interval_ms = 30          # at most 100
 mux_lead_ms = 20              # how far the mux runs ahead of the pacer
 start_preamble_ms = 200       # at a start (and for a carrier a reload adds) each carrier sends its tables
-                              # and PCR alone this long before any sound (0 to 3000)
-start_audio_lead_ms = 800     # then its audio alone this long before its video (0 to 2000): the modulator
-                              # re-buffers ~200 ms after it first sees audio and stalls 378 ms, before
-                              # the first picture
+                              # and PCR alone this long (0 to 3000); then its video, and its audio once
+                              # every program's video has begun (SPEC §5.6)
 pacing = "auto"               # who sends each datagram at its time: "auto" (the kernel where the interface
                               # has the fq queueing discipline, SO_TXTIME; the pacer thread elsewhere),
                               # "kernel" (refuse to start where it cannot) or "thread"

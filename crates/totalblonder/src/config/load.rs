@@ -200,19 +200,6 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
         0..=3000,
         " ms (tables and PCR alone at a start, SPEC §5.6)",
     )?;
-    // The audio's lead over the video at a start (SPEC §5.6): the box re-buffers 191 to 208
-    // ms after the first audio packet and stalls 378 ms; 800 ms leaves 200 ms to spare.
-    let (audio_lead_ms, l) = cx.or(
-        &to.key("start_audio_lead_ms"),
-        &t.start_audio_lead_ms,
-        DEFAULT_AUDIO_LEAD_MS,
-    );
-    within(
-        &l,
-        audio_lead_ms,
-        0..=2000,
-        " ms (audio before video at a start, SPEC §5.6)",
-    )?;
     let (pacing, l) = cx.or(&to.key("pacing"), &t.pacing, "auto".to_owned());
     let pacing = match one_of(&l, &pacing, &["auto", "kernel", "thread"])? {
         "kernel" => Pacing::Kernel,
@@ -744,7 +731,6 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
         self_check,
         pacing,
         preamble_ms,
-        audio_lead_ms,
     };
     // The muxes refuse a configuration the rules above let through (a PID, an overbooked
     // carrier): each carrier's mux configuration is built here as the runtime builds it.

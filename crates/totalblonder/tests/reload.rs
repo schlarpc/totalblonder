@@ -906,13 +906,20 @@ fn first_packet_s(ts: &[u8], pid: u16) -> Option<f64> {
     None
 }
 
-/// A start (SPEC §5.6): each carrier's audio begins `start_audio_lead_ms` (800 ms) before its
-/// video, so the modulator's re-buffer (about 200 ms after the first audio, a 378 ms stall,
-/// measured on the plant) falls before the first picture; every carrier clean at S1 to S3
-/// from its first packet (the PMT before the streams, no PID dry, the checker's start rules).
+/// The PTS (s) of the first PES of `pid`.
+fn first_pts_s(ts: &[u8], pid: u16) -> Option<f64> {
+    demux(ts, pid).first().map(|p| p.pts as f64 / 90_000.0)
+}
+
+/// The order of a stream's start (SPEC §5.6): each carrier's audio leaves only once the video
+/// of every program of the carrier has sent its first packet (the modulator re-buffers about
+/// 150 ms after the first audio packet, and video that begins after that re-buffer makes a
+/// second one, measured on the plant), and the sound begins with the first picture: the
+/// audio's first PTS at or after the video's, within a frame (32 ms). The same within a program
+/// a reload adds to a running carrier. Every carrier clean at S1 to S3 from its first packet.
 #[test]
 #[ignore = "slow on the reference kernels (minutes): run by hand, see the module documentation"]
-fn a_start_begins_with_the_audio() {
+fn a_start_begins_with_the_video() {
     let (gpu, _card) = gpu();
     let dir = tempfile::tempdir().unwrap();
     let r = run(
@@ -922,15 +929,40 @@ fn a_start_begins_with_the_audio() {
         &[],
         5.0,
     );
-    for (ts, (v, a)) in r.ts.iter().zip([(0x31, 0x34), (0x31, 0x34)]) {
-        clean(ts, "start");
-        let (fv, fa) = (
-            first_packet_s(ts, v).unwrap(),
-            first_packet_s(ts, a).unwrap(),
-        );
-        eprintln!("first audio packet {fa:.3} s, first video packet {fv:.3} s");
-        assert!(fv - fa >= 0.799, "audio {fa:.3} s, video {fv:.3} s");
-    }
+    let order = |ts: &[u8], progs: &[(u16, u16)], what: &str| {
+        let last_video = progs
+            .iter()
+            .map(|(v, _)| first_packet_s(ts, *v).unwrap())
+            .fold(0.0, f64::max);
+        for (v, a) in progs {
+            let fa = first_packet_s(ts, *a).unwrap();
+            let (pv, pa) = (first_pts_s(ts, *v).unwrap(), first_pts_s(ts, *a).unwrap());
+            eprintln!(
+                "{what}: video PID {v:#x} first packet {:.3} s, audio {fa:.3} s; first PTS \
+                 video {pv:.3} s, audio {pa:.3} s",
+                first_packet_s(ts, *v).unwrap()
+            );
+            assert!(
+                fa > last_video,
+                "{what}: audio {fa:.3} s before video {last_video:.3} s"
+            );
+            assert!(
+                pa >= pv && pa < pv + 0.032,
+                "{what}: PTS video {pv:.3}, audio {pa:.3}"
+            );
+        }
+    };
+    clean(&r.ts[0], "start");
+    clean(&r.ts[1], "start");
+    order(&r.ts[0], &[(0x31, 0x34), (0x41, 0x44)], "start, carrier 1");
+    order(&r.ts[1], &[(0x31, 0x34)], "start, carrier 2");
+    // a program added to a running carrier: its video first too
+    let base = plant_of(&gpu, false, &[(1, "a")], &[(1, "c")]);
+    let more = plant_of(&gpu, false, &[(1, "a"), (2, "b")], &[(1, "c")]);
+    let r = run(dir.path(), "added", &base, &[(2.0, more)], 7.0);
+    assert_eq!(r.results, ["applied"]);
+    clean(&r.ts[0], "added");
+    order(&r.ts[0], &[(0x41, 0x44)], "program added");
 }
 
 /// No picture of a switch's new stream is dropped as late (found on the plant, 2026-12-01: 14

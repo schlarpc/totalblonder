@@ -112,7 +112,6 @@ pub fn json(plant: &Plant) -> Value {
             "pcr_interval_ms": o.pcr_interval_ms,
             "mux_lead_ms": o.lead_ms,
             "start_preamble_ms": o.preamble_ms,
-            "start_audio_lead_ms": o.audio_lead_ms,
             "null_floor_share": o.null_floor,
             "self_check": o.self_check,
             "pacing": format!("{:?}", o.pacing),

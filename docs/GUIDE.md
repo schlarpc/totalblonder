@@ -1301,17 +1301,20 @@ video_pause_ms = 200          # ... for 200 ms (1 to 5000), then a key frame (be
 video_pause_fill = "repeats"  # the default, as in production; "none": the hole is left
 video_pause_key_ms = 33       # the key frame is asked for this long after the pause (0 to
                               # 2000; default one frame period)
-start_audio_lead_ms = 800     # at a start, for the whole plant: the sound this long before the
-                              # pictures (0 to 3000; default `[tuning.output] start_audio_lead_ms`)
-# start_video_lead_ms = 500   # ... or the pictures this long before the sound (one of the two)
+start_order = "audio_first"   # at a start, for the whole plant: "video_first" (production) or
+                              # "audio_first" ...
+start_lead_ms = 800           # ... and the other stream this long after the first one's first
+                              # packet actually sent (0 to 3000; default 0)
 ```
 
-**`start_audio_lead_ms`, `start_video_lead_ms`**: the order of a start's streams, for the
-whole plant, at its start and for a carrier a reload adds (a reload of a running carrier
-does not change it). To find what the modulator's re-buffer follows (SPEC §5.6): with the
-sound first the re-buffer should fall about 200 ms after the first audio packet, before the
-pictures; with the pictures first by more than 200 ms, it falls 200 ms after the sound if it
-follows the first audio, else about 200 ms after the first video packet.
+**`start_order`, `start_lead_ms`**: the order of a start's streams, for the whole plant, at
+its start, for a carrier a reload adds and within a program a reload adds (a reload of a
+running carrier does not change it). Production is the video first, the audio as soon as
+every program's video on the carrier has sent its first packet (SPEC §5.6: the box
+re-buffers about 150 ms after the first audio packet, and video that begins after that
+re-buffer makes a second one). The lead counts from the first packet actually sent, not from
+a timer (the earlier `start_video_lead_ms` ran its timer before the video's key frame, so at
+300 ms the audio still went first). With the audio first, frame 0 moves on by the lead.
 
 The switch settings apply to every video switch of the programs named: into and out of
 passthrough, a step of the overload governor, and the switches of `switch_every_s`. What the
@@ -1443,11 +1446,12 @@ again every 10 seconds, with no reload.
 **What a restart costs.** Every carrier goes off the wire from the old server's last packet
 to the new one's first (about 1 s on the plant with the GPU's choices kept). Then each carrier
 sends its tables and clock alone for `[tuning.output] start_preamble_ms` (0.2 s), then its
-sound, and its pictures `start_audio_lead_ms` (0.8 s) after the sound, at a key frame. The
-modulator re-buffers about 0.2 s after it first sees sound (its output stops for 0.4 s): with
-the sound first, that happens before the first picture (measured on the plant; the order is
-new and awaits a plant run, SPEC §5.6). The first picture is on screen about 1.5 s after the
-first packet. The log says it for each carrier (`start: from the process's start to the carrier's
+pictures, each program at a key frame, and its sound once every program's pictures have
+begun, the sound starting with the first picture. The modulator re-buffers about 0.15 s after
+it first sees sound (its output stops for 0.4 s): with the pictures first that is the only
+stall, about 0.4 s of frozen picture; with the sound first a second stall followed and lost
+pictures and sound (measured on the plant, SPEC §5.6). The time with no picture at a
+takeover was 0.96 to 1.28 s with the pictures first on the plant. The log says it for each carrier (`start: from the process's start to the carrier's
 first datagram and first picture`), and so do the metrics
 `start_first_datagram_milliseconds` and `start_first_picture_milliseconds`.
 
