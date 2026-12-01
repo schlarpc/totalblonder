@@ -1368,10 +1368,19 @@ hundred bytes.
   never hold more than the new one alone (H.222.0 Annex K.3.3).
 
 **`switch_overlap_ms = N`** (MPEG-2 session switches: a step, `switch_every_s`, a raster
-change): no fill; the new session's first access unit may enter N ms before the old stream's
-last DTS (its first DTS that much earlier, so it keeps its whole D). To learn whether the box
-minds two streams overlapping in its buffer model. With N = 0 the new stream's first PES
-begins at the old stream's last DTS (`dry` 0, the H.264 splice's case before 2026-11-30).
+change): no fill; the new session's first access unit enters N ms before the old stream's
+last DTS. To learn whether the box minds two streams overlapping in its buffer model. With
+N = 0 the new stream's first PES begins at the old stream's last DTS (`dry` 0, the H.264
+splice's case before 2026-11-30). The mux counts N from the old stream's last DTS as it was
+sent; the new session's first picture is the one on the frame grid whose DTS less D is at
+or before that time, so the first picture has up to a frame period less than D (8 to 25 ms
+measured). An N above about D less two frame periods (400 ms at 480i) enters as early as the
+new session can. Measured offline (the switch line's `new_first_pcr_ms` less
+`old_last_dts_ms`): N = 0, 50, 200 and 400 gave 0.0, −50.0, −200.0 and −400.0 ms. Until
+2026-12-01 N was off by about 108 ms (N = 0 gave +108.5 ms, N = 50 gave +75 ms): the old
+stream's last DTS was taken as the last frame given (it is a frame period before it), the
+new stream's first DTS as two frame periods before its first picture (it is one), and the
+time was rounded up to the grid.
 
 **`switch_gop_timecode = "continue"`**: a new MPEG-2 session's GOP time codes count the
 program's frame periods from its start, as the first session's do, so successive sessions

@@ -1040,11 +1040,10 @@ impl Reloader {
                 }
             }
             let flex = car.flex.as_ref().map(|f| {
-                let k = f.place(id);
                 let need = new
                     .as_ref()
                     .map_or(0, |(plan, _)| crate::runtime::flex_rates(plan).1);
-                (f.clone(), k, need)
+                (f.place(id), need)
             });
             if new.is_none() {
                 a.removed.push((c.plan.id, st.pid, now));

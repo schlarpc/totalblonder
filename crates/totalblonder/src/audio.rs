@@ -140,6 +140,13 @@ pub struct Track {
     narrow: Option<Narrow>,
     /// An auto E-AC-3 track: its PMT changes with its mode, at the frame (SPEC §7.8).
     pmt_switch: Option<crate::on_air::TrackSwitch>,
+    /// A track of a program a reload added: its frames are held back (coded, not sent)
+    /// until the program is announced, so the mux never refuses them
+    /// ([`crate::on_air::CarrierTables::held_out`]).
+    hold: Option<(
+        std::sync::Arc<crate::on_air::CarrierTables>,
+        tb_psip::lineup::ProgramNumber,
+    )>,
     frame: AudioFrame,
     /// Live (index 0) and standby (index 1) audio.
     feeds: [Option<Feed>; 2],
@@ -489,7 +496,10 @@ impl Feed {
 /// Every track of the carrier that does not pass its input is in it, a fixed one holding
 /// its rate, so a reload's change of a track (SPEC §13.4) moves rate the same way: a track
 /// added has a ceiling of 0 (the budget at start had none for it) and wants its rate; one
-/// taken off wants 0. Tracks are only ever added (a place is kept for good).
+/// taken off wants 0 and is marked as gone ([`FlexTrack::leave`]). Once it holds nothing, the
+/// video hub forgets it and keeps its ceiling in its base ([`CarrierFlex::forget`]), so the
+/// list holds the tracks on air and those still giving their rate back, however many reloads
+/// added and took off tracks.
 #[derive(Debug, Default)]
 pub struct CarrierFlex {
     tracks: std::sync::RwLock<Vec<std::sync::Arc<FlexTrack>>>,
@@ -503,15 +513,6 @@ impl CarrierFlex {
         }
     }
 
-    /// The track at place `k`.
-    pub fn track(&self, k: usize) -> Option<std::sync::Arc<FlexTrack>> {
-        self.tracks
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(k)
-            .cloned()
-    }
-
     /// Every track, in order.
     pub fn tracks(&self) -> Vec<std::sync::Arc<FlexTrack>> {
         self.tracks
@@ -520,15 +521,32 @@ impl CarrierFlex {
             .clone()
     }
 
-    /// The place of track `id`, made for it (with no ceiling and nothing granted) if it has
-    /// none.
-    pub fn place(&self, id: crate::ids::TrackId) -> usize {
+    /// The share of track `id`, made for it (with no ceiling and nothing granted) if it has
+    /// none; one still marked as gone is on its way again.
+    pub fn place(&self, id: crate::ids::TrackId) -> std::sync::Arc<FlexTrack> {
         let mut v = self.tracks.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(k) = v.iter().position(|t| t.id == id) {
-            return k;
+        if let Some(t) = v.iter().find(|t| t.id == id) {
+            t.left.store(false, std::sync::atomic::Ordering::Relaxed);
+            return t.clone();
         }
-        v.push(std::sync::Arc::new(FlexTrack::new(id, 0, 0)));
-        v.len() - 1
+        let t = std::sync::Arc::new(FlexTrack::new(id, 0, 0));
+        v.push(t.clone());
+        t
+    }
+
+    /// Forgets `t` if it has gone ([`FlexTrack::leave`]) and wants and holds nothing; its
+    /// ceiling, which the pool counts while it is listed, is returned for the caller's base.
+    pub fn forget(&self, t: &std::sync::Arc<FlexTrack>) -> Option<u64> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut v = self.tracks.write().unwrap_or_else(|e| e.into_inner());
+        let gone =
+            t.left.load(Relaxed) && t.want_ts.load(Relaxed) == 0 && t.granted_ts.load(Relaxed) == 0;
+        let k = v
+            .iter()
+            .position(|x| std::sync::Arc::ptr_eq(x, t))
+            .filter(|_| gone)?;
+        v.remove(k);
+        Some(t.ceiling_ts)
     }
 }
 
@@ -543,6 +561,8 @@ pub struct FlexTrack {
     pub want_ts: std::sync::atomic::AtomicU64,
     /// What the statmux has made room for: the track sends nothing that needs more.
     pub granted_ts: std::sync::atomic::AtomicU64,
+    /// The track has been taken off ([`FlexTrack::leave`]).
+    left: std::sync::atomic::AtomicBool,
 }
 
 impl FlexTrack {
@@ -553,7 +573,14 @@ impl FlexTrack {
             ceiling_ts,
             want_ts: start_ts.into(),
             granted_ts: start_ts.into(),
+            left: false.into(),
         }
+    }
+
+    /// The track is taken off: once it wants and holds nothing, its share is forgotten
+    /// ([`CarrierFlex::forget`]).
+    pub fn leave(&self) {
+        self.left.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -605,7 +632,7 @@ struct Narrow {
     kbps: [u32; 4],
     /// Its share of the carrier's flexible budget (none without the statmux: every mode may
     /// be sent at any time, the budget holding the ceiling).
-    flex: Option<(std::sync::Arc<CarrierFlex>, usize)>,
+    flex: Option<std::sync::Arc<FlexTrack>>,
 }
 
 impl Narrow {
@@ -621,10 +648,7 @@ impl Narrow {
     /// The mode to send when the source wants `want`: it, if its rate is granted; else the
     /// mode in use (whose rate is).
     fn choose(&self, want: usize) -> usize {
-        let Some((f, k)) = &self.flex else {
-            return want;
-        };
-        let Some(t) = f.track(*k) else {
+        let Some(t) = &self.flex else {
             return want;
         };
         use std::sync::atomic::Ordering::Relaxed;
@@ -695,7 +719,7 @@ impl Track {
         tx: SyncSender<CarrierMsg>,
         feeds: [Option<Receiver<LiveAudio>>; 2],
         follow: Option<crate::metrics::Gauge>,
-        flex: Option<(std::sync::Arc<CarrierFlex>, usize)>,
+        flex: Option<std::sync::Arc<FlexTrack>>,
     ) -> Result<Track, TrackError> {
         let layout = match plan.channels {
             8 => OutputLayout::SevenPointOne,
@@ -769,6 +793,7 @@ impl Track {
             encoder: Coder::new(cfg),
             narrow,
             pmt_switch: None,
+            hold: None,
             frame: AudioFrame::new(layout),
             feeds: feeds.map(|f| f.map(Feed::new)),
             follow,
@@ -810,6 +835,17 @@ impl Track {
     /// other, whose descriptor holds for every frame).
     pub fn with_pmt_switch(mut self, s: Option<crate::on_air::TrackSwitch>) -> Self {
         self.pmt_switch = s;
+        self
+    }
+
+    /// The track's frames are held back until its program, numbered `number`, is announced
+    /// on its carrier (a program a reload added).
+    pub fn with_hold(
+        mut self,
+        tables: std::sync::Arc<crate::on_air::CarrierTables>,
+        number: tb_psip::lineup::ProgramNumber,
+    ) -> Self {
+        self.hold = Some((tables, number));
         self
     }
 
@@ -949,6 +985,13 @@ impl Track {
             );
         }
         let data = passed.unwrap_or(data);
+        // (a program a reload added: nothing before the mux knows it)
+        if let Some((tables, number)) = &self.hold {
+            if tables.held_out(*number) {
+                return;
+            }
+            self.hold = None;
+        }
         let au = AudioAu {
             data,
             pts: Stc(self.stc0 + pts),
@@ -1046,7 +1089,7 @@ pub struct AudioStep {
     pub feeds: [Option<Receiver<LiveAudio>>; 2],
     /// The track's share of the carrier's flexible budget, and the transport rate it holds
     /// after the step (with the statmux; none without).
-    pub flex: Option<(std::sync::Arc<CarrierFlex>, usize, u64)>,
+    pub flex: Option<(std::sync::Arc<FlexTrack>, u64)>,
     /// The track's routes from the inputs before the step, retired with it (`crate::live`).
     pub retire: Vec<(crate::live::AudioWiring, u64)>,
     /// The new track, once made (by the audio thread, at the step's frame): kept while its
@@ -1107,7 +1150,7 @@ pub struct JoinTrack {
     pub feeds: [Option<Receiver<LiveAudio>>; 2],
     /// Its share of the carrier's flexible budget and the transport rate it needs (with the
     /// statmux).
-    pub flex: Option<(std::sync::Arc<CarrierFlex>, usize, u64)>,
+    pub flex: Option<(std::sync::Arc<FlexTrack>, u64)>,
 }
 
 /// A program a reload takes off, for the audio thread: its tracks end with its video (their
@@ -1189,15 +1232,10 @@ impl Changes {
                 continue;
             };
             let at = tracks.iter().position(|t| t.id == st.id);
-            let old_ts = st
-                .flex
-                .as_ref()
-                .and_then(|(f, k, _)| f.track(*k))
-                .map(|t| t.granted_ts.load(Relaxed));
+            let old_ts = st.flex.as_ref().map(|(t, _)| t.granted_ts.load(Relaxed));
             // a step that needs more rate waits until the statmux has made room (SPEC §8.5)
-            if let (Some((f, k, need)), Some(old)) = (&st.flex, old_ts)
+            if let (Some((t, need)), Some(old)) = (&st.flex, old_ts)
                 && *need > old
-                && let Some(t) = f.track(*k)
             {
                 t.want_ts.store(*need, Relaxed);
                 if t.granted_ts.load(Relaxed) < *need {
@@ -1222,7 +1260,7 @@ impl Changes {
                             c.tx.clone(),
                             std::mem::take(&mut st.feeds),
                             c.follow.clone(),
-                            st.flex.as_ref().map(|(f, k, _)| (f.clone(), *k)),
+                            st.flex.as_ref().map(|(t, _)| t.clone()),
                         ),
                     };
                     let mut track = match track {
@@ -1292,12 +1330,16 @@ impl Changes {
             for (w, id) in st.retire.drain(..) {
                 w.retire(id);
             }
-            if let (Some((f, k, need)), Some(old)) = (&st.flex, old_ts)
+            if let (Some((t, need)), Some(old)) = (&st.flex, old_ts)
                 && *need <= old
-                && let Some(t) = f.track(*k)
             {
                 // (the frames at the old rate are presented by `pts`)
-                self.release.push((pts, t, *need));
+                self.release.push((pts, t.clone(), *need));
+            }
+            if st.new.is_none()
+                && let Some((t, _)) = &st.flex
+            {
+                t.leave();
             }
             if let Some(t) = made {
                 if let Some(g) = &self.series {
@@ -1357,6 +1399,7 @@ impl Changes {
                 .and_then(|f| f.tracks().into_iter().find(|x| x.id == t.id))
             {
                 ft.want_ts.store(0, Relaxed);
+                ft.leave();
                 self.release.push((pts, ft, 0));
             }
         }
@@ -1394,9 +1437,7 @@ impl Changes {
             // (each track's rate first, SPEC §8.5: it is granted once video has been lowered)
             let mut room = true;
             for t in &c.tracks {
-                if let Some((f, k, need)) = &t.flex
-                    && let Some(ft) = f.track(*k)
-                {
+                if let Some((ft, need)) = &t.flex {
                     if ft.want_ts.load(Relaxed) < *need {
                         ft.want_ts.store(*need, Relaxed);
                     }
@@ -1420,17 +1461,19 @@ impl Changes {
                     c.tx.clone(),
                     t.feeds,
                     c.follow.clone(),
-                    t.flex.as_ref().map(|(f, k, _)| (f.clone(), *k)),
+                    t.flex.as_ref().map(|(ft, _)| ft.clone()),
                 );
                 match made {
                     Ok(track) => {
-                        let track = track.with_pmt_switch(crate::on_air::TrackSwitch::for_track(
-                            c.tables.clone(),
-                            &t.plan,
-                            &t.entry.codec,
-                            t.id,
-                            c.number,
-                        ));
+                        let track = track
+                            .with_pmt_switch(crate::on_air::TrackSwitch::for_track(
+                                c.tables.clone(),
+                                &t.plan,
+                                &t.entry.codec,
+                                t.id,
+                                c.number,
+                            ))
+                            .with_hold(c.tables.clone(), c.number);
                         if let Some(g) = &self.series {
                             g.add(track.series());
                         }

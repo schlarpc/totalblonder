@@ -341,6 +341,7 @@ fn a_stream_in_another_format_starts_under_its_own_parameters() {
                 codec: tb_mux::VideoCodec::Mpeg2,
                 mb: None,
                 not_before: None,
+                before_last: None,
             });
         }
         m.push_video(tb_mux::ProgramKey(0), au).unwrap();
@@ -442,6 +443,7 @@ fn a_new_stream_waits_for_not_before() {
                 codec: tb_mux::VideoCodec::Mpeg2,
                 mb: None,
                 not_before: Some(Stc(last_old_dts)),
+                before_last: None,
             });
         }
         m.push_video(tb_mux::ProgramKey(0), au).unwrap();

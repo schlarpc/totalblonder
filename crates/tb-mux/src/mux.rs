@@ -368,6 +368,12 @@ pub struct VideoReconfig {
     /// alone puts there), whatever their levels and rates. The new stream's encoder or
     /// verifier counts on delivery from this time (SPEC §12.1). `None`: from `DTS − D`.
     pub not_before: Option<Stc>,
+    /// The new stream's first byte enters exactly this long (ticks) before the largest DTS
+    /// sent on the PID before it, the old stream's last: [`VideoReconfig::not_before`] is
+    /// then that time (an experiment's overlap of the two streams, GUIDE §13; never in
+    /// production). The caller makes the first access unit's `DTS − D` no later; where it is
+    /// later, the access unit enters then. `None`: [`VideoReconfig::not_before`] as given.
+    pub before_last: Option<u64>,
 }
 
 impl VideoReconfig {
@@ -381,6 +387,7 @@ impl VideoReconfig {
             codec: tstd.codec,
             mb: Some(tstd.mb),
             not_before: None,
+            before_last: None,
         }
     }
 }
@@ -2227,7 +2234,10 @@ impl Mux {
                         }
                         v.cfg.mb = mb;
                         v.tb.set_rate(now, r.rx_bps);
-                        v.not_before = r.not_before.map_or(0, |t| t.0);
+                        v.not_before = match (r.before_last, v.sent_dts) {
+                            (Some(n), Some(last)) => last.saturating_sub(n),
+                            _ => r.not_before.map_or(0, |t| t.0),
+                        };
                         v.model_end = v.model_end.max(v.not_before);
                         v.fresh = true;
                         p.stats.reconfigs += 1;

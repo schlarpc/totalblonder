@@ -525,6 +525,14 @@ impl CarrierTables {
         true
     }
 
+    /// Whether the program numbered `number` is a program a reload added that is not yet
+    /// announced ([`CarrierTables::hold_add`]): the mux does not know it, and refuses its
+    /// streams' access units. Once false, the mux's queue has its [`CarrierMsg::AddProgram`]
+    /// ahead of anything sent after.
+    pub fn held_out(&self, number: ProgramNumber) -> bool {
+        self.lock().adding.contains_key(&number.get())
+    }
+
     /// Whether the program numbered `number` can be retired now: it is held on air
     /// ([`CarrierTables::hold_remove`]), the table thread has built, and the caller holds
     /// the slot (`tag`).

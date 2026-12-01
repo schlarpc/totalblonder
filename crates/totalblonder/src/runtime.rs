@@ -156,10 +156,13 @@ fn flex_of(
     built: &Built,
     carrier: usize,
     track: crate::ids::TrackId,
-) -> Option<(std::sync::Arc<crate::audio::CarrierFlex>, usize)> {
-    let f = built.flex.get(carrier)?;
-    let k = f.tracks().iter().position(|t| t.id == track)?;
-    Some((f.clone(), k))
+) -> Option<std::sync::Arc<crate::audio::FlexTrack>> {
+    built
+        .flex
+        .get(carrier)?
+        .tracks()
+        .into_iter()
+        .find(|t| t.id == track)
 }
 
 fn stc0_for(id: crate::ids::CarrierId, unix_nanos: i128) -> u64 {
@@ -1286,9 +1289,7 @@ impl crate::reload::ProgramFactory for Factory {
                     plan: a.clone(),
                     entry: l.clone(),
                     feeds,
-                    flex: flex
-                        .as_ref()
-                        .map(|f| (f.clone(), f.place(id), flex_rates(a).1)),
+                    flex: flex.as_ref().map(|f| (f.place(id), flex_rates(a).1)),
                 }
             })
             .collect();

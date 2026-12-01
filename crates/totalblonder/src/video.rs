@@ -1258,7 +1258,7 @@ struct FlexState {
     /// The programs' fixed transport overhead (for the elementary pool).
     overhead_ts: u64,
     /// Per track: since when it has wanted less than it was granted.
-    down_since: Vec<Option<u64>>,
+    down_since: std::collections::BTreeMap<crate::ids::TrackId, u64>,
     /// The elementary pool asked of the controller last.
     requested: u64,
 }
@@ -1290,20 +1290,24 @@ impl FlexState {
     /// controller has reached the smaller pool.
     fn step(&mut self, ctl: &mut tb_statmux::Controller, now: u64) {
         use std::sync::atomic::Ordering::Relaxed;
+        // (a track taken off that holds nothing is forgotten, its ceiling kept in the base:
+        // the pool does not change, and the list does not grow with reloads)
+        for t in self.flex.tracks() {
+            if let Some(ceiling) = self.flex.forget(&t) {
+                self.base_ts += ceiling;
+                self.down_since.remove(&t.id);
+            }
+        }
         let tracks = self.flex.tracks();
         if tracks.is_empty() {
             return;
-        }
-        // (a reload adds tracks: each has its place)
-        if self.down_since.len() < tracks.len() {
-            self.down_since.resize(tracks.len(), None);
         }
         let mut hold = Vec::with_capacity(tracks.len());
         let mut ups = Vec::new();
         for (k, t) in tracks.iter().enumerate() {
             let (w, mut g) = (t.want_ts.load(Relaxed), t.granted_ts.load(Relaxed));
             if w < g {
-                let since = *self.down_since[k].get_or_insert(now);
+                let since = *self.down_since.entry(t.id).or_insert(now);
                 if now >= since + FLEX_RELEASE {
                     tracing::info!(
                         program = t.id.program.get(),
@@ -1314,10 +1318,10 @@ impl FlexState {
                     );
                     t.granted_ts.store(w, Relaxed);
                     g = w;
-                    self.down_since[k] = None;
+                    self.down_since.remove(&t.id);
                 }
             } else {
-                self.down_since[k] = None;
+                self.down_since.remove(&t.id);
             }
             if w > g {
                 ups.push(k);
@@ -1390,11 +1394,10 @@ fn sm_carrier(
         flex: carrier_flex,
         base_ts: pool_ts,
         overhead_ts: overhead,
-        down_since: Vec::new(),
+        down_since: std::collections::BTreeMap::new(),
         requested: 0,
     };
     let tracks = flex.flex.tracks();
-    flex.down_since = vec![None; tracks.len()];
     // The pool starts with what the auto tracks leave of their ceilings.
     let start_ts = flex.pool_ts(
         &tracks,
@@ -1610,6 +1613,7 @@ fn pass_reconfig(
             None => v.mb,
         },
         not_before: params.map(|p| Stc(stc0 + p.not_before.0.max(0) as u64)),
+        before_last: None,
     }
 }
 
@@ -4506,6 +4510,7 @@ pub fn run<D: SurfaceDevice>(
                         // the old stream's last DTS, so the PID does not run dry at the splice
                         // (the two share the buffer for that long, `SPLICE_MARGIN`);
                         // the experiment's `switch_overlap_ms`: N ms before it, MPEG-2, no fill
+                        // (the mux counts it from the old stream's last DTS as sent)
                         let nb = match (splice.is_some(), overlap) {
                             (true, _) if s.exp.as_ref().is_none_or(|e| e.dry_guard()) => {
                                 // (and a picture more: `old_last_dts` is a bound from the
@@ -4513,7 +4518,10 @@ pub fn run<D: SurfaceDevice>(
                                 old_last_dts.saturating_sub(SPLICE_MARGIN + old_period)
                             }
                             (true, _) => old_last_dts,
-                            (false, Some(n)) => old_last_dts.saturating_sub(n),
+                            (false, Some(n)) => {
+                                r.before_last = Some(n);
+                                old_last_dts.saturating_sub(n)
+                            }
                             (false, None) => old_last_dts,
                         };
                         r.not_before = Some(Stc(s.stc0 + nb));
@@ -4546,13 +4554,25 @@ pub fn run<D: SurfaceDevice>(
                             // its first picture, which enters the decoder's buffer no earlier
                             // than its DTS − D: D, two frame periods between the first PTS
                             // and DTS, and one more after the old stream's last DTS.
-                            // (`switch_overlap_ms`: N ms earlier, so it enters N ms before the
-                            // old stream's last DTS)
-                            None => {
-                                let after = (d_new + 3 * per)
-                                    .saturating_sub(overlap.map_or(0, |n| n + per))
-                                    .div_ceil(tick);
+                            None if overlap.is_none() => {
+                                let after = (d_new + 3 * per).div_ceil(tick);
                                 (k + after + 1).div_ceil(ev) * ev
+                            }
+                            // `switch_overlap_ms` (GUIDE §13): the first picture on the grid
+                            // whose DTS − D is at most N before the old stream's last DTS, so
+                            // the mux enters it exactly then (`VideoReconfig::before_last`).
+                            // The old stream's last DTS is a frame period before the last
+                            // frame given (two B pictures: the last decoded is shown at its
+                            // DTS), the new stream's first DTS one before its first picture
+                            // (measured: until 2026-12-01 three periods were counted here and
+                            // the time rounded up, so N = 0 entered 108 ms after the last
+                            // DTS). An N larger than the time to the next tick allows enters
+                            // as soon as the new stream may.
+                            None => {
+                                let n = overlap.unwrap_or(0);
+                                let latest = (lt + d_new + per).saturating_sub(old_period + n);
+                                let at = latest.saturating_sub(timing.p0) / tick / ev * ev;
+                                at.max((k + 1).div_ceil(ev) * ev)
                             }
                         });
                         let t_new = timing.p0 + resume[i].unwrap_or(k + 1) * tick;
@@ -4664,7 +4684,7 @@ mod flex_tests {
             flex,
             base_ts: 30_000_000,
             overhead_ts: 0,
-            down_since: vec![None],
+            down_since: std::collections::BTreeMap::new(),
             requested: 0,
         };
         f.requested = pool_es(f.pool_ts(&f.flex.tracks(), [STEREO].into_iter()), 0);
@@ -4691,7 +4711,7 @@ mod flex_tests {
     fn a_wider_mode_waits_for_the_room() {
         let (mut f, mut ctl) = setup(50_000_000);
         let flex = f.flex.clone();
-        let t = flex.track(0).unwrap();
+        let t = flex.tracks()[0].clone();
         let before = ctl.pool();
         t.want_ts.store(FIVE_ONE, Relaxed);
         f.step(&mut ctl, 0);
@@ -4714,7 +4734,7 @@ mod flex_tests {
     fn room_is_granted_at_once_and_given_back_later() {
         let (mut f, mut ctl) = setup(5_000_000);
         let flex = f.flex.clone();
-        let t = flex.track(0).unwrap();
+        let t = flex.tracks()[0].clone();
         t.want_ts.store(FIVE_ONE, Relaxed);
         f.step(&mut ctl, 0);
         assert_eq!(t.granted_ts.load(Relaxed), FIVE_ONE);
@@ -4729,6 +4749,77 @@ mod flex_tests {
         f.step(&mut ctl, HZ / 2 + FLEX_RELEASE);
         assert_eq!(t.granted_ts.load(Relaxed), STEREO);
         assert!(ctl.pool() > small);
+    }
+
+    /// Tracks a reload adds and takes off again and again: the list holds those on air and
+    /// those still giving their rate back, never more, and the pool asked for is the same
+    /// once each has given its rate back. A track taken off at start (its ceiling counted
+    /// at start) leaves the pool as it was too.
+    #[test]
+    fn tracks_added_and_taken_off_do_not_accumulate() {
+        let (mut f, mut ctl) = setup(5_000_000);
+        let flex = f.flex.clone();
+        let mut now = 0;
+        f.step(&mut ctl, now);
+        let at_start = f.requested;
+        for k in 0..50u16 {
+            let id = crate::ids::TrackId {
+                program: crate::ids::ProgramId::new(2),
+                pid: tb_ts::Pid::new(0x44 + (k % 3)).unwrap(),
+            };
+            // added: its rate from video, granted once the controller has made room
+            let t = flex.place(id);
+            t.want_ts.store(STEREO, Relaxed);
+            for _ in 0..4 {
+                now += HZ / 2;
+                f.step(&mut ctl, now);
+            }
+            assert_eq!(t.granted_ts.load(Relaxed), STEREO, "round {k}");
+            assert!(f.requested < at_start, "round {k}");
+            // taken off: it wants nothing; its rate goes back after FLEX_RELEASE
+            t.want_ts.store(0, Relaxed);
+            t.leave();
+            for _ in 0..4 {
+                now += HZ / 2;
+                f.step(&mut ctl, now);
+            }
+            assert_eq!(flex.tracks().len(), 1, "round {k}: {:?}", flex.tracks());
+            assert_eq!(f.requested, at_start, "round {k}");
+            assert!(f.down_since.is_empty(), "round {k}");
+        }
+        // the track of the start taken off: forgotten, its ceiling kept in the base
+        let t = flex.tracks()[0].clone();
+        t.want_ts.store(0, Relaxed);
+        t.leave();
+        for _ in 0..4 {
+            now += HZ / 2;
+            f.step(&mut ctl, now);
+        }
+        assert!(flex.tracks().is_empty());
+        assert_eq!(f.base_ts, 30_000_000 + FIVE_ONE);
+        assert_eq!(f.requested, pool_es(30_000_000 + FIVE_ONE, 0));
+        // a track placed again while it still gives its rate back is not forgotten
+        let id = crate::ids::TrackId {
+            program: crate::ids::ProgramId::new(3),
+            pid: tb_ts::Pid::new(0x54).unwrap(),
+        };
+        let t = flex.place(id);
+        t.want_ts.store(STEREO, Relaxed);
+        for _ in 0..4 {
+            now += HZ / 2;
+            f.step(&mut ctl, now);
+        }
+        t.want_ts.store(0, Relaxed);
+        t.leave();
+        let again = flex.place(id);
+        assert!(Arc::ptr_eq(&t, &again));
+        again.want_ts.store(STEREO, Relaxed);
+        for _ in 0..4 {
+            now += HZ / 2;
+            f.step(&mut ctl, now);
+        }
+        assert_eq!(flex.tracks().len(), 1);
+        assert_eq!(again.granted_ts.load(Relaxed), STEREO);
     }
 }
 
@@ -5255,6 +5346,7 @@ mod experiment_tests {
             codec: tb_mux::VideoCodec::Mpeg2,
             mb: None,
             not_before: Some(Stc(5)),
+            before_last: None,
         };
         let mut r = r0;
         exp_reconfig(None, &mut r, Some((1, 2)));

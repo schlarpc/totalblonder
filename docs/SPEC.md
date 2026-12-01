@@ -3133,7 +3133,10 @@ says (below). *restart*: refused.
   (`audio::CarrierFlex`; a fixed track holds its rate, so the pool is unchanged without a
   reload), so a step that needs more rate waits until the statmux has lowered video and
   granted it, and one that needs less gives its rate back once its frames at the old rate
-  have left the mux and `FLEX_RELEASE` (1 s) has passed (§8.5). The carrier's budget is
+  have left the mux and `FLEX_RELEASE` (1 s) has passed (§8.5). A track taken off is
+  forgotten by the budget once it holds nothing (its ceiling stays in the pool's base), so
+  the budget holds the tracks on air and those giving their rate back (`video` test
+  `tracks_added_and_taken_off_do_not_accumulate`: 50 rounds, one entry). The carrier's budget is
   checked for the new file by the load, as at start. **Routes**: a new track's routes from
   the program's inputs are added when the reload is applied (`live::AudioWiring`; its queue
   fills while it waits for its frame) and the old track's retired with it; the decoder
@@ -3172,7 +3175,9 @@ says (below). *restart*: refused.
   until it is announced and the program taken off in every build until it is retired
   (`on_air::CarrierTables::hold_add`, `hold_remove`); the input set attaches the new
   program's ends and detaches the old one's; the audio thread makes the new tracks once
-  their flexible rate is granted (`audio::AudioJoin`) and ends the old ones, the mux told of
+  their flexible rate is granted (`audio::AudioJoin`), holding back their frames (coded, not
+  sent) until the program is announced (`CarrierTables::held_out`; until 2026-12-01 the mux
+  refused them, 2 to 38 a carrier in the membership tests), and ends the old ones, the mux told of
   each end (`AudioLeave`, `tb_mux::Mux::audio_done`); the hub takes both (`video::Join`,
   `HubReload::remove`). The hub makes one change at a time, when no switch is in progress,
   every program taken off before any added (a new program on its carrier then finds its
@@ -3315,7 +3320,7 @@ invalid or failed: the file on disk is not what runs), in `GET /api/config`'s `r
 | A changed table keeps its carousel schedule (an EIT-4 30 s late against its MGT) | A changed table is sent at once |
 | A switch fill ends one old frame period before the new stream | It ends one period of the longer format before it (720p to 480i was refused as out of order) |
 | `/api/config` prints the plan at start; `/healthz` its reasons at start | Both read the running plan and the reload status when asked |
-| The audio thread's tracks, a program's tracks in `on_air`, the flexible budget's tracks, the decoder threads' audio queues and routes, the tracks' metric series | **Change with a reload** (2026-12-01): the audio thread takes `AudioChange`s; `on_air` holds a program's tracks as on air until each step; `CarrierFlex` takes new tracks (every track is in it); `live::AudioWiring`; `control::SeriesGroup` |
+| The audio thread's tracks, a program's tracks in `on_air`, the flexible budget's tracks, the decoder threads' audio queues and routes, the tracks' metric series | **Change with a reload** (2026-12-01): the audio thread takes `AudioChange`s; `on_air` holds a program's tracks as on air until each step; `CarrierFlex` takes new tracks (every track is in it) and forgets one taken off once it holds nothing, its ceiling kept in the hub's base so the pool does not move (`CarrierFlex::forget`; until then every track a reload ever added kept an entry); `live::AudioWiring`; `control::SeriesGroup` |
 | A switch's MGT and CVCT are prepared by the table thread, and the switch waits up to 2 s for them | **Built by the switch** from the table thread's last build's inputs (`on_air::BuildInputs`), under the lock; the hub waits, with no timeout, until they can be built (`can_switch`) |
 | Two table sets kept back while a switch waits: the later replaces the earlier | Every kept version airs, in order (`tb_mux` `settle`, `Carousel::send_now`) |
 | Inputs, their ingest and decoder threads, a program's inputs: one ingest and one decoder thread per program and role, started once, with the process's stop flag; a program without an input has a slate provider and no audio routes | **Run by the input set** (`crate::inputs`, 2026-12-01): runners keyed by `InputId` (and program and role for a file), each with its own stop flag, started and stopped by a reload; every program has its ends (a video queue and routes per role, its source state) from the start; the decoder feeds taps that a reload changes (`live::Taps`) |

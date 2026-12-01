@@ -995,6 +995,7 @@ impl ProgramPlan {
             codec: v.codec,
             mb: v.mb,
             not_before: None,
+            before_last: None,
         }
     }
 }

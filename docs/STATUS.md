@@ -1175,6 +1175,20 @@ reproduced: 327 offline runs on the card sweeping a switch (a ceiling or a capti
 across a slate-to-live change in steps of 20 to 100 ms, with and without the statmux, were
 clean before the fix. The GPU reload suite passes (12 of 12).
 
+### 1.6i The flexible audio budget, an added program's audio, `switch_overlap_ms` (2026-12-01) **[fixed]**
+
+- The carrier's flexible audio budget forgets a track taken off once it holds nothing, its
+  ceiling kept in the hub's base (`CarrierFlex::forget`): it no longer keeps an entry for every
+  track a reload ever added. Unit test: 50 rounds of a track added and taken off leave one
+  entry and the pool as it was.
+- An added program's audio frames are held back (coded, not sent) until the program is
+  announced. The GPU reload suite's carriers refused 2 to 38 messages in the three membership
+  tests before, none after but one: a frame of a program being taken off, in
+  `quick_membership_changes_complete` (the mux had dropped the program; not looked into).
+- `switch_overlap_ms = N` enters the new session exactly N before the old stream's last DTS
+  (`tb_mux::VideoReconfig::before_last`). Offline: N = 0, 50, 200, 400 gave `dry` 0.0, −50.0,
+  −200.0, −400.0 ms; before, N = 0 gave +108.5 ms and N = 50 +75 ms (GUIDE §13).
+
 ### 1.7 The modulator
 
 | Item | State |
