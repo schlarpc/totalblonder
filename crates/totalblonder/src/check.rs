@@ -1,0 +1,268 @@
+//! `--check --env`: what a valid configuration needs of the host it is to run on. The
+//! configuration itself is checked by [`crate::config::load`], which depends on nothing but
+//! the file; everything here does: files that must be readable, addresses that must be this
+//! host's, interfaces with the queueing discipline kernel pacing needs, the worker binaries,
+//! ports that must be free, the GPU's device nodes, and the state file.
+//!
+//! Nothing is started and nothing is sent: sockets are bound and dropped.
+
+use std::net::{SocketAddr, TcpListener, UdpSocket};
+use std::path::Path;
+
+use crate::config::{CodecPlan, Destination, InputPlan, Pacing, Plant, VideoDevice};
+
+/// One thing looked at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finding {
+    /// It is as the configuration needs.
+    pub ok: bool,
+    /// What was looked at, and what was found.
+    pub what: String,
+}
+
+impl Finding {
+    fn ok(what: impl Into<String>) -> Self {
+        Finding {
+            ok: true,
+            what: what.into(),
+        }
+    }
+    fn fail(what: impl Into<String>) -> Self {
+        Finding {
+            ok: false,
+            what: what.into(),
+        }
+    }
+}
+
+/// A file the server reads: it must exist and be readable.
+fn readable(what: &str, path: &Path) -> Finding {
+    match std::fs::File::open(path) {
+        Ok(_) => Finding::ok(format!("{what} {}: readable", path.display())),
+        Err(e) => Finding::fail(format!("{what} {}: {e}", path.display())),
+    }
+}
+
+/// A file the server writes: its directory must exist and be writable.
+fn writable_dir(what: &str, path: &Path) -> Finding {
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    let probe = dir.join(format!(".totalblonder-check-{}", std::process::id()));
+    match std::fs::File::create(&probe) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            Finding::ok(format!(
+                "{what} {}: its directory is writable",
+                path.display()
+            ))
+        }
+        Err(e) => Finding::fail(format!(
+            "{what} {}: cannot write in {}: {e}",
+            path.display(),
+            dir.display()
+        )),
+    }
+}
+
+/// A local address: binding a socket to it works only where an interface has it.
+fn local_address(what: &str, addr: std::net::Ipv4Addr) -> Finding {
+    match UdpSocket::bind((addr, 0)) {
+        Ok(_) => Finding::ok(format!("{what} {addr}: an address of this host")),
+        Err(e) => Finding::fail(format!("{what} {addr}: not an address of this host ({e})")),
+    }
+}
+
+/// A port the server listens on: free now.
+fn free(what: &str, addr: SocketAddr, tcp: bool) -> Finding {
+    let r = if tcp {
+        TcpListener::bind(addr).map(drop)
+    } else {
+        UdpSocket::bind(addr).map(drop)
+    };
+    let proto = if tcp { "TCP" } else { "UDP" };
+    match r {
+        Ok(()) => Finding::ok(format!("{what} {proto} {addr}: free")),
+        Err(e) => Finding::fail(format!(
+            "{what} {proto} {addr}: {e} (is another server, or this one, running?)"
+        )),
+    }
+}
+
+/// Everything [`Plant`] needs of this host.
+pub fn environment(plant: &Plant) -> Vec<Finding> {
+    let mut v = Vec::new();
+    // the GPU
+    let node = match plant.video {
+        VideoDevice::Cuda(_) => Some("/dev/nvidiactl"),
+        VideoDevice::Hip(_) => Some("/dev/kfd"),
+        VideoDevice::Ref => None,
+    };
+    if let Some(n) = node {
+        v.push(if Path::new(n).exists() {
+            Finding::ok(format!("video device {:?}: {n} exists", plant.video))
+        } else {
+            Finding::fail(format!("video device {:?}: no {n}", plant.video))
+        });
+    }
+    // files read
+    for i in &plant.inputs {
+        match i {
+            InputPlan::File { id, path } => v.push(readable(&format!("input {id:?}"), path)),
+            InputPlan::Rtmp { id, bind, .. } => {
+                v.push(free(&format!("input {id:?}"), *bind, true));
+            }
+            InputPlan::TsUdp { id, bind, .. } | InputPlan::Srt { id, bind, .. } => {
+                v.push(free(&format!("input {id:?}"), *bind, false));
+            }
+            InputPlan::Hls { .. } => {}
+        }
+    }
+    for p in plant.carriers.iter().flat_map(|c| &c.programs) {
+        if let Some(s) = &p.subtitles {
+            v.push(readable(&format!("service {:?} subtitles", p.service), s));
+        }
+    }
+    if let Some(path) = &plant.schedule {
+        let f = readable("schedule", path);
+        if f.ok {
+            let parsed = std::fs::read_to_string(path)
+                .map_err(|e| e.to_string())
+                .and_then(|t| crate::schedule::parse_with(&t, plant.leap, &plant.ratings));
+            v.push(match parsed {
+                Ok(m) => Finding::ok(format!("schedule {}: {} services", path.display(), m.len())),
+                Err(e) => Finding::fail(format!("schedule {}: {e}", path.display())),
+            });
+        } else {
+            v.push(f);
+        }
+    }
+    if let Some(d) = &plant.device {
+        let report = d.supervisor.mode == tb_eqam::supervisor::ReconcileMode::Report;
+        v.push(
+            match crate::runtime::read_credentials(&d.credentials_file, report) {
+                Ok((c, _)) => Finding::ok(format!(
+                    "modulator credentials {}: user {:?}",
+                    d.credentials_file.display(),
+                    c.username()
+                )),
+                Err(e) => Finding::fail(format!("modulator credentials: {e:#}")),
+            },
+        );
+        v.push(match crate::device::Http::new(&d.base_url) {
+            Ok(_) => Finding::ok(format!("modulator {}: the address resolves", d.base_url)),
+            Err(e) => Finding::fail(format!("modulator {}: {e}", d.base_url)),
+        });
+    }
+    if let Some(path) = &plant.versions {
+        v.push(writable_dir("table versions", path));
+    }
+    // the output: interfaces, their queues, files written
+    for i in &plant.output.interfaces {
+        if let Some(a) = i.address {
+            v.push(local_address(&format!("interface {}", i.name), a));
+        }
+    }
+    for c in &plant.carriers {
+        match &c.destination {
+            Destination::File(p) => v.push(writable_dir(&format!("carrier {}", c.id), p)),
+            Destination::Udp(a) | Destination::Rtp(a) => {
+                if plant.output.pacing == Pacing::Thread {
+                    continue;
+                }
+                let iface = c.interface.and_then(|i| plant.output.interfaces.get(i));
+                let sink = tb_output::sink::UdpSink::new(
+                    *a,
+                    iface.and_then(|i| i.address),
+                    iface.map_or(1, |i| i.ttl),
+                );
+                let what = format!("carrier {} pacing", c.id);
+                v.push(match sink.map(|mut s| s.timed_by_the_kernel()) {
+                    Ok(Ok(())) => Finding::ok(format!("{what}: the kernel (fq)")),
+                    Ok(Err(e)) if plant.output.pacing == Pacing::Kernel => Finding::fail(format!(
+                        "{what}: pacing = \"kernel\", and the kernel cannot: {e}"
+                    )),
+                    Ok(Err(e)) => Finding::ok(format!("{what}: the pacer thread ({e})")),
+                    Err(e) => Finding::fail(format!("{what}: socket: {e}")),
+                });
+            }
+        }
+    }
+    if let Some(a) = plant.control {
+        v.push(free("control API", a, true));
+    }
+    // the workers
+    let live = plant
+        .carriers
+        .iter()
+        .flat_map(|c| &c.programs)
+        .any(|p| p.live.is_some() || p.standby.is_some());
+    if live {
+        v.push(match crate::runtime::worker_path() {
+            Ok(p) => Finding::ok(format!("decoder worker: {}", p.display())),
+            Err(e) => Finding::fail(format!("decoder worker: {e:#}")),
+        });
+    }
+    let h264 = plant
+        .carriers
+        .iter()
+        .flat_map(|c| &c.programs)
+        .filter(|p| p.codec != CodecPlan::Mpeg2)
+        .count();
+    if h264 > 0 {
+        v.push(match crate::runtime::h264_pool() {
+            Ok(_) => Finding::ok(format!(
+                "H.264 encoder worker: {}",
+                crate::runtime::encworker_path()
+                    .map_or_else(|_| "?".into(), |p| p.display().to_string())
+            )),
+            Err(e) => Finding::fail(format!(
+                "{e:#}: the {h264} H.264 programs would have no picture (the server runs, and \
+                 keeps trying to start the encoder workers)"
+            )),
+        });
+    }
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A missing file, a port in use and an address of no interface of this host are found;
+    /// what is there passes.
+    #[test]
+    fn host_problems_are_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let there = dir.path().join("there.ts");
+        std::fs::write(&there, b"x").unwrap();
+        let held = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = held.local_addr().unwrap().port();
+        let text = format!(
+            "[video]\ndevice = \"ref\"\n[output]\npacing = \"thread\"\n\
+             [[output.interface]]\nname = \"x\"\naddress = \"192.0.2.77\"\ncarriers = [1]\n\
+             [control]\nbind = \"127.0.0.1:{port}\"\n\
+             [psip]\nschedule = \"{}/nope.json\"\n\
+             [[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n\
+             [[carrier.program]]\nnumber = 1\nservice = \"s\"\nlive = \"a\"\nstandby = \"b\"\n\
+             video = {{ format = \"480i\", max_kbps = 4000 }}\n\
+             [[service]]\nid = \"s\"\nname = \"S\"\nchannel = \"20.1\"\nsource_id = 1\n\
+             [[input]]\nid = \"a\"\nkind = \"file\"\npath = \"{}\"\n\
+             [[input]]\nid = \"b\"\nkind = \"file\"\npath = \"{}/missing.ts\"\n",
+            dir.path().display(),
+            there.display(),
+            dir.path().display()
+        );
+        let plant = crate::config::load(&text).unwrap();
+        let f = environment(&plant);
+        let failed = |s: &str| f.iter().any(|x| !x.ok && x.what.contains(s));
+        let passed = |s: &str| f.iter().any(|x| x.ok && x.what.contains(s));
+        assert!(passed("there.ts"), "{f:#?}");
+        assert!(failed("missing.ts"), "{f:#?}");
+        assert!(failed("nope.json"), "{f:#?}");
+        assert!(failed("192.0.2.77"), "{f:#?}");
+        assert!(failed(&format!("127.0.0.1:{port}")), "{f:#?}");
+        drop(held);
+    }
+}

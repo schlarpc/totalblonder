@@ -3,6 +3,7 @@
 //! | Module | What |
 //! |---|---|
 //! | [`config`] | The TOML file and its validation into a [`config::Plant`] |
+//! | [`check`] | `--check --env`: what a configuration needs of the host |
 //! | [`time`] | Process time: real, or virtual for offline runs |
 //! | [`audio`] | The audio thread: sample clock, loudness, AC-3 or E-AC-3 per track |
 //! | [`carrier`] | A carrier's mux thread and its queue |
@@ -30,6 +31,7 @@
 pub mod audio;
 pub mod audio_routes;
 pub mod carrier;
+pub mod check;
 pub mod config;
 pub mod continuity;
 pub mod control;

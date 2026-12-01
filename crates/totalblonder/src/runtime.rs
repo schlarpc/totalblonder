@@ -197,7 +197,7 @@ struct CardLink {
 }
 
 /// The decoder worker binary: `TB_AVWORKER`, else `tb-avworker` beside this program.
-fn worker_path() -> anyhow::Result<PathBuf> {
+pub fn worker_path() -> anyhow::Result<PathBuf> {
     if let Some(p) = std::env::var_os("TB_AVWORKER") {
         return Ok(PathBuf::from(p));
     }

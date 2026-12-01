@@ -1853,13 +1853,35 @@ pub struct TelemetryPlan {
 fn telemetry_plan(t: &TelemetryFile) -> Result<TelemetryPlan, ConfigError> {
     let url = |what: &str, u: &Option<String>| -> Result<Option<String>, ConfigError> {
         match u {
-            Some(u) if !(u.starts_with("http://") || u.starts_with("https://")) => Err(rule(
-                format!("telemetry.{what}: {u:?} is not an http:// or https:// URL"),
-            )),
+            Some(u)
+                if !url::Url::parse(u).is_ok_and(|p| matches!(p.scheme(), "http" | "https")) =>
+            {
+                Err(rule(format!(
+                    "telemetry.{what}: {u:?} is not an http:// or https:// URL"
+                )))
+            }
             Some(u) => Ok(Some(u.clone())),
             None => Ok(None),
         }
     };
+    // What the HTTP client refuses when the exporters are built: a header name must be an
+    // RFC 9110 token, a value visible ASCII, spaces and tabs.
+    for (k, v) in &t.headers {
+        let token = |c: char| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c);
+        if k.is_empty() || !k.chars().all(token) {
+            return Err(rule(format!(
+                "telemetry.headers: {k:?} is not an HTTP header name"
+            )));
+        }
+        if !v
+            .chars()
+            .all(|c| c == ' ' || c == '\t' || c.is_ascii_graphic())
+        {
+            return Err(rule(format!(
+                "telemetry.headers.{k}: the value has characters a header cannot carry"
+            )));
+        }
+    }
     let log_level = match t.log_level.as_str() {
         "trace" => tracing::Level::TRACE,
         "debug" => tracing::Level::DEBUG,
@@ -1922,6 +1944,20 @@ fn device_plan(d: &DeviceFile, carriers: &[CarrierPlan]) -> Result<DevicePlan, C
     use tb_eqam::supervisor::{ReconcileMode, SupervisorConfig};
     use tb_eqam::types::{FirstChannel, OutputLevel, Owner, Proto, Slot, StreamUrl};
     let bad = |what: &str, e: &dyn std::fmt::Display| rule(format!("[device] {what}: {e}"));
+    // The supervisor speaks plain HTTP/1.0 to `http://host[:port]` (`device::Http`).
+    match url::Url::parse(&d.base_url) {
+        Ok(u)
+            if u.scheme() == "http"
+                && u.host().is_some()
+                && u.path() == "/"
+                && u.query().is_none() => {}
+        _ => {
+            return Err(rule(format!(
+                "[device] base_url {:?}: http://host or http://host:port, nothing after it",
+                d.base_url
+            )));
+        }
+    }
     let mode = match d.reconcile.as_str() {
         "report" => ReconcileMode::Report,
         "apply" => ReconcileMode::Apply,
@@ -2268,6 +2304,39 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
     };
     if o.pcr_interval_ms == 0 || o.pcr_interval_ms > 100 {
         return Err(rule("pcr_interval_ms must be 1..=100"));
+    }
+    // The pacer keeps this much of each carrier queued ahead of its time; more than a few
+    // hundred milliseconds only delays every stream and grows the queues.
+    if !(1..=500).contains(&o.mux_lead_ms) {
+        return Err(rule(format!(
+            "mux_lead_ms {} must be 1..=500 (default 20)",
+            o.mux_lead_ms
+        )));
+    }
+    // GPS − UTC: 18 s since 2017-01-01 (A/65 §6.1); the STT is wrong by any error here.
+    if f.psip.gps_utc_offset > 60 {
+        return Err(rule(format!(
+            "gps_utc_offset {} must be 0..=60 (it is the leap seconds since 1980: 18 since 2017)",
+            f.psip.gps_utc_offset
+        )));
+    }
+    for (name, v) in [
+        ("alpha", f.statmux.alpha),
+        ("max_step", f.statmux.max_step),
+        ("hysteresis", f.statmux.hysteresis),
+    ] {
+        // tb_statmux::Controller::new: alpha in [0, 1], max_step and hysteresis in [0, 1)
+        let ok = if name == "alpha" {
+            (0.0..=1.0).contains(&v)
+        } else {
+            (0.0..1.0).contains(&v)
+        };
+        if !ok {
+            return Err(rule(format!(
+                "statmux {name} {v} must be in {}",
+                if name == "alpha" { "[0, 1]" } else { "[0, 1)" }
+            )));
+        }
     }
     let pacing = match o.pacing.as_str() {
         "auto" => Pacing::Auto,
@@ -3062,6 +3131,13 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
                 return Err(rule(format!("carrier {cid} on two interfaces")));
             }
         }
+        // IP_MULTICAST_TTL takes 0..=255; 0 keeps the datagrams on the host
+        if !(1..=255).contains(&i.multicast_ttl) {
+            return Err(rule(format!(
+                "interface {}: multicast_ttl {} must be 1..=255",
+                i.name, i.multicast_ttl
+            )));
+        }
         interfaces.push(InterfacePlan {
             name: i.name.clone(),
             address: i.address,
@@ -3125,6 +3201,30 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
             .map_err(|e| rule(format!("carrier {}: {e}", c.id)))?;
     }
 
+    // The muxes refuse a configuration the checks above let through (a PID, an overbooked
+    // carrier): build each carrier's mux configuration here so `--check` refuses it too.
+    let output = OutputPlan {
+        rate,
+        per,
+        pcr_interval_ms: o.pcr_interval_ms,
+        lead_ms: o.mux_lead_ms,
+        delay_ms: o.delay_ms,
+        interfaces,
+        null_floor: o.null_floor,
+        self_check: o.self_check,
+        pacing,
+    };
+    for c in &carriers {
+        let cfg = crate::carrier::mux_config(
+            c,
+            &output,
+            0,
+            LeapSeconds(f.psip.gps_utc_offset),
+            dst,
+            f.statmux.enabled,
+        );
+        tb_mux::Mux::new(cfg).map_err(|e| rule(format!("carrier {}: mux: {e}", c.id)))?;
+    }
     let experiment = match &f.experiment {
         Some(e) => {
             let services: Vec<&str> = carriers
@@ -3137,17 +3237,7 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
     };
     Ok(Plant {
         experiment,
-        output: OutputPlan {
-            rate,
-            per,
-            pcr_interval_ms: o.pcr_interval_ms,
-            lead_ms: o.mux_lead_ms,
-            delay_ms: o.delay_ms,
-            interfaces,
-            null_floor: o.null_floor,
-            self_check: o.self_check,
-            pacing,
-        },
+        output,
         leap: LeapSeconds(f.psip.gps_utc_offset),
         dst,
         guide,
@@ -4018,6 +4108,33 @@ pub(crate) mod tests {
             (
                 "[[carrier]]\nid = 17\ndestination = \"udp://239.1.1.1:5000\"\n",
                 "1..=16",
+            ),
+            // what the runtime refused (or misused) and only it checked
+            ("[output]\nmux_lead_ms = 0\n", "mux_lead_ms"),
+            ("[psip]\ngps_utc_offset = 61\n", "gps_utc_offset"),
+            ("[statmux]\nalpha = 1.5\n", "alpha"),
+            ("[statmux]\nmax_step = 1.0\n", "max_step"),
+            ("[statmux]\nhysteresis = -0.1\n", "hysteresis"),
+            (
+                "[[output.interface]]\nname = \"a\"\ncarriers = []\nmulticast_ttl = 300\n",
+                "multicast_ttl",
+            ),
+            (
+                "[[output.interface]]\nname = \"a\"\ncarriers = []\nmulticast_ttl = 0\n",
+                "multicast_ttl",
+            ),
+            ("[telemetry.headers]\n\"Bad Name\" = \"x\"\n", "header name"),
+            ("[telemetry.headers]\nX = \"a\\nb\"\n", "headers.X"),
+            ("[telemetry]\nlogs = \"http://\"\n", "telemetry.logs"),
+            (
+                "[device]\nbase_url = \"https://10.0.0.1\"\ncredentials_file = \"/x\"\n\
+                 level_dbmv = 40\nrf_module = []\n",
+                "base_url",
+            ),
+            (
+                "[device]\nbase_url = \"http://10.0.0.1/cgi-bin\"\ncredentials_file = \"/x\"\n\
+                 level_dbmv = 40\nrf_module = []\n",
+                "base_url",
             ),
         ];
         for (t, want) in bad {
