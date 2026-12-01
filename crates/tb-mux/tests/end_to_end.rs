@@ -409,6 +409,7 @@ fn switching(script: impl Fn(u64) -> Vec<Push>) -> Switched {
     let on_air = |acmod: u8| OnAir {
         video: None,
         video_entry: None,
+        audio_entries: None,
         audio: vec![Some(eac3(acmod))],
     };
     let tables_in = |acmod: u8, versions: &mut Versions| {
@@ -677,4 +678,220 @@ fn a_switch_on_a_dropped_frame_still_takes_its_version() {
     let mut vers: Vec<u8> = r.pmts.iter().map(|p| p.1).collect();
     vers.dedup();
     assert_eq!(vers, vec![0, 1, 2, 3]);
+}
+
+/// A reload adds an audio track to a running program and later takes it off (SPEC §13.4):
+/// the added PID's first byte arrives under the PMT (and CVCT) that list it, its last byte
+/// before the PMT that drops it; the PID added again later goes on with its continuity
+/// counter. `tb-ts-verify` finds nothing at S1–S3 across the three changes.
+#[test]
+fn an_audio_track_is_added_and_taken_off_at_its_frames() {
+    let leap = LeapSeconds(18);
+    let now = GpsSeconds::from_unix(UNIX0, leap).unwrap();
+    let mut p = program(1);
+    p.video.codec = tb_psip::lineup::VideoCodec::H264 {
+        profile_idc: 100,
+        constraint_flags: 0,
+        level_idc: 40,
+    };
+    let stereo = AudioCodec::Eac3(Eac3Descriptor {
+        audio_service_type: 0,
+        number_of_channels: channels_of(2),
+        main: Some((0, 1)),
+        asvc: None,
+        lang: Lang::ENG,
+    });
+    p.audio[0].codec = stereo.clone();
+    p.channel.service_type = tb_psip::lineup::ServiceType::Parameterized;
+    let mut two = p.clone();
+    let mut extra = p.audio[0].clone();
+    extra.pid = tb_psip::lineup::EsPid::new(0x35).unwrap();
+    extra.codec = AudioCodec::Eac3(Eac3Descriptor {
+        audio_service_type: 0,
+        number_of_channels: channels_of(2),
+        main: Some((1, 2)),
+        asvc: None,
+        lang: Lang::SPA,
+    });
+    two.audio.push(extra);
+    let mut versions = Versions::new();
+    // (the lineup is the two tracks, the EIT's plan; the PMT and CVCT describe the tracks on
+    // air, as the server's reload does)
+    let lineup = Carrier::new(0x0101, vec![two.clone()]).unwrap();
+    let mut set_of = |p: &tb_psip::lineup::Program| {
+        let on = OnAir {
+            audio_entries: Some(p.audio.clone()),
+            ..OnAir::default()
+        };
+        build_on_air(
+            &lineup,
+            &[on],
+            &[],
+            &GuideConfig::default(),
+            &[],
+            now,
+            leap,
+            &mut versions,
+        )
+        .unwrap()
+    };
+    let one_set = set_of(&p);
+    let two_set = set_of(&two);
+    let back_set = set_of(&p);
+    let again_set = set_of(&two);
+    let pick = |s: &tb_psip::build::TableSet| {
+        let pmt = s
+            .tables
+            .iter()
+            .find(|t| matches!(t.kind, tb_psip::build::TableKind::Pmt(_)))
+            .unwrap()
+            .clone();
+        let also: Vec<_> = s
+            .tables
+            .iter()
+            .filter(|t| {
+                matches!(
+                    t.kind,
+                    tb_psip::build::TableKind::Mgt | tb_psip::build::TableKind::Cvct
+                )
+            })
+            .cloned()
+            .collect();
+        (pmt, also)
+    };
+    let es_bps = 6_000_000;
+    let tstd = VideoTstd::h264(100, 40, None).unwrap();
+    let video = VideoConfig::new(
+        Pid::new(0x31).unwrap(),
+        &tstd,
+        ts_rate_for(es_bps * 2, 30_000, 1001, 30),
+        D,
+    );
+    let mut m = Mux::new(MuxConfig {
+        rate: TsRate::DEFAULT,
+        stc0: Stc(1_000_000_000),
+        programs: vec![ProgramConfig {
+            key: tb_mux::ProgramKey(0),
+            number: 1,
+            video,
+            audio: vec![AudioConfig::eac3(Pid::new(0x34).unwrap())],
+            pcr_interval: 30 * MS,
+        }],
+        periods: Periods::default(),
+        stt: Some(SttConfig {
+            leap,
+            dst: DstRule::Us,
+        }),
+        queue_limit: 512,
+        token_depth: 4,
+    })
+    .unwrap();
+    m.set_tables(&one_set);
+    m.set_wall_clock(WallClock {
+        stc: 1_000_000_000,
+        unix_nanos: i128::from(UNIX0) * 1_000_000_000,
+    });
+    let seconds = 8u64;
+    let t0 = m.clock().stc(0).0 + D;
+    for k in 0..(seconds * 30) {
+        let dts = t0 + k * FRAME;
+        m.push_video(
+            tb_mux::ProgramKey(0),
+            VideoAu {
+                data: avc_au(k, es_bps),
+                pts: Stc(dts + FRAME),
+                dts: Stc(dts),
+                keyframe: k.is_multiple_of(15),
+                reconfig: None,
+            },
+        )
+        .unwrap();
+    }
+    let frames = seconds * 1000 / 32;
+    let frame = |j: u64| AudioAu {
+        data: eac3_frame_in(768, 2),
+        pts: Stc(t0 + j * AC3),
+        reconfig: None,
+    };
+    let (a34, a35) = (Pid::new(0x34).unwrap(), Pid::new(0x35).unwrap());
+    // (frame j is pushed one second before its PTS; the extra track from frame 60 to 120,
+    // then again from 180)
+    let mut pushed = 0;
+    let mut ended = false;
+    let slots = TsRate::DEFAULT.bps() * seconds / 1504;
+    let mut bytes = Vec::with_capacity(slots as usize * 188);
+    for _ in 0..slots {
+        let now = m.clock().stc(m.slot()).0;
+        while pushed < frames && t0 + pushed * AC3 <= now + STC_HZ {
+            let j = pushed;
+            if j == 60 || j == 180 {
+                m.add_audio(tb_mux::ProgramKey(0), AudioConfig::eac3(a35))
+                    .unwrap();
+                let (pmt, also) = pick(if j == 60 { &two_set } else { &again_set });
+                m.pmt_at_with(tb_mux::ProgramKey(0), Stream::Audio(a35), pmt, also)
+                    .unwrap();
+            }
+            if j == 120 {
+                let (pmt, also) = pick(&back_set);
+                m.end_audio(tb_mux::ProgramKey(0), a35, pmt, also).unwrap();
+                ended = true;
+                // (no more frames: the stream is going)
+                assert_eq!(
+                    m.push_audio(tb_mux::ProgramKey(0), a35, frame(j)),
+                    Err(PushError::NoStream)
+                );
+            }
+            m.push_audio(tb_mux::ProgramKey(0), a34, frame(j)).unwrap();
+            if (60..120).contains(&j) || j >= 180 {
+                m.push_audio(tb_mux::ProgramKey(0), a35, frame(j)).unwrap();
+            }
+            pushed += 1;
+        }
+        if ended && pushed < 180 && pushed > 150 {
+            assert_eq!(m.audio_pids(tb_mux::ProgramKey(0)), vec![a34]);
+        }
+        let (_, pk) = m.next_slot();
+        bytes.extend_from_slice(&pk.0);
+    }
+    assert_eq!(m.audio_pids(tb_mux::ProgramKey(0)), vec![a34, a35]);
+    let s = m.program_stats(tb_mux::ProgramKey(0)).unwrap();
+    assert_eq!((s.video_dropped, s.audio_dropped), (0, 0));
+    assert_eq!(s.pmt_switches, 3);
+    let r = check(
+        &bytes,
+        &Options {
+            rate: Some(TsRate::DEFAULT.bps() as f64),
+            tsid: Some(0x0101),
+            ..Options::default()
+        },
+    );
+    let bad: Vec<&str> = r
+        .counts
+        .keys()
+        .filter(|k| k.info().severity <= Severity::S3)
+        .map(|k| k.info().id)
+        .collect();
+    assert!(bad.is_empty(), "{bad:?}\n{}", r.details());
+    // the PMT versions step by one: 0, 1, 2, 3
+    // and each takes effect at its frame: the added PID's packets lie between the PMT that
+    // lists it and the one that drops it (packet indices)
+    let mut pmts: Vec<(u8, usize)> = Vec::new();
+    let mut extra: Vec<usize> = Vec::new();
+    for (k, pk) in bytes.as_chunks::<188>().0.iter().enumerate() {
+        let pid = (u16::from(pk[1] & 0x1F) << 8) | u16::from(pk[2]);
+        if pid == 0x35 {
+            extra.push(k);
+        }
+        if pid == 0x30 && pk[1] & 0x40 != 0 && pk[5 + usize::from(pk[4])] == 0x02 {
+            let v = (pk[10 + usize::from(pk[4])] >> 1) & 0x1F;
+            if pmts.last().is_none_or(|l| l.0 != v) {
+                pmts.push((v, k));
+            }
+        }
+    }
+    let versions: Vec<u8> = pmts.iter().map(|p| p.0).collect();
+    assert_eq!(versions, vec![0, 1, 2, 3]);
+    let (on, off, again) = (pmts[1].1, pmts[2].1, pmts[3].1);
+    assert!(extra.iter().all(|&k| (k > on && k < off) || k > again));
+    assert!(extra.iter().any(|&k| k < off) && extra.iter().any(|&k| k > again));
 }

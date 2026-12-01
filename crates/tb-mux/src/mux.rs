@@ -417,6 +417,9 @@ pub enum PushError {
     /// A PMT switch whose table is not the program's PMT.
     #[error("not the program's PMT")]
     NotPmt,
+    /// An audio stream added on a PID the program has already.
+    #[error("the program has a stream on that PID")]
+    Exists,
 }
 
 /// Counters of one program.
@@ -898,6 +901,15 @@ struct AudioState {
     /// Frames in the decoder's buffer model: (removal time, bytes).
     held: VecDeque<(u64, u64)>,
     last_pts: Option<Stc>,
+    /// The PMT switch that takes the stream off its program once its last frame has gone
+    /// ([`Mux::end_audio`]): it takes no more frames.
+    ending: Option<u64>,
+    /// That switch is done: the stream goes at the next slot.
+    ended: bool,
+    /// No frame has gone yet ([`Mux::add_audio`]): the PMT that lists it waits for its first
+    /// frame's window ([`AudioConfig::lead`]), or the PID would be listed with no PES for up
+    /// to the time its first frame was queued ahead.
+    fresh: bool,
 }
 
 struct ProgramState {
@@ -908,6 +920,9 @@ struct ProgramState {
     changes: VecDeque<PmtChange>,
     video: VideoState,
     audio: Vec<AudioState>,
+    /// The continuity counters of the audio PIDs taken off ([`Mux::end_audio`]): a stream
+    /// started again on one of them goes on from it (H.222.0 §2.4.3.3).
+    retired: Vec<(Pid, Cc)>,
     stats: ProgramStats,
 }
 
@@ -1028,8 +1043,12 @@ impl Mux {
                         tb: Leaky::new(512, 2_000_000, t0),
                         held: VecDeque::new(),
                         last_pts: None,
+                        ending: None,
+                        ended: false,
+                        fresh: false,
                     })
                     .collect(),
+                retired: Vec::new(),
                 stats: ProgramStats::default(),
             })
             .collect();
@@ -1210,6 +1229,82 @@ impl Mux {
         Ok(())
     }
 
+    /// Adds an audio stream `cfg` to program `key` (a reload's new track, SPEC §13.4). It is
+    /// in no PMT yet: the caller ties the PMT that lists it to its first frame
+    /// ([`Mux::pmt_at`] with [`Stream::Audio`]) before pushing it, so the stream's first byte
+    /// arrives under a PMT that describes it. A PID taken off before goes on with its
+    /// continuity counter.
+    pub fn add_audio(&mut self, key: ProgramKey, cfg: AudioConfig) -> Result<(), PushError> {
+        let now = self.clock.stc(self.slot).0;
+        let p = find_mut(&mut self.programs, key).ok_or(PushError::NoStream)?;
+        if p.audio.iter().any(|a| a.cfg.pid == cfg.pid) {
+            return Err(PushError::Exists);
+        }
+        let cc = match p.retired.iter().position(|(pid, _)| *pid == cfg.pid) {
+            Some(k) => p.retired.remove(k).1,
+            None => Cc::new(0),
+        };
+        p.audio.push(AudioState {
+            cfg,
+            queue: VecDeque::new(),
+            next_switch: Vec::new(),
+            cur: None,
+            cc,
+            tb: Leaky::new(512, 2_000_000, now),
+            held: VecDeque::new(),
+            last_pts: None,
+            ending: None,
+            ended: false,
+            fresh: true,
+        });
+        Ok(())
+    }
+
+    /// Takes the audio stream on `pid` off program `key` (a reload's removed track, SPEC
+    /// §13.4): it takes no more frames; once its last frame queued has gone whole, `table`
+    /// (the program's PMT without it) is sent with `also` (the MGT and CVCT that describe the
+    /// same streams), in order with the program's other PMT changes, and the stream is gone.
+    /// So no byte of it arrives under a PMT that does not list it.
+    pub fn end_audio(
+        &mut self,
+        key: ProgramKey,
+        pid: Pid,
+        table: Table,
+        also: Vec<Table>,
+    ) -> Result<(), PushError> {
+        let p = find_mut(&mut self.programs, key).ok_or(PushError::NoStream)?;
+        let ours = tb_psip::lineup::ProgramNumber::new(p.number).map(TableKind::Pmt);
+        if ours != Some(table.kind) {
+            return Err(PushError::NotPmt);
+        }
+        let id = self.switch_ids;
+        let a = p
+            .audio
+            .iter_mut()
+            .find(|a| a.cfg.pid == pid && a.ending.is_none())
+            .ok_or(PushError::NoStream)?;
+        self.switch_ids += 1;
+        a.ending = Some(id);
+        p.changes.push_back(PmtChange::Switch {
+            id,
+            table,
+            sent: false,
+            valid: None,
+            ready: None,
+            also,
+        });
+        Ok(())
+    }
+
+    /// The audio PIDs of program `key`, in order (streams being taken off included).
+    pub fn audio_pids(&self, key: ProgramKey) -> Vec<Pid> {
+        self.programs
+            .iter()
+            .find(|p| p.key == key)
+            .map(|p| p.audio.iter().map(|a| a.cfg.pid).collect())
+            .unwrap_or_default()
+    }
+
     /// The reports of video stream changes completed since the last call (each complete when
     /// the new stream's first [`SWITCH_REPORT_AUS`] access units have gone, or the next change
     /// came first), oldest first. The mux keeps the last 64.
@@ -1328,6 +1423,7 @@ impl Mux {
     pub fn push_audio(&mut self, key: ProgramKey, pid: Pid, au: AudioAu) -> Result<(), PushError> {
         let a = find_mut(&mut self.programs, key)
             .and_then(|p| p.audio.iter_mut().find(|a| a.cfg.pid == pid))
+            .filter(|a| a.ending.is_none())
             .ok_or(PushError::NoStream)?;
         if a.queue.len() >= self.queue_limit {
             return Err(PushError::Full);
@@ -1436,8 +1532,24 @@ impl Mux {
         let mut best: Option<(Stc, usize, usize)> = None;
         let slot = self.clock.slot_ticks();
         let carousel = &mut self.carousel;
+        for p in self.programs.iter_mut() {
+            // (streams taken off: their PIDs' counters are kept)
+            for a in p.audio.iter().filter(|a| a.ended) {
+                p.retired.retain(|(pid, _)| *pid != a.cfg.pid);
+                p.retired.push((a.cfg.pid, a.cc));
+            }
+            p.audio.retain(|a| !a.ended);
+        }
         for (i, p) in self.programs.iter_mut().enumerate() {
             for (t, a) in p.audio.iter_mut().enumerate() {
+                // A stream being taken off: its PMT goes once its last frame has gone whole.
+                if let (Some(id), true) = (a.ending, a.cur.is_none() && a.queue.is_empty()) {
+                    if switch_valid(&mut p.changes, carousel, id, now, slot) {
+                        switch_done(&mut p.changes, carousel, &mut p.stats, id, now);
+                        a.ended = true;
+                    }
+                    continue;
+                }
                 while a.held.front().is_some_and(|&(r, _)| r <= now) {
                     a.held.pop_front();
                 }
@@ -1464,6 +1576,10 @@ impl Mux {
                         let Some(h) = a.queue.front_mut() else {
                             continue;
                         };
+                        // (a new stream's PMT: not before its first frame may start)
+                        if a.fresh && now + a.cfg.lead < h.pts.0 {
+                            continue;
+                        }
                         // A PMT switch goes as soon as the frame before has gone whole.
                         let valid = switches_valid(
                             &mut p.changes,
@@ -1499,6 +1615,7 @@ impl Mux {
         let a = &mut p.audio[t];
         if a.cur.is_none() {
             let Queued { au, switch, .. } = a.queue.pop_front()?;
+            a.fresh = false;
             for s in switch {
                 switch_done(&mut p.changes, &mut self.carousel, &mut p.stats, s, now);
             }

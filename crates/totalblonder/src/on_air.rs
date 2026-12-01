@@ -133,6 +133,7 @@ impl CarrierTables {
             .map(|(p, lp)| OnAir {
                 video: None,
                 video_entry: None,
+                audio_entries: None,
                 audio: p
                     .audio
                     .iter()

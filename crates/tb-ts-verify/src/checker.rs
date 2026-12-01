@@ -103,7 +103,9 @@ struct PidState {
     packets: u64,
     scrambled: u64,
     cc_errors: u64,
-    first_pos: u64,
+    /// The first packet since no table references the PID (PID-UNREFERENCED counts from it):
+    /// a PID a table stops listing has carried its packets while it was listed.
+    unref_from: Option<u64>,
     last_pos: Option<u64>,
     cc: Option<u8>,
     last_had_payload: bool,
@@ -130,7 +132,7 @@ impl PidState {
             packets: 0,
             scrambled: 0,
             cc_errors: 0,
-            first_pos: pos,
+            unref_from: Some(pos),
             last_pos: None,
             cc: None,
             last_had_payload: false,
@@ -523,6 +525,9 @@ impl Checker {
         {
             let st = &mut self.pids[idx];
             st.packets += 1;
+            if st.role == Role::Unknown && st.unref_from.is_none() {
+                st.unref_from = Some(pos);
+            }
             st.last_pos = Some(pos);
             st.missing_latched = false;
         }
@@ -1733,6 +1738,7 @@ impl Checker {
             let role = roles.get(&st.pid).copied().unwrap_or(Role::Unknown);
             if st.role != role {
                 st.role = role;
+                st.unref_from = None;
             }
             if !role.sections() {
                 st.asm = None;
@@ -1848,16 +1854,14 @@ impl Checker {
         }
         // PID-UNREFERENCED.
         for st in &mut self.pids {
-            if st.role != Role::Unknown
-                || st.pid < 0x20
-                || st.pid >= 0x1FFB
-                || st.unref_reported
-                || st.packets == 0
-            {
+            if st.role != Role::Unknown || st.pid < 0x20 || st.pid >= 0x1FFB || st.unref_reported {
                 continue;
             }
-            if now > st.first_pos
-                && let Some(gap) = self.tb.dur(now - st.first_pos)
+            let Some(from) = st.unref_from else {
+                continue;
+            };
+            if now > from
+                && let Some(gap) = self.tb.dur(now - from)
                 && gap > 0.5
             {
                 st.unref_reported = true;

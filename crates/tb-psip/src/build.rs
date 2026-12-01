@@ -105,13 +105,19 @@ pub struct OnAir {
     /// The video's whole entry (codec, captions, STD_descriptor), if not the lineup's: a
     /// change of it waits for its frame while the EIT already describes the event as planned.
     pub video_entry: Option<crate::lineup::Video>,
-    /// Per audio track (in the lineup's order), its codec and descriptor, if not the
-    /// lineup's. A track beyond the vector is the lineup's.
+    /// Per audio track (in the order of the tracks on air: `audio_entries`, else the
+    /// lineup's), its codec and descriptor, if not as listed. A track beyond the vector is as
+    /// listed.
     pub audio: Vec<Option<AudioCodec>>,
+    /// The program's whole list of audio tracks, if not the lineup's: a change of the tracks
+    /// goes on air one track at a time, each at its frame, while the EIT already describes
+    /// the event as planned.
+    pub audio_entries: Option<Vec<crate::lineup::Audio>>,
 }
 
 impl OnAir {
-    /// `p` as it is on air. The PIDs, languages and the rest stay the lineup's.
+    /// `p` as it is on air. The PIDs, languages and the rest stay the lineup's, but for the
+    /// audio tracks when `audio_entries` lists them.
     pub fn apply(&self, p: &Program) -> Program {
         let mut q = p.clone();
         if let Some(v) = self.video {
@@ -119,6 +125,9 @@ impl OnAir {
         }
         if let Some(v) = &self.video_entry {
             q.video = v.clone();
+        }
+        if let Some(a) = &self.audio_entries {
+            q.audio = a.clone();
         }
         for (a, on) in q.audio.iter_mut().zip(&self.audio) {
             if let Some(c) = on {
@@ -755,12 +764,14 @@ mod tests {
         let a = cvct(OnAir::default(), &mut v);
         let stereo = OnAir {
             video_entry: None,
+            audio_entries: None,
             video: None,
             audio: vec![Some(eac3(2))],
         };
         assert_eq!(cvct(stereo, &mut v), a);
         let h264 = OnAir {
             video_entry: None,
+            audio_entries: None,
             video: Some(VideoCodec::H264 {
                 profile_idc: 100,
                 constraint_flags: 0,
@@ -789,6 +800,7 @@ mod tests {
         let mut v = Versions::new();
         let stereo = OnAir {
             video_entry: None,
+            audio_entries: None,
             video: None,
             audio: vec![Some(eac3(2))],
         };
@@ -808,6 +820,7 @@ mod tests {
         assert_eq!(table(&a, pmt1).unwrap().version.get(), 0);
         let surround = OnAir {
             video_entry: None,
+            audio_entries: None,
             video: None,
             audio: vec![Some(eac3(4))],
         };
