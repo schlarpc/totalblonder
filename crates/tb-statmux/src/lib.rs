@@ -354,6 +354,59 @@ impl Controller {
         Ok(r)
     }
 
+    /// Program `i`'s floor and weight change while its stream goes on (a reload of the
+    /// configuration, SPEC §13.4): its ceiling stays, since a new ceiling is a new stream
+    /// ([`Controller::restart`]). A floor above what the program has is funded as an inelastic
+    /// need is: the other programs are lowered first (at the next tick, without the step limit
+    /// or the hysteresis), and the program's mux is raised only once the whole difference is
+    /// free, so the pool is never exceeded. A lower floor and a new weight count from the next
+    /// allocation. An inelastic program keeps its need, and takes its limits back with
+    /// [`Controller::set_elastic`]. Refused, with nothing changed, when the limits are not
+    /// valid, the ceiling differs, or the floors (and needs) no longer fit the pool.
+    pub fn set_limits(&mut self, i: usize, params: ProgramParams) -> Result<(), ConfigError> {
+        if !valid(&params) {
+            return Err(ConfigError::Limits(i));
+        }
+        let p = self.progs.get(i).ok_or(ConfigError::Limits(i))?;
+        if p.p.max_bps != params.max_bps {
+            return Err(ConfigError::Limits(i));
+        }
+        let floor = match p.mode {
+            Mode::Elastic => params.min_bps,
+            Mode::Inelastic { need } => need,
+        };
+        let floors = self.floors_without(i) + floor;
+        let pool = self.target_pool();
+        if floors > pool {
+            return Err(ConfigError::Floors(floors, pool));
+        }
+        self.progs[i].p = params;
+        Ok(())
+    }
+
+    /// The allocation's settings change (a reload, SPEC §13.4): `alpha`, `max_step` and
+    /// `hysteresis` as in [`Config`], from the next tick. Refused, with nothing changed, out
+    /// of their ranges.
+    pub fn set_tuning(
+        &mut self,
+        alpha: f64,
+        max_step: f64,
+        hysteresis: f64,
+    ) -> Result<(), ConfigError> {
+        if !(0.0..=1.0).contains(&alpha)
+            || !(0.0..1.0).contains(&max_step)
+            || !(0.0..1.0).contains(&hysteresis)
+        {
+            return Err(ConfigError::Range(
+                "alpha must be in [0, 1], max_step and hysteresis in [0, 1)",
+            ));
+        }
+        self.cfg.alpha = alpha;
+        self.cfg.max_step = max_step;
+        self.cfg.hysteresis = hysteresis;
+        Ok(())
+    }
+
     /// Program `i` passes its input through from now on, or its passed-through stream changes:
     /// it needs `need_bps` (elementary, as every rate here) and has no encoder to command.
     ///
@@ -1024,6 +1077,68 @@ mod tests {
             }]
         );
         assert_eq!(c.committed(), 5_000_000 + 4_250_000);
+    }
+
+    /// A reload raises one program's floor above what it has: the others are lowered first,
+    /// each after its picture and D, and the program is raised only once the difference is
+    /// free; the pool is never exceeded on the way (`Sim::apply`). A lower floor and a new
+    /// weight are taken as they are; a changed ceiling, or floors over the pool, are refused
+    /// with nothing changed.
+    #[test]
+    fn a_floor_raised_by_a_reload_is_funded_before_it_is_granted() {
+        let pool = 20_000_000;
+        let ps = [p(2_000_000, 15_000_000); 2];
+        let (c, cmds) = Controller::new(cfg(pool), &ps).unwrap();
+        let mut sim = Sim {
+            pool: c.pool(),
+            c,
+            mux: vec![0; 2],
+            enc: vec![0; 2],
+            ticket: vec![0; 2],
+            next_ticket: 0,
+        };
+        sim.apply(cmds);
+        assert_eq!(sim.enc, vec![10_000_000; 2]);
+        assert!(sim.c.set_limits(0, p(14_000_000, 16_000_000)).is_err());
+        assert!(sim.c.set_limits(0, p(19_000_000, 15_000_000)).is_err());
+        sim.c.set_limits(0, p(15_000_000, 15_000_000)).unwrap();
+        assert!(
+            sim.c.set_limits(1, p(6_000_000, 15_000_000)).is_err(),
+            "21 > 20 Mbit/s"
+        );
+        let frame = S / 30;
+        let mut seen = [0u32; 2];
+        let mut reached = None;
+        for k in 0..300u64 {
+            let t = k * frame;
+            #[allow(clippy::needless_range_loop)]
+            for i in 0..2 {
+                let tk = if seen[i] != sim.ticket[i] {
+                    seen[i] = sim.ticket[i];
+                    sim.ticket[i]
+                } else {
+                    0
+                };
+                sim.c
+                    .access_unit(i, sim.enc[i] / 30, 4.0, frame, t + S / 2, tk);
+            }
+            let cmds = if k % 15 == 14 {
+                sim.c.tick(t)
+            } else {
+                sim.c.poll(t)
+            };
+            sim.apply(cmds);
+            if reached.is_none() && sim.mux[0] >= 15_000_000 {
+                reached = Some(t);
+            }
+        }
+        let at = reached.expect("the new floor was reached");
+        assert!(at <= 2 * S, "{:.2} s", at as f64 / S as f64);
+        assert!(sim.enc[1] <= 5_000_000, "{:?}", sim.enc);
+        // back down: taken at once, nothing to fund
+        sim.c.set_limits(0, p(2_000_000, 15_000_000)).unwrap();
+        sim.c.set_tuning(0.5, 0.2, 0.05).unwrap();
+        assert!(sim.c.set_tuning(2.0, 0.2, 0.05).is_err());
     }
 
     #[test]
