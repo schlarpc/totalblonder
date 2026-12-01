@@ -271,10 +271,10 @@ fn reloads_change_only_what_they_name() {
     clean(&none.ts[0], "no reload, carrier 1");
     clean(&none.ts[1], "no reload, carrier 2");
 
-    // Refused (an audio track's layout, with a name change that alone would apply), invalid
-    // (a syntax error), and unchanged (a comment): the stream is that of no reload, byte for
-    // byte.
-    let refused = plant(&gpu, false, "", "NEW", B480).replace(
+    // Refused (the output's delay, with a name change and an audio layout that alone would
+    // apply), invalid (a syntax error), and unchanged (a comment): the stream is that of no
+    // reload, byte for byte.
+    let refused = plant(&gpu, false, "[output]\ndelay_ms = 1500\n", "NEW", B480).replace(
         "audio = [ { rate_kbps = 192 } ]\n[[carrier]]\nid = 2",
         "audio = [ { rate_kbps = 384, layout = \"5.1\" } ]\n[[carrier]]\nid = 2",
     );
