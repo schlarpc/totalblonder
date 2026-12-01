@@ -3,9 +3,10 @@
 //!
 //! Video (Rec. §2.4.2.3, p.14–17, for MPEG-2; Rec. §2.14.3.1, p.137–139, for H.264): a
 //! transport buffer TBn of 512 bytes drained at `Rx`, then a multiplexing buffer MBn of `MBS`
-//! bytes drained by the leak method at `Rbx`, then the elementary buffer EBn. The mux keeps
-//! TBn and MBn from overflowing ([`crate::VideoConfig`]); EBn is the encoder's buffer model,
-//! which the mux keeps by sending an access unit no earlier than `DTS − D`.
+//! bytes drained by the leak method at `Rbx` while the elementary buffer EBn is not full, then
+//! EBn. The mux keeps TBn and MBn from overflowing ([`crate::VideoConfig`]), with EBn in the
+//! model of MBn (`crate::bucket::LeakMb`); EBn is the encoder's buffer model, which the mux
+//! keeps by sending an access unit no earlier than `DTS − D`.
 //!
 //! Audio: TBn at 2 Mbit/s (Rec. §2.4.2.3, p.15) and the main buffer Bn of the codec: 2,592
 //! bytes for AC-3 (A/52 Annex A §A4.4, p.120; A/53-5 §5.7), 12,896 bytes for E-AC-3 (A/52
@@ -36,13 +37,16 @@ impl VideoCodec {
     }
 }
 
-/// The multiplexing buffer MBn of a video stream with the leak method.
+/// The multiplexing buffer MBn of a video stream with the leak method, and the elementary
+/// buffer EBn it leaks into while EBn is not full (Rec. §2.4.2.3, p.15–16).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Multiplex {
     /// MBS, bytes.
     pub bytes: u64,
     /// Rbx, the leak from MBn into EBn, bit/s.
     pub rbx_bps: u64,
+    /// EBS, bytes: the stream's vbv_buffer_size (MPEG-2) or CPB size (H.264).
+    pub eb_bytes: u64,
 }
 
 /// The T-STD parameters of one video stream.
@@ -70,6 +74,19 @@ pub enum Mpeg2Level {
 }
 
 impl Mpeg2Level {
+    /// The level of a profile_and_level_indication (H.262 §8.1, Table 8-1, 8-3) whose limits
+    /// are these: Main profile at Main, High-1440 and High level, and Simple profile at Main
+    /// level (Rmax and VBVmax as Main profile's, Tables 8-13 and 8-14). `None` for the others
+    /// (Low level, 4:2:2 and the escape codes).
+    pub const fn of_profile_and_level(pl: u8) -> Option<Self> {
+        match pl {
+            0x48 | 0x58 => Some(Mpeg2Level::Main),
+            0x46 => Some(Mpeg2Level::High1440),
+            0x44 => Some(Mpeg2Level::High),
+            _ => None,
+        }
+    }
+
     /// Rmax, bit/s (H.262 Table 8-13, Main profile).
     pub const fn rmax(self) -> u64 {
         match self {
@@ -152,6 +169,7 @@ impl VideoTstd {
             mb: Multiplex {
                 bytes: mbs_bits / 8,
                 rbx_bps: rbx,
+                eb_bytes: vbv_bits / 8,
             },
             eb_bytes: vbv_bits / 8,
         }
@@ -185,6 +203,7 @@ impl VideoTstd {
             mb: Multiplex {
                 bytes: mbs_bits / 8,
                 rbx_bps: 1_200 * max_br,
+                eb_bytes: cpb / 8,
             },
             eb_bytes: cpb / 8,
         })

@@ -74,8 +74,8 @@ use tb_timeline::Ticks27;
 
 use crate::config::{ConfigError, DecoderFeed, GateConfig, HZ, Scan, VideoCodec, VideoTarget};
 use crate::delivery::{
-    ClaimBook, ClaimInterval, MuxParams, RateClaim, Unit, es_rate_for, latest_start, paced_rate,
-    run_full, ts_rate_for,
+    ClaimBook, ClaimInterval, Mpeg2Buffers, MuxParams, RateClaim, Unit, es_rate_for, latest_start,
+    paced_rate, run_full, ts_rate_for,
 };
 use crate::h264;
 use crate::m2v;
@@ -255,6 +255,8 @@ struct Run {
     es_cap: u64,
     stream_bps: u64,
     rx: u64,
+    /// MPEG-2: the buffers of its sequence header, for the mux's model.
+    mpeg2: Option<Mpeg2Buffers>,
     /// The delivery model's end, carried from group to group.
     carry: Option<i64>,
     /// The same end for the run delivered as early as possible at the ceiling (the
@@ -1198,6 +1200,7 @@ impl VideoGate {
             ts_bps: ts,
             es_bps: es,
             not_before: Ticks27(not_before),
+            mpeg2: run.mpeg2,
         };
         let ev = self.ctl.enter(now);
         self.out.push_back(VideoOutput::Event(ev));
@@ -1765,6 +1768,11 @@ impl VideoGate {
                     // encoder is at another level keeps its own T-STD)
                     rx: m2v::rmax(seq.profile_level)
                         .map_or(self.target.rx_bps, |r| r.saturating_mul(6) / 5),
+                    mpeg2: Some(Mpeg2Buffers {
+                        profile_and_level: seq.profile_level,
+                        vbv_bits: seq.vbv_bits,
+                        bit_rate: seq.bit_rate,
+                    }),
                     carry: None,
                     reference: None,
                     slack0: None,
@@ -1870,6 +1878,7 @@ impl VideoGate {
                     es_cap,
                     stream_bps,
                     rx,
+                    mpeg2: None,
                     carry: None,
                     reference: None,
                     slack0: None,

@@ -74,6 +74,106 @@ impl Leaky {
     }
 }
 
+/// The multiplexing buffer MBn of a video stream and the elementary buffer EBn it leaks into,
+/// by the leak method of Rec. §2.4.2.3 (p.15–16): "when there is PES packet payload data in
+/// MBn, and buffer EBn is not full, the PES packet payload is transferred from MBn to EBn at
+/// a rate equal to Rbxn. If EBn is full, data are not removed from MBn." Each access unit
+/// leaves EBn whole at its decoding time (§2.4.2.3, `td_n(j)`). Only PES payload counts:
+/// MBn discards the PES headers (and the adaptation fields never reach it).
+///
+/// So MBn drains at Rbx only while EBn has room. A stream delivered ahead of the schedule
+/// its encoder counted on (from `DTS − D` at more than its rate: a passed CBR stream whose
+/// buffer runs full, delivered at a higher grant before a switch) fills EBn, then MBn: a
+/// model of MBn alone, draining at Rbx always, let the mux overfill it (`TSTD-MB-OVERFLOW`,
+/// 12 to 78 bytes, in the two seconds before switches out of passthrough; found 2026-12-01).
+///
+/// Contents in bit-ticks, exact, as [`Leaky`]. An access unit decoded before all of it
+/// left MBn (an underflow, which the scheduler does not let happen) leaves EBn as it arrives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeakMb {
+    mbs: u128,
+    ebs: u128,
+    rbx: u128,
+    mb: u128,
+    eb: u128,
+    /// Bits of access units decoded before they had all reached EBn: they go through it.
+    owed: u128,
+    at: u64,
+    /// Access units in MBn or EBn: (decoding time, bit-ticks).
+    aus: std::collections::VecDeque<(u64, u128)>,
+}
+
+impl LeakMb {
+    /// Empty buffers: MBn of `mb_bytes` leaking at `rbx_bps` into EBn of `eb_bytes`, at STC
+    /// `at`.
+    pub fn new(mb_bytes: u64, rbx_bps: u64, eb_bytes: u64, at: u64) -> Self {
+        LeakMb {
+            mbs: bt(mb_bytes),
+            ebs: bt(eb_bytes),
+            rbx: u128::from(rbx_bps),
+            mb: 0,
+            eb: 0,
+            owed: 0,
+            at,
+            aus: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// The leak from MBn into EBn up to `t`, with no access unit decoded before it.
+    fn flow(&mut self, t: u64) {
+        if t <= self.at {
+            return;
+        }
+        let cap = u128::from(t - self.at) * self.rbx;
+        let room = self.ebs.saturating_sub(self.eb) + self.owed;
+        let x = self.mb.min(cap).min(room);
+        self.mb -= x;
+        let paid = x.min(self.owed);
+        self.owed -= paid;
+        self.eb += x - paid;
+        self.at = t;
+    }
+
+    /// Runs the model up to STC `now` (never backwards): the leak, and each access unit
+    /// leaving EBn at its decoding time.
+    pub fn advance(&mut self, now: u64) {
+        while let Some(&(dts, bits)) = self.aus.front() {
+            if dts > now {
+                break;
+            }
+            self.flow(dts);
+            let have = bits.min(self.eb);
+            self.eb -= have;
+            self.owed += bits - have;
+            self.aus.pop_front();
+        }
+        self.flow(now);
+    }
+
+    /// Whether `bytes` more of PES payload fit in MBn at `now`.
+    pub fn admits(&mut self, now: u64, bytes: u64) -> bool {
+        self.advance(now);
+        self.mb + bt(bytes) <= self.mbs
+    }
+
+    /// `bytes` of PES payload enter MBn at `now`.
+    pub fn add(&mut self, now: u64, bytes: u64) {
+        self.advance(now);
+        self.mb += bt(bytes);
+    }
+
+    /// An access unit of `bytes` (its PES payload) that starts to enter now leaves EBn at
+    /// `dts` (after every one given before it).
+    pub fn access_unit(&mut self, dts: u64, bytes: u64) {
+        self.aus.push_back((dts, bt(bytes)));
+    }
+
+    /// Bytes in MBn and in EBn at the last observation.
+    pub fn bytes(&self) -> (u64, u64) {
+        ((self.mb / bt(1)) as u64, (self.eb / bt(1)) as u64)
+    }
+}
+
 /// A token bucket: credit accrues at `rate` bit/s; a packet costs one packet of credit.
 ///
 /// While the stream is idle the credit stops at `depth` packets, so a stream that starts
@@ -178,6 +278,37 @@ impl Tokens {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// MBn drains at Rbx only while EBn has room (Rec. §2.4.2.3); an access unit decoded
+    /// makes room; one decoded before it all arrived goes through EBn.
+    #[test]
+    fn mbn_waits_for_room_in_ebn() {
+        // MBn 1,000 bytes at 8 Mbit/s (1 byte a µs, 27 ticks) into EBn of 2,000 bytes
+        let mut m = LeakMb::new(1_000, 8_000_000, 2_000, 0);
+        m.access_unit(1_000_000, 1_500);
+        m.access_unit(2_000_000, 1_500);
+        m.add(0, 1_000);
+        assert!(!m.admits(0, 1));
+        m.advance(27 * 1_000);
+        assert_eq!(m.bytes(), (0, 1_000));
+        m.add(27 * 1_000, 1_000);
+        m.add(27 * 2_000, 1_000);
+        m.advance(27 * 10_000);
+        // EBn full: 1,000 bytes stay in MBn
+        assert_eq!(m.bytes(), (1_000, 2_000));
+        assert!(!m.admits(27 * 10_000, 1));
+        // the first access unit decoded: room for the rest
+        m.advance(1_000_000 + 27 * 2_000);
+        assert_eq!(m.bytes(), (0, 1_500));
+        // the second decoded with its bytes all there; a third decoded before any arrives
+        // takes them as they come
+        m.access_unit(3_000_000, 500);
+        m.advance(3_000_000);
+        assert_eq!(m.bytes(), (0, 0));
+        m.add(3_000_000, 300);
+        m.advance(3_000_000 + 27 * 1_000);
+        assert_eq!(m.bytes(), (0, 0));
+    }
 
     #[test]
     fn an_owed_stream_keeps_its_rate() {

@@ -1339,7 +1339,13 @@ fn pass_reconfig(
         buffer_delay: params.map_or(v.buffer_delay, |p| p.buffer_delay.0.max(0) as u64),
         rate_bps: (!statmux).then(|| top.video_ts_bps(pcr_ms)),
         codec: v.codec,
-        mb: v.mb,
+        // a passed MPEG-2 stream's own buffers (its vbv_buffer_size, level and bit_rate:
+        // H.222.0 §2.4.2.3), which the mux models MBn and EBn with
+        mb: match params.and_then(|p| p.mpeg2) {
+            Some(b) => tb_mux::Mpeg2Level::of_profile_and_level(b.profile_and_level)
+                .map(|l| tb_mux::VideoTstd::mpeg2(l, b.vbv_bits, b.bit_rate).mb),
+            None => v.mb,
+        },
         not_before: params.map(|p| Stc(stc0 + p.not_before.0.max(0) as u64)),
     }
 }

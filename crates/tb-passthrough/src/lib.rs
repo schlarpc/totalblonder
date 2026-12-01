@@ -99,7 +99,7 @@ pub use config::{
     AudioCodec, AudioTarget, ConfigError, DecoderFeed, Described, DescribedChannels, DescribedRate,
     DialnormPolicy, GateConfig, Layout, Scan, VbvDelay, VideoCodec, VideoTarget,
 };
-pub use delivery::{ClaimInterval, MuxParams, RateClaim};
+pub use delivery::{ClaimInterval, Mpeg2Buffers, MuxParams, RateClaim};
 pub use loudness::{LoudnessStatus, Measure, Verdict};
 pub use mode::{Cause, Mode, ModeEvent, Stats, Status};
 pub use program::{MapSource, ProgramMap};

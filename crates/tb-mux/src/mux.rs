@@ -55,7 +55,7 @@ use tb_ts::packet::{Adaptation, MAX_PAYLOAD};
 use tb_ts::pes::{self, Cursor, StreamId, VideoStreamNumber};
 use tb_ts::{Cc, Packet, Pid, STC_HZ, Stc};
 
-use crate::bucket::{Leaky, Tokens};
+use crate::bucket::{LeakMb, Leaky, Tokens};
 use crate::carousel::{Carousel, Periods, SttConfig, TableStat, WallClock};
 use crate::clock::{SlotClock, TsRate};
 use crate::repeat::{Tracker, end_code, first_field_top, resumable};
@@ -781,6 +781,8 @@ struct CurVideo {
     priority_at: Option<usize>,
     /// Packets of the access unit sent.
     packets: u32,
+    /// The length of its PES header (what MBn discards).
+    header: usize,
 }
 
 struct VideoState {
@@ -791,9 +793,9 @@ struct VideoState {
     cur: Option<CurVideo>,
     cc: Cc,
     tb: Leaky,
-    /// MBn (as one bucket of MBS bytes leaking at Rbx, fed with each packet's payload when it
-    /// enters TBn: never fuller than the real MBn).
-    mb: Option<Leaky>,
+    /// MBn and the EBn it leaks into (`LeakMb`), fed with each packet's PES payload when it
+    /// enters TBn: never emptier than the real MBn.
+    mb: Option<LeakMb>,
     tokens: Tokens,
     last_pcr: Option<u64>,
     dropping: bool,
@@ -925,7 +927,10 @@ impl Mux {
                     cur: None,
                     cc: Cc::new(0),
                     tb: Leaky::new(512, p.video.rx_bps, t0),
-                    mb: p.video.mb.map(|m| Leaky::new(m.bytes, m.rbx_bps, t0)),
+                    mb: p
+                        .video
+                        .mb
+                        .map(|m| LeakMb::new(m.bytes, m.rbx_bps, m.eb_bytes, t0)),
                     tokens: Tokens::new(p.video.rate_bps, cfg.token_depth.max(1), t0),
                     last_pcr: None,
                     dropping: false,
@@ -1443,8 +1448,13 @@ impl Mux {
                             v.cfg.rate_bps = rate;
                             v.tokens.set_rate(now, rate);
                         }
-                        v.cfg.mb = r.mb.filter(|m| m.rbx_bps > 0);
-                        v.mb = v.cfg.mb.map(|m| Leaky::new(m.bytes, m.rbx_bps, now));
+                        // (MBn and EBn start empty: nothing of the old stream is in them
+                        // after `not_before`; a stream with the same buffers goes on in them)
+                        let mb = r.mb.filter(|m| m.rbx_bps > 0);
+                        if mb != v.cfg.mb {
+                            v.mb = mb.map(|m| LeakMb::new(m.bytes, m.rbx_bps, m.eb_bytes, now));
+                        }
+                        v.cfg.mb = mb;
                         v.tb.set_rate(now, r.rx_bps);
                         v.not_before = r.not_before.map_or(0, |t| t.0);
                         v.model_end = v.model_end.max(v.not_before);
@@ -1711,7 +1721,12 @@ impl Mux {
             } else {
                 None
             };
+            if let Some(m) = v.mb.as_mut() {
+                m.access_unit(au.dts.0, data.len() as u64);
+            }
+            let header = h.as_bytes().len();
             v.cur = Some(CurVideo {
+                header,
                 cursor: Cursor::new(h, data),
                 dts: au.dts,
                 pts: au.pts,
@@ -1748,7 +1763,10 @@ impl Mux {
                 }
             }
         }
+        let from = c.cursor.position();
         let pkt = c.cursor.next_packet(v.cfg.pid, &mut v.cc, &af)?;
+        // the PES payload of the packet: what enters MBn
+        let payload = c.cursor.position().max(c.header) - from.max(c.header);
         c.packets += 1;
         if extra_pcr {
             if let Some(l) = v.last_pcr {
@@ -1789,7 +1807,7 @@ impl Mux {
             v.cur = None;
         }
         if let Some(m) = v.mb.as_mut() {
-            m.add(now, 184);
+            m.add(now, payload as u64);
         }
         v.tokens.spend(now);
         if v.cur.is_none() {

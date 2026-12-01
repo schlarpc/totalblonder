@@ -259,7 +259,14 @@ fn the_multiplexing_buffer_holds_back_a_fast_program() {
         fill = (fill - (at - last) as f64 / STC_HZ as f64 * 12e6 / 8.0).max(0.0);
         last = *at;
         if p.pid == VPID {
-            fill += p.payload.len() as f64;
+            // (the PES header, in the first packet, is not PES payload: MBn discards it,
+            // H.222.0 §2.4.2.3; the mux counts only the payload)
+            let header = if p.payload.starts_with(&[0, 0, 1]) {
+                9 + usize::from(p.payload[8])
+            } else {
+                0
+            };
+            fill += (p.payload.len() - header) as f64;
             assert!(fill <= tstd.mb.bytes as f64 + 1.0, "MBn at {fill:.0}");
         }
     }

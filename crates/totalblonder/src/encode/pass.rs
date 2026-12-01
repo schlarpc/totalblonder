@@ -341,6 +341,7 @@ mod tests {
                 ts_bps: 1,
                 es_bps: 1,
                 not_before: Ticks27(dts - HZ as i64 / 2),
+                mpeg2: None,
             }),
             ends_stream: false,
         }

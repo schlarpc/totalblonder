@@ -1083,9 +1083,19 @@ fn h264_programs() {
     assert!(v.es_priority_on_key && v.mb.is_some());
     assert_eq!(v.rx_bps, 36_000_000);
     let w = m.mux_video(5_000_000);
+    // MPEG-2 480i: Main level, MBn BSmux + BSoh + VBVmax − vbv into EBn of the vbv
+    // (H.222.0 §2.4.2.3)
     assert_eq!(
         (w.rx_bps, w.mb, w.es_priority_on_key),
-        (18_000_000, None, false)
+        (
+            18_000_000,
+            Some(tb_mux::Multiplex {
+                bytes: (60_000 + 20_000 + 1_835_008 - m.vbv_bits) / 8,
+                rbx_bps: 15_000_000,
+                eb_bytes: m.vbv_bits / 8,
+            }),
+            false
+        )
     );
     assert_eq!(h.ladder, vec![Format::F1080i, Format::F480i]);
     let sd = h.at(Format::F480i);

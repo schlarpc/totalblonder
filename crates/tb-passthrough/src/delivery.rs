@@ -214,6 +214,21 @@ pub struct MuxParams {
     /// the latest start at which its first group still fits the ceiling
     /// ([`latest_start`]). The stream before it ends with a DTS at or before this time.
     pub not_before: Ticks27,
+    /// MPEG-2: what the stream's sequence header says of its buffers, from which the mux
+    /// models MBn and EBn (H.222.0 §2.4.2.3: MBS and Rbx from the profile and level, EBn
+    /// the vbv_buffer_size). `None` for H.264 (the program's level model).
+    pub mpeg2: Option<Mpeg2Buffers>,
+}
+
+/// An MPEG-2 stream's buffers as its sequence header gives them ([`MuxParams::mpeg2`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mpeg2Buffers {
+    /// profile_and_level_indication (H.262 §6.3.5, Table 8-1).
+    pub profile_and_level: u8,
+    /// vbv_buffer_size × 16,384, bits.
+    pub vbv_bits: u64,
+    /// bit_rate, bit/s.
+    pub bit_rate: u64,
 }
 
 /// The rate for a group (`units`) delivered from `carry` (the model's end of the group before):

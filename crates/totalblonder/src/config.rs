@@ -455,6 +455,16 @@ impl Format {
             .and_then(|c| tb_m2v_syntax::profile::Level::lowest(w, h, self.interlaced(), c))
             .unwrap_or(tb_m2v_syntax::profile::Level::High)
     }
+    /// The MPEG-2 level as the mux's T-STD knows it.
+    pub fn mux_level(self) -> tb_mux::Mpeg2Level {
+        use tb_m2v_syntax::profile::Level;
+        match self.level() {
+            Level::Main => tb_mux::Mpeg2Level::Main,
+            Level::High1440 => tb_mux::Mpeg2Level::High1440,
+            Level::High => tb_mux::Mpeg2Level::High,
+        }
+    }
+
     /// The transport buffer's drain rate Rx: 1.2 × Rmax of the level (H.222.0 §2.4.2.3;
     /// Rmax 80 Mbit/s at High level, 60 Mbit/s at High-1440, 15 Mbit/s at Main level).
     pub fn rx_bps(self) -> u64 {
@@ -912,7 +922,8 @@ impl ProgramPlan {
         let pid = self.psip.video.pid.pid();
         match self.codec.tstd(self.format) {
             Some(t) => tb_mux::VideoConfig::new(pid, &t, rate_bps, self.buffer_delay()),
-            // MPEG-2 as before tb_mux::VideoTstd: the level's Rx, MBn not modeled
+            // MPEG-2: the level's Rx, MBn and EBn of the stream's vbv_buffer_size and
+            // bit_rate (H.222.0 §2.4.2.3), which the mux keeps
             None => tb_mux::VideoConfig {
                 pid,
                 rx_bps: self.format.rx_bps(),
@@ -920,7 +931,10 @@ impl ProgramPlan {
                 buffer_delay: self.buffer_delay(),
                 es_priority_on_key: false,
                 codec: tb_mux::VideoCodec::Mpeg2,
-                mb: None,
+                mb: Some(
+                    tb_mux::VideoTstd::mpeg2(self.format.mux_level(), self.vbv_bits, self.max_bps)
+                        .mb,
+                ),
             },
         }
     }
