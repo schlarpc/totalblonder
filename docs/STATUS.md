@@ -159,9 +159,27 @@ thread, table builder with version persistence, the guide from a schedule file o
 date ranges, slate, live and standby sources through mapper, frame clock and fallback (live →
 standby → slate), film mode per program, statmux and step-down under overload, the modulator
 supervisor, the continuous self-check (`tb-ts-verify` on every carrier, findings in the
-metrics), control API (`/healthz`, `/api/metrics`, `/api/state`), OpenTelemetry export,
-offline mode on a virtual clock, a clean stop on SIGTERM (the last GOP whole, every queued
-access unit sent), and a NixOS module. Measured: [`SERVER.md`](SERVER.md) §7.
+metrics), control API (`/healthz`, `/api/metrics`, `/api/state`, `/api/config`),
+OpenTelemetry export, offline mode on a virtual clock, a clean stop on SIGTERM (the last GOP
+whole, every queued access unit sent), and a NixOS module. Measured: [`SERVER.md`](SERVER.md)
+§7.
+
+The configuration (rewritten 2026-12-01, SPEC §13.2): one table per channel, `[defaults]`
+inherited by every program, inputs one array per kind, `[tuning.*]` for internal tuning, unit
+suffixes and lower-case enumerations, derived values (GPU kind, carrier rate from the RF
+module, interface from the modulator port, x264 threads, audio rate, passthrough hold). Every
+error names its key, program, line and column. `--check` (the file alone, run by the NixOS
+module at build time), `--check --env` (the host), `--check --device` (what apply would write
+on the modulator) and `--check --explain` (the resolved plan, as `GET /api/config`). Table
+versions and the source ids given out are kept in `$STATE_DIRECTORY/state.json`; a source_id
+is never given to another program. The modulator's apply mode writes only the slots of the
+carriers sent to the network (and `clear_slots`), marks them with an owner (`TB1` …), never
+writes a slot named by someone else, and writes the RF plan only with `write_rf_plan`.
+Verified: the unit tests of the loader and the supervisor; offline output byte for byte the
+same before and after the rewrite for four configurations (the example, nixark's production
+settings, 16 carriers of 6 programs converted, and the same written by hand with [defaults]
+and one shared standby file; TB_OFFLINE_UNIX0 fixed, the reference kernels). Not yet: reload,
+control endpoints, a live network input shared by several programs.
 
 Inputs: RTMP and Enhanced RTMP (multitrack audio included), SRT, MPEG-TS over UDP or RTP,
 HLS and Low-Latency HLS (multivariant with audio renditions; scheduled VOD playlists that play

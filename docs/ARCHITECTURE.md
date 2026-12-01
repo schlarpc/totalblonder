@@ -600,7 +600,7 @@ by `tb-sandbox` and takes decoded frames back from shared memory.
 
   The server holds about a second of each input's pictures (the timeline mapper's buffer),
   so a pool has 80 slots: 250 MiB of a 1080p input on NVIDIA, which is why a region is
-  256 MiB by default (`[video] decode_pool_mb`). A region pool outlives the session it was
+  256 MiB by default (`[tuning.decode] decode_pool_mib`). A region pool outlives the session it was
   made for (an input that starts over keeps it); a pool that does not fit is asked for again
   later. Measured on both cards: `docs/SERVER.md` §7, `docs/STATUS.md`.
 
@@ -623,7 +623,7 @@ VA-API surfaces reach HIP as described above.
 `tb-decode` (§5.4) stays as the in-process path of the test harnesses (`tb-pipe`). The server
 never used it; its device-resident path is the one above.
 
-**Shared workers [built 2026-11-29].** `[video] inputs_per_worker = N` puts up to N inputs in
+**Shared workers [built 2026-11-29].** `[tuning.decode] inputs_per_worker = N` puts up to N inputs in
 one worker process (`tb_decoder_client::Group`, `tb-avworker --shared`). The process has the
 sandbox, the system-call filter and the hardware device once; each input has a thread in it
 and, as before, its own socket, input ring, pools, heartbeat and supervision, with the same

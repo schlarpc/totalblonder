@@ -420,7 +420,7 @@ there. Three things made it, and with them gone it is within a millisecond at ev
   And a map that follows the producer's clock moves by itself: the depth term brings the
   buffer to `J` when the session's first picture was slower than the ones after it (a
   decoder just opened; 30 parts per million for minutes on a quiet machine, more after an
-  overloaded start), and the pictures move off the ticks again. With `[video] input_clock =
+  overloaded start), and the pictures move off the ticks again. With `[input] clock =
   "lock"` (`MapperConfig::lock`; not the default yet) a session's map has the rate of
   exactly 1: it keeps the depth its first two seconds showed, and when the producer's clock
   has moved that depth by three quarters of a tick (three readings running) the map moves by
@@ -1306,8 +1306,8 @@ because a connected RTMP sink counts as demand there.
 
 ### 9.2 LL-HLS pull **[built 2026-11-28]**
 
-`kind = "hls"` with a `url` (multivariant or media playlist; `max_kbps` caps the variant
-taken). Built as the other inputs are: the playlist parser (with `EXT-X-PART`,
+`[[input.hls]]` with a `url` (multivariant or media playlist; `max_variant_kbps` caps the
+variant taken). Built as the other inputs are: the playlist parser (with `EXT-X-PART`,
 `EXT-X-PRELOAD-HINT`, `EXT-X-SERVER-CONTROL`, `EXT-X-PART-INF`), a fragmented-MP4 demuxer and
 the fetch planner are pure Rust in `tb-hls`; MPEG-TS segments go through `tb-tsin`; the HTTP
 client is `reqwest` (blocking, rustls on ring) in `totalblonder::hls_input`; decoding stays in
@@ -1406,7 +1406,7 @@ has the design); this section is how the server runs them.
   grid: they cannot follow a map that moves, and a mapper that follows the producer's clock
   (§5.3) moves in small steps. So an audio run keeps its anchor while each frame is within
   ATSC IS-191's window of its pictures as they are shown (the sound at most 15 ms ahead of
-  its pictures, at most 45 ms behind; standards-digest §5.5; `[passthrough]
+  its pictures, at most 45 ms behind; standards-digest §5.5; `[tuning.passthrough]
   max_sound_lead_ms`, `max_sound_lag_ms`). Beyond the window the track goes to the encoder at
   the next frame and passes again after `resume_after_slip` (3 s), anchored anew
   (`PT-A-SYNC`).
@@ -1894,8 +1894,10 @@ the server's own output, which was on time throughout:
 
 So the box needed about 0.13 % of the payload rate for two programs and 0.2 % for five. What
 its packets are is not known. At 38.6 Mbit/s the delay stayed where it was on both carriers.
-`ts_rate` defaults to 38,600,000 (0.54 % under the payload rate) and is refused above
-38,694,269 (0.3 % under). Experiment 5 of §16 (the behavior near the ceiling) would give the
+The carrier rate defaults to 38,600,000 (0.54 % under the payload rate, to 100 kbit/s) and
+is refused above 38,694,269 (0.3 % under); with 64-QAM Annex B the same rule gives 26.8
+Mbit/s (`[tuning.output] carrier_rate_bps`, derived per carrier from its RF module's
+modulation). Experiment 5 of §16 (the behavior near the ceiling) would give the
 exact figure; the supervisor could also watch the Timestamp Error counts.
 
 **At video switches [under investigation, 2026-11-30].** On the plant, each switch between a
@@ -1939,8 +1941,8 @@ What is left are stalls of the whole virtual CPU, which stop the kernel's timer 
 An input's first place came from a table of the card's decoder (capacity by codec and size,
 measured one kind at a time), and it stayed there however late its pictures came. On nixark
 with 50 inputs the table put 15 on a decoder that then stood half idle, and with all on the
-card nothing moved the ones that made it late. Now (`placement.rs`, `[video] placement =
-"measured"`) every input the card has memory for starts on the card's decoder, each input's
+card nothing moved the ones that made it late. Now (`placement.rs`; the table's first place, `placement = "table"`, was never the default
+and is gone) every input the card has memory for starts on the card's decoder, each input's
 thread counts the pictures that come out of its decoder after the hub needed them
 (`decoded_late_pictures_total`), and one governor moves inputs between the card, software,
 and key frames only (the input's other packets are not decoded: a picture or two a second,
@@ -2188,9 +2190,11 @@ capacity: the lowest-priority program stepped to 480i after 7 s, then one progra
 
 ### 13.1 Control API
 
-`axum` on a configurable address, default `127.0.0.1:8090` **[proposed]**. A JSON API, a small
-embedded status page and Prometheus metrics. No authentication in the first version; the bind
-address is the access control.
+Plain HTTP/1.1 on `[control] bind`, default `127.0.0.1:8090`. No authentication; the bind
+address is the access control. **Built:** `GET /healthz`, `GET /api/metrics`, `GET /api/state`
+and `GET /api/config` (the plan the server runs, as `--check --explain` prints it, §13.2),
+read-only (`control.rs`). **Proposed:** the rest of the list below, among them the control
+endpoints and a reload.
 
 ```
 GET   /api/state                         everything below in one document
@@ -2208,6 +2212,7 @@ POST  /api/device/reconcile              run one comparison now; apply only if m
 GET   /api/probe                         last result per carrier
 POST  /api/probe/scan                    start a rotation now
 POST  /api/config/reload
+GET   /api/config                        the plan as loaded: derived values, defaults, budgets
 GET   /api/metrics                       Prometheus text format
 GET   /healthz
 ```
@@ -2215,26 +2220,52 @@ GET   /healthz
 ### 13.2 Configuration
 
 One TOML file, path from `--config` or `TOTALBLONDER_CONFIG`. Every table refuses unknown keys
-(`serde`, `deny_unknown_fields`). Times and rates are plain numbers whose key names their
-unit (`delay_ms`, `max_kbps`). The example file
-[`totalblonder.example.toml`](../crates/totalblonder/totalblonder.example.toml) lists every
-key the schema accepts, set or in a commented line, with its default; a test holds it to that
-(`config::tests::the_example_lists_every_key_with_its_default`).
+(`serde`, `deny_unknown_fields`). The example file
+[`totalblonder.example.toml`](../crates/totalblonder/totalblonder.example.toml) lists every key
+the schema accepts, set or in a commented line, with its default; a test holds it to that
+(`config::tests::the_example_lists_every_key_with_its_default`, which walks the schema's types).
 
-`config::load_with(text, host)` turns the file into the plan the server runs: one function of
-the text and of `config::Host` (the state directory), with no global state. Every value is
-checked there, so `--check` refuses what the runtime would refuse; what depends on the host is
-`--check --env` (GUIDE §2). The configuration is read once, at start: there is no
-reload yet. Any change needs a restart.
+**Shape.** The operator's tables come first: `[[carrier]]` with its `[[carrier.program]]`s (one
+table per channel: its identity, its inputs, its video and audio), `[defaults]`, the inputs
+(`[[input.rtmp]]`, `[[input.udp]]`, `[[input.srt]]`, `[[input.hls]]`, `[[input.file]]`, each
+with only its own keys), `[output]`, `[guide]`, `[gpu]`, `[statmux]`, `[overload]`,
+`[control]`, `[state]`, `[telemetry]`, `[modulator]`, `[[rating_system]]`. Internal tuning,
+restated standards and values measured on one machine are under `[tuning.*]`, each with a
+default. A program inherits `video` (key by key), `audio` (whole), `standby_input`,
+`captions`, `passthrough` and `importance` from its carrier and from `[defaults]`; the
+nearest level that gives a key wins.
 
-Validation at load, all fatal: unique TSIDs, channel numbers, source ids and destinations; at
-most 6 programs per carrier and 3 audio streams per program; PIDs inside 0x0030–0x1FEF; the
-sum of the video rates (floors with the statmux, ceilings without) plus audio, tables and the
-null floor within the carrier rate; the carrier rate within its RF module's payload; video
-formats legal for the codec (§8.2) and `max_kbps` within the codec's buffer limit; every mode
-an audio track may send buildable by the encoder at its rate; audio languages that are ISO
-639-2 codes; each input's keys those of its kind; each carrier's mux configuration accepted by
-`tb_mux`. What loads but has no effect is a warning that names the key.
+**Conventions.** snake_case; every quantity names its unit (`_ms`, `_s`, `_h`, `_kbps`,
+`_bps`, `_mib`, `_dbmv`, `_share` for a fraction); on/off is a bool; enumerations are
+lower-case strings, and "off" is always `"off"`; a feature table is switched by `enabled`. No
+key is an alias of another.
+
+**Derived values.** What the server can know, it derives, and a key overrides it: the GPU's
+kind (from the host), each carrier's rate (its RF module's payload less 0.54 %, §10.5), the
+interface a carrier leaves on (its modulator port), `carriers_on` (the carriers configured),
+x264's frame threads (what Δ leaves), an audio track's rate (its layout), the passthrough hold
+(the gate's limits and Δ), a program's statmux floor.
+
+**Loading.** `config::load_with(text, host)` turns the file into the plan the server runs: a
+function of the text and of `config::Host` (the state directory, the GPU seen, the cores),
+with no global state. The plan (`Plant`) is immutable and comparable, so two plans can be
+diffed. Every value is checked there, so `--check` refuses what the runtime would refuse;
+what depends on the host is `--check --env` (GUIDE §2). An error names the full key
+(`carrier.2.program.1.audio[2].rate_kbps`), the program's id, the line and column, what is
+legal and what to change; an inherited value says where it is set. What loads but has no
+effect is a warning that names the key. `--check --explain` and `GET /api/config` print the
+resolved plan: every derived value and default with why, each carrier's budget line by line,
+secrets redacted by their types. The configuration is read once, at start: there is no reload
+yet, and any change needs a restart.
+
+Validation at load, all fatal: unique TSIDs, channel numbers, source ids, program ids, input
+ids and destinations; at most 6 programs per carrier and 3 audio streams per program; PIDs
+inside 0x0030–0x1FEF; the sum of the video rates (floors with the statmux, ceilings without)
+plus audio, tables and the null floor within the carrier rate; the carrier rate within its RF
+module's payload; video formats legal for the codec (§8.2) and `max_kbps` within the codec's
+buffer limit; every mode an audio track may send buildable by the encoder at its rate; audio
+and caption languages that are ISO 639-2 codes; a network input feeding one program; each
+carrier's mux configuration accepted by `tb_mux`.
 
 ### 13.3 Persistence
 

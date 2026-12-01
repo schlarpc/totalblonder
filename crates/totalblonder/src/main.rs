@@ -89,7 +89,7 @@ fn real_main() -> anyhow::Result<()> {
             let d = plant
                 .device
                 .as_ref()
-                .context("--device: the configuration has no [device] section")?;
+                .context("--device: the modulator is off ([modulator] enabled = false)")?;
             let (creds, _) = runtime::read_credentials(&d.credentials_file, true)?;
             print!(
                 "{}",

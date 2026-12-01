@@ -246,7 +246,7 @@ event.name:input.session -outcome:closed | fields _time, input, peer, outcome, r
   HEVC 1080p30, MPEG-2 480i), each session starting over every 20 s. With the pictures on
   the card (the default) over 56 s: no picture shed, no late tick, ticks of 1.51 ms on
   average, 7.6 s of CPU in the six workers and 10.8 s in the server. With
-  `decode_pictures = "host"`: 16 pictures shed, 23 late ticks, ticks of 1.87 ms, 39.4 s in the
+  `keep_decoded_on_gpu = false` (then `decode_pictures = "host"`): 16 pictures shed, 23 late ticks, ticks of 1.87 ms, 39.4 s in the
   workers and 17.1 s in the server. Frames of every program look alike in both (bars, colors,
   the 4:3 input pillarboxed). The 10-bit input's region (256 MiB) holds 41 pictures of
   1080p, so a few of its pictures a second still come through the host; `decode_pool_mb`

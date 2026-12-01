@@ -13,7 +13,7 @@ It lists every key with its default. The design behind each feature is in [`SPEC
 1. [What you need](#1-what-you-need)
 2. [Build and run](#2-build-and-run)
 3. [How a configuration is organized](#3-how-a-configuration-is-organized)
-4. [Channels: carriers, programs and services](#4-channels-carriers-programs-and-services)
+4. [Channels: carriers and programs](#4-channels-carriers-and-programs)
 5. [Inputs](#5-inputs)
 6. [Audio](#6-audio)
 7. [The program guide](#7-the-program-guide)
@@ -23,6 +23,7 @@ It lists every key with its default. The design behind each feature is in [`SPEC
 11. [NixOS](#11-nixos)
 12. [Passthrough](#12-passthrough)
 13. [Experiments (not for production)](#13-experiments-not-for-production)
+14. [Operator cheat sheet](#14-operator-cheat-sheet)
 
 ## 1. What you need
 
@@ -33,8 +34,9 @@ It lists every key with its default. The design behind each feature is in [`SPEC
   has a supervisor (§9).
 - **A GPU for video encoding.** An NVIDIA card with CUDA, or an AMD card with HIP. The server
   encodes MPEG-2 video on the GPU. Decoding of live inputs uses the card too when it can.
-  Without a GPU, the server runs only on the reference kernels (`video.device = "ref"`), which
-  are for tests and are too slow for real time.
+  The server finds the card on the host by itself. Without a GPU, it runs only on the
+  reference kernels (`[tuning.gpu] kind = "ref"`), which are for tests and are too slow for
+  real time.
 - **Linux with user namespaces**, for the decoder sandbox (§5.1).
 - **Nix with flakes**, to build.
 - **Cable-ready TVs** on the modulator's RF output. They tune the channels as two-part numbers
@@ -52,16 +54,8 @@ Copy the example configuration and edit it (§3). Then check it:
 totalblonder --config my.toml --check
 ```
 
-`--check` reads and validates the whole configuration and prints what is wrong, and the
-warnings: keys that load but have no effect. It depends on the file alone and starts nothing.
-Two additions look further:
-
-- `--check --env` looks at what the configuration needs of this host: input, subtitle and
-  schedule files, the modulator's credentials, the state file's directory, interface addresses
-  and their queueing discipline, free ports, the GPU's device node, the worker binaries.
-- `--check --device` logs in to the modulator (read-only where the credentials file has a
-  read-only account), reads its status and RF pages, logs out, and prints what
-  `reconcile = "apply"` would write there now. It writes nothing.
+`--check` reads and validates the whole configuration and starts nothing. §3 explains what it
+prints, and the additions `--env`, `--device` and `--explain`.
 
 To run the server:
 
@@ -82,61 +76,166 @@ The server stops cleanly on SIGTERM.
 
 ## 3. How a configuration is organized
 
-A configuration is one TOML file. Unknown keys are errors, so a typo cannot be silently
-ignored.
+A configuration is one TOML file. The smallest one that runs is a carrier with one program:
+
+```toml
+[[carrier]]
+id = 1                                  # the modulator's input slot, 1 to 16
+destination = "udp://239.10.0.1:5000"   # where the carrier's transport stream goes
+
+  [[carrier.program]]
+  number = 1                            # the program's number in the carrier, 1 to 6
+  id = "news"                           # your name for it: in logs, metrics, the schedule file
+  short_name = "NEWS"                   # the name the TV shows, at most 7 characters
+  virtual_channel = "20.1"              # the number the TV shows
+  source_id = 1                         # the key of the channel's guide, 1 to 4095
+  video = { format = "720p", max_kbps = 10000 }
+```
+
+Every other key has a default. This program has no input, so it shows a slate: a generated
+picture with the channel's name. §4 adds inputs, sound and more programs.
+
+**The sections.** The tables an operator sets come first. The `[tuning.*]` tables come last.
 
 | Section | What it sets |
 |---|---|
-| `[output]` | The carrier rate, framing (UDP or RTP), packets per datagram, timing |
-| `[[output.interface]]` | Which local interface sends which carriers (multicast interface, TTL) |
-| `[video]` | The GPU: `cuda`, `hip` or `ref`; where live inputs are decoded: `decode = "device"` (the default: NVDEC with `cuda`, VA-API with `hip`) or `"host"`; with NVDEC, `decoder_share` (0.9) of its measured capacity; inputs it has no room for are decoded in software, never refused. Pictures decoded on the card stay on the card and are scaled there (`decode_pictures = "device"`, the default; `"host"` brings them through host memory); `decode_pool_mb` (256) is the most device memory each input gets for them: the server shares what the card has free between the inputs, and those that do not fit are decoded in software (it says so at start). `inputs_per_worker` (1): how many inputs share one sandboxed decoder process; more than one saves about 90 MiB of card memory and 60 MiB of host memory for each input, and a worker that crashes or is killed then interrupts every input of its group for the fraction of a second its restart takes. `input_clock` (`"follow"`): how a live input's time is matched to the output's; `"lock"` keeps an input's pictures on the output's frames and its sound within a millisecond or two of them, and moves by one frame at a time when the producer's clock has drifted that far (new: try it before relying on it) |
-| `[psip]` | Table options: GPS offset, daylight-saving rule, guide length, the schedule file |
-| `[[carrier]]` | One QAM carrier: its modulator input slot, destination address, programs |
-| `[[carrier.program]]` | One TV channel inside a carrier: video format, rates, audio, inputs |
-| `[[service]]` | A channel's identity: number, short and long name, source id |
-| `[[input.rtmp]]`, `[[input.udp]]`, `[[input.srt]]`, `[[input.hls]]`, `[[input.file]]` | A live source, one array per kind: each takes only its own keys |
-| `[statmux]` | Sharing a carrier's bit rate between its programs |
-| `[overload]` | Stepping a program down to a smaller format when the GPU falls behind |
-| `[device]` | The modulator supervisor |
-| `[control]` | The address of the metrics and health API |
-| `[telemetry]` | OpenTelemetry export of logs and metrics |
-| `[persistence]` | Where table versions are kept across restarts |
-| `[[rating_system]]` | Parental-control rating systems of your own |
+| `[defaults]` | What every program inherits: `video`, `audio`, `standby_input`, `captions`, `passthrough`, `importance` (below) |
+| `[[carrier]]` | One QAM carrier: its modulator input slot, destination address, TSID, interface (§4) |
+| `[[carrier.program]]` | One TV channel inside a carrier: its identity, inputs, video, audio and captions (§4) |
+| `[input]` | Where live inputs are decoded (`decode`), and how their clock is matched to the output's (`clock`) (§5) |
+| `[[input.rtmp]]`, `[[input.udp]]`, `[[input.srt]]`, `[[input.hls]]`, `[[input.file]]` | A source, one array per kind: each takes only its own keys (§5) |
+| `[output]` | `delay_ms`, the time from a frame's capture deadline to its presentation; `self_check` (§10) |
+| `[[output.interface]]` | A local address that carriers leave from, and the modulator port it reaches (§9.1) |
+| `[guide]` | The schedule file, how far ahead the guide reaches, daylight saving time (§7) |
+| `[gpu]` | Which card (`index`) |
+| `[statmux]` | Sharing a carrier's bit rate between its programs (§8) |
+| `[overload]` | Stepping a program down to a smaller format when the GPU falls behind (§8) |
+| `[control]` | The metrics and health API (§10) |
+| `[state]` | The state file: table versions and the source ids given out, kept across restarts |
+| `[telemetry]` | OpenTelemetry export of logs and metrics (§10) |
+| `[modulator]`, `[[modulator.rf_module]]` | The modulator supervisor (§9.3) |
+| `[[rating_system]]` | Parental-control rating systems of your own (§7.3) |
+| `[experiment]` | Settings for an investigation on the plant, never for production (§13) |
+| `[tuning.output]`, `[tuning.gpu]`, `[tuning.decode]`, `[tuning.statmux]`, `[tuning.overload]`, `[tuning.passthrough]`, `[tuning.guide]`, `[tuning.telemetry]`, `[tuning.modulator]` | Internal tuning, restated standards and values measured on one machine. Every key has a default. Change one only for a reason you can measure. |
 
-## 4. Channels: carriers, programs and services
+The example configuration,
+[`totalblonder.example.toml`](../crates/totalblonder/totalblonder.example.toml), has every
+key with its default.
 
-A **carrier** is one QAM channel on the cable, 38.8 Mbit/s, of which the server sends 38.6
-(`[output] ts_rate`: the modulator needs the rest, `EQAM-420B.md`). On the EQAM-420B, carrier
-*n* is the modulator's input slot *n* (1 to 16), and the modulator decides which RF channel
-it goes out on (§9).
+**What a program inherits.** Six keys may be set in `[defaults]`, in a `[[carrier]]` or in a
+`[[carrier.program]]`: `video`, `audio`, `standby_input`, `captions`, `passthrough` and
+`importance`. A program takes the nearest value: its own, then its carrier's, then
+`[defaults]`. A table (`video`, `captions`) is inherited key by key. A list (`audio`) is
+replaced as a whole.
+
+```toml
+[defaults]
+video = { format = "480i", max_kbps = 4000 }
+audio = [ { language = "eng" } ]
+
+[[carrier]]
+id = 1
+destination = "udp://239.10.0.1:5000"
+video = { format = "1080i" }             # this carrier's programs: 1080i, at 4000 kbit/s
+
+  [[carrier.program]]
+  number = 1
+  id = "movies"
+  short_name = "MOVIES"
+  virtual_channel = "20.1"
+  source_id = 1
+  video = { max_kbps = 15000 }                            # 1080i, at 15000 kbit/s
+  audio = [ { language = "eng" }, { language = "spa" } ]  # replaces the list of [defaults]
+```
+
+**Units are in the key names.** `_ms` is milliseconds, `_s` seconds, `_h` hours, `_kbps`
+kilobits per second, `_bps` bits per second, `_mib` mebibytes, `_dbmv` dBmV. `_share` is a
+fraction from 0 to 1: 0.02 is 2 %.
+
+**Errors.** An unknown key is an error, so a typo cannot be silently ignored. Every error
+names the full key path, the program's id (as `service`), and the line and column of the
+value. It also says what is legal:
+
+```
+totalblonder: my.toml: carrier.1.program.1.audio[1].rate_kbps (service "news", line 12, column 45): 200 is not an AC-3 rate up to 448 (A/52 Table 5.18): 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448
+```
+
+When the value is inherited, the key says where it is set, for example
+`carrier.1.program.2.video.format (set in [defaults])`. When a carrier's programs do not fit
+its rate, the error shows the carrier's budget line by line.
+
+**Checking a configuration.** `--check` reads and validates the whole file. It prints the
+errors, and warnings for keys that load but have no effect (for example a `[tuning.statmux]`
+key while the statmux is off). It depends on the file alone and starts nothing. Three
+additions go with it:
+
+- `--check --explain` prints the plan the file gives: every value, where it came from (set,
+  default, or derived, and why), and each carrier's budget: its rate, the null floor, each
+  program's audio and video, the tables, and what is left. `GET /api/config` on the control
+  API (§10) gives the same plan, as JSON, for the server that runs.
+- `--check --env` looks at what the configuration needs of this host: input, subtitle and
+  schedule files, the modulator's credentials, the state file's directory and the source ids
+  in it, interface addresses and their queueing discipline, free ports, the GPU's device
+  node, the worker binaries.
+- `--check --device` logs in to the modulator, reads its status and RF pages, logs out, and
+  prints what `mode = "apply"` would write there now (§9.3). It writes nothing.
+
+## 4. Channels: carriers and programs
+
+A **carrier** is one QAM channel on the cable, 38.8 Mbit/s, of which the server sends 38.6.
+The modulator needs the rest for packets of its own (`EQAM-420B.md`). The rate is derived from
+the RF module's modulation: its payload less 0.54 %, which is 38.6 Mbit/s at 256-QAM Annex B
+and 26.8 Mbit/s at 64-QAM Annex B (`[tuning.output] carrier_rate_bps` sets another). On the
+EQAM-420B, carrier *n* is the modulator's input slot *n* (1 to 16), and the modulator decides
+which RF channel it goes out on (§9).
 
 ```toml
 [[carrier]]
 id = 1                                   # the modulator's input slot
 destination = "udp://239.10.0.1:5000"    # where its MPTS is sent; also rtp:// or file:/path.ts
+# tsid = 0x0101                          # the transport stream id (default: 0x0100 + id)
 ```
+
+`udp://` sends raw MPEG-TS datagrams, and `rtp://` sends them in RTP. `file:` writes the
+carrier to a file. The modulator supervisor (§9.3) leaves a `file:` carrier's slot alone.
 
 A **program** is one TV channel inside a carrier. A carrier holds up to six programs.
 
 ```toml
   [[carrier.program]]
-  number = 1
-  service = "wall"                       # a [[service]] id
-  video = { format = "720p59.94", max_kbps = 12000, min_kbps = 3000 }
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "studio"                        # an input id
-  standby = "loop"                       # shown while the live input is away
+  number = 1                     # 1 to 6; the PIDs follow from it
+  id = "wall"                    # the program's id: logs, metrics, the schedule file
+  short_name = "WALL"            # the name the TV shows, at most 7 characters
+  long_name = "Live Wall"        # optional: a longer name, for TVs that show one
+  virtual_channel = "20.1"       # the number the TV shows; unique across the plant
+  source_id = 1                  # 1 to 4095; unique, and never given to another program
+  live_input = "studio"          # an input id (§5)
+  standby_input = "loop"         # an input shown while the live input is away
+  video = { format = "720p", max_kbps = 12000, min_kbps = 3000 }
+  audio = [ { language = "eng", layout = "stereo", rate_kbps = 192 } ]
 ```
 
-The video formats are 1080i and 1080p at 29.97 frames/s, 720p at 59.94 and 480i at 29.97.
-Every source is scaled and fitted to the program's format. Active Format Description and bar
-data tell the TV which part of the frame is picture.
+**The program's identity.** `id` is your name for the program. It is unique across the
+plant, and logs, metrics and the schedule file (§7.1) use it. `short_name`, `long_name`,
+`virtual_channel` and `source_id` are what the TV sees. The `source_id` is the key that
+receivers keep the guide by. So a `source_id` once given to a program is never given to
+another: the state file (`[state]`) records which program had it, and the server refuses to
+start when a `source_id` is now another program's. `--check --env` says so too.
+
+`service_type` is `digital_tv` (the default: an ordinary TV channel, ATSC service type 0x02)
+or `parameterized` (service type 0x07). Use `parameterized` only for a channel with 7.1 sound
+or with E-AC-3 tracks and no AC-3 one (§6). Many TVs do not show such a channel at all.
+
+**The video format.** `format` is `"1080i"` or `"1080p"` (29.97 frames/s), `"720p"` (59.94)
+or `"480i"` (29.97). Every source is scaled and fitted to the program's format. Active Format
+Description and bar data tell the TV which part of the frame is picture. `max_kbps` is the
+program's highest video rate. `min_kbps` and `weight` are the statmux's (§8).
 
 **The video codec.** A program's video is MPEG-2 by default, coded on the GPU. It can be
 H.264 instead:
 
 ```toml
-  video = { format = "720p59.94", codec = "h264", max_kbps = 8000, preset = "veryfast", threads = 2 }
+  video = { format = "720p", codec = "h264", max_kbps = 8000, preset = "veryfast", threads = 2 }
 ```
 
 - H.264 is coded by libx264 in a separate sandboxed process per program (`tb-encworker`, see
@@ -145,56 +244,51 @@ H.264 instead:
   `totalblonder` (the NixOS module does this).
 - `preset` is x264's: `ultrafast`, `superfast`, `veryfast` (the default), `faster`, `fast` or
   `medium`. Slower presets look better at the same rate and need more CPU.
-- `threads` (default 2) is x264's frame threads. Each adds about a frame of delay, which must
-  fit in `[output] delay_ms`; the server refuses a number that does not fit.
+- `threads` is x264's frame threads, 1 or 2. Each adds about a frame of delay, which must fit
+  in `[output] delay_ms`. By default the server takes the most that fit, two at most. It
+  refuses a number that does not fit.
 - `max_kbps` is at most 11494 at 480i and 23239 at 1080i, 1080p and 720p: what the decoder
   model of H.264 transport streams allows at the level the format has (3.0 or 4.0).
 - MPEG-2 and H.264 programs can share a carrier; the statmux divides the rate between them.
-- `film = "auto"` works with H.264 as with MPEG-2: a 24 frames/s source is coded as 24
+- `film = true` works with H.264 as with MPEG-2: a 24 frames/s source is coded as 24
   pictures a second, and each picture tells the TV to show it for three or two fields (or
-  frame periods at 720p). Film pictures are longer, so the encoder's delay takes more of
-  `delay_ms`: at the default 1100 an H.264 film program at 1080i, 480i or 720p needs
-  `threads = 1`; for two threads set `delay_ms = 1300`. The server says so when it loads the
-  file.
+  frame periods at 720p). Check this on your TVs first. Film pictures are longer, so the
+  encoder's delay takes more of `delay_ms`: at the default 1100 an H.264 film program at
+  1080i, 480i or 720p has room for one thread only. For two threads set `delay_ms = 1300`.
+  The server says so when it loads the file.
 - Check first that the TVs on the plant decode H.264 over clear QAM. Not all do.
 
-Each program falls back on its own: live input, then standby input, then a generated slate
-with the channel's name. When the live input comes back, the program switches back to it.
+Each program falls back on its own: live input, then standby input, then the slate. When the
+live input comes back, the program switches back to it. A plant often sets `standby_input`
+once, in `[defaults]`.
 
 **The raster follows the live input.** A program codes its live input's own picture size
 when cable allows that size for the program's format, so the picture is not scaled
 (SPEC §9.4.3). At 480i: 720, 704, 640, 544, 528 or 352 × 480; at 1080i and 1080p: 1920 or
 1440 × 1080; 720p is always 1280 × 720. A DVD source (720 × 480) goes out at 720 × 480,
 passed or transcoded. Any other size is scaled to the format's own raster (704 × 480 at
-480i), as before. A change of the input's size is a stream switch (a short freeze); the
-standby input and the slate are made at the size on air. To pin the format's own raster:
+480i). A change of the input's size is a stream switch (a short freeze); the standby input
+and the slate are made at the size on air. To pin the format's own raster:
 
 ```toml
-video = { format = "480i", max_kbps = 6000, raster = "fixed" }   # default "source"
+video = { format = "480i", max_kbps = 6000, raster = "format" }   # default "input"
 ```
 
-Use `fixed` on a plant that follows SCTE 54 2024 to the letter: it asks for A/53's sizes
+Use `"format"` on a plant that follows SCTE 54 2024 to the letter: it asks for A/53's sizes
 (704 and 640 at 480 lines, no 1440 × 1080). SCTE 43, the cable MPEG-2 standard, allows all of
 the above. The metrics `video_raster_width` and `video_raster_height` say the size on air.
 
-A **service** gives a program its identity on the TV:
+**Captions.** `captions` says where a program's captions come from:
 
 ```toml
-[[service]]
-id = "wall"
-name = "WALL"            # short name, at most 7 characters
-long_name = "Live Wall"
-channel = "20.1"         # the number the TV shows; unique across the plant
-source_id = 1            # 1..=4095; unique and never reused (the guide is keyed on it)
-# service_type = "parameterized"   # only for 7.1 or E-AC-3-only sound: see §6
+captions = { from = "input" }                                      # the input's own captions
+captions = { from = "file", file = "/srv/subs/show.srt", language = "eng" }
 ```
 
-`service_type` is `digital_tv` (the default: an ordinary TV channel, ATSC service type 0x02)
-or `parameterized` (service type 0x07). Use `parameterized` only for a channel with 7.1 sound
-or with E-AC-3 tracks and no AC-3 one (§6). Many TVs do not show such a channel at all.
-
-**Captions.** `subtitles = "file.srt"` (SubRip or WebVTT) sends the text as CEA-608 and
-CEA-708 captions. `captions = true` announces captions that the source itself carries.
+- `from = "off"` (the default): no captions.
+- `from = "input"`: the captions that the live input itself carries.
+- `from = "file"`: a SubRip or WebVTT file, sent as CEA-608 (CC1) and CEA-708 (service 1)
+  captions. `language` is an ISO 639-2 code (default `eng`).
 
 The times in a subtitle file are the live input's own: a cue at 10 s appears with the picture
 10 s after the input's first one, and again each time a file input plays from its start. So
@@ -204,8 +298,11 @@ start.
 
 ## 5. Inputs
 
-Every input decodes in a sandboxed worker process (§5.1). Each input feeds one program at a
-time, as its live input or its standby.
+Every input decodes in a sandboxed worker process (§5.1). There is one array per kind of
+input, and each takes only its own keys. Input ids are unique across all kinds. A program
+names an input by its id, as its `live_input` or its `standby_input`. A file input may feed
+several programs: each reads the file on its own. A network input (RTMP, SRT, UDP, HLS) feeds
+one program only; the server refuses a file that gives it to more.
 
 Video may be H.264, HEVC, MPEG-2, AV1 or VP9; audio AC-3, E-AC-3, AAC, MPEG audio or Opus. A
 stream in another codec (DTS, TrueHD, AAC in LATM) is left out. An input with no audio the
@@ -240,6 +337,8 @@ bind = "0.0.0.0:9000"
 passphrase = "at least ten characters"   # optional; AES-128
 buffer_ms = 200                         # how long lost packets may take to be resent
 ```
+
+`buffer_ms` (default 200, 20 to 5000) is SRT's receive buffer, which SRT calls "latency".
 
 SRT carries MPEG-TS and recovers lost packets, so it suits Wi-Fi and internet links. Because
 it carries MPEG-TS, several audio streams with their languages and captions come through as
@@ -331,7 +430,7 @@ path = "/srv/totalblonder/standby.ts"
 ```
 
 An MPEG-TS file is played in a loop, paced by its own time stamps. This is useful as a
-standby source.
+standby source, and one file may be the standby input of every program.
 
 ### 5.1 The decoder sandbox
 
@@ -347,6 +446,41 @@ memory. If it crashes, the program shows its last picture for a moment (the pict
 encoder are lost), and a new worker starts with a key frame. `tb-encworker` is GPL-2.0-or-later
 because it links libx264; the rest is MIT.
 
+### 5.2 Where inputs are decoded
+
+`[input]` holds two settings for every live input:
+
+```toml
+[input]
+decode = "gpu"      # or "cpu"
+clock = "follow"    # or "lock"
+```
+
+- `decode = "gpu"` (the default) decodes live inputs' video on the card: NVDEC on an NVIDIA
+  card, VA-API on an AMD card. An input the card has no room for, by what is measured, is
+  decoded in software on the CPU. An input is never refused. `"cpu"` decodes every input in
+  software.
+- `clock` says how a live input's time is matched to the output's. `"follow"` (the default)
+  follows the producer's clock by an estimate. `"lock"` keeps an input's pictures on the
+  output's frames, and its sound within a millisecond or two of them. It moves by one frame
+  at a time when the producer's clock has drifted that far. `"lock"` is new: try it before
+  you rely on it.
+
+`[tuning.decode]` has the finer settings. Their defaults are what the server was measured
+with:
+
+- `keep_decoded_on_gpu` (true): pictures decoded on the card stay on the card and are
+  scaled there. `false` brings them through host memory.
+- `decode_pool_mib` (256): the most card memory each input gets for its pictures. The server
+  shares what the card has free between the inputs. Those that do not fit are decoded in
+  software, and the server says so at start.
+- `inputs_per_worker` (1): how many inputs share one sandboxed decoder process. More than one
+  saves about 90 MiB of card memory and 60 MiB of host memory for each input. But a worker
+  that crashes or is killed then interrupts every input of its group, for the fraction of a
+  second its restart takes.
+- `spare_cpu_cores` (a quarter of the host's cores, 2 at least): the cores kept idle. An input
+  moves to software decoding only while more cores than this are idle.
+
 ## 6. Audio
 
 A program has one to three audio tracks. Each is encoded to AC-3 (the default) or E-AC-3,
@@ -354,15 +488,20 @@ with loudness normalized to −24 LKFS and true peaks limited to −2 dBTP.
 
 ```toml
 audio = [
-  { language = "eng", layout = "auto", kbps = 384 },
-  { language = "spa", layout = "stereo", kbps = 192 },
-  { language = "fra", codec = "eac3", layout = "5.1", kbps = 320 },
+  { language = "eng", layout = "auto", rate_kbps = 384 },
+  { language = "spa", layout = "stereo", rate_kbps = 192 },
+  { language = "fra", codec = "eac3", layout = "5.1", rate_kbps = 320, label = "Français" },
 ]
 ```
 
+`language` is an ISO 639-2 code (default `eng`). `label` is an optional name for the track
+in the channel's tables. Without `rate_kbps` a track takes the rate of its layout: 96 kbit/s
+for mono, 192 for stereo, 384 for 5.1 and 768 for 7.1. An `auto` track takes 384, or 768
+where it can reach 7.1.
+
 **Codecs.**
 
-| `codec` | What is sent | `kbps` |
+| `codec` | What is sent | `rate_kbps` |
 |---|---|---|
 | `ac3` (the default) | AC-3 (Dolby Digital) | An AC-3 rate: 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384 or 448 |
 | `eac3` | E-AC-3 (Dolby Digital Plus) | Any whole number from 32 to 640; for 7.1, 64 to 1152 |
@@ -370,11 +509,11 @@ audio = [
 Use AC-3 unless you know your TVs decode E-AC-3. Cable TVs are only required to decode AC-3.
 A TV that cannot decode E-AC-3 plays no sound on that track.
 
-**An ordinary channel needs an AC-3 track.** On a `digital_tv` service (the default) a program
+**An ordinary channel needs an AC-3 track.** On a `digital_tv` program (the default) a program
 with sound must have at least one AC-3 track (ATSC A/53 Part 3 §5.1.3.1; it holds on cable
 too). Put E-AC-3 tracks beside it, as in the example above. If every track is E-AC-3, the
 server refuses the file and says so. To send E-AC-3 only, set
-`service_type = "parameterized"` on the service ("7.1 sound" below says how); then TVs that
+`service_type = "parameterized"` on the program ("7.1 sound" below says how); then TVs that
 cannot decode E-AC-3 play no sound, and many TVs do not show the channel at all.
 
 It is not yet known what the EQAM-420B does with E-AC-3: its hardware reads the audio of
@@ -393,47 +532,44 @@ E-AC-3 track may use: more costs video rate and adds nothing you would hear.
 | `mono` | 1/0 |
 | `stereo` | 2/0 (the default) |
 | `5.1` | 3/2 with LFE |
-| `7.1` | E-AC-3 only, on a `parameterized` service only: 3/2 with LFE plus two rear surrounds |
-| `auto` | Follows the source: mono stays mono, stereo stays stereo, anything wider becomes 5.1 (7.1 for E-AC-3 on a `parameterized` service). The slate is stereo. |
+| `7.1` | E-AC-3 only, on a `parameterized` program only: 3/2 with LFE plus two rear surrounds |
+| `auto` | Follows the source: mono stays mono, stereo stays stereo, anything wider becomes 5.1 (7.1 for E-AC-3 on a `parameterized` program). The slate is stereo. |
 
-With `auto`, `kbps` is the rate for 5.1; stereo uses at most 192 kbit/s and mono at most 96.
+With `auto`, `rate_kbps` is the rate for 5.1; stereo uses at most 192 kbit/s and mono at most 96.
 With the statmux on (§8), what an `auto` track does not use goes to video. An E-AC-3 `auto`
 track works the same way, mono, stereo and 5.1 included. One difference: E-AC-3 cannot say
 "up to 5.1" in the channel's tables, as AC-3 can, so when an E-AC-3 track changes its layout
 the server sends a new version of the program's PMT, timed to the first frame in the new
 layout. Some TVs may restart their sound for a moment when the PMT changes (not yet tried on
 a TV here). The guide (EIT) always lists such a track as 5.1 (as 7.1 on a `parameterized`
-service).
+program).
 
 **7.1 sound.** The ATSC rules allow more than 5.1 channels only on a channel of service type
 0x07, a "parameterized service". To make one:
 
 ```toml
-[[service]]
-id = "movies71"
-name = "MOV71"
-channel = "20.3"
-source_id = 3
-service_type = "parameterized"
-
   [[carrier.program]]
   number = 3
-  service = "movies71"
-  live = "studio"
+  id = "movies71"
+  short_name = "MOV71"
+  virtual_channel = "20.3"
+  source_id = 3
+  service_type = "parameterized"
+  live_input = "studio"
   video = { format = "1080i", max_kbps = 12000 }
   audio = [
-    { language = "eng", codec = "eac3", layout = "7.1", kbps = 768, name = "7.1" },
-    { language = "eng", layout = "5.1", kbps = 448, name = "5.1" },
+    { language = "eng", codec = "eac3", layout = "7.1", rate_kbps = 768, label = "7.1" },
+    { language = "eng", layout = "5.1", rate_kbps = 448, label = "5.1" },
   ]
 ```
 
-- `layout = "7.1"` needs `codec = "eac3"` and a `parameterized` service; the server refuses
-  it otherwise and says why. `auto` E-AC-3 tracks on such a service go up to 7.1 too.
+- `layout = "7.1"` needs `codec = "eac3"` and a `parameterized` program; the server refuses
+  it otherwise and says why. `auto` E-AC-3 tracks on such a program go up to 7.1 too.
 - The track is sent as E-AC-3 in two parts: a 5.1 mix of the whole program, which every E-AC-3
   decoder plays, and the extra rear channels, which only a 7.1 decoder uses. The limiter keeps
   the 5.1 mix below −2 dBTP as well as the eight channels.
-- `kbps` is for both parts together: 64 to 1152. 768 is a good start. The 5.1 part gets 5/9 of
-  it.
+- `rate_kbps` is for both parts together: 64 to 1152. 768 (the default) is a good start. The
+  5.1 part gets 5/9 of it.
 - A 7.1 source fills all eight channels. A 5.1 or stereo source is not spread out: a fixed
   7.1 track sends its rear channels silent, and an `auto` track sends the source's own layout.
 - **Warning: many receivers do not tune a service type 0x07 channel.** A TV that does not know
@@ -444,12 +580,13 @@ service_type = "parameterized"
   service type 0x07 but not E-AC-3 show the channel: the server then lists AC-3 as a second,
   "alternate" set in the channel map. None of this has been tried on a TV here yet.
 - On a channel of service type 0x02 a 7.1 input cannot be passed through (§12): it is refused
-  with rule `PT-A-BROADCAST`, and the reason says that a `parameterized` service would allow
+  with rule `PT-A-BROADCAST`, and the reason says that a `parameterized` program would allow
   it.
 
 **Second audio (SAP).** Each track takes the input's audio stream in its own language. If the
 input has no stream in that language, the track carries the main audio, as a station without a
-second language does. Streams without a language label fill the tracks in order.
+second language does. The server logs this, and the gauge `audio_tracks_on_main_audio` (per
+input) counts such tracks. Streams without a language label fill the tracks in order.
 `input_track = N` picks the input's *N*-th audio stream instead.
 
 | Input | Where the language comes from |
@@ -463,18 +600,23 @@ second language does. Streams without a language label fill the tracks in order.
 TVs show a guide of up to 16 days. Each program's events come from one of two places. If the
 program's input publishes events (an HLS input, §7.2), those win; otherwise the schedule file
 is used. Without either, the guide shows the channel name in each three-hour window
-(`[psip] placeholders`).
+(`[tuning.guide] placeholders`).
 
 ### 7.1 The schedule file
 
 ```toml
-[psip]
-schedule = "/var/lib/totalblonder/schedule.json"
-eit_windows = 8          # how far ahead the guide reaches, in 3-hour windows (8 = 24 hours)
+[guide]
+schedule_file = "/var/lib/totalblonder/schedule.json"
+length_h = 24            # how far ahead the guide reaches: a multiple of 3, up to 384
+daylight_saving = "us"   # the US daylight saving time rule (the default), or "off"
 ```
 
 The server reads the file again every 10 seconds. If the file has an error, the server keeps
 the last good version and logs why.
+
+`[tuning.guide]` has the details of the guide's tables that receivers differ on:
+`gps_leap_seconds` (18: GPS time less UTC, A/65 §6.1), `ett_unique_extension`,
+`service_location` and `placeholders`. The example configuration says what each does.
 
 ```json
 {
@@ -485,7 +627,7 @@ the last good version and logs why.
 }
 ```
 
-- Keys are service ids. `start` is RFC 3339; `minutes` or `seconds` gives the length.
+- Keys are program ids (`id` in `[[carrier.program]]`). `start` is RFC 3339; `minutes` or `seconds` gives the length.
 - `rating` is a US TV or MPAA rating (`TV-G`, `TV-14-DLSV`, `MPAA-PG-13`, …).
 - `ratings` rates the event in a rating system of your own (`[[rating_system]]`); see the
   comments in `src/schedule.rs`.
@@ -493,7 +635,7 @@ the last good version and logs why.
 - The server cuts a title to 96 characters, a description to 1,000 characters and an event to
   a little over 12 days. These are limits of the guide's tables. They apply to the events of
   an HLS playlist (§7.2) too.
-- A service's guide has at most 36 events in a three-hour window, and at most 4,000 characters
+- A program's guide has at most 36 events in a three-hour window, and at most 4,000 characters
   of descriptions in a window. The server leaves out the events after the 36th, and the
   descriptions that do not fit. It counts both in the `tables.cycle` event
   (`guide.events_trimmed`, `guide.descriptions_trimmed`).
@@ -525,11 +667,11 @@ are limited to the combinations CTA-766 permits. `[[rating_system]]` adds a syst
 
 A program's PMT must fit one section (1,024 bytes, over several transport packets) with the
 longest rating an event can have. The server checks this when it reads the configuration, and
-refuses a lineup that does not fit; only a lineup with long track names and rating systems of
+refuses a lineup that does not fit; only a lineup with long track labels and rating systems of
 your own comes near it. The longest US rating takes 16 bytes. Each rating system of your own takes up to
-75 bytes plus 2 for each dimension. An audio track takes 29 bytes, and 10 more plus its name
-if it has one; captions take 9 bytes for the first service. If the server refuses a lineup,
-use fewer audio tracks, shorter track names or fewer rating systems.
+75 bytes plus 2 for each dimension. An audio track takes 29 bytes, and 10 more plus its
+`label` if it has one; captions take 9 bytes for the first caption service. If the server
+refuses a lineup, use fewer audio tracks, shorter labels or fewer rating systems.
 
 ## 8. Bit rate: the statmux
 
@@ -548,32 +690,68 @@ program's `video` table gives it a larger or smaller share. H.264 programs take 
 MPEG-2 ones do; their quantizer is mapped onto MPEG-2's scale, so the two codecs are compared
 at about equal quality, not equal rate.
 
-**Overload.** When the GPU cannot keep up, the lowest-priority program (`priority` in `video`;
-lower numbers step down first) steps down to a smaller format (by default 480i), and steps back up after five minutes without
-loss. `[overload]` sets the thresholds; `ladder` in a program sets the formats it may use.
-An H.264 encoder that cannot keep up on the CPU counts the same way: pictures it had no room
-for, and coded pictures that came too late, step the lowest-priority program down.
+`min_kbps` defaults to a quarter of `max_kbps`, and 1000 at least. `weight` defaults to 1.0.
+With the statmux off, the server warns about a `min_kbps` or `weight` you set, because they
+have no effect. `[tuning.statmux]` holds the statmux's own tuning: `alpha` (the complexity
+exponent), `max_step_share` (the largest change of a program's share in one step) and
+`min_change_share` (the smallest change it makes).
+
+**Overload.** When the GPU cannot keep up, the program of the lowest `importance` steps down
+to a smaller format (by default 480i). A higher `importance` is kept longer; the default is 0.
+A busy decoder sheds the lowest-importance program first too. The program steps back up
+after `recover_s` (300 s) without loss.
+
+```toml
+[overload]
+enabled = true      # (the default)
+recover_s = 300
+
+[[carrier]]
+id = 1
+destination = "udp://239.10.0.1:5000"
+
+  [[carrier.program]]
+  number = 1
+  id = "wall"
+  short_name = "WALL"
+  virtual_channel = "20.1"
+  source_id = 1
+  importance = 1                                               # kept longer than importance 0
+  video = { format = "1080i", max_kbps = 15000, ladder = ["720p", "480i"] }
+```
+
+`ladder` in a program's `video` sets the formats it may step down to, each smaller than the one
+before. `[]` means none. `[tuning.overload]` sets when a step is made: `window_s` (10), the
+window over which the pictures given up are counted, and `threshold_share` (0.02), the share
+of them that steps a program down. An H.264 encoder that cannot keep up on the CPU counts
+the same way: pictures it had no room for, and coded pictures that came too late, step the
+lowest-importance program down.
 
 ## 9. The modulator
 
 ### 9.1 Network
 
 The EQAM-420B takes carriers 1–8 on its GIGE1 port and carriers 9–16 on GIGE2. Give each
-port an address on a network of its own, and send each carrier from the matching interface:
+port an address on a network of its own. Then name this host's address on each network, and
+the port it reaches:
 
 ```toml
 [[output.interface]]
-name = "gige1"
 address = "192.0.2.1"        # this host's address on GIGE1's network
-carriers = [1, 2]
+modulator_port = 1           # carriers 1-8 leave here
 multicast_ttl = 1
 
 [[output.interface]]
-name = "gige2"
 address = "198.51.100.1"     # this host's address on GIGE2's network
-carriers = [9]
+modulator_port = 2           # carriers 9-16 leave here
 multicast_ttl = 1
 ```
+
+Each carrier leaves on the interface of its modulator port. A carrier's own
+`interface_address` overrides this; it must be the address of one of the interfaces. With only
+one interface, every carrier uses it, and `modulator_port` may be left out. With several
+interfaces, a carrier that matches none of them is an error. Each interface has its own pacer
+thread.
 
 Multicast with TTL 1 on a network where the box is the only receiver reaches it whether or not
 the switch handles IGMP.
@@ -591,35 +769,75 @@ Make these changes once, by hand, in the box's web interface:
 
 ### 9.3 The supervisor
 
-The `[device]` section turns on a supervisor that logs in to the box's web interface, reads
+The `[modulator]` table turns on a supervisor that logs in to the box's web interface, reads
 its configuration and status, and compares them with the configuration file.
 
 ```toml
-[device]
-base_url = "http://192.0.2.50"          # the box's management address
-credentials_file = "/run/credentials/totalblonder/eqam"
-reconcile = "report"                    # or "apply"
-level_dbmv = 40
+[modulator]
+enabled = true
+url = "http://192.0.2.50"                # the box's management address
+credentials_file = "/run/credentials/totalblonder.service/eqam"
+mode = "report"                          # or "apply"
+owner = "TB"                             # the box's stream names TB1 ... TB16 are this server's
+clear_slots = []                         # slots that apply empties on purpose
+write_rf_plan = false                    # apply leaves the RF plan alone
+level_dbmv = 40                          # the output level, 28 to 41
 
-  [[device.rf_module]]                  # exactly four, as the box should be set
-  module = 1
-  first_channel = 2
-  …
+  [[modulator.rf_module]]                # exactly four, modules 1 to 4 in order
+  first_rf_channel = 2
+  modulation = "256b"                    # "256b" (the default) or "64b"
+  channel_plan = "std"                   # "std" (the default), "hrc" or "irc"
+
+  [[modulator.rf_module]]
+  first_rf_channel = 6
+
+  [[modulator.rf_module]]
+  first_rf_channel = 10
+
+  [[modulator.rf_module]]
+  first_rf_channel = 14
 ```
+
+With `enabled = true`, `url`, `credentials_file`, `level_dbmv` and the four RF modules are
+required. Each RF module is a block of four carriers in a row: module 1 sends slots 1–4,
+module 2 slots 5–8, and so on. `carriers_on` turns a module's four carriers on or off. By
+default a carrier is on where the file configures a carrier for its slot. A carrier's rate
+follows its module's `modulation` (§4).
 
 - **The credentials file** holds the Administrator's user name and password on two lines. A
   read-only account (the box's Guest) may follow on lines 3 and 4.
-- **`report`** (the default) reads and alarms but never writes. With a read-only account in
-  the file, the supervisor polls as that account, so it never logs a person out of the web
-  interface.
-- **`apply`** also rewrites the stream table and the RF plan when they drift from the file. It
+- **`mode = "report"`** (the default) reads and alarms but never writes. With a read-only
+  account in the file, the supervisor polls as that account, so it never logs a person out of
+  the web interface.
+- **`mode = "apply"`** also rewrites the box's stream table when it drifts from the file. It
   needs the Administrator account and writes only after it has seen Manual mode. Writes are
   rate-limited, and stop with an alarm if the same drift keeps coming back.
+
+**What apply writes.** The supervisor manages only the slots the file names: the slot of each
+carrier sent to the network (`udp://` or `rtp://`), and the slots in `clear_slots`, which it
+empties. It leaves every other slot as the box holds it. A `file:` carrier's slot is not
+managed.
+
+- **`owner`** (default `"TB"`) is this server's mark on the box. The server names the streams
+  of its slots `TB1` to `TB16`, by slot. A slot with another name belongs to someone else.
+  The supervisor never writes it, and reports the drift instead.
+- **`clear_slots`** lists slots to empty on purpose. A slot of a network carrier cannot be in
+  it.
+- **`write_rf_plan`** (default `false`): with `true`, apply also writes the RF plan (the
+  `[[modulator.rf_module]]` tables and `level_dbmv`). The RF plan moves every carrier, so it
+  is written only when every slot is free or this server's. With `false`, a difference in
+  the RF plan is reported only.
+
+Run `totalblonder --config my.toml --check --device` before you set `mode = "apply"`. It
+reads the box and prints what apply would write there now, and writes nothing.
+
 - **Alarms:** unreachable, not in MPTS mode, not in Manual mode, drift, reboot, an input
   absent, an RF module not locked, oversubscription, rising TS sync errors, programs that
   differ from what is sent, event-log lines that matter, and the time since the box's
   tables were last reset (`defect_d_limit_h`, defect D in
   [`notes/corruption-48.md`](notes/corruption-48.md)).
+- **Polling:** `[tuning.modulator] status_interval_s` (30, 10 to 3600) is how often the
+  status page is read.
 
 The supervisor can only send a fixed list of requests. It cannot reach the page that changes
 network settings, passwords, reboots or deletes, except for one bare read of that page
@@ -630,19 +848,25 @@ starts at the box's next boot.
 
 ## 10. Monitoring
 
-**Control API** (`[control] bind`, read-only):
+**Control API** (`[control]`: `enabled`, default true; `bind`, default `127.0.0.1:8090`;
+read-only, with no authentication):
 
 | Path | What |
 |---|---|
 | `/healthz` | `ok` |
 | `/api/metrics` | Prometheus text: per carrier, program, input, audio track and the modulator |
 | `/api/state` | JSON: `series`, the same values as the metrics; `passthrough`, each opted-in stream's mode and reasons (§12) |
+| `/api/config` | JSON: the plan the server runs, as `--check --explain` prints it (§3) |
+
+The gauge `state_persisted` is 1 when the server keeps table versions and source ids in a
+state file across restarts (`[state] file`, or `state.json` in `$STATE_DIRECTORY`), and 0
+when it keeps nothing.
 
 Each audio track's series carry `carrier`, `program`, `track` and `codec` (`ac3` or `eac3`)
 labels. `audio_channels` is the layout on air: 1, 2, 6 or 8 (7.1). `audio_encode_failed_total` counts frames the encoder failed on; each was sent as a
 silent frame, so the sound has a gap but the stream does not.
 
-Every encoder series (`encoder_*`) has a `service` and a `codec` label (`mpeg2`, `h264`). For
+Every encoder series (`encoder_*`) has a `service` label (the program's id) and a `codec` label (`mpeg2`, `h264`). For
 H.264 programs watch `encoder_shed_total` and `encoder_late_total` (the CPU does not keep
 up), `encoder_delay_ms` (from a picture to its coded picture; it must stay well under
 `delay_ms` − 600), `encoder_worker_restarts_total` and `encoder_circuit_open` (1: the worker
@@ -658,7 +882,18 @@ tb-ts-verify capture.ts
 
 **OpenTelemetry.** `[telemetry]` sends log lines, structured events and every metric to an
 OTLP/HTTP endpoint (for example VictoriaLogs and VictoriaMetrics). [`SERVER.md`](SERVER.md)
-lists the events.
+lists the events. It is off by default:
+
+```toml
+[telemetry]
+enabled = true
+logs_url = "https://monitoring.example:9428/insert/opentelemetry/v1/logs"
+metrics_url = "https://monitoring.example:9428/opentelemetry/v1/metrics"
+instance_name = "plant1"    # default: the host's name
+```
+
+Set `logs_url`, `metrics_url` or both. `[tuning.telemetry]` sets `metrics_interval_s` (10),
+`summary_interval_s` (10 when logs are exported, else never) and `timeout_s` (5).
 
 ## 11. NixOS
 
@@ -674,7 +909,6 @@ The flake provides a NixOS module:
     gpuVendor = "nvidia";                          # or "amd"
     telemetry.logs = "https://logs.example/insert/opentelemetry/v1/logs";
     settings = {
-      video.device = "cuda";
       statmux.enabled = true;
       # … the rest of the configuration, as in the TOML file
     };
@@ -682,10 +916,29 @@ The flake provides a NixOS module:
 }
 ```
 
-`settings` is the configuration file as Nix values; `configFile` uses a file instead. The
-module runs the server as a confined systemd service with access to the GPU's device nodes,
-and sets `TB_AVWORKER` and `TB_ENCWORKER` (`encoderWorkerPackage`, `null` for a plant without
-H.264 programs). `openFirewall` opens the ports of the configured RTMP, SRT and
+`settings` is the configuration file as Nix values. `configFile` names a TOML file instead.
+The module reads that file when the system is evaluated, and then treats it exactly as it
+treats `settings`. So everything below holds for both.
+
+- **The check at build time.** The module runs `totalblonder --check` on the configuration
+  when it builds the system. A configuration the server would refuse fails the build, with the
+  same error. (`--check --env` and `--check --device` are not run: they need the host.)
+- **Filled in for you.** `deviceCredentialsFile` becomes the credential `eqam`, and
+  `modulator.credentials_file` points at it unless the `[modulator]` table names another
+  file. `telemetry.logs` and `telemetry.metrics` set `logs_url` and `metrics_url`, turn
+  telemetry on, and set `instance_name` to the host's name. What `settings` says wins.
+- **The state file.** The unit has a state directory (systemd's `StateDirectory=`), so the
+  server keeps `state.json` there unless `[state] file` names another place. Table versions
+  and source ids then survive restarts and system updates.
+- **`tasksMax`** (the unit's `TasksMax=`) is derived from the configuration: carriers,
+  interfaces, inputs, decoder workers and H.264 programs; 1024 at least. A value you set must
+  be at least what the configuration needs; an assertion says how much.
+- **`gpuVendor`** picks the GPU's device nodes the unit gets. `null`: AMD when
+  `tuning.gpu.kind` is `"hip"`, else NVIDIA.
+
+The module runs the server as a confined systemd service with access to the GPU's device
+nodes, and sets `TB_AVWORKER` and `TB_ENCWORKER` (`encoderWorkerPackage`, `null` for a plant
+without H.264 programs). `openFirewall` opens the ports of the configured RTMP, SRT and
 MPEG-TS inputs; the control API is never opened, as it has no authentication.
 `firewallInterfaces` names the interfaces those ports are opened on: set it, so that they are
 not open toward the modulator's networks.
@@ -693,21 +946,34 @@ not open toward the modulator's networks.
 ## 12. Passthrough
 
 A program can send its live input's own video and sound on air, untouched, while they are
-compliant, and go through the encoder when they are not. This is opt-in, per program and per
-audio track:
+compliant, and go through the encoder when they are not. This is opt-in. `passthrough = true`
+on a program opts in its video and every audio track. The video or a track opts out with its
+own `passthrough = false`:
 
 ```toml
-[[carrier.program]]
-number = 1
-service = "news"
-live = "studio"
-video = { format = "1080i29.97", max_kbps = 15000, passthrough = true }
-audio = [ { language = "eng", layout = "5.1", kbps = 384, passthrough = true } ]
+  [[carrier.program]]
+  number = 1
+  id = "news"
+  short_name = "NEWS"
+  virtual_channel = "20.1"
+  source_id = 1
+  live_input = "studio"
+  passthrough = true                     # the video and every track
+  video = { format = "1080i", max_kbps = 15000 }
+  audio = [
+    { language = "eng", layout = "5.1", rate_kbps = 384 },
+    { language = "spa", passthrough = false },             # always encoded
+  ]
 ```
+
+The video or one track may also opt in alone: `video = { …, passthrough = true }`, or
+`passthrough = true` in one track. Like the other inherited keys, `passthrough` may be set in
+`[defaults]` or in a carrier. Passthrough needs a live input: the server refuses it on a
+program without `live_input`, because the standby input and the slate are always encoded.
 
 **What passes.** Only an input in the program's own codec and format class: the `codec`,
 scan, frame rate and line count of `format` (the top of the ladder), and for a track its
-`codec`, at most its `kbps`, a coding mode its `layout` allows, and a stream the track's
+`codec`, at most its `rate_kbps`, a coding mode its `layout` allows, and a stream the track's
 descriptor in the PMT describes. The PMT never changes. An input in another codec or format is
 always encoded, and says so once.
 
@@ -716,18 +982,18 @@ Table 3), so DVD video passes on a 480i program:
 
 | `format` | MPEG-2 sizes that pass | Aspect ratios |
 |---|---|---|
-| `480i29.97` | 720×480, 704×480 | 4:3, 16:9 |
+| `480i` | 720×480, 704×480 | 4:3, 16:9 |
 | | 640×480 | 4:3 (square samples or 4:3) |
 | | 544×480, 528×480, 352×480 | 4:3 |
-| `720p59.94` | 1280×720 | 16:9 (or square samples) |
-| `1080i29.97`, `1080p29.97` | 1920×1080 | 16:9 (or square samples) |
+| `720p` | 1280×720 | 16:9 (or square samples) |
+| `1080i`, `1080p` | 1920×1080 | 16:9 (or square samples) |
 | | 1440×1080 | 16:9 |
 
 The scan and frame rate must be the format's (480i: interlaced, 29.97 Hz). H.264 must be the
 format's own size. A picture of another size is refused with `PT-FORMAT-SIZE`, which lists
 the sizes that pass. A program whose encoder follows its input's raster (the default, §4)
 codes a 720×480 input at 720×480 too, so a switch does not change the size. With
-`raster = "fixed"` the encoder makes 704×480; at a switch between that and a passed 720×480
+`raster = "format"` the encoder makes 704×480; at a switch between that and a passed 720×480
 the TV starts a new sequence, and some TVs show the passed picture about 2 % wider
 (SPEC §9.4.1).
 
@@ -740,8 +1006,8 @@ a DVD with few of them (some have one every minute or two) waits for one, with
 | What | Rule | Why |
 |---|---|---|
 | `video_format` 2 (NTSC) in the sequence display extension, as many DVD encoders write | `BC-VIDEO-FORMAT` | SCTE 43 Table 5 allows only 0 |
-| DVD captions (`CC` user data) and no ATSC captions | `PT-CAPTIONS-FORM` | TVs ignore DVD captions, so they would be lost; the encoder sends them as ATSC captions when the program has `captions = true` |
-| A new sequence of another size, aspect ratio or bit rate (a menu, another title) | `PT-SEQUENCE-CHANGE` | A new stream: it passes again after `hysteresis_ms` |
+| DVD captions (`CC` user data) and no ATSC captions | `PT-CAPTIONS-FORM` | TVs ignore DVD captions, so they would be lost; the encoder sends them as ATSC captions when the program has `captions = { from = "input" }` |
+| A new sequence of another size, aspect ratio or bit rate (a menu, another title) | `PT-SEQUENCE-CHANGE` | A new stream: it passes again after `settle_ms` |
 | Field pictures | `PT-M2V-FIELD-PICTURES` | Not supported |
 
 **What "compliant" covers.**
@@ -750,15 +1016,15 @@ a DVD with few of them (some have one every minute or two) waits for one, with
 |---|---|---|
 | MPEG-2 | Every header and every macroblock (`tb-m2v-verify`, SCTE 43 rules for cable), group length, the decoder buffer in the transport stream (T-STD) at the rate the mux will use, `vbv_delay` against the picture sizes (H.262 Annex C.3.1) | Annex C's buffer over the whole sequence (the T-STD is what governs a transport stream); field pictures are refused |
 | H.264 | Headers, picture order and timing, the buffer model and the cable rules (`tb_h264::verify`, SCTE 128), profile and level against the PMT | The slice data itself (no entropy decoding) |
-| AC-3, E-AC-3 | Framing, both CRCs, A/53's rules (48 kHz, bsid, rate; one substream of at most 5.1, or 7.1 on a `parameterized` service), constant rate, the descriptor; dialnorm against the loudness measured (below). Checked and passed by whole access unit (7.1: both substreams) | The dialog alone: the loudness measured is that of the whole mix |
+| AC-3, E-AC-3 | Framing, both CRCs, A/53's rules (48 kHz, bsid, rate; one substream of at most 5.1, or 7.1 on a `parameterized` program), constant rate, the descriptor; dialnorm against the loudness measured (below). Checked and passed by whole access unit (7.1: both substreams) | The dialog alone: the loudness measured is that of the whole mix |
 
 A stream also stops passing when input is lost (a TS continuity gap), when the input stalls or
 ends, when its producer's clock drifts too far from ours, and while the program shows its
 standby input or the slate.
 
 **Loudness (dialnorm).** A/53 Part 5 §5.5 says a track's dialnorm must state the loudness of
-its content. Any value from 1 to 31 is legal if it is true. By default (`dialnorm =
-"measured"`) the server measures it: the track's sound is decoded all the time (also while it
+its content. Any value from 1 to 31 is legal if it is true. By default (no `trusted_dialnorm`)
+the server measures it: the track's sound is decoded all the time (also while it
 passes), without the stream's dynamic range control, and measured as ITU-R BS.1770-4 measures
 it (the whole mix but the LFE, gated). A track passes when its dialnorm and the measure agree
 within 2 dB (A/85 §6, §7.1), over at least 3 minutes of sound above the gates since dialnorm
@@ -781,8 +1047,8 @@ WARN passthrough.mode ... stream=audio.1 from=passing to=transcoding cause=refus
 
 A program whose dialnorm states its dialog, with loud music or effects around it, measures
 louder than its dialog and may be transcoded. If you know an input's loudness from its
-originator (A/85 §7.3.5), `dialnorm = 24` passes that value only, and `dialnorm = [20, 31]` a
-range, without measuring. `/api/state` shows `dialnorm`, `loudness_lkfs`, `loudness_gated_s`
+originator (A/85 §7.3.5), name the values to trust in the track, without measuring:
+`trusted_dialnorm = [24, 24]` passes 24 only, and `trusted_dialnorm = [20, 31]` a range. `/api/state` shows `dialnorm`, `loudness_lkfs`, `loudness_gated_s`
 and `loudness` (`pending`, `agrees`, `disagrees`) for each track.
 
 **MPEG-2 `vbv_delay`.** `vbv_delay = "accept"` (the default) passes a coded `vbv_delay` once
@@ -790,11 +1056,15 @@ it is checked, and the PMT carries an STD_descriptor that tells receivers to use
 method for the stream. `"strict"` passes only 0xFFFF, for receivers you do not trust to honor
 that descriptor.
 
-**Latency.** An opted-in program is `[passthrough] latency_ms` (4 s) behind its input all the
-time, passing or not, so switching never moves the picture in time. Programs without passthrough
-are about `delay_ms` + 1 s behind (2.1 s). `latency_ms` must be at least `delay_ms + 1000`.
+**Latency.** An opted-in program is `[tuning.passthrough] hold_ms` behind its input all the
+time, passing or not, so switching never moves the picture in time. Programs without
+passthrough are about `delay_ms` + 1 s behind (2.1 s). By default `hold_ms` is derived: the
+larger of `max_group_ms` + `max_buffer_delay_ms` + `claim_notice_ms` + `min_slack_ms` + 100,
+and `delay_ms` + 1000. With the defaults that is 2850 ms. A `hold_ms` you set must be at least
+both.
 
-**Switching.** The input passes after it has been compliant for `hysteresis_ms` (10 s). At a
+**Switching.** The input passes after it has been compliant for `[tuning.passthrough]
+settle_ms` (10 s). At a
 switch the picture holds for a moment while the new stream starts:
 
 | Switch | Picture held for (measured, 480i) |
@@ -813,7 +1083,7 @@ and the reverse, on one timeline. A track can pass whatever the video does (also
 video is refused or in another format).
 
 **Lip sync of passed sound.** Passed sound is kept within ATSC IS-191's window of its pictures
-as they are shown: at most 15 ms ahead of them and at most 45 ms behind (`[passthrough]
+as they are shown: at most 15 ms ahead of them and at most 45 ms behind (`[tuning.passthrough]
 max_sound_lead_ms`, `max_sound_lag_ms`). Passed pictures are exactly on the program's
 timeline; encoded ones are shown at the output's frame or field ticks, up to most of a tick
 from their time, and for an input at another frame rate at several places in turn. The server
@@ -831,14 +1101,14 @@ is against its pictures.
 some live sources at a splice, step the sound's time stamps with nothing missing. A step of up
 to 250 ms with every frame present anchors the track again: it goes through the encoder for
 3 s and passes again in the middle of the window (`PT-A-STEP`). Frames missing (a step forward
-by whole frames, or input lost) or a larger jump is a gap (`PT-A-CONTINUITY`): back after the
-hysteresis.
+by whole frames, or input lost) or a larger jump is a gap (`PT-A-CONTINUITY`): back after
+`settle_ms`.
 
 **The decoder while the video passes.** A passing program's video is not decoded (its decoder,
 often the card's, is free for other inputs). When the video stops passing, the decoder takes
 the last passed group and the refused one, which are still held, so the encoder has its
 pictures on time; if the input ended, the program shows the last passed picture for a second (the fallback hold, not a setting)
-and then the standby or the slate. `[passthrough] decode_while_passing = true` decodes a
+and then the standby or the slate. `[tuning.passthrough] decode_while_passing = true` decodes a
 passing input all the time instead.
 
 **Bit rate.** A passing program's rate is what its stream needs, at most `max_kbps`. With the
@@ -863,7 +1133,7 @@ Each reason names its rule (`PT-…` for the gates' own, or the verifier's id su
 mode changes or a new rule joins the reasons, not for every group:
 
 - The reasons are every rule that refused the stream since it last passed or was compliant
-  for the whole hysteresis. A reason that comes and goes (a refused frame now and then) is
+  for the whole of `settle_ms`. A reason that comes and goes (a refused frame now and then) is
   said once and then counted, with the first and last group it was seen in (`group`,
   `last_group`). The line into passthrough says the reasons have cleared.
 - A video stream in another format (size, scan or frame rate) is ineligible from its first
@@ -905,7 +1175,7 @@ configuration.
 
 ```toml
 [experiment]
-services = ["dvd"]            # the services it applies to; empty or absent: every one
+services = ["dvd"]            # the program ids it applies to; empty or absent: every program
 switch_every_s = 20           # every 20 s the program's encoder is switched to a new session
                               # of the format it is on (the step-down machinery, SPEC §12.1):
                               # a plain switch, with no passthrough and no raster change
@@ -989,3 +1259,35 @@ first five access units have gone (`video switch on the carrier`; at `info` with
 The metric `video_dts_margin_min_microseconds{carrier, program}` is the least margin (DTS less
 the end of delivery) of the access units sent since the gauges were last updated (every half
 second).
+
+## 14. Operator cheat sheet
+
+**What makes viewers rescan.** A TV keeps the channel list it found in its last scan. Some
+changes move a channel out of that list, and viewers must scan again to find it:
+
+- a program's `virtual_channel`, `source_id`, `number` or `service_type`;
+- a carrier's `id` or `tsid`;
+- a carrier's RF channel (`[[modulator.rf_module]]` `first_rf_channel` or `channel_plan`, or
+  the box's own RF settings).
+
+These changes do not need a rescan: `short_name`, `long_name`, and the guide (the schedule
+file, an HLS input's events, `[guide] length_h`). TVs pick them up from the tables.
+
+**What needs a restart.** Every change to the configuration file needs a restart of the
+server. There is no reload yet. Check the file first with `--check`. A restart keeps the
+table versions and the source ids in the state file (`[state]`, §3), so TVs see the new
+tables as new. The schedule file is not configuration: the server reads it again every
+10 seconds, with no restart.
+
+**When a channel is bad, look here:**
+
+| Where | What it tells you |
+|---|---|
+| `totalblonder --config FILE --check --explain` | The plan: every value and where it came from, and each carrier's budget |
+| `/api/metrics` `program_source` | What a program shows: 1 its live input, 2 its standby input, 3 the slate |
+| `/api/metrics` `source_switches_total` | How often a program changed source: a live input that comes and goes |
+| `/api/metrics` `decoded_late_pictures_total` | Pictures an input's decoder delivered too late: a decoder or a CPU that does not keep up |
+| `/api/metrics` `audio_tracks_on_main_audio` | Tracks that carry the main audio because the input has none in their language (§6) |
+| `/api/metrics` `device_*`, and the modulator's alarms in the log | What the box reports: reachable, RF locked, TS sync errors, active alarms (§9.3) |
+| `--check --env` | Host problems: missing files, addresses, busy ports, the GPU, the worker binaries, a reused source id |
+| `--check --device` | What the box holds now, and what `mode = "apply"` would change |
