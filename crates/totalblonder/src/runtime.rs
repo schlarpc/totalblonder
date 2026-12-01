@@ -177,22 +177,56 @@ pub struct StartTimes {
     /// The carriers' first slot: their tables and PCR begin.
     pub out_start: u64,
     /// The end of the start preamble: no stream's packet goes earlier
-    /// (`tb_mux::Mux::hold_streams`).
+    /// (`tb_mux::Mux::hold_streams_split`).
     pub streams_from: u64,
-    /// Frame 0 of every program is presented then.
+    /// No audio packet goes earlier.
+    pub audio_from: u64,
+    /// No video packet goes earlier.
+    pub video_from: u64,
+    /// Frame 0 of every program's video is presented then.
     pub p0: u64,
+    /// Frame 0 of every audio track is presented then: `p0` less a whole number of audio
+    /// frames, the first at or after `audio_from` (the same frame grid as from `p0`, so the
+    /// sound from `p0` on is what it would be; the frames before it are the tracks' silence
+    /// or their input's sound, in sync).
+    pub audio_p0: u64,
+}
+
+/// The order of a start's streams (SPEC §5.6): the plant's `[tuning.output]
+/// start_audio_lead_ms`, or an experiment's order.
+fn start_order(plant: &Plant) -> crate::config::StartOrder {
+    plant
+        .experiment
+        .as_ref()
+        .and_then(|e| e.start_order)
+        .unwrap_or(crate::config::StartOrder::AudioFirst(
+            plant.output.audio_lead_ms * (HZ / 1000),
+        ))
+}
+
+/// When a carrier whose preamble ends at `streams_from` begins its audio and its video
+/// (`tb_mux::Mux::hold_streams_split`).
+fn stream_starts(plant: &Plant, streams_from: u64) -> (u64, u64) {
+    match start_order(plant) {
+        crate::config::StartOrder::AudioFirst(l) => (streams_from, streams_from + l),
+        crate::config::StartOrder::VideoFirst(l) => (streams_from + l, streams_from),
+    }
 }
 
 impl StartTimes {
-    /// The time line of `plant`: the carriers start at the epoch; after the preamble each
-    /// program's first access unit may go (its DTS − D), so frame 0 is presented the
-    /// plant's longest buffer delay D and 100 ms (the first picture's reordering and a margin)
-    /// after the preamble, and no earlier than Δ and 100 ms (its submission at about 0.1 s).
-    /// Nothing is dropped at the preamble's end; the audio begins at frame 0 too.
+    /// The time line of `plant`: the carriers start at the epoch with their tables and PCR;
+    /// after the preamble the audio begins, and the video `start_audio_lead_ms` later (the
+    /// modulator's re-buffer, about 200 ms after it first sees audio, then falls before the
+    /// first picture). Each program's first access unit may go at its DTS − D from the
+    /// video's start, so frame 0 is presented the plant's longest buffer delay D and 100 ms
+    /// (the first picture's reordering and a margin) after it, and no earlier than Δ and
+    /// 100 ms (its submission at about 0.1 s). The audio's first frame is presented at or
+    /// after the audio's start. Nothing is dropped at either start.
     pub fn of(plant: &Plant) -> Self {
         let delay = plant.output.delay_ms * (HZ / 1000);
         let out_start = 0;
         let streams_from = out_start + plant.output.preamble_ms * (HZ / 1000);
+        let (audio_from, video_from) = stream_starts(plant, streams_from);
         let d = plant
             .carriers
             .iter()
@@ -200,11 +234,16 @@ impl StartTimes {
             .map(crate::config::ProgramPlan::buffer_delay)
             .max()
             .unwrap_or(0);
+        let p0 = (delay + HZ / 10).max(video_from + d + HZ / 10);
+        let f = crate::audio::FRAME_TICKS;
         StartTimes {
             delay,
             out_start,
             streams_from,
-            p0: (delay + HZ / 10).max(streams_from + d + HZ / 10),
+            audio_from,
+            video_from,
+            p0,
+            audio_p0: p0 - p0.saturating_sub(audio_from) / f * f,
         }
     }
 
@@ -287,11 +326,14 @@ fn added_pool_ts(c: &crate::config::CarrierPlan) -> u64 {
 fn build_carriers(plant: &Plant, unix0: i128) -> anyhow::Result<Built> {
     let mut carriers = Vec::new();
     let mut senders = Vec::new();
-    let from = StartTimes::of(plant).streams_from;
+    let st = StartTimes::of(plant);
     for c in &plant.carriers {
         let stc0 = stc0_for(c.id, unix0);
         let (mut state, tx) = carrier_state(c, plant, stc0)?;
-        state.mux.hold_streams(tb_ts::Stc(stc0 + from));
+        state.mux.hold_streams_split(
+            tb_ts::Stc(stc0 + st.audio_from),
+            tb_ts::Stc(stc0 + st.video_from),
+        );
         carriers.push(state);
         senders.push(tx);
     }
@@ -955,7 +997,7 @@ fn factory(
                         .get(i)
                         .filter(|_| plant.statmux.is_some())
                         .cloned(),
-                    built.carriers[i].mux.streams_from().0 - built.carriers[i].stc0,
+                    built.carriers[i].mux.video_from().0 - built.carriers[i].stc0,
                 )
             })
             .collect(),
@@ -1784,8 +1826,14 @@ impl crate::reload::CarrierFactory for RtCarriers {
             .mux
             .clock()
             .slot_at_or_after(tb_ts::Stc(stc0 + now + HZ / 10));
-        let streams_from = now + HZ / 10 + plant.output.preamble_ms * (HZ / 1000);
-        c.mux.hold_streams(tb_ts::Stc(stc0 + streams_from));
+        let (audio_from, streams_from) = stream_starts(
+            plant,
+            now + HZ / 10 + plant.output.preamble_ms * (HZ / 1000),
+        );
+        c.mux.hold_streams_split(
+            tb_ts::Stc(stc0 + audio_from),
+            tb_ts::Stc(stc0 + streams_from),
+        );
         let (feeder, ctx) = pacer::carrier_output(
             *c.mux.clock(),
             framing,
@@ -1920,9 +1968,15 @@ impl crate::reload::CarrierFactory for OffCarriers {
         let tables = carrier_tables(&empty, plant);
         c.tables = Some(tables.clone());
         // (it starts where the offline loop is when it arrives; then its start preamble)
-        let streams_from = self.now.load(std::sync::atomic::Ordering::Relaxed)
-            + plant.output.preamble_ms * (HZ / 1000);
-        c.mux.hold_streams(tb_ts::Stc(stc0 + streams_from));
+        let (audio_from, streams_from) = stream_starts(
+            plant,
+            self.now.load(std::sync::atomic::Ordering::Relaxed)
+                + plant.output.preamble_ms * (HZ / 1000),
+        );
+        c.mux.hold_streams_split(
+            tb_ts::Stc(stc0 + audio_from),
+            tb_ts::Stc(stc0 + streams_from),
+        );
         let done = Arc::new(AtomicBool::new(false));
         let arrivals = self.arrivals.clone();
         let d = done.clone();
@@ -2099,8 +2153,9 @@ pub fn run_with(
     let StartTimes {
         delay,
         out_start,
-        streams_from: _,
         p0,
+        audio_p0,
+        ..
     } = StartTimes::of(&plant);
     if let Some(e) = &plant.experiment {
         tracing::warn!(
@@ -2196,13 +2251,13 @@ pub fn run_with(
             let vworker = vclock.register();
             let tworker = vclock.register();
             let aworker = vclock.register();
-            let tracks = audio_tracks(&plant, &built, p0, &mut nolive)?;
+            let tracks = audio_tracks(&plant, &built, audio_p0, &mut nolive)?;
             let end = duration.as_nanos() as u64 * 27 / 1000;
             let (audio_reload_tx, audio_reload_rx) = std::sync::mpsc::channel();
             let audio = std::thread::spawn(move || {
                 crate::audio::run(
                     tracks,
-                    (p0, delay, Some(end)),
+                    (audio_p0, delay, Some(end)),
                     &aworker,
                     Some(audio_reload_rx),
                     None,
@@ -2576,7 +2631,7 @@ pub fn run_with(
                 }
             });
             let wiring = audio_wiring(&live);
-            let tracks = audio_tracks(&plant, &built, p0, &mut live)?;
+            let tracks = audio_tracks(&plant, &built, audio_p0, &mut live)?;
             // (the tracks' series come and go with reloads: a group the audio thread changes)
             let audio_series = crate::control::SeriesGroup::default();
             for t in &tracks {
@@ -2589,7 +2644,7 @@ pub fn run_with(
                 let _ctx = tracing::info_span!("audio").entered();
                 crate::audio::run(
                     tracks,
-                    (p0, delay, None),
+                    (audio_p0, delay, None),
                     &aclock,
                     Some(audio_reload_rx),
                     Some(audio_series),
@@ -3074,6 +3129,41 @@ mod tests {
         // not `auto`: no gauge
         plant.transform_blocks = crate::config::TransformBlocks::Usual;
         assert_eq!(transform_blocks(&plant, &card), (None, None));
+    }
+
+    /// A start's order (SPEC §5.6): tables and PCR for the preamble, then the audio, then
+    /// the video `start_audio_lead_ms` later; frame 0 of the video a D and 100 ms after the
+    /// video's start; the audio's first frame at or just after the audio's start, on the same
+    /// frame grid as from `p0`. An experiment may reverse the order.
+    #[test]
+    fn a_start_begins_the_audio_before_the_video() {
+        let mut plant = crate::config::load(crate::config::tests::EXAMPLE).unwrap();
+        assert_eq!(plant.output.preamble_ms, 200);
+        assert_eq!(plant.output.audio_lead_ms, 800);
+        let d = plant
+            .carriers
+            .iter()
+            .flat_map(|c| &c.programs)
+            .map(crate::config::ProgramPlan::buffer_delay)
+            .max()
+            .unwrap();
+        let f = crate::audio::FRAME_TICKS;
+        let t = StartTimes::of(&plant);
+        assert_eq!(t.audio_from, 200 * 27_000);
+        assert_eq!(t.video_from, 1000 * 27_000);
+        assert!(t.p0 >= t.video_from + d + HZ / 10);
+        assert!(t.audio_p0 >= t.audio_from && t.audio_p0 < t.audio_from + f);
+        assert!((t.p0 - t.audio_p0).is_multiple_of(f));
+        plant.experiment = Some(crate::config::ExperimentPlan {
+            start_order: Some(crate::config::StartOrder::VideoFirst(500 * 27_000)),
+            ..crate::config::load_experiment("services = [\"wall\"]\n", &plant)
+                .unwrap()
+                .unwrap()
+        });
+        let t = StartTimes::of(&plant);
+        assert_eq!(t.video_from, 200 * 27_000);
+        assert_eq!(t.audio_from, 700 * 27_000);
+        assert!(t.audio_p0 >= t.audio_from && (t.p0 - t.audio_p0).is_multiple_of(f));
     }
 
     #[test]

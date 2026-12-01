@@ -1146,8 +1146,10 @@ pub struct Mux {
     retired: Vec<(Pid, Cc)>,
     /// Tags of the removals that have taken effect ([`Mux::take_done`]).
     done: Vec<u64>,
-    /// No elementary stream packet before this STC ([`Mux::hold_streams`]); 0 for none.
+    /// No audio packet before this STC ([`Mux::hold_streams`]); 0 for none.
     streams_from: u64,
+    /// No video packet before this STC ([`Mux::hold_streams_split`]); 0 for none.
+    video_from: u64,
     /// A program's PCR waits for its PMT ([`Mux::hold_streams`]).
     pcr_after_pmt: bool,
 }
@@ -1219,6 +1221,7 @@ impl Mux {
             retired: Vec::new(),
             done: Vec::new(),
             streams_from: 0,
+            video_from: 0,
             pcr_after_pmt: false,
         })
     }
@@ -1907,14 +1910,28 @@ impl Mux {
     /// with no picture or sound to lose while it settles: the modulator of this plant drops
     /// the first ~19 ms of a resumed input and re-buffers its output within the next 1.4 s.
     pub fn hold_streams(&mut self, until: Stc) {
-        self.streams_from = until.0;
+        self.hold_streams_split(until, until);
+    }
+
+    /// A start preamble whose audio and video begin at different times: no audio packet before
+    /// STC `audio`, no video packet before `video` (each stream then starts as with
+    /// [`Mux::hold_streams`]). The modulator of this plant re-buffers its output about 200 ms
+    /// after it first sees audio (measured, SPEC §5.6): audio that begins well before video
+    /// moves that stall off the pictures.
+    pub fn hold_streams_split(&mut self, audio: Stc, video: Stc) {
+        self.streams_from = audio.0;
+        self.video_from = video.0;
         self.pcr_after_pmt = true;
     }
 
-    /// The STC before which no elementary stream packet goes ([`Mux::hold_streams`]); 0 for
-    /// none.
+    /// The STC before which no audio packet goes ([`Mux::hold_streams`]); 0 for none.
     pub fn streams_from(&self) -> Stc {
         Stc(self.streams_from)
+    }
+
+    /// The STC before which no video packet goes ([`Mux::hold_streams_split`]); 0 for none.
+    pub fn video_from(&self) -> Stc {
+        Stc(self.video_from)
     }
 
     /// Starts the output at slot `n` (before the first packet is produced): the slots before
@@ -2162,7 +2179,7 @@ impl Mux {
         let slot = self.clock.slot_ticks();
         let mut best: Option<(bool, std::cmp::Reverse<u128>, Stc, usize)> = None;
         let carousel = &mut self.carousel;
-        let streams_from = self.streams_from;
+        let streams_from = self.video_from;
         for (i, p) in self.programs.iter_mut().enumerate() {
             if only.is_some_and(|o| o != i) {
                 continue;

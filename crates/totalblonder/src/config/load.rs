@@ -188,15 +188,30 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
             )));
         }
     }
-    // A start's preamble of tables and PCR (SPEC §5.6): 1.5 s covers the modulator's discard
-    // of a resumed input and its re-buffering (measured on the plant); at most 3 s, so the
+    // A start's preamble of tables and PCR (SPEC §5.6): long enough for every PMT to go before
+    // the streams (the carousel sends it every 100 ms); the modulator's re-buffer is moved
+    // off the pictures by the audio's lead below, not by this (a longer preamble was measured
+    // on the plant to change nothing but the time to the first picture). At most 3 s, so the
     // streams begin within TR 101 290's 5 s (item 1.6) with the buffer delay and the audio.
-    let (preamble_ms, l) = cx.or(&to.key("start_preamble_ms"), &t.start_preamble_ms, 1500);
+    let (preamble_ms, l) = cx.or(&to.key("start_preamble_ms"), &t.start_preamble_ms, 200);
     within(
         &l,
         preamble_ms,
         0..=3000,
         " ms (tables and PCR alone at a start, SPEC §5.6)",
+    )?;
+    // The audio's lead over the video at a start (SPEC §5.6): the box re-buffers 191 to 208
+    // ms after the first audio packet and stalls 378 ms; 800 ms leaves 200 ms to spare.
+    let (audio_lead_ms, l) = cx.or(
+        &to.key("start_audio_lead_ms"),
+        &t.start_audio_lead_ms,
+        DEFAULT_AUDIO_LEAD_MS,
+    );
+    within(
+        &l,
+        audio_lead_ms,
+        0..=2000,
+        " ms (audio before video at a start, SPEC §5.6)",
     )?;
     let (pacing, l) = cx.or(&to.key("pacing"), &t.pacing, "auto".to_owned());
     let pacing = match one_of(&l, &pacing, &["auto", "kernel", "thread"])? {
@@ -729,6 +744,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
         self_check,
         pacing,
         preamble_ms,
+        audio_lead_ms,
     };
     // The muxes refuse a configuration the rules above let through (a PID, an overbooked
     // carrier): each carrier's mux configuration is built here as the runtime builds it.

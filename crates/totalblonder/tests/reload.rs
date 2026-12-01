@@ -866,6 +866,62 @@ fn end_margins_ms(ts: &[u8], pid: u16) -> Vec<(i64, f64)> {
     out
 }
 
+/// The STC of the first packet with a payload on `pid`, s (the last PCR's, carried on at the
+/// carrier's rate).
+fn first_packet_s(ts: &[u8], pid: u16) -> Option<f64> {
+    let tick = 188.0 * 8.0 * 27e6 / RATE as f64;
+    let mut pcr: Option<(usize, f64)> = None;
+    for (i, p) in ts.as_chunks::<188>().0.iter().enumerate() {
+        let afc = (p[3] >> 4) & 3;
+        if afc & 2 != 0 && p[4] >= 7 && p[5] & 0x10 != 0 {
+            let b = &p[6..12];
+            let base = (u64::from(b[0]) << 25)
+                | (u64::from(b[1]) << 17)
+                | (u64::from(b[2]) << 9)
+                | (u64::from(b[3]) << 1)
+                | (u64::from(b[4]) >> 7);
+            pcr = Some((
+                i,
+                (base * 300 + (u64::from(b[4] & 1) << 8 | u64::from(b[5]))) as f64,
+            ));
+        }
+        if ((u16::from(p[1] & 0x1F) << 8) | u16::from(p[2])) == pid
+            && afc & 1 != 0
+            && let Some((i0, c0)) = pcr
+        {
+            return Some((c0 + (i - i0) as f64 * tick) / 27e6);
+        }
+    }
+    None
+}
+
+/// A start (SPEC §5.6): each carrier's audio begins `start_audio_lead_ms` (800 ms) before its
+/// video, so the modulator's re-buffer (about 200 ms after the first audio, a 378 ms stall,
+/// measured on the plant) falls before the first picture; every carrier clean at S1 to S3
+/// from its first packet (the PMT before the streams, no PID dry, the checker's start rules).
+#[test]
+#[ignore = "slow on the reference kernels (minutes): run by hand, see the module documentation"]
+fn a_start_begins_with_the_audio() {
+    let gpu = std::env::var("TB_RELOAD_TEST_GPU").unwrap_or_else(|_| "ref".into());
+    let dir = tempfile::tempdir().unwrap();
+    let r = run(
+        dir.path(),
+        "start",
+        &plant(&gpu, false, "", "A", B480),
+        &[],
+        5.0,
+    );
+    for (ts, (v, a)) in r.ts.iter().zip([(0x31, 0x34), (0x31, 0x34)]) {
+        clean(ts, "start");
+        let (fv, fa) = (
+            first_packet_s(ts, v).unwrap(),
+            first_packet_s(ts, a).unwrap(),
+        );
+        eprintln!("first audio packet {fa:.3} s, first video packet {fv:.3} s");
+        assert!(fv - fa >= 0.799, "audio {fa:.3} s, video {fv:.3} s");
+    }
+}
+
 /// No picture of a switch's new stream is dropped as late (found on the plant, 2026-12-01: 14
 /// pictures dropped about 7 s after the start, after the 704-to-720 raster switch of a
 /// passthrough program's DVD input, before its first entry into passthrough). Two causes,

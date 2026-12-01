@@ -18,3 +18,5 @@ video_pause_every_s = 60    # every this many seconds the encoder delivers no pi
 video_pause_ms = 200        # ... for this long
 video_pause_fill = "repeats"  # "repeats" (production) or "none" (the hole is left)
 video_pause_key_ms = 33     # the key frame after a pause (default: one frame period later)
+start_audio_lead_ms = 800   # at a start, for the whole plant: the audio this long before the video ...
+# start_video_lead_ms = 500 # ... or the video this long before the audio (one of the two)

@@ -170,6 +170,11 @@ struct ExperimentFile {
     video_pause_every_s: Option<f64>,
     /// ... for this many milliseconds.
     video_pause_ms: Option<u64>,
+    /// At a start, the audio begins this many ms before the video (instead of `[tuning.output]
+    /// start_audio_lead_ms`).
+    start_audio_lead_ms: Option<u64>,
+    /// At a start, the video begins this many ms before the audio (the order reversed).
+    start_video_lead_ms: Option<u64>,
 }
 
 /// The experiment of `text` (an experiment file's keys, GUIDE §13) for the plant `plant`:
@@ -234,6 +239,11 @@ fn yes() -> bool {
 /// a second of the carrier. With five programs it needed 0.2 % of the payload rate; this
 /// default leaves more than twice that.
 pub const DEFAULT_TS_RATE: u64 = 38_600_000;
+
+/// `[tuning.output] start_audio_lead_ms` when not given: the modulator's re-buffer comes 191
+/// to 208 ms after a carrier's first audio packet and stalls its output 378 ms (measured on
+/// the plant, 11 starts, 2026-12-01); 800 ms leaves about 200 ms to spare (SPEC §5.6).
+pub const DEFAULT_AUDIO_LEAD_MS: u64 = 800;
 
 /// `[tuning.gpu] spare_sessions` when not given: room for one program a reload makes
 /// MPEG-2 or H.264 at each format (SPEC §13.4).
@@ -1174,9 +1184,12 @@ pub struct OutputPlan {
     /// Who sends each datagram at its time.
     pub pacing: Pacing,
     /// A start's preamble, ms: each carrier's first packets are its tables and PCR alone for
-    /// this long, then every program's streams start (SPEC §5.6; a carrier a reload adds
-    /// too).
+    /// this long, then its audio starts (SPEC §5.6; a carrier a reload adds too).
     pub preamble_ms: u64,
+    /// How long after the audio's first packet a start's video begins, ms (SPEC §5.6): the
+    /// modulator re-buffers about 200 ms after it first sees audio, its output stalling 378
+    /// ms, and pictures that begin after that lose nothing to it.
+    pub audio_lead_ms: u64,
 }
 
 /// Who sends each datagram at its time.
@@ -1435,6 +1448,20 @@ pub struct ExperimentPlan {
     /// MPEG-2: a switch's new stream enters this long before the old stream's last DTS,
     /// with no fill (`switch_overlap_ms`), ticks.
     pub overlap: Option<u64>,
+    /// The order of a start's streams (`start_audio_lead_ms`, `start_video_lead_ms`): for the
+    /// whole plant, read at its start (and for a carrier a reload adds), not by a reload of a
+    /// running carrier.
+    pub start_order: Option<StartOrder>,
+}
+
+/// Which of a carrier's streams begins first at a start, and by how long (SPEC §5.6; an
+/// experiment's, to tell what the modulator's re-buffer follows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartOrder {
+    /// The audio, this many ticks before the video.
+    AudioFirst(u64),
+    /// The video, this many ticks before the audio.
+    VideoFirst(u64),
 }
 
 impl ExperimentPlan {
@@ -1570,6 +1597,17 @@ impl ExperimentPlan {
                 None => None,
                 Some(ms) if ms <= 1000 => Some(ms * 27_000),
                 Some(_) => return Err(rule("experiment: switch_overlap_ms at most 1000")),
+            },
+            start_order: match (f.start_audio_lead_ms, f.start_video_lead_ms) {
+                (None, None) => None,
+                (Some(ms), None) if ms <= 3000 => Some(StartOrder::AudioFirst(ms * 27_000)),
+                (None, Some(ms)) if ms <= 3000 => Some(StartOrder::VideoFirst(ms * 27_000)),
+                _ => {
+                    return Err(rule(
+                        "experiment: start_audio_lead_ms or start_video_lead_ms (one of them), \
+                         at most 3000",
+                    ));
+                }
             },
         })
     }

@@ -1044,7 +1044,37 @@ video PES differ only where the slate's once-a-second marker, keyed to process t
 another frame. The ignored GPU tests pass run one at a time (they fail together on one card,
 before this work too: `-j 1`).
 
+**Measured on the plant after this (11 starts with the choice kept, the build at main):**
+the modulator's re-buffer (378 ms stall, +407.8 ms PCR jump, no content lost) came 191 to
+208 ms after each carrier's **first audio packet**, in every run and on every carrier,
+whatever the preamble (0, 1500, 3000 ms) and on the build before it; 631 to 667 ms after the
+first video packet, varying, and a carrier whose video began 230 ms later re-buffered with
+the others. With the pictures 480 ms before the sound, the stall always fell on them; a
+longer preamble only delayed the first picture (no picture at a takeover: 1.1 to 1.4 s at
+0, 1.4 to 2.4 s at 1500, 2.9 to 4.3 s at 3000). The 1.33 to 1.36 s stop of an MPEG-2 480i
+carrier beside a live H.264 program still occurs with the fast start (about 7 of 30 chances;
+0 of 4 at a 3000 ms preamble, too few to conclude), always a fixed time after the box's
+re-buffer (1.73 s on one carrier, 2.17 and 2.74 s on others), our wire identical in runs with
+and without it. Not explained; not ours to solve from the wire alone.
+
+**Built from it [2026-12-01; awaits a plant run]** (SPEC §5.6): the audio first. Tables and
+PCR alone for `start_preamble_ms` (now 200 ms: the PMT before the streams), then the audio,
+then the video `[tuning.output] start_audio_lead_ms` (800 ms) later, at a key frame
+(`tb_mux::Mux::hold_streams_split`; the audio's frame 0 on the video's frame grid, so sound
+and lip sync from the video's frame 0 are as before); the same for a carrier a reload adds.
+Experiment keys `start_audio_lead_ms` and `start_video_lead_ms` (the order reversed) test the
+hypothesis. Checked: unit test of the time line; offline (HIP) the first audio packet 866 ms
+before the first video packet on both carriers, `tb-ts-verify` clean; real time on bagel:
+907 ms, first datagram 396 ms and first video PES 1,462 ms after the process start,
+`tb-ts-verify` nothing at any severity; the eleven other GPU reload tests pass.
+
 Plant runs wanted (each: wire and RF captured from before the stop, as in §1.6d):
+
+0. **The audio first** (the default now): the re-buffer about 200 ms after the first audio
+   packet and before the first video packet; no picture lost to it; the time with no picture
+   at a takeover (expected about 1.5 s). Then with an experiment `start_video_lead_ms = 500`:
+   does the re-buffer follow the first audio packet, or the first PES once both exist? Watch
+   whether the 1.33 to 1.36 s carrier stop moves with the re-buffer or goes.
 
 1. Ten restarts with `transform_blocks = "auto"` after `totalblonder --calibrate` has kept the
    choice (look for `as timed on this card before` in the log, `gpu_transform_blocks_timed 1`). Expected: wire silent about 0.5–0.7 s (the
@@ -1064,7 +1094,10 @@ Plant runs wanted (each: wire and RF captured from before the stop, as in §1.6d
 ### 1.6f Pictures dropped as late after a switch (2026-12-01) **[fixed; measured on bagel]**
 
 On the plant (§1.6d's carrier 4, the DVD clip passed with statmux), 14 pictures were dropped
-as late about 7 s after each start, before the first entry into passthrough: two seconds after
+as late about 7 s after each start, before the first entry into passthrough (11 of 11 cached
+starts; 8 of them identical: 14 pictures, 67,689 bytes, `dts_in` 70.6 ms against `needs` 75.5
+ms at 7.69 Mbit/s; three, the two at a 3000 ms preamble among them, 14 with `needs` 93 ms then
+15 from a key frame with `needs` 170 and 158 ms; never on RF): two seconds after
 the 704-to-720 raster switch, the first late one a 67 kB P picture with the mux at 7.69 Mbit/s
 (the transport rate of 7.47 Mbit/s, where the statmux had the program at its 8 Mbit/s ceiling).
 Two causes, both at every MPEG-2 session switch (a raster change, a step, a reload's switch):
