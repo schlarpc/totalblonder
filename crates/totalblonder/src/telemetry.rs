@@ -334,8 +334,21 @@ impl Summaries {
                                     _ => None,
                                 })
                                 .unwrap_or(0);
+                            // the rung's format, with the raster on air (SPEC §9.4.3)
+                            let dim = |name: &str| {
+                                fields
+                                    .iter()
+                                    .find(|(k, _)| k == name)
+                                    .and_then(|(_, v)| match v {
+                                        Val::U64(n) => Some(*n),
+                                        _ => None,
+                                    })
+                            };
                             if let Some(f) = s.ladder.get(rung) {
-                                ev.set("format", f.clone());
+                                match (dim("video_raster_width"), dim("video_raster_height")) {
+                                    (Some(w), Some(h)) => ev.set("format", format!("{f} {w}x{h}")),
+                                    _ => ev.set("format", f.clone()),
+                                };
                             }
                         }
                         let source = fields

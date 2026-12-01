@@ -282,6 +282,8 @@ pub struct HubSession {
     pub ladder: Vec<ProgramPlan>,
     /// Its rung now (metric).
     pub rung_gauge: Gauge,
+    /// The width and height of the raster on air (metrics; SPEC §9.4.3).
+    pub raster: [Gauge; 2],
     /// Format switches (metric).
     pub switches: Counter,
     /// The encoder's counters for this program (metrics).
@@ -711,16 +713,23 @@ pub fn h264_picture_bytes(plans: &[&ProgramPlan], card: bool) -> (u64, u64) {
     let host: u64 = plans
         .iter()
         .filter(|p| p.codec != CodecPlan::Mpeg2)
-        .map(|p| {
-            p.ladder
-                .iter()
-                .map(|&f| Pictures::bytes(f))
-                .max()
-                .unwrap_or(0)
-                + 4096
-        })
+        .map(|p| h264_picture_bytes_of(p) + 4096)
         .sum();
     (if card { host } else { 0 }, host)
+}
+
+/// Bytes of one picture of `p`'s largest format: over its ladder, and the rasters of each
+/// rung's class it may follow its input to (SPEC §9.4.3).
+fn h264_picture_bytes_of(p: &ProgramPlan) -> u64 {
+    p.ladder
+        .iter()
+        .flat_map(|&f| {
+            let more: &[Format] = if p.follows_raster() { f.rasters() } else { &[] };
+            std::iter::once(f).chain(more.iter().copied())
+        })
+        .map(Pictures::bytes)
+        .max()
+        .unwrap_or(0)
 }
 
 /// The arenas a set of sessions needs, measured by opening them in a probe encoder, with a
@@ -1416,7 +1425,7 @@ fn to_encoder<D: SurfaceDevice>(
     let same_level = s
         .pass
         .as_ref()
-        .is_some_and(|hp| hp.top.format == s.plan.format);
+        .is_some_and(|hp| hp.top.format.class() == s.plan.format.class());
     let full = s
         .exp
         .as_ref()
@@ -1585,7 +1594,7 @@ pub fn run<D: SurfaceDevice>(
             if s.plan.codec == CodecPlan::Mpeg2 {
                 return None;
             }
-            let bytes = s.ladder.iter().map(|p| Pictures::bytes(p.format)).max()?;
+            let bytes = Some(h264_picture_bytes_of(&s.plan)).filter(|b| *b > 0)?;
             let host = eng.enc_mut().reserve_host(bytes)?;
             let dev = if dc.is_some() {
                 eng.enc_mut().reserve_device(bytes)
@@ -1655,10 +1664,16 @@ pub fn run<D: SurfaceDevice>(
     let capacity_of = {
         let mut v: Vec<(Format, u32)> = Vec::new();
         for s in sessions.iter().filter(|s| s.plan.codec == CodecPlan::Mpeg2) {
-            for p in &s.ladder {
-                match v.iter_mut().find(|(f, _)| *f == p.format) {
+            // (and the rasters the arenas keep room for, SPEC §9.4.3)
+            for f in s
+                .ladder
+                .iter()
+                .map(|p| p.format)
+                .chain(s.plan.reserved_rasters())
+            {
+                match v.iter_mut().find(|(g, _)| *g == f) {
                     Some((_, n)) => *n += 1,
-                    None => v.push((p.format, 1)),
+                    None => v.push((f, 1)),
                 }
             }
         }
@@ -1713,6 +1728,12 @@ pub fn run<D: SurfaceDevice>(
     let mut encoder_until: Vec<u64> = vec![0; sessions.len()];
     // … and `[experiment]`: the passed stream's earlier start for the least lead
     let mut pass_nb: Vec<Option<u64>> = vec![None; sessions.len()];
+    // The raster each program follows (SPEC §9.4.3): the size of its live input's newest
+    // picture, the raster it should be at and since when, and a raster whose session was
+    // refused (not tried again until the input's size changes).
+    let mut src_size: Vec<Option<(u32, u32)>> = vec![None; sessions.len()];
+    let mut raster_want: Vec<Option<(Format, u64)>> = vec![None; sessions.len()];
+    let mut raster_refused: Vec<Option<Format>> = vec![None; sessions.len()];
     // `[experiment] switch_every_s`: when each program's encoder is switched next
     let mut exp_next: Vec<Option<u64>> = sessions
         .iter()
@@ -2017,6 +2038,18 @@ pub fn run<D: SurfaceDevice>(
             let (w, h) = format.size();
             let il = format.interlaced();
             let scene = s.provider.scene(t);
+            // The live input's raster (feed 0: not the standby's, not the slate's), for the
+            // program that follows it.
+            if s.plan.follows_raster()
+                && let Scene::Live { now, .. } = &scene
+                && now.idx >> 48 == 0
+            {
+                let size = (now.pic.width, now.pic.height);
+                if src_size[i] != Some(size) {
+                    src_size[i] = Some(size);
+                    raster_refused[i] = None;
+                }
+            }
             // The input's captions of every frame since the last frame period go to the
             // carrier, which hands them out at the program's rate. A carrier is of one feed:
             // another feed's frame indices start anew.
@@ -2578,8 +2611,46 @@ pub fn run<D: SurfaceDevice>(
                 }
             }
         }
+        // The raster of a program that follows its live input's (SPEC §9.4.3): when the input
+        // has had another legal raster for half a second (or no longer has one), a switch to
+        // a session at it, as a step is made, at the same rung.
+        if step.is_none() {
+            for i in 0..sessions.len() {
+                let s = &sessions[i];
+                let Some(base) = s.ladder.get(s.plan.rung.get()) else {
+                    continue;
+                };
+                if !s.plan.follows_raster() || src_size[i].is_none() {
+                    continue;
+                }
+                let want = base.with_raster(src_size[i]);
+                let busy = resume[i].is_some()
+                    || !matches!(pass_state[i], PassState::Off)
+                    || closing.iter().any(|(o, _)| *o == i);
+                if want.format == s.plan.format || raster_refused[i] == Some(want.format) {
+                    raster_want[i] = None;
+                    continue;
+                }
+                match raster_want[i] {
+                    Some((f, since)) if f == want.format => {
+                        if wake >= since + HZ / 2 && !busy {
+                            raster_want[i] = None;
+                            step = Some((i, want, s.plan.rung.get(), "raster"));
+                            break;
+                        }
+                    }
+                    _ => raster_want[i] = Some((want.format, wake)),
+                }
+            }
+        }
         if let (Some((i, new_plan, to, why)), Some(setup)) = (step, overload.as_ref()) {
             {
+                // a step of the governor goes to the new rung at the input's raster
+                let new_plan = if why == "down" || why == "up" {
+                    new_plan.with_raster(src_size[i])
+                } else {
+                    new_plan
+                };
                 // the new encoder first: if it cannot be opened, nothing changes
                 let cfg = session_config(&new_plan, phases[i], capacity_of(new_plan.format));
                 let down = why == "down";
@@ -2657,6 +2728,11 @@ pub fn run<D: SurfaceDevice>(
                 ) {
                     Err(e) => {
                         step_ev.error(format!("the new session was refused: {e}"));
+                        if why == "raster" {
+                            // (the class's raster stays, scaled; not tried again until the
+                            // input's size changes)
+                            raster_refused[i] = Some(new_plan.format);
+                        }
                         let old_params = params_of(&sessions[i].plan);
                         if let Some(Ok(r)) = sm
                             .as_mut()
@@ -2746,6 +2822,9 @@ pub fn run<D: SurfaceDevice>(
                         s.plan = new_plan;
                         s.plan.rung.set(to);
                         s.rung_gauge.set(to as u64);
+                        let (w, h) = s.plan.format.size();
+                        s.raster[0].set(u64::from(w));
+                        s.raster[1].set(u64::from(h));
                         s.switches.inc();
                         if let Some(g) = gov.as_mut() {
                             g.reset(i);

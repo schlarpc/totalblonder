@@ -150,6 +150,18 @@ pub fn video_target(p: &ProgramPlan, plan: &PassPlan, p0: u64, pcr_ms: u64) -> O
         .max()
         .unwrap_or_else(|| p.buffer_delay());
     Some(VideoTarget {
+        // (a program that follows its input's raster may code, and so pass, any H.264 raster
+        // of its class: SPEC §9.4.3)
+        h264_widths: match top.codec {
+            CodecPlan::H264 { .. } if p.follows_raster() => top
+                .format
+                .rasters()
+                .iter()
+                .filter(|f| f.size().1 == h && f.legal_for(top.codec))
+                .map(|f| f.size().0)
+                .collect(),
+            _ => Vec::new(),
+        },
         codec,
         width: w,
         height: h,
@@ -1362,6 +1374,7 @@ mod tests {
 
     fn video_target() -> VideoTarget {
         VideoTarget {
+            h264_widths: Vec::new(),
             codec: VideoCodec::Mpeg2,
             width: 1280,
             height: 720,

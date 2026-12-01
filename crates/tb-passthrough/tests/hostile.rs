@@ -111,6 +111,7 @@ fn random_bytes_into_both_video_codecs() {
             ),
         ] {
             let t = tb_passthrough::VideoTarget {
+                h264_widths: Vec::new(),
                 codec,
                 ..target_720p()
             };

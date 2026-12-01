@@ -34,6 +34,10 @@ pub struct VideoTarget {
     /// [`VideoTarget::m2v_profile`] allows at this height, scan and frame rate (SCTE 43 Table
     /// 3: 720, 704, 640, 544, 528 or 352 at 480i29.97; 1920 or 1440 at 1080 lines).
     pub width: u32,
+    /// H.264: the other widths at [`VideoTarget::height`] the program's encoder may code, and
+    /// so the passed stream may have (a program that follows its input's raster codes any
+    /// row of SCTE 128-1 Tables 9A-9C of its class; empty: [`VideoTarget::width`] alone).
+    pub h264_widths: Vec<u32>,
     /// Height in pixels (after cropping, for H.264).
     pub height: u32,
     /// Scan.

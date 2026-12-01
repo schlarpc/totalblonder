@@ -421,6 +421,9 @@ struct VideoProgFile {
     /// MPEG-2 passthrough: `accept` (default) checks a coded vbv_delay and passes it, `strict`
     /// refuses it (`tb_passthrough::VbvDelay`).
     vbv_delay: Option<String>,
+    /// `source` (the default): the encoder codes the live input's raster when it is one the
+    /// format's class allows on cable (SPEC §9.4.3); `fixed`: always the class's A/53 raster.
+    raster: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -605,7 +608,10 @@ struct InputFile {
 
 // ------------------------------------------------------------------ the validated model
 
-/// An output video format (SPEC §8.2, the formats the encoder accepts).
+/// An output video format (SPEC §8.2, the formats the encoder accepts): a class of the
+/// configuration (`F1080i`, `F1080p`, `F720p`, `F480i`, each at its A/53 raster), or the same
+/// class at another raster SCTE 43 Table 3 allows for it (SPEC §9.4.1), which a program codes
+/// when its live input has that raster (`raster = "source"`, SPEC §9.4.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Format {
     /// 1920×1080 interlaced, 29.97 frames/s.
@@ -616,16 +622,107 @@ pub enum Format {
     F720p,
     /// 704×480 interlaced, 29.97 frames/s.
     F480i,
+    /// 1080i at 1440×1080 (16:9, MPEG-2 High-1440 level).
+    F1080i1440,
+    /// 1080p at 1440×1080.
+    F1080p1440,
+    /// 480i at 720×480.
+    F480i720,
+    /// 480i at 640×480.
+    F480i640,
+    /// 480i at 544×480.
+    F480i544,
+    /// 480i at 528×480.
+    F480i528,
+    /// 480i at 352×480.
+    F480i352,
 }
 
 impl Format {
-    /// `1080i`, `1080p`, `720p` or `480i`, as the file names it.
+    /// `1080i`, `1080p`, `720p` or `480i`, as the file names it; another raster of a class
+    /// adds its width (`480i720`, `1080i1440`).
     pub fn name(self) -> &'static str {
         match self {
             Format::F1080i => "1080i",
             Format::F1080p => "1080p",
             Format::F720p => "720p",
             Format::F480i => "480i",
+            Format::F1080i1440 => "1080i1440",
+            Format::F1080p1440 => "1080p1440",
+            Format::F480i720 => "480i720",
+            Format::F480i640 => "480i640",
+            Format::F480i544 => "480i544",
+            Format::F480i528 => "480i528",
+            Format::F480i352 => "480i352",
+        }
+    }
+
+    /// The class of the configuration this format is a raster of (itself for a class).
+    pub fn class(self) -> Format {
+        match self {
+            Format::F1080i | Format::F1080i1440 => Format::F1080i,
+            Format::F1080p | Format::F1080p1440 => Format::F1080p,
+            Format::F720p => Format::F720p,
+            Format::F480i
+            | Format::F480i720
+            | Format::F480i640
+            | Format::F480i544
+            | Format::F480i528
+            | Format::F480i352 => Format::F480i,
+        }
+    }
+
+    /// Every raster of this format's class, the class's own (its A/53 raster) first: the rows
+    /// of SCTE 43 Table 3 at the class's lines, scan and frame rate (SPEC §9.4.1).
+    pub fn rasters(self) -> &'static [Format] {
+        match self.class() {
+            Format::F1080i => &[Format::F1080i, Format::F1080i1440],
+            Format::F1080p => &[Format::F1080p, Format::F1080p1440],
+            Format::F480i => &[
+                Format::F480i,
+                Format::F480i720,
+                Format::F480i640,
+                Format::F480i544,
+                Format::F480i528,
+                Format::F480i352,
+            ],
+            _ => &[Format::F720p],
+        }
+    }
+
+    /// The raster of this format's class that is `w` × `h` and that `codec` may code on cable,
+    /// if there is one: for MPEG-2 a format of SCTE 43 Table 3 at the class's scan and frame
+    /// rate with the class's display aspect (`tb_m2v_syntax::profile::check` under
+    /// `scte43-256qam`); for H.264 a row of SCTE 128-1 Tables 9A-9C ([`Format::h264`]).
+    pub fn raster_of(self, codec: CodecPlan, w: u32, h: u32) -> Option<Format> {
+        self.rasters()
+            .iter()
+            .copied()
+            .find(|f| f.size() == (w, h) && f.legal_for(codec))
+    }
+
+    /// Whether `codec` may code this raster on cable ([`Format::raster_of`]).
+    pub fn legal_for(self, codec: CodecPlan) -> bool {
+        match codec {
+            CodecPlan::H264 { .. } => self.h264().is_some(),
+            CodecPlan::Mpeg2 => {
+                let (w, h) = self.size();
+                let (fps_n, fps_d) = self.fps();
+                let (an, ad) = self.display_aspect();
+                let c = tb_m2v_syntax::profile::SeqConfig {
+                    width: w,
+                    height: h,
+                    fps_n,
+                    fps_d,
+                    interlaced: self.interlaced(),
+                    aspect: if an * 9 == ad * 16 { 3 } else { 2 },
+                    max_bitrate: 4_000_000,
+                    vbv_bits: 16_384 * 64,
+                    color: None,
+                };
+                tb_m2v_syntax::profile::check(&c, tb_m2v_syntax::profile::Profile::Scte43Qam256)
+                    .is_ok()
+            }
         }
     }
 
@@ -648,11 +745,17 @@ impl Format {
             Format::F1080i | Format::F1080p => (1920, 1080),
             Format::F720p => (1280, 720),
             Format::F480i => (704, 480),
+            Format::F1080i1440 | Format::F1080p1440 => (1440, 1080),
+            Format::F480i720 => (720, 480),
+            Format::F480i640 => (640, 480),
+            Format::F480i544 => (544, 480),
+            Format::F480i528 => (528, 480),
+            Format::F480i352 => (352, 480),
         }
     }
     /// Frame rate as a fraction.
     pub fn fps(self) -> (u32, u32) {
-        match self {
+        match self.class() {
             Format::F720p => (60_000, 1001),
             _ => (30_000, 1001),
         }
@@ -661,14 +764,14 @@ impl Format {
     /// aspect_ratio_information (its default for the size: 4:3 at 480 lines, 16:9 above;
     /// `tb_m2v_syntax::profile`).
     pub fn display_aspect(self) -> (u32, u32) {
-        match self {
+        match self.class() {
             Format::F480i => (4, 3),
             _ => (16, 9),
         }
     }
     /// Interlaced.
     pub fn interlaced(self) -> bool {
-        matches!(self, Format::F1080i | Format::F480i)
+        matches!(self.class(), Format::F1080i | Format::F480i)
     }
 
     /// Whether a picture of this format may be shown longer than a frame period: the
@@ -735,32 +838,38 @@ impl Format {
 
     /// Pictures per GOP: 0.5 s (SPEC §8.2).
     pub fn gop(self) -> u32 {
-        match self {
+        match self.class() {
             Format::F720p => 30,
             _ => 15,
         }
     }
+    /// The MPEG-2 level of the format's raster (the lowest that holds it, SCTE 43 §7.1.3.1):
+    /// Main at 480 lines, High-1440 at 1440×1080, High above.
+    fn level(self) -> tb_m2v_syntax::profile::Level {
+        let (w, h) = self.size();
+        let (n, d) = self.fps();
+        tb_m2v_syntax::profile::frame_rate_code(n, d)
+            .and_then(|c| tb_m2v_syntax::profile::Level::lowest(w, h, self.interlaced(), c))
+            .unwrap_or(tb_m2v_syntax::profile::Level::High)
+    }
     /// The transport buffer's drain rate Rx: 1.2 × Rmax of the level (H.222.0 §2.4.2.3;
-    /// Rmax 80 Mbit/s at High level, 15 Mbit/s at Main level).
+    /// Rmax 80 Mbit/s at High level, 60 Mbit/s at High-1440, 15 Mbit/s at Main level).
     pub fn rx_bps(self) -> u64 {
-        match self {
-            Format::F480i => 18_000_000,
-            _ => 96_000_000,
-        }
+        self.level().max_bit_rate() * 6 / 5
     }
-    /// The largest vbv_buffer_size, bits: 112 × 16,384 at Main level (H.262 Table 8-14) and
-    /// 488 × 16,384 at High level (A/53 Part 4 Table 6.2 limit, SPEC §8.2).
+    /// The largest vbv_buffer_size, bits: 112 × 16,384 at Main level and 448 × 16,384 at
+    /// High-1440 (H.262 Table 8-14), 488 × 16,384 at High level (A/53 Part 4 Table 6.2 limit,
+    /// SPEC §8.2).
     pub fn max_vbv(self) -> u64 {
-        match self {
-            Format::F480i => 112 * 16_384,
-            _ => 488 * 16_384,
-        }
+        self.level().max_vbv_bits().min(488 * 16_384)
     }
-    /// The highest ceiling: the level's rate at Main level (15 Mbit/s), and at High level the
-    /// buffer limit at D = 0.5 s (vbv_buffer_size ≤ 488 × 16,384 bits; SPEC §8.2).
+    /// The highest ceiling: the level's rate at Main level (15 Mbit/s), and at High-1440 and
+    /// High level the buffer limit at D = 0.5 s (SPEC §8.2).
     pub fn max_bps(self) -> u64 {
-        match self {
-            Format::F480i => 15_000_000,
+        use tb_m2v_syntax::profile::Level;
+        match self.level() {
+            Level::Main => 15_000_000,
+            Level::High1440 => 448 * 16_384 * 2,
             _ => 15_990_784,
         }
     }
@@ -1070,6 +1179,9 @@ pub struct ProgramPlan {
     pub ladder: Vec<Format>,
     /// Passthrough of the live input's video (`passthrough = true`), if opted in.
     pub passthrough: Option<VideoPassPlan>,
+    /// The encoder follows the live input's raster where it is legal for the format's class
+    /// (`raster = "source"`, the default; SPEC §9.4.3). `format` is then the raster on air.
+    pub raster_source: bool,
     /// Which of `ladder` it is on now, shared by every copy of the plan (the video hub sets
     /// it, the program's decoder threads follow it).
     pub rung: Rung,
@@ -1111,6 +1223,44 @@ pub struct OverloadPlan {
 }
 
 impl ProgramPlan {
+    /// The encoder follows the live input's raster (`raster = "source"` and a live input,
+    /// SPEC §9.4.3).
+    pub fn follows_raster(&self) -> bool {
+        self.raster_source && self.live.is_some()
+    }
+
+    /// The program at `self`'s rung with the raster for a live input of `w` × `h`
+    /// ([`Format::raster_of`]): that raster when the class allows it to the codec, else the
+    /// class's own. `self` is a plan of the ladder (its class's raster). Without
+    /// [`ProgramPlan::follows_raster`] or a size, `self`.
+    pub fn with_raster(&self, size: Option<(u32, u32)>) -> ProgramPlan {
+        match size {
+            Some((w, h)) if self.follows_raster() => {
+                match self.format.raster_of(self.codec, w, h) {
+                    Some(f) if f != self.format => self.at(f),
+                    _ => self.clone(),
+                }
+            }
+            _ => self.clone(),
+        }
+    }
+
+    /// The rasters other than its ladder's for which the hub's arenas keep room for this
+    /// program's MPEG-2 sessions: 720×480 for a 480i rung of a program that follows its
+    /// input's raster (the largest of the class and the one DVD-sourced inputs have). Other
+    /// rasters open in what the arenas have to spare; where there is none the switch is
+    /// refused and the program keeps the class's raster, scaled (SPEC §9.4.3).
+    pub fn reserved_rasters(&self) -> Vec<Format> {
+        if !self.follows_raster() || self.codec != CodecPlan::Mpeg2 {
+            return Vec::new();
+        }
+        self.ladder
+            .iter()
+            .filter(|f| **f == Format::F480i)
+            .map(|_| Format::F480i720)
+            .collect()
+    }
+
     /// The same program in format `f` (a rung of its ladder): its ceiling within the format's
     /// limit, its floor within its ceiling, its buffer derived as at configuration.
     pub fn at(&self, f: Format) -> ProgramPlan {
@@ -2746,6 +2896,16 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
                 standby: p.standby.clone(),
                 ladder,
                 passthrough,
+                raster_source: match p.video.raster.as_deref() {
+                    None | Some("source") => true,
+                    Some("fixed") => false,
+                    Some(x) => {
+                        return Err(rule(format!(
+                            "program {}: raster {x:?}: source or fixed",
+                            p.number
+                        )));
+                    }
+                },
                 rung: Rung::default(),
                 film: match p.film.as_deref() {
                     None | Some("off") => false,
@@ -3080,6 +3240,76 @@ pub(crate) mod tests {
              [[input]]\nid = \"in\"\nkind = \"ts_udp\"\nbind = \"127.0.0.1:5000\"\n\
              [[input]]\nid = \"in2\"\nkind = \"ts_udp\"\nbind = \"127.0.0.1:5002\"\n"
         )
+    }
+
+    /// SPEC §9.4.3: the rasters of each class, which a codec may code, the level's limits of
+    /// each, and the `raster` key.
+    #[test]
+    fn rasters_follow_the_source_where_legal() {
+        let h264 = load(&pass_cfg("", ", codec = \"h264\"", "{ kbps = 192 }", ""))
+            .unwrap()
+            .carriers[0]
+            .programs[0]
+            .codec;
+        for codec in [CodecPlan::Mpeg2, h264] {
+            for (w, want) in [
+                (720, Some(Format::F480i720)),
+                (704, Some(Format::F480i)),
+                (640, Some(Format::F480i640)),
+                (544, Some(Format::F480i544)),
+                (528, Some(Format::F480i528)),
+                (352, Some(Format::F480i352)),
+                (712, None),
+            ] {
+                assert_eq!(Format::F480i.raster_of(codec, w, 480), want, "{w}");
+                assert_eq!(Format::F480i720.raster_of(codec, w, 480), want, "{w}");
+            }
+            assert_eq!(
+                Format::F1080i.raster_of(codec, 1440, 1080),
+                Some(Format::F1080i1440)
+            );
+            assert_eq!(
+                Format::F1080p.raster_of(codec, 1440, 1080),
+                Some(Format::F1080p1440)
+            );
+            assert_eq!(Format::F1080i.raster_of(codec, 1280, 1080), None);
+            assert_eq!(Format::F720p.raster_of(codec, 960, 720), None);
+            assert_eq!(Format::F480i.raster_of(codec, 720, 576), None);
+        }
+        // the class's own limits, but High-1440 at 1440×1080 (H.262 Tables 8-13, 8-14)
+        for f in Format::F480i.rasters() {
+            assert_eq!(
+                (f.class(), f.rx_bps(), f.max_vbv(), f.max_bps(), f.fps()),
+                (
+                    Format::F480i,
+                    18_000_000,
+                    112 * 16_384,
+                    15_000_000,
+                    (30_000, 1001)
+                )
+            );
+            assert!(f.interlaced() && f.display_aspect() == (4, 3));
+        }
+        let f = Format::F1080i1440;
+        assert_eq!((f.rx_bps(), f.max_vbv()), (72_000_000, 448 * 16_384));
+        assert_eq!(
+            (Format::F1080i.rx_bps(), Format::F1080i.max_vbv()),
+            (96_000_000, 488 * 16_384)
+        );
+        assert_eq!(Format::F720p.rx_bps(), 96_000_000);
+        // the key: source by default, fixed on request
+        let p = load(&pass_cfg("", "", "{ kbps = 192 }", "")).unwrap();
+        let pp = &p.carriers[0].programs[0];
+        assert!(pp.raster_source && pp.follows_raster());
+        assert_eq!(pp.with_raster(Some((720, 480))).format, Format::F480i720);
+        assert_eq!(pp.with_raster(Some((1920, 1080))).format, Format::F480i);
+        assert_eq!(pp.reserved_rasters(), vec![Format::F480i720]);
+        let p = load(&pass_cfg("", ", raster = \"fixed\"", "{ kbps = 192 }", "")).unwrap();
+        let pp = &p.carriers[0].programs[0];
+        assert!(!pp.follows_raster());
+        assert_eq!(pp.with_raster(Some((720, 480))).format, Format::F480i);
+        assert!(pp.reserved_rasters().is_empty());
+        assert!(load(&pass_cfg("", ", raster = \"wide\"", "{ kbps = 192 }", "")).is_err());
     }
 
     /// `[experiment]` (GUIDE §13): absent by default; its keys read and checked.

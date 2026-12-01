@@ -20,9 +20,13 @@ pub enum Profile {
     /// ATSC terrestrial: A/53 Part 4 Table 6.2 formats, bit_rate at most 19.4 Mbit/s
     /// (§6.1.1, p.9), vbv_buffer_size_value at most 488.
     A53,
-    /// Cable, 64-QAM: the same formats, bit_rate at most 27.0 Mbit/s (SCTE 43 §7.1.1, p.2).
+    /// Cable, 64-QAM: the formats of SCTE 43 Table 3 (p.3: A/53's and 1440×1080, 720, 544,
+    /// 528 and 352 × 480), bit_rate at most 27.0 Mbit/s (SCTE 43 §7.1.1, p.2).
     Scte43Qam64,
-    /// Cable, 256-QAM: the same formats, bit_rate at most 38.8 Mbit/s (SCTE 43 §7.1.1, p.2).
+    /// Cable, 256-QAM: the formats of SCTE 43 Table 3, bit_rate at most 38.8 Mbit/s (SCTE 43
+    /// §7.1.1, p.2). SCTE 54 2024 §7.4 (p.14) asks MPEG-2 video on cable to comply with A/53
+    /// Part 4, whose table has only A/53's rows: a caller that follows it uses only those
+    /// (docs/SPEC.md §9.4.1).
     #[default]
     Scte43Qam256,
 }
@@ -566,7 +570,8 @@ const FORMATS: [Row; 9] = [
 /// 16384 bits within the level (so neither extension field is ever non-zero).
 ///
 /// Under a broadcast profile also: (size, scan, frame rate, aspect) is a row of A/53 Part 4
-/// Table 6.2; bit_rate and the buffer are within the profile's ceilings; the buffer delay
+/// Table 6.2 (under the SCTE 43 profiles, of SCTE 43 Table 3, which has A/53's rows and more);
+/// bit_rate and the buffer are within the profile's ceilings; the buffer delay
 /// `vbv_bits / max_bitrate` is at most one second.
 pub fn check(c: &SeqConfig, profile: Profile) -> Result<SeqParams, ProfileError> {
     let (width, height) = (c.width, c.height);
@@ -606,7 +611,7 @@ pub fn check(c: &SeqConfig, profile: Profile) -> Result<SeqParams, ProfileError>
                 height,
                 scan,
             })?;
-        if row.cable_only {
+        if row.cable_only && profile == Profile::A53 {
             return Err(ProfileError::CableOnlyFormat { width, height });
         }
         let rates = if c.interlaced {
@@ -829,15 +834,23 @@ mod tests {
     }
 
     /// Every row of A/53 Part 4 Table 6.2 passes under every profile with every aspect and
-    /// rate it lists, and nothing else of the grid does under a broadcast profile.
+    /// rate it lists, the rows SCTE 43 Table 3 adds under the SCTE 43 profiles, and nothing
+    /// else of the grid does under a broadcast profile.
     #[test]
     fn format_table() {
         type TableRow = (u32, u32, &'static [u8], &'static [u8], &'static [u8]);
-        let rows: [TableRow; 4] = [
+        let a53: [TableRow; 4] = [
             (1920, 1080, &[1, 3], &[1, 2, 4, 5], &[4, 5]),
             (1280, 720, &[1, 3], &[1, 2, 4, 5, 7, 8], &[]),
             (704, 480, &[2, 3], &[1, 2, 4, 5, 7, 8], &[4, 5]),
             (640, 480, &[1, 2], &[1, 2, 4, 5, 7, 8], &[4, 5]),
+        ];
+        let scte43: [TableRow; 5] = [
+            (1440, 1080, &[3], &[1, 2, 4, 5], &[4, 5]),
+            (720, 480, &[2, 3], &[1, 2, 4, 5, 7, 8], &[4, 5]),
+            (544, 480, &[2], &[1], &[4]),
+            (528, 480, &[2], &[1], &[4]),
+            (352, 480, &[2], &[1], &[4]),
         ];
         let sizes = [
             (1920, 1080),
@@ -856,6 +869,11 @@ mod tests {
             (176, 144),
         ];
         for profile in [Profile::A53, Profile::Scte43Qam64, Profile::Scte43Qam256] {
+            let rows: Vec<TableRow> = if profile == Profile::A53 {
+                a53.to_vec()
+            } else {
+                a53.iter().chain(&scte43).copied().collect()
+            };
             for (w, h) in sizes {
                 for il in [false, true] {
                     for code in 1..=8u8 {
@@ -882,10 +900,10 @@ mod tests {
                 }
             }
         }
-        // the cable-only sizes say why
+        // the cable-only sizes say why under A/53
         for (w, h) in [(1440, 1080), (720, 480), (544, 480), (528, 480), (352, 480)] {
             assert_eq!(
-                check(&cfg(w, h, NTSC, true), Profile::Scte43Qam256),
+                check(&cfg(w, h, NTSC, true), Profile::A53),
                 Err(ProfileError::CableOnlyFormat {
                     width: w,
                     height: h

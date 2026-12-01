@@ -73,6 +73,7 @@ fn other_rasters_are_refused_with_the_legal_set() {
     assert!(log.events.iter().any(|e| e.to == Mode::Ineligible));
     // A/53's table has 704 and 640 only
     let a53 = VideoTarget {
+        h264_widths: Vec::new(),
         m2v_profile: tb_m2v_verify::Profile::A53,
         ..target_480i()
     };
@@ -100,6 +101,7 @@ fn an_aspect_ratio_outside_the_row_is_refused_by_the_verifier() {
 
 fn target_1080i() -> VideoTarget {
     VideoTarget {
+        h264_widths: Vec::new(),
         width: 1920,
         height: 1080,
         max_bps: 15_000_000,

@@ -140,6 +140,27 @@ pub fn fit(pic: &DevicePicture, format: Format) -> Fit {
         Some((n, d)) if n > 0 && d > 0 => f64::from(n) / f64::from(d),
         _ => 1.0,
     };
+    // A picture of the frame's own raster whose shape is within 3 % of the frame's is the
+    // frame as it is, sample for sample (SPEC §9.4.3): a 720×480 4:3 picture is 8:9 samples
+    // by H.262 §6.3.3 and 10:11 by BT.601 and SCTE 128-1 Table 9A (720 and 704 the same
+    // active picture), 2.3 % apart; neither reading is worth resampling every line for.
+    let (sw, sh) = (pic.width & !1, pic.height & !1);
+    if (sw, sh) == (w, h) {
+        let shape = f64::from(sw) * sar / f64::from(sh);
+        let frame = f64::from(w) * dpar / f64::from(h);
+        if (shape / frame - 1.0).abs() < 0.03 {
+            return Fit {
+                cx: 0,
+                cy: 0,
+                cw: sw as i32,
+                ch: sh as i32,
+                rx: 0,
+                ry: 0,
+                rw: w as i32,
+                rh: h as i32,
+            };
+        }
+    }
     make_fit(
         (pic.width & !1) as i32,
         (pic.height & !1) as i32,
@@ -604,6 +625,32 @@ mod tests {
         // anamorphic SD (720x480 with 32:27 samples is 16:9) fills an HD frame
         let f = fit(&pic(720, 480, Some((32, 27))), Format::F720p);
         assert_eq!((f.rx, f.ry, f.rw, f.rh), (0, 0, 1280, 720));
+    }
+
+    /// SPEC §9.4.3: a picture at the frame's own raster is the frame sample for sample, by
+    /// either reading of a 720-wide 4:3 picture's samples; a picture of another shape at
+    /// that raster is fitted as before; a 720×480 picture into 704 is scaled, as before.
+    #[test]
+    fn a_picture_at_the_frames_raster_is_not_resampled() {
+        let pic = |w, h, sar| flat(w, h, sar, [16, 128, 128]);
+        let whole = |f: Fit, w: i32, h: i32| {
+            (f.cx, f.cy, f.cw, f.ch, f.rx, f.ry, f.rw, f.rh) == (0, 0, w, h, 0, 0, w, h)
+        };
+        for sar in [Some((8, 9)), Some((10, 11))] {
+            let f = fit(&pic(720, 480, sar), Format::F480i720);
+            assert!(whole(f, 720, 480), "{sar:?} {f:?}");
+            assert_eq!(active_format(&f, Format::F480i720), ActiveFormat::FULL);
+        }
+        let f = fit(&pic(1440, 1080, Some((4, 3))), Format::F1080i1440);
+        assert!(whole(f, 1440, 1080), "{f:?}");
+        let f = fit(&pic(640, 480, Some((1, 1))), Format::F480i640);
+        assert!(whole(f, 640, 480), "{f:?}");
+        // a 16:9 DVD picture at 720×480 into the 4:3 frame: letterboxed, every column kept
+        let f = fit(&pic(720, 480, Some((32, 27))), Format::F480i720);
+        assert_eq!((f.rx, f.rw, f.ry, f.rh), (0, 720, 60, 360));
+        // into the 704 raster: the 720 samples scaled into 704
+        let f = fit(&pic(720, 480, Some((8, 9))), Format::F480i);
+        assert_eq!((f.cw, f.rw), (720, 704));
     }
 
     /// An engine on the reference device with one session of `format`, set up, and the

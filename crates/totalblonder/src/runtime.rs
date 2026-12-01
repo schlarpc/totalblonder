@@ -739,6 +739,15 @@ fn hub_sessions(
                 captioner: video::captioner(p),
                 ladder: p.ladder.iter().map(|&f| p.at(f)).collect(),
                 rung_gauge: crate::metrics::Gauge::default(),
+                raster: {
+                    let g = [
+                        crate::metrics::Gauge::default(),
+                        crate::metrics::Gauge::default(),
+                    ];
+                    g[0].set(u64::from(p.format.size().0));
+                    g[1].set(u64::from(p.format.size().1));
+                    g
+                },
                 switches: Counter::default(),
                 encoder: video::EncoderStats::default(),
                 ctx,
@@ -895,6 +904,14 @@ fn start_video(
                 .filter(|o| mpeg2(o) && o.ladder.iter().any(|q| q.format == p.format))
                 .count() as u32;
             cfgs.push(video::session_config(p, all[i].gop_phase, n));
+        }
+        // the rasters other than its ladder's it may follow its input to (SPEC §9.4.3)
+        for f in s.plan.reserved_rasters() {
+            let n = sessions
+                .iter()
+                .filter(|o| mpeg2(o) && o.plan.reserved_rasters().contains(&f))
+                .count() as u32;
+            cfgs.push(video::session_config(&s.plan.at(f), all[i].gop_phase, n));
         }
         // `[experiment] switch_every_s`: a second session of the format it is on
         if s.exp.as_ref().is_some_and(|e| e.switch_every.is_some()) {
@@ -1196,6 +1213,16 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
                     "video_format_rung",
                     l.clone(),
                     Value::Gauge(s.rung_gauge.clone()),
+                );
+                reg.add(
+                    "video_raster_width",
+                    l.clone(),
+                    Value::Gauge(s.raster[0].clone()),
+                );
+                reg.add(
+                    "video_raster_height",
+                    l.clone(),
+                    Value::Gauge(s.raster[1].clone()),
                 );
                 reg.add(
                     "video_format_switches_total",

@@ -1329,7 +1329,8 @@ impl VideoGate {
     /// width the compression format table of its rule set allows at the program's height,
     /// scan and frame rate (SCTE 43 Table 3, A/53 Part 4 Table 6.2; `tb_m2v_verify`'s own
     /// table, which also checks each row's aspect ratios: `BC-FORMAT`), with the program's own
-    /// width; for H.264, and without a table, the program's width alone.
+    /// width; for H.264 the program's width and [`VideoTarget::h264_widths`]; without a table,
+    /// the program's width alone.
     fn widths(&self) -> Vec<u32> {
         let t = &self.target;
         let mut w = match (
@@ -1342,6 +1343,7 @@ impl VideoGate {
                 t.scan == Scan::Progressive,
                 frc,
             ),
+            (VideoCodec::H264, _) => t.h264_widths.clone(),
             _ => Vec::new(),
         };
         if !w.contains(&t.width) {
@@ -1352,6 +1354,9 @@ impl VideoGate {
 
     /// The name of the MPEG-2 format table of the program's rule set.
     fn table_name(&self) -> &'static str {
+        if self.target.codec == VideoCodec::H264 {
+            return "SCTE 128-1 Tables 9A-9C";
+        }
         match self.target.m2v_profile {
             tb_m2v_verify::Profile::A53 => "A/53 Part 4 Table 6.2",
             tb_m2v_verify::Profile::H262 => "the program's size",
@@ -1445,7 +1450,7 @@ impl VideoGate {
         if size.1 != t.height || !widths.contains(&size.0) {
             let list: Vec<String> = widths.iter().map(u32::to_string).collect();
             let required = match (&first.facts, widths.len()) {
-                (Facts::M2v(_), n) if n > 1 => format!(
+                (_, n) if n > 1 => format!(
                     "a width of {} at {} lines ({}, at the program's scan and frame rate)",
                     list.join(", "),
                     t.height,

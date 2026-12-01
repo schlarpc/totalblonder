@@ -85,6 +85,7 @@ fn produce(loops: usize, ppm: f64) -> Vec<Sent> {
 
 fn target() -> VideoTarget {
     VideoTarget {
+        h264_widths: Vec::new(),
         codec: VideoCodec::H264,
         width: 720,
         height: 480,
@@ -160,6 +161,7 @@ fn no_switch_that_would_space_random_access_points_too_far() {
     let mut g = VideoGate::new(
         "video",
         VideoTarget {
+            h264_widths: Vec::new(),
             encoder_rap_slack: Some(Ticks27::from_ms(1070)),
             ..target()
         },
