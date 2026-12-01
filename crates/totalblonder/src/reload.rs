@@ -648,7 +648,7 @@ impl Reloader {
         actions: &mut Vec<String>,
     ) -> Result<(), String> {
         // the inputs first: on an error the input set has changed nothing
-        if p.inputs
+        if (p.inputs || p.gates || p.programs.iter().any(|c| c.gates))
             && let Some(i) = &self.targets.inputs
         {
             let done = i

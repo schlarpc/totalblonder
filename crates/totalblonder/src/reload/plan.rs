@@ -8,7 +8,7 @@
 //! refused whole.
 
 use crate::config::{
-    CarrierPlan, CodecPlan, Format, OverloadPlan, Plant, ProgramPlan, StatmuxPlan,
+    AudioPlan, CarrierPlan, CodecPlan, Format, OverloadPlan, Plant, ProgramPlan, StatmuxPlan,
 };
 use crate::time::HZ;
 
@@ -161,6 +161,9 @@ pub struct ProgramChange {
     /// Its live or standby input changes (`crate::inputs`): the role goes down the fallback
     /// chain and comes back up on the new input.
     pub inputs: bool,
+    /// Its passthrough gates' settings change (`vbv_delay`, `trusted_dialnorm`), the same
+    /// streams opted in: its gates are made anew at a safe point (`crate::inputs`).
+    pub gates: bool,
 }
 
 /// A reload's change of a program's audio tracks (SPEC §13.4): one step per track, in an
@@ -202,6 +205,9 @@ pub struct Plan {
     pub tables: Option<TablesChange>,
     /// The inputs, or the programs' inputs, change (`crate::inputs::InputSet::apply`).
     pub inputs: bool,
+    /// `[tuning.passthrough]` changes: the gates of every program that passes are made anew
+    /// at a safe point.
+    pub gates: bool,
 }
 
 impl Plan {
@@ -212,6 +218,7 @@ impl Plan {
             && self.overload.is_none()
             && self.tables.is_none()
             && !self.inputs
+            && !self.gates
     }
 
     /// One line per action, for the reload's report.
@@ -240,6 +247,9 @@ impl Plan {
             if p.inputs {
                 what.push("its inputs (down the fallback chain, back up on the new input)");
             }
+            if p.gates {
+                what.push("its passthrough gates made anew (down the chain and back up)");
+            }
             if what.is_empty() {
                 what.push("names");
             }
@@ -256,6 +266,9 @@ impl Plan {
         }
         if self.inputs {
             v.push("inputs (made, ended, attached to and detached from programs)".into());
+        }
+        if self.gates {
+            v.push("passthrough's gate settings (every passing program's gates made anew)".into());
         }
         v
     }
@@ -308,6 +321,7 @@ fn program(
         pmt_video: false,
         audio: None,
         inputs: false,
+        gates: false,
     };
     // names: only in the tables (the CVCT, the EIT, a PMT's component names)
     m.psip.channel.short_name = new.psip.channel.short_name.clone();
@@ -318,6 +332,33 @@ fn program(
         }
     }
     let names = m.psip != old.psip;
+    // passthrough's settings of a program whose opted-in streams stay the same: its gates
+    // are made anew (opting in or out stays refused: `differences`)
+    let shape = |p: &ProgramPlan| {
+        (
+            p.passthrough.is_some(),
+            p.audio
+                .iter()
+                .map(|a| a.passthrough.is_some())
+                .collect::<Vec<_>>(),
+        )
+    };
+    if shape(old) == shape(new) {
+        if old.passthrough != new.passthrough {
+            m.passthrough = new.passthrough;
+            c.gates = true;
+        }
+        for (a, b) in m.audio.iter_mut().zip(&new.audio) {
+            let same_else = AudioPlan {
+                passthrough: b.passthrough,
+                ..a.clone()
+            } == *b;
+            if a.passthrough != b.passthrough && same_else {
+                a.passthrough = b.passthrough;
+                c.gates = true;
+            }
+        }
+    }
     // the video
     // (captions turned on or off, or from the input: a new stream, whose PMT entry and
     // pictures change together at its first access unit)
@@ -376,7 +417,7 @@ fn program(
         }
         a
     };
-    if old.audio != new.audio || named(old) != named(new) {
+    if m.audio != new.audio || named(old) != named(new) {
         let what = format!("service {:?}: audio tracks", old.service);
         let passes = |p: &ProgramPlan| {
             p.passthrough.is_some() || p.audio.iter().any(|a| a.passthrough.is_some())
@@ -420,8 +461,14 @@ fn program(
         m.subtitles = new.subtitles.clone();
         c.captions = true;
     }
-    let any =
-        names || c.video || c.limits || c.priority || c.captions || c.audio.is_some() || c.inputs;
+    let any = names
+        || c.video
+        || c.limits
+        || c.priority
+        || c.captions
+        || c.audio.is_some()
+        || c.inputs
+        || c.gates;
     Ok((any.then_some(c), m))
 }
 
@@ -638,6 +685,10 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
     }
     if out.programs.iter().any(|c| c.inputs) {
         out.inputs = true;
+    }
+    if old.passthrough != new.passthrough {
+        m.passthrough = new.passthrough.clone();
+        out.gates = true;
     }
     let hls = |p: &Plant| {
         p.inputs
@@ -1101,6 +1152,32 @@ mod tests {
         let hls = format!("{a}\n[[input.hls]]\nid = \"h\"\nurl = \"http://127.0.0.1:1/x.m3u8\"\n");
         let r = refused(&a, &hls);
         assert!(r.contains("HLS"), "{r}");
+    }
+
+    /// Passthrough's gate settings of a program that keeps the same streams opted in are
+    /// live (its gates made anew): a track's `trusted_dialnorm`, `[tuning.passthrough]`.
+    /// Opting a stream in or out, and its other changes, stay refused.
+    #[test]
+    fn gate_settings_are_live() {
+        let a = base("", "").replace(
+            "label = \"Main\" ",
+            "label = \"Main\", passthrough = true, trusted_dialnorm = [24, 24] ",
+        );
+        let p = run(&a, &a.replace("[24, 24]", "[20, 31]")).unwrap();
+        assert!(p.programs[0].gates && !p.inputs, "{p:?}");
+        let p = run(
+            &a,
+            &format!("{a}\n[tuning.passthrough]\nsettle_ms = 5000\n"),
+        )
+        .unwrap();
+        assert!(p.gates && p.programs.is_empty(), "{p:?}");
+        let r = refused(
+            &a,
+            &a.replace(", passthrough = true, trusted_dialnorm = [24, 24]", ""),
+        );
+        assert!(r.contains("passthrough") || r.contains("audio"), "{r}");
+        let r = refused(&a, &a.replace("language = \"eng\"", "language = \"fra\""));
+        assert!(r.contains("passes its input"), "{r}");
     }
 
     /// A change of the PMT's video entry is a switch whose PMT changes at the new stream's

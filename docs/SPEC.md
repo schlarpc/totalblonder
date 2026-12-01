@@ -2759,11 +2759,22 @@ frame (below). *restart*: refused.
   on the new input (§9.5). A network input may feed several programs, also by reload
   (attached without disturbing the programs it feeds: offline, their every packet is the
   same). Programs a change does not touch are not touched.
+- **Passthrough's gate settings [built 2026-12-01]** (class *gates*): `[tuning.passthrough]`,
+  a program's `video.vbv_delay` and a track's `trusted_dialnorm`, for a program that keeps
+  the same streams opted in. Its gates are made anew at a safe point: the input set stops the
+  program's live runner, which ends the input's session through the gates first (a passing
+  stream leaves passthrough through its normal switch, which releases its statmux claim,
+  §9.6), and starts it again with the new gates on the same queues to the hub and the audio
+  thread (made at start); the program's live role is marked rewired (§9.5), so it goes down
+  its chain and comes back up transcoding, and passes again once the new gates have seen
+  `settle_ms` of compliant input. Still refused: opting a stream in or out (its queues to the
+  hub and the audio thread, its decoder's hold and its tracks' place in the flexible audio
+  budget are made at start), and a passing program's video or audio tracks.
 - Refused, needing a restart: programs and carriers added, removed or moved, identities on
   air (program number, channel number, source_id, service_type), the output's time base and
   sockets (`output`, carrier rate, pacing, interfaces), the GPU, the decoder pool, the state
   file, the control API, telemetry's exporters, the modulator (a reload never writes to it),
-  turning the statmux on or off, passthrough, `[input] decode` and `clock`, the first HLS
+  turning the statmux on or off, opting into or out of passthrough, `[input] decode` and `clock`, the first HLS
   input of a plant with no schedule file, `[experiment]`.
 
 **The rules every applied change keeps**, and where they are shown: programs the change does
@@ -2848,8 +2859,8 @@ inherited keys are named under `defaults`.
 | `defaults.video.raster` | switch |  |
 | `defaults.video.film` | switch |  |
 | `defaults.video.ladder` | switch |  |
-| `defaults.video.passthrough` | restart | passthrough's gates and queues are made with the program's input at start |
-| `defaults.video.vbv_delay` | restart | passthrough's gates and queues are made with the program's input at start |
+| `defaults.video.passthrough` | restart | opting in or out of passthrough changes the program's queues to the hub and the audio thread, its decoder's hold and its tracks' rate accounting, which are made at start |
+| `defaults.video.vbv_delay` | gates |  |
 | `defaults.audio` | track |  |
 | `defaults.audio[]` | track |  |
 | `defaults.audio[].language` | track |  |
@@ -2858,13 +2869,13 @@ inherited keys are named under `defaults`.
 | `defaults.audio[].rate_kbps` | track |  |
 | `defaults.audio[].label` | tables |  |
 | `defaults.audio[].input_track` | track |  |
-| `defaults.audio[].passthrough` | restart | passthrough's gates and queues are made with the program's input at start |
-| `defaults.audio[].trusted_dialnorm` | restart | passthrough's gates and queues are made with the program's input at start |
+| `defaults.audio[].passthrough` | restart | opting in or out of passthrough changes the program's queues to the hub and the audio thread, its decoder's hold and its tracks' rate accounting, which are made at start |
+| `defaults.audio[].trusted_dialnorm` | gates |  |
 | `defaults.standby_input` | input |  |
 | `defaults.captions.from` | switch |  |
 | `defaults.captions.file` | in place |  |
 | `defaults.captions.language` | switch |  |
-| `defaults.passthrough` | restart | passthrough's gates and queues are made with the program's input at start |
+| `defaults.passthrough` | restart | opting in or out of passthrough changes the program's queues to the hub and the audio thread, its decoder's hold and its tracks' rate accounting, which are made at start |
 | `defaults.importance` | in place |  |
 | `carrier` | restart | carriers are added, removed or changed only at start (mux and pacer threads, sockets, the self-check, the modulator) |
 | `carrier[]` | restart | carriers are added, removed or changed only at start (mux and pacer threads, sockets, the self-check, the modulator) |
@@ -2898,7 +2909,7 @@ inherited keys are named under `defaults`.
 | `tuning.decode.*` | restart | the decoder pool and its placement are set up at start |
 | `tuning.statmux.*` | in place |  |
 | `tuning.overload.*` | in place |  |
-| `tuning.passthrough.*` | restart | passthrough's gates and queues are made with the program's input at start |
+| `tuning.passthrough.*` | gates |  |
 | `tuning.guide.gps_leap_seconds` | restart | the STT's fields are in each mux's configuration, made at start |
 | `tuning.guide.ett_unique_extension` | tables |  |
 | `tuning.guide.service_location` | tables |  |

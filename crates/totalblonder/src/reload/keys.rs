@@ -33,6 +33,13 @@ pub enum Effect {
     /// new input once it has delivered for `promote_after`; programs a running input keeps
     /// feeding are not touched.
     Input,
+    /// The passthrough gates' settings of a program that passes its input through (SPEC
+    /// §9.4, §13.4): its gates are made anew at a safe point. Its input's session ends
+    /// through the gates first (a passing stream leaves passthrough through its normal switch,
+    /// its statmux claim released by it), the program goes down its fallback chain and comes
+    /// back up transcoding its input, and the new gates may pass again after their settle
+    /// time. Other programs are not touched.
+    Gates,
     /// Not applied while running: the reload is refused, nothing changes, and the key is
     /// named with this reason. A restart applies it.
     Restart(&'static str),
@@ -47,6 +54,7 @@ impl Effect {
             Effect::Switch => "switch",
             Effect::Track => "track",
             Effect::Input => "input",
+            Effect::Gates => "gates",
             Effect::Restart(_) => "restart",
         }
     }
@@ -65,7 +73,7 @@ const fn r(key: &'static str, effect: Effect) -> KeyRule {
     KeyRule { key, effect }
 }
 
-use Effect::{InPlace, Input, Restart, Switch, Tables, Track};
+use Effect::{Gates, InPlace, Input, Restart, Switch, Tables, Track};
 
 const TIME_BASE: Effect = Restart("it moves the output time base (every program's Δ)");
 const SOCKETS: Effect = Restart("the output's sockets and pacers are made at start");
@@ -85,8 +93,10 @@ const PROGRAMS: Effect = Restart(
 );
 const INPUT_CLOCK: Effect =
     Restart("every input's mapper sessions are made with it (`MapperConfig::lock`)");
-const PASSTHROUGH: Effect =
-    Restart("passthrough's gates and queues are made with the program's input at start");
+const PASSTHROUGH: Effect = Restart(
+    "opting in or out of passthrough changes the program's queues to the hub and the audio \
+     thread, its decoder's hold and its tracks' rate accounting, which are made at start",
+);
 const IDENTITY: Effect = Restart(
     "it is part of the program's identity on air (PIDs, channel number, source_id, \
      service_type)",
@@ -147,7 +157,7 @@ pub const KEYS: &[KeyRule] = &[
     r("defaults.video.film", Switch),
     r("defaults.video.ladder", Switch),
     r("defaults.video.passthrough", PASSTHROUGH),
-    r("defaults.video.vbv_delay", PASSTHROUGH),
+    r("defaults.video.vbv_delay", Gates),
     r("defaults.audio", Track),
     r("defaults.audio[]", Track),
     r("defaults.audio[].language", Track),
@@ -157,7 +167,7 @@ pub const KEYS: &[KeyRule] = &[
     r("defaults.audio[].label", Tables),
     r("defaults.audio[].input_track", Track),
     r("defaults.audio[].passthrough", PASSTHROUGH),
-    r("defaults.audio[].trusted_dialnorm", PASSTHROUGH),
+    r("defaults.audio[].trusted_dialnorm", Gates),
     r("defaults.standby_input", Input),
     r("defaults.captions.from", Switch),
     r("defaults.captions.file", InPlace),
@@ -207,7 +217,7 @@ pub const KEYS: &[KeyRule] = &[
     r("tuning.decode.*", DECODE),
     r("tuning.statmux.*", InPlace),
     r("tuning.overload.*", InPlace),
-    r("tuning.passthrough.*", PASSTHROUGH),
+    r("tuning.passthrough.*", Gates),
     r("tuning.guide.gps_leap_seconds", STT),
     r("tuning.guide.ett_unique_extension", Tables),
     r("tuning.guide.service_location", Tables),

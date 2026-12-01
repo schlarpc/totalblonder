@@ -358,9 +358,23 @@ switch` a reload. Evidence:
     Without reloads it is flat (30 reloads that change nothing: 760,472 KiB before and
     after). It is ROCm's import path: any worker restart or re-announcement on HIP does the
     same; CUDA (nixark) uses exported regions, reused by lease, and maps no surface.
-- **Not built (2026-12-01), refused with the key and why:** passthrough opted in or out,
-  and video or audio changes of a passthrough program; programs and carriers added, removed
-  or moved; `--experiment FILE`; reconsidering the restart-only keys.
+- **Passthrough's gate settings by reload [built 2026-12-01]** (SPEC §13.4, GUIDE §15):
+  `[tuning.passthrough]`, `video.vbv_delay`, a track's `trusted_dialnorm`, for a program
+  whose opted-in streams stay the same (class *gates*). The program's live runner is made
+  anew with the new gates on the queues made at start, after its input's session ends
+  through the old gates. Real time on bagel (HIP): a program passing its looping file (the
+  server's own MPEG-2 480i and AC-3 output, 62 s) beside a slate program; reload
+  `settle_ms = 8000`: video passing → transcoding at the reload, live → slate 3 s later,
+  slate → live 5 s after, passing again 3 s later; reload `trusted_dialnorm = [20, 31]`: the
+  same, and now the sound passes too; a third file opting the track out: refused, nothing
+  changed. Self-check nothing at any severity; `tb-ts-verify` on the file nothing before the
+  server's stop (S1 `PID-MISSING` and S2 `PTS-REPETITION` in the last second, at the end of
+  the run); ffmpeg strict decode of the program clean. Plan unit test.
+- **Not built (2026-12-01), refused with the key and why:** opting a stream into or out of
+  passthrough (the queues to the hub and the audio thread, the decoder's hold and the
+  track's place in the flexible audio budget are made at start for the streams opted in
+  then), video or audio track changes of a passthrough program; programs and carriers
+  added, removed or moved; `--experiment FILE`; reconsidering the restart-only keys.
 - Found and fixed on the way: a changed table kept its carousel schedule, so an MGT announced
   EIT-4..7 versions up to 30 s before they were sent (`MGT-VERSION`, any guide change); a
   switch from a shorter frame period to a longer one (720p → 480i, also a step down a 720p

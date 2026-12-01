@@ -138,8 +138,9 @@ struct Runner {
     /// The input's configured id.
     name: String,
     taps: Taps,
-    /// The program fed with passthrough, if any (it is then the only one).
-    pass: Option<ProgramId>,
+    /// The program fed with passthrough and its gates' settings, if any (it is then the
+    /// only one).
+    pass: Option<PassKey>,
     own: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
     region: Option<usize>,
@@ -157,8 +158,20 @@ struct Want {
     key: RunnerKey,
     input: InputPlan,
     taps: Vec<TapTarget>,
-    pass: Option<ProgramId>,
+    pass: Option<PassKey>,
+    /// The gates' setup for `pass`.
+    pass_setup: Option<crate::pass::PassSetup>,
 }
+
+/// A program fed with passthrough and its gates' settings: its video's and each track's
+/// (`None`: not opted in), and `[tuning.passthrough]`. A runner whose key changes is made
+/// anew (its gates with it).
+type PassKey = (
+    ProgramId,
+    Option<crate::config::VideoPassPlan>,
+    Vec<Option<crate::config::AudioPassPlan>>,
+    crate::config::PassPlan,
+);
 
 /// The live inputs while the server runs (module documentation).
 pub struct InputSet {
@@ -243,22 +256,58 @@ impl InputSet {
                     _ => RunnerKey::Shared(*iid),
                 };
                 let tap = self.tap(ends, role);
-                let pass = (role == 0 && opted(p) && ends.pass.is_some()).then_some(p.id);
+                let pass = (role == 0 && opted(p) && ends.pass.is_some()).then(|| {
+                    (
+                        p.id,
+                        p.passthrough,
+                        p.audio.iter().map(|a| a.passthrough).collect(),
+                        plant.passthrough.clone(),
+                    )
+                });
+                let setup = pass.as_ref().and_then(|_| self.pass_setup(ends, p, plant));
                 match out.iter_mut().find(|w| w.key == key) {
                     Some(w) => {
                         w.taps.push(tap);
-                        w.pass = w.pass.or(pass);
+                        if w.pass.is_none() {
+                            w.pass = pass;
+                            w.pass_setup = setup;
+                        }
                     }
                     None => out.push(Want {
                         key,
                         input: input.clone(),
                         taps: vec![tap],
                         pass,
+                        pass_setup: setup,
                     }),
                 }
             }
         }
         out
+    }
+
+    /// The gates' setup of `p` under `plant`: its queues to the hub and the audio thread
+    /// (made at start, for the streams that opted in then), its targets and the gates'
+    /// settings as the plan has them now.
+    fn pass_setup(
+        &self,
+        ends: &ProgramEnds,
+        p: &ProgramPlan,
+        plant: &Plant,
+    ) -> Option<crate::pass::PassSetup> {
+        let mut s = ends.pass.clone()?;
+        s.cfg = crate::pass::gate_config(&plant.passthrough, self.delay);
+        s.video = s.video.and_then(|(_, tx)| {
+            crate::pass::video_target(p, &plant.passthrough, self.p0, plant.output.pcr_interval_ms)
+                .map(|t| (t, tx))
+        });
+        s.audio = s
+            .audio
+            .into_iter()
+            .zip(&p.audio)
+            .map(|(x, a)| x.and_then(|(_, tx)| Some((crate::pass::audio_target(a, self.p0)?, tx))))
+            .collect();
+        Some(s)
     }
 
     fn tap(&self, ends: &ProgramEnds, role: usize) -> TapTarget {
@@ -280,6 +329,7 @@ impl InputSet {
     pub fn apply(&mut self, plant: &Plant) -> anyhow::Result<Vec<String>> {
         self.reap();
         self.leap = Some(plant.leap);
+        self.pass_plan = plant.passthrough.clone();
         let mut ids = self.ids.clone();
         let carried = ids.carry(&plant.inputs);
         let wants = self.wants(plant, &carried);
@@ -321,9 +371,22 @@ impl InputSet {
                 }
             }
         }
-        // 2. stop the old ones
+        // 2. stop the old ones (a program whose gates are made anew goes down its chain
+        // and comes back up, as for another input)
         for k in &stopping {
             if let Some(r) = self.runners.remove(k) {
+                if let Some((p, ..)) = &r.pass
+                    && wants
+                        .iter()
+                        .any(|w| w.key == *k && w.input == r.input && w.pass.is_some())
+                    && let Some(e) = self.programs.get(p)
+                {
+                    e.stats.rewired[0].store(true, Ordering::Relaxed);
+                    actions.push(format!(
+                        "service {:?}: passthrough gates made anew",
+                        e.service
+                    ));
+                }
                 actions.push(format!("input {:?}: stopped", r.name));
                 r.own.store(true, Ordering::Relaxed);
                 self.retire(r, &barrier);
@@ -412,10 +475,7 @@ impl InputSet {
         let name = w.input.id().to_owned();
         let own = Arc::new(AtomicBool::new(false));
         let taps = Taps::new(w.taps.clone());
-        let pass = w
-            .pass
-            .and_then(|p| self.programs.get(&p))
-            .and_then(|e| e.pass.clone());
+        let pass = w.pass_setup.clone();
         let priority = crate::decode::Priority::new(
             w.taps
                 .iter()
@@ -448,7 +508,7 @@ impl InputSet {
             input: w.input.clone(),
             name: name.clone(),
             taps: taps.clone(),
-            pass: w.pass,
+            pass: w.pass.clone(),
             own: own.clone(),
             threads: Vec::new(),
             region: None,
