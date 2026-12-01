@@ -127,11 +127,12 @@
               openFirewall = true;
               settings = {
                 video.device = "ref";
-                input = [
-                  { id = "a"; kind = "rtmp"; bind = "0.0.0.0:1935"; }
-                  { id = "b"; kind = "ts_udp"; bind = "[::]:5004"; }
-                  { id = "c"; kind = "file"; path = "/x.ts"; }
-                ];
+                input = {
+                  rtmp = [ { id = "a"; bind = "0.0.0.0:1935"; key = "k"; } ];
+                  udp = [ { id = "b"; bind = "[::]:5004"; } ];
+                  srt = [ { id = "d"; bind = "0.0.0.0:9000"; } ];
+                  file = [ { id = "c"; path = "/x.ts"; } ];
+                };
               };
             };
             svc = c: c.systemd.services.totalblonder.serviceConfig;
@@ -152,6 +153,7 @@
             ${check (lib.elem "/dev/nvidia0 rw" (svc plain).DeviceAllow) "NVIDIA nodes by default"}
             ${check (lib.elem 1935 open.networking.firewall.allowedTCPPorts) "RTMP port"}
             ${check (lib.elem 5004 open.networking.firewall.allowedUDPPorts) "TS/UDP port"}
+            ${check (lib.elem 9000 open.networking.firewall.allowedUDPPorts) "SRT port"}
             ${check (!lib.elem 1935 plain.networking.firewall.allowedTCPPorts) "closed by default"}
             echo ${lib.escapeShellArg plain.systemd.services.totalblonder.environment.TB_AVWORKER} | grep -q tb-avworker
             echo ${lib.escapeShellArg plain.systemd.services.totalblonder.environment.TB_ENCWORKER} | grep -q tb-encworker

@@ -650,253 +650,203 @@ name = "S49"
 channel = "108.2"
 source_id = 50
 
-[[input]]
+[[input.file]]
 id = "in0"
-kind = "file"
 path = "@CLIPS@/h264_1080p30.ts"
 
-[[input]]
+[[input.file]]
 id = "in1"
-kind = "file"
 path = "@CLIPS@/h264_1080i.ts"
 
-[[input]]
+[[input.file]]
 id = "in2"
-kind = "file"
 path = "@CLIPS@/mpeg2_480i.ts"
 
-[[input]]
+[[input.file]]
 id = "in3"
-kind = "file"
 path = "@CLIPS@/h264_720p60.ts"
 
-[[input]]
+[[input.file]]
 id = "in4"
-kind = "file"
 path = "@CLIPS@/hevc10_1080p30.ts"
 
-[[input]]
+[[input.file]]
 id = "in5"
-kind = "file"
 path = "@CLIPS@/h264_480p_4x3.ts"
 
-[[input]]
+[[input.file]]
 id = "in6"
-kind = "file"
 path = "@CLIPS@/film24.ts"
 
-[[input]]
+[[input.file]]
 id = "in7"
-kind = "file"
 path = "@CLIPS@/change.ts"
 
-[[input]]
+[[input.file]]
 id = "in8"
-kind = "file"
 path = "@CLIPS@/h264_1080p30.ts"
 
-[[input]]
+[[input.file]]
 id = "in9"
-kind = "file"
 path = "@CLIPS@/h264_1080i.ts"
 
-[[input]]
+[[input.file]]
 id = "in10"
-kind = "file"
 path = "@CLIPS@/mpeg2_480i.ts"
 
-[[input]]
+[[input.file]]
 id = "in11"
-kind = "file"
 path = "@CLIPS@/h264_720p60.ts"
 
-[[input]]
+[[input.file]]
 id = "in12"
-kind = "file"
 path = "@CLIPS@/hevc10_1080p30.ts"
 
-[[input]]
+[[input.file]]
 id = "in13"
-kind = "file"
 path = "@CLIPS@/h264_480p_4x3.ts"
 
-[[input]]
+[[input.file]]
 id = "in14"
-kind = "file"
 path = "@CLIPS@/film24.ts"
 
-[[input]]
+[[input.file]]
 id = "in15"
-kind = "file"
 path = "@CLIPS@/change.ts"
 
-[[input]]
+[[input.file]]
 id = "in16"
-kind = "file"
 path = "@CLIPS@/h264_1080p30.ts"
 
-[[input]]
+[[input.file]]
 id = "in17"
-kind = "file"
 path = "@CLIPS@/h264_1080i.ts"
 
-[[input]]
+[[input.file]]
 id = "in18"
-kind = "file"
 path = "@CLIPS@/mpeg2_480i.ts"
 
-[[input]]
+[[input.file]]
 id = "in19"
-kind = "file"
 path = "@CLIPS@/h264_720p60.ts"
 
-[[input]]
+[[input.file]]
 id = "in20"
-kind = "file"
 path = "@CLIPS@/hevc10_1080p30.ts"
 
-[[input]]
+[[input.file]]
 id = "in21"
-kind = "file"
 path = "@CLIPS@/h264_480p_4x3.ts"
 
-[[input]]
+[[input.file]]
 id = "in22"
-kind = "file"
 path = "@CLIPS@/film24.ts"
 
-[[input]]
+[[input.file]]
 id = "in23"
-kind = "file"
 path = "@CLIPS@/change.ts"
 
-[[input]]
+[[input.file]]
 id = "in24"
-kind = "file"
 path = "@CLIPS@/h264_1080p30.ts"
 
-[[input]]
+[[input.file]]
 id = "in25"
-kind = "file"
 path = "@CLIPS@/h264_1080i.ts"
 
-[[input]]
+[[input.file]]
 id = "in26"
-kind = "file"
 path = "@CLIPS@/mpeg2_480i.ts"
 
-[[input]]
+[[input.file]]
 id = "in27"
-kind = "file"
 path = "@CLIPS@/h264_720p60.ts"
 
-[[input]]
+[[input.file]]
 id = "in28"
-kind = "file"
 path = "@CLIPS@/hevc10_1080p30.ts"
 
-[[input]]
+[[input.file]]
 id = "in29"
-kind = "file"
 path = "@CLIPS@/h264_480p_4x3.ts"
 
-[[input]]
+[[input.file]]
 id = "in30"
-kind = "file"
 path = "@CLIPS@/film24.ts"
 
-[[input]]
+[[input.file]]
 id = "in31"
-kind = "file"
 path = "@CLIPS@/change.ts"
 
-[[input]]
+[[input.file]]
 id = "in32"
-kind = "file"
 path = "@CLIPS@/h264_1080p30.ts"
 
-[[input]]
+[[input.file]]
 id = "in33"
-kind = "file"
 path = "@CLIPS@/h264_1080i.ts"
 
-[[input]]
+[[input.file]]
 id = "in34"
-kind = "file"
 path = "@CLIPS@/mpeg2_480i.ts"
 
-[[input]]
+[[input.file]]
 id = "in35"
-kind = "file"
 path = "@CLIPS@/h264_720p60.ts"
 
-[[input]]
+[[input.file]]
 id = "in36"
-kind = "file"
 path = "@CLIPS@/hevc10_1080p30.ts"
 
-[[input]]
+[[input.file]]
 id = "in37"
-kind = "file"
 path = "@CLIPS@/h264_480p_4x3.ts"
 
-[[input]]
+[[input.file]]
 id = "in38"
-kind = "file"
 path = "@CLIPS@/film24.ts"
 
-[[input]]
+[[input.file]]
 id = "in39"
-kind = "file"
 path = "@CLIPS@/change.ts"
 
-[[input]]
+[[input.file]]
 id = "in40"
-kind = "file"
 path = "@CLIPS@/h264_1080p30.ts"
 
-[[input]]
+[[input.file]]
 id = "in41"
-kind = "file"
 path = "@CLIPS@/h264_1080i.ts"
 
-[[input]]
+[[input.file]]
 id = "in42"
-kind = "file"
 path = "@CLIPS@/mpeg2_480i.ts"
 
-[[input]]
+[[input.file]]
 id = "in43"
-kind = "file"
 path = "@CLIPS@/h264_720p60.ts"
 
-[[input]]
+[[input.file]]
 id = "in44"
-kind = "file"
 path = "@CLIPS@/hevc10_1080p30.ts"
 
-[[input]]
+[[input.file]]
 id = "in45"
-kind = "file"
 path = "@CLIPS@/h264_480p_4x3.ts"
 
-[[input]]
+[[input.file]]
 id = "in46"
-kind = "file"
 path = "@CLIPS@/film24.ts"
 
-[[input]]
+[[input.file]]
 id = "in47"
-kind = "file"
 path = "@CLIPS@/change.ts"
 
-[[input]]
+[[input.file]]
 id = "in48"
-kind = "file"
 path = "@CLIPS@/h264_1080p30.ts"
 
-[[input]]
+[[input.file]]
 id = "in49"
-kind = "file"
 path = "@CLIPS@/h264_1080i.ts"
 

@@ -1,4 +1,3 @@
-[[input]]
+[[input.udp]]
 id = "in0"
-kind = "ts_udp"
 bind = "127.0.0.1:5600"

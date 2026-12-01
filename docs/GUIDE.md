@@ -86,7 +86,7 @@ ignored.
 | `[[carrier]]` | One QAM carrier: its modulator input slot, destination address, programs |
 | `[[carrier.program]]` | One TV channel inside a carrier: video format, rates, audio, inputs |
 | `[[service]]` | A channel's identity: number, short and long name, source id |
-| `[[input]]` | A live source: RTMP, SRT, HLS, MPEG-TS over UDP/RTP, or a file |
+| `[[input.rtmp]]`, `[[input.udp]]`, `[[input.srt]]`, `[[input.hls]]`, `[[input.file]]` | A live source, one array per kind: each takes only its own keys |
 | `[statmux]` | Sharing a carrier's bit rate between its programs |
 | `[overload]` | Stepping a program down to a smaller format when the GPU falls behind |
 | `[device]` | The modulator supervisor |
@@ -116,7 +116,7 @@ A **program** is one TV channel inside a carrier. A carrier holds up to six prog
   service = "wall"                       # a [[service]] id
   video = { format = "720p59.94", max_kbps = 12000, min_kbps = 3000 }
   audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  live = "studio"                        # an [[input]] id
+  live = "studio"                        # an input id
   standby = "loop"                       # shown while the live input is away
 ```
 
@@ -206,9 +206,8 @@ server can decode gives a silent program, and the server logs a warning that say
 ### RTMP (push)
 
 ```toml
-[[input]]
+[[input.rtmp]]
 id = "studio"
-kind = "rtmp"
 bind = "0.0.0.0:1935"
 app = "live"
 key = "wall"
@@ -227,12 +226,11 @@ several audio tracks in one stream (they reach the program's audio tracks in ord
 ### SRT (push)
 
 ```toml
-[[input]]
+[[input.srt]]
 id = "field"
-kind = "srt"
 bind = "0.0.0.0:9000"
 passphrase = "at least ten characters"   # optional; AES-128
-latency_ms = 200                         # how long lost packets may take to be resent
+buffer_ms = 200                         # how long lost packets may take to be resent
 ```
 
 SRT carries MPEG-TS and recovers lost packets, so it suits Wi-Fi and internet links. Because
@@ -249,30 +247,28 @@ Use `-map 0` so that ffmpeg sends every audio stream, not only the first.
 ### MPEG-TS over UDP or RTP (push)
 
 ```toml
-[[input]]
+[[input.udp]]
 id = "encoder"
-kind = "ts_udp"
 bind = "0.0.0.0:5000"
-source = "192.0.2.10"         # optional: take datagrams from this address only
+sender = "192.0.2.10"         # optional: take datagrams from this address only
 ```
 
 The input accepts raw MPEG-TS datagrams and RTP, and reorders RTP. It has no loss recovery.
-UDP has no connection to refuse: without `source`, whoever can reach the port is the input.
+UDP has no connection to refuse: without `sender`, whoever can reach the port is the input.
 Set it, or bind to an address only the encoder's network reaches, when other machines (the
 modulator's networks among them) can reach this one.
 
 ### HLS and Low-Latency HLS (pull)
 
 ```toml
-[[input]]
+[[input.hls]]
 id = "web"
-kind = "hls"
 url = "https://example.com/live/master.m3u8"
-max_kbps = 8000           # optional: the highest variant bit rate to take
+max_variant_kbps = 8000           # optional: the highest variant bit rate to take
 ```
 
 The URL can be a multivariant playlist or a media playlist. The input takes the variant with
-the highest bandwidth (within `max_kbps`), plus every audio rendition of that variant. Each
+the highest bandwidth (within `max_variant_kbps`), plus every audio rendition of that variant. Each
 rendition's `LANGUAGE` labels its audio, so a program's second audio track can take it (§6).
 Segments can be MPEG-TS or fragmented MP4 (CMAF).
 
@@ -321,9 +317,8 @@ The `EXT-X-DATERANGE` lines become the program guide (§7.2).
 ### Files
 
 ```toml
-[[input]]
+[[input.file]]
 id = "loop"
-kind = "file"
 path = "/srv/totalblonder/standby.ts"
 ```
 

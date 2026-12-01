@@ -1,5 +1,4 @@
-[[input]]
+[[input.srt]]
 id = "in0"
-kind = "srt"
 bind = "127.0.0.1:9100"
-latency_ms = 200
+buffer_ms = 200

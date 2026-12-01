@@ -224,35 +224,38 @@ name = "NEWS"
 channel = "21.2"
 source_id = 4
 
-[[input]]
-id = "loop"
-kind = "file"                 # an MPEG-TS file, looped, paced by its own time stamps
+# Inputs: one array per kind, [[input.rtmp]], [[input.udp]], [[input.srt]], [[input.hls]] and
+# [[input.file]]; each takes only its own keys. Ids are unique across all kinds.
+[[input.file]]
+id = "loop"                   # an MPEG-TS file, looped, paced by its own time stamps
 path = "/srv/totalblonder/standby.ts"
 
-[[input]]
-id = "studio"
-kind = "rtmp"                 # rtmp | ts_udp | srt | hls | file
+[[input.rtmp]]
+id = "studio"                 # an RTMP publisher
 bind = "127.0.0.1:1935"
-app = "live"
-key = "wall"
+app = "live"                  # the default
+key = "wall"                  # the stream key (printed as its length only)
 
-# [[input]]
-# id = "field"
-# kind = "srt"                # MPEG-TS over SRT, one caller at a time
-# bind = "0.0.0.0:9000"
-# passphrase = "at least ten characters"   # optional, AES-128
-# latency_ms = 200
+# [[input.udp]]
+# id = "encoder"              # MPEG-TS over UDP or RTP (unicast or multicast)
+# bind = "0.0.0.0:5004"
+# sender = "10.0.0.9"         # optional: take datagrams from this address only
 #
-# [[input]]
-# id = "web"
-# kind = "hls"                # HLS or Low-Latency HLS pull; audio renditions keep their LANGUAGE.
+# [[input.srt]]
+# id = "field"                # MPEG-TS over SRT, one caller at a time
+# bind = "0.0.0.0:9000"
+# passphrase = "at least ten characters"   # optional, AES-128 (printed redacted)
+# buffer_ms = 200             # SRT's receive buffer ("latency"): how long it waits for a lost packet
+#
+# [[input.hls]]
+# id = "web"                  # HLS or Low-Latency HLS pull; audio renditions keep their LANGUAGE.
 #                             # A VOD playlist with EXT-X-PROGRAM-DATE-TIME plays on its schedule,
 #                             # and its EXT-X-DATERANGEs of CLASS="totalblonder.program" with
 #                             # X-TITLE / X-DESCRIPTION / X-RATING
 #                             # are the guide of the services airing it (X-GUIDE="NO", or under a
 #                             # minute, keeps a bumper out; the show before it covers the gap).
 # url = "https://example.com/live/master.m3u8"
-# max_kbps = 8000             # optional: the highest variant bandwidth to take
+# max_variant_kbps = 8000     # optional: the highest variant bandwidth to take
 
 # A rating system of our own (SPEC §7.7), sent as a Rating Region Table. Receivers list it
 # among their parental controls ("downloadable" or "open V-chip" ratings); schedule events rate

@@ -66,8 +66,8 @@ struct File {
     carriers: Vec<CarrierFile>,
     #[serde(default, rename = "service")]
     services: Vec<ServiceFile>,
-    #[serde(default, rename = "input")]
-    inputs: Vec<InputFile>,
+    #[serde(default)]
+    input: InputsFile,
     #[serde(default, rename = "rating_system")]
     rating_systems: Vec<RatingSystemFile>,
     /// Experimental settings for an investigation on the plant (GUIDE §13); not for
@@ -623,25 +623,83 @@ struct ServiceFile {
     service_type: Option<String>,
 }
 
+/// `[[input.KIND]]`: the live and standby sources, one array per kind, so each kind takes its
+/// own keys and no other (a key of another kind is an unknown key, refused).
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+struct InputsFile {
+    /// RTMP publishers.
+    rtmp: Vec<RtmpInputFile>,
+    /// MPEG-TS over UDP or RTP.
+    udp: Vec<UdpInputFile>,
+    /// MPEG-TS over SRT.
+    srt: Vec<SrtInputFile>,
+    /// HLS and Low-Latency HLS pulls.
+    hls: Vec<HlsInputFile>,
+    /// MPEG-TS files, looped.
+    file: Vec<FileInputFile>,
+}
+
+/// `[[input.rtmp]]`: an RTMP listener taking one publisher on `app`/`key`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct InputFile {
+struct RtmpInputFile {
     id: String,
-    kind: String,
-    bind: Option<std::net::SocketAddr>,
-    /// TS over UDP: the only address datagrams are taken from; none: any sender.
-    source: Option<std::net::IpAddr>,
-    app: Option<String>,
-    key: Option<String>,
-    path: Option<PathBuf>,
-    /// SRT: the passphrase (10 to 79 characters) a caller must use; none: unencrypted.
+    bind: std::net::SocketAddr,
+    #[serde(default = "live_app")]
+    app: String,
+    /// The stream key (secret: printed as its length only).
+    key: String,
+}
+
+fn live_app() -> String {
+    "live".into()
+}
+
+/// `[[input.udp]]`: MPEG-TS over UDP or RTP.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UdpInputFile {
+    id: String,
+    bind: std::net::SocketAddr,
+    /// The only address datagrams are taken from; none: any sender.
+    sender: Option<std::net::IpAddr>,
+}
+
+/// `[[input.srt]]`: MPEG-TS over SRT, one caller at a time.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SrtInputFile {
+    id: String,
+    bind: std::net::SocketAddr,
+    /// The passphrase (10 to 79 characters) a caller must use; none: unencrypted.
     passphrase: Option<String>,
-    /// SRT: the receive latency, ms (default 200).
-    latency_ms: Option<u64>,
-    /// HLS: the playlist URL.
-    url: Option<String>,
-    /// HLS: the highest variant `BANDWIDTH` to take, kbit/s (default: the highest there is).
-    max_kbps: Option<u64>,
+    /// SRT's receive buffer (its "latency"): how long it waits for a lost packet, ms.
+    #[serde(default = "srt_buffer_ms")]
+    buffer_ms: u64,
+}
+
+fn srt_buffer_ms() -> u64 {
+    200
+}
+
+/// `[[input.hls]]`: an HLS or Low-Latency HLS pull.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HlsInputFile {
+    id: String,
+    /// The multivariant or media playlist.
+    url: String,
+    /// The highest variant `BANDWIDTH` to take, kbit/s (default: the highest there is).
+    max_variant_kbps: Option<u64>,
+}
+
+/// `[[input.file]]`: an MPEG-TS file, looped, paced by its own time stamps.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileInputFile {
+    id: String,
+    path: PathBuf,
 }
 
 // ------------------------------------------------------------------ the validated model
@@ -2453,89 +2511,80 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
     }
     let mut inputs = Vec::new();
     let mut input_ids = HashSet::new();
-    for i in &f.inputs {
-        if !input_ids.insert(i.id.clone()) {
-            return Err(rule(format!("input {:?} defined twice", i.id)));
-        }
-        let need_bind = || {
-            i.bind
-                .ok_or_else(|| rule(format!("input {:?} needs bind", i.id)))
-        };
-        if i.source.is_some() && i.kind != "ts_udp" {
-            return Err(rule(format!(
-                "input {:?}: source is for ts_udp inputs (the address datagrams are taken from)",
-                i.id
-            )));
-        }
-        inputs.push(match i.kind.as_str() {
-            "rtmp" => InputPlan::Rtmp {
-                id: i.id.clone(),
-                bind: need_bind()?,
-                app: i.app.clone().unwrap_or_else(|| "live".into()),
-                key: i
-                    .key
-                    .clone()
-                    .map(tb_rtmp::StreamKey::from)
-                    .ok_or_else(|| rule(format!("rtmp input {:?} needs key", i.id)))?,
-            },
-            "ts_udp" => InputPlan::TsUdp {
-                id: i.id.clone(),
-                bind: need_bind()?,
-                source: i.source,
-            },
-            "file" => InputPlan::File {
-                id: i.id.clone(),
-                path: i
-                    .path
-                    .clone()
-                    .ok_or_else(|| rule(format!("file input {:?} needs path", i.id)))?,
-            },
-            "srt" => {
-                if let Some(p) = &i.passphrase
-                    && !(10..=79).contains(&p.chars().count())
-                {
-                    return Err(rule(format!(
-                        "srt input {:?}: passphrase must be 10 to 79 characters",
-                        i.id
-                    )));
-                }
-                let ms = i.latency_ms.unwrap_or(200);
-                if !(20..=5000).contains(&ms) {
-                    return Err(rule(format!(
-                        "srt input {:?}: latency_ms must be 20..=5000",
-                        i.id
-                    )));
-                }
-                InputPlan::Srt {
-                    id: i.id.clone(),
-                    bind: need_bind()?,
-                    passphrase: i.passphrase.clone(),
-                    latency: std::time::Duration::from_millis(ms),
-                }
+    {
+        let i = &f.input;
+        let ids = i
+            .rtmp
+            .iter()
+            .map(|x| &x.id)
+            .chain(i.udp.iter().map(|x| &x.id))
+            .chain(i.srt.iter().map(|x| &x.id))
+            .chain(i.hls.iter().map(|x| &x.id))
+            .chain(i.file.iter().map(|x| &x.id));
+        for id in ids {
+            if !input_ids.insert(id.clone()) {
+                return Err(rule(format!("input {id:?} defined twice")));
             }
-            "hls" => {
-                let raw = i
-                    .url
-                    .as_deref()
-                    .ok_or_else(|| rule(format!("hls input {:?} needs url", i.id)))?;
-                let url = url::Url::parse(raw)
-                    .ok()
-                    .filter(|u| matches!(u.scheme(), "http" | "https"))
-                    .ok_or_else(|| {
-                        rule(format!("hls input {:?}: url {raw:?} is not http(s)", i.id))
-                    })?;
-                InputPlan::Hls {
-                    id: i.id.clone(),
-                    url,
-                    max_bandwidth: i.max_kbps.map(|k| k * 1000),
-                }
-            }
-            x => {
+        }
+        for x in &i.rtmp {
+            inputs.push(InputPlan::Rtmp {
+                id: x.id.clone(),
+                bind: x.bind,
+                app: x.app.clone(),
+                key: tb_rtmp::StreamKey::from(x.key.clone()),
+            });
+        }
+        for x in &i.udp {
+            inputs.push(InputPlan::TsUdp {
+                id: x.id.clone(),
+                bind: x.bind,
+                source: x.sender,
+            });
+        }
+        for x in &i.srt {
+            if let Some(p) = &x.passphrase
+                && !(10..=79).contains(&p.chars().count())
+            {
                 return Err(rule(format!(
-                    "input kind {x:?}: rtmp, ts_udp, srt, hls or file"
+                    "input.srt {:?}: passphrase must be 10 to 79 characters",
+                    x.id
                 )));
             }
-        });
+            if !(20..=5000).contains(&x.buffer_ms) {
+                return Err(rule(format!(
+                    "input.srt {:?}: buffer_ms {} must be 20..=5000 (default 200)",
+                    x.id, x.buffer_ms
+                )));
+            }
+            inputs.push(InputPlan::Srt {
+                id: x.id.clone(),
+                bind: x.bind,
+                passphrase: x.passphrase.clone(),
+                latency: std::time::Duration::from_millis(x.buffer_ms),
+            });
+        }
+        for x in &i.hls {
+            let url = url::Url::parse(&x.url)
+                .ok()
+                .filter(|u| matches!(u.scheme(), "http" | "https"))
+                .ok_or_else(|| {
+                    rule(format!(
+                        "input.hls {:?}: url {:?} is not http(s)",
+                        x.id, x.url
+                    ))
+                })?;
+            inputs.push(InputPlan::Hls {
+                id: x.id.clone(),
+                url,
+                max_bandwidth: x.max_variant_kbps.map(|k| k * 1000),
+            });
+        }
+        for x in &i.file {
+            inputs.push(InputPlan::File {
+                id: x.id.clone(),
+                path: x.path.clone(),
+            });
+        }
     }
 
     let pass = pass_plan(&f.passthrough)?;
@@ -3489,6 +3538,47 @@ pub(crate) mod tests {
         assert_eq!(load("").unwrap().state, None);
     }
 
+    /// Each kind of input takes its own keys and no other: a passphrase on a file input, or a
+    /// bind on an HLS one, is an unknown key (it used to load and be ignored).
+    #[test]
+    fn an_input_takes_only_the_keys_of_its_kind() {
+        let ok = load(
+            "[[input.srt]]\nid = \"a\"\nbind = \"0.0.0.0:9000\"\npassphrase = \"0123456789\"\n\
+             [[input.file]]\nid = \"b\"\npath = \"/x.ts\"\n\
+             [[input.udp]]\nid = \"c\"\nbind = \"0.0.0.0:5000\"\nsender = \"10.0.0.1\"\n\
+             [[input.hls]]\nid = \"d\"\nurl = \"https://h/x.m3u8\"\nmax_variant_kbps = 8000\n\
+             [[input.rtmp]]\nid = \"e\"\nbind = \"0.0.0.0:1935\"\nkey = \"k\"\n",
+        )
+        .unwrap();
+        assert_eq!(ok.inputs.len(), 5);
+        for (bad, key) in [
+            (
+                "[[input.file]]\nid = \"b\"\npath = \"/x.ts\"\npassphrase = \"0123456789\"\n",
+                "passphrase",
+            ),
+            (
+                "[[input.hls]]\nid = \"d\"\nurl = \"https://h/x\"\nbind = \"0.0.0.0:1\"\n",
+                "bind",
+            ),
+            (
+                "[[input.udp]]\nid = \"c\"\nbind = \"0.0.0.0:5000\"\nbuffer_ms = 200\n",
+                "buffer_ms",
+            ),
+            (
+                "[[input.rtmp]]\nid = \"e\"\nbind = \"0.0.0.0:1935\"\n",
+                "key",
+            ),
+            ("[[input.tcp]]\nid = \"f\"\n", "tcp"),
+            (
+                "[[input.file]]\nid = \"b\"\npath = \"/x\"\n[[input.udp]]\nid = \"b\"\nbind = \"0.0.0.0:1\"\n",
+                "twice",
+            ),
+        ] {
+            let e = load(bad).unwrap_err().to_string();
+            assert!(e.contains(key), "{bad}: {e}");
+        }
+    }
+
     /// A carrier of one or two programs with a live input each, for the passthrough keys.
     fn pass_cfg(head: &str, video: &str, audio: &str, second: &str) -> String {
         format!(
@@ -3498,8 +3588,8 @@ pub(crate) mod tests {
              {second}\
              [[service]]\nid = \"s\"\nname = \"S\"\nchannel = \"20.1\"\nsource_id = 1\n\
              [[service]]\nid = \"t\"\nname = \"T\"\nchannel = \"20.2\"\nsource_id = 2\n\
-             [[input]]\nid = \"in\"\nkind = \"ts_udp\"\nbind = \"127.0.0.1:5000\"\n\
-             [[input]]\nid = \"in2\"\nkind = \"ts_udp\"\nbind = \"127.0.0.1:5002\"\n"
+             [[input.udp]]\nid = \"in\"\nbind = \"127.0.0.1:5000\"\n\
+             [[input.udp]]\nid = \"in2\"\nbind = \"127.0.0.1:5002\"\n"
         )
     }
 
@@ -3917,7 +4007,7 @@ pub(crate) mod tests {
     fn seven_one_audio() {
         let one = |audio: &str, service_type: &str| {
             format!(
-                "[[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n[[carrier.program]]\nnumber = 1\nservice = \"s\"\nlive = \"in\"\nvideo = {{ format = \"480i\", max_kbps = 4000 }}\naudio = [ {audio} ]\n[[service]]\nid = \"s\"\nname = \"S\"\nchannel = \"20.1\"\nsource_id = 1\n{service_type}\n[[input]]\nid = \"in\"\nkind = \"rtmp\"\nbind = \"0.0.0.0:1935\"\napp = \"live\"\nkey = \"k\"\n"
+                "[[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n[[carrier.program]]\nnumber = 1\nservice = \"s\"\nlive = \"in\"\nvideo = {{ format = \"480i\", max_kbps = 4000 }}\naudio = [ {audio} ]\n[[service]]\nid = \"s\"\nname = \"S\"\nchannel = \"20.1\"\nsource_id = 1\n{service_type}\n[[input.rtmp]]\nid = \"in\"\nbind = \"0.0.0.0:1935\"\napp = \"live\"\nkey = \"k\"\n"
             )
         };
         let par = "service_type = \"parameterized\"";

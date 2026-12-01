@@ -69,10 +69,11 @@ let
       ];
     }
     .${vendor};
-  # The listeners' ports, for openFirewall: [[input]] binds of kind rtmp (TCP) and ts_udp (UDP).
-  inputs = cfg.settings.input or [ ];
+  # The listeners' ports, for openFirewall: [[input.rtmp]] binds (TCP), [[input.udp]] and
+  # [[input.srt]] binds (UDP).
+  inputs = cfg.settings.input or { };
   portOf = i: lib.toInt (lib.last (lib.splitString ":" i.bind));
-  portsOf = kind: map portOf (lib.filter (i: (i.kind or "") == kind && i ? bind) inputs);
+  portsOf = kind: map portOf (inputs.${kind} or [ ]);
 in
 {
   options.services.totalblonder = {
@@ -197,8 +198,8 @@ in
       type = lib.types.bool;
       default = false;
       description = ''
-        Open the firewall for the inputs in `settings`: the TCP port of each `rtmp` input and
-        the UDP port of each `ts_udp` and `srt` input (`hls` inputs pull, and need none). The control API is never opened: it has no
+        Open the firewall for the inputs in `settings`: the TCP port of each `input.rtmp` and
+        the UDP port of each `input.udp` and `input.srt` (`input.hls` pulls, and needs none). The control API is never opened: it has no
         authentication.
       '';
     };
@@ -208,7 +209,7 @@ in
       example = [ "lan" ];
       description = ''
         With `openFirewall`: the interfaces the input ports are opened on. `null` opens them on
-        every interface, and that includes the ones that face the modulator: a `ts_udp` input
+        every interface, and that includes the ones that face the modulator: an `input.udp`
         takes datagrams from any sender, so a machine on those networks could then be an input.
         Name the interfaces the encoders are on.
       '';
@@ -220,7 +221,7 @@ in
       let
         ports = {
           allowedTCPPorts = portsOf "rtmp";
-          allowedUDPPorts = portsOf "ts_udp" ++ portsOf "srt";
+          allowedUDPPorts = portsOf "udp" ++ portsOf "srt";
         };
       in
       if cfg.firewallInterfaces == null then

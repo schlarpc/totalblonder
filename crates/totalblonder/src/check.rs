@@ -260,8 +260,8 @@ mod tests {
              [[carrier.program]]\nnumber = 1\nservice = \"s\"\nlive = \"a\"\nstandby = \"b\"\n\
              video = {{ format = \"480i\", max_kbps = 4000 }}\n\
              [[service]]\nid = \"s\"\nname = \"S\"\nchannel = \"20.1\"\nsource_id = 1\n\
-             [[input]]\nid = \"a\"\nkind = \"file\"\npath = \"{}\"\n\
-             [[input]]\nid = \"b\"\nkind = \"file\"\npath = \"{}/missing.ts\"\n",
+             [[input.file]]\nid = \"a\"\npath = \"{}\"\n\
+             [[input.file]]\nid = \"b\"\npath = \"{}/missing.ts\"\n",
             dir.path().display(),
             there.display(),
             dir.path().display()
