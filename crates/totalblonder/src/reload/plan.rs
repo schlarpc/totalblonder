@@ -30,7 +30,7 @@ pub struct Limits {
     pub spare: u32,
 }
 
-/// Per program of `plans`, whether `[experiment] switch_every_s` gives it a second session.
+/// Per program of `plans`, whether the experiment's `switch_every_s` gives it a second session.
 fn switching(plant: &Plant, plans: &[&ProgramPlan]) -> Vec<bool> {
     plans
         .iter()
@@ -238,6 +238,9 @@ pub struct Plan {
     /// Carriers taken off (the running plan's; their programs are in [`Plan::removed`]):
     /// each ends once its programs have gone, after its last packets.
     pub carriers_removed: Vec<CarrierPlan>,
+    /// The experiment (`--experiment FILE`, GUIDE §13), when its file changed: the new one, or
+    /// none. The hub and the muxes take it at once.
+    pub experiment: Option<Option<crate::config::ExperimentPlan>>,
 }
 
 impl Plan {
@@ -254,11 +257,20 @@ impl Plan {
             && self.modulator.is_none()
             && self.carriers_added.is_empty()
             && self.carriers_removed.is_empty()
+            && self.experiment.is_none()
     }
 
     /// One line per action, for the reload's report.
     pub fn describe(&self) -> Vec<String> {
         let mut v = Vec::new();
+        match &self.experiment {
+            Some(Some(e)) => v.push(format!(
+                "experiment: now for {} (GUIDE §13; not for production)",
+                e.services.join(", ")
+            )),
+            Some(None) => v.push("experiment: ended".to_owned()),
+            None => {}
+        }
         for c in &self.carriers_removed {
             v.push(format!(
                 "carrier {}: taken off: its programs end, then its last tables, then its \
@@ -951,6 +963,36 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
             out.modulator = Some(b.desired.clone());
         }
     }
+    // the experiment (its own file): the hub's settings and the muxes' guard, at once; its
+    // passthrough block is in the gates, which are made with it
+    if old.experiment != new.experiment {
+        let block = |p: &Plant| -> Vec<(String, Option<(u64, u64)>)> {
+            p.carriers
+                .iter()
+                .flat_map(|c| &c.programs)
+                .filter(|p| p.passthrough.is_some())
+                .map(|q| {
+                    let b = p
+                        .experiment
+                        .as_ref()
+                        .filter(|e| e.applies(&q.service))
+                        .and_then(|e| e.pass_block);
+                    (q.service.clone(), b)
+                })
+                .collect()
+        };
+        let (a, b) = (block(old), block(new));
+        for (s, x) in &b {
+            if a.iter().any(|(t, y)| t == s && y != x) {
+                refused.push(refuse(
+                    format!("experiment: pass_block_every_s, pass_block_for_s of {s}"),
+                    "a passing program's gates are made with its block",
+                ));
+            }
+        }
+        m.experiment.clone_from(&new.experiment);
+        out.experiment = Some(new.experiment.clone());
+    }
     // the hub's arenas, sized at start, must hold the new plan's sessions and pictures
     refused.extend(limits.fit(new));
     // whatever is still different cannot be applied live
@@ -1073,11 +1115,6 @@ pub fn differences(a: &Plant, b: &Plant) -> Vec<Refusal> {
         passthrough,
         "[passthrough]",
         "passthrough's gates are made at start"
-    );
-    field!(
-        experiment,
-        "[experiment]",
-        "`[experiment]` is never applied live"
     );
     for c in &a.carriers {
         match b.carriers.iter().find(|x| x.id == c.id) {
@@ -1581,6 +1618,60 @@ mod tests {
     /// Passthrough's gate settings of a program that keeps the same streams opted in are
     /// live (its gates made anew): a track's `trusted_dialnorm`, `[tuning.passthrough]`.
     /// Opting a stream in or out, and its other changes, stay refused.
+    /// An experiment (its own file, GUIDE §13) starts, changes and ends with a reload; the
+    /// block of a passing program's passthrough is refused (its gates are made with it); a
+    /// schedule of switches that needs more sessions than the arenas hold is refused.
+    #[test]
+    fn an_experiment_changes_live() {
+        let a = crate::config::load(&base("", "")).unwrap();
+        let with = |t: &str| {
+            let mut b = a.clone();
+            b.experiment = crate::config::load_experiment(t, &a).unwrap();
+            b
+        };
+        let b = with("services = [\"s\"]\nswitch_fill = \"none\"\n");
+        let p = plan(&a, &b, &Limits::of(&a)).unwrap();
+        assert!(p.experiment.as_ref().is_some_and(Option::is_some) && !p.is_empty());
+        assert!(
+            p.describe()
+                .iter()
+                .any(|l| l.contains("experiment: now for s"))
+        );
+        let c = with("services = [\"s\", \"t\"]\nvideo_pause_every_s = 10\nvideo_pause_ms = 100\n");
+        assert!(plan(&b, &c, &Limits::of(&a)).unwrap().experiment.is_some());
+        let p = plan(&b, &a, &Limits::of(&a)).unwrap();
+        assert_eq!(p.experiment, Some(None));
+        assert!(plan(&b, &b, &Limits::of(&a)).unwrap().is_empty());
+        // a passing program's block
+        let pa = crate::config::load(&base(", passthrough = true", "")).unwrap();
+        assert!(pa.carriers[0].programs[0].passthrough.is_some());
+        let mut pb = pa.clone();
+        pb.experiment = crate::config::load_experiment(
+            "services = [\"s\"]\npass_block_every_s = 30\npass_block_for_s = 10\n",
+            &pa,
+        )
+        .unwrap();
+        let r: Vec<String> = plan(&pa, &pb, &Limits::of(&pa))
+            .unwrap_err()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert!(r.iter().any(|r| r.contains("pass_block")), "{r:?}");
+        // switches on a schedule beyond the arenas' room
+        let mut l = Limits::of(&a);
+        l.spare = 0;
+        for (_, n) in l.mpeg2_sessions.iter_mut() {
+            *n = (*n).min(2);
+        }
+        let s = with("services = [\"s\", \"t\"]\nswitch_every_s = 5\n");
+        let r: Vec<String> = plan(&a, &s, &l)
+            .unwrap_err()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert!(!r.is_empty(), "{r:?}");
+    }
+
     #[test]
     fn gate_settings_are_live() {
         let a = base("", "").replace(

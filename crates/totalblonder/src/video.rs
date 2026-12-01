@@ -292,7 +292,7 @@ pub struct HubSession {
     pub ctx: tracing::Span,
     /// Its passthrough, if its video opted in (`crate::pass`).
     pub pass: Option<HubPass>,
-    /// `[experiment]`, when it applies to the program (GUIDE §13; not for production).
+    /// an experiment, when it applies to the program (GUIDE §13; not for production).
     pub exp: Option<crate::config::ExperimentPlan>,
     /// An access unit could not be handed to the carrier (its queue was full): the next one
     /// may refer to it, and the carrier is told before it (`CarrierMsg::VideoLost`).
@@ -720,8 +720,8 @@ pub fn session_configs(plans: &[&ProgramPlan]) -> Vec<SessionConfig> {
 
 /// Every MPEG-2 session the hub's arenas are sized for, with its format (SPEC §12.1, §13.4):
 /// each MPEG-2 program's own; one more for each lower rung of its ladder and each raster it
-/// may follow its input to (SPEC §9.4.3); a second of its format for `[experiment]
-/// switch_every_s` (`switching`, per program); and per format of the MPEG-2 programs' ladders,
+/// may follow its input to (SPEC §9.4.3); a second of its format for the experiment's
+/// `switch_every_s` (`switching`, per program); and per format of the MPEG-2 programs' ladders,
 /// `1 + spare` more: one for a switch (the new session opened while the old one ends; the hub
 /// makes one at a time), and `spare` (`[tuning.gpu] spare_sessions`) for programs a reload
 /// adds or makes MPEG-2 (`crate::reload::Limits`, which counts the same way); and per raster
@@ -1061,6 +1061,9 @@ pub struct HubReload {
     /// Carriers taken off: with the statmux, each controller goes once the carrier's
     /// programs (in `remove`) have.
     pub carriers_gone: Vec<CarrierId>,
+    /// The experiment, when its file changed (GUIDE §13): every program's settings, its
+    /// schedules counted from this tick, and the muxes' guard that no video PID runs dry.
+    pub experiment: Option<Option<crate::config::ExperimentPlan>>,
 }
 
 /// The program `want` codes the same stream as `have`: no encoder switch is needed to go from
@@ -1614,7 +1617,7 @@ fn pass_reconfig(
 /// last DTS, and the new stream's first (no earlier than its DTS − D) must follow within
 /// [`PTS_GAP`] (TR 101 290 §5.2.2 item 2.5: a PTS every 700 ms).
 ///
-/// `exp` is the program's `[experiment]`, if any: its least lead raises the start delay
+/// `exp` is the program's an experiment, if any: its least lead raises the start delay
 /// (GUIDE §13).
 fn h264_start(
     plan: &ProgramPlan,
@@ -1839,7 +1842,7 @@ fn to_encoder<D: SurfaceDevice>(
         .is_some_and(|e| e.gap == crate::config::SwitchGap::Full);
     // H.264 enters at least SPLICE_MARGIN before it in any case, so the PID does not run dry
     // at the splice; MPEG-2 is kept from it by the fill, or by the mux's repeats. (Not where
-    // an `[experiment]` setting asks for the hole.)
+    // an experiment setting asks for the hole.)
     let margin = if s.exp.as_ref().is_none_or(|e| e.dry_guard()) {
         SPLICE_MARGIN
     } else {
@@ -1889,7 +1892,7 @@ const PTS_GAP: u64 = HZ * 6 / 10;
 /// has 10 Mbit of CPB).
 const SPLICE_MARGIN: u64 = tb_mux::VIDEO_DRY_MARGIN + tb_mux::URGENT_WINDOW;
 
-/// The switch fill (SPEC §12.1; off with `[experiment] switch_fill = "none"`): an outgoing MPEG-2 encoder whose
+/// The switch fill (SPEC §12.1; off with the experiment's `switch_fill = "none"`): an outgoing MPEG-2 encoder whose
 /// stream goes on with repeats of its last picture, one each frame period, until the incoming
 /// stream's first picture.
 #[derive(Debug, Clone, Copy)]
@@ -1939,7 +1942,7 @@ impl FilmFill {
     }
 }
 
-/// `[experiment] video_pause_every_s` (GUIDE §13): a pause of a program's pictures in
+/// the experiment's `video_pause_every_s` (GUIDE §13): a pause of a program's pictures in
 /// progress. From the first access unit at or after `from` that is not a B picture (its
 /// PTS is not its DTS, so every picture shown before it was kept), access units are dropped
 /// until a key frame at or after `to`, which the encoder is asked for at the frame presented
@@ -2067,7 +2070,7 @@ fn pass_fill(
 /// can occur at the end of coded data otherwise (no start code prefix inside a slice).
 const END_CODES: [[u8; 4]; 2] = [[0, 0, 1, 0xB7], [0, 0, 1, 0x0A]];
 
-/// `[experiment] switch_end_code = false` (GUIDE §13): the end code at the end of an outgoing
+/// the experiment's `switch_end_code = false` (GUIDE §13): the end code at the end of an outgoing
 /// stream's access unit is taken off.
 fn strip_end_code(data: &mut Vec<u8>) {
     if END_CODES.iter().any(|e| data.ends_with(e)) {
@@ -2075,7 +2078,7 @@ fn strip_end_code(data: &mut Vec<u8>) {
     }
 }
 
-/// `[experiment]` (GUIDE §13): the mux's parameters of a switch's new stream, as the
+/// an experiment (GUIDE §13): the mux's parameters of a switch's new stream, as the
 /// experiment asks. `keep_mux_rate`: the rate set last stays (the statmux may change it as
 /// before); `keep_buffer_delay`: the old stream's D and Rx (`old`) stay.
 fn exp_reconfig(
@@ -2155,7 +2158,7 @@ struct Per {
     first: Vec<bool>,
     /// Passthrough: where its coded pictures come from, the presentation time of the last
     /// frame its encoder was given, until when the encoder before a passed stream still has
-    /// access units in the mux, and `[experiment]`'s earlier start of the passed stream.
+    /// access units in the mux, and an experiment's earlier start of the passed stream.
     pass_state: Vec<PassState>,
     last_t: Vec<u64>,
     encoder_until: Vec<u64>,
@@ -2166,12 +2169,12 @@ struct Per {
     raster_want: Vec<Option<(Format, u64)>>,
     raster_refused: Vec<Option<Format>>,
     /// Outgoing encoders going on with repeats, the bytes the outgoing stream delivered after
-    /// a switch, and `[experiment]`'s pauses.
+    /// a switch, and an experiment's pauses.
     fill: Vec<Option<Fill>>,
     fill_tail: Vec<Option<Vec<(u64, usize)>>>,
     pause: Vec<Option<Pause>>,
     pause_next: Vec<Option<u64>>,
-    /// `[experiment] switch_every_s`: when its encoder is switched next.
+    /// the experiment's `switch_every_s`: when its encoder is switched next.
     exp_next: Vec<Option<u64>>,
     /// Film mode's assembler of display units into pictures.
     film: Vec<Option<FilmTrack<FieldSrc>>>,
@@ -2260,7 +2263,7 @@ impl Per {
             leaving,
             announce,
         } = self;
-        // (`[experiment]`'s schedules count from frame 0 for the programs of the start, from
+        // (an experiment's schedules count from frame 0 for the programs of the start, from
         // its start for one a reload adds)
         let from = if t == p0 { p0 } else { t };
         sent_at.push(VecDeque::new());
@@ -2808,6 +2811,29 @@ pub fn run<D: SurfaceDevice>(
                 g.set_plan(p);
             }
             joining.extend(r.add);
+            if let Some(e) = r.experiment {
+                let of = |s: &HubSession| e.clone().filter(|e| e.applies(&s.plan.service));
+                let mut told: Vec<CarrierId> = Vec::new();
+                for (i, s) in sessions.iter_mut().enumerate() {
+                    s.exp = of(s);
+                    let x = s.exp.as_ref();
+                    pause_next[i] = x.and_then(|e| e.pause).map(|(p, _)| t + p);
+                    exp_next[i] = x.and_then(|e| e.switch_every).map(|p| t + p);
+                    let on = x.is_none_or(crate::config::ExperimentPlan::dry_guard);
+                    let _ = s.tx.try_send(CarrierMsg::DryGuard(s.plan.id, on));
+                    if !told.contains(&s.carrier) {
+                        told.push(s.carrier);
+                        let _ = s.tx.try_send(CarrierMsg::SwitchLog(e.is_some()));
+                    }
+                }
+                for j in joining.iter_mut() {
+                    j.session.exp = of(&j.session);
+                }
+                tracing::warn!(
+                    services = ?e.as_ref().map(|e| e.services.clone()),
+                    "reload: the experiment changes (GUIDE §13; not for production)"
+                );
+            }
             to_remove.extend(r.remove);
             for (c, capt) in r.programs {
                 let Some(i) = sessions.iter().position(|s| s.plan.id == c.plan.id) else {
@@ -2908,7 +2934,7 @@ pub fn run<D: SurfaceDevice>(
                         // more before the last picture's PTS), and shown whole before the
                         // passed stream's first picture (SPEC §12.1).
                         let u = |t: tb_timeline::Ticks27| t.0.max(0) as u64;
-                        // `[experiment]`: the passed stream's first access unit may enter the
+                        // an experiment: the passed stream's first access unit may enter the
                         // mux at least the least lead before its DTS; the encoder ends earlier
                         // for it (GUIDE §13)
                         let nb = match s.exp.as_ref() {
@@ -3147,7 +3173,7 @@ pub fn run<D: SurfaceDevice>(
                     fill[i] = None;
                 }
             }
-            // `[experiment] video_pause_every_s`: a pause starts two frame periods ahead
+            // the experiment's `video_pause_every_s`: a pause starts two frame periods ahead
             if let Some(n) = pause_next[i]
                 && t >= n
                 && pause[i].is_none()
@@ -3586,7 +3612,7 @@ pub fn run<D: SurfaceDevice>(
                         );
                         ctl.set_slate(s.plan.id.statmux(), s.provider.on_slate());
                     }
-                    // `[experiment] video_pause_every_s`: dropped from the pause on, up to the
+                    // the experiment's `video_pause_every_s`: dropped from the pause on, up to the
                     // key frame after it
                     if let Some(p) = pause[i].as_mut() {
                         let d = au.dts.max(0) as u64 * 300;
@@ -3604,7 +3630,7 @@ pub fn run<D: SurfaceDevice>(
                                 last_kept_dts_ms = p.last_kept.map(|x| x / 27_000),
                                 key_dts_ms = d / 27_000,
                                 gap_dts_ms = p.last_kept.map(|x| (d - x) as f64 / 27_000.0),
-                                "[experiment] video pause: pictures dropped up to a key frame"
+                                "experiment: video pause: pictures dropped up to a key frame"
                             );
                             pause[i] = None;
                         } else {
@@ -4197,7 +4223,7 @@ pub fn run<D: SurfaceDevice>(
                 break;
             }
         }
-        // `[experiment] switch_every_s` (GUIDE §13): a new session of the format the program is
+        // the experiment's `switch_every_s` (GUIDE §13): a new session of the format the program is
         // on, when it is not switching already (else at the next tick).
         if step.is_none() {
             for i in 0..sessions.len() {
@@ -4411,8 +4437,8 @@ pub fn run<D: SurfaceDevice>(
                         let s = &mut sessions[i];
                         enc_last[i] = [0; 6];
                         // MPEG-2 to MPEG-2 (SPEC §12.1): the old session goes on with repeats to
-                        // the frame before the new one's first (below); not with `[experiment]
-                        // switch_fill = "none"` or `switch_overlap_ms`
+                        // the frame before the new one's first (below); not with the experiment's
+                        // `switch_fill = "none"` or `switch_overlap_ms`
                         let overlap = s.exp.as_ref().and_then(|e| e.overlap).filter(|_| {
                             s.plan.codec == CodecPlan::Mpeg2 && new_plan.codec == CodecPlan::Mpeg2
                         });
@@ -4445,7 +4471,7 @@ pub fn run<D: SurfaceDevice>(
                         // H.264: the new stream's first access unit enters SPLICE_MARGIN before
                         // the old stream's last DTS, so the PID does not run dry at the splice
                         // (the two share the buffer for that long, `SPLICE_MARGIN`);
-                        // `[experiment] switch_overlap_ms`: N ms before it, MPEG-2, no fill
+                        // the experiment's `switch_overlap_ms`: N ms before it, MPEG-2, no fill
                         let nb = match (splice.is_some(), overlap) {
                             (true, _) if s.exp.as_ref().is_none_or(|e| e.dry_guard()) => {
                                 // (and a picture more: `old_last_dts` is a bound from the

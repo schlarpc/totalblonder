@@ -731,7 +731,7 @@ pub struct PassSetup {
     /// Where the program's frame clock shows the live input's pictures
     /// (`crate::source::SourceStats::placement`).
     pub placement: crate::source::Placement,
-    /// `[experiment] pass_block_every_s`, `pass_block_for_s` (GUIDE §13): video passthrough
+    /// the experiment's `pass_block_every_s`, `pass_block_for_s` (GUIDE §13): video passthrough
     /// is held off for `.1` ticks of every `.0`, from process time 0.
     pub block: Option<(u64, u64)>,
 }
@@ -1045,7 +1045,7 @@ impl PassPath {
                 Some(Reason::gate(
                     Rule::Experiment,
                     format!(
-                        "[experiment] blocks passthrough {} s of every {} s",
+                        "experiment: blocks passthrough {} s of every {} s",
                         len / HZ,
                         every / HZ
                     ),
@@ -1542,7 +1542,7 @@ mod tests {
         assert!((-15 * 27_000..=45 * 27_000).contains(&e), "{e}");
     }
 
-    /// `[experiment] pass_block_every_s`, `pass_block_for_s`: the video gate is held off in
+    /// the experiment's `pass_block_every_s`, `pass_block_for_s`: the video gate is held off in
     /// the first part of every period and free in the rest; the sound is not held.
     #[test]
     fn an_experiment_blocks_video_passthrough_on_its_schedule() {

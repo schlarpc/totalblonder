@@ -126,6 +126,7 @@ fn run_opt(
             at,
             host: Some(totalblonder::config::Host::default()),
             reports: Some(log.clone()),
+            experiment: None,
         },
         tel(),
     )

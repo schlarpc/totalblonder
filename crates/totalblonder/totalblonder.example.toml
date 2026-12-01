@@ -228,24 +228,6 @@ name = "Japan (Eirin)"
              { abbrev = "R15+", text = "Restricted to 15 and over" },
              { abbrev = "R18+", text = "Restricted to 18 and over" } ]
 
-# [experiment]                # settings for an investigation on the plant, never for production (GUIDE §13)
-# services = ["wall"]         # the programs it applies to (required, at least one)
-# switch_every_s = 60         # every this many seconds a program's encoder is switched to a new session
-# pass_block_every_s = 60     # every this many seconds video passthrough is blocked ...
-# pass_block_for_s = 10       # ... for this long
-# switch_gap = "splice"       # "splice" or "full"
-# switch_min_lead_ms = 0      # the least lead of the new stream's first access unit
-# switch_end_code = true      # the outgoing stream ends with its end code
-# switch_keep_mux_rate = false
-# switch_keep_buffer_delay = false
-# switch_fill = "repeats"     # "repeats" (production) or "none" (the old hole, for comparison)
-# switch_overlap_ms = 50      # MPEG-2: the new session enters this long before the old last DTS, no fill
-# switch_gop_timecode = "restart"   # "restart" or "continue"
-# video_pause_every_s = 60    # every this many seconds the encoder delivers no pictures ...
-# video_pause_ms = 200        # ... for this long
-# video_pause_fill = "repeats"  # "repeats" (production) or "none" (the hole is left)
-# video_pause_key_ms = 33     # the key frame after a pause (default: one frame period later)
-
 # ------------------------------------------------------------------------------------ tuning
 # Internal tuning, restated standards and values measured on one machine. The defaults are what
 # the server was measured with; change one only for a reason you can measure.

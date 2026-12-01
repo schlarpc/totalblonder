@@ -122,7 +122,6 @@ const IDENTITY: Effect = Restart(
 );
 const STT: Effect = Restart("the STT's fields are in each mux's configuration, made at start");
 const STATMUX: Effect = Restart("turning the statmux on or off changes every carrier's rate model");
-const EXPERIMENT: Effect = Restart("`[experiment]` is never applied live (GUIDE §13)");
 const DECODE: Effect = Restart("the decoder pool and its placement are set up at start");
 
 /// Every key of the file and what a reload does with it. SPEC §13.4 prints this table.
@@ -245,9 +244,6 @@ pub const KEYS: &[KeyRule] = &[
     r("tuning.guide.placeholders", Tables),
     r("tuning.telemetry.*", TELEMETRY),
     r("tuning.modulator.*", MODULATOR),
-    // [experiment]
-    r("experiment", EXPERIMENT),
-    r("experiment.*", EXPERIMENT),
 ];
 
 /// [`KEYS`] as the Markdown table SPEC §13.4 carries (`totalblonder --reload-classes-md`; a

@@ -36,7 +36,7 @@
 //! follows), so a repeat never follows an end code. A PES that follows the one before back to
 //! back starts as soon as its token allows after it, so it is late only if the one before
 //! ended late.
-//! [`Mux::set_dry_guard`] turns this off for one program (`[experiment]`, GUIDE §13), and
+//! [`Mux::set_dry_guard`] turns this off for one program (an experiment, GUIDE §13), and
 //! [`Mux::end_video`] at the end of a stream.
 //!
 //! **PMT switches** (SPEC §7.8). [`Mux::pmt_at`] ties a program's new PMT to the next access
@@ -1753,7 +1753,7 @@ impl Mux {
 
     /// Turns the guarantee that program `i`'s video PID never runs dry on or off (on by
     /// default). Off, a stream that leaves a hole is sent as it is, and end codes stay where
-    /// they are: for comparison on the plant (`[experiment]`, GUIDE §13), never in
+    /// they are: for comparison on the plant (an experiment, GUIDE §13), never in
     /// production.
     pub fn set_dry_guard(&mut self, key: ProgramKey, on: bool) {
         if let Some(p) = find_mut(&mut self.programs, key) {

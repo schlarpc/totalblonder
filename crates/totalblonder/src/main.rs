@@ -1,5 +1,5 @@
-//! `totalblonder --config FILE [--offline SECONDS --out DIR [--reload-at SECONDS FILE]…]
-//! [--duration SECONDS] [--check [--env] [--device] [--explain]] [--reload]`
+//! `totalblonder --config FILE [--experiment FILE] [--offline SECONDS --out DIR [--reload-at
+//! SECONDS FILE]…] [--duration SECONDS] [--check [--env] [--device] [--explain]] [--reload]`
 #![allow(
     clippy::print_stdout,
     clippy::print_stderr,
@@ -13,7 +13,8 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use totalblonder::{config, runtime};
 
-const USAGE: &str = "totalblonder --config FILE [--check [--env] [--device] [--explain]] \
+const USAGE: &str = "totalblonder --config FILE [--experiment FILE] \
+                     [--check [--env] [--device] [--explain]] \
                      [--offline SECONDS --out DIR [--reload-at SECONDS FILE]...] \
                      [--duration SECONDS] [--reload [--dry-run]]";
 
@@ -98,12 +99,14 @@ fn real_main() -> anyhow::Result<()> {
     let mut reload = false;
     let mut dry_run = false;
     let mut reload_at: Vec<(Duration, PathBuf)> = Vec::new();
+    let mut experiment: Option<PathBuf> = None;
     while let Some(a) = args.next() {
         let mut val = || args.next().with_context(|| format!("{a} needs a value"));
         match a.as_str() {
             "--config" => cfg = Some(PathBuf::from(val()?)),
             "--offline" => offline = Some(val()?.parse().context("--offline SECONDS")?),
             "--out" => out = Some(PathBuf::from(val()?)),
+            "--experiment" => experiment = Some(PathBuf::from(val()?)),
             "--duration" => duration = Some(val()?.parse().context("--duration SECONDS")?),
             "--check" => check = true,
             "--device" => device = true,
@@ -135,8 +138,15 @@ fn real_main() -> anyhow::Result<()> {
     if !reload_at.is_empty() && offline.is_none() {
         bail!("--reload-at goes with --offline (in real time: SIGHUP, or --reload)\n{USAGE}");
     }
-    let plant = config::load_with(&text, &config::Host::from_env())
+    let mut plant = config::load_with(&text, &config::Host::from_env())
         .with_context(|| path.display().to_string())?;
+    // An experiment (GUIDE §13; never for production) is a file of its own, read again at
+    // each reload: the configuration cannot carry one.
+    if let Some(e) = &experiment {
+        let t = std::fs::read_to_string(e).with_context(|| e.display().to_string())?;
+        plant.experiment = config::load_experiment(&t, &plant)
+            .with_context(|| format!("{} (--experiment)", e.display()))?;
+    }
     if (device || env || explain) && !check {
         bail!("--device, --env and --explain go with --check\n{USAGE}");
     }
@@ -152,6 +162,12 @@ fn real_main() -> anyhow::Result<()> {
             path.display(),
             plant.carriers.len()
         );
+        if let Some(e) = &plant.experiment {
+            println!(
+                "experiment for {}: valid (GUIDE §13; not for production)",
+                e.services.join(", ")
+            );
+        }
         // What the plan needs of this host.
         if env {
             let found = totalblonder::check::environment(&plant);
@@ -217,6 +233,7 @@ fn real_main() -> anyhow::Result<()> {
         at: reload_at,
         host: None,
         reports: None,
+        experiment,
     };
     let r = runtime::run_with(plant, mode, reloads, &tel);
     if let Err(e) = &r {

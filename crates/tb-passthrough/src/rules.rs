@@ -228,7 +228,7 @@ rules! {
     Backlog, "PT-BACKLOG", "this crate: bounded memory; SPEC §4 (queues never block a producer)",
         "Released access units reach the video hub or the audio thread without waiting in a backlog beyond its bound.";
     /// The server: an experiment holds passthrough off on a schedule (not for production).
-    Experiment, "PT-EXPERIMENT", "the server's [experiment] table (GUIDE §13; not for production)",
+    Experiment, "PT-EXPERIMENT", "the server's experiment (--experiment, GUIDE §13; not for production)",
         "No experiment of the server's holds passthrough off.";
 }
 

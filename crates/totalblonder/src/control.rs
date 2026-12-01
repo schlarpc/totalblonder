@@ -2,7 +2,7 @@
 //! configured address (the bind address is the access control). Read-only but for one
 //! request, the reload.
 //!
-//! - `GET /healthz` → `ok`, or `degraded: ` and why (an `[experiment]` table is set, the
+//! - `GET /healthz` → `ok`, or `degraded: ` and why (an experiment is set, the
 //!   configuration file's last reload was refused or invalid)
 //! - `GET /api/metrics` → Prometheus text (SPEC §11.3 names)
 //! - `GET /api/config` → the plan the server runs, every default and derived value with why,
@@ -590,12 +590,12 @@ mod tests {
         assert!(ask("POST /api/nothing").starts_with("HTTP/1.1 404"));
     }
 
-    /// `/healthz` says why the server is degraded (an `[experiment]` table is set).
+    /// `/healthz` says why the server is degraded (an experiment is set).
     #[test]
     fn degraded_health() {
         let mut r = Registry::default();
         assert_eq!(r.health(), "ok\n");
-        r.degraded("[experiment] is set for e1");
-        assert_eq!(r.health(), "degraded: [experiment] is set for e1\n");
+        r.degraded("an experiment is set for e1");
+        assert_eq!(r.health(), "degraded: an experiment is set for e1\n");
     }
 }

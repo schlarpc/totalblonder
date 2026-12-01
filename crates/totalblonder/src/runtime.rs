@@ -235,7 +235,7 @@ fn carrier_state(
         plant.statmux.is_some(),
     );
     let mut mux = Mux::new(cfg).with_context(|| format!("carrier {}", c.id))?;
-    // the guarantee that no video PID runs dry is off only where an `[experiment]`
+    // the guarantee that no video PID runs dry is off only where an experiment
     // setting asks for the hole (GUIDE §13)
     for p in &c.programs {
         if plant
@@ -1998,6 +1998,8 @@ pub struct Reloads {
     pub host: Option<crate::config::Host>,
     /// Each reload's report is added here as well (tests).
     pub reports: Option<Arc<std::sync::Mutex<Vec<crate::reload::Report>>>>,
+    /// The experiment's file (`--experiment FILE`, GUIDE §13): read again at each reload.
+    pub experiment: Option<PathBuf>,
 }
 
 /// What the main thread's reload hands the control API: a request, answered with the report.
@@ -2149,7 +2151,7 @@ pub fn run_with(
             video_pause_key_ms = e.pause_key.map(|k| k / (HZ / 1000)),
             switch_overlap_ms = e.overlap.map(|o| o / (HZ / 1000)),
             dry_guard = e.dry_guard(),
-            "[experiment] is set: EXPERIMENTAL SETTINGS, NOT FOR PRODUCTION (GUIDE §13)"
+            "an experiment is set (--experiment): EXPERIMENTAL SETTINGS, NOT FOR PRODUCTION (GUIDE §13)"
         );
     }
     for w in &plant.warnings {
@@ -2363,6 +2365,7 @@ pub fn run_with(
                 vclock.unix_nanos_at(0).div_euclid(1_000_000_000) as i64,
             );
             reloader.host = reloads.host.clone();
+            reloader.experiment = reloads.experiment.clone();
             std::fs::create_dir_all(&dir)?;
             // every carrier with its file, its end flag, and whether a reload added it (it
             // starts where it arrived)
@@ -2501,19 +2504,29 @@ pub fn run_with(
             // 1 when table versions and source ids are kept across restarts ([state])
             reg.gauge("state_persisted", vec![])
                 .set(u64::from(plant.state.is_some()));
-            // `[experiment]` is never for production: a gauge and /healthz say it is set
-            reg.gauge("experiment_active", vec![])
-                .set(u64::from(plant.experiment.is_some()));
-            if let Some(e) = &plant.experiment {
-                reg.degraded(format!(
-                    "[experiment] is set for {} (GUIDE §13; not for production)",
-                    e.services.join(", ")
-                ));
-            }
+            // an experiment is never for production: a gauge and /healthz say it is set
             let board = crate::pass::PassBoard::default();
             // The plan that runs and its reloads' status (SPEC §13.4): `GET /api/config`,
             // `/healthz`, the metrics.
             let running = Arc::new(std::sync::Mutex::new(plant.clone()));
+            // An experiment is never for production: a gauge and /healthz say it is set, as
+            // the plan that runs has it (a reload may start, change or end it)
+            reg.add("experiment_active", vec![], {
+                let p = running.clone();
+                Value::Probe(Arc::new(move || u64::from(locked(&p).experiment.is_some())))
+            });
+            reg.add_health({
+                let p = running.clone();
+                Arc::new(move || {
+                    locked(&p).experiment.as_ref().map(|e| {
+                        format!(
+                            "an experiment is set for {} (--experiment, GUIDE §13; not for \
+                             production)",
+                            e.services.join(", ")
+                        )
+                    })
+                })
+            });
             let reload_stats = crate::reload::ReloadStats::default();
             reload_stats.register(&mut reg);
             let status = crate::reload::SharedStatus::default();
@@ -2746,6 +2759,7 @@ pub fn run_with(
                 unix_now(),
             );
             reloader.host = reloads.host.clone();
+            reloader.experiment = reloads.experiment.clone();
             let (reload_tx, reload_rx) = std::sync::mpsc::sync_channel::<ReloadRequest>(4);
             reg.set_reload(Arc::new(move |dry| {
                 let (tx, rx) = std::sync::mpsc::sync_channel(1);

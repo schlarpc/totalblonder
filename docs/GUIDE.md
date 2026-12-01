@@ -116,7 +116,6 @@ picture with the channel's name. §4 adds inputs, sound and more programs.
 | `[telemetry]` | OpenTelemetry export of logs and metrics (§10) |
 | `[modulator]`, `[[modulator.rf_module]]` | The modulator supervisor (§9.3) |
 | `[[rating_system]]` | Parental-control rating systems of your own (§7.3) |
-| `[experiment]` | Settings for an investigation on the plant, never for production (§13) |
 | `[tuning.output]`, `[tuning.gpu]`, `[tuning.decode]`, `[tuning.statmux]`, `[tuning.overload]`, `[tuning.passthrough]`, `[tuning.guide]`, `[tuning.telemetry]`, `[tuning.modulator]` | Internal tuning, restated standards and values measured on one machine. Every key has a default. Change one only for a reason you can measure. |
 
 The example configuration,
@@ -893,7 +892,7 @@ read-only, with no authentication):
 
 | Path | What |
 |---|---|
-| `/healthz` | `ok`; `degraded: ` and why while an `[experiment]` table is set (§13) |
+| `/healthz` | `ok`; `degraded: ` and why while an experiment is set (§13) |
 | `/api/metrics` | Prometheus text: per carrier, program, input, audio track and the modulator |
 | `/api/state` | JSON: `series`, the same values as the metrics; `passthrough`, each opted-in stream's mode and reasons (§12) |
 | `/api/config` | JSON: the plan the server runs, as `--check --explain` prints it (§3) |
@@ -1245,16 +1244,29 @@ and `docs/notes/h264-conformance-rules.md` (the verifiers').
 
 ## 13. Experiments (not for production)
 
-The `[experiment]` table changes how video switches are made and makes switches happen on a
-schedule. It is for an investigation on the real plant: which property of a video switch the
-modulator objects to (SPEC §10.5: it drops about half a second of a whole carrier when a
-stream reaches it late by its own reckoning). It is absent by default. When it is in the file
-the server says so at start, as a warning, with every value; the gauge `experiment_active` is
-1 and `/healthz` answers `degraded: ...` while it is set. Do not leave it in a production
-configuration.
+An experiment changes how video switches are made and makes switches happen on a schedule.
+It is for an investigation on the real plant: which property of a video switch the modulator
+objects to (SPEC §10.5: it drops about half a second of a whole carrier when a stream reaches
+it late by its own reckoning). It is never part of the configuration: a configuration file
+with an experiment table is refused, and says where it goes. An experiment is a file of
+its own, whose keys are at its top (`crates/totalblonder/experiment.example.toml` lists them
+all), given at start:
+
+```sh
+totalblonder --config /etc/totalblonder/config.toml --experiment /var/lib/totalblonder/exp.toml
+```
+
+The server reads it again at each reload (`SIGHUP`, `--reload`, `POST /api/reload`), with the
+configuration: a changed experiment is applied at once (each program's settings, its
+schedules counted again from the reload, the mux's guard that no video PID runs dry), an empty
+file ends it, and a file that does not load makes the reload `invalid`, as a configuration
+would. A change of a passing program's `pass_block_every_s` or `pass_block_for_s` is refused
+(its gates are made with it: restart), and so is a schedule of switches the GPU's memory has
+no room for. A server started without `--experiment` has none until it is restarted with one.
+While an experiment is set the server says so, as a warning with every value at start and
+with each change; the gauge `experiment_active` is 1 and `/healthz` answers `degraded: ...`.
 
 ```toml
-[experiment]
 services = ["dvd"]            # the program ids it applies to (required: an empty or absent
                               # list is refused, so the table never applies to every program)
 switch_every_s = 20           # every 20 s the program's encoder is switched to a new session
@@ -1345,7 +1357,7 @@ its own.
 **`video_pause_every_s`, `video_pause_ms`**: a gap with no stream change. Every N seconds
 the program's encoder (either codec) delivers no pictures from the first I or P picture
 after a point two frame periods ahead, for M ms, and goes on with a key frame, as the mux's
-late-drop rule would. One line per pause: `[experiment] video pause`, with the pictures
+late-drop rule would. One line per pause: `experiment: video pause`, with the pictures
 dropped and the DTS gap. With `video_pause_fill = "repeats"` (the default) the mux fills the
 hole with repeats and the key frame follows them. With `"none"` the hole is left: the key
 frame's PES begins at its DTS less D, so its `dry` (SPEC §10.5) is the DTS gap less D. The
@@ -1355,7 +1367,7 @@ about D less three frame periods, `video_pause_key_ms` from 0 to 70 sets `dry` f
 
 **One line per switch.** Each video switch on the carrier is logged once its new stream's
 first five access units have gone (`video switch on the carrier`; at `info` with an
-`[experiment]` table, `debug` without):
+experiment, `debug` without):
 
 | Field | What |
 |---|---|
@@ -1536,7 +1548,7 @@ error on air, and names it:
   guide reader is made at start);
 - the output (`[output]`, `[tuning.output]`), the GPU, the decoders, the state file, the
   control API, telemetry, the modulator's settings but `clear_slots` (its address, mode,
-  owner, RF plan), turning the statmux on or off, `[experiment]`.
+  owner, RF plan), turning the statmux on or off.
 
 `docs/SPEC.md` §13.4 has the class of every key. A refused reload needs a restart:
 `systemctl restart totalblonder`. TVs see the restart as all carriers going away for a few

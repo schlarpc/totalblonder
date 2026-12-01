@@ -447,19 +447,26 @@ fn rasters_follow_the_source_where_legal() {
     assert!(err(&plant("", &[&live(", raster = \"source\"", "{}")], INPUTS)).contains("\"input\""));
 }
 
-/// `[experiment]` (GUIDE §13): absent by default; its keys read and checked.
+/// An experiment (GUIDE §13): never in the configuration (a file with an `[experiment]`
+/// table is refused, saying where it goes); from its own file, its keys read and checked;
+/// an empty file is none.
 #[test]
 fn experiment_keys() {
     let cfg = |exp: &str| plant(exp, &[&live(", passthrough = true", "{}")], INPUTS);
-    assert_eq!(load(&cfg("")).unwrap().experiment, None);
-    let e = load(&cfg(
-        "[experiment]\nservices = [\"s\"]\nswitch_every_s = 20\npass_block_every_s = 30\n\
+    let p = load(&cfg("")).unwrap();
+    assert_eq!(p.experiment, None);
+    let e = load(&cfg("[experiment]\nservices = [\"s\"]\n")).unwrap_err();
+    assert!(e.to_string().contains("--experiment FILE"), "{e}");
+    assert_eq!(load_experiment("", &p).unwrap(), None);
+    assert_eq!(load_experiment("# nothing\n", &p).unwrap(), None);
+    let exp = |t: &str| load_experiment(t, &p);
+    let e = exp(
+        "services = [\"s\"]\nswitch_every_s = 20\npass_block_every_s = 30\n\
          pass_block_for_s = 10\nswitch_gap = \"full\"\nswitch_min_lead_ms = 150\n\
          switch_end_code = false\nswitch_keep_mux_rate = true\n\
          switch_keep_buffer_delay = true\n",
-    ))
+    )
     .unwrap()
-    .experiment
     .unwrap();
     assert_eq!(e.switch_every, Some(20 * crate::time::HZ));
     assert_eq!(
@@ -473,13 +480,10 @@ fn experiment_keys() {
     assert!(e.fill_repeats && e.pause_fill && e.dry_guard());
     assert!(!e.continue_timecode && e.pause.is_none());
     assert_eq!((e.overlap, e.pause_key), (None, None));
-    let f = load(&cfg(
-        "[experiment]\nservices = [\"s\"]\nswitch_fill = \"none\"\n\
+    let f = exp("services = [\"s\"]\nswitch_fill = \"none\"\n\
          switch_gop_timecode = \"continue\"\nvideo_pause_every_s = 30\nvideo_pause_ms = 200\n\
-         video_pause_fill = \"none\"\nvideo_pause_key_ms = 40\nswitch_overlap_ms = 50\n",
-    ))
+         video_pause_fill = \"none\"\nvideo_pause_key_ms = 40\nswitch_overlap_ms = 50\n")
     .unwrap()
-    .experiment
     .unwrap();
     assert!(!f.fill_repeats && !f.pause_fill && f.continue_timecode && !f.dry_guard());
     assert_eq!(f.pause, Some((30 * crate::time::HZ, 200 * 27_000)));
@@ -489,12 +493,9 @@ fn experiment_keys() {
     );
     assert!(e.applies("s") && !e.applies("t"));
     assert_eq!(e.lead(500), 500);
-    let d = load(&cfg(
-        "[experiment]\nservices = [\"s\"]\nswitch_min_lead_ms = 150\n",
-    ))
-    .unwrap()
-    .experiment
-    .unwrap();
+    let d = exp("services = [\"s\"]\nswitch_min_lead_ms = 150\n")
+        .unwrap()
+        .unwrap();
     assert_eq!(
         (d.gap, d.end_code, d.keep_mux_rate),
         (SwitchGap::Splice, true, false)
@@ -502,12 +503,9 @@ fn experiment_keys() {
     assert!(!d.applies("anything"));
     assert_eq!(d.lead(27_000 * 100), 27_000 * 100);
     assert_eq!(d.lead(27_000 * 400), 27_000 * 150);
-    // the table names its services: without them it is refused
-    for bad in ["", "services = []"] {
-        assert!(
-            load(&cfg(&format!("[experiment]\n{bad}\n"))).is_err(),
-            "{bad}"
-        );
+    // an experiment names its services: without them it is refused
+    for bad in ["services = []", "switch_every_s = 20"] {
+        assert!(exp(&format!("{bad}\n")).is_err(), "{bad}");
     }
     for bad in [
         "services = [\"nope\"]",
@@ -530,12 +528,21 @@ fn experiment_keys() {
         } else {
             "services = [\"s\"]"
         };
-        let e = load(&cfg(&format!("[experiment]\n{bad}\n{services}\n"))).unwrap_err();
+        let e = exp(&format!("{bad}\n{services}\n")).unwrap_err();
         assert!(
             e.to_string().contains("experiment") || e.at.is_some(),
             "{bad}: {e}"
         );
     }
+}
+
+/// The example experiment file lists every key an experiment takes.
+#[test]
+fn the_experiment_example_loads() {
+    let text = include_str!("../../experiment.example.toml");
+    let f: ExperimentFile = toml::from_str(text).unwrap();
+    assert_eq!(f.services, vec!["wall".to_owned()]);
+    assert!(f.switch_every_s.is_some() && f.video_pause_key_ms.is_some());
 }
 
 /// The passthrough keys: a program, its video and its tracks opt in, the gates' settings have

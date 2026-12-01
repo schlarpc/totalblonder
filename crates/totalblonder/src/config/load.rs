@@ -133,6 +133,14 @@ fn format_of(loc: &Loc, s: &str) -> Result<Format, ConfigError> {
 /// and of what [`Host`] says, nothing else.
 pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
     let lines = Lines::of(text);
+    // (an `[experiment]` table is not configuration: say where it goes)
+    if let Ok(t) = toml::from_str::<toml::Table>(text)
+        && t.contains_key("experiment")
+    {
+        return Err(Loc::root(lines).key("experiment").err(
+            "an experiment is not part of the configuration (never for production): put its              keys in a file of their own and start the server with --experiment FILE (GUIDE              §13)",
+        ));
+    }
     let f: File = toml::from_str(text).map_err(|e| parse_error(&lines, &e))?;
     let root = Loc::root(lines);
     let mut cx = Cx {
@@ -733,19 +741,8 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
         })?;
     }
 
-    let experiment = match &f.experiment {
-        Some(e) => {
-            let services: Vec<&str> = carriers
-                .iter()
-                .flat_map(|c| c.programs.iter().map(|p| p.service.as_str()))
-                .collect();
-            Some(
-                ExperimentPlan::from_file(e, &services)
-                    .map_err(|e| root.key("experiment").place(e))?,
-            )
-        }
-        None => None,
-    };
+    // (an experiment comes from its own file, `load_experiment`)
+    let experiment = None;
     let device = if mod_on {
         Some(device_plan(
             &mut cx,

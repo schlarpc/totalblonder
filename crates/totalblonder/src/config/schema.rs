@@ -35,9 +35,8 @@ pub(super) struct File {
     pub input: InputKeys,
     pub rating_system: Vec<S<super::RatingSystemFile>>,
     pub tuning: TuningKeys,
-    /// Experimental settings for an investigation on the plant (GUIDE §13); not for
-    /// production.
-    pub experiment: Option<super::ExperimentFile>,
+    // (no `experiment`: experiments are in a file of their own, `--experiment FILE`, GUIDE
+    // §13, so a production file cannot carry one)
 }
 
 /// `[output]`.

@@ -477,6 +477,8 @@ pub struct Reloader {
     )>,
     /// The host plans are loaded for (`None`: this one, read at each reload).
     pub host: Option<Host>,
+    /// The experiment's file (`--experiment FILE`, GUIDE §13), read again at each reload.
+    pub experiment: Option<std::path::PathBuf>,
 }
 
 impl Reloader {
@@ -511,6 +513,7 @@ impl Reloader {
             status,
             stats,
             host: None,
+            experiment: None,
         }
     }
 
@@ -620,6 +623,19 @@ impl Reloader {
             if !failed.is_empty() {
                 r.error = Some(format!("host checks failed: {}", failed.join("; ")));
                 return r;
+            }
+        }
+        // the experiment's file, read again (never part of the configuration)
+        if let Some(path) = &self.experiment {
+            let read = std::fs::read_to_string(path)
+                .map_err(|e| e.to_string())
+                .and_then(|t| crate::config::load_experiment(&t, &new).map_err(|e| e.to_string()));
+            match read {
+                Ok(e) => new.experiment = e,
+                Err(e) => {
+                    r.error = Some(format!("{} (--experiment): {e}", path.display()));
+                    return r;
+                }
             }
         }
         // (a program that stays where it is keeps its id; any other is a new program)
@@ -1240,7 +1256,8 @@ impl Reloader {
             || !p.added.is_empty()
             || !p.removed.is_empty()
             || !hub_carriers.is_empty()
-            || !p.carriers_removed.is_empty();
+            || !p.carriers_removed.is_empty()
+            || p.experiment.is_some();
         let hub = self
             .targets
             .hub
@@ -1278,6 +1295,7 @@ impl Reloader {
                     .collect(),
                 statmux: p.statmux,
                 overload: p.overload,
+                experiment: p.experiment.clone(),
                 carriers: hub_carriers,
                 carriers_gone: p.carriers_removed.iter().map(|c| c.id).collect(),
             };

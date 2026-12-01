@@ -223,7 +223,7 @@ pub trait ProgramEncoder<D: SurfaceDevice> {
     }
 
     /// MPEG-2: the GOP time codes count from `frames` frame periods (a session that continues
-    /// the program's time line, `[experiment] switch_gop_timecode`). Others ignore it.
+    /// the program's time line, the experiment's `switch_gop_timecode`). Others ignore it.
     fn set_time_code_start(&mut self, _cx: &mut Cx<'_, D>, _frames: u64) {}
 
     /// MPEG-2: the session's priority for the deadline policy (the program's importance,

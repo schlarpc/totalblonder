@@ -1,5 +1,5 @@
 //! Film-mode programs through encoder session switches, offline: the server's own switches
-//! (`[experiment] switch_every_s`, the step-down machinery) on a film-mode MPEG-2 program and,
+//! (the experiment's `switch_every_s`, the step-down machinery) on a film-mode MPEG-2 program and,
 //! where the encoder worker is built, a film-mode H.264 program, with captions from a file.
 //! The carrier is read back: pictures go on to the end of the run, every presentation time is
 //! on the field grid, the fields alternate in display order through every switch (H.262
@@ -247,11 +247,16 @@ fn film_programs_keep_going_through_switches() {
         text.push_str(&program(2, "h", "h264"));
         services.push("\"h\"");
     }
-    text.push_str(&format!(
-        "[experiment]\nservices = [{}]\nswitch_every_s = 1.5\n",
-        services.join(", ")
-    ));
-    let plant = totalblonder::config::load(&text).unwrap();
+    let mut plant = totalblonder::config::load(&text).unwrap();
+    // (the switches on a schedule: an experiment, from its own file, GUIDE §13)
+    plant.experiment = totalblonder::config::load_experiment(
+        &format!(
+            "services = [{}]\nswitch_every_s = 1.5\n",
+            services.join(", ")
+        ),
+        &plant,
+    )
+    .unwrap();
     // (frame 0 is presented after the start's preamble, SPEC §5.6)
     let p0_s = totalblonder::runtime::StartTimes::of(&plant).p0 as f64 / 27e6;
     let tel = tb_telemetry::init(&tb_telemetry::Config::default()).unwrap();

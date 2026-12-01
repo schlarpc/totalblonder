@@ -1855,7 +1855,7 @@ has the design); this section is how the server runs them.
     old last DTS may be a picture late). The two streams share the decoder's buffer for that
     long, the old stream's last two or three pictures and 77 ms of the new one at its rate
     (77 kB at 8 Mbit/s), which a Level 3 CPB of 10 Mbit holds beside them (Annex K.3.3).
-  `[experiment] switch_fill = "none"` takes all of this away for comparison (GUIDE §13).
+  An experiment's `switch_fill = "none"` takes all of this away for comparison (GUIDE §13).
 - **Pacing.** (Changed 2026-12-01: the next item.) Each group's rate is the least that keeps its delivery within a frame period of
   the run delivered as early as possible at the ceiling (or ends before the next group may
   start anyway): delivered group by group at their least rates, a stream coded for a buffer
@@ -2395,7 +2395,7 @@ exact figure; the supervisor could also watch the Timestamp Error counts.
 **At video switches [explained 2026-11-30, below].** On the plant, each switch between a
 passed DVD stream (720×480) and its encoder (704×480) dropped 492 ms of every program on the
 carrier when it reached air, three times out of three, while PMT version switches and audio
-switches did not; the server's checkers find nothing. The `[experiment]` table (GUIDE §13,
+switches did not; the server's checkers find nothing. An experiment (`--experiment FILE`, GUIDE §13,
 not for production) makes switches on a schedule and changes one property of a switch at a
 time (the new stream's lead, the gap, the end code, the mux's rate and D), and logs each
 switch on the carrier with the times needed to find it in the RF (`tb_mux::SwitchReport`).
@@ -2405,7 +2405,7 @@ One property it does not change: a new session's GOP time codes start again
 **When a video PID runs dry [measured 2026-11-30; built: §6.6].** The same drop (one
 "Timestamp Error", about 0.4 to 0.6 s of every program of the carrier, audio and tables
 included) comes when a video PID runs dry by the box's reckoning. Measured on the plant with
-the `[experiment]` table (GUIDE §13) over 11 runs and about 330 events, with no exception,
+an experiment (GUIDE §13) over 11 runs and about 330 events, with no exception,
 against captures of the server's own output: with `dry` = the PCR time of a video PES's first
 packet less the largest DTS of the PES before it on the PID, the box drops the carrier when
 `dry > c`, where `c` is a slack of its own. `c` was 121.7 ms for streams well under their
@@ -2432,7 +2432,7 @@ not in the repository; the plant runs that confirm the construction are listed i
 
 **A passed stream at its cap [measured 2026-12-01, built: §6.4, §6.6, §9.4].** Three runs on
 the plant with the DVD stream passed (6 Mbit/s CBR, vbv_delay coded, at its cap), one
-steady and two with passthrough held off 10 s of every 30 (`[experiment]`), against
+steady and two with passthrough held off 10 s of every 30 (an experiment), against
 captures of the server's output and of the RF:
 
 | Seen | Measured | Cause | Now |
@@ -3152,7 +3152,9 @@ says (below). *restart*: refused.
   and sockets (`output`, carrier rate, pacing, interfaces), the GPU, the decoder pool, the
   state file, the control API, telemetry's exporters, the modulator's settings but
   `clear_slots`, turning the statmux on or off, opting into or out of passthrough, `[input]
-  decode` and `clock`, the first HLS input of a plant with no schedule file, `[experiment]`.
+  decode` and `clock`, the first HLS input of a plant with no schedule file. (An experiment is not configuration:
+  its own file, `--experiment`, is read again at each reload and applied at once, but for a
+  passing program's passthrough block; GUIDE §13.)
 
 **The rules every applied change keeps**, and where they are shown: programs the change does
 not touch are undisturbed (offline, every packet of their PIDs is identical to a run without
@@ -3306,8 +3308,6 @@ inherited keys are named under `defaults`.
 | `tuning.guide.placeholders` | tables |  |
 | `tuning.telemetry.*` | restart | the exporters are set up at start |
 | `tuning.modulator.*` | restart | it changes how the modulator is reached or supervised, its owner mark or its RF plan (the supervisor is made with them at start) |
-| `experiment` | restart | `[experiment]` is never applied live (GUIDE §13) |
-| `experiment.*` | restart | `[experiment]` is never applied live (GUIDE §13) |
 <!-- end generated -->
 
 ## 14. Capacity estimates

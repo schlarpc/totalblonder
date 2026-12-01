@@ -25,7 +25,7 @@ mod schema;
 pub use error::ConfigError;
 pub use load::{default_rate, load_with, max_rate};
 
-/// An error of no particular place; the loader places it (`[experiment]`'s rules use it).
+/// An error of no particular place; the loader places it (an experiment's rules use it).
 fn rule(s: impl Into<String>) -> ConfigError {
     ConfigError::bare(s)
 }
@@ -129,9 +129,9 @@ pub fn render_budget(lines: &[BudgetLine]) -> String {
         .join("\n")
 }
 
-/// `[experiment]`: settings that change how video switches are made and make them happen on
-/// a schedule, for investigations on the real plant (GUIDE §13). Absent by default; never for
-/// production.
+/// An experiment file (`--experiment FILE`): settings that change how video switches are
+/// made and make them happen on a schedule, for investigations on the real plant (GUIDE §13).
+/// Its keys are at the top of its own file; never for production.
 #[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
 struct ExperimentFile {
@@ -170,6 +170,26 @@ struct ExperimentFile {
     video_pause_every_s: Option<f64>,
     /// ... for this many milliseconds.
     video_pause_ms: Option<u64>,
+}
+
+/// The experiment of `text` (an experiment file's keys, GUIDE §13) for the plant `plant`:
+/// checked against its services. A file with no key is no experiment (`None`): an experiment
+/// is ended by emptying its file and reloading.
+pub fn load_experiment(text: &str, plant: &Plant) -> Result<Option<ExperimentPlan>, ConfigError> {
+    let lines = error::Lines::of(text);
+    let t: toml::Table = toml::from_str(text).map_err(|e| error::parse_error(&lines, &e))?;
+    if t.is_empty() {
+        return Ok(None);
+    }
+    let f: ExperimentFile = toml::from_str(text).map_err(|e| error::parse_error(&lines, &e))?;
+    let services: Vec<&str> = plant
+        .carriers
+        .iter()
+        .flat_map(|c| c.programs.iter().map(|p| p.service.as_str()))
+        .collect();
+    ExperimentPlan::from_file(&f, &services)
+        .map(Some)
+        .map_err(|e| error::Loc::root(lines).place(e))
 }
 
 /// A rating system of our own (SPEC §7.7): sent as an RRT, used by schedule events.
@@ -1348,7 +1368,8 @@ pub struct Plant {
     pub telemetry: TelemetryPlan,
     /// The passthrough gates' settings (`[passthrough]`).
     pub passthrough: PassPlan,
-    /// `[experiment]`, if the file has it (GUIDE §13; not for production).
+    /// The experiment, if the server was started with one (`--experiment FILE`,
+    /// [`load_experiment`]; GUIDE §13; not for production). Never from the configuration.
     pub experiment: Option<ExperimentPlan>,
     /// What loads but has no effect, or works otherwise than the file may suggest, each with
     /// the key named: printed by `--check`, logged at start.
@@ -1357,7 +1378,7 @@ pub struct Plant {
     pub notes: Vec<Note>,
 }
 
-/// How the new stream of a video switch starts (`[experiment] switch_gap`).
+/// How the new stream of a video switch starts (the experiment's `switch_gap`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SwitchGap {
     /// As in production (SPEC §9.4 "The splice"): the new stream counts on delivery from the
@@ -1370,7 +1391,7 @@ pub enum SwitchGap {
     Full,
 }
 
-/// `[experiment]` (GUIDE §13): how video switches are made, and switches on a schedule, for an
+/// an experiment (GUIDE §13): how video switches are made, and switches on a schedule, for an
 /// investigation on the plant. Not for production; `None` in [`Plant::experiment`] unless the
 /// table is in the file.
 #[derive(Debug, Clone, PartialEq, Default)]

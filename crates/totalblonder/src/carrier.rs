@@ -32,6 +32,11 @@ pub enum CarrierMsg {
     /// An access unit of program `.0` was lost on its way: the next one waits for a key frame
     /// (`tb_mux::Mux::video_lost`).
     VideoLost(ProgramId),
+    /// Whether the mux keeps program `.0`'s video PID from running dry (production: always;
+    /// an experiment may ask for the hole, GUIDE §13; `tb_mux::Mux::set_dry_guard`).
+    DryGuard(ProgramId, bool),
+    /// Each video stream change is logged at `info` (an experiment is on, GUIDE §13).
+    SwitchLog(bool),
     /// From the next access unit of stream `.1` of program `.0` on, the program's PMT is
     /// `.2` (SPEC §7.8; `crate::on_air`), and the tables `.3` (the MGT and CVCT that describe
     /// a new video entry) go right after it (`tb_mux::Mux::pmt_at_with`).
@@ -147,7 +152,7 @@ pub struct CarrierState {
     /// Access units the mux refused.
     pub refused: Counter,
     last_wall: Option<u64>,
-    /// Each video stream change is logged at `info` (an `[experiment]` is on, GUIDE §13);
+    /// Each video stream change is logged at `info` (an experiment is on, GUIDE §13);
     /// otherwise at `debug`.
     pub switch_log: bool,
     /// The carrier's tables, told when a change holding its slot has taken effect.
@@ -273,6 +278,14 @@ impl CarrierState {
                 CarrierMsg::EndAudio(p, pid, t, also) => self.mux.end_audio(p.mux(), pid, t, also),
                 CarrierMsg::VideoLost(p) => {
                     self.mux.video_lost(p.mux());
+                    Ok(())
+                }
+                CarrierMsg::DryGuard(p, on) => {
+                    self.mux.set_dry_guard(p.mux(), on);
+                    Ok(())
+                }
+                CarrierMsg::SwitchLog(on) => {
+                    self.switch_log = on;
                     Ok(())
                 }
                 CarrierMsg::VideoEnd(p) => {
