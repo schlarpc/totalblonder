@@ -215,6 +215,41 @@ pub struct Targets {
     /// Each carrier's table versions and streams on air (`crate::on_air`): a program whose
     /// PMT video entry changes keeps it on air in every table until its switch.
     pub carriers: Vec<(crate::ids::CarrierId, Arc<crate::on_air::CarrierTables>)>,
+    /// Where a change of a program's audio tracks goes (`None`: the audio thread takes none).
+    pub audio: Option<AudioTargets>,
+}
+
+/// A removed audio track's PID is not given to a new track of its program for this long
+/// after the reload that took it off, once that change is done: by then its PMT without
+/// the PID has been repeated more than a dozen times (at most 400 ms apart, SPEC §7.2), so a
+/// receiver that lost an instance has seen it, and the old stream's last frame has been
+/// presented, so no decoder joins the old stream's last frames to the new one's first.
+pub const PID_GUARD_S: i64 = 5;
+
+/// Where a reload's change of a program's audio tracks goes (SPEC §13.4).
+pub struct AudioTargets {
+    /// The audio thread's mailbox.
+    pub tx: std::sync::mpsc::Sender<crate::audio::AudioChange>,
+    /// Each carrier's queue, STC offset and flexible audio budget (with the statmux).
+    pub carriers: Vec<AudioCarrier>,
+    /// Each program's audio wiring from its inputs (programs with an input).
+    pub wiring: HashMap<crate::ids::ProgramId, crate::runtime::ProgramAudioWiring>,
+    /// Per program, whether a change of its tracks is still on its way.
+    pub busy: HashMap<crate::ids::ProgramId, Arc<std::sync::atomic::AtomicBool>>,
+    /// The PIDs taken off, with the Unix time of the reload ([`PID_GUARD_S`]).
+    pub removed: Vec<(crate::ids::ProgramId, u16, i64)>,
+}
+
+/// A carrier, for a change of its programs' audio tracks.
+pub struct AudioCarrier {
+    /// The carrier.
+    pub id: crate::ids::CarrierId,
+    /// Its queue.
+    pub tx: std::sync::mpsc::SyncSender<crate::carrier::CarrierMsg>,
+    /// Its STC offset.
+    pub stc0: u64,
+    /// Its flexible audio budget, with the statmux.
+    pub flex: Option<Arc<crate::audio::CarrierFlex>>,
 }
 
 /// The reload transaction's state: the file and plan that run, the hub's limits, where
@@ -382,6 +417,11 @@ impl Reloader {
             }
             Ok(p) => Some(p),
         };
+        // (a program's audio: one change at a time; a PID taken off rests before it is used
+        // again)
+        if let Some(p) = &p {
+            r.refused.extend(self.audio_refusals(p, now));
+        }
         // 3. anything that needs a restart: nothing is applied
         let p = match p {
             Some(p) if r.refused.is_empty() => p,
@@ -397,7 +437,7 @@ impl Reloader {
         }
         // 4. applied: the hub first (the one step that can fail), then the rest
         r.actions = p.describe();
-        if let Err(e) = self.apply(&p) {
+        if let Err(e) = self.apply(&p, now) {
             r.result = Outcome::Failed;
             r.error = Some(e);
             return r;
@@ -417,7 +457,182 @@ impl Reloader {
         r
     }
 
-    fn apply(&mut self, p: &Plan) -> Result<(), String> {
+    /// Why `p`'s changes of audio tracks cannot be made now.
+    fn audio_refusals(&self, p: &Plan, now: i64) -> Vec<String> {
+        let mut v = Vec::new();
+        for c in &p.programs {
+            let Some(a) = &c.audio else { continue };
+            let what = format!("service {:?}: audio tracks", c.service);
+            let Some(t) = &self.targets.audio else {
+                v.push(format!("{what}: the audio thread takes no reloads"));
+                continue;
+            };
+            if t.busy
+                .get(&c.plan.id)
+                .is_some_and(|b| b.load(std::sync::atomic::Ordering::Relaxed))
+            {
+                v.push(format!(
+                    "{what}: the last change of the program's tracks is still going on air \
+                     (one track at a time); reload again in a few seconds"
+                ));
+            }
+            for st in a.steps.iter().filter(|s| s.old.is_none()) {
+                if let Some((_, _, at)) = t
+                    .removed
+                    .iter()
+                    .rev()
+                    .find(|(id, pid, _)| *id == c.plan.id && *pid == st.pid)
+                    && now < at + PID_GUARD_S
+                {
+                    v.push(format!(
+                        "{what}: PID 0x{:04X} was taken off {} s ago; a new track takes it \
+                         {PID_GUARD_S} s after (receivers must have let the old stream go)",
+                        st.pid,
+                        now - at
+                    ));
+                }
+            }
+        }
+        v
+    }
+
+    /// Sends a program's change of audio tracks to the audio thread: the tables hold the
+    /// tracks as on air first; each new or recoded track's routes from the inputs are added
+    /// now (its queue fills while it waits for its frame), the old ones' retired with them.
+    fn apply_audio(
+        &mut self,
+        c: &crate::reload::plan::ProgramChange,
+        now: i64,
+    ) -> Result<(), String> {
+        let Some(ch) = &c.audio else { return Ok(()) };
+        let Some((cid, number)) = self
+            .plant
+            .carriers
+            .iter()
+            .flat_map(|k| k.programs.iter().map(move |q| (k.id, q)))
+            .find(|(_, q)| q.id == c.plan.id)
+            .map(|(k, q)| (k, q.psip.number))
+        else {
+            return Err(format!("{}: no such program", c.service));
+        };
+        let tables = self
+            .targets
+            .carriers
+            .iter()
+            .find(|(id, _)| *id == cid)
+            .map(|(_, t)| t.clone())
+            .ok_or("no tables for the carrier")?;
+        let a = self
+            .targets
+            .audio
+            .as_mut()
+            .ok_or("the audio thread takes no reloads")?;
+        let car = a
+            .carriers
+            .iter()
+            .find(|x| x.id == cid)
+            .ok_or("no audio for the carrier")?;
+        tables.hold_audio(number, ch.before.clone());
+        let wants = crate::live::audio_tracks(&c.plan);
+        let mut wiring = a.wiring.get(&c.plan.id).cloned();
+        // (each role's route id of each new track, by PID)
+        let mut added: [Vec<(u16, u64)>; 2] = [Vec::new(), Vec::new()];
+        let mut steps = std::collections::VecDeque::new();
+        for st in &ch.steps {
+            let pid = tb_ts::Pid::new(st.pid).map_err(|e| e.to_string())?;
+            let id = crate::ids::TrackId {
+                program: c.plan.id,
+                pid,
+            };
+            let new = st.new.and_then(|k| {
+                Some((
+                    c.plan.audio.get(k)?.clone(),
+                    c.plan.psip.audio.get(k)?.clone(),
+                ))
+            });
+            let mut feeds = [None, None];
+            let mut retire = Vec::new();
+            if let Some(w) = &wiring {
+                for (role, r) in w.roles.iter().enumerate() {
+                    let Some((aw, ids)) = r else { continue };
+                    if let Some(rid) = st.old.and_then(|o| ids.get(o)) {
+                        retire.push((aw.clone(), *rid));
+                    }
+                    if let (Some(k), Some(_)) = (st.new, &new)
+                        && let Some(want) = wants.get(k)
+                    {
+                        let (tx, rx) = std::sync::mpsc::sync_channel(1024);
+                        added[role].push((st.pid, aw.add(*want, tx)));
+                        feeds[role] = Some(rx);
+                    }
+                }
+            }
+            let flex = car.flex.as_ref().map(|f| {
+                let k = f.place(id);
+                let need = new
+                    .as_ref()
+                    .map_or(0, |(plan, _)| crate::runtime::flex_rates(plan).1);
+                (f.clone(), k, need)
+            });
+            if new.is_none() {
+                a.removed.push((c.plan.id, st.pid, now));
+            }
+            steps.push_back(crate::audio::AudioStep {
+                id,
+                slot: st.new.or(st.old).unwrap_or(0),
+                added: st.old.is_none(),
+                new,
+                after: st.after.clone(),
+                feeds,
+                flex,
+                retire,
+                made: None,
+            });
+        }
+        // the routes' ids in the new order: a stepped track's new one, else its old one
+        if let Some(w) = wiring.as_mut() {
+            for (role, r) in w.roles.iter_mut().enumerate() {
+                let Some((_, ids)) = r else { continue };
+                let old_ids = ids.clone();
+                *ids = c
+                    .plan
+                    .psip
+                    .audio
+                    .iter()
+                    .filter_map(|e| {
+                        let x = e.pid.pid().get();
+                        added[role]
+                            .iter()
+                            .find(|(p, _)| *p == x)
+                            .map(|(_, id)| *id)
+                            .or_else(|| {
+                                ch.before
+                                    .iter()
+                                    .position(|b| b.pid.pid().get() == x)
+                                    .and_then(|o| old_ids.get(o).copied())
+                            })
+                    })
+                    .collect();
+            }
+            a.wiring.insert(c.plan.id, w.clone());
+        }
+        let busy = a.busy.entry(c.plan.id).or_default().clone();
+        busy.store(true, std::sync::atomic::Ordering::Relaxed);
+        a.tx.send(crate::audio::AudioChange {
+            program: c.plan.id,
+            number,
+            carrier: cid,
+            tables,
+            tx: car.tx.clone(),
+            stc0: car.stc0,
+            follow: wiring.map(|w| w.follow),
+            steps,
+            busy,
+        })
+        .map_err(|_| "the audio thread is gone".to_owned())
+    }
+
+    fn apply(&mut self, p: &Plan, now: i64) -> Result<(), String> {
         let hub_part = !p.programs.is_empty() || p.statmux.is_some() || p.overload.is_some();
         let hub = self
             .targets
@@ -462,6 +677,10 @@ impl Reloader {
             if let Some(pr) = self.targets.priorities.get(&c.service) {
                 pr.set(c.plan.priority);
             }
+        }
+        // (the audio thread's mailbox takes every change while the thread runs)
+        for c in p.programs.iter().filter(|c| c.audio.is_some()) {
+            self.apply_audio(c, now)?;
         }
         if let Some(t) = &p.tables {
             *self

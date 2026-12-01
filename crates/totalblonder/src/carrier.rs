@@ -41,6 +41,22 @@ pub enum CarrierMsg {
         tb_psip::build::Table,
         Vec<tb_psip::build::Table>,
     ),
+    /// A reload's new audio track `.1` on program `.0` (`tb_mux::Mux::add_audio`), whose
+    /// PMT `.2` (with the MGT and CVCT `.3`) is tied to its first frame.
+    AddAudio(
+        ProgramId,
+        tb_mux::AudioConfig,
+        tb_psip::build::Table,
+        Vec<tb_psip::build::Table>,
+    ),
+    /// A reload takes program `.0`'s audio track on PID `.1` off: its PMT `.2` (with the MGT
+    /// and CVCT `.3`) goes after its last frame (`tb_mux::Mux::end_audio`).
+    EndAudio(
+        ProgramId,
+        tb_ts::Pid,
+        tb_psip::build::Table,
+        Vec<tb_psip::build::Table>,
+    ),
 }
 
 /// The mux configuration of a carrier.
@@ -140,6 +156,14 @@ impl CarrierState {
                     Ok(())
                 }
                 CarrierMsg::PmtAt(p, s, t, also) => self.mux.pmt_at_with(p.mux(), s, t, also),
+                CarrierMsg::AddAudio(p, cfg, t, also) => {
+                    let pid = cfg.pid;
+                    self.mux.add_audio(p.mux(), cfg).and_then(|()| {
+                        self.mux
+                            .pmt_at_with(p.mux(), tb_mux::Stream::Audio(pid), t, also)
+                    })
+                }
+                CarrierMsg::EndAudio(p, pid, t, also) => self.mux.end_audio(p.mux(), pid, t, also),
                 CarrierMsg::VideoLost(p) => {
                     self.mux.video_lost(p.mux());
                     Ok(())

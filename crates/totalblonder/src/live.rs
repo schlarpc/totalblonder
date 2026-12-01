@@ -161,10 +161,8 @@ pub struct LiveStats {
 pub struct LiveTarget {
     /// The program's video queue.
     pub video: SyncSender<LiveEvent>,
-    /// Each audio track's queue, in track order.
-    pub audio: Vec<SyncSender<LiveAudio>>,
-    /// What each track asks of the input.
-    pub audio_tracks: Vec<TrackWant>,
+    /// Each audio track's queue and what it asks of the input, which a reload changes.
+    pub wiring: AudioWiring,
     /// Δ.
     pub delay: u64,
     /// The presentation time of an output frame and the frame period of 29.97 Hz: the grid
@@ -184,6 +182,59 @@ pub struct LiveTarget {
     pub hold: Duration,
     /// The program's passthrough gates, if it opted in (`crate::pass`).
     pub pass: Option<crate::pass::PassSetup>,
+}
+
+/// A live input's routes to its program's audio tracks: what each asks of the input and its
+/// queue. A reload changes them (SPEC §13.4): a new or recoded track is added before its
+/// step (its queue fills while its encoder waits for its frame), and the old one retired
+/// once its last frame is made; the decoder thread takes the change at its next round and
+/// announces the streams again ([`crate::audio_routes`]).
+#[derive(Clone, Default)]
+pub struct AudioWiring(Arc<std::sync::Mutex<Wiring>>);
+
+#[derive(Default)]
+struct Wiring {
+    generation: u64,
+    next_id: u64,
+    entries: Vec<(u64, TrackWant, SyncSender<LiveAudio>)>,
+}
+
+impl AudioWiring {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Wiring> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Adds a track's route; its id.
+    pub fn add(&self, want: TrackWant, tx: SyncSender<LiveAudio>) -> u64 {
+        let mut w = self.lock();
+        let id = w.next_id;
+        w.next_id += 1;
+        w.generation += 1;
+        w.entries.push((id, want, tx));
+        id
+    }
+
+    /// Retires the route `id`.
+    pub fn retire(&self, id: u64) {
+        let mut w = self.lock();
+        w.entries.retain(|e| e.0 != id);
+        w.generation += 1;
+    }
+
+    fn generation(&self) -> u64 {
+        self.lock().generation
+    }
+
+    /// The generation, and each route's id, want and queue.
+    fn snapshot(&self) -> (u64, Vec<u64>, Vec<TrackWant>, Vec<SyncSender<LiveAudio>>) {
+        let w = self.lock();
+        (
+            w.generation,
+            w.entries.iter().map(|e| e.0).collect(),
+            w.entries.iter().map(|e| e.1).collect(),
+            w.entries.iter().map(|e| e.2.clone()).collect(),
+        )
+    }
 }
 
 /// What each of a program's tracks asks of a live input.
@@ -482,15 +533,16 @@ pub fn run_decoder(
                     list: &[tb_media::StreamInfo],
                     placement: Placement,
                     routes: &mut HashMap<StreamIndex, Vec<usize>>,
-                    opened: &mut std::collections::HashSet<StreamIndex>| {
-        let (o, r, fell) = opens(list, &target.audio_tracks, placement, keep);
+                    opened: &mut std::collections::HashSet<StreamIndex>,
+                    wants: &[TrackWant]| {
+        let (o, r, fell) = opens(list, wants, placement, keep);
         *opened = o.iter().map(|s| s.info.index).collect();
-        if r.is_empty() && !target.audio_tracks.is_empty() {
+        if r.is_empty() && !wants.is_empty() {
             // (an input in a codec the server does not read, DTS for one, comes without its
             // audio streams: say so, the program is silent)
             tracing::warn!(
                 input = name,
-                tracks = target.audio_tracks.len(),
+                tracks = wants.len(),
                 "the input has no audio stream the server can decode: the program's audio \
                  is silent (AC-3, E-AC-3, AAC, MPEG audio and Opus are read)"
             );
@@ -512,11 +564,7 @@ pub fn run_decoder(
                 let which: Vec<String> = fell
                     .iter()
                     .map(|&k| {
-                        let l = target
-                            .audio_tracks
-                            .get(k)
-                            .map(|t| t.language)
-                            .unwrap_or(*b"und");
+                        let l = wants.get(k).map(|t| t.language).unwrap_or(*b"und");
                         format!("track {} ({})", k + 1, String::from_utf8_lossy(&l))
                     })
                     .collect();
@@ -539,8 +587,10 @@ pub fn run_decoder(
     });
     let mut bases: HashMap<StreamIndex, (Rational, MediaKind)> = HashMap::new();
     let mut grids: HashMap<StreamIndex, GridSnap> = HashMap::new();
-    // the channel count each track was last told of
-    let mut format_sent = vec![TrackFormat::default(); target.audio.len()];
+    // the tracks' routes as last taken (a reload changes them), and the channel count each
+    // track was last told of
+    let (mut wiring_gen, mut wiring_ids, mut wants, mut audio_tx) = target.wiring.snapshot();
+    let mut format_sent = vec![TrackFormat::default(); audio_tx.len()];
     // The input's time is counted as if nothing were held (`HOLD`).
     let delay = target
         .delay
@@ -726,7 +776,7 @@ pub fn run_decoder(
                                 st
                             });
                             let placement = seat.as_ref().map_or(Placement::Host, Seat::placement);
-                            announce(&mut dec, s, placement, &mut routes, &mut opened);
+                            announce(&mut dec, s, placement, &mut routes, &mut opened, &wants);
                             streams = Some(s.clone());
                             bases = s
                                 .iter()
@@ -750,7 +800,7 @@ pub fn run_decoder(
                             seat = None;
                             let _ = mapper.closed();
                             let _ = target.video.try_send(LiveEvent::Closed);
-                            for a in &target.audio {
+                            for a in &audio_tx {
                                 let _ = a.try_send(LiveAudio::Closed);
                             }
                             format_sent.iter_mut().for_each(TrackFormat::forget);
@@ -797,6 +847,22 @@ pub fn run_decoder(
         // events and the stop flag whatever the worker sends.
         let deadline = Instant::now() + Duration::from_millis(5);
         let mut reannounce = false;
+        // a reload's new routes: each kept track keeps what it was told
+        if target.wiring.generation() != wiring_gen {
+            let (g, ids, w, tx) = target.wiring.snapshot();
+            format_sent = ids
+                .iter()
+                .map(|id| {
+                    wiring_ids
+                        .iter()
+                        .position(|o| o == id)
+                        .and_then(|k| format_sent.get(k).copied())
+                        .unwrap_or_default()
+                })
+                .collect();
+            (wiring_gen, wiring_ids, wants, audio_tx) = (g, ids, w, tx);
+            reannounce = true;
+        }
         for d in dec.frames(deadline) {
             let now = clock.now();
             // TODO: this is when the picture came out of the decoder, not when the input sent it, and
@@ -1040,7 +1106,7 @@ pub fn run_decoder(
                         fmt = Some(tb_audio::pipeline::InputFormat { rate, layout });
                     }
                     for &k in ks {
-                        let (Some(tx), Some(told)) = (target.audio.get(k), format_sent.get_mut(k))
+                        let (Some(tx), Some(told)) = (audio_tx.get(k), format_sent.get_mut(k))
                         else {
                             continue;
                         };
@@ -1076,7 +1142,14 @@ pub fn run_decoder(
             reannounce |= st.placement() != was;
         }
         if reannounce && let (Some(list), Some(st)) = (&streams, &seat) {
-            announce(&mut dec, list, st.placement(), &mut routes, &mut opened);
+            announce(
+                &mut dec,
+                list,
+                st.placement(),
+                &mut routes,
+                &mut opened,
+                &wants,
+            );
         }
         let _ = mapper.poll(Ticks27((clock.now() + delay) as i64));
         for e in dec.events() {

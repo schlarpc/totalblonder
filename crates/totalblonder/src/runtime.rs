@@ -86,7 +86,9 @@ struct Built {
     tables: Vec<Arc<crate::on_air::CarrierTables>>,
 }
 
-/// The auto tracks of each carrier, starting at their stereo rate (the slate is stereo).
+/// The tracks of each carrier that do not pass their input, with the statmux: an auto track
+/// starting at its stereo rate (the slate is stereo), a fixed one holding its rate (a reload
+/// moves it, `audio::CarrierFlex`).
 fn carrier_flex(plant: &Plant) -> Vec<std::sync::Arc<crate::audio::CarrierFlex>> {
     plant
         .carriers
@@ -103,18 +105,30 @@ fn carrier_flex(plant: &Plant) -> Vec<std::sync::Arc<crate::audio::CarrierFlex>>
                 })
                 // (a track that may pass holds its ceiling: what its input sends is not known
                 // before it is verified, and the pool must not have given it to video)
-                .filter(|(_, _, a)| a.auto && a.passthrough.is_none() && plant.statmux.is_some())
+                .filter(|(_, _, a)| a.passthrough.is_none() && plant.statmux.is_some())
                 .map(|(p, l, a)| {
                     let id = crate::ids::TrackId {
                         program: p.id,
                         pid: l.pid.pid(),
                     };
-                    crate::audio::FlexTrack::new(id, a.ts_bps_for(6), a.ts_bps_for(2))
+                    let (ceiling, start) = flex_rates(a);
+                    crate::audio::FlexTrack::new(id, ceiling, start)
                 })
                 .collect();
-            std::sync::Arc::new(crate::audio::CarrierFlex { tracks })
+            std::sync::Arc::new(crate::audio::CarrierFlex::new(tracks))
         })
         .collect()
+}
+
+/// A track's transport rates in its carrier's flexible budget: its ceiling, and what it holds
+/// when it starts (an auto track its stereo rate: the slate is stereo).
+pub fn flex_rates(a: &crate::config::AudioPlan) -> (u64, u64) {
+    if a.auto {
+        (a.ts_bps_for(6), a.ts_bps_for(2))
+    } else {
+        let r = crate::config::audio_ts_bps(a.kbps);
+        (r, r)
+    }
 }
 
 /// A track's share of its carrier's flexible budget, if it has one.
@@ -124,7 +138,7 @@ fn flex_of(
     track: crate::ids::TrackId,
 ) -> Option<(std::sync::Arc<crate::audio::CarrierFlex>, usize)> {
     let f = built.flex.get(carrier)?;
-    let k = f.tracks.iter().position(|t| t.id == track)?;
+    let k = f.tracks().iter().position(|t| t.id == track)?;
     Some((f.clone(), k))
 }
 
@@ -196,6 +210,20 @@ struct LiveProg {
     pass_video: Option<video::HubPass>,
     /// … each opted-in track's end of its gate's queue.
     pass_audio: Vec<Option<crate::audio::PassFrames>>,
+    /// Per role, the input's routes to the tracks and each track's route id (a reload
+    /// changes them, `live::AudioWiring`).
+    wiring: [Option<(crate::live::AudioWiring, Vec<u64>)>; 2],
+}
+
+/// A program's audio wiring from its inputs, for a reload's change of its tracks: per role
+/// (live, standby) the input's routes and each track's route id, and the program's source
+/// decision.
+#[derive(Clone)]
+pub struct ProgramAudioWiring {
+    /// Per role, the routes and each track's id (in track order).
+    pub roles: [Option<(crate::live::AudioWiring, Vec<u64>)>; 2],
+    /// The program's source decision (`SourceStats::source`).
+    pub follow: crate::metrics::Gauge,
 }
 
 type LiveMap = std::collections::HashMap<crate::ids::ProgramId, LiveProg>;
@@ -403,7 +431,15 @@ fn start_live(
             stats: crate::source::SourceStats::default(),
             pass_video: None,
             pass_audio: Vec::new(),
+            wiring: [None, None],
         });
+        let wiring = crate::live::AudioWiring::default();
+        let ids: Vec<u64> = crate::live::audio_tracks(p)
+            .into_iter()
+            .zip(atx)
+            .map(|(w, tx)| wiring.add(w, tx))
+            .collect();
+        entry.wiring[role] = Some((wiring.clone(), ids));
         // Passthrough: the live input of a program that opted in has the gates (the standby
         // input is always encoded), and its packets wait the longer hold.
         let opted = p.passthrough.is_some() || p.audio.iter().any(|a| a.passthrough.is_some());
@@ -497,8 +533,7 @@ fn start_live(
         }
         let target = crate::live::LiveTarget {
             video: vtx,
-            audio: atx,
-            audio_tracks: crate::live::audio_tracks(p),
+            wiring: wiring.clone(),
             delay,
             // 30000/1001 Hz: the frame of every program format, two of a 720p program's
             grid: (p0, 900_900),
@@ -713,6 +748,53 @@ fn audio_tracks(
         }
     }
     Ok(v)
+}
+
+/// Each program's audio wiring from its inputs (before the tracks take their queues).
+fn audio_wiring(
+    live: &LiveMap,
+) -> std::collections::HashMap<crate::ids::ProgramId, ProgramAudioWiring> {
+    live.iter()
+        .map(|(id, l)| {
+            (
+                *id,
+                ProgramAudioWiring {
+                    roles: l.wiring.clone(),
+                    follow: l.stats.source.clone(),
+                },
+            )
+        })
+        .collect()
+}
+
+/// Where a reload's change of a program's audio tracks goes (`reload::AudioTargets`).
+fn audio_targets(
+    plant: &Plant,
+    built: &Built,
+    tx: std::sync::mpsc::Sender<crate::audio::AudioChange>,
+    wiring: std::collections::HashMap<crate::ids::ProgramId, ProgramAudioWiring>,
+) -> crate::reload::AudioTargets {
+    crate::reload::AudioTargets {
+        tx,
+        carriers: plant
+            .carriers
+            .iter()
+            .enumerate()
+            .map(|(i, c)| crate::reload::AudioCarrier {
+                id: c.id,
+                tx: built.senders[i].clone(),
+                stc0: built.carriers[i].stc0,
+                flex: built
+                    .flex
+                    .get(i)
+                    .filter(|_| plant.statmux.is_some())
+                    .cloned(),
+            })
+            .collect(),
+        wiring,
+        busy: std::collections::HashMap::new(),
+        removed: Vec::new(),
+    }
 }
 
 fn hub_sessions(
@@ -1251,8 +1333,15 @@ pub fn run_with(
             let aworker = vclock.register();
             let tracks = audio_tracks(&plant, &built, p0, &mut nolive)?;
             let end = duration.as_nanos() as u64 * 27 / 1000;
+            let (audio_reload_tx, audio_reload_rx) = std::sync::mpsc::channel();
             let audio = std::thread::spawn(move || {
-                crate::audio::run(tracks, p0, delay, Some(end), &aworker)
+                crate::audio::run(
+                    tracks,
+                    (p0, delay, Some(end)),
+                    &aworker,
+                    Some(audio_reload_rx),
+                    None,
+                )
             });
             let (hub_tx, hub_rx) = std::sync::mpsc::sync_channel(8);
             let video = start_video(
@@ -1326,6 +1415,12 @@ pub fn run_with(
                         .map(|c| c.id)
                         .zip(built.tables.iter().cloned())
                         .collect(),
+                    audio: Some(audio_targets(
+                        &plant,
+                        &built,
+                        audio_reload_tx,
+                        std::collections::HashMap::new(),
+                    )),
                 },
                 crate::reload::ReloadStats::default(),
                 crate::reload::SharedStatus::default(),
@@ -1543,51 +1638,25 @@ pub fn run_with(
                     stats,
                 }
             });
+            let wiring = audio_wiring(&live);
             let tracks = audio_tracks(&plant, &built, p0, &mut live)?;
+            // (the tracks' series come and go with reloads: a group the audio thread changes)
+            let audio_series = crate::control::SeriesGroup::default();
             for t in &tracks {
-                let l = vec![
-                    ("carrier", t.carrier.to_string()),
-                    ("program", t.number.to_string()),
-                    ("track", t.slot.to_string()),
-                    ("codec", crate::config::codec_name(t.codec).to_owned()),
-                ];
-                reg.add(
-                    "audio_encoded_frames_total",
-                    l.clone(),
-                    Value::Counter(t.frames.clone()),
-                );
-                reg.add(
-                    "audio_queue_full_total",
-                    l.clone(),
-                    Value::Counter(t.dropped.clone()),
-                );
-                reg.add(
-                    "audio_encode_failed_total",
-                    l.clone(),
-                    Value::Counter(t.encode_failed.clone()),
-                );
-                reg.add(
-                    "audio_input_blocks_shed_total",
-                    l.clone(),
-                    Value::Counter(t.shed.clone()),
-                );
-                reg.add(
-                    "audio_underruns_total",
-                    l.clone(),
-                    Value::Counter(t.underruns.clone()),
-                );
-                reg.add(
-                    "audio_fill_samples_total",
-                    l.clone(),
-                    Value::Counter(t.filled.clone()),
-                );
-                reg.add("audio_rate_bps", l.clone(), Value::Gauge(t.rate.clone()));
-                reg.add("audio_channels", l, Value::Gauge(t.channels.clone()));
+                audio_series.add(t.series());
             }
+            reg.add_group(audio_series.clone());
+            let (audio_reload_tx, audio_reload_rx) = std::sync::mpsc::channel();
             let aclock = RealClock::new(epoch, stop.clone());
             let audio = crew.spawn_timely("audio".into(), RT_AUDIO, &stop, move || {
                 let _ctx = tracing::info_span!("audio").entered();
-                crate::audio::run(tracks, p0, delay, None, &aclock)
+                crate::audio::run(
+                    tracks,
+                    (p0, delay, None),
+                    &aclock,
+                    Some(audio_reload_rx),
+                    Some(audio_series),
+                )
             })?;
             let gauges: Vec<CarrierGauges> = plant
                 .carriers
@@ -1663,6 +1732,7 @@ pub fn run_with(
                         .map(|c| c.id)
                         .zip(built.tables.iter().cloned())
                         .collect(),
+                    audio: Some(audio_targets(&plant, &built, audio_reload_tx, wiring)),
                 },
                 reload_stats,
                 status,

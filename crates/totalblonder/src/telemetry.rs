@@ -105,25 +105,20 @@ pub fn export_metrics(meter: &Meter, reg: &Arc<Registry>) -> Vec<Box<dyn std::an
         }
     }
     let mut keep: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
+    let all = reg.series();
     for name in names {
-        let idx: Vec<usize> = (0..reg.series().len())
-            .filter(|&i| reg.series()[i].name == name)
-            .collect();
-        let attrs: Vec<Vec<KeyValue>> = idx
-            .iter()
-            .map(|&i| {
-                reg.series()[i]
+        let cumulative = all.iter().any(|s| s.name == name && s.cumulative());
+        let r = reg.clone();
+        // (the series of the name as they are at each export: a reload's track adds some
+        // and retires others, `control::SeriesGroup`)
+        let observe = move |o: &dyn tb_telemetry::opentelemetry::metrics::AsyncInstrument<u64>| {
+            for s in r.series().iter().filter(|s| s.name == name) {
+                let a: Vec<KeyValue> = s
                     .labels
                     .iter()
                     .map(|(k, v)| KeyValue::new(*k, v.clone()))
-                    .collect()
-            })
-            .collect();
-        let cumulative = idx.first().is_some_and(|&i| reg.series()[i].cumulative());
-        let r = reg.clone();
-        let observe = move |o: &dyn tb_telemetry::opentelemetry::metrics::AsyncInstrument<u64>| {
-            for (&i, a) in idx.iter().zip(&attrs) {
-                o.observe(r.series()[i].value.get(), a);
+                    .collect();
+                o.observe(s.value.get(), &a);
             }
         };
         if cumulative {
@@ -241,8 +236,14 @@ impl Summaries {
     /// Runs until `stop`: one wide event per entity every `every`.
     pub fn run(self, stop: &AtomicBool) {
         let _ctx = tracing::info_span!("summaries").entered();
-        let series = self.registry.series();
-        let mut prev: Vec<u64> = series.iter().map(|s| s.value.get()).collect();
+        // (a series' last value by name and labels: series come and go with reloads)
+        type SeriesKey = (&'static str, Vec<(&'static str, String)>);
+        let mut prev: std::collections::HashMap<SeriesKey, u64> = self
+            .registry
+            .series()
+            .iter()
+            .map(|s| ((s.name, s.labels.clone()), s.value.get()))
+            .collect();
         let mut prev_threads = thread_ticks();
         let mut last = Instant::now();
         loop {
@@ -258,8 +259,13 @@ impl Summaries {
             let mut by: std::collections::BTreeMap<Entity, Vec<(String, Val)>> =
                 std::collections::BTreeMap::new();
             let mut codecs = HashSet::new();
-            for (i, s) in series.iter().enumerate() {
+            let series = self.registry.series();
+            let mut seen = std::collections::HashMap::new();
+            for s in series.iter() {
                 let now = s.value.get();
+                let key = (s.name, s.labels.clone());
+                let before = prev.get(&key).copied().unwrap_or(0);
+                seen.insert(key, now);
                 let (entity, rest) = self.classify(&s.labels);
                 if let Entity::Service(_) = &entity
                     && let Some(field) = codec_field(&s.labels)
@@ -280,13 +286,13 @@ impl Summaries {
                     field.push_str(r);
                 }
                 let v = if cumulative {
-                    now.saturating_sub(prev[i])
+                    now.saturating_sub(before)
                 } else {
                     now
                 };
-                prev[i] = now;
                 by.entry(entity).or_default().push((field, Val::U64(v)));
             }
+            prev = seen;
             // the process: CPU per thread name, as a share of one core over the interval
             let threads = thread_ticks();
             let ms = interval.as_secs_f64() * 1e3;

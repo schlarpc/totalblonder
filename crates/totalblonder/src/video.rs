@@ -1183,10 +1183,12 @@ use crate::config::pool_es;
 
 impl FlexState {
     /// The transport pool when the auto tracks hold `rates`.
-    fn pool_ts(&self, rates: impl Iterator<Item = u64>) -> u64 {
-        let spare: u64 = self
-            .flex
-            .tracks
+    fn pool_ts(
+        &self,
+        tracks: &[std::sync::Arc<crate::audio::FlexTrack>],
+        rates: impl Iterator<Item = u64>,
+    ) -> u64 {
+        let spare: u64 = tracks
             .iter()
             .zip(rates)
             .map(|(t, r)| t.ceiling_ts.saturating_sub(r))
@@ -1199,12 +1201,17 @@ impl FlexState {
     /// controller has reached the smaller pool.
     fn step(&mut self, ctl: &mut tb_statmux::Controller, now: u64) {
         use std::sync::atomic::Ordering::Relaxed;
-        if self.flex.tracks.is_empty() {
+        let tracks = self.flex.tracks();
+        if tracks.is_empty() {
             return;
         }
-        let mut hold = Vec::with_capacity(self.flex.tracks.len());
+        // (a reload adds tracks: each has its place)
+        if self.down_since.len() < tracks.len() {
+            self.down_since.resize(tracks.len(), None);
+        }
+        let mut hold = Vec::with_capacity(tracks.len());
         let mut ups = Vec::new();
-        for (k, t) in self.flex.tracks.iter().enumerate() {
+        for (k, t) in tracks.iter().enumerate() {
             let (w, mut g) = (t.want_ts.load(Relaxed), t.granted_ts.load(Relaxed));
             if w < g {
                 let since = *self.down_since[k].get_or_insert(now);
@@ -1228,7 +1235,7 @@ impl FlexState {
             }
             hold.push(w.max(g));
         }
-        let target = pool_es(self.pool_ts(hold.into_iter()), self.overhead_ts);
+        let target = pool_es(self.pool_ts(&tracks, hold.into_iter()), self.overhead_ts);
         if target != self.requested {
             match ctl.request_pool(target) {
                 Ok(()) => self.requested = target,
@@ -1240,7 +1247,9 @@ impl FlexState {
         }
         if !ups.is_empty() && ctl.pool() <= self.requested {
             for k in ups {
-                let t = &self.flex.tracks[k];
+                let Some(t) = tracks.get(k) else {
+                    continue;
+                };
                 let w = t.want_ts.load(Relaxed);
                 tracing::info!(
                     program = t.id.program.get(),
@@ -1287,11 +1296,12 @@ fn statmux_setup(setup: &StatmuxSetup, sessions: &[HubSession]) -> Result<Statmu
             down_since: Vec::new(),
             requested: 0,
         };
-        flex.down_since = vec![None; flex.flex.tracks.len()];
+        let tracks = flex.flex.tracks();
+        flex.down_since = vec![None; tracks.len()];
         // The pool starts with what the auto tracks leave of their ceilings.
         let start_ts = flex.pool_ts(
-            flex.flex
-                .tracks
+            &tracks,
+            tracks
                 .iter()
                 .map(|t| t.granted_ts.load(std::sync::atomic::Ordering::Relaxed)),
         );
@@ -3827,16 +3837,14 @@ mod flex_tests {
     const FIVE_ONE: u64 = 423_000;
 
     fn setup(max_bps: u64) -> (FlexState, tb_statmux::Controller) {
-        let flex = Arc::new(CarrierFlex {
-            tracks: vec![FlexTrack::new(
-                crate::ids::TrackId {
-                    program: crate::ids::ProgramId::new(1),
-                    pid: tb_ts::Pid::new(0x34).unwrap(),
-                },
-                FIVE_ONE,
-                STEREO,
-            )],
-        });
+        let flex = Arc::new(CarrierFlex::new(vec![FlexTrack::new(
+            crate::ids::TrackId {
+                program: crate::ids::ProgramId::new(1),
+                pid: tb_ts::Pid::new(0x34).unwrap(),
+            },
+            FIVE_ONE,
+            STEREO,
+        )]));
         let mut f = FlexState {
             flex,
             base_ts: 30_000_000,
@@ -3844,7 +3852,7 @@ mod flex_tests {
             down_since: vec![None],
             requested: 0,
         };
-        f.requested = pool_es(f.pool_ts([STEREO].into_iter()), 0);
+        f.requested = pool_es(f.pool_ts(&f.flex.tracks(), [STEREO].into_iter()), 0);
         let cfg = tb_statmux::Config {
             pool_bps: f.requested,
             alpha: 0.85,
@@ -3868,7 +3876,7 @@ mod flex_tests {
     fn a_wider_mode_waits_for_the_room() {
         let (mut f, mut ctl) = setup(50_000_000);
         let flex = f.flex.clone();
-        let t = &flex.tracks[0];
+        let t = flex.track(0).unwrap();
         let before = ctl.pool();
         t.want_ts.store(FIVE_ONE, Relaxed);
         f.step(&mut ctl, 0);
@@ -3891,7 +3899,7 @@ mod flex_tests {
     fn room_is_granted_at_once_and_given_back_later() {
         let (mut f, mut ctl) = setup(5_000_000);
         let flex = f.flex.clone();
-        let t = &flex.tracks[0];
+        let t = flex.track(0).unwrap();
         t.want_ts.store(FIVE_ONE, Relaxed);
         f.step(&mut ctl, 0);
         assert_eq!(t.granted_ts.load(Relaxed), FIVE_ONE);

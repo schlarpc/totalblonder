@@ -2675,14 +2675,14 @@ inherited keys are named under `defaults`.
 | `defaults.video.ladder` | switch |  |
 | `defaults.video.passthrough` | restart | passthrough's gates and queues are made with the program's input at start |
 | `defaults.video.vbv_delay` | restart | passthrough's gates and queues are made with the program's input at start |
-| `defaults.audio` | restart | a program's audio tracks are made at start (the audio thread's tracks, PIDs, the carrier budget) |
-| `defaults.audio[]` | restart | a program's audio tracks are made at start (the audio thread's tracks, PIDs, the carrier budget) |
-| `defaults.audio[].language` | restart | a program's audio tracks are made at start (the audio thread's tracks, PIDs, the carrier budget) |
-| `defaults.audio[].codec` | restart | a program's audio tracks are made at start (the audio thread's tracks, PIDs, the carrier budget) |
-| `defaults.audio[].layout` | restart | a program's audio tracks are made at start (the audio thread's tracks, PIDs, the carrier budget) |
-| `defaults.audio[].rate_kbps` | restart | a program's audio tracks are made at start (the audio thread's tracks, PIDs, the carrier budget) |
+| `defaults.audio` | track |  |
+| `defaults.audio[]` | track |  |
+| `defaults.audio[].language` | track |  |
+| `defaults.audio[].codec` | track |  |
+| `defaults.audio[].layout` | track |  |
+| `defaults.audio[].rate_kbps` | track |  |
 | `defaults.audio[].label` | tables |  |
-| `defaults.audio[].input_track` | restart | a program's audio tracks are made at start (the audio thread's tracks, PIDs, the carrier budget) |
+| `defaults.audio[].input_track` | track |  |
 | `defaults.audio[].passthrough` | restart | passthrough's gates and queues are made with the program's input at start |
 | `defaults.audio[].trusted_dialnorm` | restart | passthrough's gates and queues are made with the program's input at start |
 | `defaults.standby_input` | restart | a program's inputs are wired to its fallback chain at start (re-wiring live is not built) |

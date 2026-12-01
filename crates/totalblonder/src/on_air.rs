@@ -45,6 +45,12 @@ pub struct Inner {
     /// and whether the switch to the lineup's has been made. Taken off once the table
     /// thread's lineup has the entry on air.
     pub held_video: std::collections::BTreeMap<u16, (Video, bool)>,
+    /// A reload's change of a program's audio tracks goes on air one track at a time, each at
+    /// its frame (SPEC §13.4): by program number, the tracks as on air (their planned
+    /// descriptors; `OnAir::audio` has the modes on air, by the same index), which every
+    /// table build uses in place of the lineup's, and whether the last step has been made.
+    /// Taken off once the table thread's lineup has the same tracks.
+    pub held_audio: std::collections::BTreeMap<u16, (Vec<tb_psip::lineup::Audio>, bool)>,
     /// What the table thread's last build was made of ([`BuildInputs`]): a video entry's
     /// switch builds its MGT and CVCT from it, for exactly the entry it puts on air. `None`
     /// until the first build.
@@ -71,6 +77,29 @@ pub struct BuildInputs {
     pub leap: tb_psip::gps::LeapSeconds,
 }
 
+/// What a step of a reload's change of a program's audio tracks does to one track
+/// ([`CarrierTables::switch_track`]).
+#[derive(Debug, Clone)]
+pub enum TrackStep {
+    /// A new track: its mux stream, which the PMT lists from its first frame.
+    Add(tb_mux::AudioConfig),
+    /// A track coded anew on its PID (codec, layout, rate, language, input): the PMT changes
+    /// at the new coding's first frame.
+    Change(tb_ts::Pid),
+    /// A track taken off: the PMT without it goes after its last frame.
+    Remove(tb_ts::Pid),
+}
+
+impl TrackStep {
+    /// The PID of the track.
+    pub fn pid(&self) -> tb_ts::Pid {
+        match self {
+            TrackStep::Add(c) => c.pid,
+            TrackStep::Change(p) | TrackStep::Remove(p) => *p,
+        }
+    }
+}
+
 /// A table's version as stamped.
 type VersionStamp = (tb_psip::version::Key, tb_psip::version::Stored);
 
@@ -78,7 +107,7 @@ impl BuildInputs {
     /// The MGT and CVCT with the streams `on_air`, built on a copy of `versions`, and the
     /// versions they took (to be recorded when they are sent, so the table thread's next
     /// build of the same content keeps them). `None` when the build fails.
-    fn video_tables(
+    fn psip_tables(
         &self,
         on_air: &[OnAir],
         versions: &Versions,
@@ -148,6 +177,7 @@ impl CarrierTables {
                 programs: plan.lineup.programs().to_vec(),
                 on_air,
                 held_video: std::collections::BTreeMap::new(),
+                held_audio: std::collections::BTreeMap::new(),
                 inputs: None,
             }),
         })
@@ -202,6 +232,7 @@ impl CarrierTables {
             on_air,
             held_video,
             inputs,
+            ..
         } = &mut *g;
         let number = base.number;
         // the program as on air: the reload's description, the current event's rating, the
@@ -223,7 +254,7 @@ impl CarrierTables {
         let saved = versions.clone();
         let also = inputs
             .as_ref()
-            .and_then(|b| b.video_tables(on_air, versions));
+            .and_then(|b| b.psip_tables(on_air, versions));
         let sent = match (also, pmt_table(&p, versions)) {
             (Some((also, stamps)), Ok((t, _))) => {
                 let ok = tx
@@ -278,7 +309,7 @@ impl CarrierTables {
         {
             o.video_entry = Some(video.clone());
         }
-        inputs.video_tables(&on, &g.versions).is_some()
+        inputs.psip_tables(&on, &g.versions).is_some()
     }
 
     /// Puts each held video entry ([`CarrierTables::hold_video`]) into the streams on air
@@ -292,12 +323,153 @@ impl CarrierTables {
                     .iter()
                     .any(|p| p.number.get() == *n && p.video == *v))
         });
+        // (the audio tracks likewise: [`CarrierTables::hold_audio`])
+        inner.held_audio.retain(|n, (a, done)| {
+            !(*done
+                && lineup
+                    .programs()
+                    .iter()
+                    .any(|p| p.number.get() == *n && p.audio == *a))
+        });
         for (o, p) in inner.on_air.iter_mut().zip(lineup.programs()) {
             o.video_entry = inner
                 .held_video
                 .get(&p.number.get())
                 .map(|(v, _)| v.clone());
+            o.audio_entries = inner
+                .held_audio
+                .get(&p.number.get())
+                .map(|(a, _)| a.clone());
         }
+    }
+
+    /// Until its last step, the program numbered `number` keeps its audio tracks as on air
+    /// (`audio`: the running plan's, unless a change is already held) in every table,
+    /// whatever the lineup says: a reload changed them, and each track's change goes on air
+    /// at its frame ([`CarrierTables::switch_track`]). The reload sets it before the table
+    /// thread or the audio thread hear of the change.
+    pub fn hold_audio(&self, number: ProgramNumber, audio: Vec<tb_psip::lineup::Audio>) {
+        let mut g = self.lock();
+        let on = match g.held_audio.get(&number.get()) {
+            Some((a, _)) => a.clone(),
+            None => audio,
+        };
+        g.held_audio.insert(number.get(), (on, false));
+    }
+
+    /// The audio tracks of the program at place `i` as on air: a held change's, else the
+    /// table thread's lineup's.
+    fn tracks_on_air(inner: &Inner, i: usize) -> Vec<tb_psip::lineup::Audio> {
+        let Some(p) = inner.programs.get(i) else {
+            return Vec::new();
+        };
+        match inner.held_audio.get(&p.number.get()) {
+            Some((a, _)) => a.clone(),
+            None => p.audio.clone(),
+        }
+    }
+
+    /// One step of a reload's change of program `program`'s audio tracks (SPEC §13.4): its
+    /// tracks become `after` (planned descriptors; `mode` is the descriptor on air of the
+    /// track `step` starts, when its mode says more than its plan, an auto E-AC-3 track).
+    /// The program's PMT as on air with them is stamped, with the MGT and CVCT of the same
+    /// streams (the CVCT's service location lists every PID, A/65 §6.9.5; a parameterized
+    /// service's component list its codecs), and handed to the mux tied to `step`'s frame:
+    /// the first frame of a new or changed track's stream, or the end of a removed one's.
+    /// `last`: the change is complete. False, with nothing changed, when the tables cannot
+    /// be built (no table build yet, or an intermediate state the lineup's rules refuse:
+    /// `tb_psip::build::pmt_table` checks them) or the carrier's queue is full; the caller
+    /// tries again with its next frame.
+    #[allow(clippy::too_many_arguments, reason = "one step: what, where and how")]
+    pub fn switch_track(
+        &self,
+        program: crate::ids::ProgramId,
+        number: ProgramNumber,
+        step: TrackStep,
+        after: Vec<tb_psip::lineup::Audio>,
+        mode: Option<AudioCodec>,
+        last: bool,
+        tx: &SyncSender<CarrierMsg>,
+    ) -> bool {
+        let mut g = self.lock();
+        let Some(i) = g.programs.iter().position(|p| p.number == number) else {
+            return false;
+        };
+        let before_tracks = Self::tracks_on_air(&g, i);
+        let Inner {
+            versions,
+            programs,
+            on_air,
+            held_video,
+            held_audio,
+            inputs,
+        } = &mut *g;
+        let (Some(base), Some(o)) = (programs.get(i), on_air.get_mut(i)) else {
+            return false;
+        };
+        let saved_air = o.clone();
+        // the modes on air, by PID, into the new order; the stepped track's from `mode`
+        let pid = step.pid();
+        o.audio = after
+            .iter()
+            .map(|a| {
+                if a.pid.pid() == pid {
+                    mode.clone()
+                } else {
+                    before_tracks
+                        .iter()
+                        .position(|b| b.pid == a.pid)
+                        .and_then(|k| saved_air.audio.get(k).cloned().flatten())
+                }
+            })
+            .collect();
+        o.audio_entries = Some(after.clone());
+        let mut q = o.apply(base);
+        if let Some((v, _)) = held_video.get(&number.get()) {
+            q.video = v.clone();
+        }
+        let saved = versions.clone();
+        let also = inputs
+            .as_ref()
+            .and_then(|b| b.psip_tables(on_air, versions));
+        let sent = match (also, pmt_table(&q, versions)) {
+            (Some((also, stamps)), Ok((t, _))) => {
+                let msg = match step {
+                    TrackStep::Add(cfg) => CarrierMsg::AddAudio(program, cfg, t, also),
+                    TrackStep::Change(pid) => {
+                        CarrierMsg::PmtAt(program, Stream::Audio(pid), t, also)
+                    }
+                    TrackStep::Remove(pid) => CarrierMsg::EndAudio(program, pid, t, also),
+                };
+                let ok = tx.try_send(msg).is_ok();
+                if ok {
+                    for (k, s) in stamps {
+                        versions.put(k, s);
+                    }
+                }
+                ok
+            }
+            (None, _) => {
+                tracing::error!(
+                    program = number.get(),
+                    "audio track step: the MGT and CVCT cannot be built"
+                );
+                false
+            }
+            (_, Err(e)) => {
+                tracing::error!(program = number.get(), "audio track step: {e}");
+                false
+            }
+        };
+        if sent {
+            held_audio.insert(number.get(), (after, last));
+        } else {
+            if let Some(o) = on_air.get_mut(i) {
+                *o = saved_air;
+            }
+            *versions = saved;
+        }
+        sent
     }
 
     /// From the next frame of `track` (of the program numbered `number`) on, the track is on
@@ -313,6 +485,10 @@ impl CarrierTables {
         tx: &SyncSender<CarrierMsg>,
     ) -> bool {
         let mut g = self.lock();
+        let Some(i) = g.programs.iter().position(|p| p.number == number) else {
+            return false;
+        };
+        let tracks = Self::tracks_on_air(&g, i);
         let Inner {
             versions,
             programs,
@@ -320,15 +496,16 @@ impl CarrierTables {
             held_video,
             ..
         } = &mut *g;
-        let Some(i) = programs.iter().position(|p| p.number == number) else {
-            return false;
-        };
         let (Some(p), Some(o)) = (programs.get(i), on_air.get_mut(i)) else {
             return false;
         };
-        let Some(k) = p.audio.iter().position(|a| a.pid.pid() == track.pid) else {
+        let Some(k) = tracks.iter().position(|a| a.pid.pid() == track.pid) else {
             return false;
         };
+        // (a track a reload added has no mode on air yet)
+        if o.audio.len() < tracks.len() {
+            o.audio.resize(tracks.len(), None);
+        }
         let Some(slot) = o.audio.get_mut(k) else {
             return false;
         };
@@ -410,6 +587,18 @@ impl TrackSwitch {
             .iter()
             .find(|a| a.pid.pid() == track.pid)?
             .codec;
+        Self::for_track(tables, plan, la, track, number)
+    }
+
+    /// [`TrackSwitch::new`] of a track whose planned descriptor is `la` (a reload's new
+    /// track, not yet in the table thread's lineup).
+    pub fn for_track(
+        tables: Arc<CarrierTables>,
+        plan: &AudioPlan,
+        la: &AudioCodec,
+        track: TrackId,
+        number: ProgramNumber,
+    ) -> Option<Self> {
         let codecs = plan
             .modes()
             .iter()

@@ -22,6 +22,10 @@ pub enum Effect {
     /// (the codec, an H.264 level, the caption service descriptor), the new PMT applies from
     /// the new stream's first access unit (SPEC §7.8).
     Switch,
+    /// A program's audio tracks: each track added, coded anew or taken off goes on air at its
+    /// own frame, the PMT (and the CVCT) changing with it (SPEC §7.8, §13.4); the other
+    /// tracks and the video are not touched.
+    Track,
     /// Not applied while running: the reload is refused, nothing changes, and the key is
     /// named with this reason. A restart applies it.
     Restart(&'static str),
@@ -34,6 +38,7 @@ impl Effect {
             Effect::Tables => "tables",
             Effect::InPlace => "in place",
             Effect::Switch => "switch",
+            Effect::Track => "track",
             Effect::Restart(_) => "restart",
         }
     }
@@ -52,7 +57,7 @@ const fn r(key: &'static str, effect: Effect) -> KeyRule {
     KeyRule { key, effect }
 }
 
-use Effect::{InPlace, Restart, Switch, Tables};
+use Effect::{InPlace, Restart, Switch, Tables, Track};
 
 const TIME_BASE: Effect = Restart("it moves the output time base (every program's Δ)");
 const SOCKETS: Effect = Restart("the output's sockets and pacers are made at start");
@@ -72,10 +77,6 @@ const PROGRAMS: Effect = Restart(
 );
 const INPUTS: Effect =
     Restart("inputs (listeners, ingest and decoder threads, the decoder pool) are made at start");
-const AUDIO: Effect = Restart(
-    "a program's audio tracks are made at start (the audio thread's tracks, PIDs, the carrier \
-     budget)",
-);
 const WIRING: Effect = Restart(
     "a program's inputs are wired to its fallback chain at start (re-wiring live is not built)",
 );
@@ -142,14 +143,14 @@ pub const KEYS: &[KeyRule] = &[
     r("defaults.video.ladder", Switch),
     r("defaults.video.passthrough", PASSTHROUGH),
     r("defaults.video.vbv_delay", PASSTHROUGH),
-    r("defaults.audio", AUDIO),
-    r("defaults.audio[]", AUDIO),
-    r("defaults.audio[].language", AUDIO),
-    r("defaults.audio[].codec", AUDIO),
-    r("defaults.audio[].layout", AUDIO),
-    r("defaults.audio[].rate_kbps", AUDIO),
+    r("defaults.audio", Track),
+    r("defaults.audio[]", Track),
+    r("defaults.audio[].language", Track),
+    r("defaults.audio[].codec", Track),
+    r("defaults.audio[].layout", Track),
+    r("defaults.audio[].rate_kbps", Track),
     r("defaults.audio[].label", Tables),
-    r("defaults.audio[].input_track", AUDIO),
+    r("defaults.audio[].input_track", Track),
     r("defaults.audio[].passthrough", PASSTHROUGH),
     r("defaults.audio[].trusted_dialnorm", PASSTHROUGH),
     r("defaults.standby_input", WIRING),
@@ -449,7 +450,7 @@ mod tests {
             (
                 "carrier[1].program[a].audio[0].layout",
                 "carrier[].program[].audio[].layout",
-                "restart",
+                "track",
             ),
             (
                 "carrier[1].program[a].video.max_kbps",

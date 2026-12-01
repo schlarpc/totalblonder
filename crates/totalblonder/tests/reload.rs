@@ -634,3 +634,126 @@ fn a_switch_never_goes_without_its_tables() {
         eprintln!("{name}: PMT {pmt:?} CVCT {cvct:?} largest gap {gap_ms:.1} ms");
     }
 }
+
+/// Program b's audio line in the plant, with `tracks` in place of its one stereo track.
+fn with_b_audio(text: &str, tracks: &str) -> String {
+    let at = text.find("number = 2\n").unwrap();
+    let k = at + text[at..].find("audio = [ { rate_kbps = 192 } ]").unwrap();
+    format!(
+        "{}audio = [ {tracks} ]{}",
+        &text[..k],
+        &text[k + "audio = [ { rate_kbps = 192 } ]".len()..]
+    )
+}
+
+/// The AC-3 (or E-AC-3) frames of `pid`, as one elementary stream.
+fn audio_es(ts: &[u8], pid: u16) -> Vec<u8> {
+    demux(ts, pid).into_iter().flat_map(|p| p.data).collect()
+}
+
+/// Audio tracks by reload (SPEC §13.4): a track added, recoded (layout and rate) and taken
+/// off on program b, each step at its frame. Carrier 2 and program a are byte-identical to a
+/// run without the reload; so are b's video and, where it is not the stepped track, its
+/// other audio; the PMT steps by one per track, the CVCT with it; `tb-ts-verify` nothing at
+/// S1-S3 (`EQAM-VIDEO-DRY` among them); ffmpeg decodes each track strictly.
+#[test]
+#[ignore = "slow on the reference kernels (minutes): run by hand, see the module documentation"]
+fn audio_tracks_change_at_their_frames() {
+    let gpu = std::env::var("TB_RELOAD_TEST_GPU").unwrap_or_else(|_| "ref".into());
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let secs = 6.0;
+    let one = "{ rate_kbps = 192 }";
+    let two = "{ rate_kbps = 192 }, { language = \"spa\", rate_kbps = 192 }";
+    let wide = "{ rate_kbps = 384, layout = \"5.1\" }";
+    let b_untouched = |p: &u16| [0x40, 0x1FFB, 0x1FFF].contains(p) || psip(*p);
+    for (name, from, to, stepped) in [
+        ("add", one, two, 0x45u16),
+        ("remove", two, one, 0x45),
+        ("recode", one, wide, 0x44),
+    ] {
+        let base = with_b_audio(&plant(&gpu, false, "", "A", B480), from);
+        let none = run(d, &format!("{name}-none"), &base, &[], secs);
+        let r = run(
+            d,
+            name,
+            &base,
+            &[(2.0, with_b_audio(&plant(&gpu, false, "", "A", B480), to))],
+            secs,
+        );
+        assert_eq!(r.results, vec!["applied"], "{name}");
+        assert_eq!(
+            differing(&pids(&none.ts[1]), &pids(&r.ts[1])),
+            Vec::<u16>::new(),
+            "{name}: carrier 2"
+        );
+        let diff = differing(&pids(&none.ts[0]), &pids(&r.ts[0]));
+        assert!(
+            diff.iter().all(|p| *p == stepped || b_untouched(p)),
+            "{name}: {diff:x?}"
+        );
+        assert!(
+            diff.contains(&stepped) && diff.contains(&0x40),
+            "{name}: {diff:x?}"
+        );
+        clean(&r.ts[0], name);
+        let (before, after) = (
+            pmt_versions(&none.ts[0], 0x40),
+            pmt_versions(&r.ts[0], 0x40),
+        );
+        assert_eq!(after, vec![before[0], (before[0] + 1) % 32], "{name}: PMT");
+        let c = cvct_versions(&r.ts[0]);
+        assert!(
+            c.windows(2).all(|w| w[1] == (w[0] + 1) % 32),
+            "{name}: CVCT {c:?}"
+        );
+        for pid in [0x44u16, 0x45] {
+            let es = audio_es(&r.ts[0], pid);
+            if !es.is_empty() {
+                assert!(
+                    ffmpeg_clean(d, &format!("{name}-{pid:x}.ac3"), &es, "ac3"),
+                    "{name}: ffmpeg on 0x{pid:x}"
+                );
+            }
+        }
+        eprintln!("{name}: differs on {diff:x?}; PMT {after:?}; CVCT {c:?}");
+    }
+}
+
+/// With the statmux, a wider track takes rate only after video has given it up: the
+/// program's track goes from stereo 192 to 5.1 448 by reload; video makes room first
+/// (`Σ mux rates ≤ pool` holds in the controller at every command, its test), every carrier
+/// is clean at S1-S3 with no PID running dry, and carrier 2 is byte-identical. Program a's
+/// video is not byte-identical here: it shares the pool with b's audio.
+#[test]
+#[ignore = "slow on the reference kernels (minutes): run by hand, see the module documentation"]
+fn a_wider_track_waits_for_the_statmux() {
+    let gpu = std::env::var("TB_RELOAD_TEST_GPU").unwrap_or_else(|_| "ref".into());
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let base = plant(&gpu, true, "", "A", B480);
+    let none = run(d, "sm-none", &base, &[], 6.0);
+    let wide = with_b_audio(
+        &plant(&gpu, true, "", "A", B480),
+        "{ rate_kbps = 448, layout = \"5.1\" }, { language = \"spa\", rate_kbps = 192 }",
+    );
+    let r = run(d, "sm-wide", &base, &[(2.0, wide.clone())], 6.0);
+    assert_eq!(r.results, vec!["applied"]);
+    assert_eq!(
+        differing(&pids(&none.ts[1]), &pids(&r.ts[1])),
+        Vec::<u16>::new(),
+        "carrier 2"
+    );
+    clean(&r.ts[0], "statmux wide");
+    assert!(!audio_es(&r.ts[0], 0x45).is_empty(), "the added track");
+    // and back, the PID's guard: taking the track off and adding it again at once is refused
+    let back = run(
+        d,
+        "sm-back",
+        &base,
+        &[(2.0, wide.clone()), (4.0, base.clone()), (4.5, wide)],
+        7.0,
+    );
+    assert_eq!(back.results, vec!["applied", "applied", "refused"]);
+    clean(&back.ts[0], "statmux back");
+}

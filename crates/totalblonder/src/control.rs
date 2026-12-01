@@ -91,6 +91,8 @@ pub struct Series {
 #[derive(Default)]
 pub struct Registry {
     series: Vec<Series>,
+    /// Series that come and go with what a reload changes ([`SeriesGroup`]).
+    groups: Vec<SeriesGroup>,
     docs: Vec<(&'static str, Doc)>,
     /// `GET /api/config`: the plan the server runs, explained (`config::explain`).
     config: Option<Doc>,
@@ -102,6 +104,34 @@ pub struct Registry {
     reload: Option<Reload>,
     /// Other `POST` requests, by path ([`Registry::add_action`]).
     actions: Vec<(&'static str, Action)>,
+}
+
+/// Series added and retired while the server runs (an audio track a reload adds or takes
+/// off, SPEC §13.4): the thread that owns what they count changes them, and every reader
+/// (`/api/metrics`, the OpenTelemetry export, the summaries) sees the group as it is when
+/// it reads. A retired series is gone: nothing keeps it.
+#[derive(Debug, Clone, Default)]
+pub struct SeriesGroup(Arc<std::sync::Mutex<Vec<Series>>>);
+
+impl SeriesGroup {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Series>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Adds `series`.
+    pub fn add(&self, series: impl IntoIterator<Item = Series>) {
+        self.lock().extend(series);
+    }
+
+    /// Retires every series whose labels `which` matches.
+    pub fn retire(&self, which: impl Fn(&[(&'static str, String)]) -> bool) {
+        self.lock().retain(|s| !which(&s.labels));
+    }
+
+    /// The series now.
+    pub fn series(&self) -> Vec<Series> {
+        self.lock().clone()
+    }
 }
 
 /// A `POST` request's handler: given the query string, the status line and the body.
@@ -157,9 +187,26 @@ impl Registry {
         });
     }
 
-    /// Every series, in registration order.
-    pub fn series(&self) -> &[Series] {
-        &self.series
+    /// Adds a group of series that come and go ([`SeriesGroup`]).
+    pub fn add_group(&mut self, g: SeriesGroup) {
+        self.groups.push(g);
+    }
+
+    /// Every series now: those registered at start, then the groups', each name's series
+    /// together (in the order its first series was registered).
+    pub fn series(&self) -> Vec<Series> {
+        let mut all = self.series.clone();
+        for g in &self.groups {
+            all.extend(g.series());
+        }
+        let mut names: Vec<&'static str> = Vec::new();
+        for s in &all {
+            if !names.contains(&s.name) {
+                names.push(s.name);
+            }
+        }
+        all.sort_by_key(|s| names.iter().position(|n| *n == s.name));
+        all
     }
 
     /// Marks the server degraded for `why`: `/healthz` answers `degraded: ` and the reasons
@@ -231,7 +278,7 @@ impl Registry {
     pub fn prometheus(&self) -> String {
         let mut out = String::new();
         let mut typed: Vec<&str> = Vec::new();
-        for s in &self.series {
+        for s in &self.series() {
             if !typed.contains(&s.name) {
                 out.push_str(&format!("# TYPE {} {}\n", s.name, s.value.kind()));
                 typed.push(s.name);
@@ -258,7 +305,7 @@ impl Registry {
     /// JSON: an array of `{name, labels, value}`.
     pub fn json(&self) -> String {
         let v: Vec<serde_json::Value> = self
-            .series
+            .series()
             .iter()
             .map(|s| {
                 let labels: serde_json::Map<String, serde_json::Value> = s

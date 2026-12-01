@@ -156,6 +156,33 @@ pub struct ProgramChange {
     /// changes at the new stream's first access unit (SPEC §7.8), and until then every table
     /// keeps the entry on air (`on_air::CarrierTables::hold_video`).
     pub pmt_video: bool,
+    /// Its audio tracks change: the steps, in the order they go on air.
+    pub audio: Option<AudioPlanChange>,
+}
+
+/// A reload's change of a program's audio tracks (SPEC §13.4): one step per track, in an
+/// order in which every state on the way keeps the lineup's rules (one primary track, a
+/// complete main track, AC-3 on an ordinary service: `tb_psip::lineup::Carrier::new`) and
+/// needs no more audio rate than the old tracks or the new ones do.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioPlanChange {
+    /// The steps.
+    pub steps: Vec<TrackStepPlan>,
+    /// The program's tracks before (planned entries), for the tables' hold.
+    pub before: Vec<tb_psip::lineup::Audio>,
+}
+
+/// One track's step ([`AudioPlanChange`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrackStepPlan {
+    /// The track's PID.
+    pub pid: u16,
+    /// Its place in the old list (`None`: added).
+    pub old: Option<usize>,
+    /// Its place in the new list (`None`: taken off).
+    pub new: Option<usize>,
+    /// The program's tracks once the step is made (planned entries, by PID).
+    pub after: Vec<tb_psip::lineup::Audio>,
 }
 
 /// What a reload applies, in the order it is applied: the hub (programs, statmux, overload),
@@ -200,6 +227,9 @@ impl Plan {
             }
             if p.pmt_video {
                 what.push("the PMT's video entry at the new stream's first access unit");
+            }
+            if p.audio.is_some() {
+                what.push("audio tracks (one at a time, each at its frame)");
             }
             if what.is_empty() {
                 what.push("names");
@@ -253,6 +283,7 @@ fn program(
     old: &ProgramPlan,
     new: &ProgramPlan,
     limits: &Limits,
+    tsid_lineup: &tb_psip::lineup::Carrier,
 ) -> Result<(Option<ProgramChange>, ProgramPlan), Refusal> {
     let mut m = old.clone();
     let mut c = ProgramChange {
@@ -263,6 +294,7 @@ fn program(
         priority: false,
         captions: false,
         pmt_video: false,
+        audio: None,
     };
     // names: only in the tables (the CVCT, the EIT, a PMT's component names)
     m.psip.channel.short_name = new.psip.channel.short_name.clone();
@@ -323,6 +355,37 @@ fn program(
         m.psip.video = new.psip.video.clone();
         c.video = true;
     }
+    // the audio tracks (their labels are the tables' above)
+    let named = |p: &ProgramPlan| {
+        let mut a = p.psip.audio.clone();
+        for x in a.iter_mut() {
+            x.component_name = None;
+        }
+        a
+    };
+    if old.audio != new.audio || named(old) != named(new) {
+        let what = format!("service {:?}: audio tracks", old.service);
+        let passes = |p: &ProgramPlan| {
+            p.passthrough.is_some() || p.audio.iter().any(|a| a.passthrough.is_some())
+        };
+        if passes(old) || passes(new) {
+            return Err(refuse(
+                what,
+                "the program passes its input through: its gates and queues were made with \
+                 its input at start",
+            ));
+        }
+        if c.video {
+            return Err(refuse(
+                what,
+                "its video changes in the same reload: change the video and the audio in two \
+                 reloads",
+            ));
+        }
+        c.audio = Some(audio_steps(old, new, tsid_lineup).map_err(|why| refuse(what, why))?);
+        m.audio = new.audio.clone();
+        m.psip.audio = new.psip.audio.clone();
+    }
     if old.min_bps != new.min_bps || old.weight != new.weight {
         m.min_bps = new.min_bps;
         m.weight = new.weight;
@@ -338,8 +401,157 @@ fn program(
         m.subtitles = new.subtitles.clone();
         c.captions = true;
     }
-    let any = names || c.video || c.limits || c.priority || c.captions;
+    let any = names || c.video || c.limits || c.priority || c.captions || c.audio.is_some();
     Ok((any.then_some(c), m))
+}
+
+/// The steps of a change of `old`'s audio tracks to `new`'s, in an order whose every state
+/// keeps the lineup's rules (checked on `lineup`, the new carrier's, with the program's
+/// tracks as they would be) and needs no more audio rate than the old or the new tracks; the
+/// steps that lower the rate (a track taken off, a lower rate) are tried first.
+fn audio_steps(
+    old: &ProgramPlan,
+    new: &ProgramPlan,
+    lineup: &tb_psip::lineup::Carrier,
+) -> Result<AudioPlanChange, String> {
+    use tb_psip::lineup::Audio;
+    let pid = |a: &Audio| a.pid.pid().get();
+    let rate = |p: &ProgramPlan, k: usize| p.audio.get(k).map_or(0, |a| a.kbps);
+    let mut pids: Vec<u16> = old
+        .psip
+        .audio
+        .iter()
+        .chain(&new.psip.audio)
+        .map(pid)
+        .collect();
+    pids.sort_unstable();
+    pids.dedup();
+    // (a track whose plan and entry are the same but for its label: no step)
+    let unnamed = |a: &Audio| Audio {
+        component_name: None,
+        ..a.clone()
+    };
+    let mut steps: Vec<(u16, Option<usize>, Option<usize>, i64)> = Vec::new();
+    for &x in &pids {
+        let o = old.psip.audio.iter().position(|a| pid(a) == x);
+        let n = new.psip.audio.iter().position(|a| pid(a) == x);
+        let same = match (o, n) {
+            (Some(o), Some(n)) => {
+                old.audio.get(o) == new.audio.get(n)
+                    && unnamed(&old.psip.audio[o]) == unnamed(&new.psip.audio[n])
+            }
+            _ => false,
+        };
+        if !same {
+            let d =
+                i64::from(n.map_or(0, |n| rate(new, n))) - i64::from(o.map_or(0, |o| rate(old, o)));
+            steps.push((x, o, n, d));
+        }
+    }
+    // the tracks after the steps in `done` (by PID; labels as the new file has them)
+    let state = |done: &[u16]| -> Vec<Audio> {
+        pids.iter()
+            .filter_map(|&x| {
+                let o = old.psip.audio.iter().find(|a| pid(a) == x);
+                let n = new.psip.audio.iter().find(|a| pid(a) == x);
+                let stepped = done.contains(&x) || !steps.iter().any(|s| s.0 == x);
+                if stepped {
+                    n.cloned()
+                } else {
+                    o.map(|a| Audio {
+                        component_name: n
+                            .map_or(a.component_name.clone(), |n| n.component_name.clone()),
+                        ..a.clone()
+                    })
+                }
+            })
+            .collect()
+    };
+    let kbps = |done: &[u16]| -> u64 {
+        pids.iter()
+            .map(|&x| {
+                let o = old.psip.audio.iter().position(|a| pid(a) == x);
+                let n = new.psip.audio.iter().position(|a| pid(a) == x);
+                let stepped = done.contains(&x) || !steps.iter().any(|s| s.0 == x);
+                u64::from(if stepped {
+                    n.map_or(0, |n| rate(new, n))
+                } else {
+                    o.map_or(0, |o| rate(old, o))
+                })
+            })
+            .sum()
+    };
+    let most = kbps(&[]).max(kbps(&pids));
+    let ok = |a: Vec<Audio>| {
+        let programs: Vec<_> = lineup
+            .programs()
+            .iter()
+            .map(|p| {
+                let mut p = p.clone();
+                if p.number == new.psip.number {
+                    p.audio = a.clone();
+                }
+                p
+            })
+            .collect();
+        tb_psip::lineup::Carrier::new(lineup.tsid(), programs).is_ok()
+    };
+    // the orders to try: rate lowered first, then each other order (at most 3! of them)
+    let mut first = steps.clone();
+    first.sort_by_key(|s| s.3);
+    let mut orders = vec![first];
+    let n = steps.len();
+    let mut idx: Vec<usize> = (0..n).collect();
+    let mut perms = Vec::new();
+    permute(&mut idx, 0, &mut perms);
+    for p in perms {
+        orders.push(p.iter().map(|&i| steps[i]).collect());
+    }
+    for order in orders {
+        let mut done: Vec<u16> = Vec::new();
+        let mut planned = Vec::new();
+        let mut good = true;
+        for (k, st) in order.iter().enumerate() {
+            done.push(st.0);
+            let after = state(&done);
+            // (the last state is the new file's, which the load checked)
+            if (k + 1 < order.len() && !ok(after.clone())) || kbps(&done) > most {
+                good = false;
+                break;
+            }
+            planned.push(TrackStepPlan {
+                pid: st.0,
+                old: st.1,
+                new: st.2,
+                after,
+            });
+        }
+        if good {
+            return Ok(AudioPlanChange {
+                steps: planned,
+                before: old.psip.audio.clone(),
+            });
+        }
+    }
+    Err(
+        "no order of the tracks' changes keeps every state on the way legal (one primary \
+         track, a complete main track, AC-3 on an ordinary service) within the audio rate \
+         of the old or the new tracks: make the change in two reloads"
+            .into(),
+    )
+}
+
+/// Every order of `v[k..]`, into `out`.
+fn permute(v: &mut Vec<usize>, k: usize, out: &mut Vec<Vec<usize>>) {
+    if k >= v.len() {
+        out.push(v.clone());
+        return;
+    }
+    for i in k..v.len() {
+        v.swap(k, i);
+        permute(v, k + 1, out);
+        v.swap(k, i);
+    }
 }
 
 /// What a reload from `old` to `new` applies, or every reason it is refused. `limits` are
@@ -367,12 +579,18 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
         if mc.programs.len() != nc.programs.len() {
             continue;
         }
+        let mut audio_changed = false;
         for (mp, np) in mc.programs.iter_mut().zip(&nc.programs) {
             if mp.service != np.service {
                 continue;
             }
-            match program(mp, np, limits) {
+            match program(mp, np, limits, &nc.lineup) {
                 Ok((c, p)) => {
+                    // (the video pool at start stays the hub's: a track's change moves the
+                    // statmux's pool through the flexible audio budget, `audio::CarrierFlex`)
+                    if c.as_ref().is_some_and(|c| c.audio.is_some()) {
+                        audio_changed = true;
+                    }
                     out.programs.extend(c);
                     *mp = p;
                 }
@@ -382,6 +600,9 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
                     *mp = np.clone();
                 }
             }
+        }
+        if audio_changed {
+            mc.video_pool_ts = nc.video_pool_ts;
         }
         // the lineup is the programs' PSIP; the budget lines are an explanation
         let psip: Vec<_> = mc.programs.iter().map(|p| p.psip.clone()).collect();
@@ -764,11 +985,13 @@ mod tests {
     #[test]
     fn what_needs_a_restart() {
         let a = base("", "");
-        // (an audio layout, and with it a name change, which alone would apply: refused whole)
-        let both = a
-            .replace("label = \"Main\" ", "label = \"Main\", layout = \"5.1\" ")
-            .replace("short_name = \"P1\"", "short_name = \"X\"");
-        assert!(run(&a, &both).is_err());
+        // (an audio layout and the video's ceiling of one program in one reload: refused whole)
+        let both = base("", "").replace(
+            "label = \"Main\" ",
+            "label = \"Main\", layout = \"5.1\", rate_kbps = 384 ",
+        );
+        let both = both.replacen("max_kbps = 4000", "max_kbps = 3000", 1);
+        assert!(refused(&a, &both).contains("two reloads"));
         let r = refused(
             &a,
             &base("", ", format = \"720p\", max_kbps = 8000, ladder = []"),
@@ -799,11 +1022,6 @@ mod tests {
             &a.replace("virtual_channel = \"20.2\"", "virtual_channel = \"20.9\""),
         );
         assert!(r.contains("channel"), "{r}");
-        let r = refused(
-            &a,
-            &a.replace("label = \"Main\" ", "label = \"Main\", layout = \"5.1\" "),
-        );
-        assert!(r.contains("audio"), "{r}");
         let more = a.replace(
             "[[input.udp]]\nid = \"in\"",
             "[[carrier.program]]\nnumber = 3\nid = \"u\"\nshort_name = \"P3\"\n\
@@ -853,5 +1071,37 @@ mod tests {
         let none = |t: &str| t.replace("[statmux]", "[tuning.gpu]\nspare_sessions = 0\n[statmux]");
         let r = refused(&none(&a), &none(&up));
         assert!(r.contains("arenas") && r.contains("1080i"), "{r}");
+    }
+
+    /// A program's tracks change one at a time in an order whose every state keeps the
+    /// lineup's rules: a track recoded from AC-3 to E-AC-3 while an AC-3 track is added goes
+    /// after the addition (an ordinary service keeps an AC-3 complete main track at every
+    /// instant); the rate-lowering order is tried first.
+    #[test]
+    fn audio_steps_keep_every_state_legal() {
+        let a = base("", "");
+        let new = a.replace(
+            "audio = [ { language = \"eng\", label = \"Main\" } ]",
+            "audio = [ { language = \"eng\", label = \"Main\", codec = \"eac3\" }, \
+             { language = \"spa\" } ]",
+        );
+        let p = run(&a, &new).unwrap();
+        let ch = p.programs[0].audio.as_ref().unwrap();
+        let order: Vec<(u16, bool)> = ch.steps.iter().map(|s| (s.pid, s.old.is_some())).collect();
+        assert_eq!(order, vec![(0x35, false), (0x34, true)], "{ch:?}");
+        // a removal first: it lowers the rate
+        let back = run(&new, &a).unwrap();
+        let ch = back.programs[0].audio.as_ref().unwrap();
+        assert_eq!(ch.steps.len(), 2);
+        // a label alone is no step: the tables'
+        let label = run(&a, &a.replace("label = \"Main\"", "label = \"Other\"")).unwrap();
+        assert!(label.programs[0].audio.is_none(), "{label:?}");
+        // a program that passes its input through: refused
+        let pass = a.replace("label = \"Main\" ", "label = \"Main\", passthrough = true ");
+        let r = refused(
+            &pass,
+            &pass.replace("language = \"eng\"", "language = \"fra\""),
+        );
+        assert!(r.contains("passes its input"), "{r}");
     }
 }
