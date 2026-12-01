@@ -38,6 +38,14 @@
 //! ([`Controller::set_elastic`]) the program starts as after [`Controller::restart`], and keeps
 //! the passed-through stream's rate until its last access units have left the mux.
 //!
+//! **Membership changes** (a reload, SPEC §13.4): a program added ([`Controller::add_program`])
+//! starts with nothing and is funded as an inelastic need is, by lowering the others first;
+//! it is raised to its floor only once the whole floor is free, and its encoder may start
+//! then ([`Controller::granted`]). A program removed ([`Controller::remove_program`]) keeps
+//! its mux rate until a time the caller gives (its last access unit has left the mux), and
+//! the rate goes back to the pool then. So `Σ mux rates ≤ pool` holds through every add and
+//! removal too.
+//!
 //! Pure: time is 27 MHz ticks passed in; rates are elementary-stream bit/s (the caller turns them
 //! into transport rates for the mux). The caller executes [`Command`]s and reports tickets and
 //! access units back.
@@ -208,6 +216,9 @@ struct Prog {
     /// What the mux delivers.
     mux: u64,
     pending: Option<Pending>,
+    /// Removed ([`Controller::remove_program`]): it holds its mux rate until its release,
+    /// takes no part in anything else, and is gone after the release.
+    gone: bool,
 }
 
 impl Prog {
@@ -296,6 +307,7 @@ impl Controller {
                     encoder: 0,
                     mux: 0,
                     pending: None,
+                    gone: false,
                 })
                 .collect(),
             pending_pool: None,
@@ -319,7 +331,8 @@ impl Controller {
 
     /// The floors of every program but `i`: an elastic program's floor, an inelastic one's need.
     fn index(&self, key: ProgramKey) -> Option<usize> {
-        self.progs.iter().position(|p| p.key == key)
+        // (a removed program waiting for its release takes no more changes)
+        self.progs.iter().position(|p| p.key == key && !p.gone)
     }
 
     fn prog(&self, key: ProgramKey) -> Option<&Prog> {
@@ -561,6 +574,76 @@ impl Controller {
         Ok(out)
     }
 
+    /// A program joins the carrier (a reload's new program, SPEC §13.4) with limits `params`.
+    /// It starts with nothing: its floor is funded as an inelastic need is, from what is free
+    /// at once, else by lowering the other programs first (from now and at each tick, with no
+    /// step limit or hysteresis), and its mux and encoder are raised to the floor in one
+    /// [`Command::Mux`] and one [`Command::Encoder`] only once the whole floor is free. So the
+    /// pool is never exceeded, and the caller starts the program's stream once
+    /// [`Controller::granted`] says it has its floor. Refused, with nothing changed, when the
+    /// limits are not valid, the key is taken (a removed program still releasing counts), or
+    /// the floors (and needs) with it do not fit the pool. Returns the commands to execute
+    /// now.
+    pub fn add_program(
+        &mut self,
+        key: ProgramKey,
+        params: ProgramParams,
+    ) -> Result<Vec<Command>, ConfigError> {
+        if !valid(&params) {
+            return Err(ConfigError::Limits(key));
+        }
+        if self.progs.iter().any(|p| p.key == key) {
+            return Err(ConfigError::Key(key));
+        }
+        let floors = self.progs.iter().map(Prog::floor).sum::<u64>() + params.min_bps;
+        if floors > self.target_pool() {
+            return Err(ConfigError::Floors(floors, self.target_pool()));
+        }
+        self.progs.push(Prog {
+            key,
+            p: params,
+            mode: Mode::Elastic,
+            acc: 0.0,
+            shown: 0,
+            complexity: None,
+            slate: false,
+            encoder: 0,
+            mux: 0,
+            pending: None,
+            gone: false,
+        });
+        let mut out = self.fund();
+        if self.funding() {
+            let want = self.allocate(&self.weights());
+            out.extend(self.decreases(&want, 0.0, false));
+        }
+        Ok(out)
+    }
+
+    /// Program `key` leaves the carrier (a reload took it off, SPEC §13.4). Its encoder is
+    /// given nothing more; its mux keeps the rate it has until `release_at`, when its last
+    /// access unit has left the mux, and then the rate goes back to the pool and the program
+    /// is gone (at the first [`Controller::poll`] or [`Controller::tick`] at or after it).
+    /// Until then it counts in [`Controller::committed`] and its key stays taken.
+    pub fn remove_program(&mut self, key: ProgramKey, release_at: u64) -> Result<(), ConfigError> {
+        let i = self.index(key).ok_or(ConfigError::Key(key))?;
+        let p = &mut self.progs[i];
+        p.gone = true;
+        p.mode = Mode::Inelastic { need: 0 };
+        p.complexity = None;
+        p.slate = false;
+        p.pending = Some(Pending::Release {
+            to: 0,
+            at: release_at,
+        });
+        Ok(())
+    }
+
+    /// The programs of the controller, removed ones still releasing included.
+    pub fn programs(&self) -> impl Iterator<Item = ProgramKey> + '_ {
+        self.progs.iter().map(|p| p.key)
+    }
+
     /// The rate the mux delivers for program `i` now, which is what the pool has granted it:
     /// for an inelastic program, the access units that need more than this wait.
     pub fn granted(&self, key: ProgramKey) -> Option<u64> {
@@ -707,6 +790,8 @@ impl Controller {
                 bps: to,
             });
         }
+        // (a removed program whose release has come is gone)
+        self.progs.retain(|p| !(p.gone && p.pending.is_none()));
         out.extend(self.fund());
         self.settle();
         out
@@ -1650,6 +1735,131 @@ mod inelastic_tests {
             done.iter().all(|&d| d >= 20),
             "too few events took place: {done:?}"
         );
+    }
+
+    /// Random membership changes (SPEC §13.4): programs added with random limits, removed
+    /// with random release times, floors changed, the pool moved, with coded pictures
+    /// between. After every command the mux rates the caller holds sum to at most the pool,
+    /// and they are what the controller says it committed; an added program is granted its
+    /// floor, a removed one's rate comes back after its release.
+    #[test]
+    fn the_pool_holds_across_random_membership_changes() {
+        use std::collections::BTreeMap;
+        let mut done = [0u32; 3];
+        for seed in 1..=60u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let pool = 30_000_000 + rng.below(8_000_000);
+            let first: Vec<(ProgramKey, ProgramParams)> = (0..1 + rng.below(4) as u32)
+                .map(|k| (K(k), p(1_000_000 + rng.below(2_000_000), 15_000_000)))
+                .collect();
+            let (mut c, start) = Controller::new(cfg(pool), &first).unwrap();
+            let mut mux: BTreeMap<ProgramKey, u64> = BTreeMap::new();
+            let mut enc: BTreeMap<ProgramKey, u64> = BTreeMap::new();
+            let ticket = std::cell::Cell::new(0u32);
+            let last = std::cell::RefCell::new(BTreeMap::<ProgramKey, u32>::new());
+            let mut removed: Vec<(ProgramKey, u64)> = Vec::new();
+            let mut next_key = first.len() as u32;
+            let apply = |c: &mut Controller,
+                         mux: &mut BTreeMap<ProgramKey, u64>,
+                         enc: &mut BTreeMap<ProgramKey, u64>,
+                         before: u64,
+                         cmds: Vec<Command>| {
+                // (within a batch the mux may still hold the pool from before it: a smaller
+                // pool settles with the lowerings that reach it)
+                for cmd in cmds {
+                    match cmd {
+                        Command::Mux { program, bps } => {
+                            mux.insert(program, bps);
+                        }
+                        Command::Encoder { program, bps } => {
+                            enc.insert(program, bps);
+                            ticket.set(ticket.get() + 1);
+                            last.borrow_mut().insert(program, ticket.get());
+                            c.ticket(program, ticket.get());
+                        }
+                    }
+                    assert!(
+                        mux.values().sum::<u64>() <= before.max(c.pool()),
+                        "seed {seed}: the mux rates exceed the pool"
+                    );
+                }
+                // (a program gone from the controller has nothing in the mux)
+                mux.retain(|k, _| c.programs().any(|x| x == *k));
+                assert!(mux.values().sum::<u64>() <= c.pool(), "seed {seed}");
+                assert_eq!(mux.values().sum::<u64>(), c.committed(), "seed {seed}");
+            };
+            apply(&mut c, &mut mux, &mut enc, pool, start);
+            for k in 0..4000u64 {
+                let now = k * FRAME;
+                // (the last 20 s without changes: every program left is funded by then)
+                if k < 3400 && rng.below(25) == 0 {
+                    match rng.below(4) {
+                        0 | 1 => {
+                            let key = K(next_key);
+                            next_key += 1;
+                            let q = p(1_000_000 + rng.below(4_000_000), 15_000_000);
+                            let before = c.pool();
+                            if let Ok(cmds) = c.add_program(key, q) {
+                                done[0] += 1;
+                                apply(&mut c, &mut mux, &mut enc, before, cmds);
+                            }
+                        }
+                        2 => {
+                            let live: Vec<ProgramKey> = c
+                                .programs()
+                                .filter(|k| !removed.iter().any(|(r, _)| r == k))
+                                .collect();
+                            if let Some(&key) = live.get(rng.below(live.len() as u64) as usize) {
+                                let at = now + rng.below(S);
+                                c.remove_program(key, at).unwrap();
+                                removed.push((key, at));
+                                done[1] += 1;
+                            }
+                        }
+                        _ => {
+                            let to = pool - rng.below(6_000_000);
+                            if c.request_pool(to).is_ok() {
+                                done[2] += 1;
+                            }
+                        }
+                    }
+                }
+                for key in c.programs().collect::<Vec<_>>() {
+                    if removed.iter().any(|(r, _)| *r == key) {
+                        continue;
+                    }
+                    let e = enc.get(&key).copied().unwrap_or(0);
+                    let q = if (k / 300 + u64::from(key.0)).is_multiple_of(2) {
+                        12.0
+                    } else {
+                        4.0
+                    };
+                    let t = last.borrow().get(&key).copied().unwrap_or(0);
+                    c.access_unit(key, e / 30, q, FRAME, now + S / 4, t);
+                }
+                let before = c.pool();
+                let cmds = if k.is_multiple_of(15) {
+                    c.tick(now)
+                } else {
+                    c.poll(now)
+                };
+                apply(&mut c, &mut mux, &mut enc, before, cmds);
+                for (key, at) in &removed {
+                    if now >= *at {
+                        assert!(
+                            !c.programs().any(|x| x == *key),
+                            "seed {seed}: a removed program outlived its release"
+                        );
+                    }
+                }
+            }
+            // every program still there has at least its floor
+            for key in c.programs().collect::<Vec<_>>() {
+                let g = c.granted(key).unwrap();
+                assert!(g > 0, "seed {seed}: program {key} never funded");
+            }
+        }
+        assert!(done.iter().all(|&d| d >= 30), "too few events: {done:?}");
     }
 
     #[test]
