@@ -326,14 +326,23 @@ impl Carousel {
                 Some(o) if keep(t.pid) => o.sections.clone(),
                 _ => t.sections.clone(),
             };
+            // New tables are spread over their first period so a whole set does not fall due
+            // in one slot. A table whose content changed is sent as soon as a new one would
+            // be: the MGT that announces its new version goes at once (its own content
+            // changed too), and the table must follow within the time A/65 §6.2's version
+            // numbers are read in, not one period of a 30 s EIT later (`MGT-VERSION`).
+            let spread = now + (i as u64 * 7 * MS) % period;
+            let next_due = match old {
+                None => spread,
+                Some(o) if o.sections != sections => o.next_due.min(spread),
+                Some(o) => o.next_due,
+            };
             entries.push(Entry {
                 pid: t.pid,
                 kind,
                 sections,
                 period,
-                // New tables are spread over their first period so a whole set does not
-                // fall due in one slot.
-                next_due: old.map_or(now + (i as u64 * 7 * MS) % period, |o| o.next_due),
+                next_due,
                 queued: old.is_some_and(|o| o.queued),
                 last_start: old.and_then(|o| o.last_start),
                 max_gap: old.map_or(0, |o| o.max_gap),
