@@ -115,13 +115,25 @@ impl Pes {
     }
 
     fn key(&self) -> bool {
-        self.data.windows(4).any(|w| w == [0, 0, 1, 0xB8]) || tb_h264::repeat::has_idr(&self.data)
+        self.data.windows(4).any(|w| w == [0, 0, 1, 0xB8])
+            || (self.data.windows(8).any(|w| w == MARK_AVC) && tb_h264::repeat::has_idr(&self.data))
     }
 }
 
 /// Runs the mux with `aus` pushed at `arrive` (None: never) for `seconds`; returns the video
 /// PES in order.
 fn run(m: &mut Mux, aus: Vec<VideoAu>, arrive: &[Option<u64>], seconds: u64) -> Vec<Pes> {
+    run_ending(m, aus, arrive, seconds, false)
+}
+
+/// [`run`]; `end`: the stream is ended ([`Mux::end_video`]) once its last access unit is pushed.
+fn run_ending(
+    m: &mut Mux,
+    aus: Vec<VideoAu>,
+    arrive: &[Option<u64>],
+    seconds: u64,
+    end: bool,
+) -> Vec<Pes> {
     let mut queue: Vec<(u64, VideoAu)> = aus
         .into_iter()
         .zip(arrive)
@@ -143,6 +155,9 @@ fn run(m: &mut Mux, aus: Vec<VideoAu>, arrive: &[Option<u64>], seconds: u64) -> 
                 Err(e) => panic!("{e}"),
             }
             next += 1;
+            if end && next == queue.len() {
+                m.end_video(0);
+            }
         }
         let (slot, p) = m.next_slot();
         let v = p.view().unwrap();
@@ -186,7 +201,9 @@ fn assert_never_dry(pes: &[Pes], what: &str) -> i64 {
         if let Some(d) = max_dts {
             let dry = wrap(p.first) as i64 - d as i64;
             worst = worst.max(dry);
-            let back_to_back = k > 0 && p.first <= pes[k - 1].last + 2 * 700;
+            // (back to back: within 1 ms of the PES before, as tb-ts-verify counts it; the
+            // next one waits at most a token after it)
+            let back_to_back = k > 0 && p.first <= pes[k - 1].last + MS;
             assert!(
                 dry <= -(VIDEO_DRY_MARGIN as i64) || (back_to_back && dry <= 0),
                 "{what}: PES {k} ran dry: {:.1} ms",
@@ -313,18 +330,17 @@ fn a_late_switch_is_filled_and_the_end_code_moves() {
     let s = m.program_stats(0).unwrap();
     assert_eq!(s.end_codes_moved, 1);
     assert!(s.repeats.waiting > 0, "{:?}", s.repeats);
-    // the end code starts the new stream's first PES, before its sequence header
+    // the end code ends the last repeat, the PES before the new stream's first; nothing else
+    // before it ends the sequence
     let first_new = pes
         .iter()
         .position(|p| p.dts > last_dts && p.real())
         .unwrap();
+    assert!(pes[first_new].data.starts_with(&[0, 0, 1, 0xB3]));
+    let before = &pes[first_new - 1];
+    assert!(!before.real() && before.data.ends_with(&[0, 0, 1, 0xB7]));
     assert!(
-        pes[first_new]
-            .data
-            .starts_with(&[0, 0, 1, 0xB7, 0, 0, 1, 0xB3])
-    );
-    assert!(
-        pes[..first_new]
+        pes[..first_new - 1]
             .iter()
             .all(|p| !p.data.ends_with(&[0, 0, 1, 0xB7]))
     );
@@ -366,6 +382,19 @@ fn a_clean_stop_ends_the_stream() {
     assert_eq!(pes.len(), 45);
     assert!(pes[44].data.ends_with(&[0, 0, 1, 0xB7]));
     assert_eq!(m.program_stats(0).unwrap().repeats.total(), 0);
+    // a hole before the end is still filled, while the queue holds the rest
+    let mut m = mux(1, 4_000_000);
+    let aus = mpeg2(t0(&m), 45, 8_000, true);
+    let mut arrive = arrivals(&aus);
+    // (pictures 10 to 29 never come; the stream goes on at 30, a key frame)
+    for a in arrive.iter_mut().skip(10).take(20) {
+        *a = None;
+    }
+    let pes = run_ending(&mut m, aus, &arrive, 4, true);
+    assert_never_dry(&pes, "stop after a hole");
+    assert!(m.program_stats(0).unwrap().repeats.total() > 0);
+    assert!(pes.last().unwrap().real());
+    assert!(pes.last().unwrap().data.ends_with(&[0, 0, 1, 0xB7]));
 }
 
 /// H.264 (the CABAC fixture with B pictures and an HRD): a stall filled with P_Skip repeats,

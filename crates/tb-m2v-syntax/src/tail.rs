@@ -89,7 +89,7 @@ pub struct Tail {
     seq: bool,
     field_pictures: bool,
     coded_vbv_delay: bool,
-    /// The largest temporal_reference of the current GOP.
+    /// The largest temporal_reference of the current GOP, counted on past 1023.
     max_tref: Option<u32>,
     last: Option<Shown>,
     /// The last field picture was the first of its pair.
@@ -203,7 +203,23 @@ impl Tail {
         self.ended = ended;
         let structure_of = |p: &Pic| p.ext.map_or(3, |e| e.3);
         for q in &pics {
-            self.max_tref = Some(self.max_tref.map_or(q.tref, |m| m.max(q.tref)));
+            // (counted on past 1023: temporal_reference is modulo 1024, §6.3.9, and a long run
+            // of repeats in one GOP wraps it)
+            let t = match self.max_tref {
+                None => q.tref,
+                Some(m) => {
+                    let base = m & !1023;
+                    let c = base + q.tref;
+                    if c + 512 < m {
+                        c + 1024
+                    } else if c > m + 512 && c >= 1024 {
+                        c - 1024
+                    } else {
+                        c
+                    }
+                }
+            };
+            self.max_tref = Some(self.max_tref.map_or(t, |m| m.max(t)));
             if q.vbv_delay != 0xFFFF {
                 self.coded_vbv_delay = true;
             }
@@ -716,6 +732,20 @@ mod repeat_at_tests {
         end.extend_from_slice(&[0, 0, 1, 0xB7]);
         t.push(&end, 1);
         assert_eq!(t.check_at(), Err(TailError::Ended));
+    }
+
+    /// A run of repeats longer than 1024 pictures in one GOP: temporal_reference goes on
+    /// modulo 1024 (§6.3.9), it does not stick at the wrap.
+    #[test]
+    fn temporal_reference_wraps() {
+        let mut t = Tail::new();
+        t.push_at(&picture(PicType::I, true), FRAME, 0);
+        for k in 1..1100i64 {
+            let r = t.repeat_at(k * FRAME).unwrap();
+            let tref = bits(&r[psc(&r, 0) + 4..], 0, 10);
+            assert_eq!(i64::from(tref), k % 1024, "repeat {k}");
+            t.push_at(&r, (k + 1) * FRAME, k * FRAME);
+        }
     }
 
     #[test]

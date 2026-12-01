@@ -574,18 +574,107 @@ examples are 2–3 HD MPEG-2 programs, or 5–6 HD H.264 programs, or 6 SD MPEG-
 carrier (research §3), so six HD MPEG-2 programs on one carrier should not be expected to
 look good.
 
-### 6.6 When an encoder does not deliver
+### 6.6 When an encoder does not deliver **[built 2026-11-30]**
 
-If a program's video queue is empty at the time an AU should start, the mux sends nulls in
-that program's share and keeps its PCRs going on adaptation-only packets. The decoder shows
-its last picture. If the queue is still empty after `encoder_timeout` (default 2 s), the
-program supervisor restarts the encoder thread; the new encoder starts with a keyframe on the
-existing cadence and the existing PIDs and counters. For audio, the mux substitutes the
-pre-encoded silent AC-3 frame for each missing frame at once, because a silent frame is
-always valid in place of any other (software-survey §1).
+**The rule.** The modulator drops the whole carrier when a video PID runs dry by its
+reckoning (§10.5): when the first packet of a video PES arrives after the largest DTS
+already sent on the PID. So the mux guarantees, for every program and both codecs:
 
-If an AU arrives too late to be delivered before its DTS, the mux drops queued video up to
-the next keyframe and counts it. The viewer sees a freeze of at most one GOP.
+> The first byte of every video PES leaves the mux no later than the largest DTS already
+> sent on its PID less `VIDEO_DRY_MARGIN` (66.7 ms, two frame periods at 29.97 Hz).
+
+It is a property of the mux, not of its inputs (`tb_mux` module documentation):
+
+- From `URGENT_WINDOW` (10 ms) before that deadline, a PID with no PES in progress is
+  *urgent*: a class between the PCR and the tables that waits only for the transport
+  buffer models (TBn takes a packet within 512 bytes at Rx, MBn within 184 bytes at Rbx) and,
+  for an access unit, one token (below).
+- If its next access unit may go (its `DTS − D` and `not_before` have come, its PMT switch is
+  valid), it starts. Otherwise the mux sends a **repeat** of the stream's last picture: a P
+  picture whose macroblocks all copy the reference shown last, made from the stream as it was
+  sent (`tb_m2v_syntax::tail::Tail::repeat_at`, `tb_h264::repeat::RepeatMaker`). MPEG-2:
+  temporal_reference and the field parity go on, a coded vbv_delay gets a value Annex C.3.1
+  allows (below), a field pair is completed before one. H.264: frame_num after
+  PrevRefFrameNum, order counts after every picture so far, `ref_pic_list_modification` to the
+  frame shown last, the picture timing SEI of the HRD, the slice in the stream's own CAVLC or
+  CABAC.
+- After a repeat the stream goes on only at an access unit that resets what the repeats
+  changed: the first of a new stream, an MPEG-2 I picture after a GOP header (broken_link set
+  on an open GOP), an H.264 IDR picture. It must be decoded after the repeats and, in the same
+  MPEG-2 sequence, no earlier than the last anchor sent is shown. The pictures before it are
+  dropped and counted (`video_resync_dropped_total`). A stream starts at a key frame.
+- An end code (`sequence_end_code`, end of sequence) stays at the end of its access unit only
+  if the next access unit is sure to start in time; otherwise it is taken off and ends the
+  last repeat, the one after which the next sequence is sure to start (H.264's is left out,
+  an IDR picture follows), so a repeat never follows an end code. (A first version put it at
+  the start of the next sequence's first PES, H.222.0 Annex K's splice form; `tb-ts-verify`
+  said `PES-VIDEO-ALIGN`, A/53-3 §5.5.1.) In the rare case that no repeat came between, it
+  still starts the next sequence's first PES.
+- The urgent class waits for the token bucket only for an access unit (a PID that was idle
+  has `token_depth` packets of credit; one that is not runs back to back at its rate), never
+  for a repeat. An urgent access unit sent ahead of its tokens let a passed CBR stream at
+  its cap run ahead of its rate (a first version; `TSTD-MB-OVERFLOW`).
+- A PES that follows the one before back to back starts as soon as its token allows: it can be late
+  only if the one before ended late, which the late rule below prevents. For our encoders
+  every PES enters about `D` before its DTS (400 to 480 ms measured); a passed stream at its
+  cap can end within a few ms of its DTS (the DVD at 7.86 of 8 Mbit/s: 51 of 6,980 PES within
+  33 ms on the plant, none dropped).
+
+**vbv_delay of an MPEG-2 repeat** (H.262 §6.3.9, Annex C.3.1). In a stream that codes it,
+picture `n`'s bits enter at `R(n) = d*(n) / (τ(n) − τ(n+1) + t(n+1) − t(n))`, which must be
+positive and at most bit_rate, and all of picture `n` must be in the buffer at `t(n)` (C.6),
+so `τ(n+1) ≥ t(n+1) − t(n)`. A repeat takes the value nearest the stream's own `τ` in
+`[t(n+1) − t(n), τ(n) + t(n+1) − t(n) − d*(n)/bit_rate]`, at most 45,000 (A/53-4 §6.1.5,
+SCTE 43 §7.1.5). That interval is not empty when picture `n` itself arrived within its own
+vbv_delay at bit_rate. A sequence never mixes coded and 0xFFFF values (§6.3.9): a repeat in a
+0xFFFF sequence says 0xFFFF.
+
+**Who does what.** The hub delivers an access unit for every picture it can: at a switch the
+outgoing stream's cadence goes on (§12.1, §9.4), the MPEG-2 encoder repeats a picture it
+sheds, a restarted H.264 worker begins with an IDR picture. The mux is the last line: whatever
+did not come (an encoder late or restarting, a GPU tick that failed, a shed burst, a full
+carrier queue, the passthrough gate's stall or its own late drop, a switch whose new stream
+may not enter yet), it fills. A refused push (queue full, order) or an access unit lost on the
+way to the carrier (`CarrierMsg::VideoLost`) makes the next one wait for a key frame. At the
+end of a run the hub says the stream ends (`end_video`): the queue is still kept from running
+dry, and no repeat follows its last access unit.
+
+**Late access units.** If an AU can no longer be delivered by its DTS, the mux drops it and
+the pictures after it up to the next keyframe, and counts them (`late_au_total`); the hole is
+filled with repeats. The viewer sees a freeze of at most one GOP, as before, now without a
+carrier drop.
+
+**Repeats in the buffer models.** A repeat is a few hundred bytes at most (MPEG-2 480i: 288; H.264
+less). It goes through TBn, MBn and the token bucket like any access unit (its first
+packet from the urgent class, which spends credit the bucket may not have, a packet or two).
+It adds less than a picture's bits to EBn. The encoder's own buffer model holds with repeats
+in place of its pictures: every access unit still enters no earlier than its `DTS − D` at no
+more than the delivery rate, so the buffer holds at most `R·D` (no overflow), and the pictures
+after the gap arrive no later than they would have (no underflow). The statmux does not see
+repeats (they are not the encoder's).
+
+**Counted and exported** (§11.3): `video_buffer_dry_margin_microseconds` (the least margin of
+the last half second), `video_buffer_dry_over_total`,
+`video_repeats_total{cause=missing|waiting|late|resync}`, `video_repeats_refused_total` (a
+stream whose syntax allows no repeat; a warning, and the PID then runs dry),
+`video_resync_dropped_total`, `video_end_codes_moved_total`. `tb-ts-verify` checks the rule on
+the output independently (`EQAM-VIDEO-DRY`, S1, 50 ms; §11.2).
+
+**What it does not cover.** The mux cannot send what it is not given time for: if the pacer
+skips slots (`mux_underrun_slots_total`, the mux thread behind), the first packet goes late
+with every other packet. A stream whose syntax allows no repeat (H.264 `pic_order_cnt_type`
+1, memory management operation 5, slice groups, no VUI timing; anything before its first
+sequence header or SPS) is counted and left. A passed stream that ends back to back with its
+DTS keeps only the stream's own margin (above). In a 3:2 film stream, the key frame the
+stream goes on at may begin on the other field parity than the repeats end on (the encoder's
+cadence counted the pictures that were dropped): `tb-m2v-verify` says `OUT-FIELD-PARITY`
+there, as it did for the hole before.
+
+For audio, the mux substitutes the pre-encoded silent AC-3 frame for each missing frame at
+once, because a silent frame is always valid in place of any other (software-survey §1). If a
+program's video queue is still empty after `encoder_timeout` (default 2 s), the program
+supervisor restarts the encoder; the new encoder starts with a keyframe on the existing
+cadence and the existing PIDs and counters.
 
 ## 7. Tables
 
@@ -1502,7 +1591,8 @@ has the design); this section is how the server runs them.
   with no gap; the codec is the track's, so the mux's audio parameters stay.
 - **The splice [built 2026-11-30]** (`tb_passthrough::switch`). No byte of the new stream
   enters the decoder's buffers before the old stream's last DTS (`VideoReconfig::not_before`,
-  held by the mux), so the two streams never share a buffer, whatever their levels and
+  held by the mux; H.264 since 2026-11-30 76.7 ms before it, below), so the two streams share
+  no buffer (H.264: for 77 ms), whatever their levels and
   rates (H.222.0 Annex K.3.3). The new stream counts on delivery from there, not from
   `DTS − D`, so the gap is its first picture's need, not its whole `D`:
   - Into passthrough the gate starts the passed stream as late as its first group still
@@ -1528,6 +1618,27 @@ has the design); this section is how the server runs them.
     the longer `D`, at most 1 s, at most at the level's rate). An MPEG-2 encoder keeps its
     whole `D` (its rate control guarantees its first picture only with it): `D` and three
     frame periods. MPEG-2 has no random access interval rule (SCTE 54 §9.2 is informative).
+- **The video PID never runs dry at a switch [built 2026-11-30]** (§6.6, §10.5). The new
+  stream's first access unit begins to arrive at least 66.7 ms before the old stream's last
+  DTS (or after the old stream's cadence was carried on to it):
+  - MPEG-2 out of passthrough: the passed stream goes on with repeats of its last picture
+    in its own sequence until the frame before the encoder's first picture (the switch fill,
+    `pass_fill`), where they can be made there (vbv_delay 0xFFFF, frame pictures, the parity
+    meeting the grid). Where not (a stream that codes vbv_delay, field pictures, an off-grid
+    end), the mux's repeats carry the passed stream's cadence (§6.6: a coded vbv_delay gets
+    a value of its own; a field pair ends before a repeat) until the encoder's first access
+    unit may enter, and the passed stream's end code moves to the start of the encoder's
+    first access unit.
+  - MPEG-2 into passthrough: the encoder goes on with its own repeats (host-made all-skipped
+    P pictures) to the frame before the passed stream's first picture, and the passed stream
+    may enter 76.7 ms (`SPLICE_MARGIN`: the mux's margin and urgent window) before the last
+    of them.
+  - H.264, either way and at a step: the new stream's first access unit may enter 76.7 ms
+    before the old stream's last DTS (at a step, a frame period more: the hub's bound on the
+    old last DTS may be a picture late). The two streams share the decoder's buffer for that
+    long, the old stream's last two or three pictures and 77 ms of the new one at its rate
+    (77 kB at 8 Mbit/s), which a Level 3 CPB of 10 Mbit holds beside them (Annex K.3.3).
+  `[experiment] switch_fill = "none"` takes all of this away for comparison (GUIDE §13).
 - **Pacing.** Each group's rate is the least that keeps its delivery within a frame period of
   the run delivered as early as possible at the ceiling (or ends before the next group may
   start anyway): delivered group by group at their least rates, a stream coded for a buffer
@@ -1900,7 +2011,7 @@ Mbit/s (`[tuning.output] carrier_rate_bps`, derived per carrier from its RF modu
 modulation). Experiment 5 of §16 (the behavior near the ceiling) would give the
 exact figure; the supervisor could also watch the Timestamp Error counts.
 
-**At video switches [under investigation, 2026-11-30].** On the plant, each switch between a
+**At video switches [explained 2026-11-30, below].** On the plant, each switch between a
 passed DVD stream (720×480) and its encoder (704×480) dropped 492 ms of every program on the
 carrier when it reached air, three times out of three, while PMT version switches and audio
 switches did not; the server's checkers find nothing. The `[experiment]` table (GUIDE §13,
@@ -1909,6 +2020,34 @@ time (the new stream's lead, the gap, the end code, the mux's rate and D), and l
 switch on the carrier with the times needed to find it in the RF (`tb_mux::SwitchReport`).
 One property it does not change: a new session's GOP time codes start again
 (`GOP-TIMECODE-CONTINUITY`, S4, at every switch).
+
+**When a video PID runs dry [measured 2026-11-30; built: §6.6].** The same drop (one
+"Timestamp Error", about 0.4 to 0.6 s of every program of the carrier, audio and tables
+included) comes when a video PID runs dry by the box's reckoning. Measured on the plant with
+the `[experiment]` table (GUIDE §13) over 11 runs and about 330 events, with no exception,
+against captures of the server's own output: with `dry` = the PCR time of a video PES's first
+packet less the largest DTS of the PES before it on the PID, the box drops the carrier when
+`dry > c`, where `c` is a slack of its own. `c` was 121.7 ms for streams well under their
+rate and about 0 for a stream at its cap (a passed DVD stream at 7.86 of 8 Mbit/s), so real
+content must be taken to have `c = 0`. H.222.0 allows it (the decoder's buffer may run
+empty between access units), so `tb-ts-verify` saw nothing. What it explained:
+
+| Event | `dry` | Box |
+|---|---|---|
+| MPEG-2 encoder switch (new stream's first DTS = old last DTS + D + 3 frames, entering D before its DTS) | 100 to 142 ms | drops every time |
+| The same with `switch_fill = "repeats"` (the old stream's cadence goes on until the frame before the new one's first picture) | below −380 ms | never |
+| H.264 splice (`not_before` = old last DTS) | 0.0 | clean so far, no margin |
+| Out of passthrough for a passed stream that codes vbv_delay (no fill then) | above 0 | drops every time |
+| Pictures withheld (a pause; in production an encoder that does not deliver, the late drop up to a key frame, a restarted x264 worker, a shed burst) | the hole less the next access unit's entry lead (458.75 ms for 480i MPEG-2 at 4 Mbit/s, 229.4 at 8, 305.8 for the DVD stream, 500 for H.264) | drops whenever above `c` |
+| Steady state, our encoders | −400 to −480 ms | never |
+| Steady state, the passed DVD stream at its cap, PES back to back | 51 of 6,980 PES within 33 ms of 0, never above it | never |
+
+Since 2026-11-30 the mux keeps every video PES at least 66.7 ms before that edge by
+construction (§6.6), the fill of a switch is the production behavior (§12.1, §9.4), H.264
+splices enter 76.7 ms before the old stream's last DTS, `tb-ts-verify` checks the rule
+(`EQAM-VIDEO-DRY`), and the server exports the margin per program
+(`video_buffer_dry_margin_microseconds`). The scripts and captures of the investigation are
+not in the repository; the plant runs that confirm the construction are listed in STATUS.
 
 ### 10.6 Who sends each datagram at its time **[built]**
 
@@ -2080,7 +2219,9 @@ index, PTS interval, the decoder buffer models, unreferenced PIDs, and the TS ra
 share over one-second windows. Findings are counters (§11.3) and log lines with the carrier,
 PID and slot index. The checker is a separate implementation from the mux's own scheduler
 model, so that one error cannot hide in both **[proposed]**. It costs one pass over about
-25,800 packets per second per carrier.
+25,800 packets per second per carrier. It also checks a requirement of this plant's modulator,
+not of a standard: `EQAM-VIDEO-DRY` (S1, §6.6, §10.5), every video PES begun at least 50 ms
+before the largest DTS of the PES before it on its PID (or, back to back, not after it).
 
 ### 11.3 Metrics and logs
 
@@ -2118,11 +2259,11 @@ over OTLP/HTTP **[built]** (SERVER.md §6 "Telemetry").
 | A passing input turns non-compliant (rate, format, loss, CRC, a stall) | The passed stream to its last good group, a gap of two or three frame periods (H.264; MPEG-2 about half a second), the encoder's picture of the same input | The gate refuses the group; the hub ends the passed stream with its end of sequence and starts the encoder at the plan's time; back to passthrough after `hysteresis` of compliance (§9.4) **[built]** | `passthrough_mode`, `passthrough_refusals_total`, `passthrough.mode` event |
 | A passing input's producer clock drifts | A switch to the encoder and back (two gaps) when the hold has drifted by `max_drift` | The gate slips and the program anchors anew; back after `resume_after_slip` | `passthrough_slips_total`, `passthrough_hold_deeper_ms` |
 | The statmux cannot grant a passing program's claim in time | Nothing if the mux catches up; else a late picture | Access units wait for the grant and go when their delivery must begin | `passthrough_grant_waits_total`, `passthrough_grant_late_total` |
-| Video encoder stalls | Freeze | Mux sends nulls and PCR-only packets for that program; encoder restarted after `encoder_timeout` (2 s), resuming with a keyframe | `encoder_restarts_total`, mux queue-empty counter |
+| Video encoder stalls (or a GPU tick fails, a shed burst, a full carrier queue, the late drop) | Freeze | The mux sends repeats of the last picture on the cadence so the video PID never runs dry (§6.6; the carrier would drop otherwise, §10.5), and goes on at the next key frame; encoder restarted after `encoder_timeout` (2 s), resuming with a keyframe **[changed 2026-11-30]** | `video_repeats_total`, `video_buffer_dry_margin_microseconds`, `encoder_restarts_total` |
 | Encoder thread panics or libav returns a fatal error | Freeze of a few seconds | Same restart path. A crash of the whole process inside libav is systemd's to restart; see next row | Same |
 | Process crash or restart | All carriers lose input for the restart time; TVs show their no-signal behavior or a frozen picture [unknown, M0] | systemd restarts the service; slot counters and STC start fresh (a time-base jump the TV sees as a new stream); table versions and `source_id`s continue from SQLite | systemd, uptime metric |
 | CPU overload, encoders late | Occasional freeze of up to one GOP on the affected programs; under sustained overload one program at a time re-syncs (about a second of freeze or black on that channel) and continues at 480i | The deadline policy gives up pictures, lower priority first; if at least 2 % of pictures are given up over 10 s, the lowest-priority program steps one rung down its ladder, and steps back up after 5 min without loss (§12.1) **[built]** | `late_au_total`, `video_format_rung`, `video_format_switches_total` |
-| H.264 encoder worker crashes, hangs or lies | The program's last picture for a moment (the pictures in flight are lost), then a picture from an IDR | The client kills a hung or lying worker, restarts with back-off and an IDR; after repeated failures the circuit opens (ERROR log, `encoder.circuit_open`, `encoder_circuit_open` 1) and the program shows its last picture until it closes. Other programs are not touched **[built]** | `encoder_worker_exits_total`, `encoder_worker_restarts_total`, `encoder_failed_total` |
+| H.264 encoder worker crashes, hangs or lies | The program's last picture for a moment (the pictures in flight are lost; the mux repeats it, §6.6), then a picture from an IDR | The client kills a hung or lying worker, restarts with back-off and an IDR; after repeated failures the circuit opens (ERROR log, `encoder.circuit_open`, `encoder_circuit_open` 1) and the program shows its last picture until it closes. Other programs are not touched **[built]** | `encoder_worker_exits_total`, `encoder_worker_restarts_total`, `encoder_failed_total` |
 | CPU overload, H.264 encoders late | As for the GPU: freezes, then the program steps down | A picture with no free slot of its worker is given up (`encoder_shed_total`); an access unit that reaches the hub after DTS − D counts as late (`encoder_late_total`); both feed the overload governor **[built]** | `encoder_shed_total`, `encoder_late_total`, `encoder_delay_ms` |
 | CPU overload, mux thread late | Brief glitch on that carrier | Pacer sends null datagrams for the missed slots; PCRs stay exact; mux skips ahead | `mux_underrun_slots_total` |
 | Output socket error | Carrier content missing for the duration | Datagram skipped, socket reopened after repeated errors, timing unchanged | `send_errors_total` |
@@ -2162,6 +2303,13 @@ The hub carries a switch out (`video.rs`):
    encoder started with the buffer the time to it allows, and the mux holds its bytes until
    the old stream's last DTS (`VideoReconfig::not_before`; the splice of §9.4), so the random
    access points stay within SCTE 128-2 §6.4.2.3's interval.
+   **[Changed 2026-11-30: the video PID never runs dry, §6.6.]** MPEG-2: the old session goes
+   on with repeats of its last picture (host-made all-skipped P pictures), one each frame
+   period, until the frame before the new session's first picture, then ends its sequence;
+   the gap is filled, the new stream still enters only after the repeats' bytes have left the
+   buffer. H.264: the mux may deliver the new stream from 76.7 ms and a frame period before
+   the old stream's last DTS (`SPLICE_MARGIN`; §9.4). Measured on the plant before the change:
+   every MPEG-2 switch without the fill dropped the carrier (§10.5).
 4. The new stream's first access unit carries the mux parameters of its format (Rx, `D`, the
    delivery rate; `tb_mux::VideoReconfig`), applied when it reaches the head of the queue,
    after every access unit of the old stream. With the statmux, `Controller::restart` gives the

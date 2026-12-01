@@ -24,16 +24,18 @@
 //! whole carrier when the first packet of a video PES arrives after the largest DTS already
 //! sent on its PID. So the first byte of every video PES leaves the mux no later than that
 //! DTS less [`VIDEO_DRY_MARGIN`], by construction: from [`URGENT_WINDOW`] before that time a
-//! PID with no PES in progress is *urgent*, a class between the PCR and the tables that waits
-//! for nothing but its transport buffer models, and it starts its next access unit if that
-//! may go, else a repeat of its last picture (`crate::repeat`; an all-skipped P picture made
-//! valid in the stream's own syntax). After a repeat the stream goes on only at an access unit
-//! that resets what the repeats changed (a key frame, or the first of a new stream); the
-//! pictures before it are dropped and counted. An end code (`sequence_end_code`, end of
-//! sequence) is sent where it is only if what follows it is sure to start in time; otherwise
-//! it moves to the start of the next sequence's first access unit (H.222.0 Annex K's splice
-//! form), so a repeat never follows an end code. A PES that follows the one before back to
-//! back starts in the slot after it, so it is late only if the one before ended late.
+//! PID with no PES in progress is *urgent*, a class between the PCR and the tables, and it
+//! starts its next access unit if that may go (waiting at most for a token: an idle PID's
+//! bucket holds `token_depth` packets), else a repeat of its last picture (`crate::repeat`; an
+//! all-skipped P picture made valid in the stream's own syntax), which waits only for the
+//! transport buffer models. After a repeat the stream goes on only at an access unit that
+//! resets what the repeats changed (a key frame, or the first of a new stream); the pictures
+//! before it are dropped and counted. An end code (`sequence_end_code`, end of sequence)
+//! stays where it is only if what follows it is sure to start in time; otherwise it is taken
+//! off and goes at the end of the last repeat (MPEG-2; H.264's is left out, an IDR picture
+//! follows), so a repeat never follows an end code. A PES that follows the one before back to
+//! back starts as soon as its token allows after it, so it is late only if the one before
+//! ended late.
 //! [`Mux::set_dry_guard`] turns this off for one program (`[experiment]`, GUIDE §13), and
 //! [`Mux::end_video`] at the end of a stream.
 //!
@@ -79,8 +81,9 @@ pub const VIDEO_DRY_MARGIN: u64 = 2 * 900_900;
 /// becomes urgent, 27 MHz ticks: 10 ms. Urgent, its first packet waits only for the PCR
 /// class (one packet per program due, a few slots), the other urgent PIDs (one packet each),
 /// and its transport buffer models: TBn takes a packet within 512 bytes at Rx (0.35 ms at
-/// 12 Mbit/s), MBn within 184 bytes at Rbx. At 38.6 Mbit/s a slot is 39 µs, so 10 ms is
-/// over 250 slots.
+/// 12 Mbit/s), MBn within 184 bytes at Rbx, and for an access unit (not a repeat) one token,
+/// which an idle PID's bucket holds (a packet at 1 Mbit/s takes 1.5 ms). At 38.6 Mbit/s a slot
+/// is 39 µs, so 10 ms is over 250 slots.
 pub const URGENT_WINDOW: u64 = 10 * MS;
 
 /// How far ahead of the slot it starts in a repeat's DTS is at least: its few packets arrive
@@ -1101,8 +1104,18 @@ impl Mux {
         }
     }
 
-    /// Program `i`'s video stream ends with what is queued (a clean stop): no repeat follows
-    /// its last access unit, whose end code stays.
+    /// An access unit of program `i` was lost before it reached the mux (the producer's
+    /// channel was full): the next one pushed may refer to it, so it and those after it wait
+    /// for a key frame, as after a refused push.
+    pub fn video_lost(&mut self, i: usize) {
+        if let Some(p) = self.programs.get_mut(i) {
+            p.video.lost = true;
+        }
+    }
+
+    /// Program `i`'s video stream ends with what is queued (a clean stop, said after its last
+    /// access unit was pushed): the PID is kept from running dry until the queue is empty, and
+    /// no repeat follows the last access unit, whose end code stays.
     pub fn end_video(&mut self, i: usize) {
         if let Some(p) = self.programs.get_mut(i) {
             p.video.ending = true;
@@ -1408,7 +1421,7 @@ impl Mux {
             // The PID runs dry at `sent_dts − VIDEO_DRY_MARGIN` unless a PES starts by then.
             let urgent = v.cur.is_none()
                 && v.guard
-                && !v.ending
+                && !(v.ending && v.queue.is_empty())
                 && v.sent_dts
                     .is_some_and(|d| now + URGENT_WINDOW + VIDEO_DRY_MARGIN >= d);
             if urgent_only && !urgent {
@@ -1551,9 +1564,20 @@ impl Mux {
                                         Cause::Late => c.late += 1,
                                         Cause::Resync => c.resync += 1,
                                     }
+                                    // an end code taken off the stream before goes on the last repeat:
+                                    // the one after which the next sequence is sure to start (H.262
+                                    // §6.2.2; a PES of video begins with a picture or sequence)
+                                    let mut data = m.data;
+                                    if let Some(e) = v.owed_end
+                                        && v.tracker.codec() == VideoCodec::Mpeg2
+                                        && next_in_time(v, m.dts)
+                                    {
+                                        data.extend_from_slice(&e);
+                                        v.owed_end = None;
+                                    }
                                     v.queue.push_front(Queued {
                                         au: VideoAu {
-                                            data: m.data,
+                                            data,
                                             pts: Stc(m.pts),
                                             dts: Stc(m.dts),
                                             keyframe: false,
@@ -1577,7 +1601,14 @@ impl Mux {
                     }
                 }
             };
-            if (!urgent && !v.tokens.ready(now)) || !v.tb.admits(now, 188) {
+            // (urgent, a repeat waits for no token: it is a packet or two. An access unit waits
+            // for its token as any other: a bucket is empty only for a stream that runs at its
+            // rate back to back, and sent ahead of its rate a stream at its cap overfills the
+            // decoder's buffer (a passed CBR stream: TSTD-MB-OVERFLOW). A PID that was idle has
+            // `token_depth` packets of credit.)
+            let repeat_head = v.cur.is_none() && v.queue.front().is_some_and(|h| h.repeat);
+            let free = urgent && repeat_head;
+            if (!free && !v.tokens.ready(now)) || !v.tb.admits(now, 188) {
                 continue;
             }
             if v.mb.as_mut().is_some_and(|m| !m.admits(now, 184)) {
@@ -1599,7 +1630,8 @@ impl Mux {
             for s in switch {
                 switch_done(&mut p.changes, &mut self.carousel, &mut p.stats, s, now);
             }
-            v.committed = false;
+            // (a repeat that ends the sequence commits the access unit after it)
+            v.committed = repeat && au.data.ends_with(&end_code(VideoCodec::Mpeg2));
             let mut data = au.data;
             if !repeat {
                 if v.fresh {
@@ -1621,7 +1653,7 @@ impl Mux {
                     v.resync = false;
                 }
                 let end = end_code(v.cfg.codec);
-                if v.guard && !v.ending && data.ends_with(&end) {
+                if v.guard && !(v.ending && v.queue.is_empty()) && data.ends_with(&end) {
                     if next_in_time(v, au.dts.0) {
                         v.committed = true;
                     } else {

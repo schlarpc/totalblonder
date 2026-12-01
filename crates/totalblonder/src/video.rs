@@ -922,10 +922,6 @@ fn finish<D: SurfaceDevice>(
     encs: &mut [Box<dyn ProgramEncoder<D>>],
 ) -> Result<(), String> {
     let mut cx = Cx { eng, dc: None };
-    // (the streams end here: the mux sends no repeat after their last access units)
-    for s in sessions.iter() {
-        let _ = s.tx.try_send(CarrierMsg::VideoEnd(s.plan.index));
-    }
     for e in encs.iter_mut() {
         if let Some(p) = e.as_pass() {
             // everything it holds, now
@@ -945,6 +941,10 @@ fn finish<D: SurfaceDevice>(
             }
         }
         if done {
+            // (the streams end here: the mux sends no repeat after their last access units)
+            for s in sessions.iter() {
+                let _ = s.tx.try_send(CarrierMsg::VideoEnd(s.plan.index));
+            }
             return Ok(());
         }
     }
@@ -2091,8 +2091,14 @@ pub fn run<D: SurfaceDevice>(
                         };
                         let encoder_last_pts =
                             encoder_last_pts.min(tb_timeline::Ticks27(nb as i64));
+                        // H.264: the encoder goes on SPLICE_MARGIN longer, so the passed stream
+                        // begins that long before its last DTS (the PID does not run dry, SPEC
+                        // §6.6), where the passed stream's first picture leaves the time
+                        let h264_guard = matches!(s.plan.codec, CodecPlan::H264 { .. })
+                            && s.exp.as_ref().is_none_or(|e| e.dry_guard());
+                        let margin = if h264_guard { SPLICE_MARGIN } else { 0 };
                         let last = u(encoder_last_pts)
-                            .max(nb + u64::from(encs[i].reorder()) * s.plan.period())
+                            .max(nb + margin + u64::from(encs[i].reorder()) * s.plan.period())
                             .min(u(first_pts).saturating_sub(s.plan.longest_picture()));
                         // The plan comes too late if the encoder was already given a picture
                         // after its last one (or another switch is in progress): the encoder
@@ -2153,17 +2159,18 @@ pub fn run<D: SurfaceDevice>(
                             let until = p0 + cap.saturating_sub(p0) / per * per;
                             pass_fill_until[i] = (until > last).then_some(until);
                         }
-                        // The passed stream's first access unit enters SPLICE_MARGIN before
-                        // the encoder's last DTS at the latest (at least the last picture's
-                        // presentation less its reordering, or the fill's last repeat's less
-                        // three frame periods), so the PID does not run dry (SPEC §6.6).
-                        let enc_last_dts = last
-                            .saturating_sub(u64::from(encs[i].reorder()) * s.plan.longest_picture())
-                            .max(
-                                pass_fill_until[i]
-                                    .map_or(0, |t| t.saturating_sub(3 * s.plan.period())),
-                            );
-                        let nb = if s.exp.as_ref().is_none_or(|e| e.dry_guard()) {
+                        // H.264, where the passed stream's first picture left the encoder too
+                        // little time: the passed stream begins SPLICE_MARGIN before the
+                        // encoder's last DTS (at least its last picture's presentation less its
+                        // reordering). Not for MPEG-2: the fill carries the cadence to the
+                        // passed stream, and a passed stream begun earlier than its gate planned
+                        // stays early, which overfills the buffer of one at its cap (a 6 Mbit/s
+                        // CBR test stream at the level's VBV: TSTD-MB-OVERFLOW); the mux's
+                        // repeats cover the rest.
+                        let enc_last_dts = last.saturating_sub(
+                            u64::from(encs[i].reorder()) * s.plan.longest_picture(),
+                        );
+                        let nb = if h264_guard {
                             nb.min(enc_last_dts.saturating_sub(SPLICE_MARGIN))
                         } else {
                             nb
@@ -3162,7 +3169,9 @@ pub fn run<D: SurfaceDevice>(
                         // `[experiment] switch_overlap_ms`: N ms before it, MPEG-2, no fill
                         let nb = match (splice.is_some(), overlap) {
                             (true, _) if s.exp.as_ref().is_none_or(|e| e.dry_guard()) => {
-                                old_last_dts.saturating_sub(SPLICE_MARGIN)
+                                // (and a picture more: `old_last_dts` is a bound from the
+                                // last picture given, x264's last DTS may be one earlier)
+                                old_last_dts.saturating_sub(SPLICE_MARGIN + old_period)
                             }
                             (true, _) => old_last_dts,
                             (false, Some(n)) => old_last_dts.saturating_sub(n),

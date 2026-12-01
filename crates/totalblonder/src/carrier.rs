@@ -537,6 +537,15 @@ pub fn log_stats(c: &CarrierState, programs: usize) {
                 pcr_only = p.pcr_only_packets,
                 max_pcr_gap_ms = p.max_pcr_gap as f64 / 27_000.0,
                 min_dts_margin_ms = p.min_dts_margin.map(|m| m as f64 / 27_000.0),
+                dry_max_ms = p.dry_max.map(|d| d as f64 / 27_000.0),
+                dry_over = p.dry_over,
+                repeats_missing = p.repeats.missing,
+                repeats_waiting = p.repeats.waiting,
+                repeats_late = p.repeats.late,
+                repeats_resync = p.repeats.resync,
+                repeats_refused = p.repeats_refused,
+                resync_dropped = p.resync_dropped,
+                end_codes_moved = p.end_codes_moved,
                 "program"
             );
         }
