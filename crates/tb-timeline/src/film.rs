@@ -37,8 +37,10 @@
 //! What holds for any sequence of units whatsoever (the property tests of this module):
 //!
 //! - every unit is in exactly one picture, in order: display time is covered exactly once;
-//! - the first field of each picture has the parity the display needs
-//!   ([`Picture::top_first`]): fields alternate through pictures of two and three (H.262 7.12);
+//! - the first field of each picture has the parity of where it starts on the program's grid
+//!   of display units ([`Picture::top_first`], [`FilmCfg::top_first_at`]): fields alternate
+//!   through pictures of two and three (H.262 7.12), and a picture of an assembler made anew
+//!   (a new encoder session) has the parity the display needs there;
 //! - a picture of three units, and a picture flagged progressive, shows one instant only
 //!   (H.262 6.3.10: repeat_first_field needs progressive_frame);
 //! - at the end ([`Assembler::flush`]) everything queued leaves; a single last field is shown
@@ -53,6 +55,25 @@
 //! counted where it begins (a still of a hundred pictures is one break, video of an hour one).
 //! The causes the caller knows better (a source cut, a held session) it can tell from the keys
 //! it handed in; the assembler names what it can see.
+//!
+//! # Position
+//!
+//! An assembler knows where on the program's grid of display units its pictures are: it is
+//! made at the unit its first push is shown at ([`Assembler::new`]), and every picture says
+//! where it starts ([`Picture::start`]). The caller's presentation times come from there, and
+//! the field parity of a picture is that of its first unit (on an interlaced channel unit `n`
+//! is a field of the channel's first parity when `n` is even). So an encoder session that
+//! takes over a program's pictures at a unit continues the time line and the field order of
+//! the one before, whatever that one's last picture was, and the caller can tell that an
+//! assembler is not where its pushes are ([`Assembler::next_unit`]). Until 2026-12-01 a new
+//! assembler counted from 0, and a program's new session (a step, a switch out of
+//! passthrough) gave its pictures the times of the program's start: the mux refused them,
+//! and film-mode programs showed nothing after their first switch.
+//!
+//! A session that ends before its successor's first picture can go on with repeats of its
+//! last picture to the unit where the successor starts ([`bridge_units`]): each repeat starts
+//! where the one before ended, with the parity of that unit, so the field order goes on
+//! across the switch.
 
 use std::collections::VecDeque;
 
@@ -92,6 +113,35 @@ pub struct FilmCfg {
     /// Pictures may be shown for other than one frame period (film mode on, and the sequence
     /// may use repeat_first_field: H.262 Table 8-7). Off: two fields (one frame period) each.
     pub three: bool,
+}
+
+impl FilmCfg {
+    /// Display units in one frame period: two fields, or one frame.
+    pub const fn units_per_frame(&self) -> u64 {
+        if self.interlaced { 2 } else { 1 }
+    }
+
+    /// Interlaced: whether display unit `unit` of the program's grid is a field of the
+    /// channel's first parity (the top field of a top-field-first channel). Fields alternate,
+    /// so it is when `unit` is even. `false` on a progressive channel.
+    pub const fn top_first_at(&self, unit: u64) -> bool {
+        self.interlaced && (self.top_first == unit.is_multiple_of(2))
+    }
+}
+
+/// How many display units the next of `left` repeats is shown for, so that repeats from where
+/// the last picture ended cover the `remaining` units up to where the next session's first
+/// picture starts (SPEC §12.1, the switch fill): a frame period each, and three units where
+/// they are allowed ([`FilmCfg::three`]) as long as more remain than frame periods. With
+/// `remaining` at least `left` frame periods and at most three units a repeat, the repeats end
+/// exactly there; with more, the last ends short; with fewer (nothing to bridge), each is a
+/// frame period. Each repeat starts where the one before ended and takes the parity of that
+/// unit ([`FilmCfg::top_first_at`]), so the field order goes on into the next session.
+pub fn bridge_units(cfg: &FilmCfg, remaining: u64, left: u64) -> u8 {
+    let base = cfg.units_per_frame();
+    let most = if cfg.three { 3 } else { base };
+    let extra = remaining.saturating_sub(base * left.max(1));
+    (base + extra).min(most) as u8
 }
 
 /// What was seen at a cadence break ([`FilmStats::breaks`]).
@@ -210,7 +260,6 @@ pub struct Assembler<T> {
     cfg: FilmCfg,
     queue: VecDeque<Unit<T>>,
     start: u64,
-    next_top: bool,
     /// The instant of the last picture, if it showed one.
     last: Option<Key>,
     /// Durations of the last two progressive pictures in a row (0: none).
@@ -222,13 +271,13 @@ pub struct Assembler<T> {
 }
 
 impl<T> Assembler<T> {
-    /// An assembler before its first unit.
-    pub fn new(cfg: FilmCfg) -> Self {
+    /// An assembler before its first unit, which is shown at display unit `start` of the
+    /// program's grid (module documentation, "Position").
+    pub fn new(cfg: FilmCfg, start: u64) -> Self {
         Self {
             cfg,
             queue: VecDeque::with_capacity(6),
-            start: 0,
-            next_top: cfg.top_first,
+            start,
             last: None,
             cadence: [0; 2],
             last_again: false,
@@ -242,8 +291,8 @@ impl<T> Assembler<T> {
     }
 
     /// Turn pictures of other than one frame period on or off from the next picture on. The
-    /// field parity carries on either way: after an odd number of three-field pictures the
-    /// channel's pictures begin with the other field until another one evens it out.
+    /// field parity carries on either way: a picture that starts at an odd unit begins with
+    /// the other field (module documentation, "Position").
     pub fn set_three(&mut self, three: bool) {
         self.cfg.three = three;
     }
@@ -253,14 +302,26 @@ impl<T> Assembler<T> {
         self.queue.len()
     }
 
-    /// Display units given out in pictures so far.
+    /// Where the next picture starts on the program's grid: where the pictures given out so
+    /// far end.
     pub fn display_units(&self) -> u64 {
         self.start
     }
 
+    /// Where the next unit pushed is shown on the program's grid (after the units queued).
+    pub fn next_unit(&self) -> u64 {
+        self.start + self.queue.len() as u64
+    }
+
+    /// The pictures given out so far end at a frame boundary (always on a progressive
+    /// channel): a session that ends here leaves the next one the channel's first field.
+    pub fn ends_on_frame(&self) -> bool {
+        self.start.is_multiple_of(self.cfg.units_per_frame())
+    }
+
     /// Interlaced: the parity the next picture begins with.
     pub fn next_top_first(&self) -> bool {
-        self.next_top
+        self.cfg.top_first_at(self.start)
     }
 
     /// The next display unit.
@@ -357,10 +418,7 @@ impl<T> Assembler<T> {
         let progressive = one_instant || !self.cfg.interlaced;
         let key = one_instant.then_some(first.key);
         let again = key.is_some() && key == self.last;
-        let top_first = self.cfg.interlaced && self.next_top;
-        if self.cfg.interlaced && units == 3 {
-            self.next_top = !self.next_top;
-        }
+        let top_first = self.cfg.top_first_at(self.start);
         // ---- the cadence, and what breaks it
         let locked = matches!(self.cadence, [3, 2] | [2, 3]);
         let expected = self.cadence[0];
@@ -454,7 +512,7 @@ mod tests {
     /// Push `keys` as a channel does (two units per call of `pull` when interlaced, else
     /// one), then flush. The unit's data is its position in the input.
     fn run(c: FilmCfg, keys: &[Key]) -> (Vec<Picture<usize>>, FilmStats, usize) {
-        let mut a = Assembler::new(c);
+        let mut a = Assembler::new(c, 0);
         let mut out = Vec::new();
         let mut most = 0;
         let per = if c.interlaced { 2 } else { 1 };
@@ -701,7 +759,7 @@ mod tests {
     #[test]
     fn switching_film_mode_off_keeps_the_parity() {
         let c = cfg(true, true);
-        let mut a = Assembler::new(c);
+        let mut a = Assembler::new(c, 0);
         let mut pics = Vec::new();
         let keys = sampled(60, 2, 5);
         for (i, pair) in keys.chunks(2).enumerate() {
@@ -788,6 +846,165 @@ mod tests {
             assert!(stats.units_out - stats.units_in <= 1, "seed {seed}");
             let n: u64 = stats.pictures.iter().sum();
             assert_eq!(n as usize, pics.len());
+        }
+    }
+
+    /// A shown span: where it starts, units, first field top.
+    type Span = (u64, u8, bool);
+
+    /// Checks that `spans` cover display time from the first start with no gap, the parity of
+    /// each the one the display needs after the one before (H.262 7.12, H.264 §D.2.3).
+    fn continuous(c: &FilmCfg, spans: &[Span]) {
+        let mut at = spans[0].0;
+        let mut top = c.top_first_at(at);
+        for (k, &(start, units, tf)) in spans.iter().enumerate() {
+            assert_eq!(start, at, "span {k}: display time goes on");
+            if c.interlaced {
+                assert_eq!(tf, top, "span {k}: fields alternate");
+                assert_eq!(tf, c.top_first_at(start), "span {k}: parity of its unit");
+                if units == 3 {
+                    top = !top;
+                }
+            }
+            at += u64::from(units);
+        }
+    }
+
+    /// One program's pictures through a session switch at frame period `k`, as the hub makes
+    /// it: the old session's last picture is the one pulled at `k`; with `fill`, repeats of it
+    /// one a frame period to the frame before `resume` ([`bridge_units`]); then a new
+    /// assembler at `resume`'s unit. Without the fill the switch waits for a frame period at
+    /// which the old session's pictures end on a frame (`Assembler::ends_on_frame`).
+    fn switch(c: FilmCfg, keys: &[Key], k: usize, gap: usize, fill: bool) -> Vec<Span> {
+        let per = c.units_per_frame() as usize;
+        let mut spans = Vec::new();
+        let mut old = Assembler::new(c, 0);
+        let mut tick = 0;
+        let mut switch_at = None;
+        while switch_at.is_none() {
+            for u in &keys[tick * per..(tick + 1) * per] {
+                old.push(Unit { key: *u, data: () });
+            }
+            if let Some(p) = old.pull() {
+                spans.push((p.start, p.units, p.top_first));
+            }
+            if tick >= k && (fill || old.ends_on_frame()) {
+                switch_at = Some(tick);
+            }
+            tick += 1;
+        }
+        let resume = tick + gap;
+        let ended = old.display_units();
+        if fill {
+            let mut at = ended;
+            for f in tick..resume {
+                let left = (resume - f) as u64;
+                let end = (resume * per) as u64;
+                let n = bridge_units(&c, end - at, left);
+                spans.push((at, n, c.top_first_at(at)));
+                at += u64::from(n);
+            }
+            assert_eq!(
+                at,
+                (resume * per) as u64,
+                "the fill ends where the new session starts"
+            );
+        } else {
+            assert!(ended.is_multiple_of(per as u64));
+        }
+        let mut new = Assembler::new(c, (resume * per) as u64);
+        let mut first = true;
+        for f in resume..keys.len() / per {
+            assert_eq!(new.next_unit(), (f * per) as u64);
+            for u in &keys[f * per..(f + 1) * per] {
+                new.push(Unit { key: *u, data: () });
+            }
+            if let Some(p) = new.pull() {
+                if first {
+                    assert_eq!(
+                        p.start,
+                        (resume * per) as u64,
+                        "the new session starts there"
+                    );
+                    first = false;
+                }
+                spans.push((p.start, p.units, p.top_first));
+            }
+        }
+        assert!(!first, "the new session gives pictures");
+        if !fill {
+            // a gap of whole frames: the parity of what follows is the parity it needs
+            let (head, tail) = spans.split_at(
+                spans
+                    .iter()
+                    .position(|s| s.0 >= (resume * per) as u64)
+                    .unwrap(),
+            );
+            continuous(&c, head);
+            continuous(&c, tail);
+        } else {
+            continuous(&c, &spans);
+        }
+        spans
+    }
+
+    #[test]
+    fn a_new_assembler_continues_the_program_s_time_line_and_parity() {
+        let c = cfg(true, true);
+        // a first picture at an odd unit begins with the bottom field
+        let mut a = Assembler::new(c, 7);
+        assert!(!a.next_top_first());
+        for u in [inst(0), inst(0), inst(0), inst(1)] {
+            a.push(Unit { key: u, data: () });
+        }
+        let p = a.pull().unwrap();
+        assert_eq!((p.start, p.units, p.top_first), (7, 3, false));
+        assert_eq!(a.display_units(), 10);
+        assert_eq!(a.next_unit(), 11);
+        assert!(a.ends_on_frame());
+        // switches at every frame period of a 3:2 cadence (both phases of the old session's
+        // end), with and without the fill, interlaced and progressive, and the slate (all
+        // pictures of three units)
+        let film = sampled(400, 2, 5);
+        let slate = vec![Key::Instant { src: 9, idx: 0 }; 400];
+        for keys in [&film, &slate] {
+            for (il, three) in [(true, true), (false, true), (true, false)] {
+                let c = cfg(il, three);
+                for k in 3..20 {
+                    // (the fill has a frame period for each unit queued at the switch, at
+                    // most four: the hub's fills are D and more long)
+                    for gap in [4, 5, 17] {
+                        switch(c, keys, k, gap, true);
+                    }
+                    for gap in [1, 2, 5, 17] {
+                        switch(c, keys, k, gap, false);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bridges_end_where_the_next_session_starts() {
+        for c in [
+            cfg(true, true),
+            cfg(false, true),
+            cfg(true, false),
+            cfg(false, false),
+        ] {
+            let base = c.units_per_frame();
+            let most = if c.three { 3 } else { base };
+            for left in 1..30u64 {
+                for remaining in base * left..=most * left {
+                    let mut r = remaining;
+                    for l in (1..=left).rev() {
+                        let n = u64::from(bridge_units(&c, r, l));
+                        assert!((base..=most).contains(&n));
+                        r -= n;
+                    }
+                    assert_eq!(r, 0, "{c:?}: {remaining} units in {left}");
+                }
+            }
         }
     }
 }

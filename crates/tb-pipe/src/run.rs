@@ -774,11 +774,14 @@ pub fn run<D: PipeDevice>(o: &Opts, dev: D, console: &mut dyn Write) -> Result<R
             // Film mode needs one input (a mosaic shows several instants at once) and a
             // sequence that may use repeat_first_field (H.262 Table 8-7: every format here).
             film: (p.film && p.tiles.len() == 1 && !p.mosaic).then(|| {
-                Assembler::new(FilmCfg {
-                    interlaced: f.il,
-                    top_first: f.il && p.cfg.tff,
-                    three: true,
-                })
+                Assembler::new(
+                    FilmCfg {
+                        interlaced: f.il,
+                        top_first: f.il && p.cfg.tff,
+                        three: true,
+                    },
+                    0,
+                )
             }),
         });
     }

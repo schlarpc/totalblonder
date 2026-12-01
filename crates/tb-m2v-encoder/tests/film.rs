@@ -633,11 +633,14 @@ fn selections_through_the_assembler_cover_every_display_unit() {
         let cfg = if il { interlaced() } else { progressive() };
         let mut rng = Rng(1000 + seed);
         let mut r = Rig::new(cfg, EncoderOptions::default(), 0);
-        let mut asm: Assembler<()> = Assembler::new(FilmCfg {
-            interlaced: il,
-            top_first: il,
-            three: seed % 5 != 4,
-        });
+        let mut asm: Assembler<()> = Assembler::new(
+            FilmCfg {
+                interlaced: il,
+                top_first: il,
+                three: seed % 5 != 4,
+            },
+            0,
+        );
         let per = if il { 2 } else { 1 };
         let (mut idx, mut mode, mut phase) = (0i64, 0u64, 0u64);
         let mut pushed = 0u64;

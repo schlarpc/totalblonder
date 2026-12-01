@@ -1190,6 +1190,100 @@ fn film_cfg(format: crate::config::Format) -> tb_timeline::film::FilmCfg {
     }
 }
 
+/// The display unit of `format`'s grid (fields of an interlaced format, frame periods of a
+/// progressive one) shown at process time `t`, the program's grid starting at `p0`: where a
+/// film assembler's unit pushed at the frame period of `t` is (`tb_timeline::film`,
+/// "Position"). Rounded down between units.
+fn film_unit(format: Format, p0: u64, t: u64) -> u64 {
+    let (n, d) = format.fps();
+    let upf: u128 = if format.interlaced() { 2 } else { 1 };
+    (u128::from(t.saturating_sub(p0)) * u128::from(n) * upf / (u128::from(HZ) * u128::from(d)))
+        as u64
+}
+
+/// A film-mode program's pictures on its grid, for its encoder session now
+/// (`tb_timeline::film`, "Position"): the assembler of its display units and where they are.
+/// A new session gets a new track where its first picture is ([`FilmTrack::new`]); a track
+/// that is not given every frame period (passthrough, a switch's gap) starts anew where it is
+/// given one ([`FilmTrack::align`]). So every picture's presentation time and field parity are
+/// those of its place on the program's grid, whichever session it is in.
+struct FilmTrack<T> {
+    asm: tb_timeline::film::Assembler<T>,
+    format: Format,
+    p0: u64,
+}
+
+impl<T> FilmTrack<T> {
+    /// The pictures of a session in `format` whose first frame period is at process time `t`,
+    /// on the grid from `p0`.
+    fn new(format: Format, p0: u64, t: u64) -> Self {
+        FilmTrack {
+            asm: tb_timeline::film::Assembler::new(film_cfg(format), film_unit(format, p0, t)),
+            format,
+            p0,
+        }
+    }
+
+    /// Before the units of the frame period at `t`: an assembler that is not there (frame
+    /// periods it was not given) starts anew there, its queue given up. True if it did.
+    fn align(&mut self, t: u64) -> bool {
+        let at = film_unit(self.format, self.p0, t);
+        if self.asm.next_unit() == at {
+            return false;
+        }
+        self.asm = tb_timeline::film::Assembler::new(*self.asm.cfg(), at);
+        true
+    }
+
+    /// The units of a frame period (after [`FilmTrack::align`]), and the picture decided, if
+    /// one is, with its presentation time (90 kHz).
+    fn frame(
+        &mut self,
+        units: impl IntoIterator<Item = tb_timeline::film::Unit<T>>,
+    ) -> Option<(tb_timeline::film::Picture<T>, i64)> {
+        for u in units {
+            self.asm.push(u);
+        }
+        let pic = self.asm.pull()?;
+        let pts = film_pts90(self.format, self.p0, pic.start);
+        Some((pic, pts))
+    }
+
+    /// The pictures given out end at a frame boundary
+    /// (`tb_timeline::film::Assembler::ends_on_frame`).
+    fn at_frame(&self) -> bool {
+        self.asm.ends_on_frame()
+    }
+
+    /// The switch fill after the pictures given out.
+    fn fill(&self) -> FilmFill {
+        FilmFill {
+            at: self.asm.display_units(),
+            cfg: *self.asm.cfg(),
+            format: self.format,
+        }
+    }
+}
+
+/// Whether a program may switch its encoder session now as far as film mode goes: not in
+/// film mode, or its pictures so far end at a frame boundary ([`FilmTrack::at_frame`]). A
+/// session that ends on the other field would leave the next one, which starts at a frame
+/// period, the wrong parity (H.262 §7.12, H.264 §D.2.3) where nothing fills between them
+/// (H.264; MPEG-2 without the switch fill). With 3:2 pulldown about every other frame period
+/// qualifies, so a switch waits a frame period at most now and then (a step of the overload
+/// governor until its next decision).
+fn film_at_frame<T>(track: Option<&FilmTrack<T>>) -> bool {
+    track.is_none_or(FilmTrack::at_frame)
+}
+
+/// The presentation time (90 kHz) of display unit `unit` of `format`'s grid from `p0`
+/// ([`film_unit`]).
+fn film_pts90(format: Format, p0: u64, unit: u64) -> i64 {
+    let (n, d) = format.fps();
+    let upf: i128 = if format.interlaced() { 2 } else { 1 };
+    (p0 / 300) as i64 + (i128::from(unit) * 90_000 * i128::from(d) / (i128::from(n) * upf)) as i64
+}
+
 /// Opens the encoder of `s`'s program for `plan` (its rung now), with the MPEG-2 session
 /// configuration `cfg` (whose GOP phase an H.264 encoder's IDR pictures take), and for H.264
 /// the workers' pool, the program's picture memory and how its stream starts after another
@@ -1549,6 +1643,44 @@ struct Fill {
     /// Its frame period in hub ticks, and in process time.
     every: u64,
     period: u64,
+    /// Film mode: where the session's pictures end on the program's grid, from which the
+    /// repeats go on.
+    film: Option<FilmFill>,
+}
+
+/// The switch fill of a film-mode session (`tb_timeline::film`, "Position"): its last picture
+/// may end at any unit (a field of a picture of three, the pictures up to two frame periods
+/// behind the frame periods given), so the repeats start where it ended, each with the parity
+/// of its unit, and are made three units long where needed to end where the next session
+/// starts (`tb_timeline::film::bridge_units`): no gap in display time, and the fields
+/// alternate across the switch. (Before 2026-12-01 they were a frame period each, top field
+/// first: after a picture of three fields the encoder refused them.)
+#[derive(Debug, Clone, Copy)]
+struct FilmFill {
+    /// The unit the next repeat starts at.
+    at: u64,
+    /// The session's assembler settings, and its format (the grid).
+    cfg: tb_timeline::film::FilmCfg,
+    format: Format,
+}
+
+impl FilmFill {
+    /// The next repeat, at the frame period of `t` with `left` repeats to come (this one
+    /// included): how it is shown and its presentation time (90 kHz).
+    fn next(&mut self, p0: u64, t: u64, left: u64) -> (tb_m2v_encoder::Shown, i64) {
+        let end = film_unit(self.format, p0, t) + left * self.cfg.units_per_frame();
+        let units = tb_timeline::film::bridge_units(&self.cfg, end.saturating_sub(self.at), left);
+        let shown = tb_m2v_encoder::Shown {
+            units,
+            top_first: self.cfg.top_first_at(self.at),
+            // (three fields need progressive_frame, H.262 §6.3.10: a repeat shows one
+            // picture, whatever it was woven from)
+            progressive: units == 3,
+        };
+        let pts = film_pts90(self.format, p0, self.at);
+        self.at += u64::from(units);
+        (shown, pts)
+    }
 }
 
 /// `[experiment] video_pause_every_s` (GUIDE §13): a pause of a program's pictures in
@@ -1976,12 +2108,12 @@ pub fn run<D: SurfaceDevice>(
     let mut cc: Vec<u8> = Vec::with_capacity(96);
     // Film mode: per program the assembler of display units (fields of an interlaced output,
     // frame periods of a progressive one) into pictures with their display durations.
-    let mut film: Vec<Option<tb_timeline::film::Assembler<FieldSrc>>> = sessions
+    let mut film: Vec<Option<FilmTrack<FieldSrc>>> = sessions
         .iter()
         .map(|s| {
             s.plan
                 .film
-                .then(|| tb_timeline::film::Assembler::new(film_cfg(s.plan.format)))
+                .then(|| FilmTrack::new(s.plan.format, timing.p0, timing.p0))
         })
         .collect();
     // Which rows of which picture make each frame of a program that is not in film mode.
@@ -2243,6 +2375,7 @@ pub fn run<D: SurfaceDevice>(
                             until,
                             every: every[i],
                             period: sessions[i].plan.period(),
+                            film: film[i].as_ref().map(FilmTrack::fill),
                         });
                     }
                     None => {
@@ -2296,7 +2429,7 @@ pub fn run<D: SurfaceDevice>(
                 }
             }
             // the switch fill: the outgoing encoder's repeats, the last closing it
-            if let Some(f) = fill[i]
+            if let Some(f) = fill[i].as_mut()
                 && k.is_multiple_of(f.every)
             {
                 if let Some((_, old)) = closing.iter_mut().find(|(o, _)| *o == i)
@@ -2306,7 +2439,14 @@ pub fn run<D: SurfaceDevice>(
                         eng: &mut eng,
                         dc: dc.as_mut(),
                     };
-                    if let Err(e) = old.submit(&mut cx, Frame::Again, (t / 300) as i64, &[], None) {
+                    let (shown, pts) = match f.film.as_mut() {
+                        Some(ff) => {
+                            let (sh, pts) = ff.next(timing.p0, t, (f.until - t) / f.period + 1);
+                            (Some(sh), pts)
+                        }
+                        None => (None, (t / 300) as i64),
+                    };
+                    if let Err(e) = old.submit(&mut cx, Frame::Again, pts, &[], shown) {
                         tracing::warn!("switch fill: {e}");
                     }
                     if t + f.period > f.until {
@@ -2417,16 +2557,21 @@ pub fn run<D: SurfaceDevice>(
                 enc.black(cx)?;
                 Ok(Frame::Written)
             };
-            if let Some(asm) = film[i].as_mut() {
+            if let Some(track) = film[i].as_mut() {
                 // Film mode: this frame period's units to the assembler; a picture when one
-                // is decided (none in one tick of five with 3:2: nothing is due).
-                let upf: u64 = if il { 2 } else { 1 };
+                // is decided (none in one tick of five with 3:2: nothing is due), on the
+                // program's grid (after frame periods it was not given, from here).
+                if track.align(t) {
+                    tracing::debug!(
+                        program = s.plan.service,
+                        "film: the pictures start anew on the program's grid"
+                    );
+                }
                 units.clear();
                 film_units(format, &scene, t / HZ, &mut units);
-                for u in units.drain(..) {
-                    asm.push(u);
-                }
-                let Some(pic) = asm.pull() else { continue };
+                let Some((pic, pts90)) = track.frame(units.drain(..)) else {
+                    continue;
+                };
                 let shown = tb_m2v_encoder::Shown {
                     units: pic.units,
                     top_first: pic.top_first,
@@ -2496,9 +2641,7 @@ pub fn run<D: SurfaceDevice>(
                 };
                 first[i] = false;
                 let (fn_, fd) = format.fps();
-                let pts90 = (timing.p0 / 300) as i64
-                    + (i128::from(pic.start) * 90_000 * i128::from(fd)
-                        / (i128::from(fn_) * i128::from(upf as u8))) as i64;
+                let upf: u64 = if il { 2 } else { 1 };
                 cc.clear();
                 if let Some(capt) = s.captioner.as_mut() {
                     let frc = tb_m2v_syntax::profile::frame_rate_code(fn_, fd).unwrap_or(4);
@@ -2962,8 +3105,11 @@ pub fn run<D: SurfaceDevice>(
                         rungs: s.ladder.len(),
                         mbs: u64::from(w.div_ceil(16) * h.div_ceil(16)) * u64::from(n)
                             / u64::from(d),
-                        // (a passing program costs no encoder: neither step it nor count it)
-                        switching: resume[i].is_some() || !matches!(pass_state[i], PassState::Off),
+                        // (a passing program costs no encoder: neither step it nor count it; a
+                        // film-mode program switches where its pictures end on a frame)
+                        switching: resume[i].is_some()
+                            || !matches!(pass_state[i], PassState::Off)
+                            || !film_at_frame(film[i].as_ref()),
                     }
                 })
                 .collect();
@@ -2983,7 +3129,8 @@ pub fn run<D: SurfaceDevice>(
             for i in 0..sessions.len() {
                 let busy = resume[i].is_some()
                     || !matches!(pass_state[i], PassState::Off)
-                    || closing.iter().any(|(o, _)| *o == i);
+                    || closing.iter().any(|(o, _)| *o == i)
+                    || !film_at_frame(film[i].as_ref());
                 if let Some(due) = exp_next[i]
                     && wake >= due
                     && !busy
@@ -3015,7 +3162,8 @@ pub fn run<D: SurfaceDevice>(
                 let want = base.with_raster(src_size[i]);
                 let busy = resume[i].is_some()
                     || !matches!(pass_state[i], PassState::Off)
-                    || closing.iter().any(|(o, _)| *o == i);
+                    || closing.iter().any(|(o, _)| *o == i)
+                    || !film_at_frame(film[i].as_ref());
                 if want.format == s.plan.format || raster_refused[i] == Some(want.format) {
                     raster_want[i] = None;
                     continue;
@@ -3222,6 +3370,7 @@ pub fn run<D: SurfaceDevice>(
                                 until: t_new.saturating_sub(old_period),
                                 every: old_every,
                                 period: old_period,
+                                film: film[i].as_ref().map(FilmTrack::fill),
                             });
                             fill_tail[i] = Some(Vec::new());
                             step_ev.set("fill_until_ms", t_new.saturating_sub(old_period) / 27_000);
@@ -3232,9 +3381,10 @@ pub fn run<D: SurfaceDevice>(
                         every[i] = ev;
                         chans[i] = channel(new_plan.format);
                         carried[i] = None;
+                        // (the new session's pictures go on the program's grid where it starts)
                         film[i] = new_plan
                             .film
-                            .then(|| tb_timeline::film::Assembler::new(film_cfg(new_plan.format)));
+                            .then(|| FilmTrack::new(new_plan.format, timing.p0, t_new));
                         let (w, h) = new_plan.format.size();
                         let (fn_, fd) = new_plan.format.fps();
                         s.provider.reformat(
@@ -3356,7 +3506,7 @@ mod flex_tests {
 
 #[cfg(test)]
 mod film_tests {
-    use super::film_cfg;
+    use super::{FilmFill, FilmTrack, film_cfg};
     use crate::config::Format;
 
     /// Film mode asks for pictures longer than a frame period only where the sequence may
@@ -3367,6 +3517,257 @@ mod film_tests {
         assert!(film_cfg(Format::F480i).three);
         assert!(film_cfg(Format::F720p).three);
         assert!(!film_cfg(Format::F1080p).three);
+    }
+
+    /// What one session of a program shows: its pictures' (presentation time, units, first
+    /// field top), the fill of a session that ends counted with it.
+    type Shown = Vec<(i64, u8, bool)>;
+
+    /// A switch of a film-mode program.
+    #[derive(Clone, Copy, Debug)]
+    enum Switch {
+        /// A step to a new session in this format (the same format, a step down or up,
+        /// another raster): with the MPEG-2 switch fill, or (H.264) at a frame boundary of
+        /// the pictures with nothing between.
+        Step(Format),
+        /// Into passthrough: the session (MPEG-2: with its fill) ends; the passed stream's
+        /// pictures are not ours, and the track goes on unseen.
+        IntoPass,
+        /// Out of passthrough: a new session after a gap of frame periods the track was not
+        /// given.
+        OutOfPass,
+    }
+
+    /// The program's grid starts here.
+    const P0: u64 = 27_000_000 * 7 + 12_345;
+
+    /// A frame period of `f`, 27 MHz.
+    fn period(f: Format) -> u64 {
+        let (n, d) = f.fps();
+        27_000_000 * u64::from(d) / u64::from(n)
+    }
+
+    /// The unit of a 23.976 Hz film source shown at unit `u` of `format`'s grid: the newest
+    /// film frame due (3:2 pulldown on 59.94 Hz fields or frames).
+    fn film_key(format: Format, u: u64) -> tb_timeline::film::Unit<()> {
+        let upf: u128 = if format.interlaced() { 2 } else { 1 };
+        let (n, d) = format.fps();
+        let idx = (u128::from(u) * u128::from(d) * 24_000) / (u128::from(n) * upf * 1001);
+        tb_timeline::film::Unit {
+            key: tb_timeline::film::Key::Instant {
+                src: 0,
+                idx: idx as i64,
+            },
+            data: (),
+        }
+    }
+
+    /// The unit of `format`'s grid a presentation time is at, checked to be on the grid.
+    fn unit_of(format: Format, pts: i64, what: &str) -> u64 {
+        let (n, d) = format.fps();
+        let upf = if format.interlaced() { 2.0 } else { 1.0 };
+        let u = ((pts - (P0 / 300) as i64) as f64 * f64::from(n) * upf / (90_000.0 * f64::from(d)))
+            .round() as u64;
+        assert_eq!(super::film_pts90(format, P0, u), pts, "{what}: on the grid");
+        u
+    }
+
+    /// Drives one program as the hub does (frame periods of 59.94 Hz, each session's at its
+    /// own period; the switches due from the given frame periods; MPEG-2 or H.264) and returns
+    /// what each session showed.
+    fn drive(start: Format, mpeg2: bool, switches: &[(u64, Switch)], ticks: u64) -> Vec<Shown> {
+        let tick = 450_450; // the shortest period of every format here
+        let ev = |f: Format| period(f) / tick;
+        let mut format = start;
+        let mut track = FilmTrack::<()>::new(format, P0, P0);
+        let mut out: Vec<Shown> = vec![Vec::new()];
+        let mut passing = false;
+        let mut resume: Option<u64> = None;
+        // the fill: its state, until, every, period, the session it belongs to
+        let mut fill: Option<(FilmFill, u64, u64, u64, usize)> = None;
+        let mut pending: Vec<(u64, Switch)> = switches.to_vec();
+        for k in 0..ticks {
+            let t = P0 + k * tick;
+            if let Some((ff, until, every, per, n)) = fill.as_mut()
+                && k.is_multiple_of(*every)
+            {
+                if t <= *until {
+                    let (sh, pts) = ff.next(P0, t, (*until - t) / *per + 1);
+                    out[*n].push((pts, sh.units, sh.top_first));
+                }
+                if t + *per > *until {
+                    fill = None;
+                }
+            }
+            if resume.is_some_and(|r| k < r) {
+                continue;
+            }
+            resume = None;
+            if !k.is_multiple_of(ev(format)) {
+                continue;
+            }
+            track.align(t);
+            let upf = if format.interlaced() { 2 } else { 1 };
+            let first = super::film_unit(format, P0, t);
+            if let Some((pic, pts)) = track.frame((first..first + upf).map(|u| film_key(format, u)))
+                && !passing
+                && let Some(s) = out.last_mut()
+            {
+                s.push((pts, pic.units, pic.top_first));
+            }
+            // a switch due (a step without a fill waits for a frame boundary)
+            let Some(pos) = pending.iter().position(|(at, sw)| {
+                *at <= k
+                    && (mpeg2
+                        || !matches!(sw, Switch::Step(_))
+                        || super::film_at_frame(Some(&track)))
+            }) else {
+                continue;
+            };
+            let (_, sw) = pending.remove(pos);
+            let per = period(format);
+            let n = out.len() - 1;
+            match sw {
+                Switch::Step(to) => {
+                    // the gap to the new session's first picture: MPEG-2 D and three frame
+                    // periods (about 0.6 s here), H.264 a few frame periods
+                    let gap = if mpeg2 { 19 * ev(to) } else { 3 * ev(to) };
+                    let r = (k + gap + 1).div_ceil(ev(to)) * ev(to);
+                    let t_new = P0 + r * tick;
+                    if mpeg2 {
+                        fill = Some((track.fill(), t_new - per, ev(format), per, n));
+                    }
+                    format = to;
+                    track = FilmTrack::new(format, P0, t_new);
+                    resume = Some(r);
+                    out.push(Vec::new());
+                }
+                Switch::IntoPass => {
+                    if mpeg2 {
+                        fill = Some((track.fill(), t + 10 * per, ev(format), per, n));
+                    }
+                    passing = true;
+                }
+                Switch::OutOfPass => {
+                    passing = false;
+                    resume = Some((k + 25).div_ceil(ev(format)) * ev(format));
+                    out.push(Vec::new());
+                }
+            }
+        }
+        out
+    }
+
+    /// The checks of a program's sessions: every session shows pictures; presentation times
+    /// on the field (or frame) grid; each picture's parity that of its unit, display time
+    /// going on within a session (and its fill); into the next session, unless a passed
+    /// stream comes between (`next`), with a fill no gap in display time, without one whole
+    /// frame periods, and the fields alternating.
+    fn check(sessions: &[Shown], formats: &[Format], fill: bool, next: bool, what: &str) {
+        for (n, (s, f)) in sessions.iter().zip(formats).enumerate() {
+            assert!(
+                s.len() > 10,
+                "{what}: session {n} shows {} pictures",
+                s.len()
+            );
+            let cfg = film_cfg(*f);
+            for w in s.windows(2) {
+                let (a, b) = (unit_of(*f, w[0].0, what), unit_of(*f, w[1].0, what));
+                assert_eq!(
+                    a + u64::from(w[0].1),
+                    b,
+                    "{what}: session {n}: display goes on"
+                );
+            }
+            for &(pts, _, top) in s {
+                assert_eq!(
+                    top,
+                    cfg.top_first_at(unit_of(*f, pts, what)),
+                    "{what}: parity"
+                );
+            }
+            let (true, Some(last), Some(next)) =
+                (next, s.last(), sessions.get(n + 1).and_then(|x| x.first()))
+            else {
+                continue;
+            };
+            // (units of 1080i and of 720p are both 1/59.94 s)
+            let end = unit_of(*f, last.0, what) + u64::from(last.1);
+            let f2 = formats[n + 1];
+            let next_at = unit_of(f2, next.0, what);
+            if fill {
+                assert_eq!(
+                    end, next_at,
+                    "{what}: session {n}: the fill ends at the next"
+                );
+            } else {
+                assert!(next_at >= end, "{what}: session {n}: no overlap");
+                assert!(
+                    (next_at - end).is_multiple_of(2) || !f.interlaced() || !f2.interlaced(),
+                    "{what}: session {n}: a gap of whole frames ({end} to {next_at})"
+                );
+            }
+            if f.interlaced() && f2.interlaced() {
+                let last_top = if last.1 == 3 { last.2 } else { !last.2 };
+                assert_ne!(next.2, last_top, "{what}: session {n}: fields alternate");
+            }
+        }
+    }
+
+    /// A case: its name, the switches (frame period, kind), each session's format.
+    type Case = (&'static str, Vec<(u64, Switch)>, Vec<Format>);
+
+    /// Every kind of switch on a film-mode program, both codecs, at every phase of the 3:2
+    /// cadence: the new session's pictures keep coming at their places on the program's
+    /// grid, and the field order goes on across the switch. (Until 2026-12-01 a new
+    /// session's pictures had the presentation times of the program's start, and the mux
+    /// refused them: nothing was shown after the first switch.)
+    #[test]
+    fn every_kind_of_switch_keeps_a_film_program_going() {
+        for mpeg2 in [true, false] {
+            for at in 40..50 {
+                let cases: [Case; 4] = [
+                    (
+                        "same format",
+                        vec![
+                            (at, Switch::Step(Format::F480i)),
+                            (at + 100, Switch::Step(Format::F480i)),
+                        ],
+                        vec![Format::F480i; 3],
+                    ),
+                    (
+                        "step down and back",
+                        vec![
+                            (at, Switch::Step(Format::F720p)),
+                            (at + 100, Switch::Step(Format::F1080i)),
+                        ],
+                        vec![Format::F1080i, Format::F720p, Format::F1080i],
+                    ),
+                    (
+                        "raster",
+                        vec![
+                            (at, Switch::Step(Format::F480i720)),
+                            (at + 100, Switch::Step(Format::F480i)),
+                        ],
+                        vec![Format::F480i, Format::F480i720, Format::F480i],
+                    ),
+                    (
+                        "passthrough",
+                        vec![(at, Switch::IntoPass), (at + 100, Switch::OutOfPass)],
+                        vec![Format::F480i; 2],
+                    ),
+                ];
+                for (what, sw, formats) in cases {
+                    let what = format!("{what}, mpeg2 {mpeg2}, at {at}");
+                    let shown = drive(formats[0], mpeg2, &sw, 300);
+                    assert_eq!(shown.len(), formats.len(), "{what}");
+                    // (the passed stream comes between the sessions: the fill into it is the
+                    // first session's, and out of it there is nothing to fill)
+                    let pass = what.starts_with("passthrough");
+                    check(&shown, &formats, mpeg2, !pass, &what);
+                }
+            }
+        }
     }
 }
 
