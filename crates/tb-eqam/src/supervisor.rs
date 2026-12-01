@@ -589,7 +589,7 @@ impl Supervisor {
         v
     }
 
-    /// Stop polling and writing until `until` (`POST /api/device/pause`), so a person can use
+    /// Stop polling and writing until `until` (`POST /api/modulator/pause`), so a person can use
     /// the web UI without being logged out.
     pub fn pause(&mut self, until: Duration) {
         self.paused_until = Some(until);

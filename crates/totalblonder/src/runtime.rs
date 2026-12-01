@@ -1091,6 +1091,58 @@ fn make_schedule(
     })
 }
 
+/// The control API's pause of the modulator's supervisor: `POST /api/modulator/pause
+/// ?minutes=N` (30 when not given, at most a day), `POST /api/modulator/resume`, a gauge
+/// `device_paused` and `/healthz` degraded while it is paused.
+fn register_device_pause(reg: &mut Registry, pause: &crate::device::DevicePause) {
+    let p = pause.clone();
+    reg.add_action(
+        "/api/modulator/pause",
+        Arc::new(move |query: &str| {
+            let minutes = query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("minutes="))
+                .map_or(Ok(30), str::parse::<u64>);
+            match minutes {
+                Ok(m) if (1..=1440).contains(&m) => {
+                    p.pause_for(Duration::from_secs(m * 60));
+                    tracing::warn!(minutes = m, "control: the modulator's supervisor paused");
+                    ("200 OK", format!("paused for {m} minutes\n"))
+                }
+                _ => (
+                    "400 Bad Request",
+                    "minutes=N, 1 to 1440 (30 when not given)\n".to_owned(),
+                ),
+            }
+        }),
+    );
+    let p = pause.clone();
+    reg.add_action(
+        "/api/modulator/resume",
+        Arc::new(move |_: &str| {
+            p.resume();
+            tracing::info!("control: the modulator's supervisor resumed");
+            ("200 OK", "resumed\n".to_owned())
+        }),
+    );
+    let p = pause.clone();
+    reg.add(
+        "device_paused",
+        vec![],
+        Value::Probe(Arc::new(move || u64::from(p.until().is_some()))),
+    );
+    let p = pause.clone();
+    reg.add_health(Arc::new(move || {
+        p.until().map(|u| {
+            format!(
+                "the modulator's supervisor is paused for {} more seconds (POST \
+                 /api/modulator/resume)",
+                u.saturating_duration_since(Instant::now()).as_secs()
+            )
+        })
+    }));
+}
+
 /// The Unix time now, seconds.
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
@@ -1699,6 +1751,9 @@ pub fn run_with(
             if let Some((d, creds)) = device {
                 let g = crate::device::DeviceGauges::register(&mut reg, &d.desired);
                 let clock = RealClock::new(epoch, stop.clone());
+                // `POST /api/modulator/pause` and `/resume` (SPEC §13.1)
+                let pause = crate::device::DevicePause::default();
+                register_device_pause(&mut reg, &pause);
                 // The modulator's pages are read here: what one of them does to this thread
                 // must not reach the streams, so it is started again in place.
                 threads.push(crew.respawn("device".into(), &stop, move || {
@@ -1709,6 +1764,7 @@ pub fn run_with(
                         d.supervisor.clone(),
                         d.desired.clone(),
                         g.clone(),
+                        &pause,
                         &clock,
                     )
                 })?);

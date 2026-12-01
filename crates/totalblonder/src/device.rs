@@ -264,13 +264,43 @@ impl Drop for Link {
     }
 }
 
-/// Runs the controller until the clock stops, then logs out.
+/// A pause of the supervisor asked for through the control API (`POST /api/modulator/pause`,
+/// SPEC §13.1): until when it neither polls the modulator nor writes to it, so a person can
+/// use the box's web UI. Shared between the control thread and the supervisor's.
+#[derive(Debug, Clone, Default)]
+pub struct DevicePause(std::sync::Arc<std::sync::Mutex<Option<Instant>>>);
+
+impl DevicePause {
+    /// Pauses for `d` from now (a pause in force is replaced); returns its end.
+    pub fn pause_for(&self, d: Duration) -> Instant {
+        let until = Instant::now() + d;
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(until);
+        until
+    }
+
+    /// Ends the pause now.
+    pub fn resume(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// The pause's end, while one is in force.
+    pub fn until(&self) -> Option<Instant> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .filter(|u| *u > Instant::now())
+    }
+}
+
+/// Runs the controller until the clock stops, then logs out; `pause` is the control API's
+/// pause.
 pub fn run(
     base: String,
     credentials: Credentials,
     supervisor: SupervisorConfig,
     desired: DesiredState,
     gauges: DeviceGauges,
+    pause: &DevicePause,
     clock: &dyn Clock,
 ) {
     let http = match Http::new(&base) {
@@ -336,8 +366,27 @@ pub fn run(
         }
         alarms
     };
+    // the control API's pause, as the supervisor was last told it
+    let mut paused: Option<Instant> = None;
     while !clock.stopping() {
         let now = t0.elapsed();
+        let want = pause.until();
+        if want != paused {
+            // (a pause that ended, or was ended, is one until now: the next tick lifts it)
+            let until = want.map_or(now, |u| now + u.saturating_duration_since(Instant::now()));
+            ctl.supervisor_mut().pause(until);
+            tracing::warn!(
+                paused_s =
+                    want.map_or(0, |u| u.saturating_duration_since(Instant::now()).as_secs()),
+                "device: {}",
+                if want.is_some() {
+                    "supervisor paused (no polls, no writes)"
+                } else {
+                    "supervisor resumed"
+                }
+            );
+            paused = want;
+        }
         let step = ctl.next(now);
         let n = log(step.actions);
         gauges.alarms.set(n);
@@ -662,6 +711,7 @@ mod tests {
                 d.supervisor,
                 d.desired,
                 DeviceGauges::default(),
+                &DevicePause::default(),
                 &clock,
             )
         });

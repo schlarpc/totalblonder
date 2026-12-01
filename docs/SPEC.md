@@ -1888,7 +1888,7 @@ A typed client: one Rust type per form, parsed from the page and serialized back
 - Session: `GET login.cgi` for a `session_id`, `POST` the login form, then pass
   `?session_id=` on every request. A second Admin login invalidates the first, and the idle
   timeout is 15 minutes (device §2). The client detects the "Logged Out" page and logs in
-  again with backoff. `POST /api/device/pause` (§13.1) stops the supervisor so a person can use
+  again with backoff. `POST /api/modulator/pause` (§13.1, built) stops the supervisor so a person can use
   the web UI without being logged out. The box holds four Guest logins at a time, each until
   it is logged out or idle for 15 minutes: the supervisor logs out when it stops
   (`GET status.cgi?logout=1&session_id=…`, the one logout the refusal list lets through), and
@@ -2397,8 +2397,8 @@ capacity: the lowest-priority program stepped to 480i after 7 s, then one progra
 Plain HTTP/1.1 on `[control] bind`, default `127.0.0.1:8090`. No authentication; the bind
 address is the access control. **Built:** `GET /healthz`, `GET /api/metrics`, `GET /api/state`
 and `GET /api/config` (the plan the server runs, as `--check --explain` prints it, §13.2, with
-its reload generation and the last reload's report), and
-`POST /api/reload` (§13.4) (`control.rs`). **Proposed:** the rest of the list below, among them
+its reload generation and the last reload's report), `POST /api/reload` (§13.4), and
+`POST /api/modulator/pause` and `/resume` (§10.1) (`control.rs`). **Proposed:** the rest of the list below, among them
 the other control endpoints.
 
 ```
@@ -2412,7 +2412,8 @@ PUT   /api/services/{id}/events          replace the schedule (title, start, len
 POST  /api/services/{id}/now             "now/next" update from a live producer
 GET   /api/statmux/{c}                   complexities, allocations, pending rate changes
 GET   /api/device                        desired vs observed modulator state, drift, last writes
-POST  /api/device/pause                  { "for": "30m" }   stop polling and writes
+POST  /api/modulator/pause?minutes=30    stop polling and writes [built]
+POST  /api/modulator/resume              go on [built]
 POST  /api/device/reconcile              run one comparison now; apply only if mode = "apply"
 GET   /api/probe                         last result per carrier
 POST  /api/probe/scan                    start a rotation now

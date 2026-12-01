@@ -11,6 +11,10 @@
 //! - `POST /api/reload` → reloads the configuration file, as `SIGHUP` does (SPEC §13.4), and
 //!   answers with the report: 200 applied or unchanged, 409 refused (a key needs a restart),
 //!   422 invalid, 500 failed
+//! - `POST /api/modulator/pause?minutes=N` (30 when not given, at most a day) and
+//!   `POST /api/modulator/resume` → the modulator's supervisor stops polling and writing for
+//!   that long, so a person can use the box's web UI, or goes on (SPEC §10.1); `/healthz` says
+//!   degraded while it is paused
 //! - `GET /api/state` → one JSON object: `series`, the same values as an array of
 //!   `{name, labels, value}`, and one member per document a part of the server adds
 //!   ([`Registry::add_doc`]; `passthrough`). (Until 2026-11-30 the whole answer was that array.)
@@ -96,7 +100,12 @@ pub struct Registry {
     health: Vec<Health>,
     /// `POST /api/reload` ([`Registry::set_reload`]).
     reload: Option<Reload>,
+    /// Other `POST` requests, by path ([`Registry::add_action`]).
+    actions: Vec<(&'static str, Action)>,
 }
+
+/// A `POST` request's handler: given the query string, the status line and the body.
+pub type Action = Arc<dyn Fn(&str) -> (&'static str, String) + Send + Sync>;
 
 /// A reason `/healthz` may give, asked each time: `Some(why)` while degraded.
 pub type Health = Arc<dyn Fn() -> Option<String> + Send + Sync>;
@@ -162,6 +171,11 @@ impl Registry {
     /// Adds a reason `/healthz` asks for each time ([`Health`]).
     pub fn add_health(&mut self, h: Health) {
         self.health.push(h);
+    }
+
+    /// Handles `POST path` with `a`.
+    pub fn add_action(&mut self, path: &'static str, a: Action) {
+        self.actions.push((path, a));
     }
 
     /// Sets what `POST /api/reload` does.
@@ -296,10 +310,20 @@ fn respond(mut s: TcpStream, reg: &Registry) {
             let (status, body) = reg.reload();
             (status, "application/json", body)
         }
+        ("POST", p) => {
+            let (p, query) = p.split_once('?').unwrap_or((p, ""));
+            match reg.actions.iter().find(|(a, _)| *a == p) {
+                Some((_, a)) => {
+                    let (status, body) = a(query);
+                    (status, "text/plain", body)
+                }
+                None => ("404 Not Found", "text/plain", "not found\n".to_owned()),
+            }
+        }
         _ => (
             "405 Method Not Allowed",
             "text/plain",
-            "read-only but for POST /api/reload\n".to_owned(),
+            "GET or POST\n".to_owned(),
         ),
     };
     let _ = write!(
@@ -367,6 +391,52 @@ mod tests {
             assert!(out.starts_with("HTTP/1.1 200"), "{out}");
             assert!(out.contains(want), "{out}");
         }
+    }
+
+    /// `POST` reaches its action with the query string; health reasons that come and go are
+    /// asked each time; a reload that is not set up is not found.
+    #[test]
+    fn posts_and_changing_health() {
+        let mut r = Registry::default();
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let f = flag.clone();
+        r.add_action(
+            "/api/modulator/pause",
+            Arc::new(move |q: &str| {
+                f.store(true, std::sync::atomic::Ordering::Relaxed);
+                ("200 OK", format!("got {q}\n"))
+            }),
+        );
+        let g = flag.clone();
+        r.add_health(Arc::new(move || {
+            g.load(std::sync::atomic::Ordering::Relaxed)
+                .then(|| "paused".to_owned())
+        }));
+        assert_eq!(r.health(), "ok\n");
+        let reg = Arc::new(r);
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let r2 = reg.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten().take(3) {
+                respond(s, &r2);
+            }
+        });
+        let ask = |req: &str| {
+            let mut s = TcpStream::connect(addr).unwrap();
+            write!(s, "{req} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            out
+        };
+        let out = ask("POST /api/modulator/pause?minutes=5");
+        assert!(
+            out.starts_with("HTTP/1.1 200") && out.contains("got minutes=5"),
+            "{out}"
+        );
+        assert_eq!(reg.health(), "degraded: paused\n");
+        assert!(ask("POST /api/reload").starts_with("HTTP/1.1 404"));
+        assert!(ask("POST /api/nothing").starts_with("HTTP/1.1 404"));
     }
 
     /// `/healthz` says why the server is degraded (an `[experiment]` table is set).

@@ -30,9 +30,9 @@ type Pids = BTreeMap<u16, Vec<[u8; 188]>>;
 
 fn pids(ts: &[u8]) -> Pids {
     let mut m: Pids = BTreeMap::new();
-    for p in ts.chunks_exact(188) {
+    for p in ts.as_chunks::<188>().0 {
         let pid = (u16::from(p[1] & 0x1F) << 8) | u16::from(p[2]);
-        m.entry(pid).or_default().push(p.try_into().unwrap());
+        m.entry(pid).or_default().push(*p);
     }
     m
 }
@@ -169,7 +169,7 @@ fn pts_gap_ms(ts: &[u8], pid: u16) -> f64 {
 /// The versions of the CVCT (table 0xC9 on 0x1FFB) in the order they first appear.
 fn cvct_versions(ts: &[u8]) -> Vec<u8> {
     let mut v: Vec<u8> = Vec::new();
-    for p in ts.chunks_exact(188) {
+    for p in ts.as_chunks::<188>().0 {
         let pid = (u16::from(p[1] & 0x1F) << 8) | u16::from(p[2]);
         if pid != 0x1FFB || p[1] & 0x40 == 0 {
             continue;
@@ -192,9 +192,6 @@ fn cvct_versions(ts: &[u8]) -> Vec<u8> {
     }
     v
 }
-
-/// The PIDs of carrier 1's program a and the carrier's PAT.
-const A_PIDS: [u16; 4] = [0x0000, 0x0030, 0x0031, 0x0034];
 
 /// The PSIP's PIDs: the base PID (MGT, CVCT, STT), the EIT and ETT PIDs.
 fn psip(pid: u16) -> bool {

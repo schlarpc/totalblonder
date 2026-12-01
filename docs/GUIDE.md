@@ -847,6 +847,18 @@ network settings, passwords, reboots or deletes, except for one bare read of tha
 To keep the box's own log, point its syslog at your log store in its admin page. Logging
 starts at the box's next boot.
 
+**Using the box's web UI.** The box allows one Administrator session: the supervisor's
+logins would log you out. Pause it first, and let it go on when you are done (it goes on by
+itself after the time asked for):
+
+```sh
+curl -X POST 'http://127.0.0.1:8090/api/modulator/pause?minutes=30'   # 1 to 1440; 30 by default
+curl -X POST http://127.0.0.1:8090/api/modulator/resume
+```
+
+While it is paused the supervisor neither reads nor writes, `device_paused` is 1 and
+`/healthz` says `degraded` with the time left.
+
 ## 10. Monitoring
 
 **Control API** (`[control]`: `enabled`, default true; `bind`, default `127.0.0.1:8090`;
