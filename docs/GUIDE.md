@@ -899,6 +899,10 @@ switch_end_code = true        # false: the outgoing stream ends without sequence
                               # (MPEG-2) or end of sequence (H.264)
 switch_keep_mux_rate = false  # true: the mux keeps the old stream's delivery rate
 switch_keep_buffer_delay = false # true: the mux keeps the old stream's D and Rx
+switch_fill = "none"          # "repeats": an MPEG-2 switch keeps the picture cadence (below)
+switch_gop_timecode = "restart" # "continue": a new MPEG-2 session's GOP time codes go on
+video_pause_every_s = 30      # every 30 s the encoder's pictures are dropped ...
+video_pause_ms = 200          # ... for 200 ms (1 to 5000), then a key frame (below)
 ```
 
 The switch settings apply to every video switch of the programs named: into and out of
@@ -915,6 +919,37 @@ gap settings do to each kind of switch:
 `switch_keep_buffer_delay` makes the mux deliver the new stream as if it had the old one's
 buffer: the new stream's buffer model is then not the one its encoder counted on, and the
 checkers may say so. It is there to tell the change of D apart from everything else.
+
+**`switch_fill = "repeats"`** (MPEG-2 only): no switch leaves a hole in the picture cadence.
+The outgoing stream goes on with repeats of its last picture, one each frame period, and the
+incoming stream's first picture follows the last repeat by one frame period, in PTS and in
+DTS. A repeat is a P picture whose macroblocks all copy the picture before (the pictures the
+encoder makes when it sheds or holds a picture): a few hundred bytes.
+
+- Between two encoder sessions (a step, `switch_every_s`), and into passthrough, the outgoing
+  session codes the repeats. The gap before the new stream is what it was (about D), now
+  filled.
+- Out of passthrough, repeats are appended to the passed stream in its own sequence and GOP
+  (`tb_m2v_syntax::tail`): temporal_reference counts on, the field parity goes on, vbv_delay
+  0xFFFF. A stream that ends half a frame period off the program's grid (soft telecine) gets a
+  first repeat of three fields, which brings it back to the grid and to the top field the
+  encoder starts with. Not possible, and the switch is made as before with a warning
+  (`switch_fill: the passed stream cannot go on with repeats`), when the stream codes
+  vbv_delay, has field pictures, or its parity does not meet the grid.
+- The new encoder's first bytes enter the mux D before its first DTS, as always, plus the time
+  the repeats still in the decoder's buffer take at its rate, so the two streams together
+  never hold more than the new one alone (H.222.0 Annex K.3.3).
+
+**`switch_gop_timecode = "continue"`**: a new MPEG-2 session's GOP time codes count the
+program's frame periods from its start, as the first session's do, so successive sessions
+continue each other's (`GOP-TIMECODE-CONTINUITY` is quiet). A passed stream's time codes are
+its own.
+
+**`video_pause_every_s`, `video_pause_ms`**: a gap with no stream change. Every N seconds
+the program's encoder (either codec) delivers no pictures from the first I or P picture
+after a point two frame periods ahead, for M ms, and goes on with a key frame, as the mux's
+late-drop rule would. One line per pause: `[experiment] video pause`, with the pictures
+dropped and the DTS gap.
 
 **One line per switch.** Each video switch on the carrier is logged once its new stream's
 first five access units have gone (`video switch on the carrier`; at `info` with an

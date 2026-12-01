@@ -1022,6 +1022,9 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
             switch_end_code = e.end_code,
             switch_keep_mux_rate = e.keep_mux_rate,
             switch_keep_buffer_delay = e.keep_buffer_delay,
+            switch_fill = if e.fill_repeats { "repeats" } else { "none" },
+            switch_gop_timecode = if e.continue_timecode { "continue" } else { "restart" },
+            video_pause = ?e.pause.map(|(a, b)| (a as f64 / HZ as f64, b / (HZ / 1000))),
             "[experiment] is set: EXPERIMENTAL SETTINGS, NOT FOR PRODUCTION (GUIDE §13)"
         );
     }

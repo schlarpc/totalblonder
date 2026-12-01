@@ -867,6 +867,7 @@ impl Encoder {
             gop: GopState::default(),
             n_coded: 0,
             tref_base: 0,
+            tc_offset: 0,
             pts0: 0,
             upf,
             unit0: 0,
@@ -1378,6 +1379,16 @@ impl Encoder {
         });
         self.gold.flush();
         Ok(ticket)
+    }
+
+    /// The GOP time codes of session `s` count from `frames` frame periods instead of 0 (H.262
+    /// §6.3.8): a session that continues another stream's time line (a switch) continues its
+    /// time codes too. Before its first frame.
+    pub fn set_time_code_start(&mut self, s: SessionId, frames: u64) -> Result<(), EncoderError> {
+        self.between_ticks()?;
+        let si = self.si(s)?;
+        self.sessions[si].tc_offset = frames;
+        Ok(())
     }
 
     /// The next submitted frame starts a new closed GOP.

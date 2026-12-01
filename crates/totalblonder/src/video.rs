@@ -1310,6 +1310,7 @@ fn to_encoder<D: SurfaceDevice>(
     cx: &mut Cx<'_, D>,
     (phases, h264, pics, offline): (&[u32], Option<&H264Setup>, Option<Pictures>, bool),
     capacity_of: &dyn Fn(Format) -> u32,
+    fill_tail: &mut [Option<Vec<(u64, usize)>>],
 ) {
     let tb_passthrough::SwitchPlan::ToEncoder {
         passthrough_last_dts,
@@ -1379,6 +1380,36 @@ fn to_encoder<D: SurfaceDevice>(
         }
         CodecPlan::Mpeg2 => (u(encoder_first_pts), None, None),
     };
+    // `[experiment] switch_fill`: the passed stream goes on with repeats of its last picture,
+    // and the encoder's first picture follows the last by a frame period
+    let mut first = first;
+    let mut filled = None;
+    if s.exp.as_ref().is_some_and(|e| e.fill_repeats) && s.plan.codec == CodecPlan::Mpeg2 {
+        let ts = s.plan.ts_bps_for(rate, pcr_ms);
+        let earliest = p0 + (k + 1).div_ceil(ev) * ev * tick;
+        let planned = encs[i].as_pass().map(|p| {
+            pass_fill(
+                p.tail(),
+                (last_dts, u(passthrough_end)),
+                (p0, ev * tick),
+                (s.plan.buffer_delay(), ts, earliest),
+            )
+        });
+        match planned {
+            Some(Ok((aus, f))) => {
+                let n = aus.len();
+                if encs[i].as_pass().is_some_and(|p| p.fill(aus)) {
+                    first = f;
+                    filled = Some(n);
+                }
+            }
+            Some(Err(why)) => tracing::warn!(
+                parent: &s.ctx,
+                "[experiment] switch_fill: the passed stream cannot go on with repeats: {why}"
+            ),
+            None => {}
+        }
+    }
     let new_enc = match open_encoder(cx.eng, s, &s.plan, &cfg, h264, pics, offline, start) {
         Ok(e) => e,
         Err(e) => {
@@ -1393,6 +1424,17 @@ fn to_encoder<D: SurfaceDevice>(
     closing.push((i, pass));
     enc_last[i] = [0; 6];
     resume[i] = Some((at_tick(first).max(k + 1)).div_ceil(ev) * ev);
+    if filled.is_some() {
+        fill_tail[i] = Some(Vec::new());
+    }
+    if sessions[i]
+        .exp
+        .as_ref()
+        .is_some_and(|e| e.continue_timecode)
+    {
+        let per = sessions[i].plan.period().max(1);
+        encs[i].set_time_code_start(cx, first.saturating_sub(p0) / per);
+    }
     let s = &mut sessions[i];
     if let Some(hp) = s.pass.as_mut() {
         hp.on = false;
@@ -1441,6 +1483,7 @@ fn to_encoder<D: SurfaceDevice>(
     let mut w = tb_telemetry::Wide::child_of(&s.ctx, "passthrough.switch")
         .with("to", "encoder")
         .with("first_pts_ms", first / 27_000)
+        .with("fill_repeats", filled.unwrap_or(0))
         .with("gap_ms", first.saturating_sub(u(passthrough_end)) / 27_000)
         .with("start_bps", rate);
     if let Some(e) = splice {
@@ -1460,6 +1503,141 @@ fn to_encoder<D: SurfaceDevice>(
 /// The longest a video PID may go without a PES that starts with a PTS at a switch, with
 /// room under TR 101 290's 700 ms (§5.2.2 item 2.5), 27 MHz ticks.
 const PTS_GAP: u64 = HZ * 6 / 10;
+
+/// `[experiment] switch_fill = "repeats"` (GUIDE §13): an outgoing MPEG-2 encoder whose
+/// stream goes on with repeats of its last picture, one each frame period, until the incoming
+/// stream's first picture.
+#[derive(Debug, Clone, Copy)]
+struct Fill {
+    /// The presentation time of the last repeat (process time).
+    until: u64,
+    /// Its frame period in hub ticks, and in process time.
+    every: u64,
+    period: u64,
+}
+
+/// `[experiment] video_pause_every_s` (GUIDE §13): a pause of a program's pictures in
+/// progress. From the first access unit at or after `from` that is not a B picture (its
+/// PTS is not its DTS, so every picture shown before it was kept), access units are dropped
+/// until a key frame at or after `to`, which the encoder is asked for at the frame presented
+/// at `key_at`.
+#[derive(Debug, Clone, Copy)]
+struct Pause {
+    from: u64,
+    started: bool,
+    to: u64,
+    key_at: u64,
+    keyed: bool,
+    dropped: u64,
+    last_kept: Option<u64>,
+}
+
+/// The parameters of a new encoder's stream after an outgoing stream that went on with
+/// repeats (`tail`: the DTS and bytes of what the outgoing stream delivered from the switch
+/// on): its delivery starts later than `DTS − D` by the time the repeats still in the decoder's
+/// buffer take at its rate, so the two together never hold more than the new stream alone
+/// would (H.222.0 Annex K.3.3). `min_ts`: the rate when the reconfiguration leaves it to the
+/// statmux.
+fn after_repeats(
+    mut r: VideoReconfig,
+    tail: &mut Vec<(u64, usize)>,
+    dts90: i64,
+    stc0: u64,
+    min_ts: u64,
+) -> VideoReconfig {
+    if tail.is_empty() {
+        return r;
+    }
+    let dts = dts90.max(0) as u64 * 300;
+    let entry = dts.saturating_sub(r.buffer_delay);
+    let bytes: u64 = tail
+        .iter()
+        .filter(|(d, _)| *d > entry)
+        .map(|(_, b)| *b as u64)
+        .sum();
+    let rate = r.rate_bps.unwrap_or(min_ts).max(1);
+    let delta = (bytes * 8 * HZ).div_ceil(rate);
+    let nb = Stc(stc0 + entry + delta);
+    r.not_before = Some(r.not_before.map_or(nb, |o| o.max(nb)));
+    tail.clear();
+    r
+}
+
+/// A repeat picture of a passed stream: its bytes, PTS and DTS (process time).
+type RepeatAu = (Vec<u8>, u64, u64);
+
+/// A passed MPEG-2 stream's repeats before a new encoder (`[experiment] switch_fill`, GUIDE
+/// §13): the repeats of its last picture (bytes, PTS, DTS, process time) and the new stream's
+/// first PTS, one frame period after the last repeat's. The passed stream's last picture `A`
+/// is shown until `end`; the first repeat is decoded when `A` is shown and shown at `end`, each
+/// next one decoded when the one before is shown (H.262 Annex C: an I or P picture is output
+/// when the next one is decoded). A stream that ends half a frame period off the program's
+/// grid (soft telecine) has a first repeat three fields long, which also brings the parity
+/// back to the top field our encoder starts with. As few repeats as leave the new stream its
+/// whole buffer delay after the passed stream's last DTS, and the time the repeats take at
+/// `ts` bit/s, from no earlier than `earliest`.
+fn pass_fill(
+    tail: &tb_m2v_syntax::tail::Tail,
+    (last_dts, end): (u64, u64),
+    (p0, period): (u64, u64),
+    (d_new, ts, earliest): (u64, u64, u64),
+) -> Result<(Vec<RepeatAu>, u64), String> {
+    tail.check().map_err(|e| e.to_string())?;
+    let shown = tail.last().ok_or("no picture seen")?;
+    let a_pts = shown.pts.max(0) as u64;
+    if a_pts <= last_dts || end <= a_pts {
+        return Err(format!(
+            "the last picture is shown at {} ms, its stream's last DTS {} ms, its end {} ms",
+            a_pts / 27_000,
+            last_dts / 27_000,
+            end / 27_000
+        ));
+    }
+    let half = period / 2;
+    let off = end.saturating_sub(p0) % period;
+    // (a 90 kHz tick of rounding either way)
+    let three = if off <= 300 || off + 300 >= period {
+        false
+    } else if off.abs_diff(half) <= 300 {
+        true
+    } else {
+        return Err(format!(
+            "the passed stream ends {off} ticks off the program's frame grid"
+        ));
+    };
+    if tail.next_top().is_some_and(|top| top == three) {
+        return Err("the field parity after the passed stream does not meet the grid".into());
+    }
+    // the first PTS of the new stream on the grid
+    let grid = |t: u64| p0 + (t.saturating_sub(p0) + half) / period * period;
+    let d1 = if three { period + half } else { period };
+    let from = if three { 2 } else { 1 };
+    for n in from..=600u64 {
+        let f = grid(end + d1 + (n - 1) * period);
+        if f < earliest {
+            continue;
+        }
+        let aus = tail.repeats(n as usize, three).map_err(|e| e.to_string())?;
+        let bytes: u64 = aus.iter().map(|a| a.len() as u64).sum();
+        let delta = (bytes * 8 * HZ).div_ceil(ts.max(1));
+        if f.saturating_sub(period) < last_dts + d_new + delta {
+            continue;
+        }
+        let mut out = Vec::with_capacity(aus.len());
+        let (mut pts, mut dts) = (end, a_pts);
+        for (k, au) in aus.into_iter().enumerate() {
+            out.push((au, pts, dts));
+            dts = pts;
+            pts = if k == 0 && three {
+                grid(end + d1)
+            } else {
+                pts + period
+            };
+        }
+        return Ok((out, f));
+    }
+    Err("no number of repeats fits".into())
+}
 
 /// The end codes a stream's last access unit carries: H.262 §6.2.2 `sequence_end_code`,
 /// H.264 §7.4.1.2.3 end of sequence (nal_unit_type 10) after a three-byte start code. Neither
@@ -1734,6 +1912,22 @@ pub fn run<D: SurfaceDevice>(
     let mut src_size: Vec<Option<(u32, u32)>> = vec![None; sessions.len()];
     let mut raster_want: Vec<Option<(Format, u64)>> = vec![None; sessions.len()];
     let mut raster_refused: Vec<Option<Format>> = vec![None; sessions.len()];
+    // `[experiment]`: outgoing encoders going on with repeats, the bytes the outgoing stream
+    // delivered after a switch to a new encoder (for its start), the switch into passthrough's
+    // last repeat, and the pauses
+    let mut fill: Vec<Option<Fill>> = vec![None; sessions.len()];
+    let mut fill_tail: Vec<Option<Vec<(u64, usize)>>> = vec![None; sessions.len()];
+    let mut pass_fill_until: Vec<Option<u64>> = vec![None; sessions.len()];
+    let mut pause: Vec<Option<Pause>> = vec![None; sessions.len()];
+    let mut pause_next: Vec<Option<u64>> = sessions
+        .iter()
+        .map(|s| {
+            s.exp
+                .as_ref()
+                .and_then(|e| e.pause)
+                .map(|(e, _)| timing.p0 + e)
+        })
+        .collect();
     // `[experiment] switch_every_s`: when each program's encoder is switched next
     let mut exp_next: Vec<Option<u64>> = sessions
         .iter()
@@ -1912,6 +2106,19 @@ pub fn run<D: SurfaceDevice>(
                         hp.on = true;
                         encoder_until[i] = last;
                         pass_nb[i] = (nb != u(not_before)).then_some(nb);
+                        // `[experiment] switch_fill`: the encoder's repeats go on to the frame
+                        // before the passed stream's first picture, its last DTS before the
+                        // passed stream's first
+                        pass_fill_until[i] = None;
+                        if s.exp.as_ref().is_some_and(|e| e.fill_repeats)
+                            && s.plan.codec == CodecPlan::Mpeg2
+                        {
+                            let per = s.plan.period();
+                            let p0 = timing.p0;
+                            let cap = u(first_pts).saturating_sub(per).min(u(first_dts));
+                            let until = p0 + cap.saturating_sub(p0) / per * per;
+                            pass_fill_until[i] = (until > last).then_some(until);
+                        }
                         let codec = hp.top.codec.codec();
                         pass_state[i] = PassState::Entering {
                             last,
@@ -1947,6 +2154,7 @@ pub fn run<D: SurfaceDevice>(
                                     &mut cx,
                                     (&phases, h264.as_ref(), pics[i], offline),
                                     &capacity_of,
+                                    &mut fill_tail,
                                 );
                                 pass_state[i] = PassState::Off;
                             }
@@ -1971,8 +2179,20 @@ pub fn run<D: SurfaceDevice>(
                     dc: dc.as_mut(),
                 };
                 let mut old = std::mem::replace(&mut encs[i], pass);
-                if let Err(e) = old.close(&mut cx) {
-                    tracing::warn!("closing the encoder for passthrough: {e}");
+                match pass_fill_until[i].take() {
+                    // (it goes on with repeats, and is closed after the last)
+                    Some(until) => {
+                        fill[i] = Some(Fill {
+                            until,
+                            every: every[i],
+                            period: sessions[i].plan.period(),
+                        });
+                    }
+                    None => {
+                        if let Err(e) = old.close(&mut cx) {
+                            tracing::warn!("closing the encoder for passthrough: {e}");
+                        }
+                    }
                 }
                 closing.push((i, old));
                 enc_last[i] = [0; 6];
@@ -2013,9 +2233,65 @@ pub fn run<D: SurfaceDevice>(
                         &mut cx,
                         (&phases, h264.as_ref(), pics[i], offline),
                         &capacity_of,
+                        &mut fill_tail,
                     );
                     pass_state[i] = PassState::Off;
                 }
+            }
+            // `[experiment] switch_fill`: the outgoing encoder's repeats, the last closing it
+            if let Some(f) = fill[i]
+                && k.is_multiple_of(f.every)
+            {
+                if let Some((_, old)) = closing.iter_mut().find(|(o, _)| *o == i)
+                    && t <= f.until
+                {
+                    let mut cx = Cx {
+                        eng: &mut eng,
+                        dc: dc.as_mut(),
+                    };
+                    if let Err(e) = old.submit(&mut cx, Frame::Again, (t / 300) as i64, &[], None) {
+                        tracing::warn!("switch fill: {e}");
+                    }
+                    if t + f.period > f.until {
+                        if let Err(e) = old.close(&mut cx) {
+                            tracing::warn!("switch fill: closing: {e}");
+                        }
+                        fill[i] = None;
+                    }
+                    any = true;
+                } else {
+                    // (the outgoing encoder is gone, or the time has passed: closed now)
+                    if let Some((_, old)) = closing.iter_mut().find(|(o, _)| *o == i) {
+                        let mut cx = Cx {
+                            eng: &mut eng,
+                            dc: dc.as_mut(),
+                        };
+                        let _ = old.close(&mut cx);
+                    }
+                    fill[i] = None;
+                }
+            }
+            // `[experiment] video_pause_every_s`: a pause starts two frame periods ahead
+            if let Some(n) = pause_next[i]
+                && t >= n
+                && pause[i].is_none()
+                && resume[i].is_none()
+                && matches!(pass_state[i], PassState::Off)
+                && !closing.iter().any(|(o, _)| *o == i)
+                && let Some((every_p, len)) = sessions[i].exp.as_ref().and_then(|e| e.pause)
+            {
+                let per = sessions[i].plan.period();
+                let from = t + 2 * per;
+                pause[i] = Some(Pause {
+                    from,
+                    started: false,
+                    to: from + len,
+                    key_at: from + len + per,
+                    keyed: false,
+                    dropped: 0,
+                    last_kept: None,
+                });
+                pause_next[i] = Some(n + every_p);
             }
             let s = &mut sessions[i];
             if let Some(r) = resume[i] {
@@ -2190,6 +2466,13 @@ pub fn run<D: SurfaceDevice>(
                 if key_before_pass(&pass_state[i], &s.plan, t, 2) {
                     enc.force_key();
                 }
+                if let Some(p) = pause[i].as_mut()
+                    && !p.keyed
+                    && t >= p.key_at
+                {
+                    p.keyed = true;
+                    enc.force_key();
+                }
                 if let Err(e) = enc.submit(&mut cx, src, pts90, &cc, Some(shown)) {
                     // (captions the encoder refuses must not cost the picture)
                     if cc.is_empty() || enc.submit(&mut cx, src, pts90, &[], Some(shown)).is_err() {
@@ -2292,6 +2575,13 @@ pub fn run<D: SurfaceDevice>(
             if key_before_pass(&pass_state[i], &s.plan, t, 1) {
                 enc.force_key();
             }
+            if let Some(p) = pause[i].as_mut()
+                && !p.keyed
+                && t >= p.key_at
+            {
+                p.keyed = true;
+                enc.force_key();
+            }
             if let Err(e) = enc.submit(&mut cx, src, pts90, &cc, None) {
                 // (captions the encoder refuses must not cost the picture)
                 if cc.is_empty() || enc.submit(&mut cx, src, pts90, &[], None).is_err() {
@@ -2383,6 +2673,7 @@ pub fn run<D: SurfaceDevice>(
                         deliver(s, au, reconfig[i].take());
                         continue;
                     }
+                    let min_ts = s.plan.ts_bps_for(s.plan.min_bps, 30);
                     // how long it took, and whether it came after its delivery should begin
                     if let Some(k) = sent_at[i].iter().position(|(p, _)| *p == au.pts)
                         && let Some((_, at)) = sent_at[i].remove(k)
@@ -2415,7 +2706,39 @@ pub fn run<D: SurfaceDevice>(
                         );
                         ctl.set_slate(s.plan.index, s.provider.on_slate());
                     }
-                    deliver(s, au, reconfig[i].take());
+                    // `[experiment] video_pause_every_s`: dropped from the pause on, up to the
+                    // key frame after it
+                    if let Some(p) = pause[i].as_mut() {
+                        let d = au.dts.max(0) as u64 * 300;
+                        if d >= p.from && au.pts != au.dts {
+                            p.started = true;
+                        }
+                        if p.started && !(au.keyframe && d >= p.to) {
+                            p.dropped += 1;
+                            continue;
+                        }
+                        if p.started {
+                            tracing::info!(
+                                parent: &s.ctx,
+                                dropped = p.dropped,
+                                last_kept_dts_ms = p.last_kept.map(|x| x / 27_000),
+                                key_dts_ms = d / 27_000,
+                                gap_dts_ms = p.last_kept.map(|x| (d - x) as f64 / 27_000.0),
+                                "[experiment] video pause: pictures dropped up to a key frame"
+                            );
+                            pause[i] = None;
+                        } else {
+                            p.last_kept = Some(d);
+                        }
+                    }
+                    let r = reconfig[i].take().map(|r| match fill_tail[i].as_mut() {
+                        Some(tail) => after_repeats(r, tail, au.dts, s.stc0, min_ts),
+                        None => r,
+                    });
+                    if r.is_some() {
+                        fill_tail[i] = None;
+                    }
+                    deliver(s, au, r);
                 }
             }
             // The old encoders of programs that switched: their last access units, the last
@@ -2435,6 +2758,9 @@ pub fn run<D: SurfaceDevice>(
                     enc.wait(&mut cx, Instant::now() + OFFLINE_WAIT);
                 }
                 while let Some(mut au) = enc.take(&mut cx) {
+                    if let Some(tail) = fill_tail.get_mut(o).and_then(Option::as_mut) {
+                        tail.push((au.dts.max(0) as u64 * 300, au.data.len()));
+                    }
                     if let Some(s) = sessions.get(o) {
                         if s.exp.as_ref().is_some_and(|e| !e.end_code) {
                             strip_end_code(&mut au.data);
@@ -2747,8 +3073,14 @@ pub fn run<D: SurfaceDevice>(
                     Ok(new_enc) => {
                         let s = &mut sessions[i];
                         enc_last[i] = [0; 6];
+                        // `[experiment] switch_fill`: MPEG-2 to MPEG-2, the old session goes on
+                        // with repeats to the frame before the new one's first (below)
+                        let fills = s.exp.as_ref().is_some_and(|e| e.fill_repeats)
+                            && s.plan.codec == CodecPlan::Mpeg2
+                            && new_plan.codec == CodecPlan::Mpeg2;
+                        let (old_period, old_every) = (s.plan.period(), every[i]);
                         let mut old = std::mem::replace(&mut encs[i], new_enc);
-                        if let Err(e) = old.close(&mut cx) {
+                        if !fills && let Err(e) = old.close(&mut cx) {
                             tracing::warn!("closing the old session: {e}");
                         }
                         closing.push((i, old));
@@ -2798,6 +3130,19 @@ pub fn run<D: SurfaceDevice>(
                                 (k + after + 1).div_ceil(ev) * ev
                             }
                         });
+                        let t_new = timing.p0 + resume[i].unwrap_or(k + 1) * tick;
+                        if fills {
+                            fill[i] = Some(Fill {
+                                until: t_new.saturating_sub(old_period),
+                                every: old_every,
+                                period: old_period,
+                            });
+                            fill_tail[i] = Some(Vec::new());
+                            step_ev.set("fill_until_ms", t_new.saturating_sub(old_period) / 27_000);
+                        }
+                        if s.exp.as_ref().is_some_and(|e| e.continue_timecode) {
+                            encs[i].set_time_code_start(&mut cx, (t_new - timing.p0) / per);
+                        }
                         every[i] = ev;
                         chans[i] = channel(new_plan.format);
                         carried[i] = None;
@@ -3044,6 +3389,98 @@ mod subtitle_tests {
 #[cfg(test)]
 mod experiment_tests {
     use super::*;
+
+    /// A passed 480i stream's tail: I0 P3 B1 B2, the P (shown last) `three` fields long, on
+    /// a grid of frame period `p` from 0; `end` is when the P stops being shown.
+    fn tail(three: bool, p: u64) -> (tb_m2v_syntax::tail::Tail, u64, u64) {
+        use tb_m2v_syntax::PicType;
+        use tb_m2v_syntax::headers::{PicInfo, SeqInfo, write_headers};
+        use tb_m2v_syntax::profile::{Profile, SeqConfig, check};
+        let c = SeqConfig {
+            width: 720,
+            height: 480,
+            fps_n: 30_000,
+            fps_d: 1001,
+            interlaced: true,
+            aspect: 2,
+            max_bitrate: 6_000_000,
+            vbv_bits: 112 * 16_384,
+            color: None,
+        };
+        let seq = SeqInfo {
+            width: 720,
+            height: 480,
+            interlaced: true,
+            par: check(&c, Profile::Scte43Qam256).unwrap(),
+        };
+        let mut t = tb_m2v_syntax::tail::Tail::new();
+        // decoding times and presentation times of I0 P3 B1 B2
+        let base = 100 * p;
+        let pics = [
+            (PicType::I, 0, base + p, base),
+            (PicType::P, 3, base + 4 * p, base + p),
+            (PicType::B, 1, base + 2 * p, base + 2 * p),
+            (PicType::B, 2, base + 3 * p, base + 3 * p),
+        ];
+        for (k, (ty, disp, pts, _dts)) in pics.into_iter().enumerate() {
+            let rff = three && ty == PicType::P;
+            let pi = PicInfo {
+                pic_type: ty,
+                disp,
+                time: 0,
+                tref_base: 0,
+                f_code: 3,
+                tff: true,
+                rff,
+                frame_pred_frame_dct: true,
+                intra_vlc_format: true,
+                alt_scan: false,
+                progressive_frame: rff,
+            };
+            let mut au = Vec::new();
+            write_headers(&mut au, &seq, &pi, k == 0, k == 0, &[]);
+            t.push(&au, pts as i64);
+        }
+        let end = base + 4 * p + if three { p + p / 2 } else { p };
+        (t, base + 3 * p, end)
+    }
+
+    /// `switch_fill` out of passthrough: the repeats are decoded when the picture before is
+    /// shown, each shown a frame period (the first three fields after a 3-field picture, which
+    /// brings the stream back to the grid and the top field); the encoder's first picture
+    /// follows the last repeat by a frame period and its DTS (a frame period before its PTS)
+    /// is the last repeat's PTS; enough repeats that the new stream has its whole D after the
+    /// passed stream's last DTS and the repeats' bytes.
+    #[test]
+    fn a_passed_stream_goes_on_with_repeats() {
+        let p = 900_900;
+        let d = 12_386_304;
+        for three in [false, true] {
+            let (t, last_dts, end) = tail(three, p);
+            let (aus, first) = pass_fill(&t, (last_dts, end), (0, p), (d, 6_000_000, 0)).unwrap();
+            assert_eq!(first % p, 0, "{three}");
+            assert!(first - p >= last_dts + d, "{three}");
+            assert_eq!(aus[0].1, end);
+            assert_eq!(aus[0].2, 104 * p);
+            for w in aus.windows(2) {
+                assert_eq!(
+                    w[1].2, w[0].1,
+                    "{three}: decoded when the one before is shown"
+                );
+            }
+            let n = aus.len();
+            assert_eq!(first, aus[n - 1].1 + p, "{three}");
+            let first_step = aus.get(1).map(|a| a.1 - aus[0].1);
+            if three {
+                assert_eq!(first_step, Some(p + p / 2));
+            } else {
+                assert!(first_step.is_none_or(|s| s == p));
+            }
+        }
+        // off the grid by other than half a frame period: refused
+        let (t, last_dts, end) = tail(false, p);
+        assert!(pass_fill(&t, (last_dts, end + p / 3), (0, p), (d, 6_000_000, 0)).is_err());
+    }
 
     /// `switch_end_code = false`: the end code of either codec comes off; nothing else does.
     #[test]

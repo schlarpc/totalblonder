@@ -27,6 +27,8 @@ pub struct Mpeg2 {
     format: Format,
     /// The Active Format Description the session writes, as last given to it.
     afd: Option<ActiveFormat>,
+    /// The next frame submitted starts a closed GOP ([`ProgramEncoder::force_key`]).
+    want_key: bool,
 }
 
 impl Mpeg2 {
@@ -36,6 +38,7 @@ impl Mpeg2 {
             sid,
             format,
             afd: None,
+            want_key: false,
         }
     }
 }
@@ -147,6 +150,9 @@ impl<D: SurfaceDevice> ProgramEncoder<D> for Mpeg2 {
             Frame::Converted { progressive } => FrameSource::Device { progressive },
         };
         let enc = cx.eng.enc_mut();
+        if std::mem::take(&mut self.want_key) {
+            enc.force_keyframe(self.sid).map_err(|e| e.to_string())?;
+        }
         match shown {
             Some(sh) => enc.submit_shown(self.sid, src, pts, cc, sh),
             None => enc.submit(self.sid, src, pts, cc),
@@ -193,6 +199,16 @@ impl<D: SurfaceDevice> ProgramEncoder<D> for Mpeg2 {
 
     fn release(self: Box<Self>, cx: &mut Cx<'_, D>) {
         let _ = cx.eng.enc_mut().release(self.sid);
+    }
+
+    fn force_key(&mut self) {
+        self.want_key = true;
+    }
+
+    fn set_time_code_start(&mut self, cx: &mut Cx<'_, D>, frames: u64) {
+        if let Err(e) = cx.eng.enc_mut().set_time_code_start(self.sid, frames) {
+            tracing::warn!("time code: {e}");
+        }
     }
 
     fn counters(&self, cx: &Cx<'_, D>) -> Option<Counters> {

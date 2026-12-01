@@ -99,6 +99,14 @@ struct ExperimentFile {
     switch_keep_mux_rate: Option<bool>,
     /// The mux keeps the old stream's buffer delay D and Rx across a switch.
     switch_keep_buffer_delay: Option<bool>,
+    /// `none` (the default) or `repeats`: an MPEG-2 switch keeps the picture cadence.
+    switch_fill: Option<String>,
+    /// `restart` (the default) or `continue`: a new MPEG-2 session's GOP time codes.
+    switch_gop_timecode: Option<String>,
+    /// Every this many seconds the program's encoder delivers no pictures ...
+    video_pause_every_s: Option<f64>,
+    /// ... for this many milliseconds.
+    video_pause_ms: Option<u64>,
 }
 
 /// A rating system of our own (SPEC §7.7): sent as an RRT, used by schedule events.
@@ -1707,6 +1715,16 @@ pub struct ExperimentPlan {
     pub keep_mux_rate: bool,
     /// The mux keeps the old stream's buffer delay and Rx across a switch.
     pub keep_buffer_delay: bool,
+    /// An MPEG-2 switch keeps the picture cadence (`switch_fill = "repeats"`): the outgoing
+    /// stream goes on with repeats of its last picture until the incoming stream's first
+    /// picture, one frame period after the last repeat.
+    pub fill_repeats: bool,
+    /// A new MPEG-2 session's GOP time codes count the program's frame periods from its start
+    /// (`switch_gop_timecode = "continue"`) instead of from 0.
+    pub continue_timecode: bool,
+    /// The encoder's pictures are dropped for `.1` ticks every `.0` ticks, then it goes on
+    /// with a key frame (`video_pause_every_s`, `video_pause_ms`).
+    pub pause: Option<(u64, u64)>,
 }
 
 impl ExperimentPlan {
@@ -1777,6 +1795,39 @@ impl ExperimentPlan {
             end_code: f.switch_end_code.unwrap_or(true),
             keep_mux_rate: f.switch_keep_mux_rate.unwrap_or(false),
             keep_buffer_delay: f.switch_keep_buffer_delay.unwrap_or(false),
+            fill_repeats: match f.switch_fill.as_deref() {
+                None | Some("none") => false,
+                Some("repeats") => true,
+                Some(x) => {
+                    return Err(rule(format!(
+                        "experiment: switch_fill {x:?}: none or repeats"
+                    )));
+                }
+            },
+            continue_timecode: match f.switch_gop_timecode.as_deref() {
+                None | Some("restart") => false,
+                Some("continue") => true,
+                Some(x) => {
+                    return Err(rule(format!(
+                        "experiment: switch_gop_timecode {x:?}: restart or continue"
+                    )));
+                }
+            },
+            pause: match (
+                ticks("video_pause_every_s", f.video_pause_every_s)?,
+                f.video_pause_ms,
+            ) {
+                (None, None) => None,
+                (Some(e), Some(ms)) if (1..=5000).contains(&ms) && ms * 27_000 < e => {
+                    Some((e, ms * 27_000))
+                }
+                _ => {
+                    return Err(rule(
+                        "experiment: video_pause_every_s and video_pause_ms go together, the \
+                         pause 1 to 5000 ms and shorter than its period",
+                    ));
+                }
+            },
         })
     }
 }
@@ -3334,6 +3385,16 @@ pub(crate) mod tests {
         assert_eq!(e.gap, SwitchGap::Full);
         assert_eq!(e.min_lead, 150 * 27_000);
         assert!(!e.end_code && e.keep_mux_rate && e.keep_buffer_delay);
+        assert!(!e.fill_repeats && !e.continue_timecode && e.pause.is_none());
+        let f = load(&cfg(
+            "[experiment]\nswitch_fill = \"repeats\"\nswitch_gop_timecode = \"continue\"\n\
+             video_pause_every_s = 30\nvideo_pause_ms = 200\n",
+        ))
+        .unwrap()
+        .experiment
+        .unwrap();
+        assert!(f.fill_repeats && f.continue_timecode);
+        assert_eq!(f.pause, Some((30 * crate::time::HZ, 200 * 27_000)));
         assert!(e.applies("s") && !e.applies("t"));
         // full: the whole D; splice: the least lead, at most D
         assert_eq!(e.lead(500), 500);
@@ -3355,6 +3416,10 @@ pub(crate) mod tests {
             "switch_every_s = 0.5",
             "switch_gap = \"wide\"",
             "switch_min_lead_ms = 2000",
+            "switch_fill = \"black\"",
+            "switch_gop_timecode = \"zero\"",
+            "video_pause_every_s = 10",
+            "video_pause_every_s = 2\nvideo_pause_ms = 3000",
             "no_such_key = 1",
         ] {
             assert!(

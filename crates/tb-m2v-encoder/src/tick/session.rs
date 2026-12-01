@@ -46,6 +46,8 @@ pub(crate) struct Session {
     pub gop: GopState,
     pub n_coded: u64,
     pub tref_base: u64,
+    /// Frame periods added to the GOP time code ([`crate::Encoder::set_time_code_start`]).
+    pub tc_offset: u64,
     pub pts0: i64,
     /// Display units per frame period: 2 (fields) in an interlaced sequence, 1 in a
     /// progressive one.
@@ -310,7 +312,7 @@ impl Session {
             pic_type,
             disp: f.disp,
             // the time code counts frame periods of display time (H.262 6.3.8)
-            time: f.start / u64::from(self.upf.max(1)),
+            time: f.start / u64::from(self.upf.max(1)) + self.tc_offset,
             tref_base: self.tref_base,
             f_code: u8::try_from(geo.f_code).unwrap_or(15),
             tff,

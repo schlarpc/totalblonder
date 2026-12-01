@@ -61,6 +61,9 @@ pub struct Passthrough {
     ctx: tracing::Span,
     /// Access units handed.
     handed: u64,
+    /// MPEG-2: what the stream's headers said, for repeats of its last picture
+    /// ([`Passthrough::fill`]).
+    tail: tb_m2v_syntax::tail::Tail,
 }
 
 impl Passthrough {
@@ -80,7 +83,43 @@ impl Passthrough {
             stats,
             ctx,
             handed: 0,
+            tail: tb_m2v_syntax::tail::Tail::new(),
         }
+    }
+
+    /// MPEG-2: what the stream's headers said so far.
+    pub fn tail(&self) -> &tb_m2v_syntax::tail::Tail {
+        &self.tail
+    }
+
+    /// MPEG-2 (`[experiment] switch_fill`): the stream goes on after its last access unit with
+    /// `aus` (bytes, PTS, DTS on the program's timeline, 27 MHz), the repeats of its last
+    /// picture ([`tb_m2v_syntax::tail::Tail::repeats`]); the end of sequence moves to the last
+    /// of them. False, and nothing changes, when the last access unit was already handed.
+    pub fn fill(&mut self, aus: Vec<(Vec<u8>, u64, u64)>) -> bool {
+        let Some(last) = self.queue.back_mut() else {
+            return false;
+        };
+        if last.data.ends_with(&M2V_END) {
+            last.data.truncate(last.data.len() - M2V_END.len());
+        }
+        last.ends_stream = false;
+        let n = aus.len();
+        for (k, (data, pts, dts)) in aus.into_iter().enumerate() {
+            let mut data = data;
+            if k + 1 == n {
+                data.extend_from_slice(&M2V_END);
+            }
+            self.queue.push_back(ReleasedAu {
+                data,
+                pts: tb_timeline::Ticks27(pts as i64),
+                dts: tb_timeline::Ticks27(dts as i64),
+                keyframe: false,
+                reconfig: None,
+                ends_stream: k + 1 == n,
+            });
+        }
+        true
     }
 
     /// Access units the gate released, in decoding order.
@@ -89,6 +128,9 @@ impl Passthrough {
             if let Some(p) = au.reconfig {
                 self.d = p.buffer_delay.0.max(0) as u64;
                 self.params = Some(p);
+            }
+            if self.codec == Codec::Mpeg2 {
+                self.tail.push(&au.data, au.pts.0);
             }
             self.queue.push_back(au);
         }

@@ -17,6 +17,7 @@ pub mod captions;
 pub mod headers;
 pub mod profile;
 pub mod tables;
+pub mod tail;
 pub mod vlc;
 
 pub use bits::BitWriter;
