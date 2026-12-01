@@ -3377,6 +3377,7 @@ pub fn run<D: SurfaceDevice>(
                         // (a passing program costs no encoder: neither step it nor count it; a
                         // film-mode program switches where its pictures end on a frame)
                         switching: resume[i].is_some()
+                            || pmt_pending[i].is_some()
                             || !matches!(pass_state[i], PassState::Off)
                             || !film_at_frame(film[i].as_ref()),
                     }
@@ -3404,13 +3405,27 @@ pub fn run<D: SurfaceDevice>(
         // any program is in progress (the arenas keep room for one more session of each
         // format, `runtime::start_video`), one program at a time.
         if step.is_none() {
-            let idle = closing.is_empty() && resume.iter().all(Option::is_none);
+            let idle = closing.is_empty()
+                && resume.iter().all(Option::is_none)
+                && pmt_pending.iter().all(Option::is_none);
             for i in 0..sessions.len() {
                 let Some(from) = reload_switch[i] else {
                     continue;
                 };
+                // (a new PMT video entry waits, up to 2 s, for the MGT and CVCT the table
+                // thread makes for it, which go with its PMT)
+                let tables_ready = {
+                    let s = &sessions[i];
+                    let want = s.ladder.first().map(|p| &p.psip);
+                    want.is_none_or(|w| {
+                        w.video == on_air_video[i]
+                            || wake >= from + 2 * HZ
+                            || s.tables.prepared(w.number, &w.video)
+                    })
+                };
                 if wake < from
                     || !idle
+                    || !tables_ready
                     || t < settled[i]
                     || !matches!(pass_state[i], PassState::Off)
                     || !film_at_frame(film[i].as_ref())
@@ -3444,6 +3459,7 @@ pub fn run<D: SurfaceDevice>(
         if step.is_none() {
             for i in 0..sessions.len() {
                 let busy = resume[i].is_some()
+                    || pmt_pending[i].is_some()
                     || !matches!(pass_state[i], PassState::Off)
                     || closing.iter().any(|(o, _)| *o == i)
                     || !film_at_frame(film[i].as_ref());
@@ -3477,6 +3493,7 @@ pub fn run<D: SurfaceDevice>(
                 }
                 let want = base.with_raster(src_size[i]);
                 let busy = resume[i].is_some()
+                    || pmt_pending[i].is_some()
                     || !matches!(pass_state[i], PassState::Off)
                     || closing.iter().any(|(o, _)| *o == i)
                     || !film_at_frame(film[i].as_ref());

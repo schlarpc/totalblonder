@@ -70,6 +70,20 @@ impl Versions {
         }
     }
 
+    /// The stored entry of `key`, if any.
+    pub fn get(&self, key: &Key) -> Option<Stored> {
+        self.map.get(key).copied()
+    }
+
+    /// Records `stored` for `key`, as if a table of that content had been stamped with that
+    /// version (a table stamped on a copy of these versions and sent: the next stamp of the
+    /// same content keeps the version, of another content takes the next).
+    pub fn put(&mut self, key: Key, stored: Stored) {
+        if self.map.insert(key, stored) != Some(stored) {
+            self.dirty += 1;
+        }
+    }
+
     /// Every stored entry, for persistence.
     pub fn export(&mut self) -> Vec<(Key, Stored)> {
         self.dirty = 0;

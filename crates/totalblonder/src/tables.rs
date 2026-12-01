@@ -356,18 +356,21 @@ pub fn rebuild(
             // (a video entry a reload changed stays as on air until its frame; the MGT and
             // CVCT a pending switch sends with its PMT)
             crate::on_air::CarrierTables::apply_holds(&mut shared, &lineup);
+            shared.programs = lineup.programs().to_vec();
+            let crate::on_air::Inner {
+                versions, on_air, ..
+            } = &mut *shared;
+            let built = build_on_air(
+                &lineup, on_air, &schedules, guide, ratings, now, leap, versions,
+            );
+            // (after the build: on a copy of the versions it stamped, so the switch's tables
+            // take the versions after this build's)
             if !shared.held_video.is_empty() {
                 crate::on_air::CarrierTables::prepare_next(&mut shared, &lineup, |on, v| {
                     build_on_air(&lineup, on, &schedules, guide, ratings, now, leap, v).ok()
                 });
             }
-            shared.programs = lineup.programs().to_vec();
-            let crate::on_air::Inner {
-                versions, on_air, ..
-            } = &mut *shared;
-            match build_on_air(
-                &lineup, on_air, &schedules, guide, ratings, now, leap, versions,
-            ) {
+            match built {
                 Ok(set) => {
                     report_skipped(&cycle, c.lineup.tsid(), set.skipped);
                     if c.tx.try_send(CarrierMsg::Tables(set)).is_err() {
