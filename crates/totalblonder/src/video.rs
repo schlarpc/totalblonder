@@ -4550,13 +4550,24 @@ pub fn run<D: SurfaceDevice>(
                                     .div_ceil(ev)
                                     * ev
                             }
-                            // MPEG-2: its rate control counts on its whole buffer delay for
-                            // its first picture, which enters the decoder's buffer no earlier
-                            // than its DTS − D: D, two frame periods between the first PTS
-                            // and DTS, and one more after the old stream's last DTS.
+                            // The new stream's first byte enters no earlier than the old
+                            // stream's last DTS (`not_before`: the two never share the
+                            // decoder's buffer, H.222.0 Annex K.3.3) and its rate control
+                            // counts on its whole buffer delay D for its first picture: so
+                            // that picture is the first on the grid presented D and its own
+                            // PTS − DTS (a frame period for MPEG-2, measured; x264's
+                            // reordering) after that bound. Until 2026-12-01 it was the tick
+                            // now and D and three frame periods: 67 to 100 ms more of the old
+                            // stream's last picture, held (a scheduled switch of a 4 Mbit/s
+                            // 480i program froze 567 to 634 ms offline, 601 to 634 ms on the
+                            // plant).
                             None if overlap.is_none() => {
-                                let after = (d_new + 3 * per).div_ceil(tick);
-                                (k + after + 1).div_ceil(ev) * ev
+                                let lag = match new_plan.codec {
+                                    CodecPlan::Mpeg2 => per,
+                                    CodecPlan::H264 { .. } => u64::from(encs[i].reorder()) * per,
+                                };
+                                let first = (old_last_dts + d_new + lag).saturating_sub(timing.p0);
+                                first.div_ceil(tick).div_ceil(ev).max((k + 1).div_ceil(ev)) * ev
                             }
                             // `switch_overlap_ms` (GUIDE §13): the first picture on the grid
                             // whose DTS − D is at most N before the old stream's last DTS, so
