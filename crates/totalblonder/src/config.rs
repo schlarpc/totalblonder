@@ -3639,6 +3639,130 @@ pub(crate) mod tests {
 
     pub(crate) const EXAMPLE: &str = include_str!("../totalblonder.example.toml");
 
+    /// The key paths the example names, from its TOML and from its commented-out lines (each
+    /// a TOML fragment under the table it sits in): `carrier[].program[].audio[].kbps`.
+    pub(crate) fn example_keys(text: &str) -> std::collections::BTreeSet<String> {
+        fn walk(prefix: &str, t: &toml::Table, out: &mut std::collections::BTreeSet<String>) {
+            for (k, v) in t {
+                let p = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                out.insert(p.clone());
+                match v {
+                    toml::Value::Table(t) => walk(&p, t, out),
+                    toml::Value::Array(a) => {
+                        for e in a {
+                            if let toml::Value::Table(t) = e {
+                                out.insert(format!("{p}[]"));
+                                walk(&format!("{p}[]"), t, out);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut out = std::collections::BTreeSet::new();
+        walk("", &toml::from_str(text).unwrap(), &mut out);
+        // commented lines: track the table they are in (headers commented or not)
+        let mut arrays: std::collections::BTreeSet<String> = Default::default();
+        let mut table = String::new();
+        let path_of = |name: &str, arrays: &std::collections::BTreeSet<String>| {
+            let mut p = String::new();
+            let mut so_far = String::new();
+            for part in name.split('.') {
+                if !so_far.is_empty() {
+                    so_far.push('.');
+                    p.push('.');
+                }
+                so_far.push_str(part);
+                p.push_str(part);
+                if arrays.contains(&so_far) {
+                    p.push_str("[]");
+                }
+            }
+            p
+        };
+        for line in text.lines() {
+            let l = line.trim_start().trim_start_matches('#').trim();
+            let header = l.split('#').next().unwrap_or("").trim();
+            if let Some(name) = header.strip_prefix("[[").and_then(|h| h.strip_suffix("]]")) {
+                arrays.insert(name.to_owned());
+                table = path_of(name, &arrays);
+                out.insert(table.trim_end_matches("[]").to_owned());
+                continue;
+            }
+            if let Some(name) = header.strip_prefix('[').and_then(|h| h.strip_suffix(']'))
+                && !name.contains(' ')
+                && !name.contains('"')
+            {
+                table = path_of(name, &arrays);
+                out.insert(table.clone());
+                continue;
+            }
+            if line.trim_start().starts_with('#')
+                && let Ok(t) = toml::from_str::<toml::Table>(l)
+            {
+                walk(&table, &t, &mut out);
+            }
+        }
+        out
+    }
+
+    /// Every key the schema accepts is in the example file (set, or in a commented line), and
+    /// every key the example sets in a settings table has its true default: taking the line
+    /// out changes nothing, or the key is required (taking it out is an error), or the line
+    /// says "(not a default)".
+    #[test]
+    fn the_example_lists_every_key_with_its_default() {
+        let schema = crate::schema_keys::keys::<File>();
+        let example = example_keys(EXAMPLE);
+        let missing: Vec<&String> = schema.difference(&example).collect();
+        assert!(
+            missing.is_empty(),
+            "keys the example does not list: {missing:#?}"
+        );
+        let plan = |t: &str| {
+            load(t).map(|mut p| {
+                p.warnings.clear();
+                format!("{p:?}")
+            })
+        };
+        let whole = plan(EXAMPLE).unwrap();
+        let mut in_data = false;
+        let mut wrong = Vec::new();
+        for (n, line) in EXAMPLE.lines().enumerate() {
+            let t = line.trim_start();
+            if t.starts_with("[[") {
+                in_data = true;
+            } else if t.starts_with('[') {
+                in_data = false;
+            }
+            let setting = !in_data
+                && !t.starts_with('#')
+                && !t.starts_with('[')
+                && t.contains(" = ")
+                && !line.starts_with(' ');
+            if !setting || line.contains("(not a default)") {
+                continue;
+            }
+            let without: String = EXAMPLE
+                .lines()
+                .enumerate()
+                .filter(|(k, _)| *k != n)
+                .map(|(_, l)| format!("{l}\n"))
+                .collect();
+            if let Ok(p) = plan(&without)
+                && p != whole
+            {
+                wrong.push(format!("line {}: {line}", n + 1));
+            }
+        }
+        assert!(wrong.is_empty(), "not the default: {wrong:#?}");
+    }
+
     #[test]
     fn example_loads() {
         let p = load(EXAMPLE).unwrap();

@@ -43,7 +43,7 @@ It lists every key with its default. The design behind each feature is in [`SPEC
 ## 2. Build and run
 
 ```sh
-nix build .#totalblonder .#tb-avworker   # the server and the sandboxed decoder worker
+nix build .#totalblonder .#tb-avworker .#tb-encworker   # the server, the sandboxed decoder worker, the H.264 encoder worker
 ```
 
 Copy the example configuration and edit it (§3). Then check it:
@@ -52,8 +52,16 @@ Copy the example configuration and edit it (§3). Then check it:
 totalblonder --config my.toml --check
 ```
 
-`--check` reads and validates the whole configuration and prints what is wrong. It does not
-start anything.
+`--check` reads and validates the whole configuration and prints what is wrong, and the
+warnings: keys that load but have no effect. It depends on the file alone and starts nothing.
+Two additions look further:
+
+- `--check --env` looks at what the configuration needs of this host: input, subtitle and
+  schedule files, the modulator's credentials, the state file's directory, interface addresses
+  and their queueing discipline, free ports, the GPU's device node, the worker binaries.
+- `--check --device` logs in to the modulator (read-only where the credentials file has a
+  read-only account), reads its status and RF pages, logs out, and prints what
+  `reconcile = "apply"` would write there now. It writes nothing.
 
 To run the server:
 
@@ -829,7 +837,7 @@ hysteresis.
 **The decoder while the video passes.** A passing program's video is not decoded (its decoder,
 often the card's, is free for other inputs). When the video stops passing, the decoder takes
 the last passed group and the refused one, which are still held, so the encoder has its
-pictures on time; if the input ended, the program shows the last passed picture for `hold`
+pictures on time; if the input ended, the program shows the last passed picture for a second (the fallback hold, not a setting)
 and then the standby or the slate. `[passthrough] decode_while_passing = true` decodes a
 passing input all the time instead.
 

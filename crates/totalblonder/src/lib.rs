@@ -51,6 +51,8 @@ pub mod pass;
 pub mod placement;
 pub mod runtime;
 pub mod schedule;
+#[cfg(test)]
+mod schema_keys;
 pub mod slate;
 pub mod source;
 pub mod surface;

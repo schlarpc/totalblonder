@@ -32,6 +32,9 @@ placeholders = true           # windows without events get one titled with the c
 [video]
 device = "cuda"               # cuda (NVIDIA) | hip (AMD) | ref (the reference kernels on the CPU: tests only)
 gpu = 0
+input_clock = "follow"        # how a live input's time is matched to the output's: "follow" (the producer's clock, by an
+                              # estimate) or "lock" (pictures held to the output's frames; moves a frame when the
+                              # producer has drifted that far)
 # transform_blocks = "auto"    # thread blocks of the transform kernel: "auto" (timed on the card at start, a few
                               # seconds), "usual" (no timing: what the measured card of the kind ran with), "8" | "16" | "32" | "64"
 # decode = "device"            # where live inputs are decoded: "device" (NVDEC with cuda, VA-API with hip) | "host"
@@ -52,7 +55,8 @@ gpu = 0
                               # input of the lowest priority decodes key frames only (a picture or two a second, its sound
                               # whole). After a minute without late pictures one input moves back up. table: the first
                               # place by the measured capacity table (decoder_share), then corrected the same way
-# spare_cpu_cores = 4          # cores the machine keeps idle (default: a quarter of them, 2 at least): an input moves to
+# spare_cpu_cores = 4          # cores the machine keeps idle (no default value: a quarter of the machine's, 2 at least;
+                              # 0 means that default): an input moves to
                               # software only while more than this are idle
 
 [control]
@@ -98,10 +102,12 @@ max_buffer_delay_ms = 1000    # the most buffer delay D (buffer size / rate) a p
 max_group_mib = 32            # the most bytes of one group held
 max_group_aus = 600           # the most access units of one group held
 decode_while_passing = false  # true: decode a passing input's video anyway (its decoder idles while it passes)
+max_sound_lead_ms = 15        # how far passed sound may be ahead of its pictures on air (ATSC IS-191)
+max_sound_lag_ms = 45         # how far it may be behind them (ATSC IS-191)
 
 [device]                      # the modulator's supervisor; omit the section to run without one
 base_url = "http://10.42.0.184"
-credentials_file = "/run/credentials/totalblonder/eqam"   # user, password; optionally a read-only user and password on lines 3-4 (used in report mode)
+credentials_file = "/run/credentials/totalblonder.service/eqam"   # (not a default) the NixOS module's path; user, password; optionally a read-only user and password on lines 3-4 (used in report mode)
 reconcile = "report"          # report | apply: apply writes the slots of the carriers sent to the network (and clear_slots)
 owner = "TB"                  # the mark of this server's slots: their stream names are TB1 ... TB16. A slot named
                               # otherwise is someone else's: never written, and the RF plan is not written then either
@@ -109,7 +115,7 @@ clear_slots = []              # slots apply empties on purpose; every slot not n
 write_rf_plan = false         # apply writes the RF plan below too (off: RF differences are reported only)
 status_interval_s = 30
 level_dbmv = 40
-defect_d_limit_h = 24         # alarm when the box has run this long since its tables were reset
+# defect_d_limit_h = 24       # alarm when the box has run this long since its tables were reset (default: no alarm)
 
   [[device.rf_module]]        # exactly four; the box's current plan (docs/notes/device.md §4)
   module = 1
@@ -154,22 +160,28 @@ destination = "udp://239.10.0.1:5000"   # udp://, rtp://, or file:/path.ts
   # compliant, in the codec and format above. Opt in per stream: `passthrough = true` in the video table (MPEG-2 also
   # takes vbv_delay = "accept" (default: a coded vbv_delay is checked against Annex C.3.1 and passes, and the PMT says the
   # leak method applies) or "strict" (only 0xFFFF passes)), and on each track that may pass, with the dialnorm values you
-  # trust for the input (default 24; or a range, dialnorm = [20, 31]). Costs [passthrough] latency_ms of delay always:
+  # trust for the input (default "measured": its decoded sound is measured; or a value, dialnorm = 24, or a range,
+  # dialnorm = [20, 31]). Costs [passthrough] latency_ms of delay always:
   # video = { format = "720p59.94", max_kbps = 12000, passthrough = true, vbv_delay = "accept" }
   # audio = [ { language = "eng", layout = "stereo", kbps = 192, passthrough = true, dialnorm = 24 } ]
   captions = false            # caption service descriptors for captions the source carries
   # subtitles = "/srv/subs/wall.srt"   # SubRip/WebVTT sent as CEA-608 CC1 + CEA-708 service 1
   live = "studio"           # an [[input]] id; without one the program shows its slate
   standby = "loop"            # an input shown while the live one is away (live → standby → slate)
-  film = "off"                # auto: 24p sources coded as film with 3:2 display flags (check on your TVs first)
+  film = "off"                # auto: 24p sources coded as film with 3:2 display flags, in MPEG-2 and H.264 (check on
+                              # your TVs first)
   # ladder = ["480i29.97"]    # formats to step down to under sustained overload (default: 480i above 480i; [] none)
 
   [[carrier.program]]
   number = 2
   service = "bars"
   video = { format = "480i29.97", max_kbps = 4000 }
-  # Each track takes the live input's audio stream in its language (input_track = N picks the
-  # N-th instead); a track the input has no stream for carries the main track's audio.
+  # raster: "source" (the default: the live input's raster where cable allows it for the format, e.g. 720x480 at 480i)
+  # or "fixed" (always the format's own raster):
+  # video = { format = "480i29.97", max_kbps = 4000, raster = "source" }
+  # Each track takes the live input's audio stream in its language; input_track = N picks the N-th instead, e.g.
+  # audio = [ { language = "eng", input_track = 1 } ]
+  # A track the input has no stream for carries the main track's audio (logged; gauge audio_tracks_on_main_audio).
   audio = [ { language = "eng", layout = "stereo", kbps = 192 },
             { language = "spa", layout = "stereo", kbps = 192 } ]
 
@@ -191,8 +203,8 @@ destination = "file:/tmp/carrier2.ts"
   # plant's TVs decode H.264 over QAM. max_kbps at most 23239 (1080, 720p) or 11494 (480i): what
   # the decoder model's multiplex buffer drains. preset: ultrafast, superfast, veryfast (the
   # default), faster, fast, medium, x264's speed against quality; threads (default 2): x264's
-  # frame threads, each about a frame of delay more, within what delay_ms leaves. film = "auto"
-  # is for MPEG-2 only. The ladder steps down in H.264.
+  # frame threads, each about a frame of delay more, within what delay_ms leaves (film = "auto"
+  # takes more of it). The ladder steps down in H.264.
   video = { format = "720p59.94", codec = "h264", max_kbps = 8000, preset = "veryfast", threads = 2 }
   audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
 
@@ -255,6 +267,21 @@ key = "wall"                  # the stream key (printed as its length only)
 #                             # minute, keeps a bumper out; the show before it covers the gap).
 # url = "https://example.com/live/master.m3u8"
 # max_variant_kbps = 8000     # optional: the highest variant bandwidth to take
+
+# [experiment]                # settings for an investigation on the plant, never for production (docs/GUIDE.md §13)
+# services = ["wall"]         # the services it applies to (default: every one)
+# switch_every_s = 60         # every this many seconds a program's encoder is switched to a new session
+# pass_block_every_s = 60     # every this many seconds video passthrough is blocked ...
+# pass_block_for_s = 10       # ... for this long
+# switch_gap = "splice"       # splice | full
+# switch_min_lead_ms = 0      # the least lead of the new stream's first access unit
+# switch_end_code = true      # the outgoing stream ends with its end code
+# switch_keep_mux_rate = false
+# switch_keep_buffer_delay = false
+# switch_fill = "none"        # none | repeats
+# switch_gop_timecode = "restart"   # restart | continue
+# video_pause_every_s = 60    # every this many seconds the encoder delivers no pictures ...
+# video_pause_ms = 200        # ... for this long
 
 # A rating system of our own (SPEC §7.7), sent as a Rating Region Table. Receivers list it
 # among their parental controls ("downloadable" or "open V-chip" ratings); schedule events rate

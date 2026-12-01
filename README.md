@@ -55,7 +55,7 @@ real TVs, and the RF output with a tuner. [`docs/STATUS.md`](docs/STATUS.md) has
 ## Quick start
 
 ```sh
-nix build .#totalblonder .#tb-avworker
+nix build .#totalblonder .#tb-avworker .#tb-encworker
 cp crates/totalblonder/totalblonder.example.toml my.toml   # every key, with its default
 totalblonder --config my.toml --check                      # validate
 TB_AVWORKER=$PWD/result-1/bin/tb-avworker totalblonder --config my.toml

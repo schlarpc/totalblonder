@@ -2214,129 +2214,42 @@ GET   /healthz
 
 ### 13.2 Configuration
 
-One TOML file, path from `--config` or `TOTALBLONDER_CONFIG`. `serde` with
-`deny_unknown_fields`, humantime durations, and an example file `totalblonder.example.toml`
-listing every key. A safe subset reloads without a restart:
-guide data, fallback timings, statmux weights and limits, probe and supervisor intervals.
-Anything that changes a carrier's program set, PIDs, formats or addresses needs a restart in
-the first version.
+One TOML file, path from `--config` or `TOTALBLONDER_CONFIG`. Every table refuses unknown keys
+(`serde`, `deny_unknown_fields`). Times and rates are plain numbers whose key names their
+unit (`delay_ms`, `max_kbps`). The example file
+[`totalblonder.example.toml`](../crates/totalblonder/totalblonder.example.toml) lists every
+key the schema accepts, set or in a commented line, with its default; a test holds it to that
+(`config::tests::the_example_lists_every_key_with_its_default`).
 
-Sketch:
+`config::load_with(text, host)` turns the file into the plan the server runs: one function of
+the text and of `config::Host` (the state directory), with no global state. Every value is
+checked there, so `--check` refuses what the runtime would refuse; what depends on the host is
+`--check --env` (GUIDE §2). The configuration is read once, at start: there is no
+reload yet. Any change needs a restart.
 
-```toml
-[control]
-bind = "127.0.0.1:8090"
-
-[persistence]
-sqlite = "/var/lib/totalblonder/state.db"
-
-[output]
-ts_rate = 38_600_000            # bit/s per carrier; validated <= 38_694_269 (§10.5)
-null_floor = 0.02
-packets_per_datagram = 7
-framing = "udp"                 # udp | rtp
-pcr_interval = "30ms"
-mux_lead = "20ms"
-
-[[output.interface]]            # one pacer thread each
-name = "gige1"
-device = "enp5s0"
-carriers = [1, 2, 3, 4, 5, 6, 7, 8]
-multicast_ttl = 1
-realtime = false                # SCHED_FIFO
-
-[psip]
-gps_utc_offset = 18
-dst_rule = "us"
-eit_windows = 8
-ett_unique_extension = true
-
-[[carrier]]
-id = 1
-tsid = 0x0101
-destination = "239.10.0.1:5000"
-
-  [[carrier.program]]
-  number = 1
-  service = "wall"
-  video = { codec = "mpeg2video", width = 1280, height = 720, fps = "60000/1001" }
-  rate = { min_kbps = 3000, max_kbps = 12000, weight = 1.0 }   # static: min = max
-  audio = [ { language = "eng", layout = "stereo", kbps = 192 } ]
-  source = { live = "studio", standby = "none", slate = "default" }
-
-[[service]]
-id = "wall"
-name = "WALL"                   # short_name, at most 7 characters
-long_name = "Live Wall"
-channel = "20.1"                # two-part, unique across the plant
-# source_id is allocated on first run and stored; set it here only to pin it
-
-[[input]]
-id = "studio"
-kind = "rtmp_listen"
-bind = "127.0.0.1:1935"
-path = "/live/wall"
-
-[timeline]
-jitter_buffer = "1s"            # J
-reset_threshold = "500ms"
-max_skew_ppm = 500
-
-[fallback]
-hold = "1s"
-promote_after = "3s"
-encoder_timeout = "2s"
-
-[statmux]
-enabled = false
-alpha = 0.85
-max_step = 0.15
-
-[device]
-base_url = "http://10.42.0.184"
-credentials_file = "/run/credentials/totalblonder/eqam"
-reconcile = "report"            # report | apply
-status_interval = "30s"
-defect_d = "reboot"             # none | reboot | restart_mux_sync | patch
-defect_d_at = "04:30"
-
-  [[device.rf_module]]          # exactly four
-  module = 1
-  first_channel = 2
-  qam = "256B"
-  plan = "STD"
-  carriers_on = [true, true, true, true]
-
-[probe]
-enabled = true
-device_id = "auto"
-tuner = 0
-capture = "15s"
-```
-
-Validation at load, all fatal: unique TSIDs, unique channel numbers, unique destinations, at
-most 6 programs per carrier and 3 audio streams per program, PIDs inside 0x0030–0x1FEF, the
-sum of `min_kbps` plus audio, tables and the null floor within `ts_rate`, video formats legal
-for the codec (§8.2), and `max_kbps` within the codec's buffer limit. An audio track's
-`codec` is `ac3` (default) or `eac3`; its `kbps` is an A/52 rate up to 448 for AC-3, or 32 to
-640 for E-AC-3 (§8.3); and every mode it may send must be one the encoder can build at its
-rate.
+Validation at load, all fatal: unique TSIDs, channel numbers, source ids and destinations; at
+most 6 programs per carrier and 3 audio streams per program; PIDs inside 0x0030–0x1FEF; the
+sum of the video rates (floors with the statmux, ceilings without) plus audio, tables and the
+null floor within the carrier rate; the carrier rate within its RF module's payload; video
+formats legal for the codec (§8.2) and `max_kbps` within the codec's buffer limit; every mode
+an audio track may send buildable by the encoder at its rate; audio languages that are ISO
+639-2 codes; each input's keys those of its kind; each carrier's mux configuration accepted by
+`tb_mux`. What loads but has no effect is a warning that names the key.
 
 ### 13.3 Persistence
 
-SQLite through `rusqlite` (bundled), one file, WAL mode. It holds only what
-must survive a restart:
+One JSON file, `[state] file`, by default `state.json` in `$STATE_DIRECTORY` (systemd sets it
+for a unit with `StateDirectory=`, as the NixOS module's has). It is replaced atomically and
+holds only what must survive a restart:
 
-- `services(id, source_id, name, …)`: `source_id` allocation, never reused (§7.1).
-- `table_versions(carrier, pid, table_id, extension, version, content_hash)`: so versions
-  increment across restarts and stay unchanged when content is unchanged (§7.3).
-- `events(service_id, event_id, start, length, title, text, rating)`: the guide schedule;
-  `event_id` is allocated per service and stable for the event's life (standards-digest §3.5).
-- `device_log(time, action, form, before, after)`: every write sent to the modulator.
-- `probe_results(time, carrier, …)`: recent history, bounded.
+- `versions`: each carrier's table versions and content digests, so versions increment across
+  restarts and stay unchanged when content is unchanged (§7.3).
+- `source_ids`: the service each source_id was given to. A source_id that served one service
+  is never given to another (§7.1); the server refuses to start on one.
 
-The TOML file is the source of the lineup and of all settings. SQLite never overrides it. No
-media is written to disk except failed probe captures (§11.1).
+Without a state file nothing is kept; the server warns and exports `state_persisted 0`. The
+TOML file is the source of the lineup and of all settings; the state file never overrides it.
+No media is written to disk except failed probe captures (§11.1).
 
 ## 14. Capacity estimates
 
