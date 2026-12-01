@@ -1391,6 +1391,15 @@ impl Encoder {
         Ok(())
     }
 
+    /// Session `s`'s priority for the deadline policy (`SessionConfig::priority`) from the
+    /// next tick: its importance was changed by a reload of the server's configuration.
+    pub fn set_priority(&mut self, s: SessionId, priority: i32) -> Result<(), EncoderError> {
+        self.between_ticks()?;
+        let si = self.si(s)?;
+        self.sessions[si].cfg.priority = priority;
+        Ok(())
+    }
+
     /// The next submitted frame starts a new closed GOP.
     pub fn force_keyframe(&mut self, s: SessionId) -> Result<(), EncoderError> {
         self.between_ticks()?;

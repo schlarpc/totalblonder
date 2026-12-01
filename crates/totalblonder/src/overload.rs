@@ -102,6 +102,14 @@ impl Governor {
         }
     }
 
+    /// The settings change (a reload of the configuration, SPEC §13.4): from the next
+    /// decision on; the back-off of `recover` starts again from the new value. What was
+    /// sampled stays.
+    pub fn set_plan(&mut self, plan: OverloadPlan) {
+        self.plan = plan;
+        self.recover = plan.recover;
+    }
+
     /// What `recover` is now (after back-off).
     pub fn recover(&self) -> u64 {
         self.recover

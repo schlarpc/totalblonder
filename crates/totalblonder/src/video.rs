@@ -721,9 +721,24 @@ pub fn h264_picture_bytes(plans: &[&ProgramPlan], card: bool) -> (u64, u64) {
     (if card { host } else { 0 }, host)
 }
 
+/// The hub's tick, 27 MHz ticks: the shortest frame period over every format a program of
+/// `plans` may code (its ladder; SPEC §12.1). Every program's period must be a whole number
+/// of ticks, so a reload may not bring a shorter one (`crate::reload::Limits`).
+pub fn hub_tick(plans: &[&ProgramPlan]) -> u64 {
+    plans
+        .iter()
+        .flat_map(|p| p.ladder.iter().copied().chain([p.format]))
+        .map(|f| {
+            let (n, d) = f.fps();
+            HZ * u64::from(d) / u64::from(n)
+        })
+        .min()
+        .unwrap_or(HZ / 30)
+}
+
 /// Bytes of one picture of `p`'s largest format: over its ladder, and the rasters of each
 /// rung's class it may follow its input to (SPEC §9.4.3).
-fn h264_picture_bytes_of(p: &ProgramPlan) -> u64 {
+pub fn h264_picture_bytes_of(p: &ProgramPlan) -> u64 {
     p.ladder
         .iter()
         .flat_map(|&f| {
@@ -876,6 +891,31 @@ pub struct HubTiming {
     pub end: Option<u64>,
     /// Where the hub accounts its ticks.
     pub stats: HubStats,
+}
+
+/// A reload's part for the hub (SPEC §13.4, [`crate::reload`]), carried out at its next tick:
+/// the settings at once; each program's floor, weight, importance, names and subtitle file
+/// at once; a program whose stream changes is switched to its new plan through the
+/// step-down's machinery (SPEC §12.1) as soon as no other switch is in progress.
+pub struct HubReload {
+    /// The programs that change, each with its captions when its subtitle file changes (read
+    /// before, off the hub's thread).
+    pub programs: Vec<(crate::reload::ProgramChange, Option<Subtitles>)>,
+    /// The statmux's settings.
+    pub statmux: Option<crate::config::StatmuxPlan>,
+    /// The overload governor's settings.
+    pub overload: Option<crate::config::OverloadPlan>,
+}
+
+/// The program `want` codes the same stream as `have`: no encoder switch is needed to go from
+/// one to the other (only what the statmux, the governor or the tables use differs).
+fn same_stream(want: &ProgramPlan, have: &ProgramPlan) -> bool {
+    want.format == have.format
+        && want.max_bps == have.max_bps
+        && want.vbv_bits == have.vbv_bits
+        && want.film == have.film
+        && want.codec == have.codec
+        && want.raster_source == have.raster_source
 }
 
 /// Notes that the picture presented at `pts` was submitted now (the last two seconds' at
@@ -1867,6 +1907,7 @@ pub fn run<D: SurfaceDevice>(
     overload: Option<OverloadSetup>,
     card: Option<CardSetup>,
     h264: Option<H264Setup>,
+    reload: Option<std::sync::mpsc::Receiver<HubReload>>,
     clock: &dyn Clock,
 ) -> Result<(), String> {
     let plans: Vec<&ProgramPlan> = sessions.iter().map(|s| &s.plan).collect();
@@ -1998,13 +2039,9 @@ pub fn run<D: SurfaceDevice>(
         let (n, d) = f.fps();
         HZ * u64::from(d) / u64::from(n)
     };
-    // (over every format a program may step to: the tick must divide them all)
-    let tick = sessions
-        .iter()
-        .flat_map(|s| s.ladder.iter().map(|p| p.format).chain([s.plan.format]))
-        .map(period)
-        .min()
-        .unwrap_or(HZ / 30);
+    // (over every format a program may step to: the tick must divide them all; a reload may
+    // bring no shorter one, `crate::reload::Limits`)
+    let tick = hub_tick(&sessions.iter().map(|s| &s.plan).collect::<Vec<_>>());
     let mut every: Vec<u64> = sessions
         .iter()
         .map(|s| period(s.plan.format) / tick)
@@ -2030,10 +2067,13 @@ pub fn run<D: SurfaceDevice>(
         }
         move |f: Format| v.iter().find(|(g, _)| *g == f).map_or(1, |(_, n)| *n)
     };
+    // (made whether or not it is on, or any program has a ladder: a reload may change both;
+    // off, or with nothing to step, it decides nothing)
     let mut gov = overload
         .as_ref()
-        .filter(|o| o.plan.enabled && sessions.iter().any(|s| s.ladder.len() > 1))
         .map(|o| Governor::new(o.plan, sessions.len(), timing.p0));
+    // per program: a reload changed its stream, and from when its switch may be made
+    let mut reload_switch: Vec<Option<u64>> = vec![None; sessions.len()];
     let mut next_sample = timing.p0 + HZ;
     // the encoder counters: each encoder's values when last copied out
     let mut next_stats = timing.p0 + HZ;
@@ -2171,6 +2211,75 @@ pub fn run<D: SurfaceDevice>(
             }
         }
         let woke = Instant::now();
+        // A reload (SPEC §13.4): what it changes in place now; a program's new stream is
+        // switched to below, when no other switch is in progress.
+        for r in reload
+            .iter()
+            .flat_map(|rx| rx.try_iter().collect::<Vec<_>>())
+        {
+            let mut cx = Cx {
+                eng: &mut eng,
+                dc: dc.as_mut(),
+            };
+            if let (Some(p), Some(m)) = (r.statmux, sm.as_mut()) {
+                for ctl in m.ctl.iter_mut().flatten() {
+                    if let Err(e) = ctl.set_tuning(p.alpha, p.max_step, p.hysteresis) {
+                        tracing::error!("reload: the statmux's settings: {e}");
+                    }
+                }
+            }
+            if let (Some(p), Some(g)) = (r.overload, gov.as_mut()) {
+                g.set_plan(p);
+            }
+            for (c, capt) in r.programs {
+                let Some(i) = sessions.iter().position(|s| s.plan.service == c.service) else {
+                    tracing::error!(service = c.service, "reload: no such program in the hub");
+                    continue;
+                };
+                let s = &mut sessions[i];
+                // (the rung is the program's shared state: its decoder threads follow it)
+                let rung = s.plan.rung.clone();
+                let at = |f: Format| {
+                    let mut p = c.plan.at(f);
+                    p.rung = rung.clone();
+                    p
+                };
+                s.ladder = c.plan.ladder.iter().map(|&f| at(f)).collect();
+                if let Some(hp) = s.pass.as_mut() {
+                    hp.top = at(c.plan.ladder.first().copied().unwrap_or(c.plan.format));
+                }
+                if c.video {
+                    // the stream stays until the switch; what the tables and the governor
+                    // read changes now
+                    s.plan.psip = c.plan.psip.clone();
+                    s.plan.priority = c.plan.priority;
+                    reload_switch[i] = Some(wake);
+                } else {
+                    s.plan = at(s.plan.format);
+                }
+                if c.priority {
+                    encs[i].set_priority(&mut cx, c.plan.priority);
+                }
+                if c.captions {
+                    s.captioner = capt;
+                }
+                if c.limits
+                    && let Some(ctl) = sm
+                        .as_mut()
+                        .and_then(|m| m.ctl.get_mut(s.carrier))
+                        .and_then(Option::as_mut)
+                {
+                    let params = tb_statmux::ProgramParams {
+                        min_bps: s.plan.min_bps,
+                        max_bps: s.plan.max_bps,
+                        weight: s.plan.weight,
+                    };
+                    if let Err(e) = ctl.set_limits(s.plan.index, params) {
+                        tracing::error!(parent: &s.ctx, "reload: the statmux's limits: {e}");
+                    }
+                }
+            }
+        }
         // Passthrough: what each opted-in program's decoder thread sent, carried out.
         for i in 0..sessions.len() {
             let msgs: Vec<PassVideo> = match &sessions[i].pass {
@@ -3129,6 +3238,39 @@ pub fn run<D: SurfaceDevice>(
                 }
             }
         }
+        // A reload that changed a program's stream (SPEC §13.4): a switch to its new plan at
+        // its rung (the last of a shorter ladder), at the input's raster, when no switch of
+        // any program is in progress (the arenas keep room for one more session of each
+        // format, `runtime::start_video`), one program at a time.
+        if step.is_none() {
+            let idle = closing.is_empty() && resume.iter().all(Option::is_none);
+            for i in 0..sessions.len() {
+                let Some(from) = reload_switch[i] else {
+                    continue;
+                };
+                if wake < from
+                    || !idle
+                    || !matches!(pass_state[i], PassState::Off)
+                    || !film_at_frame(film[i].as_ref())
+                {
+                    continue;
+                }
+                reload_switch[i] = None;
+                let s = &mut sessions[i];
+                let r = s.plan.rung.get().min(s.ladder.len().saturating_sub(1));
+                let Some(want) = s.ladder.get(r).map(|p| p.with_raster(src_size[i])) else {
+                    continue;
+                };
+                if same_stream(&want, &s.plan) {
+                    s.plan = want;
+                    s.plan.rung.set(r);
+                    s.rung_gauge.set(r as u64);
+                    continue;
+                }
+                step = Some((i, want, r, "reload"));
+                break;
+            }
+        }
         // `[experiment] switch_every_s` (GUIDE §13): a new session of the format the program is
         // on, when it is not switching already (else at the next tick).
         if step.is_none() {
@@ -3275,6 +3417,10 @@ pub fn run<D: SurfaceDevice>(
                             // (the class's raster stays, scaled; not tried again until the
                             // input's size changes)
                             raster_refused[i] = Some(new_plan.format);
+                        }
+                        if why == "reload" {
+                            // (the arenas had no room now: tried again in a second)
+                            reload_switch[i] = Some(wake + HZ);
                         }
                         let old_params = params_of(&sessions[i].plan);
                         if let Some(Ok(r)) = sm

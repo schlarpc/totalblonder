@@ -1,16 +1,23 @@
 //! The control API (SPEC §13.1), first part: health and metrics over plain HTTP/1.1 on a
-//! configured address (the bind address is the access control). Read-only.
+//! configured address (the bind address is the access control). Read-only but for one
+//! request, the reload.
 //!
-//! - `GET /healthz` → `ok`, or `degraded: ` and why (an `[experiment]` table is set)
+//! - `GET /healthz` → `ok`, or `degraded: ` and why (an `[experiment]` table is set, the
+//!   configuration file's last reload was refused or invalid)
 //! - `GET /api/metrics` → Prometheus text (SPEC §11.3 names)
 //! - `GET /api/config` → the plan the server runs, every default and derived value with why,
-//!   secrets redacted (`config::explain`)
+//!   secrets redacted (`config::explain`), and `reload`: its generation and the last
+//!   reload's report
+//! - `POST /api/reload` → reloads the configuration file, as `SIGHUP` does (SPEC §13.4), and
+//!   answers with the report: 200 applied or unchanged, 409 refused (a key needs a restart),
+//!   422 invalid, 500 failed
 //! - `GET /api/state` → one JSON object: `series`, the same values as an array of
 //!   `{name, labels, value}`, and one member per document a part of the server adds
 //!   ([`Registry::add_doc`]; `passthrough`). (Until 2026-11-30 the whole answer was that array.)
 //!
 //! Deliberately small: one thread, one request per connection, a 2 s read timeout, requests
-//! over 8 KiB refused. Nothing it does can affect the stream: it only reads atomics.
+//! over 8 KiB refused. Nothing it reads can affect the stream: it only reads atomics. A reload
+//! is carried out by the server's main thread; this thread waits for its report.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -85,7 +92,17 @@ pub struct Registry {
     config: Option<Doc>,
     /// Why the server is degraded, said by `/healthz` ([`Registry::degraded`]).
     degraded: Vec<String>,
+    /// Reasons that come and go, asked when `/healthz` is ([`Registry::add_health`]).
+    health: Vec<Health>,
+    /// `POST /api/reload` ([`Registry::set_reload`]).
+    reload: Option<Reload>,
 }
+
+/// A reason `/healthz` may give, asked each time: `Some(why)` while degraded.
+pub type Health = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+/// A reload, carried out when `POST /api/reload` asks: its report, or why none came.
+pub type Reload = Arc<dyn Fn() -> Result<crate::reload::Report, String> + Send + Sync>;
 
 /// A document of the state API made when it is asked for (`/api/state` field `name`).
 pub type Doc = Arc<dyn Fn() -> serde_json::Value + Send + Sync>;
@@ -142,12 +159,47 @@ impl Registry {
         self.degraded.push(why.into());
     }
 
+    /// Adds a reason `/healthz` asks for each time ([`Health`]).
+    pub fn add_health(&mut self, h: Health) {
+        self.health.push(h);
+    }
+
+    /// Sets what `POST /api/reload` does.
+    pub fn set_reload(&mut self, r: Reload) {
+        self.reload = Some(r);
+    }
+
     /// The answer of `/healthz`.
     pub fn health(&self) -> String {
-        if self.degraded.is_empty() {
+        let mut why = self.degraded.clone();
+        why.extend(self.health.iter().filter_map(|h| h()));
+        if why.is_empty() {
             "ok\n".to_owned()
         } else {
-            format!("degraded: {}\n", self.degraded.join("; "))
+            format!("degraded: {}\n", why.join("; "))
+        }
+    }
+
+    /// `POST /api/reload`: status, and the report as JSON.
+    fn reload(&self) -> (&'static str, String) {
+        use crate::reload::Outcome;
+        let Some(r) = &self.reload else {
+            return ("404 Not Found", "no reload\n".to_owned());
+        };
+        match r() {
+            Ok(rep) => (
+                match rep.result {
+                    Outcome::Applied | Outcome::Unchanged => "200 OK",
+                    Outcome::Refused => "409 Conflict",
+                    Outcome::Invalid => "422 Unprocessable Entity",
+                    Outcome::Failed => "500 Internal Server Error",
+                },
+                format!("{}\n", rep.json()),
+            ),
+            Err(e) => (
+                "503 Service Unavailable",
+                format!("{}\n", serde_json::json!({ "error": e })),
+            ),
         }
     }
 
@@ -240,10 +292,14 @@ fn respond(mut s: TcpStream, reg: &Registry) {
             None => ("404 Not Found", "text/plain", "not found\n".to_owned()),
         },
         ("GET", _) => ("404 Not Found", "text/plain", "not found\n".to_owned()),
+        ("POST", "/api/reload") => {
+            let (status, body) = reg.reload();
+            (status, "application/json", body)
+        }
         _ => (
             "405 Method Not Allowed",
             "text/plain",
-            "read-only\n".to_owned(),
+            "read-only but for POST /api/reload\n".to_owned(),
         ),
     };
     let _ = write!(

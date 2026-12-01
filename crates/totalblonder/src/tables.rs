@@ -191,32 +191,98 @@ fn report_skipped(cycle: &tb_telemetry::Wide, tsid: u16, s: tb_psip::build::Skip
         .level(tracing::Level::WARN);
 }
 
-/// Rebuilds every `period` of process time until the clock stops, saving versions to `file`
-/// whenever one changed.
-#[allow(clippy::too_many_arguments, reason = "the table thread's whole setup")]
-pub fn run(
-    mut targets: Vec<TableTarget>,
-    guide: GuideConfig,
-    ratings: &[tb_psip::rating::RatingSystem],
-    leap: LeapSeconds,
-    period: u64,
-    clock: &dyn Clock,
-    file: Option<StateFile>,
-    mut schedule: Option<crate::schedule::ScheduleFile>,
-) {
+/// Where a reload leaves what the table thread builds from (SPEC §13.4): taken at the
+/// thread's next second, and the tables rebuilt then.
+pub type TablesMailbox = std::sync::Arc<std::sync::Mutex<Option<crate::reload::TablesChange>>>;
+
+/// Makes the schedule file's reader for a path and the rating systems (`None`: no schedule),
+/// with the HLS inputs' guide feeds and the plant's services: at start, and when a reload
+/// changes either.
+pub type MakeSchedule = Box<
+    dyn Fn(
+            Option<std::path::PathBuf>,
+            &[tb_psip::rating::RatingSystem],
+        ) -> Option<crate::schedule::ScheduleFile>
+        + Send,
+>;
+
+/// The table thread's settings besides the carriers ([`TableTarget`]).
+pub struct TablesSetup {
+    /// The guide's settings.
+    pub guide: GuideConfig,
+    /// The rating systems of our own.
+    pub ratings: Vec<tb_psip::rating::RatingSystem>,
+    /// The schedule file's path.
+    pub schedule: Option<std::path::PathBuf>,
+    /// GPS − UTC.
+    pub leap: LeapSeconds,
+    /// How often the tables are rebuilt, process ticks (at least a second).
+    pub period: u64,
+    /// Where the versions are kept.
+    pub file: Option<StateFile>,
+    /// The schedule's reader, made again when a reload changes its path or the ratings.
+    pub make_schedule: MakeSchedule,
+    /// A reload's changes, if the server takes reloads.
+    pub reload: Option<TablesMailbox>,
+}
+
+/// Rebuilds every `period` of process time until the clock stops, saving versions to the
+/// state file whenever one changed. Once a second it looks for a reload's changes
+/// ([`TablesSetup::reload`]): the lineups' names, the guide's settings, the ratings and the
+/// schedule file are replaced and the tables rebuilt at once, so each table whose content
+/// changed takes the next version (`tb_psip::version`: versions change only with content).
+/// Without a reload the rebuilds are at the same times as ever.
+pub fn run(mut targets: Vec<TableTarget>, setup: TablesSetup, clock: &dyn Clock) {
+    let TablesSetup {
+        mut guide,
+        mut ratings,
+        schedule: mut schedule_path,
+        leap,
+        period,
+        file,
+        make_schedule,
+        reload,
+    } = setup;
+    let mut schedule = make_schedule(schedule_path.clone(), &ratings);
     let mut t = clock.now();
+    let mut due = t;
     loop {
-        let unix = clock.unix_nanos_at(t).div_euclid(1_000_000_000) as i64;
-        rebuild(
-            &mut targets,
-            &guide,
-            ratings,
-            leap,
-            unix,
-            file.as_ref(),
-            schedule.as_mut(),
-        );
-        t += period.max(HZ);
+        if let Some(c) = reload
+            .as_ref()
+            .and_then(|m| m.lock().unwrap_or_else(|e| e.into_inner()).take())
+        {
+            for target in targets.iter_mut() {
+                if let Some((_, l)) = c
+                    .lineups
+                    .iter()
+                    .find(|(_, l)| l.tsid() == target.lineup.tsid())
+                {
+                    target.lineup = l.clone();
+                }
+            }
+            guide = c.guide;
+            if c.schedule != schedule_path || c.ratings != ratings {
+                schedule = make_schedule(c.schedule.clone(), &c.ratings);
+            }
+            schedule_path = c.schedule;
+            ratings = c.ratings;
+            tracing::info!("tables: a reload's changes taken; rebuilt now");
+            due = t;
+        }
+        if t >= due {
+            let unix = clock.unix_nanos_at(t).div_euclid(1_000_000_000) as i64;
+            rebuild(
+                &mut targets,
+                &guide,
+                &ratings,
+                leap,
+                unix,
+                file.as_ref(),
+                schedule.as_mut(),
+            );
+            due = t + period.max(HZ);
+        }
+        t = (t + HZ).min(due);
         if !clock.sleep_until(t) {
             return;
         }

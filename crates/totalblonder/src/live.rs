@@ -174,7 +174,7 @@ pub struct LiveTarget {
     pub lock: Option<u64>,
     /// The program's priority: of two inputs that cannot both be decoded whole, the one with
     /// the lower goes to key frames first ([`crate::placement`]).
-    pub priority: i32,
+    pub priority: crate::decode::Priority,
     /// Pictures decoded on the card stay there: where the hub's answer comes (how, and this
     /// decoder's exported region if the device works with regions), and this decoder's index.
     /// `None`: every picture comes through host memory.
@@ -467,7 +467,7 @@ pub fn run_decoder(
     // the session's fallback has been logged
     let mut fell_back = false;
     // the input's place as measured, and whether the governor has moved it from the table's
-    let mut load = admission.enter(name, target.priority, on_card);
+    let mut load = admission.enter(name, target.priority.clone(), on_card);
     let mut moved = false;
     // The input's stamps, carried on across its jumps, and its runs (`continuity`).
     let mut cont = crate::continuity::Continuity::new();

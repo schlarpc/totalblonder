@@ -337,6 +337,14 @@ impl Governor {
         }
     }
 
+    /// The input's program's priority changed (a reload of the configuration): from the next
+    /// decision on.
+    pub fn set_priority(&mut self, id: usize, priority: i32) {
+        if let Some(Some(e)) = self.inputs.get_mut(id) {
+            e.priority = priority;
+        }
+    }
+
     /// The input's place.
     pub fn level(&self, id: usize) -> Option<Level> {
         self.inputs.get(id)?.as_ref().map(|e| e.level)

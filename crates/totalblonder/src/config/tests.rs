@@ -189,6 +189,40 @@ fn the_example_lists_every_key_with_its_default() {
     assert!(wrong.is_empty(), "not the default: {wrong:#?}");
 }
 
+/// Every key the schema accepts has a reload class (`reload::KEYS`, SPEC §13.4's table), and
+/// every entry of the table names keys of the schema: a new key cannot be left out of the
+/// reload's classification, and the table names nothing that is gone.
+#[test]
+fn every_key_has_a_reload_class() {
+    use crate::reload::keys::{KEYS, fold, rule_of};
+    let schema: std::collections::BTreeSet<String> = crate::schema_keys::keys::<schema::File>()
+        .iter()
+        .map(|k| fold(k))
+        .collect();
+    // (a table is not a change of its own: the diff goes into it, `reload::changed_keys`; a
+    // list of tables is, as is each element added or removed)
+    let table = |k: &String| schema.iter().any(|s| s.starts_with(&format!("{k}.")));
+    let missing: Vec<&String> = schema
+        .iter()
+        .filter(|k| !table(k) && rule_of(k).is_none())
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "keys with no reload class: {missing:#?}"
+    );
+    let stale: Vec<&str> = KEYS
+        .iter()
+        .map(|r| r.key)
+        .filter(|k| match k.strip_suffix(".*") {
+            Some(p) => !schema.iter().any(|s| s.starts_with(p)),
+            // (an element of a list: the walk names its keys, `carrier[].id`)
+            None if k.ends_with("[]") => !schema.iter().any(|s| s.starts_with(&format!("{k}."))),
+            None => !schema.contains(*k),
+        })
+        .collect();
+    assert!(stale.is_empty(), "reload classes of no key: {stale:#?}");
+}
+
 #[test]
 fn example_loads() {
     let p = load(EXAMPLE).unwrap();

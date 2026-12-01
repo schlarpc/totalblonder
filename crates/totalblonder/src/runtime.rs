@@ -286,7 +286,11 @@ fn start_live(
     delay: u64,
     epoch: Instant,
     (crew, stop): (&Crew, &Arc<AtomicBool>),
-    (reg, board): (&mut Registry, &crate::pass::PassBoard),
+    (reg, board, priorities): (
+        &mut Registry,
+        &crate::pass::PassBoard,
+        &std::collections::HashMap<String, crate::decode::Priority>,
+    ),
 ) -> anyhow::Result<(LiveMap, Vec<std::thread::JoinHandle<()>>, Option<CardLink>)> {
     let mut map = LiveMap::new();
     let mut threads = Vec::new();
@@ -483,7 +487,10 @@ fn start_live(
             grid: (p0, 900_900),
             // 59.94 Hz: a field of an interlaced program, a frame of a 720p one
             lock: plant.input_clock_locked.then_some(450_450),
-            priority: p.priority,
+            priority: priorities
+                .get(&p.service)
+                .cloned()
+                .unwrap_or_else(|| crate::decode::Priority::new(p.priority)),
             card: card.as_ref().map(|c| (Arc::clone(&c.regions), decoder)),
             hold: if pass.is_some() {
                 crate::pass::decoder_hold(&plant.passthrough, delay)
@@ -814,9 +821,8 @@ fn service_infos(plant: &Plant) -> Vec<crate::telemetry::ServiceInfo> {
         .collect()
 }
 
-#[allow(clippy::too_many_arguments, reason = "the hub thread's whole setup")]
-fn hub<D: crate::surface::SurfaceDevice>(
-    dev: D,
+/// What the hub thread is started with besides its device.
+struct HubSetup {
     xf_blocks: Option<u32>,
     sessions: Vec<HubSession>,
     timing: HubTiming,
@@ -824,14 +830,32 @@ fn hub<D: crate::surface::SurfaceDevice>(
     overload: Option<video::OverloadSetup>,
     card: Option<video::CardSetup>,
     h264: Option<video::H264Setup>,
+    reload: Option<std::sync::mpsc::Receiver<video::HubReload>>,
+}
+
+fn hub<D: crate::surface::SurfaceDevice>(
+    dev: D,
+    setup: HubSetup,
     clock: &dyn Clock,
     ready: std::sync::mpsc::Sender<Result<(), String>>,
 ) {
     let _ = ready.send(Ok(()));
     let _ctx = tracing::info_span!("video").entered();
+    let HubSetup {
+        xf_blocks,
+        sessions,
+        timing,
+        statmux,
+        overload,
+        card,
+        h264,
+        reload,
+    } = setup;
     let blocks = xf_blocks.unwrap_or_else(|| dev.xf_blocks());
     let eng = Engine::with_xf_blocks(dev, video::encoder_options(), 5.0, blocks);
-    if let Err(e) = video::run(eng, sessions, timing, statmux, overload, card, h264, clock) {
+    if let Err(e) = video::run(
+        eng, sessions, timing, statmux, overload, card, h264, reload, clock,
+    ) {
         tracing::error!("video hub stopped: {e}");
     }
 }
@@ -903,6 +927,7 @@ fn start_video(
     sessions: Vec<HubSession>,
     timing: HubTiming,
     card: Option<video::CardSetup>,
+    reload: Option<std::sync::mpsc::Receiver<video::HubReload>>,
     clock: Box<dyn Clock>,
     (crew, stop): (&Crew, &Arc<AtomicBool>),
 ) -> anyhow::Result<std::thread::JoinHandle<()>> {
@@ -939,6 +964,18 @@ fn start_video(
             cfgs.push(video::session_config(&s.plan, all[i].gop_phase, 1));
         }
     }
+    // A reload's switch (SPEC §13.4): one more session of each format the plant's MPEG-2
+    // programs may code, for the new session opened while the old one ends (the hub makes
+    // one such switch at a time).
+    let mut formats: Vec<crate::config::Format> = Vec::new();
+    for s in sessions.iter().filter(|s| mpeg2(s)) {
+        for p in &s.ladder {
+            if !formats.contains(&p.format) {
+                formats.push(p.format);
+                cfgs.push(video::session_config(p, 0, 1));
+            }
+        }
+    }
     let (conv_bytes, stage_bytes) = card
         .as_ref()
         .map_or((0, 0), |c| (c.conv_bytes, c.stage_bytes));
@@ -963,55 +1000,32 @@ fn start_video(
         plan: plant.overload,
         pcr_ms: plant.output.pcr_interval_ms,
     });
+    let setup = HubSetup {
+        xf_blocks,
+        sessions,
+        timing,
+        statmux,
+        overload,
+        card,
+        h264,
+        reload,
+    };
     let (tx, rx) = std::sync::mpsc::channel();
     let h = crew.spawn_timely("video-hub".into(), RT_VIDEO, stop, move || match kind {
         VideoDevice::Ref => match tb_device_ref::RefDevice::new(arenas) {
-            Ok(d) => hub(
-                Guarded::with_snapshots(d),
-                xf_blocks,
-                sessions,
-                timing,
-                statmux,
-                overload,
-                card,
-                h264,
-                clock.as_ref(),
-                tx,
-            ),
+            Ok(d) => hub(Guarded::with_snapshots(d), setup, clock.as_ref(), tx),
             Err(e) => {
                 let _ = tx.send(Err(format!("reference device: {e}")));
             }
         },
         VideoDevice::Cuda(gpu) => match CudaDevice::new(gpu as i32, arenas, &Cuda::IMAGE) {
-            Ok(d) => hub(
-                guarded(d),
-                xf_blocks,
-                sessions,
-                timing,
-                statmux,
-                overload,
-                card,
-                h264,
-                clock.as_ref(),
-                tx,
-            ),
+            Ok(d) => hub(guarded(d), setup, clock.as_ref(), tx),
             Err(e) => {
                 let _ = tx.send(Err(format!("CUDA device {gpu}: {e}")));
             }
         },
         VideoDevice::Hip(gpu) => match HipDevice::new(gpu as i32, arenas, &Hip::IMAGE) {
-            Ok(d) => hub(
-                guarded(d),
-                xf_blocks,
-                sessions,
-                timing,
-                statmux,
-                overload,
-                card,
-                h264,
-                clock.as_ref(),
-                tx,
-            ),
+            Ok(d) => hub(guarded(d), setup, clock.as_ref(), tx),
             Err(e) => {
                 let _ = tx.send(Err(format!("HIP device {gpu}: {e}")));
             }
@@ -1024,8 +1038,72 @@ fn start_video(
     }
 }
 
-/// Runs the plant.
+/// Where the running configuration came from, for reloads (SPEC §13.4).
+#[derive(Debug, Clone, Default)]
+pub struct Reloads {
+    /// The file (`--config`): read again on `SIGHUP` or `POST /api/reload` (real time).
+    pub path: Option<PathBuf>,
+    /// The text the plan was loaded from.
+    pub text: String,
+    /// Offline: reloads at stream times, each from its file (`--reload-at SECONDS FILE`).
+    pub at: Vec<(Duration, PathBuf)>,
+    /// Skip the host checks of `--check --env` in a reload (tests).
+    pub skip_env: bool,
+}
+
+/// What the main thread's reload hands the control API: a request, answered with the report.
+type ReloadRequest = std::sync::mpsc::SyncSender<crate::reload::Report>;
+
+/// Every program's importance as its decoder threads read it, by service id.
+fn priorities(plant: &Plant) -> std::collections::HashMap<String, crate::decode::Priority> {
+    plant
+        .carriers
+        .iter()
+        .flat_map(|c| &c.programs)
+        .map(|p| (p.service.clone(), crate::decode::Priority::new(p.priority)))
+        .collect()
+}
+
+/// The schedule file's reader for a path and the rating systems, with the HLS inputs' guide
+/// feeds (real time) and the plant's services (`tables::MakeSchedule`).
+fn make_schedule(
+    feeds: Option<crate::schedule::Feeds>,
+    has_hls: bool,
+    services: Vec<String>,
+) -> tables::MakeSchedule {
+    Box::new(move |path, ratings| match path {
+        Some(p) => {
+            let s = crate::schedule::ScheduleFile::with_ratings(p, ratings.to_vec());
+            let s = match &feeds {
+                Some(f) => s.with_feeds(f.clone()),
+                None => s,
+            };
+            Some(s.with_services(services.clone()))
+        }
+        None if has_hls => feeds.clone().map(crate::schedule::ScheduleFile::feeds_only),
+        None => None,
+    })
+}
+
+/// The Unix time now, seconds.
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// Runs the plant, without reloads.
 pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::Result<()> {
+    run_with(plant, mode, Reloads::default(), tel)
+}
+
+/// Runs the plant; `reloads` says where its configuration came from, for reloads.
+pub fn run_with(
+    plant: Plant,
+    mode: Mode,
+    reloads: Reloads,
+    tel: &tb_telemetry::Telemetry,
+) -> anyhow::Result<()> {
     let delay = plant.output.delay_ms * (HZ / 1000);
     // Frame 0 is presented one Δ after start plus a little, so its submission is at t ≈ 0.
     let p0 = delay + HZ / 10;
@@ -1103,6 +1181,7 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
             let audio = std::thread::spawn(move || {
                 crate::audio::run(tracks, p0, delay, Some(end), &aworker)
             });
+            let (hub_tx, hub_rx) = std::sync::mpsc::sync_channel(8);
             let video = start_video(
                 &plant,
                 // (an offline run is not timed: its device is not a card on the clock)
@@ -1120,6 +1199,7 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
                     stats: video::HubStats::default(),
                 },
                 None,
+                Some(hub_rx),
                 Box::new(vworker),
                 // An offline hub ends by itself at `end`: that is not a fall.
                 (&Crew::default(), &Arc::new(AtomicBool::new(true))),
@@ -1135,25 +1215,44 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
                     tables: tables.clone(),
                 })
                 .collect();
-            let (guide, leap) = (plant.guide, plant.leap);
-            let vfile = plant.state.clone().map(tables::StateFile::new);
-            let ratings = plant.ratings.clone();
-            let sfile = plant.schedule.clone().map(|p| {
-                crate::schedule::ScheduleFile::with_ratings(p, ratings.clone())
-                    .with_services(source_ids(&plant).into_iter().map(|(_, s)| s))
-            });
-            let tables = std::thread::spawn(move || {
-                tables::run(
-                    targets,
-                    guide,
-                    &ratings,
-                    leap,
-                    10 * HZ,
-                    &tworker,
-                    vfile,
-                    sfile,
-                )
-            });
+            let mailbox = tables::TablesMailbox::default();
+            let setup = tables::TablesSetup {
+                guide: plant.guide,
+                ratings: plant.ratings.clone(),
+                schedule: plant.schedule.clone(),
+                leap: plant.leap,
+                period: 10 * HZ,
+                file: plant.state.clone().map(tables::StateFile::new),
+                make_schedule: make_schedule(
+                    None,
+                    false,
+                    source_ids(&plant).into_iter().map(|(_, s)| s).collect(),
+                ),
+                reload: Some(mailbox.clone()),
+            };
+            let tables = std::thread::spawn(move || tables::run(targets, setup, &tworker));
+            // Reloads at stream times (`--reload-at`), in order.
+            let mut due: Vec<(u64, PathBuf)> = reloads
+                .at
+                .iter()
+                .map(|(d, p)| (d.as_nanos() as u64 * 27 / 1000, p.clone()))
+                .collect();
+            due.sort_by_key(|(t, _)| *t);
+            due.reverse();
+            let mut reloader = crate::reload::Reloader::new(
+                reloads.text.clone(),
+                plant.clone(),
+                crate::reload::Targets {
+                    hub: Some(hub_tx),
+                    tables: mailbox,
+                    priorities: priorities(&plant),
+                    running: Arc::new(std::sync::Mutex::new(plant.clone())),
+                },
+                crate::reload::ReloadStats::default(),
+                crate::reload::SharedStatus::default(),
+                vclock.unix_nanos_at(0).div_euclid(1_000_000_000) as i64,
+            );
+            reloader.check_env = !reloads.skip_env;
             std::fs::create_dir_all(&dir)?;
             let mut files: Vec<FileSink> = Vec::new();
             for c in &built.carriers {
@@ -1170,6 +1269,13 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
                 t += step;
                 if !vclock.advance_to(t) {
                     break;
+                }
+                while due.last().is_some_and(|(at, _)| *at <= t) {
+                    if let Some((_, path)) = due.pop() {
+                        let unix = vclock.unix_nanos_at(t).div_euclid(1_000_000_000) as i64;
+                        let r = reloader.reload(&path, unix);
+                        tracing::info!(at_ms = t / 27_000, "{}", r.text());
+                    }
                 }
                 for (c, f) in built.carriers.iter_mut().zip(files.iter_mut()) {
                     if c.mux.stats().slots == 0 {
@@ -1252,10 +1358,31 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
                 ));
             }
             let board = crate::pass::PassBoard::default();
+            // The plan that runs and its reloads' status (SPEC §13.4): `GET /api/config`,
+            // `/healthz`, the metrics.
+            let running = Arc::new(std::sync::Mutex::new(plant.clone()));
+            let reload_stats = crate::reload::ReloadStats::default();
+            reload_stats.register(&mut reg);
+            let status = crate::reload::SharedStatus::default();
             reg.set_config({
-                let p = plant.clone();
-                Arc::new(move || crate::config::explain::json(&p))
+                let (p, st) = (running.clone(), status.clone());
+                Arc::new(move || {
+                    let mut doc =
+                        crate::config::explain::json(&p.lock().unwrap_or_else(|e| e.into_inner()));
+                    if let Some(o) = doc.as_object_mut() {
+                        o.insert(
+                            "reload".into(),
+                            st.lock().unwrap_or_else(|e| e.into_inner()).json(),
+                        );
+                    }
+                    doc
+                })
             });
+            reg.add_health({
+                let st = status.clone();
+                Arc::new(move || st.lock().unwrap_or_else(|e| e.into_inner()).degraded())
+            });
+            let prio = priorities(&plant);
             reg.add_doc("passthrough", {
                 let b = board.clone();
                 Arc::new(move || b.json())
@@ -1268,7 +1395,7 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
                 delay,
                 epoch,
                 (&crew, &stop),
-                (&mut reg, &board),
+                (&mut reg, &board, &prio),
             )?;
             let sessions = hub_sessions(&plant, &built, &mut live, p0, delay);
             for s in &sessions {
@@ -1381,6 +1508,7 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
                 .iter()
                 .map(|c| CarrierGauges::register(&mut reg, c.id, c.programs.len()))
                 .collect();
+            let (hub_tx, hub_rx) = std::sync::mpsc::sync_channel(8);
             let video = start_video(
                 &plant,
                 xf_blocks,
@@ -1394,6 +1522,7 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
                     stats: hub_stats,
                 },
                 card,
+                Some(hub_rx),
                 Box::new(RealClock::new(epoch, stop.clone())),
                 (&crew, &stop),
             )?;
@@ -1408,37 +1537,55 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
                     tables: tables.clone(),
                 })
                 .collect();
-            let (guide, leap) = (plant.guide, plant.leap);
-            let vfile = plant.state.clone().map(tables::StateFile::new);
-            let ratings = plant.ratings.clone();
             // The schedule file, and the guide events HLS inputs publish.
             let has_hls = plant
                 .inputs
                 .iter()
                 .any(|i| matches!(i, crate::config::InputPlan::Hls { .. }));
-            let sfile = match plant.schedule.clone() {
-                Some(p) => Some(
-                    crate::schedule::ScheduleFile::with_ratings(p, ratings.clone())
-                        .with_feeds(feeds.clone())
-                        .with_services(source_ids(&plant).into_iter().map(|(_, s)| s)),
+            let mailbox = tables::TablesMailbox::default();
+            let setup = tables::TablesSetup {
+                guide: plant.guide,
+                ratings: plant.ratings.clone(),
+                schedule: plant.schedule.clone(),
+                leap: plant.leap,
+                period: 10 * HZ,
+                file: plant.state.clone().map(tables::StateFile::new),
+                make_schedule: make_schedule(
+                    Some(feeds.clone()),
+                    has_hls,
+                    source_ids(&plant).into_iter().map(|(_, s)| s).collect(),
                 ),
-                None if has_hls => Some(crate::schedule::ScheduleFile::feeds_only(feeds.clone())),
-                None => None,
+                reload: Some(mailbox.clone()),
             };
             let tclock = RealClock::new(epoch, stop.clone());
             let tables = crew.spawn("tables".into(), &stop, move || {
                 let _ctx = tracing::info_span!("tables").entered();
-                tables::run(
-                    targets,
-                    guide,
-                    &ratings,
-                    leap,
-                    10 * HZ,
-                    &tclock,
-                    vfile,
-                    sfile,
-                )
+                tables::run(targets, setup, &tclock)
             })?;
+            // The reload transaction (SPEC §13.4): run by this thread, below.
+            let mut reloader = crate::reload::Reloader::new(
+                reloads.text.clone(),
+                plant.clone(),
+                crate::reload::Targets {
+                    hub: Some(hub_tx),
+                    tables: mailbox,
+                    priorities: prio,
+                    running,
+                },
+                reload_stats,
+                status,
+                unix_now(),
+            );
+            reloader.check_env = !reloads.skip_env;
+            let (reload_tx, reload_rx) = std::sync::mpsc::sync_channel::<ReloadRequest>(4);
+            reg.set_reload(Arc::new(move || {
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                reload_tx
+                    .try_send(tx)
+                    .map_err(|_| "a reload is already waiting".to_owned())?;
+                rx.recv_timeout(Duration::from_secs(60))
+                    .map_err(|_| "the reload did not answer".to_owned())
+            }));
 
             // Pacers: one per interface, plus one for carriers on none.
             let mut groups: Vec<Vec<pacer::CarrierTx>> = (0..=plant.output.interfaces.len())
@@ -1619,6 +1766,12 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
                     tracing::warn!("signal {sig} not handled: {e}");
                 }
             }
+            // SIGHUP reloads the configuration file (SPEC §13.4), as `POST /api/reload` does:
+            // both are carried out here, one at a time.
+            let hup = Arc::new(AtomicBool::new(false));
+            if let Err(e) = signal_hook::flag::register(signal_hook::consts::SIGHUP, hup.clone()) {
+                tracing::warn!("SIGHUP not handled (no reload by signal): {e}");
+            }
             let end = duration.map(|d| Instant::now() + d);
             let mut fallen = None;
             while !signaled.load(std::sync::atomic::Ordering::Relaxed)
@@ -1627,6 +1780,20 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
                 fallen = crew.fallen();
                 if fallen.is_some() {
                     break;
+                }
+                let asked: Option<ReloadRequest> = reload_rx.try_recv().ok();
+                if asked.is_some() || hup.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    let report = match &reloads.path {
+                        Some(path) => reloader.reload(path, unix_now()),
+                        None => {
+                            tracing::warn!("reload asked for: no configuration file to read");
+                            crate::reload::Report::no_file(unix_now())
+                        }
+                    };
+                    if let Some(tx) = asked {
+                        let _ = tx.try_send(report);
+                    }
+                    continue;
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }

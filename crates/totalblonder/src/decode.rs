@@ -184,7 +184,7 @@ impl Admission {
     }
 
     /// An input's handle on the governor: `card` if the card has memory for its decoder.
-    pub fn enter(self: &Arc<Self>, name: &str, priority: i32, card: bool) -> Place {
+    pub fn enter(self: &Arc<Self>, name: &str, priority: Priority, card: bool) -> Place {
         Place {
             admission: self.clone(),
             name: name.to_owned(),
@@ -238,13 +238,33 @@ impl Seat {
     }
 }
 
+/// A program's importance as its inputs' decoder threads read it: shared, because a reload
+/// of the configuration may change it while they run (SPEC §13.4).
+#[derive(Debug, Clone, Default)]
+pub struct Priority(Arc<std::sync::atomic::AtomicI32>);
+
+impl Priority {
+    /// A priority of `p`.
+    pub fn new(p: i32) -> Self {
+        Priority(Arc::new(std::sync::atomic::AtomicI32::new(p)))
+    }
+    /// The priority now.
+    pub fn get(&self) -> i32 {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    /// Changes it: the placement takes it at its next decision.
+    pub fn set(&self, p: i32) {
+        self.0.store(p, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// An input's place as the governor measures it ([`crate::placement`]): the input's thread
 /// counts its pictures here and asks, about once a second, where it is to decode.
 #[derive(Debug)]
 pub struct Place {
     admission: Arc<Admission>,
     name: String,
-    priority: i32,
+    priority: Priority,
     card: bool,
     /// With the governor from the input's first admission on.
     id: Option<usize>,
@@ -320,7 +340,14 @@ impl Place {
                 } else {
                     Level::Software
                 };
-                let id = g.enter(&self.name, self.priority, level, top, cost, Instant::now());
+                let id = g.enter(
+                    &self.name,
+                    self.priority.get(),
+                    level,
+                    top,
+                    cost,
+                    Instant::now(),
+                );
                 self.id = Some(id);
                 self.level = g.level(id);
             }
@@ -367,6 +394,8 @@ impl Place {
             .governor
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        // (a reload may have changed the program's importance)
+        g.set_priority(id, self.priority.get());
         if let Some(idle) = idle {
             g.set_idle(idle);
             // (at the same pace: about once a second for the server)
@@ -580,7 +609,7 @@ mod tests {
 
     #[test]
     fn a_decoder_with_no_time_to_spare_gets_key_frames_until_it_is_ahead() {
-        let mut p = cuda().enter("a", 0, true);
+        let mut p = cuda().enter("a", Priority::default(), true);
         let ms = |v: u64| v * 27_000;
         // on time: every packet
         p.slack(ms(400));

@@ -211,6 +211,12 @@ impl<D: SurfaceDevice> ProgramEncoder<D> for Mpeg2 {
         }
     }
 
+    fn set_priority(&mut self, cx: &mut Cx<'_, D>, priority: i32) {
+        if let Err(e) = cx.eng.enc_mut().set_priority(self.sid, priority) {
+            tracing::warn!("priority: {e}");
+        }
+    }
+
     fn counters(&self, cx: &Cx<'_, D>) -> Option<Counters> {
         let sn = cx.eng.enc().snapshot(self.sid).ok()?;
         Some(Counters {

@@ -90,8 +90,38 @@ fn free(what: &str, addr: SocketAddr, tcp: bool) -> Finding {
     }
 }
 
+/// A port that must be free, unless this server holds it already (`held`).
+fn free_or_held(what: &str, addr: SocketAddr, tcp: bool, held: &[SocketAddr]) -> Finding {
+    if held.contains(&addr) {
+        Finding::ok(format!("{what} {addr}: held by this server"))
+    } else {
+        free(what, addr, tcp)
+    }
+}
+
 /// Everything [`Plant`] needs of this host.
 pub fn environment(plant: &Plant) -> Vec<Finding> {
+    environment_with(plant, &[])
+}
+
+/// What [`environment`] checks, for a reload of a server that runs `running` (SPEC §13.4):
+/// the ports `running` listens on are this server's own, not taken by another.
+pub fn environment_while_running(plant: &Plant, running: &Plant) -> Vec<Finding> {
+    let mut held: Vec<SocketAddr> = running
+        .inputs
+        .iter()
+        .filter_map(|i| match i {
+            InputPlan::Rtmp { bind, .. }
+            | InputPlan::TsUdp { bind, .. }
+            | InputPlan::Srt { bind, .. } => Some(*bind),
+            InputPlan::Hls { .. } | InputPlan::File { .. } => None,
+        })
+        .collect();
+    held.extend(running.control);
+    environment_with(plant, &held)
+}
+
+fn environment_with(plant: &Plant, held: &[SocketAddr]) -> Vec<Finding> {
     let mut v = Vec::new();
     // the GPU
     let node = match plant.video {
@@ -111,10 +141,10 @@ pub fn environment(plant: &Plant) -> Vec<Finding> {
         match i {
             InputPlan::File { id, path } => v.push(readable(&format!("input {id:?}"), path)),
             InputPlan::Rtmp { id, bind, .. } => {
-                v.push(free(&format!("input {id:?}"), *bind, true));
+                v.push(free_or_held(&format!("input {id:?}"), *bind, true, held));
             }
             InputPlan::TsUdp { id, bind, .. } | InputPlan::Srt { id, bind, .. } => {
-                v.push(free(&format!("input {id:?}"), *bind, false));
+                v.push(free_or_held(&format!("input {id:?}"), *bind, false, held));
             }
             InputPlan::Hls { .. } => {}
         }
@@ -200,7 +230,7 @@ pub fn environment(plant: &Plant) -> Vec<Finding> {
         }
     }
     if let Some(a) = plant.control {
-        v.push(free("control API", a, true));
+        v.push(free_or_held("control API", a, true, held));
     }
     // the workers
     let live = plant

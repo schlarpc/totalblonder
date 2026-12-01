@@ -1,0 +1,488 @@
+//! Every key of the configuration file and what a reload does when it changes (SPEC §13.4):
+//! the table [`KEYS`], and the keys two files differ in ([`changed_keys`]).
+//!
+//! Keys are named as the schema walk names them (`carrier[].program[].video.max_kbps`), with
+//! the keys a program inherits folded to their `[defaults]` name (`defaults.video.max_kbps`):
+//! a key means the same at each of its three levels. A test walks the schema and holds this
+//! table to it (`config::tests::every_key_has_a_reload_class`), so a new key cannot be left
+//! out.
+
+/// What a reload does with a changed key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    /// Rebuilt into the tables (names, the guide, ratings): each changed table's version steps
+    /// by one at its next cycle. No viewer impact.
+    Tables,
+    /// Applied in place by the thread that uses it (statmux limits and weights, importance,
+    /// the overload governor, the subtitle file): no viewer impact.
+    InPlace,
+    /// Applied through the program's encoder switch (SPEC §12.1): the new encoder first, the
+    /// old stream ends cleanly, the video PID never runs dry. The program freezes for about
+    /// a second; other programs are not touched.
+    Switch,
+    /// Not applied while running: the reload is refused, nothing changes, and the key is
+    /// named with this reason. A restart applies it.
+    Restart(&'static str),
+}
+
+impl Effect {
+    /// The name of the class, as the docs' table and the reload's report say it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Effect::Tables => "tables",
+            Effect::InPlace => "in place",
+            Effect::Switch => "switch",
+            Effect::Restart(_) => "restart",
+        }
+    }
+}
+
+/// A key (or, ending in `.*`, every key under a table) and its effect.
+#[derive(Debug, Clone, Copy)]
+pub struct KeyRule {
+    /// The key, folded (`defaults.video.max_kbps`); `x.*` covers every key under `x`.
+    pub key: &'static str,
+    /// What a reload does when it changes.
+    pub effect: Effect,
+}
+
+const fn r(key: &'static str, effect: Effect) -> KeyRule {
+    KeyRule { key, effect }
+}
+
+use Effect::{InPlace, Restart, Switch, Tables};
+
+const TIME_BASE: Effect = Restart("it moves the output time base (every program's Δ)");
+const SOCKETS: Effect = Restart("the output's sockets and pacers are made at start");
+const HARDWARE: Effect = Restart("the GPU and its arenas are set up at start");
+const MODULATOR: Effect = Restart(
+    "it changes the modulator's desired state or its supervisor; a reload never writes to the \
+     modulator",
+);
+const TELEMETRY: Effect = Restart("the exporters are set up at start");
+const CARRIERS: Effect = Restart(
+    "carriers are added, removed or changed only at start (mux and pacer threads, sockets, the \
+     self-check, the modulator)",
+);
+const PROGRAMS: Effect = Restart(
+    "programs are added, removed or moved only at start (PAT, PMT and VCT entries, PIDs, mux and \
+     statmux membership)",
+);
+const INPUTS: Effect =
+    Restart("inputs (listeners, ingest and decoder threads, the decoder pool) are made at start");
+const AUDIO: Effect = Restart(
+    "a program's audio tracks are made at start (the audio thread's tracks, PIDs, the carrier \
+     budget)",
+);
+const WIRING: Effect = Restart(
+    "a program's inputs are wired to its fallback chain at start (re-wiring live is not built)",
+);
+const STREAM_TYPE: Effect = Restart(
+    "the PMT's stream_type of the video changes, which needs a PMT switch of the video at a \
+     frame (not built)",
+);
+const PASSTHROUGH: Effect =
+    Restart("passthrough's gates and queues are made with the program's input at start");
+const IDENTITY: Effect = Restart(
+    "it is part of the program's identity on air (PIDs, channel number, source_id, \
+     service_type)",
+);
+const STT: Effect = Restart("the STT's fields are in each mux's configuration, made at start");
+const STATMUX: Effect = Restart("turning the statmux on or off changes every carrier's rate model");
+const EXPERIMENT: Effect = Restart("`[experiment]` is never applied live (GUIDE §13)");
+const DECODE: Effect = Restart("the decoder pool and its placement are set up at start");
+
+/// Every key of the file and what a reload does with it. SPEC §13.4 prints this table.
+pub const KEYS: &[KeyRule] = &[
+    // [output]
+    r("output.delay_ms", TIME_BASE),
+    r(
+        "output.self_check",
+        Restart("each carrier's self-check is made with its mux thread"),
+    ),
+    r("output.interface", SOCKETS),
+    r("output.interface[]", SOCKETS),
+    r("output.interface[].address", SOCKETS),
+    r("output.interface[].modulator_port", SOCKETS),
+    r("output.interface[].multicast_ttl", SOCKETS),
+    // [guide]
+    r("guide.schedule_file", Tables),
+    r("guide.length_h", Tables),
+    r("guide.daylight_saving", STT),
+    // [gpu], [control], [state]
+    r("gpu.index", HARDWARE),
+    r(
+        "control.enabled",
+        Restart("the control API's listener is made at start"),
+    ),
+    r(
+        "control.bind",
+        Restart("the control API's listener is made at start"),
+    ),
+    r(
+        "state.file",
+        Restart("table versions and source ids are kept in the state file the server started with"),
+    ),
+    // [statmux], [overload]
+    r("statmux.enabled", STATMUX),
+    r("overload.enabled", InPlace),
+    r("overload.recover_s", InPlace),
+    // [modulator]
+    r("modulator.*", MODULATOR),
+    // [telemetry]
+    r("telemetry.*", TELEMETRY),
+    // what a program inherits
+    r("defaults.video.format", Switch),
+    r("defaults.video.codec", STREAM_TYPE),
+    r("defaults.video.max_kbps", Switch),
+    r("defaults.video.min_kbps", InPlace),
+    r("defaults.video.weight", InPlace),
+    r("defaults.video.preset", Switch),
+    r("defaults.video.threads", Switch),
+    r("defaults.video.raster", Switch),
+    r("defaults.video.film", Switch),
+    r("defaults.video.ladder", Switch),
+    r("defaults.video.passthrough", PASSTHROUGH),
+    r("defaults.video.vbv_delay", PASSTHROUGH),
+    r("defaults.audio", AUDIO),
+    r("defaults.audio[]", AUDIO),
+    r("defaults.audio[].language", AUDIO),
+    r("defaults.audio[].codec", AUDIO),
+    r("defaults.audio[].layout", AUDIO),
+    r("defaults.audio[].rate_kbps", AUDIO),
+    r("defaults.audio[].label", Tables),
+    r("defaults.audio[].input_track", AUDIO),
+    r("defaults.audio[].passthrough", PASSTHROUGH),
+    r("defaults.audio[].trusted_dialnorm", PASSTHROUGH),
+    r("defaults.standby_input", WIRING),
+    r(
+        "defaults.captions.from",
+        Restart("the PMT's caption service descriptor changes (a PMT switch at a frame)"),
+    ),
+    r("defaults.captions.file", InPlace),
+    r(
+        "defaults.captions.language",
+        Restart("the PMT's caption service descriptor changes (a PMT switch at a frame)"),
+    ),
+    r("defaults.passthrough", PASSTHROUGH),
+    r("defaults.importance", InPlace),
+    // [[carrier]]
+    r("carrier", CARRIERS),
+    r("carrier[]", CARRIERS),
+    r("carrier[].id", CARRIERS),
+    r("carrier[].destination", CARRIERS),
+    r("carrier[].tsid", CARRIERS),
+    r("carrier[].interface_address", CARRIERS),
+    // [[carrier.program]]
+    r("carrier[].program", PROGRAMS),
+    r("carrier[].program[]", PROGRAMS),
+    r("carrier[].program[].number", IDENTITY),
+    r("carrier[].program[].id", PROGRAMS),
+    r("carrier[].program[].short_name", Tables),
+    r("carrier[].program[].long_name", Tables),
+    r(
+        "carrier[].program[].virtual_channel",
+        Restart(
+            "it is part of the program's identity on air (the VCT, the slate's text, the \
+             summaries)",
+        ),
+    ),
+    r("carrier[].program[].source_id", IDENTITY),
+    r("carrier[].program[].service_type", IDENTITY),
+    r("carrier[].program[].live_input", WIRING),
+    // [input]
+    r("input.decode", DECODE),
+    r("input.clock", INPUTS),
+    r("input.*", INPUTS),
+    // [[rating_system]]
+    r("rating_system", Tables),
+    r("rating_system.*", Tables),
+    r("rating_system[]", Tables),
+    r("rating_system[].*", Tables),
+    // [tuning]
+    r("tuning.output.*", SOCKETS),
+    r("tuning.output.carrier_rate_bps", CARRIERS),
+    r("tuning.output.null_floor_share", CARRIERS),
+    r("tuning.output.pcr_interval_ms", CARRIERS),
+    r("tuning.output.mux_lead_ms", TIME_BASE),
+    r("tuning.gpu.*", HARDWARE),
+    r("tuning.decode.*", DECODE),
+    r("tuning.statmux.*", InPlace),
+    r("tuning.overload.*", InPlace),
+    r("tuning.passthrough.*", PASSTHROUGH),
+    r("tuning.guide.gps_leap_seconds", STT),
+    r("tuning.guide.ett_unique_extension", Tables),
+    r("tuning.guide.service_location", Tables),
+    r("tuning.guide.placeholders", Tables),
+    r("tuning.telemetry.*", TELEMETRY),
+    r("tuning.modulator.*", MODULATOR),
+    // [experiment]
+    r("experiment", EXPERIMENT),
+    r("experiment.*", EXPERIMENT),
+];
+
+/// The keys a program inherits from its carrier and from `[defaults]`.
+const INHERITED: [&str; 6] = [
+    "video",
+    "audio",
+    "standby_input",
+    "captions",
+    "passthrough",
+    "importance",
+];
+
+/// A key as the table names it: a program's or a carrier's inherited key under `defaults`.
+pub fn fold(key: &str) -> String {
+    for level in ["carrier[].program[].", "carrier[]."] {
+        if let Some(rest) = key.strip_prefix(level)
+            && INHERITED.iter().any(|i| {
+                rest == *i
+                    || rest.starts_with(&format!("{i}."))
+                    || rest.starts_with(&format!("{i}[]"))
+            })
+        {
+            return format!("defaults.{rest}");
+        }
+    }
+    key.to_owned()
+}
+
+/// The rule of a folded key: an exact entry first, else the longest `x.*` that covers it.
+pub fn rule_of(folded: &str) -> Option<&'static KeyRule> {
+    KEYS.iter().find(|r| r.key == folded).or_else(|| {
+        KEYS.iter()
+            .filter_map(|r| {
+                let p = r.key.strip_suffix(".*")?;
+                let rest = folded.strip_prefix(p)?;
+                (rest.starts_with('.') || rest.starts_with("[]")).then_some((p.len(), r))
+            })
+            .max_by_key(|(n, _)| *n)
+            .map(|(_, r)| r)
+    })
+}
+
+/// What a reload does when the key (as the schema walk names it, unfolded) changes. A key
+/// with no rule (which the tests rule out) needs a restart.
+pub fn effect_of(key: &str) -> Effect {
+    rule_of(&fold(key)).map_or(Restart("the key has no reload class"), |r| r.effect)
+}
+
+/// One key two files differ in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyChange {
+    /// Where, with each list element named by its id (`carrier[1].program[news].video.weight`)
+    /// or its place (`audio[0]`).
+    pub at: String,
+    /// The key as the schema names it (`carrier[].program[].video.weight`).
+    pub key: String,
+    /// What a reload does with it.
+    pub effect: Effect,
+}
+
+/// The keys `old` and `new` differ in: every value set, changed or taken out, and every list
+/// element (a carrier, a program, an input) added or removed, which is one change of its own.
+/// Elements of `carrier`, `program` and the input lists are matched by their `id`, so a
+/// program's place in its carrier's list does not matter; others by their place.
+pub fn changed_keys(old: &toml::Table, new: &toml::Table) -> Vec<KeyChange> {
+    let mut out = Vec::new();
+    table(&mut out, "", "", Some(old), Some(new));
+    out
+}
+
+fn join(base: &str, k: &str) -> String {
+    if base.is_empty() {
+        k.to_owned()
+    } else {
+        format!("{base}.{k}")
+    }
+}
+
+fn push(out: &mut Vec<KeyChange>, at: String, key: String) {
+    let effect = effect_of(&key);
+    out.push(KeyChange { at, key, effect });
+}
+
+fn table(
+    out: &mut Vec<KeyChange>,
+    at: &str,
+    key: &str,
+    a: Option<&toml::Table>,
+    b: Option<&toml::Table>,
+) {
+    let empty = toml::Table::new();
+    let (a, b) = (a.unwrap_or(&empty), b.unwrap_or(&empty));
+    let mut names: Vec<&String> = a.keys().chain(b.keys()).collect();
+    names.sort();
+    names.dedup();
+    for n in names {
+        value(out, &join(at, n), &join(key, n), a.get(n), b.get(n));
+    }
+}
+
+/// The tables of a list of tables, else `None`.
+fn tables(v: &toml::Value) -> Option<Vec<&toml::Table>> {
+    match v {
+        toml::Value::Array(a) => a.iter().map(toml::Value::as_table).collect(),
+        _ => None,
+    }
+}
+
+fn value(
+    out: &mut Vec<KeyChange>,
+    at: &str,
+    key: &str,
+    a: Option<&toml::Value>,
+    b: Option<&toml::Value>,
+) {
+    if a == b {
+        return;
+    }
+    match (a, b) {
+        (Some(toml::Value::Table(x)), Some(toml::Value::Table(y))) => {
+            table(out, at, key, Some(x), Some(y))
+        }
+        (Some(toml::Value::Table(x)), None) => table(out, at, key, Some(x), None),
+        (None, Some(toml::Value::Table(y))) => table(out, at, key, None, Some(y)),
+        _ => {
+            let (ta, tb) = (a.and_then(tables), b.and_then(tables));
+            let is_list = |t: &Option<Vec<&toml::Table>>, v: Option<&toml::Value>| {
+                t.as_ref().is_some_and(|t| !t.is_empty()) || v.is_none()
+            };
+            if (ta.is_some() || tb.is_some()) && is_list(&ta, a) && is_list(&tb, b) {
+                list(out, at, key, ta.unwrap_or_default(), tb.unwrap_or_default());
+            } else {
+                push(out, at.to_owned(), key.to_owned());
+            }
+        }
+    }
+}
+
+fn list(out: &mut Vec<KeyChange>, at: &str, key: &str, a: Vec<&toml::Table>, b: Vec<&toml::Table>) {
+    let id = |t: &toml::Table| match t.get("id")? {
+        toml::Value::String(s) => Some(s.clone()),
+        toml::Value::Integer(i) => Some(i.to_string()),
+        _ => None,
+    };
+    let by_id = a.iter().chain(&b).all(|t| id(t).is_some());
+    let ekey = format!("{key}[]");
+    if by_id {
+        let mut ids: Vec<String> = a.iter().chain(&b).filter_map(|t| id(t)).collect();
+        ids.sort();
+        ids.dedup();
+        for i in ids {
+            let x = a.iter().find(|t| id(t).as_deref() == Some(&i));
+            let y = b.iter().find(|t| id(t).as_deref() == Some(&i));
+            let eat = format!("{at}[{i}]");
+            match (x, y) {
+                (Some(x), Some(y)) => table(out, &eat, &ekey, Some(x), Some(y)),
+                _ => push(out, eat, ekey.clone()),
+            }
+        }
+    } else {
+        for k in 0..a.len().max(b.len()) {
+            let eat = format!("{at}[{k}]");
+            match (a.get(k), b.get(k)) {
+                (Some(x), Some(y)) => table(out, &eat, &ekey, Some(x), Some(y)),
+                _ => push(out, eat, ekey.clone()),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
+mod tests {
+    use super::*;
+
+    fn keys(a: &str, b: &str) -> Vec<(String, String, &'static str)> {
+        changed_keys(&toml::from_str(a).unwrap(), &toml::from_str(b).unwrap())
+            .into_iter()
+            .map(|c| (c.at, c.key, c.effect.name()))
+            .collect()
+    }
+
+    /// Programs are matched by id whatever their place; a value changed, one added and one
+    /// taken out are each one key; a program added is one change; an audio track's label is
+    /// a table change, its layout a restart.
+    #[test]
+    fn the_keys_two_files_differ_in() {
+        let a = r#"
+            [[carrier]]
+            id = 1
+            [[carrier.program]]
+            id = "a"
+            video = { max_kbps = 4000, weight = 1.0 }
+            audio = [ { language = "eng", label = "x" } ]
+            [[carrier.program]]
+            id = "b"
+        "#;
+        let b = r#"
+            [[carrier]]
+            id = 1
+            [[carrier.program]]
+            id = "c"
+            [[carrier.program]]
+            id = "b"
+            [[carrier.program]]
+            id = "a"
+            video = { max_kbps = 5000, min_kbps = 1000 }
+            audio = [ { language = "eng", label = "y", layout = "5.1" } ]
+        "#;
+        let got = keys(a, b);
+        let want = [
+            (
+                "carrier[1].program[a].audio[0].label",
+                "carrier[].program[].audio[].label",
+                "tables",
+            ),
+            (
+                "carrier[1].program[a].audio[0].layout",
+                "carrier[].program[].audio[].layout",
+                "restart",
+            ),
+            (
+                "carrier[1].program[a].video.max_kbps",
+                "carrier[].program[].video.max_kbps",
+                "switch",
+            ),
+            (
+                "carrier[1].program[a].video.min_kbps",
+                "carrier[].program[].video.min_kbps",
+                "in place",
+            ),
+            (
+                "carrier[1].program[a].video.weight",
+                "carrier[].program[].video.weight",
+                "in place",
+            ),
+            ("carrier[1].program[c]", "carrier[].program[]", "restart"),
+        ];
+        let want: Vec<(String, String, &str)> = want
+            .iter()
+            .map(|(a, k, e)| ((*a).to_owned(), (*k).to_owned(), *e))
+            .collect();
+        assert_eq!(got, want);
+        assert!(keys(a, a).is_empty());
+    }
+
+    #[test]
+    fn folding_and_wildcards() {
+        assert_eq!(fold("carrier[].video.max_kbps"), "defaults.video.max_kbps");
+        assert_eq!(
+            fold("carrier[].program[].audio[].label"),
+            "defaults.audio[].label"
+        );
+        assert_eq!(
+            fold("carrier[].program[].short_name"),
+            "carrier[].program[].short_name"
+        );
+        assert_eq!(effect_of("tuning.statmux.alpha"), InPlace);
+        assert_eq!(effect_of("tuning.output.mux_lead_ms"), TIME_BASE);
+        assert_eq!(effect_of("telemetry.resource.x"), TELEMETRY);
+        assert_eq!(
+            effect_of("rating_system[].dimension[].values[].abbrev"),
+            Tables
+        );
+        assert!(matches!(effect_of("nonsense.key"), Restart(_)));
+    }
+}

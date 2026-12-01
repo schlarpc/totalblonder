@@ -1,5 +1,5 @@
-//! `totalblonder --config FILE [--offline SECONDS --out DIR] [--duration SECONDS]
-//! [--check [--env] [--device] [--explain]]`
+//! `totalblonder --config FILE [--offline SECONDS --out DIR [--reload-at SECONDS FILE]…]
+//! [--duration SECONDS] [--check [--env] [--device] [--explain]] [--reload]`
 #![allow(
     clippy::print_stdout,
     clippy::print_stderr,
@@ -14,7 +14,55 @@ use anyhow::{Context, bail};
 use totalblonder::{config, runtime};
 
 const USAGE: &str = "totalblonder --config FILE [--check [--env] [--device] [--explain]] \
-                     [--offline SECONDS --out DIR] [--duration SECONDS]";
+                     [--offline SECONDS --out DIR [--reload-at SECONDS FILE]...] \
+                     [--duration SECONDS] [--reload]";
+
+/// `--reload`: asks the server running this configuration to reload it (`POST /api/reload` on
+/// its control address, `[control] bind`), prints the report, and fails unless it was applied
+/// or nothing changed. The control address is read from the file as TOML, so a file that does
+/// not load still reaches the server, which reports why.
+fn ask_reload(text: &str) -> anyhow::Result<()> {
+    use std::io::{Read, Write};
+    let t: toml::Table = toml::from_str(text).context("the file is not TOML")?;
+    let control = t.get("control").and_then(toml::Value::as_table);
+    if control
+        .and_then(|c| c.get("enabled"))
+        .and_then(toml::Value::as_bool)
+        == Some(false)
+    {
+        bail!("[control] is off: send the server SIGHUP to reload instead");
+    }
+    let bind = control
+        .and_then(|c| c.get("bind"))
+        .and_then(toml::Value::as_str)
+        .unwrap_or("127.0.0.1:8090");
+    let mut s =
+        std::net::TcpStream::connect(bind).with_context(|| format!("control API {bind}"))?;
+    s.set_read_timeout(Some(Duration::from_secs(90)))?;
+    write!(
+        s,
+        "POST /api/reload HTTP/1.1\r\nHost: {bind}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )?;
+    let mut out = String::new();
+    s.read_to_string(&mut out)?;
+    let status = out.split_whitespace().nth(1).unwrap_or("");
+    let body = out.split("\r\n\r\n").nth(1).unwrap_or("").trim();
+    let report: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    let result = report["result"].as_str().unwrap_or("?");
+    println!("reload {result} (generation {})", report["generation"]);
+    for (what, key) in [("applied", "actions"), ("needs a restart", "refused")] {
+        for a in report[key].as_array().into_iter().flatten() {
+            println!("  {what}: {}", a.as_str().unwrap_or(""));
+        }
+    }
+    if let Some(e) = report["error"].as_str() {
+        println!("  {e}");
+    }
+    if status != "200" {
+        bail!("the server did not apply the reload ({status} {result})");
+    }
+    Ok(())
+}
 
 fn main() -> ExitCode {
     match real_main() {
@@ -36,6 +84,8 @@ fn real_main() -> anyhow::Result<()> {
     let mut device = false;
     let mut env = false;
     let mut explain = false;
+    let mut reload = false;
+    let mut reload_at: Vec<(Duration, PathBuf)> = Vec::new();
     while let Some(a) = args.next() {
         let mut val = || args.next().with_context(|| format!("{a} needs a value"));
         match a.as_str() {
@@ -47,6 +97,11 @@ fn real_main() -> anyhow::Result<()> {
             "--device" => device = true,
             "--env" => env = true,
             "--explain" => explain = true,
+            "--reload" => reload = true,
+            "--reload-at" => {
+                let at: f64 = val()?.parse().context("--reload-at SECONDS FILE")?;
+                reload_at.push((Duration::from_secs_f64(at), PathBuf::from(val()?)));
+            }
             "--help" | "-h" => {
                 println!("{USAGE}");
                 return Ok(());
@@ -56,6 +111,12 @@ fn real_main() -> anyhow::Result<()> {
     }
     let path = cfg.with_context(|| format!("no configuration\n{USAGE}"))?;
     let text = std::fs::read_to_string(&path).with_context(|| path.display().to_string())?;
+    if reload {
+        return ask_reload(&text);
+    }
+    if !reload_at.is_empty() && offline.is_none() {
+        bail!("--reload-at goes with --offline (in real time: SIGHUP, or --reload)\n{USAGE}");
+    }
     let plant = config::load_with(&text, &config::Host::from_env())
         .with_context(|| path.display().to_string())?;
     if (device || env || explain) && !check {
@@ -130,7 +191,13 @@ fn real_main() -> anyhow::Result<()> {
             duration: duration.map(Duration::from_secs_f64),
         },
     };
-    let r = runtime::run(plant, mode, &tel);
+    let reloads = runtime::Reloads {
+        path: Some(path.clone()),
+        text,
+        at: reload_at,
+        skip_env: false,
+    };
+    let r = runtime::run_with(plant, mode, reloads, &tel);
     if let Err(e) = &r {
         run.error(format!("{e:#}"));
     }
