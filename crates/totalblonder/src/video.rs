@@ -2090,10 +2090,9 @@ struct Per {
     raster_want: Vec<Option<(Format, u64)>>,
     raster_refused: Vec<Option<Format>>,
     /// Outgoing encoders going on with repeats, the bytes the outgoing stream delivered after
-    /// a switch, the switch into passthrough's last repeat, and `[experiment]`'s pauses.
+    /// a switch, and `[experiment]`'s pauses.
     fill: Vec<Option<Fill>>,
     fill_tail: Vec<Option<Vec<(u64, usize)>>>,
-    pass_fill_until: Vec<Option<u64>>,
     pause: Vec<Option<Pause>>,
     pause_next: Vec<Option<u64>>,
     /// `[experiment] switch_every_s`: when its encoder is switched next.
@@ -2138,7 +2137,6 @@ impl Per {
             raster_refused: Vec::new(),
             fill: Vec::new(),
             fill_tail: Vec::new(),
-            pass_fill_until: Vec::new(),
             pause: Vec::new(),
             pause_next: Vec::new(),
             exp_next: Vec::new(),
@@ -2177,7 +2175,6 @@ impl Per {
             raster_refused,
             fill,
             fill_tail,
-            pass_fill_until,
             pause,
             pause_next,
             exp_next,
@@ -2213,7 +2210,6 @@ impl Per {
         raster_refused.push(None);
         fill.push(None);
         fill_tail.push(None);
-        pass_fill_until.push(None);
         pause.push(None);
         pause_next.push(s.exp.as_ref().and_then(|e| e.pause).map(|(e, _)| from + e));
         exp_next.push(
@@ -2255,7 +2251,6 @@ impl Per {
             raster_refused,
             fill,
             fill_tail,
-            pass_fill_until,
             pause,
             pause_next,
             exp_next,
@@ -2291,7 +2286,6 @@ impl Per {
         raster_refused.remove(i);
         fill.remove(i);
         fill_tail.remove(i);
-        pass_fill_until.remove(i);
         pause.remove(i);
         pause_next.remove(i);
         exp_next.remove(i);
@@ -2656,7 +2650,6 @@ pub fn run<D: SurfaceDevice>(
             raster_refused,
             fill,
             fill_tail,
-            pass_fill_until,
             pause,
             pause_next,
             exp_next,
@@ -2879,23 +2872,19 @@ pub fn run<D: SurfaceDevice>(
                         }
                         hp.on = true;
                         encoder_until[i] = last;
-                        // MPEG-2 (SPEC §12.1): the encoder's repeats go on to the frame before
-                        // the passed stream's first picture, its last DTS before the passed
-                        // stream's first (not with `[experiment] switch_fill = "none"`)
-                        pass_fill_until[i] = None;
-                        if s.exp.as_ref().is_none_or(|e| e.fill_repeats)
-                            && s.plan.codec == CodecPlan::Mpeg2
-                        {
-                            let per = s.plan.period();
-                            let p0 = timing.p0;
-                            let cap = u(first_pts).saturating_sub(per).min(u(first_dts));
-                            let until = p0 + cap.saturating_sub(p0) / per * per;
-                            pass_fill_until[i] = (until > last).then_some(until);
-                        }
+                        // MPEG-2 (SPEC §9.4, §12.1): the encoder ends at its last picture, and
+                        // the mux's repeats of it carry the cadence until the passed stream's
+                        // first access unit may enter (its `not_before`). Until 2026-12-01 the
+                        // encoder went on to the frame before the passed stream's first
+                        // picture, coding its last frame again: at its cap those pictures were
+                        // full size (up to 320 kB at 8 Mbit/s), their delivery ran past
+                        // `not_before`, and the passed stream began up to 155 ms after its
+                        // plan and stayed behind it for seconds (dry -4.5 ms on the plant,
+                        // and 12 pictures dropped as late at a heavy group 11 s on).
                         // H.264, where the passed stream's first picture left the encoder too
                         // little time: the passed stream begins SPLICE_MARGIN before the
                         // encoder's last DTS (at least its last picture's presentation less its
-                        // reordering). Not for MPEG-2: the fill carries the cadence to the
+                        // reordering). Not for MPEG-2: the mux's repeats carry the cadence to the
                         // passed stream, and a passed stream begun earlier than its gate planned
                         // stays early, which overfills the buffer of one at its cap (a 6 Mbit/s
                         // CBR test stream at the level's VBV: TSTD-MB-OVERFLOW); the mux's
@@ -2973,21 +2962,8 @@ pub fn run<D: SurfaceDevice>(
                     dc: dc.as_mut(),
                 };
                 let mut old = std::mem::replace(&mut encs[i], pass);
-                match pass_fill_until[i].take() {
-                    // (it goes on with repeats, and is closed after the last)
-                    Some(until) => {
-                        fill[i] = Some(Fill {
-                            until,
-                            every: every[i],
-                            period: sessions[i].plan.period(),
-                            film: film[i].as_ref().map(FilmTrack::fill),
-                        });
-                    }
-                    None => {
-                        if let Err(e) = old.close(&mut cx) {
-                            tracing::warn!("closing the encoder for passthrough: {e}");
-                        }
-                    }
+                if let Err(e) = old.close(&mut cx) {
+                    tracing::warn!("closing the encoder for passthrough: {e}");
                 }
                 closing.push((i, old));
                 enc_last[i] = [0; 6];
