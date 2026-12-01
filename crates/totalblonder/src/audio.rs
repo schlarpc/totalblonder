@@ -1110,12 +1110,16 @@ pub struct JoinTrack {
     pub flex: Option<(std::sync::Arc<CarrierFlex>, usize, u64)>,
 }
 
-/// A program a reload takes off, for the audio thread: its tracks take no more frames from
-/// the next one, the mux is told each has ended (`tb_mux::Mux::audio_done`), their routes from
-/// the inputs are retired, their rate goes back once their frames have left the mux.
+/// A program a reload takes off, for the audio thread: its tracks end with its video (their
+/// last frame the one presented when its last picture is, `until`), the mux is told each has
+/// ended (`tb_mux::Mux::audio_done`), their routes from the inputs are retired, their rate
+/// goes back once their frames have left the mux.
 pub struct AudioLeave {
     /// The program.
     pub program: crate::ids::ProgramId,
+    /// The presentation time (process time) the tracks end at: set by the video hub when it
+    /// ends the program's video (0 until then: the tracks go on).
+    pub until: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// The carrier's queue.
     pub tx: SyncSender<CarrierMsg>,
     /// Its tracks' routes from the inputs.
@@ -1130,6 +1134,8 @@ struct Changes {
     on: Vec<(AudioChange, u64)>,
     /// Programs added whose tracks are not yet made.
     joins: Vec<AudioJoin>,
+    /// Programs taken off whose tracks have not yet ended.
+    leaves: Vec<AudioLeave>,
     /// Tracks whose end the mux has not yet been told of (its queue was full).
     done: Vec<(SyncSender<CarrierMsg>, crate::ids::TrackId)>,
     /// Rates to give back once the frames at the old rate have left the mux: (from the
@@ -1147,7 +1153,18 @@ impl Changes {
             match m {
                 AudioMsg::Change(c) => self.on.push((c, j)),
                 AudioMsg::Join(c) => self.joins.push(c),
-                AudioMsg::Leave(c) => self.leave(tracks, c, pts),
+                AudioMsg::Leave(c) => self.leaves.push(c),
+            }
+        }
+        // (a program's tracks end with its video: at the frame its last picture is shown)
+        let mut i = 0;
+        while i < self.leaves.len() {
+            let until = self.leaves[i].until.load(Relaxed);
+            if until != 0 && pts >= until {
+                let c = self.leaves.remove(i);
+                self.leave(tracks, c, pts);
+            } else {
+                i += 1;
             }
         }
         self.done
@@ -1346,8 +1363,22 @@ impl Changes {
         for (w, id) in c.retire {
             w.retire(id);
         }
-        // (a join of the program not yet made is given up)
-        self.joins.retain(|j| j.program != c.program);
+        // (a join of the program not yet made is given up, and a change of its tracks still on
+        // its way: the program is gone)
+        self.joins.retain(|j| {
+            let keep = j.program != c.program;
+            if !keep {
+                j.busy.store(false, Relaxed);
+            }
+            keep
+        });
+        self.on.retain(|(x, _)| {
+            let keep = x.program != c.program;
+            if !keep {
+                x.busy.store(false, Relaxed);
+            }
+            keep
+        });
         tracing::info!(
             program = c.program.get(),
             "audio tracks of a program taken off ended"
@@ -1444,6 +1475,7 @@ pub fn run(
         rx,
         on: Vec::new(),
         joins: Vec::new(),
+        leaves: Vec::new(),
         done: Vec::new(),
         release: Vec::new(),
         series,

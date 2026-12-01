@@ -223,6 +223,8 @@ pub struct Targets {
     pub factory: Option<Box<dyn ProgramFactory>>,
     /// The services the summaries know (`telemetry::Summaries`).
     pub services: Option<Arc<Mutex<Vec<crate::telemetry::ServiceInfo>>>>,
+    /// The modulator supervisor's desired state (`None`: no supervisor).
+    pub device: Option<crate::device::DeviceDesired>,
 }
 
 /// What a program a reload adds is made of, made before anything of the reload is applied
@@ -304,6 +306,8 @@ pub struct Reloader {
     gone: Vec<(crate::ids::CarrierId, u16, i64)>,
     /// The programs added by the reload being applied, for the video hub.
     joins: Vec<crate::video::Join>,
+    /// The programs taken off by it, for the video hub, each with the time its audio ends.
+    leaves: Vec<(crate::ids::ProgramId, Arc<std::sync::atomic::AtomicU64>)>,
     /// The host plans are loaded for (`None`: this one, read at each reload).
     pub host: Option<Host>,
 }
@@ -331,6 +335,7 @@ impl Reloader {
             ids: crate::ids::IdAlloc::after(&plant),
             gone: Vec::new(),
             joins: Vec::new(),
+            leaves: Vec::new(),
             text,
             plant,
             limits,
@@ -492,6 +497,15 @@ impl Reloader {
             r.error = Some(e);
             return r;
         }
+        // (a program added: its source_id is claimed in the state file; one taken off keeps
+        // its claim, so it is never given to another service, A/65 §6.3)
+        if !p.added.is_empty()
+            && let Some(path) = new.state.clone()
+            && let Err(e) = crate::tables::StateFile::new(path)
+                .claim_source_ids(&crate::runtime::source_ids(&new))
+        {
+            tracing::warn!("reload: the state file's source ids: {e}");
+        }
         self.text = text;
         self.plant = new.clone();
         *self
@@ -525,20 +539,8 @@ impl Reloader {
         if !p.added.is_empty() && self.targets.factory.is_none() {
             v.push("programs added: this server makes programs only at start".into());
         }
-        for m in &p.removed {
-            let busy = self.targets.audio.as_ref().is_some_and(|a| {
-                a.busy
-                    .get(&m.plan.id)
-                    .is_some_and(|b| b.load(std::sync::atomic::Ordering::Relaxed))
-            });
-            if busy {
-                v.push(format!(
-                    "{}: a change of its audio is still going on air; reload again in a few \
-                     seconds",
-                    what(m, "taken off")
-                ));
-            }
-        }
+        // (a program taken off while a change of its tracks, or its start, is on its way: the
+        // audio thread gives the change up, `audio::AudioLeave`)
         for m in &p.added {
             let n = m.plan.psip.number.get();
             let taken = p
@@ -655,9 +657,12 @@ impl Reloader {
                         .collect()
                 })
                 .unwrap_or_default();
+            let until = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            self.leaves.push((m.plan.id, until.clone()));
             if let Some(car) = car {
                 a.tx.send(crate::audio::AudioMsg::Leave(crate::audio::AudioLeave {
                     program: m.plan.id,
+                    until,
                     tx: car.tx.clone(),
                     retire,
                     flex: car.flex.clone(),
@@ -919,7 +924,7 @@ impl Reloader {
         if hub_part {
             let msg = crate::video::HubReload {
                 add: std::mem::take(&mut self.joins),
-                remove: p.removed.iter().map(|m| m.plan.id).collect(),
+                remove: std::mem::take(&mut self.leaves),
                 programs: p
                     .programs
                     .iter()
@@ -952,6 +957,9 @@ impl Reloader {
         // (the audio thread's mailbox takes every change while the thread runs)
         for c in p.programs.iter().filter(|c| c.audio.is_some()) {
             self.apply_audio(c, now)?;
+        }
+        if let (Some(d), Some(h)) = (&p.modulator, &self.targets.device) {
+            h.set(d.clone());
         }
         if let Some(t) = &p.tables {
             *self

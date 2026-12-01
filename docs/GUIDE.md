@@ -1360,7 +1360,10 @@ second).
 **What makes viewers rescan.** A TV keeps the channel list it found in its last scan. Some
 changes move a channel out of that list, and viewers must scan again to find it:
 
-- a program's `virtual_channel`, `source_id`, `number` or `service_type`;
+- a program's `virtual_channel`, `source_id` or `service_type`;
+- a program added to a carrier (a TV finds a new channel only by a scan; a program moved to
+  another carrier, with its channel and `source_id` the same, is found again by most sets
+  when they re-tune, by all after a scan);
 - a carrier's `id` or `tsid`;
 - a carrier's RF channel (`[[modulator.rf_module]]` `first_rf_channel` or `channel_plan`, or
   the box's own RF settings).
@@ -1370,7 +1373,8 @@ file, an HLS input's events, `[guide] length_h`). TVs pick them up from the tabl
 
 **What needs a restart.** Many changes apply with a reload, live (§15): names, the guide,
 the statmux's floors and weights, importance, a program's format, rate, codec and captions,
-its audio tracks, the inputs and which programs use them. Others need a
+its audio tracks, the inputs and which programs use them, and programs added to a carrier,
+taken off one, or moved. Others need a
 restart, and a reload says which, and changes nothing. Check the file first with `--check`.
 A restart keeps the table versions and the source ids in the state file (`[state]`, §3), so
 TVs see the new tables as new. The schedule file is not configuration: the server reads it
@@ -1448,6 +1452,9 @@ the generation, when it was loaded, the last report) and in the metrics
 | `captions.from` (on, off, from the input), `captions.language` | As for a format change: a new stream whose first picture carries the new captions, and the PMT's caption service descriptor changes with it. TVs show the new caption service once they read the new PMT (some only when the viewer selects captions again) |
 | A program's `live_input` or `standby_input`; an input's settings (`[[input.*]]`: its address, port, key, URL, path); an input added or removed | The programs whose input changes: a freeze of about a second, then their standby input (or the slate, with silence) at the next GOP, then the new input once it has run cleanly for 3 seconds (a cut at a GOP, picture and sound together). A standby input that changes while the program is on its live input shows nothing. Programs whose input does not change are not touched, also when another program is attached to or detached from the input they share. A listener that moves frees its old port first; a port that cannot be bound refuses the reload (as `--check --env` would). No rescan |
 | `[tuning.passthrough]`, a passing program's `video.vbv_delay` or a track's `trusted_dialnorm` | Each program that passes its input: a passing stream goes back to the encoder at once (a normal passthrough switch), then the program goes down its chain and back up as for a new input (a freeze, a few seconds of standby or slate, its input transcoded), and passes again once the new gates have seen `settle_ms` of compliant input. Other programs are not touched |
+| A program added (`[[carrier.program]]`) | The other programs are not touched (with the statmux their rates first make room for the new program's floor, a second or two). The new program's tables (the PAT, its PMT, the channel in the CVCT, its guide) go out with its first picture, a key frame: a TV tuned to the carrier sees the new channel in its tables at once, but most TVs list it only after a **scan** (some find it when they re-tune). It shows its input, or the slate until its input has run cleanly |
+| A program taken off | Its picture holds its last frame and its sound ends (its last GOP is sent whole, with an end code); then its channel leaves the tables. A TV on it shows black or "no signal" and drops it at its next scan. The other programs are not touched (with the statmux they get its rate back once its last picture has left). Its PIDs rest 5 seconds: a program added in their place within that time is refused |
+| A program moved: to another carrier, or to another `number` on its carrier (its `virtual_channel` and `source_id` the same) | It is taken off where it was and added where it goes, as above, its guide following it. A TV on it loses it; one that re-tunes by channel number finds it on the new carrier if it updates its list from the tables there (many do; others need a scan) |
 | `audio` (a track added or taken off; a track's `codec`, `layout`, `rate_kbps`, `language`, `input_track`) | The picture and the other tracks are not touched. Each changed track changes at one audio frame (32 ms), one track at a time: the PMT (and the channel's entry in the guide's table of channels) names the new track from its first frame, or drops a removed one after its last. A TV playing that track restarts its sound decoder there: expect a short gap or click, and some sets switch to the main track or need the viewer to pick the language again. A track added appears in the TV's audio menu; one taken off disappears (a TV on it falls back to the main track). With the statmux, a wider or added track starts only once video has given up its rate (a fraction of a second); a narrower or removed one gives it back a second after its last frame. No rescan |
 
 **What is refused, and why.** The server refuses a change it cannot make without a gap or an
@@ -1456,20 +1463,25 @@ error on air, and names it:
 - a format the server was not built for: one with a shorter frame period than every format
   at start (720p in a plant that had none), or more MPEG-2 sessions of a format, or more H.264
   pictures, than the GPU's memory was sized for at start. The memory holds every program's
-  ladder, and `[tuning.gpu] spare_sessions` more of each format (1 by default: room to make
-  one more program of each format MPEG-2, and one more H.264). The report gives the numbers;
-  raise `spare_sessions` (a restart) to have more room;
+  ladder, and `[tuning.gpu] spare_sessions` more of each format (1 by default: room to add
+  one more program of each format, or make one more MPEG-2, and one more H.264). The report
+  gives the numbers; raise `spare_sessions` (a restart) to have more room;
 - a change of a program that passes its input through, other than its names, floor, weight,
   importance, inputs and gate settings (its video and its audio tracks included), and opting
   a stream into or out of passthrough (`passthrough`);
-- a program's video and its audio tracks in one reload (make two reloads), a change of a
-  program's tracks while its last change is still going on air (a few seconds; reload
-  again), and a new track on a PID taken off less than 5 seconds ago (the old stream must be
-  gone from every TV first; tracks have PIDs by their place, so removing the last track and
-  adding one at once is refused);
-- programs and carriers added, removed or moved, a program's number, channel, source_id or
-  service type; `[input] decode` and `clock`; the first HLS input of a plant with no schedule
-  file (its guide reader is made at start);
+- a change of a program's tracks while its last change is still going on air (a few
+  seconds; reload again), and a new track on a PID taken off less than 5 seconds ago (the old
+  stream must be gone from every TV first; tracks have PIDs by their place, so removing the
+  last track and adding one at once is refused); likewise a program added on a carrier and
+  number whose program was taken off less than 5 seconds ago (a program's PIDs follow its
+  number). A program's video and its audio may change in one reload: they go on air one
+  after the other;
+- a program added that passes its input through (`passthrough`), or one taken off that does
+  (add or take it off without passthrough, or restart);
+- carriers added or removed, a program's channel, source_id or service type (as a change of
+  a program that stays: take it off and add it in two reloads, or restart);
+  `[input] decode` and `clock`; the first HLS input of a plant with no schedule file (its
+  guide reader is made at start);
 - the output (`[output]`, `[tuning.output]`), the GPU, the decoders, the state file, the
   control API, telemetry, the modulator, turning the statmux on or off, passthrough's
   settings, `[experiment]`.
@@ -1489,5 +1501,6 @@ seconds.
 | Add, remove or change an audio track | `audio`, reload (that track's sound restarts at the change; keep a track's place to keep its PID: add at the end, remove from the end) |
 | Change the guide | the schedule file (read every 10 s, no reload), or `[guide]`, reload |
 | Add an input, move a program to another input, or feed a second program from an input | `[[input.*]]`, `live_input`, `standby_input`, reload (those programs fall back for a few seconds) |
-| Add a program or a carrier | restart |
+| Add a program to a carrier, take one off, or move one | `[[carrier.program]]`, reload (the new channel's tables go with its first picture; TVs need a scan to list a new channel; keep `virtual_channel` and `source_id` to move one) |
+| Add a carrier | restart |
 | Know what runs | `GET /api/config`: the plan, its generation, the last reload |

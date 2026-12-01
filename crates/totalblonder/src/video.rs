@@ -1007,8 +1007,9 @@ pub struct HubReload {
     pub overload: Option<crate::config::OverloadPlan>,
     /// Programs added, each started when its turn comes ([`Join`]).
     pub add: Vec<Join>,
-    /// Programs taken off, by id, each ended when its turn comes.
-    pub remove: Vec<crate::ids::ProgramId>,
+    /// Programs taken off, by id, each ended when its turn comes; the hub sets the time its
+    /// audio ends with it (`audio::AudioLeave::until`).
+    pub remove: Vec<(crate::ids::ProgramId, Arc<std::sync::atomic::AtomicU64>)>,
 }
 
 /// The program `want` codes the same stream as `have`: no encoder switch is needed to go from
@@ -2565,7 +2566,7 @@ pub fn run<D: SurfaceDevice>(
     // takes off, waiting for their turn; the programs whose plans the statmux's overhead
     // counts; and what the last tick decided to add or remove, carried out at the next.
     let mut joining: Vec<Join> = Vec::new();
-    let mut to_remove: Vec<crate::ids::ProgramId> = Vec::new();
+    let mut to_remove: Vec<(crate::ids::ProgramId, Arc<std::sync::atomic::AtomicU64>)> = Vec::new();
     let mut sm_plans: Vec<ProgramPlan> = sessions.iter().map(|s| s.plan.clone()).collect();
     let mut adds: Vec<Joined<D>> = Vec::new();
     let mut drops: Vec<crate::ids::ProgramId> = Vec::new();
@@ -3637,7 +3638,15 @@ pub fn run<D: SurfaceDevice>(
                     }
                     _ => {}
                 }
-                if l.ended
+                // (one never announced has nothing on air: its slot goes back, it goes)
+                if l.ended && !drops.contains(&s.plan.id) && announce[i].is_some() {
+                    s.tables.release(l.tag);
+                    s.tables.forget_add(s.plan.psip.number);
+                    if let Some((_, tag)) = announce[i].take() {
+                        s.tables.release(tag);
+                    }
+                    drops.push(s.plan.id);
+                } else if l.ended
                     && !drops.contains(&s.plan.id)
                     && s.tables.retire(s.plan.id, s.plan.psip.number, l.tag, &s.tx)
                 {
@@ -3837,25 +3846,57 @@ pub fn run<D: SurfaceDevice>(
         // is in progress (the arenas keep room for one session more of a format, for a
         // switch): first every program taken off, so a new program on its carrier finds its
         // budget free; then each new one, funded by the statmux before it starts.
-        let membership_idle = step.is_none()
+        let removal_idle = step.is_none()
             && closing.is_empty()
             && adds.is_empty()
             && drops.is_empty()
             && resume.iter().all(Option::is_none)
             && pmt_pending.iter().all(Option::is_none)
-            && leaving.iter().all(Option::is_none)
-            && announce.iter().all(Option::is_none);
-        if membership_idle && let Some(&id) = to_remove.first() {
+            && leaving.iter().all(Option::is_none);
+        let membership_idle =
+            removal_idle && to_remove.is_empty() && announce.iter().all(Option::is_none);
+        // (a program taken off before it started: it leaves the queue of programs to add; the
+        // statmux takes back what it was given at once, nothing of it having reached the mux)
+        to_remove.retain(|(id, until)| {
+            let Some(jx) = joining.iter().position(|j| j.session.plan.id == *id) else {
+                return true;
+            };
+            // (its tracks end at once: nothing of it is on air)
+            until.store(1, std::sync::atomic::Ordering::Relaxed);
+            let mut j = joining.remove(jx);
+            if j.asked
+                && let Some(ctl) = sm.as_mut().and_then(|m| m.ctl_mut(j.session.carrier))
+                && let Err(e) = ctl.remove_program(id.statmux(), wake)
+            {
+                tracing::warn!(parent: &j.session.ctx, "statmux: {e}");
+            }
+            j.session.tables.forget_add(j.session.plan.psip.number);
+            if let Some(f) = j.session.on_gone.take() {
+                f();
+            }
+            false
+        });
+        if removal_idle && let Some((id, until)) = to_remove.first().cloned() {
             match sessions.iter().position(|s| s.plan.id == id) {
                 None => {
                     to_remove.remove(0);
                 }
                 Some(i) => {
                     // (at a frame of a film-mode program; the carrier's table slot held from
-                    // here to its tables' end)
-                    let ready =
-                        matches!(pass_state[i], PassState::Off) && film_at_frame(film[i].as_ref());
-                    if let Some(tag) = ready.then(|| sessions[i].tables.reserve()).flatten() {
+                    // here to its tables' end: one not yet announced already holds it, and
+                    // another one being announced is waited for)
+                    let others = announce
+                        .iter()
+                        .enumerate()
+                        .any(|(k, a)| k != i && a.is_some());
+                    let ready = !others
+                        && matches!(pass_state[i], PassState::Off)
+                        && film_at_frame(film[i].as_ref());
+                    let tag = match announce[i].as_ref() {
+                        Some((_, t)) => ready.then_some(*t),
+                        None => ready.then(|| sessions[i].tables.reserve()).flatten(),
+                    };
+                    if let Some(tag) = tag {
                         if let Err(e) = encs[i].close(&mut cx) {
                             tracing::warn!(parent: &sessions[i].ctx, "closing the encoder: {e}");
                         }
@@ -3865,6 +3906,11 @@ pub fn run<D: SurfaceDevice>(
                             closed_at: None,
                             ended: false,
                         });
+                        // (its sound ends with its last picture, shown at `last_t + period`)
+                        until.store(
+                            (last_t[i] + sessions[i].plan.period()).max(1),
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
                         reload_switch[i] = None;
                         exp_next[i] = None;
                         pause_next[i] = None;

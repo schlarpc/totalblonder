@@ -152,9 +152,20 @@ mux sends right after the PMT. A program a reload makes H.264 takes a spare pict
 (`[tuning.gpu] spare_sessions`), given back when its H.264 encoder is gone; its encoder
 worker is started by the same pool as any H.264 program's and ends with its encoder. A program's importance is a shared value its decoder threads read
 (`decode::Priority`). The plan `/api/config` explains, and the reload status `/healthz` and
-`/api/config` report, are shared with the control thread. Every series is registered at start
-(`config_reload_total{result}`, `config_generation` among them): no reload adds a program,
-input or carrier, so none adds a series. Measured on bagel, real time, 52 reloads (26 applied, 1
+`/api/config` report, are shared with the control thread.
+
+**A program added or taken off by a reload** (SPEC §13.4) starts and ends no thread either:
+it is a session in the video hub, tracks in the audio thread, ends in the input set (whose
+runners are started and stopped as for any input change), a program in its carrier's mux and
+statmux, and series in the registry. What it needs is made by the main thread before anything
+is applied (`reload::ProgramFactory`, the runtime's `Factory`); the hub then adds or ends one
+program at a time, every one taken off first. A table change that waits for a frame (a video
+entry's switch, an audio track's step, a program announced or retired) holds its carrier's
+slot (`on_air::CarrierTables::reserve`) until the carrier thread reports it in effect
+(`tb_mux::Mux::take_done`, `CarrierTables::ack`), so at most one is in flight per carrier.
+A program's series are added to the registry's own group and retired by value when it goes
+(`control::SeriesGroup::retire_values`; the carrier thread follows its mux's programs for
+its per-program gauges). Measured on bagel, real time, 52 reloads (26 applied, 1
 unchanged, 14 refused, 11 invalid) in two minutes: the same 12 threads and 2 worker processes
 from start to end; over the last 40, in 6 s, file descriptors 52 to 55 and resident memory
 +1.1 MB. With codec and caption switches (2026-12-01, 240 reloads in 110 s, 79 switches):

@@ -1279,3 +1279,43 @@ fn programs_join_and_leave_running_carriers() {
         "d on air with the statmux"
     );
 }
+
+/// Membership changes in quick succession, as a storm makes them (found by one, SPEC §13.4):
+/// a program taken off before it has started (it never goes on air, nothing of it is left
+/// behind), and a program moved to another number on its carrier, its channel and source_id
+/// the same, which waits for the old program's tables to go (the two cannot be in one
+/// lineup). Every change completes: what airs at the end is what the last file says.
+#[test]
+#[ignore = "slow on the reference kernels (minutes): run by hand, see the module documentation"]
+fn quick_membership_changes_complete() {
+    let gpu = std::env::var("TB_RELOAD_TEST_GPU").unwrap_or_else(|_| "ref".into());
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let base = plant_of(&gpu, true, &[(1, "a"), (2, "b")], &[(1, "c")]);
+    let with_d = plant_of(&gpu, true, &[(1, "a"), (2, "b"), (4, "d")], &[(1, "c")]);
+    let moved = plant_of(&gpu, true, &[(1, "a"), (3, "b")], &[(1, "c")]);
+    let r = run(
+        d,
+        "quick",
+        &base,
+        &[(2.0, with_d), (2.1, base.clone()), (2.2, moved)],
+        8.0,
+    );
+    assert_eq!(r.results, vec!["applied", "applied", "applied"]);
+    clean(&r.ts[0], "quick, carrier 1");
+    clean(&r.ts[1], "quick, carrier 2");
+    // d never on air; b on its new number at the end, its old PIDs silent after its end
+    assert!(demux(&r.ts[0], 0x61).is_empty(), "d went on air");
+    assert!(!pids(&r.ts[0]).contains_key(&0x60), "d's PMT went on air");
+    let new_b = demux(&r.ts[0], 0x51);
+    assert!(!new_b.is_empty(), "b on number 3");
+    let last_old = r.ts[0]
+        .as_chunks::<188>()
+        .0
+        .iter()
+        .rposition(|p| ((u16::from(p[1] & 0x1F) << 8) | u16::from(p[2])) == 0x41)
+        .unwrap();
+    let first_new = first_packet(&r.ts[0], 0x51, None).unwrap();
+    assert!(last_old < first_new, "b's old and new streams overlap");
+    assert_eq!(section_versions(&r.ts[0], 0, 0x00), vec![0, 1, 2]);
+}

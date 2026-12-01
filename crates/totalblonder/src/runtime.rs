@@ -1712,6 +1712,7 @@ pub fn run_with(
                     inputs: inputs.clone(),
                     factory: Some(Box::new(factory(&plant, &built, (p0, delay), None))),
                     services: None,
+                    device: None,
                 },
                 crate::reload::ReloadStats::default(),
                 crate::reload::SharedStatus::default(),
@@ -1995,6 +1996,9 @@ pub fn run_with(
             })?;
             // The reload transaction (SPEC §13.4): run by this thread, below.
             let services = Arc::new(std::sync::Mutex::new(service_infos(&plant)));
+            let device_desired = device
+                .as_ref()
+                .map(|(d, _)| crate::device::DeviceDesired::new(d.desired.clone()));
             let mut reloader = crate::reload::Reloader::new(
                 reloads.text.clone(),
                 plant.clone(),
@@ -2018,6 +2022,7 @@ pub fn run_with(
                         Some(handle.clone()),
                     ))),
                     services: Some(services.clone()),
+                    device: device_desired.clone(),
                 },
                 reload_stats,
                 status,
@@ -2130,7 +2135,7 @@ pub fn run_with(
                     },
                 )?);
             }
-            if let Some((d, creds)) = device {
+            if let (Some((d, creds)), Some(want)) = (device, device_desired) {
                 let g = crate::device::DeviceGauges::register(&mut reg, &d.desired);
                 let clock = RealClock::new(epoch, stop.clone());
                 // `POST /api/modulator/pause` and `/resume` (SPEC §13.1)
@@ -2144,7 +2149,7 @@ pub fn run_with(
                         d.base_url.clone(),
                         creds.clone(),
                         d.supervisor.clone(),
-                        d.desired.clone(),
+                        &want,
                         g.clone(),
                         &pause,
                         &clock,

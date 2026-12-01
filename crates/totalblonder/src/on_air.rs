@@ -336,9 +336,18 @@ impl CarrierTables {
     /// table thread hears of the change.
     pub fn hold_remove(&self, number: ProgramNumber) {
         let mut g = self.lock();
+        // (one not yet announced was never on air: it is only forgotten)
+        if g.adding.remove(&number.get()).is_some() {
+            return;
+        }
         if let Some(p) = g.programs.iter().find(|p| p.number == number).cloned() {
             g.removing.insert(number.get(), p);
         }
+    }
+
+    /// Forgets a program added and taken off before it was announced: it was never on air.
+    pub fn forget_add(&self, number: ProgramNumber) {
+        self.lock().adding.remove(&number.get());
     }
 
     /// The programs on air of a build whose lineup is `full`: its programs but those not yet
@@ -406,18 +415,32 @@ impl CarrierTables {
     }
 
     /// Whether the program numbered `number` can be announced now: the table thread has
-    /// built with a lineup that has it, and no other change is in flight (or the caller holds
-    /// the slot, `tag`).
+    /// built with a lineup that has it, it goes with the programs on air (none being taken
+    /// off has its number, PIDs, channel or source_id: a program moved on its carrier, or
+    /// taken off and added again, waits for the old one's tables to go), and no other change
+    /// is in flight (or the caller holds the slot, `tag`).
     pub fn can_announce(&self, number: ProgramNumber, tag: Option<u64>) -> bool {
         let slot = match tag {
             Some(t) => self.inflight.load(Ordering::Acquire) == t,
             None => !self.busy(),
         };
         let g = self.lock();
-        slot && g.adding.contains_key(&number.get())
-            && g.inputs
-                .as_ref()
-                .is_some_and(|i| i.full.programs().iter().any(|p| p.number == number))
+        if !slot || !g.adding.contains_key(&number.get()) {
+            return false;
+        }
+        let Some(p) = g.inputs.as_ref().and_then(|i| {
+            i.full
+                .programs()
+                .iter()
+                .find(|p| p.number == number)
+                .cloned()
+        }) else {
+            return false;
+        };
+        let tsid = g.inputs.as_ref().map_or(0, |i| i.lineup.tsid());
+        let mut members = g.programs.clone();
+        members.push(p);
+        Carrier::new(tsid, members).is_ok()
     }
 
     /// Announces program `program` (numbered `number`), held out until now

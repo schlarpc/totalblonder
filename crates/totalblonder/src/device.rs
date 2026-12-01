@@ -270,6 +270,38 @@ impl Drop for Link {
 #[derive(Debug, Clone, Default)]
 pub struct DevicePause(std::sync::Arc<std::sync::Mutex<Option<Instant>>>);
 
+/// The supervisor's desired state, as the running plan has it: a reload that changes the
+/// programs a carrier's stream carries (what the box's Stream Info should list, SPEC §10.2,
+/// §13.4) replaces it, and the supervisor (or the one started again in its place) takes the
+/// newest. Nothing is written to the box for it: Stream Info is read, not written.
+#[derive(Debug, Clone)]
+pub struct DeviceDesired(std::sync::Arc<std::sync::Mutex<(u64, DesiredState)>>);
+
+impl DeviceDesired {
+    /// The state at start.
+    pub fn new(d: DesiredState) -> Self {
+        DeviceDesired(std::sync::Arc::new(std::sync::Mutex::new((0, d))))
+    }
+
+    /// Replaces it (a reload).
+    pub fn set(&self, d: DesiredState) {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.0 += 1;
+        g.1 = d;
+    }
+
+    /// Its generation and the state.
+    pub fn get(&self) -> (u64, DesiredState) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The state, if newer than generation `seen`.
+    pub fn newer(&self, seen: u64) -> Option<(u64, DesiredState)> {
+        let g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        (g.0 > seen).then(|| g.clone())
+    }
+}
+
 impl DevicePause {
     /// Pauses for `d` from now (a pause in force is replaced); returns its end.
     pub fn pause_for(&self, d: Duration) -> Instant {
@@ -298,11 +330,12 @@ pub fn run(
     base: String,
     credentials: Credentials,
     supervisor: SupervisorConfig,
-    desired: DesiredState,
+    want_desired: &DeviceDesired,
     gauges: DeviceGauges,
     pause: &DevicePause,
     clock: &dyn Clock,
 ) {
+    let (mut seen, desired) = want_desired.get();
     let http = match Http::new(&base) {
         Ok(h) => h,
         Err(e) => {
@@ -370,6 +403,12 @@ pub fn run(
     let mut paused: Option<Instant> = None;
     while !clock.stopping() {
         let now = t0.elapsed();
+        // (a reload's desired state: the programs each stream carries, SPEC §13.4)
+        if let Some((g, d)) = want_desired.newer(seen) {
+            seen = g;
+            ctl.supervisor_mut().set_desired(d, now);
+            tracing::info!("device: the desired state follows a reload");
+        }
         let want = pause.until();
         if want != paused {
             // (a pause that ended, or was ended, is one until now: the next tick lifts it)
@@ -709,7 +748,7 @@ mod tests {
                 base,
                 creds,
                 d.supervisor,
-                d.desired,
+                &DeviceDesired::new(d.desired),
                 DeviceGauges::default(),
                 &DevicePause::default(),
                 &clock,

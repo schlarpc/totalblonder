@@ -735,6 +735,20 @@ same when a service's content changes. Receivers cache TSID-to-frequency and PID
 (standards-digest §10.3); moving a service to another carrier or position is a lineup change
 that may need a rescan on the TV [I] (standards-digest §10.3).
 
+**Programs added and taken off while the server runs [built 2026-12-01]** (§13.4). A new
+program's PAT entry, PMT, CVCT channel and guide go on air with its first access unit, a key
+frame, and are valid before any packet of its own (its PCR included): the PAT first, then its
+PMT, then the MGT, the CVCT and the guide tables whose content changed, each one version on.
+A program taken off sends its last access unit and audio frame, then the PAT without it and
+the tables that change with it; its PCR goes on until that PAT has gone whole; then its PIDs
+fall silent. Its number (so its PIDs) is not given to another program on the carrier for 5 s
+(`reload::PID_GUARD_S`, as for an audio track's PID): by then the PAT and the CVCT without it
+have been repeated about fifty and a dozen times (90 ms and 400 ms cycles), so a receiver
+that missed an instance has seen one, and its last picture has been presented; no receiver
+then joins its streams to a new program's on the same PIDs. A PID taken again goes on from
+its continuity counter. A moved service keeps its `source_id` and virtual channel (they are
+the service's, not the position's) and its guide follows it.
+
 Each carrier's CVCT lists only that carrier's own programs **[proposed]**, for the reasons in
 standards-digest §2.8.
 
@@ -2750,8 +2764,9 @@ frame (below). *restart*: refused.
   fills while it waits for its frame) and the old track's retired with it; the decoder
   thread announces the streams again. **Series**: a track's metric series are added and
   retired with it (`control::SeriesGroup`). Refused: a program that passes anything through
-  (its gates and queues are made with its input), video and audio of one program in one
-  reload, a change while the program's last one is still on its way.
+  (its gates and queues are made with its input), a change while the program's last one is
+  still on its way. (Video and audio of one program in one reload were refused until
+  2026-12-01; each step now holds its carrier's table slot, below.)
 - **Inputs [built 2026-12-01]** (class *input*): `[[input.*]]` added, removed or changed (any
   key but `[input] decode` and `clock`), and a program's `live_input` and `standby_input`,
   through the input set (§9.6): runners started and stopped, programs attached to running
@@ -2770,12 +2785,64 @@ frame (below). *restart*: refused.
   `settle_ms` of compliant input. Still refused: opting a stream in or out (its queues to the
   hub and the audio thread, its decoder's hold and its tracks' place in the flexible audio
   budget are made at start), and a passing program's video or audio tracks.
-- Refused, needing a restart: programs and carriers added, removed or moved, identities on
-  air (program number, channel number, source_id, service_type), the output's time base and
-  sockets (`output`, carrier rate, pacing, interfaces), the GPU, the decoder pool, the state
-  file, the control API, telemetry's exporters, the modulator (a reload never writes to it),
-  turning the statmux on or off, opting into or out of passthrough, `[input] decode` and `clock`, the first HLS
-  input of a plant with no schedule file, `[experiment]`.
+- **Programs added, taken off and moved [built 2026-12-01]** (class *member*:
+  `carrier[].program`, `carrier[].program[]`, its `id` and `number`). Programs are matched by
+  their `ProgramId` (`ids::carry`: a program keeps its id while it stays on its carrier at its
+  number); one the new file lacks is taken off, one it adds is added, and a program moved to
+  another carrier or number is one taken off and one added, its service (channel,
+  `source_id`, guide) the same (`reload::plan::Member`). What is made before anything is
+  applied (`reload::ProgramFactory`, the runtime's): the new program's ends of its inputs,
+  its hub session (its pictures from its input's ends, or its slate), its tracks' feeds and
+  plans, its wiring and series. Then: the tables hold the new program out of every build
+  until it is announced and the program taken off in every build until it is retired
+  (`on_air::CarrierTables::hold_add`, `hold_remove`); the input set attaches the new
+  program's ends and detaches the old one's; the audio thread makes the new tracks once
+  their flexible rate is granted (`audio::AudioJoin`) and ends the old ones, the mux told of
+  each end (`AudioLeave`, `tb_mux::Mux::audio_done`); the hub takes both (`video::Join`,
+  `HubReload::remove`). The hub makes one change at a time, when no switch is in progress,
+  every program taken off before any added (a new program on its carrier then finds its
+  budget free). **Taken off**: the hub takes the carrier's table slot (below), closes the
+  encoder (its last GOP whole, its end code), delivers its last access units, ends the
+  stream (`CarrierMsg::VideoEnd`: no repeat after it, the PID kept from running dry to the
+  last picture), removes it from the statmux with its last DTS as the release time
+  (`Controller::remove_program`: the share returns to the pool once its last access unit has
+  left the mux), and retires it (`CarrierTables::retire`: the PAT without it and the tables
+  that change, stamped under the lock, `Mux::remove_program`). The mux sends them once
+  every byte of the program's streams has gone (the audio's end, or 1 s), keeps the PCR
+  until the PAT has gone whole, then drops the program and its PMT and keeps its PIDs'
+  continuity counters; then the hub releases the encoder, gives back its H.264 pictures,
+  and retires its series (`HubSession::on_gone`). **Added**: with the statmux the hub adds
+  it to its carrier's controller (`Controller::add_program`) after the carrier's overhead
+  counts it (the pool shrinks first): its floor is funded as an inelastic need is, the others
+  lowered first, so `Σ mux rates ≤ pool` holds throughout (`tb-statmux` property test
+  `the_pool_holds_across_random_membership_changes`). Once its floor is granted and the table
+  thread has built with it, the hub takes the carrier's slot, opens its session (from the
+  arenas' spare: `[tuning.gpu] spare_sessions` now also keeps room for the raster reserve of
+  an added program; a plan that does not fit is refused with the numbers, `Limits::fit`),
+  and with its first access unit, a key frame, announces it (`CarrierTables::announce`, the
+  mux's `add_program`): the PAT, its PMT and the tables that change are valid before its
+  first packet. Refused: a program added or taken off that passes its input through (opting
+  into passthrough stays a restart), and a program's number on a carrier within
+  `PID_GUARD_S` of the reload that took the program there off (the PID guard, §7.1).
+  **What a viewer sees** (GUIDE §15): a new channel appears in the tables at once but most
+  TVs list it after a scan; one taken off shows its last picture, then nothing; a moved one
+  is lost where it was and found where it goes by a TV that re-reads the tables there.
+- **One table change in flight per carrier [built 2026-12-01]**. A video entry's switch,
+  an audio track's step and a program announced or retired each stamp the MGT and the CVCT
+  (a membership change the PAT too) and wait in the mux for their frame. Two in flight could
+  air in another order than stamped (a version going back). So each takes the carrier's slot
+  (`on_air::CarrierTables::reserve`), held from the stamp until the mux reports the change in
+  effect (`tb_mux::Mux::tag_last`, `take_done`; the carrier thread's
+  `CarrierTables::ack`); a change that finds it taken waits (the audio thread tries again at
+  its next frame and makes a stepped track only once it holds the slot; the hub starts no new
+  stream). So a program's video and its audio tracks may change in one reload (refused until
+  then): the steps go one after the other.
+- Refused, needing a restart: carriers added or removed, identities on air of a program that
+  stays (channel number, source_id, service_type), the output's time base and sockets
+  (`output`, carrier rate, pacing, interfaces), the GPU, the decoder pool, the state file,
+  the control API, telemetry's exporters, the modulator (a reload never writes to it),
+  turning the statmux on or off, opting into or out of passthrough, `[input] decode` and
+  `clock`, the first HLS input of a plant with no schedule file, `[experiment]`.
 
 **The rules every applied change keeps**, and where they are shown: programs the change does
 not touch are undisturbed (offline, every packet of their PIDs is identical to a run without
@@ -2785,9 +2852,13 @@ never overcommits (`set_limits`' test checks the sum after every command); PSI/P
 consistent (`tb-ts-verify` S1 to S3, the in-process self-check); versions step by one
 (`tests/reload.rs` reads the CVCT's); source_ids are never reused (the state file's check, and
 source_id changes are refused); the modulator is not written (its keys are refused); no input
-is refused or slated for capacity (no reload adds a program; an input a reload adds or gives
-another program is placed as at start: on the card's decoder, in software, or at its key
-frames, never refused). For an input change, offline runs play every input as a synthetic
+is refused or slated for capacity (an input a reload adds, or gives another program or a
+new one, is placed as at start: on the card's decoder, in software, or at its key frames,
+never refused). Programs added and taken off (`tests/reload.rs`
+`programs_join_and_leave_running_carriers`): an untouched carrier byte-identical, the other
+programs of the carrier whose programs change identical in every transport packet (no
+statmux; with the statmux their rates move to fund the new floor), the new tables before the
+first packet, `tb-ts-verify` clean, strict decodes of the new and the ended streams. For an input change, offline runs play every input as a synthetic
 source on the virtual clock (`live::run_synthetic`, `runtime::Mode::Offline`
 `synthetic_inputs`): the program side (the input set, the taps, the fallback chain, the audio
 routes, the hub, the mux) byte for byte, without the socket and the decoder, which a
@@ -2803,11 +2874,11 @@ invalid or failed: the file on disk is not what runs), in `GET /api/config`'s `r
 
 | Assumption | Now |
 |---|---|
-| Programs and carriers are vectors indexed by place, in threads and metric labels (the hub's sessions, the statmux's programs, the mux's programs, the audio tracks, the table thread's lineups) | **Keyed by id** (`crate::ids`, 2026-12-01): a program is a `ProgramId` (given once per process; kept by a reload for a program that stays on its carrier at its number, `ids::carry`), a carrier its `CarrierId`, a track its `TrackId` (program and PID). Every `CarrierMsg`, every call into `tb-mux` (`ProgramKey`, audio by PID) and `tb-statmux` (`ProgramKey`), the audio tracks, the PMT switches (by program number and PID), the hub's statmux (per carrier id), the overload governor and the live wiring use them. Metric labels say the program number. Membership changes are still refused |
+| Programs and carriers are vectors indexed by place, in threads and metric labels (the hub's sessions, the statmux's programs, the mux's programs, the audio tracks, the table thread's lineups) | **Keyed by id** (`crate::ids`, 2026-12-01): a program is a `ProgramId` (given once per process; kept by a reload for a program that stays on its carrier at its number, `ids::carry`), a carrier its `CarrierId`, a track its `TrackId` (program and PID). Every `CarrierMsg`, every call into `tb-mux` (`ProgramKey`, audio by PID) and `tb-statmux` (`ProgramKey`), the audio tracks, the PMT switches (by program number and PID), the hub's statmux (per carrier id), the overload governor and the live wiring use them. Metric labels say the program number. Programs join and leave by reload (below) |
 | The hub's tick is the shortest period of the formats at start | `Limits::tick`: a format that is not a whole number of ticks is refused |
 | The GPU arenas are sized at start for every rung and reserved raster | **Counted** (2026-12-01): the arenas hold `[tuning.gpu] spare_sessions` more sessions per format and H.264 picture slots; `Limits::fit` counts the new plan per format the way they were sized and refuses with the numbers; one session per format is reserved for a reload's switch, which is serialized, and a program is not switched again until its last switch's stream has been on air half a second |
 | A program's PMT video entry (stream_type, AVC level, caption service descriptor) is fixed | **Dynamic** (2026-12-01): held in the tables, switched at the new stream's first access unit |
-| The statmux controller's program list, floors and weights | Membership never changes; limits through `set_limits` (floors checked against the pool), tuning through `set_tuning` |
+| The statmux controller's program list, floors and weights | Limits through `set_limits` (floors checked against the pool), tuning through `set_tuning`; membership through `add_program` (funded as a need, others lowered first) and `remove_program` (the share back at the last access unit's DTS), 2026-12-01 |
 | The overload governor exists only with a ladder and `enabled` | It is always made (off, or with nothing to step, it decides nothing), and takes new settings (`set_plan`) |
 | A program's importance is copied into the decoder placement at the input's first admission | A shared `decode::Priority`, read at each placement decision |
 | The table thread's lineups, guide settings, ratings and schedule file | Replaced by a reload (`tables::TablesMailbox`); `on_air`'s programs follow the table thread's build, so an audio thread's PMT switch uses the new names |
@@ -2820,7 +2891,9 @@ invalid or failed: the file on disk is not what runs), in `GET /api/config`'s `r
 | Inputs, their ingest and decoder threads, a program's inputs: one ingest and one decoder thread per program and role, started once, with the process's stop flag; a program without an input has a slate provider and no audio routes | **Run by the input set** (`crate::inputs`, 2026-12-01): runners keyed by `InputId` (and program and role for a file), each with its own stop flag, started and stopped by a reload; every program has its ends (a video queue and routes per role, its source state) from the start; the decoder feeds taps that a reload changes (`live::Taps`) |
 | An input feeds one program | A network input feeds several (§9.6): one decode, a mapper session and routes per program; refused with passthrough |
 | The conversion path's device memory and the 720×480 raster reserve are for the programs with a live input at start | For every program (a reload may give any program an input): 32 MiB of conversion memory and one 480i720 session per 480i MPEG-2 program that follows its input's raster |
-| passthrough's program map, the hub sessions' channels, the pacers' groups, service infos, the supervisor's desired state, the offline virtual clock's workers, the stop order | Unchanged by a reload by construction: everything that would change them (passthrough, programs, carriers, the modulator, telemetry) is refused; the offline clock's workers come and go with synthetic inputs (each registers when it starts and lets time go when it ends) |
+| Programs and carriers are fixed: the mux's programs and its carousel's PMTs and Bsys, the statmux's controllers, the hub's per-program vectors, the tables' lineup on air, the audio thread's tracks, the input set's ends, the per-program series | **Change with a reload** (2026-12-01): `Mux::add_program`, `remove_program` (the carousel's dormant PMT, its Bsys by index renumbered); `Controller::add_program`, `remove_program` (and a controller for a carrier with no program at start); the hub's `Per` (one push and one remove naming every field), `Join`, `Leave`; `on_air` `hold_add`, `hold_remove`, `announce`, `retire` and `members`; `AudioJoin`, `AudioLeave`; `InputSet::add_ends`, `remove_ends`; series retired by value (`SeriesGroup::retire_values`), the carrier's per-program gauges following the mux's programs, the summaries' service list |
+| Table changes that wait for a frame (a switch's MGT and CVCT) are only ever one per program, and the table thread's sets wait behind them | **One per carrier in flight** (2026-12-01): the carrier's slot, taken at the stamp and given back by the mux's report |
+| passthrough's program map, the pacers' groups, the supervisor's desired state, the offline virtual clock's workers, the stop order | Unchanged by a reload by construction: everything that would change them (passthrough, carriers, the modulator, telemetry) is refused; the offline clock's workers come and go with synthetic inputs (each registers when it starts and lets time go when it ends) |
 
 **The classes of every key.** `totalblonder --reload-classes-md` prints the table; the check
 `reload-classes` holds this copy to it, and a test (`config::tests::every_key_has_a_reload_class`)

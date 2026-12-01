@@ -226,6 +226,9 @@ pub struct Plan {
     /// `[tuning.passthrough]` changes: the gates of every program that passes are made anew
     /// at a safe point.
     pub gates: bool,
+    /// The modulator supervisor's desired state, when only the programs its carriers' streams
+    /// carry change (what the box's Stream Info should list: compared, never written).
+    pub modulator: Option<tb_eqam::plan::DesiredState>,
 }
 
 impl Plan {
@@ -239,6 +242,7 @@ impl Plan {
             && self.tables.is_none()
             && !self.inputs
             && !self.gates
+            && self.modulator.is_none()
     }
 
     /// One line per action, for the reload's report.
@@ -307,6 +311,13 @@ impl Plan {
         }
         if self.gates {
             v.push("passthrough's gate settings (every passing program's gates made anew)".into());
+        }
+        if self.modulator.is_some() {
+            v.push(
+                "the modulator supervisor's desired state: the programs each stream carries, as \
+                 Stream Info should list them (compared, nothing written to the box)"
+                    .into(),
+            );
         }
         v
     }
@@ -833,6 +844,18 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
             schedule: new.schedule.clone(),
         });
     }
+    // the modulator's desired state: only what Stream Info should list follows a reload
+    // (programs added, taken off, a codec or track changed); anything else of it is refused
+    if let (Some(a), Some(b)) = (&old.device, &new.device)
+        && a != b
+    {
+        let mut x = a.clone();
+        x.desired.programs.clone_from(&b.desired.programs);
+        if x == *b {
+            m.device = Some(x);
+            out.modulator = Some(b.desired.clone());
+        }
+    }
     // the hub's arenas, sized at start, must hold the new plan's sessions and pictures
     refused.extend(limits.fit(new));
     // whatever is still different cannot be applied live
@@ -1176,6 +1199,31 @@ mod tests {
         assert!(p.programs[0].captions);
         let p = run(&a, &base("", ", film = true")).unwrap();
         assert!(p.programs[0].video);
+    }
+
+    /// With a modulator configured, the programs its Stream Info should list follow a reload
+    /// (a program added, a codec changed): nothing is written to it; any other change of
+    /// `[modulator]` is refused.
+    #[test]
+    fn the_modulator_follows_the_programs() {
+        let m = "[modulator]\nenabled = true\nurl = \"http://10.0.0.1\"\n\
+                 credentials_file = \"/x\"\nlevel_dbmv = 40\n\
+                 [[modulator.rf_module]]\nfirst_rf_channel = 2\n\
+                 [[modulator.rf_module]]\nfirst_rf_channel = 10\n\
+                 [[modulator.rf_module]]\nfirst_rf_channel = 6\n\
+                 [[modulator.rf_module]]\nfirst_rf_channel = 140\n";
+        let a = format!("{m}{}", base("", ""));
+        let more = a.replace(
+            "[[input.udp]]\nid = \"in\"",
+            "[[carrier.program]]\nnumber = 3\nid = \"u\"\nshort_name = \"P3\"\n\
+             virtual_channel = \"20.3\"\nsource_id = 3\n\
+             video = { format = \"480i\", max_kbps = 2000 }\n[[input.udp]]\nid = \"in\"",
+        );
+        let p = run(&a, &more).unwrap();
+        assert_eq!(p.added.len(), 1, "{p:?}");
+        assert!(p.modulator.is_some(), "{p:?}");
+        let level = more.replace("level_dbmv = 40", "level_dbmv = 39");
+        assert!(refused(&a, &level).contains("[modulator]"));
     }
 
     /// What needs a restart is refused whole, each part with its reason.
