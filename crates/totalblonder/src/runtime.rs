@@ -1385,6 +1385,13 @@ pub fn run_with(
             Ok(())
         }
         Mode::Realtime { duration } => {
+            // SIGHUP reloads the configuration file (SPEC §13.4), as `POST /api/reload` does:
+            // both are carried out by this thread once everything runs, one at a time. Taken
+            // first, so a SIGHUP during the start (whose default would end the process) waits.
+            let hup = Arc::new(AtomicBool::new(false));
+            if let Err(e) = signal_hook::flag::register(signal_hook::consts::SIGHUP, hup.clone()) {
+                tracing::warn!("SIGHUP not handled (no reload by signal): {e}");
+            }
             // A configured supervisor that cannot start stops the start: its credentials and
             // the modulator's address, before anything else is started.
             let device = match plant.device.clone() {
@@ -1835,12 +1842,6 @@ pub fn run_with(
                 if let Err(e) = signal_hook::flag::register(sig, signaled.clone()) {
                     tracing::warn!("signal {sig} not handled: {e}");
                 }
-            }
-            // SIGHUP reloads the configuration file (SPEC §13.4), as `POST /api/reload` does:
-            // both are carried out here, one at a time.
-            let hup = Arc::new(AtomicBool::new(false));
-            if let Err(e) = signal_hook::flag::register(signal_hook::consts::SIGHUP, hup.clone()) {
-                tracing::warn!("SIGHUP not handled (no reload by signal): {e}");
             }
             let end = duration.map(|d| Instant::now() + d);
             let mut fallen = None;
