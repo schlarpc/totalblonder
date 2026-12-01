@@ -125,9 +125,9 @@ frame clock and fallback selector are used by the server (`source.rs`).
 |---|---|---|
 | `tb-ts` | Packets, adaptation fields, PCR and 33-bit stamps, PES headers and cursor, sections with CRC-32/MPEG-2, packetizer and reassembler (H.222.0) | unit tests |
 | `tb-psip` | PAT, PMT, CVCT, MGT, STT, EIT, ETT, RRT and descriptors (AC-3, ISO 639, caption service, content advisory, service location, extended channel name, AVC) from one validated lineup; guide windows; versions that change only with content; US ratings limited to CTA-766's permitted messages, plus rating systems of our own sent as RRTs (SPEC §7.7); GPS time and US DST | TSDuck decodes every table as intended; the RRT and multi-region advisories checked by `tb-ts-verify` |
-| `tb-mux` | Constant-rate MPTS per carrier: slot clock with exact PCR, T-STD admission (transport, system, smoothing, AC-3 buffers), video by `DTS − D` through token buckets, audio by PTS, late-AU policy, table carousel with STT | 20 s simulations; TSDuck: 0 PCR over 1 µs jitter, rate exactly 38.8 Mbit/s, 0 continuity errors |
+| `tb-mux` | Constant-rate MPTS per carrier: slot clock with exact PCR, T-STD admission (transport, system, smoothing, AC-3 buffers), video by `DTS − D` through token buckets, audio by PTS, late-AU policy, no video PID ever runs dry (repeats, SPEC §6.6), table carousel with STT | 20 s simulations; TSDuck: 0 PCR over 1 µs jitter, rate exactly 38.8 Mbit/s, 0 continuity errors |
 | `tb-output` | UDP and RTP framing, UDP (multicast with interface and TTL) and file sinks, the pacer that owns time and covers a late mux with nulls | real time on nixark: 99.8 % of datagrams within 50 µs |
-| `tb-ts-verify` | Independent checker (147 rules): TR 101 290, cable table rules, PSIP cross-checks, T-STD; library and CLI | agrees with TSDuck; finds nothing in our streams, offline or real time |
+| `tb-ts-verify` | Independent checker (148 rules, one of them this plant's modulator's: `EQAM-VIDEO-DRY`): TR 101 290, cable table rules, PSIP cross-checks, T-STD; library and CLI | agrees with TSDuck; finds nothing in our streams, offline or real time |
 | `tb-statmux` | A carrier's video pool by complexity, lower before raise, never overcommitted; the pool moves for `auto` audio tracks (a smaller pool only once the mux fits it) | simulation tests; nixark, three live programs, 2026-11-28 |
 | Step-down (`overload.rs`, `video.rs`) | Under sustained overload the lowest-priority program steps down its ladder (default to 480i): new session opened first, the old one ended with `sequence_end_code`, a gap of the new buffer delay, the mux and statmux reconfigured with the new stream, the decoder worker re-specced; back up after 5 min without loss (SPEC §12.1) | 96 × 1080i on nixark: steps every window, the switched stream conformant at the switch |
 
@@ -468,6 +468,66 @@ came back 15 s later as a new session.
 Not verified: H.264 at 720×480 in real time (unit tests only); 1440×1080 sources in real time;
 a 16:9 DVD source; TVs at 720 against 704; nixark.
 
+### 1.6c A video PID never runs dry (SPEC §6.6, §10.5) **[built 2026-11-30]**
+
+The plant's modulator drops a whole carrier when a video PES begins after the largest DTS
+already sent on its PID (measured, SPEC §10.5). The mux now starts every video PES at least
+66.7 ms before that by construction: an urgent class from 76.7 ms before it, and a repeat of
+the last picture (`tb_m2v_syntax::tail::Tail::repeat_at`, `tb_h264::repeat::RepeatMaker`)
+when no access unit may go; the stream goes on at the next key frame. The MPEG-2 switch fill
+is the production default; H.264 splices enter 76.7 ms early. `tb-ts-verify` checks the rule
+(`EQAM-VIDEO-DRY`, S1); metrics `video_buffer_dry_margin_microseconds`,
+`video_repeats_total{cause}` and others (GUIDE §10). Evidence (bagel, RX 7900 XTX):
+
+- **Unit and simulation tests.** `tb-mux` `tests/dry.rs`: steady state needs no repeat (every
+  PES 400+ ms early); a 1.5 s stall, 30 late pictures, a full queue, a late switch, a switch
+  in time, a clean stop, a stall in the H.264 CABAC/HRD fixture: no PES within 66.7 ms of the
+  edge except back to back, and the stream resumes at key frames; 120 random seeds (late runs
+  to 3 s, missing runs, sizes to 60 kB, streams that stop) likewise, with no refused repeat.
+  `tb-h264`: repeats after every access unit of five fixtures (CABAC with B-pyramid and HRD,
+  MBAFF 1080i, 23.976p, CAVLC, open GOP) parse as P reference pictures with the right
+  frame_num and order counts; the verifier finds nothing new; 92 spliced streams decode with
+  ffmpeg `-xerror -err_detect explode` without a message, every repeat identical to the
+  picture shown before it. `tb-m2v-syntax`: coded vbv_delay repeats keep Annex C.3.1, field
+  pairs, temporal_reference past 1024.
+- **Unchanged without late pictures or switches.** Offline, 30 s, four programs (480i
+  MPEG-2 and H.264, 720p MPEG-2 and H.264): the carrier file is byte-identical to `main`'s.
+- **Offline switches** (`switch_every_s = 3`, the four programs): the largest `dry` −76.7 ms
+  (MPEG-2 480i, H.264 480i), −386.9 ms (MPEG-2 720p, filled by the outgoing session), −93.3 ms
+  (H.264 720p splices); `main` had `dry` 0.0 at every H.264 splice (8 × `EQAM-VIDEO-DRY`).
+  `tb-ts-verify` S1 0 (only the run end's `PTS-REPETITION`); ffmpeg strict 0 errors on every
+  video stream; `tb-m2v-verify --profile scte43-256qam` S1–S3 0 (720p: one
+  `PIC-TEMPORAL-REF` at the run's last picture, as on `main`); the H.264 verifier 0 blocking.
+- **Offline pauses** (`video_pause_every_s = 4`, 700 ms): every PID ≤ −76.6 ms; 7 to 240
+  repeats a program; `tb-ts-verify` S1 0. With `video_pause_fill = "none"` (the old hole):
+  `dry` up to +742 ms, 25 `EQAM-VIDEO-DRY`. The film programs' field parity breaks at the
+  pauses (MPEG-2 `OUT-FIELD-PARITY` 5, H.264 `FIELD-PARITY` 12) are the same with and without
+  the fill: the pause's cut, not the repeats. The 720p H.264 program's 4 ffmpeg errors ("co
+  located POCs unavailable") are there without the fill too (the pause's cut).
+- **Real time, 150 s** (three programs: a 480i MPEG-2 program passing a 6 Mbit/s CBR
+  720×480i stream that codes vbv_delay, over UDP, held off 10 s of every 30; an H.264 480i
+  program whose x264 worker was killed at 70 s; a film-mode MPEG-2 program switched every
+  20 s). Self-check: no `EQAM-VIDEO-DRY`; the capture's largest `dry` outside back-to-back
+  PES −76.7 ms. The four switches out of the passed stream were filled by the mux (12
+  repeats with coded vbv_delay, the end code moved to the last repeat 4 times); the killed
+  worker: 1 to 7 repeats, back at its IDR; `/healthz` said `degraded: [experiment] is set
+  for pt, m3`, `experiment_active` 1. `main` on the same input: 16 `EQAM-VIDEO-DRY` (dry up
+  to +137.7 ms at the switches out, +33.9 ms at the worker kill).
+
+Not clean, and open:
+- **`TSTD-MB-OVERFLOW` (S2) on the passed CBR stream**, 57 to 104 a run, by 12 to 78 bytes,
+  in the 4 s around each switch out of passthrough. Not in `main`'s run on the same input
+  nor in this build's with `switch_fill = "none"`; why is not found. The passed stream enters
+  at `DTS − D` with `D` its VBV at the level's maximum, so its buffer runs full.
+- **A film-mode program stops after a session switch** (`film = "auto"`, `switch_every_s`;
+  both codecs; offline and real time): its new session delivers no picture. On `main` too
+  (offline, byte-identical without the fill); with this build the mux keeps the PID alive with
+  repeats (3,674 in 150 s), so the program freezes instead of vanishing. Not looked into.
+- The capture of the real-time run lost packets at 80 s (the machine was loaded): CC errors
+  and decode errors there that the self-check did not see.
+- 296 of 4,516 PES of the passed CBR stream began within 66.7 ms of the edge, all back to
+  back (the stream at its cap; none after it).
+- Not verified: the plant (the runs to make are in the report of this change), nixark, TVs.
 ### 1.7 The modulator
 
 | Item | State |

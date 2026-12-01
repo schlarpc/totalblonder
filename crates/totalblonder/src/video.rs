@@ -1529,11 +1529,11 @@ fn to_encoder<D: SurfaceDevice>(
 const PTS_GAP: u64 = HZ * 6 / 10;
 
 /// How long before the outgoing stream's last DTS an incoming stream's first access unit may
-/// enter the buffers at a switch (an H.264 splice out of or into passthrough or at a step; a
-/// passed stream after an MPEG-2 encoder's fill), 27 MHz ticks: the mux's margin and its
+/// enter the buffers at an H.264 splice (out of or into passthrough, or at a step),
+/// 27 MHz ticks: the mux's margin and its
 /// urgent window (76.7 ms), so it starts before the PID runs dry (SPEC §6.6) and the mux has
 /// no repeat to send. Both streams share the decoder's buffer for that long: the outgoing
-/// stream's last two or three pictures (after a fill, repeats of a few hundred bytes) and as
+/// stream's last two or three pictures and as
 /// much of the incoming one as arrives in 77 ms at its rate (77 kB at 8 Mbit/s), which the
 /// buffer of the levels the plant uses holds beside them (H.222.0 Annex K.3.3; H.264 Level 3
 /// has 10 Mbit of CPB).

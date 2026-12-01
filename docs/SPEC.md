@@ -1627,13 +1627,14 @@ has the design); this section is how the server runs them.
     meeting the grid). Where not (a stream that codes vbv_delay, field pictures, an off-grid
     end), the mux's repeats carry the passed stream's cadence (§6.6: a coded vbv_delay gets
     a value of its own; a field pair ends before a repeat) until the encoder's first access
-    unit may enter, and the passed stream's end code moves to the start of the encoder's
-    first access unit.
+    unit may enter, and the passed stream's end code moves to the end of the last repeat.
   - MPEG-2 into passthrough: the encoder goes on with its own repeats (host-made all-skipped
-    P pictures) to the frame before the passed stream's first picture, and the passed stream
-    may enter 76.7 ms (`SPLICE_MARGIN`: the mux's margin and urgent window) before the last
-    of them.
+    P pictures) to the frame before the passed stream's first picture; the passed stream enters
+    when its gate planned (earlier, a stream at its cap would stay early and overfill the
+    buffer), and where that is after the last repeat less 66.7 ms the mux repeats more.
   - H.264, either way and at a step: the new stream's first access unit may enter 76.7 ms
+    (`SPLICE_MARGIN`: the mux's margin and urgent window; into passthrough the encoder goes on
+    that much longer where the passed stream's first picture leaves the time)
     before the old stream's last DTS (at a step, a frame period more: the hub's bound on the
     old last DTS may be a picture late). The two streams share the decoder's buffer for that
     long, the old stream's last two or three pictures and 77 ms of the new one at its rate
