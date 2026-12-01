@@ -97,6 +97,51 @@ fn mpeg2(t0: u64, n: usize, bytes: usize, end: bool) -> Vec<VideoAu> {
         .collect()
 }
 
+/// A 3:2 film stream (24 pictures a second on 29.97 Hz fields): pictures of three and two
+/// fields in turn, I and P only (closed GOPs of 15, every one with a sequence header), each
+/// picture's first field the parity of where it starts on the field grid, its PTS there.
+/// The key frames start on the top and the bottom field in turn (a GOP of 15 pictures is 37
+/// or 38 fields).
+fn film_mpeg2(t0: u64, n: usize, bytes: usize) -> Vec<VideoAu> {
+    let s = seq();
+    let field = FRAME / 2;
+    let mut at = 0u64; // the field this picture starts at
+    (0..n)
+        .map(|j| {
+            let k = j % 15;
+            let three = j % 2 == 0;
+            let p = PicInfo {
+                pic_type: if k == 0 { PicType::I } else { PicType::P },
+                disp: j as u64,
+                time: at / 2,
+                tref_base: (j - k) as u64,
+                f_code: 3,
+                tff: at.is_multiple_of(2),
+                rff: three,
+                frame_pred_frame_dct: true,
+                intra_vlc_format: false,
+                alt_scan: false,
+                progressive_frame: true,
+            };
+            let mut data = Vec::new();
+            write_headers(&mut data, &s, &p, k == 0, k == 0, &[]);
+            data.extend_from_slice(&MARK);
+            write_skip_slices(&mut data, 44, 30, PicType::P, true);
+            data.resize(data.len().max(bytes), 0);
+            // (no B pictures: each is shown when the next is decoded, a frame period on)
+            let au = VideoAu {
+                data,
+                pts: Stc(t0 + at * field + FRAME),
+                dts: Stc(t0 + at * field),
+                keyframe: k == 0,
+                reconfig: None,
+            };
+            at += if three { 3 } else { 2 };
+            au
+        })
+        .collect()
+}
+
 /// One video PES as it left the mux.
 #[derive(Debug, Clone)]
 struct Pes {
@@ -543,4 +588,77 @@ fn a_full_queue_resumes_at_a_key() {
         pes.iter()
             .all(|p| !(p.real() && p.dts == first + D + 2 * FRAME + 100 * FRAME))
     );
+}
+
+/// The first field of an MPEG-2 PES (top_field_first, H.262 §6.3.10) and the fields it is
+/// shown for.
+fn shown_fields(data: &[u8]) -> (bool, u64) {
+    let i = data
+        .windows(5)
+        .position(|w| w[..4] == [0, 0, 1, 0xB5] && w[4] >> 4 == 8)
+        .unwrap();
+    let flags = data[i + 7];
+    (flags & 0x80 != 0, if flags & 0x02 != 0 { 3 } else { 2 })
+}
+
+/// A film stream (pictures of three and two fields) that stalls, at every phase of its
+/// cadence: the repeats are presented where the picture before ends (on the field grid, no
+/// overlap), and the fields alternate through the repeats into the key frame the stream goes
+/// on at, whichever field that key frame starts with (the last repeat is three fields long
+/// where that is needed). Before 2026-12-01 a repeat after a picture of three fields was
+/// presented a field early, and a key frame could start on the field the repeats ended on.
+#[test]
+fn film_repeats_keep_the_field_order_into_the_key_frame() {
+    let field = FRAME / 2;
+    let mut shaped = 0;
+    for from in 16..32 {
+        let mut m = mux(1, 4_000_000);
+        let t = t0(&m);
+        let aus = film_mpeg2(t, 120, 6_000);
+        let mut arrive = arrivals(&aus);
+        for a in arrive.iter_mut().skip(from).take(20) {
+            *a = None;
+        }
+        let pes = run(&mut m, aus, &arrive, 4);
+        let what = format!("stall from {from}");
+        assert_never_dry(&pes, &what);
+        assert_resumes_at_keys(&pes, &what);
+        assert!(m.program_stats(0).unwrap().repeats.total() > 5, "{what}");
+        // display order: each picture where the one before ended, or whole frame periods
+        // later; its first field the other one than the last field shown
+        let mut shown: Vec<(u64, bool, u64, bool)> = pes
+            .iter()
+            .map(|p| {
+                let (top, n) = shown_fields(&p.data);
+                (p.pts, top, n, p.real())
+            })
+            .collect();
+        shown.sort_by_key(|s| s.0);
+        for w in shown.windows(2) {
+            let ((pts, top, n, _), (next, next_top, _, real)) = (w[0], w[1]);
+            let end = pts + n * field;
+            // (the PES carry 90 kHz: a field is 1501.5 ticks, so within a tick)
+            let gap = next as i64 - end as i64;
+            assert!(
+                gap >= -300,
+                "{what}: PTS {next} overlaps the picture before ({gap})"
+            );
+            let fields = (gap + 300).div_euclid(field as i64);
+            assert_eq!(
+                fields % 2,
+                0,
+                "{what}: PTS {next}: {fields} fields after the last"
+            );
+            let last_top = if n == 3 { top } else { !top };
+            assert_ne!(
+                next_top, last_top,
+                "{what}: PTS {next} (real {real}): the field repeats"
+            );
+        }
+        shaped += pes
+            .iter()
+            .filter(|p| !p.real() && shown_fields(&p.data).1 == 3)
+            .count();
+    }
+    assert!(shaped > 0, "some last repeats were three fields long");
 }

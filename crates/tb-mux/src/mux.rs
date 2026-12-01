@@ -58,7 +58,7 @@ use tb_ts::{Cc, Packet, Pid, STC_HZ, Stc};
 use crate::bucket::{Leaky, Tokens};
 use crate::carousel::{Carousel, Periods, SttConfig, TableStat, WallClock};
 use crate::clock::{SlotClock, TsRate};
-use crate::repeat::{Tracker, end_code, resumable};
+use crate::repeat::{Tracker, end_code, first_field_top, resumable};
 use crate::tstd::{AC3_BUFFER_BYTES, EAC3_BUFFER_BYTES, Multiplex, VideoCodec, VideoTstd};
 
 const MS: u64 = STC_HZ / 1000;
@@ -1555,7 +1555,17 @@ impl Mux {
                             if v.refused_for == Some(sent) {
                                 continue;
                             }
-                            match v.tracker.make(sent, v.sent_pts, now, REPEAT_AHEAD) {
+                            // the access unit that is to follow the repeats, if it is
+                            // here: the repeat ends on the field before its first
+                            let next_top = v
+                                .queue
+                                .front()
+                                .filter(|h| !h.repeat && h.keyframe && follows(v, h))
+                                .and_then(|h| first_field_top(v.tracker.codec(), &h.data));
+                            match v
+                                .tracker
+                                .make(sent, v.sent_pts, now, REPEAT_AHEAD, next_top)
+                            {
                                 Ok(m) => {
                                     let c = &mut p.stats.repeats;
                                     match cause.unwrap_or(Cause::Missing) {

@@ -89,6 +89,8 @@ struct State {
     next_top: Option<bool>,
     /// The order count of the picture that set `next_top`.
     shown_poc: i64,
+    /// The fields (frame periods count two) that picture is shown for (D.2.3, Table D-1).
+    shown_fields: u32,
     /// cpb_removal_delay of the last access unit in clock ticks from the last buffering period
     /// (0 for the access unit that carries the buffering period).
     cpb: i64,
@@ -115,6 +117,10 @@ pub struct RepeatMaker {
 pub struct RepeatTiming {
     /// The repeat's DTS less the DTS of the access unit before it, 27 MHz ticks.
     pub dts_step: u64,
+    /// Shown for three fields (pic_struct 5 or 6, Table D-1), so the field after it is the
+    /// other one than after two: for a stream that goes on at a picture of that parity
+    /// (§D.2.3). Only where [`RepeatMaker::three_fields_allowed`].
+    pub three: bool,
 }
 
 impl RepeatMaker {
@@ -167,6 +173,7 @@ impl RepeatMaker {
             unpaired: false,
             next_top: None,
             shown_poc: i64::MIN,
+            shown_fields: 2,
             cpb: 0,
             out_end: 0,
             refs: Vec::new(),
@@ -248,6 +255,7 @@ impl RepeatMaker {
         // the parity after the picture shown last (the greatest order count)
         if poc_max >= s.shown_poc && !p.second_field {
             s.shown_poc = poc_max;
+            s.shown_fields = au.duration_fields();
             let ps = au.sei.pic_timing.and_then(|t| t.pic_struct);
             s.next_top = if sps.frame_mbs_only {
                 None
@@ -280,6 +288,27 @@ impl RepeatMaker {
             s.out_end = if fresh { end } else { s.out_end.max(end) };
         }
         self.state = Some(s);
+    }
+
+    /// The fields the picture shown last is shown for (2 or 3; frame doubling and tripling
+    /// count 4 and 6): its presentation time plus that many fields is where the next picture
+    /// shown begins.
+    pub fn last_shown_fields(&self) -> Option<u32> {
+        self.state.as_ref().map(|s| s.shown_fields)
+    }
+
+    /// Whether the first field after the picture shown last is the top field (`None`: a
+    /// progressive stream, or nothing seen).
+    pub fn next_top(&self) -> Option<bool> {
+        self.state.as_ref().and_then(|s| s.next_top)
+    }
+
+    /// Whether a repeat may be shown for three fields ([`RepeatTiming::three`]): a stream
+    /// coded with fields (frame_mbs_only_flag 0) that sends pic_struct, the field order known.
+    pub fn three_fields_allowed(&self) -> bool {
+        self.state.as_ref().is_some_and(|s| {
+            !s.sps.frame_mbs_only && s.sps.pic_struct_present() && s.next_top.is_some()
+        })
     }
 
     /// The frame period of the stream, as (seconds numerator, denominator): two ticks of the
@@ -323,6 +352,7 @@ impl RepeatMaker {
     /// [`RepeatMaker::push`] when it sends it.
     pub fn repeat(&self, timing: RepeatTiming) -> Result<Vec<u8>, RepeatError> {
         self.check()?;
+        let three = timing.three && self.three_fields_allowed();
         let s = self.state.as_ref().ok_or(RepeatError::Unknown)?;
         let sps = &s.sps;
         let pps = &s.pps;
@@ -346,7 +376,12 @@ impl RepeatMaker {
         let pic_struct = if !sps.pic_struct_present() {
             None
         } else if interlaced && s.next_top.is_some() {
-            Some(if top_first { 3u8 } else { 4 })
+            Some(match (top_first, three) {
+                (true, false) => 3u8,
+                (false, false) => 4,
+                (true, true) => 5,
+                (false, true) => 6,
+            })
         } else {
             Some(0)
         };
@@ -494,6 +529,34 @@ impl RepeatMaker {
         let mut out = Vec::new();
         annex_b_access_unit(nals.iter().map(Vec::as_slice), &mut out);
         Ok(out)
+    }
+}
+
+/// Whether the first field an access unit shows is the top field: its pic_struct (Table D-1:
+/// 1, 3 and 5 begin with the top field, 2, 4 and 6 with the bottom one), else a field
+/// picture's parity or the order of a frame's field order counts (§8.2.1). The access unit
+/// is read on its own, so it must carry its SPS and PPS (a random access point does, SCTE
+/// 128-2 §6.4.1). `None` for a progressive picture, or when it cannot be told.
+pub fn first_field_top(data: &[u8]) -> Option<bool> {
+    let mut asm = Assembler::new();
+    let mut aus: Vec<AccessUnit> = Vec::new();
+    for n in split_annex_b(data).0 {
+        if let Ok(nal) = Nal::new(n.to_vec()) {
+            aus.extend(asm.push(nal));
+        }
+    }
+    aus.extend(asm.finish());
+    let au = aus.into_iter().find(|a| a.picture.is_some())?;
+    let p = au.picture.as_ref()?;
+    match au.sei.pic_timing.and_then(|t| t.pic_struct) {
+        Some(1 | 3 | 5) => Some(true),
+        Some(2 | 4 | 6) => Some(false),
+        Some(_) => None,
+        None if p.structure.is_field() => Some(p.structure == PictureStructure::TopField),
+        None => match (p.poc.top, p.poc.bottom) {
+            (Some(t), Some(b)) if t != b => Some(t < b),
+            _ => None,
+        },
     }
 }
 

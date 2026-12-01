@@ -112,6 +112,37 @@ struct Pic {
     ext: Option<(bool, bool, bool, u8)>,
 }
 
+/// Whether the first field an access unit shows is the top field: its first picture's
+/// top_field_first (a frame picture) or picture_structure (a field picture), from the
+/// picture coding extension (H.262 §6.3.10). `None` without one, or in a progressive
+/// sequence's frame (progressive_frame with repeat_first_field and top_field_first 0 or 1 is
+/// not about fields: the caller knows the sequence).
+pub fn first_field_top(data: &[u8]) -> Option<bool> {
+    let mut i = 0;
+    let mut picture = false;
+    while i + 4 <= data.len() {
+        if data[i] != 0 || data[i + 1] != 0 || data[i + 2] != 1 {
+            i += 1;
+            continue;
+        }
+        let b = &data[i + 4..];
+        match data[i + 3] {
+            0x00 => picture = true,
+            0xB5 if picture && bits(b, 0, 4) == 8 => {
+                let structure = bits(b, 22, 2);
+                return Some(if structure == 3 {
+                    bits(b, 24, 1) == 1
+                } else {
+                    structure == 1
+                });
+            }
+            _ => {}
+        }
+        i += 4;
+    }
+    None
+}
+
 /// The value of `n` bits of `d` from bit `at` (most significant first), 0 past the end.
 fn bits(d: &[u8], at: usize, n: usize) -> u32 {
     let mut v = 0u32;
@@ -340,7 +371,25 @@ impl Tail {
     /// on, and vbv_delay is 0xFFFF or, in a stream that codes it, the value of the module
     /// documentation. Give it back to [`Tail::push_at`] when it is sent.
     pub fn repeat_at(&self, dts: i64) -> Result<Vec<u8>, TailError> {
+        self.repeat_shaped(dts, false)
+    }
+
+    /// Whether a repeat may be three fields long here ([`Tail::repeat_shaped`]): an
+    /// interlaced sequence at a frame rate that allows repeat_first_field (H.262 Table 8-7).
+    pub fn three_fields_allowed(&self) -> bool {
+        !self.progressive_sequence
+            && crate::profile::repeat_first_field_allowed(self.frame_rate_code, false)
+    }
+
+    /// [`Tail::repeat_at`], shown for three fields when `three` (repeat_first_field 1 with
+    /// progressive_frame 1): the field after it is then the other one, which a stream that
+    /// goes on at a picture of the other parity needs (H.262 §7.12). Refused with
+    /// [`TailError::NoThreeFields`] where the sequence does not allow it.
+    pub fn repeat_shaped(&self, dts: i64, three: bool) -> Result<Vec<u8>, TailError> {
         self.check_at()?;
+        if three && !self.three_fields_allowed() {
+            return Err(TailError::NoThreeFields);
+        }
         let vbv = if self.coded_vbv_delay {
             let last = self.last_dts.ok_or(TailError::Unknown)?;
             // in 90 kHz units
@@ -363,7 +412,7 @@ impl Tail {
         Ok(self.picture(
             self.max_tref.map_or(0, |t| t + 1),
             vbv,
-            false,
+            three,
             self.next_top(),
         ))
     }

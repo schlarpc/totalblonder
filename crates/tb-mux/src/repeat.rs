@@ -68,16 +68,28 @@ impl Tracker {
     /// after them that is later than `now` by `ahead`: MPEG-2 decodes it when the last I or
     /// P picture is shown (that picture is output when the next one is decoded, H.262 Annex
     /// C), H.264 one frame period after the last DTS, shown after every picture sent.
+    ///
+    /// It is presented where the picture shown last ends (its PTS and the fields it is shown
+    /// for: three for a film picture with repeat_first_field), later by the frame periods its
+    /// DTS was put off, so the time stamps stay on the stream's field grid. It is shown for
+    /// two fields, or for three where `next_top` (the first field of the access unit that
+    /// is to follow the repeats, when known) is the other field than two would leave and
+    /// the sequence allows it (H.262 Table 8-7; H.264 pic_struct): the field order then goes
+    /// on into that access unit (H.262 §7.12, H.264 §D.2.3).
     pub(crate) fn make(
         &self,
         sent_dts: u64,
         sent_pts: u64,
         now: u64,
         ahead: u64,
+        next_top: Option<bool>,
     ) -> Result<Made, String> {
         let p = self
             .period()
             .ok_or("the stream's frame period is not known")?;
+        // a field (half a frame period) of the stream
+        let field = p / 2;
+        let three = |after: Option<bool>| next_top.is_some_and(|n| after.is_some_and(|a| a != n));
         match self {
             Tracker::Mpeg2(t) => {
                 t.check_at().map_err(|e| e.to_string())?;
@@ -88,8 +100,12 @@ impl Tracker {
                 while dts < now + ahead {
                     dts += p;
                 }
-                let data = t.repeat_at(dts as i64).map_err(|e| e.to_string())?;
-                let pts = if t.low_delay() { dts } else { dts + p };
+                let three = three(t.next_top()) && t.three_fields_allowed();
+                let data = t
+                    .repeat_shaped(dts as i64, three)
+                    .map_err(|e| e.to_string())?;
+                let shown = u64::from(t.last_fields().unwrap_or(2)) * field;
+                let pts = if t.low_delay() { dts } else { dts + shown };
                 Ok(Made { data, pts, dts })
             }
             Tracker::H264(m) => {
@@ -98,15 +114,26 @@ impl Tracker {
                 while dts < now + ahead {
                     dts += p;
                 }
-                let pts = (sent_pts + p).max(dts) + (dts - sent_dts - p);
+                let shown = u64::from(m.last_shown_fields().unwrap_or(2)) * field;
+                let pts = (sent_pts + shown).max(dts) + (dts - sent_dts - p);
                 let data = m
                     .repeat(RepeatTiming {
                         dts_step: dts - sent_dts,
+                        three: three(m.next_top()) && m.three_fields_allowed(),
                     })
                     .map_err(|e| e.to_string())?;
                 Ok(Made { data, pts, dts })
             }
         }
+    }
+}
+
+/// The first field of an access unit that may follow repeats (a key frame, which carries its
+/// sequence header or SPS): top, bottom, or `None` (progressive, or not known).
+pub(crate) fn first_field_top(codec: VideoCodec, data: &[u8]) -> Option<bool> {
+    match codec {
+        VideoCodec::Mpeg2 => tb_m2v_syntax::tail::first_field_top(data),
+        VideoCodec::H264 => tb_h264::repeat::first_field_top(data),
     }
 }
 

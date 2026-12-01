@@ -50,7 +50,10 @@ pub fn splice(stream: &[u8], cut: usize) -> (Vec<u8>, std::ops::Range<usize>) {
     let period = 27_000_000 * num / den;
     for _ in 0..n {
         let r = maker
-            .repeat(RepeatTiming { dts_step: period })
+            .repeat(RepeatTiming {
+                dts_step: period,
+                three: false,
+            })
             .unwrap_or_else(|e| panic!("cut {cut}: {e}"));
         maker.push(&r);
         out.extend_from_slice(&r);
