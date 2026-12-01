@@ -1,0 +1,342 @@
+//! Film-mode programs through encoder session switches, offline: the server's own switches
+//! (`[experiment] switch_every_s`, the step-down machinery) on a film-mode MPEG-2 program and,
+//! where the encoder worker is built, a film-mode H.264 program, with captions from a file.
+//! The carrier is read back: pictures go on to the end of the run, every presentation time is
+//! on the field grid, the fields alternate in display order through every switch (H.262
+//! §7.12, H.264 §D.2.3), and a caption cued after the switches reads back.
+//!
+//! Offline the live inputs are not opened, so the programs show the slate, which film mode
+//! codes as pictures of three fields (a still): the switches fall on either field parity. A
+//! film source's 3:2 cadence at every kind of switch is covered by the hub's unit tests
+//! (`totalblonder::video` `film_tests`) and `tb_timeline::film`'s.
+//!
+//! Until 2026-12-01 a film-mode program's new session gave its pictures the presentation times
+//! of the program's start: the mux refused them, and the program showed nothing after its
+//! first switch (repeats of its last picture, with the guarantee of SPEC §6.6).
+//!
+//! The MPEG-2 encoder on the reference kernels codes about a second of this stream in 30 s,
+//! so the test is not run by default: `cargo test --release -p totalblonder --test film --
+//! --ignored`, with `TB_FILM_TEST_GPU=hip` (or `cuda`) to encode on a card, and
+//! `TB_ENCWORKER` for the H.264 program.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::print_stderr,
+    reason = "tests"
+)]
+
+mod common;
+
+use std::time::Duration;
+
+use common::{Pes, demux, worker};
+use tb_h264::au::{AccessUnit, Assembler};
+use tb_h264::nal::{Nal, split_annex_b};
+
+/// The field of the grid from `first` that `pts` is at: a field at 29.97 frames/s is 1501.5
+/// ticks of 90 kHz, so presentation times are rounded, to within a tick (the mux's repeats
+/// are timed on the 27 MHz clock from a time stamp already rounded).
+fn on_field_grid(pts: i64, first: i64) -> Option<u64> {
+    let d = pts - first;
+    let u = (d * 2 + 1501) / 3003;
+    let at = |u: i64| u * 3003 / 2;
+    ((at(u) - d).abs() <= 1).then_some(u as u64)
+}
+
+/// One picture in display order: presentation time, fields, first field top.
+#[derive(Debug, Clone, Copy)]
+struct Shown {
+    pts: i64,
+    fields: u8,
+    top: bool,
+}
+
+/// The display order checks: the fields alternate through every picture, every presentation
+/// time is on the field grid, and the gaps in display time (between sessions without a fill)
+/// are whole frame periods. Returns the gaps, in fields.
+fn check_display(pid: u16, mut pics: Vec<Shown>) -> Vec<u64> {
+    pics.sort_by_key(|p| p.pts);
+    let first = pics[0].pts;
+    let mut gaps = Vec::new();
+    let mut end: Option<(u64, bool)> = None;
+    for (k, p) in pics.iter().enumerate() {
+        let near = &pics[k.saturating_sub(3)..(k + 2).min(pics.len())];
+        let u = on_field_grid(p.pts, first)
+            .unwrap_or_else(|| panic!("PID {pid:#x}: PTS {} off the field grid", p.pts));
+        if let Some((e, last_top)) = end {
+            assert!(
+                u >= e,
+                "PID {pid:#x}: PTS {} overlaps the picture before: {near:?}",
+                p.pts
+            );
+            assert!(
+                (u - e).is_multiple_of(2),
+                "PID {pid:#x}: PTS {}: a gap of {} fields",
+                p.pts,
+                u - e
+            );
+            if u > e {
+                gaps.push(u - e);
+            }
+            assert_ne!(
+                p.top, last_top,
+                "PID {pid:#x}: PTS {}: the first field repeats the parity of the last one: {near:?}",
+                p.pts
+            );
+        }
+        let last_top = if p.fields == 3 { p.top } else { !p.top };
+        end = Some((u + u64::from(p.fields), last_top));
+    }
+    gaps
+}
+
+/// The MPEG-2 pictures of a PID (picture_coding_extension: top_field_first,
+/// repeat_first_field), the sequences, and CEA-608 field 1 of the captions in display order.
+fn mpeg2(pes: &[Pes]) -> (Vec<Shown>, usize, String) {
+    let mut pics = Vec::new();
+    let mut sequences = 0;
+    let mut cc: Vec<(i64, u8)> = Vec::new();
+    for p in pes {
+        let d = &p.data;
+        let mut i = 0;
+        while i + 4 < d.len() {
+            if d[i..i + 3] != [0, 0, 1] {
+                i += 1;
+                continue;
+            }
+            match d[i + 3] {
+                0xB3 => sequences += 1,
+                0xB5 if d.get(i + 4).is_some_and(|b| b >> 4 == 8) && i + 9 <= d.len() => {
+                    let flags = d[i + 7];
+                    pics.push(Shown {
+                        pts: p.pts,
+                        fields: if flags & 0x02 != 0 { 3 } else { 2 },
+                        top: flags & 0x80 != 0,
+                    });
+                }
+                // ATSC A/53 Part 4 cc_data(): 'GA94', type 3
+                0xB2 if d[i + 4..].starts_with(b"GA94\x03") && i + 11 <= d.len() => {
+                    let n = usize::from(d[i + 9] & 0x1F);
+                    for k in 0..n {
+                        let at = i + 11 + 3 * k;
+                        let Some(t) = d.get(at..at + 3) else { break };
+                        // cc_valid, cc_type 0 (field 1)
+                        if t[0] & 0x07 == 0x04 {
+                            cc.extend([(p.pts, t[1]), (p.pts, t[2])]);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            i += 4;
+        }
+    }
+    cc.sort_by_key(|c| c.0);
+    let text = printable(cc.iter().map(|c| c.1));
+    (pics, sequences, text)
+}
+
+/// CEA-608 bytes as text: the printable characters, parity stripped.
+fn printable(bytes: impl Iterator<Item = u8>) -> String {
+    bytes
+        .map(|b| b & 0x7F)
+        .filter(|b| (0x20..0x7F).contains(b))
+        .map(char::from)
+        .collect()
+}
+
+/// The H.264 pictures of a PID (pic_struct of the picture timing SEI, H.264 Table D-1), the
+/// IDR pictures, and CEA-608 field 1 of the captions in display order.
+fn h264(pes: &[Pes]) -> (Vec<Shown>, usize, String) {
+    let mut asm = Assembler::new();
+    let mut aus: Vec<AccessUnit> = Vec::new();
+    for p in pes {
+        let (nals, _) = split_annex_b(&p.data);
+        for n in nals {
+            if let Ok(n) = Nal::new(n.to_vec()) {
+                aus.extend(asm.push(n));
+            }
+        }
+    }
+    aus.extend(asm.finish());
+    assert_eq!(aus.len(), pes.len(), "one access unit per PES");
+    let mut pics = Vec::new();
+    let mut idr = 0;
+    let mut cc: Vec<(i64, u8)> = Vec::new();
+    for (a, p) in aus.iter().zip(pes) {
+        idr += usize::from(a.picture.as_ref().is_some_and(|p| p.idr));
+        let ps = a.sei.pic_timing.as_ref().and_then(|t| t.pic_struct);
+        let (fields, top) = match ps {
+            Some(3) => (2, true),
+            Some(4) => (2, false),
+            Some(5) => (3, true),
+            Some(6) => (3, false),
+            other => panic!("pic_struct {other:?} in a 480i film stream"),
+        };
+        pics.push(Shown {
+            pts: p.pts,
+            fields,
+            top,
+        });
+        for c in a.sei.captions() {
+            for x in &c.constructs {
+                if x.valid && x.cc_type == 0 {
+                    cc.extend([(p.pts, x.data[0]), (p.pts, x.data[1])]);
+                }
+            }
+        }
+    }
+    cc.sort_by_key(|c| c.0);
+    let text = printable(cc.iter().map(|c| c.1));
+    (pics, idr, text)
+}
+
+const SUBS: &str = "1\n00:00:00,800 --> 00:00:01,700\nBefore\n\n\
+                    2\n00:00:05,000 --> 00:00:06,200\nAfter the switches\n";
+
+/// Film-mode programs switched every 1.5 s for 8 s: their pictures go on to the end, on the
+/// field grid, with the fields alternating through every switch, and the captions go on.
+#[test]
+#[ignore = "slow on the reference kernels (3 minutes): run by hand, see the module documentation"]
+fn film_programs_keep_going_through_switches() {
+    let h264_worker = worker().filter(|w| {
+        tb_encoder_client::EncoderPool::new(tb_encoder_client::EncoderConfig::new(w))
+            .map_err(|e| eprintln!("H.264 program skipped: {e}"))
+            .is_ok()
+    });
+    if h264_worker.is_none() {
+        eprintln!("H.264 program skipped: no tb-encworker (set TB_ENCWORKER)");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let subs = dir.path().join("subs.srt");
+    std::fs::write(&subs, SUBS).unwrap();
+    let out = dir.path().join("out");
+    let program = |n: u16, id: &str, codec: &str| {
+        format!(
+            "[[carrier.program]]\nnumber = {n}\nid = \"{id}\"\nshort_name = \"{id}\"\n\
+             virtual_channel = \"20.{n}\"\nsource_id = {n}\n\
+             video = {{ format = \"480i\", codec = \"{codec}\", max_kbps = 4000, film = true }}\n\
+             audio = [ {{ rate_kbps = 192 }} ]\n\
+             captions = {{ from = \"file\", file = \"{s}\" }}\n",
+            s = subs.display()
+        )
+    };
+    let gpu = std::env::var("TB_FILM_TEST_GPU").unwrap_or_else(|_| "ref".into());
+    let mut text = format!(
+        "[tuning.gpu]\nkind = \"{gpu}\"\n[control]\nbind = \"127.0.0.1:0\"\n[statmux]\nenabled = false\n\
+         [[carrier]]\nid = 1\ndestination = \"file:{d}/c1.ts\"\n{m}",
+        d = dir.path().display(),
+        m = program(1, "m", "mpeg2"),
+    );
+    let mut services = vec!["\"m\""];
+    if h264_worker.is_some() {
+        text.push_str(&program(2, "h", "h264"));
+        services.push("\"h\"");
+    }
+    text.push_str(&format!(
+        "[experiment]\nservices = [{}]\nswitch_every_s = 1.5\n",
+        services.join(", ")
+    ));
+    let plant = totalblonder::config::load(&text).unwrap();
+    let tel = tb_telemetry::init(&tb_telemetry::Config::default()).unwrap();
+    let seconds = 8.0;
+    totalblonder::runtime::run(
+        plant,
+        totalblonder::runtime::Mode::Offline {
+            duration: Duration::from_secs_f64(seconds),
+            dir: out.clone(),
+        },
+        &tel,
+    )
+    .unwrap();
+    let ts = std::fs::read(out.join("carrier-1.ts")).unwrap();
+    // tb-ts-verify: nothing at S1 to S3, but for the end of the run: the H.264 program's last
+    // pictures are still in the worker when the run stops, so its PID has no PTS for its last
+    // few hundred ms (PTS-REPETITION, TR 101 290 2.5, in the last second)
+    let report = tb_ts_verify::check(
+        &ts,
+        &tb_ts_verify::Options {
+            rate: Some(38_600_000.0),
+            ..tb_ts_verify::Options::default()
+        },
+    );
+    let last_s = (ts.len() as f64 * 8.0 / 38_600_000.0) - 1.0;
+    let bad: Vec<String> = report
+        .findings
+        .iter()
+        .filter(|f| f.rule.info().severity <= tb_ts_verify::Severity::S3)
+        .filter(|f| !(f.rule.info().id == "PTS-REPETITION" && f.time.is_some_and(|t| t >= last_s)))
+        .map(tb_ts_verify::Finding::line)
+        .collect();
+    assert!(bad.is_empty(), "tb-ts-verify:\n{}", bad.join("\n"));
+    // the pictures are presented from about 1.2 s (Δ and P0) to the end of the run
+    let end_90k = |pics: &[Shown]| {
+        let first = pics.iter().map(|p| p.pts).min().unwrap();
+        let last = pics.iter().map(|p| p.pts).max().unwrap();
+        (last - first) as f64 / 90_000.0
+    };
+    let want_s = seconds - 1.2 - 0.5;
+    // MPEG-2: the switch fill bridges every switch, so display time has no gap
+    let pes = demux(&ts, 0x31);
+    let es: Vec<u8> = pes.iter().flat_map(|p| p.data.iter().copied()).collect();
+    let report = tb_m2v_verify::verify(
+        &es,
+        &tb_m2v_verify::Options {
+            profile: tb_m2v_verify::Profile::Scte43Qam256,
+            ..tb_m2v_verify::Options::default()
+        },
+    );
+    let s123: u64 = [
+        tb_m2v_verify::Severity::S1,
+        tb_m2v_verify::Severity::S2,
+        tb_m2v_verify::Severity::S3,
+    ]
+    .into_iter()
+    .map(|s| report.count_severity(s))
+    .sum();
+    assert_eq!(
+        s123,
+        0,
+        "tb-m2v-verify: {:?}",
+        report
+            .rules()
+            .iter()
+            .map(|r| r.info().id)
+            .collect::<Vec<_>>()
+    );
+    let (pics, sequences, captions) = mpeg2(&pes);
+    assert!(
+        sequences >= 4,
+        "MPEG-2: {sequences} sequences: the switches were made"
+    );
+    assert!(
+        end_90k(&pics) >= want_s,
+        "MPEG-2: pictures to {:.2} s of {want_s:.2}",
+        end_90k(&pics)
+    );
+    let gaps = check_display(0x31, pics);
+    assert!(gaps.is_empty(), "MPEG-2: display gaps {gaps:?}");
+    assert!(captions.contains("Before"), "MPEG-2 captions: {captions:?}");
+    assert!(
+        captions.contains("After the switches"),
+        "MPEG-2 captions: {captions:?}"
+    );
+    // H.264: the new session starts a few frame periods after the old one ends
+    if h264_worker.is_some() {
+        let pes = demux(&ts, 0x41);
+        let (pics, idr, captions) = h264(&pes);
+        assert!(idr >= 4, "H.264: {idr} IDR pictures");
+        assert!(
+            end_90k(&pics) >= want_s,
+            "H.264: pictures to {:.2} s of {want_s:.2}",
+            end_90k(&pics)
+        );
+        let gaps = check_display(0x41, pics);
+        assert!(gaps.len() >= 3, "H.264: gaps at the switches {gaps:?}");
+        assert!(captions.contains("Before"), "H.264 captions: {captions:?}");
+        assert!(
+            captions.contains("After the switches"),
+            "H.264 captions: {captions:?}"
+        );
+    }
+}
