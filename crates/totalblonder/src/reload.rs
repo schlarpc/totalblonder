@@ -217,6 +217,8 @@ pub struct Targets {
     pub carriers: Vec<(crate::ids::CarrierId, Arc<crate::on_air::CarrierTables>)>,
     /// Where a change of a program's audio tracks goes (`None`: the audio thread takes none).
     pub audio: Option<AudioTargets>,
+    /// The live inputs (`None`: inputs are not run, offline).
+    pub inputs: Option<Arc<Mutex<crate::inputs::InputSet>>>,
 }
 
 /// A removed audio track's PID is not given to a new track of its program for this long
@@ -374,9 +376,15 @@ impl Reloader {
             }
         };
         {
+            // (offline, synthetic inputs need no decoder worker)
+            let synthetic = self
+                .targets
+                .inputs
+                .as_ref()
+                .is_some_and(|i| i.lock().unwrap_or_else(|e| e.into_inner()).is_synthetic());
             let failed: Vec<String> = crate::check::environment_while_running(&new, &self.plant)
                 .into_iter()
-                .filter(|f| !f.ok)
+                .filter(|f| !f.ok && !(synthetic && f.what.starts_with("decoder worker")))
                 .map(|f| f.what)
                 .collect();
             if !failed.is_empty() {
@@ -437,7 +445,7 @@ impl Reloader {
         }
         // 4. applied: the hub first (the one step that can fail), then the rest
         r.actions = p.describe();
-        if let Err(e) = self.apply(&p, now) {
+        if let Err(e) = self.apply(&p, &new, now, &mut r.actions) {
             r.result = Outcome::Failed;
             r.error = Some(e);
             return r;
@@ -632,7 +640,24 @@ impl Reloader {
         .map_err(|_| "the audio thread is gone".to_owned())
     }
 
-    fn apply(&mut self, p: &Plan, now: i64) -> Result<(), String> {
+    fn apply(
+        &mut self,
+        p: &Plan,
+        new: &Plant,
+        now: i64,
+        actions: &mut Vec<String>,
+    ) -> Result<(), String> {
+        // the inputs first: on an error the input set has changed nothing
+        if p.inputs
+            && let Some(i) = &self.targets.inputs
+        {
+            let done = i
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .apply(new)
+                .map_err(|e| format!("the inputs could not be changed: {e:#}"))?;
+            actions.extend(done);
+        }
         let hub_part = !p.programs.is_empty() || p.statmux.is_some() || p.overload.is_some();
         let hub = self
             .targets
@@ -677,6 +702,13 @@ impl Reloader {
             if let Some(pr) = self.targets.priorities.get(&c.service) {
                 pr.set(c.plan.priority);
             }
+        }
+        if p.programs.iter().any(|c| c.priority)
+            && let Some(i) = &self.targets.inputs
+        {
+            i.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .refresh_priorities();
         }
         // (the audio thread's mailbox takes every change while the thread runs)
         for c in p.programs.iter().filter(|c| c.audio.is_some()) {

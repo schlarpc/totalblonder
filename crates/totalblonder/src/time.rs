@@ -33,6 +33,8 @@ pub struct RealClock {
     epoch: Instant,
     unix_at_epoch: i128,
     stop: Arc<AtomicBool>,
+    /// A second flag that stops this clock alone (an input's threads, which a reload stops).
+    also: Option<Arc<AtomicBool>>,
 }
 
 impl RealClock {
@@ -48,7 +50,14 @@ impl RealClock {
             epoch,
             unix_at_epoch,
             stop,
+            also: None,
         }
+    }
+
+    /// The clock, stopping also when `own` is set.
+    pub fn or_stop(mut self, own: Arc<AtomicBool>) -> Self {
+        self.also = Some(own);
+        self
     }
 
     /// The epoch.
@@ -84,6 +93,10 @@ impl Clock for RealClock {
     }
     fn stopping(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
+            || self
+                .also
+                .as_ref()
+                .is_some_and(|a| a.load(Ordering::Relaxed))
     }
 }
 

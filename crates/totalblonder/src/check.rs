@@ -107,9 +107,18 @@ pub fn environment(plant: &Plant) -> Vec<Finding> {
 /// What [`environment`] checks, for a reload of a server that runs `running` (SPEC §13.4):
 /// the ports `running` listens on are this server's own, not taken by another.
 pub fn environment_while_running(plant: &Plant, running: &Plant) -> Vec<Finding> {
+    // (the inputs a program uses: only those run, and hold their ports)
+    let used = |id: &str| {
+        running
+            .carriers
+            .iter()
+            .flat_map(|c| &c.programs)
+            .any(|p| p.live.as_deref() == Some(id) || p.standby.as_deref() == Some(id))
+    };
     let mut held: Vec<SocketAddr> = running
         .inputs
         .iter()
+        .filter(|i| used(i.id()))
         .filter_map(|i| match i {
             InputPlan::Rtmp { bind, .. }
             | InputPlan::TsUdp { bind, .. }

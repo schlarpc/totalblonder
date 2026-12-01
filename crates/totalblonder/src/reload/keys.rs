@@ -26,6 +26,13 @@ pub enum Effect {
     /// own frame, the PMT (and the CVCT) changing with it (SPEC §7.8, §13.4); the other
     /// tracks and the video are not touched.
     Track,
+    /// The inputs and a program's inputs (SPEC §9.6, §13.4): an input's socket and decoder
+    /// made or ended, a program attached to a running input or detached from it. A program
+    /// whose input changes goes down its fallback chain as from a failed input (a freeze for
+    /// `hold`, then its standby input or the slate at the next GOP) and comes back up on the
+    /// new input once it has delivered for `promote_after`; programs a running input keeps
+    /// feeding are not touched.
+    Input,
     /// Not applied while running: the reload is refused, nothing changes, and the key is
     /// named with this reason. A restart applies it.
     Restart(&'static str),
@@ -39,6 +46,7 @@ impl Effect {
             Effect::InPlace => "in place",
             Effect::Switch => "switch",
             Effect::Track => "track",
+            Effect::Input => "input",
             Effect::Restart(_) => "restart",
         }
     }
@@ -57,7 +65,7 @@ const fn r(key: &'static str, effect: Effect) -> KeyRule {
     KeyRule { key, effect }
 }
 
-use Effect::{InPlace, Restart, Switch, Tables, Track};
+use Effect::{InPlace, Input, Restart, Switch, Tables, Track};
 
 const TIME_BASE: Effect = Restart("it moves the output time base (every program's Δ)");
 const SOCKETS: Effect = Restart("the output's sockets and pacers are made at start");
@@ -75,11 +83,8 @@ const PROGRAMS: Effect = Restart(
     "programs are added, removed or moved only at start (PAT, PMT and VCT entries, PIDs, mux and \
      statmux membership)",
 );
-const INPUTS: Effect =
-    Restart("inputs (listeners, ingest and decoder threads, the decoder pool) are made at start");
-const WIRING: Effect = Restart(
-    "a program's inputs are wired to its fallback chain at start (re-wiring live is not built)",
-);
+const INPUT_CLOCK: Effect =
+    Restart("every input's mapper sessions are made with it (`MapperConfig::lock`)");
 const PASSTHROUGH: Effect =
     Restart("passthrough's gates and queues are made with the program's input at start");
 const IDENTITY: Effect = Restart(
@@ -153,7 +158,7 @@ pub const KEYS: &[KeyRule] = &[
     r("defaults.audio[].input_track", Track),
     r("defaults.audio[].passthrough", PASSTHROUGH),
     r("defaults.audio[].trusted_dialnorm", PASSTHROUGH),
-    r("defaults.standby_input", WIRING),
+    r("defaults.standby_input", Input),
     r("defaults.captions.from", Switch),
     r("defaults.captions.file", InPlace),
     r("defaults.captions.language", Switch),
@@ -182,11 +187,11 @@ pub const KEYS: &[KeyRule] = &[
     ),
     r("carrier[].program[].source_id", IDENTITY),
     r("carrier[].program[].service_type", IDENTITY),
-    r("carrier[].program[].live_input", WIRING),
+    r("carrier[].program[].live_input", Input),
     // [input]
     r("input.decode", DECODE),
-    r("input.clock", INPUTS),
-    r("input.*", INPUTS),
+    r("input.clock", INPUT_CLOCK),
+    r("input.*", Input),
     // [[rating_system]]
     r("rating_system", Tables),
     r("rating_system.*", Tables),

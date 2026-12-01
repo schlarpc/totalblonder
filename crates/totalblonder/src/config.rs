@@ -803,6 +803,13 @@ pub struct ProgramPlan {
     pub rung: Rung,
 }
 
+impl ProgramPlan {
+    /// Whether it opted into passthrough: its video, or any of its tracks (SPEC §9.4).
+    pub fn opted_in(&self) -> bool {
+        self.passthrough.is_some() || self.audio.iter().any(|a| a.passthrough.is_some())
+    }
+}
+
 /// The index of a program's current format in its ladder, shared between threads.
 #[derive(Debug, Clone, Default)]
 pub struct Rung(std::sync::Arc<std::sync::atomic::AtomicUsize>);
@@ -862,12 +869,13 @@ impl ProgramPlan {
     }
 
     /// The rasters other than its ladder's for which the hub's arenas keep room for this
-    /// program's MPEG-2 sessions: 720×480 for a 480i rung of a program that follows its
-    /// input's raster (the largest of the class and the one DVD-sourced inputs have). Other
-    /// rasters open in what the arenas have to spare; where there is none the switch is
-    /// refused and the program keeps the class's raster, scaled (SPEC §9.4.3).
+    /// program's MPEG-2 sessions: 720×480 for a 480i rung of a program that would follow its
+    /// input's raster (the largest of the class and the one DVD-sourced inputs have), with
+    /// an input or without one (a reload may give it one, SPEC §13.4). Other rasters open in
+    /// what the arenas have to spare; where there is none the switch is refused and the
+    /// program keeps the class's raster, scaled (SPEC §9.4.3).
     pub fn reserved_rasters(&self) -> Vec<Format> {
-        if !self.follows_raster() || self.codec != CodecPlan::Mpeg2 {
+        if !self.raster_source || self.codec != CodecPlan::Mpeg2 {
             return Vec::new();
         }
         self.ladder

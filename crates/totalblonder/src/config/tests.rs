@@ -319,10 +319,12 @@ fn programs_inherit_from_the_carrier_and_the_defaults() {
     assert_eq!(a.psip.video.captions[0].lang, Lang::new("spa").unwrap());
 }
 
-/// One file input may be the standby (or live) input of several programs; a network input
-/// feeding two programs is refused, naming both.
+/// One file input may be the standby (or live) input of several programs, and so may a
+/// network input (one socket and one decode, SPEC §9.6); refused: one program taking a
+/// network input in both roles, and a network input shared with a program that passes its input
+/// through, naming the programs.
 #[test]
-fn a_file_input_feeds_several_programs_a_network_input_one() {
+fn inputs_feed_several_programs() {
     let file = "[[input.file]]\nid = \"loop\"\npath = \"/x.ts\"\n";
     let v = "video = { format = \"480i\", max_kbps = 4000 }";
     let p = load(&plant(
@@ -337,18 +339,42 @@ fn a_file_input_feeds_several_programs_a_network_input_one() {
             .iter()
             .all(|p| p.standby.as_deref() == Some("loop"))
     );
-    let e = err(&plant(
+    // a network input shared: the live input of one, the standby of the other
+    let p = load(&plant(
         "",
         &[
             &format!("{v}\nlive_input = \"in\""),
             &format!("{v}\nstandby_input = \"in\""),
         ],
         INPUTS,
+    ))
+    .unwrap();
+    assert_eq!(p.carriers[0].programs[1].standby.as_deref(), Some("in"));
+    let e = err(&plant(
+        "",
+        &[
+            &format!("{v}\nlive_input = \"in\"\nstandby_input = \"in\""),
+            v,
+        ],
+        INPUTS,
+    ));
+    assert!(
+        e.contains("both the live and the standby input of \"s\""),
+        "{e}"
+    );
+    let e = err(&plant(
+        "",
+        &[
+            &format!("{v}\nlive_input = \"in\""),
+            "video = { format = \"480i\", max_kbps = 4000, passthrough = true }\n\
+             live_input = \"in\"",
+        ],
+        INPUTS,
     ));
     assert!(
         e.contains("\"s\" as its live input")
-            && e.contains("\"t\" as its standby input")
-            && e.contains("not built yet"),
+            && e.contains("\"t\" as its live input")
+            && e.contains("\"t\" passes its input through"),
         "{e}"
     );
 }

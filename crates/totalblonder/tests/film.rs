@@ -246,6 +246,7 @@ fn film_programs_keep_going_through_switches() {
             duration: Duration::from_secs_f64(seconds),
             dir: out.clone(),
             unix0: None,
+            synthetic_inputs: false,
         },
         &tel,
     )

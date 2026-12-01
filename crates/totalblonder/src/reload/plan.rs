@@ -158,6 +158,9 @@ pub struct ProgramChange {
     pub pmt_video: bool,
     /// Its audio tracks change: the steps, in the order they go on air.
     pub audio: Option<AudioPlanChange>,
+    /// Its live or standby input changes (`crate::inputs`): the role goes down the fallback
+    /// chain and comes back up on the new input.
+    pub inputs: bool,
 }
 
 /// A reload's change of a program's audio tracks (SPEC §13.4): one step per track, in an
@@ -197,6 +200,8 @@ pub struct Plan {
     pub overload: Option<OverloadPlan>,
     /// The tables, when what they are built from changes.
     pub tables: Option<TablesChange>,
+    /// The inputs, or the programs' inputs, change (`crate::inputs::InputSet::apply`).
+    pub inputs: bool,
 }
 
 impl Plan {
@@ -206,6 +211,7 @@ impl Plan {
             && self.statmux.is_none()
             && self.overload.is_none()
             && self.tables.is_none()
+            && !self.inputs
     }
 
     /// One line per action, for the reload's report.
@@ -231,6 +237,9 @@ impl Plan {
             if p.audio.is_some() {
                 what.push("audio tracks (one at a time, each at its frame)");
             }
+            if p.inputs {
+                what.push("its inputs (down the fallback chain, back up on the new input)");
+            }
             if what.is_empty() {
                 what.push("names");
             }
@@ -244,6 +253,9 @@ impl Plan {
         }
         if self.tables.is_some() {
             v.push("tables (names, guide, ratings)".into());
+        }
+        if self.inputs {
+            v.push("inputs (made, ended, attached to and detached from programs)".into());
         }
         v
     }
@@ -295,6 +307,7 @@ fn program(
         captions: false,
         pmt_video: false,
         audio: None,
+        inputs: false,
     };
     // names: only in the tables (the CVCT, the EIT, a PMT's component names)
     m.psip.channel.short_name = new.psip.channel.short_name.clone();
@@ -395,13 +408,20 @@ fn program(
         m.priority = new.priority;
         c.priority = true;
     }
+    // its inputs: the input set attaches and detaches it (`crate::inputs`)
+    if old.live != new.live || old.standby != new.standby {
+        m.live = new.live.clone();
+        m.standby = new.standby.clone();
+        c.inputs = true;
+    }
     if old.subtitles != new.subtitles
         && (c.video || old.subtitles.is_some() == new.subtitles.is_some())
     {
         m.subtitles = new.subtitles.clone();
         c.captions = true;
     }
-    let any = names || c.video || c.limits || c.priority || c.captions || c.audio.is_some();
+    let any =
+        names || c.video || c.limits || c.priority || c.captions || c.audio.is_some() || c.inputs;
     Ok((any.then_some(c), m))
 }
 
@@ -610,6 +630,26 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
             mc.lineup = l;
         }
         mc.budget = nc.budget.clone();
+    }
+    // the inputs: the input set makes and ends them (`crate::inputs`)
+    if old.inputs != new.inputs {
+        m.inputs = new.inputs.clone();
+        out.inputs = true;
+    }
+    if out.programs.iter().any(|c| c.inputs) {
+        out.inputs = true;
+    }
+    let hls = |p: &Plant| {
+        p.inputs
+            .iter()
+            .any(|i| matches!(i, crate::config::InputPlan::Hls { .. }))
+    };
+    if hls(new) && !hls(old) && old.schedule.is_none() {
+        refused.push(refuse(
+            "the first HLS input",
+            "the guide's reader of HLS inputs' events (with no schedule file) is made at start \
+             when the plant has an HLS input",
+        ));
     }
     // the tables: what they are built from
     let lineups_changed = m
@@ -1004,11 +1044,6 @@ mod tests {
         assert!(r.contains("arenas"), "{r}");
         let r = refused(
             &a,
-            &a.replace("live_input = \"in\"", "live_input = \"in2\""),
-        );
-        assert!(r.contains("live input"), "{r}");
-        let r = refused(
-            &a,
             &a.replace("[statmux]", "[output]\ndelay_ms = 1500\n[statmux]"),
         );
         assert!(r.contains("[output]"), "{r}");
@@ -1030,6 +1065,42 @@ mod tests {
         );
         let r = refused(&a, &more);
         assert!(r.contains("programs"), "{r}");
+    }
+
+    /// A program's inputs, and the inputs, are live (`crate::inputs`): a live input
+    /// reassigned, a standby added, an input re-addressed, added and removed. Adding the
+    /// first HLS input to a plant with no schedule file is refused (the guide's reader is
+    /// made at start).
+    #[test]
+    fn inputs_are_live() {
+        let a = base("", "");
+        let p = run(
+            &a,
+            &a.replace("live_input = \"in\"", "live_input = \"in2\""),
+        )
+        .unwrap();
+        assert!(p.inputs && p.programs[0].inputs, "{p:?}");
+        assert!(!p.programs[0].video && p.tables.is_none(), "{p:?}");
+        let p = run(
+            &a,
+            &a.replace("bind = \"127.0.0.1:5000\"", "bind = \"127.0.0.1:5004\""),
+        )
+        .unwrap();
+        assert!(p.inputs && p.programs.is_empty(), "{p:?}");
+        let p = run(
+            &a,
+            &a.replace(
+                "live_input = \"in\"",
+                "live_input = \"in\"\nstandby_input = \"in2\"",
+            ),
+        )
+        .unwrap();
+        assert!(p.programs[0].inputs, "{p:?}");
+        let more = format!("{a}\n[[input.udp]]\nid = \"in3\"\nbind = \"127.0.0.1:5006\"\n");
+        assert!(run(&a, &more).unwrap().inputs);
+        let hls = format!("{a}\n[[input.hls]]\nid = \"h\"\nurl = \"http://127.0.0.1:1/x.m3u8\"\n");
+        let r = refused(&a, &hls);
+        assert!(r.contains("HLS"), "{r}");
     }
 
     /// A change of the PMT's video entry is a switch whose PMT changes at the new stream's

@@ -200,6 +200,7 @@ fn real_main() -> anyhow::Result<()> {
             duration: Duration::from_secs_f64(s),
             dir: out.context("--offline needs --out DIR")?,
             unix0: None,
+            synthetic_inputs: false,
         },
         None => runtime::Mode::Realtime {
             duration: duration.map(Duration::from_secs_f64),

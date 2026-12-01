@@ -76,6 +76,62 @@ pub struct TrackId {
     pub pid: tb_ts::Pid,
 }
 
+/// A live input while the server runs (`[[input.*]]`, SPEC §9): given when the input
+/// first appears and never again within a process. A reload keeps it for an input that
+/// keeps its `id` and its kind, also when its address changes (its socket and decoder are
+/// made anew then, `crate::inputs`); an input removed and added again is a new input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct InputId(u32);
+
+impl InputId {
+    /// Its number.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+impl fmt::Display for InputId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "input#{}", self.0)
+    }
+}
+
+/// Gives input ids ([`InputId`]): the input with a configured `id` and kind keeps its id
+/// from one plan to the next; any other takes one never given before.
+#[derive(Debug, Clone, Default)]
+pub struct InputIds {
+    next: u32,
+    /// Each input's configured id and kind, and its id.
+    known: Vec<(String, &'static str, InputId)>,
+}
+
+impl InputIds {
+    /// The ids of `inputs` (a plan's): kept for the inputs it had, new for the others;
+    /// inputs gone are forgotten.
+    pub fn carry(&mut self, inputs: &[crate::config::InputPlan]) -> Vec<(String, InputId)> {
+        let mut known = Vec::with_capacity(inputs.len());
+        for i in inputs {
+            let id = match self
+                .known
+                .iter()
+                .find(|(s, k, _)| s == i.id() && *k == i.kind())
+            {
+                Some((_, _, id)) => *id,
+                None => {
+                    self.next += 1;
+                    InputId(self.next)
+                }
+            };
+            known.push((i.id().to_owned(), i.kind(), id));
+        }
+        self.known = known;
+        self.known
+            .iter()
+            .map(|(s, _, id)| (s.clone(), *id))
+            .collect()
+    }
+}
+
 /// Gives program ids: after every id a plan holds, never one given before.
 #[derive(Debug, Clone, Default)]
 pub struct IdAlloc {

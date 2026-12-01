@@ -676,8 +676,8 @@ const GUIDE_BRIDGE: f64 = 300.0;
 pub struct GuideTarget {
     /// The shared guide events.
     pub feeds: crate::schedule::Feeds,
-    /// The services airing this input.
-    pub services: Vec<String>,
+    /// The services airing this input (a reload changes them, `crate::inputs`).
+    pub services: Arc<std::sync::Mutex<Vec<String>>>,
     /// For the guide's GPS times.
     pub leap: tb_psip::gps::LeapSeconds,
 }
@@ -745,8 +745,13 @@ impl GuideTarget {
             }
         }
         let entries = kept;
+        let services = self
+            .services
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if let Ok(mut f) = self.feeds.lock() {
-            for s in &self.services {
+            for s in &services {
                 f.insert(s.clone(), entries.clone());
             }
         }
@@ -1066,7 +1071,10 @@ mod tests {
         };
         let g = GuideTarget {
             feeds: crate::schedule::Feeds::default(),
-            services: vec!["toonami".into(), "toonami-hd".into()],
+            services: Arc::new(std::sync::Mutex::new(vec![
+                "toonami".into(),
+                "toonami-hd".into(),
+            ])),
             leap: tb_psip::gps::LeapSeconds(18),
         };
         g.publish(&[
@@ -1152,7 +1160,7 @@ mod tests {
         };
         let g = GuideTarget {
             feeds: crate::schedule::Feeds::default(),
-            services: vec!["s".into()],
+            services: Arc::new(std::sync::Mutex::new(vec!["s".into()])),
             leap: tb_psip::gps::LeapSeconds(18),
         };
         let long = f64::from(EventLength::MAX.get() - 100);

@@ -45,6 +45,7 @@ pub mod encode;
 pub mod hls_input;
 pub mod ids;
 pub mod ingest;
+pub mod inputs;
 mod iso639;
 pub mod live;
 pub mod metrics;

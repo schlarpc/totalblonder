@@ -126,7 +126,23 @@ pub struct DevicePicture {
     pub media: Option<MediaAt>,
     /// The exported region its decoder writes into (CUDA), by index.
     region: Option<usize>,
+    /// Held while the picture lives: the region is not given to another decoder before.
+    _lease: Option<RegionLease>,
     mem: Mem,
+}
+
+/// A decoder's hold on an exported region (`crate::inputs`): the input set keeps one, the
+/// decoder thread one, and every picture in the region one. The region is given to another
+/// decoder only when the input set's is the last (the old decoder's worker has ended and its
+/// last picture is gone), so no worker writes over a picture still shown.
+#[derive(Debug, Clone, Default)]
+pub struct RegionLease(Arc<()>);
+
+impl RegionLease {
+    /// Whether anything but the holder that asks holds it.
+    pub fn in_use(&self) -> bool {
+        Arc::strong_count(&self.0) > 1
+    }
 }
 
 impl DevicePicture {
@@ -179,6 +195,7 @@ impl DevicePicture {
             cc: d.cc_data.clone(),
             media: None,
             region: None,
+            _lease: None,
             mem: Mem::Bytes(Vec::new()),
         })
     }
@@ -186,13 +203,19 @@ impl DevicePicture {
     /// The picture of a frame the decoder client handed over, written into exported region
     /// `region` if its decoder has one. The frame (and with it the worker's slot) is dropped
     /// when the picture is refused.
-    pub fn from_frame(frame: DeviceFrame, region: Option<usize>) -> Result<Self, Unusable> {
+    pub fn from_frame(
+        frame: DeviceFrame,
+        region: Option<(usize, RegionLease)>,
+    ) -> Result<Self, Unusable> {
         let (base, avail) = match frame.place() {
             Place::Region { offset, len } => (offset, len),
             Place::Surface(s) => (0, s.len()),
         };
         let mut p = Self::build(&frame.desc, base, avail)?;
-        p.region = region;
+        if let Some((i, lease)) = region {
+            p.region = Some(i);
+            p._lease = Some(lease);
+        }
         p.mem = Mem::Frame(frame);
         Ok(p)
     }

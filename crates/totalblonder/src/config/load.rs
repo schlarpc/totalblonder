@@ -605,22 +605,54 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
         )?;
         carriers.push(plan);
     }
-    // An input is one socket and one decoder: a file input may feed several programs (each
-    // reads it on its own), a network input one only, for now.
+    // A network input is one socket and one decoder, whatever the number of programs it feeds
+    // (SPEC §9.6): each program has its own mapper session and audio routes on it. A file
+    // input is read by each program on its own. Refused: a program that takes one network
+    // input in both roles, and a network input shared by a program that passes its input through (its
+    // gates hold the packets longer, rest the decoder while the video passes and pin the
+    // mapper to their own map: one decode cannot serve them and another program).
     for (id, u) in &users {
         let Some((kind, loc)) = input_kind.get(id) else {
             continue;
         };
-        if u.len() > 1 && *kind != "file" {
+        let list = || {
+            u.iter()
+                .map(|(s, role)| format!("{s:?} as its {role} input"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        if *kind != "file"
+            && let Some((s, _)) = u
+                .iter()
+                .find(|(s, r)| u.iter().any(|(t, q)| t == s && q != r))
+        {
             return Err(loc.err(format!(
-                "this {kind} input feeds {} ({}): a network input feeds one program; feeding \
-                 several from one is not built yet (a later change). Use one input per program",
-                u.len(),
-                u.iter()
-                    .map(|(s, role)| format!("{s:?} as its {role} input"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                "this input is both the live and the standby input of {s:?}: a standby input \
+                 is another source"
             )));
+        }
+        if u.len() > 1 && *kind != "file" {
+            let passes: Vec<&String> = u
+                .iter()
+                .map(|(s, _)| s)
+                .filter(|s| {
+                    carriers
+                        .iter()
+                        .flat_map(|c| &c.programs)
+                        .any(|p| &p.service == *s && p.opted_in())
+                })
+                .collect();
+            if let Some(s) = passes.first() {
+                return Err(loc.err(format!(
+                    "this {kind} input feeds {} ({}), and {s:?} passes its input through: an \
+                     input that feeds several programs passes through to none (the gates \
+                     hold its packets, rest its decoder while the video passes and hold its \
+                     timeline to their program's map). Give {s:?} an input of its own, or \
+                     turn its passthrough off",
+                    u.len(),
+                    list()
+                )));
+            }
         }
     }
 

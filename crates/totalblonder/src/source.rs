@@ -69,6 +69,13 @@ pub struct SourceStats {
     /// The operator's force (`POST /api/program/<id>/source`, [`Force`]): 0 none (the
     /// fallback chain decides), 2 standby, 3 slate.
     pub force: Gauge,
+    /// A reload gave the role (0 live, 1 standby) another input, or took its input away
+    /// (SPEC §9.5, §13.4). While the program is on that role, the role counts as unavailable
+    /// and its queue is not read: the program keeps its last pictures for `hold`, moves down
+    /// the chain at the next GOP, and comes back up on the new input once that has delivered
+    /// for `promote_after`. Set by the reload, cleared by the provider once the program is
+    /// off the role.
+    pub rewired: [Arc<std::sync::atomic::AtomicBool>; 2],
 }
 
 /// What the operator forces a program's source to (`POST /api/program/<id>/source`, SPEC
@@ -236,6 +243,10 @@ struct Feed {
     sparse: Option<Option<u64>>,
     /// The input's decoder is idle while it passes through ([`LiveEvent::Paused`]).
     paused: bool,
+    /// The role's input was changed by a reload while on air ([`SourceStats::rewired`]): the
+    /// queue is not read, so what the new input sends is not shown before the chain has
+    /// moved down.
+    parked: bool,
 }
 
 impl Feed {
@@ -249,6 +260,7 @@ impl Feed {
             cc: VecDeque::new(),
             sparse: None,
             paused: false,
+            parked: false,
         }
     }
 
@@ -310,7 +322,9 @@ impl Feed {
 
     /// The frame clock's choice at `t`; frames older than it released.
     fn tick(&mut self, t: Ticks27) -> Selection {
-        self.take_input();
+        if !self.parked {
+            self.take_input();
+        }
         let sel = self.clock.tick(t);
         if let Selection::New(id) | Selection::Repeat(id) = sel {
             while self.frames.front().is_some_and(|f| f.id.0 < id.0) {
@@ -403,6 +417,20 @@ impl LiveProvider {
     /// The source and frame to show at display time `t` (`None` frame: the slate).
     fn choose(&mut self, t: u64) -> (Source, Option<FrameId>) {
         let tt = Ticks27(t as i64);
+        // (a role a reload rewired while on air is parked until the chain has left it)
+        let on = self.stats.source.get();
+        let mut parked = [false; 2];
+        for (r, p) in parked.iter_mut().enumerate() {
+            let flag = &self.stats.rewired[r];
+            let flagged = flag.load(Ordering::Relaxed);
+            *p = flagged && on == r as u64 + 1;
+            if flagged && !*p {
+                flag.store(false, Ordering::Relaxed);
+            }
+            if let Some(f) = self.feeds[r].as_mut() {
+                f.parked = *p;
+            }
+        }
         let sel: [Selection; 2] = [0, 1].map(|i| {
             self.feeds[i]
                 .as_mut()
@@ -442,6 +470,9 @@ impl LiveProvider {
             Force::Auto => {}
             Force::Standby => ok[0] = false,
             Force::Slate => ok = [false, false],
+        }
+        for (o, p) in ok.iter_mut().zip(parked) {
+            *o &= !p;
         }
         let src = self.fallback.tick(tt, ok[0], ok[1], gop_start);
         let code = match src {
@@ -698,6 +729,72 @@ mod tests {
         // promote_after (3 s) and a GOP of auto
         assert!(seen[2].0 > 300 && seen[2].0 <= 300 + 46, "{seen:?}");
         assert!(seen[3].0 > 600 && seen[3].0 <= 600 + 106, "{seen:?}");
+    }
+
+    /// A reload gives the live role another input (SPEC §9.5, §13.4): the program keeps
+    /// its old input's pictures (none of the new input's) until the chain has moved down,
+    /// within `hold` and a GOP, shows the slate, and comes back up on the new input once it
+    /// has delivered for `promote_after`.
+    #[test]
+    fn a_rewired_input_goes_down_the_chain_and_comes_back() {
+        let (tx, rx) = channel();
+        let cad = Cadence {
+            p0: 0,
+            period: P,
+            gop: 15,
+            phase: 0,
+            delay: 27_000_000,
+            units: 1,
+        };
+        let stats = SourceStats::default();
+        let mut p = LiveProvider::new(
+            Some(rx),
+            None,
+            Slate::new(64, 32, "T"),
+            cad,
+            FallbackTimes::default(),
+            stats.clone(),
+        );
+        let mut on: Vec<(u64, u64, Option<u8>)> = Vec::new();
+        for k in 0..900u64 {
+            let t = k * P;
+            let now = t.saturating_sub(cad.delay);
+            let at = now + cad.delay + 27_000_000;
+            // the old input (pictures of 1) until 300, the new one (2) from 300
+            if k == 300 {
+                stats.rewired[0].store(true, Ordering::Relaxed);
+            }
+            let n = if k < 300 { 1 } else { 2 };
+            tx.send(LiveEvent::Frame {
+                at,
+                pic: picture(n),
+            })
+            .unwrap();
+            let shown = match p.scene(t) {
+                Scene::Live { now, .. } => now.pic.host_bytes().and_then(|b| b.first().copied()),
+                Scene::Slate => None,
+            };
+            on.push((k, stats.source.get(), shown));
+        }
+        // live on the old input up to the move down, which is within hold and a GOP
+        let down = on
+            .iter()
+            .position(|(k, s, _)| *k > 300 && *s == 3)
+            .expect("the chain moved down");
+        assert!(down <= 300 + 46, "{down}");
+        assert!(
+            on[..down].iter().all(|(_, _, pic)| *pic != Some(2)),
+            "a picture of the new input was shown before the chain moved down"
+        );
+        // back up on the new input after promote_after and a GOP, showing it
+        let up = on[down..]
+            .iter()
+            .position(|(_, s, _)| *s == 1)
+            .map(|i| i + down)
+            .expect("the new input came up");
+        assert!(up <= down + 90 + 16, "{down} {up}");
+        assert_eq!(on[up].2, Some(2));
+        assert!(!stats.rewired[0].load(Ordering::Relaxed));
     }
 
     /// An input whose video passes through with its decoder idle stays the program's

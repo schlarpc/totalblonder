@@ -1496,8 +1496,9 @@ has the design); this section is how the server runs them.
   sizes and rate (H.262 Annex C.3.1) and passes; the PMT then carries an STD_descriptor with
   leak_valid_flag 1 (H.222.0 §2.4.2.3, §2.6.32; `tb_passthrough::VbvDelay`).
 - **Where.** In the decoder thread of the program's live input (`totalblonder::pass`). An
-  input feeds one program (the configuration refuses an input used twice), so a program's
-  gates see its input alone. The standby input and the slate are always encoded.
+  input that a program passes through feeds that program alone (the configuration refuses to
+  share it, §9.6), so a program's gates see its input alone. The standby input and the slate
+  are always encoded.
 - **The hold.** An opted-in program is `latency` (4 s) behind its input at all times, passing
   or not, so a switch never moves its timeline. The decoder path holds the compressed packets
   for the difference (`latency − Δ − J` more than an ordinary input), not decoded pictures.
@@ -1889,6 +1890,105 @@ the inputs and the file say). It belongs to the program, so a reload keeps it. A
 starts every program on `auto`: a force answers an incident, and what a restart runs is
 the file (a channel that must stay on its standby belongs in the file: its `live_input`).
 A program with no input shows the slate whatever the force.
+
+**A reload changes a program's input [built 2026-12-01]** (§9.6, §13.4). When a reload gives a
+role (live or standby) another input, takes its input away, or changes the input's settings
+(its address, its kind), the role counts as unavailable to the selector while the program is
+on it (`SourceStats::rewired`), as from a failed input, and its queue is not read meanwhile:
+the program keeps its last pictures for `hold`, moves down the chain at the next GOP (standby,
+or the slate), and comes back up on the new input once that has delivered for
+`promote_after`. No picture of the new input is shown before the move down, so the cut to it
+is the chain's own, at a GOP. A role the program is not on when the reload comes (a standby
+input, a live input while the program is on its standby) needs no move: the new input is
+promoted by the chain's rules. The encoder codes the freeze, the standby and the slate as any
+other pictures, so the video PID never pauses (§6.6). Sound follows the source as always.
+
+### 9.6 Inputs while the server runs; one input, several programs **[built 2026-12-01]**
+
+`crate::inputs` runs the inputs. An input runs as a *runner*: its socket thread and its
+decoder thread, with a stop flag of their own. A network input (RTMP, SRT, UDP, HLS) runs once
+whatever the number of programs it feeds: one socket, one decoder worker, one place in the
+decoder placement (the governor counts it once, at the highest importance of its programs). A
+file input runs once per program and role: each reads the file on its own, as before. Inputs
+have typed ids (`ids::InputId`): kept by a reload for an input that keeps its `id` and kind,
+also when its address changes.
+
+**Taps.** The decoder feeds one *tap* per program and role (`live::TapTarget`): the program's
+video queue and its tracks' routes. Each tap has its own timeline mapper session, so each
+program has its own map of the input, its own fallback state (its `LiveProvider`) and its own
+audio routes (its tracks' languages and `input_track` against the input's streams). A decoded
+picture is one `Arc` handed to every tap; each program's frame store holds it until its own
+frame clock has moved past it.
+
+- **Pictures in host memory** (decoded in software, or with no device slot): the hub uploads
+  and converts the picture once per program that shows it, into that program's format. The
+  cost is the program's own: one upload through the stage area (a 720×480 picture 0.5 MB, a
+  1080-line one 3 MB, per program per picture, within the 32 MB a tick may stage) and one
+  conversion, as for an input of its own; the decode is saved.
+- **Pictures on the card**: the hub converts per program from the same surface, in each
+  program's tick. The surface, and the hub's mapping of it (`surface::Shares`), stays while
+  any program's frame store holds the picture: the mapping goes only when the last `Arc` of
+  the surface is gone, so a surface two programs use is mapped until both have passed it.
+  An exported region (CUDA) is held the same way (`surface::RegionLease`), and given to
+  another decoder only once the last picture in it is gone.
+- **Sound**: each audio stream is decoded once; each tap's tracks take it in their own layout.
+  A network input decodes every audio stream it carries, whether a program takes it or not,
+  so a program attached later finds its streams open and the worker is not told the streams
+  again (which would start its video again at the next key frame, for every program it feeds).
+  The one exception is a 7.1 track (E-AC-3 on a parameterized program) taking a stream the
+  others take in 5.1: the stream is opened again in 7.1, and every program's decode of the
+  input starts again at its next key frame.
+
+**Passthrough on a shared input is refused** by the configuration, with an error at the
+input naming the programs and the one that passes. A passing program's gates see every
+packet at its arrival and hold its packets `latency` longer before its decoder; the decoder
+rests while the video passes (`DecoderFeed::WhenTranscoding`); the mapper is pinned to the
+gates' map. Each of these is the program's, and one decode cannot serve it and another
+program at once: the other program's pictures would come seconds late, or not at all while
+the video passes. Running each program's gates over the same packets would need a second
+decode of the input for the other program, which is what an input of its own gives.
+A program may not take one network input in both roles.
+
+**By reload** (`InputSet::apply`, SPEC §13.4): the new plan's runners are compared with those
+running.
+
+1. Runners the new plan has and the running plan has not (an input added, an input given its
+   first program, an input whose settings changed) are started first. Their threads wait
+   until every runner the reload stops has ended (`inputs::Stopped`, sealed once all are
+   in), so a listener moved to another address, or a port passed from one input to another,
+   never meets its old socket. If one cannot start, those started are stopped again and the
+   reload fails with nothing changed.
+2. Runners the new plan has not are stopped. A runner that passes a program through ends its
+   input's session first (`live::run_decoder`): the gates leave passthrough through their
+   normal end (the passed stream's switch back to the encoder, its statmux claim released by
+   that switch), and the runner ends once the gates are idle (at most 8 s); then every tap is
+   told the input closed. Other runners end at once.
+3. A program attached to a running input, or detached from it, is a change of the runner's
+   taps (`live::Taps`): the runner goes on, and the programs it keeps feeding are not touched.
+   A detached tap is told the input closed.
+4. Every program role whose input changed is marked rewired (§9.5).
+
+A new listener that cannot bind refuses the reload up front, as `--check --env` does: the
+ports the running inputs hold count as the server's own. Adding the first HLS input to a
+plant with no schedule file is refused (the guide's reader of HLS events is made at start).
+
+**What a stopped runner gives back**, and how: its threads end and are joined at the next
+reload (`JoinHandle::is_finished`); its decoder worker is shut down, and the worker's shared
+memory with it; its place in the decoder placement (`decode::Place` on drop); its metric
+series (`control::SeriesGroup`); the mappings of its worker's surfaces in the hub, once no
+picture holds them (`Shares::prune`); its exported region (CUDA), by its lease. Every
+program has its ends (video queues, routes, source state) from the start, so a reload never
+makes or drops them.
+
+**Known on HIP (bagel, ROCm 7.2) [measured 2026-12-01]:** the device memory of a decoder
+surface the hub mapped (`hipImportExternalMemory` of the worker's DMA-BUF) is not given back
+when the mapping is released, although `hipFree` of the mapped buffer and
+`hipDestroyExternalMemory` both succeed and the hub's table of mappings stays at 0 to 5. About
+0.55 MB stays per 720×480 surface, about 9 MB per input a reload starts or stops with
+pictures kept on the card (a storm of 300 input reloads: +912 MB). The same happens to every
+worker restart and re-announcement on HIP, reload or not. With `keep_decoded_on_gpu = false`
+nothing grows (STATUS). CUDA (production) does not map surfaces: its decoders write into the
+hub's exported regions, which are reused by lease.
 
 ## 10. Modulator control and firmware defects
 
@@ -2652,12 +2752,19 @@ frame (below). *restart*: refused.
   retired with it (`control::SeriesGroup`). Refused: a program that passes anything through
   (its gates and queues are made with its input), video and audio of one program in one
   reload, a change while the program's last one is still on its way.
-- Refused, needing a restart: inputs and their wiring
-  (`live_input`, `standby_input`), programs and carriers added, removed or moved, identities on
+- **Inputs [built 2026-12-01]** (class *input*): `[[input.*]]` added, removed or changed (any
+  key but `[input] decode` and `clock`), and a program's `live_input` and `standby_input`,
+  through the input set (§9.6): runners started and stopped, programs attached to running
+  inputs and detached, each program whose input changed down its fallback chain and back up
+  on the new input (§9.5). A network input may feed several programs, also by reload
+  (attached without disturbing the programs it feeds: offline, their every packet is the
+  same). Programs a change does not touch are not touched.
+- Refused, needing a restart: programs and carriers added, removed or moved, identities on
   air (program number, channel number, source_id, service_type), the output's time base and
   sockets (`output`, carrier rate, pacing, interfaces), the GPU, the decoder pool, the state
   file, the control API, telemetry's exporters, the modulator (a reload never writes to it),
-  turning the statmux on or off, passthrough, `[experiment]`.
+  turning the statmux on or off, passthrough, `[input] decode` and `clock`, the first HLS
+  input of a plant with no schedule file, `[experiment]`.
 
 **The rules every applied change keeps**, and where they are shown: programs the change does
 not touch are undisturbed (offline, every packet of their PIDs is identical to a run without
@@ -2667,7 +2774,13 @@ never overcommits (`set_limits`' test checks the sum after every command); PSI/P
 consistent (`tb-ts-verify` S1 to S3, the in-process self-check); versions step by one
 (`tests/reload.rs` reads the CVCT's); source_ids are never reused (the state file's check, and
 source_id changes are refused); the modulator is not written (its keys are refused); no input
-is refused or slated for capacity (no reload adds a program or an input).
+is refused or slated for capacity (no reload adds a program; an input a reload adds or gives
+another program is placed as at start: on the card's decoder, in software, or at its key
+frames, never refused). For an input change, offline runs play every input as a synthetic
+source on the virtual clock (`live::run_synthetic`, `runtime::Mode::Offline`
+`synthetic_inputs`): the program side (the input set, the taps, the fallback chain, the audio
+routes, the hub, the mux) byte for byte, without the socket and the decoder, which a
+real-time storm covers (STATUS).
 
 **Reported** as one wide event, `config.reload` (`result`, `generation`, each `key.N`,
 `action.N`, `refused.N`, the error), in `/healthz` (degraded while the last reload was refused,
@@ -2693,7 +2806,10 @@ invalid or failed: the file on disk is not what runs), in `GET /api/config`'s `r
 | The audio thread's tracks, a program's tracks in `on_air`, the flexible budget's tracks, the decoder threads' audio queues and routes, the tracks' metric series | **Change with a reload** (2026-12-01): the audio thread takes `AudioChange`s; `on_air` holds a program's tracks as on air until each step; `CarrierFlex` takes new tracks (every track is in it); `live::AudioWiring`; `control::SeriesGroup` |
 | A switch's MGT and CVCT are prepared by the table thread, and the switch waits up to 2 s for them | **Built by the switch** from the table thread's last build's inputs (`on_air::BuildInputs`), under the lock; the hub waits, with no timeout, until they can be built (`can_switch`) |
 | Two table sets kept back while a switch waits: the later replaces the earlier | Every kept version airs, in order (`tb_mux` `settle`, `Carousel::send_now`) |
-| passthrough's program map, the hub sessions' channels, the pacers' groups, service infos, the supervisor's desired state, the offline virtual clock's workers, the stop order | Unchanged by a reload by construction: everything that would change them (passthrough, programs, inputs, carriers, the modulator, telemetry) is refused |
+| Inputs, their ingest and decoder threads, a program's inputs: one ingest and one decoder thread per program and role, started once, with the process's stop flag; a program without an input has a slate provider and no audio routes | **Run by the input set** (`crate::inputs`, 2026-12-01): runners keyed by `InputId` (and program and role for a file), each with its own stop flag, started and stopped by a reload; every program has its ends (a video queue and routes per role, its source state) from the start; the decoder feeds taps that a reload changes (`live::Taps`) |
+| An input feeds one program | A network input feeds several (§9.6): one decode, a mapper session and routes per program; refused with passthrough |
+| The conversion path's device memory and the 720×480 raster reserve are for the programs with a live input at start | For every program (a reload may give any program an input): 32 MiB of conversion memory and one 480i720 session per 480i MPEG-2 program that follows its input's raster |
+| passthrough's program map, the hub sessions' channels, the pacers' groups, service infos, the supervisor's desired state, the offline virtual clock's workers, the stop order | Unchanged by a reload by construction: everything that would change them (passthrough, programs, carriers, the modulator, telemetry) is refused; the offline clock's workers come and go with synthetic inputs (each registers when it starts and lets time go when it ends) |
 
 **The classes of every key.** `totalblonder --reload-classes-md` prints the table; the check
 `reload-classes` holds this copy to it, and a test (`config::tests::every_key_has_a_reload_class`)
@@ -2744,7 +2860,7 @@ inherited keys are named under `defaults`.
 | `defaults.audio[].input_track` | track |  |
 | `defaults.audio[].passthrough` | restart | passthrough's gates and queues are made with the program's input at start |
 | `defaults.audio[].trusted_dialnorm` | restart | passthrough's gates and queues are made with the program's input at start |
-| `defaults.standby_input` | restart | a program's inputs are wired to its fallback chain at start (re-wiring live is not built) |
+| `defaults.standby_input` | input |  |
 | `defaults.captions.from` | switch |  |
 | `defaults.captions.file` | in place |  |
 | `defaults.captions.language` | switch |  |
@@ -2765,10 +2881,10 @@ inherited keys are named under `defaults`.
 | `carrier[].program[].virtual_channel` | restart | it is part of the program's identity on air (the VCT, the slate's text, the summaries) |
 | `carrier[].program[].source_id` | restart | it is part of the program's identity on air (PIDs, channel number, source_id, service_type) |
 | `carrier[].program[].service_type` | restart | it is part of the program's identity on air (PIDs, channel number, source_id, service_type) |
-| `carrier[].program[].live_input` | restart | a program's inputs are wired to its fallback chain at start (re-wiring live is not built) |
+| `carrier[].program[].live_input` | input |  |
 | `input.decode` | restart | the decoder pool and its placement are set up at start |
-| `input.clock` | restart | inputs (listeners, ingest and decoder threads, the decoder pool) are made at start |
-| `input.*` | restart | inputs (listeners, ingest and decoder threads, the decoder pool) are made at start |
+| `input.clock` | restart | every input's mapper sessions are made with it (`MapperConfig::lock`) |
+| `input.*` | input |  |
 | `rating_system` | tables |  |
 | `rating_system.*` | tables |  |
 | `rating_system[]` | tables |  |

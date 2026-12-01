@@ -156,10 +156,19 @@ pub struct LiveStats {
     pub main_audio_tracks: crate::metrics::Gauge,
 }
 
-/// Where a live input's output goes and in what form.
+/// One program's side of a live input in one role (live or standby): where the input's
+/// pictures and sound go for that program, and the program's own timeline mapper session
+/// (SPEC §9.5). A decoder feeds one tap, or several when programs share a network input
+/// (SPEC §9.6): one decode, a mapper session and audio routes per program.
 #[derive(Clone)]
-pub struct LiveTarget {
-    /// The program's video queue.
+pub struct TapTarget {
+    /// The program.
+    pub program: crate::ids::ProgramId,
+    /// 0: its live input, 1: its standby input.
+    pub role: usize,
+    /// Its service (for the log).
+    pub service: String,
+    /// The program's video queue of the role.
     pub video: SyncSender<LiveEvent>,
     /// Each audio track's queue and what it asks of the input, which a reload changes.
     pub wiring: AudioWiring,
@@ -170,18 +179,80 @@ pub struct LiveTarget {
     pub grid: (u64, u64),
     /// The output's tick, if the input's sessions are locked to it (`MapperConfig::lock`).
     pub lock: Option<u64>,
-    /// The program's priority: of two inputs that cannot both be decoded whole, the one with
-    /// the lower goes to key frames first ([`crate::placement`]).
+}
+
+impl TapTarget {
+    /// The program and role it feeds.
+    pub fn key(&self) -> (crate::ids::ProgramId, usize) {
+        (self.program, self.role)
+    }
+}
+
+/// The program sides a decoder feeds ([`TapTarget`]). A reload changes them (SPEC §13.4):
+/// a program attached to a running input, or detached from it, without the decoder stopping;
+/// the decoder takes the change at its next round. A detached tap is told its input closed.
+#[derive(Clone, Default)]
+pub struct Taps(Arc<std::sync::Mutex<(u64, Vec<TapTarget>)>>);
+
+impl Taps {
+    /// Taps for `list`.
+    pub fn new(list: Vec<TapTarget>) -> Self {
+        Taps(Arc::new(std::sync::Mutex::new((1, list))))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, (u64, Vec<TapTarget>)> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The taps from now on.
+    pub fn set(&self, list: Vec<TapTarget>) {
+        let mut g = self.lock();
+        g.0 += 1;
+        g.1 = list;
+    }
+
+    /// The programs and roles fed now.
+    pub fn keys(&self) -> Vec<(crate::ids::ProgramId, usize)> {
+        self.lock().1.iter().map(TapTarget::key).collect()
+    }
+
+    fn generation(&self) -> u64 {
+        self.lock().0
+    }
+
+    fn snapshot(&self) -> (u64, Vec<TapTarget>) {
+        let g = self.lock();
+        (g.0, g.1.clone())
+    }
+}
+
+/// What a live input's decoder thread is given: the program sides it feeds and how it
+/// decodes.
+#[derive(Clone)]
+pub struct LiveTarget {
+    /// The program sides it feeds.
+    pub taps: Taps,
+    /// The input's priority (its programs' highest): of two inputs that cannot both be
+    /// decoded whole, the one with the lower goes to key frames first ([`crate::placement`]).
     pub priority: crate::decode::Priority,
     /// Pictures decoded on the card stay there: where the hub's answer comes (how, and this
     /// decoder's exported region if the device works with regions), and this decoder's index.
-    /// `None`: every picture comes through host memory.
-    pub card: Option<(Arc<Regions>, usize)>,
+    /// `None`: every picture comes through host memory. With the index, its hold on the
+    /// region, which every picture in it keeps.
+    pub card: Option<(Arc<Regions>, usize, crate::surface::RegionLease)>,
     /// How long packets wait before the decoder ([`HOLD`]; an opted-in program's is longer,
     /// `crate::pass::decoder_hold`).
     pub hold: Duration,
-    /// The program's passthrough gates, if it opted in (`crate::pass`).
+    /// The program's passthrough gates, if it opted in (`crate::pass`). Its input then feeds
+    /// that program alone (one tap).
     pub pass: Option<crate::pass::PassSetup>,
+    /// The server is stopping. The decoder's clock stopping without it is a detach (a reload
+    /// took the input away): the decoder ends its passthrough through the gates' normal end
+    /// first (the input's session ends), then tells its programs the input closed.
+    pub server_stop: Arc<std::sync::atomic::AtomicBool>,
+    /// Every audio stream of the input is decoded, whether a program takes it or not (a
+    /// network input, which a reload may attach programs to: [`opens`]).
+    pub all_audio: bool,
 }
 
 /// A live input's routes to its program's audio tracks: what each asks of the input and its
@@ -249,18 +320,12 @@ pub fn audio_tracks(p: &ProgramPlan) -> Vec<TrackWant> {
         .collect()
 }
 
-/// The streams to open for the worker, with their outputs, and which tracks each audio stream
-/// feeds. Audio streams no track takes are left out (their packets are not sent).
-fn opens(
+/// Which of a program's tracks each of the input's audio streams feeds, and the tracks that
+/// carry the main audio for want of their language ([`crate::audio_routes`]).
+fn routes_of(
     list: &[tb_media::StreamInfo],
     tracks: &[TrackWant],
-    placement: Placement,
-    keep: bool,
-) -> (
-    Vec<StreamOpen>,
-    HashMap<StreamIndex, Vec<usize>>,
-    Vec<usize>,
-) {
+) -> (HashMap<StreamIndex, Vec<usize>>, Vec<usize>) {
     let audio: Vec<InputAudio> = list
         .iter()
         .filter(|i| i.codec.kind() == MediaKind::Audio)
@@ -276,17 +341,44 @@ fn opens(
             routes.entry(s).or_default().push(k);
         }
     }
-    let opens = list
-        .iter()
+    (routes, fell)
+}
+
+/// A program's routes from the input's audio streams to its tracks, and what its tracks ask.
+type TapWants<'a> = (&'a HashMap<StreamIndex, Vec<usize>>, &'a [TrackWant]);
+
+/// The streams to open for the worker, with their outputs, for the routes of every program
+/// the input feeds (each with what its tracks ask). Audio streams no track of any program
+/// takes are left out (their packets are not sent), unless `all_audio`: a network input,
+/// which a reload may attach another program to, decodes every audio stream it carries, so
+/// a program attached later finds its streams open and the decoder is not told again (which
+/// would start its video again at the next key frame, for every program it feeds).
+fn opens(
+    list: &[tb_media::StreamInfo],
+    taps: &[TapWants<'_>],
+    placement: Placement,
+    keep: bool,
+    all_audio: bool,
+) -> Vec<StreamOpen> {
+    list.iter()
         .filter_map(|info| {
             let kind = info.codec.kind();
             let (output, decode) = match kind {
                 // pictures as decoded: the hub converts them, whatever the program's format
                 MediaKind::Video => (OutputSpec::Native, placement.decode_on()),
                 MediaKind::Audio => {
-                    let to = routes.get(&info.index)?;
-                    // 7.1 stays 7.1 for a track that may carry it (else 5.1 at most)
-                    let wide = to.iter().any(|&k| tracks.get(k).is_some_and(|t| t.wide));
+                    let mut taken = false;
+                    let mut wide = false;
+                    for (routes, tracks) in taps {
+                        if let Some(to) = routes.get(&info.index) {
+                            taken = true;
+                            // 7.1 stays 7.1 for a track that may carry it (else 5.1 at most)
+                            wide |= to.iter().any(|&k| tracks.get(k).is_some_and(|t| t.wide));
+                        }
+                    }
+                    if !taken && !all_audio {
+                        return None;
+                    }
                     (
                         OutputSpec::Audio(AudioSpec {
                             layout: if wide {
@@ -310,8 +402,100 @@ fn opens(
                 device_frames: keep && kind == MediaKind::Video,
             })
         })
+        .collect()
+}
+
+/// One program's side of a decoder while it runs: its target, its own mapper session, its
+/// tracks' routes and what each track was last told.
+struct Tap {
+    t: TapTarget,
+    mapper: Mapper,
+    /// Audio stream → the tracks it feeds.
+    routes: HashMap<StreamIndex, Vec<usize>>,
+    /// The tracks' routes as last taken (a reload changes them).
+    wiring_gen: u64,
+    wiring_ids: Vec<u64>,
+    wants: Vec<TrackWant>,
+    audio_tx: Vec<SyncSender<LiveAudio>>,
+    /// The channel count each track was last told of.
+    format_sent: Vec<TrackFormat>,
+    /// The program has been told its pictures are sparse (`LiveEvent::Sparse`).
+    sparse_told: bool,
+}
+
+impl Tap {
+    fn new(t: TapTarget) -> Self {
+        let mapper = Mapper::new(MapperConfig {
+            grid: Some((Ticks27(t.grid.0 as i64), Ticks27(t.grid.1 as i64))),
+            lock: t.lock.map(|u| Ticks27(u as i64)),
+            ..MapperConfig::default()
+        });
+        let (wiring_gen, wiring_ids, wants, audio_tx) = t.wiring.snapshot();
+        Tap {
+            format_sent: vec![TrackFormat::default(); audio_tx.len()],
+            t,
+            mapper,
+            routes: HashMap::new(),
+            wiring_gen,
+            wiring_ids,
+            wants,
+            audio_tx,
+            sparse_told: false,
+        }
+    }
+
+    /// The input's session ended for this program: its mapper session, its pictures and
+    /// its tracks' sources.
+    fn closed(&mut self) {
+        let _ = self.mapper.closed();
+        let _ = self.t.video.try_send(LiveEvent::Closed);
+        for a in &self.audio_tx {
+            let _ = a.try_send(LiveAudio::Closed);
+        }
+        self.format_sent.iter_mut().for_each(TrackFormat::forget);
+        self.sparse_told = false;
+    }
+
+    /// Takes a reload's new routes, if there are: each kept track keeps what it was told.
+    /// Returns whether they changed.
+    fn take_wiring(&mut self) -> bool {
+        if self.t.wiring.generation() == self.wiring_gen {
+            return false;
+        }
+        let (g, ids, w, tx) = self.t.wiring.snapshot();
+        self.format_sent = ids
+            .iter()
+            .map(|id| {
+                self.wiring_ids
+                    .iter()
+                    .position(|o| o == id)
+                    .and_then(|k| self.format_sent.get(k).copied())
+                    .unwrap_or_default()
+            })
+            .collect();
+        (self.wiring_gen, self.wiring_ids, self.wants, self.audio_tx) = (g, ids, w, tx);
+        true
+    }
+}
+
+/// The streams to open for `list` with every tap's routes, which are set here.
+fn tap_opens(
+    list: &[tb_media::StreamInfo],
+    taps: &mut [Tap],
+    placement: Placement,
+    (keep, all_audio): (bool, bool),
+) -> (Vec<StreamOpen>, Vec<Vec<usize>>) {
+    let mut fell = Vec::new();
+    for t in taps.iter_mut() {
+        let (r, f) = routes_of(list, &t.wants);
+        t.routes = r;
+        fell.push(f);
+    }
+    let all: Vec<TapWants<'_>> = taps
+        .iter()
+        .map(|t| (&t.routes, t.wants.as_slice()))
         .collect();
-    (opens, routes, fell)
+    (opens(list, &all, placement, keep, all_audio), fell)
 }
 
 /// The queue an ingest thread feeds and the decoder thread drains.
@@ -461,7 +645,16 @@ fn placed(name: &str, seat: &Seat, from: &'static str) {
     .emit();
 }
 
-/// The decoder thread of one live input, until the clock stops.
+/// The most a detached input's decoder takes to end its passthrough through the gates'
+/// normal end (its held packets and the gates' latency), after which it ends regardless.
+const DRAIN_MAX: Duration = Duration::from_secs(8);
+
+/// The decoder thread of one live input, until the clock stops. It feeds the program sides
+/// in `target.taps` (one, or several programs sharing the input), each with its own mapper
+/// session and audio routes. Its clock stopping while the server does not is a detach: an
+/// input that passes through ends its session through the gates first (the passing stream
+/// leaves passthrough through its normal switch), then every program is told the input
+/// closed.
 pub fn run_decoder(
     pool: &DecoderPool,
     admission: &Arc<Admission>,
@@ -471,11 +664,21 @@ pub fn run_decoder(
     stats: LiveStats,
     clock: &dyn Clock,
 ) {
+    let detached = || clock.stopping() && !target.server_stop.load(Ordering::Relaxed);
+    let mut taps: Vec<Tap> = Vec::new();
+    let mut taps_gen = 0;
+    let end_taps = |taps: &mut Vec<Tap>| {
+        if !target.server_stop.load(Ordering::Relaxed) {
+            for t in taps.iter_mut() {
+                t.closed();
+            }
+        }
+    };
     // How pictures stay on the card is the hub's to say, once its device is up.
     let mut on_card = true;
     let (region, keep) = match &target.card {
         None => (None, false),
-        Some((regions, index)) => loop {
+        Some((regions, index, _)) => loop {
             match regions.get(*index, Duration::from_millis(50)) {
                 Some(Grant::Software) => {
                     on_card = false;
@@ -489,7 +692,9 @@ pub fn run_decoder(
             }
         },
     };
-    let region_index = region.map(|(_, i)| i);
+    let region_index = region
+        .map(|(_, i)| i)
+        .and_then(|i| target.card.as_ref().map(|(_, _, lease)| (i, lease.clone())));
     let spawned = pool.spawn_on(
         name,
         region.map(|(r, _)| DeviceRegion {
@@ -509,8 +714,7 @@ pub fn run_decoder(
     let mut worker: Option<(tb_telemetry::Wide, u64, u64)> = None;
     // the session's streams, announced again when its video moves to the other decoder
     let mut streams: Option<Vec<tb_media::StreamInfo>> = None;
-    // audio stream -> the tracks it feeds; the streams the worker has open
-    let mut routes: HashMap<StreamIndex, Vec<usize>> = HashMap::new();
+    // the streams the worker has open
     let mut opened: std::collections::HashSet<StreamIndex> = Default::default();
     // where the session's video is decoded, and the stream that decides it
     let mut seat: Option<Seat> = None;
@@ -525,76 +729,87 @@ pub fn run_decoder(
     // the worker has the session's streams (they were announced and the session has not
     // ended)
     let mut session_open = false;
-    // The decoder is given key frames only, and whether the program has been told
-    // (`LiveEvent::Sparse`).
+    // The decoder is given key frames only.
     let mut sparse = false;
-    let mut sparse_told = false;
+    let modes = (keep, target.all_audio);
+    // the streams last announced to the worker
+    let mut announced: Vec<StreamOpen> = Vec::new();
     let announce = |dec: &mut Decoder,
                     list: &[tb_media::StreamInfo],
                     placement: Placement,
-                    routes: &mut HashMap<StreamIndex, Vec<usize>>,
-                    opened: &mut std::collections::HashSet<StreamIndex>,
-                    wants: &[TrackWant]| {
-        let (o, r, fell) = opens(list, wants, placement, keep);
+                    taps: &mut [Tap],
+                    (opened, announced): (
+        &mut std::collections::HashSet<StreamIndex>,
+        &mut Vec<StreamOpen>,
+    )| {
+        let before: Vec<HashMap<StreamIndex, Vec<usize>>> =
+            taps.iter().map(|t| t.routes.clone()).collect();
+        let (o, fell) = tap_opens(list, taps, placement, modes);
         *opened = o.iter().map(|s| s.info.index).collect();
-        if r.is_empty() && !wants.is_empty() {
-            // (an input in a codec the server does not read, DTS for one, comes without its
-            // audio streams: say so, the program is silent)
-            tracing::warn!(
-                input = name,
-                tracks = wants.len(),
-                "the input has no audio stream the server can decode: the program's audio \
-                 is silent (AC-3, E-AC-3, AAC, MPEG audio and Opus are read)"
-            );
-        }
-        if r != *routes {
-            let mut desc: Vec<String> = r
-                .iter()
-                .map(|(s, ks)| {
-                    let tracks: Vec<String> = ks.iter().map(|k| (k + 1).to_string()).collect();
-                    format!("stream {} -> track {}", s.0, tracks.join("+"))
-                })
-                .collect();
-            desc.sort();
-            tracing::info!(input = name, "audio routes: {}", desc.join(", "));
-            // A second language the input does not carry: the track airs the main audio
-            // under its own language's label. Said once per change of the routes.
-            stats.main_audio_tracks.set(fell.len() as u64);
-            if !fell.is_empty() {
-                let which: Vec<String> = fell
-                    .iter()
-                    .map(|&k| {
-                        let l = wants.get(k).map(|t| t.language).unwrap_or(*b"und");
-                        format!("track {} ({})", k + 1, String::from_utf8_lossy(&l))
-                    })
-                    .collect();
+        announced.clone_from(&o);
+        for ((t, was), fell) in taps.iter().zip(&before).zip(fell) {
+            if t.routes.is_empty() && !t.wants.is_empty() {
+                // (an input in a codec the server does not read, DTS for one, comes without
+                // its audio streams: say so, the program is silent)
                 tracing::warn!(
                     input = name,
-                    "the input has no audio in the language of {}: they carry the main \
-                     track's audio (audio_tracks_on_main_audio)",
-                    which.join(", ")
+                    service = t.t.service,
+                    tracks = t.wants.len(),
+                    "the input has no audio stream the server can decode: the program's \
+                     audio is silent (AC-3, E-AC-3, AAC, MPEG audio and Opus are read)"
                 );
             }
-            tb_telemetry::wide!("live.audio_routes", input = name, routes = desc.join(", ")).emit();
+            if t.routes != *was {
+                let mut desc: Vec<String> = t
+                    .routes
+                    .iter()
+                    .map(|(s, ks)| {
+                        let tracks: Vec<String> = ks.iter().map(|k| (k + 1).to_string()).collect();
+                        format!("stream {} -> track {}", s.0, tracks.join("+"))
+                    })
+                    .collect();
+                desc.sort();
+                tracing::info!(
+                    input = name,
+                    service = t.t.service,
+                    "audio routes: {}",
+                    desc.join(", ")
+                );
+                // A second language the input does not carry: the track airs the main audio
+                // under its own language's label. Said once per change of the routes.
+                stats.main_audio_tracks.set(fell.len() as u64);
+                if !fell.is_empty() {
+                    let which: Vec<String> = fell
+                        .iter()
+                        .map(|&k| {
+                            let l = t.wants.get(k).map(|w| w.language).unwrap_or(*b"und");
+                            format!("track {} ({})", k + 1, String::from_utf8_lossy(&l))
+                        })
+                        .collect();
+                    tracing::warn!(
+                        input = name,
+                        service = t.t.service,
+                        "the input has no audio in the language of {}: they carry the main \
+                         track's audio (audio_tracks_on_main_audio)",
+                        which.join(", ")
+                    );
+                }
+                tb_telemetry::wide!(
+                    "live.audio_routes",
+                    input = name,
+                    service = t.t.service.as_str(),
+                    routes = desc.join(", ")
+                )
+                .emit();
+            }
         }
-        *routes = r;
         let _ = dec.try_send_streams(o);
     };
-    let mut mapper = Mapper::new(MapperConfig {
-        grid: Some((Ticks27(target.grid.0 as i64), Ticks27(target.grid.1 as i64))),
-        lock: target.lock.map(|u| Ticks27(u as i64)),
-        ..MapperConfig::default()
-    });
     let mut bases: HashMap<StreamIndex, (Rational, MediaKind)> = HashMap::new();
     let mut grids: HashMap<StreamIndex, GridSnap> = HashMap::new();
-    // the tracks' routes as last taken (a reload changes them), and the channel count each
-    // track was last told of
-    let (mut wiring_gen, mut wiring_ids, mut wants, mut audio_tx) = target.wiring.snapshot();
-    let mut format_sent = vec![TrackFormat::default(); audio_tx.len()];
-    // The input's time is counted as if nothing were held (`HOLD`).
-    let delay = target
-        .delay
-        .saturating_sub(HOLD.as_nanos() as u64 * 27 / 1000);
+    // The input's time is counted as if nothing were held (`HOLD`): every tap has the
+    // output's Δ.
+    let delay = |t: &TapTarget| t.delay.saturating_sub(HOLD.as_nanos() as u64 * 27 / 1000);
     // Every event, held with its arrival (also on the process clock, to keep the order with
     // `vheld`).
     let mut held: std::collections::VecDeque<(Instant, u64, InputEvent)> = Default::default();
@@ -628,10 +843,95 @@ pub fn run_decoder(
     let mut arr_streams: Option<Vec<tb_media::StreamInfo>> = None;
     let mut arr_open = false;
     let mut dec_epoch: u64 = 0;
-    while !clock.stopping() {
+    // Detached while the program passes through: until when the gates may take to end.
+    let mut draining: Option<Instant> = None;
+    let mut idle_since: Option<Instant> = None;
+    loop {
+        if clock.stopping() {
+            if !detached() || pass.is_none() {
+                break;
+            }
+            match draining {
+                None => {
+                    // the input's session ends here, as if the producer had closed it
+                    let now = clock.now();
+                    draining = Some(Instant::now() + DRAIN_MAX);
+                    if arr_open {
+                        arr_open = false;
+                        if let Some(p) = pass.as_mut() {
+                            p.end(now);
+                        }
+                        held.push_back((
+                            Instant::now(),
+                            now,
+                            InputEvent::End(tb_media::EndReason::Closed),
+                        ));
+                    }
+                }
+                Some(until) => {
+                    let idle = pass.as_ref().is_none_or(crate::pass::PassPath::idle)
+                        && held.is_empty()
+                        && vheld.is_empty();
+                    // (idle for a second: the last group given to the decoder is decoded)
+                    match (idle, idle_since) {
+                        (false, _) => idle_since = None,
+                        (true, None) => idle_since = Some(Instant::now()),
+                        (true, Some(_)) => {}
+                    }
+                    if idle_since.is_some_and(|s| s.elapsed() >= Duration::from_secs(1))
+                        || Instant::now() >= until
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        // the program sides fed: a reload attaches and detaches programs
+        if target.taps.generation() != taps_gen {
+            let (g, list) = target.taps.snapshot();
+            taps_gen = g;
+            let mut next: Vec<Tap> = Vec::with_capacity(list.len());
+            for t in list {
+                match taps.iter().position(|x| x.t.key() == t.key()) {
+                    Some(k) => next.push(taps.swap_remove(k)),
+                    None => {
+                        tracing::info!(
+                            input = name,
+                            service = t.service,
+                            role = ["live", "standby"][t.role.min(1)],
+                            "a program is attached to the input"
+                        );
+                        next.push(Tap::new(t));
+                    }
+                }
+            }
+            for mut gone in taps.drain(..) {
+                tracing::info!(
+                    input = name,
+                    service = gone.t.service,
+                    "a program is detached from the input"
+                );
+                gone.closed();
+            }
+            taps = next;
+            // (the worker is told again only when the streams it must open change: a
+            // program that takes streams already open needs only its routes)
+            if let (Some(list), Some(st)) = (&streams, &seat) {
+                let (o, _) = tap_opens(list, &mut taps, st.placement(), modes);
+                if o != announced {
+                    announce(
+                        &mut dec,
+                        list,
+                        st.placement(),
+                        &mut taps,
+                        (&mut opened, &mut announced),
+                    );
+                }
+            }
+        }
         // Everything the socket delivered waits its turn here (never blocking the socket's
         // thread), and goes to the worker when it has been held long enough.
-        loop {
+        while draining.is_none() {
             match rx.try_recv() {
                 Ok((mut ev, loss)) => {
                     let arrived = Instant::now();
@@ -675,13 +975,19 @@ pub fn run_decoder(
                     held.push_back((arrived, now, ev));
                 }
                 Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => return,
+                Err(TryRecvError::Disconnected) => {
+                    end_taps(&mut taps);
+                    return;
+                }
             }
         }
         if let Some(p) = pass.as_mut() {
-            p.tick(clock.now(), &mapper, dec_epoch);
-            if let Some(pin) = p.pin(dec_epoch) {
-                mapper.pin(pin);
+            // (an input with passthrough feeds its program alone: the first tap)
+            if let Some(t0) = taps.first_mut() {
+                p.tick(clock.now(), &t0.mapper, dec_epoch);
+                if let Some(pin) = p.pin(dec_epoch) {
+                    t0.mapper.pin(pin);
+                }
             }
             for d in p.take_decodes() {
                 if d.held_back
@@ -699,7 +1005,10 @@ pub fn run_decoder(
             }
             // the program is told when the decoder rests and when it is fed again
             let rest = gated && p.video_passing();
-            if rest != paused_told && target.video.try_send(LiveEvent::Paused(rest)).is_ok() {
+            if rest != paused_told
+                && let Some(t0) = taps.first()
+                && t0.t.video.try_send(LiveEvent::Paused(rest)).is_ok()
+            {
                 paused_told = rest;
             }
         }
@@ -776,7 +1085,13 @@ pub fn run_decoder(
                                 st
                             });
                             let placement = seat.as_ref().map_or(Placement::Host, Seat::placement);
-                            announce(&mut dec, s, placement, &mut routes, &mut opened, &wants);
+                            announce(
+                                &mut dec,
+                                s,
+                                placement,
+                                &mut taps,
+                                (&mut opened, &mut announced),
+                            );
                             streams = Some(s.clone());
                             bases = s
                                 .iter()
@@ -795,15 +1110,11 @@ pub fn run_decoder(
                             // (a session that ends is not sparse: told again as it is, it
                             // would keep a dead input's last picture up as if it were live)
                             sparse = false;
-                            sparse_told = false;
                             session_open = false;
                             seat = None;
-                            let _ = mapper.closed();
-                            let _ = target.video.try_send(LiveEvent::Closed);
-                            for a in &audio_tx {
-                                let _ = a.try_send(LiveAudio::Closed);
+                            for t in &mut taps {
+                                t.closed();
                             }
-                            format_sent.iter_mut().for_each(TrackFormat::forget);
                         }
                         // a stream no track takes is not decoded
                         InputEvent::Packet(p) if !opened.contains(&p.stream) => continue,
@@ -814,10 +1125,12 @@ pub fn run_decoder(
                         {
                             let pass = load.pass(p.keyframe);
                             sparse = pass != decode::Pass::Yes;
-                            if sparse && !sparse_told {
+                            if sparse {
                                 // before the gap, not after it
-                                sparse_told =
-                                    target.video.try_send(LiveEvent::Sparse(true)).is_ok();
+                                for t in taps.iter_mut().filter(|t| !t.sparse_told) {
+                                    t.sparse_told =
+                                        t.t.video.try_send(LiveEvent::Sparse(true)).is_ok();
+                                }
                             }
                             match pass {
                                 decode::Pass::No => continue,
@@ -839,8 +1152,10 @@ pub fn run_decoder(
                 None => break,
             }
         }
-        if sparse != sparse_told && target.video.try_send(LiveEvent::Sparse(sparse)).is_ok() {
-            sparse_told = sparse;
+        for t in taps.iter_mut().filter(|t| t.sparse_told != sparse) {
+            if t.t.video.try_send(LiveEvent::Sparse(sparse)).is_ok() {
+                t.sparse_told = sparse;
+            }
         }
         // What the worker made: a bounded batch (until the deadline, and no more frames than
         // the decoder's budget), so that this loop comes round to the input queue, the
@@ -848,31 +1163,15 @@ pub fn run_decoder(
         let deadline = Instant::now() + Duration::from_millis(5);
         let mut reannounce = false;
         // a reload's new routes: each kept track keeps what it was told
-        if target.wiring.generation() != wiring_gen {
-            let (g, ids, w, tx) = target.wiring.snapshot();
-            format_sent = ids
-                .iter()
-                .map(|id| {
-                    wiring_ids
-                        .iter()
-                        .position(|o| o == id)
-                        .and_then(|k| format_sent.get(k).copied())
-                        .unwrap_or_default()
-                })
-                .collect();
-            (wiring_gen, wiring_ids, wants, audio_tx) = (g, ids, w, tx);
+        let mut rewired = false;
+        for t in &mut taps {
+            rewired |= t.take_wiring();
+        }
+        if rewired && let (Some(list), Some(st)) = (&streams, &seat) {
             // (the worker is told again only when the streams it must open change: a track
             // that takes a stream already open needs only its route)
-            if let (Some(list), Some(st)) = (&streams, &seat) {
-                let (o, r, _) = opens(list, &wants, st.placement(), keep);
-                let open: std::collections::HashSet<StreamIndex> =
-                    o.iter().map(|s| s.info.index).collect();
-                if open == opened {
-                    routes = r;
-                } else {
-                    reannounce = true;
-                }
-            }
+            let (o, _) = tap_opens(list, &mut taps, st.placement(), modes);
+            reannounce |= o != announced;
         }
         for d in dec.frames(deadline) {
             let now = clock.now();
@@ -888,7 +1187,6 @@ pub fn run_decoder(
             // second early, the depth read one and a half times J, and the lock began by slewing
             // half a second. It needs the packet times for the lock's depth only, beside the real
             // ones for the session's start and the mapper's depth checks.
-            let arrival = Ticks27((now + delay) as i64);
             let Some(&(tb, _)) = bases.get(&d.stream()) else {
                 continue;
             };
@@ -968,46 +1266,56 @@ pub fn run_decoder(
                     if let Some(g) = grids.get_mut(&stream) {
                         ticks = g.snap(ticks);
                     }
-                    let was = mapper.lock_target();
-                    let pinned = mapper.pinned().is_some();
                     // A picture of a packet the gate held back while the video passed comes
                     // in a burst when passthrough ends, long after its packet arrived: its
                     // arrival is taken as the map has it (the jitter buffer's depth), so the
                     // burst does not read as a jump of the input's time and end the session
                     // (which would anchor the program anew).
                     let held_back = held_back_upto.is_some_and(|u| ticks <= u + HZ_I64 / 24);
-                    let arrival = match mapper.pinned() {
-                        Some((i, o)) if held_back => Ticks27(
-                            o.0.saturating_add(ticks - i.0)
-                                .saturating_sub(MapperConfig::default().jitter.0),
-                        ),
-                        _ => arrival,
+                    // each program's own map of the picture
+                    let mut ats: Vec<Option<u64>> = Vec::with_capacity(taps.len());
+                    for (k, t) in taps.iter_mut().enumerate() {
+                        let arrival = Ticks27((now + delay(&t.t)) as i64);
+                        let was = t.mapper.lock_target();
+                        let pinned = t.mapper.pinned().is_some();
+                        let arrival = match t.mapper.pinned() {
+                            Some((i, o)) if held_back => Ticks27(
+                                o.0.saturating_add(ticks - i.0)
+                                    .saturating_sub(MapperConfig::default().jitter.0),
+                            ),
+                            _ => arrival,
+                        };
+                        let m = t.mapper.frame(Ticks27(ticks), arrival, true);
+                        if k == 0
+                            && pinned
+                            && m.ended().is_some()
+                            && let Some(p) = pass.as_mut()
+                        {
+                            // the decoded input left the program's map (its depth, a jump, a
+                            // stall): the program anchors anew
+                            p.mapper_ended(clock.now());
+                        }
+                        if let (Some(a), Some(b)) = (was, t.mapper.lock_target())
+                            && a != b
+                            && m.ended().is_none()
+                        {
+                            stats.clock_moves.inc();
+                        }
+                        if matches!(m, tb_timeline::Mapped::Started { .. }) {
+                            stats.sessions.inc();
+                        }
+                        ats.push(m.at().map(|a| a.0.max(0) as u64));
+                    }
+                    let Some(first_at) = ats.iter().flatten().copied().next() else {
+                        continue;
                     };
-                    let m = mapper.frame(Ticks27(ticks), arrival, true);
-                    if pinned
-                        && m.ended().is_some()
-                        && let Some(p) = pass.as_mut()
-                    {
-                        // the decoded input left the program's map (its depth, a jump, a
-                        // stall): the program anchors anew
-                        p.mapper_ended(clock.now());
-                    }
-                    if let (Some(a), Some(b)) = (was, mapper.lock_target())
-                        && a != b
-                        && m.ended().is_none()
-                    {
-                        stats.clock_moves.inc();
-                    }
-                    if matches!(m, tb_timeline::Mapped::Started { .. }) {
-                        stats.sessions.inc();
-                    }
-                    let Some(at) = m.at() else { continue };
                     let (made, on_card) = match pic {
                         // decoded in software: copied out of the worker's shared memory as
                         // decoded; the hub uploads and converts it
                         Pic::Host(f) => (DevicePicture::from_host(&f), false),
-                        // on the card, as decoded: the hub converts it where it is
-                        Pic::Card(f) => (DevicePicture::from_frame(f, region_index), true),
+                        // on the card, as decoded: the hub converts it where it is (for each
+                        // program that shows it, from the one picture)
+                        Pic::Card(f) => (DevicePicture::from_frame(f, region_index.clone()), true),
                     };
                     let pic = match made {
                         Ok(mut p) => {
@@ -1026,14 +1334,12 @@ pub fn run_decoder(
                     };
                     // The hub makes the frame presented at `at` when the clock reads
                     // `at − Δ`: a picture that comes after that was decoded too late.
-                    let needed = (at.0.max(0) as u64).saturating_sub(target.delay);
+                    let needed = first_at.saturating_sub(taps.first().map_or(0, |t| t.t.delay));
                     let slack = needed.saturating_sub(clock.now());
                     // (a picture of a time a passed stream is shown in, decoded when the
                     // passthrough ended, is no encoder's: not late, and not the decoder's
                     // measure)
-                    if !pass
-                        .as_ref()
-                        .is_some_and(|p| p.passed_over(at.0.max(0) as u64))
+                    if !pass.as_ref().is_some_and(|p| p.passed_over(first_at))
                         // (a frame period of slack for the snap to the input's grid)
                         && !held_back
                     {
@@ -1044,14 +1350,21 @@ pub fn run_decoder(
                         load.picture(slack == 0);
                         load.slack(slack);
                     }
-                    if target
-                        .video
-                        .try_send(LiveEvent::Frame {
-                            at: at.0.max(0) as u64,
-                            pic,
-                        })
-                        .is_ok()
-                    {
+                    let mut sent = false;
+                    for (t, at) in taps.iter().zip(&ats) {
+                        let Some(at) = *at else { continue };
+                        if t.t
+                            .video
+                            .try_send(LiveEvent::Frame {
+                                at,
+                                pic: Arc::clone(&pic),
+                            })
+                            .is_ok()
+                        {
+                            sent = true;
+                        }
+                    }
+                    if sent {
                         stats.pictures.inc();
                         if on_card {
                             stats.card_pictures.inc();
@@ -1062,78 +1375,59 @@ pub fn run_decoder(
                     }
                 }
                 Decoded::Audio(a) => {
-                    let Some(ks) = routes.get(&a.desc.stream) else {
-                        continue;
-                    };
                     let Some(pts) = a.desc.pts else { continue };
+                    let pts = to_ticks(pts, tb);
                     let planes: Vec<Vec<f32>> = (0..usize::from(a.desc.channels))
                         .filter_map(|c| a.channel(c))
                         .collect();
                     // a passed track's loudness is measured on its decoded sound, passing or
                     // not (`tb_passthrough::loudness`)
-                    if let Some(p) = pass.as_mut() {
-                        p.decoded_audio(ks, to_ticks(pts, tb), &planes, a.desc.sample_rate);
+                    if let Some(p) = pass.as_mut()
+                        && let Some(ks) = taps.first().and_then(|t| t.routes.get(&a.desc.stream))
+                    {
+                        p.decoded_audio(ks, pts, &planes, a.desc.sample_rate);
                     }
-                    // Audio follows the video's session; before the first picture it waits.
-                    let Some(at) = mapper.map(Ticks27(to_ticks(pts, tb))) else {
-                        continue;
-                    };
                     let mut fmt = None;
-                    if ks.iter().any(|&k| {
-                        format_sent
-                            .get(k)
-                            .is_some_and(|f| !f.knows(a.desc.channels))
-                    }) {
-                        use tb_audio::layout::{InputLayout, Speaker};
-                        // The worker resamples to mono, stereo or 5.1 (A/52 order), or 7.1
-                        // (A/52 order, the rear surrounds, LFE) for a track that takes it.
-                        let layout = match a.desc.channels {
-                            8 => InputLayout::new(&[
-                                Speaker::FrontLeft,
-                                Speaker::FrontCenter,
-                                Speaker::FrontRight,
-                                Speaker::SideLeft,
-                                Speaker::SideRight,
-                                Speaker::BackLeft,
-                                Speaker::BackRight,
-                                Speaker::Lfe,
-                            ]),
-                            6 => InputLayout::new(&[
-                                Speaker::FrontLeft,
-                                Speaker::FrontCenter,
-                                Speaker::FrontRight,
-                                Speaker::SideLeft,
-                                Speaker::SideRight,
-                                Speaker::Lfe,
-                            ]),
-                            n => InputLayout::default_for(usize::from(n)),
-                        };
-                        let (Ok(layout), Ok(rate)) = (
-                            layout,
-                            tb_audio::resample::InputRate::new(a.desc.sample_rate),
-                        ) else {
+                    let mut fmt_made = false;
+                    for t in &mut taps {
+                        let Some(ks) = t.routes.get(&a.desc.stream) else {
                             continue;
                         };
-                        fmt = Some(tb_audio::pipeline::InputFormat { rate, layout });
-                    }
-                    for &k in ks {
-                        let (Some(tx), Some(told)) = (audio_tx.get(k), format_sent.get_mut(k))
-                        else {
+                        // Audio follows the video's session; before the first picture it
+                        // waits.
+                        let Some(at) = t.mapper.map(Ticks27(pts)) else {
                             continue;
                         };
-                        if !told.tell(tx, a.desc.channels, fmt) {
-                            continue;
-                        }
-                        if tx
-                            .try_send(LiveAudio::Block {
-                                at: at.0.max(0) as u64,
-                                planes: planes.clone(),
+                        if !fmt_made
+                            && ks.iter().any(|&k| {
+                                t.format_sent
+                                    .get(k)
+                                    .is_some_and(|f| !f.knows(a.desc.channels))
                             })
-                            .is_ok()
                         {
-                            stats.audio_blocks.inc();
-                            if let Some(w) = worker.as_mut() {
-                                w.2 += 1;
+                            fmt_made = true;
+                            fmt = input_format(a.desc.channels, a.desc.sample_rate);
+                        }
+                        for &k in ks {
+                            let (Some(tx), Some(told)) =
+                                (t.audio_tx.get(k), t.format_sent.get_mut(k))
+                            else {
+                                continue;
+                            };
+                            if !told.tell(tx, a.desc.channels, fmt) {
+                                continue;
+                            }
+                            if tx
+                                .try_send(LiveAudio::Block {
+                                    at: at.0.max(0) as u64,
+                                    planes: planes.clone(),
+                                })
+                                .is_ok()
+                            {
+                                stats.audio_blocks.inc();
+                                if let Some(w) = worker.as_mut() {
+                                    w.2 += 1;
+                                }
                             }
                         }
                     }
@@ -1157,19 +1451,22 @@ pub fn run_decoder(
                 &mut dec,
                 list,
                 st.placement(),
-                &mut routes,
-                &mut opened,
-                &wants,
+                &mut taps,
+                (&mut opened, &mut announced),
             );
         }
-        let _ = mapper.poll(Ticks27((clock.now() + delay) as i64));
+        for t in &mut taps {
+            let _ = t.mapper.poll(Ticks27((clock.now() + delay(&t.t)) as i64));
+        }
         for e in dec.events() {
             match e {
                 Event::Exited { class, generation } => {
                     stats.worker_exits.inc();
                     tracing::warn!(input = name, "decoder worker exited: {class:?}");
-                    let _ = target.video.try_send(LiveEvent::Closed);
-                    sparse_told = false;
+                    for t in &mut taps {
+                        let _ = t.t.video.try_send(LiveEvent::Closed);
+                        t.sparse_told = false;
+                    }
                     let (ev, pictures, blocks) = worker.take().unwrap_or_else(|| {
                         (
                             tb_telemetry::wide!("decoder.worker", generation = generation),
@@ -1219,11 +1516,235 @@ pub fn run_decoder(
             }
         }
     }
+    end_taps(&mut taps);
     dec.shutdown(Duration::from_secs(1));
     if let Some((ev, pictures, blocks)) = worker.take() {
         ev.set("exit", "shutdown")
             .set("pictures", pictures)
             .set("audio_blocks", blocks);
+    }
+}
+
+/// The source format of decoded sound of `channels` channels at `rate` Hz, as the worker
+/// gives it: mono, stereo or 5.1 (A/52 order), or 7.1 (A/52 order, the rear surrounds, LFE)
+/// for a track that takes it.
+fn input_format(channels: u8, rate: u32) -> Option<tb_audio::pipeline::InputFormat> {
+    use tb_audio::layout::{InputLayout, Speaker};
+    let layout = match channels {
+        8 => InputLayout::new(&[
+            Speaker::FrontLeft,
+            Speaker::FrontCenter,
+            Speaker::FrontRight,
+            Speaker::SideLeft,
+            Speaker::SideRight,
+            Speaker::BackLeft,
+            Speaker::BackRight,
+            Speaker::Lfe,
+        ]),
+        6 => InputLayout::new(&[
+            Speaker::FrontLeft,
+            Speaker::FrontCenter,
+            Speaker::FrontRight,
+            Speaker::SideLeft,
+            Speaker::SideRight,
+            Speaker::Lfe,
+        ]),
+        n => InputLayout::default_for(usize::from(n)),
+    };
+    let (Ok(layout), Ok(rate)) = (layout, tb_audio::resample::InputRate::new(rate)) else {
+        return None;
+    };
+    Some(tb_audio::pipeline::InputFormat { rate, layout })
+}
+
+/// The picture size of a synthetic input ([`run_synthetic`]).
+const SYN_SIZE: (u32, u32) = (720, 480);
+
+/// The streams a synthetic input announces: a video stream and an English stereo sound.
+fn synthetic_streams() -> Vec<tb_media::StreamInfo> {
+    let base = Rational::MPEG_27M;
+    vec![
+        tb_media::StreamInfo {
+            index: StreamIndex(0),
+            codec: tb_media::CodecId::H264,
+            time_base: base,
+            extradata: Vec::new(),
+            video: tb_media::VideoHint::default(),
+            audio: tb_media::AudioHint::default(),
+            language: None,
+        },
+        tb_media::StreamInfo {
+            index: StreamIndex(1),
+            codec: tb_media::CodecId::Ac3,
+            time_base: base,
+            extradata: Vec::new(),
+            video: tb_media::VideoHint::default(),
+            audio: tb_media::AudioHint::default(),
+            language: Some(*b"eng"),
+        },
+    ]
+}
+
+/// Picture `k` of the synthetic input whose name gives `seed`: an NV12 picture of
+/// [`SYN_SIZE`], a gradient that moves a little every picture, tinted by the input.
+fn synthetic_picture(seed: u32, k: u64) -> Option<DevicePicture> {
+    let (w, h) = SYN_SIZE;
+    let desc = tb_media::VideoFrameDesc {
+        stream: StreamIndex(0),
+        pts: None,
+        width: w,
+        height: h,
+        format: tb_media::PixelFormat::Nv12,
+        planes: vec![
+            tb_media::Plane {
+                offset: 0,
+                stride: w,
+            },
+            tb_media::Plane {
+                offset: w * h,
+                stride: w,
+            },
+        ],
+        interlaced: false,
+        top_field_first: false,
+        matrix: tb_media::Matrix::Unspecified,
+        range: tb_media::Range::Limited,
+        sample_aspect: None,
+        cc_data: Vec::new(),
+        corrupt: false,
+        active: None,
+        source: tb_media::SourcePicture {
+            width: w,
+            height: h,
+            interlaced: false,
+            ten_bit: false,
+            frame_rate: Some(Rational::new(30_000, 1001).ok()?),
+            decoded_on: DecodeOn::Host,
+        },
+    };
+    let (wu, hu) = (w as usize, h as usize);
+    let mut bytes = vec![0u8; wu * hu * 3 / 2];
+    let shift = (k * 4) as usize;
+    for (y, row) in bytes[..wu * hu].chunks_exact_mut(wu).enumerate() {
+        for (x, b) in row.iter_mut().enumerate() {
+            *b = (16 + ((x + y + shift) % 200)) as u8;
+        }
+    }
+    let (u, v) = ((seed & 0x7F) as u8 + 64, ((seed >> 7) & 0x7F) as u8 + 64);
+    for c in bytes[wu * hu..].as_chunks_mut::<2>().0 {
+        c[0] = u;
+        c[1] = v;
+    }
+    DevicePicture::from_bytes(&desc, bytes).ok()
+}
+
+/// Offline only (`runtime::Mode::Offline` with synthetic inputs, for tests): an input played
+/// as a synthetic source on the virtual clock, deterministic: 720×480 pictures at 29.97 Hz
+/// (a moving gradient tinted by the input's name) and an English stereo tone (its pitch by the
+/// name), from when it starts until `own` is set. It feeds its taps as a decoder thread does:
+/// each program's own mapper session and audio routes, attached and detached by a reload
+/// ([`Taps`]), and tells each program the input closed when it ends. So an offline run plays
+/// what a reload does to inputs on the program side (the fallback chain, the audio routes,
+/// the hub, the mux) byte for byte; the socket and the decoder are not in it.
+pub fn run_synthetic(
+    name: &str,
+    taps: &Taps,
+    own: &std::sync::atomic::AtomicBool,
+    stats: &LiveStats,
+    clock: &dyn Clock,
+) {
+    const PERIOD: u64 = 900_900;
+    let seed = name
+        .bytes()
+        .fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(u32::from(b)));
+    let tone = 300.0 + f64::from(seed % 600);
+    let streams = synthetic_streams();
+    let t0 = clock.now();
+    let mut list: Vec<Tap> = Vec::new();
+    let mut taps_gen = 0;
+    let mut k: u64 = 0;
+    let fmt = input_format(2, 48_000);
+    loop {
+        if !clock.sleep_until(t0 + k * PERIOD) || own.load(Ordering::Relaxed) {
+            break;
+        }
+        if taps.generation() != taps_gen {
+            let (g, now) = taps.snapshot();
+            taps_gen = g;
+            let mut next = Vec::with_capacity(now.len());
+            for t in now {
+                match list.iter().position(|x| x.t.key() == t.key()) {
+                    Some(i) => next.push(list.swap_remove(i)),
+                    None => {
+                        let mut tap = Tap::new(t);
+                        tap.routes = routes_of(&streams, &tap.wants).0;
+                        next.push(tap);
+                    }
+                }
+            }
+            for mut gone in list.drain(..) {
+                gone.closed();
+            }
+            list = next;
+        }
+        for t in &mut list {
+            if t.take_wiring() {
+                t.routes = routes_of(&streams, &t.wants).0;
+            }
+        }
+        let now = clock.now();
+        let ticks = (k * PERIOD) as i64;
+        let pic = synthetic_picture(seed, k).map(Arc::new);
+        // the sound of this picture period, 48 kHz
+        let s0 = k * PERIOD * 48_000 / 27_000_000;
+        let s1 = (k + 1) * PERIOD * 48_000 / 27_000_000;
+        let plane: Vec<f32> = (s0..s1)
+            .map(|n| (0.1 * (n as f64 * tone * std::f64::consts::TAU / 48_000.0).sin()) as f32)
+            .collect();
+        for t in &mut list {
+            let arrival = Ticks27((now + t.t.delay) as i64);
+            let m = t.mapper.frame(Ticks27(ticks), arrival, true);
+            if matches!(m, tb_timeline::Mapped::Started { .. }) {
+                stats.sessions.inc();
+            }
+            if let (Some(at), Some(pic)) = (m.at(), &pic)
+                && t.t
+                    .video
+                    .try_send(LiveEvent::Frame {
+                        at: at.0.max(0) as u64,
+                        pic: Arc::clone(pic),
+                    })
+                    .is_ok()
+            {
+                stats.pictures.inc();
+            }
+            let Some(at) = t.mapper.map(Ticks27(ticks)) else {
+                continue;
+            };
+            for ks in t.routes.values() {
+                for &j in ks {
+                    let (Some(tx), Some(told)) = (t.audio_tx.get(j), t.format_sent.get_mut(j))
+                    else {
+                        continue;
+                    };
+                    if told.tell(tx, 2, fmt)
+                        && tx
+                            .try_send(LiveAudio::Block {
+                                at: at.0.max(0) as u64,
+                                planes: vec![plane.clone(), plane.clone()],
+                            })
+                            .is_ok()
+                    {
+                        stats.audio_blocks.inc();
+                    }
+                }
+            }
+            let _ = t.mapper.poll(arrival);
+        }
+        k += 1;
+    }
+    for t in &mut list {
+        t.closed();
     }
 }
 

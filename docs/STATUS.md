@@ -179,7 +179,7 @@ Verified: the unit tests of the loader and the supervisor; offline output byte f
 same before and after the rewrite for four configurations (the example, nixark's production
 settings, 16 carriers of 6 programs converted, and the same written by hand with [defaults]
 and one shared standby file; TB_OFFLINE_UNIX0 fixed, the reference kernels). Not yet: control
-endpoints other than the reload and the source force, a live network input shared by several programs.
+endpoints other than the reload and the source force.
 
 **Reload [built 2026-12-01]** (SPEC §13.4, GUIDE §15). `SIGHUP`, `POST /api/reload` and
 `totalblonder --reload` run one transaction: every check of `--check` and `--check --env`, a
@@ -309,11 +309,58 @@ switch` a reload. Evidence:
   a GOP). Real time on bagel (file input): slate 1.27 s after the POST, kept by a reload,
   `standby` with none configured stays on the slate, `auto` back to live 3.4 s later, a bad
   value 400; `tb-ts-verify` nothing at S1–S3.
+- **Inputs by reload, and one network input feeding several programs [built 2026-12-01]**
+  (SPEC §9.5, §9.6, §13.4; GUIDE §5, §15). `crate::inputs`: runners (socket and decoder
+  threads with their own stop flag) keyed by `InputId`, a network input once, a file once
+  per program and role; the decoder feeds taps (a mapper session and audio routes per
+  program) that a reload attaches and detaches; every program has its ends from the start;
+  a program whose input changes goes down its chain and back up (`SourceStats::rewired`).
+  Configuration: a network input may feed several programs, refused with passthrough and in
+  both roles of one program. Evidence:
+  - Offline (HIP, `tests/reload.rs`, inputs as synthetic sources on the virtual clock, two
+    runs of the same plant identical): `inputs_change_through_the_fallback_chain` (b's live
+    input reassigned, taken away and given back with a standby, a UDP input re-addressed, a
+    storm of 24 input reloads with refused and invalid files): program a's elementary
+    streams (PES payload, PTS, DTS), its PMT, the PAT and carrier 2 identical to a run
+    without the reload (a's TS packets move a slot or two when b's stream changes: they
+    share the carrier's slots); carrier 1 nothing at S1–S3 with `EQAM-VIDEO-DRY`; b's video
+    passes `tb-m2v-verify` and ffmpeg's strict decode with no gap over 70 ms. The log:
+    b live → slate 1.50 s after the reload, slate → live on the new input 3.50 s later.
+    `a_shared_input_attaches_and_detaches_programs`: program c (carrier 2) attached to a's
+    input as its live input and detached, then as its standby: carrier 1 identical packet
+    for packet to the run without the reloads; b moved onto a's input beside it: a's PES
+    identical. Unit tests: the provider shows none of the new input's pictures before the
+    move down (within `hold` + a GOP) and is back on it within `promote_after` + a GOP; the
+    plan classes; the configuration's refusals.
+  - **Storm** (bagel, HIP, real time, two file carriers: programs on a file, two UDP TS
+    inputs, an RTMP input from local ffmpeg publishers, a fourth program on carrier 2; 300
+    reloads 0.6 s apart cycling: inputs reassigned, a file reassigned, a standby given, a UDP
+    port passed from a removed input to a re-addressed one, the RTMP listener re-addressed, a
+    program's input taken away, a carrier-2 program attached to a UDP input beside its first
+    program and detached, refused and invalid files): 240 applied, 30 refused, 30 invalid.
+    With `keep_decoded_on_gpu = false`: threads 16, file descriptors 37, sockets 7, worker
+    processes 3, shared-memory maps 8–9, metric series 338 at every sample (start, every 50
+    reloads, end); resident memory 511 → 479–504 MB; device memory of the server and its
+    workers 699,416 → 697,356–699,420 KiB. No port was found taken (`Address already in
+    use`: 0; the first storm found 13, a new runner starting before the stopped ones were
+    in its list, fixed by sealing the list). Carrier 2 nothing at all (`tb-ts-verify`, 300 s);
+    carrier 1 one S1 `CC-ERROR` on a's video PID at 241 s and self-check S2 `PCR-ACCURACY`
+    at 172 s, both at stalls of carrier 1's mux on this machine (7 slots skipped; the video
+    hub also logged running 367 ms behind once): no real-time scheduling here, as noted in
+    earlier storms. ffmpeg strict decode of the whole streams of b and c (whose inputs
+    changed 240 times) clean; a's stops at the skipped packets.
+  - **Found, not fixed: device memory on HIP with pictures on the card.** With
+    `keep_decoded_on_gpu = true` the same storm grew the server's device memory by 912 MB
+    (about 3 MB a reload): every mapping of a decoder surface the hub releases
+    (`hipFree` of the mapped buffer and `hipDestroyExternalMemory` both succeed, measured:
+    103 releases of 552,960 bytes in 8 reloads, the hub's table of mappings at 0–5) keeps
+    its memory in the server's DRM client (`drm-shared-vram` grows by what is released).
+    Without reloads it is flat (30 reloads that change nothing: 760,472 KiB before and
+    after). It is ROCm's import path: any worker restart or re-announcement on HIP does the
+    same; CUDA (nixark) uses exported regions, reused by lease, and maps no surface.
 - **Not built (2026-12-01), refused with the key and why:** passthrough opted in or out,
   and video or audio changes of a passthrough program; programs and carriers added, removed
-  or moved; inputs added, removed or re-addressed and a program's `live_input` or
-  `standby_input` (the brief's item 3 beyond the force); a live network input feeding
-  several programs (item 4); `--experiment FILE`; reconsidering the restart-only keys.
+  or moved; `--experiment FILE`; reconsidering the restart-only keys.
 - Found and fixed on the way: a changed table kept its carousel schedule, so an MGT announced
   EIT-4..7 versions up to 30 s before they were sent (`MGT-VERSION`, any guide change); a
   switch from a shorter frame period to a longer one (720p → 480i, also a step down a 720p

@@ -72,6 +72,7 @@ fn h264_programs_offline() {
             duration: Duration::from_secs(3),
             dir: out.clone(),
             unix0: None,
+            synthetic_inputs: false,
         },
         &tel,
     )

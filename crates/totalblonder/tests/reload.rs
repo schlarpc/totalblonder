@@ -77,6 +77,23 @@ struct Run {
 
 /// Runs `text` offline for `seconds`, with reloads at stream times from the given texts.
 fn run(dir: &Path, name: &str, text: &str, reloads: &[(f64, String)], seconds: f64) -> Run {
+    run_opt(dir, name, text, reloads, seconds, false)
+}
+
+/// [`run`] with every input played as a synthetic source on the virtual clock
+/// (`live::run_synthetic`): what a reload does to inputs, on the program side, byte for byte.
+fn run_inputs(dir: &Path, name: &str, text: &str, reloads: &[(f64, String)], seconds: f64) -> Run {
+    run_opt(dir, name, text, reloads, seconds, true)
+}
+
+fn run_opt(
+    dir: &Path,
+    name: &str,
+    text: &str,
+    reloads: &[(f64, String)],
+    seconds: f64,
+    synthetic_inputs: bool,
+) -> Run {
     let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let at: Vec<(Duration, PathBuf)> = reloads
         .iter()
@@ -95,6 +112,7 @@ fn run(dir: &Path, name: &str, text: &str, reloads: &[(f64, String)], seconds: f
             duration: Duration::from_secs_f64(seconds),
             dir: out.clone(),
             unix0: Some(1_800_000_000),
+            synthetic_inputs,
         },
         totalblonder::runtime::Reloads {
             path: None,
@@ -756,4 +774,280 @@ fn a_wider_track_waits_for_the_statmux() {
     );
     assert_eq!(back.results, vec!["applied", "applied", "refused"]);
     clean(&back.ts[0], "statmux back");
+}
+
+/// The plant of [`plant`] with inputs: two files `x` and `y` and a UDP input `u` (none of
+/// them read: offline, every input is a synthetic source, distinct by its name), program b
+/// on `b_live` (and `b_standby`), program a on `a_live`. `dir` holds the files the host
+/// checks find readable.
+fn plant_inputs(
+    gpu: &str,
+    dir: &Path,
+    a_live: Option<&str>,
+    b_live: Option<&str>,
+    b_standby: Option<&str>,
+    udp: &str,
+) -> String {
+    for f in ["x.ts", "y.ts"] {
+        std::fs::write(dir.join(f), b"").unwrap();
+    }
+    let inputs = format!(
+        "[[input.file]]\nid = \"x\"\npath = \"{x}\"\n\
+         [[input.file]]\nid = \"y\"\npath = \"{y}\"\n\
+         [[input.udp]]\nid = \"u\"\nbind = \"{udp}\"\n",
+        x = dir.join("x.ts").display(),
+        y = dir.join("y.ts").display(),
+    );
+    let wire = |id: &str, live: Option<&str>, standby: Option<&str>| {
+        let mut s = format!("id = \"{id}\"\n");
+        if let Some(l) = live {
+            s.push_str(&format!("live_input = \"{l}\"\n"));
+        }
+        if let Some(l) = standby {
+            s.push_str(&format!("standby_input = \"{l}\"\n"));
+        }
+        s
+    };
+    plant(gpu, false, &inputs, "A", B480)
+        .replace("id = \"a\"\n", &wire("a", a_live, None))
+        .replace("id = \"b\"\n", &wire("b", b_live, b_standby))
+}
+
+/// Whether the PES packets of `pid` (payload, PTS and DTS) are the same in two streams: the
+/// elementary stream and its timing, whatever slots of the carrier its packets took.
+fn same_pes(a: &[u8], b: &[u8], pid: u16) -> bool {
+    let key = |ts: &[u8]| -> Vec<(i64, i64, Vec<u8>)> {
+        demux(ts, pid)
+            .into_iter()
+            .map(|p| (p.pts, p.dts, p.data))
+            .collect()
+    };
+    key(a) == key(b)
+}
+
+/// What every input change keeps (against `none`, the run without the reload): program a's
+/// elementary streams (every PES: payload, PTS, DTS), its PMT and the PAT byte-identical, and
+/// carrier 2 packet for packet; carrier 1 clean for `tb-ts-verify` at S1 to S3
+/// (`EQAM-VIDEO-DRY` among them); b's video passes `tb-m2v-verify` and ffmpeg's strict decode
+/// with no picture missing for more than two frame periods. The PIDs that differ.
+fn input_change_kept(dir: &Path, name: &str, none: &Run, r: &Run, want: &[&str]) -> Vec<u16> {
+    assert_eq!(r.results, want, "{name}");
+    let diff = differing(&pids(&none.ts[0]), &pids(&r.ts[0]));
+    // (a's packets share the carrier's slots with b's: when b's stream changes, as it does
+    // with every change of its content, a's packets, and the PCRs in them, may go a slot or
+    // two later; what they carry does not change)
+    assert!(
+        !diff.contains(&0x00) && !diff.contains(&0x30),
+        "{name}: the PAT or a's PMT changed: {diff:x?}"
+    );
+    for pid in [0x31, 0x34] {
+        assert!(
+            same_pes(&none.ts[0], &r.ts[0], pid),
+            "{name}: program a's PID {pid:#x} changed"
+        );
+    }
+    assert_eq!(
+        differing(&pids(&none.ts[1]), &pids(&r.ts[1])),
+        Vec::<u16>::new(),
+        "{name}: carrier 2"
+    );
+    clean(&r.ts[0], name);
+    m2v_clean(&r.ts[0], 0x41, 1);
+    let gap = pts_gap_ms(&r.ts[0], 0x41);
+    assert!(gap < 70.0, "{name}: a hole of {gap:.1} ms in b's pictures");
+    let es: Vec<u8> = demux(&r.ts[0], 0x41)
+        .into_iter()
+        .flat_map(|p| p.data)
+        .collect();
+    assert!(
+        ffmpeg_clean(dir, &format!("{name}.m2v"), &es, "mpegvideo"),
+        "{name}: ffmpeg"
+    );
+    diff
+}
+
+/// A reload that changes inputs (SPEC §9.5, §13.4), offline with synthetic inputs: program
+/// b's live input reassigned, taken away, given back with a standby; a UDP input re-addressed
+/// (its runner made anew, its program falls back and comes back); a storm of such reloads
+/// with refused and invalid files mixed in. What every change keeps: [`input_change_kept`].
+#[test]
+#[ignore = "slow on the reference kernels (minutes): run by hand, see the module documentation"]
+fn inputs_change_through_the_fallback_chain() {
+    let gpu = std::env::var("TB_RELOAD_TEST_GPU").unwrap_or_else(|_| "ref".into());
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let (secs, at) = (12.0, 5.0);
+    let udp = "127.0.0.1:45871";
+    let base = plant_inputs(&gpu, d, Some("u"), Some("x"), None, udp);
+    let none = run_inputs(d, "in-none", &base, &[], secs);
+    clean(&none.ts[0], "inputs, no reload");
+    // (a synthetic input is the same run after run: the comparisons below mean something)
+    let again = run_inputs(d, "in-none-2", &base, &[], secs);
+    assert_eq!(
+        differing(&pids(&none.ts[0]), &pids(&again.ts[0])),
+        Vec::<u16>::new(),
+        "two runs of synthetic inputs differ"
+    );
+    // b's live input from x to y: b's video and sound change (they show y after the chain
+    // has gone down and come back up), nothing else
+    let r = run_inputs(
+        d,
+        "in-reassign",
+        &base,
+        &[(at, plant_inputs(&gpu, d, Some("u"), Some("y"), None, udp))],
+        secs,
+    );
+    let diff = input_change_kept(d, "in-reassign", &none, &r, &["applied"]);
+    assert!(
+        diff.contains(&0x41),
+        "in-reassign: b's video did not change: {diff:x?}"
+    );
+    // taken away, then given back with a standby
+    let r = run_inputs(
+        d,
+        "in-away",
+        &base,
+        &[
+            (at, plant_inputs(&gpu, d, Some("u"), None, None, udp)),
+            (
+                at + 3.0,
+                plant_inputs(&gpu, d, Some("u"), Some("x"), Some("y"), udp),
+            ),
+        ],
+        secs,
+    );
+    input_change_kept(d, "in-away", &none, &r, &["applied", "applied"]);
+    // program a's UDP input re-addressed: a falls back and comes back on the new address;
+    // b, which nothing changed, is untouched
+    let r = run_inputs(
+        d,
+        "in-readdress",
+        &base,
+        &[(
+            at,
+            plant_inputs(&gpu, d, Some("u"), Some("x"), None, "127.0.0.1:45873"),
+        )],
+        secs,
+    );
+    assert_eq!(r.results, vec!["applied"]);
+    assert!(
+        !same_pes(&none.ts[0], &r.ts[0], 0x31),
+        "in-readdress: a is the same"
+    );
+    for pid in [0x41, 0x44] {
+        assert!(
+            same_pes(&none.ts[0], &r.ts[0], pid),
+            "in-readdress: b's PID {pid:#x} changed"
+        );
+    }
+    clean(&r.ts[0], "in-readdress");
+    // a storm: every 0.25 s b's inputs change, refused and invalid files mixed in
+    let bodies = [
+        plant_inputs(&gpu, d, Some("u"), Some("y"), None, udp),
+        plant_inputs(&gpu, d, Some("u"), None, Some("x"), udp),
+        format!("{base}\n[[carrier]]\nid = "),
+        plant_inputs(&gpu, d, Some("u"), Some("x"), Some("y"), udp)
+            .replace("[statmux]", "[output]\ndelay_ms = 1500\n[statmux]"),
+        plant_inputs(&gpu, d, Some("u"), Some("x"), None, udp),
+    ];
+    let storm: Vec<(f64, String)> = (0..24)
+        .map(|k| (2.0 + 0.25 * f64::from(k), bodies[k as usize % 5].clone()))
+        .collect();
+    let want: Vec<&str> = (0..24)
+        .map(|k| ["applied", "applied", "invalid", "refused", "applied"][k % 5])
+        .collect();
+    let r = run_inputs(d, "in-storm", &base, &storm, secs);
+    input_change_kept(d, "in-storm", &none, &r, &want);
+}
+
+/// [`plant_inputs`] with program c (carrier 2) on `c_live` and `c_standby`.
+fn plant_shared(
+    gpu: &str,
+    dir: &Path,
+    b_live: Option<&str>,
+    c_live: Option<&str>,
+    c_standby: Option<&str>,
+) -> String {
+    let mut c = "id = \"c\"\n".to_owned();
+    if let Some(l) = c_live {
+        c.push_str(&format!("live_input = \"{l}\"\n"));
+    }
+    if let Some(l) = c_standby {
+        c.push_str(&format!("standby_input = \"{l}\"\n"));
+    }
+    plant_inputs(gpu, dir, Some("u"), b_live, None, "127.0.0.1:45875").replace("id = \"c\"\n", &c)
+}
+
+/// One network input feeding several programs (SPEC §9.6), attached and detached by reloads
+/// while it runs, offline with synthetic inputs. Program a is on UDP input `u` throughout.
+/// Program c (carrier 2) is attached to `u` as its live input and detached again, then as its
+/// standby: carrier 1, a's carrier, is identical to a run without the reloads packet for
+/// packet, so the first program is not disturbed at all; carrier 2 stays clean and c's video
+/// passes `tb-m2v-verify` and ffmpeg's strict decode. Program b moved from its file onto `u`
+/// beside a: a's elementary streams are identical (its packets share carrier 1's slots with
+/// b's), carrier 2 packet for packet.
+#[test]
+#[ignore = "slow on the reference kernels (minutes): run by hand, see the module documentation"]
+fn a_shared_input_attaches_and_detaches_programs() {
+    let gpu = std::env::var("TB_RELOAD_TEST_GPU").unwrap_or_else(|_| "ref".into());
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let (secs, at) = (14.0, 5.0);
+    let base = plant_shared(&gpu, d, Some("x"), None, None);
+    let none = run_inputs(d, "sh-none", &base, &[], secs);
+    let c_clean = |name: &str, r: &Run| {
+        clean(&r.ts[1], name);
+        m2v_clean(&r.ts[1], 0x31, 1);
+        let gap = pts_gap_ms(&r.ts[1], 0x31);
+        assert!(gap < 70.0, "{name}: a hole of {gap:.1} ms in c's pictures");
+        let es: Vec<u8> = demux(&r.ts[1], 0x31)
+            .into_iter()
+            .flat_map(|p| p.data)
+            .collect();
+        assert!(
+            ffmpeg_clean(d, &format!("{name}.m2v"), &es, "mpegvideo"),
+            "{name}: ffmpeg"
+        );
+    };
+    for (name, reloads) in [
+        (
+            "sh-live",
+            vec![
+                (at, plant_shared(&gpu, d, Some("x"), Some("u"), None)),
+                (at + 5.0, base.clone()),
+            ],
+        ),
+        (
+            "sh-standby",
+            vec![
+                (at, plant_shared(&gpu, d, Some("x"), Some("y"), Some("u"))),
+                (at + 5.0, plant_shared(&gpu, d, Some("x"), None, Some("u"))),
+            ],
+        ),
+    ] {
+        let r = run_inputs(d, name, &base, &reloads, secs);
+        assert_eq!(r.results, vec!["applied", "applied"], "{name}");
+        assert!(
+            r.ts[0] == none.ts[0],
+            "{name}: carrier 1 (program a on u) changed"
+        );
+        assert!(r.ts[1] != none.ts[1], "{name}: c did not change");
+        c_clean(name, &r);
+    }
+    // b onto u beside a, and back
+    let r = run_inputs(
+        d,
+        "sh-beside",
+        &base,
+        &[
+            (at, plant_shared(&gpu, d, Some("u"), None, None)),
+            (at + 5.0, base.clone()),
+        ],
+        secs,
+    );
+    let diff = input_change_kept(d, "sh-beside", &none, &r, &["applied", "applied"]);
+    assert!(
+        diff.contains(&0x41),
+        "sh-beside: b did not change: {diff:x?}"
+    );
 }

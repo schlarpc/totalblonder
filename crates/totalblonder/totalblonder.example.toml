@@ -113,8 +113,8 @@ video = { format = "1080i", max_kbps = 15000 }   # both programs of this carrier
 # ------------------------------------------------------------------------------------ inputs
 
 # One array per kind; each takes only its own keys. Ids are unique across kinds. A file input may
-# be the live or standby input of several programs (each reads it on its own); a network input
-# feeds one program.
+# be the live or standby input of several programs (each reads it on its own); so may a network
+# input (one socket and one decode for all), unless one of them passes its input through.
 [input]
 decode = "gpu"                # where live inputs' video is decoded: "gpu" (NVDEC or VA-API; what it has
                               # no room for, by what is measured, decodes on the CPU) or "cpu"

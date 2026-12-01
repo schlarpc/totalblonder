@@ -74,6 +74,11 @@ pub enum Mode {
         /// The run's start, Unix seconds (`None`: `TB_OFFLINE_UNIX0`, else now): a run with a
         /// fixed start gives the same files byte for byte.
         unix0: Option<i64>,
+        /// Tests: every input is played as a synthetic source on the virtual clock
+        /// (`live::run_synthetic`), so what a reload does to inputs is seen on the program
+        /// side byte for byte. Otherwise inputs are not opened offline and their programs
+        /// show the slate.
+        synthetic_inputs: bool,
     },
 }
 
@@ -324,6 +329,188 @@ fn h264_setup(plant: &Plant) -> Option<video::H264Setup> {
 
 /// Starts every live input that a program uses: its socket thread and its decoder thread,
 /// and the queues to the program (SPEC §9; `live.rs`).
+/// Every program's ends of its inputs, made at start whether it has an input or not (a reload
+/// may give any program one, `crate::inputs`): per role a video queue, a queue per audio
+/// track and the routes to them; its source state; its passthrough gates' setup if it opted
+/// in. Their series are registered here.
+fn live_ends(
+    plant: &Plant,
+    p0: u64,
+    delay: u64,
+    (reg, board, priorities): (
+        &mut Registry,
+        &crate::pass::PassBoard,
+        &std::collections::HashMap<String, crate::decode::Priority>,
+    ),
+) -> (LiveMap, Vec<crate::inputs::ProgramEnds>) {
+    let mut map = LiveMap::new();
+    let mut ends = Vec::new();
+    for c in &plant.carriers {
+        for p in &c.programs {
+            let mut entry = LiveProg {
+                video: [None, None],
+                audio: [Vec::new(), Vec::new()],
+                stats: crate::source::SourceStats::default(),
+                pass_video: None,
+                pass_audio: Vec::new(),
+                wiring: [None, None],
+            };
+            let mut vtx = Vec::new();
+            let mut wirings = Vec::new();
+            for role in 0..2 {
+                let (tx, rx) = std::sync::mpsc::sync_channel(256);
+                entry.video[role] = Some(rx);
+                vtx.push(tx);
+                let (atx, arx): (Vec<_>, Vec<_>) = p
+                    .audio
+                    .iter()
+                    .map(|_| std::sync::mpsc::sync_channel(1024))
+                    .unzip();
+                let wiring = crate::live::AudioWiring::default();
+                let ids: Vec<u64> = crate::live::audio_tracks(p)
+                    .into_iter()
+                    .zip(atx)
+                    .map(|(w, tx)| wiring.add(w, tx))
+                    .collect();
+                entry.wiring[role] = Some((wiring.clone(), ids));
+                entry.audio[role] = arx.into_iter().map(Some).collect();
+                wirings.push(wiring);
+            }
+            // Passthrough: the live input of a program that opted in has the gates (the
+            // standby input is always encoded), and its packets wait the longer hold.
+            let pass = if crate::inputs::opted(p) {
+                let link = Arc::new(crate::pass::PassLink::default());
+                board.add(link.clone());
+                let stats = crate::pass::PassStats::register(p, reg);
+                let ctx = program_span(c.id, p);
+                let video = crate::pass::video_target(
+                    p,
+                    &plant.passthrough,
+                    p0,
+                    plant.output.pcr_interval_ms,
+                )
+                .map(|t| {
+                    let (tx, rx) = std::sync::mpsc::sync_channel(1024);
+                    entry.pass_video = Some(video::HubPass {
+                        rx,
+                        link: link.clone(),
+                        stats: stats.clone(),
+                        top: p.at(p.ladder.first().copied().unwrap_or(p.format)),
+                        on: false,
+                        pcr_ms: plant.output.pcr_interval_ms,
+                    });
+                    (t, tx)
+                });
+                let mut audio = Vec::new();
+                for a in &p.audio {
+                    match crate::pass::audio_target(a, p0) {
+                        Some(t) => {
+                            let (tx, rx) = std::sync::mpsc::sync_channel(1024);
+                            entry.pass_audio.push(Some(crate::audio::PassFrames::new(
+                                rx,
+                                stats.audio_missing.clone(),
+                            )));
+                            audio.push(Some((t, tx)));
+                        }
+                        None => {
+                            entry.pass_audio.push(None);
+                            audio.push(None);
+                        }
+                    }
+                }
+                Some(crate::pass::PassSetup {
+                    ctx,
+                    service: p.service.clone(),
+                    video,
+                    audio,
+                    cfg: crate::pass::gate_config(&plant.passthrough, delay),
+                    link,
+                    stats,
+                    vcodec: p.codec.codec().name(),
+                    acodecs: p.audio.iter().map(|a| a.codec_name()).collect(),
+                    tracks: crate::live::audio_tracks(p),
+                    source: entry.stats.source.clone(),
+                    placement: entry.stats.placement.clone(),
+                    block: plant
+                        .experiment
+                        .as_ref()
+                        .filter(|e| e.applies(&p.service))
+                        .and_then(|e| e.pass_block),
+                })
+            } else {
+                None
+            };
+            reg.add(
+                "program_source",
+                vec![("service", p.service.clone())],
+                Value::Gauge(entry.stats.source.clone()),
+            );
+            reg.add(
+                "source_switches_total",
+                vec![("service", p.service.clone())],
+                Value::Counter(entry.stats.switches.clone()),
+            );
+            // (totals kept by the frame clock: gauges that only grow)
+            reg.add(
+                "source_pictures_dropped_total",
+                vec![("service", p.service.clone())],
+                Value::Gauge(entry.stats.drops.clone()),
+            );
+            reg.add(
+                "source_ticks_repeated_total",
+                vec![("service", p.service.clone())],
+                Value::Gauge(entry.stats.repeats.clone()),
+            );
+            let (Ok(video), Ok(wiring)) = (
+                <[_; 2]>::try_from(vtx),
+                <[crate::live::AudioWiring; 2]>::try_from(wirings),
+            ) else {
+                continue;
+            };
+            ends.push(crate::inputs::ProgramEnds {
+                program: p.id,
+                service: p.service.clone(),
+                video,
+                wiring,
+                stats: entry.stats.clone(),
+                priority: priorities
+                    .get(&p.service)
+                    .cloned()
+                    .unwrap_or_else(|| crate::decode::Priority::new(p.priority)),
+                pass,
+            });
+            map.insert(p.id, entry);
+        }
+    }
+    (map, ends)
+}
+
+/// The decoders `plant`'s inputs need at start: one per network input in use, one per
+/// program and role reading a file.
+fn decoders_at_start(plant: &Plant) -> usize {
+    let mut shared: Vec<&str> = Vec::new();
+    let mut n = 0;
+    for p in plant.carriers.iter().flat_map(|c| &c.programs) {
+        for id in [p.live.as_deref(), p.standby.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            match plant.inputs.iter().find(|i| i.id() == id) {
+                Some(crate::config::InputPlan::File { .. }) => n += 1,
+                Some(_) if !shared.contains(&id) => {
+                    shared.push(id);
+                    n += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    n
+}
+
+/// The live inputs' set, real: the decoder placement and its series, the pool's settings and
+/// the card's link; its runners for `plant` started.
+#[allow(clippy::too_many_arguments, reason = "the inputs' whole context")]
 fn start_live(
     plant: &Plant,
     feeds: &crate::schedule::Feeds,
@@ -331,46 +518,9 @@ fn start_live(
     delay: u64,
     epoch: Instant,
     (crew, stop): (&Crew, &Arc<AtomicBool>),
-    (reg, board, priorities): (
-        &mut Registry,
-        &crate::pass::PassBoard,
-        &std::collections::HashMap<String, crate::decode::Priority>,
-    ),
-) -> anyhow::Result<(LiveMap, Vec<std::thread::JoinHandle<()>>, Option<CardLink>)> {
-    let mut map = LiveMap::new();
-    let mut threads = Vec::new();
-    // (carrier, program, role 0 live / 1 standby, input id)
-    let users: Vec<(usize, &crate::config::ProgramPlan, usize, &str)> = plant
-        .carriers
-        .iter()
-        .enumerate()
-        .flat_map(|(ci, c)| c.programs.iter().map(move |p| (ci, p)))
-        .flat_map(|(ci, p)| {
-            [p.live.as_deref(), p.standby.as_deref()]
-                .into_iter()
-                .enumerate()
-                .filter_map(move |(role, id)| id.map(|id| (ci, p, role, id)))
-        })
-        .collect();
-    // A file input may feed several programs, each with a reader and a decoder of its own: its
-    // series then carry the service too.
-    let mut uses: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    for u in &users {
-        *uses.entry(u.3).or_default() += 1;
-    }
-    if users.is_empty() {
-        return Ok((map, threads, None));
-    }
-    let card = Some(CardLink {
-        regions: crate::surface::Regions::new(),
-        decoders: users.len(),
-        programs: {
-            let mut p: Vec<crate::ids::ProgramId> = users.iter().map(|u| u.1.id).collect();
-            p.sort_unstable();
-            p.dedup();
-            p.len()
-        },
-    });
+    reg: &mut Registry,
+    ends: Vec<crate::inputs::ProgramEnds>,
+) -> anyhow::Result<(crate::inputs::InputSet, CardLink)> {
     let gauges = crate::decode::AdmissionGauges::default();
     for (level, g) in ["key_frames", "software", "card"]
         .iter()
@@ -393,7 +543,14 @@ fn start_live(
         Value::Gauge(gauges.card_use.clone()),
     );
     let admission = crate::decode::Admission::new(plant.decode, gauges, plant.spare_cpu_cores);
-    let mut pcfg = tb_decoder_client::PoolConfig::new(worker_path()?);
+    // (the worker's path is looked up when the first input starts: a plant with none at
+    // start needs no worker until a reload gives it one)
+    let decoders = decoders_at_start(plant);
+    let mut pcfg = tb_decoder_client::PoolConfig::new(if decoders > 0 {
+        worker_path()?
+    } else {
+        worker_path().unwrap_or_else(|_| PathBuf::from("tb-avworker"))
+    });
     pcfg.hw = admission.hw();
     pcfg.shared = plant.inputs_per_worker;
     // (two threads for a software decoder: a picture more of delay, and inputs of 1080 lines
@@ -411,287 +568,43 @@ fn start_live(
             "come through host memory"
         }
     );
-    let pool = Arc::new(
-        tb_decoder_client::DecoderPool::new(pcfg)
-            .map_err(|e| anyhow::anyhow!("decoder pool: {e}"))?,
-    );
-    for (decoder, (ci, p, role, id)) in users.into_iter().enumerate() {
-        let Some(input) = plant.inputs.iter().find(|i| i.id() == id) else {
-            continue;
-        };
-        let (vtx, vrx) = std::sync::mpsc::sync_channel(256);
-        let (atx, arx): (Vec<_>, Vec<_>) = p
-            .audio
-            .iter()
-            .map(|_| std::sync::mpsc::sync_channel(1024))
-            .unzip();
-        let entry = map.entry(p.id).or_insert_with(|| LiveProg {
-            video: [None, None],
-            audio: [Vec::new(), Vec::new()],
-            stats: crate::source::SourceStats::default(),
-            pass_video: None,
-            pass_audio: Vec::new(),
-            wiring: [None, None],
-        });
-        let wiring = crate::live::AudioWiring::default();
-        let ids: Vec<u64> = crate::live::audio_tracks(p)
-            .into_iter()
-            .zip(atx)
-            .map(|(w, tx)| wiring.add(w, tx))
-            .collect();
-        entry.wiring[role] = Some((wiring.clone(), ids));
-        // Passthrough: the live input of a program that opted in has the gates (the standby
-        // input is always encoded), and its packets wait the longer hold.
-        let opted = p.passthrough.is_some() || p.audio.iter().any(|a| a.passthrough.is_some());
-        let pass = if role == 0 && opted {
-            let link = Arc::new(crate::pass::PassLink::default());
-            board.add(link.clone());
-            let stats = crate::pass::PassStats::register(p, reg);
-            let ctx = program_span(plant.carriers[ci].id, p);
-            let video =
-                crate::pass::video_target(p, &plant.passthrough, p0, plant.output.pcr_interval_ms)
-                    .map(|t| {
-                        let (tx, rx) = std::sync::mpsc::sync_channel(1024);
-                        entry.pass_video = Some(video::HubPass {
-                            rx,
-                            link: link.clone(),
-                            stats: stats.clone(),
-                            top: p.at(p.ladder.first().copied().unwrap_or(p.format)),
-                            on: false,
-                            pcr_ms: plant.output.pcr_interval_ms,
-                        });
-                        (t, tx)
-                    });
-            let mut audio = Vec::new();
-            entry.pass_audio = Vec::new();
-            for a in &p.audio {
-                match crate::pass::audio_target(a, p0) {
-                    Some(t) => {
-                        let (tx, rx) = std::sync::mpsc::sync_channel(1024);
-                        entry.pass_audio.push(Some(crate::audio::PassFrames::new(
-                            rx,
-                            stats.audio_missing.clone(),
-                        )));
-                        audio.push(Some((t, tx)));
-                    }
-                    None => {
-                        entry.pass_audio.push(None);
-                        audio.push(None);
-                    }
-                }
-            }
-            Some(crate::pass::PassSetup {
-                ctx,
-                service: p.service.clone(),
-                video,
-                audio,
-                cfg: crate::pass::gate_config(&plant.passthrough, delay),
-                link,
-                stats,
-                vcodec: p.codec.codec().name(),
-                acodecs: p.audio.iter().map(|a| a.codec_name()).collect(),
-                tracks: crate::live::audio_tracks(p),
-                source: entry.stats.source.clone(),
-                placement: entry.stats.placement.clone(),
-                block: plant
-                    .experiment
-                    .as_ref()
-                    .filter(|e| e.applies(&p.service))
-                    .and_then(|e| e.pass_block),
-            })
-        } else {
-            None
-        };
-        entry.video[role] = Some(vrx);
-        entry.audio[role] = arx.into_iter().map(Some).collect();
-        if role == 0 || p.live.is_none() {
-            reg.add(
-                "program_source",
-                vec![("service", p.service.clone())],
-                Value::Gauge(entry.stats.source.clone()),
-            );
-            reg.add(
-                "source_switches_total",
-                vec![("service", p.service.clone())],
-                Value::Counter(entry.stats.switches.clone()),
-            );
-            // (totals kept by the frame clock: gauges that only grow)
-            reg.add(
-                "source_pictures_dropped_total",
-                vec![("service", p.service.clone())],
-                Value::Gauge(entry.stats.drops.clone()),
-            );
-            reg.add(
-                "source_ticks_repeated_total",
-                vec![("service", p.service.clone())],
-                Value::Gauge(entry.stats.repeats.clone()),
-            );
-        }
-        let mut l = vec![("input", id.to_owned())];
-        if uses.get(id).copied().unwrap_or(0) > 1 {
-            l.push(("service", p.service.clone()));
-        }
-        let target = crate::live::LiveTarget {
-            video: vtx,
-            wiring: wiring.clone(),
-            delay,
-            // 30000/1001 Hz: the frame of every program format, two of a 720p program's
-            grid: (p0, 900_900),
-            // 59.94 Hz: a field of an interlaced program, a frame of a 720p one
-            lock: plant.input_clock_locked.then_some(450_450),
-            priority: priorities
-                .get(&p.service)
-                .cloned()
-                .unwrap_or_else(|| crate::decode::Priority::new(p.priority)),
-            card: card.as_ref().map(|c| (Arc::clone(&c.regions), decoder)),
-            hold: if pass.is_some() {
-                crate::pass::decoder_hold(&plant.passthrough, delay)
-            } else {
-                crate::live::HOLD
-            },
-            pass,
-        };
-        let lstats = crate::live::LiveStats::default();
-        reg.add(
-            "decoded_pictures_total",
-            l.clone(),
-            Value::Counter(lstats.pictures.clone()),
-        );
-        reg.add(
-            "decoder_worker_exits_total",
-            l.clone(),
-            Value::Counter(lstats.worker_exits.clone()),
-        );
-        reg.add(
-            "timeline_sessions_total",
-            l.clone(),
-            Value::Counter(lstats.sessions.clone()),
-        );
-        for (metric, c) in [
-            ("decoded_device_pictures_total", &lstats.device_pictures),
-            ("decoded_host_pictures_total", &lstats.host_pictures),
-            ("decode_fallback_pictures_total", &lstats.fallback_pictures),
-            ("decoded_card_pictures_total", &lstats.card_pictures),
-            ("decoded_card_refused_total", &lstats.card_refused),
-            ("decoded_late_pictures_total", &lstats.late_pictures),
-            ("decoder_behind_packets_total", &lstats.behind_packets),
-            ("input_time_jumps_total", &lstats.jumps),
-            ("input_clock_moves_total", &lstats.clock_moves),
-        ] {
-            reg.add(metric, l.clone(), Value::Counter(c.clone()));
-        }
-        reg.add(
-            "audio_tracks_on_main_audio",
-            l.clone(),
-            Value::Gauge(lstats.main_audio_tracks.clone()),
-        );
-        reg.add(
-            "decoded_picture_spare_ms",
-            l.clone(),
-            Value::Gauge(lstats.slack_ms.clone()),
-        );
-        let (sink, rx) = crate::live::input_queue();
-        use crate::ingest::SessionReporter;
-        reg.add(
-            "input_events_dropped_total",
-            l.clone(),
-            Value::Counter(sink.dropped.clone()),
-        );
-        let ist = crate::ingest::InputStats::default();
-        reg.add(
-            "input_connections_total",
-            l.clone(),
-            Value::Counter(ist.connections.clone()),
-        );
-        reg.add(
-            "input_bytes_total",
-            l.clone(),
-            Value::Counter(ist.bytes.clone()),
-        );
-        reg.add(
-            "input_late_packets_total",
-            l.clone(),
-            Value::Counter(ist.late.clone()),
-        );
-        reg.add("input_errors_total", l, Value::Counter(ist.errors.clone()));
-        let clock = RealClock::new(epoch, stop.clone());
-        let input = input.clone();
-        // An HLS input's date ranges are the guide of the services airing it.
-        let guide = matches!(input, crate::config::InputPlan::Hls { .. }).then(|| {
-            crate::hls_input::GuideTarget {
-                feeds: feeds.clone(),
-                services: plant
-                    .carriers
-                    .iter()
-                    .flat_map(|c| &c.programs)
-                    .filter(|q| q.live.as_deref() == Some(id) || q.standby.as_deref() == Some(id))
-                    .map(|q| q.service.clone())
+    let link = CardLink {
+        regions: crate::surface::Regions::new(),
+        decoders,
+        // (every program may be given an input by a reload: the conversion path has room
+        // for all of them)
+        programs: plant.carriers.iter().map(|c| c.programs.len()).sum(),
+    };
+    let series = crate::control::SeriesGroup::default();
+    reg.add_group(series.clone());
+    let mut set = crate::inputs::InputSet::new(
+        crate::inputs::Backend::Real(Box::new(crate::inputs::RealBackend {
+            pool: None,
+            pool_config: pcfg,
+            admission,
+            crew: crew.clone(),
+            epoch,
+            feeds: feeds.clone(),
+            card: Some((
+                link.regions.clone(),
+                (0..decoders)
+                    .map(|_| crate::surface::RegionLease::default())
                     .collect(),
-                leap: plant.leap,
-            }
-        });
-        let (service, role_name) = (p.service.clone(), ["live", "standby"][role]);
-        let (service2, input_id) = (service.clone(), id.to_owned());
-        // An input's two threads read what its source sends. Whatever one of them does to
-        // its thread, the thread is started again in place and no other input is touched.
-        threads.push(crew.respawn(format!("in-{id}"), stop, move || {
-            let _ctx = tracing::info_span!(
-                "input",
-                input = %input_id,
-                "input.kind" = input.kind(),
-                service = %service,
-                role = role_name
-            )
-            .entered();
-            let sink = Box::new(SessionReporter::new(sink.clone()));
-            let ist = ist.clone();
-            match input.clone() {
-                crate::config::InputPlan::Rtmp { bind, app, key, .. } => {
-                    crate::ingest::run_rtmp(bind, app, key, sink, ist, &clock)
-                }
-                crate::config::InputPlan::TsUdp { bind, source, .. } => {
-                    crate::ingest::run_ts_udp(bind, source, sink, ist, &clock)
-                }
-                crate::config::InputPlan::Srt {
-                    bind,
-                    passphrase,
-                    latency,
-                    ..
-                } => crate::ingest::run_srt(bind, passphrase, latency, sink, ist, &clock),
-                crate::config::InputPlan::Hls {
-                    url, max_bandwidth, ..
-                } => {
-                    crate::hls_input::run_hls(url, max_bandwidth, guide.clone(), sink, ist, &clock)
-                }
-                crate::config::InputPlan::File { path, .. } => {
-                    crate::ingest::run_ts_file(path, sink, ist, &clock)
-                }
-            }
-        })?);
-        let clock = RealClock::new(epoch, stop.clone());
-        let pool2 = pool.clone();
-        let admission2 = admission.clone();
-        let name = id.to_owned();
-        threads.push(crew.respawn(format!("dec-{id}"), stop, move || {
-            let _ctx = tracing::info_span!(
-                "decoder",
-                input = %name,
-                service = %service2,
-                role = role_name
-            )
-            .entered();
-            crate::live::run_decoder(
-                &pool2,
-                &admission2,
-                &name,
-                &rx,
-                target.clone(),
-                lstats.clone(),
-                &clock,
-            )
-        })?);
-    }
-    Ok((map, threads, card))
+            )),
+        })),
+        stop.clone(),
+        (
+            delay,
+            p0,
+            // 59.94 Hz: a field of an interlaced program, a frame of a 720p one
+            plant.input_clock_locked.then_some(450_450),
+        ),
+        plant.passthrough.clone(),
+        ends,
+        series,
+    );
+    set.apply(plant)?;
+    Ok((set, link))
 }
 
 fn audio_tracks(
@@ -1396,6 +1309,7 @@ pub fn run_with(
             duration,
             dir,
             unix0: fixed,
+            synthetic_inputs,
         } => {
             // The run's start in Unix time: now, or `TB_OFFLINE_UNIX0` (seconds) for a run
             // that gives the same files byte for byte (the STC offsets and the STT follow it).
@@ -1412,16 +1326,39 @@ pub fn run_with(
             };
             let vclock = VirtualClock::new(unix0);
             let mut built = build_carriers(&plant, unix0)?;
-            if plant
-                .carriers
-                .iter()
-                .any(|c| c.programs.iter().any(|p| p.live.is_some()))
+            if !synthetic_inputs
+                && plant
+                    .carriers
+                    .iter()
+                    .any(|c| c.programs.iter().any(|p| p.live.is_some()))
             {
                 tracing::warn!(
                     "offline: live inputs are not opened; their programs show the slate"
                 );
             }
-            let mut nolive = LiveMap::new();
+            let mut offline_reg = Registry::default();
+            let board = crate::pass::PassBoard::default();
+            let (mut nolive, ends) = live_ends(
+                &plant,
+                p0,
+                delay,
+                (&mut offline_reg, &board, &priorities(&plant)),
+            );
+            let wiring = audio_wiring(&nolive);
+            let inputs = if synthetic_inputs {
+                let mut set = crate::inputs::InputSet::new(
+                    crate::inputs::Backend::Synthetic(vclock.clone()),
+                    Arc::new(AtomicBool::new(false)),
+                    (delay, p0, plant.input_clock_locked.then_some(450_450)),
+                    plant.passthrough.clone(),
+                    ends,
+                    crate::control::SeriesGroup::default(),
+                );
+                set.apply(&plant)?;
+                Some(Arc::new(std::sync::Mutex::new(set)))
+            } else {
+                None
+            };
             let sessions = hub_sessions(&plant, &built, &mut nolive, p0, delay);
             let vworker = vclock.register();
             let tworker = vclock.register();
@@ -1455,7 +1392,20 @@ pub fn run_with(
                     end: Some(end),
                     stats: video::HubStats::default(),
                 },
-                None,
+                // (synthetic inputs' pictures in host memory: the conversion path)
+                synthetic_inputs.then(|| {
+                    let programs = plant.carriers.iter().map(|c| c.programs.len()).sum();
+                    video::CardSetup {
+                        regions: crate::surface::Regions::new(),
+                        decoders: 0,
+                        region_bytes: 0,
+                        worker_bytes: 0,
+                        conv_bytes: crate::devconv::device_bytes(programs),
+                        stage_bytes: crate::devconv::stage_bytes(programs),
+                        keep: false,
+                        stats: crate::devconv::ConvStats::default(),
+                    }
+                }),
                 Some(hub_rx),
                 Box::new(vworker),
                 // An offline hub ends by itself at `end`: that is not a fall.
@@ -1510,12 +1460,8 @@ pub fn run_with(
                         .map(|c| c.id)
                         .zip(built.tables.iter().cloned())
                         .collect(),
-                    audio: Some(audio_targets(
-                        &plant,
-                        &built,
-                        audio_reload_tx,
-                        std::collections::HashMap::new(),
-                    )),
+                    audio: Some(audio_targets(&plant, &built, audio_reload_tx, wiring)),
+                    inputs: inputs.clone(),
                 },
                 crate::reload::ReloadStats::default(),
                 crate::reload::SharedStatus::default(),
@@ -1579,6 +1525,9 @@ pub fn run_with(
                 }
             }
             vclock.stop();
+            if let Some(i) = &inputs {
+                i.lock().unwrap_or_else(|e| e.into_inner()).shutdown();
+            }
             for f in &mut files {
                 f.flush()?;
             }
@@ -1664,15 +1613,18 @@ pub fn run_with(
                 Arc::new(move || b.json())
             });
             let feeds = crate::schedule::Feeds::default();
-            let (mut live, live_threads, card_link) = start_live(
+            let (mut live, ends) = live_ends(&plant, p0, delay, (&mut reg, &board, &prio));
+            let (inputs, card_link) = start_live(
                 &plant,
                 &feeds,
                 p0,
                 delay,
                 epoch,
                 (&crew, &stop),
-                (&mut reg, &board, &prio),
+                &mut reg,
+                ends,
             )?;
+            let inputs = Arc::new(std::sync::Mutex::new(inputs));
             register_source_control(&plant, &live, &mut reg);
             let sessions = hub_sessions(&plant, &built, &mut live, p0, delay);
             for s in &sessions {
@@ -1720,7 +1672,7 @@ pub fn run_with(
             // The pictures of live inputs: the hub's conversion path, and for those that stay
             // on the card the regions it exports, one per decoder thread (the threads wait
             // for the hub's answer either way).
-            let card = card_link.map(|link| {
+            let card = Some(card_link).map(|link| {
                 let stats = crate::devconv::ConvStats::default();
                 stats.register(&mut reg);
                 video::CardSetup {
@@ -1829,6 +1781,7 @@ pub fn run_with(
                         .zip(built.tables.iter().cloned())
                         .collect(),
                     audio: Some(audio_targets(&plant, &built, audio_reload_tx, wiring)),
+                    inputs: Some(inputs.clone()),
                 },
                 reload_stats,
                 status,
@@ -2092,9 +2045,10 @@ pub fn run_with(
             // The pacer sends what the mux already queued (its lead) before it is told to stop.
             std::thread::sleep(Duration::from_millis(plant.output.lead_ms + 5));
             stop_out.store(true, std::sync::atomic::Ordering::Relaxed);
-            for t in threads.into_iter().chain(live_threads) {
+            for t in threads {
                 let _ = t.join();
             }
+            inputs.lock().unwrap_or_else(|e| e.into_inner()).shutdown();
             for t in mux_threads {
                 if let Ok(c) = t.join() {
                     carrier::log_stats(&c);

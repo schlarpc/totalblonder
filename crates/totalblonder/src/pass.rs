@@ -17,8 +17,8 @@
 //! Who owns what:
 //!
 //! - **The gates** live in the decoder thread of the program's live input ([`PassPath`]):
-//!   each input feeds one program in one role (the configuration refuses an input used twice),
-//!   so a program's gates see exactly its input. The standby input and the slate are always
+//!   an input that a program passes through feeds that program alone in one role (the
+//!   configuration refuses to share it), so a program's gates see exactly its input. The standby input and the slate are always
 //!   encoded.
 //! - **The hold.** An opted-in program is `latency` (4 s by default) behind its input at all
 //!   times, passing or not, so a switch never moves its timeline. The gates hold access units
@@ -843,6 +843,19 @@ impl PassPath {
     /// ([`PassPath::take_decodes`]): idle while it passes (`DecoderFeed::WhenTranscoding`).
     pub fn decoder_gated(&self) -> bool {
         self.gated && self.video.is_some()
+    }
+
+    /// Whether nothing passes and nothing waits to go: every gate is out of passthrough and
+    /// every queue to the hub and the audio thread is empty (a detached input may end).
+    pub fn idle(&self) -> bool {
+        self.video
+            .as_ref()
+            .is_none_or(|v| v.gate.mode() != Mode::Passing && v.backlog.is_empty())
+            && self
+                .audio
+                .iter()
+                .flatten()
+                .all(|a| a.gate.mode() != Mode::Passing && a.backlog.is_empty())
     }
 
     /// Whether the input's video passes now.

@@ -302,8 +302,20 @@ start.
 Every input decodes in a sandboxed worker process (§5.1). There is one array per kind of
 input, and each takes only its own keys. Input ids are unique across all kinds. A program
 names an input by its id, as its `live_input` or its `standby_input`. A file input may feed
-several programs: each reads the file on its own. A network input (RTMP, SRT, UDP, HLS) feeds
-one program only; the server refuses a file that gives it to more.
+several programs: each reads the file on its own. A network input (RTMP, SRT, UDP, HLS) may
+feed several programs too: one socket and one decode for all of them, and each program has its
+own timeline, fallback chain and audio tracks on it (each track takes the input's stream in
+its own language). Two things are refused: one program taking the same network input as its
+live and its standby input, and a network input shared with a program that passes its input
+through (§12; give that program an input of its own). A network input decodes every audio
+stream it carries, so that another program can be attached to it by a reload without
+disturbing the programs it feeds.
+
+Inputs change with a reload (§15): add, remove or re-address an input, give a program
+another `live_input` or `standby_input`, attach a second program to a running input. A
+program whose input changes goes down its fallback chain (a freeze of about a second, then
+its standby input or the slate) and comes back up on the new input once that has run cleanly
+for 3 seconds. Programs whose inputs do not change are not touched.
 
 Video may be H.264, HEVC, MPEG-2, AV1 or VP9; audio AC-3, E-AC-3, AAC, MPEG audio or Opus. A
 stream in another codec (DTS, TrueHD, AAC in LATM) is left out. An input with no audio the
@@ -576,7 +588,22 @@ program).
 - **Warning: many receivers do not tune a service type 0x07 channel.** A TV that does not know
   the service type, or does not decode a codec the channel lists, is expected to leave the
   channel out (ATSC A/71 Annex B). Most clear-QAM TVs decode only AC-3. So if the program
-  matters, keep an ordinary `digital_tv` channel with the same program in AC-3 as well. An
+  matters, keep an ordinary `digital_tv` channel with the same program in AC-3 as well. Both
+  channels take the same input, decoded once (§5):
+
+  ```toml
+  [[carrier.program]]
+  number = 4
+  id = "movies"
+  short_name = "MOVIES"
+  virtual_channel = "20.4"
+  source_id = 4
+  live_input = "studio"        # the same input as movies71
+  video = { format = "1080i", max_kbps = 12000 }
+  audio = [ { language = "eng", layout = "5.1", rate_kbps = 448 } ]
+  ```
+
+  Neither program may pass the input through (§12) while they share it. An
   AC-3 track of the same language on the 7.1 channel (as above) also lets a TV that knows
   service type 0x07 but not E-AC-3 show the channel: the server then lists AC-3 as a second,
   "alternate" set in the channel map. None of this has been tried on a TV here yet.
@@ -1343,7 +1370,7 @@ file, an HLS input's events, `[guide] length_h`). TVs pick them up from the tabl
 
 **What needs a restart.** Many changes apply with a reload, live (§15): names, the guide,
 the statmux's floors and weights, importance, a program's format, rate, codec and captions,
-its audio tracks. Others need a
+its audio tracks, the inputs and which programs use them. Others need a
 restart, and a reload says which, and changes nothing. Check the file first with `--check`.
 A restart keeps the table versions and the source ids in the state file (`[state]`, §3), so
 TVs see the new tables as new. The schedule file is not configuration: the server reads it
@@ -1419,6 +1446,7 @@ the generation, when it was loaded, the last report) and in the metrics
 | `video.format`, `max_kbps`, `film`, `raster`, `ladder`, `preset`, `threads` | That program freezes or goes black for about a second (the TV re-syncs to the new stream), as when the overload governor steps it down. Other programs are not touched. Programs change one at a time |
 | `video.codec` (MPEG-2 to H.264 or back), a format change that changes an H.264 program's level | As above, and the program's PMT names the new codec from the new stream's first picture. The TV restarts its video decoder there: expect it to re-acquire the picture (a second or two of black or a frozen picture on some sets). No rescan: the channel, its PIDs and its number stay. A TV that cannot decode H.264 loses the picture of that channel (MPEG-2-only sets) |
 | `captions.from` (on, off, from the input), `captions.language` | As for a format change: a new stream whose first picture carries the new captions, and the PMT's caption service descriptor changes with it. TVs show the new caption service once they read the new PMT (some only when the viewer selects captions again) |
+| A program's `live_input` or `standby_input`; an input's settings (`[[input.*]]`: its address, port, key, URL, path); an input added or removed | The programs whose input changes: a freeze of about a second, then their standby input (or the slate, with silence) at the next GOP, then the new input once it has run cleanly for 3 seconds (a cut at a GOP, picture and sound together). A standby input that changes while the program is on its live input shows nothing. Programs whose input does not change are not touched, also when another program is attached to or detached from the input they share. A listener that moves frees its old port first; a port that cannot be bound refuses the reload (as `--check --env` would). No rescan |
 | `audio` (a track added or taken off; a track's `codec`, `layout`, `rate_kbps`, `language`, `input_track`) | The picture and the other tracks are not touched. Each changed track changes at one audio frame (32 ms), one track at a time: the PMT (and the channel's entry in the guide's table of channels) names the new track from its first frame, or drops a removed one after its last. A TV playing that track restarts its sound decoder there: expect a short gap or click, and some sets switch to the main track or need the viewer to pick the language again. A track added appears in the TV's audio menu; one taken off disappears (a TV on it falls back to the main track). With the statmux, a wider or added track starts only once video has given up its rate (a fraction of a second); a narrower or removed one gives it back a second after its last frame. No rescan |
 
 **What is refused, and why.** The server refuses a change it cannot make without a gap or an
@@ -1437,9 +1465,9 @@ error on air, and names it:
   again), and a new track on a PID taken off less than 5 seconds ago (the old stream must be
   gone from every TV first; tracks have PIDs by their place, so removing the last track and
   adding one at once is refused);
-- inputs and which program uses them,
-  programs and carriers added, removed or moved, a program's number, channel, source_id or
-  service type;
+- programs and carriers added, removed or moved, a program's number, channel, source_id or
+  service type; `[input] decode` and `clock`; the first HLS input of a plant with no schedule
+  file (its guide reader is made at start);
 - the output (`[output]`, `[tuning.output]`), the GPU, the decoders, the state file, the
   control API, telemetry, the modulator, turning the statmux on or off, passthrough's
   settings, `[experiment]`.
@@ -1458,5 +1486,6 @@ seconds.
 | Change a program's codec, or its captions | `video.codec`, `captions`, reload (the TV re-acquires the picture; no rescan) |
 | Add, remove or change an audio track | `audio`, reload (that track's sound restarts at the change; keep a track's place to keep its PID: add at the end, remove from the end) |
 | Change the guide | the schedule file (read every 10 s, no reload), or `[guide]`, reload |
-| Add a program, an input or a carrier | restart |
+| Add an input, move a program to another input, or feed a second program from an input | `[[input.*]]`, `live_input`, `standby_input`, reload (those programs fall back for a few seconds) |
+| Add a program or a carrier | restart |
 | Know what runs | `GET /api/config`: the plan, its generation, the last reload |
