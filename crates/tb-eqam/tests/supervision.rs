@@ -11,7 +11,7 @@ use tb_eqam::controller::Controller;
 use tb_eqam::pages::eventlog::EventAlarm;
 use tb_eqam::plan::{DesiredState, ModulePlan, RfPlan, SlotConfig, StreamTable};
 use tb_eqam::supervisor::{Action, Alarm, AlarmKey, HaltReason, ReconcileMode, SupervisorConfig};
-use tb_eqam::types::{Credentials, FirstChannel, OutputLevel, QamMap, QamMode, Slot};
+use tb_eqam::types::{Credentials, FirstChannel, OutputLevel, Owner, QamMap, QamMode, Slot};
 use tb_eqam::write::{WriteKind, WriteOutcome};
 use tb_eqam::{Method, TransportFailure};
 
@@ -26,12 +26,11 @@ fn live_plan() -> RfPlan {
 }
 
 fn one_stream() -> StreamTable {
-    StreamTable::empty()
+    StreamTable::new(Owner::default())
         .with(
             Slot::new(1).unwrap(),
             SlotConfig::Assigned {
                 url: "UDP://239.10.0.1:5000".parse().unwrap(),
-                name: "WALL".parse().unwrap(),
             },
         )
         .unwrap()
@@ -136,7 +135,7 @@ impl Sim {
 fn polls_on_schedule_one_request_at_a_time_and_spaced() {
     let mut s = Sim::new(
         ReconcileMode::Report,
-        StreamTable::empty(),
+        StreamTable::new(Owner::default()),
         FakeDevice::surveyed(),
         |_| {},
     );
@@ -218,7 +217,7 @@ fn apply_mode_fixes_drift_once_after_confirmation() {
     assert_eq!(posts[0].target, "/cgi-bin/statusedit.cgi");
     assert_eq!(
         s.dev.rows[0],
-        ("UDP://239.10.0.1:5000".to_owned(), "WALL".to_owned())
+        ("UDP://239.10.0.1:5000".to_owned(), "TB1".to_owned())
     );
     let logged: Vec<_> = s
         .actions
@@ -281,7 +280,12 @@ fn an_assigned_slot_without_input_alarms_until_it_arrives() {
 fn rf_drift_is_applied_as_the_four_module_sequence() {
     let mut dev = FakeDevice::surveyed();
     dev.modules[3].on[2] = false; // someone turned carrier 15 off
-    let mut s = Sim::new(ReconcileMode::Apply, StreamTable::empty(), dev, |_| {});
+    let mut s = Sim::new(
+        ReconcileMode::Apply,
+        StreamTable::new(Owner::default()),
+        dev,
+        |c| c.write_rf_plan = true,
+    );
     s.run_until(secs(1800), |_, _| {});
     let posts: Vec<_> = s.dev.posts().iter().map(|p| p.target.clone()).collect();
     assert_eq!(posts, vec!["/cgi-bin/qamconfig.cgi"; 4]);
@@ -293,6 +297,65 @@ fn rf_drift_is_applied_as_the_four_module_sequence() {
             .writes_total
             .get(&WriteKind::RfPlan),
         Some(&1)
+    );
+}
+
+/// Apply writes only what the configuration names: a slot it does not manage is left as it
+/// is (it used to be cleared, from a table built empty), a managed slot that holds someone
+/// else's stream is not written, and the RF plan is written only with `write_rf_plan`.
+#[test]
+fn apply_mode_writes_only_its_own_slots_and_the_rf_plan_only_when_asked() {
+    let mut dev = FakeDevice::surveyed();
+    // slot 2: another server's stream; slot 3: someone else's, in a slot this server manages
+    dev.rows[1] = ("UDP://239.20.0.2:5000".into(), "LAB2".into());
+    dev.rows[2] = ("UDP://239.20.0.3:5000".into(), "LAB3".into());
+    dev.modules[3].on[2] = false; // RF drift
+    let mine = one_stream()
+        .with(
+            Slot::new(3).unwrap(),
+            SlotConfig::Assigned {
+                url: "UDP://239.10.0.3:5000".parse().unwrap(),
+            },
+        )
+        .unwrap();
+    let mut s = Sim::new(ReconcileMode::Apply, mine, dev, |_| {});
+    s.run_until(secs(1800), |_, _| {});
+    // nothing posted: slot 3 is someone else's, and the RF plan is not to be written
+    assert!(s.dev.posts().is_empty(), "{:?}", s.dev.targets());
+    assert_eq!(s.dev.rows[1].1, "LAB2");
+    assert!(s.alarms().iter().any(|a| matches!(
+        a,
+        Alarm::NotOurs { slot, name } if slot.get() == 3 && name == "LAB3"
+    )));
+    assert!(s.alarms().iter().any(|a| matches!(a, Alarm::Drift(_))));
+    // without the foreign slot, slot 1 is written and slot 2 is posted back unchanged
+    let mut dev = FakeDevice::surveyed();
+    dev.rows[1] = ("UDP://239.20.0.2:5000".into(), "LAB2".into());
+    dev.modules[3].on[2] = false;
+    let mut s = Sim::new(ReconcileMode::Apply, one_stream(), dev, |_| {});
+    s.run_until(secs(1800), |_, _| {});
+    let posts: Vec<_> = s.dev.posts().iter().map(|p| p.target.clone()).collect();
+    assert_eq!(posts, vec!["/cgi-bin/statusedit.cgi"]);
+    assert_eq!(s.dev.rows[0].1, "TB1");
+    assert_eq!(
+        s.dev.rows[1],
+        ("UDP://239.20.0.2:5000".to_owned(), "LAB2".to_owned())
+    );
+    assert!(!s.dev.modules[3].on[2]);
+    // the RF plan is not written either while another server's stream is on the box
+    let mut dev = FakeDevice::surveyed();
+    dev.rows[1] = ("UDP://239.20.0.2:5000".into(), "LAB2".into());
+    dev.modules[3].on[2] = false;
+    let mut s = Sim::new(ReconcileMode::Apply, one_stream(), dev, |c| {
+        c.write_rf_plan = true
+    });
+    s.run_until(secs(1800), |_, _| {});
+    assert!(!s.dev.posts().iter().any(|p| p.target.contains("qamconfig")));
+    assert!(
+        s.ctl
+            .supervisor()
+            .held_back(WriteKind::RfPlan)
+            .is_some_and(|w| w.contains("LAB2"))
     );
 }
 
@@ -384,7 +447,7 @@ fn at_most_three_reconciles_per_day() {
 fn reboot_triggers_a_full_comparison_and_event_log_alarms_again() {
     let mut s = Sim::new(
         ReconcileMode::Report,
-        StreamTable::empty(),
+        StreamTable::new(Owner::default()),
         FakeDevice::surveyed(),
         |_| {},
     );
@@ -446,9 +509,12 @@ fn reboot_triggers_a_full_comparison_and_event_log_alarms_again() {
 fn defect_d_limit_alarms_and_clears_on_reset() {
     let mut dev = FakeDevice::surveyed();
     dev.uptime = secs(86_400 - 120);
-    let mut s = Sim::new(ReconcileMode::Report, StreamTable::empty(), dev, |c| {
-        c.defect_d_limit = Some(secs(86_400))
-    });
+    let mut s = Sim::new(
+        ReconcileMode::Report,
+        StreamTable::new(Owner::default()),
+        dev,
+        |c| c.defect_d_limit = Some(secs(86_400)),
+    );
     s.run_until(secs(60), |_, _| {});
     assert!(
         !s.alarms()
@@ -485,7 +551,12 @@ fn nothing_is_written_outside_mpts() {
 fn logged_out_relogs_and_repeats_the_read() {
     let mut dev = FakeDevice::surveyed();
     dev.logout_after = Some(6);
-    let mut s = Sim::new(ReconcileMode::Report, StreamTable::empty(), dev, |_| {});
+    let mut s = Sim::new(
+        ReconcileMode::Report,
+        StreamTable::new(Owner::default()),
+        dev,
+        |_| {},
+    );
     s.run_until(secs(120), |_, _| {});
     assert_eq!(s.count("POST login.cgi"), 2);
     assert!(!s.alarms().iter().any(|a| matches!(a, Alarm::Unreachable)));
@@ -496,7 +567,12 @@ fn reads_are_retried_once_and_unreachable_is_raised_and_cleared() {
     let mut dev = FakeDevice::surveyed();
     dev.logged_in = false;
     // Login page, login post, then status times out once: retried, no failure.
-    let mut s = Sim::new(ReconcileMode::Report, StreamTable::empty(), dev, |_| {});
+    let mut s = Sim::new(
+        ReconcileMode::Report,
+        StreamTable::new(Owner::default()),
+        dev,
+        |_| {},
+    );
     s.run_until(secs(2), |_, _| {});
     s.dev.failures = vec![TransportFailure::Timeout];
     s.run_until(secs(40), |_, _| {});
@@ -525,7 +601,7 @@ fn reads_are_retried_once_and_unreachable_is_raised_and_cleared() {
 fn pause_stops_polling() {
     let mut s = Sim::new(
         ReconcileMode::Report,
-        StreamTable::empty(),
+        StreamTable::new(Owner::default()),
         FakeDevice::surveyed(),
         |_| {},
     );
@@ -546,7 +622,7 @@ fn a_stray_statusedit_observation_does_not_start_polling_it() {
     use tb_eqam::supervisor::Supervisor;
     let desired = DesiredState {
         rf: live_plan(),
-        streams: StreamTable::empty(),
+        streams: StreamTable::new(Owner::default()),
         programs: Default::default(),
     };
     let mut sup = Supervisor::new(SupervisorConfig::default(), desired, Duration::ZERO);
@@ -671,7 +747,6 @@ mod live_pages {
                 s9,
                 SlotConfig::Assigned {
                     url: "UDP://239.10.0.9:5000".parse().unwrap(),
-                    name: "TB9".parse().unwrap(),
                 },
             )
             .unwrap();

@@ -103,7 +103,11 @@ decode_while_passing = false  # true: decode a passing input's video anyway (its
 [device]                      # the modulator's supervisor; omit the section to run without one
 base_url = "http://10.42.0.184"
 credentials_file = "/run/credentials/totalblonder/eqam"   # user, password; optionally a read-only user and password on lines 3-4 (used in report mode)
-reconcile = "report"          # report | apply (writes only the stream table and RF plan forms)
+reconcile = "report"          # report | apply: apply writes the slots of the carriers sent to the network (and clear_slots)
+owner = "TB"                  # the mark of this server's slots: their stream names are TB1 ... TB16. A slot named
+                              # otherwise is someone else's: never written, and the RF plan is not written then either
+clear_slots = []              # slots apply empties on purpose; every slot not named here or by a carrier is left alone
+write_rf_plan = false         # apply writes the RF plan below too (off: RF differences are reported only)
 status_interval_s = 30
 level_dbmv = 40
 defect_d_limit_h = 24         # alarm when the box has run this long since its tables were reset

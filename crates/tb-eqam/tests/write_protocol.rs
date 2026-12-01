@@ -9,7 +9,7 @@ use common::{FakeDevice, SID};
 use tb_eqam::Method;
 use tb_eqam::client::{Client, ClientConfig, ClientEvent, Job, Next};
 use tb_eqam::plan::{ModulePlan, RfPlan, SlotConfig, StreamTable};
-use tb_eqam::types::{Credentials, FirstChannel, OutputLevel, QamMap, QamMode, Slot};
+use tb_eqam::types::{Credentials, FirstChannel, OutputLevel, Owner, QamMap, QamMode, Slot};
 use tb_eqam::write::{WriteError, WriteOutcome, WriteReport};
 
 /// Run one write job through the public client (it logs in first).
@@ -48,12 +48,11 @@ fn targets(dev: &FakeDevice) -> Vec<String> {
 }
 
 fn table() -> StreamTable {
-    StreamTable::empty()
+    StreamTable::new(Owner::default())
         .with(
             Slot::new(1).unwrap(),
             SlotConfig::Assigned {
                 url: "UDP://239.10.0.1:5000".parse().unwrap(),
-                name: "WALL".parse().unwrap(),
             },
         )
         .unwrap()
@@ -61,7 +60,6 @@ fn table() -> StreamTable {
             Slot::new(9).unwrap(),
             SlotConfig::Assigned {
                 url: "RTP://239.10.0.9:5000".parse().unwrap(),
-                name: "NEWS9".parse().unwrap(),
             },
         )
         .unwrap()
@@ -126,17 +124,17 @@ fn stream_table_write_posts_all_rows_and_verifies() {
         post.fields[0],
         ("streamGroupAddress1".into(), "UDP://239.10.0.1:5000".into())
     );
-    assert_eq!(post.fields[1], ("streamName1".into(), "WALL".into()));
+    assert_eq!(post.fields[1], ("streamName1".into(), "TB1".into()));
     assert_eq!(post.fields[32], ("session_id".into(), SID.into()));
     assert_eq!(post.fields[33], ("btnSave".into(), "Save".into()));
     assert_eq!(post.method, Method::Post);
     assert_eq!(post.target, "/cgi-bin/statusedit.cgi");
     assert_eq!(
         dev.rows[8],
-        ("RTP://239.10.0.9:5000".to_owned(), "NEWS9".to_owned())
+        ("RTP://239.10.0.9:5000".to_owned(), "TB9".to_owned())
     );
     assert_eq!(r.before.len(), 16);
-    assert_eq!(r.after[0], "slot 1 = \"UDP://239.10.0.1:5000\" \"WALL\"");
+    assert_eq!(r.after[0], "slot 1 = \"UDP://239.10.0.1:5000\" \"TB1\"");
 }
 
 #[test]
@@ -152,23 +150,41 @@ fn a_second_write_changes_only_the_intended_row_and_keeps_the_rest() {
             Slot::new(16).unwrap(),
             SlotConfig::Assigned {
                 url: "UDP://239.10.0.16:5000".parse().unwrap(),
-                name: "S16".parse().unwrap(),
             },
         )
         .unwrap();
     let r = write_table(&mut dev, t2);
     assert_eq!(r.outcome, WriteOutcome::Verified);
     // Rows 1 and 9 were posted back unchanged (a row left out would have been zeroed).
-    assert_eq!(dev.rows[0].1, "WALL");
-    assert_eq!(dev.rows[8].1, "NEWS9");
-    assert_eq!(dev.rows[15].1, "S16");
+    assert_eq!(dev.rows[0].1, "TB1");
+    assert_eq!(dev.rows[8].1, "TB9");
+    assert_eq!(dev.rows[15].1, "TB16");
+}
+
+/// A managed slot holding someone else's stream aborts the write before anything is posted.
+#[test]
+fn a_slot_of_someone_else_is_never_written() {
+    let mut dev = FakeDevice::surveyed();
+    dev.logged_in = true;
+    dev.rows[8] = ("UDP://239.20.0.9:5000".into(), "LAB9".into());
+    let r = write_table(&mut dev, table());
+    assert!(
+        matches!(
+            &r.outcome,
+            WriteOutcome::Aborted(WriteError::NotOurs { slot: 9, name }) if name == "LAB9"
+        ),
+        "{:?}",
+        r.outcome
+    );
+    assert_eq!(r.posts, 0);
+    assert_eq!(dev.rows[8].1, "LAB9");
 }
 
 #[test]
 fn already_in_place_posts_nothing() {
     let mut dev = FakeDevice::surveyed();
     dev.logged_in = true;
-    let r = write_table(&mut dev, StreamTable::empty());
+    let r = write_table(&mut dev, StreamTable::new(Owner::default()));
     assert_eq!(r.outcome, WriteOutcome::AlreadyInPlace);
     assert_eq!(r.posts, 0);
     assert!(dev.posts().is_empty());

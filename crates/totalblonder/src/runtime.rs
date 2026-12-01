@@ -1637,7 +1637,7 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
 /// report mode, which never writes, that one is used, so the supervisor does not hold the
 /// single Administrator session and log people out of the web UI (SPEC §18 item 10).
 /// Returns the account and whether it is the Administrator (who alone may read `admin.cgi`).
-fn read_credentials(
+pub fn read_credentials(
     p: &std::path::Path,
     report: bool,
 ) -> anyhow::Result<(tb_eqam::types::Credentials, bool)> {

@@ -331,6 +331,15 @@ struct DeviceFile {
     level_dbmv: u8,
     rf_module: Vec<RfModuleFile>,
     defect_d_limit_h: Option<u64>,
+    /// The mark this server's stream names carry (`TB`: slots named `TB1` … `TB16`).
+    #[serde(default)]
+    owner: Option<String>,
+    /// Slots apply empties: cleared on purpose (a slot the file does not name is left alone).
+    #[serde(default)]
+    clear_slots: Vec<u8>,
+    /// Apply writes the RF plan too.
+    #[serde(default)]
+    write_rf_plan: bool,
 }
 
 fn report() -> String {
@@ -1911,7 +1920,7 @@ impl PartialEq for DevicePlan {
 fn device_plan(d: &DeviceFile, carriers: &[CarrierPlan]) -> Result<DevicePlan, ConfigError> {
     use tb_eqam::plan::{DesiredState, ModulePlan, RfPlan, SlotConfig, StreamTable};
     use tb_eqam::supervisor::{ReconcileMode, SupervisorConfig};
-    use tb_eqam::types::{FirstChannel, OutputLevel, Proto, Slot, StreamName, StreamUrl};
+    use tb_eqam::types::{FirstChannel, OutputLevel, Owner, Proto, Slot, StreamUrl};
     let bad = |what: &str, e: &dyn std::fmt::Display| rule(format!("[device] {what}: {e}"));
     let mode = match d.reconcile.as_str() {
         "report" => ReconcileMode::Report,
@@ -1942,7 +1951,14 @@ fn device_plan(d: &DeviceFile, carriers: &[CarrierPlan]) -> Result<DevicePlan, C
         modules,
     )
     .map_err(|e| bad("rf plan", &e))?;
-    let mut streams = StreamTable::empty();
+    let owner: Owner = match &d.owner {
+        Some(o) => o.parse().map_err(|e| bad("owner", &e))?,
+        None => Owner::default(),
+    };
+    // Only the slots the file names are managed: a carrier sent to the network, and a slot
+    // cleared on purpose. Every other slot (a carrier written to a file among them) is left
+    // as the box holds it.
+    let mut streams = StreamTable::new(owner);
     let mut programs = std::collections::BTreeMap::new();
     for c in carriers {
         let (proto, a) = match &c.destination {
@@ -1951,14 +1967,22 @@ fn device_plan(d: &DeviceFile, carriers: &[CarrierPlan]) -> Result<DevicePlan, C
             Destination::File(_) => continue,
         };
         let url = StreamUrl::new(proto, *a.ip(), a.port()).map_err(|e| bad("stream URL", &e))?;
-        let name: StreamName = format!("TB{}", c.id)
-            .parse()
-            .map_err(|e| bad("stream name", &e))?;
         let slot = Slot::new(c.id).map_err(|e| bad("slot", &e))?;
         streams = streams
-            .with(slot, SlotConfig::Assigned { url, name })
+            .with(slot, SlotConfig::Assigned { url })
             .map_err(|e| bad("streams", &e))?;
         programs.insert(slot, stream_info_programs(&c.lineup));
+    }
+    for &n in &d.clear_slots {
+        let slot = Slot::new(n).map_err(|e| bad("clear_slots", &e))?;
+        if streams.get(slot).is_some() {
+            return Err(rule(format!(
+                "[device] clear_slots: slot {n} is carrier {n}'s, which is sent to the network"
+            )));
+        }
+        streams = streams
+            .with(slot, SlotConfig::Empty)
+            .map_err(|e| bad("clear_slots", &e))?;
     }
     Ok(DevicePlan {
         base_url: d.base_url.clone(),
@@ -1969,6 +1993,7 @@ fn device_plan(d: &DeviceFile, carriers: &[CarrierPlan]) -> Result<DevicePlan, C
             defect_d_limit: d
                 .defect_d_limit_h
                 .map(|h| std::time::Duration::from_secs(h * 3600)),
+            write_rf_plan: d.write_rf_plan,
             ..SupervisorConfig::default()
         },
         desired: DesiredState {
@@ -3277,6 +3302,47 @@ pub(crate) mod tests {
         assert_eq!(p.carriers[0].lineup.tsid(), 0x0101);
         assert_eq!(p.ratings.len(), 1);
         assert_eq!(p.ratings[0].lookup("Eirin", "R15+"), Some((0, 3)));
+    }
+
+    /// `reconcile = "apply"` manages only the slots the file names: a carrier sent to the
+    /// network, and a slot in `clear_slots`. The example's carrier 2 goes to a file: its slot,
+    /// and every slot no carrier uses, is left alone (it used to be cleared). The RF plan is
+    /// written only with `write_rf_plan`.
+    #[test]
+    fn the_modulator_manages_only_the_slots_the_file_names() {
+        use tb_eqam::plan::SlotConfig;
+        use tb_eqam::types::Slot;
+        let s = |n| Slot::new(n).unwrap();
+        let d = load(EXAMPLE).unwrap().device.unwrap();
+        assert!(matches!(
+            d.desired.streams.get(s(1)),
+            Some(SlotConfig::Assigned { .. })
+        ));
+        assert_eq!(d.desired.streams.get(s(2)), None);
+        assert_eq!(d.desired.streams.get(s(3)), None);
+        assert_eq!(d.desired.streams.name_text(s(1)).as_deref(), Some("TB1"));
+        assert!(!d.supervisor.write_rf_plan);
+        let with = |keys: &[(&str, &str)]| {
+            let mut t = EXAMPLE.to_owned();
+            for (from, to) in keys {
+                assert!(t.contains(from), "{from}");
+                t = t.replacen(from, to, 1);
+            }
+            load(&t)
+        };
+        let d = with(&[
+            ("clear_slots = []", "clear_slots = [3]"),
+            ("owner = \"TB\"", "owner = \"LAB\""),
+            ("write_rf_plan = false", "write_rf_plan = true"),
+        ])
+        .unwrap()
+        .device
+        .unwrap();
+        assert_eq!(d.desired.streams.get(s(3)), Some(&SlotConfig::Empty));
+        assert_eq!(d.desired.streams.name_text(s(1)).as_deref(), Some("LAB1"));
+        assert!(d.supervisor.write_rf_plan);
+        assert!(with(&[("clear_slots = []", "clear_slots = [1]")]).is_err());
+        assert!(with(&[("owner = \"TB\"", "owner = \"TB-1\"")]).is_err());
     }
 
     /// A carrier of one or two programs with a live input each, for the passthrough keys.

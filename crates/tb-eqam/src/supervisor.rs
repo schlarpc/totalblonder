@@ -64,6 +64,9 @@ pub struct SupervisorConfig {
     /// is checked (alarm unless Manual) and, in apply mode, nothing is written until Manual
     /// mode has been seen (defect B, SPEC §10.3). A read-only account cannot read the page.
     pub admin_reads: bool,
+    /// In apply mode, the RF plan is written too (only where every slot on the box is free or
+    /// this server's: the plan moves every carrier). Off: RF drift is reported, never written.
+    pub write_rf_plan: bool,
 }
 
 impl Default for SupervisorConfig {
@@ -80,6 +83,7 @@ impl Default for SupervisorConfig {
             defect_d_limit: None,
             unreachable_after: 3,
             admin_reads: false,
+            write_rf_plan: false,
         }
     }
 }
@@ -208,6 +212,15 @@ pub enum Alarm {
     /// The admin page shows a configuration mode other than Manual (`None`: none marked).
     /// In apply mode nothing is written while this holds.
     NotManualMode(Option<crate::pages::admin::ConfigMode>),
+    /// A slot the configuration manages holds a stream named by someone else (another
+    /// server's owner mark, or a name entered by hand). It is not written, and neither is the
+    /// RF plan, until the slot is cleared by hand or the configuration changes.
+    NotOurs {
+        /// The slot.
+        slot: Slot,
+        /// The stream name the box shows for it.
+        name: String,
+    },
     /// The login was refused (wrong credentials).
     LoginRejected,
     /// Another Administrator holds the session; the supervisor waits.
@@ -243,6 +256,8 @@ pub enum AlarmKey {
     NotManualMode,
     /// [`Alarm::NoLoginLeft`].
     NoLoginLeft,
+    /// [`Alarm::NotOurs`].
+    NotOurs(Slot),
 }
 
 /// Something the supervisor wants done or known.
@@ -432,6 +447,10 @@ pub struct Supervisor {
     rate_limited_noted: bool,
     /// The admin page's configuration mode is Manual (`None`: not read yet).
     manual: Option<bool>,
+    /// Each slot's stream name as the status page last showed it (`None`: not read yet).
+    names: Option<[String; 16]>,
+    /// The pages read at least once.
+    read: BTreeSet<ReadPage>,
     metrics: DeviceMetrics,
 }
 
@@ -486,7 +505,55 @@ impl Supervisor {
             absent_polls: [0; 16],
             rate_limited_noted: false,
             manual: None,
+            names: None,
+            read: BTreeSet::new(),
             metrics: DeviceMetrics::default(),
+        }
+    }
+
+    /// Whether `page` has been read at least once (`--check --device` waits for the pages it
+    /// compares).
+    pub fn has_read(&self, page: ReadPage) -> bool {
+        self.read.contains(&page)
+    }
+
+    /// The slots the box shows with a name that is not this server's, among `slots` (empty
+    /// until the status page has been read).
+    fn foreign(&self, mut slots: impl FnMut(Slot) -> bool) -> Vec<(Slot, String)> {
+        let Some(names) = &self.names else {
+            return Vec::new();
+        };
+        Slot::all()
+            .filter(|s| slots(*s))
+            .filter(|s| {
+                !self
+                    .desired
+                    .streams
+                    .owner()
+                    .may_write(*s, &names[s.index()])
+            })
+            .map(|s| (s, names[s.index()].clone()))
+            .collect()
+    }
+
+    /// Why a write of kind `k` is held back while its drift stands, if it is: the RF plan is
+    /// not to be written, or a slot it would touch is someone else's.
+    pub fn held_back(&self, k: WriteKind) -> Option<String> {
+        match k {
+            WriteKind::StreamTable => {
+                let f = self.foreign(|s| self.desired.streams.get(s).is_some());
+                (!f.is_empty()).then(|| format!("slots held by someone else: {f:?}"))
+            }
+            WriteKind::RfPlan if !self.config.write_rf_plan => {
+                Some("the RF plan is not written (write_rf_plan = false)".into())
+            }
+            WriteKind::RfPlan => {
+                // the plan moves every carrier: every slot must be free or this server's
+                let f = self.foreign(|_| true);
+                (!f.is_empty()).then(|| {
+                    format!("the RF plan moves every carrier, and these slots are not ours: {f:?}")
+                })
+            }
         }
     }
 
@@ -654,8 +721,17 @@ impl Supervisor {
             .filter(|k| {
                 self.confirmations.get(k).copied().unwrap_or(0) >= self.config.confirm_polls
                     && !self.writing.contains_key(k)
+                    && self.held_back(*k).is_none()
             })
             .collect();
+        // Drift that is never written (the RF plan without write_rf_plan, a slot of someone
+        // else's) is reported as in report mode.
+        if [WriteKind::StreamTable, WriteKind::RfPlan]
+            .into_iter()
+            .any(|k| !self.drift_of(k).is_empty() && self.held_back(k).is_some())
+        {
+            out.extend(self.raise(AlarmKey::Drift, Alarm::Drift(drift.clone())));
+        }
         let held = self.config.mode == ReconcileMode::Report
             || self.halted.is_some()
             || !self.writing.is_empty();
@@ -822,6 +898,7 @@ impl Supervisor {
             Observation::Admin(_) => ReadPage::Admin,
         };
         self.outstanding.remove(&page);
+        self.read.insert(page);
         let interval = if page == ReadPage::Status {
             self.config.status_interval
         } else {
@@ -900,7 +977,7 @@ impl Supervisor {
             self.metrics.bitrate_bps[i] = row.bitrate.map(|(avg, _)| avg.0);
             let assigned = matches!(
                 self.desired.streams.get(row.slot),
-                crate::plan::SlotConfig::Assigned { .. }
+                Some(crate::plan::SlotConfig::Assigned { .. })
             );
             let n = &mut self.absent_polls[i];
             *n = if assigned && row.input == InputState::Absent {
@@ -930,6 +1007,22 @@ impl Supervisor {
                 ));
             }
         }
+        let mut names: [String; 16] = Default::default();
+        for row in &p.rows {
+            names[row.slot.index()] = row.name.clone();
+        }
+        self.names = Some(names);
+        for s in Slot::all() {
+            match self
+                .foreign(|x| x == s && self.desired.streams.get(x).is_some())
+                .pop()
+            {
+                Some((slot, name)) => {
+                    out.extend(self.raise(AlarmKey::NotOurs(slot), Alarm::NotOurs { slot, name }))
+                }
+                None => out.extend(self.clear(AlarmKey::NotOurs(s))),
+            }
+        }
         self.stream_drift = stream_mismatches(&self.desired.streams, p);
         self.rf_status_drift = rf_status_mismatches(&self.desired.rf, p);
         let s = !self.stream_drift.is_empty();
@@ -957,7 +1050,7 @@ impl Supervisor {
             .map(|(s, v)| (*s, normalized(v)))
             .collect();
         for (slot, want) in expected {
-            let crate::plan::SlotConfig::Assigned { url, .. } = self.desired.streams.get(slot)
+            let Some(crate::plan::SlotConfig::Assigned { url }) = self.desired.streams.get(slot)
             else {
                 continue;
             };
@@ -1066,7 +1159,7 @@ mod tests {
     fn supervisor(config: SupervisorConfig) -> Supervisor {
         let desired = DesiredState {
             rf: crate::plan::testing::live_plan(),
-            streams: crate::plan::StreamTable::empty(),
+            streams: crate::plan::StreamTable::new(crate::types::Owner::default()),
             programs: Default::default(),
         };
         Supervisor::new(config, desired, Duration::ZERO)

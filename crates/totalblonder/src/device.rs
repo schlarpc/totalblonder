@@ -379,6 +379,114 @@ pub fn run(
     }
 }
 
+/// `--check --device`: logs in to the modulator (with the read-only account where the
+/// credentials file has one), reads the status page and the four RF module pages, logs out,
+/// and returns what `reconcile = "apply"` would write there now, value by value, and what it
+/// would hold back and why. Nothing is written, whatever the configured mode.
+pub fn dry_run(
+    plan: &crate::config::DevicePlan,
+    credentials: Credentials,
+    limit: Duration,
+) -> anyhow::Result<String> {
+    use tb_eqam::request::ReadPage;
+    use tb_eqam::supervisor::{Alarm, ReconcileMode};
+    use tb_eqam::types::RfModule;
+    use tb_eqam::write::WriteKind;
+    let http = Http::new(&plan.base_url)
+        .map_err(|e| anyhow::anyhow!("modulator {}: {e}", plan.base_url))?;
+    let mut sup = plan.supervisor.clone();
+    sup.mode = ReconcileMode::Report;
+    sup.admin_reads = false;
+    let t0 = Instant::now();
+    let ctl = Controller::new(
+        credentials,
+        ClientConfig::default(),
+        sup,
+        plan.desired.clone(),
+        t0.elapsed(),
+    );
+    let mut link = Link { http, ctl, t0 };
+    let pages: Vec<ReadPage> = std::iter::once(ReadPage::Status)
+        .chain(RfModule::all().map(ReadPage::QamConfig))
+        .collect();
+    let mut alarms = Vec::new();
+    while !pages.iter().all(|p| link.ctl.supervisor().has_read(*p)) {
+        if t0.elapsed() > limit {
+            anyhow::bail!(
+                "modulator {}: the pages were not all read in {} s (alarms: {alarms:?})",
+                plan.base_url,
+                limit.as_secs()
+            );
+        }
+        let Link { http, ctl, .. } = &mut link;
+        let step = ctl.next(t0.elapsed());
+        alarms.extend(step.actions.into_iter().filter_map(|a| match a {
+            Action::Alarm(a) => Some(a),
+            _ => None,
+        }));
+        match step.next {
+            Next::Send(req) => {
+                let res = http.send(req);
+                let acts = ctl.on_response(t0.elapsed(), res);
+                alarms.extend(acts.into_iter().filter_map(|a| match a {
+                    Action::Alarm(a) => Some(a),
+                    _ => None,
+                }));
+            }
+            _ => std::thread::sleep(Duration::from_millis(100)),
+        }
+        if let Some(a) = alarms
+            .iter()
+            .find(|a| matches!(a, Alarm::LoginRejected | Alarm::NoLoginLeft))
+        {
+            anyhow::bail!("modulator {}: {a:?}", plan.base_url);
+        }
+    }
+    let s = link.ctl.supervisor();
+    let drift = s.drift();
+    let mut out = format!("modulator {}: read\n", plan.base_url);
+    let managed: Vec<String> = plan
+        .desired
+        .streams
+        .managed()
+        .map(|(slot, _)| slot.to_string())
+        .collect();
+    for (k, form, what) in [
+        (
+            WriteKind::StreamTable,
+            "statusedit.cgi",
+            format!("stream table (slots {})", managed.join(", ")),
+        ),
+        (
+            WriteKind::RfPlan,
+            "qamconfig.cgi",
+            "RF plan (modules 1, 2, 3, 4 in order)".to_owned(),
+        ),
+    ] {
+        let items: Vec<String> = drift
+            .iter()
+            .filter(|(kind, _)| *kind == k)
+            .map(|(_, m)| format!("  {}: {:?} -> {:?}", m.what, m.observed, m.expected))
+            .collect();
+        if items.is_empty() {
+            out += &format!("{what}: as configured; apply writes nothing\n");
+            continue;
+        }
+        match s.held_back(k) {
+            Some(why) => out += &format!("{what}: differs, and apply would NOT write it: {why}\n"),
+            None => out += &format!("{what}: apply would post {form} with:\n"),
+        }
+        out += &items.join("\n");
+        out.push('\n');
+    }
+    for a in alarms {
+        if let Alarm::NotOurs { slot, name } = a {
+            out += &format!("slot {slot} holds {name:?}, which is not this server's\n");
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

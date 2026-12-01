@@ -1,4 +1,5 @@
-//! `totalblonder --config FILE [--offline SECONDS --out DIR] [--duration SECONDS] [--check]`
+//! `totalblonder --config FILE [--offline SECONDS --out DIR] [--duration SECONDS]
+//! [--check [--device]]`
 #![allow(
     clippy::print_stdout,
     clippy::print_stderr,
@@ -12,8 +13,8 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use totalblonder::{config, runtime};
 
-const USAGE: &str =
-    "totalblonder --config FILE [--check] [--offline SECONDS --out DIR] [--duration SECONDS]";
+const USAGE: &str = "totalblonder --config FILE [--check [--device]] [--offline SECONDS --out DIR] \
+                     [--duration SECONDS]";
 
 fn main() -> ExitCode {
     match real_main() {
@@ -32,6 +33,7 @@ fn real_main() -> anyhow::Result<()> {
     let mut out: Option<PathBuf> = None;
     let mut duration: Option<f64> = None;
     let mut check = false;
+    let mut device = false;
     while let Some(a) = args.next() {
         let mut val = || args.next().with_context(|| format!("{a} needs a value"));
         match a.as_str() {
@@ -40,6 +42,7 @@ fn real_main() -> anyhow::Result<()> {
             "--out" => out = Some(PathBuf::from(val()?)),
             "--duration" => duration = Some(val()?.parse().context("--duration SECONDS")?),
             "--check" => check = true,
+            "--device" => device = true,
             "--help" | "-h" => {
                 println!("{USAGE}");
                 return Ok(());
@@ -50,6 +53,9 @@ fn real_main() -> anyhow::Result<()> {
     let path = cfg.with_context(|| format!("no configuration\n{USAGE}"))?;
     let text = std::fs::read_to_string(&path).with_context(|| path.display().to_string())?;
     let plant = config::load(&text).with_context(|| path.display().to_string())?;
+    if device && !check {
+        bail!("--device goes with --check\n{USAGE}");
+    }
     if check {
         println!(
             "{}: valid ({} carriers)",
@@ -75,6 +81,18 @@ fn real_main() -> anyhow::Result<()> {
                      and keeps trying to start the encoder workers)"
                 ),
             }
+        }
+        // The modulator: what apply would write there now (read-only; nothing is written).
+        if device {
+            let d = plant
+                .device
+                .as_ref()
+                .context("--device: the configuration has no [device] section")?;
+            let (creds, _) = runtime::read_credentials(&d.credentials_file, true)?;
+            print!(
+                "{}",
+                totalblonder::device::dry_run(d, creds, Duration::from_secs(120))?
+            );
         }
         return Ok(());
     }

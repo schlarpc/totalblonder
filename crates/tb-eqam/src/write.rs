@@ -36,7 +36,7 @@ use crate::pages::statusedit::{FieldSetMismatch, StatusEditPage};
 use crate::plan::{PlanError, RfPlan, SlotConfig, StreamTable, check_unique_channels};
 use crate::refusal::{Refusal, Request, screen};
 use crate::request::{ReadPage, RequestDraft, Response, TransportFailure, WriteAuthority};
-use crate::types::{RfModule, SessionId, Slot, TsMode};
+use crate::types::{RfModule, SessionId, TsMode};
 
 /// Which form a write was for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -99,6 +99,18 @@ pub enum WriteError {
         field: String,
         /// Value.
         value: String,
+    },
+    /// A managed slot holds a stream named by someone else: another server's (its owner mark
+    /// differs) or one entered by hand. It is never overwritten; clear it on the box by hand.
+    #[error(
+        "slot {slot} holds {name:?}, which is not this server's (owner mark): clear it on the \
+         box's Stream Edit page by hand, or change the configuration"
+    )]
+    NotOurs {
+        /// The slot.
+        slot: u8,
+        /// The stream name it holds.
+        name: String,
     },
     /// A request was refused by the screen (a bug in this crate if it happens).
     #[error("{0}")]
@@ -255,21 +267,28 @@ pub(crate) struct StreamTableWrite {
     report: WriteReport,
     /// Pro:Idiom boxes as first read, to check they survive the post.
     pro_idiom_before: Vec<bool>,
+    /// Every row's URL and name as first read: an unmanaged row must read back unchanged.
+    before_rows: Vec<(String, String)>,
 }
 
 impl StreamTableWrite {
     /// Start a write of `desired` with `session`; returns the machine and its first step.
     pub(crate) fn start(desired: StreamTable, session: SessionId) -> (Self, WriteStep) {
-        let after = Slot::all()
-            .map(|s| {
-                let c = desired.get(s);
-                format!("slot {s} = {:?} {:?}", c.url_text(), c.name_text())
+        let after = desired
+            .managed()
+            .map(|(s, _)| {
+                format!(
+                    "slot {s} = {:?} {:?}",
+                    desired.url_text(s).unwrap_or_default(),
+                    desired.name_text(s).unwrap_or_default()
+                )
             })
             .collect();
         let mut m = StreamTableWrite {
             desired,
             session,
             pro_idiom_before: vec![],
+            before_rows: vec![],
             phase: TablePhase::FetchForm,
             report: WriteReport {
                 kind: WriteKind::StreamTable,
@@ -338,24 +357,47 @@ impl StreamTableWrite {
                 }) {
                     return self.stop(WriteError::WouldChange(c.name.clone()));
                 }
+                // A managed slot that holds another server's stream (or a stream someone
+                // entered by hand) is not this server's to change.
+                if let Some(r) = page.rows.iter().find(|r| {
+                    self.desired.get(r.slot).is_some()
+                        && !self.desired.may_write(r.slot, &r.name_text)
+                }) {
+                    return self.stop(WriteError::NotOurs {
+                        slot: r.slot.get(),
+                        name: r.name_text.clone(),
+                    });
+                }
                 self.pro_idiom_before = page.rows.iter().map(|r| r.pro_idiom).collect();
+                self.before_rows = page
+                    .rows
+                    .iter()
+                    .map(|r| (r.url_text.clone(), r.name_text.clone()))
+                    .collect();
                 self.report.before = page
                     .rows
                     .iter()
                     .map(|r| format!("slot {} = {:?} {:?}", r.slot, r.url_text, r.name_text))
                     .collect();
                 let in_place = page.rows.iter().all(|r| {
-                    let d = self.desired.get(r.slot);
-                    r.url_text == d.url_text() && r.name_text == d.name_text()
+                    self.desired
+                        .url_text(r.slot)
+                        .is_none_or(|u| u == r.url_text)
+                        && self
+                            .desired
+                            .name_text(r.slot)
+                            .is_none_or(|n| n == r.name_text)
                 });
                 if in_place {
                     return self.finish(WriteOutcome::AlreadyInPlace);
                 }
                 let mut overrides = vec![(String::from("session_id"), self.session.wire())];
-                for s in Slot::all() {
-                    let d = self.desired.get(s);
-                    overrides.push((format!("streamGroupAddress{s}"), d.url_text()));
-                    overrides.push((format!("streamName{s}"), d.name_text()));
+                // Only the managed slots are overridden; the others go back as the form holds
+                // them.
+                for (s, _) in self.desired.managed() {
+                    let (url, name) = (self.desired.url_text(s), self.desired.name_text(s));
+                    overrides.push((format!("streamGroupAddress{s}"), url.unwrap_or_default()));
+                    overrides.push((format!("streamName{s}"), name.unwrap_or_default()));
                 }
                 let body = match browser_body(page.form(), &overrides, &[], Some("btnSave")) {
                     Ok(b) => b,
@@ -399,18 +441,29 @@ impl StreamTableWrite {
                 };
                 let mut mm = Vec::new();
                 for r in &page.rows {
-                    let d = self.desired.get(r.slot);
-                    if r.url_text != d.url_text() {
+                    // a slot this server does not manage must read back as it was
+                    let before = self.before_rows.get(r.slot.index());
+                    let want_url = self
+                        .desired
+                        .url_text(r.slot)
+                        .or_else(|| before.map(|b| b.0.clone()))
+                        .unwrap_or_default();
+                    let want_name = self
+                        .desired
+                        .name_text(r.slot)
+                        .or_else(|| before.map(|b| b.1.clone()))
+                        .unwrap_or_default();
+                    if r.url_text != want_url {
                         mm.push(Mismatch {
                             what: format!("slot {} url", r.slot),
-                            expected: d.url_text(),
+                            expected: want_url,
                             observed: r.url_text.clone(),
                         });
                     }
-                    if r.name_text != d.name_text() {
+                    if r.name_text != want_name {
                         mm.push(Mismatch {
                             what: format!("slot {} name", r.slot),
-                            expected: d.name_text(),
+                            expected: want_name,
                             observed: r.name_text.clone(),
                         });
                     }
@@ -446,19 +499,25 @@ impl StreamTableWrite {
     }
 }
 
-/// Differences between a stream table and the status page's Stream and Name columns.
+/// Differences between a stream table and the status page's Stream and Name columns, in the
+/// slots the table manages (the others are not this server's business).
 pub fn stream_mismatches(desired: &StreamTable, page: &StatusPage) -> Vec<Mismatch> {
     let mut mm = Vec::new();
     for row in &page.rows {
-        let d = desired.get(row.slot);
+        let Some(d) = desired.get(row.slot) else {
+            continue;
+        };
         let (want_url, want_name) = match d {
             SlotConfig::Empty => (StreamCell::NotAssigned, String::new()),
-            SlotConfig::Assigned { url, name } => (StreamCell::Url(*url), name.to_string()),
+            SlotConfig::Assigned { url } => (
+                StreamCell::Url(*url),
+                desired.owner().name_for(row.slot).to_string(),
+            ),
         };
         if row.stream != want_url {
             mm.push(Mismatch {
                 what: format!("slot {} url", row.slot),
-                expected: d.url_text(),
+                expected: desired.url_text(row.slot).unwrap_or_default(),
                 observed: match &row.stream {
                     StreamCell::NotAssigned => String::new(),
                     StreamCell::Url(u) => u.to_string(),
