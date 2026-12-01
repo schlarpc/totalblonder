@@ -464,8 +464,8 @@ rules! {
         "In a component_list_descriptor, the stream types an ATSC standard defines (0x02, 0x1B, 0x81, 0x87) have format_identifier 0x47413934 (\"GA94\").";
     VctClistEac3, "VCT-CLIST-EAC3", Psip, S3, Yes, "A/53-6 §7.2, §7.2.9, Table 7.1", "11, 14",
         "On a channel of service_type 0x07, the stream_info_details of E-AC-3 (stream_type 0x87) follow Table 7.1: length_of_details 1, the reserved bit 1, max_channels 1 to 8 (at most 7.1).";
-    VctClistAvcDetails, "VCT-CLIST-AVC-DETAILS", Psip, S4, Yes, "A/71 §6", "9",
-        "On a channel of service_type 0x07, AVC video (stream_type 0x1B) listed with length_of_details 0: the details for 0x1B are undefined in the held texts; A/72 Part 2, which may define them, was not checked.";
+    VctClistAvcDetails, "VCT-CLIST-AVC-DETAILS", Psip, S4, Yes, "A/71 §6; A/72-2:2014 §6.3, Table 6.1; A/72-3 Amend. 1 §1.3", "9; 6-7; 3",
+        "On a channel of service_type 0x07, AVC video (stream_type 0x1B) listed with length_of_details 0. No standard in force defines stream_info_details() for 0x1B: A/72 Part 2:2014 did (Table 6.1, 16 bits of fields, while its text says length_of_details is 1), and ATSC withdrew it in 2023, its AVC signaling now in A/53-3:2023, which defines none. Informational.";
     VctClistOther, "VCT-CLIST-OTHER", Psip, S4, Yes, "A/71 §4, §5, Annex B.1", "6-7, 12",
         "A component_list_descriptor on a channel of a service_type other than 0x07 and 0x09: legal, but only parameterized services define it, and receivers that do not know it ignore it.";
     EitWindow, "EIT-WINDOW", Psip, S3, Yes, "A/65 §5, §6.5", "21-22, 40",

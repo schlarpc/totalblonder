@@ -23,7 +23,8 @@ document the two agree.
   6:2013 (E-AC-3), A/52:2012 (Annex A for AC-3 in the transport stream, §5 for the
   syncframe, Annex E for the E-AC-3 syncframe, Annex G for E-AC-3 in the transport stream).
 - ATSC A/71:2012 (parameterized services: the component_list_descriptor of service_type
-  0x07), with A/53 Part 6 §7.2.9 for the E-AC-3 stream_info_details.
+  0x07), with A/53 Part 6 §7.2.9 for the E-AC-3 stream_info_details; ATSC A/72 Part 2:2014
+  §6.3 (AVC details, withdrawn) and Amendment No. 1 to A/72 Part 3:2014 (the withdrawal).
 - ANSI/SCTE 128-1 2020 (AVC video constraints) and ANSI/SCTE 128-2 2018 (AVC transport:
   random access points, their flags, PES rules).
 - ITU-T H.262 (02/2000) Tables 8-13 and 8-14 for the video buffer constants; ITU-T H.264
@@ -317,7 +318,7 @@ elementary stream (the framing the buffer model depends on).
 | `STT-INTERVAL-1S` | S4 | A/65 Table 7.1; standards-digest §2.3 | 83 | The STT repeats more often than every 1 s (the terrestrial maximum, and what receivers are commonly designed around). | yes |
 | `EIT0-INTERVAL` | S4 | SCTE 54 §7.8.1.2; A/65 §7.1 | 17; 83 | Each section of EIT-0 repeats at most every 500 ms (recommended). | yes |
 | `STT-GPS-UTC` | S4 | A/65 §6.1; standards-digest §3.1 [K] | 25 | GPS_UTC_offset is 18 s, the value since 2017-01-01 (no leap second has been announced since). | yes |
-| `VCT-CLIST-AVC-DETAILS` | S4 | A/71 §6 | 9 | On a channel of service_type 0x07, AVC video (stream_type 0x1B) listed with length_of_details 0: the details for 0x1B are undefined in the held texts; A/72 Part 2, which may define them, was not checked. | yes |
+| `VCT-CLIST-AVC-DETAILS` | S4 | A/71 §6; A/72-2:2014 §6.3, Table 6.1; A/72-3 Amend. 1 §1.3 | 9; 6-7; 3 | On a channel of service_type 0x07, AVC video (stream_type 0x1B) listed with length_of_details 0. No standard in force defines stream_info_details() for 0x1B: A/72 Part 2:2014 did (Table 6.1, 16 bits of fields, while its text says length_of_details is 1), and ATSC withdrew it in 2023, its AVC signaling now in A/53-3:2023, which defines none. Informational. | yes |
 | `VCT-CLIST-OTHER` | S4 | A/71 §4, §5, Annex B.1 | 6-7, 12 | A component_list_descriptor on a channel of a service_type other than 0x07 and 0x09: legal, but only parameterized services define it, and receivers that do not know it ignore it. | yes |
 | `MSS-HUFFMAN` | S4 | A/65 §6.10, Annex C | 80 | A string segment is Huffman compressed (compression_type 0x01 or 0x02): legal, but this checker does not decode it (the tables of Annex C are not implemented), so its text is not checked. | yes |
 

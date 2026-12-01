@@ -1146,11 +1146,25 @@ ask of such a channel, and how the server meets each:
   "the maximum number of audio channels which might be carried": the most of the program's
   E-AC-3 tracks (`tb_psip::lineup::Audio::max_channels`, LFE counted, 8 for 7.1). It is the
   track's configured most, not its mode on air, so an `auto` track's switch changes the PMT
-  (§7.8) and not the CVCT. H.264 and AC-3 carry no details (length 0): no ATSC standard we
-  hold defines a structure for 0x1B, 0x02 or 0x81 [V: A/53-3, A/53-4, A/53-5, A/72-1,
-  searched]. **[open]** A/72 Part 2 (AVC transport) is not held and may define
-  `stream_info_details()` for 0x1B; if it does, length 0 breaks A/71 §6 ("set to the length
-  of the stream_info_details() field that has been defined for the associated stream_type").
+  (§7.8) and not the CVCT. MPEG-2 video, H.264 and AC-3 carry no details (length 0): no
+  standard in force defines a structure for 0x02, 0x1B or 0x81 [V: A/53-3:2013 and its
+  Amendment 1 (2023), A/53-4, A/53-5, A/72-1, searched].
+- **H.264 and A/72 Part 2 [V, read 2026-12-01]**. A/72 Part 2:2014 (AVC transport) did ask
+  more. Its §6.3 says a virtual channel whose program carries 0x1B video "shall" have
+  service_type 0x07, and gives `stream_info_details()` for 0x1B in Table 6.1: AVC_profile
+  (2 bits), level_idc (6), caption_data_rate (3), reserved (5), then `future_fields()`. Those
+  are 16 bits, but its text says "the value of length_of_details is 1": the document
+  contradicts itself, so no length is right by it. ATSC withdrew Part 2 in 2023. Amendment
+  No. 1 to A/72 Part 3:2014 (14 August 2023, §1.3, §1.4): "A/72-2 is being withdrawn. The
+  current AVC signaling is defined in A/53-3:2023", and "There are no known implementations
+  of A/72-2". A/53-3 Amendment 1 (15 February 2023, §5.1.3.1) lets service_type 0x02 carry
+  0x1B video and defines no details. The amendment calls A/53-3 "a subset of the signaling in
+  A/72-2"; that is not quite so: A/53-3 allows 0x1B on 0x02, which Part 2 forbade, and asks
+  for the data_stream_alignment_descriptor, which Part 2 did not [I, from the two texts].
+  **[decided]** An H.264 program stays on service_type 0x02 by default, and a parameterized
+  service lists 0x1B with no detail bytes. A receiver built to Part 2 could reject that list
+  (A/71 Annex B.1); it could reject a 1-byte or 2-byte one too, as Part 2 gives no
+  consistent length. Since no implementation is known, the risk is taken.
 - **An alternate list** (alternate `1`, A/71 §6, §6.1): the video and AC-3 alone, sent when
   every E-AC-3 track of the program has an AC-3 track of the same language and service type.
   That is A/71's case of content "simulcast on a second program element ... using a different
@@ -1190,7 +1204,7 @@ ask of such a channel, and how the server meets each:
   0x87 streams in the primary list, Table 7.1's details, and max_channels and fscod against
   every access unit; §7.2's audio rules in place of §7.1's on 0x07, so `PMT-AUDIO-AC3-CM` (S3
   on 0x02 and 0x03) is not reported there; and the S4 note `VCT-CLIST-AVC-DETAILS` for 0x1B
-  listed with length_of_details 0, the open point above
+  listed with length_of_details 0, informational: the withdrawn A/72 Part 2 above
   (`docs/notes/ts-conformance-rules.md`).
 
 ### 7.8 A PMT change at an access unit **[built]**

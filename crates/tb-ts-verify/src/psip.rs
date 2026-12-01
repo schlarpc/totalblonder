@@ -520,13 +520,14 @@ fn component_list(
             eac3_details(&c.details, what, sink);
         }
         // A/71 §6: length_of_details is that of the stream_info_details() "defined for the
-        // associated stream_type value". None of the held texts defines one for AVC; A/72
-        // Part 2 (not held) may.
+        // associated stream_type value". A/72 Part 2:2014 §6.3, Table 6.1 defined one for
+        // AVC (and contradicts itself on its length); ATSC withdrew Part 2 in 2023 (A/72-3
+        // Amend. 1 §1.3) for A/53-3:2023, which defines none. So 0 is not wrong: a note.
         if st == 0x1B && service_type == 0x07 && c.details.is_empty() {
             sink.emit(Rule::VctClistAvcDetails, p, || {
                 format!(
-                    "{what}: stream_type 0x1B with length_of_details 0: details for 0x1B \
-                     undefined in the held texts; A/72 Part 2 not checked"
+                    "{what}: stream_type 0x1B with length_of_details 0: no standard in force \
+                     defines its details (A/72 Part 2 did; withdrawn in 2023)"
                 )
             });
         }

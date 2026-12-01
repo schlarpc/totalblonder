@@ -2609,7 +2609,7 @@ fn music_and_effects_on_parameterized_channel_is_clean() {
 /// 7.1 E-AC-3 on a service_type 0x07 channel: every access unit is independent substream 0 and
 /// its dependent substream in one PES, the descriptor says more than 5.1, and the buffer model
 /// counts the dependent frames in their access unit. The one note is about the AVC
-/// component's stream_info_details, which the held texts do not define.
+/// component's stream_info_details, which no standard in force defines.
 #[test]
 fn seven_one_program_is_clean() {
     let mut p = Prog::avc(1);

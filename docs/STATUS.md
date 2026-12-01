@@ -1184,7 +1184,6 @@ set: checked with the binary deleted.
 | Defect D: what happens when its table overruns, and when | Measurement on the plant |
 | E-AC-3 on the EQAM-420B: what its FPGA does with E-AC-3 frames (it parses AC-3 sync in audio PES), and what Stream Info prints for stream_type 0x87 (the server expects "Unknown", inferred from `streaminfo.cgi`'s labels) | One E-AC-3 track on the plant, the self-check and the supervisor's Stream Info comparison, then a TV |
 | 7.1 on the EQAM-420B: what its FPGA does with a PES of two E-AC-3 syncframes, the second a dependent substream | One 7.1 track on a parameterized service on the plant, the self-check, Stream Info, then a TV |
-| Whether ATSC A/72 Part 2 (AVC transport; not among the held documents) defines `stream_info_details()` for stream_type 0x1B. Our 0x07 component lists send length_of_details 0 for 0x1B; if Part 2 defines details, that breaks A/71 §6. `tb-ts-verify` notes it as S4 `VCT-CLIST-AVC-DETAILS` | Get A/72 Part 2 into `docs/external/standards` and read it |
 | Which receivers tune a service_type 0x07 channel; whether they accept its component list (length_of_details 0 for MPEG-2, H.264 and AC-3; max_channels 8 for a 5.1 E-AC-3 decoder) and use the AC-3 alternate list (A/71 Annex B) | First TV test; keep an ordinary 0x02 channel of the same program meanwhile (GUIDE §6) |
 | Why the second input FPGA reports no bitrate (`notes/device.md` §11.3) | The RF probe: does slot 9's program reach its RF channel? |
 | What the modulator tolerates (datagram sizes, jitter) | Measurement |

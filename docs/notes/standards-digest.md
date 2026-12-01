@@ -25,6 +25,7 @@ the EQAM-420B in MPTS pass-through mode, carrying everything a US clear-QAM TV n
 | A/53-1 / -3 / -3am1 / -4 / -5 / -6 | ATSC A/53 Part 1:2013, Part 3:2013, Part 3 Amendment 1 (2023, AVC), Part 4:2009, Part 5:2014, Part 6:2013 | `docs/external/standards/2026-11-24-atsc-itu-etsi/` |
 | A/52 | ATSC A/52:2012 (AC-3/E-AC-3), Annex A | same |
 | A/72-1 | ATSC A/72 Part 1:2015 (AVC video) | same |
+| A/72-2 | ATSC A/72 Part 2:2014 (AVC transport; withdrawn in 2023) and Amendment No. 1 to A/72 Part 3:2014 (2023, which withdraws it) | `docs/external/standards/2026-12-01-atsc/` |
 | A/85 | ATSC A/85:2013 with Corrigendum 1 (loudness RP) | same |
 | TR 101 290 | ETSI TR 101 290 V1.4.1 (2020-06) | same |
 | SCTE 54 | ANSI/SCTE 54 2024 (primary) and 2009 (for the PID table it dropped) | `docs/external/standards/2026-11-24-scte/SCTE_54_2024.pdf`, `docs/external/standards/SCTE_54_2009_lawresource.pdf` |
@@ -963,6 +964,19 @@ SCTE 54 only requires PIDs in 0x0030–0x1FEF. **It does not matter**; use the �
 - service_type 0x02 with stream_type 0x1B is the signaling "reported to be received
   successfully on a large majority of 'smart' DTV sets" (A/53-3 Amend. 1 §1.2–1.3, p.3); don't
   use service_type 0x07 for AVC [I].
+- **A/72 Part 2:2014 (withdrawn).** Its §6.3 (p.6) said every virtual channel with 0x1B video
+  "shall" be service_type 0x07, with an A/71 component list holding `stream_info_details()`
+  for 0x1B per Table 6.1 (p.6): AVC_profile 2 bits ('01' Baseline, '10' Main, '11' High),
+  level_idc 6, caption_data_rate 3 ('000' = 9600 bit/s, Table 6.2), reserved 5, then
+  `future_fields()`. That is 16 bits, yet the text (p.7) says "In the present standard, the
+  value of length_of_details is 1": the document contradicts itself. Its §6.2 (p.6) also did
+  not require the data_stream_alignment_descriptor for 0x1B, which A/53-3 Amend. 1 §5.4.1 now
+  does. Amendment No. 1 to A/72 Part 3:2014 (14 August 2023, §1.3–1.4, p.3): "A/72-2 is being
+  withdrawn. The current AVC signaling is defined in A/53-3:2023", and "There are no known
+  implementations of A/72-2, and A/53-3 as recently amended is a subset of the signaling in
+  A/72-2". Not quite a subset [I]: A/53-3 allows 0x1B on 0x02, which Part 2 forbade. So no
+  standard in force defines details for 0x1B; length_of_details 0 on a 0x07 channel is our
+  choice (SPEC §7.9; `tb-ts-verify` S4 note `VCT-CLIST-AVC-DETAILS`).
 
 ---
 
@@ -1569,7 +1583,6 @@ Library" (spl.org > Online Resources > A-Z, library card login).
 | ITU-T H.262 (02/2012), in-force edition | Current text; we hold the free 02/2000 edition | Not a free download from ITU. The 2000 edition's level tables (§8, Tables 8-11 to 8-14) cover what §1.6 needs. Low priority. |
 | SCTE 35 | Only if we ever take ad-insertion cues from producers | Free from scte.org (needs a browser, as SCTE 43 did) |
 | 47 CFR §76.607 (CALM Act) and §79.100 IBR list | Confirm the §5.4 rule number; which 608/708 editions the FCC incorporates | Free (eCFR API) |
-| ATSC A/72 Part 2 (AVC video transport subsystem characteristics) | Whether it defines `stream_info_details()` for stream_type 0x1B in an A/71 component list. Our 0x07 channels send length_of_details 0 for 0x1B; A/71 §6 wants the defined length (`tb-ts-verify` S4 `VCT-CLIST-AVC-DETAILS`) | Not held. ATSC publishes its standards free at atsc.org |
 
 Held CTA documents (docs/external/standards/2026-11-24-cta/; the PDFs' running headers use the older
 CEA- names):
