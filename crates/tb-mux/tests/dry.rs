@@ -91,6 +91,7 @@ fn mpeg2(t0: u64, n: usize, bytes: usize, end: bool) -> Vec<VideoAu> {
                 pts: Stc(t0 + (disp + 1) * FRAME),
                 dts: Stc(t0 + j as u64 * FRAME),
                 keyframe: k == 0,
+                max_bps: None,
                 reconfig: None,
             }
         })
@@ -134,6 +135,7 @@ fn film_mpeg2(t0: u64, n: usize, bytes: usize) -> Vec<VideoAu> {
                 pts: Stc(t0 + at * field + FRAME),
                 dts: Stc(t0 + at * field),
                 keyframe: k == 0,
+                max_bps: None,
                 reconfig: None,
             };
             at += if three { 3 } else { 2 };
@@ -491,6 +493,7 @@ fn h264_stall_is_filled() {
                 pts: Stc(t + (disp as u64 + 2) * FRAME),
                 dts: Stc(t + j as u64 * FRAME),
                 keyframe: p.idr,
+                max_bps: None,
                 reconfig: None,
             }
         })

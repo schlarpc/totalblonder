@@ -267,6 +267,7 @@ fn h264_and_eac3(channels: u8, seconds: u64, au: impl Fn(u64) -> Vec<u8>) -> tb_
                 pts: Stc(dts + FRAME),
                 dts: Stc(dts),
                 keyframe: k.is_multiple_of(15),
+                max_bps: None,
                 reconfig: None,
             },
         )
@@ -507,6 +508,7 @@ fn switching(script: impl Fn(u64) -> Vec<Push>) -> Switched {
                     pts: Stc(dts + FRAME),
                     dts: Stc(dts),
                     keyframe: coded.is_multiple_of(15),
+                    max_bps: None,
                     reconfig: None,
                 },
             )
@@ -802,6 +804,7 @@ fn an_audio_track_is_added_and_taken_off_at_its_frames() {
                 pts: Stc(dts + FRAME),
                 dts: Stc(dts),
                 keyframe: k.is_multiple_of(15),
+                max_bps: None,
                 reconfig: None,
             },
         )
@@ -1013,6 +1016,7 @@ fn a_program_is_added_and_taken_off_while_the_mux_runs() {
                 pts: Stc(dts + FRAME),
                 dts: Stc(dts),
                 keyframe: v1.is_multiple_of(15),
+                max_bps: None,
                 reconfig: None,
             };
             m.push_video(k1, au).unwrap();
@@ -1042,6 +1046,7 @@ fn a_program_is_added_and_taken_off_while_the_mux_runs() {
                 pts: Stc(dts + FRAME),
                 dts: Stc(dts),
                 keyframe: v2.is_multiple_of(15),
+                max_bps: None,
                 reconfig: None,
             };
             m.push_video(k2, au).unwrap();
@@ -1155,6 +1160,7 @@ fn the_last_program_taken_off_leaves_the_tables() {
                     pts: Stc(dts + FRAME),
                     dts: Stc(dts),
                     keyframe: v.is_multiple_of(15),
+                    max_bps: None,
                     reconfig: None,
                 },
             )

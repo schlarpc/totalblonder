@@ -551,6 +551,7 @@ fn uneven(depth: u64, rates: &[u64], seconds: u64) -> tb_mux::Mux {
                 dts: Stc(t),
                 keyframe: key,
                 reconfig: None,
+                max_bps: None,
             }
         }
     }

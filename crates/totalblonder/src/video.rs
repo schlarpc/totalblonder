@@ -1043,6 +1043,7 @@ fn deliver(s: &HubSession, c: Coded, reconfig: Option<VideoReconfig>) {
         pts: Stc(s.stc0 + (c.pts.max(0) as u64) * 300),
         dts: Stc(s.stc0 + (c.dts.max(0) as u64) * 300),
         keyframe: c.keyframe,
+        max_bps: None,
         reconfig,
     };
     // (an access unit lost before: the carrier is told first, so this one waits for a key

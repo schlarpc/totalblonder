@@ -101,6 +101,8 @@ pub struct LeakMb {
     at: u64,
     /// Access units in MBn or EBn: (decoding time, bit-ticks).
     aus: std::collections::VecDeque<(u64, u128)>,
+    /// The most MBn and EBn hold together ([`LeakMb::within`]).
+    total: Option<u128>,
 }
 
 impl LeakMb {
@@ -116,7 +118,18 @@ impl LeakMb {
             owed: 0,
             at,
             aus: std::collections::VecDeque::new(),
+            total: None,
         }
+    }
+
+    /// The same buffers, admitting nothing that would make MBn and EBn together hold more
+    /// than `bytes` (`None`: no such bound). A passed-through stream's own buffer, its
+    /// vbv_buffer_size: the leak method lets MBn fill while EBn is full, and a receiver that
+    /// models the elementary buffer alone sees those bytes as more than the stream's buffer
+    /// (SPEC §6.4, the exits from passthrough).
+    pub fn within(mut self, bytes: Option<u64>) -> Self {
+        self.total = bytes.map(bt);
+        self
     }
 
     /// The leak from MBn into EBn up to `t`, with no access unit decoded before it.
@@ -150,10 +163,12 @@ impl LeakMb {
         self.flow(now);
     }
 
-    /// Whether `bytes` more of PES payload fit in MBn at `now`.
+    /// Whether `bytes` more of PES payload fit in MBn at `now` (and within the bound of
+    /// [`LeakMb::within`]).
     pub fn admits(&mut self, now: u64, bytes: u64) -> bool {
         self.advance(now);
-        self.mb + bt(bytes) <= self.mbs
+        let more = bt(bytes);
+        self.mb + more <= self.mbs && self.total.is_none_or(|t| self.mb + self.eb + more <= t)
     }
 
     /// `bytes` of PES payload enter MBn at `now`.
@@ -308,6 +323,32 @@ mod tests {
         m.add(3_000_000, 300);
         m.advance(3_000_000 + 27 * 1_000);
         assert_eq!(m.bytes(), (0, 0));
+    }
+
+    /// Within a bound, MBn takes nothing that would make MBn and EBn together hold more than
+    /// it, though MBn itself has room: the stream's own buffer is the limit.
+    #[test]
+    fn mbn_and_ebn_within_the_stream_s_buffer() {
+        let mut free = LeakMb::new(1_000, 8_000_000, 2_000, 0);
+        let mut within = LeakMb::new(1_000, 8_000_000, 2_000, 0).within(Some(2_000));
+        for m in [&mut free, &mut within] {
+            m.access_unit(1_000_000, 2_000);
+            m.add(0, 1_000);
+            m.advance(27 * 10_000);
+            m.add(27 * 10_000, 1_000);
+            m.advance(27 * 20_000);
+        }
+        // EBn full: MBn may hold 1,000 bytes more without the bound, nothing with it
+        assert_eq!(free.bytes(), (0, 2_000));
+        assert!(free.admits(27 * 20_000, 1_000));
+        assert!(!within.admits(27 * 20_000, 1));
+        // the access unit decoded: room again (MBn's own 1,000 bytes)
+        assert!(within.admits(1_000_000, 1_000));
+        within.add(1_000_000, 1_000);
+        within.advance(1_000_000 + 27 * 1_000);
+        assert_eq!(within.bytes(), (0, 1_000));
+        assert!(within.admits(1_000_000 + 27 * 1_000, 1_000));
+        assert!(!within.admits(1_000_000 + 27 * 1_000, 1_001));
     }
 
     #[test]

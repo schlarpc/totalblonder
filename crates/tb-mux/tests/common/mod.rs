@@ -193,6 +193,7 @@ impl FakeVideo {
             dts: Stc(dts),
             keyframe: k == 0,
             reconfig: None,
+            max_bps: None,
         }
     }
 }

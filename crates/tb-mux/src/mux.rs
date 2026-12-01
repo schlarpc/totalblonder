@@ -73,6 +73,7 @@ use tb_ts::{Cc, Packet, Pid, STC_HZ, Stc};
 use crate::bucket::{LeakMb, Leaky, Tokens};
 use crate::carousel::{Carousel, Periods, SttConfig, TableStat, WallClock};
 use crate::clock::{SlotClock, TsRate};
+use crate::dry::DryHistogram;
 use crate::repeat::{Tracker, end_code, first_field_top, resumable};
 use crate::tstd::{AC3_BUFFER_BYTES, EAC3_BUFFER_BYTES, Multiplex, VideoCodec, VideoTstd};
 
@@ -325,6 +326,12 @@ pub struct VideoAu {
     /// under the old ones. Its [`VideoReconfig::not_before`] keeps the new stream's bytes out
     /// of the decoder's buffers until the old stream has left them.
     pub reconfig: Option<VideoReconfig>,
+    /// The rate its delivery was planned at, transport bit/s: a passed-through stream's group
+    /// (SPEC §9.4, "Pacing"). The mux sends it at the lesser of this and the program's rate
+    /// ([`Mux::set_video_rate`]), so it leaves as planned whatever the grant does: a grant
+    /// raised for the encoder that follows a passed stream does not hurry the passed
+    /// stream's last access units into the decoder's buffer. `None`: the program's rate.
+    pub max_bps: Option<u64>,
 }
 
 /// New parameters of a program's video stream (see [`VideoAu::reconfig`]): a stream stepped
@@ -852,6 +859,15 @@ fn switch_done(
 }
 
 /// Keeps a complete switch report, the oldest given up beyond [`SWITCH_REPORTS_MAX`].
+/// Runs the token bucket at the rate an access unit is delivered at: the program's rate
+/// `grant`, or the access unit's planned rate `cap` if that is less ([`VideoAu::max_bps`]).
+fn pace(tokens: &mut Tokens, grant: u64, cap: Option<u64>, now: u64) {
+    let r = cap.filter(|&c| c > 0).map_or(grant, |c| c.min(grant));
+    if tokens.rate() != r {
+        tokens.set_rate(now, r);
+    }
+}
+
 fn push_report(reports: &mut VecDeque<SwitchReport>, r: SwitchReport) {
     if reports.len() >= SWITCH_REPORTS_MAX {
         reports.pop_front();
@@ -874,6 +890,8 @@ struct CurVideo {
     packets: u32,
     /// The length of its PES header (what MBn discards).
     header: usize,
+    /// Its planned rate ([`VideoAu::max_bps`]).
+    max_bps: Option<u64>,
 }
 
 struct VideoState {
@@ -926,6 +944,10 @@ struct VideoState {
     window_dry: Option<i64>,
     /// An access unit was refused since the last one queued.
     lost: bool,
+    /// The `dry` of the PES of access units with a planned rate ([`VideoAu::max_bps`], a
+    /// passed-through stream's) and of the others, repeats left out, since
+    /// [`Mux::take_dry_histograms`] was last called.
+    dry_hist: [DryHistogram; 2],
 }
 
 struct AudioState {
@@ -1012,10 +1034,9 @@ impl ProgramState {
                 cur: None,
                 cc: cc(p.video.pid),
                 tb: Leaky::new(512, p.video.rx_bps, t0),
-                mb: p
-                    .video
-                    .mb
-                    .map(|m| LeakMb::new(m.bytes, m.rbx_bps, m.eb_bytes, t0)),
+                mb: p.video.mb.map(|m| {
+                    LeakMb::new(m.bytes, m.rbx_bps, m.eb_bytes, t0).within(m.within_bytes)
+                }),
                 tokens: Tokens::new(p.video.rate_bps, token_depth.max(1), t0),
                 last_pcr: None,
                 dropping: false,
@@ -1037,6 +1058,7 @@ impl ProgramState {
                 refused_for: None,
                 window_dry: None,
                 lost: false,
+                dry_hist: Default::default(),
             },
             audio: p
                 .audio
@@ -1692,6 +1714,16 @@ impl Mux {
         find_mut(&mut self.programs, key).and_then(|p| p.video.window_dry.take())
     }
 
+    /// The distribution of program `i`'s `dry` since the last call ([`DryHistogram`]): of the
+    /// access units with a planned rate ([`VideoAu::max_bps`]: a passed-through stream's),
+    /// and of the others; the mux's repeats are not counted.
+    pub fn take_dry_histograms(&mut self, key: ProgramKey) -> Option<(DryHistogram, DryHistogram)> {
+        find_mut(&mut self.programs, key).map(|p| {
+            let [a, b] = std::mem::take(&mut p.video.dry_hist);
+            (a, b)
+        })
+    }
+
     /// Turns the guarantee that program `i`'s video PID never runs dry on or off (on by
     /// default). Off, a stream that leaves a hole is sent as it is, and end codes stay where
     /// they are: for comparison on the plant (`[experiment]`, GUIDE §13), never in
@@ -1736,8 +1768,13 @@ impl Mux {
     pub fn set_video_rate(&mut self, key: ProgramKey, bps: u64) {
         let now = self.clock.stc(self.slot).0;
         if let Some(p) = find_mut(&mut self.programs, key) {
-            p.video.tokens.set_rate(now, bps);
-            p.video.cfg.rate_bps = bps;
+            let v = &mut p.video;
+            v.cfg.rate_bps = bps;
+            let cap = match &v.cur {
+                Some(c) => c.max_bps,
+                None => v.queue.front().and_then(|h| h.max_bps),
+            };
+            pace(&mut v.tokens, bps, cap, now);
         }
     }
 
@@ -2058,6 +2095,9 @@ impl Mux {
                 continue;
             }
             let v = &mut p.video;
+            if let Some(c) = &v.cur {
+                pace(&mut v.tokens, v.cfg.rate_bps, c.max_bps, now);
+            }
             // The PID runs dry at `sent_dts − VIDEO_DRY_MARGIN` unless a PES starts by then.
             let urgent = v.cur.is_none()
                 && v.guard
@@ -2087,7 +2127,10 @@ impl Mux {
                         // after `not_before`; a stream with the same buffers goes on in them)
                         let mb = r.mb.filter(|m| m.rbx_bps > 0);
                         if mb != v.cfg.mb {
-                            v.mb = mb.map(|m| LeakMb::new(m.bytes, m.rbx_bps, m.eb_bytes, now));
+                            v.mb = mb.map(|m| {
+                                LeakMb::new(m.bytes, m.rbx_bps, m.eb_bytes, now)
+                                    .within(m.within_bytes)
+                            });
                         }
                         v.cfg.mb = mb;
                         v.tb.set_rate(now, r.rx_bps);
@@ -2142,8 +2185,9 @@ impl Mux {
                             continue;
                         }
                         let pk = (h.data.len() as u64 + 19).div_ceil(176) + 1;
-                        // (the credit of an owed stream counts, it is delivered first; but
-                        // no faster than a packet a slot)
+                        // (at its planned rate, if it has one; the credit of an owed stream
+                        // counts, it is delivered first; but no faster than a packet a slot)
+                        pace(&mut v.tokens, v.cfg.rate_bps, h.max_bps, now);
                         let needs = v.tokens.time_for(now, pk).max(pk * slot);
                         if now + needs > h.dts.0 {
                             p.stats.last_late = Some(LateAu {
@@ -2151,7 +2195,7 @@ impl Mux {
                                 keyframe: h.keyframe,
                                 dts_in: h.dts.0 as i64 - now as i64,
                                 needs,
-                                rate_bps: v.cfg.rate_bps,
+                                rate_bps: v.tokens.rate(),
                                 queued: v.queue.len() - 1,
                             });
                             let s = v.queue.pop_front().map(|h| h.switch).unwrap_or_default();
@@ -2165,6 +2209,7 @@ impl Mux {
                     }
                     let mut go = None;
                     if let Some(h) = v.queue.front_mut() {
+                        pace(&mut v.tokens, v.cfg.rate_bps, h.max_bps, now);
                         if h.repeat {
                             go = Some(h.dts);
                         } else {
@@ -2254,6 +2299,7 @@ impl Mux {
                                             pts: Stc(m.pts),
                                             dts: Stc(m.dts),
                                             keyframe: false,
+                                            max_bps: None,
                                             reconfig: None,
                                         },
                                         switch: Vec::new(),
@@ -2344,7 +2390,7 @@ impl Mux {
                 }
                 let pk = (data.len() as u64 + 19).div_ceil(184);
                 let from = v.model_end.max(au.dts.0.saturating_sub(v.cfg.buffer_delay));
-                v.model_end = from + SlotClock::ticks_for(pk, v.cfg.rate_bps);
+                v.model_end = from + SlotClock::ticks_for(pk, v.tokens.rate());
                 if v.model_end > au.dts.0 {
                     p.stats.video_model_late += 1;
                     p.stats.max_model_late = p.stats.max_model_late.max(v.model_end - au.dts.0);
@@ -2359,6 +2405,9 @@ impl Mux {
                 v.window_dry = Some(v.window_dry.map_or(dry, |m| m.max(dry)));
                 if dry > -(VIDEO_DRY_MARGIN as i64) {
                     p.stats.dry_over += 1;
+                }
+                if !repeat {
+                    v.dry_hist[usize::from(au.max_bps.is_none())].record(dry);
                 }
             }
             v.sent_dts = Some(v.sent_dts.map_or(au.dts.0, |d| d.max(au.dts.0)));
@@ -2393,6 +2442,7 @@ impl Mux {
                 key: au.keyframe,
                 priority_at,
                 packets: 0,
+                max_bps: au.max_bps,
             });
         }
         let c = v.cur.as_mut()?;
@@ -2475,6 +2525,8 @@ impl Mux {
                 .front()
                 .is_some_and(|h| now + v.cfg.buffer_delay >= h.dts.0 && now >= v.not_before);
             v.tokens.set_owed(now, next);
+            let cap = v.queue.front().and_then(|h| h.max_bps);
+            pace(&mut v.tokens, v.cfg.rate_bps, cap, now);
         }
         v.tb.add(now, 188);
         p.stats.video_packets += 1;
@@ -2525,6 +2577,7 @@ fn next_in_time(v: &VideoState, x_dts: u64) -> bool {
         ),
         None => (v.cfg.buffer_delay, v.not_before, v.cfg.rate_bps),
     };
+    let rate = s.max_bps.filter(|&c| c > 0).map_or(rate, |c| c.min(rate));
     let at = s.dts.0.saturating_sub(d).max(nb);
     let pk = (s.data.len() as u64 + 19).div_ceil(176) + 1;
     !s.repeat

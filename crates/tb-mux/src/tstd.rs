@@ -47,6 +47,11 @@ pub struct Multiplex {
     pub rbx_bps: u64,
     /// EBS, bytes: the stream's vbv_buffer_size (MPEG-2) or CPB size (H.264).
     pub eb_bytes: u64,
+    /// The most MBn and EBn may hold together, bytes, when the mux is to keep within it:
+    /// a passed-through stream's own buffer (its vbv_buffer_size), which a decoder or a
+    /// modulator that models the elementary buffer alone takes as the limit (SPEC §6.4).
+    /// The leak method lets MBn hold up to its size more while EBn is full; `None`: it may.
+    pub within_bytes: Option<u64>,
 }
 
 /// The T-STD parameters of one video stream.
@@ -170,6 +175,7 @@ impl VideoTstd {
                 bytes: mbs_bits / 8,
                 rbx_bps: rbx,
                 eb_bytes: vbv_bits / 8,
+                within_bytes: None,
             },
             eb_bytes: vbv_bits / 8,
         }
@@ -204,6 +210,7 @@ impl VideoTstd {
                 bytes: mbs_bits / 8,
                 rbx_bps: 1_200 * max_br,
                 eb_bytes: cpb / 8,
+                within_bytes: None,
             },
             eb_bytes: cpb / 8,
         })

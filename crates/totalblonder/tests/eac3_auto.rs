@@ -470,6 +470,7 @@ fn run_on(
                 pts: Stc(dts + VIDEO_FRAME),
                 dts: Stc(dts),
                 keyframe: k.is_multiple_of(15),
+                max_bps: None,
                 reconfig: None,
             };
             tx.try_send(CarrierMsg::Video(prog.id, au)).unwrap();

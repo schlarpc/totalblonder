@@ -114,6 +114,7 @@ fn random_access_flags_follow_the_first_slice() {
                     pts: Stc(dts + FRAME),
                     dts: Stc(dts),
                     keyframe: k == 0,
+                    max_bps: None,
                     reconfig: None,
                 },
             )
@@ -159,6 +160,7 @@ fn a_slice_beyond_the_second_packet_is_counted() {
             pts: Stc(now + D + FRAME),
             dts: Stc(now + D),
             keyframe: true,
+            max_bps: None,
             reconfig: None,
         },
     )
@@ -199,6 +201,7 @@ fn deep_reordering_is_delivered_in_decoding_order() {
                 pts: Stc(pts),
                 dts: Stc(dts),
                 keyframe: k % 8 == 0,
+                max_bps: None,
                 reconfig: None,
             },
         )
@@ -260,6 +263,7 @@ fn the_multiplexing_buffer_holds_back_a_fast_program() {
             pts: Stc(now + D),
             dts: Stc(now + D),
             keyframe: true,
+            max_bps: None,
             reconfig: None,
         },
     )

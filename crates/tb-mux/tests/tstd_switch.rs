@@ -133,6 +133,7 @@ fn stream(
                 pts: Stc(dts + if ty == PicType::B { 0 } else { 3 * FRAME }),
                 dts: Stc(dts),
                 keyframe: k == 0,
+                max_bps: None,
                 reconfig: None,
             }
         })
@@ -141,8 +142,15 @@ fn stream(
 
 /// The checker's findings of `rules` on the replay: the passed stream for 5 s (its rate
 /// grant raised by `boost` from 3 s on), then the encoder's stream after `gap` more than its
-/// own D; and the mux's counters.
-fn replay(boost: u64, gap: u64) -> (Vec<(Rule, u64)>, ProgramStats) {
+/// own D; the mux's counters; and how the passed stream's last access units left. With
+/// `planned`, the passed stream's access units carry the rate their delivery was planned at
+/// (`VideoAu::max_bps`), and MBn and EBn are kept within its vbv_buffer_size together
+/// (`Multiplex::within_bytes`), as the server gives a passed stream since 2026-12-01.
+fn replay(
+    boost: u64,
+    gap: u64,
+    planned: bool,
+) -> (Vec<(Rule, u64)>, ProgramStats, Vec<AuDelivery>) {
     let vbv = 112 * 16_384; // VBVmax at Main level
     let rate = 6_000_000;
     let passed = seq(vbv, rate);
@@ -162,13 +170,17 @@ fn replay(boost: u64, gap: u64) -> (Vec<(Rule, u64)>, ProgramStats) {
     .unwrap();
     let tstd = VideoTstd::mpeg2(Mpeg2Level::Main, vbv, rate);
     let ts_rate = ts_rate_for(rate, 30_000, 1001, 30);
+    let mut video = VideoConfig::new(Pid::new(VPID).unwrap(), &tstd, ts_rate, d);
+    if planned && let Some(mb) = video.mb.as_mut() {
+        mb.within_bytes = Some(vbv / 8);
+    }
     let mut m = Mux::new(MuxConfig {
         rate: TsRate::DEFAULT,
         stc0: Stc(1_000_000_000),
         programs: vec![ProgramConfig {
             key: tb_mux::ProgramKey(0),
             number: 1,
-            video: VideoConfig::new(Pid::new(VPID).unwrap(), &tstd, ts_rate, d),
+            video,
             audio: vec![AudioConfig::ac3(Pid::new(0x34).unwrap())],
             pcr_interval: 30 * MS,
         }],
@@ -181,7 +193,7 @@ fn replay(boost: u64, gap: u64) -> (Vec<(Rule, u64)>, ProgramStats) {
     m.set_tables(&tables);
     let t0 = m.clock().stc(0).0 + d + 100 * MS;
     // 25,025 bytes a frame on average: 6 Mbit/s
-    let old = stream(
+    let mut old = stream(
         &passed,
         t0,
         150,
@@ -190,6 +202,11 @@ fn replay(boost: u64, gap: u64) -> (Vec<(Rule, u64)>, ProgramStats) {
         d,
         true,
     );
+    if planned {
+        for au in &mut old {
+            au.max_bps = Some(ts_rate);
+        }
+    }
     let last_dts = old.last().unwrap().dts.0;
     // the encoder's stream: 4 Mbit/s, half the buffer, its first DTS its D and three frame
     // periods after the passed stream's last, and `gap` later
@@ -248,7 +265,12 @@ fn replay(boost: u64, gap: u64) -> (Vec<(Rule, u64)>, ProgramStats) {
     .into_iter()
     .map(|r| (r, report.count(r)))
     .collect();
-    (found, m.program_stats(tb_mux::ProgramKey(0)).unwrap())
+    let old = m
+        .take_switch_reports()
+        .first()
+        .map(|r| r.old.clone())
+        .unwrap_or_default();
+    (found, m.program_stats(tb_mux::ProgramKey(0)).unwrap(), old)
 }
 
 /// The replay with the grant raised by 3 Mbit/s for the last two seconds of the passed
@@ -263,7 +285,7 @@ fn a_passed_stream_at_its_buffer_s_limit_switches_out_within_the_t_std() {
         (3_000_000, 10 * FRAME),
         (9_000_000, 0),
     ] {
-        let (found, s) = replay(boost, gap);
+        let (found, s, _) = replay(boost, gap, false);
         let what = format!("boost {boost}, gap {gap}");
         for (rule, n) in &found {
             assert_eq!(*n, 0, "{what}: {} {n} times; {s:?}", rule.info().id);
@@ -276,5 +298,29 @@ fn a_passed_stream_at_its_buffer_s_limit_switches_out_within_the_t_std() {
         if gap > 0 {
             assert!(s.repeats.total() > 0, "{what}: {:?}", s.repeats);
         }
+    }
+}
+
+/// With the passed stream's access units at their planned rate and its buffers kept within
+/// its vbv_buffer_size, a grant raised before the switch out (the encoder's, which follows)
+/// changes nothing of how the passed stream leaves: its last access units start and end in the
+/// same slots whatever the boost, so a receiver sees the same lead at the switch as before it
+/// (SPEC §9.4: the exits from passthrough). Without them the boost hurries the tail into the
+/// buffer (it starts earlier, and MBn holds what EBn has no room for).
+#[test]
+fn a_raised_grant_does_not_hurry_a_planned_passed_stream() {
+    let (_, _, base) = replay(0, 0, true);
+    assert_eq!(base.len(), SWITCH_REPORT_AUS);
+    for boost in [3_000_000, 9_000_000] {
+        let (found, s, old) = replay(boost, 0, true);
+        for (rule, n) in &found {
+            assert_eq!(*n, 0, "boost {boost}: {} {n} times; {s:?}", rule.info().id);
+        }
+        assert_eq!(s.video_dropped + s.resync_dropped + s.video_sent_late, 0);
+        assert_eq!(old, base, "boost {boost}");
+        // today's: the same boost moves the tail
+        let (_, _, today) = replay(boost, 0, false);
+        assert_ne!(today, base, "boost {boost}");
+        assert!(today[0].first < base[0].first, "boost {boost}");
     }
 }

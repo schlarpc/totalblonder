@@ -15,12 +15,14 @@
 pub mod bucket;
 pub mod carousel;
 pub mod clock;
+pub mod dry;
 mod mux;
 mod repeat;
 pub mod tstd;
 
 pub use carousel::{Periods, SttConfig, TABLE_BUDGET_BPS, WallClock};
 pub use clock::{QAM256_PAYLOAD, SlotClock, TsRate};
+pub use dry::DryHistogram;
 pub use mux::{
     AuDelivery, AudioAu, AudioConfig, AudioReconfig, ConfigError, LateAu, Mux, MuxConfig, MuxStats,
     ProgramConfig, ProgramKey, ProgramStats, PushError, RepeatCounts, SWITCH_REPORT_AUS, Stream,

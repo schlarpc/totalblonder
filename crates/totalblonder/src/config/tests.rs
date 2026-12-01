@@ -1153,6 +1153,7 @@ fn h264_programs() {
                 bytes: (60_000 + 20_000 + 1_835_008 - m.vbv_bits) / 8,
                 rbx_bps: 15_000_000,
                 eb_bytes: m.vbv_bits / 8,
+                within_bytes: None,
             }),
             false
         )
