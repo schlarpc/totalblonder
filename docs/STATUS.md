@@ -214,6 +214,23 @@ switch` a reload. Evidence:
   480i program's ceiling switch, and a 720p → 480i switch lost its first access unit (fixed:
   the fill ended one 720p period before the new stream); the second run had neither. Whether
   the dry finding returns under load on this machine without real-time priority is not known.
+- **Stable ids and the PMT's video entry [built 2026-12-01]** (SPEC §13.4). Programs,
+  carriers and audio tracks are named by typed ids (`crate::ids`) across every thread and
+  crate boundary (`tb-mux` and `tb-statmux` take a `ProgramKey`, audio tracks by PID); the
+  offline files of three plants (6 carriers: MPEG-2 480i with and without the statmux; 1080i
+  with a ladder, 5.1 and subtitles, H.264 720p with auto E-AC-3, film 480i, a two-track 480i)
+  are byte-identical to the files before. A reload now changes a program's codec (MPEG-2 ↔
+  H.264), an H.264 level and its captions: an encoder switch whose PMT changes at the new
+  stream's first access unit, the CVCT within 50 ms. Offline (HIP, `tests/reload.rs`
+  `the_video_entry_switches_at_a_frame`): MPEG-2 → H.264, H.264 → MPEG-2, captions on; only
+  the program's PMT, video PID, the PSIP and nulls differ; PMT and CVCT versions step by one;
+  `tb-ts-verify` nothing at S1–S3; `tb-m2v-verify`, `tb_h264` verify and `ffmpeg -xerror`
+  clean on each codec's part; the largest gap between pictures 100.1 ms into H.264 (its
+  reordering) and 33.4 ms back; no mux repeat; the dry margin never under 338 ms. Real time on
+  bagel (HIP): MPEG-2 → H.264 → MPEG-2 by `--reload`, both carriers' files nothing at any
+  severity. `[tuning.gpu] spare_sessions` (default 1) sizes the arenas for one more session
+  per format and one more H.264 picture (plant of three formats: 364 → 480 MB of device
+  memory); a reload that does not fit is refused with the numbers.
 - Found and fixed on the way: a changed table kept its carousel schedule, so an MGT announced
   EIT-4..7 versions up to 30 s before they were sent (`MGT-VERSION`, any guide change); a
   switch from a shorter frame period to a longer one (720p → 480i, also a step down a 720p

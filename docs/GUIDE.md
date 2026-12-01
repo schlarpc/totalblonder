@@ -1342,7 +1342,7 @@ These changes do not need a rescan: `short_name`, `long_name`, and the guide (th
 file, an HLS input's events, `[guide] length_h`). TVs pick them up from the tables.
 
 **What needs a restart.** Many changes apply with a reload, live (§15): names, the guide,
-the statmux's floors and weights, importance, a program's format and rate. Others need a
+the statmux's floors and weights, importance, a program's format, rate, codec and captions. Others need a
 restart, and a reload says which, and changes nothing. Check the file first with `--check`.
 A restart keeps the table versions and the source ids in the state file (`[state]`, §3), so
 TVs see the new tables as new. The schedule file is not configuration: the server reads it
@@ -1400,19 +1400,21 @@ the generation, when it was loaded, the last report) and in the metrics
 | `importance`, `[overload]`, `[tuning.overload]` | Nothing. They count from the next decision of the overload governor and the decoders' placement |
 | `captions.file` (a new subtitle file, captions already from a file) | Captions from the new file |
 | `video.format`, `max_kbps`, `film`, `raster`, `ladder`, `preset`, `threads` | That program freezes or goes black for about a second (the TV re-syncs to the new stream), as when the overload governor steps it down. Other programs are not touched. Programs change one at a time |
+| `video.codec` (MPEG-2 to H.264 or back), a format change that changes an H.264 program's level | As above, and the program's PMT names the new codec from the new stream's first picture. The TV restarts its video decoder there: expect it to re-acquire the picture (a second or two of black or a frozen picture on some sets). No rescan: the channel, its PIDs and its number stay. A TV that cannot decode H.264 loses the picture of that channel (MPEG-2-only sets) |
+| `captions.from` (on, off, from the input), `captions.language` | As for a format change: a new stream whose first picture carries the new captions, and the PMT's caption service descriptor changes with it. TVs show the new caption service once they read the new PMT (some only when the viewer selects captions again) |
 
 **What is refused, and why.** The server refuses a change it cannot make without a gap or an
 error on air, and names it:
 
-- the codec of a program (`video.codec`): the PMT's stream type would have to change at one
-  picture, which the server does not do yet;
 - a format the server was not built for: one with a shorter frame period than every format
-  at start (720p in a plant that had none), or, for an MPEG-2 program, a format that was not
-  in its ladder at start (the GPU's memory was sized for those). A program may go down its
-  ladder, or back up to its format, by a reload;
+  at start (720p in a plant that had none), or more MPEG-2 sessions of a format, or more H.264
+  pictures, than the GPU's memory was sized for at start. The memory holds every program's
+  ladder, and `[tuning.gpu] spare_sessions` more of each format (1 by default: room to make
+  one more program of each format MPEG-2, and one more H.264). The report gives the numbers;
+  raise `spare_sessions` (a restart) to have more room;
 - a change of a program that passes its input through, other than its names, floor, weight
   and importance;
-- audio tracks, captions on or off or their language, inputs and which program uses them,
+- audio tracks, inputs and which program uses them,
   programs and carriers added, removed or moved, a program's number, channel, source_id or
   service type;
 - the output (`[output]`, `[tuning.output]`), the GPU, the decoders, the state file, the
@@ -1430,6 +1432,7 @@ seconds.
 | Rename a channel | `short_name`, reload |
 | Give a program more bit rate | `min_kbps` or `weight` (statmux), reload; `max_kbps` reloads too, with a short freeze |
 | Change a program's format | `video.format` within its ladder, reload (a short freeze); otherwise restart |
+| Change a program's codec, or its captions | `video.codec`, `captions`, reload (the TV re-acquires the picture; no rescan) |
 | Change the guide | the schedule file (read every 10 s, no reload), or `[guide]`, reload |
 | Add a program, an input or a carrier | restart |
 | Know what runs | `GET /api/config`: the plan, its generation, the last reload |

@@ -2548,10 +2548,34 @@ second later. *restart*: refused.
   must fit the picture memory it was given. The arenas keep room for one more session of each
   MPEG-2 format the plant uses, which a reload's switch opens while the old one ends. Not for a
   program that passes its input through (its gates were made for its format).
-- Refused, needing a restart: a codec change (the PMT's stream_type would change at a frame: a
-  PMT switch of the video is not built), audio tracks, captions turned on or off or their
-  language (the caption service descriptor), a format change that changes the PMT's video entry
-  (an H.264 level, a captioned program's wide_aspect_ratio), inputs and their wiring
+- **The PMT's video entry [built 2026-12-01]**: the codec (MPEG-2 to H.264 and back), an
+  H.264 level, the captions (on, off, from the input, their language: the caption service
+  descriptor). A switch as above, whose PMT changes at the new stream's first access unit
+  (§7.8). The reload first holds the entry on air in the carrier's tables
+  (`on_air::CarrierTables::hold_video`), so no table build makes the new entry public early;
+  the hub's switch stamps the new PMT and ties it to the new stream's first access unit
+  (`switch_video`, under the tables' lock, as the audio mode switch does); the table thread
+  rebuilds within 50 ms, so the CVCT (whose service_location_descriptor names the
+  stream_type) follows well inside the second in which PMT and CVCT must agree again. The
+  mux sends a video PMT switch only once its access unit may start, and sends no repeat of
+  the old stream after it (that repeat would go under the new PMT). A codec change is filled
+  from either codec (x264 codes its last picture again), the fill ending the new stream's
+  reordering earlier for H.264; the new stream starts once the old has ended, so the two never
+  share the decoder's buffers. The PID is the same: H.222.0 lets a PMT change a stream's
+  stream_type at a byte (§2.4.4), the receiver re-initializes its video decoder there (it
+  re-acquires at the new stream's key frame), and keeping the PID keeps the channel's PCR PID,
+  the CVCT's service location and what a receiver cached for the channel. A program made H.264
+  takes picture memory from the spare slots; one made MPEG-2 takes one of the spare sessions
+  of its format (below).
+- **What the arenas hold** (`[tuning.gpu] spare_sessions`, default 1): per format of the
+  MPEG-2 programs' ladders, one more MPEG-2 session than the plant needs, and one more H.264
+  picture slot of the plant's largest picture. A reload's plan is counted the way the arenas
+  were sized (`video::arena_configs`: each MPEG-2 program, its ladder's and rasters' reserves,
+  one session per format for a switch; each H.264 program's pictures), against what they
+  hold; a plan that does not fit is refused with the numbers (`reload::Limits::fit`). Measured
+  on bagel: the default adds 116 MB of device memory to a plant of three formats (364 to
+  480 MB).
+- Refused, needing a restart: audio tracks, inputs and their wiring
   (`live_input`, `standby_input`), programs and carriers added, removed or moved, identities on
   air (program number, channel number, source_id, service_type), the output's time base and
   sockets (`output`, carrier rate, pacing, interfaces), the GPU, the decoder pool, the state
@@ -2578,9 +2602,10 @@ invalid or failed: the file on disk is not what runs), in `GET /api/config`'s `r
 
 | Assumption | Now |
 |---|---|
-| Programs and carriers are vectors indexed by place, in threads and metric labels (the hub's sessions, the statmux's programs, the mux's programs, the audio tracks, the table thread's lineups) | The plan diff refuses any change of a carrier's programs or of the carriers; a reload's program changes are found by service id (`ProgramChange::service`), its lineups by TSID |
+| Programs and carriers are vectors indexed by place, in threads and metric labels (the hub's sessions, the statmux's programs, the mux's programs, the audio tracks, the table thread's lineups) | **Keyed by id** (`crate::ids`, 2026-12-01): a program is a `ProgramId` (given once per process; kept by a reload for a program that stays on its carrier at its number, `ids::carry`), a carrier its `CarrierId`, a track its `TrackId` (program and PID). Every `CarrierMsg`, every call into `tb-mux` (`ProgramKey`, audio by PID) and `tb-statmux` (`ProgramKey`), the audio tracks, the PMT switches (by program number and PID), the hub's statmux (per carrier id), the overload governor and the live wiring use them. Metric labels say the program number. Membership changes are still refused |
 | The hub's tick is the shortest period of the formats at start | `Limits::tick`: a format that is not a whole number of ticks is refused |
-| The GPU arenas are sized at start for every rung and reserved raster | `Limits::mpeg2_formats`, `h264_bytes`: a format outside them is refused; one more session per format is reserved for a reload's switch, which is serialized |
+| The GPU arenas are sized at start for every rung and reserved raster | **Counted** (2026-12-01): the arenas hold `[tuning.gpu] spare_sessions` more sessions per format and H.264 picture slots; `Limits::fit` counts the new plan per format the way they were sized and refuses with the numbers; one session per format is reserved for a reload's switch, which is serialized, and a program is not switched again until its last switch's stream has been on air half a second |
+| A program's PMT video entry (stream_type, AVC level, caption service descriptor) is fixed | **Dynamic** (2026-12-01): held in the tables, switched at the new stream's first access unit |
 | The statmux controller's program list, floors and weights | Membership never changes; limits through `set_limits` (floors checked against the pool), tuning through `set_tuning` |
 | The overload governor exists only with a ladder and `enabled` | It is always made (off, or with nothing to step, it decides nothing), and takes new settings (`set_plan`) |
 | A program's importance is copied into the decoder placement at the input's first admission | A shared `decode::Priority`, read at each placement decision |
@@ -2618,7 +2643,7 @@ inherited keys are named under `defaults`.
 | `modulator.*` | restart | it changes the modulator's desired state or its supervisor; a reload never writes to the modulator |
 | `telemetry.*` | restart | the exporters are set up at start |
 | `defaults.video.format` | switch |  |
-| `defaults.video.codec` | restart | the PMT's stream_type of the video changes, which needs a PMT switch of the video at a frame (not built) |
+| `defaults.video.codec` | switch |  |
 | `defaults.video.max_kbps` | switch |  |
 | `defaults.video.min_kbps` | in place |  |
 | `defaults.video.weight` | in place |  |
@@ -2640,9 +2665,9 @@ inherited keys are named under `defaults`.
 | `defaults.audio[].passthrough` | restart | passthrough's gates and queues are made with the program's input at start |
 | `defaults.audio[].trusted_dialnorm` | restart | passthrough's gates and queues are made with the program's input at start |
 | `defaults.standby_input` | restart | a program's inputs are wired to its fallback chain at start (re-wiring live is not built) |
-| `defaults.captions.from` | restart | the PMT's caption service descriptor changes (a PMT switch at a frame) |
+| `defaults.captions.from` | switch |  |
 | `defaults.captions.file` | in place |  |
-| `defaults.captions.language` | restart | the PMT's caption service descriptor changes (a PMT switch at a frame) |
+| `defaults.captions.language` | switch |  |
 | `defaults.passthrough` | restart | passthrough's gates and queues are made with the program's input at start |
 | `defaults.importance` | in place |  |
 | `carrier` | restart | carriers are added, removed or changed only at start (mux and pacer threads, sockets, the self-check, the modulator) |
