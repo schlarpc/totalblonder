@@ -821,8 +821,17 @@ It is a property of the mux, not of its inputs (`tb_mux` module documentation):
   last repeat, the one after which the next sequence is sure to start (H.264's is left out,
   an IDR picture follows), so a repeat never follows an end code. (A first version put it at
   the start of the next sequence's first PES, H.222.0 Annex K's splice form; `tb-ts-verify`
-  said `PES-VIDEO-ALIGN`, A/53-3 §5.5.1.) In the rare case that no repeat came between, it
-  still starts the next sequence's first PES.
+  said `PES-VIDEO-ALIGN`, A/53-3 §5.5.1.) It never begins a PES **[fixed 2026-12-01]**: when
+  the next sequence's first access unit comes after the end code was taken off and could go
+  with no repeat between (it came after the last access unit had gone, yet in time), the
+  mux makes a repeat for it first, which carries the end code if that access unit still
+  decodes after it; else the stream goes on at its next key frame. Until then such an end
+  code began the next sequence's first PES, `PES-VIDEO-ALIGN` (seen offline with a reload's
+  switch and a slate-to-live change in the same tenth of a second). The cost, in that rare
+  case, is the new stream's first group: 15 pictures in `tb-mux`'s test
+  `an_end_code_never_begins_a_pes`. An access unit a repeat ends the sequence for must also
+  decode after it (until then the rule did not ask, and such an access unit went with a DTS
+  not after the repeat's).
 - The urgent class waits for the token bucket only for an access unit (a PID that was idle
   has `token_depth` packets of credit; one that is not runs back to back at its rate), never
   for a repeat. An urgent access unit sent ahead of its tokens let a passed CBR stream at

@@ -1159,6 +1159,22 @@ finds it, and built beside the test binary when it is not there (`common::worker
 build -p tb-encworker` with the test's profile and target), so `TB_ENCWORKER` need not be
 set: checked with the binary deleted.
 
+### 1.6h An end code at a PES start (2026-12-01) **[fixed; not reproduced in a server run]**
+
+`PES-VIDEO-ALIGN` (S3) was seen offline when a reload's switch and a program's slate-to-live
+change fell in the same tenth of a second. What misaligned: an MPEG-2 end code the mux had
+taken off a stream's last access unit (the next one was not queued when that one went) was
+put at the start of the next stream's first PES when that access unit came in time after
+all, with no repeat between (SPEC §6.6). `tb-mux`'s test `an_end_code_never_begins_a_pes`
+makes it at once (the new stream 150, 250 or 350 ms before the old one's last DTS: a PES
+began `00 00 01 B7`). Now the mux makes a repeat for that access unit first, with the end
+code on it when the access unit still decodes after it, else the stream goes on at its next
+key frame (in the test: 15 pictures dropped, 35 repeats). A repeat that ends the sequence now
+also needs the access unit after it to decode after it. The server-side trigger was not
+reproduced: 327 offline runs on the card sweeping a switch (a ceiling or a captions change)
+across a slate-to-live change in steps of 20 to 100 ms, with and without the statmux, were
+clean before the fix. The GPU reload suite passes (12 of 12).
+
 ### 1.7 The modulator
 
 | Item | State |

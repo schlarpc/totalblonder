@@ -418,6 +418,68 @@ fn a_switch_in_time_is_unchanged() {
     assert!(pes[44].data.ends_with(&[0, 0, 1, 0xB7]));
 }
 
+/// A switch whose new stream comes after the old stream's last access unit has gone (so its
+/// end code was taken off) but in time to start with no repeat: the end code never begins
+/// the new stream's first PES (A/53-3 §5.5.1: a PES begins with an access unit). It ends a
+/// repeat sent before it; the new stream goes on at its next key frame if its first one no
+/// longer follows that repeat.
+#[test]
+fn an_end_code_never_begins_a_pes() {
+    for late_ms in [150, 250, 350] {
+        let mut m = mux(1, 4_000_000);
+        let t = t0(&m);
+        let old = mpeg2(t, 45, 8_000, true);
+        let last_dts = old.last().unwrap().dts.0;
+        let mut new = mpeg2(last_dts + FRAME, 60, 8_000, false);
+        let tstd = tb_mux::VideoTstd::mpeg2(tb_mux::Mpeg2Level::Main, 112 * 16_384, 4_000_000);
+        new[0].reconfig = Some(VideoReconfig::new(
+            &tstd,
+            tb_mux::ts_rate_for(4_000_000, 30_000, 1001, 30),
+            D,
+        ));
+        let n_old = old.len();
+        let aus: Vec<VideoAu> = old.into_iter().chain(new).collect();
+        let mut arrive = arrivals(&aus);
+        // (the new stream from `late_ms` before the old one's last DTS: after its last access
+        // unit has gone, D before its DTS, and before the PID is urgent)
+        for a in arrive.iter_mut().skip(n_old) {
+            *a = a.map(|x| x.max(last_dts - late_ms * MS));
+        }
+        let pes = run(&mut m, aus, &arrive, 5);
+        let what = format!("new stream {late_ms} ms before the old one's last DTS");
+        for p in &pes {
+            assert!(
+                p.data.starts_with(&[0, 0, 1, 0xB3])
+                    || p.data.starts_with(&[0, 0, 1, 0xB8])
+                    || p.data.starts_with(&[0, 0, 1, 0x00]),
+                "{what}: a PES begins {:02X?}",
+                &p.data[..4]
+            );
+        }
+        assert_never_dry(&pes, &what);
+        // the end code ends exactly one PES, before the new stream's first
+        let ends: Vec<usize> = (0..pes.len())
+            .filter(|&k| pes[k].data.ends_with(&[0, 0, 1, 0xB7]))
+            .collect();
+        let first_new = pes
+            .iter()
+            .position(|p| p.dts > last_dts && p.real())
+            .unwrap();
+        assert_eq!(ends.len(), 1, "{what}: {ends:?}");
+        assert!(ends[0] < first_new, "{what}");
+        assert!(pes[first_new].data.starts_with(&[0, 0, 1, 0xB3]), "{what}");
+        let s = m.program_stats(tb_mux::ProgramKey(0)).unwrap();
+        eprintln!(
+            "{what}: repeats {:?}, dropped {} + {} to a key frame, first new DTS {:.1} ms \
+             after the old",
+            s.repeats,
+            s.video_dropped,
+            s.resync_dropped,
+            (pes[first_new].dts - last_dts) as f64 / 27_000.0
+        );
+    }
+}
+
 /// A clean stop: no repeat after the last access unit, its end code in place.
 #[test]
 fn a_clean_stop_ends_the_stream() {

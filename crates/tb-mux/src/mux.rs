@@ -33,7 +33,10 @@
 //! before it are dropped and counted. An end code (`sequence_end_code`, end of sequence)
 //! stays where it is only if what follows it is sure to start in time; otherwise it is taken
 //! off and goes at the end of the last repeat (MPEG-2; H.264's is left out, an IDR picture
-//! follows), so a repeat never follows an end code. A PES that follows the one before back to
+//! follows), so a repeat never follows an end code. It never begins a PES: an access unit
+//! that comes in time after the end code was taken off goes after a repeat made for it,
+//! which carries the end code when the access unit still follows it (else the stream goes on
+//! at a key frame that does). A PES that follows the one before back to
 //! back starts as soon as its token allows after it, so it is late only if the one before
 //! ended late.
 //! [`Mux::set_dry_guard`] turns this off for one program (an experiment, GUIDE §13), and
@@ -2361,16 +2364,33 @@ impl Mux {
                     } else {
                         v.tokens.set_owed(now, false);
                     }
+                    // An MPEG-2 end code taken off the stream's last access unit ends a repeat,
+                    // never begins a PES (A/53-3 §5.5.1). So an access unit that may go while
+                    // one is owed (it came after the last one had gone, yet in time) goes
+                    // after a repeat made now, which carries the end code when the access
+                    // unit still follows it; else the stream goes on at a key frame that does.
+                    let owes = v.owed_end.is_some()
+                        && v.tracker.codec() == VideoCodec::Mpeg2
+                        && v.cfg.codec == VideoCodec::Mpeg2
+                        && go.is_some()
+                        && v.queue.front().is_some_and(|h| !h.repeat);
                     match go {
-                        Some(d) => d,
-                        None if urgent => {
+                        Some(d) if !owes => d,
+                        Some(d) if v.sent_dts.is_none_or(|s| v.refused_for == Some(s)) => {
+                            // (no repeat can be made: the end code is lost, counted with the
+                            // refused repeat, rather than begin the PES)
+                            v.owed_end = None;
+                            d
+                        }
+                        _ if urgent || owes => {
                             // Nothing may start by the deadline: a repeat of the last picture,
                             // unless the access unit at the head has its PMT switch on its
                             // way (the repeat would go under the new PMT): it goes as soon
                             // as the switch is valid.
-                            if v.queue
-                                .front()
-                                .is_some_and(|h| !h.repeat && switch_sent(&p.changes, &h.switch))
+                            if !owes
+                                && v.queue.front().is_some_and(|h| {
+                                    !h.repeat && switch_sent(&p.changes, &h.switch)
+                                })
                             {
                                 p.stats.repeats_held_for_switch += 1;
                                 continue;
@@ -2402,9 +2422,15 @@ impl Mux {
                                     // the one after which the next sequence is sure to start (H.262
                                     // §6.2.2; a PES of video begins with a picture or sequence)
                                     let mut data = m.data;
+                                    // (made for an access unit that may go: the end
+                                    // code goes on it when that one follows it)
+                                    let then = owes
+                                        && v.queue
+                                            .front()
+                                            .is_some_and(|h| follows_at(v, h, Some(m.dts)));
                                     if let Some(e) = v.owed_end
                                         && v.tracker.codec() == VideoCodec::Mpeg2
-                                        && next_in_time(v, m.dts)
+                                        && (then || next_in_time(v, m.dts))
                                     {
                                         data.extend_from_slice(&e);
                                         v.owed_end = None;
@@ -2432,7 +2458,7 @@ impl Mux {
                                 }
                             }
                         }
-                        None => continue,
+                        _ => continue,
                     }
                 }
             };
@@ -2480,13 +2506,11 @@ impl Mux {
                     v.tracker = Tracker::new(v.cfg.codec);
                     v.fresh = false;
                 }
-                // an end code moved from the stream before (H.264's is optional before the
-                // IDR picture that follows and is left out: §7.4.1.2.3)
-                if let Some(e) = v.owed_end.take()
-                    && v.cfg.codec == VideoCodec::Mpeg2
-                {
-                    data.splice(0..0, e);
-                }
+                // An end code still owed by the stream before is not put here: a PES begins
+                // with an access unit (A/53-3 §5.5.1). An MPEG-2 one went on a repeat before
+                // this access unit (above); H.264's is optional before the IDR picture that
+                // follows (§7.4.1.2.3) and is left out.
+                v.owed_end = None;
                 if v.resync {
                     if v.cfg.codec == VideoCodec::Mpeg2 {
                         tb_m2v_syntax::tail::mark_broken_link(&mut data);
@@ -2665,19 +2689,25 @@ enum Cause {
 /// picture sent is shown (that picture is output when the next one is decoded, H.262 Annex
 /// C).
 fn follows(v: &VideoState, h: &Queued<VideoAu>) -> bool {
+    follows_at(v, h, v.sent_dts)
+}
+
+/// [`follows`], with `sent` as the largest DTS sent (a repeat about to be made).
+fn follows_at(v: &VideoState, h: &Queued<VideoAu>, sent: Option<u64>) -> bool {
     let codec = if v.fresh {
         v.cfg.codec
     } else {
         v.tracker.codec()
     };
     let resets = h.keyframe && (v.fresh || resumable(codec, h.keyframe, false, &h.data));
-    let after = v.sent_dts.is_none_or(|d| h.dts.0 > d);
+    let after = sent.is_none_or(|d| h.dts.0 > d);
     let same_sequence = codec == VideoCodec::Mpeg2 && !v.fresh && v.owed_end.is_none();
     resets && after && (!same_sequence || h.dts.0 >= v.sent_pts)
 }
 
 /// Whether the access unit after one decoded at `x_dts` (the head of the queue now) is sure
-/// to start before the PID runs dry: it may follow (a key frame), it may enter the buffers
+/// to start before the PID runs dry: it may follow (a key frame decoded after `x_dts`), it
+/// may enter the buffers
 /// ([`VideoConfig::buffer_delay`], [`VideoReconfig::not_before`]) by the time the PID becomes
 /// urgent, and it is not late if it starts then. The end code of the access unit at `x_dts`
 /// may then stay where it is.
@@ -2698,6 +2728,7 @@ fn next_in_time(v: &VideoState, x_dts: u64) -> bool {
     let pk = (s.data.len() as u64 + 19).div_ceil(176) + 1;
     !s.repeat
         && s.keyframe
+        && s.dts.0 > x_dts
         && at + URGENT_WINDOW + VIDEO_DRY_MARGIN <= x_dts
         && at + SlotClock::ticks_for(pk, rate) <= s.dts.0
 }
