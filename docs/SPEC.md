@@ -544,7 +544,7 @@ and refuses any packet that would break it; the packet waits one slot. The quant
 | PSIP PID smoothing buffer (0x1FFB, each EIT PID, each ETT PID) | 1,024 bytes | 250 kbit/s | Large sections are spread across slots, never sent back to back (standards-digest §2.3) |
 | AC-3 audio main buffer | 2,592 bytes | Decoder removes one frame per 32 ms | Bounds `audio_lead` |
 | E-AC-3 audio main buffer | 12,896 bytes (A/52 §G3.6.1) | One access unit per 32 ms | Bounds `audio_lead` |
-| Video MBn | MPEG-2: BSmux + BSoh (+ VBVmax − vbv_buffer_size at Main level), Rbx = Rmax (H.222.0 §2.4.2.3); H.264: BSmux + BSoh with Rbx = 1200 × MaxBR (§2.14.3.1) | Leak method: into EBn at Rbx, *only while EBn is not full* | Video packets wait for room in a model of MBn and EBn together (`tb_mux::bucket::LeakMb`) **[changed 2026-12-01]** |
+| Video MBn | MPEG-2: BSmux + BSoh (+ VBVmax − vbv_buffer_size at Main level), Rbx = Rmax (H.222.0 §2.4.2.3); H.264: BSmux + BSoh with Rbx = 1200 × MaxBR (§2.14.3.1) | Leak method: into EBn at Rbx, *only while EBn is not full* | Video packets wait for room in a model of MBn and EBn together (`tb_mux::bucket::LeakMb`) **[changed 2026-12-01]**; a passed MPEG-2 stream's two together within its vbv_buffer_size (below) |
 | Video elementary buffer | The encoder's `vbv_bits` | Decoder removes one AU at each DTS | Guaranteed by the encoder if delivery is at `r_p`; the mux models it and counts violations |
 
 MBn drains into EBn only while EBn has room (H.222.0 §2.4.2.3: "If EBn is full, data are not
@@ -563,6 +563,20 @@ passed MPEG-2 stream's own buffers (its level, vbv_buffer_size and bit_rate) go 
 with the switch (`tb_passthrough::MuxParams::mpeg2`); our MPEG-2 encoder's are its format's
 level, its vbv and its ceiling. With our encoders MBn never binds: the output is
 byte-identical to before where nothing switches.
+
+**A passed stream within its own buffer [built 2026-12-01].** The leak method lets MBn hold
+up to its size (BSmux + BSoh, 10,000 bytes at Main level) on top of a full EBn. The
+modulator does not take it so: at every exit from passthrough on the plant (2026-12-01) its
+lead on the passed stream dipped by about 30 ms and took about 6 s to come back. The exact
+T-STD of the wire capture shows why: from the gate's decision to leave, 2 s before the
+switch, EBn was full and MBn held 9 to 10.4 kB (before then at most 0.4 kB). The grant the
+statmux raises for the encoder that takes over had hurried the passed stream's last access
+units into the buffer. So a passed MPEG-2 stream's MBn and EBn together are kept within its
+vbv_buffer_size (`Multiplex::within_bytes`, `LeakMb::within`), and its access units leave at
+the rate the gate planned them at, whatever the grant (`VideoAu::max_bps`, §6.6): the tail
+before a switch out leaves as the stream did before it. A tb-mux test raises the grant by
+3 and 9 Mbit/s for the last 2 s of such a stream: its last five access units leave in the
+same slots as with no raise (before: earlier, with MBn filled).
 
 For MPEG-2 Main Profile at High Level the transport buffer drains far faster than the carrier
 rate, so video bursts are harmless (software-survey §5.3 item 6). The token bucket in §6.3
@@ -632,10 +646,34 @@ It is a property of the mux, not of its inputs (`tb_mux` module documentation):
   for a repeat. An urgent access unit sent ahead of its tokens let a passed CBR stream at
   its cap run ahead of its rate (a first version; `TSTD-MB-OVERFLOW`).
 - A PES that follows the one before back to back starts as soon as its token allows: it can be late
-  only if the one before ended late, which the late rule below prevents. For our encoders
-  every PES enters about `D` before its DTS (400 to 480 ms measured); a passed stream at its
-  cap can end within a few ms of its DTS (the DVD at 7.86 of 8 Mbit/s: 51 of 6,980 PES within
-  33 ms on the plant, none dropped).
+  only if the one before ended late, which the late rule below prevents. A stream at its cap
+  can end a picture within a few ms of its DTS, so the next PES begins within the margin (the
+  DVD at 7.86 of 8 Mbit/s: 51 of 6,980 PES within 33 ms on the plant; a passed 6 Mbit/s DVD
+  stream as little as 4.5 ms before the edge, an encoder at its 8 Mbit/s cap after a switch
+  out 19.3 ms; none dropped, the box's slack for a stream at its cap measured between −2.8
+  and +4.2 ms). The exemption is as narrow as each stream allows **[changed 2026-12-01]**:
+  - *A program that may pass its input's video*: its MPEG-2 encoder's rate control keeps
+    `VIDEO_DRY_MARGIN` of its buffer free (`SessionConfig::vbv_reserve_bits`, the margin at
+    its ceiling: 533,867 bits at 8 Mbit/s). Its rate control works with a buffer delay of
+    `D − m` while the stream (its vbv_buffer_size) and the mux keep `D`; delivered at its
+    rate from `DTS − D`, every picture is then in the decoder's buffer `m` before its DTS, and
+    the PES after it begins at least `m` before the largest DTS sent (an access unit that does
+    not follow back to back begins at its `DTS − D`, which is at least `m` before the DTS
+    before it when `D ≥ m` plus the longest picture, 50 ms: always). The cost is that much less
+    buffer for the rate control (29 % at 480i 8 Mbit/s). Where the session's rate could then not
+    carry its first picture (`tb_m2v_rate::control::first_min`), it opens with its whole
+    buffer.
+  - *A passed stream*: the gate plans each access unit to begin at least `m` before the
+    largest DTS before it wherever its ceiling allows (§9.4, "Pacing"), and the mux sends each
+    at the rate of that plan (below).
+  - *A program that does not pass video, and an H.264 session*: unchanged; their output is
+    byte-identical to before. Our encoders' PES begin about `D` before their DTS (400 to 480 ms
+    measured) except at their cap.
+- An access unit with a planned rate (`VideoAu::max_bps`: a passed stream's, its group's
+  rate) is sent at no more than that rate, or the program's if that is less **[built
+  2026-12-01]**: the token bucket runs at it, for the lateness test too. A grant raised for
+  what follows (the encoder after a switch out) then does not hurry the passed stream's last
+  access units (§6.4).
 
 **vbv_delay of an MPEG-2 repeat** (H.262 §6.3.9, Annex C.3.1). In a stream that codes it,
 picture `n`'s bits enter at `R(n) = d*(n) / (τ(n) − τ(n+1) + t(n+1) − t(n))`, which must be
@@ -688,8 +726,13 @@ repeats (they are not the encoder's).
 the last half second), `video_buffer_dry_over_total`,
 `video_repeats_total{cause=missing|waiting|late|resync}`, `video_repeats_refused_total` (a
 stream whose syntax allows no repeat; a warning, and the PID then runs dry),
-`video_resync_dropped_total`, `video_end_codes_moved_total`. `tb-ts-verify` checks the rule on
-the output independently (`EQAM-VIDEO-DRY`, S1, 50 ms; §11.2).
+`video_resync_dropped_total`, `video_end_codes_moved_total`; and, over the last minute in
+buckets of 5 s, the distribution of the margin of a passed stream's PES and of the encoders'
+(`stream=passed|encoded`, from the mux's histograms of 1 ms, `tb_mux::DryHistogram`):
+`video_dry_margin_least_microseconds` (the least), `video_dry_margin_p1_microseconds` (the
+first percentile) and `video_dry_pes` (PES counted; 0: the two above say nothing)
+**[built 2026-12-01]**. `tb-ts-verify` checks the rule on the output independently
+(`EQAM-VIDEO-DRY`, S1, 50 ms; §11.2).
 
 **What it does not cover.** The mux cannot send what it is not given time for: if the pacer
 skips slots (`mux_underrun_slots_total`, the mux thread behind), the first packet goes late
@@ -699,8 +742,11 @@ sequence header or SPS) is counted and left; such an H.264 stream is never passe
 **[built 2026-12-01]**: the gate refuses it (`PT-H264-REPEAT`, with the same test the repeat
 maker uses, `tb_h264::repeat::syntax_allows`; a stream without VUI timing is already
 ineligible, its frame rate unknown, `PT-FORMAT-RATE`), and the server's own x264 streams never
-have it (the encoder's tests check every access unit). A passed stream that ends back to back
-with its DTS keeps only the stream's own margin (above). A 3:2 film stream that goes on at a
+have it (the encoder's tests check every access unit). A passed stream whose own coding
+leaves less than the margin even at its ceiling (a heavy picture after a long stretch of
+full buffer) keeps what the ceiling allows; `video_dry_margin_least_microseconds{stream=
+"passed"}` shows how close it runs. An encoder at its cap on a program that does not pass
+video keeps no reserve (above). A 3:2 film stream that goes on at a
 key frame that came after the last repeat was made may begin it on the other field (above).
 
 For audio, the mux substitutes the pre-encoded silent AC-3 frame for each missing frame at
@@ -1651,7 +1697,9 @@ has the design); this section is how the server runs them.
   - Into passthrough the gate starts the passed stream as late as its first group still
     fits the ceiling and ends within a frame period of a start at `DTS − D` (a later start
     would leave the stream less in the buffer than its coding counted on, and later groups
-    would need more rate). The encoder codes until its last DTS is at that start (its
+    would need more rate), and, since 2026-12-01, as its access units' dues allow ("The plan"
+    below: its own schedule, the margin within the group, the start before). The encoder codes
+    until its last DTS is at that start (its
     reordering counted) and its last picture is shown before the passed stream's first. For
     H.264 that last picture is an IDR picture, so the random access points across the switch
     are the gap apart, at most SCTE 128-2 §6.4.2.3's 1 s plus less than two pictures; the
@@ -1681,10 +1729,19 @@ has the design); this section is how the server runs them.
     end), the mux's repeats carry the passed stream's cadence (§6.6: a coded vbv_delay gets
     a value of its own; a field pair ends before a repeat) until the encoder's first access
     unit may enter, and the passed stream's end code moves to the end of the last repeat.
-  - MPEG-2 into passthrough: the encoder goes on with its own repeats (host-made all-skipped
-    P pictures) to the frame before the passed stream's first picture; the passed stream enters
-    when its gate planned (earlier, a stream at its cap would stay early and overfill the
-    buffer), and where that is after the last repeat less 66.7 ms the mux repeats more.
+  - MPEG-2 into passthrough **[changed 2026-12-01]**: the encoder ends with its last picture
+    (decoded by the passed stream's `not_before`), and the mux's repeats of it (§6.6: a few
+    hundred bytes each) carry the cadence until the passed stream's first access unit may
+    enter, when its gate planned (earlier, a stream at its cap would stay early and overfill
+    the buffer). Until 2026-12-01 the encoder went on to the frame before the passed stream's
+    first picture by coding its last frame again: at its cap those pictures were full size (120
+    to 320 kB at 8 Mbit/s on bagel), their delivery ran past `not_before`, and the passed
+    stream, queued behind them, began late: on the plant 115 and 112 ms before its first DTS
+    where its plan said about 270, its next access units 38 to 66 ms before theirs. Delivered
+    at its ceiling, barely above its own rate, it stayed that far behind for many seconds: 11 s
+    on, a heavy group (an I picture of 84 kB, two B pictures and an I picture of 57 kB) reached
+    the head of the queue 62 to 67 ms before its DTS where 79 ms were needed, and 12 pictures
+    were dropped as late, at the same point of the clip in every cycle.
   - H.264, either way and at a step: the new stream's first access unit may enter 76.7 ms
     (`SPLICE_MARGIN`: the mux's margin and urgent window; into passthrough the encoder goes on
     that much longer where the passed stream's first picture leaves the time)
@@ -1693,7 +1750,7 @@ has the design); this section is how the server runs them.
     long, the old stream's last two or three pictures and 77 ms of the new one at its rate
     (77 kB at 8 Mbit/s), which a Level 3 CPB of 10 Mbit holds beside them (Annex K.3.3).
   `[experiment] switch_fill = "none"` takes all of this away for comparison (GUIDE §13).
-- **Pacing.** Each group's rate is the least that keeps its delivery within a frame period of
+- **Pacing.** (Changed 2026-12-01: the next item.) Each group's rate is the least that keeps its delivery within a frame period of
   the run delivered as early as possible at the ceiling (or ends before the next group may
   start anyway): delivered group by group at their least rates, a stream coded for a buffer
   ends each group as late as it can and needs ever more (a 480i stream that 3.73 Mbit/s
@@ -1704,6 +1761,55 @@ has the design); this section is how the server runs them.
   2026-11-30]**: with the test's count as each unit's length too, its 4.5 % grew from unit to
   unit, and a DVD stream coded to its own 6 Mbit/s at its buffer's limit needed 6.5 to 7.6
   (`PT-RATE-STREAM`). A claim lasts until the test's end of its last unit.
+- **The plan: the stream's own schedule and the modulator's margin [built 2026-12-01]**
+  (`tb_passthrough::delivery::Planner`). A frame period's lag at a group's end, and a group's
+  rate below the ceiling, left the heavy pictures of a stream at its cap little margin: in the
+  model of the plant's DVD stream its PES began as little as 38 ms before the largest DTS sent
+  before them where delivery at the ceiling gives 71.5, and up to 31 ms after the stream's
+  own schedule. Now each group ends no later than the run delivered at the ceiling (no slack),
+  and each access unit is due by the earliest of:
+  - *its own schedule*, for a stream that codes vbv_delay: the bits from picture n's start
+    code enter the VBV from `t(n) − τ(n)` at R(n) ≤ bit_rate (H.262 Annex C.3.1), so its first
+    byte (the headers before the picture start code) `8 · h / bit_rate` before that. An
+    H.264 stream or MPEG-2 with vbv_delay 0xFFFF fills its buffer at bit_rate while it has room
+    (H.262 Annex C.3.2, H.264 Annex C), which can begin before `DTS − D`, where the mux never
+    begins: it has no due of this kind;
+  - *the modulator's margin*: `VIDEO_DRY_MARGIN` (66.7 ms) before the largest DTS before it on
+    the PID (the run's own; at the switch into passthrough the encoder's, which the mux's
+    repeats keep the margin for);
+  - *where the delivery planned before begins it*, carried alongside: no access unit is
+    planned later than before.
+
+  Each due is made possible from the group's start at the ceiling, so a due never fails a
+  group; every start stays at or after `DTS − D`, every rate at or below the ceiling, so the
+  buffer argument of `delivery` holds. The rate is the least that meets them. Each access unit
+  carries its group's rate to the mux (`ReleasedAu::max_bps`, §6.6), which sends it no faster,
+  and the switch's latest start (`not_before`) meets the same dues. A synthetic stream shaped
+  after the plant's (`tb-passthrough` `tests/delivery.rs`; no DVD content): over 200 s the
+  least margin 42.7 → 76.1 ms, the latest start against its own schedule +33.3 → 0 ms; with
+  heavier pictures the plan is as early as the ceiling itself (margin 4.9 → 38.3 ms, the
+  ceiling's own), a frame period earlier than before.
+- **The claim stays at the stream's ceiling.** A group's claim is its rate, at most the
+  ceiling (`ts_rate_for` of the lesser of the stream's bit_rate and the program's
+  `max_kbps`); no headroom above it. The stream's own schedule never needs more than its
+  bit_rate (Annex C.3.1: R(n) ≤ bit_rate), and the ceiling's allowance of a PES header and a
+  packet of stuffing per access unit and the PCRs makes delivery at it from `DTS − D` begin
+  every access unit no later than the own schedule (the plant's DVD stream: at least 2.1 ms
+  earlier, 14.6 at the median); delivered faster than its bit_rate, a stream that keeps its
+  buffer full (the DVD stream: 99.3 %) would gain little and overfill vbv_buffer_size. So
+  `PT-RATE-CEILING` and the configuration's worst case (every passing program funded at its
+  `max_kbps`) check what they checked. Since every access unit is sent at its plan, the
+  program's grant is no longer what hurries a passed stream: before, the grant was the
+  largest claim released and not over (often the ceiling for all), and at the exit the
+  encoder's.
+- **What the stream's vbv_delay means (measured 2026-12-01).** The plant's DVD stream (dvd1,
+  720×480i, 6 Mbit/s, vbv_buffer_size 112, 6,308 pictures) read against its pictures' own
+  decoding times (the gate's stamps, on the frame grid; the clip's own PES time stamps step
+  2,970 and 3,060 ticks of 90 kHz, 3,003 on average, and on them R(n) scatters by about 1.5 %
+  around bit_rate), R(n) is 6.000 Mbit/s to 0.2 % throughout: the
+  vbv_delay values are its own 6 Mbit/s schedule, not the DVD's 10.08 Mbit/s multiplex, and
+  the VBV under that schedule holds at most 99.3 % of vbv_buffer_size (1 underflow: the clip's
+  last picture, cut).
 - **Access units, by service type.** The audio gate cuts the input into access units, not
   syncframes: an AC-3 frame, or E-AC-3 independent substream 0 with the substream frames
   after it (A/52 §E2.3.1.2, §G3.3). An access unit is whole when the next one starts or when
@@ -2218,6 +2324,22 @@ splices enter 76.7 ms before the old stream's last DTS, `tb-ts-verify` checks th
 (`video_buffer_dry_margin_microseconds`). The scripts and captures of the investigation are
 not in the repository; the plant runs that confirm the construction are listed in STATUS.
 
+**A passed stream at its cap [measured 2026-12-01, built: §6.4, §6.6, §9.4].** Three runs on
+the plant with the DVD stream passed (6 Mbit/s CBR, vbv_delay coded, at its cap), one
+steady and two with passthrough held off 10 s of every 30 (`[experiment]`), against
+captures of the server's output and of the RF:
+
+| Seen | Measured | Cause | Now |
+|---|---|---|---|
+| The passed stream's PES close to the edge in steady state | `dry` −30 to −4.5 ms (the box's slack for a stream at its cap between −2.8 and +4.2 ms), its start up to 84 ms after its own vbv_delay schedule; an even flow at its ceiling | The stream began up to 155 ms after its plan at the switch into passthrough, queued behind the outgoing encoder's last pictures (its frame coded again, full size at its cap), and at its ceiling, barely above its own rate, never caught up; the gate's plan itself lagged the ceiling's by up to a frame period | The encoder ends at its last picture and the mux repeats (§9.4); the plan keeps the own schedule and the margin where the ceiling allows; on bagel no passed PES within 66.7 ms |
+| The box's lead dips about 30 ms at every exit from passthrough, back after about 6 s | The exact T-STD of the capture: from the gate's decision to leave, EBn full and MBn holding 9 to 10.4 kB, 2 s long | The grant raised for the encoder that follows hurried the passed stream's tail | The tail leaves at its planned rate (`VideoAu::max_bps`), MBn and EBn within vbv_buffer_size (§6.4) |
+| An encoder at its 8 Mbit/s cap after an exit | its back-to-back PES at `dry` −19.3 ms while the box's lead was about −17 | A capped stream ends pictures just before their DTS | A passthrough program's encoder keeps the margin free (§6.6) |
+| 12 pictures dropped as late inside passthrough, twice a cycle of the clip | an I picture of 57 kB reached the head of the queue 62 to 67 ms before its DTS, 79 ms needed | The late start at the switch, 11 s before | As the first row |
+
+The box's own lead on a passed stream at its cap moves by tens of milliseconds as it
+retimes (`c` from −30 to +60 ms through a passthrough segment), so the server keeps the
+margin of §6.6 for passed streams too, wherever the stream's ceiling allows it.
+
 ### 10.6 Who sends each datagram at its time **[built]**
 
 The pacer thread sent each datagram itself, at its time: a thread of a general-purpose
@@ -2407,6 +2529,7 @@ over OTLP/HTTP **[built]** (SERVER.md §6 "Telemetry").
 | Program | `program_source{carrier,program}` (1 live, 2 standby, 3 slate); `source_switches_total`; `frames_repeated_total`; `frames_dropped_total`; `encoder_restarts_total`; `encode_seconds` (histogram); `video_queue_seconds`; `audio_queue_seconds` |
 | Video hub **[built]** | `video_ticks_total`; `video_tick_microseconds_total` (the encoder's work per tick, summed: over an interval, its gain divided by the gain of `video_ticks_total` and by the period is the share of the frame period the encoder needs); `video_tick_max_microseconds` (the longest tick of the last second); `video_tick_period_microseconds`; `video_ticks_late_total` (ticks that ended after their deadline, 85 % of the period) |
 | Timeline | `timeline_resets_total{input}`; `skew_ppm{input}`; `jitter_buffer_seconds{input}`; `decode_errors_total{input}`; `input_connected{input}` |
+| Video PID margin (§6.6) **[built]** | `video_buffer_dry_margin_microseconds`, `video_buffer_dry_over_total`, `video_repeats_total{cause}` and the others of §6.6; over the last minute `video_dry_margin_least_microseconds{stream}`, `video_dry_margin_p1_microseconds{stream}`, `video_dry_pes{stream}` with stream = passed, encoded **[built 2026-12-01]** |
 | Statmux | `rate_cap_bps{carrier,program}`; `delivery_rate_bps{carrier,program}`; `complexity{carrier,program}`; `avg_qp{carrier,program}`; `rate_changes_total`; `pool_unallocated_bps{carrier}` |
 | Audio | `loudness_lkfs{carrier,program,track}`; `gain_db{…}`; `silence_frames_total{…}` |
 | Clock | `clock_frequency_error_ppm`; `clock_synchronized`; `stt_utc_error_seconds` |

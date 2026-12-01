@@ -920,8 +920,11 @@ program (`carrier`, `program` labels):
 
 | Metric | What |
 |---|---|
-| `video_buffer_dry_margin_microseconds` | The least margin of the last half second: how long before the video buffer would have run dry by the modulator's rule the PES began. About 400,000 for our encoders; 76,700 while repeats fill; below 66,700 only for a passed stream that runs at its cap |
+| `video_buffer_dry_margin_microseconds` | The least margin of the last half second: how long before the video buffer would have run dry by the modulator's rule the PES began. About 400,000 for our encoders; 76,700 while repeats fill; below 66,700 only for a stream that runs at its cap: a passed stream whose own coding leaves less, or the encoder of a program that does not pass video |
 | `video_buffer_dry_over_total` | PES that began less than 66.7 ms from that edge |
+| `video_dry_margin_least_microseconds{stream}` | Over the last minute, the least margin of the PES of a passed stream (`stream="passed"`) and of the encoders (`"encoded"`). A passed stream is planned to keep 66,700 or more wherever its own rate allows; less means its own coding leaves less, and the carrier depends on the box's slack (about 0 for a stream at its cap) |
+| `video_dry_margin_p1_microseconds{stream}` | The first percentile of the same: how close the channel runs, not only its worst moment |
+| `video_dry_pes{stream}` | PES counted in that minute (0: the two above say nothing) |
 | `video_repeats_total{cause}` | Repeats sent: `missing` (the encoder or passed stream had not delivered), `waiting` (the next picture may not enter the buffers yet, at a switch), `late` (it came too late and was dropped), `resync` (pictures up to a key frame were being dropped) |
 | `video_repeats_refused_total` | A repeat was due and the stream's syntax allowed none (a warning in the log): the carrier may drop |
 | `video_resync_dropped_total` | Pictures dropped after repeats until a key frame |
@@ -1301,9 +1304,11 @@ one frame period, in PTS and in DTS. A repeat is a P picture whose macroblocks a
 picture before (the pictures the encoder makes when it sheds or holds a picture): a few
 hundred bytes.
 
-- Between two encoder sessions (a step, `switch_every_s`), and into passthrough, the outgoing
-  session codes the repeats. The gap before the new stream is what it was (about D), now
-  filled.
+- Between two encoder sessions (a step, `switch_every_s`), the outgoing session codes the
+  repeats. The gap before the new stream is what it was (about D), now filled. Into
+  passthrough the mux makes them (since 2026-12-01): the outgoing encoder's own were its last
+  frame coded again, full size at its cap, and the passed stream queued behind them began late
+  (SPEC §9.4).
 - Out of passthrough, repeats are appended to the passed stream in its own sequence and GOP
   (`tb_m2v_syntax::tail`): temporal_reference counts on, the field parity goes on, vbv_delay
   0xFFFF. A stream that ends half a frame period off the program's grid (soft telecine) gets a

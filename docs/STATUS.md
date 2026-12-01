@@ -838,8 +838,60 @@ Open:
   picture (57 to 172 kB at 6 Mbit/s) was dropped as late with the pictures to the next key
   frame (29 in all; the gaps above). The same happened in a 100 s run before the MBn change
   (15 mux repeats, no drop). Not found why; the PID never ran dry and the field order held.
+  A likely cause, found 2026-12-01 at the switch into passthrough (below) and not checked
+  here: the hub's fill codes the session's last frame again, full size at its cap, so the
+  new session's first pictures queue behind it.
 - Not verified: nixark, the plant, TVs; H.264 film content in real time (offline slate
   only); a raster change and a step-down of a film program in real time (unit tests only).
+
+**A passed stream at its cap: the plan, the switch in, the exits (2026-12-01, bagel, RX 7900
+XTX).** SPEC §6.4, §6.6, §9.4, §10.5. The plant (w01–w03) showed a passed DVD stream at
+`dry` −30 to −4.5 ms in steady state, the box's lead dipping 30 ms at every exit, an encoder
+at its cap after an exit at −19.3 ms, and 12 pictures dropped as late twice a clip cycle.
+Found: the switch into passthrough queued the passed stream behind the encoder's fill (its
+last frame coded again, full size at its cap), so it began up to 155 ms late and never caught
+up at its ceiling; the plan lagged the ceiling's by up to a frame period; the grant raised for
+the encoder hurried the passed tail (EBn full, MBn 9 to 10.4 kB in the plant capture's exact
+T-STD). Built: the plan with the own schedule and the margin (`delivery::Planner`), access
+units at their planned rate (`VideoAu::max_bps`), a passed stream's buffers within its
+vbv_buffer_size, the mux's repeats in place of the encoder's fill, a passthrough program's
+encoder keeping the margin free (`vbv_reserve_bits`), the minute's margin metrics.
+
+- **The DVD stream's vbv_delay** (dvd1, 6,308 pictures, read here): on the frame grid R(n) =
+  6.000 Mbit/s to 0.2 %, the VBV under it at most 99.3 % full: its own 6 Mbit/s schedule, not
+  the DVD's multiplex rate. Delivery at the ceiling from `DTS − D` begins every picture at
+  least 2.1 ms before that schedule.
+- **Tests.** `tb-passthrough` `tests/delivery.rs` (a synthetic stream shaped after dvd1; no
+  DVD content): 200 s, least margin 42.7 → 76.1 ms, start against the own schedule at most
+  +33.3 → 0 ms; heavier pictures: as early as the ceiling (4.9 → 38.3 ms); no unit later than
+  before, none before `DTS − D`, none above the ceiling, 16 seeds; replayed through tb-mux,
+  `tb-ts-verify` 0 T-STD and `EQAM-VIDEO-DRY`, and a grant raised 3 Mbit/s for the last 2 s
+  changes nothing. `tb-mux` `tests/tstd_switch.rs`: with planned rates and the bound the last
+  five access units before a switch out leave in the same slots with the grant raised 3 or
+  9 Mbit/s (main's: earlier).
+- **Real time, 430 s each, the plant's w02 setup** (one 480i MPEG-2 program, 8 Mbit/s, statmux,
+  dvd1 from a looping file, `[experiment] pass_block` 30/10: 14 entries and 14 exits),
+  carrier to a file, this branch against `main`:
+
+  | | `main` | this branch |
+  |---|---|---|
+  | Passed PES within 66.7 ms of the edge | 138 of 8,442 | 0 of 8,449 |
+  | Passed `dry` max, steady (p99.9) | −27.4 ms (−40.1) | −75.7 ms (−84.9) |
+  | Passed, last 2.5 s before an exit | max +22.3 (the first entry's start) | max −73.1 |
+  | Start against the own schedule, max (p99) | +74.2 ms (+66.8) | −1.8 ms (−2.1) |
+  | Buffer held in the last 2.5 s before an exit, over vbv_buffer_size | +6.0 to +9.7 kB, every exit | −7.9 kB or less, every exit |
+  | Encoder PES within 66.7 ms after the startup | 66 (also 2.2 s after an exit) | 0 |
+  | Late drops after the startup | 2 | 0 |
+  | `tb-ts-verify` S1/S2 | 1 `EQAM-VIDEO-DRY` + 1 EB underflow (the first entry) | 1 CC error where the host stalled 10.6 ms (273 slots skipped, the self-check's PCR accuracy there) |
+
+  Both builds drop pictures as late in the first 12 s, while the encoder codes before the
+  first entry (5 to 7 lines, at a mux rate of 6.69 Mbit/s): not looked into.
+- **Unchanged without passthrough.** Offline, 20 s, statmux on, a 480i and a 720p program of
+  each codec (`TB_OFFLINE_UNIX0` fixed): the carrier is byte-identical to `main`'s
+  (93,605,012 bytes).
+
+Not verified: the plant (the runs to make are in the report of this change), nixark, TVs;
+H.264 passthrough's entry and its x264 encoder (no reserve); 0xFFFF streams in real time.
 
 ### 1.7 The modulator
 
