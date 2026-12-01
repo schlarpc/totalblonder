@@ -44,7 +44,7 @@ fn run_mux(
                     pending[i] = Some(au);
                     break;
                 }
-                match m.push_video(i, au) {
+                match m.push_video(tb_mux::ProgramKey(i as u32), au) {
                     Ok(()) => {}
                     Err(PushError::Full) => panic!("queue full"),
                     Err(e) => panic!("{e}"),
@@ -52,8 +52,8 @@ fn run_mux(
             }
             while audio_next[i] < now + 100 * MS {
                 m.push_audio(
-                    i,
-                    0,
+                    tb_mux::ProgramKey(i as u32),
+                    tb_ts::Pid::new(0x34 + 0x10 * i as u16).unwrap(),
                     AudioAu {
                         data: vec![0x0B; 768],
                         pts: Stc(audio_next[i]),
@@ -127,7 +127,7 @@ fn a_guide_flood_stays_inside_the_table_budget() {
         "{r:?}"
     );
     for i in 0..usize::from(programs) {
-        let s = m.program_stats(i).unwrap();
+        let s = m.program_stats(tb_mux::ProgramKey(i as u32)).unwrap();
         assert_eq!((s.video_dropped, s.audio_dropped), (0, 0), "{s:?}");
     }
     for (pid, g) in &r.pcr_max_gap {
@@ -219,7 +219,7 @@ fn two_programs_twenty_seconds() {
         assert!(*g <= max * MS, "table {tid:#x} on {pid:#x}: {} ms", g / MS);
     }
     for i in 0..2 {
-        let s = m.program_stats(i).unwrap();
+        let s = m.program_stats(tb_mux::ProgramKey(i as u32)).unwrap();
         assert_eq!((s.video_dropped, s.audio_dropped), (0, 0));
         // 20 s minus the start-up delay.
         assert!(s.video_aus > 500, "{s:?}");
@@ -240,7 +240,7 @@ fn six_programs_near_capacity() {
         "{r:?}"
     );
     for i in 0..6 {
-        let s = m.program_stats(i).unwrap();
+        let s = m.program_stats(tb_mux::ProgramKey(i as u32)).unwrap();
         assert_eq!((s.video_dropped, s.audio_dropped), (0, 0), "{s:?}");
     }
 }
@@ -256,7 +256,12 @@ fn starved_encoder_keeps_pcr_and_tables() {
     let r = check(m.clock(), &out, &[0x31], &[0x34]);
     assert_eq!((r.cc_errors, r.pcr_wrong), (0, 0));
     assert!(r.pcr_max_gap[&0x31] <= 31 * MS);
-    assert!(m.program_stats(0).unwrap().pcr_only_packets > 60);
+    assert!(
+        m.program_stats(tb_mux::ProgramKey(0))
+            .unwrap()
+            .pcr_only_packets
+            > 60
+    );
 }
 
 #[test]
@@ -270,12 +275,12 @@ fn late_access_units_drop_to_the_next_key_frame() {
     };
     // The first GOP is due almost at once: too late at 4 Mbit/s for the I picture.
     for _ in 0..30 {
-        m.push_video(0, v.next_au()).unwrap();
+        m.push_video(tb_mux::ProgramKey(0), v.next_au()).unwrap();
     }
     for _ in 0..(38_800_000 / 1504 * 2) {
         m.next_slot();
     }
-    let s = m.program_stats(0).unwrap();
+    let s = m.program_stats(tb_mux::ProgramKey(0)).unwrap();
     assert!(s.video_dropped >= 1);
     // Dropping stops at the second GOP's key frame, which arrives in time.
     assert!(s.video_aus >= 1, "{s:?}");
@@ -316,7 +321,7 @@ fn a_stream_in_another_format_starts_under_its_own_parameters() {
     for _ in 0..15 {
         let au = old.next_au();
         last_old_dts = au.dts.0;
-        m.push_video(0, au).unwrap();
+        m.push_video(tb_mux::ProgramKey(0), au).unwrap();
     }
     let d_new = 12_420_000; // 0.46 s
     let gap = d_new + 3 * FRAME;
@@ -338,11 +343,11 @@ fn a_stream_in_another_format_starts_under_its_own_parameters() {
                 not_before: None,
             });
         }
-        m.push_video(0, au).unwrap();
+        m.push_video(tb_mux::ProgramKey(0), au).unwrap();
     }
     // Run until both GOPs are out, noting when each PES starts on the video PID.
     let starts = pes_starts(&mut m, 3);
-    let s = m.program_stats(0).unwrap();
+    let s = m.program_stats(tb_mux::ProgramKey(0)).unwrap();
     assert_eq!(
         (s.video_aus, s.video_dropped, s.reconfigs),
         (30, 0, 1),
@@ -419,7 +424,7 @@ fn a_new_stream_waits_for_not_before() {
     for _ in 0..15 {
         let au = old.next_au();
         last_old_dts = au.dts.0;
-        m.push_video(0, au).unwrap();
+        m.push_video(tb_mux::ProgramKey(0), au).unwrap();
     }
     let mut new = FakeVideo {
         t0: last_old_dts + 5 * FRAME,
@@ -439,10 +444,10 @@ fn a_new_stream_waits_for_not_before() {
                 not_before: Some(Stc(last_old_dts)),
             });
         }
-        m.push_video(0, au).unwrap();
+        m.push_video(tb_mux::ProgramKey(0), au).unwrap();
     }
     let starts = pes_starts(&mut m, 3);
-    let s = m.program_stats(0).unwrap();
+    let s = m.program_stats(tb_mux::ProgramKey(0)).unwrap();
     assert_eq!((s.video_aus, s.video_dropped), (30, 0), "{s:?}");
     let news: Vec<_> = starts
         .iter()
@@ -472,8 +477,8 @@ fn a_new_stream_waits_for_not_before() {
     assert_eq!(r.not_before, Some(Stc(last_old_dts)));
     assert_eq!(r.buffer_delay, (D, D));
     assert!(m.take_switch_reports().is_empty());
-    assert!(m.take_dts_margin(0).is_some());
-    assert_eq!(m.take_dts_margin(0), None);
+    assert!(m.take_dts_margin(tb_mux::ProgramKey(0)).is_some());
+    assert_eq!(m.take_dts_margin(tb_mux::ProgramKey(0)), None);
 }
 
 /// Programs at different rates that together fill the video pool, as a statmux leaves them.
@@ -487,6 +492,7 @@ fn uneven(depth: u64, rates: &[u64], seconds: u64) -> tb_mux::Mux {
         .map(|(i, &es)| {
             let base = 0x30 + 0x10 * i as u16;
             ProgramConfig {
+                key: tb_mux::ProgramKey(i as u32),
                 number: i as u16 + 1,
                 video: VideoConfig {
                     pid: Pid::new(base + 1).unwrap(),
@@ -568,12 +574,12 @@ fn uneven(depth: u64, rates: &[u64], seconds: u64) -> tb_mux::Mux {
                     pending[i] = Some(au);
                     break;
                 }
-                m.push_video(i, au).unwrap();
+                m.push_video(tb_mux::ProgramKey(i as u32), au).unwrap();
             }
             while audio_next[i] < now + 100 * MS {
                 m.push_audio(
-                    i,
-                    0,
+                    tb_mux::ProgramKey(i as u32),
+                    tb_ts::Pid::new(0x34 + 0x10 * i as u16).unwrap(),
                     AudioAu {
                         data: vec![0x0B; 1536],
                         pts: Stc(audio_next[i]),
@@ -594,7 +600,7 @@ fn uneven_programs_filling_the_pool_lose_nothing() {
     let rates = [10_500_000, 6_500_000, 3_000_000, 9_500_000, 5_000_000];
     let m = uneven(4, &rates, 30);
     for i in 0..rates.len() {
-        let s = m.program_stats(i).unwrap();
+        let s = m.program_stats(tb_mux::ProgramKey(i as u32)).unwrap();
         assert_eq!((s.video_dropped, s.audio_dropped), (0, 0), "{i}: {s:?}");
     }
 }

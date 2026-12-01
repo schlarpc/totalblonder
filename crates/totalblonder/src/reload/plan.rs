@@ -58,7 +58,7 @@ impl Limits {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TablesChange {
     /// Each carrier's lineup, by carrier id (names changed in it).
-    pub lineups: Vec<(u8, tb_psip::lineup::Carrier)>,
+    pub lineups: Vec<(crate::ids::CarrierId, tb_psip::lineup::Carrier)>,
     /// The guide's settings.
     pub guide: tb_psip::build::GuideConfig,
     /// The rating systems of our own.
@@ -548,7 +548,11 @@ fn carrier(a: &CarrierPlan, b: &CarrierPlan, v: &mut Vec<Refusal>) {
                 }
             };
         }
-        field!(index, "program number", "PIDs follow it");
+        field!(
+            id,
+            "the program",
+            "a program added, moved or given another number is a new program"
+        );
         field!(audio, "audio", "a program's audio tracks are made at start");
         field!(live, "live input", "a program's inputs are wired at start");
         field!(

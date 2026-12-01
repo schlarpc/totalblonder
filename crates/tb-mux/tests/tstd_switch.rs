@@ -166,6 +166,7 @@ fn replay(boost: u64, gap: u64) -> (Vec<(Rule, u64)>, ProgramStats) {
         rate: TsRate::DEFAULT,
         stc0: Stc(1_000_000_000),
         programs: vec![ProgramConfig {
+            key: tb_mux::ProgramKey(0),
             number: 1,
             video: VideoConfig::new(Pid::new(VPID).unwrap(), &tstd, ts_rate, d),
             audio: vec![AudioConfig::ac3(Pid::new(0x34).unwrap())],
@@ -221,12 +222,13 @@ fn replay(boost: u64, gap: u64) -> (Vec<(Rule, u64)>, ProgramStats) {
         let now = m.clock().stc(m.slot()).0;
         // each access unit is there well before it may go (`DTS − D`)
         while next < aus.len() && aus[next].dts.0 <= now + STC_HZ {
-            m.push_video(0, aus[next].clone()).unwrap();
+            m.push_video(tb_mux::ProgramKey(0), aus[next].clone())
+                .unwrap();
             next += 1;
         }
         if !boosted && now >= t0 + 3 * STC_HZ {
             boosted = true;
-            m.set_video_rate(0, ts_rate + boost);
+            m.set_video_rate(tb_mux::ProgramKey(0), ts_rate + boost);
         }
         let (_, pkt) = m.next_slot();
         bytes.extend_from_slice(&pkt.0);
@@ -246,7 +248,7 @@ fn replay(boost: u64, gap: u64) -> (Vec<(Rule, u64)>, ProgramStats) {
     .into_iter()
     .map(|r| (r, report.count(r)))
     .collect();
-    (found, m.program_stats(0).unwrap())
+    (found, m.program_stats(tb_mux::ProgramKey(0)).unwrap())
 }
 
 /// The replay with the grant raised by 3 Mbit/s for the last two seconds of the passed

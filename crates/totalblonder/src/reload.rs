@@ -223,6 +223,8 @@ pub struct Reloader {
     targets: Targets,
     status: SharedStatus,
     stats: ReloadStats,
+    /// The ids new programs take (`crate::ids`): never one given before.
+    ids: crate::ids::IdAlloc,
     /// The host plans are loaded for (`None`: this one, read at each reload).
     pub host: Option<Host>,
 }
@@ -247,6 +249,7 @@ impl Reloader {
         stats.generation.set(1);
         let limits = Limits::of(&plant);
         Reloader {
+            ids: crate::ids::IdAlloc::after(&plant),
             text,
             plant,
             limits,
@@ -325,7 +328,7 @@ impl Reloader {
             }
         };
         let host = self.host.clone().unwrap_or_else(Host::from_env);
-        let new = match crate::config::load_with(&text, &host) {
+        let mut new = match crate::config::load_with(&text, &host) {
             Ok(p) => p,
             Err(e) => {
                 r.error = Some(format!("{}: {e}", path.display()));
@@ -343,6 +346,8 @@ impl Reloader {
                 return r;
             }
         }
+        // (a program that stays where it is keeps its id; any other is a new program)
+        crate::ids::carry(&self.plant, &mut new, &mut self.ids);
         // 2. what changed, and what applying it takes
         let (Ok(old_t), Ok(new_t)) = (
             toml::from_str::<toml::Table>(&self.text),

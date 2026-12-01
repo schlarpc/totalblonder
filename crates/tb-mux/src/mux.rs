@@ -177,9 +177,22 @@ impl AudioConfig {
     }
 }
 
+/// A program's identity in a mux, given by the caller: every call names a program by it,
+/// never by a place in a list, so a program added or removed cannot be confused with another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ProgramKey(pub u32);
+
+impl std::fmt::Display for ProgramKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "#{}", self.0)
+    }
+}
+
 /// One program.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProgramConfig {
+    /// Its identity in the mux.
+    pub key: ProgramKey,
     /// Its program number (to find its PMT in table sets).
     pub number: u16,
     /// Video.
@@ -215,6 +228,9 @@ pub enum ConfigError {
     /// A PID is reserved or used twice.
     #[error("PID {0} reserved or used twice")]
     Pid(Pid),
+    /// A program key or a program number is used twice.
+    #[error("program {0} given twice (its key or its number)")]
+    Program(ProgramKey),
     /// The PCR interval is zero or above 100 ms (Rec. §2.7.2).
     #[error("PCR interval must be in (0, 100 ms]")]
     PcrInterval,
@@ -379,8 +395,8 @@ impl AudioReconfig {
 pub enum Stream {
     /// Its video.
     Video,
-    /// Its audio track `.0`.
-    Audio(usize),
+    /// Its audio track on PID `.0`.
+    Audio(Pid),
 }
 
 /// Why an access unit was refused.
@@ -545,8 +561,10 @@ pub const SWITCH_REPORT_AUS: usize = 5;
 /// Kept for correlation with what a receiver or the modulator does at the switch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwitchReport {
-    /// The program's index.
-    pub program: usize,
+    /// The program.
+    pub program: ProgramKey,
+    /// Its program number.
+    pub number: u16,
     /// The old stream's last access units ([`SWITCH_REPORT_AUS`] at most), in order.
     pub old: Vec<AuDelivery>,
     /// The new stream's first access units ([`SWITCH_REPORT_AUS`] at most), in order.
@@ -851,6 +869,7 @@ struct AudioState {
 }
 
 struct ProgramState {
+    key: ProgramKey,
     number: u16,
     pcr_interval: u64,
     /// Changes of its PMT not yet in effect, in order (SPEC §7.8).
@@ -875,6 +894,10 @@ pub struct Mux {
     reports: VecDeque<SwitchReport>,
 }
 
+fn find_mut(programs: &mut [ProgramState], key: ProgramKey) -> Option<&mut ProgramState> {
+    programs.iter_mut().find(|p| p.key == key)
+}
+
 fn reserved(p: Pid) -> bool {
     p.get() < 0x0010
         || p == Pid::PSIP_BASE
@@ -887,7 +910,13 @@ impl Mux {
     pub fn new(cfg: MuxConfig) -> Result<Mux, ConfigError> {
         let mut seen = Vec::new();
         let mut video_total = 0u64;
-        for p in &cfg.programs {
+        for (k, p) in cfg.programs.iter().enumerate() {
+            if cfg.programs[..k]
+                .iter()
+                .any(|o| o.key == p.key || o.number == p.number)
+            {
+                return Err(ConfigError::Program(p.key));
+            }
             if p.pcr_interval == 0 || p.pcr_interval > 100 * MS {
                 return Err(ConfigError::PcrInterval);
             }
@@ -917,6 +946,7 @@ impl Mux {
             .programs
             .iter()
             .map(|p| ProgramState {
+                key: p.key,
                 number: p.number,
                 pcr_interval: p.pcr_interval,
                 changes: VecDeque::new(),
@@ -984,6 +1014,20 @@ impl Mux {
         })
     }
 
+    fn program(&self, key: ProgramKey) -> Option<&ProgramState> {
+        self.programs.iter().find(|p| p.key == key)
+    }
+
+    /// The program number of the program `key`.
+    pub fn program_number(&self, key: ProgramKey) -> Option<u16> {
+        self.program(key).map(|p| p.number)
+    }
+
+    /// The programs' keys, in the order they were given.
+    pub fn programs(&self) -> impl Iterator<Item = ProgramKey> + '_ {
+        self.programs.iter().map(|p| p.key)
+    }
+
     /// The slot clock.
     pub fn clock(&self) -> &SlotClock {
         &self.clock
@@ -1000,8 +1044,8 @@ impl Mux {
     }
 
     /// Counters of program `i`.
-    pub fn program_stats(&self, i: usize) -> Option<ProgramStats> {
-        self.programs.get(i).map(|p| p.stats)
+    pub fn program_stats(&self, key: ProgramKey) -> Option<ProgramStats> {
+        self.program(key).map(|p| p.stats)
     }
 
     /// Per-table statistics of the carousel.
@@ -1060,15 +1104,27 @@ impl Mux {
     /// effect, in order: one whose access unit never comes (refused, or given up as late)
     /// takes effect just before the next switch of its stream, so the version on air steps
     /// by one at each.
-    pub fn pmt_at(&mut self, i: usize, stream: Stream, table: Table) -> Result<(), PushError> {
-        let p = self.programs.get_mut(i).ok_or(PushError::NoStream)?;
+    pub fn pmt_at(
+        &mut self,
+        key: ProgramKey,
+        stream: Stream,
+        table: Table,
+    ) -> Result<(), PushError> {
+        let p = find_mut(&mut self.programs, key).ok_or(PushError::NoStream)?;
         let ours = tb_psip::lineup::ProgramNumber::new(p.number).map(TableKind::Pmt);
         if ours != Some(table.kind) {
             return Err(PushError::NotPmt);
         }
         let next = match stream {
             Stream::Video => &mut p.video.next_switch,
-            Stream::Audio(t) => &mut p.audio.get_mut(t).ok_or(PushError::NoStream)?.next_switch,
+            Stream::Audio(pid) => {
+                &mut p
+                    .audio
+                    .iter_mut()
+                    .find(|a| a.cfg.pid == pid)
+                    .ok_or(PushError::NoStream)?
+                    .next_switch
+            }
         };
         let id = self.switch_ids;
         self.switch_ids += 1;
@@ -1093,18 +1149,16 @@ impl Mux {
     /// The largest `dry` of program `i`'s video PES since the last call: the slot of a PES's
     /// first packet less the largest DTS sent before it on the PID, ticks (`None`: none was
     /// started). Kept below `−VIDEO_DRY_MARGIN` by construction (module documentation).
-    pub fn take_dry(&mut self, i: usize) -> Option<i64> {
-        self.programs
-            .get_mut(i)
-            .and_then(|p| p.video.window_dry.take())
+    pub fn take_dry(&mut self, key: ProgramKey) -> Option<i64> {
+        find_mut(&mut self.programs, key).and_then(|p| p.video.window_dry.take())
     }
 
     /// Turns the guarantee that program `i`'s video PID never runs dry on or off (on by
     /// default). Off, a stream that leaves a hole is sent as it is, and end codes stay where
     /// they are: for comparison on the plant (`[experiment]`, GUIDE §13), never in
     /// production.
-    pub fn set_dry_guard(&mut self, i: usize, on: bool) {
-        if let Some(p) = self.programs.get_mut(i) {
+    pub fn set_dry_guard(&mut self, key: ProgramKey, on: bool) {
+        if let Some(p) = find_mut(&mut self.programs, key) {
             p.video.guard = on;
         }
     }
@@ -1112,8 +1166,8 @@ impl Mux {
     /// An access unit of program `i` was lost before it reached the mux (the producer's
     /// channel was full): the next one pushed may refer to it, so it and those after it wait
     /// for a key frame, as after a refused push.
-    pub fn video_lost(&mut self, i: usize) {
-        if let Some(p) = self.programs.get_mut(i) {
+    pub fn video_lost(&mut self, key: ProgramKey) {
+        if let Some(p) = find_mut(&mut self.programs, key) {
             p.video.lost = true;
         }
     }
@@ -1121,18 +1175,16 @@ impl Mux {
     /// Program `i`'s video stream ends with what is queued (a clean stop, said after its last
     /// access unit was pushed): the PID is kept from running dry until the queue is empty, and
     /// no repeat follows the last access unit, whose end code stays.
-    pub fn end_video(&mut self, i: usize) {
-        if let Some(p) = self.programs.get_mut(i) {
+    pub fn end_video(&mut self, key: ProgramKey) {
+        if let Some(p) = find_mut(&mut self.programs, key) {
             p.video.ending = true;
         }
     }
 
     /// The least margin between the end of an access unit's delivery and its DTS of program
     /// `i` since the last call, ticks (`None`: none was sent).
-    pub fn take_dts_margin(&mut self, i: usize) -> Option<u64> {
-        self.programs
-            .get_mut(i)
-            .and_then(|p| p.video.window_margin.take())
+    pub fn take_dts_margin(&mut self, key: ProgramKey) -> Option<u64> {
+        find_mut(&mut self.programs, key).and_then(|p| p.video.window_margin.take())
     }
 
     /// Sets the STC-to-UTC relation used for the STT.
@@ -1142,9 +1194,9 @@ impl Mux {
 
     /// Changes program `i`'s video delivery rate from the current slot on (SPEC §8.5 says
     /// in which order relative to the encoder).
-    pub fn set_video_rate(&mut self, i: usize, bps: u64) {
+    pub fn set_video_rate(&mut self, key: ProgramKey, bps: u64) {
         let now = self.clock.stc(self.slot).0;
-        if let Some(p) = self.programs.get_mut(i) {
+        if let Some(p) = find_mut(&mut self.programs, key) {
             p.video.tokens.set_rate(now, bps);
             p.video.cfg.rate_bps = bps;
         }
@@ -1162,8 +1214,8 @@ impl Mux {
     }
 
     /// Queued video of program `i`: (access units, bytes).
-    pub fn video_queue(&self, i: usize) -> Option<(usize, usize)> {
-        self.programs.get(i).map(|p| {
+    pub fn video_queue(&self, key: ProgramKey) -> Option<(usize, usize)> {
+        self.program(key).map(|p| {
             (
                 p.video.queue.len(),
                 p.video.queue.iter().map(|a| a.au.data.len()).sum(),
@@ -1172,8 +1224,10 @@ impl Mux {
     }
 
     /// Queues a video access unit of program `i`.
-    pub fn push_video(&mut self, i: usize, au: VideoAu) -> Result<(), PushError> {
-        let v = &mut self.programs.get_mut(i).ok_or(PushError::NoStream)?.video;
+    pub fn push_video(&mut self, key: ProgramKey, au: VideoAu) -> Result<(), PushError> {
+        let v = &mut find_mut(&mut self.programs, key)
+            .ok_or(PushError::NoStream)?
+            .video;
         if v.queue.len() >= self.queue_limit {
             v.lost = true;
             return Err(PushError::Full);
@@ -1200,11 +1254,9 @@ impl Mux {
     }
 
     /// Queues an audio frame of program `i`, track `t`.
-    pub fn push_audio(&mut self, i: usize, t: usize, au: AudioAu) -> Result<(), PushError> {
-        let a = self
-            .programs
-            .get_mut(i)
-            .and_then(|p| p.audio.get_mut(t))
+    pub fn push_audio(&mut self, key: ProgramKey, pid: Pid, au: AudioAu) -> Result<(), PushError> {
+        let a = find_mut(&mut self.programs, key)
+            .and_then(|p| p.audio.iter_mut().find(|a| a.cfg.pid == pid))
             .ok_or(PushError::NoStream)?;
         if a.queue.len() >= self.queue_limit {
             return Err(PushError::Full);
@@ -1465,7 +1517,8 @@ impl Mux {
                             push_report(&mut self.reports, done);
                         }
                         v.switch = Some(SwitchReport {
-                            program: i,
+                            program: p.key,
+                            number: p.number,
                             old: v.recent.drain(..).collect(),
                             new: Vec::new(),
                             rate_bps: (before.0, v.cfg.rate_bps),

@@ -195,13 +195,13 @@ fn run_ending(
     for _ in 0..slots {
         let now = m.clock().stc(m.slot()).0;
         while next < queue.len() && queue[next].0 <= now {
-            match m.push_video(0, queue[next].1.clone()) {
+            match m.push_video(tb_mux::ProgramKey(0), queue[next].1.clone()) {
                 Ok(()) | Err(PushError::Full) => {}
                 Err(e) => panic!("{e}"),
             }
             next += 1;
             if end && next == queue.len() {
-                m.end_video(0);
+                m.end_video(tb_mux::ProgramKey(0));
             }
         }
         let (slot, p) = m.next_slot();
@@ -291,7 +291,7 @@ fn steady_state_needs_no_repeat() {
     let pes = run(&mut m, aus, &arrive, 5);
     let worst = assert_never_dry(&pes[..140], "steady");
     assert!(worst < -400 * MS as i64, "{worst}");
-    let s = m.program_stats(0).unwrap();
+    let s = m.program_stats(tb_mux::ProgramKey(0)).unwrap();
     assert_eq!(s.repeats.total(), 0);
     assert!(pes.iter().all(Pes::real));
 }
@@ -309,7 +309,7 @@ fn a_stall_is_filled_with_repeats() {
     let pes = run(&mut m, aus, &arrive, 6);
     assert_never_dry(&pes, "stall");
     assert_resumes_at_keys(&pes, "stall");
-    let s = m.program_stats(0).unwrap();
+    let s = m.program_stats(tb_mux::ProgramKey(0)).unwrap();
     assert!(s.repeats.missing > 30, "{:?}", s.repeats);
     assert_eq!(s.dry_over, 0);
     // the repeats are on the frame grid: DTS one frame period apart
@@ -332,7 +332,7 @@ fn late_pictures_are_replaced() {
     let pes = run(&mut m, aus, &arrive, 6);
     assert_never_dry(&pes, "late");
     assert_resumes_at_keys(&pes, "late");
-    let s = m.program_stats(0).unwrap();
+    let s = m.program_stats(tb_mux::ProgramKey(0)).unwrap();
     assert!(s.repeats.total() > 10, "{:?}", s.repeats);
     assert!(s.video_dropped + s.resync_dropped > 0);
 }
@@ -341,14 +341,14 @@ fn late_pictures_are_replaced() {
 #[test]
 fn guard_off_leaves_the_hole() {
     let mut m = mux(1, 4_000_000);
-    m.set_dry_guard(0, false);
+    m.set_dry_guard(tb_mux::ProgramKey(0), false);
     let aus = mpeg2(t0(&m), 150, 8_000, false);
     let mut arrive = arrivals(&aus);
     for a in arrive.iter_mut().skip(20).take(45) {
         *a = None;
     }
     let pes = run(&mut m, aus, &arrive, 6);
-    let s = m.program_stats(0).unwrap();
+    let s = m.program_stats(tb_mux::ProgramKey(0)).unwrap();
     assert_eq!(s.repeats.total(), 0);
     assert!(s.dry_max.unwrap() > 0);
     assert!(pes.iter().all(Pes::real));
@@ -372,7 +372,7 @@ fn a_late_switch_is_filled_and_the_end_code_moves() {
     let arrive = arrivals(&aus);
     let pes = run(&mut m, aus, &arrive, 6);
     assert_never_dry(&pes, "switch");
-    let s = m.program_stats(0).unwrap();
+    let s = m.program_stats(tb_mux::ProgramKey(0)).unwrap();
     assert_eq!(s.end_codes_moved, 1);
     assert!(s.repeats.waiting > 0, "{:?}", s.repeats);
     // the end code ends the last repeat, the PES before the new stream's first; nothing else
@@ -409,7 +409,7 @@ fn a_switch_in_time_is_unchanged() {
     let arrive = arrivals(&aus);
     let pes = run(&mut m, aus, &arrive, 5);
     assert_never_dry(&pes, "switch in time");
-    let s = m.program_stats(0).unwrap();
+    let s = m.program_stats(tb_mux::ProgramKey(0)).unwrap();
     // (repeats come only after the stream's end, which it did not say)
     assert_eq!(s.end_codes_moved, 0);
     assert!(pes[..105].iter().all(Pes::real));
@@ -422,11 +422,17 @@ fn a_clean_stop_ends_the_stream() {
     let mut m = mux(1, 4_000_000);
     let aus = mpeg2(t0(&m), 45, 8_000, true);
     let arrive = arrivals(&aus);
-    m.end_video(0);
+    m.end_video(tb_mux::ProgramKey(0));
     let pes = run(&mut m, aus, &arrive, 4);
     assert_eq!(pes.len(), 45);
     assert!(pes[44].data.ends_with(&[0, 0, 1, 0xB7]));
-    assert_eq!(m.program_stats(0).unwrap().repeats.total(), 0);
+    assert_eq!(
+        m.program_stats(tb_mux::ProgramKey(0))
+            .unwrap()
+            .repeats
+            .total(),
+        0
+    );
     // a hole before the end is still filled, while the queue holds the rest
     let mut m = mux(1, 4_000_000);
     let aus = mpeg2(t0(&m), 45, 8_000, true);
@@ -437,7 +443,13 @@ fn a_clean_stop_ends_the_stream() {
     }
     let pes = run_ending(&mut m, aus, &arrive, 4, true);
     assert_never_dry(&pes, "stop after a hole");
-    assert!(m.program_stats(0).unwrap().repeats.total() > 0);
+    assert!(
+        m.program_stats(tb_mux::ProgramKey(0))
+            .unwrap()
+            .repeats
+            .total()
+            > 0
+    );
     assert!(pes.last().unwrap().real());
     assert!(pes.last().unwrap().data.ends_with(&[0, 0, 1, 0xB7]));
 }
@@ -498,7 +510,13 @@ fn h264_stall_is_filled() {
     let pes = run(&mut m, aus, &arrive, 4);
     assert_never_dry(&pes, "h264");
     assert_resumes_at_keys(&pes, "h264");
-    assert!(m.program_stats(0).unwrap().repeats.total() > 5);
+    assert!(
+        m.program_stats(tb_mux::ProgramKey(0))
+            .unwrap()
+            .repeats
+            .total()
+            > 5
+    );
 }
 
 /// A small generator of random numbers (xorshift), for the property test.
@@ -552,7 +570,13 @@ fn random_lateness_never_runs_dry() {
         let what = format!("seed {seed}");
         assert_never_dry(&pes, &what);
         assert_resumes_at_keys(&pes, &what);
-        assert_eq!(m.program_stats(0).unwrap().repeats_refused, 0, "{what}");
+        assert_eq!(
+            m.program_stats(tb_mux::ProgramKey(0))
+                .unwrap()
+                .repeats_refused,
+            0,
+            "{what}"
+        );
     }
 }
 
@@ -623,7 +647,14 @@ fn film_repeats_keep_the_field_order_into_the_key_frame() {
         let what = format!("stall from {from}");
         assert_never_dry(&pes, &what);
         assert_resumes_at_keys(&pes, &what);
-        assert!(m.program_stats(0).unwrap().repeats.total() > 5, "{what}");
+        assert!(
+            m.program_stats(tb_mux::ProgramKey(0))
+                .unwrap()
+                .repeats
+                .total()
+                > 5,
+            "{what}"
+        );
         // display order: each picture where the one before ended, or whole frame periods
         // later; its first field the other one than the last field shown
         let mut shown: Vec<(u64, bool, u64, bool)> = pes

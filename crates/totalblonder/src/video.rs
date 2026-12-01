@@ -27,6 +27,7 @@ use crate::encode::mpeg2::Mpeg2;
 use crate::encode::pass::Passthrough;
 use crate::encode::x264::{Pictures, Start};
 use crate::encode::{Coded, Counters, Cx, Frame, ProgramEncoder};
+use crate::ids::CarrierId;
 use crate::metrics::{Counter, Gauge};
 use crate::overload::{Candidate, Governor, Step};
 use crate::pass::{PassLink, PassStats, PassVideo};
@@ -251,19 +252,18 @@ pub struct CardSetup {
 pub struct StatmuxSetup {
     /// Settings.
     pub plan: crate::config::StatmuxPlan,
-    /// Per carrier: the transport rate left for video.
-    pub pools_ts: Vec<u64>,
+    /// Per carrier: its id, the transport rate left for video, and its auto audio tracks
+    /// (the pool grows by what they leave of their ceiling and shrinks before one is granted
+    /// more, `crate::audio::CarrierFlex`).
+    pub carriers: Vec<(CarrierId, u64, std::sync::Arc<crate::audio::CarrierFlex>)>,
     /// PCR interval, ms (for the transport overhead).
     pub pcr_ms: u64,
-    /// Per carrier, its auto audio tracks: the pool grows by what they leave of their ceiling
-    /// and shrinks before one is granted more (`crate::audio::CarrierFlex`).
-    pub flex: Vec<std::sync::Arc<crate::audio::CarrierFlex>>,
 }
 
 /// A program's place in the hub.
 pub struct HubSession {
-    /// Index of its carrier in the plant.
-    pub carrier: usize,
+    /// Its carrier.
+    pub carrier: CarrierId,
     /// The program.
     pub plan: ProgramPlan,
     /// Its carrier's STC offset.
@@ -824,9 +824,9 @@ pub struct HubStats {
     pub max_us: Gauge,
     /// The tick period, microseconds (the shortest frame period of the line-up).
     pub period_us: Gauge,
-    /// Per carrier (in plant order): the statmux's pool and the sum of its programs' mux
-    /// rates (elementary bit/s; the second never above the first, SPEC §8.4).
-    pub statmux: Vec<(Gauge, Gauge)>,
+    /// Per carrier: the statmux's pool and the sum of its programs' mux rates (elementary
+    /// bit/s; the second never above the first, SPEC §8.4).
+    pub statmux: Vec<(CarrierId, Gauge, Gauge)>,
 }
 
 impl HubStats {
@@ -863,12 +863,18 @@ impl HubStats {
         );
     }
 
-    /// Registers the statmux's gauges of each carrier (`ids`: the carriers' ids, in plant
-    /// order).
-    pub fn register_statmux(&mut self, reg: &mut crate::control::Registry, ids: &[u8]) {
+    /// Registers the statmux's gauges of each carrier.
+    pub fn register_statmux(
+        &mut self,
+        reg: &mut crate::control::Registry,
+        ids: &[crate::ids::CarrierId],
+    ) {
         use crate::control::Value::Gauge as G;
-        self.statmux = ids.iter().map(|_| Default::default()).collect();
-        for (id, (pool, committed)) in ids.iter().zip(&self.statmux) {
+        self.statmux = ids
+            .iter()
+            .map(|&id| (id, Gauge::default(), Gauge::default()))
+            .collect();
+        for (id, pool, committed) in &self.statmux {
             let l = || vec![("carrier", id.to_string())];
             reg.add("statmux_pool_bps", l(), G(pool.clone()));
             reg.add("statmux_committed_bps", l(), G(committed.clone()));
@@ -942,10 +948,10 @@ fn deliver(s: &HubSession, c: Coded, reconfig: Option<VideoReconfig>) {
     };
     // (an access unit lost before: the carrier is told first, so this one waits for a key
     // frame if it is not one)
-    if s.lost.get() && s.tx.try_send(CarrierMsg::VideoLost(s.plan.index)).is_ok() {
+    if s.lost.get() && s.tx.try_send(CarrierMsg::VideoLost(s.plan.id)).is_ok() {
         s.lost.set(false);
     }
-    match s.tx.try_send(CarrierMsg::Video(s.plan.index, v)) {
+    match s.tx.try_send(CarrierMsg::Video(s.plan.id, v)) {
         Ok(()) => s.delivered.inc(),
         Err(_) => {
             s.lost.set(true);
@@ -983,7 +989,7 @@ fn finish<D: SurfaceDevice>(
         if done {
             // (the streams end here: the mux sends no repeat after their last access units)
             for s in sessions.iter() {
-                let _ = s.tx.try_send(CarrierMsg::VideoEnd(s.plan.index));
+                let _ = s.tx.try_send(CarrierMsg::VideoEnd(s.plan.id));
             }
             return Ok(());
         }
@@ -991,19 +997,51 @@ fn finish<D: SurfaceDevice>(
     Err("sessions did not close".into())
 }
 
+/// One carrier's statmux.
+struct SmCarrier {
+    id: CarrierId,
+    /// Its controller (`None`: a carrier without programs).
+    ctl: Option<tb_statmux::Controller>,
+    /// The flexible audio budget and its bookkeeping.
+    flex: FlexState,
+}
+
 struct Statmux {
-    ctl: Vec<Option<tb_statmux::Controller>>,
-    /// Per carrier: the flexible audio budget and its bookkeeping.
-    flex: Vec<FlexState>,
-    /// Session index of (carrier, program).
-    sessions: Vec<Vec<usize>>,
+    carriers: Vec<SmCarrier>,
     pcr_ms: u64,
     next_tick: u64,
 }
 
+impl Statmux {
+    fn ctl(&self, c: CarrierId) -> Option<&tb_statmux::Controller> {
+        self.carriers
+            .iter()
+            .find(|x| x.id == c)
+            .and_then(|x| x.ctl.as_ref())
+    }
+
+    fn ctl_mut(&mut self, c: CarrierId) -> Option<&mut tb_statmux::Controller> {
+        self.carriers
+            .iter_mut()
+            .find(|x| x.id == c)
+            .and_then(|x| x.ctl.as_mut())
+    }
+}
+
+/// The session of the program a statmux command of carrier `carrier` names.
+fn session_of(
+    sessions: &[HubSession],
+    carrier: CarrierId,
+    program: tb_statmux::ProgramKey,
+) -> Option<usize> {
+    sessions
+        .iter()
+        .position(|s| s.carrier == carrier && s.plan.id.statmux() == program)
+}
+
 fn run_commands<D: SurfaceDevice>(
     cmds: Vec<tb_statmux::Command>,
-    carrier: usize,
+    carrier: CarrierId,
     sm: &mut Statmux,
     sessions: &[HubSession],
     encs: &mut [Box<dyn ProgramEncoder<D>>],
@@ -1012,15 +1050,14 @@ fn run_commands<D: SurfaceDevice>(
     for c in cmds {
         match c {
             tb_statmux::Command::Encoder { program, bps } => {
-                let Some(enc) = sm.sessions[carrier]
-                    .get(program)
-                    .and_then(|&si| encs.get_mut(si))
+                let Some(enc) =
+                    session_of(sessions, carrier, program).and_then(|si| encs.get_mut(si))
                 else {
                     continue;
                 };
                 match enc.set_rate(cx, bps) {
                     Ok(t) => {
-                        if let Some(ctl) = sm.ctl[carrier].as_mut() {
+                        if let Some(ctl) = sm.ctl_mut(carrier) {
                             ctl.ticket(program, t);
                         }
                     }
@@ -1028,7 +1065,7 @@ fn run_commands<D: SurfaceDevice>(
                 }
             }
             tb_statmux::Command::Mux { program, bps } => {
-                let Some(&si) = sm.sessions[carrier].get(program) else {
+                let Some(si) = session_of(sessions, carrier, program) else {
                     continue;
                 };
                 let s = &sessions[si];
@@ -1038,7 +1075,7 @@ fn run_commands<D: SurfaceDevice>(
                     _ => &s.plan,
                 };
                 let ts = plan.ts_bps_for(bps, sm.pcr_ms);
-                if s.tx.try_send(CarrierMsg::VideoRate(program, ts)).is_err() {
+                if s.tx.try_send(CarrierMsg::VideoRate(s.plan.id, ts)).is_err() {
                     tracing::error!("statmux: rate change not delivered (queue full)");
                 }
             }
@@ -1094,8 +1131,8 @@ impl FlexState {
                 let since = *self.down_since[k].get_or_insert(now);
                 if now >= since + FLEX_RELEASE {
                     tracing::info!(
-                        program = t.program + 1,
-                        track = t.track + 1,
+                        program = t.id.program.get(),
+                        pid = t.id.pid.get(),
                         "audio rate given back to video: {} -> {} bit/s (transport)",
                         g,
                         w
@@ -1127,8 +1164,8 @@ impl FlexState {
                 let t = &self.flex.tracks[k];
                 let w = t.want_ts.load(Relaxed);
                 tracing::info!(
-                    program = t.program + 1,
-                    track = t.track + 1,
+                    program = t.id.program.get(),
+                    pid = t.id.pid.get(),
                     "audio rate granted from the video pool: {} -> {} bit/s (transport)",
                     t.granted_ts.load(Relaxed),
                     w
@@ -1140,35 +1177,24 @@ impl FlexState {
 }
 
 fn statmux_setup(setup: &StatmuxSetup, sessions: &[HubSession]) -> Result<Statmux, String> {
-    let n = setup.pools_ts.len();
     let mut sm = Statmux {
-        ctl: Vec::new(),
-        flex: Vec::new(),
-        sessions: vec![Vec::new(); n],
+        carriers: Vec::new(),
         pcr_ms: setup.pcr_ms,
         next_tick: 0,
     };
-    for (si, s) in sessions.iter().enumerate() {
-        if let Some(v) = sm.sessions.get_mut(s.carrier) {
-            if v.len() <= s.plan.index {
-                v.resize(s.plan.index + 1, usize::MAX);
-            }
-            v[s.plan.index] = si;
-        }
-    }
-    for (c, pool_ts) in setup.pools_ts.iter().enumerate() {
-        let progs: Vec<&HubSession> = sm.sessions[c]
-            .iter()
-            .filter_map(|&i| sessions.get(i))
-            .collect();
+    for (id, pool_ts, carrier_flex) in &setup.carriers {
+        let progs: Vec<&HubSession> = sessions.iter().filter(|s| s.carrier == *id).collect();
         if progs.is_empty() {
-            sm.ctl.push(None);
-            sm.flex.push(FlexState {
-                flex: Default::default(),
-                base_ts: *pool_ts,
-                overhead_ts: 0,
-                down_since: Vec::new(),
-                requested: 0,
+            sm.carriers.push(SmCarrier {
+                id: *id,
+                ctl: None,
+                flex: FlexState {
+                    flex: Default::default(),
+                    base_ts: *pool_ts,
+                    overhead_ts: 0,
+                    down_since: Vec::new(),
+                    requested: 0,
+                },
             });
             continue;
         }
@@ -1176,7 +1202,7 @@ fn statmux_setup(setup: &StatmuxSetup, sessions: &[HubSession]) -> Result<Statmu
         let plans: Vec<ProgramPlan> = progs.iter().map(|s| s.plan.clone()).collect();
         let overhead = crate::config::video_overhead_ts(&plans, setup.pcr_ms);
         let mut flex = FlexState {
-            flex: setup.flex.get(c).cloned().unwrap_or_default(),
+            flex: carrier_flex.clone(),
             base_ts: *pool_ts,
             overhead_ts: overhead,
             down_since: Vec::new(),
@@ -1192,12 +1218,17 @@ fn statmux_setup(setup: &StatmuxSetup, sessions: &[HubSession]) -> Result<Statmu
         );
         let pool_es = pool_es(start_ts, overhead);
         flex.requested = pool_es;
-        let params: Vec<tb_statmux::ProgramParams> = progs
+        let params: Vec<(tb_statmux::ProgramKey, tb_statmux::ProgramParams)> = progs
             .iter()
-            .map(|s| tb_statmux::ProgramParams {
-                min_bps: s.plan.min_bps,
-                max_bps: s.plan.max_bps,
-                weight: s.plan.weight,
+            .map(|s| {
+                (
+                    s.plan.id.statmux(),
+                    tb_statmux::ProgramParams {
+                        min_bps: s.plan.min_bps,
+                        max_bps: s.plan.max_bps,
+                        weight: s.plan.weight,
+                    },
+                )
             })
             .collect();
         let cfg = tb_statmux::Config {
@@ -1209,9 +1240,12 @@ fn statmux_setup(setup: &StatmuxSetup, sessions: &[HubSession]) -> Result<Statmu
             delay: HZ / 2,
         };
         let (ctl, _) = tb_statmux::Controller::new(cfg, &params)
-            .map_err(|e| format!("statmux carrier {c}: {e}"))?;
-        sm.ctl.push(Some(ctl));
-        sm.flex.push(flex);
+            .map_err(|e| format!("statmux carrier {id}: {e}"))?;
+        sm.carriers.push(SmCarrier {
+            id: *id,
+            ctl: Some(ctl),
+            flex,
+        });
     }
     Ok(sm)
 }
@@ -1498,10 +1532,8 @@ fn to_encoder<D: SurfaceDevice>(
             weight: s.plan.weight,
         };
         match m
-            .ctl
-            .get_mut(s.carrier)
-            .and_then(Option::as_mut)
-            .map(|ctl| ctl.set_elastic(s.plan.index, params, last_dts))
+            .ctl_mut(s.carrier)
+            .map(|ctl| ctl.set_elastic(s.plan.id.statmux(), params, last_dts))
         {
             Some(Ok(c)) => {
                 for cmd in &c {
@@ -2069,9 +2101,7 @@ pub fn run<D: SurfaceDevice>(
     };
     // (made whether or not it is on, or any program has a ladder: a reload may change both;
     // off, or with nothing to step, it decides nothing)
-    let mut gov = overload
-        .as_ref()
-        .map(|o| Governor::new(o.plan, sessions.len(), timing.p0));
+    let mut gov = overload.as_ref().map(|o| Governor::new(o.plan, timing.p0));
     // per program: a reload changed its stream, and from when its switch may be made
     let mut reload_switch: Vec<Option<u64>> = vec![None; sessions.len()];
     let mut next_sample = timing.p0 + HZ;
@@ -2090,16 +2120,17 @@ pub fn run<D: SurfaceDevice>(
         None => None,
     };
     if let Some(sm) = sm.as_mut() {
-        for c in 0..sm.ctl.len() {
-            let Some(ctl) = sm.ctl[c].as_ref() else {
+        let ids: Vec<CarrierId> = sm.carriers.iter().map(|c| c.id).collect();
+        for c in ids {
+            let Some(ctl) = sm.ctl(c) else {
                 continue;
             };
-            let n = sm.sessions[c].len();
             let mut cmds = Vec::new();
-            for i in 0..n {
-                if let Some((e, m)) = ctl.rates(i) {
-                    cmds.push(tb_statmux::Command::Mux { program: i, bps: m });
-                    cmds.push(tb_statmux::Command::Encoder { program: i, bps: e });
+            for s in sessions.iter().filter(|s| s.carrier == c) {
+                let program = s.plan.id.statmux();
+                if let Some((e, m)) = ctl.rates(program) {
+                    cmds.push(tb_statmux::Command::Mux { program, bps: m });
+                    cmds.push(tb_statmux::Command::Encoder { program, bps: e });
                 }
             }
             let mut cx = Cx {
@@ -2222,7 +2253,7 @@ pub fn run<D: SurfaceDevice>(
                 dc: dc.as_mut(),
             };
             if let (Some(p), Some(m)) = (r.statmux, sm.as_mut()) {
-                for ctl in m.ctl.iter_mut().flatten() {
+                for ctl in m.carriers.iter_mut().filter_map(|c| c.ctl.as_mut()) {
                     if let Err(e) = ctl.set_tuning(p.alpha, p.max_step, p.hysteresis) {
                         tracing::error!("reload: the statmux's settings: {e}");
                     }
@@ -2232,7 +2263,7 @@ pub fn run<D: SurfaceDevice>(
                 g.set_plan(p);
             }
             for (c, capt) in r.programs {
-                let Some(i) = sessions.iter().position(|s| s.plan.service == c.service) else {
+                let Some(i) = sessions.iter().position(|s| s.plan.id == c.plan.id) else {
                     tracing::error!(service = c.service, "reload: no such program in the hub");
                     continue;
                 };
@@ -2264,17 +2295,14 @@ pub fn run<D: SurfaceDevice>(
                     s.captioner = capt;
                 }
                 if c.limits
-                    && let Some(ctl) = sm
-                        .as_mut()
-                        .and_then(|m| m.ctl.get_mut(s.carrier))
-                        .and_then(Option::as_mut)
+                    && let Some(ctl) = sm.as_mut().and_then(|m| m.ctl_mut(s.carrier))
                 {
                     let params = tb_statmux::ProgramParams {
                         min_bps: s.plan.min_bps,
                         max_bps: s.plan.max_bps,
                         weight: s.plan.weight,
                     };
-                    if let Err(e) = ctl.set_limits(s.plan.index, params) {
+                    if let Err(e) = ctl.set_limits(s.plan.id.statmux(), params) {
                         tracing::error!(parent: &s.ctx, "reload: the statmux's limits: {e}");
                     }
                 }
@@ -2361,10 +2389,7 @@ pub fn run<D: SurfaceDevice>(
                         });
                         let mut cmds = Vec::new();
                         if refused.is_none()
-                            && let Some(ctl) = sm
-                                .as_mut()
-                                .and_then(|m| m.ctl.get_mut(s.carrier))
-                                .and_then(Option::as_mut)
+                            && let Some(ctl) = sm.as_mut().and_then(|m| m.ctl_mut(s.carrier))
                         {
                             // inelastic from now: its need rises at once (funded before any
                             // other program is raised); the encoder's rate is released only
@@ -2372,7 +2397,7 @@ pub fn run<D: SurfaceDevice>(
                             // (never below the program's floor: the encoder that takes over
                             // again starts at what the program holds, and must have its floor)
                             let need = params.es_bps.max(s.plan.min_bps);
-                            match ctl.set_inelastic(s.plan.index, need, last) {
+                            match ctl.set_inelastic(s.plan.id.statmux(), need, last) {
                                 Ok(c) => cmds = c,
                                 Err(e) => refused = Some(format!("the statmux: {e}")),
                             }
@@ -2984,9 +3009,8 @@ pub fn run<D: SurfaceDevice>(
                 if let Some(p) = enc.as_pass() {
                     let granted = sm
                         .as_ref()
-                        .and_then(|m| m.ctl.get(s.carrier))
-                        .and_then(Option::as_ref)
-                        .and_then(|c| c.granted(s.plan.index));
+                        .and_then(|m| m.ctl(s.carrier))
+                        .and_then(|c| c.granted(s.plan.id.statmux()));
                     p.set_grant(wake, granted);
                 }
                 while let Some(au) = enc.take(&mut cx) {
@@ -3007,25 +3031,21 @@ pub fn run<D: SurfaceDevice>(
                     {
                         s.encoder.late.inc();
                     }
-                    if let Some(ctl) = sm
-                        .as_mut()
-                        .and_then(|m| m.ctl.get_mut(s.carrier))
-                        .and_then(Option::as_mut)
-                    {
+                    if let Some(ctl) = sm.as_mut().and_then(|m| m.ctl_mut(s.carrier)) {
                         let unit = if s.plan.format.interlaced() {
                             period(s.plan.format) / 2
                         } else {
                             period(s.plan.format)
                         };
                         ctl.access_unit(
-                            s.plan.index,
+                            s.plan.id.statmux(),
                             au.bits,
                             au.q,
                             u64::from(au.units) * unit,
                             (au.dts.max(0) as u64) * 300,
                             au.ticket,
                         );
-                        ctl.set_slate(s.plan.index, s.provider.on_slate());
+                        ctl.set_slate(s.plan.id.statmux(), s.provider.on_slate());
                     }
                     // `[experiment] video_pause_every_s`: dropped from the pause on, up to the
                     // key frame after it
@@ -3069,9 +3089,8 @@ pub fn run<D: SurfaceDevice>(
                 if let (Some(p), Some(s)) = (enc.as_pass(), sessions.get(o)) {
                     let granted = sm
                         .as_ref()
-                        .and_then(|m| m.ctl.get(s.carrier))
-                        .and_then(Option::as_ref)
-                        .and_then(|c| c.granted(s.plan.index));
+                        .and_then(|m| m.ctl(s.carrier))
+                        .and_then(|c| c.granted(s.plan.id.statmux()));
                     p.set_grant(wake, granted);
                 }
                 enc.after_tick(&mut cx);
@@ -3112,13 +3131,10 @@ pub fn run<D: SurfaceDevice>(
             };
             let s = &sessions[i];
             let Some(hp) = s.pass.as_ref() else { continue };
-            let (idx, c) = (s.plan.index, s.carrier);
+            let (idx, c) = (s.plan.id.statmux(), s.carrier);
             let need = need.map(|n| n.max(s.plan.min_bps));
             let mut cmds = Vec::new();
-            if let Some(ctl) = sm
-                .as_mut()
-                .and_then(|m| m.ctl.get_mut(c))
-                .and_then(Option::as_mut)
+            if let Some(ctl) = sm.as_mut().and_then(|m| m.ctl_mut(c))
                 && let Some(n) = need
                 && ctl.need(idx).is_some_and(|had| had != n)
             {
@@ -3136,11 +3152,7 @@ pub fn run<D: SurfaceDevice>(
             {
                 run_commands(cmds, c, m, &sessions, &mut encs, &mut cx);
             }
-            let granted = match sm
-                .as_ref()
-                .and_then(|m| m.ctl.get(c))
-                .and_then(Option::as_ref)
-            {
+            let granted = match sm.as_ref().and_then(|m| m.ctl(c)) {
                 Some(ctl) => ctl.granted(idx).unwrap_or(0),
                 None => hp.top.max_bps,
             };
@@ -3152,8 +3164,9 @@ pub fn run<D: SurfaceDevice>(
             if tick_now {
                 m.next_tick = wake + HZ / 2;
             }
-            for c in 0..m.ctl.len() {
-                let cmds = match m.ctl[c].as_mut() {
+            for k in 0..m.carriers.len() {
+                let c = m.carriers[k].id;
+                let cmds = match m.carriers[k].ctl.as_mut() {
                     Some(ctl) if tick_now => ctl.tick(wake),
                     Some(ctl) => ctl.poll(wake),
                     None => continue,
@@ -3162,12 +3175,18 @@ pub fn run<D: SurfaceDevice>(
                     run_commands(cmds, c, m, &sessions, &mut encs, &mut cx);
                 }
                 // After the commands: a grant is made only once the mux has been lowered.
-                if let (Some(ctl), Some(f)) = (m.ctl[c].as_mut(), m.flex.get_mut(c)) {
-                    f.step(ctl, wake);
-                }
-                if let (Some(ctl), Some((pool, committed))) =
-                    (m.ctl[c].as_ref(), timing.stats.statmux.get(c))
+                if let Some(SmCarrier {
+                    ctl: Some(ctl),
+                    flex,
+                    ..
+                }) = m.carriers.get_mut(k)
                 {
+                    flex.step(ctl, wake);
+                }
+                if let (Some(ctl), Some((_, pool, committed))) = (
+                    m.ctl(c),
+                    timing.stats.statmux.iter().find(|(id, _, _)| *id == c),
+                ) {
                     pool.set(ctl.pool());
                     committed.set(ctl.committed());
                 }
@@ -3202,7 +3221,7 @@ pub fn run<D: SurfaceDevice>(
                     // mux if it cannot make up the time)
                     g.sample(
                         wake,
-                        i,
+                        sessions[i].plan.id,
                         c.shed + sessions[i].encoder.late.get(),
                         c.pictures + c.repeats,
                     );
@@ -3215,6 +3234,7 @@ pub fn run<D: SurfaceDevice>(
                     let (w, h) = s.plan.format.size();
                     let (n, d) = s.plan.format.fps();
                     Candidate {
+                        id: s.plan.id,
                         priority: s.plan.priority,
                         rung: s.plan.rung.get(),
                         rungs: s.ladder.len(),
@@ -3229,12 +3249,19 @@ pub fn run<D: SurfaceDevice>(
                 })
                 .collect();
             if let Some(st) = g.decide(wake, &cands) {
-                let (i, to, why) = match st {
-                    Step::Down(i) => (i, sessions[i].plan.rung.get() + 1, "down"),
-                    Step::Up(i) => (i, sessions[i].plan.rung.get().saturating_sub(1), "up"),
+                let (id, up) = match st {
+                    Step::Down(id) => (id, false),
+                    Step::Up(id) => (id, true),
                 };
-                if let Some(p) = sessions[i].ladder.get(to) {
-                    step = Some((i, p.clone(), to, why));
+                if let Some(i) = sessions.iter().position(|s| s.plan.id == id) {
+                    let (to, why) = if up {
+                        (sessions[i].plan.rung.get().saturating_sub(1), "up")
+                    } else {
+                        (sessions[i].plan.rung.get() + 1, "down")
+                    };
+                    if let Some(p) = sessions[i].ladder.get(to) {
+                        step = Some((i, p.clone(), to, why));
+                    }
                 }
             }
         }
@@ -3357,12 +3384,8 @@ pub fn run<D: SurfaceDevice>(
                 // The rate the new stream starts at (an H.264 encoder opens at it): what the
                 // program had, within the new limits (`Controller::restart`), given back if
                 // the new encoder cannot be opened.
-                let (index, carrier) = (sessions[i].plan.index, sessions[i].carrier);
-                let es = match sm
-                    .as_mut()
-                    .and_then(|m| m.ctl.get_mut(carrier))
-                    .and_then(Option::as_mut)
-                {
+                let (index, carrier) = (sessions[i].plan.id.statmux(), sessions[i].carrier);
+                let es = match sm.as_mut().and_then(|m| m.ctl_mut(carrier)) {
                     Some(ctl) => ctl
                         .restart(index, params_of(&new_plan))
                         .unwrap_or(new_plan.min_bps),
@@ -3425,8 +3448,7 @@ pub fn run<D: SurfaceDevice>(
                         let old_params = params_of(&sessions[i].plan);
                         if let Some(Ok(r)) = sm
                             .as_mut()
-                            .and_then(|m| m.ctl.get_mut(carrier))
-                            .and_then(Option::as_mut)
+                            .and_then(|m| m.ctl_mut(carrier))
                             .map(|ctl| ctl.restart(index, old_params))
                             && let Err(e) = encs[i].set_rate(&mut cx, r)
                         {
@@ -3566,7 +3588,7 @@ pub fn run<D: SurfaceDevice>(
                         s.raster[1].set(u64::from(h));
                         s.switches.inc();
                         if let Some(g) = gov.as_mut() {
-                            g.reset(i);
+                            g.reset(s.plan.id);
                         }
                     }
                 }
@@ -3589,7 +3611,14 @@ mod flex_tests {
 
     fn setup(max_bps: u64) -> (FlexState, tb_statmux::Controller) {
         let flex = Arc::new(CarrierFlex {
-            tracks: vec![FlexTrack::new(0, 0, FIVE_ONE, STEREO)],
+            tracks: vec![FlexTrack::new(
+                crate::ids::TrackId {
+                    program: crate::ids::ProgramId::new(1),
+                    pid: tb_ts::Pid::new(0x34).unwrap(),
+                },
+                FIVE_ONE,
+                STEREO,
+            )],
         });
         let mut f = FlexState {
             flex,
@@ -3612,7 +3641,8 @@ mod flex_tests {
             max_bps,
             weight: 1.0,
         };
-        let (ctl, _) = tb_statmux::Controller::new(cfg, &[p, p]).unwrap();
+        let keys = [1, 2].map(|k| (tb_statmux::ProgramKey(k), p));
+        let (ctl, _) = tb_statmux::Controller::new(cfg, &keys).unwrap();
         (f, ctl)
     }
 

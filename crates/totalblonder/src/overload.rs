@@ -16,14 +16,17 @@
 //!   one rung up. A step down within two windows of a step up doubles `recover` (at most an
 //!   hour), so a program that does not fit is not switched back and forth.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use crate::config::OverloadPlan;
+use crate::ids::ProgramId;
 use crate::time::HZ;
 
 /// What the governor knows of one program at a decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Candidate {
+    /// The program.
+    pub id: ProgramId,
     /// Its deadline-miss priority (lower gives up pictures first).
     pub priority: i32,
     /// Its rung now (0: its configured format).
@@ -40,9 +43,9 @@ pub struct Candidate {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
     /// Program `.0` one rung down.
-    Down(usize),
+    Down(ProgramId),
     /// Program `.0` one rung up.
-    Up(usize),
+    Up(ProgramId),
 }
 
 /// The governor of one hub.
@@ -50,7 +53,7 @@ pub enum Step {
 pub struct Governor {
     plan: OverloadPlan,
     /// Per program: (time, pictures given up, pictures made), the counters as sampled.
-    samples: Vec<VecDeque<(u64, u64, u64)>>,
+    samples: BTreeMap<ProgramId, VecDeque<(u64, u64, u64)>>,
     /// No decision before this time.
     quiet_until: u64,
     /// Time of the last sample in which a picture was given up (or of the start).
@@ -64,11 +67,11 @@ pub struct Governor {
 const RECOVER_MAX: u64 = 3600 * HZ;
 
 impl Governor {
-    /// A governor for `n` programs, started at `now`.
-    pub fn new(plan: OverloadPlan, n: usize, now: u64) -> Self {
+    /// A governor started at `now`.
+    pub fn new(plan: OverloadPlan, now: u64) -> Self {
         Governor {
             plan,
-            samples: vec![VecDeque::new(); n],
+            samples: BTreeMap::new(),
             quiet_until: now + plan.window,
             last_shed: now,
             last_up: None,
@@ -77,12 +80,10 @@ impl Governor {
         }
     }
 
-    /// The counters of program `i` at `now`: pictures given up and pictures made, since its
+    /// The counters of program `id` at `now`: pictures given up and pictures made, since its
     /// session started.
-    pub fn sample(&mut self, now: u64, i: usize, shed: u64, made: u64) {
-        let Some(q) = self.samples.get_mut(i) else {
-            return;
-        };
+    pub fn sample(&mut self, now: u64, id: ProgramId, shed: u64, made: u64) {
+        let q = self.samples.entry(id).or_default();
         if q.back().is_some_and(|&(_, s, _)| shed > s) {
             self.last_shed = now;
         }
@@ -95,11 +96,16 @@ impl Governor {
         }
     }
 
-    /// Program `i` starts a new session (its counters start again at zero).
-    pub fn reset(&mut self, i: usize) {
-        if let Some(q) = self.samples.get_mut(i) {
+    /// Program `id` starts a new session (its counters start again at zero).
+    pub fn reset(&mut self, id: ProgramId) {
+        if let Some(q) = self.samples.get_mut(&id) {
             q.clear();
         }
+    }
+
+    /// Program `id` is gone: what was sampled of it is forgotten.
+    pub fn forget(&mut self, id: ProgramId) {
+        self.samples.remove(&id);
     }
 
     /// The settings change (a reload of the configuration, SPEC §13.4): from the next
@@ -115,14 +121,14 @@ impl Governor {
         self.recover
     }
 
-    /// The decision at `now`, if any, for programs `c` (index = program).
+    /// The decision at `now`, if any, among the programs `c`.
     pub fn decide(&mut self, now: u64, c: &[Candidate]) -> Option<Step> {
         if !self.plan.enabled || now < self.quiet_until || c.iter().any(|x| x.switching) {
             return None;
         }
         // pictures given up and made over the window, where a whole window was seen
         let (mut shed, mut made) = (0u64, 0u64);
-        for q in &self.samples {
+        for q in self.samples.values() {
             if let (Some(&(t0, s0, m0)), Some(&(t1, s1, m1))) = (q.front(), q.back())
                 && t1 >= t0 + self.plan.window * 9 / 10
             {
@@ -133,10 +139,15 @@ impl Governor {
         if made > 0 && shed as f64 >= self.plan.threshold * made as f64 {
             let pick = c
                 .iter()
-                .enumerate()
-                .filter(|(_, x)| x.rung + 1 < x.rungs)
-                .min_by_key(|(i, x)| (x.priority, std::cmp::Reverse(x.mbs), std::cmp::Reverse(*i)))
-                .map(|(i, _)| i)?;
+                .filter(|x| x.rung + 1 < x.rungs)
+                .min_by_key(|x| {
+                    (
+                        x.priority,
+                        std::cmp::Reverse(x.mbs),
+                        std::cmp::Reverse(x.id),
+                    )
+                })
+                .map(|x| x.id)?;
             if self.last_up.is_some_and(|u| now < u + 2 * self.plan.window) {
                 self.recover = (self.recover * 2).min(RECOVER_MAX);
             }
@@ -146,10 +157,9 @@ impl Governor {
         if now >= self.last_shed + self.recover && now >= self.last_move + self.recover {
             let pick = c
                 .iter()
-                .enumerate()
-                .filter(|(_, x)| x.rung > 0)
-                .max_by_key(|(i, x)| (x.priority, std::cmp::Reverse(*i)))
-                .map(|(i, _)| i)?;
+                .filter(|x| x.rung > 0)
+                .max_by_key(|x| (x.priority, std::cmp::Reverse(x.id)))
+                .map(|x| x.id)?;
             self.last_up = Some(now);
             self.moved(now, pick);
             return Some(Step::Up(pick));
@@ -157,10 +167,10 @@ impl Governor {
         None
     }
 
-    fn moved(&mut self, now: u64, i: usize) {
+    fn moved(&mut self, now: u64, id: ProgramId) {
         self.quiet_until = now + self.plan.window;
         self.last_move = now;
-        self.reset(i);
+        self.reset(id);
     }
 }
 
@@ -179,8 +189,13 @@ mod tests {
         }
     }
 
+    fn p(i: usize) -> ProgramId {
+        ProgramId::new(i as u32)
+    }
+
     fn cand(priority: i32, rung: usize, mbs: u64) -> Candidate {
         Candidate {
+            id: ProgramId::new(0),
             priority,
             rung,
             rungs: 2,
@@ -199,14 +214,20 @@ mod tests {
         counters: &mut [(u64, u64)],
         c: &[Candidate],
     ) -> Option<Step> {
+        // (candidate `i` is program `i`)
+        let c: Vec<Candidate> = c
+            .iter()
+            .enumerate()
+            .map(|(i, x)| Candidate { id: p(i), ..*x })
+            .collect();
         for _ in 0..secs {
             *t += S;
             for (i, s) in shed.iter().enumerate() {
                 counters[i].0 += s;
                 counters[i].1 += 30;
-                g.sample(*t, i, counters[i].0, counters[i].1);
+                g.sample(*t, p(i), counters[i].0, counters[i].1);
             }
-            if let Some(d) = g.decide(*t, c) {
+            if let Some(d) = g.decide(*t, &c) {
                 return Some(d);
             }
         }
@@ -215,7 +236,7 @@ mod tests {
 
     #[test]
     fn sustained_loss_steps_the_lowest_priority_down() {
-        let mut g = Governor::new(plan(), 3, 0);
+        let mut g = Governor::new(plan(), 0);
         let mut t = 0;
         let mut k = [(0, 0); 3];
         let c = [cand(5, 0, 245_000), cand(0, 0, 40_000), cand(0, 0, 245_000)];
@@ -224,7 +245,7 @@ mod tests {
         // 3 a second: 3.3 % of all; the lowest priority, larger format, later program: 2
         assert_eq!(
             run(&mut g, &mut t, 30, &[0, 0, 3], &mut k, &c),
-            Some(Step::Down(2))
+            Some(Step::Down(p(2)))
         );
         // nothing more for a window, and then only with a whole window of new samples
         let c = [cand(5, 0, 245_000), cand(0, 0, 40_000), cand(0, 1, 40_000)];
@@ -232,13 +253,13 @@ mod tests {
         assert_eq!(run(&mut g, &mut t, 9, &[0, 3, 0], &mut k, &c), None);
         assert_eq!(
             run(&mut g, &mut t, 5, &[0, 3, 0], &mut k, &c),
-            Some(Step::Down(1))
+            Some(Step::Down(p(1)))
         );
     }
 
     #[test]
     fn room_for_long_enough_steps_back_up_with_back_off() {
-        let mut g = Governor::new(plan(), 2, 0);
+        let mut g = Governor::new(plan(), 0);
         let mut t = 0;
         let mut k = [(0, 0); 2];
         let c = [cand(1, 1, 40_000), cand(0, 1, 40_000)];
@@ -246,14 +267,14 @@ mod tests {
         assert_eq!(run(&mut g, &mut t, 299, &[0, 0], &mut k, &c), None);
         assert_eq!(
             run(&mut g, &mut t, 2, &[0, 0], &mut k, &c),
-            Some(Step::Up(0))
+            Some(Step::Up(p(0)))
         );
         // it does not fit: loss at once, down again within two windows, recover doubles
         k = [(0, 0); 2];
         let c = [cand(1, 0, 245_000), cand(0, 1, 40_000)];
         assert_eq!(
             run(&mut g, &mut t, 15, &[5, 0], &mut k, &c),
-            Some(Step::Down(0))
+            Some(Step::Down(p(0)))
         );
         assert_eq!(g.recover(), 600 * S);
         // a disabled governor decides nothing
@@ -262,7 +283,6 @@ mod tests {
                 enabled: false,
                 ..plan()
             },
-            1,
             0,
         );
         let mut k1 = [(0, 0)];
@@ -274,7 +294,7 @@ mod tests {
 
     #[test]
     fn nothing_while_a_switch_is_in_progress() {
-        let mut g = Governor::new(plan(), 1, 0);
+        let mut g = Governor::new(plan(), 0);
         let mut k = [(0, 0)];
         let c = [Candidate {
             switching: true,

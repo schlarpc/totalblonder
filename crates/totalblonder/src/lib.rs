@@ -5,6 +5,7 @@
 //! | [`config`] | The TOML file and its validation into a [`config::Plant`] |
 //! | [`check`] | `--check --env`: what a configuration needs of the host |
 //! | [`time`] | Process time: real, or virtual for offline runs |
+//! | [`ids`] | Stable identities of programs, carriers and tracks |
 //! | [`audio`] | The audio thread: sample clock, loudness, AC-3 or E-AC-3 per track |
 //! | [`carrier`] | A carrier's mux thread and its queue |
 //! | [`tables`] | Rebuilding every carrier's PSI/PSIP on a period |
@@ -42,6 +43,7 @@ pub mod devconv;
 pub mod device;
 pub mod encode;
 pub mod hls_input;
+pub mod ids;
 pub mod ingest;
 mod iso639;
 pub mod live;

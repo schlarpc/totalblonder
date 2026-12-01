@@ -121,6 +121,7 @@ pub fn mux(n: u16, es_bps: u64) -> Mux {
         .map(|i| {
             let base = 0x30 + 0x10 * (i - 1);
             ProgramConfig {
+                key: tb_mux::ProgramKey(u32::from(i - 1)),
                 number: i,
                 video: VideoConfig {
                     pid: Pid::new(base + 1).unwrap(),

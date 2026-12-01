@@ -751,8 +751,9 @@ pub const EAC3_STREAM_INFO_LABEL: &str = "Unknown";
 /// One program as the runtime needs it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProgramPlan {
-    /// Index of the program within its carrier.
-    pub index: usize,
+    /// The program's identity while it runs (SPEC §13.4): 1, 2, … in the file's order at
+    /// start; a reload keeps it for a program that stays where it is ([`crate::ids::carry`]).
+    pub id: crate::ids::ProgramId,
     /// The service id from the file.
     pub service: String,
     /// Its PSIP description (PIDs, numbers, names).
@@ -1081,7 +1082,7 @@ pub const H264_CONSTRAINT_FLAGS: u8 = 0;
 #[derive(Debug, Clone, PartialEq)]
 pub struct CarrierPlan {
     /// 1..=16: the modulator's input slot.
-    pub id: u8,
+    pub id: crate::ids::CarrierId,
     /// Where its stream goes.
     pub destination: Destination,
     /// The lineup the tables are built from.

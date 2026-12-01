@@ -340,13 +340,16 @@ fn run_on(
         let (ltx, lrx) = std::sync::mpsc::sync_channel(totalblonder::audio::DRAIN_MAX);
         let follow = totalblonder::metrics::Gauge::default();
         follow.set(1);
-        let switch = TrackSwitch::new(shared.clone(), &c.lineup, plan, 0, k);
+        let id = totalblonder::ids::TrackId {
+            program: prog.id,
+            pid: prog.psip.audio[k].pid.pid(),
+        };
+        let switch = TrackSwitch::new(shared.clone(), &c.lineup, plan, id, prog.psip.number);
         assert_eq!(switch.is_some(), k < tracks);
         let track = Track::new(
             c.id,
             plan,
-            0,
-            k,
+            (id, prog.psip.number.get(), k),
             stc0,
             p0,
             tx.clone(),
@@ -469,7 +472,7 @@ fn run_on(
                 keyframe: k.is_multiple_of(15),
                 reconfig: None,
             };
-            tx.try_send(CarrierMsg::Video(0, au)).unwrap();
+            tx.try_send(CarrierMsg::Video(prog.id, au)).unwrap();
             k += 1;
         }
         if carrier.mux.stats().slots == 0 {
@@ -485,7 +488,7 @@ fn run_on(
         carrier.produce_until(t, &mut |p| bytes.extend_from_slice(&p.0));
     }
     assert_eq!(carrier.refused.get(), 0);
-    let s = carrier.mux.program_stats(0).unwrap();
+    let s = carrier.mux.program_stats(prog.id.mux()).unwrap();
     assert_eq!((s.audio_dropped, s.video_dropped), (0, 0), "{s:?}");
     // Per track: from the slate's stereo to 5.1, then stereo, mono and 5.1; on a
     // parameterized service from stereo to 5.1, 7.1 and 5.1.

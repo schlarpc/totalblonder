@@ -117,11 +117,14 @@ pub enum LiveAudio {
 /// One output track.
 pub struct Track {
     /// The carrier's id (for labels).
-    pub carrier: u8,
-    /// Program index within its carrier.
-    pub program: usize,
-    /// Track index within the program.
-    pub track: usize,
+    pub carrier: crate::ids::CarrierId,
+    /// The track: its program and PID.
+    pub id: crate::ids::TrackId,
+    /// Its program's number (for labels and logs).
+    pub number: u16,
+    /// Its place in the program's list, 0 first (for labels and logs only: the track is
+    /// found by `id`).
+    pub slot: usize,
     /// The carrier's STC offset.
     pub stc0: u64,
     /// The carrier's queue.
@@ -488,10 +491,8 @@ pub struct CarrierFlex {
 /// One auto track's share of [`CarrierFlex`].
 #[derive(Debug)]
 pub struct FlexTrack {
-    /// Program index within the carrier.
-    pub program: usize,
-    /// Track index within the program.
-    pub track: usize,
+    /// The track.
+    pub id: crate::ids::TrackId,
     /// The rate of its widest mode: what the carrier's budget reserves for it.
     pub ceiling_ts: u64,
     /// What the mode of the source on air needs.
@@ -502,10 +503,9 @@ pub struct FlexTrack {
 
 impl FlexTrack {
     /// A track starting granted `start_ts` (its stereo rate: the slate is stereo).
-    pub fn new(program: usize, track: usize, ceiling_ts: u64, start_ts: u64) -> Self {
+    pub fn new(id: crate::ids::TrackId, ceiling_ts: u64, start_ts: u64) -> Self {
         FlexTrack {
-            program,
-            track,
+            id,
             ceiling_ts,
             want_ts: start_ts.into(),
             granted_ts: start_ts.into(),
@@ -643,10 +643,9 @@ impl Track {
     /// A track presenting frame 0 at process time `p0`.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        carrier: u8,
+        carrier: crate::ids::CarrierId,
         plan: &AudioPlan,
-        program: usize,
-        track: usize,
+        (id, number, slot): (crate::ids::TrackId, u16, usize),
         stc0: u64,
         p0: u64,
         tx: SyncSender<CarrierMsg>,
@@ -716,8 +715,9 @@ impl Track {
         let pipeline = TrackPipeline::new(TrackConfig::new(Ticks27(p0 as i64), layout))?;
         Ok(Track {
             carrier,
-            program,
-            track,
+            id,
+            number,
+            slot,
             stc0,
             tx,
             codec: plan.codec,
@@ -868,9 +868,9 @@ impl Track {
                 }
                 if want != n.on {
                     tracing::info!(
-                        carrier = self.carrier,
-                        program = self.program + 1,
-                        track = self.track + 1,
+                        carrier = self.carrier.get(),
+                        program = self.number,
+                        track = self.slot + 1,
                         codec = crate::config::codec_name(self.codec),
                         "audio coding mode: {} -> {} channels",
                         n.on,
@@ -896,9 +896,9 @@ impl Track {
             // The frame is the mode's silent one: the stream goes on (SPEC §6.6).
             self.encode_failed.inc();
             tracing::error!(
-                carrier = self.carrier,
-                program = self.program + 1,
-                track = self.track + 1,
+                carrier = self.carrier.get(),
+                program = self.number,
+                track = self.slot + 1,
                 codec = crate::config::codec_name(self.codec),
                 "audio encode failed, sent a silent frame: {e}"
             );
@@ -910,11 +910,7 @@ impl Track {
             reconfig: None,
         };
         self.frames.inc();
-        if self
-            .tx
-            .try_send(CarrierMsg::Audio(self.program, self.track, au))
-            .is_err()
-        {
+        if self.tx.try_send(CarrierMsg::Audio(self.id, au)).is_err() {
             self.dropped.inc();
         }
     }
@@ -953,6 +949,13 @@ mod tests {
 
     const P0: u64 = 270_000_000;
 
+    /// The track of these tests: program 1's first, on PID 0x34.
+    fn t0() -> (crate::ids::TrackId, u16, usize) {
+        let pid = tb_ts::Pid::new(0x34).unwrap();
+        let program = crate::ids::ProgramId::new(1);
+        (crate::ids::TrackId { program, pid }, 1, 0)
+    }
+
     fn pipeline() -> TrackPipeline {
         TrackPipeline::new(TrackConfig::new(Ticks27(P0 as i64), OutputLayout::Stereo)).unwrap()
     }
@@ -990,7 +993,18 @@ mod tests {
     /// The frames a track sends in `n` steps with no input (the slate's silence).
     fn frames_of(plan: &AudioPlan, n: usize) -> Vec<Vec<u8>> {
         let (tx, rx) = sync_channel(n);
-        let mut t = Track::new(1, plan, 0, 0, 0, P0, tx, [None, None], None, None).unwrap();
+        let mut t = Track::new(
+            crate::ids::CarrierId::new(1),
+            plan,
+            t0(),
+            0,
+            P0,
+            tx,
+            [None, None],
+            None,
+            None,
+        )
+        .unwrap();
         let mut kernels = Kernels::new();
         for _ in 0..n {
             t.step(&mut kernels);
@@ -998,7 +1012,7 @@ mod tests {
         assert_eq!(t.frames.get(), n as u64);
         rx.try_iter()
             .map(|m| match m {
-                CarrierMsg::Audio(_, _, au) => au.data,
+                CarrierMsg::Audio(_, au) => au.data,
                 _ => panic!("not audio"),
             })
             .collect()
@@ -1019,10 +1033,9 @@ mod tests {
         let (ltx, lrx) = sync_channel(16);
         let missing = Counter::default();
         let mut t = Track::new(
-            1,
+            crate::ids::CarrierId::new(1),
             plan,
-            0,
-            0,
+            t0(),
             0,
             P0,
             tx,
@@ -1054,7 +1067,7 @@ mod tests {
         let sent: Vec<Vec<u8>> = rx
             .try_iter()
             .map(|m| match m {
-                CarrierMsg::Audio(_, _, au) => au.data,
+                CarrierMsg::Audio(_, au) => au.data,
                 _ => panic!("not audio"),
             })
             .collect();
@@ -1065,9 +1078,19 @@ mod tests {
         let (tx, rx) = sync_channel(64);
         let (ptx, prx) = sync_channel(64);
         source.set(3);
-        let mut t = Track::new(1, plan, 0, 0, 0, P0, tx, [None, None], Some(source), None)
-            .unwrap()
-            .with_pass(Some(PassFrames::new(prx, Counter::default())));
+        let mut t = Track::new(
+            crate::ids::CarrierId::new(1),
+            plan,
+            t0(),
+            0,
+            P0,
+            tx,
+            [None, None],
+            Some(source),
+            None,
+        )
+        .unwrap()
+        .with_pass(Some(PassFrames::new(prx, Counter::default())));
         ptx.try_send(PassAudio::Switch(AudioSwitch::ToPassthrough { at: at(0) }))
             .unwrap();
         ptx.try_send(PassAudio::Frame(ReleasedFrame {
@@ -1077,7 +1100,7 @@ mod tests {
         .unwrap();
         t.step(&mut kernels);
         assert!(rx.try_iter().all(|m| match m {
-            CarrierMsg::Audio(_, _, au) => au.data.len() == 768,
+            CarrierMsg::Audio(_, au) => au.data.len() == 768,
             _ => false,
         }));
     }
@@ -1134,10 +1157,9 @@ mod tests {
             let follow = crate::metrics::Gauge::default();
             follow.set(1);
             let mut t = Track::new(
-                1,
+                crate::ids::CarrierId::new(1),
                 plan,
-                0,
-                0,
+                t0(),
                 0,
                 P0,
                 tx,
@@ -1179,7 +1201,7 @@ mod tests {
             let frames: Vec<Vec<u8>> = rx
                 .try_iter()
                 .map(|m| match m {
-                    CarrierMsg::Audio(_, _, au) => au.data,
+                    CarrierMsg::Audio(_, au) => au.data,
                     _ => panic!("not audio"),
                 })
                 .collect();

@@ -43,6 +43,17 @@
 //! access units back.
 #![forbid(unsafe_code)]
 
+/// A program's identity in a controller, given by the caller: a program is found by it, never
+/// by a place in a list, so a program added or removed cannot be confused with another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ProgramKey(pub u32);
+
+impl std::fmt::Display for ProgramKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "#{}", self.0)
+    }
+}
+
 /// A program's limits and weight.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ProgramParams {
@@ -79,13 +90,16 @@ pub enum ConfigError {
     Floors(u64, u64),
     /// A program's floor is above its ceiling, or zero.
     #[error("program {0}: floor must be positive and at most the ceiling")]
-    Limits(usize),
+    Limits(ProgramKey),
     /// A parameter is out of range.
     #[error("{0}")]
     Range(&'static str),
     /// The call needs the program in the other mode (elastic or inelastic).
     #[error("program {0} is not in the mode this needs")]
-    Mode(usize),
+    Mode(ProgramKey),
+    /// No program has this key, or a key is given twice.
+    #[error("program {0}: no such program, or given twice")]
+    Key(ProgramKey),
     /// The worst case does not fit: the floors of the programs that stay elastic and the
     /// largest needs of those that may go inelastic sum to more than the pool.
     #[error("worst case {0} bit/s is more than the pool of {1}")]
@@ -98,15 +112,15 @@ pub enum Command {
     /// Set the encoder's target of program `program` and report the ticket with
     /// [`Controller::ticket`].
     Encoder {
-        /// Program index.
-        program: usize,
+        /// The program.
+        program: ProgramKey,
         /// Target, bit/s.
         bps: u64,
     },
     /// Set the mux's delivery rate of program `program` (elementary bit/s).
     Mux {
-        /// Program index.
-        program: usize,
+        /// The program.
+        program: ProgramKey,
         /// Rate, bit/s.
         bps: u64,
     },
@@ -180,6 +194,7 @@ enum Mode {
 
 #[derive(Debug, Clone)]
 struct Prog {
+    key: ProgramKey,
     p: ProgramParams,
     mode: Mode,
     /// Bits × mean quantizer accumulated this tick.
@@ -242,7 +257,7 @@ impl Controller {
     /// limits. Returns the commands that set the encoders and the mux to those rates.
     pub fn new(
         cfg: Config,
-        params: &[ProgramParams],
+        params: &[(ProgramKey, ProgramParams)],
     ) -> Result<(Controller, Vec<Command>), ConfigError> {
         if !(0.0..=1.0).contains(&cfg.alpha) || !(0.0..1.0).contains(&cfg.max_step) {
             return Err(ConfigError::Range(
@@ -254,12 +269,15 @@ impl Controller {
                 "hysteresis in [0, 1), smoothing in [0, 1]",
             ));
         }
-        for (i, p) in params.iter().enumerate() {
+        for (k, (key, p)) in params.iter().enumerate() {
             if !valid(p) {
-                return Err(ConfigError::Limits(i));
+                return Err(ConfigError::Limits(*key));
+            }
+            if params[..k].iter().any(|(o, _)| o == key) {
+                return Err(ConfigError::Key(*key));
             }
         }
-        let floors: u64 = params.iter().map(|p| p.min_bps).sum();
+        let floors: u64 = params.iter().map(|(_, p)| p.min_bps).sum();
         if floors > cfg.pool_bps {
             return Err(ConfigError::Floors(floors, cfg.pool_bps));
         }
@@ -267,7 +285,8 @@ impl Controller {
             cfg,
             progs: params
                 .iter()
-                .map(|&p| Prog {
+                .map(|&(key, p)| Prog {
+                    key,
                     p,
                     mode: Mode::Elastic,
                     acc: 0.0,
@@ -283,16 +302,34 @@ impl Controller {
         };
         let start = c.allocate(&vec![1.0; params.len()]);
         let mut cmds = Vec::new();
-        for (i, r) in start.into_iter().enumerate() {
-            c.progs[i].encoder = r;
-            c.progs[i].mux = r;
-            cmds.push(Command::Mux { program: i, bps: r });
-            cmds.push(Command::Encoder { program: i, bps: r });
+        for (p, r) in c.progs.iter_mut().zip(start) {
+            p.encoder = r;
+            p.mux = r;
+            cmds.push(Command::Mux {
+                program: p.key,
+                bps: r,
+            });
+            cmds.push(Command::Encoder {
+                program: p.key,
+                bps: r,
+            });
         }
         Ok((c, cmds))
     }
 
     /// The floors of every program but `i`: an elastic program's floor, an inelastic one's need.
+    fn index(&self, key: ProgramKey) -> Option<usize> {
+        self.progs.iter().position(|p| p.key == key)
+    }
+
+    fn prog(&self, key: ProgramKey) -> Option<&Prog> {
+        self.progs.iter().find(|p| p.key == key)
+    }
+
+    fn prog_mut(&mut self, key: ProgramKey) -> Option<&mut Prog> {
+        self.progs.iter_mut().find(|p| p.key == key)
+    }
+
     fn floors_without(&self, i: usize) -> u64 {
         self.progs
             .iter()
@@ -314,13 +351,14 @@ impl Controller {
     /// back to an encoder with [`Controller::set_elastic`]. If the program still holds the
     /// rate of a passed-through stream ([`Controller::set_elastic`] with a later
     /// `release_at`), the mux keeps it until then ([`Controller::granted`]).
-    pub fn restart(&mut self, i: usize, params: ProgramParams) -> Result<u64, ConfigError> {
+    pub fn restart(&mut self, key: ProgramKey, params: ProgramParams) -> Result<u64, ConfigError> {
         if !valid(&params) {
-            return Err(ConfigError::Limits(i));
+            return Err(ConfigError::Limits(key));
         }
-        let p = self.progs.get(i).ok_or(ConfigError::Limits(i))?;
+        let i = self.index(key).ok_or(ConfigError::Key(key))?;
+        let p = &self.progs[i];
         if !p.elastic() {
-            return Err(ConfigError::Mode(i));
+            return Err(ConfigError::Mode(key));
         }
         let floors = self.floors_without(i) + params.min_bps;
         if floors > self.cfg.pool_bps {
@@ -363,13 +401,18 @@ impl Controller {
     /// allocation. An inelastic program keeps its need, and takes its limits back with
     /// [`Controller::set_elastic`]. Refused, with nothing changed, when the limits are not
     /// valid, the ceiling differs, or the floors (and needs) no longer fit the pool.
-    pub fn set_limits(&mut self, i: usize, params: ProgramParams) -> Result<(), ConfigError> {
+    pub fn set_limits(
+        &mut self,
+        key: ProgramKey,
+        params: ProgramParams,
+    ) -> Result<(), ConfigError> {
         if !valid(&params) {
-            return Err(ConfigError::Limits(i));
+            return Err(ConfigError::Limits(key));
         }
-        let p = self.progs.get(i).ok_or(ConfigError::Limits(i))?;
+        let i = self.index(key).ok_or(ConfigError::Key(key))?;
+        let p = &self.progs[i];
         if p.p.max_bps != params.max_bps {
-            return Err(ConfigError::Limits(i));
+            return Err(ConfigError::Limits(key));
         }
         let floor = match p.mode {
             Mode::Elastic => params.min_bps,
@@ -424,11 +467,12 @@ impl Controller {
     /// execute now.
     pub fn set_inelastic(
         &mut self,
-        i: usize,
+        key: ProgramKey,
         need_bps: u64,
         release_at: u64,
     ) -> Result<Vec<Command>, ConfigError> {
-        let p = self.progs.get(i).ok_or(ConfigError::Limits(i))?;
+        let i = self.index(key).ok_or(ConfigError::Key(key))?;
+        let p = &self.progs[i];
         if need_bps == 0 {
             return Err(ConfigError::Range("an inelastic need must be positive"));
         }
@@ -463,16 +507,17 @@ impl Controller {
     /// is then lowered by [`Controller::poll`].
     pub fn set_elastic(
         &mut self,
-        i: usize,
+        key: ProgramKey,
         params: ProgramParams,
         release_at: u64,
     ) -> Result<Vec<Command>, ConfigError> {
         if !valid(&params) {
-            return Err(ConfigError::Limits(i));
+            return Err(ConfigError::Limits(key));
         }
-        let p = self.progs.get(i).ok_or(ConfigError::Limits(i))?;
+        let i = self.index(key).ok_or(ConfigError::Key(key))?;
+        let p = &self.progs[i];
         if p.elastic() {
-            return Err(ConfigError::Mode(i));
+            return Err(ConfigError::Mode(key));
         }
         let floors = self.floors_without(i) + params.min_bps;
         if floors > self.cfg.pool_bps {
@@ -497,14 +542,20 @@ impl Controller {
         let mut out = Vec::new();
         if r > mux {
             p.mux = r;
-            out.push(Command::Mux { program: i, bps: r });
+            out.push(Command::Mux {
+                program: self.progs[i].key,
+                bps: r,
+            });
         } else if r < mux {
             p.pending = Some(Pending::Release {
                 to: r,
                 at: release_at,
             });
         }
-        out.push(Command::Encoder { program: i, bps: r });
+        out.push(Command::Encoder {
+            program: self.progs[i].key,
+            bps: r,
+        });
         // what is now free goes first to any inelastic program still waiting
         out.extend(self.fund());
         Ok(out)
@@ -512,13 +563,13 @@ impl Controller {
 
     /// The rate the mux delivers for program `i` now, which is what the pool has granted it:
     /// for an inelastic program, the access units that need more than this wait.
-    pub fn granted(&self, i: usize) -> Option<u64> {
-        self.progs.get(i).map(|p| p.mux)
+    pub fn granted(&self, key: ProgramKey) -> Option<u64> {
+        self.prog(key).map(|p| p.mux)
     }
 
     /// Program `i`'s need if it is inelastic, `None` if it is elastic (or does not exist).
-    pub fn need(&self, i: usize) -> Option<u64> {
-        match self.progs.get(i)?.mode {
+    pub fn need(&self, key: ProgramKey) -> Option<u64> {
+        match self.prog(key)?.mode {
             Mode::Elastic => None,
             Mode::Inelastic { need } => Some(need),
         }
@@ -571,27 +622,27 @@ impl Controller {
 
     /// Program `i`'s (encoder target, mux rate). The encoder target of an inelastic program is
     /// the last one its encoder was given.
-    pub fn rates(&self, i: usize) -> Option<(u64, u64)> {
-        self.progs.get(i).map(|p| (p.encoder, p.mux))
+    pub fn rates(&self, key: ProgramKey) -> Option<(u64, u64)> {
+        self.prog(key).map(|p| (p.encoder, p.mux))
     }
 
     /// Program `i`'s complexity estimate.
-    pub fn complexity(&self, i: usize) -> Option<f64> {
-        self.progs.get(i).and_then(|p| p.complexity)
+    pub fn complexity(&self, key: ProgramKey) -> Option<f64> {
+        self.prog(key).and_then(|p| p.complexity)
     }
 
     /// Whether program `i` shows its slate (pinned to its floor).
-    pub fn set_slate(&mut self, i: usize, on: bool) {
-        if let Some(p) = self.progs.get_mut(i) {
+    pub fn set_slate(&mut self, key: ProgramKey, on: bool) {
+        if let Some(p) = self.prog_mut(key) {
             p.slate = on;
         }
     }
 
     /// The ticket the encoder returned for the last [`Command::Encoder`] of program `i`.
-    pub fn ticket(&mut self, i: usize, ticket: u32) {
+    pub fn ticket(&mut self, key: ProgramKey, ticket: u32) {
         if let Some(Pending::Lowering {
             ticket: t @ None, ..
-        }) = self.progs.get_mut(i).and_then(|p| p.pending.as_mut())
+        }) = self.prog_mut(key).and_then(|p| p.pending.as_mut())
         {
             *t = Some(ticket);
         }
@@ -607,14 +658,14 @@ impl Controller {
     /// of an inelastic program are ignored.
     pub fn access_unit(
         &mut self,
-        i: usize,
+        key: ProgramKey,
         bits: u64,
         avg_q: f32,
         shown: u64,
         dts: u64,
         ticket: u32,
     ) {
-        let Some(p) = self.progs.get_mut(i) else {
+        let Some(p) = self.prog_mut(key) else {
             return;
         };
         if !p.elastic() {
@@ -639,7 +690,7 @@ impl Controller {
     /// whose need is now funded. Call often (every mux pass is fine).
     pub fn poll(&mut self, now: u64) -> Vec<Command> {
         let mut out = Vec::new();
-        for (i, p) in self.progs.iter_mut().enumerate() {
+        for p in self.progs.iter_mut() {
             let to = match p.pending {
                 Some(Pending::Lowering {
                     to,
@@ -652,7 +703,7 @@ impl Controller {
             p.mux = to;
             p.pending = None;
             out.push(Command::Mux {
-                program: i,
+                program: p.key,
                 bps: to,
             });
         }
@@ -665,20 +716,20 @@ impl Controller {
     fn fund(&mut self) -> Vec<Command> {
         let mut out = Vec::new();
         let mut free = self.target_pool().saturating_sub(self.committed());
-        for (i, p) in self.progs.iter_mut().enumerate() {
+        for p in self.progs.iter_mut() {
             let d = p.deficit();
             if d > 0 && d <= free {
                 free -= d;
                 p.mux += d;
                 out.push(Command::Mux {
-                    program: i,
+                    program: p.key,
                     bps: p.mux,
                 });
                 // an elastic program's encoder follows its mux up (raise after the mux)
                 if p.elastic() && p.encoder < p.mux {
                     p.encoder = p.mux;
                     out.push(Command::Encoder {
-                        program: i,
+                        program: p.key,
                         bps: p.encoder,
                     });
                 }
@@ -736,7 +787,7 @@ impl Controller {
                     release_at: None,
                 });
                 out.push(Command::Encoder {
-                    program: i,
+                    program: p.key,
                     bps: to,
                 });
             }
@@ -792,11 +843,11 @@ impl Controller {
                 p.mux = p.mux.max(to);
                 p.encoder = to;
                 out.push(Command::Mux {
-                    program: i,
+                    program: p.key,
                     bps: p.mux,
                 });
                 out.push(Command::Encoder {
-                    program: i,
+                    program: p.key,
                     bps: to,
                 });
             }
@@ -849,6 +900,15 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ProgramKey as K;
+
+    /// The programs keyed 0, 1, … in order.
+    fn keyed(ps: &[ProgramParams]) -> Vec<(ProgramKey, ProgramParams)> {
+        ps.iter()
+            .enumerate()
+            .map(|(i, p)| (K(i as u32), *p))
+            .collect()
+    }
 
     const S: u64 = 27_000_000;
 
@@ -877,24 +937,24 @@ mod tests {
     fn restart_in_another_format() {
         let (mut c, _) = Controller::new(
             cfg(30_000_000),
-            &[p(4_000_000, 19_000_000), p(2_000_000, 15_000_000)],
+            &keyed(&[p(4_000_000, 19_000_000), p(2_000_000, 15_000_000)]),
         )
         .unwrap();
-        let (_, before) = c.rates(0).unwrap();
+        let (_, before) = c.rates(K(0)).unwrap();
         assert!(before > 4_000_000);
         // down: an HD program to 480i with a 4 Mbit/s ceiling
-        let r = c.restart(0, p(1_000_000, 4_000_000)).unwrap();
+        let r = c.restart(K(0), p(1_000_000, 4_000_000)).unwrap();
         assert_eq!(r, 4_000_000.min(before));
-        assert_eq!(c.rates(0), Some((r, r)));
+        assert_eq!(c.rates(K(0)), Some((r, r)));
         assert!(c.committed() <= 30_000_000);
-        assert_eq!(c.complexity(0), None);
+        assert_eq!(c.complexity(K(0)), None);
         // up again: the ceiling rises, the rate does not until the allocation says so
-        let r2 = c.restart(0, p(4_000_000, 19_000_000)).unwrap();
+        let r2 = c.restart(K(0), p(4_000_000, 19_000_000)).unwrap();
         assert_eq!(r2, 4_000_000);
         assert!(c.committed() <= 30_000_000);
         // floors over the pool are refused
-        assert!(c.restart(0, p(29_000_000, 29_000_000)).is_err());
-        assert_eq!(c.rates(0), Some((r2, r2)));
+        assert!(c.restart(K(0), p(29_000_000, 29_000_000)).is_err());
+        assert_eq!(c.rates(K(0)), Some((r2, r2)));
     }
 
     /// Plays the caller: executes commands, codes pictures whose size follows the content's
@@ -917,11 +977,11 @@ mod tests {
             let before = self.pool;
             for c in cmds {
                 match c {
-                    Command::Mux { program, bps } => self.mux[program] = bps,
+                    Command::Mux { program, bps } => self.mux[program.0 as usize] = bps,
                     Command::Encoder { program, bps } => {
-                        self.enc[program] = bps;
+                        self.enc[program.0 as usize] = bps;
                         self.next_ticket += 1;
-                        self.ticket[program] = self.next_ticket;
+                        self.ticket[program.0 as usize] = self.next_ticket;
                         self.c.ticket(program, self.next_ticket);
                     }
                 }
@@ -940,7 +1000,7 @@ mod tests {
     fn follows_complexity_and_never_exceeds_the_pool() {
         let pool = 30_000_000;
         let ps = [p(2_000_000, 15_000_000); 4];
-        let (c, cmds) = Controller::new(cfg(pool), &ps).unwrap();
+        let (c, cmds) = Controller::new(cfg(pool), &keyed(&ps)).unwrap();
         let mut sim = Sim {
             pool: c.pool(),
             c,
@@ -968,7 +1028,8 @@ mod tests {
                 } else {
                     0
                 };
-                sim.c.access_unit(i, bits, q, frame, t + S / 2, tk);
+                sim.c
+                    .access_unit(K(i as u32), bits, q, frame, t + S / 2, tk);
             }
             let cmds = if k % 15 == 14 {
                 sim.c.tick(t)
@@ -996,7 +1057,7 @@ mod tests {
     fn the_pool_shrinks_only_once_the_mux_fits_and_grows_at_once() {
         let pool = 30_000_000;
         let ps = [p(2_000_000, 15_000_000); 2];
-        let (c, cmds) = Controller::new(cfg(pool), &ps).unwrap();
+        let (c, cmds) = Controller::new(cfg(pool), &keyed(&ps)).unwrap();
         let mut sim = Sim {
             pool: c.pool(),
             c,
@@ -1025,7 +1086,7 @@ mod tests {
                     0
                 };
                 sim.c
-                    .access_unit(i, sim.enc[i] / 30, 4.0, frame, t + S / 2, tk);
+                    .access_unit(K(i as u32), sim.enc[i] / 30, 4.0, frame, t + S / 2, tk);
             }
             let cmds = if k % 15 == 14 {
                 sim.c.tick(t)
@@ -1051,28 +1112,28 @@ mod tests {
     fn a_decrease_releases_only_after_its_picture_and_d() {
         let (mut c, _) = Controller::new(
             cfg(10_000_000),
-            &[p(1_000_000, 10_000_000), p(1_000_000, 10_000_000)],
+            &keyed(&[p(1_000_000, 10_000_000), p(1_000_000, 10_000_000)]),
         )
         .unwrap();
-        c.set_slate(1, true);
+        c.set_slate(K(1), true);
         // Program 1 to its floor: the encoder is lowered, the mux not yet.
         let cmds = c.tick(0);
         assert!(cmds.contains(&Command::Encoder {
-            program: 1,
+            program: K(1),
             bps: 4_250_000
         }));
-        assert_eq!(c.rates(1), Some((4_250_000, 5_000_000)));
-        c.ticket(1, 7);
+        assert_eq!(c.rates(K(1)), Some((4_250_000, 5_000_000)));
+        c.ticket(K(1), 7);
         // Pictures without the ticket do not release anything.
-        c.access_unit(1, 1000, 2.0, S / 30, S, 0);
+        c.access_unit(K(1), 1000, 2.0, S / 30, S, 0);
         assert!(c.poll(10 * S).is_empty());
         // The first picture under the new rate, decoded at 2 s: released at 2 s.
-        c.access_unit(1, 1000, 2.0, S / 30, 2 * S, 7);
+        c.access_unit(K(1), 1000, 2.0, S / 30, 2 * S, 7);
         assert!(c.poll(2 * S - 1).is_empty());
         assert_eq!(
             c.poll(2 * S),
             vec![Command::Mux {
-                program: 1,
+                program: K(1),
                 bps: 4_250_000
             }]
         );
@@ -1088,7 +1149,7 @@ mod tests {
     fn a_floor_raised_by_a_reload_is_funded_before_it_is_granted() {
         let pool = 20_000_000;
         let ps = [p(2_000_000, 15_000_000); 2];
-        let (c, cmds) = Controller::new(cfg(pool), &ps).unwrap();
+        let (c, cmds) = Controller::new(cfg(pool), &keyed(&ps)).unwrap();
         let mut sim = Sim {
             pool: c.pool(),
             c,
@@ -1099,11 +1160,11 @@ mod tests {
         };
         sim.apply(cmds);
         assert_eq!(sim.enc, vec![10_000_000; 2]);
-        assert!(sim.c.set_limits(0, p(14_000_000, 16_000_000)).is_err());
-        assert!(sim.c.set_limits(0, p(19_000_000, 15_000_000)).is_err());
-        sim.c.set_limits(0, p(15_000_000, 15_000_000)).unwrap();
+        assert!(sim.c.set_limits(K(0), p(14_000_000, 16_000_000)).is_err());
+        assert!(sim.c.set_limits(K(0), p(19_000_000, 15_000_000)).is_err());
+        sim.c.set_limits(K(0), p(15_000_000, 15_000_000)).unwrap();
         assert!(
-            sim.c.set_limits(1, p(6_000_000, 15_000_000)).is_err(),
+            sim.c.set_limits(K(1), p(6_000_000, 15_000_000)).is_err(),
             "21 > 20 Mbit/s"
         );
         let frame = S / 30;
@@ -1120,7 +1181,7 @@ mod tests {
                     0
                 };
                 sim.c
-                    .access_unit(i, sim.enc[i] / 30, 4.0, frame, t + S / 2, tk);
+                    .access_unit(K(i as u32), sim.enc[i] / 30, 4.0, frame, t + S / 2, tk);
             }
             let cmds = if k % 15 == 14 {
                 sim.c.tick(t)
@@ -1136,7 +1197,7 @@ mod tests {
         assert!(at <= 2 * S, "{:.2} s", at as f64 / S as f64);
         assert!(sim.enc[1] <= 5_000_000, "{:?}", sim.enc);
         // back down: taken at once, nothing to fund
-        sim.c.set_limits(0, p(2_000_000, 15_000_000)).unwrap();
+        sim.c.set_limits(K(0), p(2_000_000, 15_000_000)).unwrap();
         sim.c.set_tuning(0.5, 0.2, 0.05).unwrap();
         assert!(sim.c.set_tuning(2.0, 0.2, 0.05).is_err());
     }
@@ -1146,17 +1207,26 @@ mod tests {
         assert!(
             Controller::new(
                 cfg(3_000_000),
-                &[p(2_000_000, 5_000_000), p(2_000_000, 5_000_000)]
+                &keyed(&[p(2_000_000, 5_000_000), p(2_000_000, 5_000_000)])
             )
             .is_err()
         );
-        assert!(Controller::new(cfg(9_000_000), &[p(6_000_000, 5_000_000)]).is_err());
+        assert!(Controller::new(cfg(9_000_000), &keyed(&[p(6_000_000, 5_000_000)])).is_err());
     }
 }
 
 #[cfg(test)]
 mod inelastic_tests {
     use super::*;
+    use ProgramKey as K;
+
+    /// The programs keyed 0, 1, … in order.
+    fn keyed(ps: &[ProgramParams]) -> Vec<(ProgramKey, ProgramParams)> {
+        ps.iter()
+            .enumerate()
+            .map(|(i, p)| (K(i as u32), *p))
+            .collect()
+    }
 
     const S: u64 = 27_000_000;
     const FRAME: u64 = S / 30;
@@ -1200,7 +1270,7 @@ mod inelastic_tests {
 
     impl Caller {
         fn new(pool: u64, ps: &[ProgramParams]) -> Caller {
-            let (c, cmds) = Controller::new(cfg(pool), ps).unwrap();
+            let (c, cmds) = Controller::new(cfg(pool), &keyed(ps)).unwrap();
             let n = ps.len();
             let mut s = Caller {
                 pool: c.pool(),
@@ -1223,26 +1293,26 @@ mod inelastic_tests {
             for c in cmds {
                 match c {
                     Command::Mux { program, bps } => {
-                        if bps < self.mux[program]
-                            && let Some(at) = self.hold[program]
+                        if bps < self.mux[program.0 as usize]
+                            && let Some(at) = self.hold[program.0 as usize]
                         {
                             assert!(self.now >= at, "program {program} lowered before {at}");
                         }
-                        if bps > self.mux[program]
-                            && let Some(need) = self.inelastic[program]
+                        if bps > self.mux[program.0 as usize]
+                            && let Some(need) = self.inelastic[program.0 as usize]
                         {
                             assert_eq!(bps, need, "an inelastic program raised past its need");
                         }
-                        self.mux[program] = bps;
+                        self.mux[program.0 as usize] = bps;
                     }
                     Command::Encoder { program, bps } => {
                         assert!(
-                            self.inelastic[program].is_none(),
+                            self.inelastic[program.0 as usize].is_none(),
                             "an encoder command for inelastic program {program}"
                         );
-                        self.enc[program] = bps;
+                        self.enc[program.0 as usize] = bps;
                         self.next_ticket += 1;
-                        self.ticket[program] = self.next_ticket;
+                        self.ticket[program.0 as usize] = self.next_ticket;
                         self.c.ticket(program, self.next_ticket);
                     }
                 }
@@ -1256,7 +1326,7 @@ mod inelastic_tests {
             assert!(self.mux.iter().sum::<u64>() <= self.c.pool());
             assert_eq!(self.mux.iter().sum::<u64>(), self.c.committed());
             for i in 0..self.mux.len() {
-                assert_eq!(self.c.granted(i), Some(self.mux[i]));
+                assert_eq!(self.c.granted(K(i as u32)), Some(self.mux[i]));
             }
             self.pool = self.c.pool();
         }
@@ -1276,8 +1346,14 @@ mod inelastic_tests {
                     0
                 };
                 let q = if hard(i) { 10.0 } else { 2.0 };
-                self.c
-                    .access_unit(i, self.enc[i] / 30, q, FRAME, self.now + S / 2, tk);
+                self.c.access_unit(
+                    K(i as u32),
+                    self.enc[i] / 30,
+                    q,
+                    FRAME,
+                    self.now + S / 2,
+                    tk,
+                );
             }
             let cmds = if k % 15 == 14 {
                 self.c.tick(self.now)
@@ -1288,7 +1364,7 @@ mod inelastic_tests {
         }
 
         fn set_inelastic(&mut self, i: usize, need: u64, release_at: u64) -> bool {
-            match self.c.set_inelastic(i, need, release_at) {
+            match self.c.set_inelastic(K(i as u32), need, release_at) {
                 Ok(cmds) => {
                     self.inelastic[i] = Some(need);
                     self.hold[i] = (need < self.mux[i]).then_some(release_at);
@@ -1301,7 +1377,7 @@ mod inelastic_tests {
 
         fn set_elastic(&mut self, i: usize, ps: ProgramParams, release_at: u64) -> bool {
             let mux = self.mux[i];
-            match self.c.set_elastic(i, ps, release_at) {
+            match self.c.set_elastic(K(i as u32), ps, release_at) {
                 Ok(cmds) => {
                     self.inelastic[i] = None;
                     self.apply(cmds);
@@ -1331,8 +1407,12 @@ mod inelastic_tests {
         assert_eq!(s.c.committed(), pool);
         let need = 14_000_000;
         assert!(s.set_inelastic(0, need, 0));
-        assert_eq!(s.c.need(0), Some(need));
-        assert_eq!(s.c.granted(0), Some(10_000_000), "not before it is funded");
+        assert_eq!(s.c.need(K(0)), Some(need));
+        assert_eq!(
+            s.c.granted(K(0)),
+            Some(10_000_000),
+            "not before it is funded"
+        );
         let (e1, e2) = (s.enc[1], s.enc[2]);
         assert!(e1 < 10_000_000 && e2 < 10_000_000, "lowered at once");
         let mut funded = None;
@@ -1352,7 +1432,7 @@ mod inelastic_tests {
             "{:.2} s",
             (k * FRAME) as f64 / S as f64
         );
-        assert_eq!(s.c.granted(0), Some(need));
+        assert_eq!(s.c.granted(K(0)), Some(need));
         // The elastic programs share the rest.
         assert!(s.c.committed() <= pool);
         assert!(s.mux[1] + s.mux[2] <= pool - need);
@@ -1364,7 +1444,7 @@ mod inelastic_tests {
         let mut s = Caller::new(30_000_000, &[p(2_000_000, 8_000_000); 3]);
         assert_eq!(s.c.committed(), 24_000_000);
         assert!(s.set_inelastic(2, 12_000_000, 0));
-        assert_eq!(s.c.granted(2), Some(12_000_000));
+        assert_eq!(s.c.granted(K(2)), Some(12_000_000));
     }
 
     /// A falling need keeps the rate until the time the caller gives, then gives it back; the
@@ -1373,7 +1453,7 @@ mod inelastic_tests {
     fn a_falling_need_is_released_at_the_time_given() {
         let mut s = Caller::new(30_000_000, &[p(2_000_000, 25_000_000); 2]);
         assert!(s.set_inelastic(0, 15_000_000, 0));
-        assert_eq!(s.c.granted(0), Some(15_000_000));
+        assert_eq!(s.c.granted(K(0)), Some(15_000_000));
         let at = 2 * S;
         assert!(s.set_inelastic(0, 5_000_000, at));
         for k in 0..(at / FRAME) {
@@ -1392,17 +1472,17 @@ mod inelastic_tests {
     fn an_unfundable_need_is_refused() {
         let mut s = Caller::new(10_000_000, &[p(4_000_000, 8_000_000); 2]);
         assert!(!s.set_inelastic(0, 7_000_000, 0));
-        assert_eq!(s.c.need(0), None);
+        assert_eq!(s.c.need(K(0)), None);
         assert!(s.set_inelastic(0, 6_000_000, 0));
         // Its floor counts as its need now: a pool below it is refused.
         assert!(s.c.request_pool(9_000_000).is_err());
         assert!(s.c.request_pool(10_000_000).is_ok());
         // restart is for elastic programs, set_elastic for inelastic ones.
         assert_eq!(
-            s.c.restart(0, p(1_000_000, 4_000_000)),
-            Err(ConfigError::Mode(0))
+            s.c.restart(K(0), p(1_000_000, 4_000_000)),
+            Err(ConfigError::Mode(K(0)))
         );
-        assert!(s.c.set_elastic(1, p(1_000_000, 4_000_000), 0).is_err());
+        assert!(s.c.set_elastic(K(1), p(1_000_000, 4_000_000), 0).is_err());
     }
 
     /// Elastic → inelastic → elastic (with a restart in another format between), checked at
@@ -1420,14 +1500,14 @@ mod inelastic_tests {
             }
         };
         run(&mut s, 60, |i| i == 0);
-        let r = s.c.restart(0, p(1_000_000, 4_000_000)).unwrap();
-        s.mux[0] = s.c.granted(0).unwrap();
+        let r = s.c.restart(K(0), p(1_000_000, 4_000_000)).unwrap();
+        s.mux[0] = s.c.granted(K(0)).unwrap();
         s.enc[0] = r;
         assert!(s.c.committed() <= pool);
         run(&mut s, 60, |i| i == 0);
         assert!(s.set_inelastic(0, 9_000_000, 0));
         run(&mut s, 200, |_| false);
-        assert_eq!(s.c.granted(0), Some(9_000_000));
+        assert_eq!(s.c.granted(K(0)), Some(9_000_000));
         let at = s.now + S;
         assert!(s.set_elastic(0, p(2_000_000, 6_000_000), at));
         assert_eq!(s.enc[0], 6_000_000);
@@ -1436,8 +1516,8 @@ mod inelastic_tests {
         assert_eq!(s.mux[0], 9_000_000, "held until the stream left");
         run(&mut s, 300, |i| i == 1);
         assert!(s.mux[0] <= 6_000_000);
-        let r = s.c.restart(0, p(2_000_000, 15_000_000)).unwrap();
-        s.mux[0] = s.c.granted(0).unwrap();
+        let r = s.c.restart(K(0), p(2_000_000, 15_000_000)).unwrap();
+        s.mux[0] = s.c.granted(K(0)).unwrap();
         s.enc[0] = r;
         run(&mut s, 300, |i| i == 0);
         assert!(s.mux[0] > s.mux[1], "elastic again: {:?}", s.mux);
@@ -1456,7 +1536,7 @@ mod inelastic_tests {
             s.frame(k, |i| i != 0);
             k += 1;
         }
-        assert_eq!(s.c.granted(0), Some(100_000));
+        assert_eq!(s.c.granted(K(0)), Some(100_000));
         assert!(s.set_elastic(0, p(1_000_000, 8_000_000), s.now));
         assert_eq!(s.enc[0], 100_000, "what it had");
         let back = k;
@@ -1536,9 +1616,9 @@ mod inelastic_tests {
                                 1_000_000 + rng.below(2_000_000),
                                 4_000_000 + rng.below(12_000_000),
                             );
-                            if let Ok(r) = s.c.restart(i, q) {
+                            if let Ok(r) = s.c.restart(K(i as u32), q) {
                                 done[2] += 1;
-                                s.mux[i] = s.c.granted(i).unwrap();
+                                s.mux[i] = s.c.granted(K(i as u32)).unwrap();
                                 s.enc[i] = r;
                                 s.apply(vec![]);
                             }
@@ -1559,7 +1639,7 @@ mod inelastic_tests {
             for i in 0..n {
                 if let Some(need) = s.inelastic[i] {
                     assert_eq!(
-                        s.c.granted(i),
+                        s.c.granted(K(i as u32)),
                         Some(need),
                         "seed {seed}: program {i} unfunded"
                     );

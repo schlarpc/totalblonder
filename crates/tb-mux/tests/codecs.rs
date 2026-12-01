@@ -26,6 +26,7 @@ fn h264_mux(es_bps: u64, mb: bool) -> Mux {
         rate: TsRate::DEFAULT,
         stc0: Stc(1_000_000_000),
         programs: vec![ProgramConfig {
+            key: tb_mux::ProgramKey(0),
             number: 1,
             video,
             audio: vec![AudioConfig::eac3(Pid::new(APID).unwrap())],
@@ -107,7 +108,7 @@ fn random_access_flags_follow_the_first_slice() {
         for k in 0..3u64 {
             let dts = now + D + k * FRAME;
             m.push_video(
-                0,
+                tb_mux::ProgramKey(0),
                 VideoAu {
                     data: avc_au(k == 0, sei, 3000),
                     pts: Stc(dts + FRAME),
@@ -136,7 +137,12 @@ fn random_access_flags_follow_the_first_slice() {
         let at = es.windows(4).position(|w| w == [0, 0, 1, 0x65]).unwrap() + 3;
         let before: usize = v[..espi[0]].iter().map(|p| p.payload.len()).sum();
         assert!(at >= before, "the slice starts before the flagged packet");
-        assert_eq!(m.program_stats(0).unwrap().srap_slice_late, 0);
+        assert_eq!(
+            m.program_stats(tb_mux::ProgramKey(0))
+                .unwrap()
+                .srap_slice_late,
+            0
+        );
     }
 }
 
@@ -147,7 +153,7 @@ fn a_slice_beyond_the_second_packet_is_counted() {
     let mut m = h264_mux(4_000_000, true);
     let now = m.clock().stc(0).0;
     m.push_video(
-        0,
+        tb_mux::ProgramKey(0),
         VideoAu {
             data: avc_au(true, 600, 3000),
             pts: Stc(now + D + FRAME),
@@ -165,7 +171,12 @@ fn a_slice_beyond_the_second_packet_is_counted() {
     let espi: Vec<usize> = (0..v.len()).filter(|&i| v[i].espi).collect();
     assert_eq!(espi.len(), 1);
     assert!(espi[0] >= 3);
-    assert_eq!(m.program_stats(0).unwrap().srap_slice_late, 1);
+    assert_eq!(
+        m.program_stats(tb_mux::ProgramKey(0))
+            .unwrap()
+            .srap_slice_late,
+        1
+    );
 }
 
 /// H.264 with a B pyramid: PTS up to four frames after DTS. Every access unit goes in decoding
@@ -182,7 +193,7 @@ fn deep_reordering_is_delivered_in_decoding_order() {
         let pts = now + D + ((k / 8) * 8 + order[(k % 8) as usize]) * FRAME + 4 * FRAME;
         sent.push((dts / 300, pts / 300));
         m.push_video(
-            0,
+            tb_mux::ProgramKey(0),
             VideoAu {
                 data: avc_au(k % 8 == 0, 30, 20_000),
                 pts: Stc(pts),
@@ -212,7 +223,7 @@ fn deep_reordering_is_delivered_in_decoding_order() {
         }
     }
     assert_eq!(got, sent);
-    let s = m.program_stats(0).unwrap();
+    let s = m.program_stats(tb_mux::ProgramKey(0)).unwrap();
     assert_eq!(
         (s.video_aus, s.video_dropped, s.video_sent_late),
         (48, 0, 0)
@@ -229,6 +240,7 @@ fn the_multiplexing_buffer_holds_back_a_fast_program() {
         rate: TsRate::DEFAULT,
         stc0: Stc(1_000_000_000),
         programs: vec![ProgramConfig {
+            key: tb_mux::ProgramKey(0),
             number: 1,
             video,
             audio: vec![],
@@ -242,7 +254,7 @@ fn the_multiplexing_buffer_holds_back_a_fast_program() {
     .unwrap();
     let now = m.clock().stc(0).0;
     m.push_video(
-        0,
+        tb_mux::ProgramKey(0),
         VideoAu {
             data: avc_au(true, 10, 400_000),
             pts: Stc(now + D),
@@ -270,7 +282,7 @@ fn the_multiplexing_buffer_holds_back_a_fast_program() {
             assert!(fill <= tstd.mb.bytes as f64 + 1.0, "MBn at {fill:.0}");
         }
     }
-    assert!(m.program_stats(0).unwrap().mb_waits > 0);
+    assert!(m.program_stats(tb_mux::ProgramKey(0)).unwrap().mb_waits > 0);
 }
 
 /// D longer than the codec allows is refused: 2 s for MPEG-2, 11 s for H.264.
@@ -285,6 +297,7 @@ fn buffer_delay_limits() {
             rate: TsRate::DEFAULT,
             stc0: Stc(0),
             programs: vec![ProgramConfig {
+                key: tb_mux::ProgramKey(0),
                 number: 1,
                 video: VideoConfig::new(Pid::new(VPID).unwrap(), &tstd, 4_000_000, d),
                 audio: vec![],
@@ -309,6 +322,7 @@ fn audio_mux(cfg: fn(Pid) -> AudioConfig) -> Mux {
         rate: TsRate::DEFAULT,
         stc0: Stc(1_000_000_000),
         programs: vec![ProgramConfig {
+            key: tb_mux::ProgramKey(0),
             number: 1,
             video: VideoConfig::new(Pid::new(VPID).unwrap(), &tstd, 1_000_000, D),
             audio: vec![cfg(Pid::new(APID).unwrap())],
@@ -349,11 +363,15 @@ fn eac3_frames_fit_the_eac3_buffer() {
             } else {
                 4000
             };
-            m.push_audio(0, 0, frame(bytes, now + 100 * MS + k * AC3, r))
-                .unwrap();
+            m.push_audio(
+                tb_mux::ProgramKey(0),
+                Pid::new(APID).unwrap(),
+                frame(bytes, now + 100 * MS + k * AC3, r),
+            )
+            .unwrap();
         }
         run(&mut m, 38_800_000 / 1504);
-        m.program_stats(0).unwrap()
+        m.program_stats(tb_mux::ProgramKey(0)).unwrap()
     };
     let ac3 = sent(AudioConfig::ac3, None);
     assert_eq!(ac3.audio_aus, 0);
@@ -389,16 +407,33 @@ fn a_switch_on_a_late_frame_moves_to_the_next() {
             m.set_tables(&tables(1));
         }
         let now = m.clock().stc(0).0;
-        m.push_audio(0, 0, frame(768, now + 100 * MS, None))
-            .unwrap();
-        m.pmt_at(0, Stream::Audio(0), pmt.clone()).unwrap();
+        m.push_audio(
+            tb_mux::ProgramKey(0),
+            Pid::new(APID).unwrap(),
+            frame(768, now + 100 * MS, None),
+        )
+        .unwrap();
+        m.pmt_at(
+            tb_mux::ProgramKey(0),
+            Stream::Audio(Pid::new(APID).unwrap()),
+            pmt.clone(),
+        )
+        .unwrap();
         // Too large to fit beside the first in the buffer, so due before it can be sent.
-        m.push_audio(0, 0, frame(2400, now + 100 * MS + 1, None))
-            .unwrap();
-        m.push_audio(0, 0, frame(768, now + 100 * MS + AC3, None))
-            .unwrap();
+        m.push_audio(
+            tb_mux::ProgramKey(0),
+            Pid::new(APID).unwrap(),
+            frame(2400, now + 100 * MS + 1, None),
+        )
+        .unwrap();
+        m.push_audio(
+            tb_mux::ProgramKey(0),
+            Pid::new(APID).unwrap(),
+            frame(768, now + 100 * MS + AC3, None),
+        )
+        .unwrap();
         let pk = run(&mut m, 38_800_000 / 1504 / 2);
-        let s = m.program_stats(0).unwrap();
+        let s = m.program_stats(tb_mux::ProgramKey(0)).unwrap();
         assert_eq!((s.audio_aus, s.audio_dropped, s.pmt_switches), (2, 1, 1));
         let v1: Vec<u64> = pk
             .iter()
@@ -420,6 +455,20 @@ fn a_switch_on_a_late_frame_moves_to_the_next() {
     let mut m = audio_mux(AudioConfig::ac3);
     let mut other = pmt.clone();
     other.kind = tb_psip::build::TableKind::Pat;
-    assert_eq!(m.pmt_at(0, Stream::Audio(0), other), Err(PushError::NotPmt));
-    assert_eq!(m.pmt_at(0, Stream::Audio(1), pmt), Err(PushError::NoStream));
+    assert_eq!(
+        m.pmt_at(
+            tb_mux::ProgramKey(0),
+            Stream::Audio(Pid::new(APID).unwrap()),
+            other
+        ),
+        Err(PushError::NotPmt)
+    );
+    assert_eq!(
+        m.pmt_at(
+            tb_mux::ProgramKey(0),
+            Stream::Audio(Pid::new(0x35).unwrap()),
+            pmt
+        ),
+        Err(PushError::NoStream)
+    );
 }

@@ -22,11 +22,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use tb_mux::Stream;
 use tb_psip::build::{OnAir, pmt_table};
 use tb_psip::descriptor::Eac3Descriptor;
-use tb_psip::lineup::{AudioCodec, Carrier, Program};
+use tb_psip::lineup::{AudioCodec, Carrier, Program, ProgramNumber};
 use tb_psip::version::Versions;
 
 use crate::carrier::CarrierMsg;
 use crate::config::{AudioPlan, CarrierPlan};
+use crate::ids::TrackId;
 
 /// The state behind the lock.
 #[derive(Debug)]
@@ -80,14 +81,15 @@ impl CarrierTables {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// From the next frame of track `track` of program `program` on, the track is on air as
-    /// `codec`: its PMT is stamped and tied to that frame (`CarrierMsg::PmtAt`). False when
-    /// the carrier's queue is full: nothing changed, and the caller keeps its mode and tries
-    /// again with a later frame.
+    /// From the next frame of `track` (of the program numbered `number`) on, the track is on
+    /// air as `codec`: its PMT is stamped and tied to that frame (`CarrierMsg::PmtAt`). False
+    /// when the carrier's queue is full: nothing changed, and the caller keeps its mode and
+    /// tries again with a later frame. False too when the carrier has no such program or
+    /// track (a reload took it off).
     pub fn switch_audio(
         &self,
-        program: usize,
-        track: usize,
+        track: TrackId,
+        number: ProgramNumber,
         codec: AudioCodec,
         tx: &SyncSender<CarrierMsg>,
     ) -> bool {
@@ -97,26 +99,36 @@ impl CarrierTables {
             programs,
             on_air,
         } = &mut *g;
-        let (Some(p), Some(o)) = (programs.get(program), on_air.get_mut(program)) else {
+        let Some(i) = programs.iter().position(|p| p.number == number) else {
             return false;
         };
-        let Some(slot) = o.audio.get_mut(track) else {
+        let (Some(p), Some(o)) = (programs.get(i), on_air.get_mut(i)) else {
+            return false;
+        };
+        let Some(k) = p.audio.iter().position(|a| a.pid.pid() == track.pid) else {
+            return false;
+        };
+        let Some(slot) = o.audio.get_mut(k) else {
             return false;
         };
         let before = slot.replace(codec);
         let saved = versions.clone();
         let sent = match pmt_table(&o.apply(p), versions) {
             Ok((t, _)) => tx
-                .try_send(CarrierMsg::PmtAt(program, Stream::Audio(track), t))
+                .try_send(CarrierMsg::PmtAt(
+                    track.program,
+                    Stream::Audio(track.pid),
+                    t,
+                ))
                 .is_ok(),
             Err(e) => {
-                tracing::error!(program = program + 1, "PMT switch: {e}");
+                tracing::error!(program = number.get(), "PMT switch: {e}");
                 false
             }
         };
         if !sent {
             *versions = saved;
-            if let Some(slot) = o.audio.get_mut(track) {
+            if let Some(slot) = o.audio.get_mut(k) {
                 *slot = before;
             }
         }
@@ -147,23 +159,30 @@ pub fn mode_codec(plan: &AudioPlan, lineup: &AudioCodec, channels: usize) -> Opt
 #[derive(Debug, Clone)]
 pub struct TrackSwitch {
     tables: Arc<CarrierTables>,
-    program: usize,
-    track: usize,
+    track: TrackId,
+    number: ProgramNumber,
     /// Each mode (1, 2, 6 and, where 7.1 is allowed, 8 channels) with its descriptor.
     codecs: Vec<(usize, AudioCodec)>,
 }
 
 impl TrackSwitch {
-    /// The switch of track `track` of program `program` of `lineup`, when its descriptor
-    /// depends on its mode ([`mode_codec`]).
+    /// The switch of `track` of the program numbered `number` in `lineup`, when its
+    /// descriptor depends on its mode ([`mode_codec`]).
     pub fn new(
         tables: Arc<CarrierTables>,
         lineup: &Carrier,
         plan: &AudioPlan,
-        program: usize,
-        track: usize,
+        track: TrackId,
+        number: ProgramNumber,
     ) -> Option<Self> {
-        let la = &lineup.programs().get(program)?.audio.get(track)?.codec;
+        let la = &lineup
+            .programs()
+            .iter()
+            .find(|p| p.number == number)?
+            .audio
+            .iter()
+            .find(|a| a.pid.pid() == track.pid)?
+            .codec;
         let codecs = plan
             .modes()
             .iter()
@@ -171,8 +190,8 @@ impl TrackSwitch {
             .collect::<Option<Vec<_>>>()?;
         Some(TrackSwitch {
             tables,
-            program,
             track,
+            number,
             codecs,
         })
     }
@@ -206,7 +225,7 @@ impl TrackSwitch {
             return false;
         };
         self.tables
-            .switch_audio(self.program, self.track, codec.clone(), tx)
+            .switch_audio(self.track, self.number, codec.clone(), tx)
     }
 }
 
@@ -214,6 +233,13 @@ impl TrackSwitch {
 #[allow(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
 mod tests {
     use super::*;
+
+    /// Track `k` of the first program of `c` and that program's number.
+    fn track(c: &CarrierPlan, k: usize) -> (TrackId, ProgramNumber) {
+        let p = &c.programs[0];
+        let pid = p.psip.audio[k].pid.pid();
+        (TrackId { program: p.id, pid }, p.psip.number)
+    }
 
     fn plant(audio: &str) -> crate::config::Plant {
         let text = format!(
@@ -233,7 +259,7 @@ mod tests {
         let c = &p.carriers[0];
         let plan = &c.programs[0].audio[0];
         let t = CarrierTables::new(c, Versions::new());
-        let s = TrackSwitch::new(t.clone(), &c.lineup, plan, 0, 0).unwrap();
+        let s = TrackSwitch::new(t.clone(), &c.lineup, plan, track(c, 0).0, track(c, 0).1).unwrap();
         let au = |channels: usize| {
             let cfg = plan.encoder_config(channels).unwrap();
             let mut e = tb_ac3::AnyEncoder::new(cfg);
@@ -250,7 +276,7 @@ mod tests {
         assert!(s.switch(8, &tx));
         assert!(matches!(
             rx.try_recv(),
-            Ok(CarrierMsg::PmtAt(0, Stream::Audio(0), _))
+            Ok(CarrierMsg::PmtAt(_, Stream::Audio(_), _))
         ));
         let on = t.lock().on_air[0].audio[0].clone();
         assert_eq!(
@@ -291,9 +317,16 @@ mod tests {
             4
         );
         let plan = &c.programs[0].audio;
-        assert!(TrackSwitch::new(t.clone(), &c.lineup, &plan[1], 0, 1).is_none());
-        assert!(TrackSwitch::new(t.clone(), &c.lineup, &plan[2], 0, 2).is_none());
-        let s = TrackSwitch::new(t.clone(), &c.lineup, &plan[0], 0, 0).unwrap();
+        assert!(
+            TrackSwitch::new(t.clone(), &c.lineup, &plan[1], track(c, 1).0, track(c, 1).1)
+                .is_none()
+        );
+        assert!(
+            TrackSwitch::new(t.clone(), &c.lineup, &plan[2], track(c, 2).0, track(c, 2).1)
+                .is_none()
+        );
+        let s =
+            TrackSwitch::new(t.clone(), &c.lineup, &plan[0], track(c, 0).0, track(c, 0).1).unwrap();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let build = |t: &CarrierTables| {
             let mut g = t.lock();
@@ -324,7 +357,7 @@ mod tests {
         for (k, ch) in [(1u8, 1usize), (2, 6)] {
             assert!(s.switch(ch, &tx));
             match rx.try_recv().unwrap() {
-                CarrierMsg::PmtAt(0, Stream::Audio(0), table) => {
+                CarrierMsg::PmtAt(_, Stream::Audio(_), table) => {
                     assert_eq!(table.version.get(), k)
                 }
                 _ => panic!("not a switch"),
@@ -332,7 +365,8 @@ mod tests {
             assert_eq!(pmt_version(&build(&t)), k);
         }
         // A full queue: nothing changes, not even the version.
-        tx.try_send(CarrierMsg::VideoRate(0, 0)).unwrap();
+        tx.try_send(CarrierMsg::VideoRate(crate::ids::ProgramId::new(1), 0))
+            .unwrap();
         assert!(!s.switch(2, &tx));
         assert_eq!(channels(&t.lock().on_air[0].audio[0]), Some(4));
         assert_eq!(pmt_version(&build(&t)), 2);

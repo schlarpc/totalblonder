@@ -236,6 +236,7 @@ fn h264_and_eac3(channels: u8, seconds: u64, au: impl Fn(u64) -> Vec<u8>) -> tb_
         rate: TsRate::DEFAULT,
         stc0: Stc(1_000_000_000),
         programs: vec![ProgramConfig {
+            key: tb_mux::ProgramKey(0),
             number: 1,
             video,
             audio: vec![AudioConfig::eac3(Pid::new(0x34).unwrap())],
@@ -260,7 +261,7 @@ fn h264_and_eac3(channels: u8, seconds: u64, au: impl Fn(u64) -> Vec<u8>) -> tb_
     for k in 0..(seconds * 30) {
         let dts = t0 + k * FRAME;
         m.push_video(
-            0,
+            tb_mux::ProgramKey(0),
             VideoAu {
                 data: avc_au(k, es_bps),
                 pts: Stc(dts + FRAME),
@@ -273,8 +274,8 @@ fn h264_and_eac3(channels: u8, seconds: u64, au: impl Fn(u64) -> Vec<u8>) -> tb_
     }
     for j in 0..(seconds * 1000 / 32) {
         m.push_audio(
-            0,
-            0,
+            tb_mux::ProgramKey(0),
+            Pid::new(0x34).unwrap(),
             AudioAu {
                 data: au(j),
                 pts: Stc(t0 + j * AC3),
@@ -290,7 +291,7 @@ fn h264_and_eac3(channels: u8, seconds: u64, au: impl Fn(u64) -> Vec<u8>) -> tb_
         let (_, p) = m.next_slot();
         bytes.extend_from_slice(&p.0);
     }
-    let s = m.program_stats(0).unwrap();
+    let s = m.program_stats(tb_mux::ProgramKey(0)).unwrap();
     assert_eq!(
         (s.video_dropped, s.audio_dropped, s.srap_slice_late),
         (0, 0, 0)
@@ -437,6 +438,7 @@ fn switching(script: impl Fn(u64) -> Vec<Push>) -> Switched {
         rate: TsRate::DEFAULT,
         stc0: Stc(1_000_000_000),
         programs: vec![ProgramConfig {
+            key: tb_mux::ProgramKey(0),
             number: 1,
             video: video_cfg,
             audio: vec![AudioConfig::eac3(Pid::new(0x34).unwrap())],
@@ -497,7 +499,7 @@ fn switching(script: impl Fn(u64) -> Vec<Push>) -> Switched {
         while t0 + coded * FRAME <= t0 + j * AC3 + D {
             let dts = t0 + coded * FRAME;
             m.push_video(
-                0,
+                tb_mux::ProgramKey(0),
                 VideoAu {
                     data: avc_au(coded, es_bps),
                     pts: Stc(dts + FRAME),
@@ -514,13 +516,18 @@ fn switching(script: impl Fn(u64) -> Vec<Push>) -> Switched {
                 aired = push.acmod;
                 let program = on_air(aired).apply(&carrier.programs()[0]);
                 let (pmt, _) = pmt_table(&program, &mut versions).unwrap();
-                m.pmt_at(0, Stream::Audio(0), pmt).unwrap();
+                m.pmt_at(
+                    tb_mux::ProgramKey(0),
+                    Stream::Audio(Pid::new(0x34).unwrap()),
+                    pmt,
+                )
+                .unwrap();
                 // The table thread's next set, built after the switch: it waits for it.
                 m.set_tables(&tables_in(aired, &mut versions));
             }
             let r = m.push_audio(
-                0,
-                0,
+                tb_mux::ProgramKey(0),
+                Pid::new(0x34).unwrap(),
                 AudioAu {
                     data: eac3_frame_in(push.size.unwrap_or(size(push.acmod)), push.acmod),
                     pts: Stc((t0 + j * AC3).saturating_add_signed(push.shift)),
@@ -567,7 +574,7 @@ fn switching(script: impl Fn(u64) -> Vec<Push>) -> Switched {
     Switched {
         pmts,
         frames,
-        stats: m.program_stats(0).unwrap(),
+        stats: m.program_stats(tb_mux::ProgramKey(0)).unwrap(),
         slot_ticks,
     }
 }

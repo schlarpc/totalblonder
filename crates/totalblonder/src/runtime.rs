@@ -95,12 +95,21 @@ fn carrier_flex(plant: &Plant) -> Vec<std::sync::Arc<crate::audio::CarrierFlex>>
             let tracks = c
                 .programs
                 .iter()
-                .flat_map(|p| p.audio.iter().enumerate().map(move |(k, a)| (p, k, a)))
+                .flat_map(|p| {
+                    p.audio
+                        .iter()
+                        .zip(&p.psip.audio)
+                        .map(move |(a, l)| (p, l, a))
+                })
                 // (a track that may pass holds its ceiling: what its input sends is not known
                 // before it is verified, and the pool must not have given it to video)
                 .filter(|(_, _, a)| a.auto && a.passthrough.is_none() && plant.statmux.is_some())
-                .map(|(p, k, a)| {
-                    crate::audio::FlexTrack::new(p.index, k, a.ts_bps_for(6), a.ts_bps_for(2))
+                .map(|(p, l, a)| {
+                    let id = crate::ids::TrackId {
+                        program: p.id,
+                        pid: l.pid.pid(),
+                    };
+                    crate::audio::FlexTrack::new(id, a.ts_bps_for(6), a.ts_bps_for(2))
                 })
                 .collect();
             std::sync::Arc::new(crate::audio::CarrierFlex { tracks })
@@ -112,18 +121,15 @@ fn carrier_flex(plant: &Plant) -> Vec<std::sync::Arc<crate::audio::CarrierFlex>>
 fn flex_of(
     built: &Built,
     carrier: usize,
-    program: usize,
-    track: usize,
+    track: crate::ids::TrackId,
 ) -> Option<(std::sync::Arc<crate::audio::CarrierFlex>, usize)> {
     let f = built.flex.get(carrier)?;
-    let k = f
-        .tracks
-        .iter()
-        .position(|t| t.program == program && t.track == track)?;
+    let k = f.tracks.iter().position(|t| t.id == track)?;
     Some((f.clone(), k))
 }
 
-fn stc0_for(id: u8, unix_nanos: i128) -> u64 {
+fn stc0_for(id: crate::ids::CarrierId, unix_nanos: i128) -> u64 {
+    let id = id.get();
     // An arbitrary start (SPEC §5.1); taken from the wall clock so restarts do not repeat it.
     let t = (unix_nanos.max(0) as u128 * 27 / 1000) as u64;
     (t + u64::from(id) * 1_000_003 * 300) % PCR_MODULUS
@@ -145,13 +151,13 @@ fn build_carriers(plant: &Plant, unix0: i128) -> anyhow::Result<Built> {
         let mut mux = Mux::new(cfg).with_context(|| format!("carrier {}", c.id))?;
         // the guarantee that no video PID runs dry is off only where an `[experiment]`
         // setting asks for the hole (GUIDE §13)
-        for (i, p) in c.programs.iter().enumerate() {
+        for p in &c.programs {
             if plant
                 .experiment
                 .as_ref()
                 .is_some_and(|e| e.applies(&p.service) && !e.dry_guard())
             {
-                mux.set_dry_guard(i, false);
+                mux.set_dry_guard(p.id.mux(), false);
             }
         }
         let (mut state, tx) = CarrierState::new(c.id, mux, stc0);
@@ -192,7 +198,7 @@ struct LiveProg {
     pass_audio: Vec<Option<crate::audio::PassFrames>>,
 }
 
-type LiveMap = std::collections::HashMap<(usize, usize), LiveProg>;
+type LiveMap = std::collections::HashMap<crate::ids::ProgramId, LiveProg>;
 
 /// Slots a decoder worker asks for in its pool of pictures on the card. The server holds
 /// about a second of an input's pictures (the timeline mapper's buffer) and those on their
@@ -323,7 +329,7 @@ fn start_live(
         regions: crate::surface::Regions::new(),
         decoders: users.len(),
         programs: {
-            let mut p: Vec<(usize, usize)> = users.iter().map(|u| (u.0, u.1.index)).collect();
+            let mut p: Vec<crate::ids::ProgramId> = users.iter().map(|u| u.1.id).collect();
             p.sort_unstable();
             p.dedup();
             p.len()
@@ -383,7 +389,7 @@ fn start_live(
             .iter()
             .map(|_| std::sync::mpsc::sync_channel(1024))
             .unzip();
-        let entry = map.entry((ci, p.index)).or_insert_with(|| LiveProg {
+        let entry = map.entry(p.id).or_insert_with(|| LiveProg {
             video: [None, None],
             audio: [Vec::new(), Vec::new()],
             stats: crate::source::SourceStats::default(),
@@ -654,10 +660,14 @@ fn audio_tracks(
     let mut v = Vec::new();
     for (ci, c) in plant.carriers.iter().enumerate() {
         for p in &c.programs {
-            for (k, a) in p.audio.iter().enumerate() {
+            for (k, (a, l)) in p.audio.iter().zip(&p.psip.audio).enumerate() {
+                let id = crate::ids::TrackId {
+                    program: p.id,
+                    pid: l.pid.pid(),
+                };
                 // Every track follows the program's source; one its input does not feed stays
                 // on the slate's audio.
-                let (rx, follow, pass) = match live.get_mut(&(ci, p.index)) {
+                let (rx, follow, pass) = match live.get_mut(&p.id) {
                     Some(l) => {
                         let mut take =
                             |role: usize| l.audio[role].get_mut(k).and_then(Option::take);
@@ -671,22 +681,23 @@ fn audio_tracks(
                     crate::audio::Track::new(
                         c.id,
                         a,
-                        p.index,
-                        k,
+                        (id, p.psip.number.get(), k),
                         built.carriers[ci].stc0,
                         p0,
                         built.senders[ci].clone(),
                         rx,
                         follow,
-                        flex_of(built, ci, p.index, k),
+                        flex_of(built, ci, id),
                     )
-                    .with_context(|| format!("carrier {} program {} audio {k}", c.id, p.index + 1))?
+                    .with_context(|| {
+                        format!("carrier {} program {} audio {k}", c.id, p.psip.number.get())
+                    })?
                     .with_pmt_switch(crate::on_air::TrackSwitch::new(
                         built.tables[ci].clone(),
                         &c.lineup,
                         a,
-                        p.index,
-                        k,
+                        id,
+                        p.psip.number,
                     ))
                     .with_pass(pass),
                 );
@@ -720,7 +731,7 @@ fn hub_sessions(
             let phase = cfgs.get(n).map_or(0, |c| c.gop_phase);
             n += 1;
             let ctx = program_span(c.id, p);
-            let provider: Box<dyn video::FrameProvider> = match live.get_mut(&(ci, p.index)) {
+            let provider: Box<dyn video::FrameProvider> = match live.get_mut(&p.id) {
                 Some(l) => match (l.video[0].take(), l.video[1].take()) {
                     (None, None) => Box::new(SlateProvider(slate)),
                     (live_rx, standby_rx) => {
@@ -749,7 +760,7 @@ fn hub_sessions(
                 None => Box::new(SlateProvider(slate)),
             };
             v.push(HubSession {
-                carrier: ci,
+                carrier: c.id,
                 plan: p.clone(),
                 stc0: built.carriers[ci].stc0,
                 tx: built.senders[ci].clone(),
@@ -771,9 +782,7 @@ fn hub_sessions(
                 switches: Counter::default(),
                 encoder: video::EncoderStats::default(),
                 ctx,
-                pass: live
-                    .get_mut(&(ci, p.index))
-                    .and_then(|l| l.pass_video.take()),
+                pass: live.get_mut(&p.id).and_then(|l| l.pass_video.take()),
                 exp: plant.experiment.clone().filter(|e| e.applies(&p.service)),
                 lost: std::cell::Cell::new(false),
             });
@@ -784,13 +793,13 @@ fn hub_sessions(
 
 /// A program's context: its events and wide events carry these fields. Made without a parent,
 /// so it does not keep the span it was made in open.
-fn program_span(carrier: u8, p: &crate::config::ProgramPlan) -> tracing::Span {
+fn program_span(carrier: crate::ids::CarrierId, p: &crate::config::ProgramPlan) -> tracing::Span {
     tracing::info_span!(
         parent: None,
         "program",
         service = %p.service,
-        carrier,
-        program = p.index + 1,
+        carrier = carrier.get(),
+        program = p.psip.number.get(),
         channel = %p.psip.channel.number,
     )
 }
@@ -813,8 +822,8 @@ fn service_infos(plant: &Plant) -> Vec<crate::telemetry::ServiceInfo> {
         .flat_map(|c| {
             c.programs.iter().map(|p| crate::telemetry::ServiceInfo {
                 service: p.service.clone(),
-                carrier: c.id,
-                program: p.index + 1,
+                carrier: c.id.get(),
+                program: usize::from(p.psip.number.get()),
                 channel: p.psip.channel.number.to_string(),
                 ladder: p.ladder.iter().map(|f| f.name().to_owned()).collect(),
                 codec: p.codec.codec().name(),
@@ -995,9 +1004,13 @@ fn start_video(
     let kind = plant.video;
     let statmux = plant.statmux.map(|plan| video::StatmuxSetup {
         plan,
-        pools_ts: plant.carriers.iter().map(|c| c.video_pool_ts).collect(),
+        carriers: plant
+            .carriers
+            .iter()
+            .zip(flex)
+            .map(|(c, f)| (c.id, c.video_pool_ts, f.clone()))
+            .collect(),
         pcr_ms: plant.output.pcr_interval_ms,
-        flex: flex.to_vec(),
     });
     let overload = Some(video::OverloadSetup {
         plan: plant.overload,
@@ -1400,8 +1413,8 @@ pub fn run_with(
             let _ = video.join();
             let _ = tables.join();
             let _ = audio.join();
-            for (c, p) in built.carriers.iter().zip(&plant.carriers) {
-                carrier::log_stats(c, p.programs.len());
+            for c in &built.carriers {
+                carrier::log_stats(c);
             }
             Ok(())
         }
@@ -1528,7 +1541,7 @@ pub fn run_with(
             let mut hub_stats = video::HubStats::default();
             hub_stats.register(&mut reg);
             if plant.statmux.is_some() {
-                let ids: Vec<u8> = plant.carriers.iter().map(|c| c.id).collect();
+                let ids: Vec<crate::ids::CarrierId> = plant.carriers.iter().map(|c| c.id).collect();
                 hub_stats.register_statmux(&mut reg, &ids);
             }
             // The pictures of live inputs: the hub's conversion path, and for those that stay
@@ -1552,8 +1565,8 @@ pub fn run_with(
             for t in &tracks {
                 let l = vec![
                     ("carrier", t.carrier.to_string()),
-                    ("program", (t.program + 1).to_string()),
-                    ("track", t.track.to_string()),
+                    ("program", t.number.to_string()),
+                    ("track", t.slot.to_string()),
                     ("codec", crate::config::codec_name(t.codec).to_owned()),
                 ];
                 reg.add(
@@ -1597,7 +1610,7 @@ pub fn run_with(
             let gauges: Vec<CarrierGauges> = plant
                 .carriers
                 .iter()
-                .map(|c| CarrierGauges::register(&mut reg, c.id, c.programs.len()))
+                .map(|c| CarrierGauges::register(&mut reg, c))
                 .collect();
             let (hub_tx, hub_rx) = std::sync::mpsc::sync_channel(8);
             let video = start_video(
@@ -1697,7 +1710,7 @@ pub fn run_with(
                                 bail!("carrier {}: pacing = \"kernel\": {e}", plan.id)
                             }
                             Err(e) => tracing::info!(
-                                carrier = plan.id,
+                                carrier = plan.id.get(),
                                 "the pacer thread sends this carrier's datagrams at their \
                                  times itself: {e}"
                             ),
@@ -1710,7 +1723,7 @@ pub fn run_with(
                     Destination::Rtp(a) => (
                         udp(a)?,
                         Framing::Rtp {
-                            ssrc: 0x7462_0000 | u32::from(plan.id),
+                            ssrc: 0x7462_0000 | u32::from(plan.id.get()),
                         },
                     ),
                     Destination::File(p) => (
@@ -1768,7 +1781,8 @@ pub fn run_with(
                     RT_MUX,
                     &stop_out,
                     move || {
-                        let _ctx = tracing::info_span!("carrier", carrier = c.id, tsid).entered();
+                        let _ctx =
+                            tracing::info_span!("carrier", carrier = c.id.get(), tsid).entered();
                         carrier::run_realtime(c, feeder, &clock, g, checker, &stop2, &drained2)
                     },
                 )?);
@@ -1927,16 +1941,16 @@ pub fn run_with(
             for t in threads.into_iter().chain(live_threads) {
                 let _ = t.join();
             }
-            for (t, p) in mux_threads.into_iter().zip(&plant.carriers) {
+            for t in mux_threads {
                 if let Ok(c) = t.join() {
-                    carrier::log_stats(&c, p.programs.len());
+                    carrier::log_stats(&c);
                 }
             }
             for (id, s) in &tx_stats {
                 use std::sync::atomic::Ordering::Relaxed;
                 let h: Vec<u64> = s.late_hist.iter().map(|x| x.load(Relaxed)).collect();
                 tracing::info!(
-                    carrier = id,
+                    carrier = id.get(),
                     sent = s.sent.load(Relaxed),
                     underruns = s.underruns.load(Relaxed),
                     stale = s.stale.load(Relaxed),

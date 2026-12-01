@@ -773,6 +773,8 @@ struct Seen {
     channels: HashSet<ChannelNumber>,
     source_ids: HashSet<SourceId>,
     services: HashSet<String>,
+    /// The id of the next program, in the file's order (1 first).
+    next_program: u32,
 }
 
 /// One RF module as the loader resolved it.
@@ -1055,7 +1057,7 @@ fn carrier(
     let origin: &'static str = CARRIER_NAMES[usize::from(id.saturating_sub(1)).min(15)];
     let mut programs = Vec::new();
     let mut budget = Budget::new(rate_bps, cfg.null_floor);
-    for (index, p) in c.program.iter().enumerate() {
+    for p in &c.program {
         let prog = p.get_ref();
         let number = *prog.number.get_ref();
         let ploc = cloc
@@ -1078,24 +1080,14 @@ fn carrier(
                 (&f.defaults, "[defaults]"),
             ],
         };
-        let plan = program(
-            cx,
-            &ploc,
-            index,
-            prog,
-            &levels,
-            cfg,
-            seen,
-            users,
-            &mut budget,
-        )?;
+        let plan = program(cx, &ploc, prog, &levels, cfg, seen, users, &mut budget)?;
         programs.push(plan);
     }
     budget.finish(cloc, &programs, cfg)?;
     let lineup = Carrier::new(tsid, programs.iter().map(|p| p.psip.clone()).collect())
         .map_err(|e| cloc.wrap(e))?;
     Ok(CarrierPlan {
-        id,
+        id: crate::ids::CarrierId::new(id),
         rate,
         destination,
         lineup,
@@ -1221,7 +1213,6 @@ impl Budget {
 fn program(
     cx: &mut Cx,
     ploc: &Loc,
-    index: usize,
     p: &schema::ProgramKeys,
     lv: &Levels<'_>,
     cfg: Cfg<'_>,
@@ -1564,8 +1555,11 @@ fn program(
         None => true,
     };
     let imp = lv.get(|i| i.importance.as_ref());
+    seen.next_program = seen.next_program.max(1);
+    let id = crate::ids::ProgramId::new(seen.next_program);
+    seen.next_program += 1;
     let mut plan = ProgramPlan {
-        index,
+        id,
         service: service.clone(),
         psip,
         format,
@@ -2327,7 +2321,7 @@ fn device_plan(
         };
         let cl = Loc::clone(lm).key("carrier").key(c.id);
         let url = StreamUrl::new(proto, *a.ip(), a.port()).map_err(|e| cl.wrap(e))?;
-        let slot = Slot::new(c.id).map_err(|e| cl.wrap(e))?;
+        let slot = Slot::new(c.id.get()).map_err(|e| cl.wrap(e))?;
         streams = streams
             .with(slot, SlotConfig::Assigned { url })
             .map_err(|e| cl.wrap(e))?;
