@@ -28,6 +28,9 @@ c=$out/clips
 "$enc" --make-clip 640 480 6 12 > "$c/vga.yuv"
 "$enc" --make-clip 1280 720 6 13 > "$c/hd720.yuv"
 "$enc" --make-clip 1920 1080 4 14 interlaced > "$c/hd1080.yuv"
+"$enc" --make-clip 720 480 8 15 interlaced > "$c/sd720.yuv"
+"$enc" --make-clip 528 480 8 16 interlaced > "$c/sd528.yuv"
+"$enc" --make-clip 1440 1080 4 17 interlaced > "$c/hd1440.yuv"
 
 run() { # run GROUP NAME args...   (clean: profile h262; broadcast: the default)
   local dir=$out/$1 name=$2 prof=()
@@ -131,6 +134,10 @@ run broadcast 720p24      --input $c/hd720.yuv --size 1280x720 --fps 24/1 --bitr
 run broadcast 1080i       --input $c/hd1080.yuv --size 1920x1080 --interlaced --bitrate 15000000 --cc
 run broadcast 1080p23976  --input $c/hd1080.yuv --size 1920x1080 --fps 24000/1001 --bitrate 12000000
 run broadcast 1080p30-388 --input $c/hd1080.yuv --size 1920x1080 --fps 30/1 --bitrate 38800000
+# the rows SCTE 43 Table 3 adds (the encoder follows a source at them, SPEC §9.4.3)
+run broadcast cable-720x480 --input $c/sd720.yuv --size 720x480 --interlaced --bitrate 4000000
+run broadcast cable-528   --input $c/sd528.yuv --size 528x480 --interlaced --bitrate 3000000
+run broadcast cable-1440  --input $c/hd1440.yuv --size 1440x1080 --interlaced --bitrate 12000000
 
 # ---- refused: nothing of this may open a session (the default profile unless one is named)
 H="--conformance h262"
@@ -141,15 +148,16 @@ refused sd-25          "allow \[1, 2, 4, 5, 7, 8\]" --input $c/sd.yuv --size 704
 refused sd-i-5994      "allow \[4, 5\]" $SD --fps 60000/1001 --bitrate 4000000
 refused hd-i-50        "exceeds Main Profile at High level" --input $c/hd1080.yuv --size 1920x1080 --interlaced --fps 60/1 --bitrate 15000000
 # sizes: a multiple of 4096, above High level, in no broadcast table, in SCTE 43 Table 3 only
+# (refused under a53; the default profile, scte43-256qam, takes SCTE 43 Table 3)
 "$enc" --make-clip 4096 32 2 9 > "$c/wide.yuv"
 refused wide-4096      "shall not be zero" $H --input $c/wide.yuv --size 4096x32 --bitrate 4000000
 refused above-hl       "exceeds Main Profile at High level" $H --input $c/hd1080.yuv --size 1920x1090 --bitrate 4000000
 refused qcif           "not a compression format of A/53 Part 4 Table 6.2" $P --bitrate 400000
 refused pal            "not a compression format of A/53 Part 4 Table 6.2" --input $c/pal.yuv --size 720x576 --fps 30000/1001 --bitrate 4000000
 refused 720i           "not a compression format of A/53 Part 4 Table 6.2" --input $c/hd720.yuv --size 1280x720 --interlaced --bitrate 8000000
-refused cable-720x480  "SCTE 54-2024" --input $c/sd.yuv --size 720x480 --interlaced --bitrate 4000000
-refused cable-1440     "SCTE 54-2024" --input $c/hd1080.yuv --size 1440x1080 --interlaced --bitrate 12000000
-refused cable-528      "SCTE 54-2024" --input $c/sd.yuv --size 528x480 --interlaced --bitrate 3000000
+refused cable-720x480  "SCTE 54-2024" --conformance a53 --input $c/sd.yuv --size 720x480 --interlaced --bitrate 4000000
+refused cable-1440     "SCTE 54-2024" --conformance a53 --input $c/hd1080.yuv --size 1440x1080 --interlaced --bitrate 12000000
+refused cable-528      "SCTE 54-2024" --conformance a53 --input $c/sd.yuv --size 528x480 --interlaced --bitrate 3000000
 # aspect ratio codes
 refused aspect-4       "Main Profile allows 1, 2 and 3" $H $P --bitrate 400000 --aspect 4
 refused sd-square      "allow \[2, 3\]" $SD --bitrate 4000000 --aspect 1
