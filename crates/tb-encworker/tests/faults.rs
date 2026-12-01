@@ -10,7 +10,7 @@ use common::*;
 use tb_encoder_client::proto::params::{FrameRate, Scan};
 use tb_encoder_client::proto::supervise::{ExitClass, KillReason, RestartPolicy};
 use tb_encoder_client::proto::wire::Fault;
-use tb_encoder_client::{Encoder, EncoderConfig, Event, SubmitError};
+use tb_encoder_client::{Encoder, EncoderConfig, Event, PicStruct, SubmitError};
 
 const RATE: FrameRate = FrameRate::Fps29_97;
 
@@ -214,4 +214,132 @@ fn under_the_strict_sandbox_where_available() {
     assert!(exits(&r.events).is_empty(), "{:?}", r.events);
     let conf = e.confinement().unwrap().clone();
     eprintln!("strict: {conf}");
+}
+
+/// Film mode (pictures of three and two fields, 3:2) through workers that are killed with
+/// pictures in flight, as a busy machine's watchdog kills a worker that does not answer in
+/// time. A new worker continues the field order of the last picture coded, not of the last one
+/// given: the pictures lost leave a gap, after which the next planned picture may start with
+/// the wrong field. A caller that fits each picture to its slot's worker (`FrameSlot::fit`) is
+/// never refused for its field order (until 2026-11-30 the film test, which did not, failed
+/// under load with `PicStruct(TopBottomTop)`), and every worker's stream keeps H.264 §D.2.3's
+/// field order (the verifier finds nothing blocking).
+#[test]
+fn film_pictures_fitted_to_their_worker_survive_a_killed_worker() {
+    let mut c = config();
+    quick(&mut c);
+    let mut sp = params(704, 480, RATE, Scan::InterlacedTff, 3_000_000);
+    sp.film = true;
+    let mut e = open(c, sp);
+    let src = Source::new(704, 480);
+    // a field at 29.97 Hz, 27 MHz
+    let field = 450_450i64;
+    let pts_of = |fields: i64| (fields * field + 150).div_euclid(300);
+    let mut r = Run::default();
+    let (mut at, mut top, mut i) = (0i64, true, 0u64);
+    let (mut kills, mut fitted) = (0u64, 0);
+    let end = Instant::now() + Duration::from_secs(120);
+    loop {
+        assert!(Instant::now() < end, "{:?}", r.events);
+        let generation = r.aus.last().map_or(1, |a| a.generation);
+        let in_gen = r.aus.iter().filter(|a| a.generation == generation).count();
+        // a worker killed once it has coded 12 pictures, three times
+        if in_gen >= 12 && kills < 3 && generation == kills + 1 {
+            let pid = e.worker_pid().unwrap();
+            rustix::process::kill_process(
+                rustix::process::Pid::from_raw(pid).unwrap(),
+                rustix::process::Signal::KILL,
+            )
+            .unwrap();
+            kills += 1;
+        }
+        if kills == 3 && generation == 4 && in_gen >= 30 {
+            break;
+        }
+        let units: u8 = if i % 2 == 0 { 3 } else { 2 };
+        let shown = PicStruct::of_units(true, units, top).unwrap();
+        let res = match e.slot() {
+            Ok(mut slot) => {
+                let (pts, p) = slot.fit(pts_of(at), shown);
+                if p != shown {
+                    fitted += 1;
+                }
+                src.fill(i, slot.planes_mut().unwrap());
+                slot.submit_shown(pts, p, false, Vec::new())
+            }
+            Err(err) => Err(err),
+        };
+        match res {
+            Ok(()) => {}
+            Err(SubmitError::Full | SubmitError::Unavailable) => {}
+            Err(err) => panic!("refused: {err:?}"),
+        }
+        // the plan goes on whether or not the picture was taken
+        at += i64::from(units);
+        if units % 2 == 1 {
+            top = !top;
+        }
+        i += 1;
+        e.wait(Instant::now() + Duration::from_millis(3));
+        collect(&mut e, &mut r);
+    }
+    // the last worker codes everything it was given (its B pictures too)
+    e.drain().unwrap();
+    while !r.events.iter().any(|ev| matches!(ev, Event::Drained)) {
+        assert!(Instant::now() < end, "no Drained: {:?}", r.events);
+        e.wait(Instant::now() + Duration::from_millis(20));
+        collect(&mut e, &mut r);
+    }
+    eprintln!(
+        "{} pictures coded by {} workers, {} fitted to a new worker's field order",
+        r.aus.len(),
+        kills + 1,
+        fitted
+    );
+    assert!(fitted > 0, "no picture needed fitting");
+    // The last worker's stream (never killed): its field order, as the verifier checks it
+    // (pictures given up for want of a slot leave gaps in time, so its timing rules, such as
+    // the random access interval, are not this test's). A killed worker's own stream may end
+    // with a hole in display order: it had coded a P picture and not yet the B pictures
+    // before it.
+    let last: Vec<_> = r
+        .aus
+        .iter()
+        .filter(|a| a.generation == 4)
+        .cloned()
+        .collect();
+    let (bad, _) = verify(&last, field);
+    let order: Vec<&String> = bad
+        .iter()
+        .filter(|b| {
+            ["FIELD-PARITY", "FIELD-UNPAIRED", "SEI-PIC-STRUCT"]
+                .iter()
+                .any(|r| b.starts_with(r))
+        })
+        .collect();
+    assert!(order.is_empty(), "{order:?}");
+    // Across workers: each new worker's first picture starts with the field after the last
+    // field of the latest picture the worker before coded (H.264 §D.2.3).
+    for g in 2..=4 {
+        let before = r
+            .aus
+            .iter()
+            .filter(|a| a.generation == g - 1)
+            .max_by_key(|a| a.pts)
+            .unwrap();
+        let first = r
+            .aus
+            .iter()
+            .filter(|a| a.generation == g)
+            .min_by_key(|a| a.pts)
+            .unwrap();
+        assert_eq!(
+            first.pic_struct.bottom_first(),
+            !before.pic_struct.ends_bottom(),
+            "worker {g}: {:?} after {:?}",
+            first.pic_struct,
+            before.pic_struct
+        );
+        assert!(first.pts > before.pts);
+    }
 }

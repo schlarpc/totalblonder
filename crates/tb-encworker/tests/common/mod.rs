@@ -23,8 +23,13 @@ pub fn config() -> EncoderConfig {
     // sandbox)
     let mut c = EncoderConfig::best_effort(WORKER);
     c.sandbox.set_stderr(tb_sandbox::Stderr::Inherit);
+    // A busy machine (the tests of `nix flake check` all at once) can keep a worker from
+    // answering a heartbeat within the default 2 s: the watchdog then kills it, the pictures
+    // in flight are lost, and a test of what a worker codes sees a restart instead. Only the
+    // fault tests are about the watchdog, with their own times.
     c.watchdog.stall_ms = 20_000;
     c.watchdog.startup_ms = 20_000;
+    c.watchdog.heartbeat_timeout_ms = 20_000;
     c
 }
 

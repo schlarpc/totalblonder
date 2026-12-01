@@ -504,6 +504,24 @@ impl FrameSlot<'_> {
         Some([y, u, v])
     }
 
+    /// Where `shown` at `pts` goes in this slot's worker ([`fit`]): unchanged unless its
+    /// first field is not the one after the last field this worker was given or, for a new
+    /// worker, the last one coded (H.264 §D.2.3). The slot holds the worker's state from
+    /// [`Encoder::slot`] to the submit (nothing restarts a worker in between: no call can
+    /// service the encoder while the slot borrows it), so what this says is what
+    /// [`FrameSlot::submit_shown`] requires: a picture fitted here is never refused for its
+    /// field order, whatever was lost before it (a picture given up, a worker that was killed
+    /// with pictures in flight).
+    pub fn fit(&self, pts: i64, shown: PicStruct) -> (i64, PicStruct) {
+        let p = self.enc.program.params();
+        fit(
+            pts,
+            shown,
+            self.enc.program.next_bottom_first(),
+            p.rate.rational(),
+        )
+    }
+
     /// Sends the picture: `pts` in 90 kHz ticks on the caller's grid (strictly increasing),
     /// shown for one frame period, an IDR picture if `force_idr`, with these SEI messages.
     /// Never blocks. On an error the slot is free again.
@@ -542,6 +560,35 @@ impl Drop for FrameSlot<'_> {
         {
             self.enc.program.release(self.slot);
         }
+    }
+}
+
+/// The picture to send in place of `shown` at `pts` when the worker wants the first field to
+/// be the bottom one (`bottom_first`, `None`: either; [`FrameSlot::fit`]) and `shown` starts
+/// with the other: a picture of three fields loses its first and starts a field later, one of
+/// two fields gains a field before and starts a field earlier. Its last field, its end and so
+/// the order of the fields after it stay. (This happens only after a picture was not coded:
+/// given up, or lost with a worker; the earlier start goes into its display time.) `fps` is
+/// the session's frame rate; a field is half its period, rounded to 90 kHz.
+pub fn fit(
+    pts: i64,
+    shown: PicStruct,
+    bottom_first: Option<bool>,
+    (fps_n, fps_d): (u32, u32),
+) -> (i64, PicStruct) {
+    let Some(bottom) = bottom_first else {
+        return (pts, shown);
+    };
+    if !shown.interlaced() || shown.bottom_first() == bottom || fps_n == 0 {
+        return (pts, shown);
+    }
+    let field = (45_000 * i64::from(fps_d) + i64::from(fps_n) / 2) / i64::from(fps_n);
+    let longer = shown.units() == 2;
+    let units = if longer { 3 } else { 2 };
+    match PicStruct::of_units(true, units, !bottom) {
+        Some(p) if longer => (pts - field, p),
+        Some(p) => (pts + field, p),
+        None => (pts, shown),
     }
 }
 
@@ -1421,4 +1468,53 @@ fn _assert_send() {
     fn is_send<T: Send>() {}
     is_send::<Encoder>();
     is_send::<AccessUnit>();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A picture that starts with the wrong field after a gap keeps its end and its last
+    /// field: three fields lose the first, two gain one before.
+    #[test]
+    fn fit_keeps_the_end_and_the_order() {
+        let fps = (30_000, 1001);
+        let field = 1502;
+        for (shown, bottom, want, at) in [
+            (PicStruct::TopBottomTop, true, PicStruct::BottomTop, field),
+            (
+                PicStruct::BottomTopBottom,
+                false,
+                PicStruct::TopBottom,
+                field,
+            ),
+            (
+                PicStruct::TopBottom,
+                true,
+                PicStruct::BottomTopBottom,
+                -field,
+            ),
+            (PicStruct::BottomTop, false, PicStruct::TopBottomTop, -field),
+        ] {
+            let (pts, p) = fit(9000, shown, Some(bottom), fps);
+            assert_eq!((pts, p), (9000 + at, want), "{shown:?}");
+            assert_eq!(p.bottom_first(), bottom);
+            assert_eq!(p.ends_bottom(), shown.ends_bottom());
+            // the same last field: the start moved by a field, the length the other way
+            assert_eq!(at / field + i64::from(p.units()), i64::from(shown.units()));
+        }
+        // the right field already, no rule, or progressive: unchanged
+        assert_eq!(
+            fit(9000, PicStruct::TopBottom, Some(false), fps),
+            (9000, PicStruct::TopBottom)
+        );
+        assert_eq!(
+            fit(9000, PicStruct::TopBottomTop, None, fps),
+            (9000, PicStruct::TopBottomTop)
+        );
+        assert_eq!(
+            fit(9000, PicStruct::Triple, Some(true), fps),
+            (9000, PicStruct::Triple)
+        );
+    }
 }
