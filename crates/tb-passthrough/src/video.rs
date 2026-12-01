@@ -284,6 +284,23 @@ struct Tail {
     pts_end: i64,
 }
 
+/// Why the multiplexer could not follow this H.264 access unit, or any of its stream, with a
+/// repeat of its last picture (SPEC §6.6): its parameter sets
+/// (`tb_h264::repeat::syntax_allows`), or memory_management_control_operation 5 (§8.2.1:
+/// the order counts start again, and a repeat could not be put after the picture).
+pub(crate) fn no_repeat(au: &AccessUnit) -> Option<tb_h264::repeat::RepeatError> {
+    let sets = match (&au.sps, &au.pps) {
+        (Some(s), Some(p)) => tb_h264::repeat::syntax_allows(s, p).err(),
+        _ => None,
+    };
+    sets.or_else(|| {
+        au.picture
+            .as_ref()
+            .is_some_and(|p| p.mmco5)
+            .then_some(tb_h264::repeat::RepeatError::Mmco5)
+    })
+}
+
 /// What a group's verdict found.
 struct Verdict {
     reasons: Vec<Reason>,
@@ -2178,6 +2195,25 @@ impl VideoGate {
                         ));
                     }
                 }
+                // the syntax the mux needs for its repeats (SPEC §6.6): the first access
+                // unit that denies it names the reason
+                let no_repeat = g.aus.iter().find_map(|a| match &a.facts {
+                    Facts::H264(au) => no_repeat(au).map(|why| (why, a.index)),
+                    Facts::M2v(_) => None,
+                });
+                if let Some((why, index)) = no_repeat {
+                    r.push(
+                        Reason::gate(
+                            Rule::H264Repeat,
+                            format!("no repeat can follow the stream: {why}"),
+                            "a stream that repeats of its last picture can follow",
+                        )
+                        .at(At {
+                            group: None,
+                            au: Some(index),
+                        }),
+                    );
+                }
                 for (a, s) in g.aus.iter().zip(stamps) {
                     let Facts::H264(au) = &a.facts else { continue };
                     verifier.push(au, AuTiming { dts: s.0, pts: s.1 });
@@ -2405,5 +2441,70 @@ fn m2v_clock_reason(e: &m2v::ClockError) -> Reason {
             format!("picture {index} of the group needs a delay of {needed} fields"),
             "no more than the run's delay",
         ),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "tests")]
+mod no_repeat_tests {
+    use std::sync::Arc;
+
+    use tb_h264::au::{AccessUnit, Assembler};
+    use tb_h264::nal::{Nal, split_annex_b};
+    use tb_h264::repeat::RepeatError;
+    use tb_h264::sps::PocType;
+
+    use super::no_repeat;
+
+    /// The first access unit of the H.264 fixture (an IDR picture with its SPS and PPS).
+    fn idr() -> AccessUnit {
+        let data = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/sd_ibbp_hrd.264"
+        ))
+        .unwrap();
+        let mut asm = Assembler::new();
+        let mut aus = Vec::new();
+        for n in split_annex_b(&data).0 {
+            aus.extend(asm.push(Nal::new(n.to_vec()).unwrap()));
+        }
+        aus.into_iter().next().unwrap()
+    }
+
+    /// The fixture can be followed by repeats; every kind of stream the multiplexer's repeats
+    /// cannot follow is named (SPEC §6.6, PT-H264-REPEAT).
+    #[test]
+    fn streams_with_no_repeat_are_named() {
+        let a = idr();
+        assert_eq!(no_repeat(&a), None);
+        let with_sps = |f: &dyn Fn(&mut tb_h264::sps::Sps)| {
+            let mut b = a.clone();
+            let mut s = (**b.sps.as_ref().unwrap()).clone();
+            f(&mut s);
+            b.sps = Some(Arc::new(s));
+            no_repeat(&b)
+        };
+        assert_eq!(
+            with_sps(&|s| {
+                s.poc = PocType::Type1 {
+                    delta_pic_order_always_zero: true,
+                    offset_for_non_ref_pic: 0,
+                    offset_for_top_to_bottom_field: 0,
+                    offset_for_ref_frame: vec![2],
+                }
+            }),
+            Some(RepeatError::PocType1)
+        );
+        assert_eq!(with_sps(&|s| s.vui = None), Some(RepeatError::NoTiming));
+        let mut b = a.clone();
+        let mut p = (**b.pps.as_ref().unwrap()).clone();
+        p.num_slice_groups = 2;
+        b.pps = Some(Arc::new(p));
+        assert_eq!(no_repeat(&b), Some(RepeatError::SliceGroups));
+        let mut b = a.clone();
+        if let Some(p) = b.picture.as_mut() {
+            p.mmco5 = true;
+        }
+        assert_eq!(no_repeat(&b), Some(RepeatError::Mmco5));
     }
 }

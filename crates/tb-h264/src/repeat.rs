@@ -325,23 +325,12 @@ impl RepeatMaker {
         if s.ended {
             return Err(RepeatError::Ended);
         }
-        if s.sps.separate_colour_plane {
-            return Err(RepeatError::ColourPlanes);
-        }
-        if s.pps.num_slice_groups > 1 {
-            return Err(RepeatError::SliceGroups);
-        }
-        if matches!(s.sps.poc, PocType::Type1 { .. }) {
-            return Err(RepeatError::PocType1);
-        }
+        syntax_allows(&s.sps, &s.pps)?;
         if s.mmco5 {
             return Err(RepeatError::Mmco5);
         }
         if s.unpaired {
             return Err(RepeatError::UnpairedField);
-        }
-        if self.frame_period().is_none() {
-            return Err(RepeatError::NoTiming);
         }
         Ok(())
     }
@@ -530,6 +519,28 @@ impl RepeatMaker {
         annex_b_access_unit(nals.iter().map(Vec::as_slice), &mut out);
         Ok(out)
     }
+}
+
+/// Whether a stream with these parameter sets can be continued with repeats after any of its
+/// pictures ([`RepeatMaker::check`]), but one with memory management operation 5 (the
+/// picture's own, `tb_h264::au::Picture::mmco5`), the end of a sequence or an unpaired field:
+/// one colour plane, one slice group, `pic_order_cnt_type` 0 or 2, and VUI timing that gives
+/// the frame period. A multiplexer that keeps a video PID from running dry with repeats
+/// cannot do so for a stream that fails it, so a passthrough gate refuses such a stream.
+pub fn syntax_allows(sps: &Sps, pps: &Pps) -> Result<(), RepeatError> {
+    if sps.separate_colour_plane {
+        return Err(RepeatError::ColourPlanes);
+    }
+    if pps.num_slice_groups > 1 {
+        return Err(RepeatError::SliceGroups);
+    }
+    if matches!(sps.poc, PocType::Type1 { .. }) {
+        return Err(RepeatError::PocType1);
+    }
+    if !sps.timing().is_some_and(|(n, t)| n > 0 && t > 0) {
+        return Err(RepeatError::NoTiming);
+    }
+    Ok(())
 }
 
 /// Whether the first field an access unit shows is the top field: its pic_struct (Table D-1:

@@ -12,6 +12,20 @@ use tb_encoder_client::{AccessUnit, PicType, RateError, RateTicket, Sei};
 /// Checks what every stream must have; returns the SPS of the first IDR picture.
 fn check_stream(aus: &[AccessUnit], submitted: &[i64], n: u64) -> Sps {
     assert_eq!(aus.len(), submitted.len(), "every picture comes out once");
+    // SPEC §6.6: the mux can follow any picture with a repeat of it (tb_h264::repeat): x264
+    // never writes what a passthrough gate refuses as PT-H264-REPEAT (pic_order_cnt_type 1,
+    // slice groups, memory_management_control_operation 5, no VUI timing)
+    let mut asm = tb_h264::au::Assembler::new();
+    for au in aus {
+        for n in tb_h264::nal::split_annex_b(&au.data).0 {
+            if let Some(a) = asm.push(tb_h264::nal::Nal::new(n.to_vec()).unwrap()) {
+                if let (Some(s), Some(p)) = (&a.sps, &a.pps) {
+                    tb_h264::repeat::syntax_allows(s, p).unwrap();
+                }
+                assert!(!a.picture.as_ref().is_some_and(|p| p.mmco5), "MMCO 5");
+            }
+        }
+    }
     let mut sps0 = None;
     for (k, au) in aus.iter().enumerate() {
         let ns = nals(&au.data);

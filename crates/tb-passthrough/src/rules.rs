@@ -86,6 +86,9 @@ rules! {
     /// The H.264 level is above what the PMT declares.
     H264Level, "PT-H264-LEVEL", "H.222.0 §2.6.64 (AVC video descriptor in the PMT)",
         "level_idc is at most the level the program's PMT declares.";
+    /// H.264: a stream the multiplexer cannot keep from running dry.
+    H264Repeat, "PT-H264-REPEAT", "SPEC §6.6, §10.5 (a video PID never runs dry); H.264 §7.4.2.1.1, §7.4.2.2, §8.2.1, §8.2.5.4, §E.2.1",
+        "The stream's syntax lets the multiplexer follow any of its pictures with a repeat of it: one colour plane, one slice group, pic_order_cnt_type 0 or 2, no memory_management_control_operation 5, and VUI timing information (tb_h264::repeat::syntax_allows). A stream the multiplexer could not keep from running dry is not put on air untouched.";
     /// A group does not start as a group must.
     GroupStart, "PT-GROUP-START", "H.262 §6.1.1.6; SCTE 128-2 §6.4.1",
         "A group starts at a random access point with its headers: an MPEG-2 sequence header, then an I picture; an H.264 IDR or I picture.";

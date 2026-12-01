@@ -111,6 +111,17 @@ fn check_h264(pes: &[Pes]) -> H264Report {
     };
     let mut field1: Vec<(i64, [u8; 2])> = Vec::new();
     for (k, (a, dts, pts)) in aus.iter().enumerate() {
+        // our encoder's streams can always be followed by the mux's repeats (SPEC §6.6): the
+        // syntax a passthrough gate refuses as PT-H264-REPEAT never appears
+        if let (Some(s), Some(p)) = (&a.sps, &a.pps)
+            && let Err(e) = tb_h264::repeat::syntax_allows(s, p)
+        {
+            r.bad.push(format!("AU {k}: no repeat could follow: {e}"));
+        }
+        if a.picture.as_ref().is_some_and(|p| p.mmco5) {
+            r.bad
+                .push(format!("AU {k}: memory_management_control_operation 5"));
+        }
         let idr = a.picture.as_ref().is_some_and(|p| p.idr);
         if idr {
             r.idr += 1;

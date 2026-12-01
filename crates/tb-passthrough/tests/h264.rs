@@ -365,3 +365,105 @@ fn wrong_profile_or_format_is_reported() {
     assert_eq!(log.rules(), vec!["PT-CODEC".to_string()]);
     assert_eq!(log.decoded, sent.len());
 }
+
+/// Reads the fixture's SPS (High profile, chroma 4:2:0, no scaling matrices) up to
+/// vui_parameters_present_flag and writes it again with no VUI (H.264 §7.3.2.1.1): the same
+/// slices parse, and the stream has no timing information.
+fn sps_without_vui(nal: &[u8]) -> Vec<u8> {
+    let n = Nal::new(nal.to_vec()).unwrap();
+    let rbsp = n.rbsp().unwrap();
+    let bit = |i: usize| (rbsp[i / 8] >> (7 - i % 8)) & 1;
+    let mut at = 24; // profile_idc, the constraint flags, level_idc
+    let ue = |at: &mut usize| {
+        let mut zeros = 0;
+        while bit(*at) == 0 {
+            zeros += 1;
+            *at += 1;
+        }
+        *at += 1;
+        let mut v = 0u32;
+        for _ in 0..zeros {
+            v = (v << 1) | u32::from(bit(*at));
+            *at += 1;
+        }
+        (1 << zeros) - 1 + v
+    };
+    assert_eq!(rbsp[0], 100, "a High profile SPS");
+    ue(&mut at); // seq_parameter_set_id
+    assert_eq!(ue(&mut at), 1, "chroma_format_idc 1");
+    ue(&mut at); // bit_depth_luma_minus8
+    ue(&mut at); // bit_depth_chroma_minus8
+    at += 1; // qpprime_y_zero_transform_bypass_flag
+    assert_eq!(bit(at), 0, "no seq_scaling_matrix");
+    at += 1;
+    ue(&mut at); // log2_max_frame_num_minus4
+    let poc = ue(&mut at);
+    if poc == 0 {
+        ue(&mut at); // log2_max_pic_order_cnt_lsb_minus4
+    }
+    assert!(poc != 1);
+    ue(&mut at); // max_num_ref_frames
+    at += 1; // gaps_in_frame_num_value_allowed_flag
+    ue(&mut at); // pic_width_in_mbs_minus1
+    ue(&mut at); // pic_height_in_map_units_minus1
+    let frame_mbs_only = bit(at);
+    at += 1;
+    if frame_mbs_only == 0 {
+        at += 1; // mb_adaptive_frame_field_flag
+    }
+    at += 1; // direct_8x8_inference_flag
+    let cropping = bit(at);
+    at += 1;
+    if cropping == 1 {
+        for _ in 0..4 {
+            ue(&mut at);
+        }
+    }
+    assert_eq!(bit(at), 1, "the fixture has a VUI");
+    // the bits up to here, vui_parameters_present_flag 0, rbsp_stop_one_bit, alignment
+    let mut bits: Vec<u8> = (0..at).map(bit).collect();
+    bits.extend([0, 1]);
+    while !bits.len().is_multiple_of(8) {
+        bits.push(0);
+    }
+    let out: Vec<u8> = bits
+        .chunks(8)
+        .map(|c| c.iter().fold(0u8, |b, x| (b << 1) | x))
+        .collect();
+    let mut nal = vec![nal[0]];
+    tb_h264::write::escape_rbsp(&out, &mut nal);
+    nal
+}
+
+/// A stream the mux could not keep from running dry with repeats of its last picture (here
+/// an SPS without VUI timing, so no frame period) is never put on air untouched (SPEC §6.6):
+/// it is refused before the repeat rule (PT-H264-REPEAT, tested on its own in the crate) by
+/// the format check, which needs the frame rate the stream signals.
+#[test]
+fn a_stream_with_no_repeat_is_refused() {
+    let sent: Vec<Sent> = produce(2, 0.0)
+        .into_iter()
+        .map(|mut s| {
+            let mut out = Vec::new();
+            for n in nals(&s.data) {
+                let n = if n.first().is_some_and(|b| b & 0x1F == 7) {
+                    sps_without_vui(&n)
+                } else {
+                    n
+                };
+                tb_h264::write::put_annex_b(&n, true, &mut out);
+            }
+            s.data = out;
+            s
+        })
+        .collect();
+    let (_, log) = run(&sent);
+    assert!(log.released.is_empty());
+    assert!(
+        log.rules().iter().any(|r| r == "PT-FORMAT-RATE"),
+        "{:?}",
+        log.rules()
+    );
+    let (_, log) = run(&produce(2, 0.0));
+    assert!(!log.rules().iter().any(|r| r == "PT-H264-REPEAT"));
+}
