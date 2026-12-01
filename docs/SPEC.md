@@ -2340,6 +2340,22 @@ The box's own lead on a passed stream at its cap moves by tens of milliseconds a
 retimes (`c` from −30 to +60 ms through a passthrough segment), so the server keeps the
 margin of §6.6 for passed streams too, wherever the stream's ceiling allows it.
 
+**The construction on the plant [measured 2026-12-01].** The build of §6.6 and §9.4 at
+commit `5996060`, on the EQAM-420B with an HDHomeRun, the wire and the RF captured for the same
+minutes (STATUS §1.6d):
+
+| Run | Measured |
+|---|---|
+| The DVD stream passed, 300 s | worst passed `dry` −73.0 ms over 9,424 PES, none above −66.7; the only encoder PES above −66.7 was −59.8 ms, at the startup raster switch; no Timestamp Error after the startup; margin at the box's output at least 85.6 ms |
+| Passthrough blocked 10 s of every 30, 420 s, twice (15 exits each) | no late drop; worst passed `dry` −73.1 ms; worst encoder PES after an exit −72.3 ms (−19.3 before); the box's lead `c` +0.4 to +50.7 ms from 3 s before to 6 s after each exit (it dipped 25–30 ms before, 57–75 ms before the MBn/EBn model); no drops on carriers 1–4 |
+| A stream at its cap, before the margin work | the box's edge between −2.8 ms (clean) and +4.2 ms (drop) |
+
+So the margin of 66.7 ms holds on the plant with room. Still open: every server start costs one
+PCR gap of 407 ms per carrier, and in several runs two carriers lost a further ~1.36 s about
+2.4 s after the start with nothing unusual on the wire. Not measured on the plant: H.264
+passthrough's entry, 0xFFFF streams in real time, a passed stream beside production programs
+on one carrier.
+
 ### 10.6 Who sends each datagram at its time **[built]**
 
 The pacer thread sent each datagram itself, at its time: a thread of a general-purpose

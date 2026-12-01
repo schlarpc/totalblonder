@@ -1,6 +1,6 @@
 # Status: what is built and what is needed
 
-As of 2026-11-30.
+As of 2026-12-01.
 
 The goal is a server that takes video from the network, makes compliant MPEG-2 transport
 streams from it, and feeds a Blonder Tongue EQAM-420B so that cable-ready TVs show numbered
@@ -9,8 +9,9 @@ channels with a guide ([`SPEC.md`](SPEC.md)). How to use it is in [`GUIDE.md`](G
 **Where it stands.** The server runs in production on one plant: two carriers into an
 EQAM-420B (one on each GigE port), with the statmux, `auto` audio and the modulator
 supervisor in report mode. Every input type has been run end to end on the plant's GPU host
-against real or simulated sources. What has not been checked yet is the picture on real TVs
-and the RF output with a tuner: that waits for an HDHomeRun.
+against real or simulated sources. The RF output has been checked with an HDHomeRun, beside
+captures of the server's own output (§1.6d). What has not been checked yet is the picture on
+real TVs.
 
 Terms used below:
 
@@ -775,7 +776,7 @@ Not clean, and open (2026-11-30; the first two closed 2026-12-01, below):
   and decode errors there that the self-check did not see.
 - 296 of 4,516 PES of the passed CBR stream began within 66.7 ms of the edge, all back to
   back (the stream at its cap; none after it).
-- Not verified: the plant (the runs to make are in the report of this change), nixark, TVs.
+- Not verified then: the plant (since done, §1.6d), nixark, TVs.
 
 **Film switches, MBn with EBn, H.264 streams with no repeat (2026-12-01, bagel, RX 7900
 XTX).** SPEC §6.4, §6.6, §9.4, §12.1.
@@ -890,8 +891,59 @@ encoder keeping the margin free (`vbv_reserve_bits`), the minute's margin metric
   each codec (`TB_OFFLINE_UNIX0` fixed): the carrier is byte-identical to `main`'s
   (93,605,012 bytes).
 
-Not verified: the plant (the runs to make are in the report of this change), nixark, TVs;
+Verified on the plant since (§1.6d). Not verified: TVs;
 H.264 passthrough's entry and its x264 encoder (no reserve); 0xFFFF streams in real time.
+
+### 1.6d On the plant: passthrough, the margin, a reload (2026-12-01) **[measured]**
+
+Validated on the real EQAM-420B and an HDHomeRun on 2026-12-01 with the build at commit
+`5996060`. Test programs ran on carriers 2–4, beside production's carriers 1 and 9. The wire
+(the server's datagrams) and the RF (the HDHomeRun) were captured for the same minutes and
+matched by payload. `dry` is the PCR time of a video PES's first packet less the largest DTS
+already sent on its PID (SPEC §10.5); negative is early. `c` is the box's own lead, the
+slack it allows before it drops a carrier. "Margin at the box's output" is how early each
+picture came out of the box against its DTS.
+
+- **Steady passthrough**, 300 s through one loop of the file: a real DVD-sourced MPEG-2
+  stream, 720×480, 6 Mbit/s, coded vbv_delay. The worst passed `dry` was −73.0 ms over 9,424
+  PES; none was above −66.7 ms. The server's own gauge agreed: 73.0 ms. After the exit, the
+  worst encoder PES was −76.6 ms. The only encoder PES above −66.7 ms was −59.8 ms, at the
+  startup switch of raster from 704 to 720. No Timestamp Error on that carrier after the
+  startup. The margin at the box's output was at least 85.6 ms.
+- **Passthrough blocked 10 s of every 30**, for 420 s, twice (15 exits and 15 entries in
+  each run; the results of the two runs agree to 0.1 ms, since the source loops). No picture
+  was dropped as late. The worst passed `dry` was −73.1 ms. The worst encoder PES after an
+  exit was −72.3 ms (before the margin work: −19.3 ms). The box's own lead `c`, from 3 s
+  before to 6 s after each exit, stayed between +0.4 and +50.7 ms, with no dip. Before the
+  margin work it dipped 25–30 ms at each exit, and 57–75 ms before the MBn/EBn model
+  (§1.6c). The worst margin at the box's output per exit was −74 to −121 ms. No drops on
+  carriers 1–4 after the startup. No pacer skips or underruns.
+- **A live reload on the plant.** A program was added to carrier 2, then removed, each time
+  by overwriting the configuration and running `--reload`. `--reload --dry-run` ran first and
+  said "planned" and "modulator: no write"; then `--reload` said "applied";
+  `config_generation` went 1 → 2 → 3. The program was on RF 0.9 s after the add. 2,709
+  pictures decoded clean in 90.35 s. Its PIDs were gone 1.3 s after the removal. No PCR gap
+  or continuity error on carriers 1, 2, 3 or 4 at either reload. `device_writes_total` stayed
+  0.
+- **The gauges**, over about 10 minutes: the passed stream's least margin per minute was
+  73.0–106.2 ms (median 85.9), its 1st percentile 88–116 ms. The encoded streams' least margin
+  was 317–425 ms.
+- **Earlier the same day**, with the build before the margin work: MPEG-2 and H.264 switches
+  every 20 s, 12 of 12 clean for each. 600 ms pauses: with the fill on, 16 of 16 clean; with
+  it off, drops as predicted. An x264 worker killed: back in 96 ms, 4 repeats, no drop. The
+  box's edge for a stream at its cap was between −2.8 ms (clean) and +4.2 ms (drop).
+
+Open, as measured:
+
+- Every server start costs one PCR gap of 407 ms per carrier. In several runs two carriers
+  lost a further ~1.36 s about 2.4 s after the start, with nothing unusual on the wire (`dry`
+  about −196 ms, the PCR exact). Not explained.
+- The box's Timestamp Error counters rose by 1–7 per carrier over four runs. They are
+  attributed to stops, starts and startup events, not to steady state.
+
+Not covered: H.264 passthrough's entry; streams without a coded vbv_delay (0xFFFF) in real
+time; carriers with several programs where a passed stream sits beside production content;
+TVs.
 
 ### 1.7 The modulator
 
@@ -900,13 +952,13 @@ H.264 passthrough's entry and its x264 encoder (no reserve); 0xFFFF streams in r
 | `tb-eqam` | Typed client of the web forms: refusal screen enforced by types (one bare admin read allowed), parsers for every page, whole-form writes with read-back, four-module RF saves, supervisor with drift, write limits, reboot, Manual-mode and defect-D bookkeeping |
 | On the plant | Supervisor in report mode, polling as the box's read-only Guest; carriers 1 (GIGE1) and 9 (GIGE2) on air; the box's syslog sent to the log store; slot-to-FPGA mapping confirmed for both input FPGAs |
 | Monitoring | Stream Info compared with each carrier's lineup; Diagnostics oversubscription and TS sync errors; absent inputs; every device metric exported (per-carrier bitrate, timestamp and TS sync errors, RF lock, temperature, active alarms); the event log forwarded as structured events |
-| RF probe (`tb-probe`) | HDHomeRun replies parsed and judged; the adapter waits for the hardware |
+| RF probe (`tb-probe`) | HDHomeRun replies parsed and judged; the HDHomeRun is on the plant and used by hand for RF captures (§1.6d); the adapter is not built |
 
 ## 2. Not built
 
 | Area | What is needed |
 |---|---|
-| RF probe adapter | `hdhomerun_config` driver and captures, when the HDHomeRun arrives |
+| RF probe adapter | `hdhomerun_config` driver and captures in the server (the HDHomeRun is on the plant) |
 | Defect D mitigation | Being measured on the plant first (`EQAM-420B.md`) |
 | Emergency alerts | Not designed beyond the digest |
 | H.264 on the card | NVENC or VA-API behind `encode::ProgramEncoder` (the trait is codec- and place-neutral) |
