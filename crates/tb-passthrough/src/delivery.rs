@@ -46,6 +46,15 @@ use crate::config::HZ;
 /// Bits in a transport packet.
 pub const PACKET_BITS: u64 = 1504;
 
+/// How long before the largest DTS already sent on its PID a video PES is to begin, 27 MHz
+/// ticks: tb-mux's `VIDEO_DRY_MARGIN` (66.7 ms; SPEC §6.6, §10.5; the server's tests pin the
+/// same number). The plant's modulator drops the carrier when a PES begins after that DTS
+/// (by a slack of about 0 for a stream at its cap). The multiplexer keeps the margin with
+/// repeats when nothing may start; a PES that follows the one before back to back is late
+/// only if that one ended late, so the gate plans every access unit of a passed stream to
+/// begin by then where its ceiling allows ([`crate::VideoGate`]).
+pub const DRY_MARGIN: i64 = 2 * 900_900;
+
 /// Transport packets for an access unit of `bytes` (PES header of 19 bytes, 184 bytes of
 /// payload per packet), as the multiplexer counts them.
 pub fn packets(bytes: usize) -> u64 {
@@ -115,9 +124,11 @@ pub fn es_rate_for(ts_bps: u64, au_num: u64, au_den: u64, pcr_ms: u64) -> u64 {
 
 /// One access unit as the delivery model sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Unit {
-    pub(crate) bytes: usize,
-    pub(crate) dts: i64,
+pub struct Unit {
+    /// Its size, bytes (an end of sequence after it included).
+    pub bytes: usize,
+    /// Its decoding time, 27 MHz ticks on the program's timeline.
+    pub dts: i64,
 }
 
 /// The model's account of a delivery: where it ended, and by when the multiplexer's test
@@ -141,11 +152,23 @@ pub(crate) fn run_full(
     rate: u64,
     pcr_ms: u64,
 ) -> Result<Delivered, (usize, i64)> {
+    walk(carry, units, (d, pcr_ms), rate, |_, _| {})
+}
+
+/// [`run_full`], telling `start` where each unit begins.
+fn walk(
+    carry: Option<i64>,
+    units: &[Unit],
+    (d, pcr_ms): (i64, u64),
+    rate: u64,
+    mut start: impl FnMut(usize, i64),
+) -> Result<Delivered, (usize, i64)> {
     let payload = rate.saturating_sub(pcr_loss(pcr_ms)).max(1);
     let mut end = carry.unwrap_or(i64::MIN);
     let mut by = end;
     for (i, u) in units.iter().enumerate() {
         let from = end.max(u.dts.saturating_sub(d));
+        start(i, from);
         by = from.saturating_add(ticks_for(packets_bound(u.bytes), rate));
         if by > u.dts {
             return Err((i, by - u.dts));
@@ -153,6 +176,55 @@ pub(crate) fn run_full(
         end = from.saturating_add(ticks_for(packets_sent(u.bytes), payload));
     }
     Ok(Delivered { end, by })
+}
+
+/// Where each unit's delivery begins at `rate` from `carry` (`None`: a unit is late).
+pub(crate) fn starts(
+    carry: Option<i64>,
+    units: &[Unit],
+    d: i64,
+    rate: u64,
+    pcr_ms: u64,
+) -> Option<Vec<i64>> {
+    let mut out = Vec::with_capacity(units.len());
+    walk(carry, units, (d, pcr_ms), rate, |_, s| out.push(s)).ok()?;
+    Some(out)
+}
+
+/// The latest each unit is to begin, `due` (`None`: no bound), made possible: no earlier than
+/// where it begins when delivered from `carry` at `limit`, the most the multiplexer can do.
+fn feasible(
+    due: &[Option<i64>],
+    carry: Option<i64>,
+    units: &[Unit],
+    (d, pcr_ms): (i64, u64),
+    limit: u64,
+) -> Vec<i64> {
+    let at_limit = starts(carry, units, d, limit, pcr_ms);
+    (0..units.len())
+        .map(|k| match (due.get(k).copied().flatten(), &at_limit) {
+            (Some(x), Some(c)) => x.max(c.get(k).copied().unwrap_or(x)),
+            (Some(x), None) => x,
+            (None, _) => i64::MAX,
+        })
+        .collect()
+}
+
+/// Whether the delivery at `rate` from `carry` is in time, begins no unit after its `due`,
+/// and ends by `allowed`.
+fn meets(
+    carry: Option<i64>,
+    units: &[Unit],
+    link: (i64, u64),
+    rate: u64,
+    due: &[i64],
+    allowed: i64,
+) -> bool {
+    let mut early = true;
+    let r = walk(carry, units, link, rate, |k, s| {
+        early &= due.get(k).is_none_or(|&x| s <= x);
+    });
+    early && r.is_ok_and(|x| x.end <= allowed)
 }
 
 /// [`run_full`]'s end of delivery.
@@ -240,6 +312,13 @@ pub struct Mpeg2Buffers {
 /// reference's new end. `Err`: not in time even at `limit` from `carry` (or the
 /// reference itself is late), with the rate that would be needed from `carry` (up to 4
 /// Gbit/s).
+///
+/// `due` (per unit, or empty) is the latest each unit is to begin ([`VideoGate`]'s goals:
+/// the stream's own schedule, the modulator's margin, and the delivery without them): the
+/// rate is also the least at which every unit begins by its due, where `limit` makes that
+/// possible from `carry` (else by when `limit` begins it). A due never makes the group fail.
+///
+/// [`VideoGate`]: crate::VideoGate
 pub(crate) fn paced_rate(
     carry: Option<i64>,
     reference: Option<i64>,
@@ -247,13 +326,15 @@ pub(crate) fn paced_rate(
     (d, pcr_ms): (i64, u64),
     limit: u64,
     slack: i64,
+    due: &[Option<i64>],
 ) -> Result<(u64, i64, i64), Option<u64>> {
     let need = || least_rate(carry, units, d, limit, pcr_ms).err().flatten();
     let Ok(ref_end) = run(reference, units, d, limit, pcr_ms) else {
         return Err(need());
     };
     let allowed = ref_end.max(next_free(units, d)).saturating_add(slack);
-    let ok = |r: u64| run(carry, units, d, r, pcr_ms).is_ok_and(|e| e <= allowed);
+    let due = feasible(due, carry, units, (d, pcr_ms), limit);
+    let ok = |r: u64| meets(carry, units, (d, pcr_ms), r, &due, allowed);
     if !ok(limit) {
         return Err(need());
     }
@@ -270,6 +351,162 @@ pub(crate) fn paced_rate(
     Ok((hi, end, ref_end))
 }
 
+/// A run's delivery as the gate plans it, group by group ([`Planner::plan`]): where the
+/// planned delivery ended, where the delivery planned before 2026-12-01 ended (no access unit
+/// is planned to begin after it does there), the run delivered as early as possible at the
+/// ceiling (the reference of `paced_rate`), and the largest DTS on the PID so far.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Planner {
+    carry: Option<i64>,
+    today: Option<i64>,
+    reference: Option<i64>,
+    last_dts: Option<i64>,
+}
+
+/// One group's planned delivery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Planned {
+    /// Its transport rate, bit/s.
+    pub ts: u64,
+    /// Where it ends (the next group's carry).
+    pub end: i64,
+    /// Until when its claim lasts: the multiplexer's test of its last unit, or its end.
+    pub until: i64,
+    /// Where each unit begins.
+    pub starts: Vec<i64>,
+    /// Where each unit begins in the delivery planned before 2026-12-01 (`None`: that
+    /// delivery could not carry the group).
+    pub today: Option<Vec<i64>>,
+    /// That delivery's rate for the group, bit/s.
+    pub today_ts: Option<u64>,
+    /// The planner after the group.
+    next: Planner,
+}
+
+impl Planner {
+    /// The group `units` planned on from here: its rate is `paced_rate`'s with no slack (the
+    /// group ends no later than the run at the ceiling does, where the delivery planned before
+    /// 2026-12-01 kept within a frame period of it: a frame period's lag at a group's end left
+    /// the heavy pictures of later groups less margin than the ceiling allows, 49.6 ms where it
+    /// allows 83 in the synthetic replay of `tests/delivery.rs`), and each unit due by the
+    /// earliest of
+    ///
+    /// - `own[k]`, its own schedule (the gate's; `None`: none, or an empty slice);
+    /// - [`DRY_MARGIN`] before the largest DTS before it on the PID;
+    /// - where it begins in the delivery planned before 2026-12-01 (the same rate rule, no
+    ///   dues: it is carried alongside);
+    ///
+    /// each where `limit` allows it from here (a due never fails a group). Since a due is
+    /// never later than today's start, no unit begins later than it did before; since every
+    /// start is at or after `DTS − D` at no more than `limit`, the buffer argument of the module
+    /// documentation holds. `Err` as `paced_rate`'s.
+    pub fn plan(
+        &self,
+        units: &[Unit],
+        own: &[Option<i64>],
+        link: (i64, u64),
+        limit: u64,
+        slack: i64,
+    ) -> Result<Planned, Option<u64>> {
+        let (d, pcr_ms) = link;
+        let today = paced_rate(self.today, self.reference, units, link, limit, slack, &[]).ok();
+        let today_starts = today.and_then(|(ts, _, _)| starts(self.today, units, d, ts, pcr_ms));
+        let due = self.due(units, own, today_starts.as_deref());
+        let (ts, end, reference) =
+            paced_rate(self.carry, self.reference, units, link, limit, 0, &due).or_else(|_| {
+                paced_rate(self.carry, self.reference, units, link, limit, slack, &due)
+            })?;
+        let x = run_full(self.carry, units, d, ts, pcr_ms).map_err(|_| None)?;
+        let starts = starts(self.carry, units, d, ts, pcr_ms).ok_or(None)?;
+        Ok(Planned {
+            ts,
+            end,
+            until: x.by.max(x.end),
+            starts,
+            today: today_starts,
+            today_ts: today.map(|t| t.0),
+            next: Planner {
+                carry: Some(end),
+                today: Some(today.map_or(end, |t| t.1)),
+                reference: Some(reference),
+                last_dts: self.last_dts(units),
+            },
+        })
+    }
+
+    /// The first group of a stream that takes over the PID (a switch into passthrough): the
+    /// latest start `latest_start` gives, with the dues of [`Planner::plan`] (the DTS before
+    /// it on the PID is the other stream's, which the multiplexer's repeats keep the margin
+    /// for), and its delivery from there. Returns the start and the plan; `None` if the group
+    /// does not fit `limit`.
+    pub fn enter(
+        units: &[Unit],
+        own: &[Option<i64>],
+        link: (i64, u64),
+        limit: u64,
+        slack: i64,
+    ) -> Option<(i64, Planned)> {
+        let (d, pcr_ms) = link;
+        let today_at = latest_start(units, link, limit, slack, &[])?;
+        let today = paced_rate(Some(today_at), None, units, link, limit, slack, &[]).ok();
+        let today_starts =
+            today.and_then(|(ts, _, _)| starts(Some(today_at), units, d, ts, pcr_ms));
+        let first = Planner::default();
+        let due = first.due(units, own, today_starts.as_deref());
+        let at = latest_start(units, link, limit, 0, &due)
+            .or_else(|| latest_start(units, link, limit, slack, &due))?;
+        let (ts, end, reference) = paced_rate(Some(at), None, units, link, limit, 0, &due)
+            .or_else(|_| paced_rate(Some(at), None, units, link, limit, slack, &due))
+            .ok()?;
+        let x = run_full(Some(at), units, d, ts, pcr_ms).ok()?;
+        let planned = Planned {
+            ts,
+            end,
+            until: x.by.max(x.end),
+            starts: starts(Some(at), units, d, ts, pcr_ms)?,
+            today: today_starts,
+            today_ts: today.map(|t| t.0),
+            next: Planner {
+                carry: Some(end),
+                today: Some(today.map_or(end, |t| t.1)),
+                reference: Some(reference),
+                last_dts: first.last_dts(units),
+            },
+        };
+        Some((at, planned))
+    }
+
+    /// Takes the group planned as the run's last.
+    pub fn commit(&mut self, p: &Planned) {
+        *self = p.next;
+    }
+
+    fn last_dts(&self, units: &[Unit]) -> Option<i64> {
+        units.iter().map(|u| u.dts).max().max(self.last_dts)
+    }
+
+    /// Each unit's due ([`Planner::plan`]), before `limit` is taken into account.
+    fn due(&self, units: &[Unit], own: &[Option<i64>], today: Option<&[i64]>) -> Vec<Option<i64>> {
+        let mut last = self.last_dts;
+        units
+            .iter()
+            .enumerate()
+            .map(|(k, u)| {
+                let edge = last.map(|t| t - DRY_MARGIN);
+                last = Some(last.map_or(u.dts, |t| t.max(u.dts)));
+                [
+                    own.get(k).copied().flatten(),
+                    edge,
+                    today.and_then(|t| t.get(k).copied()),
+                ]
+                .into_iter()
+                .flatten()
+                .min()
+            })
+            .collect()
+    }
+}
+
 /// A time before which the next group's first access unit cannot start anyway: the last one's
 /// `DTS − D` (the next one's DTS is later). A group that ends by then leaves the next one as
 /// much as any delivery would.
@@ -283,17 +520,20 @@ fn next_free(units: &[Unit], d: i64) -> i64 {
 /// unit's `DTS − D`) at `limit`, or after the next group may start anyway ([`next_free`]). A start later than that would leave the stream less in the
 /// decoder's buffer than its coding counted on for the groups after this one, and they would
 /// need more rate. `None` if the group does not fit `limit` even from `DTS − D`. A later start
-/// never ends earlier, so the search is a bisection.
+/// never ends earlier, so the search is a bisection. `due` as in [`paced_rate`]: no unit
+/// begins after it where a start at `DTS − D` makes that possible.
 pub(crate) fn latest_start(
     units: &[Unit],
     (d, pcr_ms): (i64, u64),
     limit: u64,
     slack: i64,
+    due: &[Option<i64>],
 ) -> Option<i64> {
     let first = units.first()?.dts;
     let asap = run(None, units, d, limit, pcr_ms).ok()?;
     let allowed = asap.max(next_free(units, d)).saturating_add(slack);
-    let ok = |c: i64| run(Some(c), units, d, limit, pcr_ms).is_ok_and(|e| e <= allowed);
+    let due = feasible(due, None, units, (d, pcr_ms), limit);
+    let ok = |c: i64| meets(Some(c), units, (d, pcr_ms), limit, &due, allowed);
     let mut lo = first.saturating_sub(d);
     if !ok(lo) {
         return None;
@@ -480,7 +720,7 @@ mod tests {
             })
             .collect();
         let asap = run(None, &units, d, limit, 30).unwrap();
-        let c = latest_start(&units, (d, 30), limit, p).unwrap();
+        let c = latest_start(&units, (d, 30), limit, p, &[]).unwrap();
         let end = run(Some(c), &units, d, limit, 30).unwrap();
         assert!(end <= asap + p);
         assert!(run(Some(c + 1), &units, d, limit, 30).is_ok_and(|e| e > asap + p));
@@ -494,10 +734,10 @@ mod tests {
                 dts: 10 * HZ + k * p,
             })
             .collect();
-        let c = latest_start(&busy, (d, 30), limit, p).unwrap();
+        let c = latest_start(&busy, (d, 30), limit, p, &[]).unwrap();
         assert!(busy[0].dts - c > d - 2 * p, "{}", busy[0].dts - c);
         // a group too big for the limit from DTS − D does not fit at all
-        assert!(latest_start(&units, (d, 30), 100_000, p).is_none());
+        assert!(latest_start(&units, (d, 30), 100_000, p, &[]).is_none());
     }
 
     /// A light group then a heavy one that the ceiling carries only with the light one
@@ -526,10 +766,11 @@ mod tests {
         let (_, end) = least_rate(None, &light, d, limit, 30).unwrap();
         assert!(least_rate(Some(end), &heavy, d, limit, 30).is_err());
         // paced: the heavy group fits
-        let (r1, c1, ref1) = paced_rate(None, None, &light, (d, 30), limit, p).unwrap();
+        let (r1, c1, ref1) = paced_rate(None, None, &light, (d, 30), limit, p, &[]).unwrap();
         assert!(r1 < limit / 2, "{r1}");
         assert!(c1 <= ref1 + p);
-        let (r2, c2, ref2) = paced_rate(Some(c1), Some(ref1), &heavy, (d, 30), limit, p).unwrap();
+        let (r2, c2, ref2) =
+            paced_rate(Some(c1), Some(ref1), &heavy, (d, 30), limit, p, &[]).unwrap();
         assert!(r2 <= limit && c2 <= ref2 + p);
         assert!(run(Some(c1), &heavy, d, r2, 30).is_ok());
         // and a group the limit cannot carry from the reference is refused with its need
@@ -538,7 +779,7 @@ mod tests {
             dts: 10 * HZ + 30 * p,
         }];
         assert!(matches!(
-            paced_rate(Some(c2), Some(ref2), &huge, (d, 30), limit, p),
+            paced_rate(Some(c2), Some(ref2), &huge, (d, 30), limit, p, &[]),
             Err(Some(n)) if n > limit
         ));
     }

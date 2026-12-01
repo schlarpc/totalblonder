@@ -116,6 +116,7 @@ impl Passthrough {
                 dts: tb_timeline::Ticks27(dts as i64),
                 keyframe: false,
                 reconfig: None,
+                max_bps: None,
                 ends_stream: k + 1 == n,
             });
         }
@@ -335,6 +336,7 @@ mod tests {
             pts: Ticks27(dts + 900_900),
             dts: Ticks27(dts),
             keyframe: reconfig,
+            max_bps: None,
             reconfig: reconfig.then_some(MuxParams {
                 buffer_delay: Ticks27(HZ as i64 / 2),
                 rx_bps: 1,

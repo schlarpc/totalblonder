@@ -74,8 +74,8 @@ use tb_timeline::Ticks27;
 
 use crate::config::{ConfigError, DecoderFeed, GateConfig, HZ, Scan, VideoCodec, VideoTarget};
 use crate::delivery::{
-    ClaimBook, ClaimInterval, Mpeg2Buffers, MuxParams, RateClaim, Unit, es_rate_for, latest_start,
-    paced_rate, run_full, ts_rate_for,
+    ClaimBook, ClaimInterval, Mpeg2Buffers, MuxParams, Planner, RateClaim, Unit, es_rate_for,
+    ts_rate_for,
 };
 use crate::h264;
 use crate::m2v;
@@ -134,6 +134,12 @@ pub struct ReleasedAu {
     pub reconfig: Option<MuxParams>,
     /// The last access unit of a passed-through stream.
     pub ends_stream: bool,
+    /// The transport rate its delivery was planned at, bit/s: its group's rate, which the
+    /// group's claim asks the statmux for. The multiplexer sends it no faster (tb-mux
+    /// `VideoAu::max_bps`), so it is delivered as planned whatever the program's grant is
+    /// (the grant rises for the encoder before a switch out of passthrough). `None`: at the
+    /// program's rate.
+    pub max_bps: Option<u64>,
 }
 
 /// What a video gate asks of the server, in order.
@@ -257,11 +263,8 @@ struct Run {
     rx: u64,
     /// MPEG-2: the buffers of its sequence header, for the mux's model.
     mpeg2: Option<Mpeg2Buffers>,
-    /// The delivery model's end, carried from group to group.
-    carry: Option<i64>,
-    /// The same end for the run delivered as early as possible at the ceiling (the
-    /// reference the groups' rates keep within a frame period of: `delivery::paced_rate`).
-    reference: Option<i64>,
+    /// The delivery planned so far (`delivery::Planner`).
+    plan: Planner,
     slack0: Option<i64>,
     deep: u32,
     /// (input PTS, our PTS) of the last picture in display order.
@@ -1154,23 +1157,19 @@ impl VideoGate {
             return;
         };
         // The latest start of delivery from which the group fits the ceiling and ends within
-        // a frame period of a start at DTS − D: nothing of the passed stream is delivered
-        // before it, and the encoder's stream is decoded by then (the switch module's
-        // splice).
+        // a frame period of a start at DTS − D, its access units beginning by their dues
+        // where the ceiling allows (`delivery::Planner::enter`): nothing of the passed stream
+        // is delivered before it, and the encoder's stream is decoded by then (the switch
+        // module's splice). Then its delivery from there.
         let units = self.units(g, &v.stamps);
         let ts_cap = self.ts_rate(run.es_cap);
         let link = (run.d, self.target.pcr_ms);
-        let Some(not_before) = latest_start(&units, link, ts_cap, self.period) else {
-            return;
-        };
-        // its rate, paced from there against the run's start at DTS − D
-        let Ok((ts, end, reference)) =
-            paced_rate(Some(not_before), None, &units, link, ts_cap, self.period)
+        let own = self.own_schedule(g, &v.stamps);
+        let Some((not_before, planned)) = Planner::enter(&units, &own, link, ts_cap, self.period)
         else {
             return;
         };
-        let until =
-            run_full(Some(not_before), &units, link.0, ts, link.1).map_or(end, |x| x.by.max(x.end));
+        let (ts, until) = (planned.ts, planned.until);
         let last_enc = self.grid_down(not_before);
         let mut need = now.0 + self.cfg.encoder_lead.0;
         if let Some(f) = self.encoder_from {
@@ -1231,10 +1230,48 @@ impl VideoGate {
             }));
         if let Some(r) = self.run.as_mut() {
             r.passing = true;
-            r.carry = Some(end);
-            r.reference = Some(reference);
+            r.plan = Planner::default();
+            r.plan.commit(&planned);
         }
         self.release(g, v, Some((params, ts, es, until)));
+    }
+
+    /// Where each access unit of a group begins on the stream's own schedule, for a stream
+    /// that codes vbv_delay (MPEG-2; `delivery::Planner::plan` plans no access unit to begin
+    /// after it where the ceiling allows): the bits from picture n's start code enter the VBV
+    /// from `t(n) − τ(n)` at R(n) ≤ bit_rate (H.262 Annex C.3.1), so the access unit's first
+    /// byte (its sequence and GOP headers before the picture start code) `8 · h / bit_rate`
+    /// before that. Measured on the plant's DVD stream (6 Mbit/s CBR, 6,308 pictures): R(n)
+    /// is bit_rate to 0.2 % throughout on the pictures' own decoding times, and the VBV under
+    /// that schedule holds at most 99.3 % of vbv_buffer_size, so the values are the stream's
+    /// own 6 Mbit/s schedule, not the DVD's multiplex rate.
+    ///
+    /// `None` for the others: an H.264 stream, or MPEG-2 with vbv_delay 0xFFFF, is filled at
+    /// bit_rate while its buffer has room (H.262 Annex C.3.2; H.264 Annex C), which may begin
+    /// before `DTS − D`, where the multiplexer never begins; its delivery at the ceiling from
+    /// `DTS − D` is the earliest there is.
+    fn own_schedule(&self, g: &Group, stamps: &[(i64, i64)]) -> Vec<Option<i64>> {
+        let bit_rate = self
+            .run
+            .as_ref()
+            .and_then(|r| r.mpeg2)
+            .map_or(0, |b| b.bit_rate);
+        g.aus
+            .iter()
+            .zip(stamps)
+            .map(|(a, s)| match &a.facts {
+                Facts::M2v(i) => i
+                    .pic
+                    .filter(|p| p.vbv_delay != 0xFFFF && bit_rate > 0)
+                    .and_then(|p| {
+                        let head = a.bytes.windows(4).position(|w| w == [0, 0, 1, 0])?;
+                        let bits = u128::from(head as u64) * 8 * HZ as u128;
+                        let lead = i64::try_from(bits / u128::from(bit_rate)).ok()?;
+                        Some(s.0 - i64::from(p.vbv_delay) * 300 - lead)
+                    }),
+                Facts::H264(_) => None,
+            })
+            .collect()
     }
 
     fn ts_rate(&self, es: u64) -> u64 {
@@ -1313,6 +1350,7 @@ impl VideoGate {
                 keyframe: i == 0,
                 reconfig: if i == 0 { entry.map(|e| e.0) } else { None },
                 ends_stream: false,
+                max_bps: Some(ts),
             };
             if i + 1 == n {
                 tail = Some(Tail {
@@ -1578,25 +1616,17 @@ impl VideoGate {
             .map(|(a, s)| s.1 + self.fields_of(a) * field)
             .max()
             .unwrap_or(first_pts);
-        // the delivery model
+        // the delivery model (`delivery::Planner`)
         let units = self.units(g, &stamps);
         let d = run.d;
         let ts_cap = self.ts_rate(run.es_cap);
         let pcr_ms = self.target.pcr_ms;
-        let rate = match paced_rate(
-            run.carry,
-            run.reference,
-            &units,
-            (d, pcr_ms),
-            ts_cap,
-            self.period,
-        ) {
-            Ok((ts, end, reference)) => {
-                // the claim lasts until the multiplexer's test counted on the last unit
-                let until =
-                    run_full(run.carry, &units, d, ts, pcr_ms).map_or(end, |x| x.by.max(x.end));
-                Some((ts, self.es_rate(ts), end, reference, until))
-            }
+        let own = self.own_schedule(g, &stamps);
+        let rate = match run
+            .plan
+            .plan(&units, &own, (d, pcr_ms), ts_cap, self.period)
+        {
+            Ok(p) => Some((p.ts, self.es_rate(p.ts), p)),
             Err(need) => {
                 let need_es = need.map(|t| self.es_rate(t));
                 let observed = need_es.map_or("more than 4 Gbit/s".to_string(), mbps);
@@ -1639,12 +1669,11 @@ impl VideoGate {
         }
         let duration = g.fields.saturating_mul(field);
         if let Some(r) = self.run.as_mut()
-            && let Some((_, _, end, reference, _)) = rate
+            && let Some((_, _, p)) = &rate
         {
-            r.carry = Some(end);
-            r.reference = Some(reference);
+            r.plan.commit(p);
         }
-        let rate = rate.map(|(ts, es, _, _, until)| (ts, es, until));
+        let rate = rate.map(|(ts, es, p)| (ts, es, p.until));
         Some(Verdict {
             reasons,
             stamps,
@@ -1790,8 +1819,7 @@ impl VideoGate {
                         vbv_bits: seq.vbv_bits,
                         bit_rate: seq.bit_rate,
                     }),
-                    carry: None,
-                    reference: None,
+                    plan: Planner::default(),
                     slack0: None,
                     deep: 0,
                     last_pts: None,
@@ -1896,8 +1924,7 @@ impl VideoGate {
                     stream_bps,
                     rx,
                     mpeg2: None,
-                    carry: None,
-                    reference: None,
+                    plan: Planner::default(),
                     slack0: None,
                     deep: 0,
                     last_pts: None,

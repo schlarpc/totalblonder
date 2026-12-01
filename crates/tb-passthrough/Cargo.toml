@@ -16,5 +16,12 @@ tb-h264.workspace = true
 tb-ac3.workspace = true
 tb-audio.workspace = true
 
+[dev-dependencies]
+tb-m2v-syntax.workspace = true
+tb-mux.workspace = true
+tb-psip.workspace = true
+tb-ts.workspace = true
+tb-ts-verify.workspace = true
+
 [lints]
 workspace = true

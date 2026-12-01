@@ -2029,9 +2029,14 @@ dependencies = [
  "tb-ac3",
  "tb-audio",
  "tb-h264",
+ "tb-m2v-syntax",
  "tb-m2v-verify",
  "tb-media",
+ "tb-mux",
+ "tb-psip",
  "tb-timeline",
+ "tb-ts",
+ "tb-ts-verify",
  "thiserror 2.0.21",
 ]
 
