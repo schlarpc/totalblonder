@@ -16,9 +16,11 @@
 //!   `POST /api/modulator/resume` → the modulator's supervisor stops polling and writing for
 //!   that long, so a person can use the box's web UI, or goes on (SPEC §10.1); `/healthz` says
 //!   degraded while it is paused
-//! - `POST /api/gpu/calibrate` → times the transform kernel's thread blocks on the card now and
-//!   keeps the choice in the state file for the next start (SPEC §5.6); 409 while a timing
-//!   runs
+//! - `POST /api/gpu/calibrate` → times the transform kernel's thread blocks on the card now,
+//!   beside the running encoder, and keeps the choice in the state file for the next start
+//!   (SPEC §5.6). **It disturbs the output while it runs** (on the plant: muxes skipping about
+//!   190 slots per carrier); its answer begins with that warning. Off the air instead:
+//!   `totalblonder --calibrate` with the server stopped. 409 while a timing runs
 //! - `GET /api/state` → one JSON object: `series`, the same values as an array of
 //!   `{name, labels, value}`, and one member per document a part of the server adds
 //!   ([`Registry::add_doc`]; `passthrough`). (Until 2026-11-30 the whole answer was that array.)

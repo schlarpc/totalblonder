@@ -114,6 +114,44 @@ pub struct DeviceIdentity {
     pub driver_version: i32,
 }
 
+/// The card `ordinal` of runtime `R` and its driver, as [`GpuDevice::identity`] gives them,
+/// without a context, arenas or kernels: the runtime is initialized and asked, nothing more
+/// (what a check of a kept measurement needs, `tb_engine::calibrate`).
+pub fn identify<R: Runtime>(ordinal: i32) -> Result<DeviceIdentity, GpuError> {
+    let api = R::load().map_err(|detail| GpuError::Driver {
+        runtime: R::NAME,
+        detail,
+    })?;
+    // SAFETY: the runtime's first calls; out-pointers are to locals inside `init`.
+    let device = unsafe { api.init(ordinal) }.map_err(|c| {
+        if R::poisons_process(c.status) {
+            GpuError::ProcessPoisoned { status: c.status }
+        } else {
+            GpuError::Call {
+                call: c.call,
+                status: c.status,
+                name: api
+                    .status_name(c.status)
+                    .unwrap_or_else(|| "unknown".to_owned()),
+            }
+        }
+    })?;
+    // SAFETY: `device` is the handle `init` returned; the runtime is initialized.
+    let (name, pci_bus_id, driver_version) = unsafe {
+        (
+            api.device_name(device).unwrap_or_default(),
+            api.pci_bus_id(device).unwrap_or_default(),
+            api.driver_version().unwrap_or(0),
+        )
+    };
+    Ok(DeviceIdentity {
+        runtime: R::NAME,
+        name,
+        pci_bus_id,
+        driver_version,
+    })
+}
+
 /// Plans that may be in flight at once. More is a bug of the caller (a ticket never waited
 /// for), reported as `DeviceError::BadPlan` by `submit`.
 pub const MAX_IN_FLIGHT: usize = 64;

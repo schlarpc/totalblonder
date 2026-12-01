@@ -517,8 +517,8 @@ impl Format {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransformBlocks {
     /// As timed on the card before, kept in the state file per card, driver, kernels and
-    /// formats (`crate::calibration`); timed in the background, once on air, after a start
-    /// that finds none (that start runs with the usual size).
+    /// formats (`crate::calibration`); a start that finds none runs with the usual size and
+    /// times nothing (`totalblonder --calibrate` times them off the air).
     Auto,
     /// What the one measured card of the device's kind ran fastest with; no timing.
     Usual,

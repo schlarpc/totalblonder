@@ -540,12 +540,39 @@ block is a property of the card, its driver, the kernels and the formats coded
 exactly these: the runtime, the card's name and PCI bus id, the driver's version, a digest
 of the kernel image and the MPEG-2 formats of the plant. A start that finds it there takes
 it. One that does not (a new card, driver, build of the kernels or set of formats) runs with
-the card's usual size and times the sizes 10 s after `running`, on a device of its own
-beside the running encoder (about 2 s of the card, the encoder's ticks a little slower
-meanwhile; each size is timed under the same load), and keeps the choice for the next start.
-`POST /api/gpu/calibrate` times them again on request. Measured on bagel: the first start
-after the cache was emptied logged the usual size and, 12 s later, `chosen=64` in 2.0 s,
-kept; the next start read it back and timed nothing.
+the card's usual size (the one measured fastest on the one card of its kind that was
+measured), logs once at `warn` that no timed choice exists and how to get one, and exports
+`gpu_transform_blocks_timed 0` (1 when the size that runs was timed). **A running server never
+times on its own [changed 2026-12-01].** Until then a start without a choice timed the sizes
+10 s after `running`, beside the live encoder. Measured on the plant (RTX 2000 Ada, CUDA): the
+timing took 1.47 s, one hub tick ran 20.4 ms against its 16.7 ms, the muxes skipped 196 and
+189 slots on the two production carriers (about 7.5 ms each), the PCR was about 120 µs off
+its byte position, and the self-check reported a transport buffer overflow; nothing was
+seen on RF, but it is a fault on air. The sizes are now timed only off the air or on
+request:
+
+- `totalblonder --config FILE --calibrate` sets the card up as the server would (the same
+  kind and ordinal, its kernel image, the plant's MPEG-2 sessions), times the sizes, keeps
+  the choice in the state file under the start's key, and exits. It refuses while a server
+  answers on the plant's control address (on that card it would disturb its output).
+  `--if-missing` first reads the card's identity without a context
+  (`tb_device_gpu::identify`: the runtime's initialization alone) and times only when the
+  state file has no choice under the key; where a start would not use a timing (the
+  reference kernels, `transform_blocks` not `auto`, no MPEG-2 program, no state file) it does
+  nothing and succeeds. The NixOS module's `calibrateBeforeStart` runs it as `ExecStartPre`
+  (off by default, GUIDE §11: the check is paid at every start, 0.07 s for the whole command
+  on bagel's HIP; CUDA's initialization on the plant was not measured).
+- `POST /api/gpu/calibrate` times them on air, now, beside the running encoder. Its
+  answer begins with a warning that the output was disturbed, and the server logs one at
+  `warn`.
+
+Measured on bagel (RX 7900 XTX, HIP): a start with an empty state file logged the warning
+and `gpu_transform_blocks_timed 0` and timed nothing in its run; `--calibrate` beside it was
+refused; stopped, `--calibrate --if-missing` timed in 2.1 s (chosen 64) and kept it; again,
+0.07 s and nothing timed; the next start read it back (`gpu_transform_blocks_timed 1`). The
+first timing after the machine had been idle took 16.4 s, its ticks 25 times slower than
+the next one's (8 blocks: 63.4 ms against 2.7 ms); not looked into (the card's clocks, or
+the runtime's first load of the kernels, are likely).
 
 ## 6. Mux
 
@@ -2871,7 +2898,8 @@ holds only what must survive a restart:
 - `source_ids`: the service each source_id was given to. A source_id that served one service
   is never given to another (§7.1); the server refuses to start on one.
 - `transform_blocks`: per card, the transform kernel's thread blocks the last timing chose,
-  with the key it was measured under (§5.6). A start uses it only under the same key.
+  with the key it was measured under (§5.6). A start uses it only under the same key. Only
+  `totalblonder --calibrate` and `POST /api/gpu/calibrate` write it.
 
 Without a state file nothing is kept; the server warns and exports `state_persisted 0`. The
 TOML file is the source of the lineup and of all settings; the state file never overrides it.

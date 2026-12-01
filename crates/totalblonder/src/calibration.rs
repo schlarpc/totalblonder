@@ -1,14 +1,18 @@
 //! The transform kernel's thread blocks, timed on the card once and kept in the state file
-//! (`[tuning.gpu] transform_blocks = "auto"`, SPEC §13.3).
+//! (`[tuning.gpu] transform_blocks = "auto"`, SPEC §5.6, §13.3).
 //!
 //! The fastest size of thread block is a property of the card, its driver, the kernels and
 //! the formats coded (`tb_engine::calibrate`). Timing it takes one to two and a half seconds
-//! of the card, which a start cannot spend: every carrier would be silent that much longer.
+//! of the card. A start cannot spend that (every carrier would be silent that much longer),
+//! and a running server cannot either: on the plant a timing beside the live encoder made
+//! one hub tick 20.4 ms against 16.7 ms and the muxes skip about 190 slots on each carrier.
 //! So the choice is kept in the state file, keyed by what it depends on ([`XfKey`]), and a
 //! start reads it there. A start that finds none (a new card, driver, build of the kernels or
-//! set of formats) runs with the card's usual size and times the sizes in the background once
-//! it is on air ([`measure`]); the choice applies from the next start. `POST
-//! /api/gpu/calibrate` times them again on request.
+//! set of formats) runs with the card's usual size, says so once and exports
+//! `gpu_transform_blocks_timed 0`; it never times on its own. The sizes are timed only off
+//! the air, by `totalblonder --calibrate` before the server starts ([`offline`]; the NixOS
+//! module can run it as `ExecStartPre` when the key is missing), or on request by `POST
+//! /api/gpu/calibrate`, which disturbs the output while it runs.
 
 use tb_device_gpu::DeviceIdentity;
 use tb_engine::calibrate::Calibration;
@@ -157,6 +161,145 @@ pub fn measure(
     }
 }
 
+/// The MPEG-2 sessions of `plant`, in order: what a timing times and a key names.
+pub fn formats(plant: &crate::config::Plant) -> Vec<SessionConfig> {
+    let plans: Vec<&crate::config::ProgramPlan> = plant
+        .carriers
+        .iter()
+        .flat_map(|c| c.programs.iter())
+        .collect();
+    crate::video::mpeg2_configs(&plans)
+}
+
+/// The key a start of `kind` with the sessions `cfgs` would look for, read from the card
+/// without a context (`tb_device_gpu::identify`: no arena, no kernel), so that a check costs
+/// the runtime's initialization alone.
+pub fn key_of(kind: crate::config::VideoDevice, cfgs: &[SessionConfig]) -> Result<XfKey, String> {
+    use crate::config::VideoDevice;
+    use tb_device_gpu::{Cuda, Hip, Runtime};
+    match kind {
+        VideoDevice::Ref => Err("the reference kernels are not timed".into()),
+        VideoDevice::Cuda(gpu) => tb_device_gpu::identify::<Cuda>(gpu as i32)
+            .map(|id| XfKey::new(&id, Cuda::IMAGE.digest(), cfgs))
+            .map_err(|e| e.to_string()),
+        VideoDevice::Hip(gpu) => tb_device_gpu::identify::<Hip>(gpu as i32)
+            .map(|id| XfKey::new(&id, Hip::IMAGE.digest(), cfgs))
+            .map_err(|e| e.to_string()),
+    }
+}
+
+/// Times the sizes ([`measure`]) and keeps the choice in `file` (if any) at Unix time
+/// `unix_s`: one line that says what was found and where it was kept, or why nothing was.
+pub fn time_and_keep(
+    kind: crate::config::VideoDevice,
+    cfgs: &[SessionConfig],
+    file: Option<&StateFile>,
+    unix_s: i64,
+) -> Result<String, String> {
+    let (key, cal) = measure(kind, cfgs)?;
+    let sizes: Vec<String> = cal
+        .median_ms
+        .iter()
+        .map(|(b, ms)| format!("{b}: {ms:.3} ms"))
+        .collect();
+    let kept = match file {
+        Some(f) if cal.skipped.is_none() => match store(f, &key, &cal, unix_s) {
+            Ok(()) => "kept in the state file for the next start".to_owned(),
+            Err(e) => format!("not kept: {e}"),
+        },
+        Some(_) => "not kept (the timing was given up)".to_owned(),
+        None => "not kept (no state file)".to_owned(),
+    };
+    tracing::info!(
+        chosen = cal.chosen,
+        usual = cal.usual,
+        seconds = cal.took.as_secs_f64(),
+        median_tick = sizes.join(", "),
+        not_timed = cal.skipped.as_deref().unwrap_or(""),
+        "transform kernel thread blocks timed: {kept}"
+    );
+    Ok(format!(
+        "chosen {} (usual {}) in {:.2} s; median tick {}; {kept}",
+        cal.chosen,
+        cal.usual,
+        cal.took.as_secs_f64(),
+        sizes.join(", ")
+    ))
+}
+
+/// What `totalblonder --calibrate` was asked to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Offline {
+    /// Time the sizes whatever the state file holds.
+    Always,
+    /// Time them only when the state file has no choice under this start's key (the NixOS
+    /// module's `ExecStartPre`): a start with nothing to time, or a plant that does not use
+    /// the choice, does nothing.
+    IfMissing,
+}
+
+/// `totalblonder --calibrate`: sets the card up as the server would, times the sizes and
+/// keeps the choice in the state file, off the air (before the server starts). Refused while
+/// a server answers on the plant's control address: on its card the timing would disturb its
+/// output (`POST /api/gpu/calibrate` is the way then, with that warning). What was done, one
+/// line, or why nothing could be.
+pub fn offline(plant: &crate::config::Plant, mode: Offline) -> Result<String, String> {
+    use crate::config::{TransformBlocks, VideoDevice};
+    let used = plant.transform_blocks == TransformBlocks::Auto;
+    let skip = |why: &str| -> Result<String, String> {
+        match mode {
+            Offline::IfMissing => Ok(format!("nothing to time: {why}")),
+            Offline::Always => Err(why.to_owned()),
+        }
+    };
+    if plant.video == VideoDevice::Ref {
+        return skip("the reference kernels are not timed");
+    }
+    if !used && mode == Offline::IfMissing {
+        return Ok(format!(
+            "nothing to time: [tuning.gpu] transform_blocks = {:?} does not use a timing",
+            plant.transform_blocks
+        ));
+    }
+    let cfgs = formats(plant);
+    if cfgs.is_empty() {
+        return skip("no MPEG-2 program (the transform kernel codes MPEG-2 only)");
+    }
+    let Some(path) = &plant.state else {
+        return skip("no state file ([state]): a choice could not be kept");
+    };
+    if let Some(addr) = plant.control
+        && std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(200))
+            .is_ok()
+    {
+        return Err(format!(
+            "a server answers on {addr}: timing beside it would disturb its output. Stop it \
+             first, or ask it (POST /api/gpu/calibrate), which disturbs its output too"
+        ));
+    }
+    let file = StateFile::new(path.clone());
+    if mode == Offline::IfMissing {
+        let key = key_of(plant.video, &cfgs)?;
+        if let Some(n) = cached(&file, &key) {
+            return Ok(format!(
+                "kept for this card, driver, kernels and formats: {n} (nothing timed)"
+            ));
+        }
+    }
+    let unix_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let line = time_and_keep(plant.video, &cfgs, Some(&file), unix_s)?;
+    Ok(if used {
+        line
+    } else {
+        format!(
+            "{line} (used only with [tuning.gpu] transform_blocks = \"auto\"; it is {:?})",
+            plant.transform_blocks
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,6 +371,56 @@ mod tests {
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(cached(&file, &k3), Some(64));
         assert!(file.reused_source_ids(&[(7, "sport".into())]).len() == 1);
+    }
+
+    fn plant() -> crate::config::Plant {
+        let mut p =
+            crate::config::load(crate::config::tests::EXAMPLE).unwrap_or_else(|e| panic!("{e}"));
+        p.video = crate::config::VideoDevice::Hip(0);
+        p.transform_blocks = crate::config::TransformBlocks::Auto;
+        p.control = None;
+        p
+    }
+
+    /// `--calibrate --if-missing` (the unit's `ExecStartPre`) does nothing, and succeeds, where
+    /// a start would not use a timing; `--calibrate` asked outright says why it cannot time.
+    /// Neither touches the card in these cases.
+    #[test]
+    fn offline_times_only_what_a_start_would_use() {
+        use crate::config::{TransformBlocks, VideoDevice};
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let mut p = plant();
+        p.video = VideoDevice::Ref;
+        p.state = Some(dir.path().join("state.json"));
+        assert!(offline(&p, Offline::IfMissing).is_ok_and(|l| l.starts_with("nothing to time")));
+        assert!(offline(&p, Offline::Always).is_err());
+        let mut p = plant();
+        p.state = Some(dir.path().join("state.json"));
+        p.transform_blocks = TransformBlocks::Usual;
+        assert!(offline(&p, Offline::IfMissing).is_ok_and(|l| l.starts_with("nothing to time")));
+        p.transform_blocks = TransformBlocks::Fixed(32);
+        assert!(offline(&p, Offline::IfMissing).is_ok_and(|l| l.starts_with("nothing to time")));
+        let mut p = plant();
+        p.state = None;
+        assert!(offline(&p, Offline::IfMissing).is_ok_and(|l| l.contains("no state file")));
+        assert!(offline(&p, Offline::Always).is_err_and(|e| e.contains("no state file")));
+    }
+
+    /// Never beside a running server: one that answers on the plant's control address makes
+    /// `--calibrate` fail, with what to do instead, before the card is touched.
+    #[test]
+    fn offline_refuses_beside_a_running_server() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("{e}"));
+        let mut p = plant();
+        p.state = Some(dir.path().join("state.json"));
+        p.control = Some(server.local_addr().unwrap_or_else(|e| panic!("{e}")));
+        for mode in [Offline::IfMissing, Offline::Always] {
+            let e = offline(&p, mode).expect_err("refused");
+            assert!(e.contains("a server answers"), "{e}");
+            assert!(e.contains("/api/gpu/calibrate"), "{e}");
+        }
+        assert!(!dir.path().join("state.json").exists());
     }
 
     /// A size the kernel does not exist in, or a damaged entry, is not used.

@@ -47,10 +47,6 @@ pub fn mark_process_start() {
 /// first datagrams go at their slot times.
 const EPOCH_LEAD: Duration = Duration::from_millis(60);
 
-/// How long after a start without a kept choice the transform kernel's sizes are timed
-/// (`crate::calibration`): the stream has settled by then.
-const CALIBRATE_AFTER: Duration = Duration::from_secs(10);
-
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -1511,15 +1507,13 @@ impl VideoStart {
 }
 
 /// The size of thread block the transform kernel runs in (`[tuning.gpu] transform_blocks`;
-/// `None`: the device's usual one), and, when the sizes are to be timed once on air, the key
-/// to keep the choice under. `auto` takes the size kept in the state file for this card,
-/// driver, build of the kernels and set of formats (`crate::calibration`); without one the
-/// usual size runs. The timing is never on the path to air: it takes one to two and a half
-/// seconds of the card.
-fn transform_blocks(
-    plant: &Plant,
-    card: &CardOf,
-) -> (Option<u32>, Option<crate::calibration::XfKey>) {
+/// `None`: the device's usual one), and with `auto` whether it was timed on this card
+/// (`gpu_transform_blocks_timed`). `auto` takes the size kept in the state file for this
+/// card, driver, build of the kernels and set of formats (`crate::calibration`); without one
+/// the usual size runs, and the log says once how to get a timed one. A running server never
+/// times on its own: the timing takes one to two and a half seconds of the card, and beside
+/// the live encoder it makes the muxes skip slots (SPEC §5.6).
+fn transform_blocks(plant: &Plant, card: &CardOf) -> (Option<u32>, Option<bool>) {
     use crate::config::TransformBlocks;
     match plant.transform_blocks {
         TransformBlocks::Usual => return (None, None),
@@ -1529,12 +1523,7 @@ fn transform_blocks(
     let Some((id, digest)) = card else {
         return (None, None);
     };
-    let plans: Vec<&crate::config::ProgramPlan> = plant
-        .carriers
-        .iter()
-        .flat_map(|c| c.programs.iter())
-        .collect();
-    let cfgs = video::mpeg2_configs(&plans);
+    let cfgs = crate::calibration::formats(plant);
     if cfgs.is_empty() {
         return (None, None);
     }
@@ -1552,84 +1541,56 @@ fn transform_blocks(
                 driver = id.driver_version,
                 "transform kernel thread blocks: as timed on this card before (state file)"
             );
-            (Some(n), None)
+            (Some(n), Some(true))
         }
         None => {
-            tracing::info!(
+            tracing::warn!(
                 card = id.name,
                 driver = id.driver_version,
                 kernels = key.kernels,
                 "transform kernel thread blocks: none timed for this card, driver, kernels \
-                 and formats; the usual size runs, the sizes are timed once on air and used \
-                 from the next start"
+                 and formats; the usual size runs. To time them off the air, stop the server \
+                 and run `totalblonder --config FILE --calibrate` (the NixOS module's \
+                 calibrateBeforeStart does it before a start that needs it); POST \
+                 /api/gpu/calibrate times them on air and disturbs the output"
             );
-            (None, Some(key))
+            (None, Some(false))
         }
     }
 }
 
-/// Times the transform kernel's sizes on the card of `plant`, `after` the call, on a thread
-/// of its own (off the path to air), and keeps the choice in the state file
-/// (`crate::calibration`) for the next start; none if a timing is already running (`busy`).
-/// The thread's result says what was found, or why nothing was.
+/// Times the transform kernel's sizes on the card of `plant` now, on a thread of its own,
+/// and keeps the choice in the state file (`crate::calibration`) for the next start; none if
+/// a timing is already running (`busy`). The thread's result says what was found, or why
+/// nothing was. Only on request (`POST /api/gpu/calibrate`): beside the live encoder it
+/// disturbs the output.
 fn calibrate(
     plant: &Plant,
-    after: Duration,
     busy: &Arc<AtomicBool>,
 ) -> Option<std::thread::JoinHandle<Result<String, String>>> {
     use std::sync::atomic::Ordering::Relaxed;
     if busy.swap(true, Relaxed) {
         return None;
     }
-    let plans: Vec<&crate::config::ProgramPlan> = plant
-        .carriers
-        .iter()
-        .flat_map(|c| c.programs.iter())
-        .collect();
-    let cfgs = video::mpeg2_configs(&plans);
+    let cfgs = crate::calibration::formats(plant);
     let (kind, file, busy2) = (
         plant.video,
         plant.state.clone().map(tables::StateFile::new),
         busy.clone(),
     );
+    tracing::warn!(
+        "transform kernel thread blocks: timing on air on request (POST /api/gpu/calibrate); \
+         the output is disturbed while it runs (one to two and a half seconds)"
+    );
     let h = std::thread::Builder::new()
         .name("video-calibrate".into())
         .spawn(move || {
-            std::thread::sleep(after);
-            let r = crate::calibration::measure(kind, &cfgs);
+            let r = crate::calibration::time_and_keep(kind, &cfgs, file.as_ref(), unix_now());
             busy2.store(false, Relaxed);
-            let (key, cal) = r.inspect_err(|e| {
-                tracing::warn!("transform kernel thread blocks: not timed: {e}");
-            })?;
-            let sizes: Vec<String> = cal
-                .median_ms
-                .iter()
-                .map(|(b, ms)| format!("{b}: {ms:.3} ms"))
-                .collect();
-            let kept = match &file {
-                Some(f) if cal.skipped.is_none() => {
-                    match crate::calibration::store(f, &key, &cal, unix_now()) {
-                        Ok(()) => "kept in the state file for the next start".to_owned(),
-                        Err(e) => format!("not kept: {e}"),
-                    }
-                }
-                Some(_) => "not kept (the timing was given up)".to_owned(),
-                None => "not kept (no state file)".to_owned(),
-            };
-            tracing::info!(
-                chosen = cal.chosen,
-                usual = cal.usual,
-                seconds = cal.took.as_secs_f64(),
-                median_tick = sizes.join(", "),
-                not_timed = cal.skipped.as_deref().unwrap_or(""),
-                "transform kernel thread blocks timed: {kept}"
-            );
-            Ok(format!(
-                "chosen {} (usual {}); median tick {}; {kept}\n",
-                cal.chosen,
-                cal.usual,
-                sizes.join(", ")
-            ))
+            r.map(|line| format!("{CALIBRATE_WARNING}\n{line}\n"))
+                .inspect_err(|e| {
+                    tracing::warn!("transform kernel thread blocks: not timed: {e}");
+                })
         });
     match h {
         Ok(h) => Some(h),
@@ -1641,28 +1602,35 @@ fn calibrate(
     }
 }
 
-/// `POST /api/gpu/calibrate`: times the transform kernel's sizes now and keeps the choice
-/// for the next start (`crate::calibration`).
+/// What `POST /api/gpu/calibrate` answers first, whatever the timing found.
+const CALIBRATE_WARNING: &str = "warning: timed on air beside the running encoder: the output \
+     was disturbed while it ran (on the plant: a hub tick of 20 ms, about 190 mux slots \
+     skipped per carrier, PCR off by about 120 us). Time off the air instead: stop the server \
+     and run `totalblonder --config FILE --calibrate`.";
+
+/// `POST /api/gpu/calibrate`: times the transform kernel's sizes now, on air (it disturbs
+/// the output), and keeps the choice for the next start (`crate::calibration`).
 fn register_calibrate(reg: &mut Registry, plant: &Plant, busy: &Arc<AtomicBool>) {
     let (plant, busy) = (plant.clone(), busy.clone());
     reg.add_action(
         "/api/gpu/calibrate",
-        Arc::new(
-            move |_: &str| match calibrate(&plant, Duration::ZERO, &busy) {
-                None => (
-                    "409 Conflict",
-                    "a timing of the transform kernel is running\n".to_owned(),
+        Arc::new(move |_: &str| match calibrate(&plant, &busy) {
+            None => (
+                "409 Conflict",
+                "a timing of the transform kernel is running\n".to_owned(),
+            ),
+            Some(h) => match h.join() {
+                Ok(Ok(text)) => ("200 OK", text),
+                Ok(Err(e)) => (
+                    "500 Internal Server Error",
+                    format!("{CALIBRATE_WARNING}\n{e}\n"),
                 ),
-                Some(h) => match h.join() {
-                    Ok(Ok(text)) => ("200 OK", text),
-                    Ok(Err(e)) => ("500 Internal Server Error", format!("{e}\n")),
-                    Err(_) => (
-                        "500 Internal Server Error",
-                        "the timing's thread panicked\n".to_owned(),
-                    ),
-                },
+                Err(_) => (
+                    "500 Internal Server Error",
+                    "the timing's thread panicked\n".to_owned(),
+                ),
             },
-        ),
+        }),
     );
 }
 
@@ -2494,7 +2462,7 @@ pub fn run_with(
                 hub_arenas(&plant, Some(link.conv()))?,
                 (&crew, &stop),
             )?;
-            let (xf_blocks, to_time) = transform_blocks(&plant, &video_start.card);
+            let (xf_blocks, timed) = transform_blocks(&plant, &video_start.card);
             // The time base: the carriers' first datagrams go at the epoch (their tables and
             // PCR, SPEC §5.6), as soon as everything below is made (a few milliseconds).
             let epoch = Instant::now() + EPOCH_LEAD;
@@ -2866,11 +2834,15 @@ pub fn run_with(
                 })?);
             }
             crate::telemetry::register_process(&mut reg);
-            // The transform kernel's sizes timed on request, or once on air when none were
-            // timed for this card (never on the path to air).
-            let timing_busy = Arc::new(AtomicBool::new(false));
+            // The transform kernel's sizes: 1 when the size that runs was timed on this card,
+            // 0 when none was and the usual one runs (with `auto` only); timed on request
+            // alone, never by the server on its own (it disturbs the output).
+            if let Some(t) = timed {
+                reg.gauge("gpu_transform_blocks_timed", vec![])
+                    .set(u64::from(t));
+            }
             if plant.video != VideoDevice::Ref {
-                register_calibrate(&mut reg, &plant, &timing_busy);
+                register_calibrate(&mut reg, &plant, &Arc::new(AtomicBool::new(false)));
             }
             let reg = Arc::new(reg);
             let _instruments = tel
@@ -2927,9 +2899,6 @@ pub fn run_with(
                 )?);
             }
             tracing::info!(carriers = plant.carriers.len(), "running");
-            if to_time.is_some() {
-                let _ = calibrate(&plant, CALIBRATE_AFTER, &timing_busy);
-            }
             // SIGTERM (systemd) and SIGINT stop the server cleanly: sinks flushed, statistics
             // logged.
             let signaled = Arc::new(AtomicBool::new(false));
@@ -3066,6 +3035,46 @@ pub fn read_credentials(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A start with `auto` takes the size kept for its card and key, or runs the usual size
+    /// and says that none was timed (`gpu_transform_blocks_timed` 0); it starts no timing
+    /// (the function has nothing that times: the size comes from the state file or nowhere).
+    #[test]
+    fn a_start_takes_a_kept_size_or_the_usual_one_and_never_times() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut plant = crate::config::load(crate::config::tests::EXAMPLE).unwrap();
+        plant.video = VideoDevice::Hip(0);
+        plant.transform_blocks = crate::config::TransformBlocks::Auto;
+        plant.state = Some(dir.path().join("state.json"));
+        let id = tb_device_gpu::DeviceIdentity {
+            runtime: "HIP",
+            name: "AMD Radeon RX 7900 XTX".into(),
+            pci_bus_id: "0000:09:00.0".into(),
+            driver_version: 70_253_211,
+        };
+        let card: CardOf = Some((id.clone(), 0xABCD));
+        assert_eq!(transform_blocks(&plant, &card), (None, Some(false)));
+        assert!(!dir.path().join("state.json").exists(), "nothing written");
+        let key = crate::calibration::XfKey::new(&id, 0xABCD, &crate::calibration::formats(&plant));
+        let cal = tb_engine::calibrate::Calibration {
+            chosen: 32,
+            usual: 64,
+            median_ms: vec![(32, 2.4), (64, 2.5)],
+            skipped: None,
+            took: Duration::from_secs(2),
+        };
+        let file = tables::StateFile::new(dir.path().join("state.json"));
+        crate::calibration::store(&file, &key, &cal, 1).unwrap();
+        assert_eq!(transform_blocks(&plant, &card), (Some(32), Some(true)));
+        // another build of the kernels: none kept for it
+        assert_eq!(
+            transform_blocks(&plant, &Some((id, 0xABCE))),
+            (None, Some(false))
+        );
+        // not `auto`: no gauge
+        plant.transform_blocks = crate::config::TransformBlocks::Usual;
+        assert_eq!(transform_blocks(&plant, &card), (None, None));
+    }
 
     #[test]
     fn report_mode_polls_with_the_read_only_account_when_there_is_one() {

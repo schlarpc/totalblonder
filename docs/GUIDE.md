@@ -1004,6 +1004,14 @@ treats `settings`. So everything below holds for both.
   be at least what the configuration needs; an assertion says how much.
 - **`gpuVendor`** picks the GPU's device nodes the unit gets. `null`: AMD when
   `tuning.gpu.kind` is `"hip"`, else NVIDIA.
+- **`calibrateBeforeStart`** (off by default) runs `totalblonder --calibrate --if-missing`
+  before each start (`ExecStartPre`): when the state file has no timing of the GPU's
+  transform kernel for this card, driver, build and set of formats, the start waits about
+  1.5 s more while it is timed, off the air (§14). Every other start first asks the GPU
+  runtime which card it has: 0.07 s on an AMD RX 7900 XTX. A failed timing does not stop the
+  start. It is off because that check is paid at every restart, and without a timing the
+  server runs the size measured fastest on the card of its kind. Turn it on for a card of
+  another model.
 - **A configuration change reloads.** The unit reads the checked file from
   `/etc/totalblonder/config.toml`, a link into the store, and the file is in the unit's
   `reloadTriggers`. So when `nixos-rebuild switch` changes the configuration and nothing else
@@ -1414,12 +1422,27 @@ modulator settles (it drops the first moments of a new input and re-buffers), an
 pictures and sound start after it at a key frame: about 1.6 s after the first packet (SPEC
 §5.6). The log says it for each carrier (`start: from the process's start to the carrier's
 first datagram and first picture`), and so do the metrics
-`start_first_datagram_milliseconds` and `start_first_picture_milliseconds`. The transform kernel's thread
-blocks (`[tuning.gpu] transform_blocks = "auto"`) are timed on the card once and kept in the
-state file; after a new GPU driver, card, server build or set of formats the first start runs
-with the card's usual size and times them in the background 10 seconds after `running` (the
-log line `transform kernel thread blocks timed`), for the next start. To time them again by
-hand: `curl -X POST http://127.0.0.1:8090/api/gpu/calibrate` (about 2 seconds of the card).
+`start_first_datagram_milliseconds` and `start_first_picture_milliseconds`.
+
+**The GPU's timing.** The transform kernel's thread blocks (`[tuning.gpu] transform_blocks =
+"auto"`) are timed on the card once and kept in the state file, for that card, driver, server
+build and set of formats. The server never times them by itself while it is on air: on the
+plant that made the muxes skip slots on every carrier. After a new driver, card, server build
+or set of formats, a start finds no choice: it runs with the card's usual size, logs
+`transform kernel thread blocks: none timed …` at `warn`, and `gpu_transform_blocks_timed`
+is 0. To time them, with the server stopped (a deploy step, or the NixOS module's
+`calibrateBeforeStart`, §11):
+
+```sh
+systemctl stop totalblonder
+totalblonder --config /etc/totalblonder/config.toml --calibrate   # about 2 s of the card
+systemctl start totalblonder
+```
+
+It refuses while the server answers on its control address. `--calibrate --if-missing` times
+only when no choice is kept. `curl -X POST http://127.0.0.1:8090/api/gpu/calibrate` times
+them on air instead: **it disturbs every carrier's output for about 2 seconds**, and says so
+in its answer. Use it only when a restart is worse.
 
 **When a channel's input is bad**, force the program off it, then fix the input at leisure:
 

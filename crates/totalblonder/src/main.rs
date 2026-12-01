@@ -1,5 +1,6 @@
 //! `totalblonder --config FILE [--experiment FILE] [--offline SECONDS --out DIR [--reload-at
-//! SECONDS FILE]…] [--duration SECONDS] [--check [--env] [--device] [--explain]] [--reload]`
+//! SECONDS FILE]…] [--duration SECONDS] [--check [--env] [--device] [--explain]] [--reload]
+//! [--calibrate [--if-missing]]`
 #![allow(
     clippy::print_stdout,
     clippy::print_stderr,
@@ -16,7 +17,8 @@ use totalblonder::{config, runtime};
 const USAGE: &str = "totalblonder --config FILE [--experiment FILE] \
                      [--check [--env] [--device] [--explain]] \
                      [--offline SECONDS --out DIR [--reload-at SECONDS FILE]...] \
-                     [--duration SECONDS] [--reload [--dry-run]]";
+                     [--duration SECONDS] [--reload [--dry-run]] \
+                     [--calibrate [--if-missing]]";
 
 /// `--reload`: asks the server running this configuration to reload it (`POST /api/reload` on
 /// its control address, `[control] bind`), prints the report, and fails unless it was applied
@@ -98,6 +100,8 @@ fn real_main() -> anyhow::Result<()> {
     let mut explain = false;
     let mut reload = false;
     let mut dry_run = false;
+    let mut calibrate = false;
+    let mut if_missing = false;
     let mut reload_at: Vec<(Duration, PathBuf)> = Vec::new();
     let mut experiment: Option<PathBuf> = None;
     while let Some(a) = args.next() {
@@ -119,6 +123,8 @@ fn real_main() -> anyhow::Result<()> {
             }
             "--reload" => reload = true,
             "--dry-run" => dry_run = true,
+            "--calibrate" => calibrate = true,
+            "--if-missing" => if_missing = true,
             "--reload-at" => {
                 let at: f64 = val()?.parse().context("--reload-at SECONDS FILE")?;
                 reload_at.push((Duration::from_secs_f64(at), PathBuf::from(val()?)));
@@ -146,6 +152,22 @@ fn real_main() -> anyhow::Result<()> {
         let t = std::fs::read_to_string(e).with_context(|| e.display().to_string())?;
         plant.experiment = config::load_experiment(&t, &plant)
             .with_context(|| format!("{} (--experiment)", e.display()))?;
+    }
+    if if_missing && !calibrate {
+        bail!("--if-missing goes with --calibrate\n{USAGE}");
+    }
+    // The transform kernel's sizes timed off the air, before the server starts (SPEC §5.6):
+    // the card set up as the server would, the choice kept in the state file.
+    if calibrate {
+        let mode = if if_missing {
+            totalblonder::calibration::Offline::IfMissing
+        } else {
+            totalblonder::calibration::Offline::Always
+        };
+        let line = totalblonder::calibration::offline(&plant, mode)
+            .map_err(|e| anyhow::anyhow!("--calibrate: {e}"))?;
+        println!("transform kernel thread blocks: {line}");
+        return Ok(());
     }
     if (device || env || explain) && !check {
         bail!("--device, --env and --explain go with --check\n{USAGE}");

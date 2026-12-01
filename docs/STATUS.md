@@ -1010,8 +1010,21 @@ From the plant (§1.6d, 10 restarts): the wire was silent 2.4–2.7 s at every r
 re-buffers 0.6–1.4 s in (SPEC §5.6). Built:
 
 - The transform kernel's choice is kept in the state file per card, driver, kernel image and
-  formats, and timed in the background (10 s after `running`) only when none is kept, or on
-  `POST /api/gpu/calibrate` (`crate::calibration`).
+  formats (`crate::calibration`). **Never timed on air by the server itself [changed
+  2026-12-01]**: the background timing 10 s after `running` disturbed the plant's output
+  (1.47 s; a hub tick of 20.4 ms; 196 and 189 mux slots skipped on the production carriers;
+  PCR about 120 µs off; a transport buffer overflow in the self-check; nothing on RF). Now a
+  start without a choice runs the usual size, warns once and exports
+  `gpu_transform_blocks_timed 0`; the sizes are timed off the air by `totalblonder --calibrate
+  [--if-missing]` (refused while a server answers on the control address; the NixOS
+  module's `calibrateBeforeStart`, off by default, runs it as `ExecStartPre`), or on air by
+  `POST /api/gpu/calibrate`, whose answer warns that it disturbed the output. Unit tests: a
+  start's choice (kept, none, another kernel build: no timing, nothing written), the
+  offline command's refusals; `module-eval`: no `ExecStartPre` by default, the command with
+  the option. Real time on bagel (HIP): an empty state file, a start: the warning, the
+  gauge 0, nothing timed in 14 s; `--calibrate` beside it refused; `--if-missing` stopped:
+  timed in 2.1 s, kept; again: 0.07 s, nothing timed; the next start: gauge 1. The POST: its
+  answer starts with the warning, timed in 1.95 s, kept.
 - The GPU (context, arenas, kernel image) is made before the time base; the epoch is set
   60 ms ahead once the GPU is ready, and the carriers start at it.
 - A start preamble (`[tuning.output] start_preamble_ms`, 1500): tables and PCR alone, the PCR
@@ -1033,8 +1046,8 @@ before this work too: `-j 1`).
 
 Plant runs wanted (each: wire and RF captured from before the stop, as in §1.6d):
 
-1. Ten restarts with `transform_blocks = "auto"` after one start has kept the choice (look for
-   `as timed on this card before` in the log). Expected: wire silent about 0.5–0.7 s (the
+1. Ten restarts with `transform_blocks = "auto"` after `totalblonder --calibrate` has kept the
+   choice (look for `as timed on this card before` in the log, `gpu_transform_blocks_timed 1`). Expected: wire silent about 0.5–0.7 s (the
    old stop's tail, systemd, 0.4 s of GPU, the 60 ms lead); `start_first_datagram_milliseconds`
    about 450–500; the box's ~19 ms discard and its re-buffer (378 ms stall, +408 ms PCR jump)
    within the 1.5 s preamble, so no picture lost to them; the first picture on RF at the first
