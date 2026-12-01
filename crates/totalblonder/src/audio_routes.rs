@@ -40,6 +40,15 @@ pub struct TrackWant {
 /// The stream each track takes (`None`: the input has no audio at all, or the explicit
 /// position does not exist and nothing else is left).
 pub fn assign(streams: &[InputAudio], tracks: &[TrackWant]) -> Vec<Option<StreamIndex>> {
+    assign_noting(streams, tracks).0
+}
+
+/// [`assign`], and the tracks (0-based) that carry the main track's stream for want of their
+/// own (rule 5): a second language the input does not have.
+pub fn assign_noting(
+    streams: &[InputAudio],
+    tracks: &[TrackWant],
+) -> (Vec<Option<StreamIndex>>, Vec<usize>) {
     let mut out: Vec<Option<StreamIndex>> = vec![None; tracks.len()];
     let mut taken = vec![false; streams.len()];
     // 1. explicit positions
@@ -83,17 +92,37 @@ pub fn assign(streams: &[InputAudio], tracks: &[TrackWant]) -> Vec<Option<Stream
     }
     // 5. the main track's stream
     let main = out.first().copied().flatten();
-    for o in out.iter_mut().skip(1) {
-        if o.is_none() {
+    let mut fell = Vec::new();
+    for (k, o) in out.iter_mut().enumerate().skip(1) {
+        if o.is_none() && main.is_some() {
             *o = main;
+            fell.push(k);
         }
     }
-    out
+    (out, fell)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A second-language track the input has no stream for carries the main audio, and is
+    /// named, so the server can say so (`audio_tracks_on_main_audio`).
+    #[test]
+    fn a_track_on_the_main_audio_is_named() {
+        let streams = [s(0, Some(b"eng"))];
+        let (out, fell) = assign_noting(&streams, &[t(b"eng"), t(b"spa")]);
+        assert_eq!(out, vec![Some(StreamIndex(0)), Some(StreamIndex(0))]);
+        assert_eq!(fell, vec![1]);
+        let streams = [s(0, Some(b"eng")), s(1, Some(b"spa"))];
+        assert!(
+            assign_noting(&streams, &[t(b"eng"), t(b"spa")])
+                .1
+                .is_empty()
+        );
+        // no audio at all: nothing to carry, nothing named
+        assert!(assign_noting(&[], &[t(b"eng"), t(b"spa")]).1.is_empty());
+    }
 
     fn s(i: u16, lang: Option<&[u8; 3]>) -> InputAudio {
         InputAudio {

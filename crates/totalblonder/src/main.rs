@@ -60,6 +60,9 @@ fn real_main() -> anyhow::Result<()> {
         bail!("--device and --env go with --check\n{USAGE}");
     }
     if check {
+        for w in &plant.warnings {
+            println!("warning: {w}");
+        }
         println!(
             "{}: valid ({} carriers)",
             path.display(),

@@ -9,7 +9,6 @@ pacing = "auto"               # who sends each datagram at its time. auto: the k
                               # fq queueing discipline (tc qdisc replace dev IF root fq; the server hands datagrams over
                               # a few ms ahead with SO_TXTIME), the pacer thread elsewhere. kernel: refuse to start
                               # where the kernel cannot. thread: always the pacer thread
-framing = "udp"               # udp | rtp (for udp:// destinations; rtp:// always uses RTP)
 pcr_interval_ms = 30          # at most 100
 mux_lead_ms = 20              # how far the mux runs ahead of the pacer
 delay_ms = 1100               # Δ: encode budget + decoder buffer delay + margin (SPEC §5.2)

@@ -517,6 +517,11 @@ fn start_live(
             reg.add(metric, l.clone(), Value::Counter(c.clone()));
         }
         reg.add(
+            "audio_tracks_on_main_audio",
+            l.clone(),
+            Value::Gauge(lstats.main_audio_tracks.clone()),
+        );
+        reg.add(
             "decoded_picture_spare_ms",
             l.clone(),
             Value::Gauge(lstats.slack_ms.clone()),
@@ -1038,6 +1043,9 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
             "[experiment] is set: EXPERIMENTAL SETTINGS, NOT FOR PRODUCTION (GUIDE §13)"
         );
     }
+    for w in &plant.warnings {
+        tracing::warn!("configuration: {w}");
+    }
     // Source ids: none may be one that served another service before (it keys receivers'
     // guides). Without a state file nothing is kept, and that is said loudly.
     match plant.state.clone().map(tables::StateFile::new) {
@@ -1120,10 +1128,10 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
             let (guide, leap) = (plant.guide, plant.leap);
             let vfile = plant.state.clone().map(tables::StateFile::new);
             let ratings = plant.ratings.clone();
-            let sfile = plant
-                .schedule
-                .clone()
-                .map(|p| crate::schedule::ScheduleFile::with_ratings(p, ratings.clone()));
+            let sfile = plant.schedule.clone().map(|p| {
+                crate::schedule::ScheduleFile::with_ratings(p, ratings.clone())
+                    .with_services(source_ids(&plant).into_iter().map(|(_, s)| s))
+            });
             let tables = std::thread::spawn(move || {
                 tables::run(
                     targets,
@@ -1195,6 +1203,24 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
             Ok(())
         }
         Mode::Realtime { duration } => {
+            // A configured supervisor that cannot start stops the start: its credentials and
+            // the modulator's address, before anything else is started.
+            let device = match plant.device.clone() {
+                Some(mut d) => {
+                    let report = d.supervisor.mode == tb_eqam::supervisor::ReconcileMode::Report;
+                    let (creds, admin) = read_credentials(&d.credentials_file, report)
+                        .context("the modulator's supervisor ([device]) cannot start")?;
+                    crate::device::Http::new(&d.base_url).with_context(|| {
+                        format!(
+                            "the modulator's supervisor ([device]) cannot start: {}",
+                            d.base_url
+                        )
+                    })?;
+                    d.supervisor.admin_reads = admin;
+                    Some((d, creds))
+                }
+                None => None,
+            };
             let stop = Arc::new(AtomicBool::new(false));
             // Every thread below is started through the crew: none ends unnoticed.
             let crew = Crew::default();
@@ -1370,7 +1396,8 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
             let sfile = match plant.schedule.clone() {
                 Some(p) => Some(
                     crate::schedule::ScheduleFile::with_ratings(p, ratings.clone())
-                        .with_feeds(feeds.clone()),
+                        .with_feeds(feeds.clone())
+                        .with_services(source_ids(&plant).into_iter().map(|(_, s)| s)),
                 ),
                 None if has_hls => Some(crate::schedule::ScheduleFile::feeds_only(feeds.clone())),
                 None => None,
@@ -1484,30 +1511,22 @@ pub fn run(plant: Plant, mode: Mode, tel: &tb_telemetry::Telemetry) -> anyhow::R
                     },
                 )?);
             }
-            if let Some(d) = plant.device.clone() {
+            if let Some((d, creds)) = device {
                 let g = crate::device::DeviceGauges::register(&mut reg, &d.desired);
-                let report = d.supervisor.mode == tb_eqam::supervisor::ReconcileMode::Report;
-                match read_credentials(&d.credentials_file, report) {
-                    Ok((creds, admin)) => {
-                        let mut d = d;
-                        d.supervisor.admin_reads = admin;
-                        let clock = RealClock::new(epoch, stop.clone());
-                        // The modulator's pages are read here: what one of them does to this
-                        // thread must not reach the streams, so it is started again in place.
-                        threads.push(crew.respawn("device".into(), &stop, move || {
-                            let _ctx = tracing::info_span!("device").entered();
-                            crate::device::run(
-                                d.base_url.clone(),
-                                creds.clone(),
-                                d.supervisor.clone(),
-                                d.desired.clone(),
-                                g.clone(),
-                                &clock,
-                            )
-                        })?);
-                    }
-                    Err(e) => tracing::error!("device supervisor not started: {e}"),
-                }
+                let clock = RealClock::new(epoch, stop.clone());
+                // The modulator's pages are read here: what one of them does to this thread
+                // must not reach the streams, so it is started again in place.
+                threads.push(crew.respawn("device".into(), &stop, move || {
+                    let _ctx = tracing::info_span!("device").entered();
+                    crate::device::run(
+                        d.base_url.clone(),
+                        creds.clone(),
+                        d.supervisor.clone(),
+                        d.desired.clone(),
+                        g.clone(),
+                        &clock,
+                    )
+                })?);
             }
             crate::telemetry::register_process(&mut reg);
             let reg = Arc::new(reg);

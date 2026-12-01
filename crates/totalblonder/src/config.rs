@@ -152,6 +152,9 @@ fn yes() -> bool {
 /// default leaves more than twice that.
 pub const DEFAULT_TS_RATE: u64 = 38_600_000;
 
+/// The modulator's 64-QAM Annex B payload rate, bit/s (ITU-T J.83 Annex B; SCTE 07).
+pub const QAM64_PAYLOAD: u64 = 26_970_350;
+
 /// The highest carrier rate accepted, bit/s: 0.3 % under the payload rate, a little more room
 /// than the modulator was seen to need with five programs ([`DEFAULT_TS_RATE`]).
 pub const MAX_TS_RATE: u64 = QAM256_PAYLOAD - QAM256_PAYLOAD * 3 / 1000;
@@ -162,7 +165,6 @@ struct OutputFile {
     ts_rate: u64,
     null_floor: f64,
     packets_per_datagram: u8,
-    framing: String,
     pcr_interval_ms: u64,
     mux_lead_ms: u64,
     delay_ms: u64,
@@ -178,7 +180,6 @@ impl Default for OutputFile {
             ts_rate: DEFAULT_TS_RATE,
             null_floor: 0.02,
             packets_per_datagram: 7,
-            framing: "udp".into(),
             pcr_interval_ms: 30,
             mux_lead_ms: 20,
             delay_ms: 1100,
@@ -544,23 +545,27 @@ impl Default for PassthroughFile {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
 struct StatmuxFile {
     enabled: bool,
-    alpha: f64,
-    max_step: f64,
-    hysteresis: f64,
+    /// (default 0.85)
+    alpha: Option<f64>,
+    /// (default 0.15)
+    max_step: Option<f64>,
+    /// (default 0.03)
+    hysteresis: Option<f64>,
 }
 
-impl Default for StatmuxFile {
-    fn default() -> Self {
-        StatmuxFile {
-            enabled: false,
-            alpha: 0.85,
-            max_step: 0.15,
-            hysteresis: 0.03,
-        }
+impl StatmuxFile {
+    fn alpha(&self) -> f64 {
+        self.alpha.unwrap_or(0.85)
+    }
+    fn max_step(&self) -> f64 {
+        self.max_step.unwrap_or(0.15)
+    }
+    fn hysteresis(&self) -> f64 {
+        self.hysteresis.unwrap_or(0.03)
     }
 }
 
@@ -1605,7 +1610,7 @@ pub struct OutputPlan {
     pub rate: TsRate,
     /// Packets per datagram.
     pub per: PerDatagram,
-    /// RTP framing (else UDP) for destinations that do not say.
+    /// The longest time between two PCRs of a program, ms.
     pub pcr_interval_ms: u64,
     /// Mux lead, ms.
     pub lead_ms: u64,
@@ -1765,6 +1770,9 @@ pub struct Plant {
     pub passthrough: PassPlan,
     /// `[experiment]`, if the file has it (GUIDE §13; not for production).
     pub experiment: Option<ExperimentPlan>,
+    /// What loads but has no effect, or works otherwise than the file may suggest, each with
+    /// the key named: printed by `--check`, logged at start.
+    pub warnings: Vec<String>,
 }
 
 /// How the new stream of a video switch starts (`[experiment] switch_gap`).
@@ -2019,7 +2027,11 @@ impl PartialEq for DevicePlan {
     }
 }
 
-fn device_plan(d: &DeviceFile, carriers: &[CarrierPlan]) -> Result<DevicePlan, ConfigError> {
+fn device_plan(
+    d: &DeviceFile,
+    carriers: &[CarrierPlan],
+    rate: u64,
+) -> Result<DevicePlan, ConfigError> {
     use tb_eqam::plan::{DesiredState, ModulePlan, RfPlan, SlotConfig, StreamTable};
     use tb_eqam::supervisor::{ReconcileMode, SupervisorConfig};
     use tb_eqam::types::{FirstChannel, OutputLevel, Owner, Proto, Slot, StreamUrl};
@@ -2062,6 +2074,49 @@ fn device_plan(d: &DeviceFile, carriers: &[CarrierPlan]) -> Result<DevicePlan, C
         });
     }
     let modules: [ModulePlan; 4] = [mods[0], mods[1], mods[2], mods[3]];
+    if !(10..=3600).contains(&d.status_interval_s) {
+        return Err(rule(format!(
+            "[device] status_interval_s {} must be 10..=3600 (the box's pages are slow to read)",
+            d.status_interval_s
+        )));
+    }
+    // Each carrier sent to the network goes out on its slot's module: it must be on, and the
+    // carrier rate must fit that module's modulation, not only 256-QAM Annex B's.
+    for c in carriers {
+        if matches!(c.destination, Destination::File(_)) {
+            continue;
+        }
+        let m = usize::from((c.id - 1) / 4);
+        let (n, letter) = (m + 1, ["A", "B", "C", "D"][usize::from((c.id - 1) % 4)]);
+        if !modules[m].carriers_on[usize::from((c.id - 1) % 4)] {
+            return Err(rule(format!(
+                "[device] rf_module {n}: carriers_on turns carrier {letter} off, and carrier {} \
+                 (slot {}) is configured: turn it on, or remove the carrier",
+                c.id, c.id
+            )));
+        }
+        let payload = match modules[m].qam {
+            tb_eqam::types::QamMode::Qam256B => QAM256_PAYLOAD,
+            tb_eqam::types::QamMode::Qam64B => QAM64_PAYLOAD,
+            q => {
+                return Err(rule(format!(
+                    "[device] rf_module {n}: {q:?} carries carrier {}, and the payload rate of \
+                     Annex A on this box is not known (its symbol rate is set on the box): \
+                     use 256B or 64B",
+                    c.id
+                )));
+            }
+        };
+        let max = payload - payload * 3 / 1000;
+        if rate > max {
+            return Err(rule(format!(
+                "[device] rf_module {n} is {:?} ({payload} bit/s): carrier {} at ts_rate {rate} \
+                 is too fast; at most {max} (0.3 % under the payload for the box's own \
+                 packets)",
+                modules[m].qam, c.id
+            )));
+        }
+    }
     let rf = RfPlan::new(
         OutputLevel::new(d.level_dbmv).map_err(|e| bad("level_dbmv", &e))?,
         modules,
@@ -2105,7 +2160,7 @@ fn device_plan(d: &DeviceFile, carriers: &[CarrierPlan]) -> Result<DevicePlan, C
         credentials_file: d.credentials_file.clone(),
         supervisor: SupervisorConfig {
             mode,
-            status_interval: std::time::Duration::from_secs(d.status_interval_s.max(10)),
+            status_interval: std::time::Duration::from_secs(d.status_interval_s),
             defect_d_limit: d
                 .defect_d_limit_h
                 .map(|h| std::time::Duration::from_secs(h * 3600)),
@@ -2384,11 +2439,6 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
     }
     let per = PerDatagram::new(o.packets_per_datagram)
         .ok_or_else(|| rule("packets_per_datagram 1..=7"))?;
-    let default_rtp = match o.framing.as_str() {
-        "udp" => false,
-        "rtp" => true,
-        x => return Err(rule(format!("framing {x:?}: udp or rtp"))),
-    };
     if o.pcr_interval_ms == 0 || o.pcr_interval_ms > 100 {
         return Err(rule("pcr_interval_ms must be 1..=100"));
     }
@@ -2408,9 +2458,9 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
         )));
     }
     for (name, v) in [
-        ("alpha", f.statmux.alpha),
-        ("max_step", f.statmux.max_step),
-        ("hysteresis", f.statmux.hysteresis),
+        ("alpha", f.statmux.alpha()),
+        ("max_step", f.statmux.max_step()),
+        ("hysteresis", f.statmux.hysteresis()),
     ] {
         // tb_statmux::Controller::new: alpha in [0, 1], max_step and hysteresis in [0, 1)
         let ok = if name == "alpha" {
@@ -2604,6 +2654,21 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
             )));
         }
     }
+    let mut warnings = Vec::new();
+    if !f.statmux.enabled {
+        for (k, v) in [
+            ("alpha", f.statmux.alpha),
+            ("max_step", f.statmux.max_step),
+            ("hysteresis", f.statmux.hysteresis),
+        ] {
+            if v.is_some() {
+                warnings.push(format!(
+                    "statmux.{k} is set and the statmux is off (statmux.enabled = false): it has \
+                     no effect"
+                ));
+            }
+        }
+    }
     let mut carriers = Vec::new();
     let mut ids = HashSet::new();
     let mut tsids = HashSet::new();
@@ -2623,10 +2688,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
         if !tsids.insert(tsid) {
             return Err(rule(format!("TSID {tsid:#x} used twice")));
         }
-        let mut destination = parse_dest(&c.destination)?;
-        if default_rtp && let Destination::Udp(a) = destination {
-            destination = Destination::Rtp(a);
-        }
+        let destination = parse_dest(&c.destination)?;
         if !dests.insert(format!("{destination:?}")) {
             return Err(rule(format!("destination {} used twice", c.destination)));
         }
@@ -2697,6 +2759,16 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
             let mut audio = Vec::new();
             let mut ps_audio = Vec::new();
             for (k, a) in p.audio.iter().enumerate() {
+                if !crate::iso639::is_code(&a.language) {
+                    return Err(rule(format!(
+                        "program {} ({:?}): audio {}: language {:?} is not an ISO 639-2 code \
+                         (three lower-case letters such as eng, spa, fra, deu; A/65 §6.10)",
+                        p.number,
+                        p.service,
+                        k + 1,
+                        a.language
+                    )));
+                }
                 let lang = Lang::new(&a.language)?;
                 let codec = match a.codec.as_str() {
                     "ac3" => tb_ac3::Codec::Ac3,
@@ -2963,6 +3035,13 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
             if !source_ids.insert(source_id) {
                 return Err(rule(format!("source_id {} used twice", s.source_id)));
             }
+            if p.captions && p.subtitles.is_some() {
+                return Err(rule(format!(
+                    "program {} ({:?}): captions = true and subtitles: the subtitle file's \
+                     captions take the input's place (one caption service is sent). Keep one",
+                    p.number, p.service
+                )));
+            }
             let captions = if p.captions || p.subtitles.is_some() {
                 vec![
                     CaptionService {
@@ -3048,6 +3127,20 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
                             )));
                         }
                         ladder.push(f);
+                    }
+                }
+            }
+            if !f.statmux.enabled {
+                for (k, set) in [
+                    ("min_kbps", p.video.min_kbps.is_some()),
+                    ("weight", p.video.weight.is_some()),
+                ] {
+                    if set {
+                        warnings.push(format!(
+                            "carrier {} program {} ({:?}): video.{k} is the statmux's, and the \
+                             statmux is off: the program always gets its max_kbps",
+                            c.id, p.number, p.service
+                        ));
                     }
                 }
             }
@@ -3223,6 +3316,19 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
         });
     }
 
+    // With interfaces declared, a carrier sent to the network must leave on one of them: one
+    // in no list would go out of whatever the routing table picks.
+    if !o.interfaces.is_empty() {
+        for c in &carriers {
+            if c.interface.is_none() && !matches!(c.destination, Destination::File(_)) {
+                return Err(rule(format!(
+                    "carrier {} is in no [[output.interface]] carriers list: add it to the \
+                     interface it leaves on",
+                    c.id
+                )));
+            }
+        }
+    }
     let ov = &f.overload;
     if !(ov.window_s >= 1.0
         && ov.recover_s >= ov.window_s
@@ -3358,14 +3464,15 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
         }),
         schedule: f.psip.schedule.clone(),
         statmux: f.statmux.enabled.then_some(StatmuxPlan {
-            alpha: f.statmux.alpha,
-            max_step: f.statmux.max_step,
-            hysteresis: f.statmux.hysteresis,
+            alpha: f.statmux.alpha(),
+            max_step: f.statmux.max_step(),
+            hysteresis: f.statmux.hysteresis(),
         }),
+        warnings,
         device: f
             .device
             .as_ref()
-            .map(|d| device_plan(d, &carriers))
+            .map(|d| device_plan(d, &carriers, rate.bps()))
             .transpose()?,
         carriers,
         inputs,
@@ -3577,6 +3684,96 @@ pub(crate) mod tests {
             let e = load(bad).unwrap_err().to_string();
             assert!(e.contains(key), "{bad}: {e}");
         }
+    }
+
+    /// What the loader used to change or drop without a word is now an error, or a warning
+    /// with the key named.
+    #[test]
+    fn silent_changes_are_errors_or_warnings() {
+        let one = |head: &str, prog: &str| {
+            format!(
+                "{head}\n[[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n\
+                 [[carrier.program]]\nnumber = 1\nservice = \"s\"\n{prog}\n\
+                 [[service]]\nid = \"s\"\nname = \"S\"\nchannel = \"20.1\"\nsource_id = 1\n"
+            )
+        };
+        let v = "video = { format = \"480i\", max_kbps = 4000 }";
+        let device = |extra: &str, module1: &str| {
+            format!(
+                "[device]\nbase_url = \"http://10.0.0.1\"\ncredentials_file = \"/x\"\n\
+                 level_dbmv = 40\n{extra}\n\
+                 [[device.rf_module]]\nmodule = 1\nfirst_channel = 2\n{module1}\n\
+                 [[device.rf_module]]\nmodule = 2\nfirst_channel = 10\n\
+                 [[device.rf_module]]\nmodule = 3\nfirst_channel = 6\n\
+                 [[device.rf_module]]\nmodule = 4\nfirst_channel = 140\n"
+            )
+        };
+        let err = |t: String| load(&t).map(|_| ()).unwrap_err().to_string();
+        // status_interval_s was raised to 10 without a word
+        let e = err(one(&device("status_interval_s = 5", ""), v));
+        assert!(e.contains("status_interval_s"), "{e}");
+        // captions = true was dropped when subtitles was set
+        let e = err(one(
+            "",
+            &format!("{v}\ncaptions = true\nsubtitles = \"/x.srt\""),
+        ));
+        assert!(e.contains("captions = true and subtitles"), "{e}");
+        // framing = "rtp" rewrote udp:// destinations: the key is gone, the scheme says it
+        assert!(err(one("[output]\nframing = \"rtp\"", v)).contains("framing"));
+        // a 64-QAM module: the carrier rate is checked against its payload, not 256B's
+        let e = err(one(&device("", "qam = \"64B\""), v));
+        assert!(e.contains("26970350") && e.contains("at most"), "{e}");
+        load(&one(
+            &format!(
+                "[output]\nts_rate = 26800000\n{}",
+                device("", "qam = \"64B\"")
+            ),
+            v,
+        ))
+        .unwrap();
+        assert!(err(one(&device("", "qam = \"256A\""), v)).contains("Annex A"));
+        // a configured carrier turned off
+        let e = err(one(
+            &device("", "carriers_on = [false, true, true, true]"),
+            v,
+        ));
+        assert!(e.contains("carriers_on") && e.contains("carrier 1"), "{e}");
+        // a carrier in no interface list
+        let e = err(one(
+            "[[output.interface]]\nname = \"a\"\naddress = \"127.0.0.1\"\ncarriers = []",
+            v,
+        ));
+        assert!(e.contains("carrier 1 is in no"), "{e}");
+        // a language that is not ISO 639-2
+        let e = err(one(
+            "",
+            &format!("{v}\naudio = [ {{ language = \"xyz\" }} ]"),
+        ));
+        assert!(e.contains("ISO 639-2") && e.contains("\"xyz\""), "{e}");
+        load(&one(
+            "",
+            &format!("{v}\naudio = [ {{ language = \"qaa\" }} ]"),
+        ))
+        .unwrap();
+        // the statmux's keys with the statmux off: warnings naming them
+        let p = load(&one(
+            "[statmux]\nalpha = 0.5",
+            "video = { format = \"480i\", max_kbps = 4000, min_kbps = 2000, weight = 2.0 }",
+        ))
+        .unwrap();
+        let w = p.warnings.join("\n");
+        assert!(
+            w.contains("statmux.alpha")
+                && w.contains("video.min_kbps")
+                && w.contains("video.weight"),
+            "{w}"
+        );
+        assert!(
+            load(&one("[statmux]\nenabled = true\nalpha = 0.5", v))
+                .unwrap()
+                .warnings
+                .is_empty()
+        );
     }
 
     /// A carrier of one or two programs with a live input each, for the passthrough keys.

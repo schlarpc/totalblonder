@@ -111,6 +111,10 @@ pub struct ScheduleFile {
     last: HashMap<String, Vec<Entry>>,
     ratings: Vec<RatingSystem>,
     feeds: Feeds,
+    /// The configured services (`None`: not given, nothing is checked).
+    known: Option<std::collections::HashSet<String>>,
+    /// The unknown services already warned about (each is said once).
+    warned: std::collections::HashSet<String>,
 }
 
 /// One event from an input (the schedule file's US ratings only): `start` and `seconds` on
@@ -218,6 +222,8 @@ impl ScheduleFile {
             last: HashMap::new(),
             ratings,
             feeds: Feeds::default(),
+            known: None,
+            warned: Default::default(),
         }
     }
 
@@ -228,12 +234,20 @@ impl ScheduleFile {
             last: HashMap::new(),
             ratings: Vec::new(),
             feeds,
+            known: None,
+            warned: Default::default(),
         }
     }
 
     /// Consults `feeds` too.
     pub fn with_feeds(mut self, feeds: Feeds) -> Self {
         self.feeds = feeds;
+        self
+    }
+
+    /// Warns (once each) about events for services that are not among `services`.
+    pub fn with_services(mut self, services: impl IntoIterator<Item = String>) -> Self {
+        self.known = Some(services.into_iter().collect());
         self
     }
 
@@ -259,6 +273,18 @@ impl ScheduleFile {
             .and_then(|t| parse_with(&t, leap, &self.ratings))
         {
             Ok(m) => {
+                // Events of a service the configuration does not have go nowhere: said once
+                // per service (a misspelled id would otherwise leave a guide empty quietly).
+                for k in unknown_services(&m, self.known.as_ref()) {
+                    if self.warned.insert(k.clone()) {
+                        tracing::warn!(
+                            path = %path.display(),
+                            service = %k,
+                            "schedule file: events for a service the configuration does not \
+                             have: ignored"
+                        );
+                    }
+                }
                 self.last = m;
                 true
             }
@@ -307,6 +333,19 @@ impl ScheduleFile {
                 .flatten()
         })
     }
+}
+
+/// The services of a parsed schedule that are not among `known`, sorted.
+pub fn unknown_services(
+    m: &HashMap<String, Vec<Entry>>,
+    known: Option<&std::collections::HashSet<String>>,
+) -> Vec<String> {
+    let Some(known) = known else {
+        return Vec::new();
+    };
+    let mut v: Vec<String> = m.keys().filter(|k| !known.contains(*k)).cloned().collect();
+    v.sort();
+    v
 }
 
 /// Parses the JSON text of a schedule file whose events use no rating system of our own.
@@ -438,6 +477,21 @@ pub fn parse_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Events of a service the configuration does not have are named (and warned about once
+    /// on reload), instead of going nowhere quietly.
+    #[test]
+    fn unknown_services_are_named() {
+        let m = parse(
+            r#"{"wall":[{"start":"2026-11-26T20:00:00Z","minutes":30,"title":"A"}],
+                "wal":[{"start":"2026-11-26T20:00:00Z","minutes":30,"title":"B"}]}"#,
+            LeapSeconds(18),
+        )
+        .unwrap();
+        let known: std::collections::HashSet<String> = ["wall".to_owned()].into();
+        assert_eq!(unknown_services(&m, Some(&known)), vec!["wal".to_owned()]);
+        assert!(unknown_services(&m, None).is_empty());
+    }
 
     #[test]
     fn ratings() {

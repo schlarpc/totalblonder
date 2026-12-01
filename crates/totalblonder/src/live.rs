@@ -42,7 +42,7 @@ use tb_media::{InputEvent, MediaKind, Rational, StreamIndex};
 use tb_timeline::{Mapper, MapperConfig, Ticks27};
 
 use crate::audio::LiveAudio;
-use crate::audio_routes::{InputAudio, TrackWant, assign};
+use crate::audio_routes::{InputAudio, TrackWant, assign_noting};
 use crate::config::{AudioPlan, ProgramPlan};
 use crate::ingest::{EventSink, InputStats};
 use crate::metrics::Counter;
@@ -151,6 +151,9 @@ pub struct LiveStats {
     /// Moves of a locked session's map by a picture (`MapperConfig::lock`): one for each
     /// picture's time the producer's clock has drifted.
     pub clock_moves: Counter,
+    /// The program's tracks that carry the main track's audio because the input has no
+    /// stream in their language (`audio_routes` rule 5).
+    pub main_audio_tracks: crate::metrics::Gauge,
 }
 
 /// Where a live input's output goes and in what form.
@@ -202,7 +205,11 @@ fn opens(
     tracks: &[TrackWant],
     placement: Placement,
     keep: bool,
-) -> (Vec<StreamOpen>, HashMap<StreamIndex, Vec<usize>>) {
+) -> (
+    Vec<StreamOpen>,
+    HashMap<StreamIndex, Vec<usize>>,
+    Vec<usize>,
+) {
     let audio: Vec<InputAudio> = list
         .iter()
         .filter(|i| i.codec.kind() == MediaKind::Audio)
@@ -212,7 +219,8 @@ fn opens(
         })
         .collect();
     let mut routes: HashMap<StreamIndex, Vec<usize>> = HashMap::new();
-    for (k, s) in assign(&audio, tracks).into_iter().enumerate() {
+    let (assigned, fell) = assign_noting(&audio, tracks);
+    for (k, s) in assigned.into_iter().enumerate() {
         if let Some(s) = s {
             routes.entry(s).or_default().push(k);
         }
@@ -252,7 +260,7 @@ fn opens(
             })
         })
         .collect();
-    (opens, routes)
+    (opens, routes, fell)
 }
 
 /// The queue an ingest thread feeds and the decoder thread drains.
@@ -475,7 +483,7 @@ pub fn run_decoder(
                     placement: Placement,
                     routes: &mut HashMap<StreamIndex, Vec<usize>>,
                     opened: &mut std::collections::HashSet<StreamIndex>| {
-        let (o, r) = opens(list, &target.audio_tracks, placement, keep);
+        let (o, r, fell) = opens(list, &target.audio_tracks, placement, keep);
         *opened = o.iter().map(|s| s.info.index).collect();
         if r.is_empty() && !target.audio_tracks.is_empty() {
             // (an input in a codec the server does not read, DTS for one, comes without its
@@ -497,6 +505,28 @@ pub fn run_decoder(
                 .collect();
             desc.sort();
             tracing::info!(input = name, "audio routes: {}", desc.join(", "));
+            // A second language the input does not carry: the track airs the main audio
+            // under its own language's label. Said once per change of the routes.
+            stats.main_audio_tracks.set(fell.len() as u64);
+            if !fell.is_empty() {
+                let which: Vec<String> = fell
+                    .iter()
+                    .map(|&k| {
+                        let l = target
+                            .audio_tracks
+                            .get(k)
+                            .map(|t| t.language)
+                            .unwrap_or(*b"und");
+                        format!("track {} ({})", k + 1, String::from_utf8_lossy(&l))
+                    })
+                    .collect();
+                tracing::warn!(
+                    input = name,
+                    "the input has no audio in the language of {}: they carry the main \
+                     track's audio (audio_tracks_on_main_audio)",
+                    which.join(", ")
+                );
+            }
             tb_telemetry::wide!("live.audio_routes", input = name, routes = desc.join(", ")).emit();
         }
         *routes = r;
