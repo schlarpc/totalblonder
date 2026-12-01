@@ -663,15 +663,19 @@ enum PmtChange {
 }
 
 /// Applies the table sets' tables at the front of `changes`: no switch is waiting before
-/// them. A kept-back MGT or CVCT with a later version still queued behind it is sent at once
+/// them. A kept-back MGT or CVCT with a later version still queued behind it (in a set, or
+/// with a switch's PMT) is sent at once
 /// (`now`), so its version airs: the table thread stamped it, and a version steps by one per
 /// change (A/65 §6.2).
 fn settle(changes: &mut VecDeque<PmtChange>, carousel: &mut Carousel, now: u64) {
     while matches!(changes.front(), Some(PmtChange::Set(_))) {
         if let Some(PmtChange::Set(t)) = changes.pop_front() {
-            let later = changes
-                .iter()
-                .any(|c| matches!(c, PmtChange::Set(x) if x.pid == t.pid && x.kind == t.kind));
+            // (a later set, or a later switch that sends the same table with its PMT)
+            let same = |x: &Table| x.pid == t.pid && x.kind == t.kind;
+            let later = changes.iter().any(|c| match c {
+                PmtChange::Set(x) => same(x),
+                PmtChange::Switch { also, .. } => also.iter().any(same),
+            });
             if later && !matches!(t.kind, TableKind::Pmt(_)) {
                 carousel.send_now(&t, now);
             } else {

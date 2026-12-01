@@ -861,7 +861,18 @@ pub fn run_decoder(
                 })
                 .collect();
             (wiring_gen, wiring_ids, wants, audio_tx) = (g, ids, w, tx);
-            reannounce = true;
+            // (the worker is told again only when the streams it must open change: a track
+            // that takes a stream already open needs only its route)
+            if let (Some(list), Some(st)) = (&streams, &seat) {
+                let (o, r, _) = opens(list, &wants, st.placement(), keep);
+                let open: std::collections::HashSet<StreamIndex> =
+                    o.iter().map(|s| s.info.index).collect();
+                if open == opened {
+                    routes = r;
+                } else {
+                    reannounce = true;
+                }
+            }
         }
         for d in dec.frames(deadline) {
             let now = clock.now();
