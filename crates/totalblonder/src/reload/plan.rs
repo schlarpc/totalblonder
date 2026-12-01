@@ -164,8 +164,10 @@ pub struct ProgramChange {
     /// Its live or standby input changes (`crate::inputs`): the role goes down the fallback
     /// chain and comes back up on the new input.
     pub inputs: bool,
-    /// Its passthrough gates' settings change (`vbv_delay`, `trusted_dialnorm`), the same
-    /// streams opted in: its gates are made anew at a safe point (`crate::inputs`).
+    /// Its passthrough changes: a stream opted in or out (`passthrough`), or its gates'
+    /// settings (`vbv_delay`, `trusted_dialnorm`). Its passthrough is made anew at a safe
+    /// point, on new queues (`crate::reload`, `crate::inputs`); an MPEG-2 program whose video
+    /// opts in or out also switches its encoder (`video`).
     pub gates: bool,
 }
 
@@ -328,7 +330,10 @@ impl Plan {
                 what.push("its inputs (down the fallback chain, back up on the new input)");
             }
             if p.gates {
-                what.push("its passthrough gates made anew (down the chain and back up)");
+                what.push(
+                    "its passthrough made anew: what it opts in, its gates (a passing stream \
+                     leaves through its switch, then down the chain and back up)",
+                );
             }
             if what.is_empty() {
                 what.push("names");
@@ -415,33 +420,32 @@ fn program(
         }
     }
     let names = m.psip != old.psip;
-    // passthrough's settings of a program whose opted-in streams stay the same: its gates
-    // are made anew (opting in or out stays refused: `differences`)
-    let shape = |p: &ProgramPlan| {
-        (
-            p.passthrough.is_some(),
-            p.audio
-                .iter()
-                .map(|a| a.passthrough.is_some())
-                .collect::<Vec<_>>(),
-        )
-    };
-    if shape(old) == shape(new) {
-        if old.passthrough != new.passthrough {
-            m.passthrough = new.passthrough;
+    // passthrough (SPEC §9.4): what the program opts in (its video, each track) and its
+    // gates' settings. Its passthrough is made anew at a safe point, on new queues
+    // (`crate::reload`, `crate::inputs`): a passing stream first leaves through its normal
+    // switch, and the program goes down its fallback chain and back up
+    if old.passthrough != new.passthrough {
+        m.passthrough = new.passthrough;
+        c.gates = true;
+    }
+    for (a, b) in m.audio.iter_mut().zip(&new.audio) {
+        let same_else = AudioPlan {
+            passthrough: b.passthrough,
+            ..a.clone()
+        } == *b;
+        if a.passthrough != b.passthrough && same_else {
+            a.passthrough = b.passthrough;
             c.gates = true;
         }
-        for (a, b) in m.audio.iter_mut().zip(&new.audio) {
-            let same_else = AudioPlan {
-                passthrough: b.passthrough,
-                ..a.clone()
-            } == *b;
-            if a.passthrough != b.passthrough && same_else {
-                a.passthrough = b.passthrough;
-                c.gates = true;
-            }
-        }
     }
+    // (an MPEG-2 encoder keeps the dry margin free while its video may pass,
+    // `video::session_config`; the PMT's STD_descriptor says a passed coded vbv_delay may
+    // come, `config`: both a switch of the encoder, the PMT's entry at its first access unit)
+    let pass_stream = old.codec == CodecPlan::Mpeg2
+        && new.codec == CodecPlan::Mpeg2
+        && old.passthrough.is_some() != new.passthrough.is_some();
+    let pass_pmt = m.psip.video.leak_valid != new.psip.video.leak_valid;
+    m.psip.video.leak_valid = new.psip.video.leak_valid;
     // the video
     // (captions turned on or off, or from the input: a new stream, whose PMT entry and
     // pictures change together at its first access unit)
@@ -453,7 +457,7 @@ fn program(
         || old.ladder != new.ladder
         || old.raster_source != new.raster_source
         || old.codec != new.codec
-        || old.psip.video != new.psip.video
+        || m.psip.video != new.psip.video
         || captions_on(old) != captions_on(new);
     if video {
         let what = format!("service {:?}: video", old.service);
@@ -490,6 +494,9 @@ fn program(
         m.source_captions = new.source_captions;
         c.pmt_video = old.psip.video != new.psip.video;
         m.psip.video = new.psip.video.clone();
+        c.video = true;
+    } else if pass_stream || pass_pmt {
+        c.pmt_video = pass_pmt;
         c.video = true;
     }
     // the audio tracks (their labels are the tables' above)
@@ -700,18 +707,6 @@ fn permute(v: &mut Vec<usize>, k: usize, out: &mut Vec<Vec<usize>>) {
     }
 }
 
-/// Why program `p` cannot be added or taken off (`what`) while the server runs, if it cannot.
-fn member(p: &ProgramPlan, what: &str) -> Result<(), Refusal> {
-    if p.passthrough.is_some() || p.audio.iter().any(|a| a.passthrough.is_some()) {
-        return Err(refuse(
-            format!("service {:?}: {what}", p.service),
-            "it passes its input through: opting into or out of passthrough (its gates, its \
-             queues to the hub and the audio thread, its decoder's hold) is made at start",
-        ));
-    }
-    Ok(())
-}
-
 /// Why the hub cannot code `p`'s formats (its tick was set at start), if it cannot.
 fn formats_fit(p: &ProgramPlan, limits: &Limits) -> Result<(), Refusal> {
     match p
@@ -761,13 +756,10 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
         .collect();
     for c in &gone {
         for p in &c.programs {
-            match member(p, "taken off with its carrier") {
-                Ok(()) => out.removed.push(Member {
-                    carrier: c.id,
-                    plan: p.clone(),
-                }),
-                Err(r) => refused.push(r),
-            }
+            out.removed.push(Member {
+                carrier: c.id,
+                plan: p.clone(),
+            });
         }
     }
     m.carriers
@@ -779,7 +771,7 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
         .filter(|n| old.carriers.iter().all(|c| c.id != n.id))
     {
         for p in &nc.programs {
-            match member(p, "added with its carrier").and_then(|()| formats_fit(p, limits)) {
+            match formats_fit(p, limits) {
                 Ok(()) => out.added.push(Member {
                     carrier: nc.id,
                     plan: p.clone(),
@@ -814,13 +806,10 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
         let before = std::mem::take(&mut mc.programs);
         for mp in &before {
             if !nc.programs.iter().any(|np| np.id == mp.id) {
-                match member(mp, "taken off") {
-                    Ok(()) => out.removed.push(Member {
-                        carrier: mc.id,
-                        plan: mp.clone(),
-                    }),
-                    Err(r) => refused.push(r),
-                }
+                out.removed.push(Member {
+                    carrier: mc.id,
+                    plan: mp.clone(),
+                });
                 members = true;
             }
         }
@@ -828,7 +817,7 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
             match before.iter().find(|mp| mp.id == np.id) {
                 Some(mp) => mc.programs.push(mp.clone()),
                 None => {
-                    match member(np, "added").and_then(|()| formats_fit(np, limits)) {
+                    match formats_fit(np, limits) {
                         Ok(()) => out.added.push(Member {
                             carrier: mc.id,
                             plan: np.clone(),
@@ -1505,14 +1494,16 @@ mod tests {
         assert!(refused(&two(""), &tsid).contains("carrier 2: tsid"));
         let owner = m("owner = \"LAB\"");
         assert!(refused(&two(&m("")), &two(&owner)).contains("[modulator]"));
-        // a carrier added with a program that passes its input: refused
+        // a carrier added with a program that passes its input: live, and taken off again
         let pass = two("").replace(
             "video = { format = \"480i\", max_kbps = 2000 }\n",
             "live_input = \"in2\"\nvideo = { format = \"480i\", max_kbps = 2000, \
              passthrough = true }\n",
         );
-        let r = refused(&one(""), &pass);
-        assert!(r.contains("added with its carrier"), "{r}");
+        let p = run(&one(""), &pass).unwrap();
+        assert!(p.added.iter().any(|m| m.plan.opted_in()), "{p:?}");
+        let p = run(&pass, &one("")).unwrap();
+        assert!(p.removed.iter().any(|m| m.plan.opted_in()), "{p:?}");
     }
 
     /// What needs a restart is refused whole, each part with its reason.
@@ -1562,20 +1553,20 @@ mod tests {
              virtual_channel = \"20.3\"\nsource_id = 3\nvideo = { format = \"480i\", max_kbps = 2000 }\n\
              [[input.udp]]\nid = \"in\"",
         );
-        // (a program added is live, SPEC §13.4; one that opts into passthrough is not)
+        // (a program added is live, SPEC §13.4, also one that passes its input)
         let p = run(&a, &more).unwrap();
         assert_eq!(p.added.len(), 1, "{p:?}");
         assert!(p.removed.is_empty() && p.tables.is_some(), "{p:?}");
-        let r = refused(
-            &a,
-            &more.replace(
-                "max_kbps = 2000 }",
-                "max_kbps = 2000, passthrough = true }\nlive_input = \"in2\"",
-            ),
+        let passing = more.replace(
+            "max_kbps = 2000 }",
+            "max_kbps = 2000, passthrough = true }\nlive_input = \"in2\"",
         );
-        assert!(r.contains("passthrough"), "{r}");
+        let p = run(&a, &passing).unwrap();
+        assert!(p.added.len() == 1 && p.added[0].plan.opted_in(), "{p:?}");
         // taken off, and back
         let p = run(&more, &a).unwrap();
+        assert_eq!((p.added.len(), p.removed.len()), (0, 1), "{p:?}");
+        let p = run(&passing, &a).unwrap();
         assert_eq!((p.added.len(), p.removed.len()), (0, 1), "{p:?}");
     }
 
@@ -1615,9 +1606,6 @@ mod tests {
         assert!(r.contains("HLS"), "{r}");
     }
 
-    /// Passthrough's gate settings of a program that keeps the same streams opted in are
-    /// live (its gates made anew): a track's `trusted_dialnorm`, `[tuning.passthrough]`.
-    /// Opting a stream in or out, and its other changes, stay refused.
     /// An experiment (its own file, GUIDE §13) starts, changes and ends with a reload; the
     /// block of a passing program's passthrough is refused (its gates are made with it); a
     /// schedule of switches that needs more sessions than the arenas hold is refused.
@@ -1672,6 +1660,9 @@ mod tests {
         assert!(!r.is_empty(), "{r:?}");
     }
 
+    /// Passthrough's settings are live (its passthrough made anew): a track's
+    /// `trusted_dialnorm`, `[tuning.passthrough]`, a track opting in and out. A passing
+    /// program's other changes stay refused.
     #[test]
     fn gate_settings_are_live() {
         let a = base("", "").replace(
@@ -1686,12 +1677,48 @@ mod tests {
         )
         .unwrap();
         assert!(p.gates && p.programs.is_empty(), "{p:?}");
-        let r = refused(
-            &a,
-            &a.replace(", passthrough = true, trusted_dialnorm = [24, 24]", ""),
-        );
-        assert!(r.contains("passthrough") || r.contains("audio"), "{r}");
+        // the track opts out, and in again: its passthrough made anew, the video untouched
+        let out = a.replace(", passthrough = true, trusted_dialnorm = [24, 24]", "");
+        for (x, y) in [(&a, &out), (&out, &a)] {
+            let p = run(x, y).unwrap();
+            assert!(p.programs[0].gates && !p.programs[0].video, "{p:?}");
+            assert!(p.programs[0].audio.is_none(), "{p:?}");
+        }
+        // a passing program's other changes stay refused
         let r = refused(&a, &a.replace("language = \"eng\"", "language = \"fra\""));
+        assert!(r.contains("passes its input"), "{r}");
+    }
+
+    /// Opting a program's video into passthrough or out of it is live (SPEC §13.4): its
+    /// passthrough made anew; an MPEG-2 program's encoder switched (it keeps the dry margin
+    /// free while it may pass) with the PMT's STD_descriptor (a passed coded vbv_delay) at the
+    /// new stream's first access unit; an H.264 program's encoder untouched. `vbv_delay` moves
+    /// the descriptor too. A passing program's format stays refused.
+    #[test]
+    fn video_opts_in_and_out_live() {
+        let a = base("", "");
+        let on = base(", passthrough = true", "");
+        for (x, y) in [(&a, &on), (&on, &a)] {
+            let p = run(x, y).unwrap();
+            let c = &p.programs[0];
+            assert!(c.gates && c.video && c.pmt_video, "{p:?}");
+            assert!(c.audio.is_none() && !c.inputs, "{p:?}");
+        }
+        let strict = base(", passthrough = true, vbv_delay = \"strict\"", "");
+        let p = run(&on, &strict).unwrap();
+        assert!(p.programs[0].gates && p.programs[0].pmt_video, "{p:?}");
+        let p = run(&a, &strict).unwrap();
+        let c = &p.programs[0];
+        assert!(c.gates && c.video && !c.pmt_video, "{p:?}");
+        let h = base(", codec = \"h264\"", "");
+        let h_on = base(", codec = \"h264\", passthrough = true", "");
+        let p = run(&h, &h_on).unwrap();
+        let c = &p.programs[0];
+        assert!(c.gates && !c.video && !c.pmt_video, "{p:?}");
+        let r = refused(
+            &on,
+            &base("format = \"480i\", max_kbps = 3000, passthrough = true", ""),
+        );
         assert!(r.contains("passes its input"), "{r}");
     }
 

@@ -688,6 +688,23 @@ impl PassBoard {
         }
     }
 
+    /// Takes a program's link off.
+    pub fn remove(&self, link: &Arc<PassLink>) {
+        if let Ok(mut v) = self.0.lock() {
+            v.retain(|l| !Arc::ptr_eq(l, link));
+        }
+    }
+
+    /// The links on the board.
+    pub fn len(&self) -> usize {
+        self.0.lock().map_or(0, |v| v.len())
+    }
+
+    /// No link is on the board.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// The states as JSON.
     pub fn json(&self) -> serde_json::Value {
         let links: Vec<Arc<PassLink>> = self.0.lock().map(|v| v.clone()).unwrap_or_default();
@@ -698,6 +715,68 @@ impl PassBoard {
             }
         }
         serde_json::to_value(all).unwrap_or(serde_json::Value::Null)
+    }
+}
+
+/// A program's link on the state board and the values of its series ([`PassBook`]).
+type BookEntry = (Arc<PassLink>, Vec<Value>);
+
+/// What an opted-in program's passthrough leaves outside its threads: its link on the state
+/// board and its metric series, by program (SPEC §13.4). A reload that makes a program's
+/// passthrough anew puts the new ones in place of the old ([`PassBook::put`]); a program
+/// taken off takes them away ([`PassBook::forget`]). So however often a program opts in and
+/// out, it has one link and one set of series at most.
+#[derive(Clone, Default)]
+pub struct PassBook {
+    /// The state board (`/api/state`).
+    pub board: PassBoard,
+    series: Option<crate::control::SeriesGroup>,
+    on: Arc<Mutex<std::collections::HashMap<crate::ids::ProgramId, BookEntry>>>,
+}
+
+impl PassBook {
+    /// A book whose links go on `board` and whose series go into `series` (`None`: none are
+    /// kept).
+    pub fn new(board: PassBoard, series: Option<crate::control::SeriesGroup>) -> Self {
+        PassBook {
+            board,
+            series,
+            on: Arc::default(),
+        }
+    }
+
+    /// Program `id`'s link and series from now on (`None`: it no longer passes anything):
+    /// those it had are taken off first.
+    pub fn put(
+        &self,
+        id: crate::ids::ProgramId,
+        now: Option<(Arc<PassLink>, Vec<crate::control::Series>)>,
+    ) {
+        let mut on = self.on.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((link, values)) = on.remove(&id) {
+            self.board.remove(&link);
+            if let Some(g) = &self.series {
+                g.retire_values(&values);
+            }
+        }
+        if let Some((link, series)) = now {
+            self.board.add(link.clone());
+            let values = series.iter().map(|s| s.value.clone()).collect();
+            if let Some(g) = &self.series {
+                g.add(series);
+            }
+            on.insert(id, (link, values));
+        }
+    }
+
+    /// Program `id` is taken off: its link and series go.
+    pub fn forget(&self, id: crate::ids::ProgramId) {
+        self.put(id, None);
+    }
+
+    /// The programs it holds a link and series for.
+    pub fn programs(&self) -> usize {
+        self.on.lock().map_or(0, |v| v.len())
     }
 }
 

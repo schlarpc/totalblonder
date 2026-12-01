@@ -106,9 +106,11 @@ struct Built {
     tables: Vec<Arc<crate::on_air::CarrierTables>>,
 }
 
-/// The tracks of each carrier that do not pass their input, with the statmux: an auto track
-/// starting at its stereo rate (the slate is stereo), a fixed one holding its rate (a reload
-/// moves it, `audio::CarrierFlex`).
+/// Every track of each carrier, with the statmux: an auto track starting at its stereo rate
+/// (the slate is stereo), a fixed one holding its rate (a reload moves it,
+/// `audio::CarrierFlex`), and a track that may pass its input holding its ceiling (what its
+/// input sends is not known before it is verified, and the pool must not have given it to
+/// video). A reload may opt a track into passthrough or out of it: it keeps its share.
 fn carrier_flex(plant: &Plant) -> Vec<std::sync::Arc<crate::audio::CarrierFlex>> {
     plant
         .carriers
@@ -123,15 +125,18 @@ fn carrier_flex(plant: &Plant) -> Vec<std::sync::Arc<crate::audio::CarrierFlex>>
                         .zip(&p.psip.audio)
                         .map(move |(a, l)| (p, l, a))
                 })
-                // (a track that may pass holds its ceiling: what its input sends is not known
-                // before it is verified, and the pool must not have given it to video)
-                .filter(|(_, _, a)| a.passthrough.is_none() && plant.statmux.is_some())
+                .filter(|_| plant.statmux.is_some())
                 .map(|(p, l, a)| {
                     let id = crate::ids::TrackId {
                         program: p.id,
                         pid: l.pid.pid(),
                     };
                     let (ceiling, start) = flex_rates(a);
+                    let start = if a.passthrough.is_some() {
+                        ceiling
+                    } else {
+                        start
+                    };
                     crate::audio::FlexTrack::new(id, ceiling, start)
                 })
                 .collect();
@@ -324,7 +329,6 @@ fn added_pool_ts(c: &crate::config::CarrierPlan) -> u64 {
         + c.programs
             .iter()
             .flat_map(|p| &p.audio)
-            .filter(|a| a.passthrough.is_none())
             .map(|a| flex_rates(a).0)
             .sum::<u64>()
 }
@@ -512,9 +516,9 @@ fn live_ends(
     plant: &Plant,
     p0: u64,
     delay: u64,
-    (reg, board, priorities): (
+    (reg, book, priorities): (
         &mut Registry,
-        &crate::pass::PassBoard,
+        &crate::pass::PassBook,
         &std::collections::HashMap<String, crate::decode::Priority>,
     ),
 ) -> (LiveMap, Vec<crate::inputs::ProgramEnds>) {
@@ -526,14 +530,11 @@ fn live_ends(
                 .get(&p.service)
                 .cloned()
                 .unwrap_or_else(|| crate::decode::Priority::new(p.priority));
-            let (mut entry, e, series) = program_ends(
-                c.id,
-                p,
-                plant,
-                (p0, delay),
-                Some((&mut *reg, board)),
-                priority,
-            );
+            let (mut entry, e, series, pass) =
+                program_ends(c.id, p, plant, (p0, delay), Some(book), priority);
+            if let Some(link) = pass {
+                book.put(p.id, Some(link));
+            }
             for s in series {
                 entry.series.push(s.value.clone());
                 reg.add(s.name, s.labels, s.value);
@@ -545,20 +546,116 @@ fn live_ends(
     (map, ends)
 }
 
+/// A program's passthrough, made for the streams that opted in (SPEC §9.4), on new queues:
+/// the hub's end (its video), each track's end, and the gates' setup for its live input.
+/// Made at start, for a program a reload adds, and for one whose passthrough a reload makes
+/// anew (its streams opted in or out, or its gates' settings, SPEC §13.4).
+pub struct PassParts {
+    /// The hub's end (video not opted in: `None`).
+    pub hub: Option<video::HubPass>,
+    /// Each track's end (`None`: not opted in).
+    pub audio: Vec<Option<crate::audio::PassFrames>>,
+    /// The gates' setup.
+    pub setup: crate::pass::PassSetup,
+    /// Its link and its metric series, for [`crate::pass::PassBook::put`] (not yet put).
+    pub book: (Arc<crate::pass::PassLink>, Vec<crate::control::Series>),
+}
+
+/// [`PassParts`] of program `p` on carrier `c_id` (`None`: nothing of it opted in); `source`
+/// is its source state. Nothing is registered: the caller puts its link and series in the
+/// book when it is applied.
+pub fn pass_parts(
+    c_id: crate::ids::CarrierId,
+    p: &crate::config::ProgramPlan,
+    plant: &Plant,
+    (p0, delay): (u64, u64),
+    source: &crate::source::SourceStats,
+) -> Option<PassParts> {
+    if !crate::inputs::opted(p) {
+        return None;
+    }
+    let mut reg = Registry::default();
+    let link = Arc::new(crate::pass::PassLink::default());
+    let stats = crate::pass::PassStats::register(p, &mut reg);
+    let ctx = program_span(c_id, p);
+    let mut hub = None;
+    let video = crate::pass::video_target(p, &plant.passthrough, p0, plant.output.pcr_interval_ms)
+        .map(|t| {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1024);
+            hub = Some(video::HubPass {
+                rx,
+                link: link.clone(),
+                stats: stats.clone(),
+                top: p.at(p.ladder.first().copied().unwrap_or(p.format)),
+                on: false,
+                pcr_ms: plant.output.pcr_interval_ms,
+            });
+            (t, tx)
+        });
+    let mut audio = Vec::new();
+    let mut ends = Vec::new();
+    for a in &p.audio {
+        match crate::pass::audio_target(a, p0) {
+            Some(t) => {
+                let (tx, rx) = std::sync::mpsc::sync_channel(1024);
+                ends.push(Some(crate::audio::PassFrames::new(
+                    rx,
+                    stats.audio_missing.clone(),
+                )));
+                audio.push(Some((t, tx)));
+            }
+            None => {
+                ends.push(None);
+                audio.push(None);
+            }
+        }
+    }
+    let setup = crate::pass::PassSetup {
+        ctx,
+        service: p.service.clone(),
+        video,
+        audio,
+        cfg: crate::pass::gate_config(&plant.passthrough, delay),
+        link: link.clone(),
+        stats,
+        vcodec: p.codec.codec().name(),
+        acodecs: p.audio.iter().map(|a| a.codec_name()).collect(),
+        tracks: crate::live::audio_tracks(p),
+        source: source.source.clone(),
+        placement: source.placement.clone(),
+        block: plant
+            .experiment
+            .as_ref()
+            .filter(|e| e.applies(&p.service))
+            .and_then(|e| e.pass_block),
+    };
+    Some(PassParts {
+        hub,
+        audio: ends,
+        setup,
+        book: (link, reg.handle().series()),
+    })
+}
+
+/// A program's passthrough link and series, for the book ([`PassParts::book`]).
+type PassEntry = (Arc<crate::pass::PassLink>, Vec<crate::control::Series>);
+
 /// One program's ends of its inputs (SPEC §9.6): per role a video queue and its tracks' routes,
 /// its source state, its importance and, when its video or audio opted into passthrough and
-/// `pass` is given (at start), its gates' setup. With the series of its source state.
+/// `pass` is given, its gates' setup. With the series of its source state, and its
+/// passthrough's link and series for the book (not yet put).
 fn program_ends(
     carrier: crate::ids::CarrierId,
     p: &crate::config::ProgramPlan,
     plant: &Plant,
     (p0, delay): (u64, u64),
-    pass: Option<(&mut Registry, &crate::pass::PassBoard)>,
+    pass: Option<&crate::pass::PassBook>,
     priority: crate::decode::Priority,
 ) -> (
     LiveProg,
     crate::inputs::ProgramEnds,
     Vec<crate::control::Series>,
+    Option<PassEntry>,
 ) {
     let c_id = carrier;
     let mut entry = LiveProg {
@@ -593,65 +690,15 @@ fn program_ends(
     }
     // Passthrough: the live input of a program that opted in has the gates (the
     // standby input is always encoded), and its packets wait the longer hold.
-    let pass = if let (true, Some((reg, board))) = (crate::inputs::opted(p), pass) {
-        let link = Arc::new(crate::pass::PassLink::default());
-        board.add(link.clone());
-        let stats = crate::pass::PassStats::register(p, reg);
-        let ctx = program_span(c_id, p);
-        let video =
-            crate::pass::video_target(p, &plant.passthrough, p0, plant.output.pcr_interval_ms).map(
-                |t| {
-                    let (tx, rx) = std::sync::mpsc::sync_channel(1024);
-                    entry.pass_video = Some(video::HubPass {
-                        rx,
-                        link: link.clone(),
-                        stats: stats.clone(),
-                        top: p.at(p.ladder.first().copied().unwrap_or(p.format)),
-                        on: false,
-                        pcr_ms: plant.output.pcr_interval_ms,
-                    });
-                    (t, tx)
-                },
-            );
-        let mut audio = Vec::new();
-        for a in &p.audio {
-            match crate::pass::audio_target(a, p0) {
-                Some(t) => {
-                    let (tx, rx) = std::sync::mpsc::sync_channel(1024);
-                    entry.pass_audio.push(Some(crate::audio::PassFrames::new(
-                        rx,
-                        stats.audio_missing.clone(),
-                    )));
-                    audio.push(Some((t, tx)));
-                }
-                None => {
-                    entry.pass_audio.push(None);
-                    audio.push(None);
-                }
-            }
-        }
-        Some(crate::pass::PassSetup {
-            ctx,
-            service: p.service.clone(),
-            video,
-            audio,
-            cfg: crate::pass::gate_config(&plant.passthrough, delay),
-            link,
-            stats,
-            vcodec: p.codec.codec().name(),
-            acodecs: p.audio.iter().map(|a| a.codec_name()).collect(),
-            tracks: crate::live::audio_tracks(p),
-            source: entry.stats.source.clone(),
-            placement: entry.stats.placement.clone(),
-            block: plant
-                .experiment
-                .as_ref()
-                .filter(|e| e.applies(&p.service))
-                .and_then(|e| e.pass_block),
-        })
-    } else {
-        None
-    };
+    let mut book = None;
+    let pass = pass
+        .and_then(|_| pass_parts(c_id, p, plant, (p0, delay), &entry.stats))
+        .map(|parts| {
+            entry.pass_video = parts.hub;
+            entry.pass_audio = parts.audio;
+            book = Some(parts.book);
+            parts.setup
+        });
     let l = || vec![("service", p.service.clone())];
     let series = vec![
         crate::control::Series {
@@ -686,8 +733,9 @@ fn program_ends(
         stats: entry.stats.clone(),
         priority,
         pass,
+        pass_gen: 0,
     };
-    (entry, ends, series)
+    (entry, ends, series, book)
 }
 
 /// The decoders `plant`'s inputs need at start: one per network input in use, one per
@@ -981,10 +1029,12 @@ fn factory(
     built: &Built,
     (p0, delay): (u64, u64),
     series: Option<crate::control::SeriesGroup>,
+    book: crate::pass::PassBook,
 ) -> Factory {
     Factory {
         p0,
         delay,
+        book,
         carriers: plant
             .carriers
             .iter()
@@ -1150,6 +1200,7 @@ fn hub_session(
         encoder: video::EncoderStats::default(),
         ctx,
         pass: live.and_then(|l| l.pass_video.take()),
+        pass_next: None,
         exp: plant.experiment.clone().filter(|e| e.applies(&p.service)),
         lost: std::cell::Cell::new(false),
         tables,
@@ -1222,9 +1273,42 @@ struct Factory {
     series: Option<crate::control::SeriesGroup>,
     pcr_ms: u64,
     statmux: bool,
+    /// Every opted-in program's passthrough link and series.
+    book: crate::pass::PassBook,
 }
 
 impl crate::reload::ProgramFactory for Factory {
+    fn pass(
+        &mut self,
+        carrier: crate::ids::CarrierId,
+        p: &crate::config::ProgramPlan,
+        plant: &Plant,
+        source: &crate::source::SourceStats,
+    ) -> crate::reload::PassMade {
+        let parts = pass_parts(carrier, p, plant, (self.p0, self.delay), source);
+        let (parts, entry) = match parts {
+            Some(x) => {
+                let PassParts {
+                    hub,
+                    audio,
+                    setup,
+                    book,
+                } = x;
+                (
+                    Some(crate::reload::PassEnds { hub, audio, setup }),
+                    Some(book),
+                )
+            }
+            None => (None, None),
+        };
+        let book = self.book.clone();
+        let id = p.id;
+        crate::reload::PassMade {
+            parts,
+            register: Box::new(move || book.put(id, entry)),
+        }
+    }
+
     fn add_carrier(&mut self, l: crate::reload::CarrierLink) {
         self.carriers.retain(|c| c.0 != l.id);
         self.carriers
@@ -1248,12 +1332,12 @@ impl crate::reload::ProgramFactory for Factory {
             .cloned()
             .ok_or_else(|| format!("no carrier {carrier}"))?;
         let priority = crate::decode::Priority::new(p.priority);
-        let (mut entry, ends, mut series) = program_ends(
+        let (mut entry, ends, mut series, pass) = program_ends(
             carrier,
             p,
             plant,
             (self.p0, self.delay),
-            None,
+            Some(&self.book),
             priority.clone(),
         );
         let mut session = hub_session(
@@ -1267,9 +1351,13 @@ impl crate::reload::ProgramFactory for Factory {
         );
         series.extend(session_series(&session));
         let values: Vec<Value> = series.iter().map(|s| s.value.clone()).collect();
-        if let Some(g) = self.series.clone() {
-            session.on_gone = Some(Box::new(move || g.retire_values(&values)));
-        }
+        let (g, book, id) = (self.series.clone(), self.book.clone(), p.id);
+        session.on_gone = Some(Box::new(move || {
+            if let Some(g) = g {
+                g.retire_values(&values);
+            }
+            book.forget(id);
+        }));
         let mux = carrier::program_config(p, self.pcr_ms, self.statmux);
         let tracks = p
             .audio
@@ -1283,13 +1371,19 @@ impl crate::reload::ProgramFactory for Factory {
                 };
                 let mut take = |role: usize| entry.audio[role].get_mut(k).and_then(Option::take);
                 let feeds = [take(0), take(1)];
+                let pass = entry.pass_audio.get_mut(k).and_then(Option::take);
+                // (a track that may pass holds its ceiling: what its input sends is not known
+                // before it is verified)
+                let (ceiling, start) = flex_rates(a);
+                let need = if pass.is_some() { ceiling } else { start };
                 crate::audio::JoinTrack {
                     id,
                     slot: k,
                     plan: a.clone(),
                     entry: l.clone(),
                     feeds,
-                    flex: flex.as_ref().map(|f| (f.place(id), flex_rates(a).1)),
+                    flex: flex.as_ref().map(|f| (f.place(id), need)),
+                    pass,
                 }
             })
             .collect();
@@ -1298,6 +1392,8 @@ impl crate::reload::ProgramFactory for Factory {
             follow: entry.stats.source.clone(),
         };
         let group = self.series.clone();
+        let book = self.book.clone();
+        let id = p.id;
         // (a program on a carrier in its start preamble starts so that its first access
         // unit may go at the preamble's end, DTS − D, SPEC §5.6: none is dropped as late)
         let first = (streams_from + p.buffer_delay() + HZ / 10).saturating_sub(self.delay);
@@ -1310,6 +1406,9 @@ impl crate::reload::ProgramFactory for Factory {
             register: Box::new(move || {
                 if let Some(g) = group {
                     g.add(series);
+                }
+                if pass.is_some() {
+                    book.put(id, pass);
                 }
             }),
         })
@@ -2225,12 +2324,15 @@ pub fn run_with(
                 );
             }
             let mut offline_reg = Registry::default();
-            let board = crate::pass::PassBoard::default();
+            let book = crate::pass::PassBook::new(
+                crate::pass::PassBoard::default(),
+                Some(offline_reg.handle()),
+            );
             let (mut nolive, ends) = live_ends(
                 &plant,
                 p0,
                 delay,
-                (&mut offline_reg, &board, &priorities(&plant)),
+                (&mut offline_reg, &book, &priorities(&plant)),
             );
             let wiring = audio_wiring(&nolive);
             let inputs = if synthetic_inputs {
@@ -2367,7 +2469,13 @@ pub fn run_with(
                         .collect(),
                     audio: Some(audio_targets(&plant, &built, audio_reload_tx, wiring)),
                     inputs: inputs.clone(),
-                    factory: Some(Box::new(factory(&plant, &built, (p0, delay), None))),
+                    factory: Some(Box::new(factory(
+                        &plant,
+                        &built,
+                        (p0, delay),
+                        None,
+                        book.clone(),
+                    ))),
                     services: None,
                     device: None,
                     carrier_factory: Some(Box::new(OffCarriers {
@@ -2529,6 +2637,7 @@ pub fn run_with(
                 .set(u64::from(plant.state.is_some()));
             // an experiment is never for production: a gauge and /healthz say it is set
             let board = crate::pass::PassBoard::default();
+            let book = crate::pass::PassBook::new(board.clone(), Some(reg.handle()));
             // The plan that runs and its reloads' status (SPEC §13.4): `GET /api/config`,
             // `/healthz`, the metrics.
             let running = Arc::new(std::sync::Mutex::new(plant.clone()));
@@ -2577,7 +2686,7 @@ pub fn run_with(
                 Arc::new(move || b.json())
             });
             let feeds = crate::schedule::Feeds::default();
-            let (mut live, ends) = live_ends(&plant, p0, delay, (&mut reg, &board, &prio));
+            let (mut live, ends) = live_ends(&plant, p0, delay, (&mut reg, &book, &prio));
             let inputs = start_live(
                 &plant,
                 &feeds,
@@ -2603,8 +2712,11 @@ pub fn run_with(
                 for x in series {
                     reg.add(x.name, x.labels, x.value);
                 }
-                let g = handle.clone();
-                s.on_gone = Some(Box::new(move || g.retire_values(&values)));
+                let (g, book, id) = (handle.clone(), book.clone(), s.plan.id);
+                s.on_gone = Some(Box::new(move || {
+                    g.retire_values(&values);
+                    book.forget(id);
+                }));
             }
             let mut hub_stats = video::HubStats::default();
             hub_stats.register(&mut reg);
@@ -2757,6 +2869,7 @@ pub fn run_with(
                         &built,
                         (p0, delay),
                         Some(handle.clone()),
+                        book.clone(),
                     ))),
                     services: Some(services.clone()),
                     device: device_desired.clone(),

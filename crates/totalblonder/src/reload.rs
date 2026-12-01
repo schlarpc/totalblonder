@@ -401,8 +401,51 @@ pub struct Made {
     pub register: Box<dyn FnOnce() + Send>,
 }
 
+/// A program's passthrough made anew, on new queues (SPEC §13.4): the hub's end of its
+/// video's, each track's end, and its gates' setup for its live input.
+pub struct PassEnds {
+    /// The hub's end (video not opted in: `None`).
+    pub hub: Option<crate::video::HubPass>,
+    /// Each track's end (`None`: not opted in).
+    pub audio: Vec<Option<crate::audio::PassFrames>>,
+    /// The gates' setup.
+    pub setup: crate::pass::PassSetup,
+}
+
+/// What a reload makes for a program whose passthrough it makes anew
+/// ([`ProgramFactory::pass`]), before anything is applied.
+pub struct PassMade {
+    /// Its ends (`None`: nothing of it opts in now).
+    pub parts: Option<PassEnds>,
+    /// Puts its link on the state board and its series in place of the old ones (the reload
+    /// is applied).
+    pub register: Box<dyn FnOnce() + Send>,
+}
+
+/// What [`Reloader::make`] makes: the carriers, the programs added, the passthrough made anew.
+type MadeAll = (Vec<MadeCarrier>, Vec<Made>, Vec<PassApplied>);
+
+/// A program's passthrough made anew, the input set having taken its gates: what the hub,
+/// the audio thread and the book take when the reload is applied.
+struct PassApplied {
+    program: crate::ids::ProgramId,
+    hub: Option<crate::video::HubPass>,
+    tracks: Vec<(crate::ids::TrackId, Option<crate::audio::PassFrames>)>,
+    register: Box<dyn FnOnce() + Send>,
+}
+
 /// Makes what a program a reload adds needs ([`Made`]); the runtime has the threads' ends.
 pub trait ProgramFactory: Send {
+    /// The passthrough of program `plan` on carrier `carrier` of `plant`, made anew: what it
+    /// opts in now, on new queues (SPEC §13.4). `source` is its source state.
+    fn pass(
+        &mut self,
+        carrier: crate::ids::CarrierId,
+        plan: &crate::config::ProgramPlan,
+        plant: &Plant,
+        source: &crate::source::SourceStats,
+    ) -> PassMade;
+
     /// Program `plan` on carrier `carrier` of `plant`, or why it cannot be made.
     fn make(
         &mut self,
@@ -677,6 +720,7 @@ impl Reloader {
             r.refused.extend(self.audio_refusals(p, now));
             r.refused.extend(self.member_refusals(p, now));
             r.refused.extend(self.carrier_refusals(p));
+            r.refused.extend(self.pass_refusals(p, &new));
         }
         // 3. anything that needs a restart: nothing is applied
         let p = match p {
@@ -815,6 +859,69 @@ impl Reloader {
                         Some((_, _, at)) => format!("{} s ago", now - at),
                         None => "in the same reload".into(),
                     }
+                ));
+            }
+        }
+        v
+    }
+
+    /// The programs whose passthrough `p` makes anew (SPEC §13.4), as `new` has them, each
+    /// with its carrier: those whose opted-in streams or gates' settings change, and with a
+    /// change of `[tuning.passthrough]` every program that stays and opts anything in before
+    /// or after. Programs added and taken off have theirs made and ended with them.
+    fn pass_programs(
+        &self,
+        p: &Plan,
+        new: &Plant,
+    ) -> Vec<(crate::ids::CarrierId, crate::config::ProgramPlan)> {
+        let mut v: Vec<(crate::ids::CarrierId, crate::config::ProgramPlan)> = Vec::new();
+        for c in &new.carriers {
+            for q in &c.programs {
+                let changed = p.programs.iter().any(|x| x.plan.id == q.id && x.gates);
+                let added = p.added.iter().any(|m| m.plan.id == q.id);
+                let opted_before = self
+                    .plant
+                    .carriers
+                    .iter()
+                    .flat_map(|k| &k.programs)
+                    .any(|o| o.id == q.id && o.opted_in());
+                let tuning = p.gates && (q.opted_in() || opted_before);
+                if !added && (changed || tuning) {
+                    v.push((c.id, q.clone()));
+                }
+            }
+        }
+        v
+    }
+
+    /// Why `p`'s passthrough made anew cannot be now: the threads that would take it, a
+    /// change of the program's tracks still on its way.
+    fn pass_refusals(&self, p: &Plan, new: &Plant) -> Vec<String> {
+        let progs = self.pass_programs(p, new);
+        let mut v = Vec::new();
+        if progs.is_empty() {
+            return v;
+        }
+        if self.targets.factory.is_none()
+            || self.targets.hub.is_none()
+            || self.targets.audio.is_none()
+        {
+            v.push(
+                "passthrough made anew: this server makes it only at start (no program \
+                 factory, video hub or audio thread takes reloads)"
+                    .into(),
+            );
+        }
+        for (_, q) in &progs {
+            if self.targets.audio.as_ref().is_some_and(|a| {
+                a.busy
+                    .get(&q.id)
+                    .is_some_and(|b| b.load(std::sync::atomic::Ordering::Relaxed))
+            }) {
+                v.push(format!(
+                    "service {:?}: passthrough made anew: the last change of the program's \
+                     tracks is still going on air; reload again in a few seconds",
+                    q.service
                 ));
             }
         }
@@ -1110,7 +1217,7 @@ impl Reloader {
         p: &Plan,
         new: &Plant,
         actions: &mut Vec<String>,
-    ) -> Result<(Vec<MadeCarrier>, Vec<Made>), String> {
+    ) -> Result<MadeAll, String> {
         let mut carriers = Vec::new();
         for c in &p.carriers_added {
             let f = self
@@ -1154,17 +1261,58 @@ impl Reloader {
                 }
             }
         }
+        // passthrough made anew: its new queues and gates, given to the input set with the
+        // rest (SPEC §13.4)
+        let mut pass = Vec::new();
+        for (cid, q) in self.pass_programs(p, new) {
+            let source = self
+                .targets
+                .inputs
+                .as_ref()
+                .and_then(|i| i.lock().unwrap_or_else(|e| e.into_inner()).source_of(q.id))
+                .unwrap_or_default();
+            let Some(f) = self.targets.factory.as_mut() else {
+                forget(&mut self.targets, &carriers);
+                return Err("this server makes passthrough only at start".into());
+            };
+            let m = f.pass(cid, &q, new, &source);
+            let tracks: Vec<crate::ids::TrackId> = q
+                .psip
+                .audio
+                .iter()
+                .map(|l| crate::ids::TrackId {
+                    program: q.id,
+                    pid: l.pid.pid(),
+                })
+                .collect();
+            pass.push((q, tracks, m));
+        }
         // the inputs then: on an error the input set has changed nothing
-        if (p.inputs || p.gates || !made.is_empty() || p.programs.iter().any(|c| c.gates))
+        let mut applied = Vec::new();
+        if (p.inputs
+            || p.gates
+            || !made.is_empty()
+            || !pass.is_empty()
+            || p.programs.iter().any(|c| c.gates))
             && let Some(i) = &self.targets.inputs
         {
             let mut set = i.lock().unwrap_or_else(|e| e.into_inner());
             for x in &made {
                 set.add_ends(x.ends.clone());
             }
+            let mut olds = Vec::new();
+            for (q, _, m) in &pass {
+                let setup = m.parts.as_ref().map(|x| x.setup.clone());
+                if let Some(old) = set.set_pass(q.id, setup) {
+                    olds.push((q.id, old));
+                }
+            }
             match set.apply(new) {
                 Ok(done) => actions.extend(done),
                 Err(e) => {
+                    for (id, old) in olds {
+                        set.restore_pass(id, old);
+                    }
                     for x in &made {
                         set.remove_ends(x.ends.program);
                     }
@@ -1177,7 +1325,23 @@ impl Reloader {
                 set.remove_ends(m.plan.id);
             }
         }
-        Ok((carriers, made))
+        for (q, tracks, m) in pass {
+            let (hub, audio) = match m.parts {
+                Some(x) => (x.hub, x.audio),
+                None => (None, Vec::new()),
+            };
+            let mut audio = audio.into_iter();
+            applied.push(PassApplied {
+                program: q.id,
+                hub,
+                tracks: tracks
+                    .into_iter()
+                    .map(|t| (t, audio.next().flatten()))
+                    .collect(),
+                register: m.register,
+            });
+        }
+        Ok((carriers, made, applied))
     }
 
     fn apply(
@@ -1189,7 +1353,7 @@ impl Reloader {
     ) -> Result<(), String> {
         // the carriers and programs added are made first, and the inputs changed: on an
         // error nothing has been applied
-        let (carriers, made) = self.make(p, new, actions)?;
+        let (carriers, made, mut pass) = self.make(p, new, actions)?;
         // the carriers added start (their mux has no program yet: nulls until their tables)
         let mut tables_joining = Vec::new();
         let mut hub_carriers = Vec::new();
@@ -1250,6 +1414,7 @@ impl Reloader {
             }
         }
         let hub_part = !p.programs.is_empty()
+            || !pass.is_empty()
             || p.statmux.is_some()
             || p.overload.is_some()
             || !p.added.is_empty()
@@ -1297,6 +1462,7 @@ impl Reloader {
                 experiment: p.experiment.clone(),
                 carriers: hub_carriers,
                 carriers_gone: p.carriers_removed.iter().map(|c| c.id).collect(),
+                pass: pass.iter_mut().map(|x| (x.program, x.hub.take())).collect(),
             };
             hub.try_send(msg)
                 .map_err(|e| format!("the video hub did not take the reload: {e}"))?;
@@ -1316,6 +1482,21 @@ impl Reloader {
         // (the audio thread's mailbox takes every change while the thread runs)
         for c in p.programs.iter().filter(|c| c.audio.is_some()) {
             self.apply_audio(c, now)?;
+        }
+        // passthrough made anew: each track's new syncframes, then its link and series
+        for x in pass {
+            if !x.tracks.is_empty() {
+                let a = self
+                    .targets
+                    .audio
+                    .as_ref()
+                    .ok_or("the audio thread takes no reloads")?;
+                a.tx.send(crate::audio::AudioMsg::Pass(crate::audio::AudioPass {
+                    tracks: x.tracks,
+                }))
+                .map_err(|_| "the audio thread is gone".to_owned())?;
+            }
+            (x.register)();
         }
         if let (Some(d), Some(h)) = (&p.modulator, &self.targets.device) {
             h.set(d.clone());

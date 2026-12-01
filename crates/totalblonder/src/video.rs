@@ -292,6 +292,10 @@ pub struct HubSession {
     pub ctx: tracing::Span,
     /// Its passthrough, if its video opted in (`crate::pass`).
     pub pass: Option<HubPass>,
+    /// A reload made its passthrough anew (SPEC §13.4): its next one (`None`: its video no
+    /// longer opts in), taken once the one it has is idle: its gate gone (the queue's sender
+    /// dropped, everything it sent carried out) and the program back on its encoder.
+    pub pass_next: Option<Option<HubPass>>,
     /// an experiment, when it applies to the program (GUIDE §13; not for production).
     pub exp: Option<crate::config::ExperimentPlan>,
     /// An access unit could not be handed to the carrier (its queue was full): the next one
@@ -1064,15 +1068,22 @@ pub struct HubReload {
     /// The experiment, when its file changed (GUIDE §13): every program's settings, its
     /// schedules counted from this tick, and the muxes' guard that no video PID runs dry.
     pub experiment: Option<Option<crate::config::ExperimentPlan>>,
+    /// Programs whose passthrough the reload made anew, each with its video's new end
+    /// (`None`: its video does not opt in): taken once the old one is idle
+    /// ([`HubSession::pass_next`]).
+    pub pass: Vec<(crate::ids::ProgramId, Option<HubPass>)>,
 }
 
 /// The program `want` codes the same stream as `have`: no encoder switch is needed to go from
-/// one to the other (only what the statmux, the governor or the tables use differs).
+/// one to the other (only what the statmux, the governor or the tables use differs). An
+/// MPEG-2 program that may pass its input keeps the dry margin free in its buffer
+/// ([`session_config`]): opting its video in or out is another stream.
 fn same_stream(want: &ProgramPlan, have: &ProgramPlan) -> bool {
     want.format == have.format
         && want.max_bps == have.max_bps
         && want.vbv_bits == have.vbv_bits
-        && want.passthrough.is_some() == have.passthrough.is_some()
+        && (want.codec != CodecPlan::Mpeg2
+            || want.passthrough.is_some() == have.passthrough.is_some())
         && want.film == have.film
         && want.codec == have.codec
         && want.raster_source == have.raster_source
@@ -1580,6 +1591,20 @@ fn open_encoder<D: SurfaceDevice>(
             )))
         }
     }
+}
+
+/// What a program's video gate sent, at most 4096 messages, and whether it has gone (its
+/// queue's sender dropped and nothing left in it).
+fn take_pass(rx: &std::sync::mpsc::Receiver<PassVideo>) -> (Vec<PassVideo>, bool) {
+    let mut v = Vec::new();
+    while v.len() < 4096 {
+        match rx.try_recv() {
+            Ok(m) => v.push(m),
+            Err(std::sync::mpsc::TryRecvError::Empty) => return (v, false),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return (v, true),
+        }
+    }
+    (v, false)
 }
 
 /// The mux's parameters from a passed stream's first access unit on: its buffer delay and
@@ -2847,6 +2872,20 @@ pub fn run<D: SurfaceDevice>(
                 );
             }
             to_remove.extend(r.remove);
+            // passthrough made anew: the new end at once where there is none, else once the
+            // old one is idle (below)
+            for (id, next) in r.pass {
+                let Some(s) = sessions.iter_mut().find(|s| s.plan.id == id) else {
+                    tracing::error!(program = id.get(), "reload: no such program in the hub");
+                    continue;
+                };
+                if s.pass.is_none() {
+                    s.pass = next;
+                    s.pass_next = None;
+                } else {
+                    s.pass_next = Some(next);
+                }
+            }
             for (c, capt) in r.programs {
                 let Some(i) = sessions.iter().position(|s| s.plan.id == c.plan.id) else {
                     tracing::error!(service = c.service, "reload: no such program in the hub");
@@ -2900,10 +2939,25 @@ pub fn run<D: SurfaceDevice>(
         }
         // Passthrough: what each opted-in program's decoder thread sent, carried out.
         for i in 0..sessions.len() {
-            let msgs: Vec<PassVideo> = match &sessions[i].pass {
-                Some(p) => p.rx.try_iter().take(4096).collect(),
+            let (msgs, gone) = match &sessions[i].pass {
+                Some(p) => take_pass(&p.rx),
                 None => continue,
             };
+            // A reload made the program's passthrough anew: the old gate has gone and the
+            // program is back on its encoder, so nothing of the old one is left; the new one
+            // (or none) from now on (SPEC §13.4).
+            if gone
+                && msgs.is_empty()
+                && matches!(pass_state[i], PassState::Off | PassState::Refusing)
+                && let Some(next) = sessions[i].pass_next.take()
+            {
+                pass_state[i] = PassState::Off;
+                sessions[i].pass = next;
+                tb_telemetry::Wide::child_of(&sessions[i].ctx, "passthrough.made_anew")
+                    .with("video", sessions[i].pass.is_some())
+                    .emit();
+                continue;
+            }
             for m in msgs {
                 let mut cx = Cx {
                     eng: &mut eng,
@@ -4218,11 +4272,14 @@ pub fn run<D: SurfaceDevice>(
                         w.video == on_air_video[i] || s.tables.can_switch(w.number, &w.video, None)
                     })
                 };
+                // (and not while its old passthrough may still send: its new encoder follows
+                // the passthrough it will have)
                 if wake < from
                     || !idle
                     || !tables_ready
                     || t < settled[i]
                     || !matches!(pass_state[i], PassState::Off)
+                    || sessions[i].pass_next.is_some()
                     || !film_at_frame(film[i].as_ref())
                 {
                     continue;

@@ -99,9 +99,13 @@ pub struct ProgramEnds {
     pub stats: SourceStats,
     /// The program's importance, as the decoder placement reads it.
     pub priority: crate::decode::Priority,
-    /// The program's passthrough gates' setup, if it opted in at start (its live input
-    /// only).
+    /// The program's passthrough gates' setup, if it opted in (its live input only): made at
+    /// start, and anew by a reload that changes what it opts in or its gates' settings
+    /// ([`InputSet::set_pass`]).
     pub pass: Option<crate::pass::PassSetup>,
+    /// How many times `pass` was made anew: a runner whose program's gates are made anew is
+    /// started again with them ([`PassKey`]).
+    pub pass_gen: u64,
 }
 
 /// How runners are run.
@@ -163,11 +167,12 @@ struct Want {
     pass_setup: Option<crate::pass::PassSetup>,
 }
 
-/// A program fed with passthrough and its gates' settings: its video's and each track's
-/// (`None`: not opted in), and `[tuning.passthrough]`. A runner whose key changes is made
-/// anew (its gates with it).
+/// A program fed with passthrough, the setup of its gates ([`ProgramEnds::pass_gen`]) and
+/// their settings: its video's and each track's (`None`: not opted in), and
+/// `[tuning.passthrough]`. A runner whose key changes is made anew (its gates with it).
 type PassKey = (
     ProgramId,
+    u64,
     Option<crate::config::VideoPassPlan>,
     Vec<Option<crate::config::AudioPassPlan>>,
     crate::config::PassPlan,
@@ -246,6 +251,46 @@ impl InputSet {
         self.uses.remove(&program);
     }
 
+    /// A reload makes program `program`'s passthrough anew (SPEC §13.4): its gates' setup
+    /// from now on (`None`: nothing of it opted in), on new queues to the hub and the audio
+    /// thread. The next [`InputSet::apply`] starts its live input's runner again with it (the
+    /// old runner ends its passthrough first, through the gates' normal end), and the program
+    /// goes down its fallback chain and back up. What it had is returned, for
+    /// [`InputSet::restore_pass`] if the reload is not applied; `None` for a program it does
+    /// not know.
+    #[allow(
+        clippy::type_complexity,
+        reason = "the setup and its generation, named above"
+    )]
+    pub fn set_pass(
+        &mut self,
+        program: ProgramId,
+        setup: Option<crate::pass::PassSetup>,
+    ) -> Option<(Option<crate::pass::PassSetup>, u64)> {
+        let e = self.programs.get_mut(&program)?;
+        let old = (std::mem::replace(&mut e.pass, setup), e.pass_gen);
+        e.pass_gen += 1;
+        Some(old)
+    }
+
+    /// Gives program `program` back the gates' setup [`InputSet::set_pass`] returned (a
+    /// reload that was not applied).
+    pub fn restore_pass(
+        &mut self,
+        program: ProgramId,
+        (setup, generation): (Option<crate::pass::PassSetup>, u64),
+    ) {
+        if let Some(e) = self.programs.get_mut(&program) {
+            e.pass = setup;
+            e.pass_gen = generation;
+        }
+    }
+
+    /// Program `program`'s source state (`None`: it has no ends here).
+    pub fn source_of(&self, program: ProgramId) -> Option<SourceStats> {
+        self.programs.get(&program).map(|e| e.stats.clone())
+    }
+
     /// The runners `plant` wants, by key, with the programs each feeds.
     fn wants(&self, plant: &Plant, ids: &[(String, InputId)]) -> Vec<Want> {
         let mut out: Vec<Want> = Vec::new();
@@ -272,6 +317,7 @@ impl InputSet {
                 let pass = (role == 0 && opted(p) && ends.pass.is_some()).then(|| {
                     (
                         p.id,
+                        ends.pass_gen,
                         p.passthrough,
                         p.audio.iter().map(|a| a.passthrough).collect(),
                         plant.passthrough.clone(),
@@ -300,7 +346,7 @@ impl InputSet {
     }
 
     /// The gates' setup of `p` under `plant`: its queues to the hub and the audio thread
-    /// (made at start, for the streams that opted in then), its targets and the gates'
+    /// (made at start, or anew by a reload: [`InputSet::set_pass`]), its targets and the gates'
     /// settings as the plan has them now.
     fn pass_setup(
         &self,
@@ -384,21 +430,24 @@ impl InputSet {
                 }
             }
         }
-        // 2. stop the old ones (a program whose gates are made anew goes down its chain
-        // and comes back up, as for another input)
+        // 2. stop the old ones (a program whose gates are made anew, or that opts into
+        // passthrough or out of it on the same input, goes down its chain and comes back up,
+        // as for another input: its decoder's hold, and so its timeline, may change)
         for k in &stopping {
             if let Some(r) = self.runners.remove(k) {
-                if let Some((p, ..)) = &r.pass
-                    && wants
-                        .iter()
-                        .any(|w| w.key == *k && w.input == r.input && w.pass.is_some())
-                    && let Some(e) = self.programs.get(p)
-                {
-                    e.stats.rewired[0].store(true, Ordering::Relaxed);
-                    actions.push(format!(
-                        "service {:?}: passthrough gates made anew",
-                        e.service
-                    ));
+                let again = wants
+                    .iter()
+                    .find(|w| w.key == *k && w.input == r.input && w.pass != r.pass);
+                if let Some(w) = again {
+                    let mut progs: Vec<ProgramId> =
+                        r.pass.iter().chain(&w.pass).map(|x| x.0).collect();
+                    progs.dedup();
+                    for p in progs {
+                        if let Some(e) = self.programs.get(&p) {
+                            e.stats.rewired[0].store(true, Ordering::Relaxed);
+                            actions.push(format!("service {:?}: passthrough made anew", e.service));
+                        }
+                    }
                 }
                 actions.push(format!("input {:?}: stopped", r.name));
                 r.own.store(true, Ordering::Relaxed);

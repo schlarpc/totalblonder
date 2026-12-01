@@ -1057,6 +1057,22 @@ The video or one track may also opt in alone: `video = { …, passthrough = true
 `[defaults]` or in a carrier. Passthrough needs a live input: the server refuses it on a
 program without `live_input`, because the standby input and the slate are always encoded.
 
+**Turning it on or off while the server runs.** `passthrough` (on the video, on a track, or
+on the program), `vbv_delay`, `trusted_dialnorm` and `[tuning.passthrough]` take effect with
+a reload (§15), and a program that passes its input can be added, taken off or moved like
+any other. The program goes down its fallback chain and back up, as when its input changes:
+a passing stream first goes back to the encoder through its normal switch, then the picture
+freezes for about a second, the standby input or the slate (with silence) shows for a few
+seconds, and the input comes back transcoded. An opted-in program runs `hold_ms` behind its
+input and one that opts nothing in `delay_ms` + 1 s, so opting in moves it 0.75 s later and
+opting out 0.75 s earlier (with the defaults); the jump is hidden inside the fallback. After
+opting in, the picture passes once the input has been compliant for `settle_ms` (10 s), and
+a track with measured dialnorm once 3 minutes of its sound agree with it. A track that opts
+in keeps its full rate from then on (with the statmux, video gives it up first). The
+configuration's check that the statmux can fund every program that may pass at its
+`max_kbps` is made for the new file: a file that fails it is refused as invalid, with the
+numbers.
+
 **What passes.** Only an input in the program's own codec and format class: the `codec`,
 scan, frame rate and line count of `format` (the top of the ladder), and for a track its
 `codec`, at most its `rate_kbps`, a coding mode its `layout` allows, and a stream the track's
@@ -1436,8 +1452,8 @@ file, an HLS input's events, `[guide] length_h`). TVs pick them up from the tabl
 
 **What needs a restart.** Many changes apply with a reload, live (§15): names, the guide,
 the statmux's floors and weights, importance, a program's format, rate, codec and captions,
-its audio tracks, the inputs and which programs use them, and programs added to a carrier,
-taken off one, or moved. Others need a
+its audio tracks, the inputs and which programs use them, passthrough on or off and its
+settings, and programs added to a carrier, taken off one, or moved. Others need a
 restart, and a reload says which, and changes nothing. Check the file first with `--check`.
 A restart keeps the table versions and the source ids in the state file (`[state]`, §3), so
 TVs see the new tables as new. The schedule file is not configuration: the server reads it
@@ -1558,7 +1574,7 @@ the generation, when it was loaded, the last report) and in the metrics
 | `video.codec` (MPEG-2 to H.264 or back), a format change that changes an H.264 program's level | As above, and the program's PMT names the new codec from the new stream's first picture. The TV restarts its video decoder there: expect it to re-acquire the picture (a second or two of black or a frozen picture on some sets). No rescan: the channel, its PIDs and its number stay. A TV that cannot decode H.264 loses the picture of that channel (MPEG-2-only sets) |
 | `captions.from` (on, off, from the input), `captions.language` | As for a format change: a new stream whose first picture carries the new captions, and the PMT's caption service descriptor changes with it. TVs show the new caption service once they read the new PMT (some only when the viewer selects captions again) |
 | A program's `live_input` or `standby_input`; an input's settings (`[[input.*]]`: its address, port, key, URL, path); an input added or removed | The programs whose input changes: a freeze of about a second, then their standby input (or the slate, with silence) at the next GOP, then the new input once it has run cleanly for 3 seconds (a cut at a GOP, picture and sound together). A standby input that changes while the program is on its live input shows nothing. Programs whose input does not change are not touched, also when another program is attached to or detached from the input they share. A listener that moves frees its old port first; a port that cannot be bound refuses the reload (as `--check --env` would). No rescan |
-| `[tuning.passthrough]`, a passing program's `video.vbv_delay` or a track's `trusted_dialnorm` | Each program that passes its input: a passing stream goes back to the encoder at once (a normal passthrough switch), then the program goes down its chain and back up as for a new input (a freeze, a few seconds of standby or slate, its input transcoded), and passes again once the new gates have seen `settle_ms` of compliant input. Other programs are not touched |
+| `passthrough` turned on or off (a program's video, a track, or the whole program); `[tuning.passthrough]`, `video.vbv_delay`, a track's `trusted_dialnorm` | That program (for `[tuning.passthrough]`, each program that passes its input before or after): a passing stream goes back to the encoder at once (a normal passthrough switch), then the program goes down its chain and back up as for a new input (a freeze of about a second, a few seconds of standby or slate, its input transcoded, 0.75 s later or earlier when it opts its first stream in or its last one out). An MPEG-2 program whose video opts in or out also changes its encoder (a short freeze, inside the fallback), and its PMT may name a new STD_descriptor from the new stream's first picture. It passes once the new gates have seen `settle_ms` of compliant input, a track with measured dialnorm after 3 minutes of its sound. A track that opts in waits for the statmux to give it its full rate first. Other programs are not touched |
 | A program added (`[[carrier.program]]`) | The other programs are not touched (with the statmux their rates first make room for the new program's floor, a second or two). The new program's tables (the PAT, its PMT, the channel in the CVCT, its guide) go out with its first picture, a key frame: a TV tuned to the carrier sees the new channel in its tables at once, but most TVs list it only after a **scan** (some find it when they re-tune). It shows its input, or the slate until its input has run cleanly |
 | A program taken off | Its picture holds its last frame and its sound ends (its last GOP is sent whole, with an end code); then its channel leaves the tables. A TV on it shows black or "no signal" and drops it at its next scan. The other programs are not touched (with the statmux they get its rate back once its last picture has left). Its PIDs rest 5 seconds: a program added in their place within that time is refused |
 | A program moved: to another carrier, or to another `number` on its carrier (its `virtual_channel` and `source_id` the same) | It is taken off where it was and added where it goes, as above, its guide following it. A TV on it loses it; one that re-tunes by channel number finds it on the new carrier if it updates its list from the tables there (many do; others need a scan) |
@@ -1578,8 +1594,8 @@ error on air, and names it:
   one more program of each format, or make one more MPEG-2, and one more H.264). The report
   gives the numbers; raise `spare_sessions` (a restart) to have more room;
 - a change of a program that passes its input through, other than its names, floor, weight,
-  importance, inputs and gate settings (its video and its audio tracks included), and opting
-  a stream into or out of passthrough (`passthrough`);
+  importance, inputs and passthrough settings (its video format, rate, codec and its audio
+  tracks included): turn its passthrough off in one reload and make the change in the next;
 - a change of a program's tracks while its last change is still going on air (a few
   seconds; reload again), and a new track on a PID taken off less than 5 seconds ago (the old
   stream must be gone from every TV first; tracks have PIDs by their place, so removing the
@@ -1587,12 +1603,10 @@ error on air, and names it:
   number whose program was taken off less than 5 seconds ago (a program's PIDs follow its
   number). A program's video and its audio may change in one reload: they go on air one
   after the other;
-- a program added that passes its input through (`passthrough`), or one taken off that does
-  (add or take it off without passthrough, or restart);
 - a running carrier's `destination`, `tsid` or interface, and the output's rate settings
   (take the carrier off and add it again, in two reloads, or restart); a carrier added
   while one with its id, its transport stream id or its file is still ending (reload again
-  a few seconds later); a carrier added with a program that passes its input; a carrier
+  a few seconds later); a carrier
   added on an interface whose sender hands datagrams to the kernel ahead of time when the new
   carrier's socket cannot be (the result is `failed`, nothing applied; restart, or `[output]
   pacing = "thread"`);
@@ -1617,6 +1631,7 @@ seconds.
 | Change a program's format | `video.format` within its ladder, reload (a short freeze); otherwise restart |
 | Change a program's codec, or its captions | `video.codec`, `captions`, reload (the TV re-acquires the picture; no rescan) |
 | Add, remove or change an audio track | `audio`, reload (that track's sound restarts at the change; keep a track's place to keep its PID: add at the end, remove from the end) |
+| Turn passthrough on or off | `passthrough`, reload (the program falls back for a few seconds and comes back transcoded; it passes after `settle_ms`) |
 | Change the guide | the schedule file (read every 10 s, no reload), or `[guide]`, reload |
 | Add an input, move a program to another input, or feed a second program from an input | `[[input.*]]`, `live_input`, `standby_input`, reload (those programs fall back for a few seconds) |
 | Add a program to a carrier, take one off, or move one | `[[carrier.program]]`, reload (the new channel's tables go with its first picture; TVs need a scan to list a new channel; keep `virtual_channel` and `source_id` to move one) |

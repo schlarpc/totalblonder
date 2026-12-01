@@ -33,12 +33,16 @@ pub enum Effect {
     /// new input once it has delivered for `promote_after`; programs a running input keeps
     /// feeding are not touched.
     Input,
-    /// The passthrough gates' settings of a program that passes its input through (SPEC
-    /// §9.4, §13.4): its gates are made anew at a safe point. Its input's session ends
-    /// through the gates first (a passing stream leaves passthrough through its normal switch,
-    /// its statmux claim released by it), the program goes down its fallback chain and comes
-    /// back up transcoding its input, and the new gates may pass again after their settle
-    /// time. Other programs are not touched.
+    /// A program's passthrough (SPEC §9.4, §13.4): what it opts in (its video, each track)
+    /// and its gates' settings. Its passthrough is made anew at a safe point, on new queues
+    /// to the hub and the audio thread: its input's session ends through the old gates first
+    /// (a passing stream leaves passthrough through its normal switch, its statmux claim
+    /// released by it), the program goes down its fallback chain and comes back up
+    /// transcoding its input with the decoder's hold of what it now opts in, and the new
+    /// gates may pass after their settle time. An MPEG-2 program whose video opts in or out
+    /// switches its encoder (the dry margin it keeps free, the PMT's STD_descriptor); a track
+    /// that opts in holds its ceiling in the flexible audio budget. Other programs are not
+    /// touched.
     Gates,
     /// Programs added to a running carrier, taken off one, or moved (to another carrier, or
     /// to another number on its carrier: one taken off and one added, the service's channel
@@ -112,10 +116,6 @@ const CARRIERS: Effect = Restart(
 );
 const INPUT_CLOCK: Effect =
     Restart("every input's mapper sessions are made with it (`MapperConfig::lock`)");
-const PASSTHROUGH: Effect = Restart(
-    "opting in or out of passthrough changes the program's queues to the hub and the audio \
-     thread, its decoder's hold and its tracks' rate accounting, which are made at start",
-);
 const IDENTITY: Effect = Restart(
     "it is part of the program's identity on air (PIDs, channel number, source_id, \
      service_type)",
@@ -175,7 +175,7 @@ pub const KEYS: &[KeyRule] = &[
     r("defaults.video.raster", Switch),
     r("defaults.video.film", Switch),
     r("defaults.video.ladder", Switch),
-    r("defaults.video.passthrough", PASSTHROUGH),
+    r("defaults.video.passthrough", Gates),
     r("defaults.video.vbv_delay", Gates),
     r("defaults.audio", Track),
     r("defaults.audio[]", Track),
@@ -185,13 +185,13 @@ pub const KEYS: &[KeyRule] = &[
     r("defaults.audio[].rate_kbps", Track),
     r("defaults.audio[].label", Tables),
     r("defaults.audio[].input_track", Track),
-    r("defaults.audio[].passthrough", PASSTHROUGH),
+    r("defaults.audio[].passthrough", Gates),
     r("defaults.audio[].trusted_dialnorm", Gates),
     r("defaults.standby_input", Input),
     r("defaults.captions.from", Switch),
     r("defaults.captions.file", InPlace),
     r("defaults.captions.language", Switch),
-    r("defaults.passthrough", PASSTHROUGH),
+    r("defaults.passthrough", Gates),
     r("defaults.importance", InPlace),
     // [[carrier]]
     r("carrier", Carrier),

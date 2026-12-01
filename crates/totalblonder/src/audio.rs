@@ -177,6 +177,13 @@ pub struct Track {
     seen: (u64, u64),
     /// The live input's own syncframes, when the track passes them (`crate::pass`).
     pass: Option<PassFrames>,
+    /// A reload's passthrough of the track made anew (SPEC §13.4): its next syncframes
+    /// (`None`: it no longer passes), taken once those it has are idle ([`PassFrames::idle`])
+    /// and, for syncframes, once the statmux has granted its ceiling.
+    pass_next: Option<Option<PassFrames>>,
+    /// The track's ceiling in its carrier's flexible budget, transport bit/s: what it holds
+    /// while it may pass (its widest mode's rate; a fixed track's rate).
+    ceiling_ts: u64,
     /// The mux parameters its first frame carries: a track coded anew on its PID by a reload
     /// (another codec has another buffer, `tb_mux::AudioAu::reconfig`).
     first_reconfig: Option<tb_mux::AudioReconfig>,
@@ -197,6 +204,8 @@ pub struct PassFrames {
     on: bool,
     frames: VecDeque<tb_passthrough::ReleasedFrame>,
     missing: Counter,
+    /// Its gate has gone (the queue's sender dropped): nothing more comes.
+    gone: bool,
 }
 
 /// Passed frames waiting at most: 16 s of them (they come about the passthrough latency less
@@ -212,12 +221,12 @@ impl PassFrames {
             on: false,
             frames: VecDeque::new(),
             missing,
+            gone: false,
         }
     }
 
-    /// The passed frame of the step presented at `pts`, if the track passes then.
-    fn frame_at(&mut self, pts: u64, live: bool) -> Option<Vec<u8>> {
-        use tb_passthrough::AudioSwitch;
+    /// Takes what the gate sent (a bounded amount), noting when the gate has gone.
+    fn take(&mut self) {
         for _ in 0..DRAIN_MAX {
             match self.rx.try_recv() {
                 Ok(crate::pass::PassAudio::Switch(s)) => self.switches.push_back(s),
@@ -227,9 +236,26 @@ impl PassFrames {
                         self.frames.pop_front();
                     }
                 }
-                Err(_) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.gone = true;
+                    break;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
             }
         }
+    }
+
+    /// Its gate has gone and it passes nothing more: it passes nothing now and has no switch
+    /// left, or it has no frame left to pass. It may be dropped.
+    fn idle(&mut self) -> bool {
+        self.take();
+        self.gone && self.switches.is_empty() && (!self.on || self.frames.is_empty())
+    }
+
+    /// The passed frame of the step presented at `pts`, if the track passes then.
+    fn frame_at(&mut self, pts: u64, live: bool) -> Option<Vec<u8>> {
+        use tb_passthrough::AudioSwitch;
+        self.take();
         let at = |s: &AudioSwitch| match s {
             AudioSwitch::ToPassthrough { at } | AudioSwitch::ToEncoder { at } => at.0,
         };
@@ -633,6 +659,9 @@ struct Narrow {
     /// Its share of the carrier's flexible budget (none without the statmux: every mode may
     /// be sent at any time, the budget holding the ceiling).
     flex: Option<std::sync::Arc<FlexTrack>>,
+    /// The rate it holds whatever its mode, transport bit/s: its ceiling while it may pass
+    /// its input (what the input sends is not known before it is verified), else 0.
+    hold_ts: u64,
 }
 
 impl Narrow {
@@ -652,7 +681,7 @@ impl Narrow {
             return want;
         };
         use std::sync::atomic::Ordering::Relaxed;
-        let need = crate::config::audio_ts_bps(self.kbps(want));
+        let need = crate::config::audio_ts_bps(self.kbps(want)).max(self.hold_ts);
         t.want_ts.store(need, Relaxed);
         if need <= t.granted_ts.load(Relaxed) {
             want
@@ -776,6 +805,7 @@ impl Track {
                 on: 2,
                 kbps: plan.mode_kbps,
                 flex,
+                hold_ts: 0,
             })
         } else {
             None
@@ -827,6 +857,12 @@ impl Track {
             filled: Counter::default(),
             seen: (0, 0),
             pass: None,
+            pass_next: None,
+            ceiling_ts: if plan.auto {
+                plan.ts_bps_for(6)
+            } else {
+                crate::config::audio_ts_bps(plan.kbps)
+            },
             first_reconfig: None,
         })
     }
@@ -850,9 +886,63 @@ impl Track {
     }
 
     /// The track passes its live input's syncframes when its gate says so ([`PassFrames`]).
+    /// While it may, it holds its ceiling in the flexible budget.
     pub fn with_pass(mut self, pass: Option<PassFrames>) -> Self {
+        let hold = if pass.is_some() { self.ceiling_ts } else { 0 };
+        if let Some(n) = self.narrow.as_mut() {
+            n.hold_ts = hold;
+        }
         self.pass = pass;
         self
+    }
+
+    /// A reload makes the track's passthrough anew (SPEC §13.4): `next`, its new syncframes,
+    /// or `None` when it no longer passes. The syncframes it has go on until their gate has
+    /// gone and they pass nothing more (the gate leaves through its switch to the encoder);
+    /// the new ones are taken then. Opting in, the track holds its ceiling from now (an auto
+    /// track keeps its mode until the statmux has granted it, SPEC §8.5) and takes the new
+    /// syncframes only once it is granted; opting out, it holds the ceiling until its old
+    /// syncframes are idle, and its modes take their rate from then.
+    pub fn set_pass(&mut self, next: Option<PassFrames>) {
+        if next.is_some()
+            && let Some(n) = self.narrow.as_mut()
+        {
+            n.hold_ts = self.ceiling_ts;
+        }
+        self.pass_next = Some(next);
+    }
+
+    /// Carries out [`Track::set_pass`] once it may.
+    fn pass_swap(&mut self) {
+        if self.pass_next.is_none() || self.pass.as_mut().is_some_and(|p| !p.idle()) {
+            return;
+        }
+        let granted = self
+            .narrow
+            .as_ref()
+            .and_then(|n| n.flex.as_ref())
+            .is_none_or(|t| {
+                t.granted_ts.load(std::sync::atomic::Ordering::Relaxed) >= self.ceiling_ts
+            });
+        match self.pass_next.take() {
+            Some(Some(p)) if !granted => {
+                self.pass = None;
+                self.pass_next = Some(Some(p));
+            }
+            Some(Some(p)) => self.pass = Some(p),
+            _ => {
+                self.pass = None;
+                if let Some(n) = self.narrow.as_mut() {
+                    n.hold_ts = 0;
+                }
+            }
+        }
+    }
+
+    /// The track passes, or may pass, its input (for tests).
+    #[cfg(test)]
+    fn passes(&self) -> bool {
+        self.pass.is_some()
     }
 
     /// Takes what the inputs sent: a bounded amount of work for each ([`Feed::step`]).
@@ -884,6 +974,7 @@ impl Track {
     /// its tracks).
     pub fn step(&mut self, kernels: &mut Kernels) {
         self.take_live(kernels);
+        self.pass_swap();
         if let Some(g) = &self.follow {
             let to = match g.get() {
                 1 if self.is_open(0) => Source::Live,
@@ -1109,6 +1200,15 @@ pub enum AudioMsg {
     Join(AudioJoin),
     /// A program taken off: its tracks end.
     Leave(AudioLeave),
+    /// A program's passthrough made anew: each track's new syncframes (SPEC §13.4).
+    Pass(AudioPass),
+}
+
+/// A program's passthrough made anew by a reload, for the audio thread (SPEC §13.4): each
+/// track's new syncframes, `None` for a track that does not pass ([`Track::set_pass`]).
+pub struct AudioPass {
+    /// The tracks, by id.
+    pub tracks: Vec<(crate::ids::TrackId, Option<PassFrames>)>,
 }
 
 /// A program a reload adds, for the audio thread: its tracks are made at the first frame at
@@ -1149,8 +1249,10 @@ pub struct JoinTrack {
     /// Its audio from the live and standby inputs.
     pub feeds: [Option<Receiver<LiveAudio>>; 2],
     /// Its share of the carrier's flexible budget and the transport rate it needs (with the
-    /// statmux).
+    /// statmux): a track that may pass, its ceiling.
     pub flex: Option<(std::sync::Arc<FlexTrack>, u64)>,
+    /// Its live input's syncframes, when it may pass them (`crate::pass`).
+    pub pass: Option<PassFrames>,
 }
 
 /// A program a reload takes off, for the audio thread: its tracks end with its video (their
@@ -1197,6 +1299,18 @@ impl Changes {
                 AudioMsg::Change(c) => self.on.push((c, j)),
                 AudioMsg::Join(c) => self.joins.push(c),
                 AudioMsg::Leave(c) => self.leaves.push(c),
+                AudioMsg::Pass(c) => {
+                    for (id, frames) in c.tracks {
+                        match tracks.iter_mut().find(|t| t.id == id) {
+                            Some(t) => t.set_pass(frames),
+                            None => tracing::warn!(
+                                program = id.program.get(),
+                                pid = id.pid.get(),
+                                "passthrough made anew: no such track on the audio thread"
+                            ),
+                        }
+                    }
+                }
             }
         }
         // (a program's tracks end with its video: at the frame its last picture is shown)
@@ -1466,6 +1580,7 @@ impl Changes {
                 match made {
                     Ok(track) => {
                         let track = track
+                            .with_pass(t.pass)
                             .with_pmt_switch(crate::on_air::TrackSwitch::for_track(
                                 c.tables.clone(),
                                 &t.plan,
@@ -1702,6 +1817,92 @@ mod tests {
             CarrierMsg::Audio(_, au) => au.data.len() == 768,
             _ => false,
         }));
+    }
+
+    /// A reload opts a track into passthrough and out of it (SPEC §13.4). Opting in, an auto
+    /// track wants its ceiling at once, and takes the new syncframes only once the statmux has
+    /// granted it; opting out, it passes and holds its ceiling until its gate has gone and
+    /// left passthrough, and its modes take their rate from then.
+    #[test]
+    fn a_track_opts_in_once_granted_and_out_once_its_gate_is_gone() {
+        use crate::pass::PassAudio;
+        use std::sync::atomic::Ordering::Relaxed;
+        use tb_passthrough::{AudioSwitch, ReleasedFrame};
+        let plan = &plans("{ layout = \"auto\", rate_kbps = 384 }")[0];
+        let (ceiling, stereo) = (plan.ts_bps_for(6), plan.ts_bps_for(2));
+        let flex = std::sync::Arc::new(FlexTrack::new(t0().0, ceiling, stereo));
+        let (tx, rx) = sync_channel(256);
+        let source = crate::metrics::Gauge::default();
+        source.set(1);
+        let (ltx, lrx) = sync_channel(16);
+        let mut t = Track::new(
+            crate::ids::CarrierId::new(1),
+            plan,
+            t0(),
+            0,
+            P0,
+            tx,
+            [Some(lrx), None],
+            Some(source),
+            Some(flex.clone()),
+        )
+        .unwrap()
+        .with_pass(None);
+        ltx.try_send(LiveAudio::Format(format(48_000, 2))).unwrap();
+        let mut kernels = Kernels::new();
+        let at = |j: u64| Ticks27((P0 + j * FRAME_TICKS) as i64);
+        let sizes = |rx: &Receiver<CarrierMsg>| -> Vec<usize> {
+            rx.try_iter()
+                .map(|m| match m {
+                    CarrierMsg::Audio(_, au) => au.data.len(),
+                    _ => panic!("not audio"),
+                })
+                .collect()
+        };
+        t.step(&mut kernels);
+        assert_eq!(flex.want_ts.load(Relaxed), stereo);
+        // opting in: the gate passes from frame 2 on
+        let (ptx, prx) = sync_channel(64);
+        ptx.try_send(PassAudio::Switch(AudioSwitch::ToPassthrough { at: at(2) }))
+            .unwrap();
+        for j in 2..12u64 {
+            ptx.try_send(PassAudio::Frame(ReleasedFrame {
+                data: vec![j as u8; 7],
+                pts: at(j),
+            }))
+            .unwrap();
+        }
+        t.set_pass(Some(PassFrames::new(prx, Counter::default())));
+        for _ in 0..3 {
+            t.step(&mut kernels);
+        }
+        assert_eq!(flex.want_ts.load(Relaxed), ceiling, "it wants its ceiling");
+        assert!(!t.passes(), "not before the ceiling is granted");
+        assert!(sizes(&rx).iter().all(|&n| n == 768));
+        flex.granted_ts.store(ceiling, Relaxed);
+        for _ in 0..3 {
+            t.step(&mut kernels);
+        }
+        assert!(t.passes());
+        assert_eq!(sizes(&rx), vec![7, 7, 7], "frames 4 to 6 passed");
+        // opting out: it passes on, holding its ceiling, until its gate leaves and goes
+        t.set_pass(None);
+        t.step(&mut kernels);
+        assert_eq!(sizes(&rx), vec![7]);
+        assert_eq!(flex.want_ts.load(Relaxed), ceiling);
+        ptx.try_send(PassAudio::Switch(AudioSwitch::ToEncoder { at: at(9) }))
+            .unwrap();
+        drop(ptx);
+        for _ in 0..4 {
+            t.step(&mut kernels);
+        }
+        assert!(!t.passes());
+        assert_eq!(
+            sizes(&rx),
+            vec![7, 768, 768, 768],
+            "frame 8 passed, then the encoder"
+        );
+        assert_eq!(flex.want_ts.load(Relaxed), stereo, "its mode's rate again");
     }
 
     /// Each codec and layout sends frames of its configuration: the codec, the channels, the

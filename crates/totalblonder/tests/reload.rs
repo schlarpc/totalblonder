@@ -1694,3 +1694,140 @@ fn carriers_join_and_leave() {
     clean(&r.ts[1], "carrier 2, added again");
     assert_eq!(last_pat_programs(&r.ts[1]), [1]);
 }
+
+/// `text` with program b's video (`video`) and its track (`audio`) opted into passthrough.
+fn b_pass(text: &str, video: bool, audio: bool) -> String {
+    let at = text.find("id = \"b\"\n").unwrap();
+    let (head, tail) = text.split_at(at);
+    let mut tail = tail.to_owned();
+    if video {
+        tail = tail.replacen(
+            "max_kbps = 4000 }",
+            "max_kbps = 4000, passthrough = true }",
+            1,
+        );
+    }
+    if audio {
+        tail = tail.replacen(
+            "{ rate_kbps = 192 }",
+            "{ rate_kbps = 192, passthrough = true }",
+            1,
+        );
+    }
+    format!("{head}{tail}")
+}
+
+/// `text` with a program d (number 3 on carrier 1, PIDs 0x50..) on input y, its video and
+/// its track opted into passthrough.
+fn with_d_passing(text: &str) -> String {
+    text.replace(
+        "[[carrier]]\nid = 2\n",
+        "[[carrier.program]]\nnumber = 3\nid = \"d\"\nshort_name = \"D\"\n\
+         virtual_channel = \"20.100\"\nsource_id = 100\nlive_input = \"y\"\n\
+         passthrough = true\nvideo = { format = \"480i\", max_kbps = 4000 }\n\
+         audio = [ { rate_kbps = 192 } ]\n[[carrier]]\nid = 2\n",
+    )
+}
+
+/// Passthrough opted into and out of by reload (SPEC §13.4), offline with synthetic inputs
+/// (which have no gates: nothing passes; what is checked is everything around it). Program
+/// b's video and track opt in, then out; its track alone; a passing program added and taken
+/// off; a storm of opt-ins and opt-outs with refused and invalid files mixed in. Program a
+/// (not opted in, before or after) keeps every PES of its streams, its PMT and the PAT, and
+/// carrier 2 is byte-identical to the run without the reload; carrier 1 stays clean for
+/// `tb-ts-verify` at S1 to S3 (`EQAM-VIDEO-DRY` among them); b's video passes `tb-m2v-verify`
+/// and ffmpeg's strict decode. What must differ on b: its video (it goes down its fallback
+/// chain and back up, and its MPEG-2 encoder is switched for the margin it keeps free), and
+/// its PMT, whose STD_descriptor follows its video's passthrough (a new version at each
+/// opt-in and opt-out of the video).
+#[test]
+#[ignore = "slow on the reference kernels (minutes): run by hand, see the module documentation"]
+fn passthrough_opts_in_and_out() {
+    let (gpu, _card) = gpu();
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let udp = "127.0.0.1:45877";
+    let base = plant_inputs(&gpu, d, Some("u"), Some("x"), None, udp);
+    let s = shift(&base);
+    let (secs, at) = (14.0 + s, 4.0 + s);
+    let none = run_inputs(d, "pt-none", &base, &[], secs);
+    clean(&none.ts[0], "passthrough, no reload");
+    let both = b_pass(&base, true, true);
+    assert_ne!(both, base);
+    // b's video and track in, then out
+    let r = run_inputs(
+        d,
+        "pt-inout",
+        &base,
+        &[(at, both.clone()), (at + 4.0, base.clone())],
+        secs,
+    );
+    let diff = input_change_kept(d, "pt-inout", &none, &r, &["applied", "applied"]);
+    assert!(diff.contains(&0x41), "pt-inout: b's video is the same");
+    let v = pmt_versions(&r.ts[0], 0x40);
+    assert_eq!(v.len(), 3, "pt-inout: b's PMT versions {v:?}");
+    m2v_clean(&r.ts[0], 0x41, 3);
+    // the track alone: the video's encoder and the PMT are not switched
+    let r = run_inputs(
+        d,
+        "pt-track",
+        &base,
+        &[(at, b_pass(&base, false, true)), (at + 4.0, base.clone())],
+        secs,
+    );
+    input_change_kept(d, "pt-track", &none, &r, &["applied", "applied"]);
+    assert_eq!(pmt_versions(&r.ts[0], 0x40).len(), 1, "pt-track: b's PMT");
+    // a passing program added, then taken off
+    let r = run_inputs(
+        d,
+        "pt-member",
+        &base,
+        &[(at, with_d_passing(&base)), (at + 4.0, base.clone())],
+        secs,
+    );
+    assert_eq!(r.results, vec!["applied", "applied"]);
+    assert_eq!(
+        differing(&pids(&none.ts[1]), &pids(&r.ts[1])),
+        Vec::<u16>::new(),
+        "pt-member: carrier 2"
+    );
+    for pid in [0x31, 0x34, 0x41, 0x44] {
+        assert!(
+            same_pes(&none.ts[0], &r.ts[0], pid),
+            "pt-member: PID {pid:#x} changed"
+        );
+    }
+    clean(&r.ts[0], "pt-member");
+    m2v_clean(&r.ts[0], 0x51, 1);
+    let es: Vec<u8> = demux(&r.ts[0], 0x51)
+        .into_iter()
+        .flat_map(|p| p.data)
+        .collect();
+    assert!(ffmpeg_clean(d, "pt-member.m2v", &es, "mpegvideo"));
+    // a storm: b opts in and out every 0.25 s, refused and invalid files mixed in
+    let bodies = [
+        both.clone(),
+        base.clone(),
+        format!("{both}\n[[carrier]]\nid = "),
+        b_pass(&base, false, true).replace("[statmux]", "[output]\ndelay_ms = 1500\n[statmux]"),
+        b_pass(&base, false, true),
+        base.clone(),
+    ];
+    let storm: Vec<(f64, String)> = (0..30)
+        .map(|k| {
+            (
+                2.0 + s + 0.25 * f64::from(k),
+                bodies[k as usize % 6].clone(),
+            )
+        })
+        .collect();
+    let want: Vec<&str> = (0..30)
+        .map(|k| {
+            [
+                "applied", "applied", "invalid", "refused", "applied", "applied",
+            ][k % 6]
+        })
+        .collect();
+    let r = run_inputs(d, "pt-storm", &base, &storm, secs);
+    input_change_kept(d, "pt-storm", &none, &r, &want);
+}

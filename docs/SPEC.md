@@ -1794,6 +1794,21 @@ has the design); this section is how the server runs them.
 - **The hold.** An opted-in program is `latency` (4 s) behind its input at all times, passing
   or not, so a switch never moves its timeline. The decoder path holds the compressed packets
   for the difference (`latency − Δ − J` more than an ordinary input), not decoded pictures.
+- **Opting in and out while the server runs [built 2026-12-01]** (a reload, §13.4). The hold
+  is the one thing a switch cannot cross: a program that opts its first stream in falls
+  `latency − Δ − J` further behind its input (0.75 s with the defaults), one that opts its
+  last stream out comes that much closer. So the change goes through the fallback chain, as
+  an input change does (§9.5): the passing streams first leave through their normal switch
+  (their statmux claim released as at any exit), the program shows its standby input or
+  the slate for a few seconds, and comes back up on its input with the new hold, its
+  passthrough made anew on new queues. A viewer sees what an input change shows: a
+  freeze of about a second, the standby or the slate (with silence) for a few seconds,
+  then the input transcoded; then, after `settle_ms` of compliant input, the passed
+  picture (a switch, the picture held as in the table of GUIDE §12) and, for a track with
+  the default dialnorm policy, the passed sound once its loudness has been measured for 3
+  minutes. Opting out, the input comes back transcoded and stays so. A program that only
+  changes which tracks pass, or a gate setting, goes the same way (its hold may be the
+  same; its gates are made anew all the same).
 - **The decoder rests while the video passes [built 2026-11-30].** The input's video packets
   reach its decoder only as the video gate gives them (`DecoderFeed::WhenTranscoding`):
   every one while the program transcodes, none while it passes. When passthrough ends the
@@ -3141,9 +3156,9 @@ says (below). *restart*: refused.
   (5 s) after the reload that took it off, once that change is done: by then its PMT
   without the PID has been repeated more than a dozen times and the old stream's last frame
   has been presented, so no receiver joins the old stream to the new. **Rate**: with the
-  statmux every track that does not pass its input is in the carrier's flexible budget
-  (`audio::CarrierFlex`; a fixed track holds its rate, so the pool is unchanged without a
-  reload), so a step that needs more rate waits until the statmux has lowered video and
+  statmux every track is in the carrier's flexible budget (`audio::CarrierFlex`; a fixed
+  track holds its rate, and a track that may pass its input its ceiling, so the pool is
+  unchanged without a reload), so a step that needs more rate waits until the statmux has lowered video and
   granted it, and one that needs less gives its rate back once its frames at the old rate
   have left the mux and `FLEX_RELEASE` (1 s) has passed (§8.5). A track taken off is
   forgotten by the budget once it holds nothing (its ceiling stays in the pool's base), so
@@ -3164,17 +3179,65 @@ says (below). *restart*: refused.
   on the new input (§9.5). A network input may feed several programs, also by reload
   (attached without disturbing the programs it feeds: offline, their every packet is the
   same). Programs a change does not touch are not touched.
-- **Passthrough's gate settings [built 2026-12-01]** (class *gates*): `[tuning.passthrough]`,
-  a program's `video.vbv_delay` and a track's `trusted_dialnorm`, for a program that keeps
-  the same streams opted in. Its gates are made anew at a safe point: the input set stops the
-  program's live runner, which ends the input's session through the gates first (a passing
-  stream leaves passthrough through its normal switch, which releases its statmux claim,
-  §9.6), and starts it again with the new gates on the same queues to the hub and the audio
-  thread (made at start); the program's live role is marked rewired (§9.5), so it goes down
-  its chain and comes back up transcoding, and passes again once the new gates have seen
-  `settle_ms` of compliant input. Still refused: opting a stream in or out (its queues to the
-  hub and the audio thread, its decoder's hold and its tracks' place in the flexible audio
-  budget are made at start), and a passing program's video or audio tracks.
+- **Passthrough: opting in and out, and the gates' settings [built 2026-12-01]** (class
+  *gates*): `passthrough` on a program's video and on each track (and at the levels it is
+  inherited from), `video.vbv_delay`, a track's `trusted_dialnorm` and `[tuning.passthrough]`.
+  A program whose passthrough changes has it **made anew**, always on new queues
+  (`reload::Reloader::pass_programs`; with a change of `[tuning.passthrough]`, every program
+  that opts anything in before or after). What is made before anything is applied
+  (`reload::ProgramFactory::pass`, the runtime's `pass_parts`): the gates' setup for what the
+  program now opts in, the hub's end of its video's queue, each track's end, its link on the
+  state board and its metric series (not yet registered). Then:
+  1. *The input set* (`inputs::InputSet::set_pass`) takes the new setup; its generation is in
+     the runner's key, so the program's live runner is started again with it, and with the
+     decoder's hold of what it now opts in (`pass::decoder_hold`, or `live::HOLD`). The new
+     runner waits until the old one's threads have ended (§9.6). The old runner ends the
+     input's session through its gates first: a passing stream leaves passthrough through its
+     normal switch (§9.4 "Switching"), which releases its statmux claim with the
+     lower-before-raise order of every switch out of passthrough (`Controller::set_elastic`
+     once the passed stream's last access unit has left the mux, §8.5). The old queues'
+     senders go with the old threads.
+  2. *The timeline moves through the fallback chain.* The program's live role is marked
+     rewired (§9.5): it goes down its chain as from a failed input (its picture held for
+     `hold`, then the standby input or the slate at the next GOP) and comes back up on the
+     new runner's session once it has delivered for `promote_after`. That session's map puts
+     the program `latency` behind its input when it opts anything in, and `Δ + J` behind
+     when it opts nothing in (with the defaults 2.85 s and 2.1 s: opting in moves the
+     program 0.75 s later, opting out 0.75 s earlier). The jump is inside the fallback: no
+     picture is shown twice and no hole is on air (the slate or the standby input covers
+     it). A file input is read from its start again (one reader per program).
+  3. *The hub* (`video::HubReload::pass`) takes the new end at once where the program had
+     none, else once the old one is idle: its sender dropped, everything it sent carried out
+     and the program back on its encoder (`HubSession::pass_next`). A reload's encoder switch
+     of the program waits for that. An MPEG-2 program whose video opts in or out switches its
+     encoder (`ProgramChange::video`): its session keeps `VIDEO_DRY_MARGIN` free while its
+     video may pass (`video::session_config`). Where a passed MPEG-2 stream's coded
+     vbv_delay may come (`vbv_delay = "accept"`), the PMT carries an STD_descriptor
+     (leak_valid_flag 1): opting in or out, or `vbv_delay`, changes the PMT's video entry,
+     which changes at the new stream's first access unit (as a codec change, below). An
+     H.264 program's encoder is not switched (its buffer plan is the same).
+  4. *The audio thread* (`audio::AudioPass`, `Track::set_pass`): every track is in the
+     flexible budget, a track that may pass holding its ceiling (what its input sends is
+     known only once verified). A track that opts in wants its ceiling from now (an auto
+     track keeps its mode until it is granted) and takes its new syncframes once the
+     statmux has granted it (lower before raise: video is lowered first); one that opts out
+     goes on with its old syncframes, holding its ceiling, until their gate has left
+     passthrough and gone (`PassFrames::idle`), and its modes take their rate from then
+     (given back after `FLEX_RELEASE`).
+  5. *The book* (`pass::PassBook::put`): the program's old link leaves the state board and
+     its old series are retired, the new ones are registered. A program taken off takes
+     its own away (`PassBook::forget`, with its other series). So a program has one link
+     and one set of passthrough series however often it opts in and out.
+  The program passes again once the new gates have seen `settle_ms` of compliant input with
+  its live input on air (`PT-SOURCE` until then), and a track with the default dialnorm
+  policy once its loudness is measured (at least 3 minutes of gated sound, §9.4). The
+  statmux's worst case (every program that may pass funded at its `max_kbps`, the others
+  at their `min_kbps`) is checked for the new file by the load, as at start: a file that
+  fails it is *invalid*, with the arithmetic (`tb_statmux::check_worst_case`). Still
+  refused: a passing program's format, ceiling, codec and other video changes (its gates
+  were made for its format), its tracks' changes but their passthrough settings, a change
+  of a passing program's experiment block, and a change while the program's last change of
+  tracks is on its way.
 - **Programs added, taken off and moved [built 2026-12-01]** (class *member*:
   `carrier[].program`, `carrier[].program[]`, its `id` and `number`). Programs are matched by
   their `ProgramId` (`ids::carry`: a program keeps its id while it stays on its carrier at its
@@ -3213,8 +3276,11 @@ says (below). *restart*: refused.
   an added program; a plan that does not fit is refused with the numbers, `Limits::fit`),
   and with its first access unit, a key frame, announces it (`CarrierTables::announce`, the
   mux's `add_program`): the PAT, its PMT and the tables that change are valid before its
-  first packet. Refused: a program added or taken off that passes its input through (opting
-  into passthrough stays a restart), and a program's number on a carrier within
+  first packet. A program added that passes its input has its passthrough made with its
+  ends (`runtime::pass_parts`), its tracks that may pass joining the flexible budget at
+  their ceiling; one taken off that passes leaves passthrough through its gates' end first
+  (its runner stops, §9.6), and the hub takes it off only once it is back on its encoder
+  (2026-12-01; refused before). Refused: a program's number on a carrier within
   `PID_GUARD_S` of the reload that took the program there off (the PID guard, §7.1).
   **What a viewer sees** (GUIDE §15): a new channel appears in the tables at once but most
   TVs list it after a scan; one taken off shows its last picture, then nothing; a moved one
@@ -3232,8 +3298,7 @@ says (below). *restart*: refused.
 - **Carriers added and taken off [built 2026-12-01]** (class *carrier*: `carrier`,
   `carrier[]`; matched by id). The plan (`reload::plan::plan`): a carrier the new file adds
   is in `Plan::carriers_added` and each of its programs in `added`; one it lacks is in
-  `carriers_removed` and each of its programs in `removed` (a program that passes its input
-  refuses both, as for a program). What is made before anything is applied
+  `carriers_removed` and each of its programs in `removed`. What is made before anything is applied
   (`reload::CarrierFactory`, the runtime's): the carrier's mux with no program, its queue and
   tables (`on_air::CarrierTables` with no program; its versions from the state file by tsid),
   its socket (timed by the kernel as at start), its place on its interface's pacer, or a
@@ -3283,7 +3348,7 @@ says (below). *restart*: refused.
   source_id, service_type), a running carrier's socket, tsid and rate, the output's time base
   and sockets (`output`, carrier rate, pacing, interfaces), the GPU, the decoder pool, the
   state file, the control API, telemetry's exporters, the modulator's settings but
-  `clear_slots`, turning the statmux on or off, opting into or out of passthrough, `[input]
+  `clear_slots`, turning the statmux on or off, `[input]
   decode` and `clock`, the first HLS input of a plant with no schedule file. (An experiment is not configuration:
   its own file, `--experiment`, is read again at each reload and applied at once, but for a
   passing program's passthrough block; GUIDE §13.)
@@ -3342,7 +3407,8 @@ invalid or failed: the file on disk is not what runs), in `GET /api/config`'s `r
 | Table changes that wait for a frame (a switch's MGT and CVCT) are only ever one per program, and the table thread's sets wait behind them | **One per carrier in flight** (2026-12-01): the carrier's slot, taken at the stamp and given back by the mux's report |
 | Carriers: the muxes, their threads and sockets, the pacers' carriers, the self-checks, the table thread's targets, the statmux's controllers, the state file's versions, the supervisor's desired slots | **Change with a reload** (2026-12-01): `reload::CarrierFactory` (the runtime's `RtCarriers`, offline `OffCarriers`), `tb_output::pacer::Joiner` and a carrier that leaves its pacer when its feeder is finished, `tables::TableJoins` (a target dropped when its queue closes), `video::sm_carrier`, `StateFile::save` keeping every tsid's versions, the supervisor's `set_desired`; each mux thread has its own flag, set by itself when it ends, so a carrier taken off is no fall (`crew`) |
 | A track added by a reload has no ceiling in the flexible budget, and the pool was the base plus what each track left of its ceiling (saturating): an added track's rate was not taken from video | The pool is the base plus every ceiling less every holding (`FlexState::pool_ts`): an added track's whole rate comes from video, which a new carrier's pool (its video pool with its tracks' ceilings) relies on. Without a reload every track holds no more than its ceiling, so nothing changes |
-| passthrough's program map, the offline virtual clock's workers, the stop order | Unchanged by a reload by construction: everything that would change them (passthrough, telemetry) is refused; the offline clock's workers come and go with synthetic inputs (each registers when it starts and lets time go when it ends); the stop waits for every mux thread and pacer, those a reload started among them |
+| A program's passthrough is made at start: its queues to the hub and the audio thread, its gates' setup in its input's ends, its decoder's hold, its MPEG-2 encoder's reserved margin, its tracks outside the flexible audio budget, its link on the state board and its series registered once; the factory of programs a reload adds has no board | **Made anew by a reload** (2026-12-01): `ProgramFactory::pass` makes new queues and gates; `InputSet::set_pass` (a generation in the runner's key: the runner starts again with the new gates and hold); `HubSession::pass_next` (taken once the old end is idle); `Track::set_pass` (taken once idle and granted); every track in `CarrierFlex` (a track that may pass at its ceiling); `PassBook` (one link and one set of series per program, put and forgotten); a carrier a reload adds counts every track's ceiling in its pool |
+| passthrough's program map, the offline virtual clock's workers, the stop order | Unchanged by a reload by construction: a program's map lives in its runner's gates, made anew with them; telemetry is refused; the offline clock's workers come and go with synthetic inputs (each registers when it starts and lets time go when it ends); the stop waits for every mux thread and pacer, those a reload started among them |
 
 **The classes of every key.** `totalblonder --reload-classes-md` prints the table; the check
 `reload-classes` holds this copy to it, and a test (`config::tests::every_key_has_a_reload_class`)
@@ -3382,7 +3448,7 @@ inherited keys are named under `defaults`.
 | `defaults.video.raster` | switch |  |
 | `defaults.video.film` | switch |  |
 | `defaults.video.ladder` | switch |  |
-| `defaults.video.passthrough` | restart | opting in or out of passthrough changes the program's queues to the hub and the audio thread, its decoder's hold and its tracks' rate accounting, which are made at start |
+| `defaults.video.passthrough` | gates |  |
 | `defaults.video.vbv_delay` | gates |  |
 | `defaults.audio` | track |  |
 | `defaults.audio[]` | track |  |
@@ -3392,13 +3458,13 @@ inherited keys are named under `defaults`.
 | `defaults.audio[].rate_kbps` | track |  |
 | `defaults.audio[].label` | tables |  |
 | `defaults.audio[].input_track` | track |  |
-| `defaults.audio[].passthrough` | restart | opting in or out of passthrough changes the program's queues to the hub and the audio thread, its decoder's hold and its tracks' rate accounting, which are made at start |
+| `defaults.audio[].passthrough` | gates |  |
 | `defaults.audio[].trusted_dialnorm` | gates |  |
 | `defaults.standby_input` | input |  |
 | `defaults.captions.from` | switch |  |
 | `defaults.captions.file` | in place |  |
 | `defaults.captions.language` | switch |  |
-| `defaults.passthrough` | restart | opting in or out of passthrough changes the program's queues to the hub and the audio thread, its decoder's hold and its tracks' rate accounting, which are made at start |
+| `defaults.passthrough` | gates |  |
 | `defaults.importance` | in place |  |
 | `carrier` | carrier |  |
 | `carrier[]` | carrier |  |
