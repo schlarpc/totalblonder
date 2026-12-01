@@ -15,13 +15,13 @@ use totalblonder::{config, runtime};
 
 const USAGE: &str = "totalblonder --config FILE [--check [--env] [--device] [--explain]] \
                      [--offline SECONDS --out DIR [--reload-at SECONDS FILE]...] \
-                     [--duration SECONDS] [--reload]";
+                     [--duration SECONDS] [--reload [--dry-run]]";
 
 /// `--reload`: asks the server running this configuration to reload it (`POST /api/reload` on
 /// its control address, `[control] bind`), prints the report, and fails unless it was applied
 /// or nothing changed. The control address is read from the file as TOML, so a file that does
 /// not load still reaches the server, which reports why.
-fn ask_reload(text: &str) -> anyhow::Result<()> {
+fn ask_reload(text: &str, dry: bool) -> anyhow::Result<()> {
     use std::io::{Read, Write};
     // (a file that is not TOML still reaches the server, at the default address: the server
     // reports it invalid, and /healthz says so)
@@ -46,7 +46,8 @@ fn ask_reload(text: &str) -> anyhow::Result<()> {
     s.set_read_timeout(Some(Duration::from_secs(90)))?;
     write!(
         s,
-        "POST /api/reload HTTP/1.1\r\nHost: {bind}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        "POST /api/reload{} HTTP/1.1\r\nHost: {bind}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        if dry { "?dry_run=1" } else { "" }
     )?;
     let mut out = String::new();
     s.read_to_string(&mut out)?;
@@ -55,7 +56,8 @@ fn ask_reload(text: &str) -> anyhow::Result<()> {
     let report: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
     let result = report["result"].as_str().unwrap_or("?");
     println!("reload {result} (generation {})", report["generation"]);
-    for (what, key) in [("applied", "actions"), ("needs a restart", "refused")] {
+    let done = if dry { "would apply" } else { "applied" };
+    for (what, key) in [(done, "actions"), ("needs a restart", "refused")] {
         for a in report[key].as_array().into_iter().flatten() {
             println!("  {what}: {}", a.as_str().unwrap_or(""));
         }
@@ -93,6 +95,7 @@ fn real_main() -> anyhow::Result<()> {
     let mut env = false;
     let mut explain = false;
     let mut reload = false;
+    let mut dry_run = false;
     let mut reload_at: Vec<(Duration, PathBuf)> = Vec::new();
     while let Some(a) = args.next() {
         let mut val = || args.next().with_context(|| format!("{a} needs a value"));
@@ -111,6 +114,7 @@ fn real_main() -> anyhow::Result<()> {
                 return Ok(());
             }
             "--reload" => reload = true,
+            "--dry-run" => dry_run = true,
             "--reload-at" => {
                 let at: f64 = val()?.parse().context("--reload-at SECONDS FILE")?;
                 reload_at.push((Duration::from_secs_f64(at), PathBuf::from(val()?)));
@@ -125,7 +129,7 @@ fn real_main() -> anyhow::Result<()> {
     let path = cfg.with_context(|| format!("no configuration\n{USAGE}"))?;
     let text = std::fs::read_to_string(&path).with_context(|| path.display().to_string())?;
     if reload {
-        return ask_reload(&text);
+        return ask_reload(&text, dry_run);
     }
     if !reload_at.is_empty() && offline.is_none() {
         bail!("--reload-at goes with --offline (in real time: SIGHUP, or --reload)\n{USAGE}");

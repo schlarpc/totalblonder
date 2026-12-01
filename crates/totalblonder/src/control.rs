@@ -10,7 +10,8 @@
 //!   reload's report
 //! - `POST /api/reload` → reloads the configuration file, as `SIGHUP` does (SPEC §13.4), and
 //!   answers with the report: 200 applied or unchanged, 409 refused (a key needs a restart),
-//!   422 invalid, 500 failed
+//!   422 invalid, 500 failed; `POST /api/reload?dry_run=1` → the same checks and report
+//!   (result `planned` when it would apply), the modulator writes it implies, nothing applied
 //! - `POST /api/modulator/pause?minutes=N` (30 when not given, at most a day) and
 //!   `POST /api/modulator/resume` → the modulator's supervisor stops polling and writing for
 //!   that long, so a person can use the box's web UI, or goes on (SPEC §10.1); `/healthz` says
@@ -173,7 +174,8 @@ pub type Action = Arc<dyn Fn(&str) -> (&'static str, String) + Send + Sync>;
 pub type Health = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
 /// A reload, carried out when `POST /api/reload` asks: its report, or why none came.
-pub type Reload = Arc<dyn Fn() -> Result<crate::reload::Report, String> + Send + Sync>;
+/// The argument is true for a dry run (`?dry_run=1`): nothing is applied.
+pub type Reload = Arc<dyn Fn(bool) -> Result<crate::reload::Report, String> + Send + Sync>;
 
 /// A document of the state API made when it is asked for (`/api/state` field `name`).
 pub type Doc = Arc<dyn Fn() -> serde_json::Value + Send + Sync>;
@@ -281,15 +283,15 @@ impl Registry {
     }
 
     /// `POST /api/reload`: status, and the report as JSON.
-    fn reload(&self) -> (&'static str, String) {
+    fn reload(&self, dry: bool) -> (&'static str, String) {
         use crate::reload::Outcome;
         let Some(r) = &self.reload else {
             return ("404 Not Found", "no reload\n".to_owned());
         };
-        match r() {
+        match r(dry) {
             Ok(rep) => (
                 match rep.result {
-                    Outcome::Applied | Outcome::Unchanged => "200 OK",
+                    Outcome::Applied | Outcome::Unchanged | Outcome::Planned => "200 OK",
                     Outcome::Refused => "409 Conflict",
                     Outcome::Invalid => "422 Unprocessable Entity",
                     Outcome::Failed => "500 Internal Server Error",
@@ -393,7 +395,11 @@ fn respond(mut s: TcpStream, reg: &Registry) {
         },
         ("GET", _) => ("404 Not Found", "text/plain", "not found\n".to_owned()),
         ("POST", "/api/reload") => {
-            let (status, body) = reg.reload();
+            let (status, body) = reg.reload(false);
+            (status, "application/json", body)
+        }
+        ("POST", "/api/reload?dry_run=1") => {
+            let (status, body) = reg.reload(true);
             (status, "application/json", body)
         }
         ("POST", p) => {

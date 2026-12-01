@@ -370,11 +370,63 @@ switch` a reload. Evidence:
   changed. Self-check nothing at any severity; `tb-ts-verify` on the file nothing before the
   server's stop (S1 `PID-MISSING` and S2 `PTS-REPETITION` in the last second, at the end of
   the run); ffmpeg strict decode of the program clean. Plan unit test.
+- **Programs added, taken off and moved by reload [built 2026-12-01]** (SPEC §7.1, §13.4,
+  GUIDE §14–§15; class *member*). Pure crates: `tb-mux` `add_program` (the PAT, then the
+  PMT, then the changed PSIP, tied to the first key frame; nothing of the program before)
+  and `remove_program` (its last bytes, then the PAT without it, its PCR until that PAT has
+  gone); `tb-statmux` `add_program` and `remove_program`; `tb-ts-verify` now forgets a
+  program that leaves the PAT (its PCR_PID) and a source that leaves the VCT (its EIT and
+  ETT instances). One table change in flight per carrier (`on_air` slot, the mux's
+  `take_done`), which also lets a program's video and audio change in one reload. Evidence:
+  - `tb-statmux` property test, 60 seeds of random adds, removals and pool moves:
+    `Σ mux ≤ pool` after every command. `tb-mux` end-to-end tests (H.264 + E-AC-3): a
+    program added at 2 s and taken off at 6 s, table sets given while each waits; the last
+    program of a carrier taken off: `tb-ts-verify` nothing at S1–S3, PAT 0, 1, 2.
+  - Offline, HIP, `tests/reload.rs` `programs_join_and_leave_running_carriers`: added,
+    taken off, moved (carrier 2 to carrier 1, its channel and `source_id` the same), the
+    PID guard (refused 1 s after), and with the statmux; an untouched carrier
+    byte-identical to no reload; the carrier's other programs: PES identical and 0 of 2,869
+    video and 0 of 910 audio transport packets differ (no statmux); PAT 0 → 1, CVCT + 1; the
+    PAT before the new PMT and the PMT before its first packet; `tb-m2v-verify` and ffmpeg
+    `-xerror` of the added stream (from its sequence header) and the ended one (to its end
+    code); every carrier nothing at S1–S3 (`EQAM-VIDEO-DRY` among them).
+    `quick_membership_changes_complete`: a program taken off 0.1 s after it was added never
+    airs; one moved on its carrier waits for its old streams' end. TSDuck 3.x (`tstables`,
+    the flake's nixpkgs) on an offline run moving c and adding d: carrier 1 PAT versions 0,
+    1, 2 with programs 1–2, 1–3, 1–4; CVCT 0, 1, 2 ending with 20.97 A, 20.98 B, 20.99 C
+    (source 99, as on carrier 2 before), 20.100 D; carrier 2 PAT 0 → 1 (no program), CVCT
+    0 → 1 (no channel).
+  - **Storm** (bagel, HIP, real time, statmux on, two carriers to files, 300 reloads 0.5 s
+    apart cycling a program added on either carrier, taken off, moved between carriers and
+    back, a refused file and an invalid one): 115 applied, 160 refused (mostly the PID
+    guard: a number given again within 5 s), 25 invalid files that did not reach the server
+    (the client reads the control address from the broken file); the hub works the queue
+    one change at a time (about 1 s each) and ended on the last applied plan. Threads 10,
+    file descriptors 9, child processes 0 and `/dev/shm` 18 entries at every sample; resident
+    memory 431 → 440 MB, flat over the last 100 reloads; GPU memory 5,389–5,405 MB (other
+    users included); metric series between 224 and 326, following the programs on air.
+    Found by a first storm and fixed: a program added and taken off before it started held
+    its carrier's table slot for good (every later change stuck, resident memory to 476 MB);
+    a program's audio ended at the reload while its video went on (`PID-MISSING`). The
+    self-check, and `tb-ts-verify` on both 1.6 GB files: nothing at S1–S3 but one stall of
+    both pacers at 135.4 s (the machine was running the GPU test suite; no real-time
+    scheduling here): datagrams sent too late were dropped (`stale` 112 and 78), so
+    `CC-ERROR`, `PCR-DISCONTINUITY`, `PCR-REPETITION` and table intervals on both carriers'
+    untouched programs too, and EIT versions 8 → 10 where the dropped datagrams held
+    version 9 (each `SECT-VERSION-STEP` comes with a 2-packet CC gap on its PID).
+  - The modulator supervisor's desired state follows a reload when only the programs its
+    streams carry change (Stream Info, compared, never written): before, any program, codec
+    or track change was refused on a plant with a supervisor. `--reload --dry-run` (`POST
+    /api/reload?dry_run=1`): the report of a reload without applying it, with the modulator
+    writes it implies (none today).
 - **Not built (2026-12-01), refused with the key and why:** opting a stream into or out of
   passthrough (the queues to the hub and the audio thread, the decoder's hold and the
   track's place in the flexible audio budget are made at start for the streams opted in
-  then), video or audio track changes of a passthrough program; programs and carriers
-  added, removed or moved; `--experiment FILE`; reconsidering the restart-only keys.
+  then), video or audio track changes of a passthrough program, a program added or taken
+  off that passes its input; carriers added or removed (with what they imply for the
+  modulator: its desired streams and RF plan); `--experiment FILE`; reconsidering the
+  restart-only keys. A carrier's flexible audio budget keeps a place for every track it
+  ever had (a few bytes per track a reload adds).
 - Found and fixed on the way: a changed table kept its carousel schedule, so an MGT announced
   EIT-4..7 versions up to 30 s before they were sent (`MGT-VERSION`, any guide change); a
   switch from a shorter frame period to a longer one (720p → 480i, also a step down a 720p

@@ -40,6 +40,8 @@ pub enum Outcome {
     Invalid,
     /// It could not be applied (the video hub's thread is gone): nothing is applied.
     Failed,
+    /// A dry run (`--reload --dry-run`): it would be applied as the report says; nothing is.
+    Planned,
 }
 
 impl Outcome {
@@ -60,6 +62,7 @@ impl Outcome {
             Outcome::Refused => "refused",
             Outcome::Invalid => "invalid",
             Outcome::Failed => "failed",
+            Outcome::Planned => "planned",
         }
     }
 }
@@ -84,6 +87,22 @@ pub struct Report {
 }
 
 impl Report {
+    /// The modulator writes a reload implies (SPEC §13.4, §10.2): none, as a reload changes
+    /// nothing of `[modulator]` but what the box's Stream Info should list, which is
+    /// compared, never written. Listed in every report of a plant with a supervisor, so an
+    /// operator sees it before applying (`--reload --dry-run`).
+    pub fn modulator_line(device: bool, follows: bool) -> Option<String> {
+        match (device, follows) {
+            (false, _) => None,
+            (true, false) => Some("modulator: no write".into()),
+            (true, true) => Some(
+                "modulator: no write (the supervisor's desired state takes the programs each \
+                 stream carries, as Stream Info should list them)"
+                    .into(),
+            ),
+        }
+    }
+
     /// The report of a reload asked of a server that was not started from a file.
     pub fn no_file(now: i64) -> Self {
         Report {
@@ -157,7 +176,7 @@ impl Status {
     pub fn degraded(&self) -> Option<String> {
         let last = self.last.as_ref()?;
         match last.result {
-            Outcome::Applied | Outcome::Unchanged => None,
+            Outcome::Applied | Outcome::Unchanged | Outcome::Planned => None,
             r => Some(format!(
                 "the configuration file's last reload was {} (the server runs generation {}){}",
                 r.name(),
@@ -388,6 +407,18 @@ impl Reloader {
         report
     }
 
+    /// A dry run of a reload from the file at `path` (`--reload --dry-run`, `POST
+    /// /api/reload?dry_run=1`): every check and the plan as a reload makes them, the report
+    /// of what would be applied (or why not) with the modulator writes it implies; nothing is
+    /// applied, and the status and the metrics of reloads do not change.
+    pub fn dry_run(&mut self, path: &Path, now: i64) -> Report {
+        let ids = self.ids.clone();
+        let mut r = self.transaction_opt(path, now, true);
+        self.ids = ids;
+        r.generation = self.status_generation();
+        r
+    }
+
     fn status_generation(&self) -> u64 {
         self.status
             .lock()
@@ -396,6 +427,10 @@ impl Reloader {
     }
 
     fn transaction(&mut self, path: &Path, now: i64) -> Report {
+        self.transaction_opt(path, now, false)
+    }
+
+    fn transaction_opt(&mut self, path: &Path, now: i64, dry: bool) -> Report {
         let mut r = Report {
             result: Outcome::Invalid,
             generation: 0,
@@ -487,11 +522,26 @@ impl Reloader {
         };
         if p.is_empty() {
             r.result = Outcome::Unchanged;
-            self.text = text;
+            if !dry {
+                self.text = text;
+            }
+            return r;
+        }
+        if dry {
+            r.result = Outcome::Planned;
+            r.actions = p.describe();
+            r.actions.extend(Report::modulator_line(
+                self.plant.device.is_some(),
+                p.modulator.is_some(),
+            ));
             return r;
         }
         // 4. applied: the hub first (the one step that can fail), then the rest
         r.actions = p.describe();
+        r.actions.extend(Report::modulator_line(
+            self.plant.device.is_some(),
+            p.modulator.is_some(),
+        ));
         if let Err(e) = self.apply(&p, &new, now, &mut r.actions) {
             r.result = Outcome::Failed;
             r.error = Some(e);

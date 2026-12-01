@@ -1385,7 +1385,7 @@ pub struct Reloads {
 }
 
 /// What the main thread's reload hands the control API: a request, answered with the report.
-type ReloadRequest = std::sync::mpsc::SyncSender<crate::reload::Report>;
+type ReloadRequest = (std::sync::mpsc::SyncSender<crate::reload::Report>, bool);
 
 /// Every program's importance as its decoder threads read it, by service id.
 fn priorities(plant: &Plant) -> std::collections::HashMap<String, crate::decode::Priority> {
@@ -2030,10 +2030,10 @@ pub fn run_with(
             );
             reloader.host = reloads.host.clone();
             let (reload_tx, reload_rx) = std::sync::mpsc::sync_channel::<ReloadRequest>(4);
-            reg.set_reload(Arc::new(move || {
+            reg.set_reload(Arc::new(move |dry| {
                 let (tx, rx) = std::sync::mpsc::sync_channel(1);
                 reload_tx
-                    .try_send(tx)
+                    .try_send((tx, dry))
                     .map_err(|_| "a reload is already waiting".to_owned())?;
                 rx.recv_timeout(Duration::from_secs(60))
                     .map_err(|_| "the reload did not answer".to_owned())
@@ -2234,14 +2234,16 @@ pub fn run_with(
                 }
                 let asked: Option<ReloadRequest> = reload_rx.try_recv().ok();
                 if asked.is_some() || hup.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    let dry = asked.as_ref().is_some_and(|(_, d)| *d);
                     let report = match &reloads.path {
+                        Some(path) if dry => reloader.dry_run(path, unix_now()),
                         Some(path) => reloader.reload(path, unix_now()),
                         None => {
                             tracing::warn!("reload asked for: no configuration file to read");
                             crate::reload::Report::no_file(unix_now())
                         }
                     };
-                    if let Some(tx) = asked {
+                    if let Some((tx, _)) = asked {
                         let _ = tx.try_send(report);
                     }
                     continue;

@@ -1418,7 +1418,13 @@ totalblonder --config FILE --check --env        # what the server will check too
 totalblonder --config FILE --reload             # asks the running server; prints its report
 kill -HUP "$(pidof totalblonder)"               # the same, by signal (the report is in the log)
 systemctl reload totalblonder                   # on NixOS: the same as --reload
+totalblonder --config FILE --reload --dry-run   # what a reload would do; nothing applied
 ```
+
+`--dry-run` makes every check and plan a reload makes and prints what it would apply
+(result `planned`), or why it would be refused, and the modulator writes it implies (a
+reload writes nothing to the modulator today: with a supervisor it only tells it which
+programs each stream carries, which its Stream Info is compared with).
 
 `--reload` sends `POST /api/reload` to the control address the file names (`[control]
 bind`). The server reads the file again, makes every check `--check` and `--check --env`
