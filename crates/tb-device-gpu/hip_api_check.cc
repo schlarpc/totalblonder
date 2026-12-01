@@ -22,6 +22,10 @@ static_assert(tb_eq(TB_STR(hipDeviceGet), "hipDeviceGet"), "hipDeviceGet is not 
 static_assert(std::is_same<decltype(static_cast<hipError_t (*)(hipDevice_t*, int)>(&hipDeviceGet)), hipError_t (*)(hipDevice_t*, int)>::value, "type of hipDeviceGet");
 static_assert(tb_eq(TB_STR(hipDeviceGetName), "hipDeviceGetName"), "hipDeviceGetName is not hipDeviceGetName in hip/hip_runtime_api.h");
 static_assert(std::is_same<decltype(static_cast<hipError_t (*)(char*, int, hipDevice_t)>(&hipDeviceGetName)), hipError_t (*)(char*, int, hipDevice_t)>::value, "type of hipDeviceGetName");
+static_assert(tb_eq(TB_STR(hipDeviceGetPCIBusId), "hipDeviceGetPCIBusId"), "hipDeviceGetPCIBusId is not hipDeviceGetPCIBusId in hip/hip_runtime_api.h");
+static_assert(std::is_same<decltype(static_cast<hipError_t (*)(char*, int, hipDevice_t)>(&hipDeviceGetPCIBusId)), hipError_t (*)(char*, int, hipDevice_t)>::value, "type of hipDeviceGetPCIBusId");
+static_assert(tb_eq(TB_STR(hipDriverGetVersion), "hipDriverGetVersion"), "hipDriverGetVersion is not hipDriverGetVersion in hip/hip_runtime_api.h");
+static_assert(std::is_same<decltype(static_cast<hipError_t (*)(int*)>(&hipDriverGetVersion)), hipError_t (*)(int*)>::value, "type of hipDriverGetVersion");
 static_assert(tb_eq(TB_STR(hipSetDeviceFlags), "hipSetDeviceFlags"), "hipSetDeviceFlags is not hipSetDeviceFlags in hip/hip_runtime_api.h");
 static_assert(std::is_same<decltype(static_cast<hipError_t (*)(unsigned int)>(&hipSetDeviceFlags)), hipError_t (*)(unsigned int)>::value, "type of hipSetDeviceFlags");
 static_assert(tb_eq(TB_STR(hipSetDevice), "hipSetDevice"), "hipSetDevice is not hipSetDevice in hip/hip_runtime_api.h");

@@ -32,6 +32,10 @@ const RT_MUX: u8 = 30;
 const RT_VIDEO: u8 = 20;
 const RT_AUDIO: u8 = 20;
 
+/// How long after a start without a kept choice the transform kernel's sizes are timed
+/// (`crate::calibration`): the stream has settled by then.
+const CALIBRATE_AFTER: Duration = Duration::from_secs(10);
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -285,12 +289,33 @@ type LiveMap = std::collections::HashMap<crate::ids::ProgramId, LiveProg>;
 const CARD_SLOTS: u16 = 96;
 
 /// What the live inputs and the hub share for pictures on the card.
+#[derive(Clone)]
 struct CardLink {
     regions: Arc<crate::surface::Regions>,
     /// Decoder threads (one exported region each on NVIDIA).
     decoders: usize,
     /// Programs with a live input (for the size of the conversion path).
     programs: usize,
+}
+
+impl CardLink {
+    /// The link of `plant`'s inputs and hub: one region per decoder thread at start, and a
+    /// conversion path with room for every program (a reload may give any program an input).
+    fn of(plant: &Plant) -> Self {
+        CardLink {
+            regions: crate::surface::Regions::new(),
+            decoders: decoders_at_start(plant),
+            programs: plant.carriers.iter().map(|c| c.programs.len()).sum(),
+        }
+    }
+
+    /// The conversion path's device and staging bytes.
+    fn conv(&self) -> (u64, u64) {
+        (
+            crate::devconv::device_bytes(self.programs),
+            crate::devconv::stage_bytes(self.programs),
+        )
+    }
 }
 
 /// The decoder worker binary: `TB_AVWORKER`, else `tb-avworker` beside this program.
@@ -594,7 +619,8 @@ fn start_live(
     (crew, stop): (&Crew, &Arc<AtomicBool>),
     reg: &mut Registry,
     ends: Vec<crate::inputs::ProgramEnds>,
-) -> anyhow::Result<(crate::inputs::InputSet, CardLink)> {
+    link: &CardLink,
+) -> anyhow::Result<crate::inputs::InputSet> {
     let gauges = crate::decode::AdmissionGauges::default();
     for (level, g) in ["key_frames", "software", "card"]
         .iter()
@@ -619,7 +645,7 @@ fn start_live(
     let admission = crate::decode::Admission::new(plant.decode, gauges, plant.spare_cpu_cores);
     // (the worker's path is looked up when the first input starts: a plant with none at
     // start needs no worker until a reload gives it one)
-    let decoders = decoders_at_start(plant);
+    let decoders = link.decoders;
     let mut pcfg = tb_decoder_client::PoolConfig::new(if decoders > 0 {
         worker_path()?
     } else {
@@ -642,13 +668,6 @@ fn start_live(
             "come through host memory"
         }
     );
-    let link = CardLink {
-        regions: crate::surface::Regions::new(),
-        decoders,
-        // (every program may be given an input by a reload: the conversion path has room
-        // for all of them)
-        programs: plant.carriers.iter().map(|c| c.programs.len()).sum(),
-    };
     let series = crate::control::SeriesGroup::default();
     reg.add_group(series.clone());
     let mut set = crate::inputs::InputSet::new(
@@ -678,7 +697,7 @@ fn start_live(
         series,
     );
     set.apply(plant)?;
-    Ok((set, link))
+    Ok(set)
 }
 
 fn audio_tracks(
@@ -1240,13 +1259,7 @@ struct HubSetup {
     reload: Option<std::sync::mpsc::Receiver<video::HubReload>>,
 }
 
-fn hub<D: crate::surface::SurfaceDevice>(
-    dev: D,
-    setup: HubSetup,
-    clock: &dyn Clock,
-    ready: std::sync::mpsc::Sender<Result<(), String>>,
-) {
-    let _ = ready.send(Ok(()));
+fn hub<D: crate::surface::SurfaceDevice>(dev: D, setup: HubSetup, clock: &dyn Clock) {
     let _ctx = tracing::info_span!("video").entered();
     let HubSetup {
         xf_blocks,
@@ -1267,94 +1280,48 @@ fn hub<D: crate::surface::SurfaceDevice>(
     }
 }
 
-/// Starts the video hub on its own thread. The device is made on that thread (a CUDA context
-/// is current on the thread that made it, and the adapter is not `Send`); failure to make it
-/// is reported here.
-/// The size of thread block the transform kernel runs in (`video.transform_blocks`; `None`:
-/// the device's usual one). `auto` times the sizes on the card with the line-up's sessions
-/// (`tb_engine::calibrate`), on a device made for it on a thread of its own and gone again
-/// before the plant's time base is set: the timing takes up to a few seconds, which the hub
-/// cannot spend once its ticks are due. Whatever goes wrong there, the usual size runs.
-fn transform_blocks(plant: &Plant) -> Option<u32> {
-    use crate::config::TransformBlocks;
-    match plant.transform_blocks {
-        TransformBlocks::Usual => return None,
-        TransformBlocks::Fixed(n) => return Some(n),
-        TransformBlocks::Auto => {}
-    }
+/// The card a hub runs on and the digest of its kernels (none on the reference kernels).
+type CardOf = Option<(tb_device_gpu::DeviceIdentity, u64)>;
+
+/// What starts the hub once the rest of the plant is made: its setup and its clock.
+type HubGo = (HubSetup, Box<dyn Clock>);
+
+/// The video hub's thread, started before the plant's time base: the slow part of a start
+/// (the GPU's context, its arenas, the kernel image: a few hundred milliseconds) is done
+/// there first, and the thread waits for its setup ([`VideoStart::start`]).
+struct VideoStart {
+    handle: std::thread::JoinHandle<()>,
+    go: std::sync::mpsc::SyncSender<HubGo>,
+    /// The card it runs on.
+    card: CardOf,
+}
+
+/// The arenas of the hub of `plant`: room for the formats programs may step to (SPEC
+/// §12.1), the rasters they may follow (§9.4.3), a reload's switch and the spare sessions
+/// (§13.4), counted as `reload::Limits` counts them (`video::arena_configs`); the picture
+/// conversion's memory `conv` (device and staging bytes) when live pictures are converted
+/// on the card.
+fn hub_arenas(plant: &Plant, conv: Option<(u64, u64)>) -> anyhow::Result<tb_device::ArenaSizes> {
     let plans: Vec<&crate::config::ProgramPlan> = plant
         .carriers
         .iter()
         .flat_map(|c| c.programs.iter())
         .collect();
-    let cfgs = video::mpeg2_configs(&plans);
-    if cfgs.is_empty() {
-        return None;
-    }
-    let arenas = video::arena_sizes(&cfgs, 0, 0, (0, 0)).ok()?;
-    let kind = plant.video;
-    let timed = std::thread::Builder::new()
-        .name("video-calibrate".into())
-        .spawn(move || {
-            let opt = video::encoder_options();
-            match kind {
-                VideoDevice::Ref => None,
-                VideoDevice::Cuda(gpu) => CudaDevice::new(gpu as i32, arenas, &Cuda::IMAGE)
-                    .ok()
-                    .map(|d| tb_engine::calibrate::xf_blocks(d, &opt, &cfgs, 5.0).1),
-                VideoDevice::Hip(gpu) => HipDevice::new(gpu as i32, arenas, &Hip::IMAGE)
-                    .ok()
-                    .map(|d| tb_engine::calibrate::xf_blocks(d, &opt, &cfgs, 5.0).1),
-            }
+    let switching: Vec<bool> = plans
+        .iter()
+        .map(|p| {
+            plant
+                .experiment
+                .as_ref()
+                .is_some_and(|e| e.applies(&p.service) && e.switch_every.is_some())
         })
-        .ok()?
-        .join()
-        .ok()??;
-    let sizes: Vec<String> = timed
-        .median_ms
-        .iter()
-        .map(|(b, ms)| format!("{b}: {ms:.3} ms"))
-        .collect();
-    tracing::info!(
-        chosen = timed.chosen,
-        usual = timed.usual,
-        seconds = timed.took.as_secs_f64(),
-        median_tick = sizes.join(", "),
-        not_timed = timed.skipped.as_deref().unwrap_or(""),
-        "transform kernel thread blocks"
-    );
-    Some(timed.chosen)
-}
-
-#[allow(clippy::too_many_arguments, reason = "the hub thread's whole setup")]
-fn start_video(
-    plant: &Plant,
-    xf_blocks: Option<u32>,
-    flex: &[std::sync::Arc<crate::audio::CarrierFlex>],
-    sessions: Vec<HubSession>,
-    timing: HubTiming,
-    card: Option<video::CardSetup>,
-    reload: Option<std::sync::mpsc::Receiver<video::HubReload>>,
-    clock: Box<dyn Clock>,
-    (crew, stop): (&Crew, &Arc<AtomicBool>),
-) -> anyhow::Result<std::thread::JoinHandle<()>> {
-    let plans: Vec<_> = sessions.iter().map(|s| &s.plan).collect();
-    // Room for the formats programs may step to (SPEC §12.1), the rasters they may follow
-    // (§9.4.3), a reload's switch and the spare sessions (§13.4): `video::arena_configs`,
-    // which `reload::Limits` counts too.
-    let switching: Vec<bool> = sessions
-        .iter()
-        .map(|s| s.exp.as_ref().is_some_and(|e| e.switch_every.is_some()))
         .collect();
     let cfgs: Vec<_> = video::arena_configs(&plans, &switching, plant.spare_sessions)
         .into_iter()
         .map(|(_, c)| c)
         .collect();
-    let (conv_bytes, stage_bytes) = card
-        .as_ref()
-        .map_or((0, 0), |c| (c.conv_bytes, c.stage_bytes));
-    let pictures = video::h264_picture_bytes(&plans, card.is_some(), plant.spare_sessions);
-    let h264 = h264_setup(plant);
+    let (conv_bytes, stage_bytes) = conv.unwrap_or((0, 0));
+    let pictures = video::h264_picture_bytes(&plans, conv.is_some(), plant.spare_sessions);
     let arenas = video::arena_sizes(&cfgs, conv_bytes, stage_bytes, pictures)
         .map_err(|e| anyhow::anyhow!("sessions: {e}"))?;
     tracing::info!(
@@ -1363,57 +1330,268 @@ fn start_video(
         sessions = cfgs.len(),
         "video arenas"
     );
+    Ok(arenas)
+}
+
+/// Starts the video hub's thread and makes its device there (a CUDA context is current on
+/// the thread that made it, and the adapter is not `Send`); failure to make it is reported
+/// here. The hub runs once [`VideoStart::start`] gives it its setup; dropped instead, the
+/// thread ends.
+fn open_video(
+    plant: &Plant,
+    arenas: tb_device::ArenaSizes,
+    (crew, stop): (&Crew, &Arc<AtomicBool>),
+) -> anyhow::Result<VideoStart> {
+    fn wait<D: crate::surface::SurfaceDevice>(
+        dev: D,
+        card: CardOf,
+        ready: &std::sync::mpsc::Sender<Result<CardOf, String>>,
+        go: &std::sync::mpsc::Receiver<HubGo>,
+    ) {
+        let _ = ready.send(Ok(card));
+        if let Ok((setup, clock)) = go.recv() {
+            hub(dev, setup, clock.as_ref());
+        }
+    }
     let kind = plant.video;
-    let statmux = plant.statmux.map(|plan| video::StatmuxSetup {
-        plan,
-        carriers: plant
-            .carriers
-            .iter()
-            .zip(flex)
-            .map(|(c, f)| (c.id, c.video_pool_ts, f.clone()))
-            .collect(),
-        pcr_ms: plant.output.pcr_interval_ms,
-    });
-    let overload = Some(video::OverloadSetup {
-        plan: plant.overload,
-        pcr_ms: plant.output.pcr_interval_ms,
-    });
-    let setup = HubSetup {
-        xf_blocks,
-        sessions,
-        timing,
-        statmux,
-        overload,
-        card,
-        h264,
-        reload,
-    };
     let (tx, rx) = std::sync::mpsc::channel();
-    let h = crew.spawn_timely("video-hub".into(), RT_VIDEO, stop, move || match kind {
+    let (go_tx, go_rx) = std::sync::mpsc::sync_channel::<HubGo>(1);
+    let handle = crew.spawn_timely("video-hub".into(), RT_VIDEO, stop, move || match kind {
         VideoDevice::Ref => match tb_device_ref::RefDevice::new(arenas) {
-            Ok(d) => hub(Guarded::with_snapshots(d), setup, clock.as_ref(), tx),
+            Ok(d) => wait(Guarded::with_snapshots(d), None, &tx, &go_rx),
             Err(e) => {
                 let _ = tx.send(Err(format!("reference device: {e}")));
             }
         },
         VideoDevice::Cuda(gpu) => match CudaDevice::new(gpu as i32, arenas, &Cuda::IMAGE) {
-            Ok(d) => hub(guarded(d), setup, clock.as_ref(), tx),
+            Ok(d) => {
+                let card = Some((d.identity(), d.image().digest()));
+                wait(guarded(d), card, &tx, &go_rx)
+            }
             Err(e) => {
                 let _ = tx.send(Err(format!("CUDA device {gpu}: {e}")));
             }
         },
         VideoDevice::Hip(gpu) => match HipDevice::new(gpu as i32, arenas, &Hip::IMAGE) {
-            Ok(d) => hub(guarded(d), setup, clock.as_ref(), tx),
+            Ok(d) => {
+                let card = Some((d.identity(), d.image().digest()));
+                wait(guarded(d), card, &tx, &go_rx)
+            }
             Err(e) => {
                 let _ = tx.send(Err(format!("HIP device {gpu}: {e}")));
             }
         },
     })?;
     match rx.recv() {
-        Ok(Ok(())) => Ok(h),
+        Ok(Ok(card)) => Ok(VideoStart {
+            handle,
+            go: go_tx,
+            card,
+        }),
         Ok(Err(e)) => bail!(e),
         Err(_) => bail!("the video hub thread ended before starting"),
     }
+}
+
+impl VideoStart {
+    /// Starts the hub on its device with `sessions`, its tick on `clock`.
+    #[allow(clippy::too_many_arguments, reason = "the hub thread's whole setup")]
+    fn start(
+        self,
+        plant: &Plant,
+        xf_blocks: Option<u32>,
+        flex: &[std::sync::Arc<crate::audio::CarrierFlex>],
+        sessions: Vec<HubSession>,
+        timing: HubTiming,
+        card: Option<video::CardSetup>,
+        reload: Option<std::sync::mpsc::Receiver<video::HubReload>>,
+        clock: Box<dyn Clock>,
+    ) -> anyhow::Result<std::thread::JoinHandle<()>> {
+        let statmux = plant.statmux.map(|plan| video::StatmuxSetup {
+            plan,
+            carriers: plant
+                .carriers
+                .iter()
+                .zip(flex)
+                .map(|(c, f)| (c.id, c.video_pool_ts, f.clone()))
+                .collect(),
+            pcr_ms: plant.output.pcr_interval_ms,
+        });
+        let overload = Some(video::OverloadSetup {
+            plan: plant.overload,
+            pcr_ms: plant.output.pcr_interval_ms,
+        });
+        let setup = HubSetup {
+            xf_blocks,
+            sessions,
+            timing,
+            statmux,
+            overload,
+            card,
+            h264: h264_setup(plant),
+            reload,
+        };
+        if self.go.send((setup, clock)).is_err() {
+            bail!("the video hub thread ended before starting");
+        }
+        Ok(self.handle)
+    }
+}
+
+/// The size of thread block the transform kernel runs in (`[tuning.gpu] transform_blocks`;
+/// `None`: the device's usual one), and, when the sizes are to be timed once on air, the key
+/// to keep the choice under. `auto` takes the size kept in the state file for this card,
+/// driver, build of the kernels and set of formats (`crate::calibration`); without one the
+/// usual size runs. The timing is never on the path to air: it takes one to two and a half
+/// seconds of the card.
+fn transform_blocks(
+    plant: &Plant,
+    card: &CardOf,
+) -> (Option<u32>, Option<crate::calibration::XfKey>) {
+    use crate::config::TransformBlocks;
+    match plant.transform_blocks {
+        TransformBlocks::Usual => return (None, None),
+        TransformBlocks::Fixed(n) => return (Some(n), None),
+        TransformBlocks::Auto => {}
+    }
+    let Some((id, digest)) = card else {
+        return (None, None);
+    };
+    let plans: Vec<&crate::config::ProgramPlan> = plant
+        .carriers
+        .iter()
+        .flat_map(|c| c.programs.iter())
+        .collect();
+    let cfgs = video::mpeg2_configs(&plans);
+    if cfgs.is_empty() {
+        return (None, None);
+    }
+    let key = crate::calibration::XfKey::new(id, *digest, &cfgs);
+    let kept = plant
+        .state
+        .clone()
+        .map(tables::StateFile::new)
+        .and_then(|f| crate::calibration::cached(&f, &key));
+    match kept {
+        Some(n) => {
+            tracing::info!(
+                chosen = n,
+                card = id.name,
+                driver = id.driver_version,
+                "transform kernel thread blocks: as timed on this card before (state file)"
+            );
+            (Some(n), None)
+        }
+        None => {
+            tracing::info!(
+                card = id.name,
+                driver = id.driver_version,
+                kernels = key.kernels,
+                "transform kernel thread blocks: none timed for this card, driver, kernels \
+                 and formats; the usual size runs, the sizes are timed once on air and used \
+                 from the next start"
+            );
+            (None, Some(key))
+        }
+    }
+}
+
+/// Times the transform kernel's sizes on the card of `plant`, `after` the call, on a thread
+/// of its own (off the path to air), and keeps the choice in the state file
+/// (`crate::calibration`) for the next start; none if a timing is already running (`busy`).
+/// The thread's result says what was found, or why nothing was.
+fn calibrate(
+    plant: &Plant,
+    after: Duration,
+    busy: &Arc<AtomicBool>,
+) -> Option<std::thread::JoinHandle<Result<String, String>>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if busy.swap(true, Relaxed) {
+        return None;
+    }
+    let plans: Vec<&crate::config::ProgramPlan> = plant
+        .carriers
+        .iter()
+        .flat_map(|c| c.programs.iter())
+        .collect();
+    let cfgs = video::mpeg2_configs(&plans);
+    let (kind, file, busy2) = (
+        plant.video,
+        plant.state.clone().map(tables::StateFile::new),
+        busy.clone(),
+    );
+    let h = std::thread::Builder::new()
+        .name("video-calibrate".into())
+        .spawn(move || {
+            std::thread::sleep(after);
+            let r = crate::calibration::measure(kind, &cfgs);
+            busy2.store(false, Relaxed);
+            let (key, cal) = r.inspect_err(|e| {
+                tracing::warn!("transform kernel thread blocks: not timed: {e}");
+            })?;
+            let sizes: Vec<String> = cal
+                .median_ms
+                .iter()
+                .map(|(b, ms)| format!("{b}: {ms:.3} ms"))
+                .collect();
+            let kept = match &file {
+                Some(f) if cal.skipped.is_none() => {
+                    match crate::calibration::store(f, &key, &cal, unix_now()) {
+                        Ok(()) => "kept in the state file for the next start".to_owned(),
+                        Err(e) => format!("not kept: {e}"),
+                    }
+                }
+                Some(_) => "not kept (the timing was given up)".to_owned(),
+                None => "not kept (no state file)".to_owned(),
+            };
+            tracing::info!(
+                chosen = cal.chosen,
+                usual = cal.usual,
+                seconds = cal.took.as_secs_f64(),
+                median_tick = sizes.join(", "),
+                not_timed = cal.skipped.as_deref().unwrap_or(""),
+                "transform kernel thread blocks timed: {kept}"
+            );
+            Ok(format!(
+                "chosen {} (usual {}); median tick {}; {kept}\n",
+                cal.chosen,
+                cal.usual,
+                sizes.join(", ")
+            ))
+        });
+    match h {
+        Ok(h) => Some(h),
+        Err(e) => {
+            busy.store(false, Relaxed);
+            tracing::warn!("transform kernel thread blocks: no thread to time them: {e}");
+            None
+        }
+    }
+}
+
+/// `POST /api/gpu/calibrate`: times the transform kernel's sizes now and keeps the choice
+/// for the next start (`crate::calibration`).
+fn register_calibrate(reg: &mut Registry, plant: &Plant, busy: &Arc<AtomicBool>) {
+    let (plant, busy) = (plant.clone(), busy.clone());
+    reg.add_action(
+        "/api/gpu/calibrate",
+        Arc::new(
+            move |_: &str| match calibrate(&plant, Duration::ZERO, &busy) {
+                None => (
+                    "409 Conflict",
+                    "a timing of the transform kernel is running\n".to_owned(),
+                ),
+                Some(h) => match h.join() {
+                    Ok(Ok(text)) => ("200 OK", text),
+                    Ok(Err(e)) => ("500 Internal Server Error", format!("{e}\n")),
+                    Err(_) => (
+                        "500 Internal Server Error",
+                        "the timing's thread panicked\n".to_owned(),
+                    ),
+                },
+            },
+        ),
+    );
 }
 
 /// The pacer timing of an interface whose carriers are all `timed` by the kernel (or not).
@@ -1980,7 +2158,28 @@ pub fn run_with(
                 )
             });
             let (hub_tx, hub_rx) = std::sync::mpsc::sync_channel(8);
-            let video = start_video(
+            // (synthetic inputs' pictures in host memory: the conversion path)
+            let card = synthetic_inputs.then(|| {
+                let programs = plant.carriers.iter().map(|c| c.programs.len()).sum();
+                video::CardSetup {
+                    regions: crate::surface::Regions::new(),
+                    decoders: 0,
+                    region_bytes: 0,
+                    worker_bytes: 0,
+                    conv_bytes: crate::devconv::device_bytes(programs),
+                    stage_bytes: crate::devconv::stage_bytes(programs),
+                    keep: false,
+                    stats: crate::devconv::ConvStats::default(),
+                }
+            });
+            let arenas = hub_arenas(&plant, card.as_ref().map(|c| (c.conv_bytes, c.stage_bytes)))?;
+            // An offline hub ends by itself at `end`: that is not a fall.
+            let video = open_video(
+                &plant,
+                arenas,
+                (&Crew::default(), &Arc::new(AtomicBool::new(true))),
+            )?
+            .start(
                 &plant,
                 // (an offline run is not timed: its device is not a card on the clock)
                 match plant.transform_blocks {
@@ -1996,24 +2195,9 @@ pub fn run_with(
                     end: Some(end),
                     stats: video::HubStats::default(),
                 },
-                // (synthetic inputs' pictures in host memory: the conversion path)
-                synthetic_inputs.then(|| {
-                    let programs = plant.carriers.iter().map(|c| c.programs.len()).sum();
-                    video::CardSetup {
-                        regions: crate::surface::Regions::new(),
-                        decoders: 0,
-                        region_bytes: 0,
-                        worker_bytes: 0,
-                        conv_bytes: crate::devconv::device_bytes(programs),
-                        stage_bytes: crate::devconv::stage_bytes(programs),
-                        keep: false,
-                        stats: crate::devconv::ConvStats::default(),
-                    }
-                }),
+                card,
                 Some(hub_rx),
                 Box::new(vworker),
-                // An offline hub ends by itself at `end`: that is not a fall.
-                (&Crew::default(), &Arc::new(AtomicBool::new(true))),
             )?;
             let targets: Vec<TableTarget> = plant
                 .carriers
@@ -2215,7 +2399,15 @@ pub fn run_with(
             let stop = Arc::new(AtomicBool::new(false));
             // Every thread below is started through the crew: none ends unnoticed.
             let crew = Crew::default();
-            let xf_blocks = transform_blocks(&plant);
+            // The slow part of a start first, before the time base is set: the GPU's
+            // context, its arenas and the kernel image (SPEC §5.6).
+            let link = CardLink::of(&plant);
+            let video_start = open_video(
+                &plant,
+                hub_arenas(&plant, Some(link.conv()))?,
+                (&crew, &stop),
+            )?;
+            let (xf_blocks, to_time) = transform_blocks(&plant, &video_start.card);
             let epoch = Instant::now() + Duration::from_millis(200);
             let unix0 = RealClock::new(epoch, stop.clone()).unix_nanos_at(0);
             let built = build_carriers(&plant, unix0)?;
@@ -2264,7 +2456,7 @@ pub fn run_with(
             });
             let feeds = crate::schedule::Feeds::default();
             let (mut live, ends) = live_ends(&plant, p0, delay, (&mut reg, &board, &prio));
-            let (inputs, card_link) = start_live(
+            let inputs = start_live(
                 &plant,
                 &feeds,
                 p0,
@@ -2273,6 +2465,7 @@ pub fn run_with(
                 (&crew, &stop),
                 &mut reg,
                 ends,
+                &link,
             )?;
             let inputs = Arc::new(std::sync::Mutex::new(inputs));
             register_source_control(&plant, &live, &mut reg);
@@ -2300,16 +2493,17 @@ pub fn run_with(
             // The pictures of live inputs: the hub's conversion path, and for those that stay
             // on the card the regions it exports, one per decoder thread (the threads wait
             // for the hub's answer either way).
-            let card = Some(card_link).map(|link| {
+            let card = Some(link).map(|link| {
                 let stats = crate::devconv::ConvStats::default();
                 stats.register(&mut reg);
+                let (conv_bytes, stage_bytes) = link.conv();
                 video::CardSetup {
                     regions: link.regions,
                     decoders: link.decoders,
                     region_bytes: plant.card.map_or(0, |c| c.region_bytes),
                     worker_bytes: crate::surface::worker_device_bytes(plant.inputs_per_worker),
-                    conv_bytes: crate::devconv::device_bytes(link.programs),
-                    stage_bytes: crate::devconv::stage_bytes(link.programs),
+                    conv_bytes,
+                    stage_bytes,
                     keep: plant.card.is_some(),
                     stats,
                 }
@@ -2340,7 +2534,7 @@ pub fn run_with(
                 .map(|c| CarrierGauges::register(&mut reg, c))
                 .collect();
             let (hub_tx, hub_rx) = std::sync::mpsc::sync_channel(8);
-            let video = start_video(
+            let video = video_start.start(
                 &plant,
                 xf_blocks,
                 &built.flex,
@@ -2355,7 +2549,6 @@ pub fn run_with(
                 card,
                 Some(hub_rx),
                 Box::new(RealClock::new(epoch, stop.clone())),
-                (&crew, &stop),
             )?;
             let targets: Vec<TableTarget> = plant
                 .carriers
@@ -2558,6 +2751,12 @@ pub fn run_with(
                 })?);
             }
             crate::telemetry::register_process(&mut reg);
+            // The transform kernel's sizes timed on request, or once on air when none were
+            // timed for this card (never on the path to air).
+            let timing_busy = Arc::new(AtomicBool::new(false));
+            if plant.video != VideoDevice::Ref {
+                register_calibrate(&mut reg, &plant, &timing_busy);
+            }
             let reg = Arc::new(reg);
             let _instruments = tel
                 .meter()
@@ -2613,6 +2812,9 @@ pub fn run_with(
                 )?);
             }
             tracing::info!(carriers = plant.carriers.len(), "running");
+            if to_time.is_some() {
+                let _ = calibrate(&plant, CALIBRATE_AFTER, &timing_busy);
+            }
             // SIGTERM (systemd) and SIGINT stop the server cleanly: sinks flushed, statistics
             // logged.
             let signaled = Arc::new(AtomicBool::new(false));

@@ -214,6 +214,8 @@ bindings! {
     fn cuGetErrorName(CUresult, *mut *const c_char);
     fn cuDeviceGet(*mut CUdevice, c_int);
     fn cuDeviceGetName(*mut c_char, c_int, CUdevice);
+    fn cuDeviceGetPCIBusId(*mut c_char, c_int, CUdevice);
+    fn cuDriverGetVersion(*mut c_int);
     fn cuDevicePrimaryCtxSetFlags_v2(CUdevice, c_uint);
     fn cuDevicePrimaryCtxRetain(*mut CUcontext, CUdevice);
     fn cuDevicePrimaryCtxRelease_v2(CUdevice);
@@ -310,6 +312,23 @@ impl sys::Api for Cuda {
                 == CUDA_SUCCESS)
                 .then(|| CStr::from_ptr(name.as_ptr()).to_string_lossy().into_owned())
         }
+    }
+
+    unsafe fn pci_bus_id(&self, device: i32) -> Option<String> {
+        let mut id = [0 as c_char; 64];
+        // SAFETY: `id` has the length passed (less one, so that it stays NUL-terminated);
+        // CStr reads up to the NUL inside it.
+        unsafe {
+            ((self.0.cuDeviceGetPCIBusId)(id.as_mut_ptr(), id.len() as c_int - 1, device)
+                == CUDA_SUCCESS)
+                .then(|| CStr::from_ptr(id.as_ptr()).to_string_lossy().into_owned())
+        }
+    }
+
+    unsafe fn driver_version(&self) -> Option<i32> {
+        let mut v: c_int = 0;
+        // SAFETY: the out-pointer is to a local.
+        unsafe { ((self.0.cuDriverGetVersion)(&mut v) == CUDA_SUCCESS).then_some(v) }
     }
 
     unsafe fn enter(&self, device: i32) -> Result<Handle, Call> {

@@ -496,7 +496,9 @@ impl Format {
 /// fastest size is the card's, and only two cards were measured (`tb_engine::calibrate`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransformBlocks {
-    /// Timed on the card at start, with the line-up, before anything goes on air.
+    /// As timed on the card before, kept in the state file per card, driver, kernels and
+    /// formats (`crate::calibration`); timed in the background, once on air, after a start
+    /// that finds none (that start runs with the usual size).
     Auto,
     /// What the one measured card of the device's kind ran fastest with; no timing.
     Usual,

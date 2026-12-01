@@ -21,6 +21,10 @@ static_assert(tb_eq(TB_STR(cuDeviceGet), "cuDeviceGet"), "cuDeviceGet is not cuD
 static_assert(std::is_same<decltype(static_cast<CUresult (*)(CUdevice*, int)>(&cuDeviceGet)), CUresult (*)(CUdevice*, int)>::value, "type of cuDeviceGet");
 static_assert(tb_eq(TB_STR(cuDeviceGetName), "cuDeviceGetName"), "cuDeviceGetName is not cuDeviceGetName in cuda.h");
 static_assert(std::is_same<decltype(static_cast<CUresult (*)(char*, int, CUdevice)>(&cuDeviceGetName)), CUresult (*)(char*, int, CUdevice)>::value, "type of cuDeviceGetName");
+static_assert(tb_eq(TB_STR(cuDeviceGetPCIBusId), "cuDeviceGetPCIBusId"), "cuDeviceGetPCIBusId is not cuDeviceGetPCIBusId in cuda.h");
+static_assert(std::is_same<decltype(static_cast<CUresult (*)(char*, int, CUdevice)>(&cuDeviceGetPCIBusId)), CUresult (*)(char*, int, CUdevice)>::value, "type of cuDeviceGetPCIBusId");
+static_assert(tb_eq(TB_STR(cuDriverGetVersion), "cuDriverGetVersion"), "cuDriverGetVersion is not cuDriverGetVersion in cuda.h");
+static_assert(std::is_same<decltype(static_cast<CUresult (*)(int*)>(&cuDriverGetVersion)), CUresult (*)(int*)>::value, "type of cuDriverGetVersion");
 static_assert(tb_eq(TB_STR(cuDevicePrimaryCtxSetFlags), "cuDevicePrimaryCtxSetFlags_v2"), "cuDevicePrimaryCtxSetFlags is not cuDevicePrimaryCtxSetFlags_v2 in cuda.h");
 static_assert(std::is_same<decltype(static_cast<CUresult (*)(CUdevice, unsigned int)>(&cuDevicePrimaryCtxSetFlags)), CUresult (*)(CUdevice, unsigned int)>::value, "type of cuDevicePrimaryCtxSetFlags_v2");
 static_assert(tb_eq(TB_STR(cuDevicePrimaryCtxRetain), "cuDevicePrimaryCtxRetain"), "cuDevicePrimaryCtxRetain is not cuDevicePrimaryCtxRetain in cuda.h");

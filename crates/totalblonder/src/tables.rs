@@ -48,6 +48,14 @@ pub struct StateFile {
 /// The default name of the state file in the service's state directory.
 pub const STATE_FILE_NAME: &str = "state.json";
 
+/// Held while the state file is read, changed and written again: the table thread, the
+/// start and the transform kernel's timing each change one member of it.
+static STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn state_lock() -> std::sync::MutexGuard<'static, ()> {
+    STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl StateFile {
     /// The file at `path` (it need not exist yet).
     pub fn new(path: std::path::PathBuf) -> Self {
@@ -78,6 +86,26 @@ impl StateFile {
         let tmp = self.path.with_extension("tmp");
         std::fs::write(&tmp, serde_json::Value::Object(root).to_string())?;
         std::fs::rename(&tmp, &self.path)
+    }
+
+    /// The member `key` of the file, if it has one.
+    pub fn get(&self, key: &str) -> Option<serde_json::Value> {
+        let _l = state_lock();
+        self.read().remove(key)
+    }
+
+    /// Replaces the member `key` with what `f` makes of it (`None`: it has none); the other
+    /// members are kept.
+    pub fn update(
+        &self,
+        key: &str,
+        f: impl FnOnce(Option<serde_json::Value>) -> serde_json::Value,
+    ) -> std::io::Result<()> {
+        let _l = state_lock();
+        let mut root = self.read();
+        let v = f(root.remove(key));
+        root.insert(key.to_owned(), v);
+        self.write(root)
     }
 
     /// The stored versions of the carrier with `tsid` (empty when there are none).
@@ -111,6 +139,7 @@ impl StateFile {
     /// took off, one not in this run) are kept, so a carrier that comes back goes on from its
     /// last versions (SPEC §7.3). The source ids are kept as they are.
     pub fn save(&self, all: &mut [(u16, &mut Versions)]) -> std::io::Result<()> {
+        let _l = state_lock();
         let mut root = self.read();
         let mut versions = root
             .get("versions")
@@ -163,6 +192,7 @@ impl StateFile {
                 self.path.display()
             ));
         }
+        let _l = state_lock();
         let mut root = self.read();
         let ids = root
             .entry("source_ids")

@@ -97,6 +97,10 @@ pub(crate) mod sys {
         unsafe fn init(&self, ordinal: i32) -> Result<i32, Call>;
         /// The device's name.
         unsafe fn device_name(&self, device: i32) -> Option<String>;
+        /// The device's PCI bus id.
+        unsafe fn pci_bus_id(&self, device: i32) -> Option<String>;
+        /// The driver's version.
+        unsafe fn driver_version(&self) -> Option<i32>;
         /// Make the device's primary context current on this thread, with blocking-sync
         /// scheduling where it is not yet active. Returns the context's handle, or null where
         /// the runtime does not hand one out.

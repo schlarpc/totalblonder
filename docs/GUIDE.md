@@ -1395,6 +1395,15 @@ A restart keeps the table versions and the source ids in the state file (`[state
 TVs see the new tables as new. The schedule file is not configuration: the server reads it
 again every 10 seconds, with no reload.
 
+**What a restart costs.** Every carrier goes off the wire from the old server's last packet
+to the new one's first (about 1 s on the plant with the GPU's choices kept), and the modulator
+needs a little more before pictures come back (SPEC §5.6). The transform kernel's thread
+blocks (`[tuning.gpu] transform_blocks = "auto"`) are timed on the card once and kept in the
+state file; after a new GPU driver, card, server build or set of formats the first start runs
+with the card's usual size and times them in the background 10 seconds after `running` (the
+log line `transform kernel thread blocks timed`), for the next start. To time them again by
+hand: `curl -X POST http://127.0.0.1:8090/api/gpu/calibrate` (about 2 seconds of the card).
+
 **When a channel's input is bad**, force the program off it, then fix the input at leisure:
 
 ```sh

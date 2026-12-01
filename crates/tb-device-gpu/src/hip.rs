@@ -163,6 +163,8 @@ bindings! {
     fn hipDrvGetErrorName(hipError_t, *mut *const c_char);
     fn hipDeviceGet(*mut hipDevice_t, c_int);
     fn hipDeviceGetName(*mut c_char, c_int, hipDevice_t);
+    fn hipDeviceGetPCIBusId(*mut c_char, c_int, hipDevice_t);
+    fn hipDriverGetVersion(*mut c_int);
     fn hipSetDeviceFlags(c_uint);
     fn hipSetDevice(c_int);
     fn hipDeviceReset();
@@ -293,6 +295,23 @@ impl sys::Api for Hip {
                 == hipSuccess)
                 .then(|| CStr::from_ptr(name.as_ptr()).to_string_lossy().into_owned())
         }
+    }
+
+    unsafe fn pci_bus_id(&self, device: i32) -> Option<String> {
+        let mut id = [0 as c_char; 64];
+        // SAFETY: `id` has the length passed (less one, so that it stays NUL-terminated);
+        // CStr reads up to the NUL inside it.
+        unsafe {
+            ((self.0.hipDeviceGetPCIBusId)(id.as_mut_ptr(), id.len() as c_int - 1, device)
+                == hipSuccess)
+                .then(|| CStr::from_ptr(id.as_ptr()).to_string_lossy().into_owned())
+        }
+    }
+
+    unsafe fn driver_version(&self) -> Option<i32> {
+        let mut v: c_int = 0;
+        // SAFETY: the out-pointer is to a local.
+        unsafe { ((self.0.hipDriverGetVersion)(&mut v) == hipSuccess).then_some(v) }
     }
 
     unsafe fn enter(&self, device: i32) -> Result<Handle, Call> {

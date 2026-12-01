@@ -442,6 +442,42 @@ The STT (§7.4) needs UTC. The mux converts a slot time to UTC through a
 unsynchronized the STT is still sent, and the condition is exported and alarmed, because TVs
 set their clock and place guide entries from it [K] (design-inputs "Feature candidates").
 
+### 5.6 A start **[built 2026-12-01]**
+
+A restart takes every carrier off the wire from the old server's last datagram to the new
+one's first, and the modulator then needs time of its own before viewers see pictures. The
+old server's stop is clean (its streams drained, each with its end code, then PCR and
+tables). Measured on the plant in 10 restarts (wire and RF captured from before the stop):
+the wire was silent 2.4 to 2.7 s. Of that, the timing of the transform kernel's thread blocks
+(`[tuning.gpu] transform_blocks = "auto"`) took 1.1 to 1.5 s at every start, the GPU and its
+arenas about 0.4 s, and the first datagram went out 0.7 s after the server logged `running`.
+With `transform_blocks = "usual"` the silence was 1,043 and 993 ms. The new server's time base
+continues the old one: each carrier's STC offset comes from the Unix time at the new epoch
+(`runtime::stc0_for`), so the new first PCR less the old last PCR equals the wall-clock gap
+(to 0.5 ms on the plant).
+
+**The order of a start.** What is slow happens before the time base is set:
+
+1. The configuration, the state file's source ids, the modulator's credentials.
+2. The GPU: the video hub's thread makes its device (context, arenas, kernel image: 0.4 s on
+   the plant, 0.39 s on bagel's RX 7900 XTX) and waits (`runtime::open_video`).
+3. The transform kernel's thread blocks, from the state file (below): no timing.
+4. The time base (the epoch), then the carriers, inputs, audio, tables, the hub's sessions,
+   the muxes and the pacers; `running`.
+
+**The transform kernel's thread blocks** (`crate::calibration`). The fastest size of thread
+block is a property of the card, its driver, the kernels and the formats coded
+(`tb_engine::calibrate`). With `auto` it is kept in the state file (§13.3) under a key of
+exactly these: the runtime, the card's name and PCI bus id, the driver's version, a digest
+of the kernel image and the MPEG-2 formats of the plant. A start that finds it there takes
+it. One that does not (a new card, driver, build of the kernels or set of formats) runs with
+the card's usual size and times the sizes 10 s after `running`, on a device of its own
+beside the running encoder (about 2 s of the card, the encoder's ticks a little slower
+meanwhile; each size is timed under the same load), and keeps the choice for the next start.
+`POST /api/gpu/calibrate` times them again on request. Measured on bagel: the first start
+after the cache was emptied logged the usual size and, 12 s later, `chosen=64` in 2.0 s,
+kept; the next start read it back and timed nothing.
+
 ## 6. Mux
 
 The mux is written in-house **[decided]**. FFmpeg's muxer emits nothing when an encoder
@@ -2678,8 +2714,9 @@ Plain HTTP/1.1 on `[control] bind`, default `127.0.0.1:8090`. No authentication;
 address is the access control. **Built:** `GET /healthz`, `GET /api/metrics`, `GET /api/state`
 and `GET /api/config` (the plan the server runs, as `--check --explain` prints it, §13.2, with
 its reload generation and the last reload's report), `POST /api/reload` (§13.4),
-`POST /api/program/<id>/source?force=standby|slate|auto` (§9.5), and
-`POST /api/modulator/pause` and `/resume` (§10.1) (`control.rs`). **Proposed:** the rest of the list below, among them
+`POST /api/program/<id>/source?force=standby|slate|auto` (§9.5),
+`POST /api/modulator/pause` and `/resume` (§10.1), and `POST /api/gpu/calibrate` (§5.6)
+(`control.rs`). **Proposed:** the rest of the list below, among them
 the other control endpoints.
 
 ```
@@ -2764,6 +2801,8 @@ holds only what must survive a restart:
   restarts and stay unchanged when content is unchanged (§7.3).
 - `source_ids`: the service each source_id was given to. A source_id that served one service
   is never given to another (§7.1); the server refuses to start on one.
+- `transform_blocks`: per card, the transform kernel's thread blocks the last timing chose,
+  with the key it was measured under (§5.6). A start uses it only under the same key.
 
 Without a state file nothing is kept; the server warns and exports `state_persisted 0`. The
 TOML file is the source of the lineup and of all settings; the state file never overrides it.

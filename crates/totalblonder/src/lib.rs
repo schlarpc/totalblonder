@@ -32,6 +32,7 @@
 
 pub mod audio;
 pub mod audio_routes;
+pub mod calibration;
 pub mod carrier;
 pub mod check;
 pub mod config;

@@ -85,6 +85,35 @@ pub struct KernelImage {
     pub symbols: &'static str,
 }
 
+impl KernelImage {
+    /// A digest of the image and its symbols (64-bit FNV-1a): another build of the kernels
+    /// has another digest, with overwhelming likelihood. Keys what was measured with them
+    /// (the transform kernel's thread blocks, `tb_engine::calibrate`).
+    pub fn digest(&self) -> u64 {
+        let mut h = 0xCBF2_9CE4_8422_2325u64;
+        for b in self.image.iter().chain(self.symbols.as_bytes()) {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0100_0000_01B3);
+        }
+        h
+    }
+}
+
+/// Which card an adapter runs on, and with which driver: what a measurement on the card
+/// depends on beside the kernels ([`GpuDevice::identity`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceIdentity {
+    /// The runtime ("CUDA", "HIP").
+    pub runtime: &'static str,
+    /// The card's name as the runtime reports it.
+    pub name: String,
+    /// The card's PCI bus id (`domain:bus:device.function`), empty if the runtime gave none.
+    pub pci_bus_id: String,
+    /// The driver's version as the runtime reports it (`cuDriverGetVersion`,
+    /// `hipDriverGetVersion`), 0 if it gave none.
+    pub driver_version: i32,
+}
+
 /// Plans that may be in flight at once. More is a bug of the caller (a ticket never waited
 /// for), reported as `DeviceError::BadPlan` by `submit`.
 pub const MAX_IN_FLIGHT: usize = 64;
@@ -246,6 +275,10 @@ pub struct GpuDevice<R: Runtime> {
     next_ticket: u64,
     epoch: Instant,
     name: String,
+    /// The card's PCI bus id (empty if the runtime gave none).
+    pci_bus_id: String,
+    /// The driver's version (0 if the runtime gave none).
+    driver_version: i32,
 }
 
 impl<R: Runtime> std::fmt::Debug for GpuDevice<R> {
@@ -311,12 +344,18 @@ impl<R: Runtime> GpuDevice<R> {
             next_ticket: 0,
             epoch: Instant::now(),
             name: String::new(),
+            pci_bus_id: String::new(),
+            driver_version: 0,
         };
         // SAFETY: the runtime's first calls; out-pointers are to locals inside `init`.
         let device = unsafe { this.api.init(ordinal) }.map_err(|c| this.call_error(c))?;
         this.device = device;
         // SAFETY: `device` is the handle `init` returned.
         this.name = unsafe { this.api.device_name(device) }.unwrap_or_default();
+        // SAFETY: as above; the runtime is initialized.
+        this.pci_bus_id = unsafe { this.api.pci_bus_id(device) }.unwrap_or_default();
+        // SAFETY: the runtime is initialized.
+        this.driver_version = unsafe { this.api.driver_version() }.unwrap_or(0);
         // On an error `this` is dropped, which frees what `setup` made so far.
         this.setup()?;
         tracing::info!(
@@ -329,6 +368,21 @@ impl<R: Runtime> GpuDevice<R> {
     /// The device's name as the runtime reports it.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// The card and its driver.
+    pub fn identity(&self) -> DeviceIdentity {
+        DeviceIdentity {
+            runtime: R::NAME,
+            name: self.name.clone(),
+            pci_bus_id: self.pci_bus_id.clone(),
+            driver_version: self.driver_version,
+        }
+    }
+
+    /// The device image the adapter runs.
+    pub fn image(&self) -> &KernelImage {
+        &self.image
     }
 
     /// The runtime's name ("CUDA", "HIP").
