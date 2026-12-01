@@ -13,6 +13,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 use tb_timeline::{Fallback, FrameClock, FrameId, Selection, Source, Ticks27};
@@ -62,6 +63,68 @@ pub struct SourceStats {
     pub sessions: Counter,
     /// Frames received.
     pub frames: Counter,
+    /// Where the live input's pictures are shown against their times on its map (the frame
+    /// clock's placement), for the lip sync of passed sound (`crate::pass`).
+    pub placement: Placement,
+}
+
+/// Where a program's frame clock shows its live input's new pictures against their output
+/// times (`tb_timeline::FrameClock::placed`): the least and the greatest of the last second
+/// or two, 27 MHz ticks, and when last updated (process time; 0: never). Written by the video
+/// thread, read by the input's decoder thread.
+#[derive(Debug, Clone, Default)]
+pub struct Placement(Arc<PlacementCells>);
+
+#[derive(Debug, Default)]
+struct PlacementCells {
+    lo: AtomicI64,
+    hi: AtomicI64,
+    at: AtomicU64,
+}
+
+impl Placement {
+    /// The range now and when it was last updated: `None` before the first.
+    pub fn get(&self) -> Option<(i64, i64, u64)> {
+        let at = self.0.at.load(Ordering::Acquire);
+        (at > 0).then(|| {
+            (
+                self.0.lo.load(Ordering::Relaxed),
+                self.0.hi.load(Ordering::Relaxed),
+                at,
+            )
+        })
+    }
+
+    fn set(&self, lo: i64, hi: i64, at: u64) {
+        self.0.lo.store(lo, Ordering::Relaxed);
+        self.0.hi.store(hi, Ordering::Relaxed);
+        self.0.at.store(at.max(1), Ordering::Release);
+    }
+}
+
+/// The placements of the last two seconds: this second's range and the one before.
+#[derive(Debug, Default)]
+struct PlacementWindow {
+    second: u64,
+    now: Option<(i64, i64)>,
+    before: Option<(i64, i64)>,
+}
+
+impl PlacementWindow {
+    /// A new frame shown `d` after its time at display time `t`: the range of this second and
+    /// the last, published.
+    fn add(&mut self, t: u64, d: i64, out: &Placement) {
+        let s = t / crate::time::HZ;
+        if s != self.second {
+            self.before = if s == self.second + 1 { self.now } else { None };
+            self.now = None;
+            self.second = s;
+        }
+        let n = self.now.map_or((d, d), |(lo, hi)| (lo.min(d), hi.max(d)));
+        self.now = Some(n);
+        let (lo, hi) = self.before.map_or(n, |(a, b)| (a.min(n.0), b.max(n.1)));
+        out.set(lo, hi, t);
+    }
 }
 
 /// The fallback timings (SPEC §9.5).
@@ -226,6 +289,8 @@ pub struct LiveProvider {
     ctx: tracing::Span,
     /// When the source on air was cut to (process time).
     since: u64,
+    /// The live feed's placements of the last two seconds.
+    placed: PlacementWindow,
 }
 
 /// Frames whose caption data waits at most for the hub to take it (a second's worth and
@@ -273,6 +338,7 @@ impl LiveProvider {
             stats,
             ctx: tracing::Span::none(),
             since: 0,
+            placed: PlacementWindow::default(),
         }
     }
 
@@ -290,6 +356,11 @@ impl LiveProvider {
                 .as_mut()
                 .map_or(Selection::Nothing, |f| f.tick(tt))
         });
+        if let (Some(f), Selection::New(_)) = (&self.feeds[0], sel[0])
+            && let Some(d) = f.clock.placed()
+        {
+            self.placed.add(t, d.0, &self.stats.placement);
+        }
         if let Some(f) = &self.feeds[0] {
             self.stats.repeats.set(f.clock.repeats);
             let before = self.stats.drops.get();

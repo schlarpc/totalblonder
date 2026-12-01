@@ -445,6 +445,10 @@ struct PassthroughFile {
     /// Decode an opted-in program's video while it passes too (true), or leave its decoder
     /// idle then (false: SPEC §9.4).
     decode_while_passing: bool,
+    /// How far passed sound may be ahead of its pictures on air, ms (ATSC IS-191: 15).
+    max_sound_lead_ms: u64,
+    /// How far it may be behind them, ms (ATSC IS-191: 45).
+    max_sound_lag_ms: u64,
 }
 
 impl Default for PassthroughFile {
@@ -464,6 +468,8 @@ impl Default for PassthroughFile {
             max_group_mib: g.max_group_bytes >> 20,
             max_group_aus: g.max_group_aus,
             decode_while_passing: false,
+            max_sound_lead_ms: ms(g.max_sound_lead),
+            max_sound_lag_ms: ms(g.max_sound_lag),
         }
     }
 }
@@ -507,17 +513,19 @@ struct AudioFile {
     /// The input's own syncframes go on air when they are compliant (`tb_passthrough`).
     #[serde(default)]
     passthrough: bool,
-    /// Passthrough: the dialnorm values trusted for the input, one value or `[low, high]`
-    /// (default 24, A/85's −24 LKFS).
+    /// Passthrough: how the input's dialnorm is verified: `"measured"` (the default: its
+    /// decoded sound is measured, `tb_passthrough::loudness`), or one value or `[low, high]`
+    /// trusted for the input.
     dialnorm: Option<DialnormFile>,
 }
 
-/// `dialnorm = 24` or `dialnorm = [20, 31]`.
+/// `dialnorm = "measured"`, `dialnorm = 24` or `dialnorm = [20, 31]`.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum DialnormFile {
     One(u8),
     Range([u8; 2]),
+    Named(String),
 }
 
 fn eng() -> String {
@@ -2374,7 +2382,10 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
                             )));
                         }
                         let dialnorm = match d {
-                            None => tb_passthrough::DialnormPolicy::Exactly(24),
+                            None => tb_passthrough::DialnormPolicy::default(),
+                            Some(DialnormFile::Named(n)) if n == "measured" => {
+                                tb_passthrough::DialnormPolicy::default()
+                            }
                             Some(DialnormFile::One(v)) if (1..=31).contains(v) => {
                                 tb_passthrough::DialnormPolicy::Exactly(*v)
                             }
@@ -2385,8 +2396,8 @@ pub fn load(text: &str) -> Result<Plant, ConfigError> {
                             }
                             Some(_) => {
                                 return Err(rule(format!(
-                                    "program {}: audio {}: dialnorm is 1..=31, or [low, high] \
-                                     within it (A/52 §5.4.2.8)",
+                                    "program {}: audio {}: dialnorm is \"measured\" (the \
+                                     default), 1..=31, or [low, high] within it (A/52 §5.4.2.8)",
                                     p.number,
                                     k + 1
                                 )));
@@ -2841,6 +2852,15 @@ fn pass_plan(f: &PassthroughFile) -> Result<PassPlan, ConfigError> {
              must be positive, and the times within an hour",
         ));
     }
+    if f.max_sound_lead_ms > 1_000
+        || f.max_sound_lag_ms > 1_000
+        || f.max_sound_lead_ms + f.max_sound_lag_ms < 32
+    {
+        return Err(rule(
+            "passthrough max_sound_lead_ms and max_sound_lag_ms are at most 1000 each and \
+             together at least 32 (an audio frame: a passed frame cannot be moved by less)",
+        ));
+    }
     if f.max_buffer_delay_ms > 10_000 {
         return Err(rule(
             "passthrough max_buffer_delay_ms is at most 10000 (H.222.0 §2.14.3.1)",
@@ -2856,6 +2876,8 @@ fn pass_plan(f: &PassthroughFile) -> Result<PassPlan, ConfigError> {
         deep_groups: f.deep_groups,
         max_group_bytes: f.max_group_mib << 20,
         max_group_aus: f.max_group_aus,
+        max_sound_lead: ms(f.max_sound_lead_ms),
+        max_sound_lag: ms(f.max_sound_lag_ms),
         ..tb_passthrough::GateConfig::default()
     };
     // A group is released only once it is complete and verified, the claim notice before its
@@ -2918,7 +2940,8 @@ pub(crate) mod tests {
             "{ kbps = 192, passthrough = true }, \
              { language = \"spa\", layout = \"auto\", kbps = 384, passthrough = true, \
                dialnorm = [20, 31] }, \
-             { language = \"fra\", codec = \"eac3\", kbps = 192, passthrough = true }",
+             { language = \"fra\", codec = \"eac3\", kbps = 192, passthrough = true, \
+               dialnorm = 24 }",
             "",
         ))
         .unwrap();
@@ -2936,7 +2959,13 @@ pub(crate) mod tests {
         assert_eq!(p.passthrough.gate, gate);
         use tb_passthrough::{Described, DescribedChannels as C, DescribedRate as R};
         let a = |k: usize| pp.audio[k].passthrough.unwrap();
-        assert_eq!(a(0).dialnorm, tb_passthrough::DialnormPolicy::Exactly(24));
+        // dialnorm measured by default (A/53-5 §5.5), a value or range when given
+        assert_eq!(a(0).dialnorm, tb_passthrough::DialnormPolicy::default());
+        assert!(matches!(
+            a(0).dialnorm,
+            tb_passthrough::DialnormPolicy::Measured(_)
+        ));
+        assert_eq!(a(2).dialnorm, tb_passthrough::DialnormPolicy::Exactly(24));
         assert_eq!(
             a(0).described,
             Described {
@@ -2990,6 +3019,15 @@ pub(crate) mod tests {
         assert!(
             err(
                 "",
+                "",
+                "{ kbps = 192, passthrough = true, dialnorm = \"loud\" }",
+                ""
+            )
+            .contains("\"measured\"")
+        );
+        assert!(
+            err(
+                "",
                 ", passthrough = true, codec = \"h264\", vbv_delay = \"accept\"",
                 "{ kbps = 192 }",
                 ""
@@ -3016,6 +3054,33 @@ pub(crate) mod tests {
                 ""
             )
             .contains("leaves no room")
+        );
+        // the lip-sync window: IS-191's by default, set in [passthrough]
+        let p = load(&pass_cfg(
+            "[passthrough]\nmax_sound_lead_ms = 10\nmax_sound_lag_ms = 30\n",
+            ", passthrough = true",
+            "{ kbps = 192 }",
+            "",
+        ))
+        .unwrap();
+        assert_eq!(
+            (
+                p.passthrough.gate.max_sound_lead,
+                p.passthrough.gate.max_sound_lag
+            ),
+            (
+                tb_timeline::Ticks27::from_ms(10),
+                tb_timeline::Ticks27::from_ms(30)
+            )
+        );
+        assert!(
+            err(
+                "[passthrough]\nmax_sound_lead_ms = 10\nmax_sound_lag_ms = 20\n",
+                ", passthrough = true",
+                "{ kbps = 192 }",
+                ""
+            )
+            .contains("at least 32")
         );
         // the statmux's worst case: both programs passing at 15 Mbit/s fill more than the
         // pool of a 20 Mbit/s carrier

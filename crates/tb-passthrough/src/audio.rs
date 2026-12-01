@@ -44,8 +44,10 @@ use tb_media::{CodecId, Packet, Rational, StreamIndex, StreamInfo};
 use tb_timeline::Ticks27;
 
 use crate::config::{
-    AudioCodec, AudioTarget, ConfigError, DecoderFeed, DescribedChannels, DescribedRate, GateConfig,
+    AudioCodec, AudioTarget, ConfigError, DecoderFeed, DescribedChannels, DescribedRate,
+    DialnormPolicy, GateConfig,
 };
+use crate::loudness::{Judgment, Meter};
 use crate::mode::{Cause, Mode, ModeControl, ModeEvent, Status};
 use crate::rules::{At, Reason, Rule};
 use crate::switch::AudioSwitch;
@@ -59,6 +61,48 @@ const MAX_BUFFER: usize = 4 * broadcast::EAC3_MAX_FRAME_BYTES;
 
 /// The frames of a run's start its depth is measured over: 4 s.
 const SETTLE_FRAMES: i64 = 125;
+
+/// The largest step of the input's audio time stamps that anchors the track again rather
+/// than refusing it ([`Rule::AudioStep`]): 250 ms, half the timeline mapper's jump threshold
+/// (`tb_timeline::MapperConfig::reset_threshold`), well beyond what a loop of a file or a
+/// splice steps by, and short of a discontinuity of the input's time line.
+const MAX_STEP: i64 = 6_750_000;
+
+/// How far a forward step may be from a whole number of frames and still be taken for frames
+/// missing: 4 ms (the stamps of RTMP are whole milliseconds; a step of a frame and a bit is
+/// a gap).
+const WHOLE_FRAMES_SLACK: i64 = 108_000;
+
+/// Frames in a row anchored out of the lip-sync window before the track says it waits for it:
+/// 2 s (at a start the map and the pictures' placement settle within that).
+const OFF_WINDOW_FRAMES: u32 = 63;
+
+/// What the input's time stamp of an access unit says against the frame count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Continuity {
+    /// Within half a frame of the count.
+    Continuous,
+    /// A step with nothing missing: back by any amount up to [`MAX_STEP`], or forward by up
+    /// to it and not a whole number of frames.
+    Step,
+    /// Frames missing (forward by whole frames) or a step beyond [`MAX_STEP`].
+    Gap(&'static str),
+}
+
+/// [`Continuity`] of a deviation `dev` (27 MHz ticks) of a time stamp from the frame count's.
+fn continuity(dev: i64) -> Continuity {
+    if dev.saturating_abs() <= FRAME_TICKS / 2 {
+        return Continuity::Continuous;
+    }
+    if dev.saturating_abs() > MAX_STEP {
+        return Continuity::Gap("a jump");
+    }
+    let off = dev.rem_euclid(FRAME_TICKS);
+    if dev > 0 && off.min(FRAME_TICKS - off) <= WHOLE_FRAMES_SLACK {
+        return Continuity::Gap("whole frames missing");
+    }
+    Continuity::Step
+}
 
 /// An access unit released toward the multiplexer: one syncframe, or for 7.1 E-AC-3 the
 /// frames of independent substream 0 and its dependent substream.
@@ -129,6 +173,13 @@ pub struct AudioGate {
     next_frame: u64,
     /// The server holds passthrough off for this reason ([`AudioGate::set_block`]).
     block: Option<Reason>,
+    /// The measurement of a measured dialnorm policy ([`crate::loudness`]).
+    loud: Option<Meter>,
+    /// Where the program's pictures are shown against their places on its map: the least and
+    /// the greatest offset ([`AudioGate::set_placement`]).
+    placement: (i64, i64),
+    /// Frames in a row whose new anchor put them out of the lip-sync window.
+    off_window: u32,
 }
 
 /// The access unit put together so far, with its input time, arrival and reason; the session
@@ -149,6 +200,11 @@ impl AudioGate {
         if target.max_bps == 0 {
             return Err(ConfigError::ZeroRate);
         }
+        let loud = match target.dialnorm {
+            DialnormPolicy::Measured(m) if !m.valid() => return Err(ConfigError::Measure),
+            DialnormPolicy::Measured(m) => Some(Meter::new(m)),
+            DialnormPolicy::Exactly(_) | DialnormPolicy::Range(..) => None,
+        };
         let ctl = ModeControl::new(
             label.to_string(),
             cfg.hysteresis,
@@ -165,6 +221,9 @@ impl AudioGate {
             map: None,
             next_frame: 0,
             block: None,
+            loud,
+            placement: (0, 0),
+            off_window: 0,
         })
     }
 
@@ -178,15 +237,40 @@ impl AudioGate {
         self.ctl.mode()
     }
 
-    /// The mode, the reasons and the counters.
+    /// The mode, the reasons and the counters; the measured loudness, with a measured
+    /// dialnorm policy.
     pub fn status(&self) -> Status {
-        self.ctl.status()
+        let mut st = self.ctl.status();
+        st.loudness = self.loud.as_ref().and_then(Meter::status);
+        st
+    }
+
+    /// The track's sound as the decoder made it, at 48 kHz: `planes` in A/52 order with the
+    /// LFE last (mono, stereo, 5.1 or 7.1), the first sample at input time `pts` (27 MHz, the
+    /// time base the packets' time stamps are rescaled to). With a measured dialnorm policy
+    /// it is measured ([`crate::loudness`]); otherwise it is not needed. Without dynamic range
+    /// control applied: dialnorm states the coded content's loudness.
+    pub fn measure(&mut self, pts: i64, planes: &[&[f32]]) {
+        if let Some(m) = self.loud.as_mut() {
+            m.push(pts, planes);
+        }
     }
 
     /// The program's map now ([`crate::ProgramMap`]): the next run anchors on it, and a
     /// run's frames are kept within the lip-sync window of it.
     pub fn set_map(&mut self, map: Option<InputMap>) {
         self.map = map;
+    }
+
+    /// Where the program's pictures are shown against their places on its map now: from `lo`
+    /// to `hi` after it (negative: before). Passed pictures are on the map exactly (0, 0); the
+    /// encoder's are shown at the output's ticks, up to most of a tick from their times
+    /// (`tb_timeline::FrameClock::placed`, over a cadence for an input at another rate). The
+    /// lip-sync window holds the sound against the pictures where they are shown: an anchor
+    /// puts the middle of that range in the middle of the window, and a frame is in the window
+    /// when the whole range is. Default (0, 0).
+    pub fn set_placement(&mut self, lo: Ticks27, hi: Ticks27) {
+        self.placement = (lo.0.min(hi.0), lo.0.max(hi.0));
     }
 
     /// Whether a run is going on (anchored on a map or on its arrival).
@@ -254,6 +338,9 @@ impl AudioGate {
         if self.session.is_some() {
             self.leave_run(now, Rule::StreamChanged, Cause::StreamChanged);
         }
+        if let Some(m) = self.loud.as_mut() {
+            m.reset();
+        }
         let want = match self.target.codec {
             AudioCodec::Ac3 => CodecId::Ac3,
             AudioCodec::Eac3 => CodecId::Eac3,
@@ -290,6 +377,9 @@ impl AudioGate {
     pub fn end(&mut self, now: Ticks27) {
         if self.session.take().is_some() {
             self.leave_run(now, Rule::InputEnded, Cause::InputEnded);
+        }
+        if let Some(m) = self.loud.as_mut() {
+            m.reset();
         }
     }
 
@@ -462,6 +552,7 @@ impl AudioGate {
         };
         let mut reasons: Vec<Reason> = pre.into_iter().collect();
         let mut rate = 0u32;
+        let mut dialnorm = None;
         if !f.is_empty() {
             match inspect::inspect_access_unit(&f) {
                 Err(e) => reasons.push(match e {
@@ -517,6 +608,7 @@ impl AudioGate {
                     if let Some(r) = self.descriptor_reason(&info, channels) {
                         reasons.push(r);
                     }
+                    dialnorm = Some(info.dialnorm);
                     if !self.target.dialnorm.allows(info.dialnorm) {
                         reasons.push(Reason::gate(
                             Rule::AudioDialnorm,
@@ -527,26 +619,76 @@ impl AudioGate {
                 }
             }
         }
-        // continuity against the input's timestamps
+        // continuity against the input's timestamps: a step with every frame there and valid
+        // is a new anchor (`step`), a gap a refusal
+        let mut step = None;
         if let (Some(r), Some(p)) = (self.run.as_ref(), in_pts)
             && let Some((li, lj)) = r.last_in
         {
             let expect = li.saturating_add((r.frames - lj).saturating_mul(FRAME_TICKS));
             let dev = p.saturating_sub(expect);
-            if dev.saturating_abs() > FRAME_TICKS / 2 {
-                reasons.push(Reason::gate(
+            match continuity(dev) {
+                Continuity::Continuous => {}
+                Continuity::Step => step = Some(dev),
+                Continuity::Gap(why) => reasons.push(Reason::gate(
                     Rule::AudioContinuity,
-                    format!("timestamp {} from the frame count's", ms(dev)),
-                    format!("within {}", ms(FRAME_TICKS / 2)),
-                ));
+                    format!("timestamp {} from the frame count's ({why})", ms(dev)),
+                    format!(
+                        "within {}, or a step of at most {} that is not whole frames forward",
+                        ms(FRAME_TICKS / 2),
+                        ms(MAX_STEP)
+                    ),
+                )),
             }
         }
-        let feed = self.cfg.decoder_feed == DecoderFeed::Always || self.ctl.mode() != Mode::Passing;
+        // the measured loudness against dialnorm (a measured policy)
+        let mut pending = None;
+        let passing_now = self.run.as_ref().is_some_and(|r| r.passing);
+        if let (Some(m), Some(d)) = (self.loud.as_mut(), dialnorm) {
+            match m.judge(in_pts, d, passing_now) {
+                Judgment::Ok => {}
+                Judgment::Pending(o, r) => {
+                    pending = Some(Reason::gate(Rule::AudioLoudness, o, r).at(at));
+                }
+                Judgment::Refuse(o, r) => reasons.push(Reason::gate(Rule::AudioLoudness, o, r)),
+            }
+        }
+        if pending.is_none() {
+            self.ctl
+                .unnote(&Reason::gate(Rule::AudioLoudness, "", "").rule);
+        }
         if !reasons.is_empty() {
             let reasons = reasons.into_iter().map(|r| r.at(at)).collect();
             self.refuse(now, reasons, &f, in_pts, arrival);
             return;
         }
+        if let Some(dev) = step {
+            // Nothing is missing: the input's own time line stepped (a looping file whose
+            // sound is longer or shorter than its pictures, a splice). The run ends as at a
+            // slip, before this frame, and this frame anchors the next on the map; a passing
+            // track is back after the short resume time.
+            let r = Reason::gate(
+                Rule::AudioStep,
+                format!(
+                    "the input's time stamps stepped {} with no frame missing",
+                    ms(dev)
+                ),
+                "a new anchor on the program's map",
+            )
+            .at(at);
+            if let Some(run) = self.run.take()
+                && run.passing
+            {
+                let at = run.anchor + run.frames * FRAME_TICKS;
+                self.out
+                    .push_back(AudioOutput::Switch(AudioSwitch::ToEncoder {
+                        at: Ticks27(at),
+                    }));
+                let ev = self.ctl.leave(now, r, Cause::Slip);
+                self.out.push_back(AudioOutput::Event(ev));
+            }
+        }
+        let feed = self.cfg.decoder_feed == DecoderFeed::Always || self.ctl.mode() != Mode::Passing;
         if feed {
             self.decode(&f, in_pts, arrival);
         }
@@ -597,12 +739,15 @@ impl AudioGate {
         }
         let deep = run.deep >= self.cfg.deep_groups.max(1);
         self.ctl.depth = Some((Ticks27(slack), Ticks27(drift)));
-        // where the frame is against its place on the map now: positive, behind
+        // where the frame is against its pictures on air: against its place on the map now,
+        // less where the pictures of that place are shown (positive: the sound behind)
+        let (lo, hi) = self.placement;
         let sync = match (self.map, in_pts) {
             (Some(m), Some(p)) => Some(pts.saturating_sub(m.map(p).0)),
             _ => None,
         };
-        self.ctl.sync = sync.map(Ticks27);
+        self.ctl.sync = sync.map(|e| Ticks27(e.saturating_sub(lo.saturating_add(hi) / 2)));
+        self.ctl.placement = Some((Ticks27(lo), Ticks27(hi)));
         let slip = if slack < self.cfg.min_slack.0 {
             Some(self.slip_reason(format!("slack {}", ms(slack))))
         } else if deep {
@@ -620,6 +765,12 @@ impl AudioGate {
         }
         let passing = run.passing;
         let enough = self.ctl.compliant(Ticks27(FRAME_TICKS));
+        let off_window = slip
+            .as_ref()
+            .is_some_and(|r| r.rule.id == Rule::AudioSync.info().id);
+        if !off_window {
+            self.off_window = 0;
+        }
         if passing {
             self.out.push_back(AudioOutput::Release(ReleasedFrame {
                 data: f,
@@ -630,7 +781,13 @@ impl AudioGate {
             if let Some(ev) = self.ctl.held_off(now) {
                 self.out.push_back(AudioOutput::Event(ev));
             }
-        } else if enough && pts - now.0 >= self.cfg.encoder_lead.0 {
+        } else if enough && let Some(r) = pending {
+            // compliant frame by frame, its loudness not yet measured long enough: it waits
+            // (on air through the encoder meanwhile), said once
+            if let Some(ev) = self.ctl.wait(now, r) {
+                self.out.push_back(AudioOutput::Event(ev));
+            }
+        } else if enough && !off_window && pts - now.0 >= self.cfg.encoder_lead.0 {
             let ev = self.ctl.enter(now);
             self.out.push_back(AudioOutput::Event(ev));
             self.out
@@ -658,6 +815,17 @@ impl AudioGate {
                 self.out.push_back(AudioOutput::Event(ev));
             } else if !sync_only {
                 self.ctl.restart_count();
+            } else {
+                // the window cannot hold the sound from the anchor the grid gives (pictures
+                // placed over more of the window than an audio frame leaves): said once when
+                // it has lasted 2 s (not at a start, while the map and the pictures settle);
+                // it anchors again at the next frame, its hysteresis counted from there
+                self.off_window = self.off_window.saturating_add(1);
+                if self.off_window >= OFF_WINDOW_FRAMES
+                    && let Some(ev) = self.ctl.wait(now, r)
+                {
+                    self.out.push_back(AudioOutput::Event(ev));
+                }
             }
             // (a shadow run off the map anchors again at the next frame: the stream itself is
             // compliant, its hysteresis goes on)
@@ -669,19 +837,39 @@ impl AudioGate {
     }
 
     /// The reason a frame `e` from its place on the map (positive: behind) is out of the
-    /// lip-sync window, if it is.
+    /// lip-sync window against its pictures on air, if it is: the pictures of that place are
+    /// shown from [`AudioGate::set_placement`]'s `lo` to `hi` after it, so the sound is from
+    /// `e − hi` to `e − lo` behind them, and all of that must be in the window.
     fn sync_reason(&self, e: i64) -> Option<Reason> {
         let (lead, lag) = (self.cfg.max_sound_lead.0, self.cfg.max_sound_lag.0);
-        if (-lead..=lag).contains(&e) {
+        let (lo, hi) = self.placement;
+        let (least, most) = (e.saturating_sub(hi), e.saturating_sub(lo));
+        if least >= -lead && most <= lag {
             return None;
         }
-        let what = if e < 0 {
+        let pictures = if lo == hi {
+            format!("its pictures shown {} after their place", ms(lo))
+        } else {
             format!(
-                "the sound {} ahead of its place on the program's map",
-                ms(-e)
+                "its pictures shown {} to {} after their place",
+                ms(lo),
+                ms(hi)
+            )
+        };
+        let what = if least < -lead {
+            format!(
+                "the sound up to {} ahead of its pictures ({} from its place on the \
+                 program's map, {pictures})",
+                ms(-least),
+                ms(e)
             )
         } else {
-            format!("the sound {} behind its place on the program's map", ms(e))
+            format!(
+                "the sound up to {} behind its pictures ({} from its place on the program's \
+                 map, {pictures})",
+                ms(most),
+                ms(e)
+            )
         };
         Some(Reason::gate(
             Rule::AudioSync,
@@ -691,10 +879,13 @@ impl AudioGate {
     }
 
     /// The anchor of a run whose first frame has input time `p` on `map`: the grid frame
-    /// nearest the middle of the lip-sync window.
+    /// nearest to where the middle of the pictures' placement is in the middle of the
+    /// lip-sync window.
     fn anchor_on(&self, map: InputMap, p: i64) -> i64 {
         let mid = (self.cfg.max_sound_lag.0 - self.cfg.max_sound_lead.0) / 2;
-        self.grid_near(map.map(p).0.saturating_add(mid))
+        let (lo, hi) = self.placement;
+        let center = lo.saturating_add(hi) / 2;
+        self.grid_near(map.map(p).0.saturating_add(mid).saturating_add(center))
     }
 
     /// The reason for a slip of the hold's depth.

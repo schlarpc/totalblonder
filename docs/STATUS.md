@@ -370,6 +370,52 @@ Not verified: the rate fault for H.264 (the spliced 9 Mbit/s program is refused 
 x264 worker is slow to start (its first pictures are shed: seen once before the floor fix,
 a 667 ms step); nixark; TVs.
 
+**Dialnorm measured, stamp steps, the window against the pictures on air, a still map
+(2026-11-30, bagel, RX 7900 XTX).** Real time, the video transcoded, the sound passed; the
+sync clips of the run above (flash and beep every 1.001 s) and two more: a 1080p29.97 H.264
+clip with AC-3 stereo of dialnorm 15 (its loudness −15.3 LKFS by ffmpeg's `ebur128`), and the
+server's own 480i H.264 program as an input whose video passes.
+
+- **The map stays still (SPEC §5.3).** Before, 25 minutes, two file inputs and one UDP input
+  from a sender on this host's clock: every map moved 3.0 ms a minute all run long (the
+  mapper's depth term at its 50 ppm clamp, working off the depth of a slow first picture),
+  5 `PT-A-SYNC` slips in 75 track-minutes, a track every 10 to 11 minutes. After, the same
+  25 minutes: the file tracks' sound 15.8 → 15.6 ms and 11.6 → 11.4 ms from its pictures, the
+  UDP input's map 7.5 ms in its first 15 minutes and then still, its sound on air 0.4 to
+  0.7 ms from its pictures throughout (the frame clock follows a locked input's phase): no
+  slip.
+- **On air, measured beep minus flash** (`tools/rfprobe/sync.py`'s method), over the first
+  330 s: a 59.94 Hz source on 720p59.94, 15.5 ms on all 322 beeps while passing (the gate
+  said 15.8; −0.5 ms while encoded before); a 23.976 Hz source on 1080i29.97, 14.5 to 15.5 ms
+  (276 and 40 beeps; the gate: 11.6 ms against the middle of its pictures, shown −1.3 to
+  7.1 ms from their places; until today 47.8 to 48.8 ms); a 59.94 Hz source over UDP,
+  median 0.2 ms; a 29.97 Hz source on 1080i29.97, 16.8 ms on every beep passing (the gate
+  17.1 to 17.2 ms; −0.2 ms encoded). With the video passing (pictures exactly on the map), the
+  input's own offsets plus 10.5 ms, then plus 20.1 ms after a re-anchor: the gate's own
+  numbers, to 0.1 ms. (An interlaced program is measured on decoded frames, so a picture first
+  shown in a frame's second field reads up to a field off.)
+- **A looping clip whose sound is 28 ms longer than its pictures** (a 30 s loop): 49
+  `PT-A-STEP` lines in 25 minutes, one a loop ("stepped −27.7 ms with no frame missing"), each
+  followed by passthrough again 3.0 s later (`compliant for 3008 ms of 3000`), never the 10 s
+  of the hysteresis (until today: 10 s encoded every loop). On air every passed stretch was
+  within the window: 1.8 to 41.9 ms by stretch, the new anchors falling where the 32 ms grid
+  puts them. The beep at each loop's seam, encoded, read 30.8 to 68.4 ms: the encoder's sound
+  across a seam whose sound overlaps (not the passed sound).
+- **Dialnorm measured.** The 29.97 Hz clip, dialnorm 15, measured −15.0 to −15.5 LKFS: it
+  waited (one `waiting` line: "−15.0 LKFS over 7 s ... of the 180 s needed") until 3 minutes of
+  sound above the gates (a beep clip has a beep in under half of its 400 ms blocks: about
+  6.5 minutes), then passed and stayed passing to the end, `loudness: agrees`. Tests with
+  synthetic content at known loudness (`tests/loudness.rs`): the right dialnorm passes 182 to
+  186 s after the start; 4 dB wrong is refused with the measure, the dialnorm and the window
+  in the reason, and judged again 3 minutes later; 1.9 dB off passes; a scene 20 LU quieter
+  for five minutes and a minute of silence do not trip a passing track; a change of dialnorm
+  leaves at the frame and passes again 3 minutes later; content 5 dB louder under an
+  unchanged dialnorm leaves 93 to 100 s later. The meter costs about 1 ms of a core a second
+  of stereo sound; the AC-3 decode the server did anyway (5.1 at 384 kbit/s: 0.13 % of a core).
+
+Not verified: dialnorm against real programs with dialog, music and effects (only beeps and
+tones); a frame-clock wrap under passed sound (none in these runs); nixark; TVs.
+
 ### 1.7 The modulator
 
 | Item | State |

@@ -2025,6 +2025,7 @@ name = "tb-passthrough"
 version = "0.0.0"
 dependencies = [
  "tb-ac3",
+ "tb-audio",
  "tb-h264",
  "tb-m2v-verify",
  "tb-media",

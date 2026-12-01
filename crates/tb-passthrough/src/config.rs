@@ -173,25 +173,38 @@ impl Layout {
     }
 }
 
-/// The dialnorm a passed-through track must carry.
+/// How a passed-through track's dialnorm is verified.
 ///
-/// ATSC A/85 §5 requires dialnorm to match the content's measured loudness. The gate does not
-/// decode, so it cannot measure loudness; the configuration says which dialnorm values the
-/// operator trusts for this input instead.
+/// A/53 Part 5 §5.5 requires dialnorm to state the loudness of the coded content; any value
+/// from 1 to 31 is legal if it is true. By default the gate measures it
+/// ([`DialnormPolicy::Measured`], [`crate::loudness`]): the server gives the gate the track's
+/// decoded sound ([`crate::AudioGate::measure`]). A fixed value or range is the operator's
+/// word for the input instead (A/85 §7.3.5: content delivered at a loudness agreed with its
+/// originator).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DialnormPolicy {
     /// Exactly this value (24: the −24 LKFS of A/85, which the server's own tracks carry).
     Exactly(u8),
     /// Within this range, inclusive.
     Range(u8, u8),
+    /// Any value that the measured loudness agrees with ([`crate::loudness`]).
+    Measured(crate::loudness::Measure),
+}
+
+impl Default for DialnormPolicy {
+    fn default() -> Self {
+        DialnormPolicy::Measured(crate::loudness::Measure::default())
+    }
 }
 
 impl DialnormPolicy {
-    /// Whether `dialnorm` meets the policy.
+    /// Whether `dialnorm` meets the policy frame by frame (a measured policy takes any value:
+    /// the measure judges it).
     pub fn allows(self, dialnorm: u8) -> bool {
         match self {
             DialnormPolicy::Exactly(v) => dialnorm == v,
             DialnormPolicy::Range(lo, hi) => (lo..=hi).contains(&dialnorm),
+            DialnormPolicy::Measured(_) => true,
         }
     }
 }
@@ -201,6 +214,11 @@ impl std::fmt::Display for DialnormPolicy {
         match self {
             DialnormPolicy::Exactly(v) => write!(f, "{v}"),
             DialnormPolicy::Range(lo, hi) => write!(f, "{lo} to {hi}"),
+            DialnormPolicy::Measured(m) => write!(
+                f,
+                "the measured loudness within ±{:.1} dB",
+                f64::from(m.tolerance) / 10.0
+            ),
         }
     }
 }
@@ -361,6 +379,12 @@ pub enum ConfigError {
     /// The ceiling is zero.
     #[error("the ceiling bit rate is zero")]
     ZeroRate,
+    /// A measured dialnorm policy's settings cannot be worked with.
+    #[error(
+        "dialnorm measure: entry, window and gate span must be positive, each at most the next \
+         and a day; the tolerance at most 10 dB"
+    )]
+    Measure,
 }
 
 impl GateConfig {

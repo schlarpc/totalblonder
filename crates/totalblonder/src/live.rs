@@ -959,6 +959,14 @@ pub fn run_decoder(
                         continue;
                     };
                     let Some(pts) = a.desc.pts else { continue };
+                    let planes: Vec<Vec<f32>> = (0..usize::from(a.desc.channels))
+                        .filter_map(|c| a.channel(c))
+                        .collect();
+                    // a passed track's loudness is measured on its decoded sound, passing or
+                    // not (`tb_passthrough::loudness`)
+                    if let Some(p) = pass.as_mut() {
+                        p.decoded_audio(ks, to_ticks(pts, tb), &planes, a.desc.sample_rate);
+                    }
                     // Audio follows the video's session; before the first picture it waits.
                     let Some(at) = mapper.map(Ticks27(to_ticks(pts, tb))) else {
                         continue;
@@ -1001,9 +1009,6 @@ pub fn run_decoder(
                         };
                         fmt = Some(tb_audio::pipeline::InputFormat { rate, layout });
                     }
-                    let planes: Vec<Vec<f32>> = (0..usize::from(a.desc.channels))
-                        .filter_map(|c| a.channel(c))
-                        .collect();
                     for &k in ks {
                         let (Some(tx), Some(told)) = (target.audio.get(k), format_sent.get_mut(k))
                         else {

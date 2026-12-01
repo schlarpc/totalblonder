@@ -188,12 +188,18 @@ rules! {
     /// Audio: layout.
     AudioLayout, "PT-A-LAYOUT", "A/52 Table A4.5 (num_channels); the track's layout",
         "The coding mode (acmod, lfeon) is one the track's layout allows.";
-    /// Audio: dialnorm policy.
-    AudioDialnorm, "PT-A-DIALNORM", "A/85 §5 (dialnorm must match the content's loudness); configured policy",
-        "dialnorm is what the track's policy requires: loudness cannot be measured without decoding, so the policy stands in for it.";
+    /// Audio: dialnorm is not the value (or within the range) the track's fixed policy names.
+    AudioDialnorm, "PT-A-DIALNORM", "A/53-5 §5.5; A/85 §7.3 (fixed dialnorm); the track's configured value or range",
+        "dialnorm is the value, or within the range, the track's configuration trusts for the input (`dialnorm = 24`, `[low, high]`).";
+    /// Audio: dialnorm does not state the loudness measured (the default policy).
+    AudioLoudness, "PT-A-LOUDNESS", "A/53-5 §5.5; A/85 §5.2.3, §5.2.4, §5.2.7, §6, §7.1 (±2 dB); BS.1770-4 Annex 1",
+        "The track's dialnorm states the BS.1770-4 gated loudness of its decoded full program mix within 2 dB, measured over at least 3 minutes of the content since dialnorm last changed and then over its last 10 minutes.";
     /// Audio: continuity.
     AudioContinuity, "PT-A-CONTINUITY", "design decision 3",
-        "Consecutive syncframes are 32 ms apart in the input's timestamps.";
+        "Consecutive syncframes are 32 ms apart in the input's timestamps; input lost, a step forward by whole frames (frames missing) or a step of more than 250 ms is a gap.";
+    /// Audio: the input's time stamps stepped with nothing lost.
+    AudioStep, "PT-A-STEP", "design decision 3; ATSC IS-191 (the new anchor in the lip-sync window)",
+        "A step of the input's audio time stamps with every frame present and valid (a looping file whose sound is longer than its pictures, a splice) anchors the track again, as a slip does: back after the short resume time.";
     /// Audio: late.
     AudioLate, "PT-A-LATE", "SPEC §6.3 (audio lead)",
         "A frame is verified before it may enter the multiplexer (its PTS less the audio lead).";

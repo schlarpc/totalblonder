@@ -58,9 +58,10 @@
 //!   air): headers, structure, timing and the HRD; no entropy decoding.
 //! - AC-3 and E-AC-3: `tb_ac3::inspect` (framing, header facts, CRCs),
 //!   `tb_ac3::broadcast::check`, and what the track's PMT descriptor says ([`Described`]).
-//! - Loudness (A/85: dialnorm must match the measured loudness) cannot be checked without
-//!   decoding. It is a policy ([`DialnormPolicy`]): the dialnorm values the operator trusts
-//!   for the input.
+//! - Loudness (A/53-5 §5.5: dialnorm states the content's loudness): measured by default
+//!   from the track's decoded sound, which the server gives the gate
+//!   ([`AudioGate::measure`], [`loudness`]: BS.1770-4, A/85's ±2 dB); or a fixed value or
+//!   range the operator trusts for the input ([`DialnormPolicy`]).
 //!
 //! # Use, for one program
 //!
@@ -85,6 +86,7 @@ pub mod audio;
 pub mod config;
 pub mod delivery;
 mod h264;
+pub mod loudness;
 mod m2v;
 pub mod mode;
 pub mod program;
@@ -98,6 +100,7 @@ pub use config::{
     DialnormPolicy, GateConfig, Layout, Scan, VbvDelay, VideoCodec, VideoTarget,
 };
 pub use delivery::{ClaimInterval, MuxParams, RateClaim};
+pub use loudness::{LoudnessStatus, Measure, Verdict};
 pub use mode::{Cause, Mode, ModeEvent, Stats, Status};
 pub use program::{MapSource, ProgramMap};
 pub use rules::{At, Reason, Rule, RuleId, Source};

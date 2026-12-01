@@ -14,6 +14,7 @@ tb-timeline.workspace = true
 tb-m2v-verify.workspace = true
 tb-h264.workspace = true
 tb-ac3.workspace = true
+tb-audio.workspace = true
 
 [lints]
 workspace = true

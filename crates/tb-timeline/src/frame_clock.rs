@@ -79,6 +79,8 @@ pub struct FrameClock {
     last_at: Option<i64>,
     /// Running average of the input frame interval.
     interval: Option<i64>,
+    /// How far after its output time the last new frame was shown (`tick − at`).
+    placed: Option<i64>,
 }
 
 impl FrameClock {
@@ -146,6 +148,7 @@ impl FrameClock {
                 if let Some(p) = p {
                     self.follow(at.saturating_sub(t), p);
                 }
+                self.placed = Some(t.saturating_sub(at));
                 self.shown = Some(id);
                 return Selection::New(id);
             }
@@ -179,6 +182,14 @@ impl FrameClock {
     /// The frame on screen, if any.
     pub fn shown(&self) -> Option<FrameId> {
         self.shown
+    }
+
+    /// Where the last new frame was shown against its output time: the tick it was shown at
+    /// less its time (positive: shown after it; within `[−3P/4, 3P/4]` while locked, the
+    /// module documentation). The sound, which the map places exactly, is that much ahead of
+    /// the picture on air.
+    pub fn placed(&self) -> Option<Ticks27> {
+        self.placed.map(Ticks27)
     }
 
     /// The selection offset `o` (see the module documentation).

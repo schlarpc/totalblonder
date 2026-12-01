@@ -682,7 +682,7 @@ number = 1
 service = "news"
 live = "studio"
 video = { format = "1080i29.97", max_kbps = 15000, passthrough = true }
-audio = [ { language = "eng", layout = "5.1", kbps = 384, passthrough = true, dialnorm = 24 } ]
+audio = [ { language = "eng", layout = "5.1", kbps = 384, passthrough = true } ]
 ```
 
 **What passes.** Only an input in the program's own codec and format class: the `codec`,
@@ -727,11 +727,40 @@ a DVD with few of them (some have one every minute or two) waits for one, with
 |---|---|---|
 | MPEG-2 | Every header and every macroblock (`tb-m2v-verify`, SCTE 43 rules for cable), group length, the decoder buffer in the transport stream (T-STD) at the rate the mux will use, `vbv_delay` against the picture sizes (H.262 Annex C.3.1) | Annex C's buffer over the whole sequence (the T-STD is what governs a transport stream); field pictures are refused |
 | H.264 | Headers, picture order and timing, the buffer model and the cable rules (`tb_h264::verify`, SCTE 128), profile and level against the PMT | The slice data itself (no entropy decoding) |
-| AC-3, E-AC-3 | Framing, both CRCs, A/53's rules (48 kHz, bsid, rate; one substream of at most 5.1, or 7.1 on a `parameterized` service), constant rate, the descriptor, dialnorm against `dialnorm`. Checked and passed by whole access unit (7.1: both substreams) | Loudness: it is not measured. `dialnorm` says which values you trust the input to carry correctly (default 24, A/85's −24 LKFS; `[low, high]` for a range) |
+| AC-3, E-AC-3 | Framing, both CRCs, A/53's rules (48 kHz, bsid, rate; one substream of at most 5.1, or 7.1 on a `parameterized` service), constant rate, the descriptor; dialnorm against the loudness measured (below). Checked and passed by whole access unit (7.1: both substreams) | The dialog alone: the loudness measured is that of the whole mix |
 
 A stream also stops passing when input is lost (a TS continuity gap), when the input stalls or
 ends, when its producer's clock drifts too far from ours, and while the program shows its
 standby input or the slate.
+
+**Loudness (dialnorm).** A/53 Part 5 §5.5 says a track's dialnorm must state the loudness of
+its content. Any value from 1 to 31 is legal if it is true. By default (`dialnorm =
+"measured"`) the server measures it: the track's sound is decoded all the time (also while it
+passes), without the stream's dynamic range control, and measured as ITU-R BS.1770-4 measures
+it (the whole mix but the LFE, gated). A track passes when its dialnorm and the measure agree
+within 2 dB (A/85 §6, §7.1), over at least 3 minutes of sound above the gates since dialnorm
+last took its value; meanwhile it goes through the encoder, which costs nothing on air. Passing,
+it is measured over its last 10 minutes and leaves when they disagree by more than 2 dB.
+Silence and quiet scenes (10 dB or more below the content's level) are left out of the
+measure. A change of dialnorm is new content, measured anew: the track leaves at the frame
+where it changes and passes again 3 minutes later if the new value is right. The line says
+the rule, what was measured, the dialnorm and the window:
+
+```
+WARN passthrough.mode ... stream=audio.1 from=passing to=transcoding cause=refused
+  reason.0.rule=PT-A-LOUDNESS
+  reason.0.observed="-19.6 LKFS over 600 s of the content since dialnorm became 24 (594 s of
+    it above the gates)"
+  reason.0.required="dialnorm 24 stating the measured loudness: -24.0 LKFS within ±2.0 dB
+    (A/53-5 §5.5; A/85 §6, §7.1); BS.1770-4 gated full mix, at least 180 s gated, then over
+    the last 600 s"
+```
+
+A program whose dialnorm states its dialog, with loud music or effects around it, measures
+louder than its dialog and may be transcoded. If you know an input's loudness from its
+originator (A/85 §7.3.5), `dialnorm = 24` passes that value only, and `dialnorm = [20, 31]` a
+range, without measuring. `/api/state` shows `dialnorm`, `loudness_lkfs`, `loudness_gated_s`
+and `loudness` (`pending`, `agrees`, `disagrees`) for each track.
 
 **MPEG-2 `vbv_delay`.** `vbv_delay = "accept"` (the default) passes a coded `vbv_delay` once
 it is checked, and the PMT carries an STD_descriptor that tells receivers to use the leak
@@ -760,16 +789,27 @@ gap. Video and each track pass on their own: the picture may pass while the soun
 and the reverse, on one timeline. A track can pass whatever the video does (also when the
 video is refused or in another format).
 
-**Lip sync of passed sound.** Passed sound is put on the program's timeline, where its
-pictures are (passed or encoded), within ATSC IS-191's window: at most 15 ms ahead of its
-pictures and at most 45 ms behind. It starts in the middle (1 ms ahead to 31 ms behind) and
-stays as long as the timeline moves less than the rest of the window. When the timeline moves
-further (an input whose clock drifts far from ours), the track goes through the encoder for
-3 s and then passes again in the middle of the window (`PT-A-SYNC`). `sync_ms` in
-`/api/state` and the metrics `passthrough_sound_late_ms` and `passthrough_sound_early_ms`
-show where it is. Encoded pictures from an input at another frame rate are shown on the
-output's frame ticks, up to about a frame from their time, and that adds to what you measure
-on air (measured: 48.8 ms behind at 29.97 Hz from a 23.976 Hz input).
+**Lip sync of passed sound.** Passed sound is kept within ATSC IS-191's window of its pictures
+as they are shown: at most 15 ms ahead of them and at most 45 ms behind (`[passthrough]
+max_sound_lead_ms`, `max_sound_lag_ms`). Passed pictures are exactly on the program's
+timeline; encoded ones are shown at the output's frame or field ticks, up to most of a tick
+from their time, and for an input at another frame rate at several places in turn. The server
+measures where its frame clock shows them (`pictures_ms` in `/api/state`: the least and the
+greatest offset of the last second or two) and puts the sound in the middle of the window
+against them. Passed sound moves in whole 32 ms frames, so when the pictures are shown over
+more than 28 ms of offsets, some starting points cannot keep every frame in the window: the
+track then waits and says so (`PT-A-SYNC`, cause `waiting`). When the timeline or the
+pictures move further than the window (an input whose clock drifts far from ours), the track
+goes through the encoder for 3 s and passes again in the middle (`PT-A-SYNC`). `sync_ms` and
+the metrics `passthrough_sound_late_ms` and `passthrough_sound_early_ms` show where the sound
+is against its pictures.
+
+**Time stamp steps.** A looping file whose sound is longer or shorter than its pictures, and
+some live sources at a splice, step the sound's time stamps with nothing missing. A step of up
+to 250 ms with every frame present anchors the track again: it goes through the encoder for
+3 s and passes again in the middle of the window (`PT-A-STEP`). Frames missing (a step forward
+by whole frames, or input lost) or a larger jump is a gap (`PT-A-CONTINUITY`): back after the
+hysteresis.
 
 **The decoder while the video passes.** A passing program's video is not decoded (its decoder,
 often the card's, is free for other inputs). When the video stops passing, the decoder takes
@@ -819,10 +859,11 @@ said):
 |---|---|
 | `passthrough_mode` | 0 ineligible, 1 transcoding, 2 passing |
 | `passthrough_mode_milliseconds_total{mode}` | Time in each mode |
-| `passthrough_events_total{cause}` | Events by cause (compliant: into passthrough; refused, slip, blocked, input_ended, …) |
+| `passthrough_events_total{cause}` | Events by cause (compliant: into passthrough; refused, slip, blocked, waiting, input_ended, …) |
 | `passthrough_refusals_total{rule}` | Refused groups (frames) by rule id |
 | `passthrough_slips_total`, `passthrough_hold_slack_ms`, `passthrough_hold_deeper_ms`, `passthrough_hold_shallower_ms` | The producer's clock against ours |
-| `passthrough_sound_late_ms`, `passthrough_sound_early_ms` | Audio: how far the sound is behind (late) or ahead of (early) its pictures, at the last frame verified |
+| `passthrough_sound_late_ms`, `passthrough_sound_early_ms` | Audio: how far the sound is behind (late) or ahead of (early) its pictures on air, at the last frame verified |
+| `passthrough_dialnorm`, `passthrough_loudness_measured_tenths`, `passthrough_loudness_gated_seconds` | Audio: the stream's dialnorm; the loudness measured over the window as a dialnorm in tenths of a dB (241: −24.1 LKFS); the sound above the gates in the window |
 | `passthrough_claim_bps`, `passthrough_granted_bps` | The passed stream's rate need and what the statmux grants |
 | `passthrough_grant_waits_total`, `passthrough_grant_late_total` | Access units that waited for the grant (should stay 0) |
 | `passthrough_switch_refused_total`, `passthrough_audio_missing_total` | Switches the hub could not make in time; passed audio frames that did not come in time |

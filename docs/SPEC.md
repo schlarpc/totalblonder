@@ -1369,8 +1369,8 @@ has the design); this section is how the server runs them.
   AC-3 or E-AC-3 as the track's codec, within its rate and layout, described by the track's
   descriptor as it is in the PMT. Verified group by group (MPEG-2 down to the macroblocks with
   `tb-m2v-verify` under SCTE 43's rules, 256-QAM; H.264 headers, structure, timing and buffer model with `tb_h264::verify`,
-  without entropy decoding; AC-3 and E-AC-3 framing, CRCs and the A/53 rules; loudness by the
-  track's `dialnorm` policy only). A coded MPEG-2 `vbv_delay` is checked against the stream's
+  without entropy decoding; AC-3 and E-AC-3 framing, CRCs and the A/53 rules; dialnorm against
+  the measured loudness, below). A coded MPEG-2 `vbv_delay` is checked against the stream's
   sizes and rate (H.262 Annex C.3.1) and passes; the PMT then carries an STD_descriptor with
   leak_valid_flag 1 (H.222.0 §2.4.2.3, §2.6.32; `tb_passthrough::VbvDelay`).
 - **Where.** In the decoder thread of the program's live input (`totalblonder::pass`). An
@@ -1405,18 +1405,94 @@ has the design); this section is how the server runs them.
 - **Lip sync of passed sound [built 2026-11-30].** Passed audio frames are on our exact 32 ms
   grid: they cannot follow a map that moves, and a mapper that follows the producer's clock
   (§5.3) moves in small steps. So an audio run keeps its anchor while each frame is within
-  ATSC IS-191's window of its place on the program's map (the sound at most 15 ms ahead of
-  its pictures, at most 45 ms behind; standards-digest §5.5; `GateConfig::max_sound_lead`,
-  `max_sound_lag`). A run anchors on the grid frame nearest the middle of the window, so a new
-  anchor is 1 ms ahead to 31 ms behind. Beyond the window the track goes to the encoder at the
-  next frame and passes again after `resume_after_slip` (3 s), anchored on the map now
-  (`PT-A-SYNC`). The offset is measured on every frame: `sync_ms` in `/api/state`, the metrics
-  `passthrough_sound_late_ms` and `passthrough_sound_early_ms`. Measured on looping files with
-  the video transcoded (STATUS §1.6b): the following map moved about 15 ms in five minutes,
-  no slip. The window is against the map; transcoded pictures are shown on the output's frame
-  ticks, up to about a frame period from their map time, so the sound on air was 8.6 to
-  25.3 ms behind its pictures at 59.94 Hz, and 14.5 to 48.8 ms at 29.97 Hz from a 23.976 Hz
-  input (3.8 ms past IS-191's 45 ms there). The window does not yet count that tick.
+  ATSC IS-191's window of its pictures as they are shown (the sound at most 15 ms ahead of
+  its pictures, at most 45 ms behind; standards-digest §5.5; `[passthrough]
+  max_sound_lead_ms`, `max_sound_lag_ms`). Beyond the window the track goes to the encoder at
+  the next frame and passes again after `resume_after_slip` (3 s), anchored anew
+  (`PT-A-SYNC`).
+- **The window holds the sound against the pictures on air [built 2026-11-30].** Passed
+  pictures are on the program's map exactly. Transcoded ones are shown at the output's ticks
+  (frame periods, or fields of an interlaced program): the frame clock shows a picture at the
+  first tick its selection offset lets it (§5.4), up to `3P/4` from its map time while the
+  input's rate locks to the ticks, and at a cadence of offsets for an input at another rate
+  (four offsets 8.3 ms apart for 23.976 Hz on 29.97 Hz frames). Until 2026-11-30 the window
+  was against the map, so on air the sound was up to a tick further off than the gate's own
+  measure: 14.5 to 48.8 ms behind at 29.97 Hz from a 23.976 Hz input (3.8 ms past IS-191's
+  45 ms) while the gate said 23 ms. Now the program's frame clock reports where it shows each
+  new picture of the live input against its map time (`FrameClock::placed`), the server keeps
+  the least and greatest offset of the last second or two (`source::Placement`, less the
+  decoded pictures' 1 ms pin bias) and gives them to the audio gates
+  (`AudioGate::set_placement`; 0 while the video passes). A run anchors on the grid frame
+  nearest to where the middle of that range is in the middle of the window, and every frame is
+  checked with the whole range: from `e − hi` to `e − lo` behind its pictures, `e` being its
+  offset from its map place. With 32 ms frames a range wider than 28 ms (60 ms less a frame)
+  fits only some anchors; from one that does not, the track waits and says so once
+  (`PT-A-SYNC`, cause `waiting`). What the construction does not cover: the frame clock
+  wrapping its phase (a picture dropped or repeated as the map drifts across a tick) moves the
+  pictures by a tick before the gate, which judges frames up to the hold ahead, has seen the
+  new range; the next frame it judges slips (§5.4: a wrap comes only after the map has moved
+  by a quarter tick beyond the band, which a following map of a host-clock input no longer
+  does, §5.3). `sync_ms` in `/api/state` is the sound against the middle of the pictures'
+  range, `pictures_ms` the range; the metrics `passthrough_sound_late_ms` and
+  `passthrough_sound_early_ms`.
+- **A clean step of the sound's time stamps [built 2026-11-30]** (`PT-A-STEP`). A looping
+  file whose sound is longer than its pictures steps the sound's stamps back at each loop (by
+  28 ms for the test clip: the input's stamps are carried on by the video, `continuity`), and
+  some live sources step them at a splice. A step with every frame present and valid (no
+  input lost, no framing error), back by up to 250 ms or forward by up to 250 ms and not a
+  whole number of frames (whole frames forward are frames missing), is a new anchor: the run
+  ends before the stepped frame as at a slip, that frame anchors the next run on the map, and a
+  passing track is back after `resume_after_slip` (3 s), in the middle of the window by the
+  construction above. Anything else is a gap (`PT-A-CONTINUITY`), back after the hysteresis
+  (10 s). The program is not re-anchored (the pictures did not move). 250 ms is half the
+  mapper's jump threshold (§5.3): beyond it the input's own time line is in question.
+- **Dialnorm verified by measurement [built 2026-11-30]** (`dialnorm = "measured"`, the
+  default; `tb_passthrough::loudness`, rule `PT-A-LOUDNESS`). A/53-5 §5.5: dialnorm "shall
+  indicate the loudness of the encoded audio content" in LKFS, by BS.1770 Annex 1; any value
+  from 1 to 31 is legal if true (A/85 §7.3). The rule we derive from A/85, each choice the
+  conservative one (when in doubt the track is transcoded, which normalizes it to −24 LKFS
+  and says 24):
+  1. *What is measured*: the full program mix of the decoded track, every channel but the LFE
+     with BS.1770-4's weights (Annex 1 Table 3), gated as BS.1770-4 gates (400 ms blocks every
+     100 ms, absolute gate −70 LKFS, relative gate −10 LU, eqs. (3) to (7)), without the
+     stream's dynamic range control (§8.3). A/85 measures the Anchor Element (dialog) when it
+     can be isolated, else the full mix over the content's duration (§5.2.1, §5.2.3);
+     short-form content is always its full mix (§5.2.4, Annex J.4); downstream, where neither
+     the anchor nor the content's boundaries are known, BS.1770 is applied directly (§5.2.7).
+     We are downstream. A full-mix measure of wide dynamic range content reads louder than its
+     dialog (A/85 Annex A.2): such a program, if its dialnorm states its dialog, may be
+     transcoded.
+  2. *Over what*: the content since dialnorm last changed (an *epoch*). Agile dialnorm changes
+     at content boundaries (A/85 §3.4, §7.5) and content is measured over its duration
+     (§5.2.3, §5.2.4), so a change of dialnorm is a new epoch. The relative gate is taken over
+     the epoch's last 30 minutes: BS.1770 gates a measurement by its own interval, here the
+     content, so a quiet passage is gated out as in a whole-program measure.
+  3. *Entry*: at least 3 minutes of gated sound of the epoch, and agreement. Short form is
+     "less than approximately two to three minutes" (A/85 §3.4): at the upper end, a whole
+     short-form piece is measured before a track is trusted. The track is on air through the
+     encoder meanwhile; waiting costs nothing.
+  4. *Running*: the epoch's last 10 minutes, worked out every second of sound. Long enough
+     that scenes do not decide (A/85 §5.2.3: momentary and short-term loudness of long-form
+     content vary), short enough to find a wrong dialnorm within a program: a 2 dB error is
+     reached after 3.9 minutes of content 4 dB too loud in a full window (93 s when the
+     epoch is 250 s old), 4.9 minutes of content 6 dB too quiet.
+  5. *Tolerance*: ±2 dB (A/85 §6, §7.1: variations "of up to approximately ±2 dB ... are
+     acceptable"), dialnorm being whole dB. "Operators should not intentionally operate at the
+     high or low side of this range": the measure cannot know intent, so the whole range is
+     accepted.
+  6. *Silence and quiet passages* decide nothing: blocks below the gates are not counted, and
+     a window with less than 3 minutes of gated sound has no verdict (a passing track stays).
+  7. *Leaving*: a passing track leaves on a measure outside the tolerance (and the measurement
+     starts again, so it is judged anew on fresh sound, not on the window that refused it), at
+     a change of dialnorm (the new epoch has no measure yet), and when the measure is more
+     than 10 s behind the frames it vouches for (the decoder stopped). The line names the
+     rule, the loudness measured, the window and its gated seconds, and the dialnorm.
+  The sound is decoded for this whether the track passes or not: only the video decoder rests
+  while passing (§9.4 above), the audio decoder takes every packet after the hold. Cost: the
+  AC-3 decode the server did anyway, and the meter's two second-order filters a sample and
+  channel. `dialnorm = 24` and `dialnorm = [low, high]` stay as the operator's word for an
+  input (A/85 §7.3.5: content delivered at a loudness agreed with its originator), checked
+  frame by frame (`PT-A-DIALNORM`), not measured.
 - **Switching** is a stream change (§12.1), carried out by the hub as the gate plans it: into
   passthrough, the encoder codes up to the plan's last picture and ends its stream, then the
   input's access units with the mux parameters of their stream; back, the passed stream's

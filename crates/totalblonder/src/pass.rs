@@ -252,12 +252,19 @@ pub struct StreamMetrics {
     pub sound_late_ms: Gauge,
     /// … ahead of it, ms (0 when behind).
     pub sound_early_ms: Gauge,
+    /// Audio: the stream's dialnorm (0: none seen yet).
+    pub dialnorm: Gauge,
+    /// Audio, a measured dialnorm policy: the measured loudness as a dialnorm, tenths of a
+    /// dB (241: −24.1 LKFS; 0: no measure yet).
+    pub measured_tenths: Gauge,
+    /// … gated audio in the measure's window, seconds.
+    pub measured_s: Gauge,
     /// Units (groups, frames) released.
     pub released: Counter,
 }
 
 /// The causes of a mode change, in the order of [`StreamMetrics::switches`].
-pub const CAUSES: [Cause; 9] = [
+pub const CAUSES: [Cause; 10] = [
     Cause::Ineligible,
     Cause::Eligible,
     Cause::Refused,
@@ -267,6 +274,7 @@ pub const CAUSES: [Cause; 9] = [
     Cause::InputEnded,
     Cause::StreamChanged,
     Cause::Blocked,
+    Cause::Waiting,
 ];
 
 /// A program's passthrough metrics: its video stream's, each opted-in track's, and the hub's
@@ -470,6 +478,21 @@ impl StreamMetrics {
                 l(),
                 Value::Gauge(m.sound_early_ms.clone()),
             );
+            reg.add(
+                "passthrough_dialnorm",
+                l(),
+                Value::Gauge(m.dialnorm.clone()),
+            );
+            reg.add(
+                "passthrough_loudness_measured_tenths",
+                l(),
+                Value::Gauge(m.measured_tenths.clone()),
+            );
+            reg.add(
+                "passthrough_loudness_gated_seconds",
+                l(),
+                Value::Gauge(m.measured_s.clone()),
+            );
         }
         reg.add(
             "passthrough_released_total",
@@ -529,6 +552,12 @@ impl StreamMetrics {
             self.sound_late_ms.set(if e.0 > 0 { ms(e) } else { 0 });
             self.sound_early_ms.set(if e.0 < 0 { ms(e) } else { 0 });
         }
+        if let Some(l) = st.loudness {
+            self.dialnorm.set(u64::from(l.dialnorm));
+            self.measured_tenths
+                .set(l.lkfs.map_or(0, |v| (-v * 10.0).round().max(0.0) as u64));
+            self.measured_s.set(l.gated_s as u64);
+        }
         let had = self.slips.get();
         if st.stats.slips > had {
             self.slips.add(st.stats.slips - had);
@@ -561,9 +590,23 @@ pub struct StreamState {
     pub slack_ms: Option<i64>,
     /// … drift (positive: deeper).
     pub drift_ms: Option<i64>,
-    /// Audio: the sound against its place on the program's map, ms (positive: behind its
-    /// pictures). The lip-sync error of passed sound.
+    /// Audio: the sound against its pictures on air, ms (positive: behind them): against its
+    /// place on the program's map, less the middle of where the pictures are shown
+    /// (`pictures_ms`). The lip-sync error of passed sound.
     pub sync_ms: Option<f64>,
+    /// Audio: where the program's pictures are shown against their places on its map, the
+    /// least and the greatest offset, ms (passed pictures: 0; the encoder's: where the frame
+    /// clock showed them in the last second or two).
+    pub pictures_ms: Option<[f64; 2]>,
+    /// Audio: the dialnorm of the stream now.
+    pub dialnorm: Option<u8>,
+    /// Audio, a measured dialnorm policy: the measured loudness over the measure's window,
+    /// LKFS (BS.1770-4, gated; `tb_passthrough::loudness`).
+    pub loudness_lkfs: Option<f64>,
+    /// … gated audio in the window, seconds.
+    pub loudness_gated_s: Option<f64>,
+    /// … what the measure says: `pending`, `agrees` or `disagrees`.
+    pub loudness: Option<&'static str>,
     /// Every current reason, with every field.
     pub reasons: Vec<ReasonState>,
     /// Units seen, compliant, refused, released; slips.
@@ -671,6 +714,9 @@ pub struct PassSetup {
     pub tracks: Vec<TrackWant>,
     /// The program's source on air (`crate::source::SourceStats::source`: 1 live).
     pub source: Gauge,
+    /// Where the program's frame clock shows the live input's pictures
+    /// (`crate::source::SourceStats::placement`).
+    pub placement: crate::source::Placement,
 }
 
 struct VideoSide {
@@ -700,6 +746,7 @@ pub struct PassPath {
     acodecs: Vec<&'static str>,
     tracks: Vec<TrackWant>,
     source: Gauge,
+    placement: crate::source::Placement,
     /// The program's map (its one owner).
     map: ProgramMap,
     /// The input announced a video stream.
@@ -756,6 +803,7 @@ impl PassPath {
             acodecs: s.acodecs,
             tracks: s.tracks,
             source: s.source,
+            placement: s.placement,
             map: ProgramMap::new(),
             has_video: false,
             latest_in: None,
@@ -842,6 +890,22 @@ impl PassPath {
         }
         for a in self.audio.iter_mut().flatten() {
             a.gate.push(t, p, t, loss);
+        }
+    }
+
+    /// The decoded sound of an input audio stream that feeds the tracks `tracks` (their
+    /// indexes), the first sample at input time `pts` (27 MHz), at `rate` Hz: measured by
+    /// each opted-in track's gate whose dialnorm policy is measured
+    /// (`tb_passthrough::AudioGate::measure`). Only 48 kHz is measured (no other rate passes).
+    pub fn decoded_audio(&mut self, tracks: &[usize], pts: i64, planes: &[Vec<f32>], rate: u32) {
+        if rate != 48_000 {
+            return;
+        }
+        let refs: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
+        for &k in tracks {
+            if let Some(Some(a)) = self.audio.get_mut(k) {
+                a.gate.measure(pts, &refs);
+            }
         }
     }
 
@@ -949,6 +1013,7 @@ impl PassPath {
             v.gate.set_block(t, block);
         }
         self.sync_map(mapper, decoded);
+        let (lo, hi) = self.pictures(now);
         let waiting = self.map.now().is_none();
         for a in self.audio.iter_mut().flatten() {
             let block = if source.is_some() {
@@ -969,6 +1034,7 @@ impl PassPath {
                 None
             };
             a.gate.set_block(t, block);
+            a.gate.set_placement(Ticks27(lo), Ticks27(hi));
         }
         self.drain(t);
         if now >= self.last_state + HZ / 4 {
@@ -979,6 +1045,24 @@ impl PassPath {
             };
             self.last_state = now;
             self.publish(now, dt);
+        }
+    }
+
+    /// Where the program's pictures are shown against their places on the program's map now,
+    /// the least and the greatest offset (27 MHz ticks): passed pictures exactly there (the
+    /// video passes); the encoder's where the frame clock put them in the last second or two
+    /// (`crate::source::Placement`), less [`PIN_BIAS`] (the decoded pictures are mapped that
+    /// much earlier than the program's map); unknown (no picture of the live input shown for
+    /// two seconds), as if exactly there.
+    fn pictures(&self, now: u64) -> (i64, i64) {
+        if self.video_passing() {
+            return (0, 0);
+        }
+        match self.placement.get() {
+            Some((lo, hi, at)) if now.saturating_sub(at) < 2 * HZ => {
+                (lo.saturating_sub(PIN_BIAS), hi.saturating_sub(PIN_BIAS))
+            }
+            _ => (0, 0),
         }
     }
 
@@ -1154,6 +1238,20 @@ impl PassPath {
             slack_ms: st.slack.map(|s| s.0 / 27_000),
             drift_ms: st.drift.map(|s| s.0 / 27_000),
             sync_ms: st.sync.map(|s| (s.0 as f64 / 2_700.0).round() / 10.0),
+            pictures_ms: st
+                .placement
+                .map(|(lo, hi)| [lo, hi].map(|t| (t.0 as f64 / 2_700.0).round() / 10.0)),
+            dialnorm: st.loudness.map(|l| l.dialnorm),
+            loudness_lkfs: st
+                .loudness
+                .and_then(|l| l.lkfs)
+                .map(|v| (v * 10.0).round() / 10.0),
+            loudness_gated_s: st.loudness.map(|l| l.gated_s),
+            loudness: st.loudness.map(|l| match l.verdict {
+                tb_passthrough::Verdict::Pending => "pending",
+                tb_passthrough::Verdict::Agrees => "agrees",
+                tb_passthrough::Verdict::Disagrees => "disagrees",
+            }),
             reasons: reasons(&st.reasons),
             counts: [
                 st.stats.units_seen,
@@ -1332,6 +1430,7 @@ mod tests {
                 wide: false,
             }],
             source: gauge,
+            placement: crate::source::Placement::default(),
         })
         .unwrap();
         (p, arx)

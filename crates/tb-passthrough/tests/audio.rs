@@ -188,6 +188,103 @@ fn a_missing_frame_is_a_gap() {
     assert!(matches!(log.switches[1], AudioSwitch::ToEncoder { .. }));
 }
 
+/// `pk` (frames with 32 ms stamps in milliseconds) through a gate on a map (input time 0 at
+/// 5 s), the time stamps of frame `at` and after stepped by `step_ms`.
+fn stepped(step_ms: i64, at: usize) -> (Vec<(Packet, i64)>, AudioGate, ALog) {
+    let frames = ac3_frames(4);
+    let mut pk = packets(&frames, 1200);
+    for (p, _) in pk.iter_mut().skip(at) {
+        p.pts = p.pts.map(|t| t + step_ms);
+        p.dts = p.pts;
+    }
+    let mut g = AudioGate::new("audio.1", target(), cfg()).unwrap();
+    g.set_map(Some(InputMap {
+        input: 0,
+        output: Ticks27(5 * HZ),
+    }));
+    g.start(
+        Ticks27(0),
+        &info(CodecId::Ac3, Rational::MILLIS, Vec::new()),
+    );
+    let mut log = ALog::default();
+    for (p, a) in &pk {
+        g.push(Ticks27(*a), p, Ticks27(*a), false);
+        log.drain(&mut g);
+    }
+    (pk, g, log)
+}
+
+/// A looping file whose sound is 28 ms longer than its pictures: the stamps of its sound step
+/// back 28 ms at the loop, every frame there. The track leaves at the step, anchors again on
+/// the map and passes again after the short resume time (3 s), not the hysteresis (10 s); the
+/// frames after it are in the lip-sync window of their new place.
+#[test]
+fn a_clean_step_of_the_stamps_anchors_again_with_the_short_resume() {
+    for step in [-28, -100, 20, 45] {
+        let (pk, g, log) = stepped(step, 600);
+        assert_eq!(g.mode(), Mode::Passing, "step {step}");
+        assert_eq!(log.switches.len(), 3, "step {step}: {:?}", log.switches);
+        let AudioSwitch::ToEncoder { at: out } = log.switches[1] else {
+            panic!()
+        };
+        let AudioSwitch::ToPassthrough { at: back } = log.switches[2] else {
+            panic!()
+        };
+        // out at the stepped frame: the frames released before it are the ones before it
+        let before = log.released.iter().filter(|f| f.pts.0 < out.0).count();
+        let last_before = log.released[before - 1].clone();
+        assert_eq!(last_before.data, pk[599].0.data, "step {step}");
+        assert_eq!(last_before.pts.0 + FRAME_TICKS, out.0);
+        let gap = back.0 - out.0;
+        assert!(
+            (25 * HZ / 10..4 * HZ).contains(&gap),
+            "step {step}: back after {} ms",
+            gap / 27_000
+        );
+        let rules: Vec<String> = log
+            .events
+            .iter()
+            .flat_map(|e| e.reasons.iter().map(|r| r.rule.id.clone()))
+            .collect();
+        assert!(rules.contains(&"PT-A-STEP".to_string()), "{rules:?}");
+        assert!(!rules.contains(&"PT-A-CONTINUITY".to_string()), "{rules:?}");
+        // every frame since on its new place: input time + 5 s + the step
+        let e = g.status().sync.unwrap().0;
+        assert!(
+            (-15 * 27_000..=45 * 27_000).contains(&e),
+            "step {step}: {e}"
+        );
+        assert_eq!(log.released[before].pts, back);
+    }
+}
+
+/// Frames missing (a step forward by whole frames) or a step beyond 250 ms is a gap: refused,
+/// back after the hysteresis.
+#[test]
+fn a_step_of_whole_frames_or_a_jump_is_a_gap() {
+    for step in [32, 64, 300, -300] {
+        let (_, g, log) = stepped(step, 600);
+        assert_eq!(g.mode(), Mode::Passing, "step {step}");
+        let rules: Vec<String> = log
+            .events
+            .iter()
+            .flat_map(|e| e.reasons.iter().map(|r| r.rule.id.clone()))
+            .collect();
+        assert!(
+            rules.contains(&"PT-A-CONTINUITY".to_string()),
+            "step {step}: {rules:?}"
+        );
+        let AudioSwitch::ToEncoder { at: out } = log.switches[1] else {
+            panic!()
+        };
+        let AudioSwitch::ToPassthrough { at: back } = log.switches[2] else {
+            panic!()
+        };
+        // (the new anchor is where the stamps put it: 300 ms earlier for -300)
+        assert!(back.0 - out.0 >= 95 * HZ / 10, "step {step}");
+    }
+}
+
 #[test]
 fn frames_split_and_joined_across_packets() {
     let frames = ac3_frames(4);
@@ -249,6 +346,99 @@ fn the_map_anchors_audio_in_the_middle_of_the_lip_sync_window() {
     assert!((-27_000..31 * 27_000).contains(&e), "{e}");
     // and every frame since: the status says it
     assert_eq!(g.status().sync, Some(Ticks27(e)));
+}
+
+/// The window is against the pictures where they are shown, not against the map: transcoded
+/// pictures are shown at the output's ticks, up to most of a tick from their times. With the
+/// pictures shown 25 ms after their place, the anchor is 25 ms later than without; the sound on
+/// air is in the middle of the window, the status says so. When the frame clock moves them
+/// (pictures now 25 ms before their place, as at a wrap of its phase), the sound would be 50 ms
+/// further behind its pictures: out of the window, the track anchors again.
+#[test]
+fn the_window_holds_the_sound_against_the_pictures_on_air() {
+    let frames = ac3_frames(4);
+    let pk = packets(&frames, 1000);
+    let mut g = AudioGate::new("audio.1", target(), cfg()).unwrap();
+    g.set_map(Some(InputMap {
+        input: 0,
+        output: Ticks27(5 * HZ),
+    }));
+    g.set_placement(Ticks27(20 * 27_000), Ticks27(30 * 27_000));
+    g.start(
+        Ticks27(0),
+        &info(CodecId::Ac3, Rational::MILLIS, Vec::new()),
+    );
+    let mut log = ALog::default();
+    for (k, (p, a)) in pk.iter().enumerate() {
+        if k == 700 {
+            g.set_placement(Ticks27(-30 * 27_000), Ticks27(-20 * 27_000));
+        }
+        g.push(Ticks27(*a), p, Ticks27(*a), false);
+        log.drain(&mut g);
+        if k == 600 {
+            // on its map place 15 ms + 25 ms (to the grid's 16 ms), on air 15 ms (± 16)
+            let e = g.status().sync.unwrap().0;
+            assert!((-27_000..=31 * 27_000).contains(&e), "{e}");
+            let f = log.released.last().unwrap();
+            let place = 5 * HZ + p.pts.unwrap() * 27_000;
+            let behind = f.pts.0 - place;
+            assert!(
+                (24 * 27_000..=56 * 27_000).contains(&behind),
+                "{} ms behind its place",
+                behind / 27_000
+            );
+        }
+    }
+    let rules: Vec<String> = log
+        .events
+        .iter()
+        .flat_map(|e| e.reasons.iter().map(|r| r.rule.id.clone()))
+        .collect();
+    assert!(rules.contains(&"PT-A-SYNC".to_string()), "{rules:?}");
+    // back on the new placement, the sound again within the window against the pictures
+    assert_eq!(g.mode(), Mode::Passing);
+    let e = g.status().sync.unwrap().0;
+    assert!((-15 * 27_000..=45 * 27_000).contains(&e), "{e}");
+    assert_eq!(
+        g.status().placement,
+        Some((Ticks27(-30 * 27_000), Ticks27(-20 * 27_000)))
+    );
+}
+
+/// Pictures placed over more of the window than an audio frame leaves (here 40 ms: with 32 ms
+/// frames and 40 ms of pictures, 60 ms holds the sound only from some anchors) keep the sound in
+/// the window only where the grid happens to fit: from an anchor that does not, the track waits
+/// and says why once.
+#[test]
+fn a_placement_the_window_cannot_hold_keeps_the_sound_encoded() {
+    let frames = ac3_frames(4);
+    let pk = packets(&frames, 600);
+    let mut g = AudioGate::new("audio.1", target(), cfg()).unwrap();
+    // a map that puts the anchor's grid error at its worst (16 ms): the middle of the window,
+    // 15 ms behind the place, falls halfway between two grid frames
+    g.set_map(Some(InputMap {
+        input: 0,
+        output: Ticks27(5 * HZ + 25 * 27_000),
+    }));
+    g.set_placement(Ticks27(-20 * 27_000), Ticks27(20 * 27_000));
+    g.start(
+        Ticks27(0),
+        &info(CodecId::Ac3, Rational::MILLIS, Vec::new()),
+    );
+    let mut log = ALog::default();
+    for (p, a) in &pk {
+        g.push(Ticks27(*a), p, Ticks27(*a), false);
+        log.drain(&mut g);
+    }
+    assert_eq!(g.mode(), Mode::Transcoding);
+    assert!(log.released.is_empty());
+    let waits: Vec<_> = log
+        .events
+        .iter()
+        .filter(|e| e.cause == tb_passthrough::Cause::Waiting)
+        .collect();
+    assert_eq!(waits.len(), 1, "{:?}", log.events);
+    assert_eq!(waits[0].reasons[0].rule.id, "PT-A-SYNC");
 }
 
 /// 7.1 E-AC-3 access units at 768 kbit/s from the `tb-ac3` encoder: independent substream 0

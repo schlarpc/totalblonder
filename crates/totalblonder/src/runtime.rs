@@ -432,6 +432,7 @@ fn start_live(
                 acodecs: p.audio.iter().map(|a| a.codec_name()).collect(),
                 tracks: crate::live::audio_tracks(p),
                 source: entry.stats.source.clone(),
+                placement: entry.stats.placement.clone(),
             })
         } else {
             None

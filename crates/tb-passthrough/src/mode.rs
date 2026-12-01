@@ -78,6 +78,9 @@ pub enum Cause {
     /// The server holds passthrough off for a reason of its own (the program's source is not
     /// the live input, a switch could not be carried out in time, ...): the reason says which.
     Blocked,
+    /// The stream is compliant frame by frame and waits for a check that needs time (its
+    /// loudness measured long enough): the reason says how far it is.
+    Waiting,
 }
 
 impl Cause {
@@ -93,6 +96,7 @@ impl Cause {
             Cause::InputEnded => "input_ended",
             Cause::StreamChanged => "stream_changed",
             Cause::Blocked => "blocked",
+            Cause::Waiting => "waiting",
         }
     }
 }
@@ -179,13 +183,21 @@ pub struct Status {
     /// How much deeper the hold is than at its run's start (a slip comes above `max_drift`;
     /// negative: shallower).
     pub drift: Option<Ticks27>,
-    /// Audio: where the last frame verified in a run is against its place on the program's
-    /// map (positive: the sound behind its pictures; negative: ahead). The lip-sync error of
-    /// passed sound.
+    /// Audio: where the last frame verified in a run is against its pictures on air: against
+    /// its place on the program's map, less the middle of where those pictures are shown
+    /// (`placement`; positive: the sound behind its pictures; negative: ahead). The lip-sync
+    /// error of passed sound.
     pub sync: Option<Ticks27>,
     /// Units refused by each rule (its id) since the gate was made, every one counted, also
     /// those no event said.
     pub refusals: Vec<(String, u64)>,
+    /// Audio with a measured dialnorm policy: the measured loudness and the dialnorm it is
+    /// judged against ([`crate::loudness`]).
+    pub loudness: Option<crate::loudness::LoudnessStatus>,
+    /// Audio: where the program's pictures are shown against their places on its map, the
+    /// least and the greatest offset (`crate::AudioGate::set_placement`); `sync` is against
+    /// the middle of it.
+    pub placement: Option<(Ticks27, Ticks27)>,
 }
 
 /// The most rules a stream's refusal tally keeps apart; the rest count under the last.
@@ -220,8 +232,10 @@ pub(crate) struct ModeControl {
     pub(crate) stats: Stats,
     /// (slack, drift) of the last unit verified in a run.
     pub(crate) depth: Option<(Ticks27, Ticks27)>,
-    /// The sound's offset from the program's map at the last frame verified in a run.
+    /// The sound's offset from its pictures on air at the last frame verified in a run.
     pub(crate) sync: Option<Ticks27>,
+    /// Where the pictures were placed then.
+    pub(crate) placement: Option<(Ticks27, Ticks27)>,
     /// Units refused by each rule since the gate was made.
     tally: Vec<(String, u64)>,
 }
@@ -244,6 +258,7 @@ impl ModeControl {
             stats: Stats::default(),
             depth: None,
             sync: None,
+            placement: None,
             tally: Vec::new(),
         }
     }
@@ -277,6 +292,8 @@ impl ModeControl {
             drift: self.depth.map(|d| d.1),
             sync: self.sync,
             refusals: self.tally.clone(),
+            loudness: None,
+            placement: self.placement,
         }
     }
 
@@ -404,6 +421,23 @@ impl ModeControl {
     pub(crate) fn held_off(&mut self, now: Ticks27) -> Option<ModeEvent> {
         let r = self.held.clone()?;
         self.note_with(now, r, Cause::Blocked)
+    }
+
+    /// The stream is compliant frame by frame and waits for a check that needs time: said
+    /// once (an event the first time), not counted as a refusal. The note stays until
+    /// [`ModeControl::unnote`] or passthrough starts.
+    pub(crate) fn wait(&mut self, now: Ticks27, reason: Reason) -> Option<ModeEvent> {
+        if let Some(n) = self.notes.iter_mut().find(|r| r.rule == reason.rule) {
+            n.count = n.count.saturating_add(1);
+            n.observed = reason.observed;
+            n.last = reason.last;
+            return None;
+        }
+        if self.notes.len() >= self.max_reasons {
+            return None;
+        }
+        self.notes.push(reason);
+        Some(self.event(now, self.mode, Cause::Waiting))
     }
 
     /// The input is eligible again: back to verifying.
