@@ -651,6 +651,9 @@ enum PmtChange {
         sent: bool,
         valid: Option<u64>,
         ready: Option<u64>,
+        /// Other tables that change with it (a video entry's MGT and CVCT), sent right after
+        /// it; a table set's tables of their kinds wait for the switch.
+        also: Vec<Table>,
     },
     /// A table set's PMT that came after a switch still waiting.
     Set(Table),
@@ -706,7 +709,11 @@ fn switch_valid(
         }
     }
     let Some(PmtChange::Switch {
-        table, sent, valid, ..
+        table,
+        sent,
+        valid,
+        also,
+        ..
     }) = changes.get_mut(pos)
     else {
         return false;
@@ -714,6 +721,9 @@ fn switch_valid(
     if !*sent {
         *sent = true;
         if carousel.switch(table, now) {
+            for t in also.iter() {
+                carousel.send_now(t, now);
+            }
             return false;
         }
         // Without a table set yet there is no PMT to switch: nothing to wait for.
@@ -1082,28 +1092,44 @@ impl Mux {
     pub fn set_tables(&mut self, set: &TableSet) {
         let now = self.clock.stc(self.slot).0;
         let numbers: Vec<u16> = self.programs.iter().map(|p| p.number).collect();
-        let mut waiting = Vec::new();
+        let mut waiting: Vec<(Pid, TableKind)> = Vec::new();
+        for p in self.programs.iter_mut() {
+            settle(&mut p.changes, &mut self.carousel);
+        }
         for t in &set.tables {
-            let TableKind::Pmt(n) = t.kind else { continue };
-            let Some(p) = self.programs.iter_mut().find(|p| p.number == n.get()) else {
+            // a program's PMT, or a table a waiting switch sends with its PMT
+            let Some(p) = self.programs.iter_mut().find(|p| {
+                !p.changes.is_empty()
+                    && (t.kind
+                        == tb_psip::lineup::ProgramNumber::new(p.number)
+                            .map_or(TableKind::Pat, TableKind::Pmt)
+                        || p.changes.iter().any(|c| {
+                            matches!(c, PmtChange::Switch { also, .. }
+                                if also.iter().any(|a| a.pid == t.pid && a.kind == t.kind))
+                        }))
+            }) else {
                 continue;
             };
-            settle(&mut p.changes, &mut self.carousel);
-            if p.changes.is_empty() {
-                continue;
+            // (the sets after the last switch: one of the same table is replaced)
+            let tail = p
+                .changes
+                .iter()
+                .rposition(|c| matches!(c, PmtChange::Switch { .. }))
+                .map_or(0, |i| i + 1);
+            match p.changes.iter_mut().skip(tail).find_map(|c| match c {
+                PmtChange::Set(x) if x.pid == t.pid && x.kind == t.kind => Some(x),
+                _ => None,
+            }) {
+                Some(x) => *x = t.clone(),
+                None => p.changes.push_back(PmtChange::Set(t.clone())),
             }
-            if let Some(PmtChange::Set(last)) = p.changes.back_mut() {
-                *last = t.clone();
-            } else {
-                p.changes.push_back(PmtChange::Set(t.clone()));
-            }
-            waiting.push(t.pid);
+            waiting.push((t.pid, t.kind));
         }
         self.carousel.set_keeping(
             set,
             now,
             |n| numbers.iter().position(|&m| m == n),
-            |pid| waiting.contains(&pid),
+            |pid, kind| waiting.contains(&(pid, kind)),
         );
     }
 
@@ -1121,6 +1147,21 @@ impl Mux {
         key: ProgramKey,
         stream: Stream,
         table: Table,
+    ) -> Result<(), PushError> {
+        self.pmt_at_with(key, stream, table, Vec::new())
+    }
+
+    /// [`Mux::pmt_at`], with other tables that change with the PMT (its program's new
+    /// streams as the MGT and the CVCT describe them, SPEC §7.8): they are sent right after
+    /// the PMT, and a table set's tables of their kinds that comes while the switch waits is
+    /// kept back until it is done, so the CVCT never describes the program's streams before
+    /// or after the PMT does by more than the PMT's own packets.
+    pub fn pmt_at_with(
+        &mut self,
+        key: ProgramKey,
+        stream: Stream,
+        table: Table,
+        also: Vec<Table>,
     ) -> Result<(), PushError> {
         let p = find_mut(&mut self.programs, key).ok_or(PushError::NoStream)?;
         let ours = tb_psip::lineup::ProgramNumber::new(p.number).map(TableKind::Pmt);
@@ -1147,6 +1188,7 @@ impl Mux {
             sent: false,
             valid: None,
             ready: None,
+            also,
         });
         Ok(())
     }

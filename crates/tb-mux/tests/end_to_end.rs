@@ -408,6 +408,7 @@ fn switching(script: impl Fn(u64) -> Vec<Push>) -> Switched {
     let carrier = Carrier::new(0x0101, vec![p]).unwrap();
     let on_air = |acmod: u8| OnAir {
         video: None,
+        video_entry: None,
         audio: vec![Some(eac3(acmod))],
     };
     let tables_in = |acmod: u8, versions: &mut Versions| {

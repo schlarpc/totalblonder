@@ -693,3 +693,108 @@ fn film_repeats_keep_the_field_order_into_the_key_frame() {
     }
     assert!(shaped > 0, "some last repeats were three fields long");
 }
+
+/// A switch whose new stream changes the PMT's video entry (a codec or caption change, SPEC
+/// §7.8) and may enter only well after the old stream's last DTS: the repeats that keep the
+/// PID from running dry are pictures of the old stream, so the PMT is sent only after the last
+/// of them, once the new stream's first access unit may start, and no repeat follows it; the
+/// access unit starts once the PMT is valid, and the PID never runs dry.
+#[test]
+fn a_video_pmt_switch_goes_after_the_last_repeat() {
+    let mut m = mux(1, 4_000_000);
+    let t = t0(&m);
+    let old = mpeg2(t, 45, 8_000, true);
+    let last_dts = old.last().unwrap().dts.0;
+    let mut new = mpeg2(last_dts + D + 3 * FRAME, 60, 8_000, false);
+    let tstd = tb_mux::VideoTstd::mpeg2(tb_mux::Mpeg2Level::Main, 112 * 16_384, 4_000_000);
+    let mut r = VideoReconfig::new(&tstd, tb_mux::ts_rate_for(4_000_000, 30_000, 1001, 30), D);
+    let nb = last_dts + D / 2;
+    r.not_before = Some(Stc(nb));
+    new[0].reconfig = Some(r);
+    // the new PMT: another content of the video entry (its STD_descriptor)
+    let mut p = program(1);
+    p.video.leak_valid = true;
+    let mut versions = tb_psip::version::Versions::new();
+    let _ = tb_psip::build::pmt_table(&program(1), &mut versions).unwrap();
+    let (pmt, _) = tb_psip::build::pmt_table(&p, &mut versions).unwrap();
+    assert_eq!(pmt.version.get(), 1);
+    let n_old = old.len();
+    let aus: Vec<VideoAu> = old.into_iter().chain(new).collect();
+    let arrive = arrivals(&aus);
+    let mut next = 0;
+    let mut pes: Vec<Pes> = Vec::new();
+    let mut cur: Option<Pes> = None;
+    let mut pmt_at: Option<u64> = None;
+    for _ in 0..(5 * 38_800_000 / 1504) {
+        let now = m.clock().stc(m.slot()).0;
+        while next < aus.len() && arrive[next].is_some_and(|a| a <= now) {
+            if next == n_old {
+                m.pmt_at(tb_mux::ProgramKey(0), tb_mux::Stream::Video, pmt.clone())
+                    .unwrap();
+            }
+            m.push_video(tb_mux::ProgramKey(0), aus[next].clone())
+                .unwrap();
+            next += 1;
+        }
+        let (slot, pk) = m.next_slot();
+        let v = pk.view().unwrap();
+        let at = m.clock().stc(slot).0;
+        // the switch's PMT: a section of version 1 starting on the PMT PID
+        if v.pid().get() == 0x30 && v.pusi() && pmt_at.is_none() {
+            let pl = v.payload();
+            let s = 1 + usize::from(pl[0]);
+            if pl.get(s) == Some(&0x02) && pl.get(s + 5).is_some_and(|b| (b >> 1) & 0x1F == 1) {
+                pmt_at = Some(at);
+            }
+        }
+        if v.pid().get() != VPID || !v.has_payload() {
+            continue;
+        }
+        if v.pusi() {
+            pes.extend(cur.take());
+            let h = tb_ts::pes::parse(v.payload()).unwrap();
+            let pts = h.pts.unwrap().get() * 300;
+            cur = Some(Pes {
+                first: at,
+                last: at,
+                dts: h.dts.map_or(pts, |d| d.get() * 300),
+                pts,
+                data: v.payload()[h.header_len..].to_vec(),
+            });
+        } else if let Some(c) = cur.as_mut() {
+            c.last = at;
+            c.data.extend_from_slice(v.payload());
+        }
+    }
+    pes.extend(cur);
+    let pmt_at = pmt_at.expect("the switch's PMT was sent");
+    let first_new = pes
+        .iter()
+        .position(|p| p.dts > last_dts && p.real())
+        .unwrap();
+    // the PID keeps its margin, but for the new stream's first PES, which waits the PMT's
+    // validity (about 20 ms, SPEC §7.8) after the last repeat: still 30 ms inside the
+    // margin, never dry (the server's own codec switches are filled and make no repeat)
+    assert_never_dry(&pes[..first_new], "video PMT switch, before");
+    assert_never_dry(&pes[first_new..], "video PMT switch, after");
+    let max_before = pes[..first_new].iter().map(|p| p.dts).max().unwrap();
+    let dry = wrap(pes[first_new].first) as i64 - max_before as i64;
+    assert!(
+        dry <= -((VIDEO_DRY_MARGIN - 30 * MS) as i64),
+        "the new stream's first PES: {:.1} ms",
+        dry as f64 / 27_000.0
+    );
+    let s = m.program_stats(tb_mux::ProgramKey(0)).unwrap();
+    assert!(s.repeats.waiting > 0, "{:?}", s.repeats);
+    // the PMT after the last repeat and once the access unit may start; the access unit
+    // after the PMT; nothing of the old stream after the PMT
+    assert!(
+        pmt_at > pes[first_new - 1].last,
+        "the PMT went before the last repeat"
+    );
+    assert!(
+        pmt_at >= nb,
+        "the PMT went before its access unit could start"
+    );
+    assert!(pes[first_new..].iter().all(|p| p.first > pmt_at));
+}

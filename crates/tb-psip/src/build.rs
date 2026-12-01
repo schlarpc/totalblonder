@@ -102,6 +102,9 @@ impl Table {
 pub struct OnAir {
     /// The video's codec and its signaling, if not the lineup's.
     pub video: Option<VideoCodec>,
+    /// The video's whole entry (codec, captions, STD_descriptor), if not the lineup's: a
+    /// change of it waits for its frame while the EIT already describes the event as planned.
+    pub video_entry: Option<crate::lineup::Video>,
     /// Per audio track (in the lineup's order), its codec and descriptor, if not the
     /// lineup's. A track beyond the vector is the lineup's.
     pub audio: Vec<Option<AudioCodec>>,
@@ -113,6 +116,9 @@ impl OnAir {
         let mut q = p.clone();
         if let Some(v) = self.video {
             q.video.codec = v;
+        }
+        if let Some(v) = &self.video_entry {
+            q.video = v.clone();
         }
         for (a, on) in q.audio.iter_mut().zip(&self.audio) {
             if let Some(c) = on {
@@ -748,11 +754,13 @@ mod tests {
         };
         let a = cvct(OnAir::default(), &mut v);
         let stereo = OnAir {
+            video_entry: None,
             video: None,
             audio: vec![Some(eac3(2))],
         };
         assert_eq!(cvct(stereo, &mut v), a);
         let h264 = OnAir {
+            video_entry: None,
             video: Some(VideoCodec::H264 {
                 profile_idc: 100,
                 constraint_flags: 0,
@@ -780,6 +788,7 @@ mod tests {
         let cfg = GuideConfig::default();
         let mut v = Versions::new();
         let stereo = OnAir {
+            video_entry: None,
             video: None,
             audio: vec![Some(eac3(2))],
         };
@@ -798,6 +807,7 @@ mod tests {
         let pmt1 = TableKind::Pmt(c.programs()[0].number);
         assert_eq!(table(&a, pmt1).unwrap().version.get(), 0);
         let surround = OnAir {
+            video_entry: None,
             video: None,
             audio: vec![Some(eac3(4))],
         };

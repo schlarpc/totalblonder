@@ -33,8 +33,14 @@ pub enum CarrierMsg {
     /// (`tb_mux::Mux::video_lost`).
     VideoLost(ProgramId),
     /// From the next access unit of stream `.1` of program `.0` on, the program's PMT is
-    /// `.2` (SPEC §7.8; `crate::on_air`).
-    PmtAt(ProgramId, tb_mux::Stream, tb_psip::build::Table),
+    /// `.2` (SPEC §7.8; `crate::on_air`), and the tables `.3` (the MGT and CVCT that describe
+    /// a new video entry) go right after it (`tb_mux::Mux::pmt_at_with`).
+    PmtAt(
+        ProgramId,
+        tb_mux::Stream,
+        tb_psip::build::Table,
+        Vec<tb_psip::build::Table>,
+    ),
 }
 
 /// The mux configuration of a carrier.
@@ -133,7 +139,7 @@ impl CarrierState {
                     self.mux.set_video_rate(p.mux(), bps);
                     Ok(())
                 }
-                CarrierMsg::PmtAt(p, s, t) => self.mux.pmt_at(p.mux(), s, t),
+                CarrierMsg::PmtAt(p, s, t, also) => self.mux.pmt_at_with(p.mux(), s, t, also),
                 CarrierMsg::VideoLost(p) => {
                     self.mux.video_lost(p.mux());
                     Ok(())

@@ -294,7 +294,7 @@ impl Carousel {
     /// Replaces the table set at STC `now`. `pmt_program` maps a PMT's program number to the
     /// mux's program index (for its Bsys). Tables that existed keep their schedule.
     pub fn set(&mut self, set: &TableSet, now: u64, pmt_program: impl Fn(u16) -> Option<usize>) {
-        self.set_keeping(set, now, pmt_program, |_| false);
+        self.set_keeping(set, now, pmt_program, |_, _| false);
     }
 
     /// [`Carousel::set`], except that a table on a PID for which `keep` is true keeps the
@@ -305,7 +305,7 @@ impl Carousel {
         set: &TableSet,
         now: u64,
         pmt_program: impl Fn(u16) -> Option<usize>,
-        keep: impl Fn(Pid) -> bool,
+        keep: impl Fn(Pid, TableKind) -> bool,
     ) {
         let mut entries = Vec::new();
         let all: Vec<usize> = (0..self.bsys.len()).collect();
@@ -323,7 +323,7 @@ impl Carousel {
                 .iter()
                 .find(|e| e.pid == t.pid && e.kind == kind);
             let sections = match old {
-                Some(o) if keep(t.pid) => o.sections.clone(),
+                Some(o) if keep(t.pid, t.kind) => o.sections.clone(),
                 _ => t.sections.clone(),
             };
             // New tables are spread over their first period so a whole set does not fall due
@@ -593,6 +593,45 @@ impl Carousel {
         );
         self.switching.retain(|s| s.0 != table.pid);
         self.switching.push((table.pid, None));
+        true
+    }
+
+    /// Makes `table` (already in the set) the content of its entry and sends it at once, ahead
+    /// of every other table of its PID not yet started (a PMT switch's companions, the MGT and
+    /// CVCT that describe the program's new streams, [`crate::Mux::pmt_at_with`]). The next
+    /// regular instance is one period from `now`. False when the carousel has no such table.
+    pub fn send_now(&mut self, table: &Table, now: u64) -> bool {
+        let kind = EntryKind::Table(table.kind);
+        let Some(i) = self
+            .entries
+            .iter()
+            .position(|e| e.pid == table.pid && e.kind == kind)
+        else {
+            return false;
+        };
+        let Some(q) = self.pids.iter_mut().find(|q| q.pid == table.pid) else {
+            return false;
+        };
+        let e = &mut self.entries[i];
+        e.sections = table.sections.clone();
+        e.next_due = now + e.period;
+        e.queued = true;
+        q.pending.retain(|p| p.started || p.entry != i);
+        let at = q
+            .pending
+            .iter()
+            .take_while(|p| p.started || p.switch)
+            .count();
+        q.pending.insert(
+            at,
+            Pending {
+                due: now,
+                entry: i,
+                cursor: Cursor::new(table.sections.clone()),
+                started: false,
+                switch: true,
+            },
+        );
         true
     }
 

@@ -269,10 +269,6 @@ pub fn run(mut targets: Vec<TableTarget>, setup: TablesSetup, clock: &dyn Clock)
             tracing::info!("tables: a reload's changes taken; rebuilt now");
             due = t;
         }
-        // (a switch that changed the CVCT's content, `crate::on_air`: rebuilt now)
-        if targets.iter().any(|c| c.tables.take_rebuild()) {
-            due = t;
-        }
         if t >= due {
             let unix = clock.unix_nanos_at(t).div_euclid(1_000_000_000) as i64;
             rebuild(
@@ -357,8 +353,14 @@ pub fn rebuild(
             // Built and handed over under the lock, so a PMT switch of the audio thread is
             // either before this set in the queue, and in it, or after it (SPEC §7.8).
             let mut shared = c.tables.lock();
-            // (a video entry a reload changed stays as on air until its frame)
-            let lineup = crate::on_air::CarrierTables::lineup_on_air(&mut shared, &lineup);
+            // (a video entry a reload changed stays as on air until its frame; the MGT and
+            // CVCT a pending switch sends with its PMT)
+            crate::on_air::CarrierTables::apply_holds(&mut shared, &lineup);
+            if !shared.held_video.is_empty() {
+                crate::on_air::CarrierTables::prepare_next(&mut shared, &lineup, |on, v| {
+                    build_on_air(&lineup, on, &schedules, guide, ratings, now, leap, v).ok()
+                });
+            }
             shared.programs = lineup.programs().to_vec();
             let crate::on_air::Inner {
                 versions, on_air, ..
