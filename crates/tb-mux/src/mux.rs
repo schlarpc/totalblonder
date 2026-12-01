@@ -47,6 +47,21 @@
 //! So every byte of the stream before the access unit arrives under the old PMT and every
 //! byte from it on under the new one. Changes of a program's PMT take effect in the order they
 //! were given: a table set's PMT given after a switch waits for it.
+//!
+//! **Programs join and leave** (SPEC §13.4). [`Mux::add_program`] adds a program that sends
+//! nothing at first: no PCR, no video, no audio. Its PAT and PMT (with the MGT, CVCT and the
+//! guide tables that change with it) are tied to its first video access unit, which is a key
+//! frame by construction (a stream starts at one): when that access unit may start, the PAT
+//! and then the PMT are sent at once, the other tables right after, and the access unit and
+//! the program's PCR and audio wait until the PAT and the PMT are valid. So every table a
+//! receiver needs is valid before the program's first packet, and the guarantee that the
+//! video PID never runs dry holds from that packet on. [`Mux::remove_program`] ends a
+//! program: its video ends with what is queued (no repeat after its last access unit), its
+//! audio streams take their last frames ([`Mux::audio_done`]), and once every byte of them
+//! has gone the PAT without it and the tables that change with it are sent, its PMT leaves the
+//! carousel and its PIDs fall silent. Table sets given meanwhile wait behind it, as they wait
+//! behind a switch, and keep the PMT of every program the mux still has. A change can be
+//! tagged ([`Mux::tag_last`]); [`Mux::take_done`] says which have taken effect.
 
 use std::collections::VecDeque;
 
@@ -243,6 +258,9 @@ pub enum ConfigError {
     /// The buffer delay D is longer than the codec allows (1 s for MPEG-2, 10 s for H.264).
     #[error("buffer delay {0} ticks is longer than the codec allows")]
     BufferDelay(u64),
+    /// The tables given to announce a program are not its PAT and its PMT.
+    #[error("the tables do not announce program {0}")]
+    Announce(ProgramKey),
 }
 
 /// The transport-level rate needed to deliver `es_bps` of video in access units of
@@ -657,6 +675,11 @@ enum PmtChange {
         /// Other tables that change with it (a video entry's MGT and CVCT), sent right after
         /// it; a table set's tables of their kinds wait for the switch.
         also: Vec<Table>,
+        /// Tables sent at once before it and valid before its access unit goes (a new
+        /// program's PAT, [`Mux::add_program`]); a table set's tables of their kinds wait.
+        lead: Vec<Table>,
+        /// The caller's tag, reported by [`Mux::take_done`] once the switch has taken effect.
+        tag: Option<u64>,
     },
     /// A table set's PMT that came after a switch still waiting.
     Set(Table),
@@ -674,7 +697,7 @@ fn settle(changes: &mut VecDeque<PmtChange>, carousel: &mut Carousel, now: u64) 
             let same = |x: &Table| x.pid == t.pid && x.kind == t.kind;
             let later = changes.iter().any(|c| match c {
                 PmtChange::Set(x) => same(x),
-                PmtChange::Switch { also, .. } => also.iter().any(same),
+                PmtChange::Switch { also, lead, .. } => also.iter().chain(lead).any(same),
             });
             if later && !matches!(t.kind, TableKind::Pmt(_)) {
                 carousel.send_now(&t, now);
@@ -730,6 +753,7 @@ fn switch_valid(
         sent,
         valid,
         also,
+        lead,
         ..
     }) = changes.get_mut(pos)
     else {
@@ -737,6 +761,10 @@ fn switch_valid(
     };
     if !*sent {
         *sent = true;
+        // (a new program's PAT first: a receiver finds the PMT through it)
+        for t in lead.iter() {
+            carousel.switch(t, now);
+        }
         if carousel.switch(table, now) {
             for t in also.iter() {
                 carousel.send_now(t, now);
@@ -747,7 +775,12 @@ fn switch_valid(
         *valid = Some(0);
     }
     if valid.is_none() {
-        *valid = carousel.switch_valid_at(table.pid);
+        // (valid once the PMT and every table sent before it are)
+        let all: Option<Vec<u64>> = std::iter::once(table.pid)
+            .chain(lead.iter().map(|t| t.pid))
+            .map(|pid| carousel.switch_valid_at(pid))
+            .collect();
+        *valid = all.map(|v| v.into_iter().max().unwrap_or(0));
     }
     // Valid when its last byte has left Bsys, before this slot's first byte arrives.
     valid.is_some_and(|at| now >= at.saturating_add(slot))
@@ -759,7 +792,7 @@ fn switch_valid(
 fn switches_valid(
     changes: &mut VecDeque<PmtChange>,
     carousel: &mut Carousel,
-    stats: &mut ProgramStats,
+    (stats, done): (&mut ProgramStats, &mut Vec<u64>),
     list: &mut Vec<u64>,
     now: u64,
     slot: u64,
@@ -769,7 +802,7 @@ fn switches_valid(
         if !switch_valid(changes, carousel, s, now, slot) {
             return false;
         }
-        switch_done(changes, carousel, stats, s, now);
+        switch_done(changes, carousel, (stats, done), s, now);
         list.remove(0);
     }
     list.first()
@@ -801,14 +834,15 @@ fn note_wait(changes: &mut VecDeque<PmtChange>, list: &[u64], now: u64) {
 fn switch_done(
     changes: &mut VecDeque<PmtChange>,
     carousel: &mut Carousel,
-    stats: &mut ProgramStats,
+    (stats, done): (&mut ProgramStats, &mut Vec<u64>),
     s: u64,
     now: u64,
 ) {
     let pos = changes
         .iter()
         .position(|c| matches!(c, PmtChange::Switch { id, .. } if *id == s));
-    if let Some(PmtChange::Switch { ready, .. }) = pos.and_then(|k| changes.remove(k)) {
+    if let Some(PmtChange::Switch { ready, tag, .. }) = pos.and_then(|k| changes.remove(k)) {
+        done.extend(tag);
         stats.pmt_switches += 1;
         if let Some(r) = ready {
             stats.max_switch_wait = stats.max_switch_wait.max(now.saturating_sub(r));
@@ -910,6 +944,8 @@ struct AudioState {
     ending: Option<u64>,
     /// That switch is done: the stream goes at the next slot.
     ended: bool,
+    /// Its last frame has been given ([`Mux::audio_done`]): it takes no more.
+    closed: bool,
     /// No frame has gone yet ([`Mux::add_audio`]): the PMT that lists it waits for its first
     /// frame's window ([`AudioConfig::lead`]), or the PID would be listed with no PES for up
     /// to the time its first frame was queued ahead.
@@ -928,6 +964,131 @@ struct ProgramState {
     /// started again on one of them goes on from it (H.222.0 §2.4.3.3).
     retired: Vec<(Pid, Cc)>,
     stats: ProgramStats,
+    /// The switch that announces a program added while running ([`Mux::add_program`]): until
+    /// it has taken effect the program sends nothing.
+    announce: Option<u64>,
+    /// A removal asked for ([`Mux::remove_program`]).
+    removal: Option<Removal>,
+    /// Tags of its changes that have taken effect ([`Mux::take_done`]).
+    done: Vec<u64>,
+}
+
+/// A program being taken off ([`Mux::remove_program`]).
+struct Removal {
+    /// The id of its change (in the program's `changes`, so table sets given after it wait).
+    id: u64,
+    /// When it was asked for, STC.
+    at: u64,
+    /// Its tables have been given to the carousel: the program goes once the PAT without it
+    /// has been sent whole (its PCR goes on until then, as its PMT says it does).
+    sent: bool,
+    /// Its tag ([`Mux::tag_last`]), reported when the program has gone.
+    tag: Option<u64>,
+}
+
+/// How long a program being taken off waits at most for the end of its audio streams
+/// ([`Mux::audio_done`]) once it was asked for, ticks: 1 s more than its video takes. Frames
+/// come at most Δ ahead of their time and end within a frame of the video's last picture; a
+/// stream whose end never comes holds the carrier's later table changes no longer than this.
+const REMOVAL_AUDIO_WAIT: u64 = STC_HZ;
+
+impl ProgramState {
+    /// A program of `p` at STC `t0`; its PIDs go on from the continuity counters in `ccs`.
+    fn new(p: &ProgramConfig, t0: u64, token_depth: u64, ccs: &[(Pid, Cc)]) -> Self {
+        let cc = |pid: Pid| {
+            ccs.iter()
+                .find(|(x, _)| *x == pid)
+                .map_or(Cc::new(0), |(_, c)| *c)
+        };
+        ProgramState {
+            key: p.key,
+            number: p.number,
+            pcr_interval: p.pcr_interval,
+            changes: VecDeque::new(),
+            video: VideoState {
+                cfg: p.video.clone(),
+                queue: VecDeque::new(),
+                next_switch: Vec::new(),
+                cur: None,
+                cc: cc(p.video.pid),
+                tb: Leaky::new(512, p.video.rx_bps, t0),
+                mb: p
+                    .video
+                    .mb
+                    .map(|m| LeakMb::new(m.bytes, m.rbx_bps, m.eb_bytes, t0)),
+                tokens: Tokens::new(p.video.rate_bps, token_depth.max(1), t0),
+                last_pcr: None,
+                dropping: false,
+                last_dts: None,
+                model_end: 0,
+                not_before: 0,
+                recent: VecDeque::new(),
+                switch: None,
+                window_margin: None,
+                tracker: Tracker::new(p.video.codec),
+                sent_dts: None,
+                sent_pts: 0,
+                resync: false,
+                owed_end: None,
+                committed: false,
+                fresh: false,
+                guard: true,
+                ending: false,
+                refused_for: None,
+                window_dry: None,
+                lost: false,
+            },
+            audio: p
+                .audio
+                .iter()
+                .map(|a| AudioState {
+                    cfg: a.clone(),
+                    queue: VecDeque::new(),
+                    next_switch: Vec::new(),
+                    cur: None,
+                    cc: cc(a.pid),
+                    // Rx for audio, Rec. §2.4.2.3 (p.15): AC-3 and E-AC-3 alike.
+                    tb: Leaky::new(512, 2_000_000, t0),
+                    held: VecDeque::new(),
+                    last_pts: None,
+                    ending: None,
+                    ended: false,
+                    fresh: false,
+                    closed: false,
+                })
+                .collect(),
+            retired: Vec::new(),
+            stats: ProgramStats::default(),
+            announce: None,
+            removal: None,
+            done: Vec::new(),
+        }
+    }
+
+    /// Its announcement ([`Mux::add_program`]) has not taken effect: it sends nothing.
+    fn unannounced(&self) -> bool {
+        self.announce.is_some_and(|a| {
+            self.changes
+                .iter()
+                .any(|c| matches!(c, PmtChange::Switch { id, .. } if *id == a))
+        })
+    }
+
+    /// Every byte of its streams has gone, and its audio has ended (or waited long enough):
+    /// a removal may take effect.
+    fn drained(&self, now: u64) -> bool {
+        let Some(r) = self.removal.as_ref().filter(|r| !r.sent) else {
+            return false;
+        };
+        let video = self.video.queue.is_empty() && self.video.cur.is_none();
+        let audio = self
+            .audio
+            .iter()
+            .all(|a| a.queue.is_empty() && a.cur.is_none());
+        let ended = self.audio.iter().all(|a| a.closed || a.ending.is_some())
+            || now >= r.at + REMOVAL_AUDIO_WAIT;
+        video && audio && ended
+    }
 }
 
 /// The multiplexer of one carrier.
@@ -943,6 +1104,13 @@ pub struct Mux {
     switch_ids: u64,
     /// Video stream changes whose reports are complete ([`Mux::take_switch_reports`]).
     reports: VecDeque<SwitchReport>,
+    /// The video token buckets' depth, packets (for programs added later).
+    token_depth: u64,
+    /// The continuity counters of the PIDs of programs taken off: a program that takes one
+    /// of them again goes on from it (H.222.0 §2.4.3.3).
+    retired: Vec<(Pid, Cc)>,
+    /// Tags of the removals that have taken effect ([`Mux::take_done`]).
+    done: Vec<u64>,
 }
 
 fn find_mut(programs: &mut [ProgramState], key: ProgramKey) -> Option<&mut ProgramState> {
@@ -996,65 +1164,7 @@ impl Mux {
         let programs = cfg
             .programs
             .iter()
-            .map(|p| ProgramState {
-                key: p.key,
-                number: p.number,
-                pcr_interval: p.pcr_interval,
-                changes: VecDeque::new(),
-                video: VideoState {
-                    cfg: p.video.clone(),
-                    queue: VecDeque::new(),
-                    next_switch: Vec::new(),
-                    cur: None,
-                    cc: Cc::new(0),
-                    tb: Leaky::new(512, p.video.rx_bps, t0),
-                    mb: p
-                        .video
-                        .mb
-                        .map(|m| LeakMb::new(m.bytes, m.rbx_bps, m.eb_bytes, t0)),
-                    tokens: Tokens::new(p.video.rate_bps, cfg.token_depth.max(1), t0),
-                    last_pcr: None,
-                    dropping: false,
-                    last_dts: None,
-                    model_end: 0,
-                    not_before: 0,
-                    recent: VecDeque::new(),
-                    switch: None,
-                    window_margin: None,
-                    tracker: Tracker::new(p.video.codec),
-                    sent_dts: None,
-                    sent_pts: 0,
-                    resync: false,
-                    owed_end: None,
-                    committed: false,
-                    fresh: false,
-                    guard: true,
-                    ending: false,
-                    refused_for: None,
-                    window_dry: None,
-                    lost: false,
-                },
-                audio: p
-                    .audio
-                    .iter()
-                    .map(|a| AudioState {
-                        cfg: a.clone(),
-                        queue: VecDeque::new(),
-                        next_switch: Vec::new(),
-                        cur: None,
-                        cc: Cc::new(0),
-                        // Rx for audio, Rec. §2.4.2.3 (p.15): AC-3 and E-AC-3 alike.
-                        tb: Leaky::new(512, 2_000_000, t0),
-                        held: VecDeque::new(),
-                        last_pts: None,
-                        ending: None,
-                        ended: false,
-                        fresh: false,
-                    })
-                    .collect(),
-                retired: Vec::new(),
-                stats: ProgramStats::default(),
-            })
+            .map(|p| ProgramState::new(p, t0, cfg.token_depth, &[]))
             .collect();
         Ok(Mux {
             clock,
@@ -1066,6 +1176,9 @@ impl Mux {
             stats: MuxStats::default(),
             switch_ids: 0,
             reports: VecDeque::new(),
+            token_depth: cfg.token_depth,
+            retired: Vec::new(),
+            done: Vec::new(),
         })
     }
 
@@ -1137,8 +1250,8 @@ impl Mux {
                         == tb_psip::lineup::ProgramNumber::new(p.number)
                             .map_or(TableKind::Pat, TableKind::Pmt)
                         || p.changes.iter().any(|c| {
-                            matches!(c, PmtChange::Switch { also, .. }
-                                if also.iter().any(|a| a.pid == t.pid && a.kind == t.kind))
+                            matches!(c, PmtChange::Switch { also, lead, .. }
+                                if also.iter().chain(lead).any(|a| a.pid == t.pid && a.kind == t.kind))
                         }))
             }) else {
                 continue;
@@ -1170,6 +1283,9 @@ impl Mux {
             now,
             |n| numbers.iter().position(|&m| m == n),
             |pid, kind| waiting.contains(&(pid, kind)),
+            // (a program the mux still has keeps its PMT: one being taken off until its last
+            // byte has gone, one not yet announced as it is)
+            |kind| matches!(kind, TableKind::Pmt(n) if numbers.contains(&n.get())),
         );
     }
 
@@ -1229,6 +1345,8 @@ impl Mux {
             valid: None,
             ready: None,
             also,
+            lead: Vec::new(),
+            tag: None,
         });
         Ok(())
     }
@@ -1260,6 +1378,7 @@ impl Mux {
             ending: None,
             ended: false,
             fresh: true,
+            closed: false,
         });
         Ok(())
     }
@@ -1296,8 +1415,258 @@ impl Mux {
             valid: None,
             ready: None,
             also,
+            lead: Vec::new(),
+            tag: None,
         });
         Ok(())
+    }
+
+    /// Adds program `cfg` while the mux runs (a reload's new program, SPEC §13.4). It sends
+    /// nothing until it is announced: `pmt` (its PMT, which must be the carrier's last
+    /// change of it), `pat` (the PAT that lists it) and `also` (the MGT, the CVCT and the
+    /// guide tables that change with it, in the order they were stamped) are tied to its
+    /// first video access unit, which is a key frame (a stream starts at one). When that
+    /// access unit may start, the PAT and then the PMT are sent at once and `also` right
+    /// after; the access unit, the program's PCR and its audio frames wait until the PAT and
+    /// the PMT are valid. A table set given meanwhile keeps its PAT and those tables back
+    /// until then, as for a switch. Its PIDs go on from the continuity counters of a program
+    /// taken off before. Refused, with nothing changed, as [`Mux::new`] would refuse the
+    /// program among the ones the mux has (the ones being taken off count), or when the
+    /// tables are not its PAT and PMT.
+    pub fn add_program(
+        &mut self,
+        cfg: ProgramConfig,
+        pat: Table,
+        pmt: Table,
+        also: Vec<Table>,
+    ) -> Result<(), ConfigError> {
+        let now = self.clock.stc(self.slot).0;
+        if self
+            .programs
+            .iter()
+            .any(|o| o.key == cfg.key || o.number == cfg.number)
+        {
+            return Err(ConfigError::Program(cfg.key));
+        }
+        if cfg.pcr_interval == 0 || cfg.pcr_interval > 100 * MS {
+            return Err(ConfigError::PcrInterval);
+        }
+        if cfg.video.rate_bps == 0
+            || cfg.video.rx_bps == 0
+            || cfg.video.mb.is_some_and(|m| m.rbx_bps == 0)
+        {
+            return Err(ConfigError::ZeroRate);
+        }
+        if cfg.video.buffer_delay > cfg.video.codec.max_buffer_delay() {
+            return Err(ConfigError::BufferDelay(cfg.video.buffer_delay));
+        }
+        let used: Vec<Pid> = self
+            .programs
+            .iter()
+            .flat_map(|p| std::iter::once(p.video.cfg.pid).chain(p.audio.iter().map(|a| a.cfg.pid)))
+            .collect();
+        let mut seen = Vec::new();
+        for pid in std::iter::once(cfg.video.pid).chain(cfg.audio.iter().map(|a| a.pid)) {
+            if reserved(pid) || used.contains(&pid) || seen.contains(&pid) {
+                return Err(ConfigError::Pid(pid));
+            }
+            seen.push(pid);
+        }
+        let video_total: u64 = self
+            .programs
+            .iter()
+            .map(|p| p.video.cfg.rate_bps)
+            .sum::<u64>()
+            + cfg.video.rate_bps;
+        if video_total > self.clock.rate().bps() {
+            return Err(ConfigError::Overbooked(
+                video_total,
+                self.clock.rate().bps(),
+            ));
+        }
+        let number = tb_psip::lineup::ProgramNumber::new(cfg.number);
+        if pat.kind != TableKind::Pat || number.map(TableKind::Pmt) != Some(pmt.kind) {
+            return Err(ConfigError::Announce(cfg.key));
+        }
+        let ccs: Vec<(Pid, Cc)> = seen
+            .iter()
+            .filter_map(|pid| self.retired.iter().find(|(x, _)| x == pid).copied())
+            .collect();
+        self.retired.retain(|(x, _)| !seen.contains(x));
+        let mut p = ProgramState::new(&cfg, now, self.token_depth, &ccs);
+        let i = self.carousel.add_program();
+        debug_assert_eq!(i, self.programs.len());
+        self.carousel.add_dormant(&pmt, now, i);
+        let id = self.switch_ids;
+        self.switch_ids += 1;
+        p.video.next_switch.push(id);
+        p.changes.push_back(PmtChange::Switch {
+            id,
+            table: pmt,
+            sent: false,
+            valid: None,
+            ready: None,
+            also,
+            lead: vec![pat],
+            tag: None,
+        });
+        p.announce = Some(id);
+        self.programs.push(p);
+        Ok(())
+    }
+
+    /// Takes program `key` off (a reload, SPEC §13.4). Its video ends with what is queued:
+    /// its PID is kept from running dry until the last access unit and no repeat follows it
+    /// (as [`Mux::end_video`]). Its audio streams take frames until each is said to be done
+    /// ([`Mux::audio_done`]; at most [`REMOVAL_AUDIO_WAIT`] after this call). Once every byte
+    /// of its streams has gone, after the program's other changes, `pat` (the PAT without it)
+    /// is sent at once and `also` (the MGT, the CVCT and the guide tables without it) right
+    /// after, its PMT leaves the carousel, and it is gone: its PIDs fall silent. A table set
+    /// given meanwhile keeps its tables of those kinds back until then, and the program's
+    /// PMT stays as it is.
+    pub fn remove_program(
+        &mut self,
+        key: ProgramKey,
+        pat: Table,
+        also: Vec<Table>,
+    ) -> Result<(), PushError> {
+        let now = self.clock.stc(self.slot).0;
+        let p = find_mut(&mut self.programs, key).ok_or(PushError::NoStream)?;
+        if p.removal.is_some() {
+            return Err(PushError::NoStream);
+        }
+        if pat.kind != TableKind::Pat {
+            return Err(PushError::NotPmt);
+        }
+        let id = self.switch_ids;
+        self.switch_ids += 1;
+        // (the PAT in `also` too: a table set's PAT waits for it)
+        let mut all = vec![pat.clone()];
+        all.extend(also);
+        p.changes.push_back(PmtChange::Switch {
+            id,
+            table: pat,
+            sent: false,
+            valid: None,
+            ready: None,
+            also: all,
+            lead: Vec::new(),
+            tag: None,
+        });
+        p.removal = Some(Removal {
+            id,
+            at: now,
+            sent: false,
+            tag: None,
+        });
+        p.video.ending = true;
+        Ok(())
+    }
+
+    /// The audio stream on `pid` of program `key` has had its last frame: it takes no more,
+    /// and a removal of the program ([`Mux::remove_program`]) waits for no more of it.
+    pub fn audio_done(&mut self, key: ProgramKey, pid: Pid) {
+        if let Some(a) = find_mut(&mut self.programs, key)
+            .and_then(|p| p.audio.iter_mut().find(|a| a.cfg.pid == pid))
+        {
+            a.closed = true;
+        }
+    }
+
+    /// Tags the change of program `key` given last (its PMT switch, its announcement or its
+    /// removal): [`Mux::take_done`] reports `tag` once it has taken effect. False when the
+    /// program has no change waiting.
+    pub fn tag_last(&mut self, key: ProgramKey, tag: u64) -> bool {
+        let Some(p) = find_mut(&mut self.programs, key) else {
+            return false;
+        };
+        match p.changes.iter_mut().rev().find_map(|c| match c {
+            PmtChange::Switch { tag, .. } => Some(tag),
+            PmtChange::Set(_) => None,
+        }) {
+            Some(t) => {
+                *t = Some(tag);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The tags of the changes that have taken effect since the last call ([`Mux::tag_last`]).
+    pub fn take_done(&mut self) -> Vec<u64> {
+        let mut v = std::mem::take(&mut self.done);
+        for p in &mut self.programs {
+            v.append(&mut p.done);
+        }
+        v
+    }
+
+    /// The programs being taken off whose every byte has gone: their tables go; once the PAT
+    /// without one has been sent whole, the program goes.
+    fn retire_drained(&mut self, now: u64) {
+        for p in self.programs.iter_mut().filter(|p| p.drained(now)) {
+            let rid = p.removal.as_ref().map_or(u64::MAX, |r| r.id);
+            // (the program's changes in order: a switch that never came still airs its
+            // tables, so every version stamped airs; then the removal's; then the table
+            // sets given after it)
+            let mut rest = VecDeque::new();
+            let mut passed = false;
+            let mut rtag = None;
+            while let Some(c) = p.changes.pop_front() {
+                match c {
+                    PmtChange::Switch {
+                        id,
+                        table,
+                        also,
+                        lead,
+                        tag,
+                        ..
+                    } => {
+                        if id == rid {
+                            self.carousel.switch(&table, now);
+                            for t in also.iter().filter(|t| t.kind != TableKind::Pat) {
+                                self.carousel.send_now(t, now);
+                            }
+                            passed = true;
+                            rtag = tag;
+                        } else {
+                            for t in lead.iter().chain(&also) {
+                                self.carousel.send_now(t, now);
+                            }
+                            p.done.extend(tag);
+                        }
+                    }
+                    PmtChange::Set(t) if passed => rest.push_back(PmtChange::Set(t)),
+                    // (its own PMT, given before the removal: it goes with the program)
+                    PmtChange::Set(_) => {}
+                }
+            }
+            settle(&mut rest, &mut self.carousel, now);
+            if let Some(r) = p.removal.as_mut() {
+                r.sent = true;
+                r.tag = rtag;
+            }
+        }
+        if self.carousel.switch_valid_at(Pid::PAT).is_none() {
+            return;
+        }
+        while let Some(i) = self
+            .programs
+            .iter()
+            .position(|p| p.removal.as_ref().is_some_and(|r| r.sent))
+        {
+            let mut p = self.programs.remove(i);
+            self.carousel.remove_program(i, p.number);
+            for (pid, cc) in std::iter::once((p.video.cfg.pid, p.video.cc))
+                .chain(p.audio.iter().map(|a| (a.cfg.pid, a.cc)))
+                .chain(p.retired.iter().copied())
+            {
+                self.retired.retain(|(x, _)| *x != pid);
+                self.retired.push((pid, cc));
+            }
+            self.done.append(&mut p.done);
+            self.done.extend(p.removal.and_then(|r| r.tag));
+        }
     }
 
     /// The audio PIDs of program `key`, in order (streams being taken off included).
@@ -1427,7 +1796,7 @@ impl Mux {
     pub fn push_audio(&mut self, key: ProgramKey, pid: Pid, au: AudioAu) -> Result<(), PushError> {
         let a = find_mut(&mut self.programs, key)
             .and_then(|p| p.audio.iter_mut().find(|a| a.cfg.pid == pid))
-            .filter(|a| a.ending.is_none())
+            .filter(|a| a.ending.is_none() && !a.closed)
             .ok_or(PushError::NoStream)?;
         if a.queue.len() >= self.queue_limit {
             return Err(PushError::Full);
@@ -1478,6 +1847,9 @@ impl Mux {
         self.stats.slots += 1;
         let now = self.clock.stc(n).0;
         let pcr = self.clock.pcr_stc(n);
+        if self.programs.iter().any(|p| p.removal.is_some()) {
+            self.retire_drained(now);
+        }
         let pkt = self
             .pcr(now, pcr)
             .or_else(|| self.video(now, None, pcr, true))
@@ -1503,6 +1875,8 @@ impl Mux {
             .programs
             .iter()
             .enumerate()
+            // (a program not yet announced sends nothing, a PCR neither)
+            .filter(|(_, p)| !p.unannounced())
             .filter_map(|(i, p)| match p.video.last_pcr {
                 None => Some((0, i)),
                 // Due one slot early, so the interval between PCR values never exceeds it.
@@ -1545,11 +1919,22 @@ impl Mux {
             p.audio.retain(|a| !a.ended);
         }
         for (i, p) in self.programs.iter_mut().enumerate() {
+            // (a program not yet announced sends nothing: its frames wait, or are late)
+            let quiet = p.unannounced();
             for (t, a) in p.audio.iter_mut().enumerate() {
+                if quiet {
+                    continue;
+                }
                 // A stream being taken off: its PMT goes once its last frame has gone whole.
                 if let (Some(id), true) = (a.ending, a.cur.is_none() && a.queue.is_empty()) {
                     if switch_valid(&mut p.changes, carousel, id, now, slot) {
-                        switch_done(&mut p.changes, carousel, &mut p.stats, id, now);
+                        switch_done(
+                            &mut p.changes,
+                            carousel,
+                            (&mut p.stats, &mut p.done),
+                            id,
+                            now,
+                        );
                         a.ended = true;
                     }
                     continue;
@@ -1588,7 +1973,7 @@ impl Mux {
                         let valid = switches_valid(
                             &mut p.changes,
                             carousel,
-                            &mut p.stats,
+                            (&mut p.stats, &mut p.done),
                             &mut h.switch,
                             now,
                             slot,
@@ -1621,7 +2006,13 @@ impl Mux {
             let Queued { au, switch, .. } = a.queue.pop_front()?;
             a.fresh = false;
             for s in switch {
-                switch_done(&mut p.changes, &mut self.carousel, &mut p.stats, s, now);
+                switch_done(
+                    &mut p.changes,
+                    &mut self.carousel,
+                    (&mut p.stats, &mut p.done),
+                    s,
+                    now,
+                );
             }
             let h = pes::header(
                 StreamId::PrivateStream1,
@@ -1787,7 +2178,7 @@ impl Mux {
                                 switches_valid(
                                     &mut p.changes,
                                     carousel,
-                                    &mut p.stats,
+                                    (&mut p.stats, &mut p.done),
                                     &mut h.switch,
                                     now,
                                     slot,
@@ -1910,7 +2301,13 @@ impl Mux {
                 au, switch, repeat, ..
             } = v.queue.pop_front()?;
             for s in switch {
-                switch_done(&mut p.changes, &mut self.carousel, &mut p.stats, s, now);
+                switch_done(
+                    &mut p.changes,
+                    &mut self.carousel,
+                    (&mut p.stats, &mut p.done),
+                    s,
+                    now,
+                );
             }
             // (a repeat that ends the sequence commits the access unit after it)
             v.committed = repeat && au.data.ends_with(&end_code(VideoCodec::Mpeg2));

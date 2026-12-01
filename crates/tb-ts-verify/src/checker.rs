@@ -1420,6 +1420,20 @@ impl Checker {
         vct.tsid = h.ext;
         vct.version = h.version;
         vct.sections.insert(h.number, channels);
+        // A channel taken off the VCT takes its guide with it: the EIT and ETT instances of
+        // a source no channel has are no longer on air (A/65 §6.3.1, §6.4: an EIT carries
+        // the events of the VCT's sources), so the MGT is not held to them.
+        if (0..=h.last).all(|k| vct.sections.contains_key(&k)) {
+            let sources: BTreeSet<u16> = self.channels().iter().map(|c| c.source_id).collect();
+            self.tables.retain(|k, _| match k.table_id {
+                0xCB => sources.contains(&(k.inst as u16)),
+                0xCC => sources.contains(&((k.inst >> 16) as u16)),
+                _ => true,
+            });
+            self.eit.retain(|(_, s), _| sources.contains(s));
+            self.repeats
+                .retain(|k, _| k.1 != 0xCB || sources.contains(&(k.2 as u16)));
+        }
         self.note_service_types();
         self.schedule_crosscheck();
     }
@@ -1790,14 +1804,28 @@ impl Checker {
                 }
             }
         }
-        // PCR tracks.
-        for info in self.pmts.values() {
-            let pid = info.pmt.pcr_pid;
-            if pid == 0x1FFF {
-                continue;
+        // PCR tracks: the PCR_PID of each program the PAT lists. One no such program names
+        // any more (its program left the PAT, H.222.0 §2.4.4.3) carries no PCR that is
+        // expected; one named again starts afresh from here.
+        let named: BTreeSet<u16> = self
+            .pmts
+            .iter()
+            .filter(|(prog, _)| self.pat.programs.contains_key(prog))
+            .map(|(_, info)| info.pmt.pcr_pid)
+            .filter(|&pid| pid != 0x1FFF)
+            .collect();
+        for (pid, t) in self.pcr.iter_mut() {
+            if !named.contains(pid) {
+                t.referenced = false;
+                t.expected_since = None;
             }
+        }
+        for pid in named {
             let t = self.pcr.entry(pid).or_insert_with(|| PcrTrack::new(pid));
-            t.referenced = true;
+            if !t.referenced {
+                t.rebase(now);
+                t.referenced = true;
+            }
             t.expected_since.get_or_insert(now);
         }
     }

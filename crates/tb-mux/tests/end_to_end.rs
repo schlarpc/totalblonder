@@ -895,3 +895,213 @@ fn an_audio_track_is_added_and_taken_off_at_its_frames() {
     assert!(extra.iter().all(|&k| (k > on && k < off) || k > again));
     assert!(extra.iter().any(|&k| k < off) && extra.iter().any(|&k| k > again));
 }
+
+/// The H.264 and stereo E-AC-3 program `n` of these tests.
+fn avc_program(n: u16) -> tb_psip::lineup::Program {
+    let mut p = program(n);
+    p.video.codec = tb_psip::lineup::VideoCodec::H264 {
+        profile_idc: 100,
+        constraint_flags: 0,
+        level_idc: 40,
+    };
+    p.audio[0].codec = AudioCodec::Eac3(Eac3Descriptor {
+        audio_service_type: 0,
+        number_of_channels: channels_of(2),
+        main: Some((0, 1)),
+        asvc: None,
+        lang: Lang::ENG,
+    });
+    p.channel.service_type = tb_psip::lineup::ServiceType::Parameterized;
+    p
+}
+
+/// The mux's configuration of [`avc_program`] `n`.
+fn avc_config(n: u16, es_bps: u64) -> ProgramConfig {
+    let base = 0x30 + 0x10 * (n - 1);
+    let tstd = VideoTstd::h264(100, 40, None).unwrap();
+    ProgramConfig {
+        key: tb_mux::ProgramKey(u32::from(n)),
+        number: n,
+        video: VideoConfig::new(
+            Pid::new(base + 1).unwrap(),
+            &tstd,
+            ts_rate_for(es_bps * 2, 30_000, 1001, 30),
+            D,
+        ),
+        audio: vec![AudioConfig::eac3(Pid::new(base + 4).unwrap())],
+        pcr_interval: 30 * MS,
+    }
+}
+
+/// A program added to a running mux and taken off again (SPEC §13.4): its PAT and PMT go
+/// before any packet of its own, every packet of it lies between the PAT that lists it and
+/// the PAT that drops it, the PAT's version steps by one at each, the other program loses
+/// nothing, table sets given while a change waits wait behind it, and the independent
+/// checker finds nothing at S1 to S3 (no video PID runs dry, no PMT or PCR goes missing).
+#[test]
+fn a_program_is_added_and_taken_off_while_the_mux_runs() {
+    let leap = LeapSeconds(18);
+    let now = GpsSeconds::from_unix(UNIX0, leap).unwrap();
+    let one = Carrier::new(0x0101, vec![avc_program(1)]).unwrap();
+    let two = Carrier::new(0x0101, vec![avc_program(1), avc_program(2)]).unwrap();
+    let mut versions = Versions::new();
+    let mut set_of =
+        |c: &Carrier| build(c, &[], &GuideConfig::default(), now, leap, &mut versions).unwrap();
+    let es_bps = 4_000_000;
+    let mut m = Mux::new(MuxConfig {
+        rate: TsRate::DEFAULT,
+        stc0: Stc(1_000_000_000),
+        programs: vec![avc_config(1, es_bps)],
+        periods: Periods::default(),
+        stt: Some(SttConfig {
+            leap,
+            dst: DstRule::Us,
+        }),
+        queue_limit: 512,
+        token_depth: 4,
+    })
+    .unwrap();
+    m.set_tables(&set_of(&one));
+    m.set_wall_clock(WallClock {
+        stc: 1_000_000_000,
+        unix_nanos: i128::from(UNIX0) * 1_000_000_000,
+    });
+    let split = |s: &tb_psip::build::TableSet, n: u16| {
+        use tb_psip::build::TableKind;
+        let pat = s
+            .tables
+            .iter()
+            .find(|t| t.kind == TableKind::Pat)
+            .unwrap()
+            .clone();
+        let pmt = s
+            .tables
+            .iter()
+            .find(|t| matches!(t.kind, TableKind::Pmt(x) if x.get() == n))
+            .cloned();
+        let also: Vec<_> = s
+            .tables
+            .iter()
+            .filter(|t| !matches!(t.kind, TableKind::Pat | TableKind::Pmt(_)))
+            .cloned()
+            .collect();
+        (pat, pmt, also)
+    };
+    let (k1, k2) = (tb_mux::ProgramKey(1), tb_mux::ProgramKey(2));
+    let a = |n: u16| Pid::new(0x34 + 0x10 * (n - 1)).unwrap();
+    let seconds = 10u64;
+    let t0 = m.clock().stc(0).0 + D;
+    // program 2: from 2 s to 6 s of stream time (its first access unit's DTS), pushed one
+    // second ahead; its tables given when the first is pushed, its removal after its last
+    let (add_at, end_at) = (t0 + 2 * STC_HZ, t0 + 6 * STC_HZ);
+    let (mut v1, mut v2, mut j) = (0u64, 0u64, 0u64);
+    let (mut added, mut removed) = (false, false);
+    let frame = |pts: u64| AudioAu {
+        data: eac3_frame_in(768, 2),
+        pts: Stc(pts),
+        reconfig: None,
+    };
+    let slots = TsRate::DEFAULT.bps() * seconds / 1504;
+    let mut bytes = Vec::with_capacity(slots as usize * 188);
+    let mut done = Vec::new();
+    for _ in 0..slots {
+        let now = m.clock().stc(m.slot()).0;
+        while t0 + v1 * FRAME <= now + STC_HZ && v1 < seconds * 30 {
+            let dts = t0 + v1 * FRAME;
+            let au = VideoAu {
+                data: avc_au(v1, es_bps),
+                pts: Stc(dts + FRAME),
+                dts: Stc(dts),
+                keyframe: v1.is_multiple_of(15),
+                reconfig: None,
+            };
+            m.push_video(k1, au).unwrap();
+            v1 += 1;
+        }
+        while t0 + j * AC3 <= now + STC_HZ && j < seconds * 1000 / 32 {
+            let pts = t0 + j * AC3;
+            m.push_audio(k1, a(1), frame(pts)).unwrap();
+            if added && !removed && pts >= add_at && pts < end_at {
+                m.push_audio(k2, a(2), frame(pts)).unwrap();
+            }
+            j += 1;
+        }
+        if !added && add_at <= now + STC_HZ {
+            let (pat, pmt, also) = split(&set_of(&two), 2);
+            m.add_program(avc_config(2, es_bps), pat, pmt.unwrap(), also)
+                .unwrap();
+            assert!(m.tag_last(k2, 7));
+            // (the table thread's next build, with the program: it waits for the announcement)
+            m.set_tables(&set_of(&two));
+            added = true;
+        }
+        while added && !removed && add_at + v2 * FRAME <= (now + STC_HZ).min(end_at) {
+            let dts = add_at + v2 * FRAME;
+            let au = VideoAu {
+                data: avc_au(v2, es_bps),
+                pts: Stc(dts + FRAME),
+                dts: Stc(dts),
+                keyframe: v2.is_multiple_of(15),
+                reconfig: None,
+            };
+            m.push_video(k2, au).unwrap();
+            v2 += 1;
+        }
+        if added && !removed && end_at <= now + STC_HZ {
+            let (pat, _, also) = split(&set_of(&one), 2);
+            m.remove_program(k2, pat, also).unwrap();
+            assert!(m.tag_last(k2, 8));
+            m.audio_done(k2, a(2));
+            m.set_tables(&set_of(&one));
+            removed = true;
+        }
+        let (_, pk) = m.next_slot();
+        bytes.extend_from_slice(&pk.0);
+        done.extend(m.take_done());
+    }
+    assert_eq!(done, vec![7, 8], "the announcement, then the removal");
+    assert_eq!(m.programs().collect::<Vec<_>>(), vec![k1]);
+    let s = m.program_stats(k1).unwrap();
+    assert_eq!((s.video_dropped, s.audio_dropped), (0, 0));
+    let r = check(
+        &bytes,
+        &Options {
+            rate: Some(TsRate::DEFAULT.bps() as f64),
+            tsid: Some(0x0101),
+            ..Options::default()
+        },
+    );
+    let bad: Vec<&str> = r
+        .counts
+        .keys()
+        .filter(|k| k.info().severity <= Severity::S3)
+        .map(|k| k.info().id)
+        .collect();
+    assert!(bad.is_empty(), "{bad:?}\n{}", r.details());
+    // packet indices: the PAT's versions as they start, program 2's PMT, its own packets
+    let mut pats: Vec<(u8, usize)> = Vec::new();
+    let (mut pmt2, mut own) = (None, Vec::new());
+    for (k, pk) in bytes.as_chunks::<188>().0.iter().enumerate() {
+        let pid = (u16::from(pk[1] & 0x1F) << 8) | u16::from(pk[2]);
+        if pid == 0 && pk[1] & 0x40 != 0 {
+            let v = (pk[10 + usize::from(pk[4])] >> 1) & 0x1F;
+            if pats.last().is_none_or(|l| l.0 != v) {
+                pats.push((v, k));
+            }
+        }
+        if pid == 0x40 && pmt2.is_none() {
+            pmt2 = Some(k);
+        }
+        if pid == 0x41 || pid == 0x44 {
+            own.push(k);
+        }
+    }
+    let versions: Vec<u8> = pats.iter().map(|p| p.0).collect();
+    assert_eq!(versions, vec![0, 1, 2]);
+    let (listed, dropped) = (pats[1].1, pats[2].1);
+    let pmt2 = pmt2.unwrap();
+    assert!(listed < pmt2, "the PAT goes before the new PMT");
+    assert!(!own.is_empty());
+    // (its PCR goes on until the PAT that drops it; its PIDs are silent after)
+    assert!(own.iter().all(|&k| k > pmt2 && k < dropped));
+}

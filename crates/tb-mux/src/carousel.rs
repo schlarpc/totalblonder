@@ -174,10 +174,13 @@ enum EntryKind {
     Stt,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Entry {
     pid: Pid,
     kind: EntryKind,
+    /// Not sent until it is switched to ([`Carousel::add_dormant`]): a program added while
+    /// the mux runs has its PMT here before it is announced.
+    dormant: bool,
     sections: Vec<Section>,
     period: u64,
     next_due: u64,
@@ -298,18 +301,21 @@ impl Carousel {
     /// Replaces the table set at STC `now`. `pmt_program` maps a PMT's program number to the
     /// mux's program index (for its Bsys). Tables that existed keep their schedule.
     pub fn set(&mut self, set: &TableSet, now: u64, pmt_program: impl Fn(u16) -> Option<usize>) {
-        self.set_keeping(set, now, pmt_program, |_, _| false);
+        self.set_keeping(set, now, pmt_program, |_, _| false, |_| false);
     }
 
     /// [`Carousel::set`], except that a table on a PID for which `keep` is true keeps the
     /// content it has (when it has one): a program whose PMT is waiting for a switch keeps
-    /// the PMT in force until the switch.
+    /// the PMT in force until the switch. A table the set does not have, of a kind for which
+    /// `retain` is true, stays as it is (a program being taken off keeps its PMT until its
+    /// last byte has gone; one not yet announced keeps its dormant PMT).
     pub fn set_keeping(
         &mut self,
         set: &TableSet,
         now: u64,
         pmt_program: impl Fn(u16) -> Option<usize>,
         keep: impl Fn(Pid, TableKind) -> bool,
+        retain: impl Fn(TableKind) -> bool,
     ) {
         let mut entries = Vec::new();
         let all: Vec<usize> = (0..self.bsys.len()).collect();
@@ -344,6 +350,7 @@ impl Carousel {
             entries.push(Entry {
                 pid: t.pid,
                 kind,
+                dormant: old.is_some_and(|o| o.dormant),
                 sections,
                 period,
                 next_due,
@@ -358,6 +365,7 @@ impl Carousel {
             entries.push(Entry {
                 pid: Pid::PSIP_BASE,
                 kind: EntryKind::Stt,
+                dormant: false,
                 sections: Vec::new(),
                 period: self.periods.stt,
                 next_due: old.map_or(now, |o| o.next_due),
@@ -366,8 +374,21 @@ impl Carousel {
                 max_gap: old.map_or(0, |o| o.max_gap),
             });
         }
-        // Pending instances refer to entries by index: re-point them, dropping those whose
-        // table is gone (unless already started: those finish).
+        for o in &self.entries {
+            if let EntryKind::Table(k) = o.kind
+                && retain(k)
+                && !entries.iter().any(|n| n.pid == o.pid && n.kind == o.kind)
+            {
+                entries.push(o.clone());
+            }
+        }
+        self.replace_entries(entries);
+    }
+
+    /// Replaces the entries: pending instances refer to entries by index, so they are
+    /// re-pointed, and those whose table is gone are dropped (unless already started: those
+    /// finish).
+    fn replace_entries(&mut self, entries: Vec<Entry>) {
         let remap: Vec<Option<usize>> = self
             .entries
             .iter()
@@ -393,6 +414,71 @@ impl Carousel {
         self.entries = entries;
     }
 
+    /// A program joins the carrier (`crate::Mux::add_program`): its Bsys and TBsys, fed by
+    /// the PAT. Returns its index (the mux's index of the program: programs are added last).
+    pub fn add_program(&mut self) -> usize {
+        self.bsys.push(Leaky::new(1536, 80_000, 0));
+        self.tbsys.push(Leaky::new(512, 1_000_000, 0));
+        let i = self.bsys.len() - 1;
+        if let Some(q) = self.pids.iter_mut().find(|q| q.pid == Pid::PAT) {
+            q.bsys.push(i);
+        }
+        i
+    }
+
+    /// Puts `table` (a new program's PMT) in the carousel without sending it: it goes once it
+    /// is switched to ([`Carousel::switch`]), and on its schedule from then. Its PID feeds
+    /// the Bsys of program `program`.
+    pub fn add_dormant(&mut self, table: &Table, now: u64, program: usize) {
+        let kind = EntryKind::Table(table.kind);
+        let q = self.pid_queue(table.pid, vec![program], Class::of(kind));
+        if let Some(q) = self.pids.get_mut(q) {
+            q.bsys = vec![program];
+        }
+        let period = self.periods.of(table.kind);
+        self.entries
+            .retain(|e| !(e.pid == table.pid && e.kind == kind));
+        self.entries.push(Entry {
+            pid: table.pid,
+            kind,
+            dormant: true,
+            sections: table.sections.clone(),
+            period,
+            next_due: now,
+            queued: false,
+            last_start: None,
+            max_gap: 0,
+        });
+    }
+
+    /// A program leaves the carrier (`crate::Mux::remove_program`): its PMT (program number
+    /// `number`) is taken out, an instance not yet started with it, and its Bsys and TBsys
+    /// (index `program`) go; the PIDs that fed it feed the others by their new indices. The
+    /// PID's queue stays, with its continuity counter, for a program that takes it again.
+    pub fn remove_program(&mut self, program: usize, number: u16) {
+        let entries: Vec<Entry> = self
+            .entries
+            .iter()
+            .filter(|e| !matches!(e.kind, EntryKind::Table(TableKind::Pmt(n)) if n.get() == number))
+            .cloned()
+            .collect();
+        self.replace_entries(entries);
+        if program < self.bsys.len() {
+            self.bsys.remove(program);
+        }
+        if program < self.tbsys.len() {
+            self.tbsys.remove(program);
+        }
+        for q in &mut self.pids {
+            q.bsys.retain(|&b| b != program);
+            for b in q.bsys.iter_mut() {
+                if *b > program {
+                    *b -= 1;
+                }
+            }
+        }
+    }
+
     /// Lays the schedule out again from `now` (the output starts later than the tables were
     /// set): nothing has been sent, so every table starts within its first period, spread.
     pub fn restart(&mut self, now: u64) {
@@ -404,7 +490,7 @@ impl Carousel {
     fn enqueue_due(&mut self, now: u64, wall: Option<&WallClock>) {
         for i in 0..self.entries.len() {
             let e = &mut self.entries[i];
-            if e.next_due > now {
+            if e.next_due > now || e.dormant {
                 continue;
             }
             let due = e.next_due;
@@ -584,6 +670,7 @@ impl Carousel {
         e.sections = table.sections.clone();
         e.next_due = now + e.period;
         e.queued = true;
+        e.dormant = false;
         q.pending.retain(|p| p.started || p.entry != i);
         let at = usize::from(q.pending.front().is_some_and(|h| h.started));
         q.pending.insert(
