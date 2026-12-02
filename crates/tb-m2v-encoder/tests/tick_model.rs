@@ -2134,3 +2134,28 @@ fn a_moved_session_s_frames_keep_their_ticks() {
         }
     }
 }
+
+/// An encoder with extents whose device was lost is not restored in place: the new
+/// adapter has none of the extents its batches lie in. It stays lost, and every picture is
+/// a repeat made on the host, until its owner starts again.
+#[test]
+fn an_encoder_with_extents_stays_lost() {
+    let mut r = extents_rig(EncoderOptions::default(), &f1(), 3, 2, 0);
+    let s = r.open(&f1());
+    r.settle();
+    for _ in 0..4 {
+        r.feed(s, 1);
+        r.tick();
+    }
+    r.trouble.push((
+        Phase::Begin,
+        0,
+        Trouble::Fail(DeviceError::Lost { code: 1 }),
+    ));
+    r.feed(s, 1);
+    r.tick();
+    assert!(r.enc.is_lost());
+    r.enc.device_restored();
+    assert!(r.enc.is_lost());
+    // (without extents it is restored: `a_lost_device_is_restored` and its kin)
+}

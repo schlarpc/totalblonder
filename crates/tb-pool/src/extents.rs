@@ -41,10 +41,11 @@
 //!   after `note_copied` with no `wrote` of the source in between; either leaves no move in
 //!   flight and the session held in exactly one slot.
 //!
-//! Left to tests (`tests.rs`): that repeating `plan_move`, `begin_move`, `note_copied`,
-//! `commit` empties the chosen extent in fewer moves than the quantum (each step is proven to
-//! take a session out of an extent with the fewest; that the same extent is chosen again is
-//! tested, not proven).
+//! - **An extent is emptied in fewer moves than the quantum** ([`lemma_source_again`]): the
+//!   source `plan_move` takes holds fewer sessions than the quantum, a committed move
+//!   leaves it one fewer, and until it holds none it is the source `plan_move` takes again.
+//!   (The induction over the moves is the reader's: the lemma is its step. The test
+//!   `consolidation_empties_an_extent_in_fewer_moves_than_the_quantum` runs it.)
 
 #![allow(
     clippy::ptr_arg,
@@ -314,6 +315,114 @@ pub proof fn lemma_slack_nonneg(e: Seq<Extent>, kind: u32, n: nat)
     if n > 0 {
         lemma_slack_nonneg(e, kind, (n - 1) as nat);
         lemma_used_le(e[n - 1].slots@);
+    }
+}
+
+/// What changing one slot does to the count of occupied slots.
+pub proof fn lemma_used_update(s: Seq<Slot>, a: int, v: Slot)
+    requires
+        0 <= a < s.len(),
+    ensures
+        used(s.update(a, v)) == used(s) - (if s[a].sess != NONE {
+            1int
+        } else {
+            0int
+        }) + (if v.sess != NONE {
+            1int
+        } else {
+            0int
+        }),
+    decreases s.len(),
+{
+    if a == s.len() - 1 {
+        assert(s.update(a, v).drop_last() =~= s.drop_last());
+    } else {
+        lemma_used_update(s.drop_last(), a, v);
+        assert(s.update(a, v).drop_last() =~= s.drop_last().update(a, v));
+    }
+}
+
+/// **An extent is emptied in fewer moves than the quantum.** `e0` is a state in which
+/// [`Pool::plan_move`] gave the move of the session at `from` to `to` (what its
+/// postcondition says of them is required here), and `e1` the state when that move has
+/// been committed. Then the source extent holds one session fewer, and as long as it holds
+/// any, it is again the one `plan_move` takes from: any occupied extent `x` of the kind
+/// with the fewest sessions in `e1` (which is what `plan_move` promises of its source) is
+/// that extent. So the moves `plan_move` gives go on out of one extent until it holds
+/// nothing, one session each: as many moves as it held, and it held fewer than the quantum
+/// (`plan_move`'s postcondition: its source has a free slot).
+pub proof fn lemma_source_again(
+    e0: Seq<Extent>,
+    e1: Seq<Extent>,
+    kind: u32,
+    from: Place,
+    to: Place,
+    sess: u32,
+    x: int,
+)
+    requires
+        inb(e0, from.ext as int, from.slot as int),
+        inb(e0, to.ext as int, to.slot as int),
+        from.ext != to.ext,
+        e0[from.ext as int].kind == kind,
+        e0[to.ext as int].kind == kind,
+        e0[from.ext as int].slots@[from.slot as int].sess != NONE,
+        e0[to.ext as int].slots@[to.slot as int].sess == NONE,
+        used(e0[to.ext as int].slots@) > 0,
+        forall|j: int|
+            0 <= j < e0.len() && (#[trigger] e0[j]).kind == kind && used(e0[j].slots@) > 0 ==> used(
+                e0[from.ext as int].slots@,
+            ) <= used(e0[j].slots@),
+        // the move, committed
+        sess != NONE,
+        e1.len() == e0.len(),
+        forall|j: int| 0 <= j < e1.len() ==> (#[trigger] e1[j]).kind == e0[j].kind,
+        e1[from.ext as int].slots@ == e0[from.ext as int].slots@.update(
+            from.slot as int,
+            Slot { sess: NONE, arriving: false },
+        ),
+        e1[to.ext as int].slots@ == e0[to.ext as int].slots@.update(
+            to.slot as int,
+            Slot { sess, arriving: false },
+        ),
+        forall|j: int|
+            0 <= j < e1.len() && j != from.ext && j != to.ext ==> (#[trigger] e1[j]).slots@
+                == e0[j].slots@,
+        // the source still holds a session, and `x` is a source `plan_move` could take now
+        used(e1[from.ext as int].slots@) > 0,
+        0 <= x < e1.len(),
+        e1[x].kind == kind,
+        used(e1[x].slots@) > 0,
+        forall|j: int|
+            0 <= j < e1.len() && (#[trigger] e1[j]).kind == kind && used(e1[j].slots@) > 0 ==> used(
+                e1[x].slots@,
+            ) <= used(e1[j].slots@),
+    ensures
+        used(e1[from.ext as int].slots@) == used(e0[from.ext as int].slots@) - 1,
+        x == from.ext,
+{
+    lemma_used_update(
+        e0[from.ext as int].slots@,
+        from.slot as int,
+        Slot { sess: NONE, arriving: false },
+    );
+    lemma_used_update(e0[to.ext as int].slots@, to.slot as int, Slot { sess, arriving: false });
+    let u = used(e0[from.ext as int].slots@);
+    assert(used(e1[from.ext as int].slots@) == u - 1);
+    assert(used(e1[to.ext as int].slots@) == used(e0[to.ext as int].slots@) + 1);
+    // `x` has no more than the source has now
+    assert(e1[from.ext as int].kind == kind);
+    assert(used(e1[x].slots@) <= u - 1);
+    if x != from.ext {
+        if x == to.ext {
+            assert(e0[to.ext as int].kind == kind);
+            assert(used(e0[to.ext as int].slots@) >= u);
+        } else {
+            assert(e1[x].slots@ == e0[x].slots@);
+            assert(e0[x].kind == kind);
+            assert(used(e0[x].slots@) >= u);
+        }
+        assert(false);
     }
 }
 
@@ -876,6 +985,7 @@ impl Pool {
                     &&& !e[from.ext as int].slots@[from.slot as int].arriving
                     &&& e[to.ext as int].slots@[to.slot as int].sess == NONE
                     &&& used(e[to.ext as int].slots@) > 0
+                    &&& used(e[from.ext as int].slots@) < e[from.ext as int].slots@.len()
                     &&& forall|j: int|
                         0 <= j < e.len() && (#[trigger] e[j]).kind == kind && used(e[j].slots@) > 0 ==> used(
                             e[from.ext as int].slots@,
@@ -979,6 +1089,18 @@ impl Pool {
                                         // no move in flight: no slot is arriving
                                         assert(inb(e, src as int, a as int));
                                         assert(!e[src as int].slots@[a as int].arriving);
+                                        // the source is not full: if it were, every occupied
+                                        // extent of the kind would be, and the slack nothing
+                                        if src_used == ql {
+                                            assert forall|k: int|
+                                                0 <= k < n && k != -1 && (#[trigger] e[k]).kind == kind
+                                                    && used(e[k].slots@) > 0 implies used(e[k].slots@)
+                                                == e[k].slots@.len() by {
+                                                lemma_used_le(e[k].slots@);
+                                            }
+                                            lemma_slack_only(e, kind, -1, n as nat);
+                                            assert(false);
+                                        }
                                     }
                                     return MovePlan::Move(
                                         Place { ext: src, slot: a },
@@ -1321,6 +1443,42 @@ pub fn extent_range(ext0: u64, len: u64, k: u64) -> (r: Option<(u64, u64)>)
         Some(end) => Some((off, end)),
         None => None,
     }
+}
+
+/// **Two slots of a batch share no byte of an array.** A batch's buffers are arrays over
+/// its `n` slots: the element of plane `r` (a frame of the ring, a reference picture) of
+/// slot `s` is `stride` bytes at `(r * n + s) * stride` (the kernels' indexing, and
+/// `Batch::kept` of the encoder; per-slot arrays are the case `r = 0`). Two different
+/// (plane, slot) pairs with slots below `n` are different elements, and the first ends at
+/// or before the second starts.
+///
+/// What this does not say: that the encoder's layout gives each array `planes * n *
+/// stride` bytes and puts the arrays apart (`BatchLayout`, whose buffers are laid one
+/// after another by a cursor: its tests).
+pub proof fn lemma_slots_apart(n: int, stride: int, r1: int, s1: int, r2: int, s2: int)
+    requires
+        0 <= s1 < n,
+        0 <= s2 < n,
+        0 <= r1,
+        0 <= r2,
+        stride >= 0,
+        (r1, s1) != (r2, s2),
+        r1 * n + s1 <= r2 * n + s2,
+    ensures
+        r1 * n + s1 < r2 * n + s2,
+        (r1 * n + s1) * stride + stride <= (r2 * n + s2) * stride,
+{
+    if r1 == r2 {
+    } else if r1 < r2 {
+        vstd::arithmetic::mul::lemma_mul_inequality(r1 + 1, r2, n);
+        vstd::arithmetic::mul::lemma_mul_is_distributive_add_other_way(n, r1, 1);
+    } else {
+        vstd::arithmetic::mul::lemma_mul_inequality(r2 + 1, r1, n);
+        vstd::arithmetic::mul::lemma_mul_is_distributive_add_other_way(n, r2, 1);
+    }
+    let (i, j) = (r1 * n + s1, r2 * n + s2);
+    vstd::arithmetic::mul::lemma_mul_inequality(i + 1, j, stride);
+    vstd::arithmetic::mul::lemma_mul_is_distributive_add_other_way(stride, i, 1);
 }
 
 /// Extent `i` ends at or before the start of a later extent `j`.

@@ -3592,15 +3592,15 @@ says (below). *restart*: refused.
   (which extent is mapped, its kind, who holds each slot, the move in flight), with the
   steps `map`, `unmap`, `take`, `give`, `plan_move`, `begin_move`, `note_copied`, `wrote`,
   `commit`, `abort`; the encoder drives it and does what it says. Verus checks the source
-  the server compiles (flake check `tb-pool-verus`: 76 verified, 0 errors; no `assume`, no
+  the server compiles (flake check `tb-pool-verus`: 79 verified, 0 errors; no `assume`, no
   `admit`, no `external_body`).
 
   | # | Objective | Statement | How it is known |
   |---|---|---|---|
-  | 1 | Regions apart | Two extents share no byte; a session is held in one slot, a slot holds one session | Proven: `lemma_extents_apart`, `wf` kept by every step, `lemma_one_place`. Assumed of the batch layout: that two slots of a batch share no byte (its arrays are indexed by slot; `tb-m2v-encoder` tests); checked at run time: that a batch fits its extent and slab (the quantum is found by laying the batch out) |
+  | 1 | Regions apart | Two extents share no byte; a session is held in one slot, a slot holds one session | Proven: `lemma_extents_apart`, `wf` kept by every step, `lemma_one_place`; and of a batch's arrays, that the elements of two slots share no byte (`lemma_slots_apart`: the kernels' indexing, plane times slots plus slot). Left to the layout's tests: that each array is given its planes times slots times stride bytes and the arrays lie apart (`BatchLayout`, a cursor over its buffers); checked at run time: that a batch fits its extent and slab (the quantum is found by laying the batch out) |
   | 2 | A move keeps the contents | `commit` makes the destination the session's slot only if it contains what the source contains; until then only the source is read, and the destination is nobody else's | Proven on the model's map of contents (`mem`): `commit` requires a copy (`note_copied`) with no write of the source since (`wrote`). Tied to the device by tests: the encoder queues the copies and commits in one call between ticks, and coded streams with moves equal those without, byte for byte, on the reference device and on a card |
   | 3 | No refusal with room | `take` is refused only when no extent of the kind has a free slot and no mapped extent holds nothing; `can_take` says beforehand exactly what `take` will do | Proven: one predicate, `has_room`, in the postconditions of both |
-  | 4 | No loss by scattering | When `plan_move` has nothing to move for a kind, the free slots of its occupied extents are fewer than its quantum: under one extent per kind is tied up. Otherwise it gives a move that is accepted | Proven (`slack`, `MovePlan`). That an extent is emptied in fewer than `q` moves: each move is proven to leave an extent with the fewest sessions; that it is the same extent each time is a test (`consolidation_empties_an_extent_in_fewer_moves_than_the_quantum`) |
+  | 4 | No loss by scattering | When `plan_move` has nothing to move for a kind, the free slots of its occupied extents are fewer than its quantum: under one extent per kind is tied up. Otherwise it gives a move that is accepted | Proven (`slack`, `MovePlan`). That an extent is emptied in fewer than `q` moves: proven as the step of the induction (`lemma_source_again`: the source holds fewer sessions than the quantum, a committed move leaves it one fewer, and it is the source again until it holds none); the test `consolidation_empties_an_extent_in_fewer_moves_than_the_quantum` runs the whole |
   | 5 | A move ends; a switch completes or leaves the old session | With a move in flight `abort` always succeeds, `commit` succeeds after a copy, and either leaves the session held in exactly one slot. A `take` for the new session of a switch changes no occupied slot, and giving it back changes only it | Proven (`kept` in every postcondition). That the encoder ends every move it begins within the tick: by construction (one function), and tests |
   | 6 | Who gives | A selection under a shortage picks nobody while the less important together could have covered the need, picks each at most once and for a real step, and covers the need or takes everything | Proven of `tb_pool::select::sound`. The overload governor runs it on every selection it makes (`overload::sound`, from `Governor::decide`) and makes no step of one that fails it; its random test runs it on every random selection, and on the same with a step taken out or doubled, which it rejects. For memory (decoders taken off the card) nothing selects yet That the selection is the one of least picture lost: tests (`overload::tests`) |
   | 7 | One account | What admission promises is what the allocator places: admission asks `can_take`; the budget grants only what the free memory read holds beside every promise and the floor | Proven (`has_room`; `Budget::grant`). Not provable: that the driver's free memory is still free when the allocation is made (another process may take it; the allocation then fails and is tried again), and that a decoder takes no more than its estimate and margin (the floor is what is left when it does) |
@@ -3708,9 +3708,20 @@ says (below). *restart*: refused.
     program of lower importance stepping down to make room (when no decoder is left on the
     card to give, the session still waits, and the log says so); the picture regions of
     decoders that left stay exported.
-  - Not proven or modeled: that the overload governor's selection is the one of least
-    picture lost (its tests), and the placement governor's liveness (`placement::tests`: no
-    place an input cannot leave; an input that keeps up goes back up).
+  - Not proven or modeled, and why. That the overload governor's selection is the one
+    of least picture lost: `choose` is a knapsack over floating thresholds and sorted
+    vectors, and what must hold of its result whatever it finds is the checked rule. The
+    placement governor's liveness (no place an input cannot leave; an input that keeps up
+    goes back up): the governor is a clocked machine over `Instant`s, running means and
+    doubling holds (`placement.rs`), and a model of it small enough to prove would be
+    another machine than the one that runs; it stays with `placement::tests` (an input at
+    key frames goes back up; one always late in software is tried at its doubling hold; one
+    the card has memory for again goes up, `set_top`).
+  - Device loss: an encoder with extents is not restored in place
+    (`Encoder::device_restored` leaves it lost: the new adapter has none of the extents its
+    batches lie in, `GpuDevice::restore` forgets them). The hub ends when its device is
+    lost and the process starts anew, so the state "restored, with batches in extents that
+    are not there" cannot be reached (`an_encoder_with_extents_stays_lost`).
   - Not run: anything on NVIDIA; the plant.
 
 - **Audio tracks [built 2026-12-01]** (`audio`: a track added or taken off, a track's codec,

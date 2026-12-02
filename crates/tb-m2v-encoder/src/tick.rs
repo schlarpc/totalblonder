@@ -2066,8 +2066,13 @@ impl Encoder {
     /// written again. Every batch is cleared and gets its tables with the next plan; frames
     /// submitted before the call are gone; every session that has coded a picture repeats
     /// until its next key frame, which the next frame submitted is.
+    ///
+    /// Not with extents ([`Encoder::set_extents`]): a new adapter has none of the old one's
+    /// extents (their memory went with the context), and this encoder's batches lie in
+    /// them. Such an encoder stays lost; its owner starts again (the server's hub ends
+    /// when its device is lost, and the process is started anew).
     pub fn device_restored(&mut self) {
-        if !self.lost {
+        if !self.lost || self.ext.is_some() {
             return;
         }
         self.lost = false;
