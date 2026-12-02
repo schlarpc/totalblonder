@@ -598,3 +598,21 @@ CPU (a Nios II without MMU has no user mode, so they should **[I]**; `apply` tel
 effect check), and what the FPGA does with a repeated mailbox command 0x18 (matters only
 for (b)).
 
+### Applied to the live unit (2026-12-02)
+
+At 100.0 h of uptime (`/proc/uptime` 360,0xx s), with production's two carriers on air.
+`apply.py check`: every guard held (firmware 1.1.13, one `mux_sync` at pid 44, the map of §9,
+the binary's SHA-256). `apply.py dry-run`: the site held the old instruction; stream 1's two
+programs had counters 21,886 and 21,919 (the second's next entry 27,720 bytes past the table's
+end); the other counters, left by the sixteen-carrier test of that day and by the walks, were
+inside the table. `apply.py apply`: `wrote 0x11824224 over 0x100c90ba at 0xec14d4`; read back
+as the new word; one pass later every probed counter was 2 or 0; the tool removed, `/tmp` its
+four entries. **[P]** for all of that (the tool's own output).
+
+After it: uptime unbroken, 112,644 of 127,844 kB free, both inputs present, the four RF
+modules locked, no overflow; 15 s captures off the tuner of 50.1, 50.2 and 51.1 with no
+continuity error and no transport-error flag. The supervisor's `DefectDLimit` alarm stays
+up: the server does not know of the patch (`note_table_reset` has no caller), and the patch
+is gone at the unit's next boot until it is applied again. Not looked at: the memory the
+walk wrote over before the patch (§9), which nothing restores.
+
