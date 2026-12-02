@@ -200,12 +200,29 @@ fn pes_packets(pes: u64, fields: u64) -> (k: u64)
 ///   one a slot, and it has its slot within `wait`
 ///   (`now + max(time_for_next, k × slot) + wait <= dts`).
 ///
-/// The body decides by the second, which implies the first.
+/// Between the two the body keeps what the count before 2026-12-02 kept: `k_worst` packets
+/// (176 bytes each, as if every packet carried a PCR, and one more) that may have gone
+/// `time_for_worst` from now. That count has no `wait`, and for an access unit of a few
+/// packets it is the shorter of the two: the planners that mirror the mux still plan with
+/// it (`tb_passthrough::delivery`, the x264 size cap), and the mux drops nothing they keep.
+/// So the ticks needed are the lesser of the two counts, which is at least `k` slots.
 ///
-/// Before 2026-12-02 the caller counted 176 bytes for every packet, and this function was
-/// checked in the first direction only: a picture that needed 96 % of the time it had was
-/// dropped, with the pictures after it up to the next key frame.
-fn late(now: u64, k: u64, slot: u64, time_for_next: u64, wait: u64, dts: u64) -> (r: (bool, u64))
+/// Before 2026-12-02 that count was the only one, and this function was checked in the
+/// first direction only: a picture that needed 96 % of the time it had was dropped, with
+/// the pictures after it up to the next key frame.
+#[allow(clippy::too_many_arguments, reason = "the two counts of one decision")]
+fn late(
+    now: u64,
+    k: u64,
+    k_worst: u64,
+    slot: u64,
+    time_for_next: u64,
+    time_for_worst: u64,
+    wait: u64,
+    dts: u64,
+) -> (r: (bool, u64))
+    requires
+        k_worst >= k,
     ensures
         c::late_decision_ok(
             now as int,
@@ -216,19 +233,34 @@ fn late(now: u64, k: u64, slot: u64, time_for_next: u64, wait: u64, dts: u64) ->
             dts as int,
             r.0,
         ),
-        r.1 == c::min(c::max(time_for_next as int, k * slot) + wait, u64::MAX as int),
+        r.1 == c::min(
+            c::min(
+                c::max(time_for_next as int, k * slot) + wait,
+                c::max(time_for_worst as int, k_worst * slot),
+            ),
+            u64::MAX as int,
+        ),
 {
     proof {
-        assert(k * slot <= 0xffff_ffff_ffff_ffff * 0xffff_ffff_ffff_ffff) by (nonlinear_arith)
+        assert(k_worst * slot <= 0xffff_ffff_ffff_ffff * 0xffff_ffff_ffff_ffff) by (nonlinear_arith)
             requires
-                0 <= k <= 0xffff_ffff_ffff_ffff,
+                0 <= k_worst <= 0xffff_ffff_ffff_ffff,
                 0 <= slot <= 0xffff_ffff_ffff_ffff,
         ;
+        assert(k * slot <= k_worst * slot) by (nonlinear_arith)
+            requires
+                0 <= k <= k_worst,
+                0 <= slot,
+        ;
     }
-    let at_rate: u128 = time_for_next as u128;
     let every: u128 = k as u128 * slot as u128;
+    let at_rate: u128 = time_for_next as u128;
     // (below 2^128 − 2^65 + 1 + 2^64, and `now` more is below 2^128)
-    let needs = (if at_rate >= every { at_rate } else { every }) + wait as u128;
+    let counted = (if at_rate >= every { at_rate } else { every }) + wait as u128;
+    let every_worst: u128 = k_worst as u128 * slot as u128;
+    let at_rate_worst: u128 = time_for_worst as u128;
+    let worst = if at_rate_worst >= every_worst { at_rate_worst } else { every_worst };
+    let needs = if counted <= worst { counted } else { worst };
     let dropped = now as u128 + needs > dts as u128;
     (dropped, if needs > u64::MAX as u128 { u64::MAX } else { needs as u64 })
 }
@@ -2745,7 +2777,19 @@ impl Mux {
                         let gap = p.pcr_interval - pcr_lead;
                         let (pk, time_for) = packets_at_rate(&mut v.tokens, now, pes, slot, gap);
                         let wait = LATE_WAIT_SLOTS * slot;
-                        let (dropped, needs) = late(now, pk, slot, time_for, wait, h.dts.0);
+                        // (and the count the planners mirror, never the stricter)
+                        let worst = pes_packets(pes, u64::MAX).saturating_add(1);
+                        let time_for_worst = v.tokens.time_for(now, worst);
+                        let (dropped, needs) = late(
+                            now,
+                            pk,
+                            worst,
+                            slot,
+                            time_for,
+                            time_for_worst,
+                            wait,
+                            h.dts.0,
+                        );
                         if dropped {
                             p.stats.last_late = Some(LateAu {
                                 bytes: h.data.len(),

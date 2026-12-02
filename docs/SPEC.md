@@ -970,6 +970,11 @@ Verus against `c::late_decision_ok`):
   encoder's promise (§6.3) and does not give up a picture that fits the buffer with that
   much to spare.
 
+For an AU of a few packets the count before the fix (176 bytes a packet, one packet more,
+no 32 slots) asks for less time than this one, and the planners that mirror the mux still
+plan with it (the passthrough gate's delivery planner, the x264 size cap): the mux drops an
+AU only when both counts say it is late, so it drops nothing they keep.
+
 The 32 slots are an allowance, not a bound **[open]**: the audio frames of many programs due
 in the same milliseconds can hold more slots than that (50 streams of five packets), and a
 picture at the very edge then ends late (`video_sent_late`) and the PES after it starts after
@@ -985,8 +990,8 @@ at 176 bytes, 4.6 % more time than a picture needs: a picture that needed
 of the encoder's channel (`video_model_late`) said it was in time (one program at 6 Mbit/s,
 vbv_buffer_size 112, a picture of 97 % of the buffer: 294.6 ms needed of 305.8 ms, judged
 late, 15 pictures dropped). The passthrough planner and the x264 size cap still plan with the
-old count (`tb_passthrough::delivery`, `encode/x264.rs`): they are now stricter than the mux,
-which is the safe side.
+old count (`tb_passthrough::delivery`, `encode/x264.rs`): they are as strict as the mux or
+stricter, which is the safe side.
 
 **Repeats of film pictures [built 2026-12-01].** A repeat is presented where the picture shown
 last ends: its PTS and the fields it is shown for (three for a film picture with
