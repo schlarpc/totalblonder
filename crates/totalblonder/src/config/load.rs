@@ -1625,6 +1625,27 @@ fn program(
         }
         None => true,
     };
+    // the display aspect of its 480-line frames: a fixed one is the shape of its 480-line
+    // formats from the start (SPEC §9.4.3)
+    let av = lv.video(|v| &v.aspect);
+    let aspect = match av {
+        Some((s, _)) => match one_of(
+            &inherited(ploc, "video.aspect", av),
+            s.get_ref(),
+            &["input", "4:3", "16:9"],
+        )? {
+            "4:3" => AspectPlan::Fixed(DisplayAspect::FourByThree),
+            "16:9" => AspectPlan::Fixed(DisplayAspect::SixteenByNine),
+            _ => AspectPlan::Input,
+        },
+        None => AspectPlan::Input,
+    };
+    if let AspectPlan::Fixed(a) = aspect {
+        for f in ladder.iter_mut() {
+            *f = f.shaped(a).unwrap_or(*f);
+        }
+    }
+    let format = ladder[0];
     let imp = lv.get(|i| i.importance.as_ref());
     seen.next_program = seen.next_program.max(1);
     let id = crate::ids::ProgramId::new(seen.next_program);
@@ -1648,6 +1669,7 @@ fn program(
         ladder,
         passthrough,
         raster_source,
+        aspect,
         rung: Rung::default(),
         film,
     };

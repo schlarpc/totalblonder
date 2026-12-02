@@ -189,8 +189,8 @@ endpoints other than the reload and the source force.
 diff of keys and plans, all or nothing. Live: names, labels, the guide's settings, the
 schedule file and ratings (tables); statmux floors, weights and tuning, importance, the
 overload governor's settings, a subtitle file (in place); a program's format, ceiling, film,
-raster, ladder and x264 preset (an encoder switch, within the formats, tick and memory the hub
-was built for). Refused with the key and reason: everything else (at first codec, audio,
+raster, aspect, ladder and x264 preset (an encoder switch, within the formats, tick and memory
+the hub was built for). Refused with the key and reason: everything else (at first codec, audio,
 inputs, programs and carriers added or removed; each built since, below; still: identities
 on air, output, GPU, the modulator's settings, telemetry,
 `[experiment]`). The NixOS module makes a configuration-only `nixos-rebuild switch` a
@@ -759,6 +759,39 @@ came back 15 s later as a new session.
 
 Not verified: H.264 at 720×480 in real time (unit tests only); 1440×1080 sources in real time;
 a 16:9 DVD source; TVs at 720 against 704; nixark.
+
+**A 480-line frame is 4:3 or 16:9 (2026-12-01; SPEC §9.4.3, GUIDE §4).** A 480i program, and
+the 480i rung of an HD program, codes its frames at the live input's display aspect
+(`video.aspect = "input"`, the default; `"4:3"` and `"16:9"` fix it). A 16:9 SD input now
+uses all 480 lines, where it was letterboxed in a 4:3 frame. A change of the input's aspect
+is a stream switch through the same machinery as a change of its raster. The 16:9 frame
+exists at 720×480 and 704×480 only (SCTE 43 Table 3, SCTE 128-1 Table 9A); a 16:9 input of
+another 480-line width is scaled to 704×480. A program with a fixed aspect passes only video
+of that aspect (`PT-FORMAT-ASPECT`).
+
+- **Unit tests** (`cargo nextest run -p totalblonder -p tb-passthrough`, on bagel): the
+  input's aspect from its size and sample aspect; the format for each 480-line width at each
+  aspect, for MPEG-2 and H.264; the key's three values and the ladder's 480i rung; every
+  format of the 480i class accepted by `tb_m2v_syntax::profile::check` under `scte43-256qam`
+  with its aspect_ratio_information and by `SessionParams::check` with aspect_ratio_idc 3
+  (4:3) or 5 (16:9); the fit and AFD of 4:3 and 16:9 pictures in both frames (a 4:3 picture
+  in the 16:9 frame: AFD 1001 with bar data); the arenas' session counts; the gate's rule on
+  720×480 MPEG-2 at each aspect against each fixed aspect.
+- **The server offline, reference kernels** (bagel, no GPU; `cargo nextest run --release -p
+  totalblonder --test reload --run-ignored ignored-only -E
+  'test(a_480_line_program_is_made_16_9_and_back)'`, 996 s). A 480i MPEG-2 program with
+  `aspect = "16:9"` from the start: every sequence header 704×480 with
+  aspect_ratio_information 3. A reload to `"16:9"` at 2 s and back to `"4:3"` at 4.5 s: two
+  switches (`video.step from=480i to=480i-16x9`, then back), sequence headers 2, 3, 2,
+  `tb-m2v-verify --profile scte43-256qam` S1 to S3 0, ffmpeg `-xerror` decode clean,
+  `tb-ts-verify` S1 to S3 0 on both carriers. An H.264 program reloaded to `"16:9"`:
+  aspect_ratio_idc 3 then 5, no blocking finding of the H.264 verifier.
+- **Not verified:** a change of the input's own aspect in a running server (no test drives
+  the hub with a live input whose aspect changes; the offline run covers the same switch
+  started by a reload); 720×480 at 16:9 in a stream; the refusal of a passthrough plan while
+  the encoder is about to follow its input; the GPU kernels (the reference kernels only);
+  nixark; the modulator; TVs (whether a set shows a 16:9 480i program full screen, and what
+  it does at a switch between 4:3 and 16:9).
 
 ### 1.6c A video PID never runs dry (SPEC §6.6, §10.5) **[built 2026-11-30]**
 

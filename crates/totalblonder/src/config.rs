@@ -252,10 +252,71 @@ pub const MAX_TS_RATE: u64 = QAM256_PAYLOAD - QAM256_PAYLOAD * 3 / 1000;
 
 // ------------------------------------------------------------------ the validated model
 
+/// The display aspect of a coded frame: 4:3 or 16:9 (the two a 480-line frame may have).
+pub use tb_encoder_client::proto::params::DisplayAspect;
+
+/// What a live input's pictures say of the frame to code them in (SPEC §9.4.3): their size,
+/// and the nearer of 4:3 and 16:9 to their shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceShape {
+    /// Width and height, samples.
+    pub size: (u32, u32),
+    /// The display aspect a frame for them has.
+    pub aspect: DisplayAspect,
+}
+
+impl SourceShape {
+    /// Of a picture of `w` × `h` samples of sample aspect `sar` (none: square). The aspect
+    /// is the frame the picture fills more of: 16:9 when the picture is wider than the
+    /// geometric mean of 4:3 and 16:9 (1.54:1), else 4:3. A 720×480 picture with 8:9 or 10:11
+    /// samples is 4:3; with 32:27 or 40:33 samples 16:9.
+    pub fn of(w: u32, h: u32, sar: Option<(u32, u32)>) -> SourceShape {
+        let (n, d) = match sar {
+            Some((n, d)) if n > 0 && d > 0 => (u64::from(n), u64::from(d)),
+            _ => (1, 1),
+        };
+        // (w·n / h·d)² > (4/3)·(16/9)
+        let (a, b) = (u128::from(u64::from(w) * n), u128::from(u64::from(h) * d));
+        let aspect = if 27 * a * a > 64 * b * b {
+            DisplayAspect::SixteenByNine
+        } else {
+            DisplayAspect::FourByThree
+        };
+        SourceShape {
+            size: (w, h),
+            aspect,
+        }
+    }
+}
+
+/// The display aspect of a program's 480-line frames (`video.aspect`, SPEC §9.4.3). Frames
+/// of more lines are 16:9 whatever it says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AspectPlan {
+    /// The live input's (`"input"`, the default): 4:3 without one.
+    Input,
+    /// Always this one (`"4:3"`, `"16:9"`).
+    Fixed(DisplayAspect),
+}
+
+impl AspectPlan {
+    /// As the file names it.
+    pub fn name(self) -> &'static str {
+        match self {
+            AspectPlan::Input => "input",
+            AspectPlan::Fixed(DisplayAspect::FourByThree) => "4:3",
+            AspectPlan::Fixed(DisplayAspect::SixteenByNine) => "16:9",
+        }
+    }
+}
+
 /// An output video format (SPEC §8.2, the formats the encoder accepts): a class of the
 /// configuration (`F1080i`, `F1080p`, `F720p`, `F480i`, each at its A/53 raster), or the same
 /// class at another raster SCTE 43 Table 3 allows for it (SPEC §9.4.1), which a program codes
-/// when its live input has that raster (`raster = "source"`, SPEC §9.4.3).
+/// when its live input has that raster (`raster = "input"`, SPEC §9.4.3), or a 480-line
+/// raster as a 16:9 frame (`aspect`, SPEC §9.4.3). A format is the whole shape of the coded
+/// frame: its raster, scan, frame rate and display aspect. The encoder's sequence header, the
+/// fit of a picture into the frame and the AFD are all made from it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Format {
     /// 1920×1080 interlaced, 29.97 frames/s.
@@ -280,11 +341,15 @@ pub enum Format {
     F480i528,
     /// 480i at 352×480.
     F480i352,
+    /// 480i at 704×480 as a 16:9 frame.
+    F480iWide,
+    /// 480i at 720×480 as a 16:9 frame.
+    F480i720Wide,
 }
 
 impl Format {
     /// `1080i`, `1080p`, `720p` or `480i`, as the file names it; another raster of a class
-    /// adds its width (`480i720`, `1080i1440`).
+    /// adds its width (`480i720`, `1080i1440`), a 16:9 frame of 480 lines `-16x9`.
     pub fn name(self) -> &'static str {
         match self {
             Format::F1080i => "1080i",
@@ -298,6 +363,8 @@ impl Format {
             Format::F480i544 => "480i544",
             Format::F480i528 => "480i528",
             Format::F480i352 => "480i352",
+            Format::F480iWide => "480i-16x9",
+            Format::F480i720Wide => "480i720-16x9",
         }
     }
 
@@ -312,12 +379,61 @@ impl Format {
             | Format::F480i640
             | Format::F480i544
             | Format::F480i528
-            | Format::F480i352 => Format::F480i,
+            | Format::F480i352
+            | Format::F480iWide
+            | Format::F480i720Wide => Format::F480i,
         }
     }
 
-    /// Every raster of this format's class, the class's own (its A/53 raster) first: the rows
-    /// of SCTE 43 Table 3 at the class's lines, scan and frame rate (SPEC §9.4.1).
+    /// The display aspect of the coded frame: 16:9 above 480 lines; at 480 lines 4:3, or
+    /// 16:9 for the two rasters that have a 16:9 form (720 and 704: the only 480-line rows
+    /// of SCTE 43 Table 3 with aspect_ratio_information 3, and of SCTE 128-1 Table 9A with a
+    /// 16:9 sample aspect).
+    pub fn aspect(self) -> DisplayAspect {
+        match self {
+            Format::F480i
+            | Format::F480i720
+            | Format::F480i640
+            | Format::F480i544
+            | Format::F480i528
+            | Format::F480i352 => DisplayAspect::FourByThree,
+            Format::F480iWide
+            | Format::F480i720Wide
+            | Format::F1080i
+            | Format::F1080p
+            | Format::F720p
+            | Format::F1080i1440
+            | Format::F1080p1440 => DisplayAspect::SixteenByNine,
+        }
+    }
+
+    /// The same raster as a frame of display aspect `aspect`, if the class has one.
+    pub fn shaped(self, aspect: DisplayAspect) -> Option<Format> {
+        self.rasters()
+            .iter()
+            .copied()
+            .find(|f| f.size() == self.size() && f.aspect() == aspect)
+    }
+
+    /// The same raster in its class's own display aspect (4:3 at 480 lines): what the video
+    /// hub counts sessions and sizes batches by, since a session's memory is its raster's
+    /// whatever shape its header says.
+    pub fn plain(self) -> Format {
+        self.shaped(self.class().aspect()).unwrap_or(self)
+    }
+
+    /// aspect_ratio_information of this format's MPEG-2 sequence header (H.262 Table 6-3):
+    /// 2 (4:3) or 3 (16:9).
+    pub fn aspect_ratio_information(self) -> u8 {
+        match self.aspect() {
+            DisplayAspect::FourByThree => 2,
+            DisplayAspect::SixteenByNine => 3,
+        }
+    }
+
+    /// Every format of this format's class, the class's own (its A/53 raster) first: the rows
+    /// of SCTE 43 Table 3 at the class's lines, scan and frame rate (SPEC §9.4.1), then the
+    /// 480-line rasters that have a 16:9 form in that form (SPEC §9.4.3).
     pub fn rasters(self) -> &'static [Format] {
         match self.class() {
             Format::F1080i => &[Format::F1080i, Format::F1080i1440],
@@ -329,37 +445,69 @@ impl Format {
                 Format::F480i544,
                 Format::F480i528,
                 Format::F480i352,
+                Format::F480iWide,
+                Format::F480i720Wide,
             ],
             _ => &[Format::F720p],
         }
     }
 
-    /// The raster of this format's class that is `w` × `h` and that `codec` may code on cable,
-    /// if there is one: for MPEG-2 a format of SCTE 43 Table 3 at the class's scan and frame
-    /// rate with the class's display aspect (`tb_m2v_syntax::profile::check` under
-    /// `scte43-256qam`); for H.264 a row of SCTE 128-1 Tables 9A-9C ([`Format::h264`]).
-    pub fn raster_of(self, codec: CodecPlan, w: u32, h: u32) -> Option<Format> {
+    /// The format of this format's class that is `w` × `h` with display aspect `aspect` and
+    /// that `codec` may code on cable, if there is one: for MPEG-2 a row of SCTE 43 Table 3
+    /// at the class's scan and frame rate with that aspect_ratio_information
+    /// (`tb_m2v_syntax::profile::check` under `scte43-256qam`); for H.264 a row of SCTE 128-1
+    /// Tables 9A-9C with a sample aspect for that display aspect ([`Format::h264`]).
+    pub fn raster_of(
+        self,
+        codec: CodecPlan,
+        w: u32,
+        h: u32,
+        aspect: DisplayAspect,
+    ) -> Option<Format> {
         self.rasters()
             .iter()
             .copied()
-            .find(|f| f.size() == (w, h) && f.legal_for(codec))
+            .find(|f| f.size() == (w, h) && f.aspect() == aspect && f.legal_for(codec))
     }
 
-    /// Whether `codec` may code this raster on cable ([`Format::raster_of`]).
+    /// The format of this format's class for a frame of `size` (none: the class's own raster)
+    /// and display aspect `aspect` (SPEC §9.4.3). The aspect comes first: a size that has no
+    /// legal row at it (640, 544, 528 or 352 × 480 at 16:9; any size outside the tables)
+    /// gives the class's own raster at that aspect, into which the picture is scaled. A class
+    /// with one display aspect (above 480 lines) keeps it.
+    pub fn frame_for(
+        self,
+        codec: CodecPlan,
+        size: Option<(u32, u32)>,
+        aspect: DisplayAspect,
+    ) -> Format {
+        let class = self.class();
+        let aspect = if class.shaped(aspect).is_some() {
+            aspect
+        } else {
+            class.aspect()
+        };
+        let own = class.shaped(aspect).unwrap_or(class);
+        size.and_then(|(w, h)| class.raster_of(codec, w, h, aspect))
+            .unwrap_or(own)
+    }
+
+    /// Whether `codec` may code this format on cable ([`Format::raster_of`]).
     pub fn legal_for(self, codec: CodecPlan) -> bool {
         match codec {
-            CodecPlan::H264 { .. } => self.h264().is_some(),
+            CodecPlan::H264 { .. } => self
+                .h264()
+                .is_some_and(|row| row.aspect_ratio_idc(Some(self.aspect())).is_some()),
             CodecPlan::Mpeg2 => {
                 let (w, h) = self.size();
                 let (fps_n, fps_d) = self.fps();
-                let (an, ad) = self.display_aspect();
                 let c = tb_m2v_syntax::profile::SeqConfig {
                     width: w,
                     height: h,
                     fps_n,
                     fps_d,
                     interlaced: self.interlaced(),
-                    aspect: if an * 9 == ad * 16 { 3 } else { 2 },
+                    aspect: self.aspect_ratio_information(),
                     max_bitrate: 4_000_000,
                     vbv_bits: 16_384 * 64,
                     color: None,
@@ -375,9 +523,9 @@ impl Format {
         match self {
             Format::F1080i | Format::F1080p => (1920, 1080),
             Format::F720p => (1280, 720),
-            Format::F480i => (704, 480),
+            Format::F480i | Format::F480iWide => (704, 480),
             Format::F1080i1440 | Format::F1080p1440 => (1440, 1080),
-            Format::F480i720 => (720, 480),
+            Format::F480i720 | Format::F480i720Wide => (720, 480),
             Format::F480i640 => (640, 480),
             Format::F480i544 => (544, 480),
             Format::F480i528 => (528, 480),
@@ -391,13 +539,11 @@ impl Format {
             _ => (30_000, 1001),
         }
     }
-    /// Display aspect ratio of the coded frame, width : height: what the encoder signals in
-    /// aspect_ratio_information (its default for the size: 4:3 at 480 lines, 16:9 above;
-    /// `tb_m2v_syntax::profile`).
+    /// [`Format::aspect`] as width : height.
     pub fn display_aspect(self) -> (u32, u32) {
-        match self.class() {
-            Format::F480i => (4, 3),
-            _ => (16, 9),
+        match self.aspect() {
+            DisplayAspect::FourByThree => (4, 3),
+            DisplayAspect::SixteenByNine => (16, 9),
         }
     }
     /// Interlaced.
@@ -835,8 +981,11 @@ pub struct ProgramPlan {
     /// Passthrough of the live input's video (`passthrough = true`), if opted in.
     pub passthrough: Option<VideoPassPlan>,
     /// The encoder follows the live input's raster where it is legal for the format's class
-    /// (`raster = "source"`, the default; SPEC §9.4.3). `format` is then the raster on air.
+    /// (`raster = "input"`, the default; SPEC §9.4.3). `format` is then the raster on air.
     pub raster_source: bool,
+    /// The display aspect of its 480-line frames (`aspect`; SPEC §9.4.3): the live input's,
+    /// or a fixed one, which `format` and the 480-line formats of `ladder` then have.
+    pub aspect: AspectPlan,
     /// Which of `ladder` it is on now, shared by every copy of the plan (the video hub sets
     /// it, the program's decoder threads follow it).
     pub rung: Rung,
@@ -885,25 +1034,45 @@ pub struct OverloadPlan {
 }
 
 impl ProgramPlan {
-    /// The encoder follows the live input's raster (`raster = "source"` and a live input,
+    /// The encoder follows the live input's raster (`raster = "input"` and a live input,
     /// SPEC §9.4.3).
     pub fn follows_raster(&self) -> bool {
         self.raster_source && self.live.is_some()
     }
 
-    /// The program at `self`'s rung with the raster for a live input of `w` × `h`
-    /// ([`Format::raster_of`]): that raster when the class allows it to the codec, else the
-    /// class's own. `self` is a plan of the ladder (its class's raster). Without
-    /// [`ProgramPlan::follows_raster`] or a size, `self`.
-    pub fn with_raster(&self, size: Option<(u32, u32)>) -> ProgramPlan {
-        match size {
-            Some((w, h)) if self.follows_raster() => {
-                match self.format.raster_of(self.codec, w, h) {
-                    Some(f) if f != self.format => self.at(f),
-                    _ => self.clone(),
-                }
-            }
-            _ => self.clone(),
+    /// The encoder follows the live input's display aspect in its 480-line frames
+    /// (`aspect = "input"` and a live input, SPEC §9.4.3).
+    pub fn follows_aspect(&self) -> bool {
+        self.aspect == AspectPlan::Input && self.live.is_some()
+    }
+
+    /// The live input's pictures decide something of the frame on air: its raster, its
+    /// display aspect, or both.
+    pub fn follows_input(&self) -> bool {
+        self.follows_raster() || self.follows_aspect()
+    }
+
+    /// The program at `self`'s rung in the frame for a live input of shape `src`
+    /// ([`Format::frame_for`]): the input's display aspect where the program follows it
+    /// (else the program's own), and at that aspect the input's raster where the program
+    /// follows it and the class allows it to the codec, else the class's own. `self` is a
+    /// plan of the ladder (its class's raster, in the fixed aspect if the program has one).
+    /// Without a shape, or when the program follows nothing, `self`.
+    pub fn with_source(&self, src: Option<SourceShape>) -> ProgramPlan {
+        let Some(src) = src.filter(|_| self.follows_input()) else {
+            return self.clone();
+        };
+        let aspect = if self.follows_aspect() {
+            src.aspect
+        } else {
+            self.format.aspect()
+        };
+        let size = self.follows_raster().then_some(src.size);
+        let f = self.format.frame_for(self.codec, size, aspect);
+        if f == self.format {
+            self.clone()
+        } else {
+            self.at(f)
         }
     }
 
@@ -912,14 +1081,15 @@ impl ProgramPlan {
     /// input's raster (the largest of the class and the one DVD-sourced inputs have), with
     /// an input or without one (a reload may give it one, SPEC §13.4). Other rasters open in
     /// what the arenas have to spare; where there is none the switch is refused and the
-    /// program keeps the class's raster, scaled (SPEC §9.4.3).
+    /// program keeps the frame it has (SPEC §9.4.3). Named by the raster
+    /// ([`Format::plain`]): a 16:9 session at 720×480 takes the same room.
     pub fn reserved_rasters(&self) -> Vec<Format> {
         if !self.raster_source || self.codec != CodecPlan::Mpeg2 {
             return Vec::new();
         }
         self.ladder
             .iter()
-            .filter(|f| **f == Format::F480i)
+            .filter(|f| f.plain() == Format::F480i)
             .map(|_| Format::F480i720)
             .collect()
     }
@@ -1741,6 +1911,7 @@ impl ProgramPlan {
             self.format.scan(),
             RateCap::with_standard_delay(self.max_bps),
         );
+        s.aspect = Some(self.format.aspect());
         s.preset = preset;
         s.threads = threads;
         s.max_latency_ms = latency_ms;

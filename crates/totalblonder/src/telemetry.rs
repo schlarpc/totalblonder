@@ -362,7 +362,8 @@ impl Summaries {
                                     _ => None,
                                 })
                                 .unwrap_or(0);
-                            // the rung's format, with the raster on air (SPEC §9.4.3)
+                            // the rung's format, with the raster and the display aspect on
+                            // air (SPEC §9.4.3)
                             let dim = |name: &str| {
                                 fields
                                     .iter()
@@ -373,8 +374,15 @@ impl Summaries {
                                     })
                             };
                             if let Some(f) = s.ladder.get(rung) {
+                                let aspect = match dim("video_aspect_wide") {
+                                    Some(0) => " 4:3",
+                                    Some(_) => " 16:9",
+                                    None => "",
+                                };
                                 match (dim("video_raster_width"), dim("video_raster_height")) {
-                                    (Some(w), Some(h)) => ev.set("format", format!("{f} {w}x{h}")),
+                                    (Some(w), Some(h)) => {
+                                        ev.set("format", format!("{f} {w}x{h}{aspect}"))
+                                    }
                                     _ => ev.set("format", f.clone()),
                                 };
                             }

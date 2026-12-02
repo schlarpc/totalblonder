@@ -72,7 +72,9 @@ use tb_m2v_verify::{Options as M2vOptions, Severity as M2vSeverity, StreamVerifi
 use tb_media::{CodecId, Packet, Rational, StreamIndex, StreamInfo};
 use tb_timeline::Ticks27;
 
-use crate::config::{ConfigError, DecoderFeed, GateConfig, HZ, Scan, VideoCodec, VideoTarget};
+use crate::config::{
+    ConfigError, DecoderFeed, DisplayAspect, GateConfig, HZ, Scan, VideoCodec, VideoTarget,
+};
 use crate::delivery::{
     ClaimBook, ClaimInterval, Mpeg2Buffers, MuxParams, Planner, RateClaim, Unit, es_rate_for,
     ts_rate_for,
@@ -223,8 +225,14 @@ struct Session {
     format: Option<(FormatKey, bool)>,
 }
 
-/// A stream's picture format as its headers give it: size, scan, frame rate (reduced).
-type FormatKey = ((u32, u32), Option<Scan>, Option<(u64, u64)>);
+/// A stream's picture format as its headers give it: size, scan, frame rate (reduced),
+/// display aspect.
+type FormatKey = (
+    (u32, u32),
+    Option<Scan>,
+    Option<(u64, u64)>,
+    Option<DisplayAspect>,
+);
 
 #[derive(Debug)]
 enum Clock {
@@ -1469,7 +1477,7 @@ impl VideoGate {
     fn format_of(&self, first: &Held) -> Option<(FormatKey, Vec<Reason>)> {
         let t = &self.target;
         let mut r = Vec::new();
-        let (size, scan, rate) = match &first.facts {
+        let (size, scan, rate, aspect) = match &first.facts {
             Facts::M2v(i) => match i.seq {
                 Some(s) => (
                     Some((s.width, s.height)),
@@ -1479,8 +1487,9 @@ impl VideoGate {
                         Scan::Interlaced
                     }),
                     s.frame_rate(),
+                    DisplayAspect::of_mpeg2(s.width, s.height, s.aspect),
                 ),
-                None => (None, None, None),
+                None => (None, None, None, None),
             },
             Facts::H264(a) => match a.sps.as_ref() {
                 Some(s) => (
@@ -1498,8 +1507,12 @@ impl VideoGate {
                             (num / g, den / g)
                         })
                     }),
+                    s.vui.as_ref().and_then(|v| {
+                        let (w, h) = s.cropped_size();
+                        DisplayAspect::of_h264(w, h, v.aspect_ratio_idc?, v.sar)
+                    }),
                 ),
-                None => (None, None, None),
+                None => (None, None, None, None),
             },
         };
         // no headers: not this check's business (PT-GROUP-START says it)
@@ -1539,7 +1552,16 @@ impl VideoGate {
                 format!("{}/{} fps", want.0, want.1),
             ));
         }
-        Some(((size, scan, rate), r))
+        if let Some(want) = t.display_aspect
+            && aspect != Some(want)
+        {
+            r.push(Reason::gate(
+                Rule::FormatAspect,
+                aspect.map_or("not signaled", DisplayAspect::name),
+                want.name(),
+            ));
+        }
+        Some(((size, scan, rate, aspect), r))
     }
 
     /// Stamps, verifies and models a complete group. `None`: the group cannot start a run

@@ -97,7 +97,7 @@ pub mod video;
 pub use audio::{AudioGate, AudioOutput, FRAME_TICKS, ReleasedFrame};
 pub use config::{
     AudioCodec, AudioTarget, ConfigError, DecoderFeed, Described, DescribedChannels, DescribedRate,
-    DialnormPolicy, GateConfig, Layout, Scan, VbvDelay, VideoCodec, VideoTarget,
+    DialnormPolicy, DisplayAspect, GateConfig, Layout, Scan, VbvDelay, VideoCodec, VideoTarget,
 };
 pub use delivery::{ClaimInterval, Mpeg2Buffers, MuxParams, RateClaim};
 pub use loudness::{LoudnessStatus, Measure, Verdict};

@@ -757,6 +757,7 @@ pub fn info(codec: CodecId, time_base: Rational, extradata: Vec<u8>) -> StreamIn
 pub fn target_720p() -> VideoTarget {
     VideoTarget {
         h264_widths: Vec::new(),
+        display_aspect: None,
         codec: VideoCodec::Mpeg2,
         width: 1280,
         height: 720,
@@ -782,6 +783,7 @@ pub fn target_720p() -> VideoTarget {
 pub fn target_480i() -> VideoTarget {
     VideoTarget {
         h264_widths: Vec::new(),
+        display_aspect: None,
         width: 704,
         height: 480,
         scan: Scan::Interlaced,
@@ -812,6 +814,7 @@ pub const P2997: i64 = 900_900;
 pub fn target_tiny() -> VideoTarget {
     VideoTarget {
         h264_widths: Vec::new(),
+        display_aspect: None,
         width: 64,
         height: 48,
         max_bps: 1_000_000,

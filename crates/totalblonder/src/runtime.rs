@@ -1189,15 +1189,7 @@ fn hub_session(
         captioner: video::captioner(p),
         ladder: p.ladder.iter().map(|&f| p.at(f)).collect(),
         rung_gauge: crate::metrics::Gauge::default(),
-        raster: {
-            let g = [
-                crate::metrics::Gauge::default(),
-                crate::metrics::Gauge::default(),
-            ];
-            g[0].set(u64::from(p.format.size().0));
-            g[1].set(u64::from(p.format.size().1));
-            g
-        },
+        raster: video::format_gauges(p.format),
         switches: Counter::default(),
         encoder: video::EncoderStats::default(),
         ctx,
@@ -1242,6 +1234,11 @@ fn session_series(s: &HubSession) -> Vec<crate::control::Series> {
         "video_raster_height",
         l.clone(),
         Value::Gauge(s.raster[1].clone()),
+    );
+    reg.add(
+        "video_aspect_wide",
+        l.clone(),
+        Value::Gauge(s.raster[2].clone()),
     );
     reg.add(
         "video_format_switches_total",

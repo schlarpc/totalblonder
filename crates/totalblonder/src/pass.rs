@@ -153,14 +153,34 @@ pub fn video_target(p: &ProgramPlan, plan: &PassPlan, p0: u64, pcr_ms: u64) -> O
         // (a program that follows its input's raster may code, and so pass, any H.264 raster
         // of its class: SPEC §9.4.3)
         h264_widths: match top.codec {
-            CodecPlan::H264 { .. } if p.follows_raster() => top
-                .format
-                .rasters()
-                .iter()
-                .filter(|f| f.size().1 == h && f.legal_for(top.codec))
-                .map(|f| f.size().0)
-                .collect(),
+            CodecPlan::H264 { .. } if p.follows_raster() => {
+                let mut v: Vec<u32> = Vec::new();
+                for f in top.format.rasters() {
+                    let (fw, fh) = f.size();
+                    if fh == h && f.legal_for(top.codec) && !v.contains(&fw) {
+                        v.push(fw);
+                    }
+                }
+                v
+            }
             _ => Vec::new(),
+        },
+        // (a program whose 480-line frames have a fixed display aspect passes only a stream
+        // of that aspect: SPEC §9.4.3)
+        display_aspect: match p.aspect {
+            crate::config::AspectPlan::Fixed(a)
+                if top.format.class() == crate::config::Format::F480i =>
+            {
+                Some(match a {
+                    crate::config::DisplayAspect::FourByThree => {
+                        tb_passthrough::DisplayAspect::FourByThree
+                    }
+                    crate::config::DisplayAspect::SixteenByNine => {
+                        tb_passthrough::DisplayAspect::SixteenByNine
+                    }
+                })
+            }
+            _ => None,
         },
         codec,
         width: w,
@@ -1469,6 +1489,7 @@ mod tests {
     fn video_target() -> VideoTarget {
         VideoTarget {
             h264_widths: Vec::new(),
+            display_aspect: None,
             codec: VideoCodec::Mpeg2,
             width: 1280,
             height: 720,

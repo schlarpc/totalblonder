@@ -74,6 +74,7 @@ fn other_rasters_are_refused_with_the_legal_set() {
     // A/53's table has 704 and 640 only
     let a53 = VideoTarget {
         h264_widths: Vec::new(),
+        display_aspect: None,
         m2v_profile: tb_m2v_verify::Profile::A53,
         ..target_480i()
     };
@@ -99,9 +100,68 @@ fn an_aspect_ratio_outside_the_row_is_refused_by_the_verifier() {
     );
 }
 
+/// SPEC §9.4.3: a program whose 480-line frames have a fixed display aspect passes only a
+/// stream that signals that aspect (so a passthrough switch does not change the frame's
+/// shape); a program that follows its input's aspect passes either.
+#[test]
+fn a_fixed_display_aspect_passes_only_that_aspect() {
+    use tb_passthrough::DisplayAspect::{FourByThree, SixteenByNine};
+    for (pin, code, pass) in [
+        (Some(FourByThree), 2, true),
+        (Some(FourByThree), 3, false),
+        (Some(SixteenByNine), 3, true),
+        (Some(SixteenByNine), 2, false),
+        (None, 2, true),
+        (None, 3, true),
+    ] {
+        let t = VideoTarget {
+            display_aspect: pin,
+            ..target_480i()
+        };
+        let (log, sent) = run_fields(t, &groups(&seq_480i(720, code), 25), P2997 / 2);
+        assert_eq!(entered(&log), pass, "{pin:?} {code}: {:?}", log.rules());
+        if pass {
+            bit_exact(&log, &sent);
+            continue;
+        }
+        let r = log
+            .events
+            .iter()
+            .flat_map(|e| e.reasons.iter())
+            .find(|r| r.rule.id == "PT-FORMAT-ASPECT")
+            .unwrap();
+        println!("{r}");
+        let (seen, want) = if code == 3 {
+            ("16:9", "4:3")
+        } else {
+            ("4:3", "16:9")
+        };
+        assert_eq!((r.observed.as_str(), r.required.as_str()), (seen, want));
+        assert!(log.events.iter().any(|e| e.to == Mode::Ineligible));
+    }
+    // what each codec's headers say
+    use tb_passthrough::DisplayAspect as A;
+    assert_eq!(A::of_mpeg2(640, 480, 1), Some(FourByThree));
+    assert_eq!(A::of_mpeg2(720, 480, 0), None);
+    // SCTE 128-1 Table 9A: 10:11 is 4:3 and 40:33 is 16:9 at 720 and 704
+    for w in [720, 704] {
+        assert_eq!(A::of_h264(w, 480, 3, None), Some(FourByThree));
+        assert_eq!(A::of_h264(w, 480, 5, None), Some(SixteenByNine));
+    }
+    assert_eq!(A::of_h264(640, 480, 1, None), Some(FourByThree));
+    assert_eq!(A::of_h264(544, 480, 5, None), Some(FourByThree));
+    assert_eq!(
+        A::of_h264(720, 480, 255, Some((32, 27))),
+        Some(SixteenByNine)
+    );
+    assert_eq!(A::of_h264(720, 480, 255, Some((0, 1))), None);
+    assert_eq!(A::of_h264(720, 480, 0, None), None);
+}
+
 fn target_1080i() -> VideoTarget {
     VideoTarget {
         h264_widths: Vec::new(),
+        display_aspect: None,
         width: 1920,
         height: 1080,
         max_bps: 15_000_000,

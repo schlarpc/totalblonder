@@ -181,10 +181,9 @@ pub fn active_format(f: &Fit, format: Format) -> ActiveFormat {
     let Some(raster) = Raster::of(w, h, format.interlaced()) else {
         return ActiveFormat::FULL;
     };
-    let (an, ad) = format.display_aspect();
     describe(
         raster,
-        an * 3 > ad * 4,
+        format.aspect() == crate::config::DisplayAspect::SixteenByNine,
         w,
         h,
         f.rx.max(0) as u32,
@@ -651,6 +650,62 @@ mod tests {
         // into the 704 raster: the 720 samples scaled into 704
         let f = fit(&pic(720, 480, Some((8, 9))), Format::F480i);
         assert_eq!((f.cw, f.rw), (720, 704));
+    }
+
+    /// SPEC §9.4.3: a 16:9 frame of 480 lines. A 16:9 picture fills it (at the frame's own
+    /// raster sample for sample, by either reading of its samples), a 4:3 picture is
+    /// pillarboxed in it with AFD 1001 and bar data, and the 4:3 frame of the same raster
+    /// still letterboxes the 16:9 picture.
+    #[test]
+    fn a_wide_480_line_frame_is_filled_by_a_wide_picture() {
+        use tb_m2v_syntax::afd::{Bars, LETTER_16_9, PILLAR_4_3};
+        let pic = |w, h, sar| flat(w, h, sar, [16, 128, 128]);
+        let whole = |f: Fit, w: i32, h: i32| {
+            (f.cx, f.cy, f.cw, f.ch, f.rx, f.ry, f.rw, f.rh) == (0, 0, w, h, 0, 0, w, h)
+        };
+        // a 16:9 DVD picture, by H.262's samples (32:27) and by SCTE 128-1's (40:33)
+        for sar in [Some((32, 27)), Some((40, 33))] {
+            let f = fit(&pic(720, 480, sar), Format::F480i720Wide);
+            assert!(whole(f, 720, 480), "{sar:?} {f:?}");
+            assert_eq!(active_format(&f, Format::F480i720Wide), ActiveFormat::FULL);
+        }
+        let f = fit(&pic(704, 480, Some((40, 33))), Format::F480iWide);
+        assert!(whole(f, 704, 480), "{f:?}");
+        // an HD picture into the class's raster as a 16:9 frame: every line used
+        for (w, h) in [(1920, 1080), (1280, 720)] {
+            let f = fit(&pic(w, h, None), Format::F480iWide);
+            assert_eq!((f.rx, f.ry, f.rw, f.rh), (0, 0, 704, 480), "{w}");
+            assert_eq!(active_format(&f, Format::F480iWide), ActiveFormat::FULL);
+        }
+        // a 640×480 picture with 4:3 samples (16:9) has no 16:9 row: scaled into 704
+        let f = fit(&pic(640, 480, Some((4, 3))), Format::F480iWide);
+        assert_eq!((f.cw, f.rx, f.ry, f.rw, f.rh), (640, 0, 0, 704, 480));
+        // a 4:3 picture in the 16:9 frame: pillars, three quarters of the width
+        for (format, sar) in [
+            (Format::F480i720Wide, Some((8, 9))),
+            (Format::F480iWide, Some((10, 11))),
+        ] {
+            let (w, _) = format.size();
+            let f = fit(&pic(w, 480, sar), format);
+            assert_eq!((f.ry, f.rh), (0, 480), "{f:?}");
+            assert!((f.rw - w as i32 * 3 / 4).abs() <= 8, "{f:?}");
+            assert_eq!(f.rx * 2 + f.rw, w as i32, "{f:?}");
+            let af = active_format(&f, format);
+            assert_eq!(af.afd, PILLAR_4_3, "{f:?}");
+            // (480-line pixels are numbered over 720: coded pixel x of 704 is 8 + x)
+            let off = (720 - w as i32) / 2;
+            assert_eq!(
+                af.bars,
+                Some(Bars::LeftRight {
+                    left_end: (off + f.rx - 1) as u16,
+                    right_start: (off + f.rx + f.rw) as u16,
+                })
+            );
+        }
+        // and the 4:3 frames as before: the 16:9 picture letterboxed
+        let f = fit(&pic(720, 480, Some((32, 27))), Format::F480i720);
+        assert_eq!((f.rx, f.rw, f.ry, f.rh), (0, 720, 60, 360));
+        assert_eq!(active_format(&f, Format::F480i720).afd, LETTER_16_9);
     }
 
     /// An engine on the reference device with one session of `format`, set up, and the

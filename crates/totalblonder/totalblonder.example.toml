@@ -59,8 +59,10 @@ destination = "udp://239.10.0.1:5000"   # udp://, rtp:// or file:/path.ts
   # film = true: 24p sources coded as 24 pictures a second with 3:2 display flags (MPEG-2 and H.264;
   # check on your TVs first). raster: "input" (the default: the live input's raster where cable
   # allows it for the format, e.g. 720x480 at 480i) or "format" (always the format's own raster).
+  # aspect: the display aspect of the program's 480-line frames: "input" (the default: 16:9 for a
+  # 16:9 live input, else 4:3), "4:3" or "16:9". Frames of 720 and 1080 lines are always 16:9.
   # ladder: formats to step down to under sustained overload (default: ["480i"] above 480i; [] none).
-  # video = { format = "720p", max_kbps = 12000, film = false, raster = "input", ladder = ["480i"] }
+  # video = { format = "720p", max_kbps = 12000, film = false, raster = "input", aspect = "input", ladder = ["480i"] }
   # Passthrough of the video: vbv_delay "accept" (the default: a coded vbv_delay is checked against
   # H.262 Annex C.3.1 and passes, and the PMT says the leak method applies) or "strict" (MPEG-2 only):
   # video = { format = "720p", max_kbps = 12000, passthrough = true, vbv_delay = "accept" }

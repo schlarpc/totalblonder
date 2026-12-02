@@ -63,6 +63,7 @@ fn program(p: &ProgramPlan, pcr_ms: u64) -> Value {
             "transport_at_max_bps": p.video_ts_bps(pcr_ms),
             "film": p.film,
             "raster": if p.raster_source { "input" } else { "format" },
+            "aspect": p.aspect.name(),
             "passthrough": p.passthrough.map(|v| format!("{:?}", v.vbv_delay)),
         },
         "audio": audio,

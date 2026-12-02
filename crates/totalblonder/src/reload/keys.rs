@@ -171,6 +171,7 @@ pub const KEYS: &[KeyRule] = &[
     r("defaults.video.preset", Switch),
     r("defaults.video.threads", Switch),
     r("defaults.video.raster", Switch),
+    r("defaults.video.aspect", Switch),
     r("defaults.video.film", Switch),
     r("defaults.video.ladder", Switch),
     r("defaults.video.passthrough", Gates),

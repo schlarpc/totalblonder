@@ -145,8 +145,9 @@ pub struct ProgramChange {
     pub service: String,
     /// The program as the new plan has it.
     pub plan: ProgramPlan,
-    /// Its encoder's stream changes (format, ceiling, film, raster, ladder, x264's settings):
-    /// the hub switches it to the new plan at its rung, through the step-down's machinery.
+    /// Its encoder's stream changes (format, ceiling, film, raster, aspect, ladder, x264's
+    /// settings): the hub switches it to the new plan at its rung, through the step-down's
+    /// machinery.
     pub video: bool,
     /// Its statmux floor or weight changes (and nothing that needs a switch).
     pub limits: bool,
@@ -466,6 +467,7 @@ fn program(
         || old.film != new.film
         || old.ladder != new.ladder
         || old.raster_source != new.raster_source
+        || old.aspect != new.aspect
         || old.codec != new.codec
         || m.psip.video != new.psip.video
         || captions_on(old) != captions_on(new);
@@ -500,6 +502,7 @@ fn program(
         m.film = new.film;
         m.ladder = new.ladder.clone();
         m.raster_source = new.raster_source;
+        m.aspect = new.aspect;
         m.codec = new.codec;
         m.source_captions = new.source_captions;
         c.pmt_video = old.psip.video != new.psip.video;

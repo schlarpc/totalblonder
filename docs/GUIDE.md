@@ -278,6 +278,24 @@ Use `"format"` on a plant that follows SCTE 54 2024 to the letter: it asks for A
 (704 and 640 at 480 lines, no 1440 × 1080). SCTE 43, the cable MPEG-2 standard, allows all of
 the above. The metrics `video_raster_width` and `video_raster_height` say the size on air.
 
+**A 480-line picture is 4:3 or 16:9, as the live input is.** A 480i program codes its frames
+at its live input's display aspect: a 16:9 input (a widescreen DVD, an HD source on a 480i
+program) makes a 16:9 frame that uses all 480 lines; a 4:3 input makes a 4:3 frame
+(SPEC §9.4.3). The same holds for the 480i rung an HD program steps down to. When the input's
+aspect changes, the program switches streams (a short freeze), as for a change of size. The
+standby input and the slate are shown in the frame on air, with bars where their shape
+differs. Without a live input the frame is 4:3. To fix the aspect:
+
+```toml
+video = { format = "480i", max_kbps = 6000, aspect = "16:9" }   # or "4:3"; default "input"
+```
+
+With `"4:3"` a 16:9 input is letterboxed; with `"16:9"` a 4:3 input is pillarboxed. Cable has
+a 16:9 frame at 720 × 480 and 704 × 480 only. A 16:9 input of another 480-line width (640,
+544, 528, 352) is scaled to 704 × 480 and coded as 16:9. Programs of 720 and 1080 lines are
+always 16:9; there the key only decides their 480i rung. The metric `video_aspect_wide` is 1
+while the frame on air is 16:9 and 0 while it is 4:3.
+
 **Captions.** `captions` says where a program's captions come from:
 
 ```toml
@@ -1093,7 +1111,11 @@ Table 3), so DVD video passes on a 480i program:
 
 The scan and frame rate must be the format's (480i: interlaced, 29.97 Hz). H.264 must be the
 format's own size. A picture of another size is refused with `PT-FORMAT-SIZE`, which lists
-the sizes that pass. A program whose encoder follows its input's raster (the default, §4)
+the sizes that pass. A 480i program passes 4:3 and 16:9 video alike, and its encoder codes
+the same aspect as its input (the default, §4), so a switch does not change the picture's
+shape. A program with `aspect = "4:3"` or `"16:9"` passes only video of that aspect; the
+other is refused with `PT-FORMAT-ASPECT` and transcoded into the program's frame with bars.
+A program whose encoder follows its input's raster (the default, §4)
 codes a 720×480 input at 720×480 too, so a switch does not change the size. With
 `raster = "format"` the encoder makes 704×480; at a switch between that and a passed 720×480
 the TV starts a new sequence, and some TVs show the passed picture about 2 % wider
@@ -1578,7 +1600,7 @@ the generation, when it was loaded, the last report) and in the metrics
 | `video.min_kbps`, `video.weight`, `[tuning.statmux]` | Nothing. The statmux takes them at its next allocation; a higher floor is given only once the other programs have been lowered |
 | `importance`, `[overload]`, `[tuning.overload]` | Nothing. They count from the next decision of the overload governor and the decoders' placement |
 | `captions.file` (a new subtitle file, captions already from a file) | Captions from the new file |
-| `video.format`, `max_kbps`, `film`, `raster`, `ladder`, `preset`, `threads` | That program freezes or goes black for about a second (the TV re-syncs to the new stream), as when the overload governor steps it down. Other programs are not touched. Programs change one at a time |
+| `video.format`, `max_kbps`, `film`, `raster`, `aspect`, `ladder`, `preset`, `threads` | That program freezes or goes black for about a second (the TV re-syncs to the new stream), as when the overload governor steps it down. Other programs are not touched. Programs change one at a time |
 | `video.codec` (MPEG-2 to H.264 or back), a format change that changes an H.264 program's level | As above, and the program's PMT names the new codec from the new stream's first picture. The TV restarts its video decoder there: expect it to re-acquire the picture (a second or two of black or a frozen picture on some sets). No rescan: the channel, its PIDs and its number stay. A TV that cannot decode H.264 loses the picture of that channel (MPEG-2-only sets) |
 | `captions.from` (on, off, from the input), `captions.language` | As for a format change: a new stream whose first picture carries the new captions, and the PMT's caption service descriptor changes with it. TVs show the new caption service once they read the new PMT (some only when the viewer selects captions again) |
 | A program's `live_input` or `standby_input`; an input's settings (`[[input.*]]`: its address, port, key, URL, path); an input added or removed | The programs whose input changes: a freeze of about a second, then their standby input (or the slate, with silence) at the next GOP, then the new input once it has run cleanly for 3 seconds (a cut at a GOP, picture and sound together). A standby input that changes while the program is on its live input shows nothing. Programs whose input does not change are not touched, also when another program is attached to or detached from the input they share. A listener that moves frees its old port first; a port that cannot be bound refuses the reload (as `--check --env` would). No rescan |

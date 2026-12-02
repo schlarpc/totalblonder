@@ -145,6 +145,7 @@ fn coded_vbv_delay_is_checked_and_accepted_unless_strict() {
     let sent = produce_m2v(&gs, P5994, 0.0, HZ / 10);
     let strict = VideoTarget {
         h264_widths: Vec::new(),
+        display_aspect: None,
         m2v_vbv_delay: VbvDelay::Strict,
         ..target_720p()
     };

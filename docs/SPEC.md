@@ -1146,8 +1146,9 @@ section boundary. A PMT change tied to an access unit is sent at once, outside t
   and 584… (Annex B, Table B.2), 720p and 1080p count from lines 26 and 42, 480i edges are
   the first-field line (23…) of their row pair (§6.6 allows either field), and 480-line pixels
   are numbered over 720 (coded pixel x is 8 + x). The slate is 1000. The program's frame aspect
-  is that of its format (4:3 for 480i, 16:9 above), the aspect the encoder signals; live
-  sources are fitted into it.
+  is that of the format on air, the aspect the encoder signals: 16:9 above 480 lines; at 480
+  lines 4:3 or 16:9, the live input's unless the program fixes one (§9.4.3). Live sources are
+  fitted into it.
 - Emergency alert sections (SCTE 18) are not planned; standards-digest §9.3 gives the reasons
   and recommends program substitution.
 
@@ -2131,8 +2132,12 @@ or 0xFFFF (§7.1.5); frame_pred_frame_dct 1 with progressive_frame 1 (§7.1.6).
 **Matching.** An MPEG-2 input passes when its scan, frame rate and vertical size are the
 program's and its width is a row of the table at them (`tb_m2v_verify::format_widths`);
 `BC-FORMAT` then checks its aspect ratio against that row (544×480 at 16:9 is refused there).
-`PT-FORMAT-SIZE` names the legal widths. Every class is enabled. Tested at the gate: all six
-480i widths at 4:3, 720 at 16:9 too, 1440×1080i; in real time: 720×480i.
+`PT-FORMAT-SIZE` names the legal widths. A program whose 480-line frames have a fixed
+display aspect (`aspect = "4:3"` or `"16:9"`, §9.4.3) passes only a stream that signals that
+aspect (`PT-FORMAT-ASPECT`: MPEG-2 aspect_ratio_information, H.264 the VUI's sample aspect
+with the size); a program that follows its input's aspect, the default, passes either. Every
+class is enabled. Tested at the gate: all six 480i widths at 4:3, 720 at 16:9 too, 720 at
+each aspect against each fixed aspect, 1440×1080i; in real time: 720×480i.
 
 **The T-STD of the passed stream** is its own: D from its own vbv_buffer_size and bit_rate,
 Rx = 1.2 × Rmax of its own profile_and_level_indication (H.222.0 §2.4.2.3): 18 Mbit/s at
@@ -2180,48 +2185,114 @@ What DVD video has, against the gate's rules and the standards:
 | Other user data (an authoring tool's own) | A/53-4 §6.2.2 (receivers skip it) | Passes |
 | Field pictures | H.262 §6.1.1.3 | Refused (`PT-M2V-FIELD-PICTURES`), as before |
 
-#### 9.4.3 The encoder follows the source's raster **[built 2026-11-30]**
+#### 9.4.3 The encoder follows the source's raster and display aspect **[built 2026-11-30; the aspect 2026-12-01]**
 
 Until 2026-11-30 a 720×480 source was scaled to 704 whenever it was transcoded, and every
 passthrough switch changed the raster. The owner asked why an input whose size is legal is
-rescaled. Now a program codes its live input's raster when that raster is legal on cable for
-the program's class, with the program's display aspect (`Format::raster_of`):
+rescaled. Until 2026-12-01 a 480-line frame was always 4:3, so a 16:9 SD source was
+letterboxed in it (360 of the 480 lines used). Now a program codes its live input's raster
+when that raster is legal on cable for the program's class, and a 480-line program codes its
+frames at the live input's display aspect (`Format::frame_for`):
 
 | Class | MPEG-2 (SCTE 43 Table 3) | H.264 (SCTE 128-1 Tables 9A-9C) |
 |---|---|---|
-| 480i29.97 | 720, 704, 640, 544, 528, 352 × 480, aspect_ratio_information 2 (4:3) | the same six, aspect_ratio_idc of the row's 4:3 (10:11 at 720 and 704, 1:1 at 640, 40:33 at 544 and 528, 20:11 at 352) |
+| 480i29.97 at 4:3 | 720, 704, 640, 544, 528, 352 × 480, aspect_ratio_information 2 | the same six, aspect_ratio_idc of the row's 4:3 (10:11 at 720 and 704, 1:1 at 640, 40:33 at 544 and 528, 20:11 at 352) |
+| 480i29.97 at 16:9 | 720 and 704 × 480, aspect_ratio_information 3 (the table's only 480-line rows with it; 640 has 1 and 2, the narrower three 2 alone) | 720 and 704 × 480, aspect_ratio_idc 5 (40:33; Table 9A has no 16:9 entry for 640, 544, 528 or 352) |
 | 1080i29.97, 1080p29.97 | 1920 and 1440 × 1080, 16:9 (1440 at High-1440 level) | 1920 and 1440 × 1080 (1440 with 4:3 samples) |
 | 720p59.94 | 1280 × 720 only | 1280 × 720 only |
 
+- **One value for the shape.** A format (`config::Format`) is a raster, scan, frame rate
+  and display aspect together: 704×480 and 720×480 each exist as a 4:3 and as a 16:9 format
+  (`480i`, `480i720`, `480i-16x9`, `480i720-16x9`); the other four 480-line rasters exist at
+  4:3 only, so a 16:9 frame at a raster without a 16:9 row cannot be named. The MPEG-2
+  sequence header's aspect_ratio_information (`video::session_config`), the H.264 sample
+  aspect (`ProgramPlan::h264_params`), the fit of a picture into the frame (`devconv::fit`),
+  the AFD and bar data (`devconv::active_format`) and the CEA-708 window grid of a subtitle
+  file's captions are each made from the format. A/53 Part 4 Table 6.2 has 704×480 at 4:3
+  and 16:9, so `raster = "format"` with a 16:9 frame is inside A/53.
+- **The display aspect.** `aspect = "input"` (the default): the frame has the nearer of 4:3
+  and 16:9 to the live input's pictures, from their size and sample aspect (no sample aspect:
+  square samples). A picture wider than the geometric mean of the two (1.54:1) is 16:9: it
+  fills more of a 16:9 frame than of a 4:3 one (`config::SourceShape`). 720×480 with 8:9 or
+  10:11 samples is 4:3, with 32:27 or 40:33 samples 16:9; an HD input on a 480i program is
+  16:9. `aspect = "4:3"` or `"16:9"` fixes it: the program's 480-line formats have that
+  aspect from the start and no input changes it. Without a live input a following program
+  is 4:3. Above 480 lines a frame is 16:9 whatever the key says; the key then decides the
+  480i rung of the program's ladder (a 720p program stepped down to 480i codes a 16:9 input
+  as a 16:9 frame, where before it was letterboxed).
+- **The aspect comes first.** The frame has the input's raster when the tables have that
+  raster at the frame's aspect, else the class's own raster (704×480) at that aspect, into
+  which the picture is scaled. A 16:9 input of 640, 544, 528 or 352 × 480 is coded as
+  704×480 16:9, every line used, not as a letterboxed 4:3 frame at its own width.
+
 - **Who decides, and when.** The video hub, from the live input's own pictures (feed 0; the
-  standby input and the slate never decide). When the input's pictures have had another legal
-  raster (or no longer have one) for half a second, the program switches to a session at the
-  new raster through the step-down machinery (§12.1), at the same rung: a stream switch with
-  its sequence_end_code and new sequence header, the mux's parameters of the new stream, the
-  slate redrawn at the new raster. A new input session at another raster is the same. A step
-  of the overload governor lands on the input's raster at the new rung. Nothing is decided
+  standby input and the slate never decide). When the input's pictures have called for
+  another format for half a second (another legal raster, none any more, or the other
+  display aspect), the program switches to a session of the new format through the step-down
+  machinery (§12.1), at the same rung: a stream switch with its sequence_end_code and new
+  sequence header, the mux's parameters of the new stream, the slate redrawn in the new
+  frame. A change of the aspect alone (a DVD going from a 4:3 title to a 16:9 one) is the
+  same switch, to the same raster. A new input session of another shape is the same. A step
+  of the overload governor lands in the input's frame at the new rung. Nothing is decided
   while the program is passing or switching.
-- **What stays.** The slate and the standby input are made at the raster on air, so a fall
-  back does not switch the stream. A passed 720×480 stream and the encoder at 720×480 have the
-  same raster: a passthrough switch no longer changes it. PSIP and the PMT do not change. The
-  T-STD is MP@ML for every 480-line raster (Rx 18 Mbit/s); 1440×1080 has High-1440's (Rx 72
-  Mbit/s, vbv_buffer_size at most 448 units, the ceiling 14.68 Mbit/s at D = 0.5 s).
+- **What stays.** The slate and the standby input are made in the frame on air, so a fall
+  back does not switch the stream (a 4:3 standby in a 16:9 frame is pillarboxed, a 16:9 one
+  in a 4:3 frame letterboxed; the slate's bars and text fill either). PSIP and the PMT do
+  not change: neither says the picture's aspect (the caption service descriptor's
+  wide_aspect_ratio stays 1, as before). The T-STD is MP@ML for every 480-line format (Rx 18
+  Mbit/s); 1440×1080 has High-1440's (Rx 72 Mbit/s, vbv_buffer_size at most 448 units, the
+  ceiling 14.68 Mbit/s at D = 0.5 s).
+- **Passthrough.** A passed stream is in the input's raster and aspect, and so is the
+  encoder of a following program once it has switched: a passthrough switch changes neither.
+  A gate's plan that arrives while the encoder is still about to follow its input (the half
+  second, or a switch in progress) is refused (`passthrough.switch_refused`, "follows its
+  input ... first"), and the gate plans again 10 s later, as after any refused plan. A
+  program with a fixed aspect passes only a stream of that aspect (`PT-FORMAT-ASPECT`,
+  §9.4.1); with `raster = "format"` a passed 720×480 stream still differs from the encoder's
+  704 in width (§9.4.1).
 - **The picture.** A picture at the frame's own raster whose shape is within 3 % of the
   frame's is copied sample for sample (`devconv::fit`): 720×480 4:3 is 8:9 samples by H.262
-  §6.3.3 and 10:11 by BT.601 and SCTE 128-1, and neither reading is worth resampling every
-  line for. A 16:9 DVD picture (720×480, 32:27) in the 4:3 program is letterboxed, every
-  column kept. The H.264 stream at 720 says 10:11 (SCTE 128-1); the MPEG-2 stream says 4:3
-  over 720 (8:9). AFD is written at 720 and 704 (ST 2016-1 numbers no other 480-line raster);
-  at 640, 544, 528 and 352 a fitted picture has no AFD.
+  §6.3.3 and 10:11 by BT.601 and SCTE 128-1, and 720×480 16:9 is 32:27 and 40:33 likewise;
+  neither reading is worth resampling every line for. The H.264 stream at 720 says 10:11 or
+  40:33 (SCTE 128-1); the MPEG-2 stream says 4:3 or 16:9 over 720 (8:9, 32:27). A 16:9 picture
+  in a 4:3 frame (`aspect = "4:3"`) is letterboxed, every column kept, AFD 1010; a 4:3
+  picture in a 16:9 frame (`aspect = "16:9"`) is pillarboxed, AFD 1001, with bar data. AFD is
+  written at 720 and 704 (ST 2016-1 numbers no other 480-line raster); at 640, 544, 528 and
+  352 a fitted picture has no AFD.
 - **Refused or scaled.** A raster outside the table (1280×1080, 720×576, 960×720) is scaled
-  to the class's raster as before. A session at a raster the arenas have no room for is
-  refused: the program keeps the class's raster, scaled, and the raster is not tried again
-  until the input's size changes. The arenas keep room for one 720×480 session per following
-  480i MPEG-2 program; other rasters open in what the arenas have to spare.
-- **`raster = "fixed"`** pins the class's A/53 raster. SCTE 54 2024 §7.4 asks MPEG-2 video on
+  to the class's raster as before. A session the arenas have no room for is refused: the
+  program keeps the frame it has, the picture fitted into it, and the format is not tried
+  again until the input's shape changes. Sessions are counted by raster (a 16:9 session takes
+  the room of the 4:3 one and shares its batch). The arenas keep room for one 720×480 session
+  per following 480i MPEG-2 program and one more for a switch between 4:3 and 16:9 at
+  720×480; other rasters open in what the arenas have to spare.
+- **`raster = "format"`** pins the class's A/53 raster. SCTE 54 2024 §7.4 asks MPEG-2 video on
   cable to comply with A/53 Part 4, whose table has only 704 and 640 at 480 lines and no
   1440×1080; SCTE 43 allows the rest (§9.4.1). A plant that follows SCTE 54 to the letter sets
-  `fixed` (and then 720×480 still passes, as SCTE 43 allows, unless the gate's table is A/53).
+  `format` (and then 720×480 still passes, as SCTE 43 allows, unless the gate's table is A/53).
+- **Reload.** `video.aspect` is of the class `switch` (§13.4), as `raster` is: the program's
+  encoder switches to the new plan in the input's frame. Refused for a program that passes
+  its input through (its gates were made for its plan at start), as every video change is.
+- **Verified (the aspect, 2026-12-01, bagel, no GPU).** Unit tests: the decision
+  (`config::tests`: the input's aspect from its size and samples, the format for every
+  480-line width at each aspect and codec, the key's three values, the ladder's rung), the
+  encoder's parameters (every format of the 480i class passes
+  `tb_m2v_syntax::profile::check` under `scte43-256qam` with its aspect_ratio_information,
+  and `SessionParams::check` with aspect_ratio_idc 3 or 5), the fit and the AFD of 4:3 and
+  16:9 pictures in both frames (`devconv::tests`), the arenas' counts, and the gate's rule
+  (`tb-passthrough` `tests/formats.rs`). The server offline on the reference kernels
+  (`tests/reload.rs`, `a_480_line_program_is_made_16_9_and_back`, run by hand, 996 s): a
+  480i MPEG-2 program with `aspect = "16:9"` from the start has 704×480 sequence headers
+  with aspect_ratio_information 3; a reload to `"16:9"` and one back to `"4:3"` switch the
+  program (`video.step from=480i to=480i-16x9`, and back) with sequence headers 2, 3, 2 at
+  704×480, the stream clean for `tb-m2v-verify` (`scte43-256qam`, S1 to S3) and an ffmpeg
+  decode with `-xerror`, both carriers clean for `tb-ts-verify`; an H.264 program reloaded
+  to `"16:9"` goes from aspect_ratio_idc 3 to 5 with no blocking finding of the H.264
+  verifier. Not verified: a change of the input's own aspect in a running server (no test
+  drives the hub with a live input whose aspect changes; the offline test covers the same
+  switch started by a reload); 720×480 at 16:9 in a stream (unit tests of its parameters
+  only); the refusal of a passthrough plan while the encoder is about to follow its input;
+  the GPU host; the modulator; any TV.
 
 ### 9.5 Fallback chain **[decided]**
 
@@ -3506,6 +3577,7 @@ inherited keys are named under `defaults`.
 | `defaults.video.preset` | switch |  |
 | `defaults.video.threads` | switch |  |
 | `defaults.video.raster` | switch |  |
+| `defaults.video.aspect` | switch |  |
 | `defaults.video.film` | switch |  |
 | `defaults.video.ladder` | switch |  |
 | `defaults.video.passthrough` | gates |  |

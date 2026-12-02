@@ -212,6 +212,7 @@ pub(super) struct VideoKeys {
     pub preset: O<String>,
     pub threads: O<u8>,
     pub raster: O<String>,
+    pub aspect: O<String>,
     pub film: O<bool>,
     pub ladder: O<Vec<String>>,
     pub passthrough: O<bool>,

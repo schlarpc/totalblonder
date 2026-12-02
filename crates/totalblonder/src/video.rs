@@ -282,8 +282,9 @@ pub struct HubSession {
     pub ladder: Vec<ProgramPlan>,
     /// Its rung now (metric).
     pub rung_gauge: Gauge,
-    /// The width and height of the raster on air (metrics; SPEC §9.4.3).
-    pub raster: [Gauge; 2],
+    /// The width and height of the raster on air, and whether the frame on air is 16:9 (1)
+    /// or 4:3 (0) (metrics; SPEC §9.4.3).
+    pub raster: [Gauge; 3],
     /// Format switches (metric).
     pub switches: Counter,
     /// The encoder's counters for this program (metrics).
@@ -620,7 +621,7 @@ pub fn captioner(p: &ProgramPlan) -> Option<Subtitles> {
     };
     let mut track = Track::primary(Presentation::PopOn);
     if let Some(t) = track.cea708.as_mut()
-        && p.format.size().0 <= 720
+        && p.format.aspect() == crate::config::DisplayAspect::FourByThree
     {
         t.aspect = Aspect::Standard;
     }
@@ -663,7 +664,8 @@ pub fn captioner(p: &ProgramPlan) -> Option<Subtitles> {
 /// that may pass its input's video keeps `tb_mux::VIDEO_DRY_MARGIN` of its buffer free in
 /// its rate control (SPEC §6.6, §9.4): at its cap after a switch out of passthrough the
 /// encoder's PES began as little as 19 ms before the largest DTS before them, back to back
-/// (measured on the plant, 2026-12-01).
+/// (measured on the plant, 2026-12-01). aspect_ratio_information is the format's
+/// ([`Format::aspect`]), never the encoder's default for the size.
 pub fn session_config(p: &ProgramPlan, phase: u32, capacity: u32) -> SessionConfig {
     let reserve = if p.passthrough.is_some() {
         let m = u128::from(tb_mux::VIDEO_DRY_MARGIN) * u128::from(p.max_bps);
@@ -689,6 +691,7 @@ pub fn session_config(p: &ProgramPlan, phase: u32, capacity: u32) -> SessionConf
         bitrate: p.max_bps,
         capacity,
         priority: p.priority,
+        aspect: p.format.aspect_ratio_information(),
         ..SessionConfig::default()
     }
 }
@@ -713,7 +716,7 @@ pub fn session_configs(plans: &[&ProgramPlan]) -> Vec<SessionConfig> {
         .map(|(i, p)| {
             let same = plans
                 .iter()
-                .filter(|q| q.format == p.format && q.codec == CodecPlan::Mpeg2)
+                .filter(|q| q.format.plain() == p.format.plain() && q.codec == CodecPlan::Mpeg2)
                 .count()
                 .max(1) as u32;
             let gop = p.format.gop();
@@ -729,8 +732,10 @@ pub fn session_configs(plans: &[&ProgramPlan]) -> Vec<SessionConfig> {
 /// `1 + spare` more: one for a switch (the new session opened while the old one ends; the hub
 /// makes one at a time), and `spare` (`[tuning.gpu] spare_sessions`) for programs a reload
 /// adds or makes MPEG-2 (`crate::reload::Limits`, which counts the same way); and per raster
-/// a program may follow its input to that no ladder has, `spare` more, for the reserve of a
-/// program a reload adds (SPEC §9.4.3, §13.4).
+/// a program may follow its input to that no ladder has, `1 + spare` more: one for a switch
+/// between that raster's two display aspects, and `spare` for the reserve of a program a
+/// reload adds (SPEC §9.4.3, §13.4). Sessions are counted by raster ([`Format::plain`]): a
+/// 16:9 session of 480 lines takes the room of the 4:3 one.
 pub fn arena_configs(
     plans: &[&ProgramPlan],
     switching: &[bool],
@@ -742,16 +747,16 @@ pub fn arena_configs(
         .iter()
         .zip(plans)
         .filter(|(_, p)| mpeg2(p))
-        .map(|(c, p)| (p.format, *c))
+        .map(|(c, p)| (p.format.plain(), *c))
         .collect();
     for (i, p) in plans.iter().enumerate().filter(|(_, p)| mpeg2(p)) {
         let phase = all.get(i).map_or(0, |c| c.gop_phase);
         for &f in p.ladder.iter().skip(1) {
             let n = plans
                 .iter()
-                .filter(|o| mpeg2(o) && o.ladder.contains(&f))
+                .filter(|o| mpeg2(o) && o.ladder.iter().any(|g| g.plain() == f.plain()))
                 .count() as u32;
-            cfgs.push((f, session_config(&p.at(f), phase, n)));
+            cfgs.push((f.plain(), session_config(&p.at(f), phase, n)));
         }
         for f in p.reserved_rasters() {
             let n = plans
@@ -761,16 +766,16 @@ pub fn arena_configs(
             cfgs.push((f, session_config(&p.at(f), phase, n)));
         }
         if switching.get(i).copied().unwrap_or(false) {
-            cfgs.push((p.format, session_config(p, phase, 1)));
+            cfgs.push((p.format.plain(), session_config(p, phase, 1)));
         }
     }
     let mut formats: Vec<Format> = Vec::new();
     for p in plans.iter().filter(|p| mpeg2(p)) {
         for &f in &p.ladder {
-            if !formats.contains(&f) {
-                formats.push(f);
+            if !formats.contains(&f.plain()) {
+                formats.push(f.plain());
                 for _ in 0..=spare {
-                    cfgs.push((f, session_config(&p.at(f), 0, 1)));
+                    cfgs.push((f.plain(), session_config(&p.at(f), 0, 1)));
                 }
             }
         }
@@ -779,7 +784,7 @@ pub fn arena_configs(
         for f in p.reserved_rasters() {
             if !formats.contains(&f) {
                 formats.push(f);
-                for _ in 0..spare {
+                for _ in 0..=spare {
                     cfgs.push((f, session_config(&p.at(f), 0, 1)));
                 }
             }
@@ -1074,6 +1079,29 @@ pub struct HubReload {
     pub pass: Vec<(crate::ids::ProgramId, Option<HubPass>)>,
 }
 
+/// The gauges of a program's frame on air ([`HubSession::raster`]), showing `f`.
+pub fn format_gauges(f: Format) -> [Gauge; 3] {
+    let g = [Gauge::default(), Gauge::default(), Gauge::default()];
+    set_format_gauges(&g, f);
+    g
+}
+
+fn set_format_gauges(g: &[Gauge; 3], f: Format) {
+    let (w, h) = f.size();
+    g[0].set(u64::from(w));
+    g[1].set(u64::from(h));
+    g[2].set(u64::from(
+        f.aspect() == crate::config::DisplayAspect::SixteenByNine,
+    ));
+}
+
+impl HubSession {
+    /// Shows the format of its plan in its gauges.
+    fn show_format(&self) {
+        set_format_gauges(&self.raster, self.plan.format);
+    }
+}
+
 /// The program `want` codes the same stream as `have`: no encoder switch is needed to go from
 /// one to the other (only what the statmux, the governor or the tables use differs). An
 /// MPEG-2 program that may pass its input keeps the dry margin free in its buffer
@@ -1087,6 +1115,7 @@ fn same_stream(want: &ProgramPlan, have: &ProgramPlan) -> bool {
         && want.film == have.film
         && want.codec == have.codec
         && want.raster_source == have.raster_source
+        && want.aspect == have.aspect
 }
 
 /// Notes that the picture presented at `pts` was submitted now (the last two seconds' at
@@ -2200,9 +2229,10 @@ struct Per {
     last_t: Vec<u64>,
     encoder_until: Vec<u64>,
     pass_nb: Vec<Option<u64>>,
-    /// The raster it follows (SPEC §9.4.3): its live input's newest picture's size, the raster
-    /// it should be at and since when, and a raster whose session was refused.
-    src_size: Vec<Option<(u32, u32)>>,
+    /// The frame it follows (SPEC §9.4.3): its live input's newest picture's shape (size and
+    /// display aspect), the format it should be at and since when, and a format whose session
+    /// was refused.
+    src_shape: Vec<Option<crate::config::SourceShape>>,
     raster_want: Vec<Option<(Format, u64)>>,
     raster_refused: Vec<Option<Format>>,
     /// Outgoing encoders going on with repeats, the bytes the outgoing stream delivered after
@@ -2248,7 +2278,7 @@ impl Per {
             last_t: Vec::new(),
             encoder_until: Vec::new(),
             pass_nb: Vec::new(),
-            src_size: Vec::new(),
+            src_shape: Vec::new(),
             raster_want: Vec::new(),
             raster_refused: Vec::new(),
             fill: Vec::new(),
@@ -2286,7 +2316,7 @@ impl Per {
             last_t,
             encoder_until,
             pass_nb,
-            src_size,
+            src_shape,
             raster_want,
             raster_refused,
             fill,
@@ -2321,7 +2351,7 @@ impl Per {
         last_t.push(0);
         encoder_until.push(0);
         pass_nb.push(None);
-        src_size.push(None);
+        src_shape.push(None);
         raster_want.push(None);
         raster_refused.push(None);
         fill.push(None);
@@ -2362,7 +2392,7 @@ impl Per {
             last_t,
             encoder_until,
             pass_nb,
-            src_size,
+            src_shape,
             raster_want,
             raster_refused,
             fill,
@@ -2397,7 +2427,7 @@ impl Per {
         last_t.remove(i);
         encoder_until.remove(i);
         pass_nb.remove(i);
-        src_size.remove(i);
+        src_shape.remove(i);
         raster_want.remove(i);
         raster_refused.remove(i);
         fill.remove(i);
@@ -2640,7 +2670,7 @@ pub fn run<D: SurfaceDevice>(
             for f in s
                 .ladder
                 .iter()
-                .map(|p| p.format)
+                .map(|p| p.format.plain())
                 .chain(s.plan.reserved_rasters())
             {
                 match v.iter_mut().find(|(g, _)| *g == f) {
@@ -2649,7 +2679,12 @@ pub fn run<D: SurfaceDevice>(
                 }
             }
         }
-        move |f: Format| v.iter().find(|(g, _)| *g == f).map_or(1, |(_, n)| *n)
+        // (by raster: a batch holds sessions of either display aspect)
+        move |f: Format| {
+            v.iter()
+                .find(|(g, _)| *g == f.plain())
+                .map_or(1, |(_, n)| *n)
+        }
     };
     // (made whether or not it is on, or any program has a ladder: a reload may change both;
     // off, or with nothing to step, it decides nothing)
@@ -2769,7 +2804,7 @@ pub fn run<D: SurfaceDevice>(
             last_t,
             encoder_until,
             pass_nb,
-            src_size,
+            src_shape,
             raster_want,
             raster_refused,
             fill,
@@ -3031,6 +3066,20 @@ pub fn run<D: SurfaceDevice>(
                                 last / 27_000
                             )
                         });
+                        // Nor while the encoder is about to follow its input to another frame
+                        // (SPEC §9.4.3): the passed stream is in the input's raster and
+                        // display aspect, and the encoder is to have them before and after
+                        // it, so that the switches into and out of passthrough do not change
+                        // the frame. The gate plans again once the encoder has switched.
+                        if refused.is_none()
+                            && let Some((f, _)) = raster_want[i]
+                        {
+                            refused = Some(format!(
+                                "the encoder is at {} and follows its input to {} first",
+                                s.plan.format.name(),
+                                f.name()
+                            ));
+                        }
                         let mut cmds = Vec::new();
                         if refused.is_none()
                             && let Some(ctl) = sm.as_mut().and_then(|m| m.ctl_mut(s.carrier))
@@ -3288,15 +3337,16 @@ pub fn run<D: SurfaceDevice>(
             let (w, h) = format.size();
             let il = format.interlaced();
             let scene = s.provider.scene(t);
-            // The live input's raster (feed 0: not the standby's, not the slate's), for the
-            // program that follows it.
-            if s.plan.follows_raster()
+            // The live input's shape (feed 0: not the standby's, not the slate's), for the
+            // program that follows its raster or its display aspect.
+            if s.plan.follows_input()
                 && let Scene::Live { now, .. } = &scene
                 && now.idx >> 48 == 0
             {
-                let size = (now.pic.width, now.pic.height);
-                if src_size[i] != Some(size) {
-                    src_size[i] = Some(size);
+                let shape =
+                    crate::config::SourceShape::of(now.pic.width, now.pic.height, now.pic.sar);
+                if src_shape[i] != Some(shape) {
+                    src_shape[i] = Some(shape);
                     raster_refused[i] = None;
                 }
             }
@@ -4248,7 +4298,7 @@ pub fn run<D: SurfaceDevice>(
             }
         }
         // A reload that changed a program's stream (SPEC §13.4): a switch to its new plan at
-        // its rung (the last of a shorter ladder), at the input's raster, when no switch of
+        // its rung (the last of a shorter ladder), in the input's frame, when no switch of
         // any program is in progress (the arenas keep room for one more session of each
         // format, `runtime::start_video`), one program at a time.
         if step.is_none() {
@@ -4287,7 +4337,7 @@ pub fn run<D: SurfaceDevice>(
                 reload_switch[i] = None;
                 let s = &mut sessions[i];
                 let r = s.plan.rung.get().min(s.ladder.len().saturating_sub(1));
-                let Some(want) = s.ladder.get(r).map(|p| p.with_raster(src_size[i])) else {
+                let Some(want) = s.ladder.get(r).map(|p| p.with_source(src_shape[i])) else {
                     continue;
                 };
                 // (a new PMT video entry, or captions turned on or off, come with a new
@@ -4333,19 +4383,20 @@ pub fn run<D: SurfaceDevice>(
                 }
             }
         }
-        // The raster of a program that follows its live input's (SPEC §9.4.3): when the input
-        // has had another legal raster for half a second (or no longer has one), a switch to
-        // a session at it, as a step is made, at the same rung.
+        // The frame of a program that follows its live input's raster or display aspect (SPEC
+        // §9.4.3): when the input's pictures have called for another format for half a second
+        // (another legal raster, none any more, or the other display aspect), a switch to a
+        // session of it, as a step is made, at the same rung.
         if step.is_none() {
             for i in 0..sessions.len() {
                 let s = &sessions[i];
                 let Some(base) = s.ladder.get(s.plan.rung.get()) else {
                     continue;
                 };
-                if !s.plan.follows_raster() || src_size[i].is_none() {
+                if !s.plan.follows_input() || src_shape[i].is_none() {
                     continue;
                 }
-                let want = base.with_raster(src_size[i]);
+                let want = base.with_source(src_shape[i]);
                 let busy = resume[i].is_some()
                     || pmt_pending[i].is_some()
                     || leaving[i].is_some()
@@ -4398,9 +4449,9 @@ pub fn run<D: SurfaceDevice>(
         };
         if let (Some((i, new_plan, to, why)), Some(setup)) = (step, overload.as_ref()) {
             {
-                // a step of the governor goes to the new rung at the input's raster
+                // a step of the governor goes to the new rung in the input's frame
                 let new_plan = if why == "down" || why == "up" {
-                    new_plan.with_raster(src_size[i])
+                    new_plan.with_source(src_shape[i])
                 } else {
                     new_plan
                 };
@@ -4498,8 +4549,8 @@ pub fn run<D: SurfaceDevice>(
                     Err(e) => {
                         step_ev.error(format!("the new session was refused: {e}"));
                         if why == "raster" {
-                            // (the class's raster stays, scaled; not tried again until the
-                            // input's size changes)
+                            // (the frame on air stays, the picture fitted into it; not
+                            // tried again until the input's shape changes)
                             raster_refused[i] = Some(new_plan.format);
                         }
                         if why == "reload" {
@@ -4709,9 +4760,7 @@ pub fn run<D: SurfaceDevice>(
                         s.plan = new_plan;
                         s.plan.rung.set(to);
                         s.rung_gauge.set(to as u64);
-                        let (w, h) = s.plan.format.size();
-                        s.raster[0].set(u64::from(w));
-                        s.raster[1].set(u64::from(h));
+                        s.show_format();
                         s.switches.inc();
                         if let Some(g) = gov.as_mut() {
                             g.reset(s.plan.id);
@@ -5290,6 +5339,75 @@ mod reserve_tests {
         assert_eq!(passing.vbv_reserve_bits, 533_867);
         assert_eq!(plain.vbv_reserve_bits, 0);
         assert_eq!(passing.vbv_bits, plain.vbv_bits);
+    }
+
+    /// SPEC §9.4.3: the sequence header's aspect_ratio_information is the format's, and
+    /// the encoder accepts every format of the 480i class with it (SCTE 43 Table 3); a 16:9
+    /// session of 480 lines shares the batch of the 4:3 one; the arenas count sessions by
+    /// raster, with one more 720×480 session for a switch between its two display aspects.
+    #[test]
+    fn a_session_says_its_format_s_aspect_and_is_counted_by_its_raster() {
+        use crate::config::{Format, SourceShape};
+        let program = |n: u16, video: &str| {
+            format!(
+                "[[carrier.program]]\nnumber = {n}\nid = \"p{n}\"\nshort_name = \"P{n}\"\n\
+                 virtual_channel = \"20.{n}\"\nsource_id = {n}\nlive_input = \"in{n}\"\n\
+                 video = {{ format = \"480i\", max_kbps = 6000{video} }}\n\
+                 audio = [ {{ language = \"eng\" }} ]\n"
+            )
+        };
+        let load = |a: &str, b: &str| {
+            crate::config::load(&format!(
+                "[[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n{}{}\
+                 [[input.file]]\nid = \"in1\"\npath = \"/a.ts\"\n\
+                 [[input.file]]\nid = \"in2\"\npath = \"/b.ts\"\n",
+                program(1, a),
+                program(2, b)
+            ))
+            .unwrap()
+        };
+        let plant = load("", ", aspect = \"16:9\"");
+        let ps = &plant.carriers[0].programs;
+        assert_eq!(
+            (ps[0].format, ps[1].format),
+            (Format::F480i, Format::F480iWide)
+        );
+        for f in Format::F480i.rasters() {
+            let c = session_config(&ps[0].at(*f), 0, 1);
+            assert_eq!(c.aspect, f.aspect_ratio_information(), "{}", f.name());
+            let seq = tb_m2v_syntax::profile::check(&c.seq_config(), c.profile).unwrap();
+            assert_eq!(seq.aspect, c.aspect, "{}", f.name());
+            assert!(c.same_format(&session_config(&ps[0].at(f.plain()), 0, 1)));
+        }
+        assert_eq!(session_config(&ps[1], 0, 1).aspect, 3);
+        // the input turns 16:9: the same raster, another sequence header
+        let wide = ps[0].with_source(Some(SourceShape::of(720, 480, Some((32, 27)))));
+        let narrow = ps[0].with_source(Some(SourceShape::of(720, 480, Some((8, 9)))));
+        assert_eq!(
+            (wide.format, narrow.format),
+            (Format::F480i720Wide, Format::F480i720)
+        );
+        assert!(!same_stream(&wide, &narrow));
+        let (cw, cn) = (session_config(&wide, 0, 1), session_config(&narrow, 0, 1));
+        assert_eq!((cw.aspect, cn.aspect), (3, 2));
+        assert!(cw.same_format(&cn));
+        // the arenas: the same sessions whatever the programs' aspect key says, named by
+        // the raster
+        let plans: Vec<&ProgramPlan> = ps.iter().collect();
+        let counts = session_counts(&arena_configs(&plans, &[false, false], 1));
+        let all43 = load("", "");
+        let plans43: Vec<&ProgramPlan> = all43.carriers[0].programs.iter().collect();
+        assert_eq!(
+            counts,
+            session_counts(&arena_configs(&plans43, &[false, false], 1))
+        );
+        // 704×480: the two programs', one for a switch, one spare. 720×480: the two
+        // programs' reserves, one for a switch between 4:3 and 16:9 there, one spare.
+        assert_eq!(counts, vec![(Format::F480i, 4), (Format::F480i720, 4)]);
+        // each program's own session has the batch of both
+        let cfgs = session_configs(&plans);
+        assert_eq!((cfgs[0].capacity, cfgs[1].capacity), (2, 2));
+        assert_eq!((cfgs[0].aspect, cfgs[1].aspect), (2, 3));
     }
 }
 

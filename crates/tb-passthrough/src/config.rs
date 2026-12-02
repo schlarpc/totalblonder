@@ -24,6 +24,82 @@ pub enum Scan {
     Interlaced,
 }
 
+/// The display aspect of a 480-line frame: 4:3 or 16:9.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DisplayAspect {
+    /// 4:3.
+    FourByThree,
+    /// 16:9.
+    SixteenByNine,
+}
+
+impl DisplayAspect {
+    /// `4:3` or `16:9`.
+    pub fn name(self) -> &'static str {
+        match self {
+            DisplayAspect::FourByThree => "4:3",
+            DisplayAspect::SixteenByNine => "16:9",
+        }
+    }
+
+    /// The nearer of the two to a picture of `w` × `h` samples of sample aspect `sar`: 16:9
+    /// when the picture is wider than the geometric mean of 4:3 and 16:9 (the frame it fills
+    /// more of).
+    pub fn nearest(w: u32, h: u32, sar: (u32, u32)) -> DisplayAspect {
+        let a = u128::from(w) * u128::from(sar.0);
+        let b = u128::from(h) * u128::from(sar.1);
+        // (a / b)² > (4/3)·(16/9)
+        if 27 * a * a > 64 * b * b {
+            DisplayAspect::SixteenByNine
+        } else {
+            DisplayAspect::FourByThree
+        }
+    }
+
+    /// Of an MPEG-2 sequence of `w` × `h` with this aspect_ratio_information (H.262 Table
+    /// 6-3: 1 square samples, 2 4:3, 3 16:9, 4 2.21:1), if the code is one of those.
+    pub fn of_mpeg2(w: u32, h: u32, aspect_ratio_information: u8) -> Option<DisplayAspect> {
+        match aspect_ratio_information {
+            1 => Some(DisplayAspect::nearest(w, h, (1, 1))),
+            2 => Some(DisplayAspect::FourByThree),
+            3 | 4 => Some(DisplayAspect::SixteenByNine),
+            _ => None,
+        }
+    }
+
+    /// Of an H.264 sequence of `w` × `h` (cropped) with this aspect_ratio_idc (H.264 Table
+    /// E-1) and, for idc 255, this sample aspect, if they say one.
+    pub fn of_h264(w: u32, h: u32, idc: u8, extended: Option<(u16, u16)>) -> Option<DisplayAspect> {
+        const TABLE: [(u32, u32); 16] = [
+            (1, 1),
+            (12, 11),
+            (10, 11),
+            (16, 11),
+            (40, 33),
+            (24, 11),
+            (20, 11),
+            (32, 11),
+            (80, 33),
+            (18, 11),
+            (15, 11),
+            (64, 33),
+            (160, 99),
+            (4, 3),
+            (3, 2),
+            (2, 1),
+        ];
+        let sar = match idc {
+            1..=16 => TABLE[usize::from(idc) - 1],
+            255 => match extended {
+                Some((n, d)) if n > 0 && d > 0 => (u32::from(n), u32::from(d)),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some(DisplayAspect::nearest(w, h, sar))
+    }
+}
+
 /// What a program's video must be to be passed through, and the program's timeline.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VideoTarget {
@@ -40,6 +116,10 @@ pub struct VideoTarget {
     pub h264_widths: Vec<u32>,
     /// Height in pixels (after cropping, for H.264).
     pub height: u32,
+    /// The display aspect the stream must signal, for a program whose frames have a fixed
+    /// one where the format allows two (480 lines); `None`: either, the program's encoder
+    /// follows its input's (or the format has one aspect, which the format tables check).
+    pub display_aspect: Option<DisplayAspect>,
     /// Scan.
     pub scan: Scan,
     /// Frame rate: frames per second as numerator and denominator (30000/1001 for 29.97).

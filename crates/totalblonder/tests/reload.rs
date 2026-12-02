@@ -499,6 +499,100 @@ fn reloads_change_only_what_they_name() {
 /// S3 (a PMT that described a picture wrongly, or a CVCT that disagreed with it for a second,
 /// would be found); each codec's part of b's PID passes its verifier and ffmpeg's strict
 /// decode; no picture is missing for more than three frame periods.
+/// The size and aspect_ratio_information of each MPEG-2 sequence header of `pid`, each
+/// change once.
+fn m2v_frames(ts: &[u8], pid: u16) -> Vec<(u32, u32, u8)> {
+    let es: Vec<u8> = demux(ts, pid).into_iter().flat_map(|p| p.data).collect();
+    let mut v: Vec<(u32, u32, u8)> = Vec::new();
+    for i in 0..es.len().saturating_sub(8) {
+        if es[i..i + 4] == [0, 0, 1, 0xB3] {
+            let w = (u32::from(es[i + 4]) << 4) | u32::from(es[i + 5] >> 4);
+            let h = (u32::from(es[i + 5] & 0x0F) << 8) | u32::from(es[i + 6]);
+            let f = (w, h, es[i + 7] >> 4);
+            if v.last() != Some(&f) {
+                v.push(f);
+            }
+        }
+    }
+    v
+}
+
+/// SPEC §9.4.3: a 480-line program as a 16:9 frame. Fixed from the start, every sequence
+/// header says 704×480 with aspect_ratio_information 3; fixed by a reload, the program
+/// switches from a 4:3 sequence to a 16:9 one at the same raster (the switch a change of the
+/// input's aspect makes, through the same machinery), and back. Each stream is clean for
+/// `tb-m2v-verify` under SCTE 43 and each carrier for `tb-ts-verify`. An H.264 program
+/// likewise: aspect_ratio_idc 3 (10:11), then 5 (40:33), SCTE 128-1 Table 9A.
+#[test]
+#[ignore = "slow on the reference kernels (minutes): run by hand, see the module documentation"]
+fn a_480_line_program_is_made_16_9_and_back() {
+    let (gpu, _card) = gpu();
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let wide = "format = \"480i\", max_kbps = 4000, aspect = \"16:9\"";
+    let narrow = "format = \"480i\", max_kbps = 4000, aspect = \"4:3\"";
+
+    // from the start
+    let r = run(d, "wide", &plant(&gpu, false, "", "A", wide), &[], 2.0);
+    clean(&r.ts[0], "16:9 from the start, carrier 1");
+    m2v_clean(&r.ts[0], 0x41, 1);
+    assert_eq!(m2v_frames(&r.ts[0], 0x41), vec![(704, 480, 3)]);
+    assert_eq!(m2v_frames(&r.ts[0], 0x31), vec![(704, 480, 2)]);
+
+    // by a reload, and back by another
+    let base = plant(&gpu, false, "", "A", B480);
+    let r = run(
+        d,
+        "to-wide",
+        &base,
+        &[
+            (2.0, plant(&gpu, false, "", "A", wide)),
+            (4.5, plant(&gpu, false, "", "A", narrow)),
+        ],
+        7.0,
+    );
+    assert_eq!(r.results, vec!["applied", "applied"]);
+    clean(&r.ts[0], "to 16:9 and back, carrier 1");
+    clean(&r.ts[1], "to 16:9 and back, carrier 2");
+    m2v_clean(&r.ts[0], 0x41, 3);
+    assert_eq!(
+        m2v_frames(&r.ts[0], 0x41),
+        vec![(704, 480, 2), (704, 480, 3), (704, 480, 2)]
+    );
+    assert_eq!(m2v_frames(&r.ts[0], 0x31), vec![(704, 480, 2)]);
+    let es: Vec<u8> = demux(&r.ts[0], 0x41)
+        .into_iter()
+        .flat_map(|p| p.data)
+        .collect();
+    assert!(
+        ffmpeg_clean(d, "to-wide.m2v", &es, "mpegvideo"),
+        "ffmpeg MPEG-2"
+    );
+
+    // H.264
+    let h264 = |aspect: &str| {
+        plant(
+            &gpu,
+            false,
+            "",
+            "A",
+            &format!("format = \"480i\", codec = \"h264\", max_kbps = 4000{aspect}"),
+        )
+    };
+    let r = run(
+        d,
+        "h264-to-wide",
+        &h264(""),
+        &[(2.0, h264(", aspect = \"16:9\""))],
+        4.5,
+    );
+    assert_eq!(r.results, vec!["applied"]);
+    clean(&r.ts[0], "H.264 to 16:9, carrier 1");
+    let report = check_h264(&demux(&r.ts[0], 0x41));
+    assert!(report.bad.is_empty(), "H.264: {:?}", report.bad);
+    assert_eq!(report.aspect_idcs, vec![3, 5]);
+}
+
 #[test]
 #[ignore = "slow on the reference kernels (minutes): run by hand, see the module documentation"]
 fn the_video_entry_switches_at_a_frame() {

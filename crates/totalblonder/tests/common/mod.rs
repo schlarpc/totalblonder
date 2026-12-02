@@ -221,6 +221,8 @@ pub struct H264Report {
     pub bad: Vec<String>,
     /// Pictures with an Active Format Description.
     pub afd: usize,
+    /// The aspect_ratio_idc of the sequence parameter sets, in order, each change once.
+    pub aspect_idcs: Vec<u8>,
     /// Pictures with cc_data().
     pub captioned: usize,
     /// The printable characters of CEA-608 field 1.
@@ -303,6 +305,15 @@ pub fn check_h264(pes: &[Pes]) -> H264Report {
         let idr = a.picture.as_ref().is_some_and(|p| p.idr);
         if idr {
             r.idr += 1;
+        }
+        if let Some(idc) = a
+            .sps
+            .as_ref()
+            .and_then(|s| s.vui.as_ref())
+            .and_then(|v| v.aspect_ratio_idc)
+            && r.aspect_idcs.last() != Some(&idc)
+        {
+            r.aspect_idcs.push(idc);
         }
         if k > 0 && idr {
             judge(v.end_group(Some(dts * 300)), &mut r.bad);

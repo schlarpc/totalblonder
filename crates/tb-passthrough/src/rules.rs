@@ -77,6 +77,9 @@ rules! {
     /// Another frame rate.
     FormatRate, "PT-FORMAT-RATE", "design: the configured format is on air; SPEC §12.1",
         "The frame rate the bitstream signals equals the program's.";
+    /// Another display aspect than the one the program is fixed to.
+    FormatAspect, "PT-FORMAT-ASPECT", "design: the frame on air does not change shape at a passthrough switch; SPEC §9.4.3",
+        "For a program whose 480-line frames have a fixed display aspect (4:3 or 16:9): the display aspect the stream signals (MPEG-2 aspect_ratio_information; H.264 the sample aspect of its VUI with its size) is that one.";
     /// The program inserts its own captions.
     CaptionsSidecar, "PT-CAPTIONS-SIDECAR", "A/53-4 §6.2; SCTE 128-1 §8.2 (captions travel inside the picture)",
         "The program does not insert captions from a sidecar file: that would change the pictures.";

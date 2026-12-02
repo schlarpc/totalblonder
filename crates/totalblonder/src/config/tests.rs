@@ -398,20 +398,24 @@ fn rasters_follow_the_source_where_legal() {
             (352, Some(Format::F480i352)),
             (712, None),
         ] {
-            assert_eq!(Format::F480i.raster_of(codec, w, 480), want, "{w}");
-            assert_eq!(Format::F480i720.raster_of(codec, w, 480), want, "{w}");
+            assert_eq!(Format::F480i.raster_of(codec, w, 480, NARROW), want, "{w}");
+            assert_eq!(
+                Format::F480i720.raster_of(codec, w, 480, NARROW),
+                want,
+                "{w}"
+            );
         }
         assert_eq!(
-            Format::F1080i.raster_of(codec, 1440, 1080),
+            Format::F1080i.raster_of(codec, 1440, 1080, WIDE),
             Some(Format::F1080i1440)
         );
         assert_eq!(
-            Format::F1080p.raster_of(codec, 1440, 1080),
+            Format::F1080p.raster_of(codec, 1440, 1080, WIDE),
             Some(Format::F1080p1440)
         );
-        assert_eq!(Format::F1080i.raster_of(codec, 1280, 1080), None);
-        assert_eq!(Format::F720p.raster_of(codec, 960, 720), None);
-        assert_eq!(Format::F480i.raster_of(codec, 720, 576), None);
+        assert_eq!(Format::F1080i.raster_of(codec, 1280, 1080, WIDE), None);
+        assert_eq!(Format::F720p.raster_of(codec, 960, 720, WIDE), None);
+        assert_eq!(Format::F480i.raster_of(codec, 720, 576, NARROW), None);
     }
     for f in Format::F480i.rasters() {
         assert_eq!(
@@ -424,7 +428,12 @@ fn rasters_follow_the_source_where_legal() {
                 (30_000, 1001)
             )
         );
-        assert!(f.interlaced() && f.display_aspect() == (4, 3));
+        assert!(f.interlaced());
+        // the 16:9 forms come after the rows of the table, and are the same rasters
+        let wide = matches!(f, Format::F480iWide | Format::F480i720Wide);
+        assert_eq!(f.display_aspect(), if wide { (16, 9) } else { (4, 3) });
+        assert_eq!(f.plain().size(), f.size());
+        assert_eq!(f.plain().aspect(), NARROW);
     }
     let f = Format::F1080i1440;
     assert_eq!((f.rx_bps(), f.max_vbv()), (72_000_000, 448 * 16_384));
@@ -436,15 +445,253 @@ fn rasters_follow_the_source_where_legal() {
     let p = load(&plant("", &[&live("", "{}")], INPUTS)).unwrap();
     let pp = &p.carriers[0].programs[0];
     assert!(pp.raster_source && pp.follows_raster());
-    assert_eq!(pp.with_raster(Some((720, 480))).format, Format::F480i720);
-    assert_eq!(pp.with_raster(Some((1920, 1080))).format, Format::F480i);
+    let dvd = Some(SourceShape::of(720, 480, Some((8, 9))));
+    let hd = Some(SourceShape::of(1920, 1080, None));
+    assert_eq!(pp.with_source(dvd).format, Format::F480i720);
+    assert_eq!(pp.with_source(hd).format, Format::F480iWide);
     assert_eq!(pp.reserved_rasters(), vec![Format::F480i720]);
     let p = load(&plant("", &[&live(", raster = \"format\"", "{}")], INPUTS)).unwrap();
     let pp = &p.carriers[0].programs[0];
-    assert!(!pp.follows_raster());
-    assert_eq!(pp.with_raster(Some((720, 480))).format, Format::F480i);
+    assert!(!pp.follows_raster() && pp.follows_aspect() && pp.follows_input());
+    assert_eq!(pp.with_source(dvd).format, Format::F480i);
     assert!(pp.reserved_rasters().is_empty());
     assert!(err(&plant("", &[&live(", raster = \"source\"", "{}")], INPUTS)).contains("\"input\""));
+}
+
+const NARROW: DisplayAspect = DisplayAspect::FourByThree;
+const WIDE: DisplayAspect = DisplayAspect::SixteenByNine;
+
+/// SPEC §9.4.3: the shape of an input's pictures. 16:9 when wider than the geometric mean of
+/// 4:3 and 16:9; without a sample aspect, square samples.
+#[test]
+fn an_inputs_display_aspect_is_the_nearer_of_the_two() {
+    for (w, h, sar, want) in [
+        (720, 480, Some((8, 9)), NARROW),
+        (720, 480, Some((10, 11)), NARROW),
+        (704, 480, Some((10, 11)), NARROW),
+        (640, 480, Some((1, 1)), NARROW),
+        (640, 480, None, NARROW),
+        (720, 480, None, NARROW),
+        (720, 480, Some((32, 27)), WIDE),
+        (720, 480, Some((40, 33)), WIDE),
+        (704, 480, Some((40, 33)), WIDE),
+        (640, 480, Some((4, 3)), WIDE),
+        (544, 480, Some((80, 51)), WIDE),
+        (1920, 1080, None, WIDE),
+        (1280, 720, Some((1, 1)), WIDE),
+        (1440, 1080, Some((4, 3)), WIDE),
+        (1440, 1080, Some((1, 1)), NARROW),
+        // 14:9 (1.556) is past the mean (1.540); 3:2 (1.5) is not
+        (1400, 900, None, WIDE),
+        (1500, 1000, None, NARROW),
+        // 2.39:1 film
+        (1920, 804, None, WIDE),
+        // a sample aspect of 0 is none
+        (720, 480, Some((0, 1)), NARROW),
+    ] {
+        let s = SourceShape::of(w, h, sar);
+        assert_eq!((s.size, s.aspect), ((w, h), want), "{w}x{h} {sar:?}");
+    }
+}
+
+/// SPEC §9.4.3: which 480-line formats exist at 16:9, for each codec, and what a size without
+/// a 16:9 row gets. MPEG-2: SCTE 43 Table 3 has aspect_ratio_information 3 at 720 and 704 ×
+/// 480 only. H.264: SCTE 128-1 Table 9A has a 16:9 sample aspect (40:33) at the same two.
+#[test]
+fn a_480_line_frame_is_wide_only_where_the_tables_have_it() {
+    let h264 = load(&plant("", &[&live(", codec = \"h264\"", "{}")], INPUTS))
+        .unwrap()
+        .carriers[0]
+        .programs[0]
+        .codec;
+    for codec in [CodecPlan::Mpeg2, h264] {
+        for (w, row, frame) in [
+            (720, Some(Format::F480i720Wide), Format::F480i720Wide),
+            (704, Some(Format::F480iWide), Format::F480iWide),
+            // no 16:9 row: the class's own raster as a 16:9 frame, the picture scaled
+            (640, None, Format::F480iWide),
+            (544, None, Format::F480iWide),
+            (528, None, Format::F480iWide),
+            (352, None, Format::F480iWide),
+            (1920, None, Format::F480iWide),
+        ] {
+            let h = if w == 1920 { 1080 } else { 480 };
+            assert_eq!(Format::F480i.raster_of(codec, w, h, WIDE), row, "{w}");
+            for from in [Format::F480i, Format::F480iWide, Format::F480i720] {
+                assert_eq!(from.frame_for(codec, Some((w, h)), WIDE), frame, "{w}");
+            }
+        }
+        // 4:3: the input's raster where it has a row, else the class's own
+        assert_eq!(
+            Format::F480iWide.frame_for(codec, Some((640, 480)), NARROW),
+            Format::F480i640
+        );
+        assert_eq!(
+            Format::F480iWide.frame_for(codec, Some((1440, 1080)), NARROW),
+            Format::F480i
+        );
+        // without a size (the raster is the format's): the class's own, at the aspect
+        assert_eq!(
+            Format::F480i720.frame_for(codec, None, WIDE),
+            Format::F480iWide
+        );
+        assert_eq!(
+            Format::F480i720Wide.frame_for(codec, None, NARROW),
+            Format::F480i
+        );
+        // above 480 lines a frame is 16:9 whatever the input's shape
+        assert_eq!(
+            Format::F1080i.frame_for(codec, Some((1440, 1080)), NARROW),
+            Format::F1080i1440
+        );
+        assert_eq!(
+            Format::F720p.frame_for(codec, Some((640, 480)), NARROW),
+            Format::F720p
+        );
+        for f in Format::F480i.rasters() {
+            assert!(f.legal_for(codec), "{}", f.name());
+        }
+    }
+    // what each says in its stream
+    assert_eq!(Format::F480i720Wide.aspect_ratio_information(), 3);
+    assert_eq!(Format::F480iWide.aspect_ratio_information(), 3);
+    assert_eq!(Format::F480i720.aspect_ratio_information(), 2);
+    assert_eq!(Format::F1080i.aspect_ratio_information(), 3);
+    for (f, idc) in [
+        (Format::F480i, 3),
+        (Format::F480i720, 3),
+        (Format::F480iWide, 5),
+        (Format::F480i720Wide, 5),
+        (Format::F480i640, 1),
+        (Format::F1080i, 1),
+        (Format::F1080i1440, 14),
+        (Format::F720p, 1),
+    ] {
+        let row = f.h264().unwrap();
+        assert_eq!(
+            row.aspect_ratio_idc(Some(f.aspect())),
+            Some(idc),
+            "{}",
+            f.name()
+        );
+    }
+    assert_eq!(Format::F480iWide.shaped(NARROW), Some(Format::F480i));
+    assert_eq!(Format::F480i640.shaped(WIDE), None);
+    assert_eq!(Format::F1080i.shaped(NARROW), None);
+    assert_eq!(Format::F480i720Wide.plain(), Format::F480i720);
+    assert_eq!(Format::F1080i1440.plain(), Format::F1080i1440);
+}
+
+/// SPEC §9.4.3, the `aspect` key: a program's 480-line frames follow the live input's display
+/// aspect by default, at the input's raster where that raster has a row at the aspect; a
+/// fixed aspect is the shape of its 480-line formats from the start, and no input changes it;
+/// a format above 480 lines is 16:9 whatever the key says, and its 480i rung follows the key.
+#[test]
+fn the_aspect_key_follows_the_input_or_pins() {
+    let dvd43 = Some(SourceShape::of(720, 480, Some((8, 9))));
+    let dvd169 = Some(SourceShape::of(720, 480, Some((32, 27))));
+    let vga169 = Some(SourceShape::of(640, 480, Some((4, 3))));
+    let hd = Some(SourceShape::of(1920, 1080, Some((1, 1))));
+    let one = |video: &str| {
+        load(&plant("", &[&live(video, "{}")], INPUTS))
+            .unwrap()
+            .carriers[0]
+            .programs[0]
+            .clone()
+    };
+    // the default
+    for codec in ["", ", codec = \"h264\""] {
+        let p = one(codec);
+        assert_eq!(p.aspect, AspectPlan::Input);
+        assert!(p.follows_aspect());
+        assert_eq!(
+            (p.format, p.ladder.clone()),
+            (Format::F480i, vec![Format::F480i])
+        );
+        assert_eq!(p.with_source(None).format, Format::F480i);
+        assert_eq!(p.with_source(dvd43).format, Format::F480i720);
+        assert_eq!(p.with_source(dvd169).format, Format::F480i720Wide);
+        assert_eq!(p.with_source(vga169).format, Format::F480iWide);
+        assert_eq!(p.with_source(hd).format, Format::F480iWide);
+        // the limits of the format are the raster's
+        let w = p.with_source(dvd169);
+        let n = p.with_source(dvd43);
+        assert_eq!((w.max_bps, w.vbv_bits), (n.max_bps, n.vbv_bits));
+        // the encoder's session says the format's aspect
+        if let Some(s) = w.h264_params(0) {
+            assert_eq!(s.aspect, Some(WIDE));
+            assert_eq!(s.check().unwrap().aspect_ratio_idc, 5);
+            assert_eq!(
+                n.h264_params(0).unwrap().check().unwrap().aspect_ratio_idc,
+                3
+            );
+        }
+        // the raster fixed, the aspect followed
+        let p = one(&format!("{codec}, raster = \"format\""));
+        assert_eq!(p.with_source(dvd43).format, Format::F480i);
+        assert_eq!(p.with_source(dvd169).format, Format::F480iWide);
+        // pinned 16:9: the format from the start, whatever the input
+        let p = one(&format!("{codec}, aspect = \"16:9\""));
+        assert_eq!(p.aspect, AspectPlan::Fixed(WIDE));
+        assert!(!p.follows_aspect() && p.follows_input());
+        assert_eq!(
+            (p.format, p.ladder.clone()),
+            (Format::F480iWide, vec![Format::F480iWide])
+        );
+        assert_eq!(p.with_source(None).format, Format::F480iWide);
+        assert_eq!(p.with_source(dvd43).format, Format::F480i720Wide);
+        assert_eq!(p.with_source(dvd169).format, Format::F480i720Wide);
+        assert_eq!(p.with_source(vga169).format, Format::F480iWide);
+        // pinned 4:3
+        let p = one(&format!("{codec}, aspect = \"4:3\""));
+        assert_eq!(p.aspect, AspectPlan::Fixed(NARROW));
+        assert_eq!(p.format, Format::F480i);
+        assert_eq!(p.with_source(dvd169).format, Format::F480i720);
+        assert_eq!(p.with_source(hd).format, Format::F480i);
+        // both pinned: no input decides anything
+        let p = one(&format!("{codec}, aspect = \"16:9\", raster = \"format\""));
+        assert!(!p.follows_input());
+        assert_eq!(p.with_source(dvd43).format, Format::F480iWide);
+    }
+    assert!(err(&plant("", &[&live(", aspect = \"wide\"", "{}")], INPUTS)).contains("\"16:9\""));
+    // without a live input the frame is 4:3 unless pinned
+    let slate = |video: &str| {
+        let prog =
+            format!("video = {{ format = \"480i\", max_kbps = 4000{video} }}\naudio = [ {{}} ]");
+        load(&plant("", &[&prog], INPUTS)).unwrap().carriers[0].programs[0].clone()
+    };
+    let p = slate("");
+    assert!(!p.follows_input());
+    assert_eq!(p.with_source(dvd169).format, Format::F480i);
+    assert_eq!(slate(", aspect = \"16:9\"").format, Format::F480iWide);
+    // a 720p program: 16:9 itself; its 480i rung follows the key
+    let hdp = |video: &str| {
+        let prog = format!(
+            "live_input = \"in\"\nvideo = {{ format = \"720p\", max_kbps = 12000{video} }}\naudio = [ {{}} ]"
+        );
+        load(&plant("", &[&prog], INPUTS)).unwrap().carriers[0].programs[0].clone()
+    };
+    let p = hdp("");
+    assert_eq!(p.ladder, vec![Format::F720p, Format::F480i]);
+    assert_eq!(p.with_source(dvd43).format, Format::F720p);
+    assert_eq!(
+        p.at(Format::F480i).with_source(hd).format,
+        Format::F480iWide
+    );
+    assert_eq!(
+        p.at(Format::F480i).with_source(dvd43).format,
+        Format::F480i720
+    );
+    let p = hdp(", aspect = \"4:3\"");
+    assert_eq!(
+        (p.format, p.ladder.clone()),
+        (Format::F720p, vec![Format::F720p, Format::F480i])
+    );
+    assert_eq!(p.at(Format::F480i).with_source(hd).format, Format::F480i);
+    let p = hdp(", aspect = \"16:9\"");
+    assert_eq!(p.ladder, vec![Format::F720p, Format::F480iWide]);
+    // the arenas' reserve is named by the raster
+    assert_eq!(p.reserved_rasters(), vec![Format::F480i720]);
 }
 
 /// An experiment (GUIDE §13): never in the configuration (a file with an `[experiment]`
