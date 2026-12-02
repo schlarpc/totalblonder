@@ -8,14 +8,21 @@
 //! use is other processes' (`other`, read once before any decoder has started) and the
 //! decoders'. So:
 //!
-//! - **The measurement** is `in use − ours − other`, taken when no decoder on the card is
-//!   still taking its memory (it holds a promise), and divided among the kinds of the inputs
+//! - **The measurement** is `in use − ours − other`, divided among the kinds of the inputs
 //!   that decode on the card in proportion to their estimates: with one kind on the card,
-//!   as on the plant, it is that kind's mean, the workers' contexts included.
-//! - **The estimate** of a kind (`tb_pool::budget::Estimate`) is the first measurement, then
-//!   the most ever measured; its margin is the most a measurement ever exceeded the estimate
-//!   made before it. Before any measurement it is the prior. Estimates are kept in the state
-//!   file, so a start admits by what the last run measured.
+//!   as on the plant, it is that kind's mean, the workers' contexts included. The memory is
+//!   read now and the reports are up to a second old, so it is taken only when no input
+//!   has come onto the card, left it or changed its kind there for [`SETTLE`], and is the
+//!   least read of that time (`tb_pool::ledger`): a decoder that opens or closes between
+//!   its report and the read does not raise it.
+//! - **The estimate** of a kind (`tb_pool::budget::Estimate`) is the first measurement of
+//!   this run, then the most measured in it; its margin is the most a measurement exceeded
+//!   the estimate made before it. Before the first measurement it is the prior: what the
+//!   last run kept in the state file, estimate and margin, so a start admits by what the
+//!   last run measured; or the constant. **What is kept is this run's**: the first
+//!   measurement takes the place of what was kept, lower or higher, so an estimate that
+//!   one run measured too high (another process took memory meanwhile) is gone after the
+//!   next run's first measurement. Within a run it does not fall.
 //! - **Admission** is `tb_pool::budget::Budget::grant`: an input's decoder is let onto the
 //!   card when the free memory read holds its estimate and margin (and, at start, its
 //!   picture region), everything promised to decoders that have yet to take their memory,
@@ -40,8 +47,10 @@ use tb_timeline::admission::InputKind;
 
 use crate::time::HZ;
 
-/// The time the tests step by, 27 MHz ticks. (Until 2026-12-02 the age at which a promise
-/// ended, whether or not its decoder had started.)
+/// How long no input has come onto the card, left it or changed its kind there when the
+/// decoders are measured, 27 MHz ticks: longer than a decoder takes from the worker's
+/// opening it (its memory is in use) to its first picture (its thread says so), which is
+/// up to a GOP of its input. The measurement is the least read of that time.
 pub const SETTLE: u64 = 20 * HZ;
 
 /// How long a decoder has been reported on the card when the free memory read is taken to
@@ -151,10 +160,11 @@ impl Decoders {
             .map(|&(k, bytes, surprise)| {
                 (
                     k,
+                    // (a prior: this run's first measurement of the kind takes its place)
                     Estimate {
                         bytes,
                         surprise,
-                        seen: 1,
+                        seen: 0,
                     },
                 )
             })
@@ -218,10 +228,12 @@ impl Decoders {
 
     /// Once a second: `in_use_not_ours` and `free` as just read. Settles the promises whose
     /// holders' decoders have been on the card for [`TAKEN`], measures the decoders when
-    /// none on the card is still taking its memory, and lets the inputs that wait onto the
+    /// the reports have not changed for [`SETTLE`], and lets the inputs that wait onto the
     /// card as far as the budget grants: their indices.
     pub fn sample(&mut self, now: u64, in_use_not_ours: u64, free: u64) -> Vec<usize> {
-        let (let_on, changed) = self.ledger.sample(now, in_use_not_ours, free, TAKEN);
+        let (let_on, changed) = self
+            .ledger
+            .sample(now, in_use_not_ours, free, TAKEN, SETTLE);
         self.dirty |= changed;
         let_on
     }
@@ -330,10 +342,10 @@ mod tests {
         );
     }
 
-    /// The first start takes a decoder to need what was guessed (144 MiB) and gives each a
-    /// region of 64 MiB: 53 of 64 inputs fit. Twenty seconds on the decoders are measured at
-    /// 37 MiB, and the eleven that wait are let onto the card. The next start admits all 64
-    /// with regions of their pictures' size, and 7,790 MiB stay free.
+    /// The first start takes a decoder to need what was guessed (144 MiB): all 64 fit
+    /// beside regions cut to 29 MiB. Once all have been on the card for twenty seconds the
+    /// decoders are measured at 37 MiB. The next start admits all 64 with regions of their
+    /// pictures' size, and 7,790 MiB stay free.
     #[test]
     fn the_plant_s_inputs_all_come_onto_the_card() {
         let floor = 512 * MIB;
@@ -364,8 +376,10 @@ mod tests {
             d.report(i, key, true, region_need(&sd()), 0);
         }
         assert_eq!(d.promise(key), 144 * MIB);
-        // settled: measured
+        // twenty seconds after the last of them came onto the card: measured
         assert!(d.sample(SETTLE, p.not_ours(), p.free()).is_empty());
+        assert_eq!(d.promise(key), 144 * MIB);
+        assert!(d.sample(HZ + SETTLE, p.not_ours(), p.free()).is_empty());
         assert_eq!(d.promise(key), 37 * MIB);
         assert_eq!(d.counts(), (64, 64));
         let saved = d.take_saved().unwrap();
@@ -395,7 +409,7 @@ mod tests {
     }
 
     /// A measurement above the estimate raises it and becomes the margin of every later
-    /// promise; one below changes nothing. A card with no room lets nobody on, and lets
+    /// promise; one below, after the first of the run, changes nothing. A card with no room lets nobody on, and lets
     /// them on when a decoder has left.
     #[test]
     fn the_margin_is_the_largest_surprise() {
@@ -416,7 +430,8 @@ mod tests {
         }
         // they take 45 MiB each: the estimate is 45, the margin 8
         let free = free - 4 * region - 4 * 45 * MIB;
-        assert!(d.sample(SETTLE, 4 * 45 * MIB, free).is_empty());
+        assert!(d.sample(HZ, 4 * 45 * MIB, free).is_empty());
+        assert!(d.sample(HZ + SETTLE, 4 * 45 * MIB, free).is_empty());
         assert_eq!(d.promise(key), 53 * MIB);
         assert!(d.sample(2 * SETTLE, 4 * 40 * MIB, free).is_empty());
         assert_eq!(d.promise(key), 53 * MIB);
@@ -768,14 +783,14 @@ mod tests {
         assert_eq!(d.promised(), 0);
     }
 
-    /// FINDING (`blind`, VAGUE 11, and reading the callers). The decoders are measured
-    /// whenever no promise stands, by the threads' reports of the last second against the
-    /// memory read now. A decoder that opens between the two (an input the governor moves
-    /// up: its promise ended long before) is in the memory and not among those it is
-    /// divided by; the estimate takes the most ever measured and the margin the largest
-    /// surprise, neither ever falls, and both go to the state file.
+    /// FOUND by `blind`, VAGUE 11, and reading the callers; fixed 2026-12-02. The decoders
+    /// were measured whenever no promise stood, by the threads' reports of the last second
+    /// against the memory read now. A decoder that opened between the two (an input the
+    /// governor moves up) was in the memory and not among those it was divided by; the
+    /// estimate took the most ever measured and the margin the largest surprise, neither
+    /// ever fell, and both went to the state file. Now the measurement is the least read
+    /// of twenty seconds without a change in the reports.
     #[test]
-    #[ignore = "finding: a decoder that opens between its report and the memory read raises the estimate for good"]
     fn a_decoder_that_opens_is_not_measured_as_the_others() {
         let (mut d, key, free) = settled(3, 0);
         // input 2 was let on at the start and is decoded in software (the governor's)
@@ -792,6 +807,65 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(d.promise(key), 40 * MIB, "three decoders of 40 MiB");
+        // and twenty quiet seconds on they are measured, the three of them
+        assert!(
+            d.sample(2 * SETTLE + 2 * HZ, 120 * MIB, free - 40 * MIB)
+                .is_empty()
+        );
+        assert_eq!(d.promise(key), 40 * MIB);
+        assert_eq!(d.ledger.est[0].1.seen, 1, "measured");
+    }
+
+    /// A decoder opens at the very end of twenty quiet seconds, before its thread says so:
+    /// the measurement is the least read of the time, which it is not in.
+    #[test]
+    fn the_measurement_is_the_least_read_of_a_quiet_time() {
+        let (mut d, key, free) = settled(3, 0);
+        d.report(2, key, false, 24 * MIB, 0);
+        let free = free - 80 * MIB;
+        for s in 0..20 {
+            assert!(d.sample(s * HZ, 80 * MIB, free).is_empty());
+        }
+        assert!(d.sample(SETTLE, 120 * MIB, free - 40 * MIB).is_empty());
+        assert_eq!(d.promise(key), 40 * MIB);
+        assert_eq!(d.ledger.est[0].1.seen, 1, "measured");
+        // a read at which a change is first seen is not counted: it may be from before
+        d.report(2, key, true, 24 * MIB, 0);
+        assert!(d.sample(SETTLE + HZ, 80 * MIB, free).is_empty());
+        assert!(d.sample(2 * SETTLE + HZ, 120 * MIB, free).is_empty());
+        assert_eq!(d.promise(key), 40 * MIB);
+        assert_eq!(d.ledger.est[0].1.seen, 2);
+    }
+
+    /// The state file as the fault above left it: 60 MiB and a margin of 20 for decoders
+    /// that take 40. The start promises by it (and no more than the prior); this run's
+    /// first measurement takes its place, estimate and margin, and is what is kept.
+    #[test]
+    fn an_estimate_kept_too_high_comes_down_with_the_run_s_first_measurement() {
+        let key = kind_key(&sd());
+        let saved = Saved {
+            kinds: vec![(key, 60 * MIB, 20 * MIB)],
+            region: 24 * MIB,
+        };
+        let mut d = Decoders::new(512 * MIB, 144 * MIB, &saved);
+        assert_eq!(d.promise(key), 80 * MIB);
+        let (on, _) = d.start(0, 4_000 * MIB, 3, 24 * MIB, 0);
+        assert!(on.iter().all(|x| *x));
+        for i in 0..3 {
+            d.report(i, key, true, 24 * MIB, 0);
+        }
+        assert!(d.sample(HZ, 120 * MIB, 3_000 * MIB).is_empty());
+        assert_eq!(d.promise(key), 80 * MIB);
+        assert!(d.sample(HZ + SETTLE, 120 * MIB, 3_000 * MIB).is_empty());
+        assert_eq!(d.promise(key), 40 * MIB);
+        assert_eq!(
+            d.take_saved().unwrap().kinds,
+            vec![(key, 40 * MIB, 0)],
+            "what is kept is this run's"
+        );
+        // within the run it does not fall: a lower measurement changes nothing
+        assert!(d.sample(HZ + 2 * SETTLE, 90 * MIB, 3_000 * MIB).is_empty());
+        assert_eq!(d.promise(key), 40 * MIB);
     }
 
     /// FINDING (reading `sample` against `blind::measurement`: what the kinds are measured

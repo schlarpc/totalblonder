@@ -143,10 +143,19 @@ pub open spec fn post_estimate_new(prior: Bytes, r: EstimateV) -> bool {
 /// measured; and a **margin**: the most a measurement ever exceeded the estimate made before
 /// it. Before any measurement the estimate is the prior". Exactly, not "at least": "Nothing
 /// in it is a guess after the first measurement" (budget.rs).
+///
+/// Changed 2026-12-02 with SPEC (VAGUE 3 settled: "ever" is "in this run"; what the last
+/// run kept is a prior, with the margin it was kept with). The first measurement takes the
+/// place of the prior's margin as it takes the place of its estimate: as written first
+/// (`max(e.surprise, ..)` for the first too) a margin once kept never fell, in any run. For
+/// a prior with no margin, which is all this file's `estimate_of` starts from, the two are
+/// the same.
 pub open spec fn observe(e: EstimateV, m: Bytes) -> EstimateV {
     EstimateV {
         bytes: Bytes(if e.seen == 0 { m.0 } else { max(e.bytes.0, m.0) }),
-        surprise: Bytes(max(e.surprise.0, sub0(m.0, e.bytes.0))),
+        surprise: Bytes(
+            if e.seen == 0 { sub0(m.0, e.bytes.0) } else { max(e.surprise.0, sub0(m.0, e.bytes.0)) },
+        ),
         seen: e.seen + 1,
     }
 }

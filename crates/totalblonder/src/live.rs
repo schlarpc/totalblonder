@@ -1070,6 +1070,7 @@ pub fn run_decoder(
                             load.session();
                             session_open = true;
                             fell_back = false;
+                            decoded_on_card = false;
                             video_info = s
                                 .iter()
                                 .find(|i| i.codec.kind() == MediaKind::Video)

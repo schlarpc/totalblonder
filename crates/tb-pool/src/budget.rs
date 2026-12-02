@@ -13,14 +13,17 @@
 //!   [`Budget::settle`] ends a promise when the memory has shown up in the free memory read,
 //!   or the decoder is gone.
 //! - [`Estimate`] is what a decoder of one kind is taken to need: the most one of the kind
-//!   was ever measured to take, and, as the margin added to every promise, the largest
-//!   amount by which a measurement ever exceeded the estimate made before it. Nothing in it
-//!   is a guess after the first measurement of a kind; before it, the prior the caller gives.
+//!   was measured to take in this run, and, as the margin added to every promise, the
+//!   largest amount by which a measurement of this run exceeded the estimate made before
+//!   it. Nothing in it is a guess after the first measurement of a kind; before it, the
+//!   prior the caller gives: a constant, or what the last run kept. The first measurement
+//!   takes the prior's place, estimate and margin, so **what a run kept wrongly lasts until
+//!   the next run's first measurement**, and no longer.
 //!
 //! Proven: a grant leaves at least the floor and what is promised ([`Budget::grant`]); the
-//! promises never go below zero or above what was granted and not settled; an estimate never
-//! falls, covers every measurement it has seen, and the margin covers every surprise so far
-//! ([`Estimate::observe`]). Not proven, and not provable here: that a decoder takes no more
+//! promises never go below zero or above what was granted and not settled; after its first
+//! measurement an estimate never falls, covers every measurement it has seen, and the margin
+//! covers every surprise since ([`Estimate::observe`]). Not proven, and not provable here: that a decoder takes no more
 //! than the estimate plus the margin (the driver decides; the floor is what is left when it
 //! takes more), and that the free memory read is true at the moment of the allocation (other
 //! processes allocate too).
@@ -134,11 +137,12 @@ impl Budget {
 /// What a decoder of one kind is taken to need.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Estimate {
-    /// Bytes: the prior, then the most ever measured.
+    /// Bytes: the prior, then the most measured in this run.
     pub bytes: u64,
-    /// The largest amount by which a measurement exceeded the estimate made before it.
+    /// The largest amount by which a measurement of this run exceeded the estimate made
+    /// before it (before the first: the prior's own margin, if it was kept with one).
     pub surprise: u64,
-    /// Measurements taken.
+    /// Measurements taken in this run.
     pub seen: u64,
 }
 
@@ -164,12 +168,13 @@ impl Estimate {
     }
 
     /// One decoder of the kind was measured to take `measured` bytes. The first measurement
-    /// takes the prior's place (a prior is a guess: the kind is taken to need what it was
-    /// measured to need, more or less than was guessed); later ones raise the estimate.
+    /// takes the prior's place (a prior is a guess, or what another run measured: the kind
+    /// is taken to need what it is measured to need, more or less), and the margin is what
+    /// it exceeded the prior by; later ones raise the estimate.
     ///
     /// Proven: the estimate covers the measurement; after the first measurement it never
-    /// falls; the surprise never falls, and covers the amount by which the measurement
-    /// exceeded the estimate made before it (the prior, for the first).
+    /// falls; after the first the surprise never falls; it covers the amount by which the
+    /// measurement exceeded the estimate made before it (the prior, for the first).
     pub fn observe(&mut self, measured: u64)
         ensures
             final(self).bytes >= measured,
@@ -180,14 +185,16 @@ impl Estimate {
             } else {
                 old(self).bytes
             },
-            final(self).surprise >= old(self).surprise,
+            old(self).seen > 0 ==> final(self).surprise >= old(self).surprise,
             measured > old(self).bytes ==> final(self).surprise >= measured - old(self).bytes,
             final(self).seen > 0,
             // (blind contract, `blind::observe`: exactly, not at least. "Nothing in it is a
-            // guess": the margin is the largest surprise, and no more)
-            final(self).surprise == if measured > old(self).bytes && measured - old(self).bytes
-                > old(self).surprise {
+            // guess": the margin is the largest surprise of the run, and no more)
+            final(self).surprise == if measured > old(self).bytes && (old(self).seen == 0 || measured
+                - old(self).bytes > old(self).surprise) {
                 (measured - old(self).bytes) as u64
+            } else if old(self).seen == 0 {
+                0
             } else {
                 old(self).surprise
             },
@@ -198,13 +205,19 @@ impl Estimate {
             },
             crate::blind::post_observe(old(self).v(), crate::blind::Bytes(measured as nat), final(self).v()),
     {
-        if measured > self.bytes {
+        if self.seen == 0 {
+            // the first of the run: what was there was a prior, margin and all
+            self.surprise = if measured > self.bytes {
+                measured - self.bytes
+            } else {
+                0
+            };
+            self.bytes = measured;
+        } else if measured > self.bytes {
             let over = measured - self.bytes;
             if over > self.surprise {
                 self.surprise = over;
             }
-            self.bytes = measured;
-        } else if self.seen == 0 {
             self.bytes = measured;
         }
         if self.seen < u64::MAX {

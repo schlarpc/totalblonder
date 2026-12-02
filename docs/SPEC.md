@@ -3689,19 +3689,42 @@ says (below). *restart*: refused.
   a decoder's memory, so it measures it. What it can read is the card's free memory (the
   memory thread reads it once a second), and it knows what it holds itself: its arena, its
   extents, the picture regions it exported. What else is in use is other processes' (read
-  once, before any decoder starts) and the decoders'. That remainder, taken when no decoder
-  on the card is still taking its memory (it holds a promise, below), divided among the
+  once, before any decoder starts) and the decoders'. That remainder, divided among the
   inputs that decode on the card (each decoder thread reports its input's kind and place
   once a second; on the card means placed there and its last picture decoded there) in
   proportion to their kinds' estimates, is the **measurement** of each kind: with one kind
-  on the card, as on the plant, its mean, the workers' contexts included. A kind (codec,
-  coded size in macroblocks, bit depth) has an **estimate** (`tb_pool::budget::Estimate`):
-  the first measurement, then the most ever measured; and a **margin**: the most a
-  measurement ever exceeded the estimate made before it. Before any measurement the
-  estimate is the prior (`surface::worker_device_bytes`: 144 MiB a decoder of a worker of
-  eight, the constant the plan used before), and a kind never measured is taken as the
-  largest that was. The estimates are kept in the state file (`decoders`), so a start
-  admits by what the last run measured.
+  on the card, as on the plant, its mean, the workers' contexts included. The memory is
+  read now and the reports are up to a second old, and a decoder has its memory some time
+  before its first picture says so. So the remainder is taken only from a time in which
+  the reports did not change: when no input has come onto the card, left it or changed its
+  kind there for 20 s (`admit::SETTLE`), the measurement is made from the **least**
+  remainder read in those 20 s (the read at which a change was first seen is not among
+  them: it may be from before the change), and again after another 20 s like them. A
+  decoder that opens or closes between its report and a read raises some of the reads, or
+  shows as a change and starts the time over; it does not raise the least. (Until
+  2026-12-02 the memory read now was divided by the reports of the last second whenever no
+  promise stood: one decoder that opened in between made two decoders of 40 MiB measure
+  60, and that was kept: `a_decoder_that_opens_is_not_measured_as_the_others`.) What a
+  thread's report cannot show still errs: if another process takes memory of the card
+  during a quiet time, the decoders are measured too large (toward software).
+
+  A kind (codec, coded size in macroblocks, bit depth) has an **estimate**
+  (`tb_pool::budget::Estimate`): the first measurement of this run, then the most measured
+  in this run; and a **margin**: the most a measurement of this run exceeded the estimate
+  made before it. Before a kind's first measurement of the run its estimate and margin are
+  the prior: what the last run kept in the state file (`decoders`), so a start admits by
+  what the last run measured; with nothing kept for the kind, the largest that is kept or
+  was measured for any; with nothing at all, the constant (`surface::worker_device_bytes`:
+  144 MiB a decoder of a worker of eight, the constant the plan used before). **How an
+  estimate comes down: what is kept is this run's.** The first measurement of a run takes
+  the place of what was kept, estimate and margin, lower or higher, and what the run then
+  writes to the state file is its own. So an estimate that one run measured too high is
+  gone after the next run's first measurement, twenty seconds after its decoders are on
+  the card (`an_estimate_kept_too_high_comes_down_with_the_run_s_first_measurement`), as a
+  region kept too large is replaced by the next run's (below; that one was the fault of
+  2026-12-03). Within a run the estimate does not fall: it is a most, and a measurement is
+  already the least of twenty reads. (Until 2026-12-02 neither estimate nor margin fell in
+  any run: a kept value counted as measured.)
 
   An input's decoder is let onto the card (`Budget::grant`) when the free memory read holds
   its estimate and margin, its picture region if it gets one, everything promised to
@@ -3760,7 +3783,8 @@ says (below). *restart*: refused.
   With the plant's numbers (`admit::tests::the_plant_s_inputs_all_come_onto_the_card`: a
   16,380 MiB card, 4,450 MiB of the server's, 300 MiB of the driver's, 64 inputs of
   704×480 whose decoders take 37 MiB): the first start takes a decoder for 144 MiB, all 64
-  fit beside regions cut to 29 MiB, and twenty seconds on they are measured at 37 MiB; the
+  fit beside regions cut to 29 MiB, and once all have been on the card for twenty seconds
+  they are measured at 37 MiB; the
   next start
   admits all 64 with regions of 23 MiB, and 7,790 MiB of the card stay free (7,534 MiB
   with the spare extent mapped), where 19 inputs were in software with 6,000 MiB free.

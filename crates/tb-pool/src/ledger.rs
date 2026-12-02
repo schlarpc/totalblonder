@@ -45,6 +45,18 @@
 //!   leaving), leaves once, and the selection keeps `select::ok` for the inputs'
 //!   importances ([`by_the_rule`]); nothing else changes.
 //!
+//! **The measurement** (not a contract here: tests have it, `admit::tests`). What the
+//! decoders hold is read against the threads' reports, which are up to a second old and
+//! say "on the card" only once a picture was decoded there. So a read is used only from a
+//! time in which the reports did not change, and the least of them: the decoders are
+//! measured when no input has come onto the card, left it or changed its kind for `settle`
+//! ticks, at the least remainder read in that time (the read at which a change was first
+//! seen is not among them), and then again after as long. A decoder that opens or closes
+//! between its report and the read raises some reads or is seen as a change; it does not
+//! raise the least of twenty. (Until 2026-12-02 the memory read now was divided by the
+//! reports of the last second whenever no promise stood: one decoder that opened in
+//! between doubled the measurement of two, and the estimate kept it.)
+//!
 //! Not stated here (tests have it, `admit::tests`): how many `start` lets on, what the
 //! measurement gives each kind, that `evict` takes the least important first.
 
@@ -108,6 +120,13 @@ pub struct Ledger {
     pub other: u64,
     /// Bytes of the card the server waits to take for itself: no input is let on with them.
     pub hold: u64,
+    /// An input came onto the card, left it, or changed its kind there, by the reports
+    /// since the last sample.
+    pub moved: bool,
+    /// Since when none has, as sampled, 27 MHz ticks; or the last measurement.
+    pub quiet: u64,
+    /// The least the decoders were read to hold since then, bytes (`u64::MAX`: no read).
+    pub low: u64,
 }
 
 /// What the first `n` inputs hold of promises, together.
@@ -232,7 +251,17 @@ impl Ledger {
             r.budget.promised == 0,
             r.hold == 0,
     {
-        Ledger { budget: Budget::new(floor), prior, est, inputs: Vec::new(), other: 0, hold: 0 }
+        Ledger {
+            budget: Budget::new(floor),
+            prior,
+            est,
+            inputs: Vec::new(),
+            other: 0,
+            hold: 0,
+            moved: false,
+            quiet: 0,
+            low: u64::MAX,
+        }
     }
 
     /// A kind's estimate. A kind never measured: as the kinds that were, at their largest
@@ -326,6 +355,9 @@ impl Ledger {
                     < final(self).inputs@[j].promised + final(self).budget.promised + final(self).budget.floor,
     {
         self.other = in_use_not_ours;
+        self.moved = false;
+        self.quiet = now;
+        self.low = u64::MAX;
         let mut inputs: Vec<Input> = Vec::new();
         let mut i: usize = 0;
         while i < n
@@ -447,7 +479,9 @@ impl Ledger {
     /// nobody is listed at changes nothing.
     ///
     /// Proven: no promise is made or settled, nobody is let on or off; one that reports it
-    /// has left is no longer leaving.
+    /// has left is no longer leaving. (An input that comes onto the card, leaves it or
+    /// changes its kind there is noted for the measurement: `moved`. A kind first seen is
+    /// no change of the decoder.)
     pub fn report(&mut self, index: usize, kind: u32, on_card: bool, need: u64, prio: i32)
         ensures
             final(self).inputs@.len() == old(self).inputs@.len(),
@@ -473,6 +507,9 @@ impl Ledger {
         if index < self.inputs.len() {
             let x = self.inputs[index];
             let ghost before = self.inputs@;
+            if x.on_card != on_card || (on_card && x.kind != kind && x.kind != UNKNOWN) {
+                self.moved = true;
+            }
             self.inputs[index] = Input { kind, on_card, need, prio, leaving: x.leaving && on_card, ..x };
             proof {
                 lemma_held_same(before, self.inputs@, before.len());
@@ -481,8 +518,8 @@ impl Ledger {
     }
 
     /// Once a second (`admit::Decoders::sample`): settles the promises whose holders have
-    /// taken their memory, measures the decoders when none on the card is still taking
-    /// its, and lets the inputs that wait onto the card as far as the budget grants: their
+    /// taken their memory, measures the decoders when the reports have not changed for
+    /// `settle` ticks (the module's text), and lets the inputs that wait onto the card as far as the budget grants: their
     /// indices, and whether an estimate changed.
     ///
     /// A promise is settled when its holder's decoder is on the card (the decoder thread's
@@ -500,7 +537,7 @@ impl Ledger {
     /// counts and the floor. A tight ledger stays tight. One let on is no longer leaving
     /// (it was told to leave and has not yet: the word is taken back), so nobody who is
     /// leaving is let on (`left`).
-    pub fn sample(&mut self, now: u64, in_use_not_ours: u64, free: u64, taken: u64) -> (r: (
+    pub fn sample(&mut self, now: u64, in_use_not_ours: u64, free: u64, taken: u64, settle: u64) -> (r: (
         Vec<usize>,
         bool,
     ))
@@ -589,9 +626,8 @@ impl Ledger {
             k += 1;
         }
         let ghost e1 = self.inputs@;
-        // the decoders, measured when none on the card is still taking its memory
+        // the decoders, measured at the least read of a time without a change
         let mut dirty = false;
-        let mut starting = false;
         let mut on: Vec<u32> = Vec::new();
         let mut k: usize = 0;
         while k < n
@@ -600,17 +636,25 @@ impl Ledger {
                 n == self.inputs@.len(),
             decreases n - k,
         {
-            if self.inputs[k].promised > 0 && self.inputs[k].on_card {
-                starting = true;
-            }
             if self.inputs[k].on_card {
                 on.push(self.inputs[k].kind);
             }
             k += 1;
         }
         let m = on.len();
-        if !starting && m > 0 {
-            let decoders = in_use_not_ours.saturating_sub(self.other);
+        let read = in_use_not_ours.saturating_sub(self.other);
+        if self.moved {
+            // (this read may be from before the change: the time starts with the next)
+            self.moved = false;
+            self.quiet = now;
+            self.low = u64::MAX;
+        } else if read < self.low {
+            self.low = read;
+        }
+        if m > 0 && self.low < u64::MAX && now >= self.quiet.saturating_add(settle) {
+            let decoders = self.low;
+            self.quiet = now;
+            self.low = u64::MAX;
             let mut all: u128 = 0;
             let mut j: usize = 0;
             while j < m
