@@ -2263,15 +2263,16 @@ frames at the live input's display aspect (`Format::frame_for`):
 - **Refused or scaled.** A raster outside the table (1280×1080, 720×576, 960×720) is scaled
   to the class's raster as before. A session the pool has no room for is refused: the
   program keeps the frame it has, the picture fitted into it, and the format is not tried
-  again until the input's shape changes. Sessions are counted by raster (a 16:9 session takes
-  the room of the 4:3 one and shares its batch). The pool (§13.4) has a 720×480 slot of its
-  own for each following MPEG-2 program with a 480i rung, which is never refused, and every
-  class has a shared slot for a switch within it, which a switch between 4:3 and 16:9 at
-  one raster is; a session at another raster (640, 544, 528 or 352 × 480, 1440×1080) takes
-  a flexible region, of which there are `[tuning.gpu] raster_sessions` (2) of each of the
-  two sizes. A step of the governor or a reload's switch never waits for one: when the
-  input's raster has no place at the new rung (`Encoder::pool_has`), the program goes to the
-  rung's own raster in the same display aspect, where it has its slot.
+  again until the input's shape changes. A session's memory is a slot of an extent of its
+  kind (§13.4): a 16:9 session is of the kind of the 4:3 one at its raster and shares its
+  batch, and a session at any other raster (640, 544, 528 or 352 × 480, 1440×1080) is of a
+  kind of its own, whose first session takes an extent. Following a raster is something a
+  program can do without: it is granted when the session can be placed with the spare
+  extents left over (`Memory::may_open`), and otherwise tried again every half second while
+  the input calls for it (an extent is asked for meanwhile). A step of the governor or a reload's switch does
+  not wait for it: when the input's raster has no room at the new rung and the rung's own
+  raster has (`Encoder::has_room`), the program goes to the rung's own raster in the same
+  display aspect.
 - **`raster = "format"`** pins the class's A/53 raster. SCTE 54 2024 §7.4 asks MPEG-2 video on
   cable to comply with A/53 Part 4, whose table has only 704 and 640 at 480 lines and no
   1440×1080; SCTE 43 allows the rest (§9.4.1). A plant that follows SCTE 54 to the letter sets
@@ -3164,15 +3165,19 @@ window steps the sixteen programs fed by 480-line inputs first, then three 720p 
 thousand that did), one switch after another; nothing is given up afterwards and nothing
 else moves; after `recover` a 720p program fed in HD comes back first. Random line-ups: the
 need is covered whenever it can be, priorities are strict, no step of the set can be taken
-back. Not yet run on the plant: the estimate against real ticks is the open question.
+back. Each selection the governor makes is checked, before a step of it is made, against the
+rule of selections proven in `tb-pool` (`overload::sound`; §13.4, objective 6): one real step
+a program, nobody stepping while those of lower priority could have covered the need, the
+need covered or everybody at the rung that sheds its most. Not yet run on the plant: the estimate against real ticks is the open question.
 
 The hub carries a switch out (`video.rs`):
 
-1. It opens the session of the new format first. A step to a rung of the program's ladder is
-   never refused for memory: the program has a slot of its own in the pool for each rung
-   (§13.4), and where its input's raster at that rung has no class and no flexible region is
-   free, the step goes to the rung's own format. If the open fails for another reason,
-   nothing changes.
+1. It opens the session of the new format first, in a slot of an extent of its kind
+   (§13.4). A step down is opened whenever the encoder can place it, and one extent that
+   holds nothing is kept ready for it (`[tuning.gpu] spare_extents`); a step up only when
+   placing it leaves that spare. If there is no room, or the open fails for another reason,
+   nothing changes: the event says why, an extent is asked for, and the step is decided
+   again.
 2. It closes the old session: its queued frames are coded and its last access unit ends with
    `sequence_end_code`.
 3. MPEG-2: it leaves a gap of `D_new` plus three frame periods before the new session's first
@@ -3393,10 +3398,9 @@ says (below). *restart*: refused.
 - A program's format, ceiling, film mode, raster, ladder and x264 preset and threads: a switch,
   within what the hub was built for at start (`reload::Limits`): every format must be a whole
   number of the hub's tick (the shortest frame period at start: a plant with no 720p program
-  cannot take one), an MPEG-2 program's formats must have a class in the pool made at start
-  with a slot left for it (its ladder and reserved rasters, below), and an H.264 program's
-  largest picture must fit the picture memory it was given. Each class keeps one slot for a
-  switch within its format, which a reload's switch opens while the old session ends. Not for a
+  cannot take one), the MPEG-2 programs' own formats must need fewer extents than the hub has
+  (one is left to switch in; below), and an H.264 program's largest picture must fit the
+  picture memory it was given. Not for a
   program that passes its input through (its gates were made for its format).
 - **The PMT's video entry [built 2026-12-01]**: the codec (MPEG-2 to H.264 and back), an
   H.264 level, the captions (on, off, from the input, their language: the caption service
@@ -3436,10 +3440,10 @@ says (below). *restart*: refused.
   stream_type at a byte (§2.4.4), the receiver re-initializes its video decoder there (it
   re-acquires at the new stream's key frame), and keeping the PID keeps the channel's PCR PID,
   the CVCT's service location and what a receiver cached for the channel. A program made H.264
-  takes picture memory from the spare slots; one made MPEG-2 takes one of the spare sessions
-  of its format (below).
-- **The card's memory [design 2026-12-02; what is built is marked below]** (`tb-pool`,
-  `tb_m2v_encoder::extents`, `video`, `surface`). The pool of 2026-12-02 laid every batch out
+  takes picture memory from the spare slots; one made MPEG-2 takes a slot of an extent
+  (below).
+- **The card's memory [built 2026-12-02: the encoder's sessions; proposed: the decoders]** (`tb-pool`,
+  `tb_m2v_encoder` `tick/extents.rs`, `memory`, `video`). The pool of 2026-12-02 laid every batch out
   at start with a slot of its own for every program in every format of its ladder. On the
   plant (64 programs: 16 × 1080i, 32 × 720p, 16 × 480i, every input a 704×480 H.264 clip) it
   held 3,628 MiB in 184 slots for 64 sessions, each decoder was given a 66 MiB picture region
@@ -3454,8 +3458,8 @@ says (below). *restart*: refused.
   |---|---|---|---|
   | The base arena | the server | the picture converter's tables and stages, the H.264 programs' pictures: as before | at start |
   | **Extents**: blocks of `[tuning.gpu] extent_mib` (256), each a driver allocation of its own | the server | the sessions that are open | mapped and unmapped at run time, by the memory thread |
-  | Picture regions: one per input decoded on the card (CUDA) | the server, written by the worker | the input: its pictures' size and bit depth, and the pictures the pipeline holds | made when the input's format is known, made again when it changes |
-  | The decoders' own memory | the driver, inside the worker processes | not ours to size: measured | when a worker opens a decoder |
+  | Picture regions: one per input decoded on the card (CUDA) | the server, written by the worker | proposed: the input (its pictures' size and bit depth, the pictures the pipeline holds). Today: one size for all, `surface::card_plan` | proposed: when the input's format is known, again when it changes. Today: at start |
+  | The decoders' own memory | the driver, inside the worker processes | not ours to size; proposed: measured. Today: budgeted at a constant | when a worker opens a decoder |
 
   *Extents and kinds.* A batch is still arrays over its sessions, and the kernels still run
   once per batch: that is what makes the encoder fast (below), and it means a batch cannot
@@ -3470,8 +3474,9 @@ says (below). *restart*: refused.
 
   *Moves.* Sessions close where they are, so a kind's sessions end up thin over more extents
   than they need. A session can be moved between two batches of its kind: what it keeps on
-  the device from tick to tick is its ring of input frames and its two reference pictures
-  with their reduced copies, 18 ranges, copied device to device on the kernel stream at the
+  the device from tick to tick is its ring of input frames, its two reference pictures with
+  their reduced copies, and the motion of its previous coded picture (the search's temporal
+  candidate), 19 ranges, copied device to device on the kernel stream at the
   head of a tick's first plan (after the frames the caller wrote, before any kernel of the
   tick reads them). From the encoder's side the move is one step between two ticks: the tick
   before used the old slot, this tick and all after it use the new one, and no tick sees
@@ -3479,7 +3484,9 @@ says (below). *restart*: refused.
   host memory is not moved: a frame the caller wrote into the old slot's host region is
   uploaded from there. A tick moves at most `[tuning.gpu] move_mib` (64) and at least one
   session when it moves at all, and none while the encoder is behind (the tick before gave
-  a picture up or missed its deadline): a move is never worth a picture. Moving is what
+  a picture up, or failed): a move is never worth a picture. A plan that fails with moves in
+  it leaves the moved sessions to start again with a key frame, as a lost device does: what
+  it copied is not known. Moving is what
   makes scattered free slots usable: when a kind's free slots in its occupied extents add up
   to an extent, sessions are moved out of its emptiest extent, fewer than `q` of them, until
   that extent holds nothing.
@@ -3493,19 +3500,19 @@ says (below). *restart*: refused.
   `[tuning.gpu] extents_at_start` maps a number of extents before the first tick for a
   plant where it turns out to disturb.
 
-  *Decoders.* The server cannot place a decoder's memory, so it measures it. It keeps, per
+  *Decoders (proposed; not built).* The server cannot place a decoder's memory, so it measures it. It keeps, per
   kind of input (codec, coded size, bit depth, and whether the decoder is the first of its
   worker, which pays for the context), an **estimate**: the most a decoder of the kind was
   ever measured to take, starting from a prior; and a **margin**: the largest amount by which
   any measurement exceeded the estimate made before it. A decoder is admitted to the card
   when the free memory the driver reports holds its estimate and margin, its picture region,
   everything promised to decoders that have not taken their memory yet, and the floor
-  (`[tuning.decode] free_floor_mib`, 512: what stays free for the driver). The measurement is
+  (512 MiB: what stays free for the driver). The measurement is
   the fall of the card's free memory across the start of a decoder that started alone, less
   what the server allocated itself in between, which it knows. An input not admitted is
   decoded in software, as before: never refused.
 
-  *Who gives when memory is short.* Sessions come first: a program that is on air is coded,
+  *Who gives when memory is short (the rule for steps is built; taking decoders off the card is not).* Sessions come first: a program that is on air is coded,
   and a decoder on the card is a saving of CPU time. When a session needs an extent and the
   driver has no room for one, decoders are taken off the card (to software) for the bytes an
   extent needs: the least important first, and no input while less important ones together
@@ -3522,7 +3529,7 @@ says (below). *restart*: refused.
   (which extent is mapped, its kind, who holds each slot, the move in flight), with the
   steps `map`, `unmap`, `take`, `give`, `plan_move`, `begin_move`, `note_copied`, `wrote`,
   `commit`, `abort`; the encoder drives it and does what it says. Verus checks the source
-  the server compiles (flake check `tb-pool-verus`: 92 verified, 0 errors; no `assume`, no
+  the server compiles (flake check `tb-pool-verus`: 76 verified, 0 errors; no `assume`, no
   `admit`, no `external_body`).
 
   | # | Objective | Statement | How it is known |
@@ -3532,7 +3539,7 @@ says (below). *restart*: refused.
   | 3 | No refusal with room | `take` is refused only when no extent of the kind has a free slot and no mapped extent holds nothing; `can_take` says beforehand exactly what `take` will do | Proven: one predicate, `has_room`, in the postconditions of both |
   | 4 | No loss by scattering | When `plan_move` has nothing to move for a kind, the free slots of its occupied extents are fewer than its quantum: under one extent per kind is tied up. Otherwise it gives a move that is accepted | Proven (`slack`, `MovePlan`). That an extent is emptied in fewer than `q` moves: each move is proven to leave an extent with the fewest sessions; that it is the same extent each time is a test (`consolidation_empties_an_extent_in_fewer_moves_than_the_quantum`) |
   | 5 | A move ends; a switch completes or leaves the old session | With a move in flight `abort` always succeeds, `commit` succeeds after a copy, and either leaves the session held in exactly one slot. A `take` for the new session of a switch changes no occupied slot, and giving it back changes only it | Proven (`kept` in every postcondition). That the encoder ends every move it begins within the tick: by construction (one function), and tests |
-  | 6 | Who gives | A selection under a shortage picks nobody while the less important together could have covered the need, picks each at most once and for a real step, and covers the need or takes everything | Proven of `tb_pool::select::sound`, which is run on every selection made (the overload governor's steps, the decoders taken off the card); a selection that fails it is not carried out. That the selection is the one of least picture lost: tests (`overload::tests`) |
+  | 6 | Who gives | A selection under a shortage picks nobody while the less important together could have covered the need, picks each at most once and for a real step, and covers the need or takes everything | Proven of `tb_pool::select::sound`. The overload governor runs it on every selection it makes (`overload::sound`, from `Governor::decide`) and makes no step of one that fails it; its random test runs it on every random selection, and on the same with a step taken out or doubled, which it rejects. For memory (decoders taken off the card) nothing selects yet That the selection is the one of least picture lost: tests (`overload::tests`) |
   | 7 | One account | What admission promises is what the allocator places: admission asks `can_take`; the budget grants only what the free memory read holds beside every promise and the floor | Proven (`has_room`; `Budget::grant`). Not provable: that the driver's free memory is still free when the allocation is made (another process may take it; the allocation then fails and is tried again), and that a decoder takes no more than its estimate and margin (the floor is what is left when it does) |
   | 8 | No stall | The tick thread makes no driver call for memory | By construction: the adapter's `extent_adopt` and `extent_release` touch a table; the driver calls are in `ExtentMaker`, which the memory thread owns. Measured, below |
 
@@ -3554,13 +3561,69 @@ says (below). *restart*: refused.
     less): more batches for small formats and fragmentation between sizes. The cost of one
     size is under one extent of free slots per kind in use (objective 4).
 
-  *What is built* (this list is kept current; the rest of this entry is the design).
-  - Built: the model with its proofs and tests (`tb-pool`: `extents`, `select`, `budget`).
-  - Not yet: the encoder's extents and moves, the adapters' extents, the hub, the decoders'
-    admission and regions. Until the hub is converted the server runs the pool of
-    2026-12-02 (`tb_pool::Class`, `tb_m2v_encoder::pool`, `video::pool_plan`): one batch per
-    format laid out at start, a slot of its own per program and rung, `reload::Limits`
-    counting slots.
+  *Sizes.* An extent of 256 MiB holds 4 sessions of 1080i, 9 of 720p or 25 of 704×480
+  (`video::extent_tests`). The plant line-up above (16 × 1080i, 32 × 720p, 16 × 480i) takes
+  4 + 4 + 1 = 9 extents, 2,304 MiB, and a tenth is kept ready: 2,560 MiB mapped, where the
+  pool held 3,628 MiB (and the rule before it 4,626 MB). The 13 slots free in those extents
+  (4 of 720p, 9 of 480i) serve switches into those formats without another extent; a
+  program stepping to a format none is coding takes the spare extent, and another is asked
+  for. The hub has 22 extents there (twice the nine and four), each with a host slab of
+  24.8 MiB of pinned memory set aside at start (545 MiB in all); the device memory of the 13 extents not mapped
+  is the driver's, for decoders.
+
+  *Measured* (bagel, RX 7900 XTX, HIP, 2026-12-02; `tb-m2venc --driver-churn`, `tb-m2venc
+  memtime`). Beside twelve 720p sessions coded in real time, a second thread took, cleared
+  and freed 256 MiB five times a second: an allocation with its clear took 0.75 to 1.46 ms
+  on average over five runs (the first of a thread, which enters the context, 13 to 29 ms;
+  worst seen 70 ms), a free 0.6 to 1.35 ms (worst 63 ms), and the ticks' median was the
+  same with and without it (2.9 ms); their tails (p99 4 to 18 ms either way on a desktop
+  that was doing other things) overlap. A device-to-device copy between extents ran at 365
+  to 390 GiB/s (32 MiB in 0.08 ms, 128 MiB in 0.34 ms) and a fill of 256 MiB took 0.33 ms:
+  a tick's 64 MiB of moves is under 0.2 ms, and the clearing of a batch laid out in an
+  extent on air under half a millisecond. One batch against several, for the cost of
+  extents smaller than the line-up's formats would fill: above ("What was not chosen").
+  **Not measured: any of it on NVIDIA.** There the allocation is `cuMemAlloc` in the
+  context the encoder's kernels run in; whether it holds up a launch is what
+  `--driver-churn 256` beside the plant's encoder would show, and `extents_at_start` is the
+  way around it if it does.
+
+  *What is built* (this list is kept current).
+
+  - Built: the model with its proofs and tests (`tb-pool`: `extents`, `select`, `budget`;
+    nine seeded faults, each rejected by Verus). The adapters' extents (`tb_device::ExtentMap`,
+    `Plan::validate_in`, `GpuDevice::set_extents`, `extent_adopt`, `extent_release`,
+    `ExtentMaker`; the reference device's). The encoder's (`Encoder::set_extents`, `has_room`,
+    the moves in `tick/extents.rs`), with tests that a session's stream is the same with and
+    without moves on the model device, frames in host memory and the overlapped upload
+    included. The hub's (`memory::Memory` and its thread, `video::extent_setup`,
+    `reload::Limits` by extents; `[tuning.gpu] extent_mib`, `max_extents`, `spare_extents`,
+    `extents_at_start`, `move_mib`). The pool of 2026-12-02 is gone (`tb_pool::Class`,
+    `tb_m2v_encoder::pool`, `[tuning.gpu] raster_sessions`; `spare_sessions` is the H.264
+    pictures' alone). The server's reload and film tests on the AMD card with it: 16 passed (`TB_RELOAD_TEST_GPU=hip`, `TB_FILM_TEST_GPU=hip`, 2026-12-02).
+  - Not built: **the decoders' side.** Picture regions are still one size for every input,
+    made at start (`surface::card_plan`, `MIN_REGION_BYTES`, `worker_device_bytes`); no
+    decoder's memory is measured; `tb_pool::budget::Estimate` and promises are proven and
+    used by nothing; the budget is used for extents only (an extent is not taken unless
+    the driver reports it and 512 MiB free). So the encoder no longer holds memory it does
+    not use, and the decoders' plan at start now finds that memory free, but it still
+    divides it by the fixed 144 MiB and 64 MiB a decoder.
+  - Built: the moves against the real kernels (`tb-engine` test `moves`): seven sessions,
+    interlaced with field prediction, B pictures and the temporal candidate, one of them
+    moved, every session's bytes equal to the run without the move; on the reference adapter
+    in every test run, and on the AMD card with the move at eight places of the GOP. Eight
+    seeded faults of the move (a frame of the ring, either reference picture, their chroma,
+    their reduced copies, the motion, the frame waiting in host memory, the frames' ticks)
+    each fail a test: seven change the bytes on the card, the eighth the ticks on the model
+    device (`a_moved_session_s_frames_keep_their_ticks`).
+  - Built: the overload governor's selections checked by the proven rule (`overload::sound`).
+  - Not built: **taking decoders off the card for an extent** (objective 6 for memory): the
+    placement governor has no memory reason to move an input. When the driver has no room
+    for an extent the session that needs it waits and the log says so.
+  - Not proven or modeled: that the overload governor's selection is the one of least
+    picture lost (its tests), and the placement governor's liveness (`placement::tests`: no
+    place an input cannot leave; an input that keeps up goes back up).
+  - Not run: anything on NVIDIA; the plant.
+
 - **Audio tracks [built 2026-12-01]** (`audio`: a track added or taken off, a track's codec,
   layout, rate, language and `input_track`; class *track*). Tracks are matched by PID (a
   track's PID is its place: `base + 4 + k`). Each track that changes is a step
@@ -3708,10 +3771,9 @@ says (below). *restart*: refused.
   counts it (the pool shrinks first): its floor is funded as an inelastic need is, the others
   lowered first, so `Σ mux rates ≤ pool` holds throughout (`tb-statmux` property test
   `the_pool_holds_across_random_membership_changes`). Once its floor is granted and the table
-  thread has built with it, the hub takes the carrier's slot, opens its session (shared
-  slots of the pool's classes become its homes: `[tuning.gpu] spare_sessions` in every class,
-  the 720×480 one included; a plan that does not fit is refused with the numbers,
-  `Limits::fit`),
+  thread has built with it, the hub takes the carrier's slot, opens its session (a slot
+  of an extent of its kind; a plan whose programs need more extents than the hub has is
+  refused with the numbers, `Limits::fit`),
   and with its first access unit, a key frame, announces it (`CarrierTables::announce`, the
   mux's `add_program`): the PAT, its PMT and the tables that change are valid before its
   first packet. A program added that passes its input has its passthrough made with its
@@ -3861,7 +3923,7 @@ invalid or failed: the file on disk is not what runs), in `GET /api/config`'s `r
 |---|---|
 | Programs and carriers are vectors indexed by place, in threads and metric labels (the hub's sessions, the statmux's programs, the mux's programs, the audio tracks, the table thread's lineups) | **Keyed by id** (`crate::ids`, 2026-12-01): a program is a `ProgramId` (given once per process; kept by a reload for a program that stays on its carrier at its number, `ids::carry`), a carrier its `CarrierId`, a track its `TrackId` (program and PID). Every `CarrierMsg`, every call into `tb-mux` (`ProgramKey`, audio by PID) and `tb-statmux` (`ProgramKey`), the audio tracks, the PMT switches (by program number and PID), the hub's statmux (per carrier id), the overload governor and the live wiring use them. Metric labels say the program number. Programs join and leave by reload (below) |
 | The hub's tick is the shortest period of the formats at start | `Limits::tick`: a format that is not a whole number of ticks is refused |
-| The GPU arenas are sized at start for every rung and reserved raster | **Counted** (2026-12-01; a pool of slots since 2026-12-02, above): the classes hold `[tuning.gpu] spare_sessions` more slots per format, and there are as many more H.264 picture slots; `Limits::fit` counts the new plan per format the way they were sized and refuses with the numbers; one session per format is reserved for a reload's switch, which is serialized, and a program is not switched again until its last switch's stream has been on air half a second |
+| The hub's extents and its H.264 picture slots are counted at start | **Counted** (2026-12-01; extents since 2026-12-02, above): `Limits::fit` counts the extents the new plan's MPEG-2 programs need in their own formats against those the hub has, one left to switch in, and its H.264 pictures against the slots (`[tuning.gpu] spare_sessions` more than the programs at start), and refuses with the numbers; whether the card has the memory is asked of the driver when a session opens. A reload's switch is serialized, and a program is not switched again until its last switch's stream has been on air half a second |
 | A program's PMT video entry (stream_type, AVC level, caption service descriptor) is fixed | **Dynamic** (2026-12-01): held in the tables, switched at the new stream's first access unit |
 | The statmux controller's program list, floors and weights | Limits through `set_limits` (floors checked against the pool), tuning through `set_tuning`; membership through `add_program` (funded as a need, others lowered first) and `remove_program` (the share back at the last access unit's DTS), 2026-12-01 |
 | The overload governor exists only with a ladder and `enabled` | It is always made (off, or with nothing to step, it decides nothing), and takes new settings (`set_plan`) |

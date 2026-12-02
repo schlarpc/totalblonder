@@ -351,7 +351,11 @@ pub(super) struct TuneGpu {
     pub transform_blocks: O<String>,
     pub motion_sums: O<String>,
     pub spare_sessions: O<u32>,
-    pub raster_sessions: O<u32>,
+    pub extent_mib: O<u64>,
+    pub max_extents: O<u32>,
+    pub spare_extents: O<u32>,
+    pub extents_at_start: O<u32>,
+    pub move_mib: O<u64>,
 }
 
 /// `[tuning.decode]`.

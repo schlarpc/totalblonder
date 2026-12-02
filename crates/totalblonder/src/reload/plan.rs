@@ -19,28 +19,17 @@ pub struct Limits {
     /// The hub's tick, 27 MHz ticks: the shortest frame period of every format at start
     /// (`video::hub_tick`). A format must be a whole number of ticks.
     pub tick: u64,
-    /// The slots of each class of the pool made at start, per format
-    /// (`video::pool_counts`, with `[tuning.gpu] spare_sessions`).
-    pub mpeg2_sessions: Vec<(Format, u32)>,
+    /// The extents the hub's encoder has, mapped or not (`video::extent_setup`), and the
+    /// bytes of one: the MPEG-2 sessions' memory (SPEC §13.4).
+    pub extents: usize,
+    /// Bytes of one extent.
+    pub extent_bytes: u64,
     /// The H.264 picture slots the hub took at start, bytes each, largest first: one for each
     /// H.264 program's largest format (`video::h264_picture_bytes_of`), and the spare ones of
     /// the plant's largest picture.
     pub h264_slots: Vec<u64>,
     /// `[tuning.gpu] spare_sessions` at start (for the reports).
     pub spare: u32,
-}
-
-/// Per program of `plans`, whether the experiment's `switch_every_s` gives it a second session.
-fn switching(plant: &Plant, plans: &[&ProgramPlan]) -> Vec<bool> {
-    plans
-        .iter()
-        .map(|p| {
-            plant
-                .experiment
-                .as_ref()
-                .is_some_and(|e| e.applies(&p.service) && e.switch_every.is_some())
-        })
-        .collect()
 }
 
 impl Limits {
@@ -61,41 +50,34 @@ impl Limits {
         h264_slots.sort_unstable_by(|a, b| b.cmp(a));
         Limits {
             tick: crate::video::hub_tick(&plans),
-            mpeg2_sessions: crate::video::pool_counts(
-                &plans,
-                &switching(plant, &plans),
-                plant.spare_sessions,
-            ),
+            extents: crate::video::extent_setup(&plans, plant.extents).map_or(0, |e| e.cap),
+            extent_bytes: plant.extents.bytes,
             h264_slots,
             spare: plant.spare_sessions,
         }
     }
 
-    /// Why the hub cannot hold `plant`'s programs (its arenas were sized at start), if it
-    /// cannot: the MPEG-2 sessions of each format it needs (its programs, their ladders' and
-    /// rasters' reserves, one for a switch) against those the arenas have room for, and its
-    /// H.264 programs' pictures against the slots taken at start.
+    /// Why the hub cannot hold `plant`'s programs, if it cannot: the extents its MPEG-2
+    /// programs need in their own formats, with one to switch in, against the extents the hub
+    /// has (their host memory was set aside at start); and its H.264 programs' pictures
+    /// against the slots taken at start. Whether the card has the memory for the extents is
+    /// not known here: it is asked of the driver when a session opens (SPEC §13.4).
     pub fn fit(&self, plant: &Plant) -> Vec<Refusal> {
         let plans: Vec<&ProgramPlan> = plant.carriers.iter().flat_map(|c| &c.programs).collect();
         let mut v = Vec::new();
-        let need = crate::video::pool_counts(&plans, &switching(plant, &plans), 0);
-        for (f, n) in need {
-            let have = self
-                .mpeg2_sessions
-                .iter()
-                .find(|(g, _)| *g == f)
-                .map_or(0, |(_, n)| *n);
-            if n > have {
-                v.push(refuse(
-                    format!("MPEG-2 {} sessions", f.name()),
-                    format!(
-                        "the new plan needs {n} (its programs of the format, their ladders' and \
-                         rasters' reserves, one for a switch); the GPU's arenas were sized at \
-                         start for {have} (with [tuning.gpu] spare_sessions = {})",
-                        self.spare
-                    ),
-                ));
-            }
+        match crate::video::extents_needed(&plans, self.extent_bytes) {
+            Ok(n) if n < self.extents => {}
+            Ok(n) => v.push(refuse(
+                "MPEG-2 sessions",
+                format!(
+                    "the new plan's programs need {n} extents of {} MiB and one to switch in; \
+                     the hub has {} ([tuning.gpu] max_extents; 0 is twice what the programs \
+                     needed at start, and four)",
+                    self.extent_bytes >> 20,
+                    self.extents
+                ),
+            )),
+            Err(e) => v.push(refuse("MPEG-2 sessions", e)),
         }
         let mut need: Vec<u64> = plans
             .iter()
@@ -1609,12 +1591,15 @@ mod tests {
             &a,
             &base("", ", format = \"720p\", max_kbps = 8000, ladder = []"),
         );
-        assert!(r.contains("tick") || r.contains("arenas"), "{r}");
-        let r = refused(
+        assert!(r.contains("tick"), "{r}");
+        // (a format no program had at start is a switch like any other: its sessions take
+        // an extent of their own, SPEC §13.4)
+        let p = run(
             &a,
             &base("", ", format = \"1080i\", max_kbps = 8000, ladder = []"),
-        );
-        assert!(r.contains("arenas"), "{r}");
+        )
+        .unwrap();
+        assert!(p.programs[0].video, "{p:?}");
         let r = refused(
             &a,
             &a.replace("[statmux]", "[output]\ndelay_ms = 1500\n[statmux]"),
@@ -1734,12 +1719,9 @@ mod tests {
             .map(ToString::to_string)
             .collect();
         assert!(r.iter().any(|r| r.contains("pass_block")), "{r:?}");
-        // switches on a schedule beyond the arenas' room
+        // with a hub of fewer extents than the programs need and one to switch in
         let mut l = Limits::of(&a);
-        l.spare = 0;
-        for (_, n) in l.mpeg2_sessions.iter_mut() {
-            *n = (*n).min(2);
-        }
+        l.extents = 1;
         let s = with("services = [\"s\", \"t\"]\nswitch_every_s = 5\n");
         let r: Vec<String> = plan(&a, &s, &l)
             .unwrap_err()
@@ -1841,15 +1823,20 @@ mod tests {
         )
         .unwrap();
         assert!(p.programs[0].video, "{p:?}");
-        // one more 1080i session: the spare's (`spare_sessions`, 1 by default), not without it
+        // one more 1080i session: its kind's extent has a slot for it
         let up = base(
             ", format = \"1080i\", max_kbps = 15000",
             ", format = \"1080i\", max_kbps = 15000, ladder = []",
         );
         assert!(run(&a, &up).is_ok());
-        let none = |t: &str| t.replace("[statmux]", "[tuning.gpu]\nspare_sessions = 0\n[statmux]");
-        let r = refused(&none(&a), &none(&up));
-        assert!(r.contains("arenas") && r.contains("1080i"), "{r}");
+        // the extents are counted: a hub with as many as the programs need has none to
+        // switch in
+        let plant = crate::config::load(&up).unwrap();
+        let mut l = Limits::of(&plant);
+        assert!(l.fit(&plant).is_empty());
+        l.extents = 1;
+        let r: Vec<String> = l.fit(&plant).iter().map(ToString::to_string).collect();
+        assert!(r.len() == 1 && r[0].contains("extents"), "{r:?}");
     }
 
     /// A program's tracks change one at a time in an order whose every state keeps the

@@ -450,6 +450,28 @@ fn random_choices_cover_the_need_within_the_rules() {
         let steps = choose(&c, need);
         let shed: u64 = steps.iter().map(|(id, to)| shed_of(*id, *to)).sum();
         assert!(shed >= need.min(all), "{shed} of {need}, {all} possible");
+        // the rule proven in `tb-pool` holds of it, and not of it with a step taken out of
+        // the lowest priority, or with a step given to a program twice
+        assert!(sound(&c, need, &steps), "{steps:?} for {need}");
+        if steps.len() > 1 {
+            let low = steps
+                .iter()
+                .map(|(id, _)| c.iter().find(|x| x.id == *id).unwrap().priority)
+                .min()
+                .unwrap();
+            let k = steps
+                .iter()
+                .position(|(id, _)| c.iter().find(|x| x.id == *id).unwrap().priority == low)
+                .unwrap();
+            let mut fewer = steps.clone();
+            fewer.remove(k);
+            if shed - shed_of(steps[k].0, steps[k].1) < need.min(all) {
+                assert!(!sound(&c, need, &fewer));
+            }
+            let mut twice = steps.clone();
+            twice.push(steps[0]);
+            assert!(!sound(&c, need, &twice));
+        }
         // one step a program
         let mut ids: Vec<ProgramId> = steps.iter().map(|s| s.0).collect();
         ids.sort();

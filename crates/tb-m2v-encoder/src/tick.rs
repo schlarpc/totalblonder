@@ -189,11 +189,10 @@ mod batch;
 mod extents;
 mod session;
 
-pub use extents::{ExtentSpec, ExtentStats, QUANTUM_MAX, quantum};
+pub use extents::{ExtentSpec, ExtentStats, QUANTUM_MAX, quantum, slab_bytes};
 
 use std::collections::VecDeque;
 
-use crate::pool::{ANONYMOUS, Held, Pool, PoolPlan, Slots, same_batch};
 use tb_device::kernel::Tick as KTick;
 use tb_device::{
     ArenaAlloc, ArenaSizes, Completion, DevBuf, DeviceError, EventId, HostBuf, Kernel, Launch,
@@ -305,18 +304,15 @@ pub enum EncoderError {
         /// Bytes free (possibly fragmented).
         free: u64,
     },
-    /// No slot of the pool for the session: every slot of its format's class that the owner
-    /// may take is held, or (a format without a class) no flexible region that fits is free.
-    #[error("no free slot in the pool for a {w}x{h} session")]
+    /// With extents: no room for the session: no extent of its kind has a free slot and no
+    /// mapped extent holds nothing.
+    #[error("no room in the extents for a {w}x{h} session")]
     PoolFull {
         /// The session's width.
         w: u32,
         /// The session's height.
         h: u32,
     },
-    /// The pool cannot be planned or set.
-    #[error("pool: {0}")]
-    Pool(#[from] crate::pool::PoolError),
     /// The way a frame is to be shown would break a rule of the stream.
     #[error("display: {0}")]
     Shown(#[from] ShownError),
@@ -623,10 +619,8 @@ pub struct Encoder {
     host_alloc: ArenaAlloc,
     tables: Box<Tables>,
     h_tables: Option<HostBuf>,
-    /// The pool the batches are placed by ([`Encoder::set_pool`]); without one they are laid
-    /// out where the arenas have room when a session needs one.
-    pool: Option<Pool>,
-    /// The extents the batches lie in ([`Encoder::set_extents`]).
+    /// The extents the batches lie in ([`Encoder::set_extents`]); without them a batch is
+    /// laid out where the arenas have room when a session needs one.
     ext: Option<extents::Extents>,
     /// The tick before gave a picture up or failed: this one moves no session.
     behind: bool,
@@ -676,7 +670,6 @@ impl Encoder {
             host_alloc: ArenaAlloc::new(arenas.host),
             tables: Box::new(tb_m2v_syntax::tables::tables()),
             h_tables: None,
-            pool: None,
             ext: None,
             behind: false,
             batches: Vec::new(),
@@ -697,133 +690,6 @@ impl Encoder {
             stats: TickStats::default(),
             gold: Gold::default(),
         }
-    }
-
-    /// Lays the encoder's memory out by `plan` (SPEC §13.4), before the first session: the
-    /// first bytes of each arena ([`PoolPlan::sizes`]) are the pool's, every batch is placed
-    /// where the plan says and every session takes a slot its ledger grants. What is beyond
-    /// stays for [`Encoder::reserve_device`] and [`Encoder::reserve_host`].
-    pub fn set_pool(&mut self, plan: PoolPlan) -> Result<(), EncoderError> {
-        self.between_ticks()?;
-        if self.pool.is_some()
-            || self.ext.is_some()
-            || !self.batches.is_empty()
-            || self.h_tables.is_some()
-        {
-            return Err(EncoderError::State(
-                "the pool is set once, before the first session",
-            ));
-        }
-        if !plan.made_for(&self.opt) {
-            return Err(EncoderError::Config(
-                "the pool was planned with other encoder options",
-            ));
-        }
-        let need = plan.sizes();
-        for (which, need, have) in [
-            ("device", need.device, self.arenas.device),
-            ("host", need.host, self.arenas.host),
-        ] {
-            if need > have {
-                return Err(EncoderError::ArenaFull {
-                    which,
-                    need,
-                    free: have,
-                });
-            }
-        }
-        // (nothing was taken yet: the first bytes are free, and stay the pool's)
-        let dev_ok = need.device == 0 || self.dev_alloc.take(need.device) == Some(0);
-        let host_ok = need.host == 0 || self.host_alloc.take(need.host) == Some(0);
-        if !dev_ok || !host_ok {
-            return Err(EncoderError::State(
-                "the arenas were in use before the pool was set",
-            ));
-        }
-        self.h_tables = Some(plan.tables);
-        self.pool = Some(Pool::new(plan));
-        Ok(())
-    }
-
-    /// With a pool: what `owner` is entitled to becomes the classes of `cfgs`' formats, so
-    /// that a session of one of them for this owner is never refused while it holds none of
-    /// that format (`tb_pool::Class::entitle`). An entitlement it no longer has is taken back
-    /// once it holds no slot of the class (asked again at the next call). `false`: a class
-    /// has no shared slot left to make its own (the pool was planned for fewer owners), or a
-    /// format has no class. Without a pool: `true`, nothing to do.
-    pub fn entitle(&mut self, owner: u32, cfgs: &[SessionConfig]) -> bool {
-        let Some(pool) = self.pool.as_mut() else {
-            return true;
-        };
-        if owner == tb_pool::NONE || owner == ANONYMOUS {
-            return false;
-        }
-        let mut all = cfgs.iter().all(|c| pool.class_of(c).is_some());
-        for (k, class) in pool.plan.classes.iter().enumerate() {
-            let Some(l) = pool.ledgers.get_mut(k) else {
-                continue;
-            };
-            if cfgs.iter().any(|c| same_batch(&class.cfg, c)) {
-                all &= l.entitle(owner);
-            } else {
-                l.disentitle(owner);
-            }
-        }
-        all
-    }
-
-    /// With a pool: what it has for the format of `c` (`None`: no pool, or no class of the
-    /// format).
-    pub fn pool_slots(&self, c: &SessionConfig) -> Option<Slots> {
-        let pool = self.pool.as_ref()?;
-        pool.ledgers.get(pool.class_of(c)?).map(Slots::of)
-    }
-
-    /// Whether a session of `c` for `owner` would get a slot now ([`Encoder::open_for`]):
-    /// its home in the format's class when that is free, a free shared slot of the class,
-    /// or, for a format without a class, a free flexible region that fits. Without a pool:
-    /// `true` (the arenas are asked when the session opens).
-    pub fn pool_has(&self, owner: u32, c: &SessionConfig) -> bool {
-        let Some(pool) = self.pool.as_ref() else {
-            return true;
-        };
-        if owner == tb_pool::NONE {
-            return false;
-        }
-        if let Some(k) = pool.class_of(c) {
-            return pool.ledgers.get(k).is_some_and(|l| {
-                l.home_of(owner)
-                    .is_some_and(|j| l.holder(j) == tb_pool::NONE)
-                    || Slots::of(l).shared_free > 0
-            });
-        }
-        let cfg = SessionConfig { capacity: 1, ..*c };
-        let Ok(lay) = BatchLayout::new(&cfg, 1, self.opt.keep_recon) else {
-            return false;
-        };
-        let host = crate::pool::host_len(&lay, self.opt.overlap);
-        let n = pool.plan.classes.len();
-        pool.plan.flex.iter().enumerate().any(|(fi, f)| {
-            f.dev_len >= lay.dev_bytes
-                && f.host_len >= host
-                && pool
-                    .ledgers
-                    .get(n + fi)
-                    .is_some_and(|l| Slots::of(l).shared_free > 0)
-        })
-    }
-
-    /// With a pool: how many flexible regions it has, and how many are held.
-    pub fn pool_flex(&self) -> Option<(usize, usize)> {
-        let pool = self.pool.as_ref()?;
-        let n = pool.plan.classes.len();
-        let held = pool
-            .ledgers
-            .iter()
-            .skip(n)
-            .map(|l| Slots::of(l).held as usize)
-            .sum();
-        Some((pool.plan.flex_regions(), held))
     }
 
     /// Record what the encoder decides and what crosses the host/device boundary as the
@@ -892,139 +758,15 @@ impl Encoder {
     /// on `MAIN`). The first picture is a key frame with a sequence header. Sessions that are
     /// running are not touched.
     ///
-    /// With a pool ([`Encoder::set_pool`]) the session takes a shared slot of its format's
-    /// class, or a flexible region; see [`Encoder::open_for`].
+    /// With extents ([`Encoder::set_extents`]) the session takes a slot of an extent of its
+    /// kind, or an extent that holds nothing becomes one of its kind; refused
+    /// ([`EncoderError::PoolFull`]) exactly when [`Encoder::has_room`] says there is none.
     pub fn open(&mut self, c: &SessionConfig) -> Result<SessionId, EncoderError> {
-        self.open_with(ANONYMOUS, c, None)
-    }
-
-    /// [`Encoder::open`] for an owner of the pool ([`Encoder::entitle`]): its own slot of
-    /// the format's class when it is entitled there and holds none (never refused), else a
-    /// shared slot of the class (refused when all are held: more switches within the format
-    /// at once than the class has shared slots); for a format without a class, a flexible
-    /// region that fits (refused when none is free). Without a pool, as [`Encoder::open`].
-    pub fn open_for(&mut self, owner: u32, c: &SessionConfig) -> Result<SessionId, EncoderError> {
-        self.open_with(owner, c, None)
-    }
-
-    /// With a pool: a slot for a session of `c` held by `owner`, and its batch (made at its
-    /// planned place if it is the first session there). Returns the batch's index, the slot
-    /// in it, and what the ledger granted.
-    fn pool_take(
-        &mut self,
-        owner: u32,
-        c: &SessionConfig,
-    ) -> Result<(usize, usize, Held), EncoderError> {
-        let full = EncoderError::PoolFull { w: c.w, h: c.h };
-        let (keep_recon, overlap) = (self.opt.keep_recon, self.opt.overlap);
-        let Some(pool) = self.pool.as_mut() else {
-            return Err(EncoderError::State("no pool"));
-        };
-        if owner == tb_pool::NONE {
-            return Err(EncoderError::Config("not an owner"));
-        }
-        // a class of the format: a slot of its one batch
-        if let Some(k) = pool.class_of(c) {
-            let (Some(l), Some(cp)) = (pool.ledgers.get_mut(k), pool.plan.classes.get(k)) else {
-                return Err(full);
-            };
-            let slot = l.take(owner).ok_or(full)?;
-            let held = Held {
-                ledger: k,
-                slot,
-                owner,
-            };
-            let bi = match self.batches.iter().position(|b| b.pool == Some((k, 0))) {
-                Some(bi) => bi,
-                None => {
-                    let alt = overlap
-                        .then(|| HostBuf::new(cp.host.0 + cp.lay.host_bytes, cp.lay.h_frames.len));
-                    let id = self.next_batch;
-                    self.next_batch += 1;
-                    let mut b = Batch::new(
-                        id,
-                        &cp.cfg,
-                        cp.lay.at(cp.dev.0, cp.host.0),
-                        cp.dev,
-                        cp.host,
-                        alt,
-                        (self.opt.xf_blocks, self.opt.sad),
-                    );
-                    b.pool = Some((k, 0));
-                    self.batches.push(b);
-                    self.batches.len() - 1
-                }
-            };
-            // (the ledger and the batch agree: a slot it grants holds no session, and the
-            // class found for the session is its batch's format)
-            if self.batches[bi].sess.get(slot).is_none_or(Option::is_some)
-                || !self.batches[bi].matches(c)
-            {
-                pool.give(held);
-                return Err(EncoderError::State("the pool's slot holds a session"));
-            }
-            return Ok((bi, slot, held));
-        }
-        // no class: a flexible region the session's batch fits in, the smallest first
-        let cfg = SessionConfig { capacity: 1, ..*c };
-        let lay = BatchLayout::new(&cfg, 1, keep_recon)?;
-        let (dev_len, host_len) = (lay.dev_bytes, crate::pool::host_len(&lay, overlap));
-        let n = pool.plan.classes.len();
-        let mut got = None;
-        for (fi, f) in pool.plan.flex.iter().enumerate() {
-            if f.dev_len >= dev_len
-                && f.host_len >= host_len
-                && let Some(l) = pool.ledgers.get_mut(n + fi)
-                && let Some(slot) = l.take(owner)
-            {
-                got = f.at.get(slot).map(|at| (n + fi, slot, *at));
-                break;
-            }
-        }
-        let Some((ledger, slot, (dev_off, host_off))) = got else {
-            return Err(full);
-        };
-        let held = Held {
-            ledger,
-            slot,
-            owner,
-        };
-        // the batch that lay in the region before: kept for a session of its format, else gone
-        if let Some(bi) = self
-            .batches
-            .iter()
-            .position(|b| b.pool == Some((ledger, slot)))
-        {
-            if self.batches[bi].used > 0 {
-                pool.give(held);
-                return Err(EncoderError::State("the pool's region holds a session"));
-            }
-            if self.batches[bi].matches(c) {
-                return Ok((bi, 0, held));
-            }
-            let b = self.batches.remove(bi);
-            self.gold.drop_batch(b.dev_block);
-        }
-        let alt = overlap.then(|| HostBuf::new(host_off + lay.host_bytes, lay.h_frames.len));
-        let id = self.next_batch;
-        self.next_batch += 1;
-        let mut b = Batch::new(
-            id,
-            &cfg,
-            lay.at(dev_off, host_off),
-            (dev_off, lay.dev_bytes),
-            (host_off, host_len),
-            alt,
-            (self.opt.xf_blocks, self.opt.sad),
-        );
-        b.pool = Some((ledger, slot));
-        self.batches.push(b);
-        Ok((self.batches.len() - 1, 0, held))
+        self.open_with(c, None)
     }
 
     fn open_with(
         &mut self,
-        owner: u32,
         c: &SessionConfig,
         rc: Option<RateControl>,
     ) -> Result<SessionId, EncoderError> {
@@ -1033,10 +775,9 @@ impl Encoder {
         // SCTE 43 7.1): nothing that passes can be written as an illegal header.
         let seq_par = tb_m2v_syntax::profile::check(&c.seq_config(), c.profile)?;
         let fps = f64::from(c.fps_n) / f64::from(c.fps_d);
-        let pooled = self.pool.is_some();
         let in_extents = self.ext.is_some();
-        // (with a pool the batch is the one the ledger's slot is in, taken below)
-        let found = if pooled || in_extents {
+        // (with extents the batch is the one the granted slot is in, taken below)
+        let found = if in_extents {
             None
         } else {
             self.batches
@@ -1067,28 +808,24 @@ impl Encoder {
         };
         // (the last step that can fail: a slot taken is a session opened)
         let mut place = None;
-        let (bi, pool_slot) = if in_extents {
+        let bi = if in_extents {
             let (bi, at) = self.ext_take(c, self.next_session)?;
             place = Some(at);
-            (bi, None)
-        } else if pooled {
-            let (bi, slot, held) = self.pool_take(owner, c)?;
-            (bi, Some((slot, held)))
+            bi
         } else {
             match found {
-                Some(bi) => (bi, None),
+                Some(bi) => bi,
                 None => {
                     let bi = self.new_batch(c)?;
                     self.gold_batch(bi);
-                    (bi, None)
+                    bi
                 }
             }
         };
         let b = &mut self.batches[bi];
-        let slot = match (pool_slot, place) {
-            (Some((slot, _)), _) => slot,
-            (None, Some(at)) => at.slot,
-            (None, None) => b.sess.iter().position(Option::is_none).unwrap_or(0),
+        let slot = match place {
+            Some(at) => at.slot,
+            None => b.sess.iter().position(Option::is_none).unwrap_or(0),
         };
         // display units per frame period: fields, or frames of a progressive sequence
         let upf: u8 = if c.interlaced { 2 } else { 1 };
@@ -1167,7 +904,6 @@ impl Encoder {
             cfg: *c,
             batch: b.id,
             slot,
-            held: pool_slot.map(|(_, h)| h),
             place,
             fps,
             seq: SeqInfo {
@@ -1340,12 +1076,8 @@ impl Encoder {
         }
         s.closed = true;
         let (batch, slot, id) = (s.batch, s.slot, s.id);
-        // (the slot goes back to the pool's ledger with the batch's)
-        let place = s.place.take();
-        if let (Some(h), Some(pool)) = (s.held.take(), self.pool.as_mut()) {
-            pool.give(h);
-        }
-        if let Some(at) = place {
+        // (the slot goes back to the extents with the batch's)
+        if let Some(at) = s.place.take() {
             self.ext_give(at, id);
         }
         if let Some(bi) = self.bi(batch) {
@@ -2310,10 +2042,10 @@ impl Encoder {
     /// Batches without sessions for at least `after` ticks give their memory back to the
     /// arenas.
     ///
-    /// With a pool nothing is given back: a class's batch stays where it was planned, and a
-    /// flexible region's batch goes when a session of another format takes the region.
+    /// With extents nothing is given back here: an extent's batch goes when another kind
+    /// takes the extent or it is unmapped ([`Encoder::extent_unmap`]).
     pub fn reap(&mut self, after: u64) {
-        if self.state != State::Idle || self.pool.is_some() || self.ext.is_some() {
+        if self.state != State::Idle || self.ext.is_some() {
             return;
         }
         let mut i = 0;
@@ -2473,12 +2205,12 @@ impl Encoder {
     /// coded a picture opens as a new session with the snapshot's rate.
     pub fn restore(&mut self, snap: &SessionSnapshot) -> Result<SessionId, EncoderError> {
         if !snap.have_ref {
-            let id = self.open_with(ANONYMOUS, &snap.config, None)?;
+            let id = self.open_with(&snap.config, None)?;
             let si = self.si(id)?;
             self.apply_rate(si, snap);
             return Ok(id);
         }
-        let id = self.open_with(ANONYMOUS, &snap.config, Some(snap.rc.clone()))?;
+        let id = self.open_with(&snap.config, Some(snap.rc.clone()))?;
         let si = self.si(id)?;
         self.apply_rate(si, snap);
         let se = &mut self.sessions[si];

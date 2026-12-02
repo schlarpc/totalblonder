@@ -355,15 +355,46 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
             "{spare_sessions}: at most 8 (each costs GPU memory for every format the plant uses)"
         )));
     }
-    let (raster_sessions, l) = cx.or(
-        &tgpu.key("raster_sessions"),
-        &f.tuning.gpu.raster_sessions,
-        DEFAULT_RASTER_SESSIONS,
+    let (extent_mib, l) = cx.or(
+        &tgpu.key("extent_mib"),
+        &f.tuning.gpu.extent_mib,
+        DEFAULT_EXTENT_MIB,
     );
-    if raster_sessions > 64 {
+    if !(64..=1024).contains(&extent_mib) {
         return Err(l.err(format!(
-            "{raster_sessions}: at most 64 (each is GPU memory for one session at 640x480, and \
-             one at 1440x1080 where a 1080-line program follows its input's raster)"
+            "{extent_mib}: 64 to 1024 (one session of 1080 lines takes about 62)"
+        )));
+    }
+    let (max_extents, l) = cx.or(&tgpu.key("max_extents"), &f.tuning.gpu.max_extents, 0);
+    if max_extents > 256 {
+        return Err(l.err(format!(
+            "{max_extents}: at most 256 (0: twice what the programs need)"
+        )));
+    }
+    let (spare_extents, l) = cx.or(
+        &tgpu.key("spare_extents"),
+        &f.tuning.gpu.spare_extents,
+        DEFAULT_SPARE_EXTENTS,
+    );
+    if spare_extents > 16 {
+        return Err(l.err(format!("{spare_extents}: at most 16")));
+    }
+    let (extents_at_start, l) = cx.or(
+        &tgpu.key("extents_at_start"),
+        &f.tuning.gpu.extents_at_start,
+        0,
+    );
+    if extents_at_start > 256 {
+        return Err(l.err(format!("{extents_at_start}: at most 256")));
+    }
+    let (move_mib, l) = cx.or(
+        &tgpu.key("move_mib"),
+        &f.tuning.gpu.move_mib,
+        DEFAULT_MOVE_MIB,
+    );
+    if move_mib > 4096 {
+        return Err(l.err(format!(
+            "{move_mib}: at most 4096 (0: sessions are never moved)"
         )));
     }
     let li = root.key("input");
@@ -834,7 +865,13 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
         transform_blocks,
         motion_sums,
         spare_sessions,
-        raster_sessions,
+        extents: ExtentPlan {
+            bytes: extent_mib << 20,
+            max: max_extents,
+            spare: spare_extents,
+            at_start: extents_at_start,
+            move_bytes: move_mib << 20,
+        },
         decode,
         card,
         inputs_per_worker,

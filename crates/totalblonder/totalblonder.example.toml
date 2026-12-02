@@ -273,13 +273,19 @@ transform_blocks = "auto"     # the transform kernel's thread blocks: "auto" (ti
 motion_sums = "auto"          # how the motion kernels add up pixel differences: "auto" (timed and kept with
                               # the thread blocks), "usual", "plain" or "accumulated" (the running sum fed
                               # through NVIDIA's difference instruction; the same code as "plain" on AMD)
-spare_sessions = 1            # room the GPU keeps for a reload (SPEC §13.4): per format of the MPEG-2
-                              # programs' ladders this many more MPEG-2 sessions, and this many more H.264
-                              # pictures of the largest format (0 to 8)
-raster_sessions = 2           # MPEG-2 sessions at once at a raster the GPU's pool has no class for (a
-                              # program following its input to 640, 544, 528 or 352 x 480, or to
-                              # 1440x1080): this many of each kind; one more is refused and the program
-                              # keeps its format's raster, scaled (SPEC §9.4.3, §13.4; 0 to 64)
+spare_sessions = 1            # picture memory the arenas keep for programs a reload makes H.264: this many
+                              # more pictures of the largest format (SPEC §13.4; 0 to 8)
+extent_mib = 256              # the encoder's memory on the card is taken from the driver in extents of this
+                              # size, as sessions need them, and given back (SPEC §13.4): four sessions of
+                              # 1080 lines, nine of 720p or twenty-five of 480 lines to an extent (64 to 1024)
+max_extents = 0               # the most extents (each has a slab of pinned host memory set aside at start):
+                              # 0 is twice what the programs' own formats need, and four (0 to 256)
+spare_extents = 1             # extents that hold nothing kept ready, so that a switch does not wait for the
+                              # driver; a step up a ladder leaves this many (0 to 16)
+extents_at_start = 0          # extents taken before the first picture and never given back: for a card
+                              # whose driver disturbs the encoder when memory is taken on air (0 to 256)
+move_mib = 64                 # what one tick may copy on the card to move sessions together, so that an
+                              # extent comes free (at least one session; 0: never moved; 0 to 4096)
 
 [tuning.decode]
 keep_decoded_on_gpu = true    # pictures decoded on the card stay on it (false: through host memory)

@@ -139,6 +139,18 @@ pub fn quantum(
     Ok((lo, Some(best)))
 }
 
+/// The bytes of pinned host memory the batch of the kind of `c` takes in an extent of
+/// `ext_len` bytes when only the extent bounds its quantum, and that quantum: what a slab
+/// must hold for the kind to use the whole extent. `(0, 0)`: one session does not fit.
+pub fn slab_bytes(
+    c: &SessionConfig,
+    opt: &EncoderOptions,
+    ext_len: u64,
+) -> Result<(u64, u32), LayoutError> {
+    let (q, lay) = quantum(c, opt, ext_len, u64::MAX)?;
+    Ok((lay.map_or(0, |l| host_len(&l, opt.overlap)), q))
+}
+
 /// The most slots a batch is given, whatever the extent could hold.
 pub const QUANTUM_MAX: u32 = 256;
 
@@ -250,7 +262,7 @@ impl Encoder {
     /// here. No extent is mapped yet: [`Encoder::extent_map`].
     pub fn set_extents(&mut self, spec: ExtentSpec) -> Result<(), EncoderError> {
         self.between_ticks()?;
-        if self.ext.is_some() || self.pool.is_some() || !self.batches.is_empty() {
+        if self.ext.is_some() || !self.batches.is_empty() {
             return Err(EncoderError::State(
                 "the extents are set once, before the first session",
             ));

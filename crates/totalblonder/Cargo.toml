@@ -36,6 +36,7 @@ tb-device-gpu.workspace = true
 tb-convert.workspace = true
 tb-engine.workspace = true
 tb-m2v-encoder.workspace = true
+tb-pool.workspace = true
 tb-m2v-syntax.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

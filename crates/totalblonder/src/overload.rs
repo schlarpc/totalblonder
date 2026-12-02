@@ -151,6 +151,40 @@ fn options(c: &Candidate) -> Vec<Option_> {
         .collect()
 }
 
+/// Whether `steps` among `c` for `need` keep the rule of every selection the server makes
+/// under a shortage (`tb_pool::select::ok`, SPEC §13.4): each a real step down of its
+/// program, one a program, no program stepping while those of lower priority, each at the
+/// rung that sheds its most, could have covered the need, and the need covered or every
+/// program at its most. The check is proven to imply the rule (Verus, `tb-pool`); the
+/// governor runs it on every selection [`choose`] makes and carries out none that fails it.
+/// (That the selection is also the one of least picture lost is `choose`'s, and tested.)
+pub fn sound(c: &[Candidate], need: u64, steps: &[(ProgramId, usize)]) -> bool {
+    use tb_pool::select::{Cand, Pick};
+    let most = |x: &Candidate| match x.encoding {
+        true => options(x).iter().map(|o| o.shed).max().unwrap_or(0),
+        false => 0,
+    };
+    let cands: Vec<Cand> = c
+        .iter()
+        .map(|x| Cand {
+            prio: x.priority,
+            most: most(x),
+        })
+        .collect();
+    let mut picks = Vec::with_capacity(steps.len());
+    for (id, to) in steps {
+        let Some(k) = c.iter().position(|x| x.id == *id) else {
+            return false;
+        };
+        let gain = options(&c[k])
+            .iter()
+            .find(|o| o.to == *to)
+            .map_or(0, |o| o.shed);
+        picks.push(Pick { cand: k, gain });
+    }
+    tb_pool::select::sound(&cands, need, &picks)
+}
+
 fn gcd(a: u64, b: u64) -> u64 {
     if b == 0 { a } else { gcd(b, a % b) }
 }
@@ -446,6 +480,17 @@ impl Governor {
             let need = self.need(self.deficit(c), c).max(1);
             let steps = choose(c, need);
             if steps.is_empty() {
+                return None;
+            }
+            if !sound(c, need, &steps) {
+                // (never seen: the rule is what `choose` is written to; if it ever is, the
+                // steps are not made, and the next window decides again)
+                tracing::error!(
+                    need,
+                    steps = ?steps,
+                    "overload: the steps chosen do not keep the rule of priorities; not made"
+                );
+                self.quiet_until = now + self.plan.window;
                 return None;
             }
             if self.last_up.is_some_and(|u| now < u + 2 * self.plan.window) {

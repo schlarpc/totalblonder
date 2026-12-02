@@ -1702,14 +1702,14 @@ the generation, when it was loaded, the last report) and in the metrics
 error on air, and names it:
 
 - a format the server was not built for: one with a shorter frame period than every format
-  at start (720p in a plant that had none), or more MPEG-2 sessions of a format, or more H.264
-  pictures, than the GPU's memory was laid out for at start. The memory has a place for
-  every program in every format of its ladder, and `[tuning.gpu] spare_sessions` more of each
-  format (1 by default: room to add one more program of each format, or make one more
-  MPEG-2, and one more H.264). The report gives the numbers; raise `spare_sessions` (a
-  restart) to have more room. `[tuning.gpu] raster_sessions` (2 by default) is how many
-  programs at once may code an unusual raster of their input (640, 544, 528 or 352 × 480, or
-  1440×1080); one more keeps its format's raster, scaled, and the log says so;
+  at start (720p in a plant that had none), or more H.264 pictures than the picture memory
+  taken at start (`[tuning.gpu] spare_sessions` more than the H.264 programs at start: 1 by
+  default), or MPEG-2 programs that need more extents of GPU memory than the server has
+  (`[tuning.gpu] max_extents`; by default twice what the programs at start needed, and
+  four). The report gives the numbers; a restart with the new configuration sizes them
+  anew. Whether the card has the memory itself is not known at a reload: it is taken from
+  the driver when a session opens, and a switch that finds none waits and says so in the
+  log;
 - a change of a program that passes its input through, other than its names, floor, weight,
   importance, inputs and passthrough settings (its video format, rate, codec and its audio
   tracks included): turn its passthrough off in one reload and make the change in the next;

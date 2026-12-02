@@ -66,7 +66,7 @@
         root = ./.;
         tb-ts-verify = ws.packages.tb-ts-verify;
       };
-      # Verus and the proofs of crates/tb-pool (the pool of session memory, SPEC §13.4).
+      # Verus and the proofs of crates/tb-pool (the card's memory, SPEC §13.4).
       proofs = import ./nix/verus.nix {
         inherit pkgs;
         root = ./.;

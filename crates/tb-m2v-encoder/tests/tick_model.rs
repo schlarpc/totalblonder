@@ -1853,7 +1853,7 @@ fn a_tick_begun_during_a_tick_abandons_the_first() {
     assert_eq!(aus.iter().filter(|a| a.repeat).count(), 1);
 }
 
-/// Close a session of a pooled rig and tick (feeding the others) until its slot is free.
+/// Close a session and tick (feeding the others) until its slot is free.
 fn end_session(r: &mut Rig, s: SessionId) {
     r.enc.close(s).unwrap();
     r.sessions.retain(|x| *x != s);
@@ -1868,156 +1868,6 @@ fn end_session(r: &mut Rig, s: SessionId) {
         r.tick();
     }
     panic!("the session does not close");
-}
-
-/// With a pool (SPEC §13.4): the arenas are exactly the plan's size; the coded stream is
-/// that of an encoder without one; a step between the formats an owner is entitled to is
-/// never refused, in any order; a switch within a format is refused only when the class's
-/// shared slots are all held; a flexible region serves one session of another format.
-#[test]
-fn a_pool_grants_what_it_was_planned_for() {
-    let opt = EncoderOptions::default();
-    let f3 = SessionConfig {
-        w: 48,
-        h: 32,
-        ..f1()
-    };
-    let f4 = SessionConfig {
-        w: 32,
-        h: 32,
-        ..f1()
-    };
-    let spec = tb_m2v_encoder::PoolSpec {
-        // two programs, each entitled in both formats, and one shared slot in each
-        classes: vec![(f1(), 3), (f2(), 3)],
-        flex: vec![(f3, 1)],
-    };
-    let plan = tb_m2v_encoder::PoolPlan::new(&opt, &spec).unwrap();
-    let sizes = plan.sizes();
-    // no smaller: the two batches and the region are in it, and the tables on the host
-    let lay = |c: &SessionConfig, n| BatchLayout::new(c, n, false).unwrap();
-    let dev = lay(&f1(), 3).dev_bytes + lay(&f2(), 3).dev_bytes + lay(&f3, 1).dev_bytes;
-    assert!(sizes.device >= dev && sizes.device < dev + 3 * 4096);
-    let mut r = Rig::with(opt, sizes);
-    r.enc.set_pool(plan.clone()).unwrap();
-    assert_eq!(
-        r.enc.set_pool(plan),
-        Err(EncoderError::State(
-            "the pool is set once, before the first session"
-        ))
-    );
-    // (nothing is left for a caller's own regions: the arenas are the pool's)
-    assert_eq!(r.enc.reserve_device(1), None);
-    assert!(r.enc.entitle(10, &[f1(), f2()]));
-    assert!(r.enc.entitle(11, &[f1(), f2()]));
-    // a third owner finds one class without a shared slot left only once they are taken
-    let mut now = [
-        r.enc.open_for(10, &f1()).unwrap(),
-        r.enc.open_for(11, &f1()).unwrap(),
-    ];
-    r.sessions.extend(now);
-    assert_eq!(r.enc.batch_count(), 1);
-    r.settle();
-    for _ in 0..12 {
-        for o in r.sessions.clone() {
-            r.feed(o, u64::from(o.0) + 1);
-        }
-        r.tick();
-    }
-    // the first session's pictures so far are those of an encoder without a pool
-    let (base, b) = single(&f1(), opt, 12, 1);
-    let mine = r.stream(now[0]);
-    assert!(mine.len() >= 6);
-    for (x, y) in mine.iter().zip(base.stream(b)) {
-        assert_eq!(x.data, y.data);
-    }
-    // steps down and up, the new session first, in a mixed order: never refused
-    let mut rng = 0x2545_F491_u32;
-    let mut low = [false, false];
-    for _ in 0..40 {
-        rng ^= rng << 13;
-        rng ^= rng >> 17;
-        rng ^= rng << 5;
-        let p = (rng % 2) as usize;
-        let owner = 10 + p as u32;
-        let to = if low[p] { f1() } else { f2() };
-        let new = r.enc.open_for(owner, &to).expect("a step is never refused");
-        r.sessions.push(new);
-        r.settle();
-        end_session(&mut r, now[p]);
-        now[p] = new;
-        low[p] = !low[p];
-        assert!(r.enc.batch_count() <= 2);
-    }
-    // a switch within a format takes the class's shared slot; a second one at once is
-    // refused and changes nothing; when the first has ended, the next is granted
-    let f = |low: bool| if low { f2() } else { f1() };
-    let (fa, fb) = (f(low[0]), f(low[1]));
-    let second = r.enc.open_for(10, &fa).unwrap();
-    r.sessions.push(second);
-    if fa == fb {
-        let slots = r.enc.pool_slots(&fb).unwrap();
-        assert_eq!((slots.total, slots.held, slots.shared_free), (3, 3, 0));
-        assert_eq!(
-            r.enc.open_for(11, &fb),
-            Err(EncoderError::PoolFull { w: fb.w, h: fb.h })
-        );
-        assert_eq!(r.enc.pool_slots(&fb).unwrap(), slots);
-    }
-    r.settle();
-    end_session(&mut r, now[0]);
-    now[0] = second;
-    let again = r.enc.open_for(11, &fb).unwrap();
-    r.sessions.push(again);
-    r.settle();
-    end_session(&mut r, now[1]);
-    // the class is as it was: two homes, one shared slot free
-    let slots = r.enc.pool_slots(&fb).unwrap();
-    assert_eq!((slots.homes, slots.shared_free), (2, 1));
-    // an owner that is not entitled takes the shared slot, and then there is none
-    assert!(!r.enc.entitle(12, &[f3]));
-    let other = r.enc.open_for(12, &f1()).unwrap();
-    assert_eq!(r.enc.pool_slots(&f1()).unwrap().shared_free, 0);
-    r.enc.close(other).unwrap();
-    r.enc.release(other).unwrap();
-    assert_eq!(r.enc.pool_slots(&f1()).unwrap().shared_free, 1);
-    // a format without a class: the flexible region, one session; the next of another
-    // format that fits takes the region when it is free
-    assert_eq!(r.enc.pool_flex(), Some((1, 0)));
-    assert!(r.enc.pool_has(10, &f3) && r.enc.pool_has(10, &f4));
-    let x = r.enc.open(&f3).unwrap();
-    assert_eq!(r.enc.pool_flex(), Some((1, 1)));
-    // (what `pool_has` says is what an open would get)
-    assert!(!r.enc.pool_has(10, &f4));
-    assert!(r.enc.pool_has(10, &f1()) && r.enc.pool_has(12, &f1()));
-    assert_eq!(
-        r.enc.open(&f4),
-        Err(EncoderError::PoolFull { w: 32, h: 32 })
-    );
-    let batches = r.enc.batch_count();
-    r.enc.close(x).unwrap();
-    r.enc.release(x).unwrap();
-    let y = r.enc.open(&f4).unwrap();
-    assert_eq!(r.enc.batch_count(), batches);
-    r.sessions.push(y);
-    r.settle();
-    for _ in 0..8 {
-        for o in r.sessions.clone() {
-            r.feed(o, u64::from(o.0) + 1);
-        }
-        r.tick();
-    }
-    assert!(r.stream(y).len() >= 2);
-    // a session too large for the region is refused
-    let big = SessionConfig {
-        w: 128,
-        h: 96,
-        ..f1()
-    };
-    assert!(matches!(
-        r.enc.open(&big),
-        Err(EncoderError::PoolFull { .. })
-    ));
 }
 
 /// A rig whose encoder lays its batches out in `cap` extents beyond a base arena, each large
@@ -2222,4 +2072,65 @@ fn moves_keep_to_the_budget() {
         r.tick();
     }
     assert_eq!(keys(&r), 0);
+}
+
+/// A session moved into a batch that was made later (its ticks are counted from another
+/// start) codes each frame in the tick it would have: the frames waiting in its queue keep
+/// their ticks. Every tick's access units are those of the run without the move.
+#[test]
+fn a_moved_session_s_frames_keep_their_ticks() {
+    for overlap in [false, true] {
+        let opt = EncoderOptions {
+            overlap,
+            ..EncoderOptions::default()
+        };
+        let run = |budget: u64| {
+            let mut r = extents_rig(opt, &f1(), 3, 3, 0);
+            let first: Vec<SessionId> = (0..3).map(|_| r.open(&f1())).collect();
+            r.settle();
+            let feed_all = |r: &mut Rig| {
+                for s in r.sessions.clone() {
+                    r.feed(s, u64::from(s.0) + 1);
+                }
+                r.tick();
+            };
+            for _ in 0..17 {
+                feed_all(&mut r);
+            }
+            // a second batch, seventeen ticks younger than the first
+            for _ in 0..2 {
+                r.open(&f1());
+            }
+            for _ in 0..5 {
+                feed_all(&mut r);
+            }
+            end_session(&mut r, first[0]);
+            end_session(&mut r, first[1]);
+            // the session left in the first extent goes to the younger batch's free slot
+            r.enc.set_move_budget(budget);
+            for _ in 0..20 {
+                feed_all(&mut r);
+            }
+            r
+        };
+        let (moved, still) = (run(1 << 30), run(0));
+        assert_eq!(moved.enc.extent_stats().unwrap().moves, 1);
+        assert_eq!(moved.enc.extent_stats().unwrap().spare, 2);
+        assert_eq!(still.enc.extent_stats().unwrap().spare, 1);
+        assert_eq!(moved.ticks.len(), still.ticks.len());
+        for (t, (a, b)) in moved.ticks.iter().zip(&still.ticks).enumerate() {
+            let ids = |l: &TickLog| l.aus.iter().map(|(s, _)| *s).collect::<Vec<u32>>();
+            let (mut x, mut y) = (ids(a), ids(b));
+            x.sort_unstable();
+            y.sort_unstable();
+            assert_eq!(
+                x, y,
+                "overlap {overlap}: tick {t} codes other sessions' pictures"
+            );
+            for (s, au) in &a.aus {
+                let other = b.aus.iter().find(|(o, _)| o == s).map(|(_, u)| u);
+                assert_eq!(Some(au), other, "overlap {overlap}: tick {t}, session {s}");
+            }
+        }
+    }
 }

@@ -239,14 +239,37 @@ fn yes() -> bool {
 /// default leaves more than twice that.
 pub const DEFAULT_TS_RATE: u64 = 38_600_000;
 
-/// `[tuning.gpu] spare_sessions` when not given: room for one program a reload makes
-/// MPEG-2 or H.264 at each format (SPEC §13.4).
+/// `[tuning.gpu] spare_sessions` when not given: picture memory for one program a reload
+/// makes H.264 (SPEC §13.4).
 pub const DEFAULT_SPARE_SESSIONS: u32 = 1;
 
-/// `[tuning.gpu] raster_sessions` when not given: two sessions at a raster no class of the
-/// pool was planned for, of each kind the plant's programs may follow their inputs to (SPEC
-/// §9.4.3, §13.4).
-pub const DEFAULT_RASTER_SESSIONS: u32 = 2;
+/// `[tuning.gpu] extent_mib` when not given: four sessions of 1080 lines, nine of 720p or
+/// twenty-five of 480 lines to an extent (SPEC §13.4).
+pub const DEFAULT_EXTENT_MIB: u64 = 256;
+
+/// `[tuning.gpu] spare_extents` when not given: one extent that holds nothing is kept
+/// mapped, so that a switch finds room without waiting for the driver.
+pub const DEFAULT_SPARE_EXTENTS: u32 = 1;
+
+/// `[tuning.gpu] move_mib` when not given: what a tick may copy on the card to move sessions
+/// together (two sessions of 1080 lines).
+pub const DEFAULT_MOVE_MIB: u64 = 64;
+
+/// The extents of the encoder's memory (`[tuning.gpu]`, SPEC §13.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtentPlan {
+    /// Bytes of one extent (`extent_mib`).
+    pub bytes: u64,
+    /// The most extents there may be (`max_extents`; 0: twice what the programs' own formats
+    /// need, and four).
+    pub max: u32,
+    /// Extents that hold nothing kept mapped (`spare_extents`).
+    pub spare: u32,
+    /// Extents mapped before the first tick and never given back (`extents_at_start`).
+    pub at_start: u32,
+    /// Bytes a tick may copy to move sessions (`move_mib`).
+    pub move_bytes: u64,
+}
 
 /// The modulator's 64-QAM Annex B payload rate, bit/s (ITU-T J.83 Annex B; SCTE 07).
 pub const QAM64_PAYLOAD: u64 = 26_970_350;
@@ -1603,15 +1626,11 @@ pub struct Plant {
     pub transform_blocks: TransformBlocks,
     /// The form of the motion kernels.
     pub motion_sums: MotionSums,
-    /// Room the GPU's arenas keep for what a reload adds (`[tuning.gpu] spare_sessions`,
-    /// SPEC §13.4): per format of the MPEG-2 programs' ladders this many more MPEG-2
-    /// sessions, and this many more H.264 pictures of the plant's largest format.
+    /// Room the arenas keep for the H.264 programs a reload adds (`[tuning.gpu]
+    /// spare_sessions`, SPEC §13.4): this many more pictures of the plant's largest format.
     pub spare_sessions: u32,
-    /// Flexible regions of the GPU's pool (`[tuning.gpu] raster_sessions`, SPEC §13.4): how
-    /// many MPEG-2 sessions at once may code a raster that no class was planned for (a
-    /// 480-line raster other than 704 and 720, or 1440×1080, which a program follows its
-    /// input to, SPEC §9.4.3), of each of the two kinds.
-    pub raster_sessions: u32,
+    /// The extents of the encoder's memory.
+    pub extents: ExtentPlan,
     /// Where live inputs' video is decoded.
     pub decode: DecodePlan,
     /// Pictures decoded on the card stay there (`None`: all come through host memory).

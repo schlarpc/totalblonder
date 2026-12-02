@@ -8,6 +8,7 @@ use crate::NONE;
 use crate::budget::{Budget, Estimate};
 use crate::extents::{MovePlan, Place, Pool, Slot, extent_range};
 use crate::select::{Cand, Pick, sound};
+use crate::{place, round_up};
 
 /// A small deterministic generator (xorshift64*).
 struct Rng(u64);
@@ -409,4 +410,29 @@ fn a_grant_leaves_the_floor_and_the_promises() {
     e.observe(140);
     assert_eq!((e.bytes, e.surprise), (140, 30));
     assert_eq!(e.promise(), Some(170));
+}
+
+#[test]
+fn regions_do_not_overlap_and_end_is_the_size() {
+    let mut rng = Rng(7);
+    for _ in 0..2000 {
+        let n = rng.below(20) as usize;
+        let lens: Vec<u64> = (0..n).map(|_| rng.below(1 << 30)).collect();
+        let align = 1 << rng.below(13);
+        let base = rng.below(1 << 20);
+        let (at, end) = place(base, &lens, align).expect("fits");
+        assert_eq!(at.len(), n);
+        let mut last = base;
+        for (o, l) in at.iter().zip(&lens) {
+            assert!(*o >= last && o % align == 0 && o + l <= end);
+            // (packed: no more than the alignment between two regions)
+            assert!(*o - last < align);
+            last = o + l;
+        }
+        assert!(end - last < align && end >= base);
+    }
+    assert_eq!(place(0, &[], 64), Some((vec![], 0)));
+    assert_eq!(place(0, &[u64::MAX, 2], 64), None);
+    assert_eq!(round_up(65, 64), Some(128));
+    assert_eq!(round_up(u64::MAX, 64), None);
 }

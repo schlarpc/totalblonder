@@ -23,6 +23,7 @@
 //! regions, surfaces, or nothing) from the hub's thread, where the device lives, to the decoder
 //! threads.
 
+use crate::memory::{ExtentMem, ExtentSource};
 use std::os::fd::AsFd;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
@@ -325,11 +326,85 @@ pub trait SurfaceDevice: TickDevice {
     }
     /// Unbinds every foreign slot.
     fn unbind(&mut self) {}
+    /// What makes and frees extents for this device on another thread (SPEC §13.4). `None`:
+    /// the device has no extents.
+    fn extent_source(&mut self) -> Option<Box<dyn crate::memory::ExtentSource>> {
+        None
+    }
+    /// Declares `cap` extents of `len` bytes beyond the device arena, none mapped: their
+    /// range.
+    fn set_extents(&mut self, _len: u64, _cap: usize) -> Option<tb_device::DevBuf> {
+        None
+    }
+    /// Extent `k` is `mem` (made by the [`SurfaceDevice::extent_source`]) from now on. No
+    /// driver call. `Err`: not taken; the memory comes back.
+    fn extent_adopt(&mut self, _k: usize, mem: ExtentMem) -> Result<(), ExtentMem> {
+        Err(mem)
+    }
+    /// Extent `k` is given up: its memory, for the source to free. `None`: a plan is in
+    /// flight, or it is not mapped. No driver call.
+    fn extent_release(&mut self, _k: usize) -> Option<ExtentMem> {
+        None
+    }
 }
 
-impl<R: Runtime> SurfaceDevice for GpuDevice<R> {
+/// The extents of a card: the adapter's maker, on the memory thread.
+struct CardExtents<R: Runtime>(tb_device_gpu::ExtentMaker<R>);
+
+impl<R: Runtime + Send> ExtentSource for CardExtents<R> {
+    fn make(&mut self, len: u64) -> Result<ExtentMem, String> {
+        self.0
+            .alloc(len)
+            .map(|m| Box::new(m) as ExtentMem)
+            .map_err(|e| e.to_string())
+    }
+    fn unmake(&mut self, mem: ExtentMem) {
+        if let Ok(m) = mem.downcast::<tb_device_gpu::Extent>()
+            && let Err(e) = self.0.free(*m)
+        {
+            tracing::warn!("an extent was not freed: {e}");
+        }
+    }
+    fn free_bytes(&mut self) -> Option<u64> {
+        self.0.mem_info().map(|(free, _)| free)
+    }
+}
+
+/// The extents of the reference device: parts of its own memory, there at once.
+struct RefExtents;
+
+impl ExtentSource for RefExtents {
+    fn make(&mut self, _len: u64) -> Result<ExtentMem, String> {
+        Ok(Box::new(()))
+    }
+    fn unmake(&mut self, _mem: ExtentMem) {}
+    fn free_bytes(&mut self) -> Option<u64> {
+        None
+    }
+}
+
+impl<R: Runtime + Send> SurfaceDevice for GpuDevice<R> {
     fn free_bytes(&self) -> Option<u64> {
         self.mem_info().map(|(free, _)| free)
+    }
+    fn extent_source(&mut self) -> Option<Box<dyn ExtentSource>> {
+        match self.extent_maker() {
+            Ok(m) => Some(Box::new(CardExtents(m))),
+            Err(e) => {
+                tracing::error!("no maker of extents for this device: {e}");
+                None
+            }
+        }
+    }
+    fn set_extents(&mut self, len: u64, cap: usize) -> Option<tb_device::DevBuf> {
+        GpuDevice::set_extents(self, len, cap).ok()
+    }
+    fn extent_adopt(&mut self, k: usize, mem: ExtentMem) -> Result<(), ExtentMem> {
+        let m = mem.downcast::<tb_device_gpu::Extent>()?;
+        GpuDevice::extent_adopt(self, k, *m).map_err(|m| Box::new(m) as ExtentMem)
+    }
+    fn extent_release(&mut self, k: usize) -> Option<ExtentMem> {
+        GpuDevice::extent_release(self, k).map(|m| Box::new(m) as ExtentMem)
     }
     fn export(&mut self, len: u64) -> Option<Result<(ShareId, [u8; IPC_HANDLE_BYTES]), String>> {
         match self.share_export(len) {
@@ -358,6 +433,22 @@ impl SurfaceDevice for RefDevice {
     fn unbind(&mut self) {
         self.unbind_foreign();
     }
+    fn extent_source(&mut self) -> Option<Box<dyn ExtentSource>> {
+        Some(Box::new(RefExtents))
+    }
+    fn set_extents(&mut self, len: u64, cap: usize) -> Option<tb_device::DevBuf> {
+        RefDevice::set_extents(self, len, cap)
+    }
+    fn extent_adopt(&mut self, k: usize, mem: ExtentMem) -> Result<(), ExtentMem> {
+        if RefDevice::extent_adopt(self, k) {
+            Ok(())
+        } else {
+            Err(mem)
+        }
+    }
+    fn extent_release(&mut self, k: usize) -> Option<ExtentMem> {
+        RefDevice::extent_release(self, k).then(|| Box::new(()) as ExtentMem)
+    }
 }
 
 impl<D: SurfaceDevice> SurfaceDevice for Guarded<D> {
@@ -378,6 +469,18 @@ impl<D: SurfaceDevice> SurfaceDevice for Guarded<D> {
     }
     fn unbind(&mut self) {
         self.inner_mut().unbind();
+    }
+    fn extent_source(&mut self) -> Option<Box<dyn ExtentSource>> {
+        self.inner_mut().extent_source()
+    }
+    fn set_extents(&mut self, len: u64, cap: usize) -> Option<tb_device::DevBuf> {
+        self.inner_mut().set_extents(len, cap)
+    }
+    fn extent_adopt(&mut self, k: usize, mem: ExtentMem) -> Result<(), ExtentMem> {
+        self.inner_mut().extent_adopt(k, mem)
+    }
+    fn extent_release(&mut self, k: usize) -> Option<ExtentMem> {
+        self.inner_mut().extent_release(k)
     }
 }
 

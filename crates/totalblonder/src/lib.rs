@@ -49,6 +49,7 @@ pub mod ingest;
 pub mod inputs;
 mod iso639;
 pub mod live;
+pub mod memory;
 pub mod metrics;
 pub mod on_air;
 pub mod overload;

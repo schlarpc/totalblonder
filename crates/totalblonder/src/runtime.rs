@@ -1466,8 +1466,8 @@ struct HubSetup {
     card: Option<video::CardSetup>,
     h264: Option<video::H264Setup>,
     reload: Option<std::sync::mpsc::Receiver<video::HubReload>>,
-    /// The pool the arenas were sized for ([`hub_pool`]).
-    pool: tb_m2v_encoder::PoolPlan,
+    /// The extents the arenas were sized for ([`hub_extents`]).
+    extents: crate::memory::ExtentSetup,
 }
 
 fn hub<D: crate::surface::SurfaceDevice>(dev: D, setup: HubSetup, clock: &dyn Clock) {
@@ -1481,7 +1481,7 @@ fn hub<D: crate::surface::SurfaceDevice>(dev: D, setup: HubSetup, clock: &dyn Cl
         card,
         h264,
         reload,
-        pool,
+        extents,
     } = setup;
     let usual = tb_engine::Kernels::usual(&dev);
     let kernels = tb_engine::Kernels {
@@ -1489,13 +1489,17 @@ fn hub<D: crate::surface::SurfaceDevice>(dev: D, setup: HubSetup, clock: &dyn Cl
         sad: kernels.1.unwrap_or(usual.sad),
     };
     let mut eng = Engine::with_kernels(dev, video::encoder_options(), 5.0, kernels);
-    // Every batch at its planned place from here on: nothing is laid out by search on air.
-    if let Err(e) = eng.enc_mut().set_pool(pool) {
-        tracing::error!("video hub: the pool does not fit the arenas made for it: {e}");
-        return;
-    }
+    // The sessions' memory is in extents taken from the driver as they are needed, by the
+    // memory thread started here (SPEC §13.4).
+    let mem = match crate::memory::Memory::start(&mut eng, extents) {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::error!("video hub: {e}");
+            return;
+        }
+    };
     if let Err(e) = video::run(
-        eng, sessions, timing, statmux, overload, card, h264, reload, clock,
+        eng, sessions, timing, statmux, overload, card, h264, reload, mem, clock,
     ) {
         tracing::error!("video hub stopped: {e}");
     }
@@ -1517,54 +1521,36 @@ struct VideoStart {
     card: CardOf,
 }
 
-/// The pool of the hub of `plant` (SPEC §13.4): a class for each format a program may step to
-/// (§12.1) or follow (§9.4.3), with its own slot for each such program, one for a switch
-/// within the format and the spare ones a reload may take, counted as `reload::Limits` counts
-/// them (`video::pool_counts`); and the flexible regions for other rasters.
-fn hub_pool(plant: &Plant) -> anyhow::Result<tb_m2v_encoder::PoolPlan> {
+/// The extents of the hub of `plant` (SPEC §13.4): how many there may be and the host
+/// memory each has (`video::extent_setup`), as `reload::Limits` counts them.
+fn hub_extents(plant: &Plant) -> anyhow::Result<crate::memory::ExtentSetup> {
     let plans: Vec<&crate::config::ProgramPlan> = plant
         .carriers
         .iter()
         .flat_map(|c| c.programs.iter())
         .collect();
-    let switching: Vec<bool> = plans
-        .iter()
-        .map(|p| {
-            plant
-                .experiment
-                .as_ref()
-                .is_some_and(|e| e.applies(&p.service) && e.switch_every.is_some())
-        })
-        .collect();
-    video::pool_plan(
-        &plans,
-        &switching,
-        plant.spare_sessions,
-        plant.raster_sessions,
-    )
-    .map_err(|e| anyhow::anyhow!("sessions: {e}"))
+    video::extent_setup(&plans, plant.extents).map_err(|e| anyhow::anyhow!("GPU memory: {e}"))
 }
 
-/// The arenas of the hub of `plant`: its pool ([`hub_pool`]), and beyond it the picture
-/// conversion's memory `conv` (device and staging bytes) when live pictures are converted
-/// on the card, and the H.264 programs' pictures.
+/// The base arenas of the hub of `plant`: the picture conversion's memory `conv` (device and
+/// staging bytes) when live pictures are converted on the card, the H.264 programs' pictures,
+/// and the host slabs of its extents ([`hub_extents`]).
 fn hub_arenas(plant: &Plant, conv: Option<(u64, u64)>) -> anyhow::Result<tb_device::ArenaSizes> {
     let plans: Vec<&crate::config::ProgramPlan> = plant
         .carriers
         .iter()
         .flat_map(|c| c.programs.iter())
         .collect();
-    let pool = hub_pool(plant)?;
+    let ext = hub_extents(plant)?;
     let (conv_bytes, stage_bytes) = conv.unwrap_or((0, 0));
     let pictures = video::h264_picture_bytes(&plans, conv.is_some(), plant.spare_sessions);
-    let arenas = video::hub_arena_sizes(&pool, conv_bytes, stage_bytes, pictures);
+    let arenas = video::hub_arena_sizes(&ext, conv_bytes, stage_bytes, pictures);
     tracing::info!(
         device = arenas.device,
         host = arenas.host,
-        pool_device = pool.sizes().device,
-        pool_host = pool.sizes().host,
-        slots = pool.classes().map(|(_, n)| u64::from(n)).sum::<u64>(),
-        regions = pool.flex_regions(),
+        extent_bytes = ext.plan.bytes,
+        extents = ext.cap,
+        slab_bytes = ext.slab_len,
         "video arenas"
     );
     Ok(arenas)
@@ -1667,7 +1653,7 @@ impl VideoStart {
             card,
             h264: h264_setup(plant),
             reload,
-            pool: hub_pool(plant)?,
+            extents: hub_extents(plant)?,
         };
         if self.go.send((setup, clock)).is_err() {
             bail!("the video hub thread ended before starting");
