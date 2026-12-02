@@ -1148,7 +1148,7 @@ fn hub_session(
     let (w, h) = p.format.size();
     let short: String = p.service.to_uppercase();
     let text = format!("{} {}", p.psip.channel.number, short);
-    let slate = Slate::new(w, h, &text);
+    let slate = Slate::new(w, h, &text).stepping_as(p.id.get());
     let ctx = program_span(carrier, p);
     let provider: Box<dyn video::FrameProvider> = match live.as_deref_mut() {
         Some(l) => match (l.video[0].take(), l.video[1].take()) {

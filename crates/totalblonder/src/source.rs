@@ -607,7 +607,7 @@ impl FrameProvider for LiveProvider {
         if whole {
             self.slate.invalidate();
         }
-        self.slate.render(t / crate::time::HZ, out)
+        self.slate.render(t, out)
     }
 }
 

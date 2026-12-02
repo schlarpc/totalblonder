@@ -77,6 +77,8 @@ pub struct Slate {
     h: usize,
     base: Vec<u8>,
     marker: Option<usize>,
+    /// How long before each whole second of process time the marker steps (27 MHz units).
+    step_early: u64,
 }
 
 impl Slate {
@@ -133,12 +135,30 @@ impl Slate {
             h,
             base,
             marker: None,
+            step_early: 0,
         }
+    }
+
+    /// The slate as the `n`th of a plant's: its marker steps at its own instant of the second.
+    ///
+    /// A step writes the whole picture again (0.1 ms of the hub's tick for an HD program, and
+    /// its upload). Slates that all step on the same tick cost that tick all of it at once:
+    /// 64 programs waiting for their inputs held a tick for 8 ms once a second, which ended
+    /// it late (nixark, 2026-12-02). The instants of successive `n` are a golden-ratio step
+    /// apart, so any number of slates is spread over the second.
+    #[must_use]
+    pub fn stepping_as(mut self, n: u32) -> Slate {
+        // 0.618 034 s
+        self.step_early = u64::from(n) * 16_686_918 % crate::time::HZ;
+        self
     }
 
     /// The same slate at another size.
     pub fn resized(&self, w: u32, h: u32) -> Slate {
-        Slate::new(w, h, &self.text)
+        Slate {
+            step_early: self.step_early,
+            ..Slate::new(w, h, &self.text)
+        }
     }
 
     /// Forgets what was last written, so the next [`Slate::render`] writes the whole picture
@@ -147,10 +167,11 @@ impl Slate {
         self.marker = None;
     }
 
-    /// Writes the picture for second `sec` into `out` (`w·h·3/2` bytes, planar 4:2:0). Returns
-    /// `false` when the picture is the same as the last one written (the caller may repeat).
-    pub fn render(&mut self, sec: u64, out: &mut [u8]) -> bool {
-        let pos = (sec % 8) as usize;
+    /// Writes the picture for process time `t` into `out` (`w·h·3/2` bytes, planar 4:2:0).
+    /// Returns `false` when the picture is the same as the last one written (the caller may
+    /// repeat).
+    pub fn render(&mut self, t: u64, out: &mut [u8]) -> bool {
+        let pos = ((t + self.step_early) / crate::time::HZ % 8) as usize;
         if self.marker == Some(pos) {
             return false;
         }
@@ -187,7 +208,7 @@ impl crate::video::FrameProvider for SlateProvider {
         if whole {
             self.0.invalidate();
         }
-        self.0.render(t / crate::time::HZ, out)
+        self.0.render(t, out)
     }
 }
 
@@ -199,12 +220,40 @@ mod tests {
     fn renders_and_repeats_within_a_second() {
         let mut s = Slate::new(704, 480, "20.1 WALL");
         let mut out = vec![0u8; 704 * 480 * 3 / 2];
+        let hz = crate::time::HZ;
         assert!(s.render(0, &mut out));
-        assert!(!s.render(0, &mut out));
-        assert!(s.render(1, &mut out));
+        assert!(!s.render(hz - 1, &mut out));
+        assert!(s.render(hz, &mut out));
         // Bars: the first column is 75 % white.
         assert_eq!(out[0], 180);
         // Every luma value is in the limited range.
         assert!(out[..704 * 480].iter().all(|&y| (16..=235).contains(&y)));
+    }
+
+    /// No tick of a second has more than two of 64 slates stepping in it.
+    #[test]
+    fn slates_of_a_plant_step_on_different_ticks() {
+        let hz = crate::time::HZ;
+        let tick = hz * 1001 / 60_000;
+        let mut slates: Vec<Slate> = (1..=64)
+            .map(|n| Slate::new(64, 32, "T").stepping_as(n))
+            .collect();
+        let mut out = vec![0u8; 64 * 32 * 3 / 2];
+        for s in &mut slates {
+            s.render(0, &mut out);
+        }
+        let mut steps = 0;
+        for k in 1..=60 {
+            let n = slates
+                .iter_mut()
+                .filter_map(|s| s.render(k * tick, &mut out).then_some(()))
+                .count();
+            assert!(n <= 2, "{n} slates step on tick {k}");
+            steps += n;
+        }
+        assert_eq!(steps, 64);
+        // and each keeps its own second: resized, it steps at the same instant
+        let a = Slate::new(64, 32, "T").stepping_as(5);
+        assert_eq!(a.resized(32, 32).step_early, a.step_early);
     }
 }
