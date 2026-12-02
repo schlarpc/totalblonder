@@ -2117,7 +2117,9 @@ impl Mux {
     /// Changes program `i`'s video delivery rate from the current slot on (SPEC §8.5 says
     /// in which order relative to the encoder). It is newer than the rate of any stream
     /// waiting in the queue to start ([`VideoReconfig::rate_bps`], made when its switch was
-    /// decided): that stream keeps this one.
+    /// decided): that stream keeps this one. A rate of 0 is not refused (the server never
+    /// gives one): the program then sends what the credit it holds pays for, its access
+    /// units are found late and dropped, and its PID is kept from running dry with repeats.
     pub fn set_video_rate(&mut self, key: ProgramKey, bps: u64) {
         let now = self.clock.stc(self.slot).0;
         if let Some(p) = find_mut(&mut self.programs, key) {
@@ -2978,7 +2980,8 @@ impl Mux {
                 }
                 let pk = (data.len() as u64 + 19).div_ceil(184);
                 let from = v.model_end.max(au.dts.0.saturating_sub(v.cfg.buffer_delay));
-                v.model_end = from + SlotClock::ticks_for(pk, v.tokens.rate());
+                // (at a rate of 0, which `Mux::set_video_rate` does not refuse: never)
+                v.model_end = from.saturating_add(SlotClock::ticks_for(pk, v.tokens.rate()));
                 if v.model_end > au.dts.0 {
                     p.stats.video_model_late += 1;
                     p.stats.max_model_late = p.stats.max_model_late.max(v.model_end - au.dts.0);
@@ -3182,5 +3185,5 @@ fn next_in_time(v: &VideoState, x_dts: u64) -> bool {
         && s.keyframe
         && s.dts.0 > x_dts
         && at + URGENT_WINDOW + VIDEO_DRY_MARGIN <= x_dts
-        && at + SlotClock::ticks_for(pk, rate) <= s.dts.0
+        && at.saturating_add(SlotClock::ticks_for(pk, rate)) <= s.dts.0
 }

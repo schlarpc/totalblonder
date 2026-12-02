@@ -446,10 +446,10 @@ pub open spec fn tokens_time_for_post(pre: Tok, now: u64, packets: u64, post: To
         if need <= 0 {
             r == 0
         } else if post.rate == 0 {
-            // [phase 2: FAILS on the code as written blind (`r == u64::MAX`): at rate 0 the
-            // code divides by 1 and answers `need` ticks (1,504 s a packet), not "never".
-            // Stated here as the code behaves, so that the rest is checked; see the report.]
-            r == min(need, u64::MAX as int)
+            // [phase 2: the code FAILED this as written blind: at rate 0 it divided by 1 and
+            // answered `need` ticks (1,504 s a packet), not "never", and the clause stood
+            // here "as the code behaves" until 2026-12-02. The code answers `u64::MAX` now.]
+            r == u64::MAX
         } else {
             // [phase 2, contract error 2 again: saturation at `u64::MAX` was on the wrong
             // conjunct as written blind]

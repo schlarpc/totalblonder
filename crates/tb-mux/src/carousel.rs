@@ -116,7 +116,9 @@ impl Class {
     }
 }
 
-/// Repetition periods, 27 MHz ticks (defaults from SPEC §7.2).
+/// Repetition periods, 27 MHz ticks (defaults from SPEC §7.2). Nothing refuses a period: one
+/// above its table's limit breaks the limit, and one of 0 sends the table as often as its
+/// buffers and the budget allow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Periods {
     /// PAT (≤ 100 ms required).
@@ -648,7 +650,9 @@ impl Carousel {
             // be: the MGT that announces its new version goes at once (its own content
             // changed too), and the table must follow within the time A/65 §6.2's version
             // numbers are read in, not one period of a 30 s EIT later (`MGT-VERSION`).
-            let spread = now + (i as u64 * 7 * MS) % period;
+            // (a period of 0, which nothing refuses, is taken as one tick: as often as the
+            // buffers and the budget allow)
+            let spread = now + (i as u64 * 7 * MS) % period.max(1);
             let next_due = match old {
                 None => spread,
                 Some(o) if o.sections != sections => o.next_due.min(spread),

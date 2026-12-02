@@ -1,7 +1,8 @@
 //! What the contracts written from the standards before the code was read
 //! (`contracts/blind.rs`) found in the code. Each test states the standard's rule on the
-//! mux's own output with the smallest input found, and FAILS today: all are `#[ignore]`d.
-//! Run with `cargo test -p tb-mux --test blind_findings -- --ignored`.
+//! mux's own output with the smallest input found. Each failed when it was written and was
+//! `#[ignore]`d until the commit that fixed its finding (2026-12-02): none is ignored now. A
+//! new finding is added here the same way: failing, `#[ignore]`d with the clause it breaks.
 #![allow(clippy::unwrap_used, clippy::expect_used, missing_docs)]
 
 mod common;
@@ -402,7 +403,6 @@ fn the_base_tables_keep_their_intervals_or_are_refused() {
 /// two still starts, and its model time is `from + SlotClock::ticks_for(packets, 0)`, which
 /// is `u64::MAX`: an overflow (a panic where overflow is checked).
 #[test]
-#[ignore = "unmet precondition (met by the server): a video rate of 0 overflows the model time"]
 fn a_video_rate_of_zero_does_not_panic() {
     let mut m = mux(1, 4_000_000);
     m.set_video_rate(ProgramKey(0), 0);
@@ -422,6 +422,63 @@ fn a_video_rate_of_zero_does_not_panic() {
     for _ in 0..30_000 {
         m.next_slot();
     }
+    // the same from a stream's own parameters, and from an access unit's planned rate
+    let mut m = mux(1, 4_000_000);
+    let t = m.clock().stc(m.slot()).0;
+    for (j, rate) in [(0u64, Some(0)), (1, None), (2, Some(0))] {
+        let mut r = VideoReconfig::new(
+            &VideoTstd::mpeg2(Mpeg2Level::Main, 1_835_008, 4_000_000),
+            0,
+            D,
+        );
+        r.rate_bps = rate;
+        r.rx_bps = 0;
+        m.push_video(
+            ProgramKey(0),
+            VideoAu {
+                data: vec![0; 5_000],
+                pts: Stc(t + D / 2 + j * FRAME),
+                dts: Stc(t + D / 2 + j * FRAME),
+                keyframe: true,
+                reconfig: Some(r),
+                max_bps: Some(0),
+            },
+        )
+        .unwrap();
+    }
+    for _ in 0..60_000 {
+        m.next_slot();
+    }
+}
+
+/// `Carousel::set` divides by each table's period to spread the tables over their first
+/// period, and nothing refuses a period of 0 (`Periods` is a plain struct, `Mux::new` has no
+/// error for it).
+#[test]
+fn a_table_period_of_zero_does_not_panic() {
+    let periods = Periods {
+        pat: 0,
+        pmt: 0,
+        mgt: 0,
+        cvct: 0,
+        stt: 0,
+        eit0: 0,
+        eit_near: 0,
+        eit_far: 0,
+        ett_near: 0,
+        ett_far: 0,
+        rrt: 0,
+    };
+    let clock = SlotClock::new(TsRate::DEFAULT, Stc(0));
+    let mut car = Carousel::new(periods, 2, None);
+    car.set(&flood_tables(2), 0, |n| Some(usize::from(n) - 1));
+    car.restart(5);
+    let mut sent = 0;
+    for n in 0..30_000u64 {
+        sent += u64::from(car.next_packet(clock.stc(n).0, None).is_some());
+    }
+    // (and still within the budget)
+    assert!(sent > 0 && sent * 1504 <= 2 * car.budget_bps(), "{sent}");
 }
 
 /// One MPEG-2 program at Main level: 6 Mbit/s, vbv_buffer_size 112 (1,835,008 bits), so D is

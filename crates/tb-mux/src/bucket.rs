@@ -831,6 +831,8 @@ impl Tokens {
     }
 
     /// Ticks from `now` until `packets` more packets can have gone: the credit held counts.
+    /// `u64::MAX` when the credit held is not enough and the rate is 0 (never: no public
+    /// function of the mux refuses a rate of 0 once it runs), or when it is longer than that.
     pub fn time_for(&mut self, now: u64, packets: u64) -> (r: u64)
         requires
             old(self).wf(),
@@ -844,7 +846,19 @@ impl Tokens {
         }
         self.advance(now);
         let need = (PACKET * u128::from(packets)).saturating_sub(self.credit);
-        // (was `need.div_ceil(self.rate.max(1)).min(u128::from(u64::MAX)) as u64`)
+        if need > 0 && self.rate == 0 {
+            proof {
+                assert(packets * c::PKT_BITS() * c::HZ() == 40_608_000_000 * packets)
+                    by (nonlinear_arith)
+                    requires
+                        c::PKT_BITS() == 1504,
+                        c::HZ() == 27_000_000,
+                ;
+            }
+            return u64::MAX;
+        }
+        // (was `need.div_ceil(self.rate.max(1)).min(u128::from(u64::MAX)) as u64`, which at a
+        // rate of 0 answered `need` ticks, 1,504 s a packet, for "never")
         let rate = if self.rate >= 1 { self.rate } else { 1 };
         let t = div_ceil(need, rate);
         proof {
