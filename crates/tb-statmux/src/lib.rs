@@ -177,75 +177,11 @@ pub fn check_worst_case(
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Pending {
-    /// Lowering to `to`: waiting for the ticket, then for its picture, then for `D`.
-    Lowering {
-        to: u64,
-        ticket: Option<u32>,
-        release_at: Option<u64>,
-    },
-    /// The mux goes down to `to` at `at`: the access units that need the rate it has now
-    /// leave the mux by then (a fallen need, or a passed-through stream ending).
-    Release { to: u64, at: u64 },
-}
+mod core;
+mod policy;
 
-/// Whether a program has an encoder the controller commands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    Elastic,
-    /// No encoder: the program needs `need` bit/s.
-    Inelastic {
-        need: u64,
-    },
-}
-
-#[derive(Debug, Clone)]
-struct Prog {
-    key: ProgramKey,
-    p: ProgramParams,
-    mode: Mode,
-    /// Bits × mean quantizer accumulated this tick.
-    acc: f64,
-    /// Display time accumulated this tick, ticks.
-    shown: u64,
-    complexity: Option<f64>,
-    slate: bool,
-    /// What the encoder was last told.
-    encoder: u64,
-    /// What the mux delivers.
-    mux: u64,
-    pending: Option<Pending>,
-    /// Removed ([`Controller::remove_program`]): it holds its mux rate until its release,
-    /// takes no part in anything else, and is gone after the release.
-    gone: bool,
-}
-
-impl Prog {
-    fn elastic(&self) -> bool {
-        self.mode == Mode::Elastic
-    }
-
-    /// What the program holds of the pool at the least: its floor, or its need.
-    fn floor(&self) -> u64 {
-        match self.mode {
-            Mode::Elastic => self.p.min_bps,
-            Mode::Inelastic { need } => need,
-        }
-    }
-
-    /// The rate an inelastic program still waits for.
-    /// What the program waits for: an inelastic one its need, an elastic one its floor (one
-    /// that came back from passthrough below it: `Controller::set_elastic`), funded at once
-    /// as an inelastic need is ([`Controller::decreases`] without the step limit).
-    fn deficit(&self) -> u64 {
-        match self.mode {
-            Mode::Elastic if self.pending.is_none() => self.p.min_bps.saturating_sub(self.mux),
-            Mode::Elastic => 0,
-            Mode::Inelastic { need } => need.saturating_sub(self.mux),
-        }
-    }
-}
+use crate::core::{Core, Limits, Mode};
+use crate::policy::Soft;
 
 fn valid(params: &ProgramParams) -> bool {
     params.min_bps > 0
@@ -254,13 +190,21 @@ fn valid(params: &ProgramParams) -> bool {
         && params.weight > 0.0
 }
 
-/// One carrier's controller.
+fn limits(params: &ProgramParams) -> Limits {
+    Limits {
+        min_bps: params.min_bps,
+        max_bps: params.max_bps,
+    }
+}
+
+/// One carrier's controller: the rates and their order ([`core`], whole numbers only), and
+/// the allocation that proposes them ([`policy`]).
 #[derive(Debug, Clone)]
 pub struct Controller {
     cfg: Config,
-    progs: Vec<Prog>,
-    /// A smaller pool asked for and not yet reached.
-    pending_pool: Option<u64>,
+    core: Core,
+    /// What the allocation keeps of each program of `core`, by key.
+    soft: Vec<(ProgramKey, Soft)>,
 }
 
 impl Controller {
@@ -288,68 +232,48 @@ impl Controller {
                 return Err(ConfigError::Key(*key));
             }
         }
-        let floors: u64 = params.iter().map(|(_, p)| p.min_bps).sum();
-        if floors > cfg.pool_bps {
-            return Err(ConfigError::Floors(floors, cfg.pool_bps));
-        }
+        let lim: Vec<(ProgramKey, Limits)> = params.iter().map(|(k, p)| (*k, limits(p))).collect();
         let mut c = Controller {
             cfg,
-            progs: params
+            core: Core::new(cfg.pool_bps, &lim)?,
+            soft: params
                 .iter()
-                .map(|&(key, p)| Prog {
-                    key,
-                    p,
-                    mode: Mode::Elastic,
-                    acc: 0.0,
-                    shown: 0,
-                    complexity: None,
-                    slate: false,
-                    encoder: 0,
-                    mux: 0,
-                    pending: None,
-                    gone: false,
-                })
+                .map(|(k, p)| (*k, Soft::new(p.weight)))
                 .collect(),
-            pending_pool: None,
         };
-        let start = c.allocate(&vec![1.0; params.len()]);
-        let mut cmds = Vec::new();
-        for (p, r) in c.progs.iter_mut().zip(start) {
-            p.encoder = r;
-            p.mux = r;
-            cmds.push(Command::Mux {
-                program: p.key,
-                bps: r,
-            });
-            cmds.push(Command::Encoder {
-                program: p.key,
-                bps: r,
-            });
-        }
+        let start = policy::allocate(&c.core, &vec![1.0; params.len()]);
+        let cmds = c.core.start(start);
         Ok((c, cmds))
     }
 
-    /// The floors of every program but `i`: an elastic program's floor, an inelastic one's need.
-    fn index(&self, key: ProgramKey) -> Option<usize> {
-        // (a removed program waiting for its release takes no more changes)
-        self.progs.iter().position(|p| p.key == key && !p.gone)
+    fn soft_mut(&mut self, key: ProgramKey) -> Option<&mut Soft> {
+        self.soft
+            .iter_mut()
+            .find(|(k, _)| *k == key)
+            .map(|(_, s)| s)
     }
 
-    fn prog(&self, key: ProgramKey) -> Option<&Prog> {
-        self.progs.iter().find(|p| p.key == key)
-    }
-
-    fn prog_mut(&mut self, key: ProgramKey) -> Option<&mut Prog> {
-        self.progs.iter_mut().find(|p| p.key == key)
-    }
-
-    fn floors_without(&self, i: usize) -> u64 {
-        self.progs
+    /// The allocation weights: 0 for programs on their slate, and for inelastic ones (which
+    /// the allocation leaves out anyway).
+    fn weights(&self) -> Vec<f64> {
+        self.core
+            .progs
             .iter()
-            .enumerate()
-            .filter(|&(k, _)| k != i)
-            .map(|(_, p)| p.floor())
-            .sum()
+            .map(|p| match self.soft.iter().find(|(k, _)| *k == p.key) {
+                Some((_, s)) if p.elastic() => s.share(self.cfg.alpha),
+                _ => 0.0,
+            })
+            .collect()
+    }
+
+    /// While a program waits for rate: the others are lowered toward the allocation, without
+    /// the step limit or the hysteresis.
+    fn lower_for_funding(&mut self) -> Vec<Command> {
+        if !self.core.funding() {
+            return Vec::new();
+        }
+        let want = policy::allocate(&self.core, &self.weights());
+        self.core.decreases(&want, &self.cfg, true, false)
     }
 
     /// Program `i` starts over in another format with limits `params` (a program stepped to
@@ -368,39 +292,10 @@ impl Controller {
         if !valid(&params) {
             return Err(ConfigError::Limits(key));
         }
-        let i = self.index(key).ok_or(ConfigError::Key(key))?;
-        let p = &self.progs[i];
-        if !p.elastic() {
-            return Err(ConfigError::Mode(key));
-        }
-        let floors = self.floors_without(i) + params.min_bps;
-        if floors > self.cfg.pool_bps {
-            return Err(ConfigError::Floors(floors, self.cfg.pool_bps));
-        }
-        // what the mux delivers for it is what the pool has committed to it
-        let (had, mux) = (p.mux, p.mux);
-        // what it had, capped by the new ceiling; the new floor only if the pool allows
-        let mut r = had.min(params.max_bps);
-        if r < params.min_bps {
-            let others: u64 = self.committed() - mux;
-            r = params.min_bps.min(self.cfg.pool_bps.saturating_sub(others));
-        }
-        let p = &mut self.progs[i];
-        p.p = params;
-        p.complexity = None;
-        p.acc = 0.0;
-        p.shown = 0;
-        p.encoder = r;
-        match p.pending {
-            // A passed-through stream's last access units still need the rate it has: the
-            // release keeps its time and goes down to the new stream's rate.
-            Some(Pending::Release { at, .. }) if r < mux => {
-                p.pending = Some(Pending::Release { to: r, at });
-            }
-            _ => {
-                p.pending = None;
-                p.mux = r;
-            }
+        let r = self.core.restart(key, limits(&params))?;
+        if let Some(s) = self.soft_mut(key) {
+            s.weight = params.weight;
+            s.forget();
         }
         Ok(r)
     }
@@ -422,21 +317,10 @@ impl Controller {
         if !valid(&params) {
             return Err(ConfigError::Limits(key));
         }
-        let i = self.index(key).ok_or(ConfigError::Key(key))?;
-        let p = &self.progs[i];
-        if p.p.max_bps != params.max_bps {
-            return Err(ConfigError::Limits(key));
+        self.core.set_limits(key, limits(&params))?;
+        if let Some(s) = self.soft_mut(key) {
+            s.weight = params.weight;
         }
-        let floor = match p.mode {
-            Mode::Elastic => params.min_bps,
-            Mode::Inelastic { need } => need,
-        };
-        let floors = self.floors_without(i) + floor;
-        let pool = self.target_pool();
-        if floors > pool {
-            return Err(ConfigError::Floors(floors, pool));
-        }
-        self.progs[i].p = params;
         Ok(())
     }
 
@@ -484,31 +368,12 @@ impl Controller {
         need_bps: u64,
         release_at: u64,
     ) -> Result<Vec<Command>, ConfigError> {
-        let i = self.index(key).ok_or(ConfigError::Key(key))?;
-        let p = &self.progs[i];
-        if need_bps == 0 {
-            return Err(ConfigError::Range("an inelastic need must be positive"));
+        let mut out = self.core.set_inelastic(key, need_bps, release_at)?;
+        if let Some(s) = self.soft_mut(key) {
+            s.forget();
+            s.slate = false;
         }
-        let floors = self.floors_without(i) + need_bps;
-        if floors > self.target_pool() {
-            return Err(ConfigError::Floors(floors, self.target_pool()));
-        }
-        let mux = p.mux;
-        let p = &mut self.progs[i];
-        p.mode = Mode::Inelastic { need: need_bps };
-        p.complexity = None;
-        p.acc = 0.0;
-        p.shown = 0;
-        p.slate = false;
-        p.pending = (need_bps < mux).then_some(Pending::Release {
-            to: need_bps,
-            at: release_at,
-        });
-        let mut out = self.fund();
-        if self.funding() {
-            let want = self.allocate(&self.weights());
-            out.extend(self.decreases(&want, 0.0, false));
-        }
+        out.extend(self.lower_for_funding());
         Ok(out)
     }
 
@@ -527,50 +392,11 @@ impl Controller {
         if !valid(&params) {
             return Err(ConfigError::Limits(key));
         }
-        let i = self.index(key).ok_or(ConfigError::Key(key))?;
-        let p = &self.progs[i];
-        if p.elastic() {
-            return Err(ConfigError::Mode(key));
+        let out = self.core.set_elastic(key, limits(&params), release_at)?;
+        if let Some(s) = self.soft_mut(key) {
+            s.weight = params.weight;
+            s.forget();
         }
-        let floors = self.floors_without(i) + params.min_bps;
-        if floors > self.cfg.pool_bps {
-            return Err(ConfigError::Floors(floors, self.cfg.pool_bps));
-        }
-        let mux = p.mux;
-        let others = self.committed() - mux;
-        let mut r = mux.min(params.max_bps);
-        if r < params.min_bps {
-            r = params
-                .min_bps
-                .min(self.target_pool().saturating_sub(others).max(mux));
-        }
-        let p = &mut self.progs[i];
-        p.mode = Mode::Elastic;
-        p.p = params;
-        p.complexity = None;
-        p.acc = 0.0;
-        p.shown = 0;
-        p.encoder = r;
-        p.pending = None;
-        let mut out = Vec::new();
-        if r > mux {
-            p.mux = r;
-            out.push(Command::Mux {
-                program: self.progs[i].key,
-                bps: r,
-            });
-        } else if r < mux {
-            p.pending = Some(Pending::Release {
-                to: r,
-                at: release_at,
-            });
-        }
-        out.push(Command::Encoder {
-            program: self.progs[i].key,
-            bps: r,
-        });
-        // what is now free goes first to any inelastic program still waiting
-        out.extend(self.fund());
         Ok(out)
     }
 
@@ -592,31 +418,9 @@ impl Controller {
         if !valid(&params) {
             return Err(ConfigError::Limits(key));
         }
-        if self.progs.iter().any(|p| p.key == key) {
-            return Err(ConfigError::Key(key));
-        }
-        let floors = self.progs.iter().map(Prog::floor).sum::<u64>() + params.min_bps;
-        if floors > self.target_pool() {
-            return Err(ConfigError::Floors(floors, self.target_pool()));
-        }
-        self.progs.push(Prog {
-            key,
-            p: params,
-            mode: Mode::Elastic,
-            acc: 0.0,
-            shown: 0,
-            complexity: None,
-            slate: false,
-            encoder: 0,
-            mux: 0,
-            pending: None,
-            gone: false,
-        });
-        let mut out = self.fund();
-        if self.funding() {
-            let want = self.allocate(&self.weights());
-            out.extend(self.decreases(&want, 0.0, false));
-        }
+        let mut out = self.core.add_program(key, limits(&params))?;
+        self.soft.push((key, Soft::new(params.weight)));
+        out.extend(self.lower_for_funding());
         Ok(out)
     }
 
@@ -626,33 +430,28 @@ impl Controller {
     /// is gone (at the first [`Controller::poll`] or [`Controller::tick`] at or after it).
     /// Until then it counts in [`Controller::committed`] and its key stays taken.
     pub fn remove_program(&mut self, key: ProgramKey, release_at: u64) -> Result<(), ConfigError> {
-        let i = self.index(key).ok_or(ConfigError::Key(key))?;
-        let p = &mut self.progs[i];
-        p.gone = true;
-        p.mode = Mode::Inelastic { need: 0 };
-        p.complexity = None;
-        p.slate = false;
-        p.pending = Some(Pending::Release {
-            to: 0,
-            at: release_at,
-        });
+        self.core.remove_program(key, release_at)?;
+        if let Some(s) = self.soft_mut(key) {
+            s.complexity = None;
+            s.slate = false;
+        }
         Ok(())
     }
 
     /// The programs of the controller, removed ones still releasing included.
     pub fn programs(&self) -> impl Iterator<Item = ProgramKey> + '_ {
-        self.progs.iter().map(|p| p.key)
+        self.core.progs.iter().map(|p| p.key)
     }
 
     /// The rate the mux delivers for program `i` now, which is what the pool has granted it:
     /// for an inelastic program, the access units that need more than this wait.
     pub fn granted(&self, key: ProgramKey) -> Option<u64> {
-        self.prog(key).map(|p| p.mux)
+        self.core.prog(key).map(|p| p.mux)
     }
 
     /// Program `i`'s need if it is inelastic, `None` if it is elastic (or does not exist).
     pub fn need(&self, key: ProgramKey) -> Option<u64> {
-        match self.prog(key)?.mode {
+        match self.core.prog(key)?.mode {
             Mode::Elastic => None,
             Mode::Inelastic { need } => Some(need),
         }
@@ -660,7 +459,7 @@ impl Controller {
 
     /// The pool now: what the mux rates are guaranteed to fit under.
     pub fn pool(&self) -> u64 {
-        self.cfg.pool_bps
+        self.core.pool_bps
     }
 
     /// Asks for the pool to become `bps`. More applies at once. Less is worked toward (the
@@ -669,66 +468,39 @@ impl Controller {
     /// request replaces an earlier one. Refused when the floors (and the inelastic programs'
     /// needs) would not fit.
     pub fn request_pool(&mut self, bps: u64) -> Result<(), ConfigError> {
-        let floors: u64 = self.progs.iter().map(Prog::floor).sum();
-        if floors > bps {
-            return Err(ConfigError::Floors(floors, bps));
-        }
-        if bps >= self.cfg.pool_bps {
-            self.cfg.pool_bps = bps;
-            self.pending_pool = None;
-        } else {
-            self.pending_pool = Some(bps);
-            self.settle();
-        }
-        Ok(())
-    }
-
-    /// A smaller pool asked for becomes the pool once the mux rates fit under it.
-    fn settle(&mut self) {
-        if let Some(p) = self.pending_pool
-            && self.committed() <= p
-        {
-            self.cfg.pool_bps = p;
-            self.pending_pool = None;
-        }
-    }
-
-    /// The pool the allocation divides: a smaller one asked for, else the pool.
-    fn target_pool(&self) -> u64 {
-        self.pending_pool.unwrap_or(self.cfg.pool_bps)
+        self.core.request_pool(bps)
     }
 
     /// The sum of the mux rates now: never above the pool.
     pub fn committed(&self) -> u64 {
-        self.progs.iter().map(|p| p.mux).sum()
+        self.core.committed()
     }
 
     /// Program `i`'s (encoder target, mux rate). The encoder target of an inelastic program is
     /// the last one its encoder was given.
     pub fn rates(&self, key: ProgramKey) -> Option<(u64, u64)> {
-        self.prog(key).map(|p| (p.encoder, p.mux))
+        self.core.prog(key).map(|p| (p.encoder, p.mux))
     }
 
     /// Program `i`'s complexity estimate.
     pub fn complexity(&self, key: ProgramKey) -> Option<f64> {
-        self.prog(key).and_then(|p| p.complexity)
+        self.core.prog(key)?;
+        self.soft
+            .iter()
+            .find(|(k, _)| *k == key)
+            .and_then(|(_, s)| s.complexity)
     }
 
     /// Whether program `i` shows its slate (pinned to its floor).
     pub fn set_slate(&mut self, key: ProgramKey, on: bool) {
-        if let Some(p) = self.prog_mut(key) {
-            p.slate = on;
+        if let Some(s) = self.soft_mut(key) {
+            s.slate = on;
         }
     }
 
     /// The ticket the encoder returned for the last [`Command::Encoder`] of program `i`.
     pub fn ticket(&mut self, key: ProgramKey, ticket: u32) {
-        if let Some(Pending::Lowering {
-            ticket: t @ None, ..
-        }) = self.prog_mut(key).and_then(|p| p.pending.as_mut())
-        {
-            *t = Some(ticket);
-        }
+        self.core.ticket(key, ticket);
     }
 
     /// An access unit of program `i`: its size, mean quantizer, display time (ticks), its
@@ -748,135 +520,23 @@ impl Controller {
         dts: u64,
         ticket: u32,
     ) {
-        let Some(p) = self.prog_mut(key) else {
-            return;
-        };
-        if !p.elastic() {
+        if !self.core.prog(key).is_some_and(|p| p.elastic()) {
             return;
         }
-        p.acc += bits as f64 * f64::from(avg_q.max(1.0));
-        p.shown += shown;
-        if let Some(Pending::Lowering {
-            ticket: Some(t),
-            release_at: r @ None,
-            ..
-        }) = p.pending.as_mut()
-            && ticket == *t
-        {
-            // The picture entered the mux queue at dts − D under the new rate; the old rate is
-            // owed for D after that (the encoder's model, `tb_m2v_rate::vbv`): until dts.
-            *r = Some(dts);
+        if let Some(s) = self.soft_mut(key) {
+            s.acc += bits as f64 * f64::from(avg_q.max(1.0));
+            s.shown += shown;
         }
+        self.core.access_unit(key, dts, ticket);
     }
 
     /// Completes lowerings and releases whose time has come, and raises inelastic programs
     /// whose need is now funded. Call often (every mux pass is fine).
     pub fn poll(&mut self, now: u64) -> Vec<Command> {
-        let mut out = Vec::new();
-        for p in self.progs.iter_mut() {
-            let to = match p.pending {
-                Some(Pending::Lowering {
-                    to,
-                    release_at: Some(at),
-                    ..
-                }) if now >= at => to,
-                Some(Pending::Release { to, at }) if now >= at => to,
-                _ => continue,
-            };
-            p.mux = to;
-            p.pending = None;
-            out.push(Command::Mux {
-                program: p.key,
-                bps: to,
-            });
-        }
+        let out = self.core.poll(now);
         // (a removed program whose release has come is gone)
-        self.progs.retain(|p| !(p.gone && p.pending.is_none()));
-        out.extend(self.fund());
-        self.settle();
-        out
-    }
-
-    /// Raises every inelastic program whose whole deficit is free, in program order.
-    fn fund(&mut self) -> Vec<Command> {
-        let mut out = Vec::new();
-        let mut free = self.target_pool().saturating_sub(self.committed());
-        for p in self.progs.iter_mut() {
-            let d = p.deficit();
-            if d > 0 && d <= free {
-                free -= d;
-                p.mux += d;
-                out.push(Command::Mux {
-                    program: p.key,
-                    bps: p.mux,
-                });
-                // an elastic program's encoder follows its mux up (raise after the mux)
-                if p.elastic() && p.encoder < p.mux {
-                    p.encoder = p.mux;
-                    out.push(Command::Encoder {
-                        program: p.key,
-                        bps: p.encoder,
-                    });
-                }
-            }
-        }
-        out
-    }
-
-    /// Some inelastic program waits for rate.
-    fn funding(&self) -> bool {
-        self.progs.iter().any(|p| p.deficit() > 0)
-    }
-
-    /// The allocation weights: 0 for programs on their slate, and for inelastic ones (which
-    /// [`Controller::allocate`] leaves out anyway).
-    fn weights(&self) -> Vec<f64> {
-        self.progs
-            .iter()
-            .map(|p| {
-                if p.slate || !p.elastic() {
-                    0.0
-                } else {
-                    p.p.weight * p.complexity.unwrap_or(1.0).max(1.0).powf(self.cfg.alpha)
-                }
-            })
-            .collect()
-    }
-
-    /// Lowers every elastic program whose target `want` is below its encoder's, by at most
-    /// `max_step` (unless `stepped` is false), when the change is above `hysteresis`.
-    ///
-    /// An inelastic program's rising need is funded without the step limit: its access units
-    /// need the rate by a time the stream sets, and lowerings of 15 % a tick, each waiting for
-    /// its ticket and `D`, took four seconds to fund 2.1 Mbit/s from two encoders on a 10 Mbit/s
-    /// pool (measured in the server, 2026-11-30), more than the passthrough's notice.
-    fn decreases(&mut self, want: &[u64], hysteresis: f64, stepped: bool) -> Vec<Command> {
-        let mut out = Vec::new();
-        for (i, &w) in want.iter().enumerate() {
-            let p = &mut self.progs[i];
-            if p.pending.is_some() || !p.elastic() {
-                continue;
-            }
-            let cur = p.encoder;
-            let floor = if stepped {
-                (cur as f64 * (1.0 - self.cfg.max_step)) as u64
-            } else {
-                0
-            };
-            let to = w.max(floor).max(p.p.min_bps);
-            if to < cur && (cur - to) as f64 > cur as f64 * hysteresis {
-                p.encoder = to;
-                p.pending = Some(Pending::Lowering {
-                    to,
-                    ticket: None,
-                    release_at: None,
-                });
-                out.push(Command::Encoder {
-                    program: p.key,
-                    bps: to,
-                });
-            }
-        }
+        let core = &self.core;
+        self.soft.retain(|(k, _)| core.prog(*k).is_some());
         out
     }
 
@@ -884,101 +544,21 @@ impl Controller {
     pub fn tick(&mut self, now: u64) -> Vec<Command> {
         let mut out = self.poll(now);
         // Complexity per second of display time.
-        for p in &mut self.progs {
-            if p.shown > 0 {
-                let c = p.acc * 27e6 / p.shown as f64;
-                p.complexity = Some(match p.complexity {
-                    Some(old) => old + self.cfg.smoothing * (c - old),
-                    None => c,
-                });
-            }
-            p.acc = 0.0;
-            p.shown = 0;
+        for (_, s) in &mut self.soft {
+            s.close_tick(self.cfg.smoothing);
         }
-        let weights = self.weights();
-        let want = self.allocate(&weights);
+        let want = policy::allocate(&self.core, &self.weights());
         // A smaller pool or an inelastic need is on its way: every decrease it needs is made,
         // however small.
-        let hysteresis = if self.pending_pool.is_some() || self.funding() {
-            0.0
-        } else {
-            self.cfg.hysteresis
-        };
+        let any = self.core.pending_pool.is_some() || self.core.funding();
         // Decreases first: they start the release of budget.
-        let stepped = !self.funding();
-        out.extend(self.decreases(&want, hysteresis, stepped));
+        let stepped = !self.core.funding();
+        out.extend(self.core.decreases(&want, &self.cfg, any, stepped));
         // Inelastic needs before any increase; what they still wait for is not handed out.
-        out.extend(self.fund());
-        let waiting: u64 = self.progs.iter().map(Prog::deficit).sum();
+        out.extend(self.core.fund());
         // Increases, from what is free now (under the smaller pool, if one is on its way).
-        let mut free = self
-            .target_pool()
-            .saturating_sub(self.committed())
-            .saturating_sub(waiting);
-        for (i, &w) in want.iter().enumerate() {
-            let p = &mut self.progs[i];
-            if p.pending.is_some() || !p.elastic() || free == 0 {
-                continue;
-            }
-            let cur = p.encoder;
-            let ceil = (cur as f64 * (1.0 + self.cfg.max_step)) as u64;
-            let to = w.min(ceil).min(p.p.max_bps).min(p.mux + free);
-            if to > cur && (to - cur) as f64 > cur as f64 * self.cfg.hysteresis {
-                free -= to - p.mux.min(to);
-                p.mux = p.mux.max(to);
-                p.encoder = to;
-                out.push(Command::Mux {
-                    program: p.key,
-                    bps: p.mux,
-                });
-                out.push(Command::Encoder {
-                    program: p.key,
-                    bps: to,
-                });
-            }
-        }
+        out.extend(self.core.increases(&want, &self.cfg));
         out
-    }
-
-    /// Water-filling of the pool by weight within the limits, for the elastic programs, after
-    /// the inelastic programs' needs. An inelastic program's entry is its need.
-    fn allocate(&self, weights: &[f64]) -> Vec<u64> {
-        let n = self.progs.len();
-        let mut r: Vec<u64> = self.progs.iter().map(Prog::floor).collect();
-        let mut open: Vec<bool> = (0..n)
-            .map(|i| {
-                let p = &self.progs[i];
-                p.elastic() && p.p.max_bps > p.p.min_bps && weights[i] > 0.0
-            })
-            .collect();
-        let mut left = self.target_pool().saturating_sub(r.iter().sum());
-        for _ in 0..n {
-            let total: f64 = (0..n).filter(|&i| open[i]).map(|i| weights[i]).sum();
-            if left == 0 || total <= 0.0 {
-                break;
-            }
-            let mut used = 0;
-            let mut capped = false;
-            for i in 0..n {
-                if !open[i] {
-                    continue;
-                }
-                let share = (left as f64 * weights[i] / total) as u64;
-                let room = self.progs[i].p.max_bps - r[i];
-                let add = share.min(room);
-                if share >= room {
-                    open[i] = false;
-                    capped = true;
-                }
-                r[i] += add;
-                used += add;
-            }
-            left -= used.min(left);
-            if !capped {
-                break;
-            }
-        }
-        r
     }
 }
 
