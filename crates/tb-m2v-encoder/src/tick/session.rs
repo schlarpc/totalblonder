@@ -42,6 +42,8 @@ pub(crate) struct Session {
     pub slot: usize,
     /// With a pool: the slot of the ledger the session holds.
     pub held: Option<crate::pool::Held>,
+    /// With extents: the slot the session holds.
+    pub place: Option<tb_pool::extents::Place>,
     pub fps: f64,
     pub seq: SeqInfo,
     // input and GOP structure

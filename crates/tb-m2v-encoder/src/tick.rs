@@ -186,7 +186,10 @@
 //! ticks and are reused.
 
 mod batch;
+mod extents;
 mod session;
+
+pub use extents::{ExtentSpec, ExtentStats, QUANTUM_MAX, quantum};
 
 use std::collections::VecDeque;
 
@@ -623,6 +626,10 @@ pub struct Encoder {
     /// The pool the batches are placed by ([`Encoder::set_pool`]); without one they are laid
     /// out where the arenas have room when a session needs one.
     pool: Option<Pool>,
+    /// The extents the batches lie in ([`Encoder::set_extents`]).
+    ext: Option<extents::Extents>,
+    /// The tick before gave a picture up or failed: this one moves no session.
+    behind: bool,
     batches: Vec<Batch>,
     /// Ascending by id.
     sessions: Vec<Session>,
@@ -670,6 +677,8 @@ impl Encoder {
             tables: Box::new(tb_m2v_syntax::tables::tables()),
             h_tables: None,
             pool: None,
+            ext: None,
+            behind: false,
             batches: Vec::new(),
             sessions: Vec::new(),
             next_session: 0,
@@ -696,7 +705,11 @@ impl Encoder {
     /// stays for [`Encoder::reserve_device`] and [`Encoder::reserve_host`].
     pub fn set_pool(&mut self, plan: PoolPlan) -> Result<(), EncoderError> {
         self.between_ticks()?;
-        if self.pool.is_some() || !self.batches.is_empty() || self.h_tables.is_some() {
+        if self.pool.is_some()
+            || self.ext.is_some()
+            || !self.batches.is_empty()
+            || self.h_tables.is_some()
+        {
             return Err(EncoderError::State(
                 "the pool is set once, before the first session",
             ));
@@ -1021,8 +1034,9 @@ impl Encoder {
         let seq_par = tb_m2v_syntax::profile::check(&c.seq_config(), c.profile)?;
         let fps = f64::from(c.fps_n) / f64::from(c.fps_d);
         let pooled = self.pool.is_some();
+        let in_extents = self.ext.is_some();
         // (with a pool the batch is the one the ledger's slot is in, taken below)
-        let found = if pooled {
+        let found = if pooled || in_extents {
             None
         } else {
             self.batches
@@ -1052,7 +1066,12 @@ impl Encoder {
             }
         };
         // (the last step that can fail: a slot taken is a session opened)
-        let (bi, pool_slot) = if pooled {
+        let mut place = None;
+        let (bi, pool_slot) = if in_extents {
+            let (bi, at) = self.ext_take(c, self.next_session)?;
+            place = Some(at);
+            (bi, None)
+        } else if pooled {
             let (bi, slot, held) = self.pool_take(owner, c)?;
             (bi, Some((slot, held)))
         } else {
@@ -1066,9 +1085,10 @@ impl Encoder {
             }
         };
         let b = &mut self.batches[bi];
-        let slot = match pool_slot {
-            Some((slot, _)) => slot,
-            None => b.sess.iter().position(Option::is_none).unwrap_or(0),
+        let slot = match (pool_slot, place) {
+            (Some((slot, _)), _) => slot,
+            (None, Some(at)) => at.slot,
+            (None, None) => b.sess.iter().position(Option::is_none).unwrap_or(0),
         };
         // display units per frame period: fields, or frames of a progressive sequence
         let upf: u8 = if c.interlaced { 2 } else { 1 };
@@ -1148,6 +1168,7 @@ impl Encoder {
             batch: b.id,
             slot,
             held: pool_slot.map(|(_, h)| h),
+            place,
             fps,
             seq: SeqInfo {
                 width: c.w,
@@ -1318,10 +1339,14 @@ impl Encoder {
             au.last = true;
         }
         s.closed = true;
-        let (batch, slot) = (s.batch, s.slot);
+        let (batch, slot, id) = (s.batch, s.slot, s.id);
         // (the slot goes back to the pool's ledger with the batch's)
+        let place = s.place.take();
         if let (Some(h), Some(pool)) = (s.held.take(), self.pool.as_mut()) {
             pool.give(h);
+        }
+        if let Some(at) = place {
+            self.ext_give(at, id);
         }
         if let Some(bi) = self.bi(batch) {
             let b = &mut self.batches[bi];
@@ -1975,6 +2000,7 @@ impl Encoder {
             plan.main(Op::WaitFor(EventId::FRAMES));
         }
         self.setup(host, plan);
+        self.run_moves(plan);
         let Self {
             opt,
             batches,
@@ -2093,6 +2119,7 @@ impl Encoder {
                     }
                 }
                 self.setup_done(ok);
+                self.moves_done(ok);
                 if !ok {
                     plan.clear();
                     self.fail_tick(lost, true, now);
@@ -2225,6 +2252,7 @@ impl Encoder {
             b.setup_flying = false;
             b.fail_work(&mut self.sessions, &mut self.scratch, &mut self.gold);
         }
+        self.moves_done(false);
         self.lost |= lost;
         self.stats.failed = true;
         self.end_tick(now, 0.0);
@@ -2255,6 +2283,7 @@ impl Encoder {
             b.idle_steps = if b.used > 0 { 0 } else { b.idle_steps + 1 };
         }
         self.shed.steps += 1;
+        self.behind = self.stats.shed > 0 || self.stats.failed;
         self.state = State::Idle;
     }
 
@@ -2284,7 +2313,7 @@ impl Encoder {
     /// With a pool nothing is given back: a class's batch stays where it was planned, and a
     /// flexible region's batch goes when a session of another format takes the region.
     pub fn reap(&mut self, after: u64) {
-        if self.state != State::Idle || self.pool.is_some() {
+        if self.state != State::Idle || self.pool.is_some() || self.ext.is_some() {
             return;
         }
         let mut i = 0;

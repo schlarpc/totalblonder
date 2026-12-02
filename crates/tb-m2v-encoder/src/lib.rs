@@ -49,6 +49,6 @@ pub use pool::{PoolError, PoolPlan, PoolSpec};
 pub use tb_m2v_syntax::profile::{Color, Profile};
 pub use tb_m2v_syntax::{captions, profile};
 pub use tick::{
-    Encoder, EncoderError, FrameSource, Phase, SessionId, SessionSnapshot, SessionStats, Shown,
-    ShownError, Step, TickStats,
+    Encoder, EncoderError, ExtentSpec, ExtentStats, FrameSource, Phase, SessionId, SessionSnapshot,
+    SessionStats, Shown, ShownError, Step, TickStats,
 };

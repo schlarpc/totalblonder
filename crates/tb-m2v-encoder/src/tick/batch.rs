@@ -74,6 +74,9 @@ pub(crate) struct Batch {
     /// With a pool: the ledger of the batch's class or flexible regions, and its region
     /// there (0 for a class).
     pub pool: Option<(usize, usize)>,
+    /// With extents: the extent the batch lies in, and its kind.
+    pub extent: Option<usize>,
+    pub kind: usize,
     /// Session ids by slot.
     pub sess: Vec<Option<u32>>,
     pub used: u32,
@@ -162,6 +165,8 @@ impl Batch {
             host_block,
             h_frames_alt,
             pool: None,
+            extent: None,
+            kind: 0,
             sess: vec![None; n],
             used: 0,
             nstep: 0,

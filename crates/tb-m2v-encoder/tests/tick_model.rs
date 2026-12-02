@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use common::model::Model;
 use tb_device::sim::Fault;
 use tb_device::{
-    ArenaSizes, Device, DeviceError, EventId, HostBuf, Nanos, Op, Plan, StreamId, Ticket,
+    ArenaSizes, DevBuf, Device, DeviceError, EventId, HostBuf, Nanos, Op, Plan, StreamId, Ticket,
 };
 use tb_kernel_abi::{PIC_B, PIC_I, PIC_P, SessPar};
 use tb_m2v_encoder::layout::BatchLayout;
@@ -2018,4 +2018,208 @@ fn a_pool_grants_what_it_was_planned_for() {
         r.enc.open(&big),
         Err(EncoderError::PoolFull { .. })
     ));
+}
+
+/// A rig whose encoder lays its batches out in `cap` extents beyond a base arena, each large
+/// enough for `q` sessions of `c` and no more; all mapped. `budget`: bytes a tick may move.
+fn extents_rig(opt: EncoderOptions, c: &SessionConfig, q: u32, cap: usize, budget: u64) -> Rig {
+    let lay = |n| BatchLayout::new(c, n, false).unwrap();
+    let ext_len = (lay(q).dev_bytes + lay(q + 1).dev_bytes) / 2;
+    let slab_len = 4 * lay(q + 1).host_bytes;
+    let base = ArenaSizes {
+        device: 1 << 20,
+        host: (1 << 20) + cap as u64 * slab_len,
+    };
+    let mut r = Rig::with(opt, base);
+    // (the model's memory holds the extents too; the encoder's base arena is the first part)
+    r.dev = Model::new(ArenaSizes {
+        device: base.device + cap as u64 * ext_len,
+        host: base.host,
+    });
+    let spec = tb_m2v_encoder::ExtentSpec {
+        device: DevBuf::new(base.device, cap as u64 * ext_len),
+        ext_len,
+        slab_len,
+        cap,
+    };
+    assert_eq!(
+        tb_m2v_encoder::tick::quantum(c, &opt, ext_len, slab_len)
+            .unwrap()
+            .0,
+        q
+    );
+    r.enc.set_extents(spec).unwrap();
+    assert_eq!(
+        r.enc.set_extents(spec),
+        Err(EncoderError::State(
+            "the extents are set once, before the first session"
+        ))
+    );
+    for k in 0..cap {
+        assert!(r.enc.extent_map(k));
+    }
+    r.enc.set_move_budget(budget);
+    r
+}
+
+/// With extents (SPEC §13.4): sessions take slots of extents of their kind and are refused
+/// only without room; when sessions close, the ones left are moved together and an extent
+/// comes free for another kind or for the driver; and every session's stream is, byte for
+/// byte, that of the same run without any move. Frames come from host memory, so a frame
+/// waiting in the old slot's region when its session moves is part of what is compared.
+#[test]
+fn sessions_move_between_extents_and_code_the_same() {
+    for overlap in [false, true] {
+        let opt = EncoderOptions {
+            overlap,
+            ..EncoderOptions::default()
+        };
+        // the same commands to a rig that moves and to one that does not
+        let run = |budget: u64| {
+            let mut r = extents_rig(opt, &f1(), 3, 4, budget);
+            let mut open: Vec<SessionId> = Vec::new();
+            for _ in 0..7 {
+                assert!(r.enc.has_room(&f1()));
+                open.push(r.open(&f1()));
+            }
+            // three extents hold 3, 3 and 1; the fourth holds nothing
+            let st = r.enc.extent_stats().unwrap();
+            assert_eq!((st.mapped, st.spare, st.sessions, st.slots), (4, 1, 7, 9));
+            assert_eq!(r.enc.batch_count(), 3);
+            r.settle();
+            let mut moves = Vec::new();
+            for t in 0..40u64 {
+                for s in r.sessions.clone() {
+                    r.feed(s, u64::from(s.0) + 1);
+                }
+                r.tick();
+                moves.push(r.enc.extent_stats().unwrap().tick_moves);
+                if t == 9 {
+                    // two of the first extent's three sessions end
+                    end_session(&mut r, open[0]);
+                    end_session(&mut r, open[2]);
+                }
+            }
+            (r, open, moves)
+        };
+        let (mut moved, open, moves) = run(1 << 30);
+        let (still, _, none) = run(0);
+        assert_eq!(still.enc.extent_stats().unwrap().moves, 0);
+        // one session was moved, once: out of the extent with the fewest
+        assert!(moves.iter().chain(&none).all(|n| *n <= 1));
+        let st = moved.enc.extent_stats().unwrap();
+        assert_eq!((st.moves, st.spare, st.sessions, st.slots), (1, 2, 5, 6));
+        assert_eq!(still.enc.extent_stats().unwrap().spare, 1);
+        for s in &open[..] {
+            let (a, b) = (moved.stream(*s), still.stream(*s));
+            assert!(a.len() > 20 || *s == open[0] || *s == open[2]);
+            assert_eq!(a.len(), b.len());
+            for (x, y) in a.iter().zip(&b) {
+                assert_eq!(x, y, "overlap {overlap}: session {} differs", s.0);
+            }
+        }
+        // the extent that came free goes back to the driver, the other serves another kind
+        let spare = moved.enc.spare_extent().unwrap();
+        assert!(moved.enc.extent_unmap(spare));
+        assert!(!moved.enc.extent_unmap(spare));
+        assert_eq!(moved.enc.unmapped_extent(), Some(spare));
+        assert!(moved.enc.has_room(&f2()) && !moved.enc.has_slot(&f2()));
+        let other = moved.open(&f2());
+        assert!(moved.enc.has_slot(&f2()));
+        // f1 has one free slot left, and no extent that holds nothing
+        assert!(moved.enc.has_slot(&f1()));
+        let last = moved.open(&f1());
+        assert!(!moved.enc.has_room(&f1()));
+        assert_eq!(
+            moved.enc.open(&f1()).unwrap_err(),
+            EncoderError::PoolFull { w: 64, h: 48 }
+        );
+        // with the extent mapped again there is room
+        assert!(moved.enc.extent_map(spare));
+        assert!(moved.enc.has_room(&f1()));
+        moved.settle();
+        for _ in 0..12 {
+            for s in moved.sessions.clone() {
+                moved.feed(s, u64::from(s.0) + 1);
+            }
+            moved.tick();
+        }
+        for s in [other, last] {
+            assert!(moved.stream(s).len() >= 6);
+        }
+    }
+}
+
+/// A tick moves at most its budget, and at least one session when it moves at all; a plan
+/// that fails with moves in it leaves the moved sessions to start again with a key frame.
+#[test]
+fn moves_keep_to_the_budget() {
+    let opt = EncoderOptions::default();
+    let thin = |budget: u64| {
+        let mut r = extents_rig(opt, &f1(), 3, 5, budget);
+        let open: Vec<SessionId> = (0..12).map(|_| r.open(&f1())).collect();
+        r.settle();
+        // (no move while every extent is full)
+        r.enc.set_move_budget(0);
+        for s in r.sessions.clone() {
+            r.feed(s, 1);
+        }
+        r.tick();
+        // one session left in each of four extents: two of them can be emptied
+        for k in [0, 1, 3, 4, 6, 7, 9, 10] {
+            end_session(&mut r, open[k]);
+        }
+        r.enc.set_move_budget(budget);
+        r
+    };
+    // a budget below one session's bytes: one move a tick
+    let mut r = thin(1);
+    let mut per_tick = Vec::new();
+    for _ in 0..6 {
+        for s in r.sessions.clone() {
+            r.feed(s, 1);
+        }
+        r.tick();
+        per_tick.push(r.enc.extent_stats().unwrap().tick_moves);
+    }
+    assert_eq!(per_tick.iter().sum::<u32>(), 2, "{per_tick:?}");
+    assert!(per_tick.iter().all(|n| *n <= 1));
+    // four sessions in three slots a batch: two extents, three hold nothing
+    let st = r.enc.extent_stats().unwrap();
+    assert_eq!((st.spare, st.sessions, st.slots), (3, 4, 6));
+    // a large budget: both in one tick
+    let mut r = thin(1 << 30);
+    for s in r.sessions.clone() {
+        r.feed(s, 1);
+    }
+    r.tick();
+    let st = r.enc.extent_stats().unwrap();
+    assert_eq!((st.tick_moves, st.spare), (2, 3));
+    assert!(st.tick_moved_bytes > 0 && st.moved_bytes == st.tick_moved_bytes);
+    // a plan with moves in it fails: the sessions it moved code a key frame next
+    let mut r = thin(1 << 30);
+    for s in r.sessions.clone() {
+        r.feed(s, 1);
+    }
+    r.trouble.push((
+        Phase::Begin,
+        0,
+        Trouble::Fail(DeviceError::Failed { step: 0, code: 1 }),
+    ));
+    r.tick();
+    assert_eq!(r.enc.extent_stats().unwrap().tick_moves, 2);
+    let keys = |r: &Rig| {
+        r.sessions
+            .iter()
+            .filter(|s| r.enc.snapshot(**s).unwrap().need_key)
+            .count()
+    };
+    assert_eq!(keys(&r), 2);
+    for _ in 0..12 {
+        for s in r.sessions.clone() {
+            r.feed(s, 1);
+        }
+        r.tick();
+    }
+    assert_eq!(keys(&r), 0);
 }
