@@ -531,13 +531,14 @@ mod tests {
 
     /// What the ledger holds, checked as the contracts state it (`tb_pool::ledger::tight`:
     /// the budget counts what the inputs hold and nothing else, and only an input that is
-    /// let on holds a promise).
+    /// let on holds a promise; `left`: one told to leave is not let on).
     fn check(d: &Decoders, what: &str) {
         let l = &d.ledger;
         let held: u128 = l.inputs.iter().map(|i| u128::from(i.promised)).sum();
         assert_eq!(held, u128::from(l.budget.promised), "{what}: {l:?}");
         for i in &l.inputs {
             assert!(i.promised == 0 || i.allowed, "{what}: {i:?}");
+            assert!(!(i.leaving && i.allowed), "{what}: {i:?}");
         }
     }
 
@@ -671,13 +672,13 @@ mod tests {
         assert!(d.evict(256 * MIB, 512 * MIB + 300 * MIB).is_empty());
     }
 
-    /// FINDING (Verus: `sample` does not keep `tb_pool::ledger::left`). An input told to
-    /// leave is let on again before its thread has read the word (the threads read it once
-    /// a second): it never leaves, so it never reports that it has, and stays marked as
-    /// leaving for good. It can then not be told to leave again, and every later eviction
-    /// counts its decoder as memory that is about to come free.
+    /// FOUND by Verus (`sample` did not keep `tb_pool::ledger::left`), fixed 2026-12-02. An
+    /// input told to leave is let on again before its thread has read the word (the threads
+    /// read it once a second): it never leaves, so it never reports that it has, and it
+    /// stayed marked as leaving for good. It could then not be told to leave again, and
+    /// every later eviction counted its decoder as memory about to come free. Now the mark
+    /// goes when the word is taken back.
     #[test]
-    #[ignore = "finding: an input let on again while leaving stays marked as leaving"]
     fn one_told_to_leave_and_let_on_again_can_leave_again() {
         let (mut d, key, free) = settled(2, 0);
         // the decoders have opened (40 MiB each); 226 MiB are free beyond the floor

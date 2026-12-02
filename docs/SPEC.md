@@ -3909,7 +3909,11 @@ says (below). *restart*: refused.
     Their threads are told
     (`Regions::allow(i, false)`), the placement governor has them in software at once
     (`set_top`), and while the extent is waited for nobody is let on (`set_hold`); they
-    come back when the card has room. Tested as a ledger
+    come back when the card has room. One let on again before its thread has reported
+    that it left is no longer leaving: the word is taken back and its decoder stays where
+    it is (until 2026-12-02 it stayed marked as leaving for good, could not be told to
+    leave again, and every later eviction counted its decoder as memory about to come
+    free; test `one_told_to_leave_and_let_on_again_can_leave_again`). Tested as a ledger
     (`decoders_leave_the_card_for_an_extent`); not run on a card (above). **Not built:** a
     program of lower importance stepping down to make room (when no decoder is left on the
     card to give, the session still waits, and the log says so); the picture regions of

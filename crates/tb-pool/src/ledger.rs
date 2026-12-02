@@ -21,9 +21,15 @@
 //!   `a_promise_is_not_lost_when_its_holder_leaves_and_comes_back`; until 2026-12-02 the
 //!   promise stayed with an input that was not let on, the next promise was written over
 //!   it, and the budget counted the first for good).
-//! - **One told to leave is not let on** ([`left`]): kept by `start`, `report` and `evict`.
-//!   **Not kept by `sample`**: it lets an input on again that is still leaving, and the
-//!   mark stays (`one_told_to_leave_and_let_on_again_can_leave_again`, ignored).
+//! - **One told to leave is not let on** ([`left`]): kept by every step. `sample` may let
+//!   an input on again before its thread has reported that it left: the word is taken
+//!   back, and the mark with it (`one_told_to_leave_and_let_on_again_can_leave_again`;
+//!   until 2026-12-02 the mark stayed for good, the input could not be told to leave again
+//!   and every later eviction counted its decoder as memory about to come free). The
+//!   contract written from SPEC had it the other way (`blind::post_sample`: nobody still
+//!   leaving is let on). That is more than SPEC says ("they come back when the card has
+//!   room") and costs the input a minute in software for nothing when the card has room
+//!   again within the second: an error of the contract, decided for the code's reading.
 //! - **One account**: when `start` or `sample` lets an input on, the free memory read (less
 //!   what is held for the server) holds every promise the budget counts and the floor.
 //! - **Who leaves**: every input `evict` returns could give (on the card, let on, not
@@ -472,11 +478,9 @@ impl Ledger {
     /// budget lowered by them; each input let on waited, holds the promise the budget made
     /// it `now`, and nobody else's leave changes; the indices rise; if any is let on, the
     /// free memory read, less what is held for the server, holds every promise the budget
-    /// counts and the floor. A tight ledger stays tight.
-    ///
-    /// **Not proven, because it does not hold**: that one told to leave is not let on
-    /// (`left`). An input that waits is let on whether or not it is still leaving, and
-    /// keeps the mark.
+    /// counts and the floor. A tight ledger stays tight. One let on is no longer leaving
+    /// (it was told to leave and has not yet: the word is taken back), so nobody who is
+    /// leaving is let on (`left`).
     pub fn sample(&mut self, now: u64, in_use_not_ours: u64, free: u64, settle: u64) -> (r: (
         Vec<usize>,
         bool,
@@ -491,6 +495,7 @@ impl Ledger {
             final(self).prior == old(self).prior,
             counted(*final(self)),
             tight(*old(self)) ==> tight(*final(self)),
+            left(old(self).inputs@) ==> left(final(self).inputs@),
             // who is let on
             forall|j: int|
                 0 <= j < r.0@.len() ==> {
@@ -498,6 +503,7 @@ impl Ledger {
                     &&& i < old(self).inputs@.len()
                     &&& !old(self).inputs@[i].allowed
                     &&& final(self).inputs@[i].allowed
+                    &&& !final(self).inputs@[i].leaving
                     &&& final(self).inputs@[i].since == now
                 },
             forall|a: int, b: int| 0 <= a < b < r.0@.len() ==> #[trigger] r.0@[a] < #[trigger] r.0@[b],
@@ -506,7 +512,7 @@ impl Ledger {
                 0 <= i < old(self).inputs@.len() ==> {
                     let (x, y) = (old(self).inputs@[i], #[trigger] final(self).inputs@[i]);
                     &&& y.kind == x.kind && y.on_card == x.on_card && y.need == x.need && y.prio == x.prio
-                        && y.leaving == x.leaving
+                    &&& y.leaving == (x.leaving && !(y.allowed && !x.allowed))
                     &&& x.allowed ==> y.allowed
                     &&& y.allowed && !x.allowed ==> exists|j: int| 0 <= j < r.0@.len() && #[trigger] r.0@[j] == i
                     // the promises that are old enough are settled, the others stand
@@ -712,7 +718,7 @@ impl Ledger {
                     0 <= i < k ==> {
                         let (x, y) = (e1[i], #[trigger] self.inputs@[i]);
                         &&& y.kind == x.kind && y.on_card == x.on_card && y.need == x.need && y.prio == x.prio
-                            && y.leaving == x.leaving
+                        &&& y.leaving == (x.leaving && !(y.allowed && !x.allowed))
                         &&& x.allowed ==> y == x
                         &&& y.allowed && !x.allowed ==> y.since == now && exists|j: int|
                             0 <= j < let_on@.len() && #[trigger] let_on@[j] == i
@@ -731,7 +737,8 @@ impl Ledger {
                 }
                 let x = self.inputs[k];
                 let ghost before = self.inputs@;
-                self.inputs[k] = Input { allowed: true, promised: want, since: now, ..x };
+                // (one told to leave that has not left yet: the word is taken back)
+                self.inputs[k] = Input { allowed: true, promised: want, since: now, leaving: false, ..x };
                 proof {
                     lemma_held_update(before, k as int, self.inputs@[k as int], n as nat);
                     assert(self.inputs@ == before.update(k as int, self.inputs@[k as int]));
