@@ -177,6 +177,10 @@ pub struct EncoderOptions {
     /// `tb_device::kernel::XF_BLOCKS`. Which is fastest is the card's; the engine sets it,
     /// from its device's usual choice or from a timing at start (`tb_engine::calibrate`).
     pub xf_blocks: u32,
+    /// How the motion kernels add up their differences (`tb_device::kernel::Sad`). Which is
+    /// fastest is the card's; the engine sets it as it sets `xf_blocks`. The coded streams
+    /// do not depend on it.
+    pub sad: tb_device::kernel::Sad,
 }
 
 impl Default for EncoderOptions {
@@ -192,6 +196,7 @@ impl Default for EncoderOptions {
             split_plans: false,
             frames_event: false,
             xf_blocks: tb_kernel_abi::XB as u32,
+            sad: tb_device::kernel::Sad::Plain,
         }
     }
 }

@@ -59,6 +59,8 @@ pub(crate) struct Batch {
     pub id: u32,
     /// 8x8 blocks per thread block of the transform kernel (`EncoderOptions::xf_blocks`).
     pub xf_blocks: u32,
+    /// The form of the motion kernels (`EncoderOptions::sad`).
+    pub sad: tb_device::kernel::Sad,
     /// The configuration the batch was made for.
     pub fmt: SessionConfig,
     /// Every buffer, at its place in the arenas.
@@ -143,13 +145,14 @@ impl Batch {
         dev_block: (u64, u64),
         host_block: (u64, u64),
         h_frames_alt: Option<HostBuf>,
-        xf_blocks: u32,
+        (xf_blocks, sad): (u32, tb_device::kernel::Sad),
     ) -> Self {
         let n = lay.geo.n.unsigned_abs() as usize;
         let mbh = lay.geo.mbh.unsigned_abs() as usize;
         Self {
             id,
             xf_blocks,
+            sad,
             fmt: *fmt,
             lay,
             dev_block,
@@ -778,7 +781,7 @@ impl Batch {
                 dsel: SL_ZERO,
             });
             launch(plan, m, k, nme as u64 * ysz / 64, BS);
-            let k = Kernel::Me(Me {
+            let k = Me {
                 g,
                 b,
                 par: l.d_par,
@@ -786,9 +789,10 @@ impl Batch {
                 na: nme as i32,
                 prev: l.d_info,
                 out: l.d_info_me,
-            });
+            }
+            .with_sad(self.sad);
             launch(plan, m, k, nme as u64 * nmb, ME_BS);
-            let k = Kernel::MvSmooth(MvSmooth {
+            let k = MvSmooth {
                 g,
                 b,
                 par: l.d_par,
@@ -796,11 +800,12 @@ impl Batch {
                 na: nme as i32,
                 input: l.d_info_me,
                 out: l.d_info,
-            });
+            }
+            .with_sad(self.sad);
             launch(plan, m, k, nme as u64 * nmb, BS);
         }
         let code = l.d_list[List::Code as usize];
-        let k = Kernel::MbStat(MbStat {
+        let k = MbStat {
             g,
             ring_y: b.ring_y,
             ring_stride: b.ring_stride,
@@ -809,7 +814,8 @@ impl Batch {
             na: na as i32,
             info: l.d_info,
             act: l.d_act,
-        });
+        }
+        .with_sad(self.sad);
         launch(plan, m, k, na as u64 * nmb, BS);
         // ---- transform and statistics
         self.xf(List::Code, na, plan);

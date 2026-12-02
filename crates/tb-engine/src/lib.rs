@@ -18,4 +18,4 @@ pub mod engine;
 pub mod rng;
 
 pub use device::{Guarded, TickDevice};
-pub use engine::{Engine, EngineError};
+pub use engine::{Engine, EngineError, Kernels};

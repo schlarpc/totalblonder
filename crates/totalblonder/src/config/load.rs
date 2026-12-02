@@ -312,6 +312,23 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
             }
         },
     };
+    let (sums, l) = cx.or(
+        &tgpu.key("motion_sums"),
+        &f.tuning.gpu.motion_sums,
+        "auto".to_owned(),
+    );
+    let motion_sums = match sums.as_str() {
+        "auto" => MotionSums::Auto,
+        "usual" => MotionSums::Usual,
+        x => match tb_device::kernel::Sad::from_name(x) {
+            Some(s) => MotionSums::Fixed(s),
+            None => {
+                return Err(l.err(format!(
+                    "{x:?}: \"auto\", \"usual\", \"plain\" or \"accumulated\""
+                )));
+            }
+        },
+    };
     let (spare_sessions, l) = cx.or(
         &tgpu.key("spare_sessions"),
         &f.tuning.gpu.spare_sessions,
@@ -777,6 +794,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
         guide,
         video,
         transform_blocks,
+        motion_sums,
         spare_sessions,
         decode,
         card,

@@ -596,15 +596,20 @@ audio's first PTS equal to the video's; a program added by reload: its video's f
 418 ms before its audio's, its audio's first PTS 14 ms after its video's (the next audio
 frame); `tb-ts-verify` nothing at S1 to S3. **Not yet run on the plant.**
 
-**The transform kernel's thread blocks** (`crate::calibration`). The fastest size of thread
-block is a property of the card, its driver, the kernels and the formats coded
-(`tb_engine::calibrate`). With `auto` it is kept in the state file (§13.3) under a key of
+**The kernels with a choice** (`crate::calibration`). The image has the transform kernel in
+four sizes of thread block (`[tuning.gpu] transform_blocks`) and the motion kernels in two
+forms of adding up their sums (`[tuning.gpu] motion_sums`: `plain`, or `accumulated` through
+NVIDIA's difference instruction; `tb_device::kernel::Sad`). The coded streams do not depend
+on either. The fastest choice is a property of the card, its driver, the kernels and the
+formats coded (`tb_engine::calibrate`: the sizes first, then the forms with the size chosen,
+where they are different code). With `auto` it is kept in the state file (§13.3) under a key of
 exactly these: the runtime, the card's name and PCI bus id, the driver's version, a digest
 of the kernel image and the MPEG-2 formats of the plant. A start that finds it there takes
 it. One that does not (a new card, driver, build of the kernels or set of formats) runs with
-the card's usual size (the one measured fastest on the one card of its kind that was
-measured), logs once at `warn` that no timed choice exists and how to get one, and exports
-`gpu_transform_blocks_timed 0` (1 when the size that runs was timed). **A running server never
+the card's usual kernels (those measured fastest on the one card of its kind that was
+measured: the RTX 2000 Ada's 8 blocks and plain sums, the RX 7900 XTX's 64 blocks), logs once at `warn` that no timed choice exists and how to get one, and exports
+`gpu_transform_blocks_timed 0` (1 when the kernels that run were timed; the gauge exists when
+either setting is `auto`). A setting that is not `auto` stands whatever is kept. **A running server never
 times on its own [changed 2026-12-01].** Until then a start without a choice timed the sizes
 10 s after `running`, beside the live encoder. Measured on the plant (RTX 2000 Ada, CUDA): the
 timing took 1.47 s, one hub tick ran 20.4 ms against its 16.7 ms, the muxes skipped 196 and
@@ -620,7 +625,7 @@ request:
   `--if-missing` first reads the card's identity without a context
   (`tb_device_gpu::identify`: the runtime's initialization alone) and times only when the
   state file has no choice under the key; where a start would not use a timing (the
-  reference kernels, `transform_blocks` not `auto`, no MPEG-2 program, no state file) it does
+  reference kernels, neither setting `auto`, no MPEG-2 program, no state file) it does
   nothing and succeeds. The NixOS module's `calibrateBeforeStart` runs it as `ExecStartPre`
   (off by default, GUIDE §11: the check is paid at every start, 0.07 s for the whole command
   on bagel's HIP; CUDA's initialization on the plant was not measured).
@@ -3011,8 +3016,9 @@ holds only what must survive a restart:
   restarts and stay unchanged when content is unchanged (§7.3).
 - `source_ids`: the service each source_id was given to. A source_id that served one service
   is never given to another (§7.1); the server refuses to start on one.
-- `transform_blocks`: per card, the transform kernel's thread blocks the last timing chose,
-  with the key it was measured under (§5.6). A start uses it only under the same key. Only
+- `transform_blocks`: per card, the transform kernel's thread blocks and the motion kernels'
+  form (`motion_sums`) the last timing chose, with the key it was measured under (§5.6). An
+  entry without `motion_sums` (kept before 2026-12-01) is not used. A start uses it only under the same key. Only
   `totalblonder --calibrate` and `POST /api/gpu/calibrate` write it.
 
 Without a state file nothing is kept; the server warns and exports `state_persisted 0`. The

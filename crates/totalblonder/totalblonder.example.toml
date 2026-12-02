@@ -250,10 +250,13 @@ pacing = "auto"               # who sends each datagram at its time: "auto" (the
 kind = "auto"                 # "auto" (the card the host has), "cuda", "hip" or "ref" (the reference
                               # kernels on the CPU: tests and offline runs)
 transform_blocks = "auto"     # the transform kernel's thread blocks: "auto" (timed on the card once, kept
-                              # in the state file per card, driver, kernels and formats, and timed again
-                              # in the background after a start that finds none; POST /api/gpu/calibrate
-                              # times them on request), "usual" (what the measured card of the kind ran
-                              # with), "8", "16", "32", "64"
+                              # in the state file per card, driver, kernels and formats; never timed by
+                              # the running server on its own: `totalblonder --calibrate` times them off
+                              # the air, POST /api/gpu/calibrate on air), "usual" (what the measured card
+                              # of the kind ran with), "8", "16", "32", "64"
+motion_sums = "auto"          # how the motion kernels add up pixel differences: "auto" (timed and kept with
+                              # the thread blocks), "usual", "plain" or "accumulated" (the running sum fed
+                              # through NVIDIA's difference instruction; the same code as "plain" on AMD)
 spare_sessions = 1            # room the GPU keeps for a reload (SPEC §13.4): per format of the MPEG-2
                               # programs' ladders this many more MPEG-2 sessions, and this many more H.264
                               # pictures of the largest format (0 to 8)

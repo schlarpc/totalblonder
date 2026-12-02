@@ -516,7 +516,7 @@ impl Format {
     }
 }
 
-/// The size of thread block the transform kernel runs in (`video.transform_blocks`): the
+/// The size of thread block the transform kernel runs in (`[tuning.gpu] transform_blocks`): the
 /// fastest size is the card's, and only two cards were measured (`tb_engine::calibrate`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransformBlocks {
@@ -528,6 +528,19 @@ pub enum TransformBlocks {
     Usual,
     /// This many 8x8 blocks (8, 16, 32 or 64); no timing.
     Fixed(u32),
+}
+
+/// The form of the motion kernels (`[tuning.gpu] motion_sums`, `tb_device::kernel::Sad`):
+/// the faster one is the card's, and two NVIDIA cards that were measured disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MotionSums {
+    /// As timed on the card before, kept with the transform kernel's size
+    /// ([`TransformBlocks::Auto`]); a start that finds none runs with the usual form.
+    Auto,
+    /// What the one measured card of the device's kind ran fastest with; no timing.
+    Usual,
+    /// This form; no timing.
+    Fixed(tb_device::kernel::Sad),
 }
 
 /// How the video encoder runs.
@@ -1331,6 +1344,8 @@ pub struct Plant {
     pub video: VideoDevice,
     /// The transform kernel's thread blocks.
     pub transform_blocks: TransformBlocks,
+    /// The form of the motion kernels.
+    pub motion_sums: MotionSums,
     /// Room the GPU's arenas keep for what a reload adds (`[tuning.gpu] spare_sessions`,
     /// SPEC §13.4): per format of the MPEG-2 programs' ladders this many more MPEG-2
     /// sessions, and this many more H.264 pictures of the plant's largest format.

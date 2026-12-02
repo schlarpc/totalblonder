@@ -1063,6 +1063,7 @@ pub fn differences(a: &Plant, b: &Plant) -> Vec<Refusal> {
         "transform blocks",
         "the GPU is set up at start"
     );
+    field!(motion_sums, "motion sums", "the GPU is set up at start");
     field!(
         decode,
         "[input] decode",

@@ -650,6 +650,17 @@ kernels! {
     MvSmooth = "k_mvsmooth" {
         g: geo, b: bufs, par: ptr, list: ptr, na: int, input: ptr, out: ptr,
     }
+    /// `k_mbstat_acc`: `k_mbstat` with its sums carried in the difference instruction
+    /// ([`Sad::Accumulated`]).
+    MbStatAcc = "k_mbstat_acc" {
+        g: geo, ring_y: ptr, ring_stride: size, par: ptr, list: ptr, na: int, info: ptr, act: ptr,
+    }
+    /// `k_me_acc`: `k_me` with its sums carried in the difference instruction.
+    MeAcc = "k_me_acc" { g: geo, b: bufs, par: ptr, list: ptr, na: int, prev: ptr, out: ptr }
+    /// `k_mvsmooth_acc`: `k_mvsmooth` with its sums carried in the difference instruction.
+    MvSmoothAcc = "k_mvsmooth_acc" {
+        g: geo, b: bufs, par: ptr, list: ptr, na: int, input: ptr, out: ptr,
+    }
     /// `k_xf`: prediction, residual, forward DCT, zero-threshold histogram, in thread blocks
     /// of `tb_kernel_abi::XB` 8x8 blocks (eight threads each).
     Xf = "k_xf" {
@@ -803,6 +814,123 @@ impl Xf {
     }
 }
 
+/// How the motion kernels (`k_mbstat`, `k_me`, `k_mvsmooth`) add up the absolute differences
+/// of packed pixels. The sums are the same either way; which is faster is the card's (an RTX
+/// 3090 gains 8 to 9 % of the encoder's throughput from [`Sad::Accumulated`], an RTX 2000 Ada
+/// loses 2 to 3 %), so each kernel exists in both forms and the host times them
+/// (`tb_engine::calibrate`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Sad {
+    /// The four-byte sums of the difference intrinsic, added with ordinary additions.
+    #[default]
+    Plain,
+    /// The running sum fed through the difference instruction itself (CUDA's
+    /// `vabsdiff4 ... add`). On a runtime without such an instruction (HIP, the host) the
+    /// same code as [`Sad::Plain`].
+    Accumulated,
+}
+
+impl Sad {
+    /// Both forms, [`Sad::Plain`] first.
+    pub const ALL: [Sad; 2] = [Sad::Plain, Sad::Accumulated];
+
+    /// The form's name in settings, logs and the state file.
+    pub fn name(self) -> &'static str {
+        match self {
+            Sad::Plain => "plain",
+            Sad::Accumulated => "accumulated",
+        }
+    }
+
+    /// The form of this name.
+    pub fn from_name(name: &str) -> Option<Sad> {
+        Sad::ALL.into_iter().find(|s| s.name() == name)
+    }
+}
+
+impl MbStat {
+    /// The kernel of this form with these arguments.
+    pub fn with_sad(self, sad: Sad) -> Kernel {
+        let MbStat {
+            g,
+            ring_y,
+            ring_stride,
+            par,
+            list,
+            na,
+            info,
+            act,
+        } = self;
+        match sad {
+            Sad::Plain => Kernel::MbStat(self),
+            Sad::Accumulated => Kernel::MbStatAcc(MbStatAcc {
+                g,
+                ring_y,
+                ring_stride,
+                par,
+                list,
+                na,
+                info,
+                act,
+            }),
+        }
+    }
+}
+
+impl Me {
+    /// The kernel of this form with these arguments.
+    pub fn with_sad(self, sad: Sad) -> Kernel {
+        let Me {
+            g,
+            b,
+            par,
+            list,
+            na,
+            prev,
+            out,
+        } = self;
+        match sad {
+            Sad::Plain => Kernel::Me(self),
+            Sad::Accumulated => Kernel::MeAcc(MeAcc {
+                g,
+                b,
+                par,
+                list,
+                na,
+                prev,
+                out,
+            }),
+        }
+    }
+}
+
+impl MvSmooth {
+    /// The kernel of this form with these arguments.
+    pub fn with_sad(self, sad: Sad) -> Kernel {
+        let MvSmooth {
+            g,
+            b,
+            par,
+            list,
+            na,
+            input,
+            out,
+        } = self;
+        match sad {
+            Sad::Plain => Kernel::MvSmooth(self),
+            Sad::Accumulated => Kernel::MvSmoothAcc(MvSmoothAcc {
+                g,
+                b,
+                par,
+                list,
+                na,
+                input,
+                out,
+            }),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -831,7 +959,75 @@ mod tests {
         assert_eq!(k.args().as_slice().len(), 15);
         assert_eq!(k.name(), "k_recon");
         assert_eq!(Kernel::NAMES[k.index()], "k_recon");
-        assert_eq!(Kernel::NAMES.len(), 27);
+        assert_eq!(Kernel::NAMES.len(), 30);
+    }
+
+    #[test]
+    fn the_forms_of_a_motion_kernel_take_the_same_arguments() {
+        let d = |o| DevBuf::new(o, 64);
+        let g = Geo {
+            n: 2,
+            w: 48,
+            ..Geo::default()
+        };
+        let b = BufsRef {
+            ring_y: d(64),
+            ring_stride: 7,
+            ..BufsRef::default()
+        };
+        let me = Me {
+            g,
+            b,
+            par: d(128),
+            list: d(192),
+            na: 2,
+            prev: d(256),
+            out: d(320),
+        };
+        let sm = MvSmooth {
+            g,
+            b,
+            par: d(128),
+            list: d(192),
+            na: 2,
+            input: d(256),
+            out: d(320),
+        };
+        let st = MbStat {
+            g,
+            ring_y: d(64),
+            ring_stride: 7,
+            par: d(128),
+            list: d(192),
+            na: 2,
+            info: d(256),
+            act: d(320),
+        };
+        for (plain, acc, name) in [
+            (
+                me.with_sad(Sad::Plain),
+                me.with_sad(Sad::Accumulated),
+                "k_me",
+            ),
+            (
+                sm.with_sad(Sad::Plain),
+                sm.with_sad(Sad::Accumulated),
+                "k_mvsmooth",
+            ),
+            (
+                st.with_sad(Sad::Plain),
+                st.with_sad(Sad::Accumulated),
+                "k_mbstat",
+            ),
+        ] {
+            assert_eq!(plain.name(), name);
+            assert_eq!(acc.name(), format!("{name}_acc"));
+            assert_eq!(plain.args().as_slice(), acc.args().as_slice());
+        }
+        for s in Sad::ALL {
+            assert_eq!(Sad::from_name(s.name()), Some(s));
+        }
+        assert_eq!(Sad::from_name("fast"), None);
     }
 
     #[test]

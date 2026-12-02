@@ -56,6 +56,10 @@ pub trait Runtime: sys::Api + 'static {
     /// of this runtime that was measured (`tb_kernel_abi::XB`: RTX 2000 Ada; `XB_HIP`: RX 7900
     /// XTX). A starting point, not a property of the vendor.
     const XF_BLOCKS: u32;
+    /// The forms of the motion kernels that are different code in this runtime's image, the
+    /// usual one first (`tb_device::kernel::Sad`): the one that was faster on the card that
+    /// stands for `XF_BLOCKS`. A starting point as well.
+    const SADS: &'static [tb_device::kernel::Sad];
     /// The status that reads "not finished yet" from a stream or event query.
     const NOT_READY: Status;
     /// The status `restore` records while the context is being made again.

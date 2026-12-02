@@ -250,6 +250,7 @@ impl Runtime for Hip {
         symbols: include_str!(env!("TB_KERNEL_SYMBOLS_HIP")),
     };
     const XF_BLOCKS: u32 = tb_kernel_abi::XB_HIP as u32;
+    const SADS: &'static [tb_device::kernel::Sad] = &[tb_device::kernel::Sad::Plain];
     const NOT_READY: Status = hipErrorNotReady;
     const CONTEXT_IS_DESTROYED: Status = hipErrorContextIsDestroyed;
     fn context_lost(s: Status) -> bool {

@@ -2,6 +2,7 @@
 //! choice between hybrid and blocking waits, device-side times. Implemented for the two
 //! adapters and for [`Guarded`], which adds the check of the host-arena rule to either.
 
+use tb_device::kernel::Sad;
 use tb_device::sim::HostGuard;
 use tb_device::{ArenaSizes, Completion, Device, DeviceError, Nanos, Plan, Ticket};
 use tb_device_gpu::{GpuDevice, Runtime, WaitMode};
@@ -17,6 +18,12 @@ pub trait TickDevice: Device {
     /// on the card at hand.
     fn xf_blocks(&self) -> u32 {
         tb_m2v_encoder::EncoderOptions::default().xf_blocks
+    }
+    /// The forms of the motion kernels that are different code on this device, the usual one
+    /// first (`EncoderOptions::sad`); [`crate::calibrate`] times them on the card at hand
+    /// when there is more than one.
+    fn sads(&self) -> &'static [Sad] {
+        &[Sad::Plain]
     }
     /// Block in the driver at once instead of the hybrid wait.
     fn set_blocking(&mut self, _blocking: bool) {}
@@ -40,6 +47,9 @@ impl<R: Runtime> TickDevice for GpuDevice<R> {
     }
     fn xf_blocks(&self) -> u32 {
         R::XF_BLOCKS
+    }
+    fn sads(&self) -> &'static [Sad] {
+        R::SADS
     }
     fn set_blocking(&mut self, blocking: bool) {
         self.set_wait_mode(if blocking {
@@ -171,6 +181,9 @@ impl<D: TickDevice> TickDevice for Guarded<D> {
     }
     fn xf_blocks(&self) -> u32 {
         self.inner.xf_blocks()
+    }
+    fn sads(&self) -> &'static [Sad] {
+        self.inner.sads()
     }
     fn set_blocking(&mut self, blocking: bool) {
         self.inner.set_blocking(blocking);

@@ -90,15 +90,25 @@ __global__ void k_set_mode(MbInfo *info, int nmb, const int *list, int na, int m
 // ---- packed-pixel helpers (four pixels per 32-bit word; rows of all planes are 4-byte aligned
 // because the padded width is a multiple of 16; the planes are allocated with guard bytes on
 // both sides so that an aligned load may start up to 4 bytes before a row and end 8 after it).
+// Sum of absolute differences of sixteen packed pixels, added to `acc`. ACC chooses how the
+// sum is carried on CUDA: 0 adds the four results of the byte-difference intrinsic with
+// ordinary additions; 1 feeds the running sum through the instruction itself
+// (vabsdiff4 ... add), which a caller's row or block sum then stays in. The values are the
+// same. Which is faster is the card's (8 to 9 % of the encoder's throughput for 1 on an RTX
+// 3090, 2 to 3 % for 0 on an RTX 2000 Ada: docs/notes/gpu-load-and-power.md 7), so the motion
+// kernels exist in both forms (k_mbstat, k_me, k_mvsmooth and their _acc forms) and the host
+// times them. On HIP and on the host both forms are the same code.
+template <int ACC>
 __device__ inline unsigned sad4w(const uint32_t *a, const uint32_t *b, unsigned acc = 0) {
 #ifdef __CUDA_ARCH__
+  if (ACC) {
   #pragma unroll
-  for (int i = 0; i < 4; i++)
-    asm("vabsdiff4.u32.u32.u32.add %0, %1, %2, %0;" : "+r"(acc) : "r"(a[i]), "r"(b[i]));
-  return acc;
-#else
-  return acc + __vsadu4(a[0], b[0]) + __vsadu4(a[1], b[1]) + __vsadu4(a[2], b[2]) + __vsadu4(a[3], b[3]);
+    for (int i = 0; i < 4; i++)
+      asm("vabsdiff4.u32.u32.u32.add %0, %1, %2, %0;" : "+r"(acc) : "r"(a[i]), "r"(b[i]));
+    return acc;
+  }
 #endif
+  return acc + (__vsadu4(a[0], b[0]) + __vsadu4(a[1], b[1]) + __vsadu4(a[2], b[2]) + __vsadu4(a[3], b[3]));
 }
 __device__ inline void avg4w(const uint32_t *a, const uint32_t *b, uint32_t *o) {
   o[0] = __vavgu4(a[0], b[0]); o[1] = __vavgu4(a[1], b[1]); o[2] = __vavgu4(a[2], b[2]); o[3] = __vavgu4(a[3], b[3]);
@@ -108,7 +118,8 @@ __device__ inline void avg4w(const uint32_t *a, const uint32_t *b, uint32_t *o) 
 // (b) spatial activity for adaptive quantization, after MPEG-2 Test Model 5 step 3:
 // 1 + the smallest variance of the four frame-organized (and, when interlaced, the four
 // field-organized) 8x8 luminance blocks.
-__global__ void k_mbstat(Geo g, const uint8_t *ring_y, size_t ring_stride, const SessPar *par, const int *list, int na,
+template <int ACC>
+__device__ __forceinline__ void mbstat_body(Geo g, const uint8_t *ring_y, size_t ring_stride, const SessPar *par, const int *list, int na,
                          MbInfo *info, uint16_t *act) {
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= na * g.nmb) return;
@@ -121,8 +132,8 @@ __global__ void k_mbstat(Geo g, const uint8_t *ring_y, size_t ring_stride, const
   for (int j = 0; j < 16; j++) {
     const uint32_t *rp = (const uint32_t *)(p + (size_t)j * g.w);
     uint32_t r[4] = {rp[0], rp[1], rp[2], rp[3]};
-    if (j >= 1) dframe = sad4w(r, r1, dframe);
-    if (j >= 2) dfield = sad4w(r, r2, dfield);
+    if (j >= 1) dframe = sad4w<ACC>(r, r1, dframe);
+    if (j >= 2) dfield = sad4w<ACC>(r, r2, dfield);
 #pragma unroll
     for (int hb = 0; hb < 2; hb++) {
       unsigned sm = __vsadu4(r[2 * hb], 0) + __vsadu4(r[2 * hb + 1], 0);
@@ -146,6 +157,8 @@ __global__ void k_mbstat(Geo g, const uint8_t *ring_y, size_t ring_stride, const
   // 15 line pairs against 14: scale, and ask for a clear win before leaving frame DCT
   info[mbi].dct_type = ft ? (dfield * 15 + 14 * 15 * 64 < dframe * 14) : 0;
 }
+__global__ void k_mbstat(Geo g, const uint8_t *ring_y, size_t ring_stride, const SessPar *par, const int *list, int na, MbInfo *info, uint16_t *act) { mbstat_body<0>(g, ring_y, ring_stride, par, list, na, info, act); }
+__global__ void k_mbstat_acc(Geo g, const uint8_t *ring_y, size_t ring_stride, const SessPar *par, const int *list, int na, MbInfo *info, uint16_t *act) { mbstat_body<1>(g, ring_y, ring_stride, par, list, na, info, act); }
 
 // Exact four-sample half-sample average of packed bytes, (a + b + c + d + 2) >> 2 per byte (7.6.4).
 __device__ inline uint32_t avg4x(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
@@ -187,6 +200,7 @@ struct FieldRes { int mvx[2], mvy[2], sel[2]; unsigned sad[2]; };
 // full-sample field vector, eight neighbors, packed pixels read straight from the planes.
 // cur points at the macroblock's first line of that field; ref is the reference frame plane.
 // (x0, L0): position of the block in the reference field `sel` (pixels, field lines).
+template <int ACC>
 __device__ inline unsigned field_refine(const uint8_t *cur, const uint8_t *ref, int w, int h, int x0, int L0, int sel,
                                         unsigned sad_full, int *ox_out, int *oy_out) {
   int hf = h >> 1;
@@ -211,13 +225,13 @@ __device__ inline unsigned field_refine(const uint8_t *cur, const uint8_t *ref, 
     if (i >= 0 && i <= 7) {
       const uint32_t *cp = (const uint32_t *)(cur + (size_t)(2 * i) * w);
       cw[0] = cp[0]; cw[1] = cp[1]; cw[2] = cp[2]; cw[3] = cp[3];
-      acc[0] = sad4w(cw, hL, acc[0]); acc[1] = sad4w(cw, hR, acc[1]);
+      acc[0] = sad4w<ACC>(cw, hL, acc[0]); acc[1] = sad4w<ACC>(cw, hR, acc[1]);
     }
     if (i >= 0) {
       uint32_t V[4], DL[4], DR[4];
       avg4w(pC, C, V); avg4w(pL, hL, DL); avg4w(pR, hR, DR);
-      if (i <= 7) { acc[2] = sad4w(cw, V, acc[2]); acc[4] = sad4w(cw, DL, acc[4]); acc[5] = sad4w(cw, DR, acc[5]); }
-      if (i >= 1) { acc[3] = sad4w(cprev, V, acc[3]); acc[6] = sad4w(cprev, DL, acc[6]); acc[7] = sad4w(cprev, DR, acc[7]); }
+      if (i <= 7) { acc[2] = sad4w<ACC>(cw, V, acc[2]); acc[4] = sad4w<ACC>(cw, DL, acc[4]); acc[5] = sad4w<ACC>(cw, DR, acc[5]); }
+      if (i >= 1) { acc[3] = sad4w<ACC>(cprev, V, acc[3]); acc[6] = sad4w<ACC>(cprev, DL, acc[6]); acc[7] = sad4w<ACC>(cprev, DR, acc[7]); }
     }
     for (int q = 0; q < 4; q++) { pC[q] = C[q]; pL[q] = hL[q]; pR[q] = hR[q]; cprev[q] = cw[q]; }
   }
@@ -237,6 +251,7 @@ __device__ inline unsigned field_refine(const uint8_t *cur, const uint8_t *ref, 
 // Full-sample search of one field of the macroblock (16 x 8 field lines) in reference field
 // `sel`, the nine positions around (x0, L0) (pixels, field lines), packed pixels. Updates the
 // best SAD and position when it finds a better one; returns true in that case.
+template <int ACC>
 __device__ inline bool field_seed(const uint8_t *cur, const uint8_t *ref, int w, int h, int x0, int L0, int sel,
                                   unsigned *best, int *bx, int *bl) {
   int hf = h >> 1;
@@ -259,9 +274,9 @@ __device__ inline bool field_seed(const uint8_t *cur, const uint8_t *ref, int w,
 #pragma unroll
       for (int q = 0; q < 4; q++) t[q] = __funnelshift_r(A[q], A[q + 1], 8 * dx);
       // reference line i serves current line i - dy for dy = -1, 0, 1
-      if (i + 1 <= 7) acc[dx] = sad4w(cn, t, acc[dx]);
-      if (i >= 0 && i <= 7) acc[3 + dx] = sad4w(cc, t, acc[3 + dx]);
-      if (i - 1 >= 0) acc[6 + dx] = sad4w(cm, t, acc[6 + dx]);
+      if (i + 1 <= 7) acc[dx] = sad4w<ACC>(cn, t, acc[dx]);
+      if (i >= 0 && i <= 7) acc[3 + dx] = sad4w<ACC>(cc, t, acc[3 + dx]);
+      if (i - 1 >= 0) acc[6 + dx] = sad4w<ACC>(cm, t, acc[6 + dx]);
     }
 #pragma unroll
     for (int q = 0; q < 4; q++) { cm[q] = cc[q]; cc[q] = cn[q]; }
@@ -280,6 +295,7 @@ __device__ inline bool field_seed(const uint8_t *cur, const uint8_t *ref, int w,
 }
 
 // SAD of the macroblock against the average of two field-based predictions (bidirectional).
+template <int ACC>
 __device__ inline unsigned field_bi_sad(const uint8_t *cur, const uint8_t *rf, const uint8_t *rb, int w, int h, int px,
                                         int py, const FieldRes &f, const FieldRes &b) {
   unsigned sad = 0;
@@ -293,7 +309,7 @@ __device__ inline unsigned field_bi_sad(const uint8_t *cur, const uint8_t *rf, c
       la = iclamp(lb >> 1, 0, hf - 1); la2 = iclamp((lb >> 1) + (lb & 1), 0, hf - 1);
       hp16x(rb + (size_t)(2 * la + b.sel[fld]) * w, rb + (size_t)(2 * la2 + b.sel[fld]) * w, 2 * px + b.mvx[fld], lb, c);
       avg4w(a, c, a);
-      sad = sad4w((const uint32_t *)(cur + (size_t)(py + 2 * r + fld) * w + px), a, sad);
+      sad = sad4w<ACC>((const uint32_t *)(cur + (size_t)(py + 2 * r + fld) * w + px), a, sad);
     }
   }
   return sad;
@@ -310,6 +326,7 @@ __device__ inline unsigned field_bi_sad(const uint8_t *cur, const uint8_t *rf, c
 // from the planes; there are no per-thread pixel arrays. Rows that would lie outside the picture
 // are clamped for the load and their candidates masked; a load may run a few bytes over the end
 // of a row (into the next row or the guard bytes), which the candidate masks make harmless.
+template <int ACC>
 __device__ inline unsigned me_search(const Geo &g, const uint8_t *y0, const uint8_t *y1, const uint8_t *y2,
                                      const uint8_t *cury, const uint8_t *cur1, const uint8_t *cur2, int mbx, int mby,
                                      int *mv, FieldRes *fr, int lam, int tdist2, int tff, int tp, int tpx, int tpy) {
@@ -409,9 +426,9 @@ __device__ inline unsigned me_search(const Geo &g, const uint8_t *y0, const uint
 #pragma unroll
         for (int q = 0; q < 4; q++) t[q] = __funnelshift_r(A[q], A[q + 1], 8 * dx);
         // reference row i serves current row i - dy
-        if (i + 1 <= 15) { if ((i + 1) & 1) ao[dx] = sad4w(cn, t, ao[dx]); else ae[dx] = sad4w(cn, t, ae[dx]); }                    // dy = -1
-        if (i >= 0 && i <= 15) { if (i & 1) ao[3 + dx] = sad4w(cc, t, ao[3 + dx]); else ae[3 + dx] = sad4w(cc, t, ae[3 + dx]); }             // dy = 0
-        if (i - 1 >= 0) { if ((i - 1) & 1) ao[6 + dx] = sad4w(cm, t, ao[6 + dx]); else ae[6 + dx] = sad4w(cm, t, ae[6 + dx]); }              // dy = 1
+        if (i + 1 <= 15) { if ((i + 1) & 1) ao[dx] = sad4w<ACC>(cn, t, ao[dx]); else ae[dx] = sad4w<ACC>(cn, t, ae[dx]); }                    // dy = -1
+        if (i >= 0 && i <= 15) { if (i & 1) ao[3 + dx] = sad4w<ACC>(cc, t, ao[3 + dx]); else ae[3 + dx] = sad4w<ACC>(cc, t, ae[3 + dx]); }             // dy = 0
+        if (i - 1 >= 0) { if ((i - 1) & 1) ao[6 + dx] = sad4w<ACC>(cm, t, ao[6 + dx]); else ae[6 + dx] = sad4w<ACC>(cm, t, ae[6 + dx]); }              // dy = 1
       }
 #pragma unroll
       for (int q = 0; q < 4; q++) { cm[q] = cc[q]; cc[q] = cn[q]; }
@@ -442,7 +459,7 @@ __device__ inline unsigned me_search(const Geo &g, const uint8_t *y0, const uint
       uint32_t W[5] = {wp[0], wp[1], wp[2], wp[3], wp[4]}, t[4];
 #pragma unroll
       for (int q = 0; q < 4; q++) t[q] = __funnelshift_r(W[q], W[q + 1], s8);
-      unsigned sd = sad4w((const uint32_t *)(curp + (size_t)j * w), t);
+      unsigned sd = sad4w<ACC>((const uint32_t *)(curp + (size_t)j * w), t);
       if (j & 1) so += sd; else se += sd;
     }
     if (se + so < best) { best = se + so; ix = qx; iy = qy; }
@@ -468,10 +485,10 @@ __device__ inline unsigned me_search(const Geo &g, const uint8_t *y0, const uint
         float sc = (float)(tdist2 + dp) / (float)tdist2;
         int dxs = (int)floorf(fmaf((float)ix, sc, 0.5f));
         int ls = (int)floorf(fmaf(fmaf((float)iy, sc, (float)(f - s2)), 0.5f, 0.5f));
-        if (field_seed(cf, y0, w, h, px + dxs, py / 2 + ls, s2, &fbest[f], &bx, &bl)) sel = s2;
+        if (field_seed<ACC>(cf, y0, w, h, px + dxs, py / 2 + ls, s2, &fbest[f], &bx, &bl)) sel = s2;
       }
       int ox = 0, oy = 0;
-      fr->sad[f] = field_refine(cf, y0, w, h, bx, bl, sel, fbest[f], &ox, &oy);
+      fr->sad[f] = field_refine<ACC>(cf, y0, w, h, bx, bl, sel, fbest[f], &ox, &oy);
       fr->sel[f] = sel; fr->mvx[f] = 2 * (bx - px) + ox; fr->mvy[f] = 2 * (bl - py / 2) + oy;
     }
   }
@@ -496,15 +513,15 @@ __device__ inline unsigned me_search(const Geo &g, const uint8_t *y0, const uint
       if (i >= 0 && i <= 15) {
         const uint32_t *cp = (const uint32_t *)(curp + (size_t)i * w);
         cw[0] = cp[0]; cw[1] = cp[1]; cw[2] = cp[2]; cw[3] = cp[3];
-        acc[0] = sad4w(cw, hL, acc[0]); acc[1] = sad4w(cw, hR, acc[1]);
+        acc[0] = sad4w<ACC>(cw, hL, acc[0]); acc[1] = sad4w<ACC>(cw, hR, acc[1]);
       }
       if (i >= 0) {
         uint32_t V[4], DL[4], DR[4];
         avg4w(pC, C, V);
 #pragma unroll
         for (int q = 0; q < 4; q++) { DL[q] = avg4x(pL[q], pC[q], L[q], C[q]); DR[q] = avg4x(pC[q], pR[q], C[q], R[q]); }
-        if (i <= 15) { acc[2] = sad4w(cw, V, acc[2]); acc[4] = sad4w(cw, DL, acc[4]); acc[5] = sad4w(cw, DR, acc[5]); }
-        if (i >= 1) { acc[3] = sad4w(cprev, V, acc[3]); acc[6] = sad4w(cprev, DL, acc[6]); acc[7] = sad4w(cprev, DR, acc[7]); }
+        if (i <= 15) { acc[2] = sad4w<ACC>(cw, V, acc[2]); acc[4] = sad4w<ACC>(cw, DL, acc[4]); acc[5] = sad4w<ACC>(cw, DR, acc[5]); }
+        if (i >= 1) { acc[3] = sad4w<ACC>(cprev, V, acc[3]); acc[6] = sad4w<ACC>(cprev, DL, acc[6]); acc[7] = sad4w<ACC>(cprev, DR, acc[7]); }
       }
 #pragma unroll
       for (int q = 0; q < 4; q++) { pL[q] = L[q]; pC[q] = C[q]; pR[q] = R[q]; cprev[q] = cw[q]; }
@@ -525,7 +542,7 @@ __device__ inline unsigned me_search(const Geo &g, const uint8_t *y0, const uint
   if (mvx != 0 || mvy != 0) {
     unsigned sad0 = 0;
     for (int j = 0; j < 16; j++)
-      sad0 = sad4w((const uint32_t *)(curp + (size_t)j * w), (const uint32_t *)(y0 + (size_t)(py + j) * w + px), sad0);
+      sad0 = sad4w<ACC>((const uint32_t *)(curp + (size_t)j * w), (const uint32_t *)(y0 + (size_t)(py + j) * w + px), sad0);
     if (sad0 <= best + 16 + 6 * lam) { best = sad0; mvx = mvy = 0; }   // a zero vector saves about 6 bits (and lets P macroblocks be skipped)
   }
   mv[0] = mvx; mv[1] = mvy;
@@ -534,7 +551,8 @@ __device__ inline unsigned me_search(const Geo &g, const uint8_t *y0, const uint
 
 // Motion estimation and macroblock mode decision. One thread per macroblock of every listed
 // session; the session's picture type gives the number of references (P: forward; B: both).
-__global__ void k_me(Geo g, Bufs B, const SessPar *par, const int *list, int na, const MbInfo *prev, MbInfo *out) {
+template <int ACC>
+__device__ __forceinline__ void me_body(Geo g, Bufs B, const SessPar *par, const int *list, int na, const MbInfo *prev, MbInfo *out) {
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= na * g.nmb) return;
   int s = list[idx / g.nmb], mb = idx % g.nmb, mbx = mb % g.mbw, mby = mb / g.mbw;
@@ -583,7 +601,7 @@ __global__ void k_me(Geo g, Bufs B, const SessPar *par, const int *list, int na,
     size_t of = (size_t)(r ? sp.bwd : sp.fwd) * g.n + s;
     refy[r] = B.ref_y + of * ysz;
     int dist = r ? sp.dist_b : sp.dist_f;
-    sads[r] = me_search(g, refy[r], B.ref_y1 + of * (ysz / 4), B.ref_y2 + of * (ysz / 16), cury, cur1, cur2, mbx, mby, mvs[r],
+    sads[r] = me_search<ACC>(g, refy[r], B.ref_y1 + of * (ysz / 4), B.ref_y2 + of * (ysz / 16), cury, cur1, cur2, mbx, mby, mvs[r],
                         fld ? &fres[r] : nullptr, lam, 2 * dist, sp.tff, tp, (int)floorf(fmaf(vx * dist, 0.5f, 0.5f)),
                         (int)floorf(fmaf(vy * dist, 0.5f, 0.5f)));
   }
@@ -603,7 +621,7 @@ __global__ void k_me(Geo g, Bufs B, const SessPar *par, const int *list, int na,
       hp16x(ra, ra + w, 2 * mbx * 16 + mvs[0][0], yf, a);
       hp16x(rb, rb + w, 2 * mbx * 16 + mvs[1][0], yb, b);
       avg4w(a, b, a);
-      sbi = sad4w((const uint32_t *)(curp + (size_t)j * w), a, sbi);
+      sbi = sad4w<ACC>((const uint32_t *)(curp + (size_t)j * w), a, sbi);
     }
     if (sb < bestsad) { bestsad = sb; mode = MODE_BWD; field = 0; }
     unsigned bipen = (unsigned)(8 + 6 * lam);   // the second vector
@@ -611,7 +629,7 @@ __global__ void k_me(Geo g, Bufs B, const SessPar *par, const int *list, int na,
     if (fld) {
       unsigned t = fres[1].sad[0] + fres[1].sad[1] + fpen;
       if (t < bestsad) { bestsad = t; mode = MODE_BWD; field = 1; }
-      t = field_bi_sad(cury, refy[0], refy[1], w, h, mbx * 16, mby * 16, fres[0], fres[1]) + bipen + 2 * fpen;
+      t = field_bi_sad<ACC>(cury, refy[0], refy[1], w, h, mbx * 16, mby * 16, fres[0], fres[1]) + bipen + 2 * fpen;
       if (t < bestsad) { bestsad = t; mode = MODE_BI; field = 1; }
     }
   }
@@ -630,9 +648,12 @@ __global__ void k_me(Geo g, Bufs B, const SessPar *par, const int *list, int na,
   o.cost = bestsad;
   out[(size_t)s * g.nmb + mb] = o;
 }
+__global__ void k_me(Geo g, Bufs B, const SessPar *par, const int *list, int na, const MbInfo *prev, MbInfo *out) { me_body<0>(g, B, par, list, na, prev, out); }
+__global__ void k_me_acc(Geo g, Bufs B, const SessPar *par, const int *list, int na, const MbInfo *prev, MbInfo *out) { me_body<1>(g, B, par, list, na, prev, out); }
 
 // SAD of the macroblock at (px, py) against a frame-based prediction with the vectors of `m`
 // (mode FWD, BWD or BI). Returns 0xffffffff when a vector points outside the picture.
+template <int ACC>
 __device__ inline unsigned frame_pred_sad(const uint8_t *cur, const uint8_t *rf, const uint8_t *rb, int w, int h, int px,
                                           int py, const MbInfo &m) {
   for (int s = 0; s < 2; s++) {
@@ -653,7 +674,7 @@ __device__ inline unsigned frame_pred_sad(const uint8_t *cur, const uint8_t *rf,
       if (have) avg4w(a, b, a);
       have = true;
     }
-    sad = sad4w((const uint32_t *)(cur + (size_t)(py + j) * w + px), a, sad);
+    sad = sad4w<ACC>((const uint32_t *)(cur + (size_t)(py + j) * w + px), a, sad);
   }
   return sad;
 }
@@ -663,7 +684,8 @@ __device__ inline unsigned frame_pred_sad(const uint8_t *cur, const uint8_t *rf,
 // independent per-macroblock searches leave the vector field noisy; MPEG-2 pays for every
 // vector difference and can skip a B macroblock only if it repeats its neighbor (7.6.6.4).
 // in: the search result; out: the final decision (out may not alias in).
-__global__ void k_mvsmooth(Geo g, Bufs B, const SessPar *par, const int *list, int na, const MbInfo *in, MbInfo *out) {
+template <int ACC>
+__device__ __forceinline__ void mvsmooth_body(Geo g, Bufs B, const SessPar *par, const int *list, int na, const MbInfo *in, MbInfo *out) {
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= na * g.nmb) return;
   int s = list[idx / g.nmb], mb = idx % g.nmb, mbx = mb % g.mbw, mby = mb / g.mbw;
@@ -678,7 +700,7 @@ __global__ void k_mvsmooth(Geo g, Bufs B, const SessPar *par, const int *list, i
       size_t ysz = (size_t)g.w * g.h;
       const uint8_t *cury = B.ring_y + ((size_t)sp.cur * g.n + s) * B.ring_stride;
       const uint8_t *rf = B.ref_y + ((size_t)sp.fwd * g.n + s) * ysz, *rb = B.ref_y + ((size_t)sp.bwd * g.n + s) * ysz;
-      unsigned sl = frame_pred_sad(cury, rf, rb, g.w, g.h, mbx * 16, mby * 16, l);
+      unsigned sl = frame_pred_sad<ACC>(cury, rf, rb, g.w, g.h, mbx * 16, mby * 16, l);
       // bits saved: the vector differences vanish, and a B macroblock without coefficients is skipped
       unsigned save = (unsigned)((sp.pic_type == PIC_B ? 12 : 6) * sp.lam);
       if (sl != 0xffffffffu && sl <= o.cost + save) {
@@ -690,6 +712,8 @@ __global__ void k_mvsmooth(Geo g, Bufs B, const SessPar *par, const int *list, i
   }
   out[mbi] = o;
 }
+__global__ void k_mvsmooth(Geo g, Bufs B, const SessPar *par, const int *list, int na, const MbInfo *in, MbInfo *out) { mvsmooth_body<0>(g, B, par, list, na, in, out); }
+__global__ void k_mvsmooth_acc(Geo g, Bufs B, const SessPar *par, const int *list, int na, const MbInfo *in, MbInfo *out) { mvsmooth_body<1>(g, B, par, list, na, in, out); }
 
 // ---- transform ---------------------------------------------------------------------------
 // 8-point DCT-II / DCT-III with the H.262 Annex A normalization, even/odd decomposition,

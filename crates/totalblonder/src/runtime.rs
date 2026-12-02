@@ -1461,7 +1461,7 @@ fn service_infos(plant: &Plant) -> Vec<crate::telemetry::ServiceInfo> {
 
 /// What the hub thread is started with besides its device.
 struct HubSetup {
-    xf_blocks: Option<u32>,
+    kernels: KernelsSet,
     sessions: Vec<HubSession>,
     timing: HubTiming,
     statmux: Option<video::StatmuxSetup>,
@@ -1474,7 +1474,7 @@ struct HubSetup {
 fn hub<D: crate::surface::SurfaceDevice>(dev: D, setup: HubSetup, clock: &dyn Clock) {
     let _ctx = tracing::info_span!("video").entered();
     let HubSetup {
-        xf_blocks,
+        kernels,
         sessions,
         timing,
         statmux,
@@ -1483,8 +1483,12 @@ fn hub<D: crate::surface::SurfaceDevice>(dev: D, setup: HubSetup, clock: &dyn Cl
         h264,
         reload,
     } = setup;
-    let blocks = xf_blocks.unwrap_or_else(|| dev.xf_blocks());
-    let eng = Engine::with_xf_blocks(dev, video::encoder_options(), 5.0, blocks);
+    let usual = tb_engine::Kernels::usual(&dev);
+    let kernels = tb_engine::Kernels {
+        xf_blocks: kernels.0.unwrap_or(usual.xf_blocks),
+        sad: kernels.1.unwrap_or(usual.sad),
+    };
+    let eng = Engine::with_kernels(dev, video::encoder_options(), 5.0, kernels);
     if let Err(e) = video::run(
         eng, sessions, timing, statmux, overload, card, h264, reload, clock,
     ) {
@@ -1611,7 +1615,7 @@ impl VideoStart {
     fn start(
         self,
         plant: &Plant,
-        xf_blocks: Option<u32>,
+        kernels: KernelsSet,
         flex: &[std::sync::Arc<crate::audio::CarrierFlex>],
         sessions: Vec<HubSession>,
         timing: HubTiming,
@@ -1634,7 +1638,7 @@ impl VideoStart {
             pcr_ms: plant.output.pcr_interval_ms,
         });
         let setup = HubSetup {
-            xf_blocks,
+            kernels,
             sessions,
             timing,
             statmux,
@@ -1650,26 +1654,41 @@ impl VideoStart {
     }
 }
 
-/// The size of thread block the transform kernel runs in (`[tuning.gpu] transform_blocks`;
-/// `None`: the device's usual one), and with `auto` whether it was timed on this card
-/// (`gpu_transform_blocks_timed`). `auto` takes the size kept in the state file for this
-/// card, driver, build of the kernels and set of formats (`crate::calibration`); without one
-/// the usual size runs, and the log says once how to get a timed one. A running server never
-/// times on its own: the timing takes one to two and a half seconds of the card, and beside
-/// the live encoder it makes the muxes skip slots (SPEC §5.6).
-fn transform_blocks(plant: &Plant, card: &CardOf) -> (Option<u32>, Option<bool>) {
-    use crate::config::TransformBlocks;
-    match plant.transform_blocks {
-        TransformBlocks::Usual => return (None, None),
-        TransformBlocks::Fixed(n) => return (Some(n), None),
-        TransformBlocks::Auto => {}
+/// The kernels a setting fixes for the hub: the transform kernel's thread blocks and the form
+/// of the motion kernels; `None`: the device's usual one.
+type KernelsSet = (Option<u32>, Option<tb_device::kernel::Sad>);
+
+/// The kernels the hub runs (`[tuning.gpu] transform_blocks`, `motion_sums`), and when either
+/// is `auto` whether they were timed on this card (`gpu_transform_blocks_timed`). `auto`
+/// takes what is kept in the state file for this card, driver, build of the kernels and set of
+/// formats (`crate::calibration`); without it the usual kernels run, and the log says once how
+/// to get timed ones. A running server never times on its own: the timing takes seconds of
+/// the card, and beside the live encoder it makes the muxes skip slots (SPEC §5.6).
+fn kernel_choice(plant: &Plant, card: &CardOf) -> (KernelsSet, Option<bool>) {
+    use crate::config::{MotionSums, TransformBlocks};
+    let fixed: KernelsSet = (
+        match plant.transform_blocks {
+            TransformBlocks::Fixed(n) => Some(n),
+            _ => None,
+        },
+        match plant.motion_sums {
+            MotionSums::Fixed(s) => Some(s),
+            _ => None,
+        },
+    );
+    let (blocks_auto, sums_auto) = (
+        plant.transform_blocks == TransformBlocks::Auto,
+        plant.motion_sums == MotionSums::Auto,
+    );
+    if !blocks_auto && !sums_auto {
+        return (fixed, None);
     }
     let Some((id, digest)) = card else {
-        return (None, None);
+        return (fixed, None);
     };
     let cfgs = crate::calibration::formats(plant);
     if cfgs.is_empty() {
-        return (None, None);
+        return (fixed, None);
     }
     let key = crate::calibration::XfKey::new(id, *digest, &cfgs);
     let kept = plant
@@ -1678,32 +1697,41 @@ fn transform_blocks(plant: &Plant, card: &CardOf) -> (Option<u32>, Option<bool>)
         .map(tables::StateFile::new)
         .and_then(|f| crate::calibration::cached(&f, &key));
     match kept {
-        Some(n) => {
+        Some(k) => {
+            let set = (
+                if blocks_auto {
+                    Some(k.xf_blocks)
+                } else {
+                    fixed.0
+                },
+                if sums_auto { Some(k.sad) } else { fixed.1 },
+            );
             tracing::info!(
-                chosen = n,
+                transform_blocks = k.xf_blocks,
+                motion_sums = k.sad.name(),
                 card = id.name,
                 driver = id.driver_version,
-                "transform kernel thread blocks: as timed on this card before (state file)"
+                "GPU kernels: as timed on this card before (state file)"
             );
-            (Some(n), Some(true))
+            (set, Some(true))
         }
         None => {
             tracing::warn!(
                 card = id.name,
                 driver = id.driver_version,
                 kernels = key.kernels,
-                "transform kernel thread blocks: none timed for this card, driver, kernels \
-                 and formats; the usual size runs. To time them off the air, stop the server \
-                 and run `totalblonder --config FILE --calibrate` (the NixOS module's \
+                "GPU kernels: none timed for this card, driver, kernels and formats; the \
+                 usual ones run. To time them off the air, stop the server and run \
+                 `totalblonder --config FILE --calibrate` (the NixOS module's \
                  calibrateBeforeStart does it before a start that needs it); POST \
                  /api/gpu/calibrate times them on air and disturbs the output"
             );
-            (None, Some(false))
+            (fixed, Some(false))
         }
     }
 }
 
-/// Times the transform kernel's sizes on the card of `plant` now, on a thread of its own,
+/// Times the kernels on the card of `plant` now, on a thread of its own,
 /// and keeps the choice in the state file (`crate::calibration`) for the next start; none if
 /// a timing is already running (`busy`). The thread's result says what was found, or why
 /// nothing was. Only on request (`POST /api/gpu/calibrate`): beside the live encoder it
@@ -1723,8 +1751,8 @@ fn calibrate(
         busy.clone(),
     );
     tracing::warn!(
-        "transform kernel thread blocks: timing on air on request (POST /api/gpu/calibrate); \
-         the output is disturbed while it runs (one to two and a half seconds)"
+        "GPU kernels: timing on air on request (POST /api/gpu/calibrate); the output is \
+         disturbed while it runs (two to four seconds)"
     );
     let h = std::thread::Builder::new()
         .name("video-calibrate".into())
@@ -1733,14 +1761,14 @@ fn calibrate(
             busy2.store(false, Relaxed);
             r.map(|line| format!("{CALIBRATE_WARNING}\n{line}\n"))
                 .inspect_err(|e| {
-                    tracing::warn!("transform kernel thread blocks: not timed: {e}");
+                    tracing::warn!("GPU kernels: not timed: {e}");
                 })
         });
     match h {
         Ok(h) => Some(h),
         Err(e) => {
             busy.store(false, Relaxed);
-            tracing::warn!("transform kernel thread blocks: no thread to time them: {e}");
+            tracing::warn!("GPU kernels: no thread to time them: {e}");
             None
         }
     }
@@ -2398,10 +2426,7 @@ pub fn run_with(
             .start(
                 &plant,
                 // (an offline run is not timed: its device is not a card on the clock)
-                match plant.transform_blocks {
-                    crate::config::TransformBlocks::Fixed(n) => Some(n),
-                    _ => None,
-                },
+                kernel_choice(&plant, &None).0,
                 &built.flex,
                 sessions,
                 HubTiming {
@@ -2633,7 +2658,7 @@ pub fn run_with(
                 hub_arenas(&plant, Some(link.conv()))?,
                 (&crew, &stop),
             )?;
-            let (xf_blocks, timed) = transform_blocks(&plant, &video_start.card);
+            let (kernels, timed) = kernel_choice(&plant, &video_start.card);
             // The time base: the carriers' first datagrams go at the epoch (their tables and
             // PCR, SPEC §5.6), as soon as everything below is made (a few milliseconds).
             let epoch = Instant::now() + EPOCH_LEAD;
@@ -2784,7 +2809,7 @@ pub fn run_with(
             let (hub_tx, hub_rx) = std::sync::mpsc::sync_channel(8);
             let video = video_start.start(
                 &plant,
-                xf_blocks,
+                kernels,
                 &built.flex,
                 sessions,
                 HubTiming {
@@ -3010,8 +3035,9 @@ pub fn run_with(
                 })?);
             }
             crate::telemetry::register_process(&mut reg);
-            // The transform kernel's sizes: 1 when the size that runs was timed on this card,
-            // 0 when none was and the usual one runs (with `auto` only); timed on request
+            // The kernels with a choice (transform blocks, motion sums): 1 when those that run
+            // were timed on this card, 0 when none were and the usual ones run (with a
+            // setting that is `auto` only); timed on request
             // alone, never by the server on its own (it disturbs the output).
             if let Some(t) = timed {
                 reg.gauge("gpu_transform_blocks_timed", vec![])
@@ -3217,10 +3243,12 @@ mod tests {
     /// (the function has nothing that times: the size comes from the state file or nowhere).
     #[test]
     fn a_start_takes_a_kept_size_or_the_usual_one_and_never_times() {
+        use tb_device::kernel::Sad;
         let dir = tempfile::tempdir().unwrap();
         let mut plant = crate::config::load(crate::config::tests::EXAMPLE).unwrap();
         plant.video = VideoDevice::Hip(0);
         plant.transform_blocks = crate::config::TransformBlocks::Auto;
+        plant.motion_sums = crate::config::MotionSums::Auto;
         plant.state = Some(dir.path().join("state.json"));
         let id = tb_device_gpu::DeviceIdentity {
             runtime: "HIP",
@@ -3229,27 +3257,42 @@ mod tests {
             driver_version: 70_253_211,
         };
         let card: CardOf = Some((id.clone(), 0xABCD));
-        assert_eq!(transform_blocks(&plant, &card), (None, Some(false)));
+        assert_eq!(kernel_choice(&plant, &card), ((None, None), Some(false)));
         assert!(!dir.path().join("state.json").exists(), "nothing written");
         let key = crate::calibration::XfKey::new(&id, 0xABCD, &crate::calibration::formats(&plant));
         let cal = tb_engine::calibrate::Calibration {
             chosen: 32,
             usual: 64,
             median_ms: vec![(32, 2.4), (64, 2.5)],
+            sad: Sad::Accumulated,
+            sad_usual: Sad::Plain,
+            sad_median_ms: vec![(Sad::Plain, 2.4), (Sad::Accumulated, 2.2)],
             skipped: None,
             took: Duration::from_secs(2),
         };
         let file = tables::StateFile::new(dir.path().join("state.json"));
         crate::calibration::store(&file, &key, &cal, 1).unwrap();
-        assert_eq!(transform_blocks(&plant, &card), (Some(32), Some(true)));
+        assert_eq!(
+            kernel_choice(&plant, &card),
+            ((Some(32), Some(Sad::Accumulated)), Some(true))
+        );
         // another build of the kernels: none kept for it
         assert_eq!(
-            transform_blocks(&plant, &Some((id, 0xABCE))),
-            (None, Some(false))
+            kernel_choice(&plant, &Some((id, 0xABCE))),
+            ((None, None), Some(false))
         );
-        // not `auto`: no gauge
+        // one setting fixed: it stands, the other is the kept one
+        plant.motion_sums = crate::config::MotionSums::Fixed(Sad::Plain);
+        assert_eq!(
+            kernel_choice(&plant, &card),
+            ((Some(32), Some(Sad::Plain)), Some(true))
+        );
+        // neither `auto`: no gauge
         plant.transform_blocks = crate::config::TransformBlocks::Usual;
-        assert_eq!(transform_blocks(&plant, &card), (None, None));
+        assert_eq!(
+            kernel_choice(&plant, &card),
+            ((None, Some(Sad::Plain)), None)
+        );
     }
 
     /// A start's order (SPEC §5.6): tables and PCR for the preamble, then the video at its

@@ -1,20 +1,23 @@
-//! The transform kernel's thread blocks, timed on the card once and kept in the state file
-//! (`[tuning.gpu] transform_blocks = "auto"`, SPEC §5.6, §13.3).
+//! The kernels the card runs fastest with, timed on it once and kept in the state file: the
+//! transform kernel's thread blocks (`[tuning.gpu] transform_blocks = "auto"`) and the form of
+//! the motion kernels (`[tuning.gpu] motion_sums = "auto"`; SPEC §5.6, §13.3).
 //!
-//! The fastest size of thread block is a property of the card, its driver, the kernels and
-//! the formats coded (`tb_engine::calibrate`). Timing it takes one to two and a half seconds
-//! of the card. A start cannot spend that (every carrier would be silent that much longer),
+//! The fastest choice is a property of the card, its driver, the kernels and the formats
+//! coded (`tb_engine::calibrate`). Timing it takes one to two and a half seconds of the card
+//! for the sizes, and on an NVIDIA card about as much again for the forms. A start cannot spend that (every carrier would be silent that much longer),
 //! and a running server cannot either: on the plant a timing beside the live encoder made
 //! one hub tick 20.4 ms against 16.7 ms and the muxes skip about 190 slots on each carrier.
 //! So the choice is kept in the state file, keyed by what it depends on ([`XfKey`]), and a
 //! start reads it there. A start that finds none (a new card, driver, build of the kernels or
-//! set of formats) runs with the card's usual size, says so once and exports
-//! `gpu_transform_blocks_timed 0`; it never times on its own. The sizes are timed only off
+//! set of formats) runs with the card's usual kernels, says so once and exports
+//! `gpu_transform_blocks_timed 0`; it never times on its own. The choices are timed only off
 //! the air, by `totalblonder --calibrate` before the server starts ([`offline`]; the NixOS
 //! module can run it as `ExecStartPre` when the key is missing), or on request by `POST
 //! /api/gpu/calibrate`, which disturbs the output while it runs.
 
+use tb_device::kernel::Sad;
 use tb_device_gpu::DeviceIdentity;
+use tb_engine::Kernels;
 use tb_engine::calibrate::Calibration;
 use tb_m2v_encoder::SessionConfig;
 
@@ -90,13 +93,16 @@ impl XfKey {
     }
 }
 
-/// The size kept for `key`, if the file has one measured under it (and it is a size the
-/// transform kernel exists in).
-pub fn cached(file: &StateFile, key: &XfKey) -> Option<u32> {
+/// The kernels kept for `key`, if the file has them measured under it (a size the transform
+/// kernel exists in, a form the motion kernels exist in).
+pub fn cached(file: &StateFile, key: &XfKey) -> Option<Kernels> {
     let all = file.get(MEMBER)?;
     let e = all.as_array()?.iter().find(|e| key.matches(e))?;
     let n = u32::try_from(e["chosen"].as_u64()?).ok()?;
-    tb_device::kernel::XF_BLOCKS.contains(&n).then_some(n)
+    let sad = Sad::from_name(e["motion_sums"].as_str()?)?;
+    tb_device::kernel::XF_BLOCKS
+        .contains(&n)
+        .then_some(Kernels { xf_blocks: n, sad })
 }
 
 /// Keeps `cal`, measured under `key` at Unix time `unix_s`, as the card's choice: it
@@ -113,6 +119,16 @@ pub fn store(file: &StateFile, key: &XfKey, cal: &Calibration, unix_s: i64) -> s
             .collect::<Vec<_>>()
             .into(),
     );
+    e.insert("motion_sums".into(), cal.sad.name().into());
+    e.insert("motion_sums_usual".into(), cal.sad_usual.name().into());
+    e.insert(
+        "motion_sums_median_ms".into(),
+        cal.sad_median_ms
+            .iter()
+            .map(|(s, ms)| serde_json::json!([s.name(), ms]))
+            .collect::<Vec<_>>()
+            .into(),
+    );
     e.insert("measured_unix".into(), unix_s.into());
     file.update(MEMBER, |old| {
         let mut v: Vec<serde_json::Value> = old
@@ -126,11 +142,11 @@ pub fn store(file: &StateFile, key: &XfKey, cal: &Calibration, unix_s: i64) -> s
     })
 }
 
-/// Times the sizes on a device of its own (`kind`, made and dropped on this thread) with the
+/// Times the kernels on a device of its own (`kind`, made and dropped on this thread) with the
 /// sessions `cfgs`: the key it was measured under and what it found, or why not. The card
 /// may be running the plant's encoder meanwhile: both share it for the timing's length (about
-/// two seconds), the encoder's ticks a little slower then, and each size is timed under the
-/// same load (the median of its ticks).
+/// two to four seconds), the encoder's ticks a little slower then, and each choice is timed
+/// under the same load (the median of its ticks).
 pub fn measure(
     kind: crate::config::VideoDevice,
     cfgs: &[SessionConfig],
@@ -145,7 +161,7 @@ pub fn measure(
         cfgs: &[SessionConfig],
     ) -> (XfKey, Calibration) {
         let key = XfKey::new(&d.identity(), d.image().digest(), cfgs);
-        let (_, cal) = tb_engine::calibrate::xf_blocks(d, opt, cfgs, 5.0);
+        let (_, cal) = tb_engine::calibrate::kernels(d, opt, cfgs, 5.0);
         (key, cal)
     }
     match kind {
@@ -188,7 +204,7 @@ pub fn key_of(kind: crate::config::VideoDevice, cfgs: &[SessionConfig]) -> Resul
     }
 }
 
-/// Times the sizes ([`measure`]) and keeps the choice in `file` (if any) at Unix time
+/// Times the kernels ([`measure`]) and keeps the choice in `file` (if any) at Unix time
 /// `unix_s`: one line that says what was found and where it was kept, or why nothing was.
 pub fn time_and_keep(
     kind: crate::config::VideoDevice,
@@ -197,11 +213,6 @@ pub fn time_and_keep(
     unix_s: i64,
 ) -> Result<String, String> {
     let (key, cal) = measure(kind, cfgs)?;
-    let sizes: Vec<String> = cal
-        .median_ms
-        .iter()
-        .map(|(b, ms)| format!("{b}: {ms:.3} ms"))
-        .collect();
     let kept = match file {
         Some(f) if cal.skipped.is_none() => match store(f, &key, &cal, unix_s) {
             Ok(()) => "kept in the state file for the next start".to_owned(),
@@ -210,27 +221,25 @@ pub fn time_and_keep(
         Some(_) => "not kept (the timing was given up)".to_owned(),
         None => "not kept (no state file)".to_owned(),
     };
+    let found = cal.summary();
     tracing::info!(
-        chosen = cal.chosen,
-        usual = cal.usual,
+        transform_blocks = cal.chosen,
+        motion_sums = cal.sad.name(),
         seconds = cal.took.as_secs_f64(),
-        median_tick = sizes.join(", "),
+        found,
         not_timed = cal.skipped.as_deref().unwrap_or(""),
-        "transform kernel thread blocks timed: {kept}"
+        "GPU kernels timed: {kept}"
     );
     Ok(format!(
-        "chosen {} (usual {}) in {:.2} s; median tick {}; {kept}",
-        cal.chosen,
-        cal.usual,
-        cal.took.as_secs_f64(),
-        sizes.join(", ")
+        "{found}, in {:.2} s; {kept}",
+        cal.took.as_secs_f64()
     ))
 }
 
 /// What `totalblonder --calibrate` was asked to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Offline {
-    /// Time the sizes whatever the state file holds.
+    /// Time the kernels whatever the state file holds.
     Always,
     /// Time them only when the state file has no choice under this start's key (the NixOS
     /// module's `ExecStartPre`): a start with nothing to time, or a plant that does not use
@@ -238,14 +247,19 @@ pub enum Offline {
     IfMissing,
 }
 
-/// `totalblonder --calibrate`: sets the card up as the server would, times the sizes and
+/// `totalblonder --calibrate`: sets the card up as the server would, times the kernels and
 /// keeps the choice in the state file, off the air (before the server starts). Refused while
 /// a server answers on the plant's control address: on its card the timing would disturb its
 /// output (`POST /api/gpu/calibrate` is the way then, with that warning). What was done, one
 /// line, or why nothing could be.
 pub fn offline(plant: &crate::config::Plant, mode: Offline) -> Result<String, String> {
-    use crate::config::{TransformBlocks, VideoDevice};
-    let used = plant.transform_blocks == TransformBlocks::Auto;
+    use crate::config::{MotionSums, TransformBlocks, VideoDevice};
+    let used =
+        plant.transform_blocks == TransformBlocks::Auto || plant.motion_sums == MotionSums::Auto;
+    let settings = format!(
+        "[tuning.gpu] transform_blocks is {:?}, motion_sums {:?}",
+        plant.transform_blocks, plant.motion_sums
+    );
     let skip = |why: &str| -> Result<String, String> {
         match mode {
             Offline::IfMissing => Ok(format!("nothing to time: {why}")),
@@ -257,13 +271,12 @@ pub fn offline(plant: &crate::config::Plant, mode: Offline) -> Result<String, St
     }
     if !used && mode == Offline::IfMissing {
         return Ok(format!(
-            "nothing to time: [tuning.gpu] transform_blocks = {:?} does not use a timing",
-            plant.transform_blocks
+            "nothing to time: neither setting uses a timing ({settings})"
         ));
     }
     let cfgs = formats(plant);
     if cfgs.is_empty() {
-        return skip("no MPEG-2 program (the transform kernel codes MPEG-2 only)");
+        return skip("no MPEG-2 program (the timed kernels code MPEG-2 only)");
     }
     let Some(path) = &plant.state else {
         return skip("no state file ([state]): a choice could not be kept");
@@ -280,9 +293,12 @@ pub fn offline(plant: &crate::config::Plant, mode: Offline) -> Result<String, St
     let file = StateFile::new(path.clone());
     if mode == Offline::IfMissing {
         let key = key_of(plant.video, &cfgs)?;
-        if let Some(n) = cached(&file, &key) {
+        if let Some(k) = cached(&file, &key) {
             return Ok(format!(
-                "kept for this card, driver, kernels and formats: {n} (nothing timed)"
+                "kept for this card, driver, kernels and formats: transform blocks of {}, \
+                 motion sums {} (nothing timed)",
+                k.xf_blocks,
+                k.sad.name()
             ));
         }
     }
@@ -293,10 +309,7 @@ pub fn offline(plant: &crate::config::Plant, mode: Offline) -> Result<String, St
     Ok(if used {
         line
     } else {
-        format!(
-            "{line} (used only with [tuning.gpu] transform_blocks = \"auto\"; it is {:?})",
-            plant.transform_blocks
-        )
+        format!("{line} (used only by a setting that is \"auto\": {settings})")
     })
 }
 
@@ -326,8 +339,18 @@ mod tests {
             chosen,
             usual: 64,
             median_ms: vec![(32, 3.4), (64, 3.5)],
+            sad: Sad::Accumulated,
+            sad_usual: Sad::Plain,
+            sad_median_ms: vec![(Sad::Plain, 3.4), (Sad::Accumulated, 3.1)],
             skipped: None,
             took: std::time::Duration::from_secs(2),
+        }
+    }
+
+    fn kept(xf_blocks: u32) -> Kernels {
+        Kernels {
+            xf_blocks,
+            sad: Sad::Accumulated,
         }
     }
 
@@ -341,7 +364,7 @@ mod tests {
         let key = XfKey::new(&card(60_342_131), 0xABCD, &formats);
         assert_eq!(cached(&file, &key), None);
         store(&file, &key, &cal(32), 1).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(cached(&file, &key), Some(32));
+        assert_eq!(cached(&file, &key), Some(kept(32)));
         assert_eq!(
             cached(&file, &XfKey::new(&card(60_342_132), 0xABCD, &formats)),
             None
@@ -361,15 +384,15 @@ mod tests {
         store(&file, &k2, &cal(16), 2).unwrap_or_else(|e| panic!("{e}"));
         let k3 = XfKey::new(&card(60_342_132), 0xABCD, &formats);
         store(&file, &k3, &cal(64), 3).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(cached(&file, &k2), Some(16));
-        assert_eq!(cached(&file, &k3), Some(64));
+        assert_eq!(cached(&file, &k2), Some(kept(16)));
+        assert_eq!(cached(&file, &k3), Some(kept(64)));
         assert_eq!(cached(&file, &key), None);
         let all = file.get(MEMBER).unwrap_or_default();
         assert_eq!(all.as_array().map(Vec::len), Some(2));
         // the rest of the file is untouched
         file.claim_source_ids(&[(7, "news".into())])
             .unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(cached(&file, &k3), Some(64));
+        assert_eq!(cached(&file, &k3), Some(kept(64)));
         assert!(file.reused_source_ids(&[(7, "sport".into())]).len() == 1);
     }
 
@@ -387,7 +410,7 @@ mod tests {
     /// Neither touches the card in these cases.
     #[test]
     fn offline_times_only_what_a_start_would_use() {
-        use crate::config::{TransformBlocks, VideoDevice};
+        use crate::config::{MotionSums, TransformBlocks, VideoDevice};
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         let mut p = plant();
         p.video = VideoDevice::Ref;
@@ -397,8 +420,10 @@ mod tests {
         let mut p = plant();
         p.state = Some(dir.path().join("state.json"));
         p.transform_blocks = TransformBlocks::Usual;
+        p.motion_sums = MotionSums::Usual;
         assert!(offline(&p, Offline::IfMissing).is_ok_and(|l| l.starts_with("nothing to time")));
         p.transform_blocks = TransformBlocks::Fixed(32);
+        p.motion_sums = MotionSums::Fixed(Sad::Plain);
         assert!(offline(&p, Offline::IfMissing).is_ok_and(|l| l.starts_with("nothing to time")));
         let mut p = plant();
         p.state = None;
@@ -423,13 +448,25 @@ mod tests {
         assert!(!dir.path().join("state.json").exists());
     }
 
-    /// A size the kernel does not exist in, or a damaged entry, is not used.
+    /// A size the kernel does not exist in, an entry without the motion kernels' form (one kept
+    /// before they had two), or a damaged entry, is not used.
     #[test]
     fn a_damaged_choice_is_not_used() {
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         let file = StateFile::new(dir.path().join("state.json"));
         let key = XfKey::new(&card(1), 1, &[cfg(704, 480)]);
         store(&file, &key, &cal(24), 1).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(cached(&file, &key), None);
+        store(&file, &key, &cal(32), 1).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(cached(&file, &key), Some(kept(32)));
+        file.update(MEMBER, |old| {
+            let mut v = old.unwrap_or_default();
+            if let Some(e) = v.get_mut(0).and_then(|e| e.as_object_mut()) {
+                e.remove("motion_sums");
+            }
+            v
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(cached(&file, &key), None);
         file.update(MEMBER, |_| serde_json::json!("garbage"))
             .unwrap_or_else(|e| panic!("{e}"));

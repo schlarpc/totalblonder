@@ -302,7 +302,7 @@ variant's position, without a search.
 
 Signature check: the host library reports the size of each parameter of each kernel
 (`tbk_kernel_params`), and `tb-device-ref` compares them with what `resolve` produces for all
-24 kernels (`kernel_signatures_agree`). A parameter added on one side only fails
+30 kernels (`kernel_signatures_agree`). A parameter added on one side only fails
 `nix flake check`. Parameter *order* among equal-sized parameters is not checked by this;
 the per-kernel tests of K1 are what catch a swap.
 

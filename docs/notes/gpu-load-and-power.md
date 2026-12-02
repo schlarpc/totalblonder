@@ -200,8 +200,8 @@ or a number skip it); `tb-m2venc --xf-blocks auto` prints it:
 | RX 7900 XTX, 2 × 480i | 0.902 | 0.919 | 0.898 | 0.896 | 64 (usual) |
 
 (Timed with up to eight 1080-line pictures and three counted rounds, which took 0.5 to 4.6 s;
-the limits are now half of that.) Only this one kernel is timed: of the block sizes tried,
-it is the only one that mattered on either card (§3, §6.3).
+the limits are now half of that.) Of the block sizes tried, this kernel's is the only one that
+mattered on either card (§3, §6.3). The forms of the motion kernels are timed after it (§7).
 
 ### 6.5 Paced ticks are slower than free-running ones
 
@@ -210,3 +210,54 @@ it is the only one that mattered on either card (§3, §6.3).
 `power_dpm_force_performance_level` set to `high` the paced tick is 5.6 ms and the card draws
 90 W instead of 69 to 78 W at that line-up; the power profile `COMPUTE` changes nothing. A
 setting of the machine, left at `auto`.
+
+## 7. The motion kernels' sums: two NVIDIA cards disagree (2026-12-01)
+
+The motion kernels (`k_mbstat`, `k_me`, `k_mvsmooth`) add up absolute differences of packed
+pixels, four bytes at a time (`sad4w`). NVIDIA's instruction for it takes a running sum
+(`vabsdiff4 ... add`). A contributed change fed it the previous sum, within a row of sixteen
+pixels and from call to call, instead of adding the four results with ordinary additions.
+The coded streams do not change.
+
+**RTX 3090 (sm_86), the contributor's measurement.** Aggregate throughput of seven staggered
+1080i29.97 sessions, 15 Mbit/s each, GOP 15, two B pictures, input on the card, two short
+clips: 4,209 to 4,606 pictures/s (+9.4 %) and 4,492 to 4,853 (+8.0 %), medians from separate
+benchmark rounds with live channels on the card. Of that, carrying the sum between calls was
+1.4 to 1.5 %; at one session that step gave under 1 %.
+
+**RTX 2000 Ada (sm_89, nixark), next to the live server.** The same change is slower:
+
+| Measurement | With the running sum, against without |
+|---|---|
+| `gate-bench --mode free`, 1080i, five interleaved rounds | 0.972 of the throughput (0.969 to 0.977 by round) |
+| the same, 720p, 480i, mixed | 0.984, 0.982, 0.983 |
+| 7 × 1080i staggered at 15 Mbit/s, input on the card, two clips, four rounds | median tick 1.1 to 2.6 % longer |
+| 1 × 1080i, the same | median tick 7.5 to 9.5 % longer (search and transform 0.28 against 0.32 ms) |
+
+On the RX 7900 XTX (HIP) there is no such instruction and both are the same code.
+
+**So both forms are in the image and the host chooses** (`tb_device::kernel::Sad`: `k_mbstat`,
+`k_me`, `k_mvsmooth` are the plain form, `k_mbstat_acc`, `k_me_acc`, `k_mvsmooth_acc` the
+accumulated one; one template each in `kernels.h`). In one image on the RTX 2000 Ada each form
+runs as its own build did (7 × 1080i: median tick 2.67 to 2.73 ms plain against 2.67 to 2.76
+before the change, 2.78 to 2.81 accumulated against 2.76 to 2.79 for the change alone), and
+1080i, 1080p, 720p and 480i streams are byte-identical between the forms. The plain form is
+the usual one of CUDA (it is the faster one on the card this project runs on); `[tuning.gpu]
+motion_sums = "auto"` takes what `tb_engine::calibrate` timed, after the transform kernel's
+sizes and by the same rule (3 % faster than the usual form, or the usual form stays).
+`tb-m2venc --sad auto|plain|accumulated` does the same for a run.
+
+The timing next to the live server (a card that also serves Plex) once chose the accumulated
+form on the RTX 2000 Ada: the plain form's ticks read 2.73 ms against 2.26 ms for the same
+kernels a second earlier. The measure of a choice is now the median tick of its fastest
+counted round, not of all its ticks together: another user of the card makes a round slower,
+never faster. After that, 24 timings of 24 (4 × and 1 × 1080i) kept the plain form (2.22 to
+2.45 ms against 2.28 to 2.55 at 4 × 1080i; 0.63 to 0.69 against 0.66 to 0.71 at one). The
+sizes of the transform kernel, four choices in the same time, get one counted round at that
+line-up, and next to the live server 2 of 12 timings still chose 64 blocks over 8 on one slow
+round of 8; `totalblonder --calibrate` runs with the server stopped, where that was not
+measured. A timing of both takes 1.9 s at 1 × 1080i and 4.4 to 5.0 s at 4 × 1080i on that
+card.
+
+Not measured: the accumulated form on any other NVIDIA card than the RTX 3090; the image is
+built for sm_89, so an RTX 3090 needs its own build (`nvflags` in `nix/kernels.nix`).

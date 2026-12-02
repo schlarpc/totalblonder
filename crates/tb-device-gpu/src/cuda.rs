@@ -267,6 +267,10 @@ impl Runtime for Cuda {
         symbols: include_str!(env!("TB_KERNEL_SYMBOLS_CUDA")),
     };
     const XF_BLOCKS: u32 = tb_kernel_abi::XB as u32;
+    const SADS: &'static [tb_device::kernel::Sad] = &[
+        tb_device::kernel::Sad::Plain,
+        tb_device::kernel::Sad::Accumulated,
+    ];
     const NOT_READY: Status = CUDA_ERROR_NOT_READY;
     const CONTEXT_IS_DESTROYED: Status = CUDA_ERROR_CONTEXT_IS_DESTROYED;
     fn context_lost(s: Status) -> bool {

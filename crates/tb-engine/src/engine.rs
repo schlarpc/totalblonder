@@ -9,6 +9,7 @@
 
 use std::time::{Duration, Instant};
 
+use tb_device::kernel::Sad;
 use tb_device::{Completion, DeviceError, Nanos, Plan, StreamId, Ticket};
 use tb_m2v_encoder::{Encoder, EncoderOptions, Phase, Step};
 
@@ -98,22 +99,43 @@ pub struct Engine<D> {
     pub times: TickTimes,
 }
 
+/// The kernels an encoder runs where the image has a choice: what depends on the card and not
+/// on the picture (the coded streams are the same whatever is chosen).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Kernels {
+    /// 8x8 blocks per thread block of the transform kernel (`EncoderOptions::xf_blocks`).
+    pub xf_blocks: u32,
+    /// The form of the motion kernels (`EncoderOptions::sad`).
+    pub sad: Sad,
+}
+
+impl Kernels {
+    /// What `dev` runs when nothing was timed on it.
+    pub fn usual<D: TickDevice>(dev: &D) -> Self {
+        Kernels {
+            xf_blocks: dev.xf_blocks(),
+            sad: dev.sads().first().copied().unwrap_or_default(),
+        }
+    }
+}
+
 impl<D: TickDevice> Engine<D> {
-    /// An encoder on this device.
+    /// An encoder on this device, with the kernels its device usually runs.
     pub fn new(dev: D, opt: EncoderOptions, device_timeout: f64) -> Self {
-        let blocks = dev.xf_blocks();
-        Self::with_xf_blocks(dev, opt, device_timeout, blocks)
+        let kernels = Kernels::usual(&dev);
+        Self::with_kernels(dev, opt, device_timeout, kernels)
     }
 
-    /// An encoder on this device whose transform kernel runs in thread blocks of `xf_blocks`
-    /// 8x8 blocks (`EncoderOptions::xf_blocks`; [`crate::calibrate`] finds the fastest).
-    pub fn with_xf_blocks(
+    /// An encoder on this device that runs these kernels ([`crate::calibrate`] finds the
+    /// fastest).
+    pub fn with_kernels(
         dev: D,
         mut opt: EncoderOptions,
         device_timeout: f64,
-        xf_blocks: u32,
+        kernels: Kernels,
     ) -> Self {
-        opt.xf_blocks = xf_blocks;
+        opt.xf_blocks = kernels.xf_blocks;
+        opt.sad = kernels.sad;
         let enc = Encoder::new(opt, dev.arenas());
         Self {
             dev,

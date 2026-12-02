@@ -24,12 +24,6 @@ Terms used below:
 
 ## 1. Built
 
-On an RTX 3090 (sm_86), accumulating packed-byte motion-search differences in the CUDA
-instruction increased aggregate encoder throughput for seven staggered 1080i29.97 sessions.
-Two short clips went from 4,209 to 4,606 and from 4,492 to 4,853 pictures/s (medians
-from separate benchmark rounds). Both ran at 15 Mbit/s per session, GOP 15, two B pictures,
-with input on the card. The saved MPEG-2 streams matched across each change.
-
 ### 1.1 Video encode (MPEG-2, on the GPU)
 
 Crates: `tb-m2v-syntax`, `tb-m2v-rate`, `tb-m2v-encoder`, `tb-device`, `tb-device-gpu`,
@@ -44,6 +38,7 @@ Crates: `tb-m2v-syntax`, `tb-m2v-rate`, `tb-m2v-encoder`, `tb-device`, `tb-devic
 | Captions | Caption bytes per frame validated and written; text captions from SubRip/WebVTT through `tb-captions` | Gate caption case |
 | Active Format Description and bar data | `DTG1` in every picture and `bar_data()` with every boxed one, from the rectangle the converter fitted the source into, numbered per SMPTE ST 2016-1 Table 2 (SPEC §7.7) | ST 2016-1 Annex B examples as tests; on nixark 4:3, 16:9 and 2.39:1 sources give 1001, 1010 and 0100 with their bars, `tb-m2v-verify` clean |
 | Capacity, card to itself | 67 × 1080i, 75 × 1080p, 90 × 720p, 400 × 480i | `docs/SPEC.md` §14.x |
+| Kernels chosen per card | The transform kernel's thread blocks (four sizes) and the motion kernels' sums (two forms: an RTX 3090 gains 8 to 9 % from the one an RTX 2000 Ada loses 2 to 3 % with) are timed on the card off the air and kept (`[tuning.gpu] transform_blocks`, `motion_sums`); same streams whatever is chosen | `docs/notes/gpu-load-and-power.md` §6.4, §7; `docs/SPEC.md` §5.6 |
 | AMD cards (HIP) | Same kernels, same output: golden cases and float parity identical on an RX 7900 XTX; a kernel fault is `Lost` as on CUDA (core files turned off for that); capacity not measured | `docs/ARCHITECTURE.md` §5.2, §7.3 |
 
 ### 1.1b Video encode (H.264, libx264 in a sandboxed worker)
@@ -1018,8 +1013,9 @@ re-buffers 0.6–1.4 s in (SPEC §5.6). Built:
   2026-12-01]**: the background timing 10 s after `running` disturbed the plant's output
   (1.47 s; a hub tick of 20.4 ms; 196 and 189 mux slots skipped on the production carriers;
   PCR about 120 µs off; a transport buffer overflow in the self-check; nothing on RF). Now a
-  start without a choice runs the usual size, warns once and exports
-  `gpu_transform_blocks_timed 0`; the sizes are timed off the air by `totalblonder --calibrate
+  start without a choice runs the usual kernels, warns once and exports
+  `gpu_transform_blocks_timed 0`; the sizes, and since 2026-12-01 the two forms of the motion
+  kernels with them (`motion_sums`), are timed off the air by `totalblonder --calibrate
   [--if-missing]` (refused while a server answers on the control address; the NixOS
   module's `calibrateBeforeStart`, off by default, runs it as `ExecStartPre`), or on air by
   `POST /api/gpu/calibrate`, whose answer warns that it disturbed the output. Unit tests: a

@@ -12,6 +12,9 @@
   X(k_mbstat, 0) \
   X(k_me, 0) \
   X(k_mvsmooth, 0) \
+  X(k_mbstat_acc, 0) \
+  X(k_me_acc, 0) \
+  X(k_mvsmooth_acc, 0) \
   X(k_xf, 1) \
   X(k_xf16, 1) \
   X(k_xf32, 1) \

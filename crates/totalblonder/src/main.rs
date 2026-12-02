@@ -166,7 +166,7 @@ fn real_main() -> anyhow::Result<()> {
         };
         let line = totalblonder::calibration::offline(&plant, mode)
             .map_err(|e| anyhow::anyhow!("--calibrate: {e}"))?;
-        println!("transform kernel thread blocks: {line}");
+        println!("GPU kernels: {line}");
         return Ok(());
     }
     if (device || env || explain) && !check {

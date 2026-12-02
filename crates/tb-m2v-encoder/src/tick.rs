@@ -981,7 +981,7 @@ impl Encoder {
             (dev_off, lay.dev_bytes),
             (host_off, host_len),
             alt,
-            self.opt.xf_blocks,
+            (self.opt.xf_blocks, self.opt.sad),
         ));
         Ok(self.batches.len() - 1)
     }

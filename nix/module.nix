@@ -186,14 +186,15 @@ in
       type = lib.types.bool;
       default = false;
       description = ''
-        Before each start, time the GPU transform kernel's thread blocks off the air when the
+        Before each start, time the GPU kernels that have a choice (the transform kernel's
+        thread blocks, the motion kernels' sums) off the air when the
         state file holds no choice for this card, driver, build of the kernels and set of
         formats (`ExecStartPre`: `totalblonder --calibrate --if-missing`; docs/SPEC.md §5.6).
-        Such a start then takes about 1.5 s longer (after a new driver, card or server build);
+        Such a start then takes 2 to 5 s longer (after a new driver, card or server build);
         every other start asks the GPU runtime for the card's identity first, which costs
         the runtime's initialization (0.07 s on an RX 7900 XTX, HIP). A failed timing never
         stops the start. Off by default: the check is paid at every restart, and without it
-        the server runs the size measured fastest on the card of its kind (RTX 2000 Ada,
+        the server runs the kernels measured fastest on the card of its kind (RTX 2000 Ada,
         RX 7900 XTX) and says so (`gpu_transform_blocks_timed 0`). Without this option, time
         it by hand while the server is stopped: `totalblonder --config FILE --calibrate`.
       '';

@@ -28,7 +28,7 @@ tb-m2venc [group options] [--group [group options]]... [global options]
          [--output prefix] [--write N] [--recon f.yuv] [--stats f.jsonl] [--json f.json] [--log]
          [--ticklog f.txt] [--golden f.jsonl]
          [--paced] [--warmup ticks] [--profile] [--overlap] [--max-in-frames K] [--tickmark]
-         [--blocking-wait] [--xf-blocks auto|8|16|32|64]
+         [--blocking-wait] [--xf-blocks auto|8|16|32|64] [--sad auto|plain|accumulated]
  other:  tb-m2venc plumb ref|cuda            the plumbing proof (k_pyr through an adapter)
          tb-m2venc --golden-tables f.jsonl   the table record the kernels read
          tb-m2venc --make-clip W H FRAMES SEED [interlaced|noisy|white|patch] > clip.yuv
@@ -226,6 +226,9 @@ pub struct Opts {
     /// `--xf-blocks`: the size of thread block of the transform kernel (`None`: the device's
     /// usual one; `Some(0)`: timed at start, `auto`).
     pub xf_blocks: Option<u32>,
+    /// `--sad`: the form of the motion kernels; `None` is the device's usual one,
+    /// `Some(None)` (`auto`) the one a timing finds fastest.
+    pub sad: Option<Option<tb_device::kernel::Sad>>,
     /// Ticks left out of the timing statistics.
     pub warmup: u64,
     /// Frames read of each clip.
@@ -292,6 +295,7 @@ impl Default for Opts {
             tickmark: false,
             blocking: false,
             xf_blocks: None,
+            sad: None,
             warmup: 0,
             max_in: 600,
             deadline: false,
@@ -502,6 +506,15 @@ pub fn parse(args: &[String]) -> Result<Opts, OptError> {
                 o.xf_blocks = Some(match val()? {
                     "auto" => 0,
                     v => num(a, v)?,
+                });
+            }
+            "--sad" => {
+                o.sad = Some(match val()? {
+                    "auto" => None,
+                    v => Some(
+                        tb_device::kernel::Sad::from_name(v)
+                            .ok_or_else(|| OptError::Value(a.to_owned(), v.to_owned()))?,
+                    ),
                 });
             }
             "--max-in-frames" => o.max_in = num(a, val()?)?,
