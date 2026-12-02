@@ -750,7 +750,8 @@ and refuses any packet that would break it; the packet waits one slot. The quant
 | Buffer | Size | Drain rate | Scheduler rule |
 |---|---|---|---|
 | Transport buffer per PID | 512 bytes | Video: 1.2 × the profile's maximum rate; audio: 2 Mbit/s; system: 1 Mbit/s | Never more than 512 bytes of one PID ahead of its drain. For audio and tables this forces spacing between packets of the same PID |
-| System buffer (PAT plus one program's PMT) | 1,536 bytes | 80 kbit/s | PAT and each PMT are scheduled within this |
+| System transport buffer TBsys, one per program (PAT plus that program's PMT; H.222.0 §2.4.2.3) | 512 bytes | 1 Mbit/s | A PAT packet goes only when every program's TBsys has room for its 188 bytes, a PMT packet when its program's has: a PAT and a PMT packet may go back to back, a third packet of the two waits (a PMT of two packets after a PAT) **[fixed 2026-12-02: the carousel admitted against a buffer per PID]** |
+| System buffer Bsys, one per program (PAT plus that program's PMT) | 1,536 bytes | 80 kbit/s | PAT and each PMT are scheduled within this |
 | PSIP PID smoothing buffer (0x1FFB, each EIT PID, each ETT PID) | 1,024 bytes | 250 kbit/s | Large sections are spread across slots, never sent back to back (standards-digest §2.3) |
 | AC-3 audio main buffer | 2,592 bytes | Decoder removes one frame per 32 ms | Bounds `audio_lead` |
 | E-AC-3 audio main buffer | 12,896 bytes (A/52 §G3.6.1) | One access unit per 32 ms | Bounds `audio_lead` |
@@ -1123,7 +1124,8 @@ they keep incrementing across restarts (standards-digest §1.3).
 ### 7.6 Carousel
 
 The carousel is a pure scheduler: each section has a period and a next-due slot. Each slot it
-offers the most overdue section packet that the PID's buffer model (§6.4) admits. Sections on
+offers the most overdue section packet that the buffer models (§6.4) admit: the PID's own,
+and for the PAT and a PMT the TBsys and Bsys of each program the packet enters. Sections on
 one PID are sent whole and in order. A table update replaces the section set atomically at a
 section boundary. A PMT change tied to an access unit is sent at once, outside the period
 (§7.8).

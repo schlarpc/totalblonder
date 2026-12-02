@@ -2,12 +2,15 @@
 //! tables queue on their PID; each slot the carousel offers the packet of the most overdue
 //! PID whose buffer models admit it.
 //!
-//! Buffer models per PID (`docs/notes/standards-digest.md` §1.6, §2.3):
-//! - every table PID: the transport buffer TBsys, 512 bytes at Rxsys = 1 Mbit/s;
+//! Buffer models (`docs/notes/standards-digest.md` §1.6, §2.3):
+//! - PAT and PMT: the system transport buffer TBsys of each program, 512 bytes at Rxsys =
+//!   1 Mbit/s, and its system buffer Bsys, 1,536 bytes at 80 kbit/s. Both are one per
+//!   program, fed by the PAT and that program's PMT together (H.222.0 §2.4.2.3): a PAT
+//!   packet needs room in every program's, a PMT packet in its program's;
+//! - every table PID: a transport buffer of its own, 512 bytes at 1 Mbit/s (what bounds a
+//!   PSIP PID; for the PAT and a PMT the program's TBsys is the stricter);
 //! - PSIP PIDs (0x1FFB, EIT, ETT): the smoothing buffer, 1,024 bytes at 250 kbit/s (SCTE 54
-//!   Table 2; A/65 §7.1), which also caps each at 250 kbit/s;
-//! - PAT and PMT: the system buffer Bsys of each program, 1,536 bytes at 80 kbit/s, fed by
-//!   the PAT and that program's PMT.
+//!   Table 2; A/65 §7.1), which also caps each at 250 kbit/s.
 //!
 //! The budget of all tables together ([`TABLE_BUDGET_BPS`]): the carrier's plan gives the
 //! tables a fixed share and the rest to audio and video, and the mux sends a table packet
@@ -244,8 +247,8 @@ pub struct Carousel {
     pids: Vec<PidQueue>,
     bsys: Vec<Leaky>,
     /// TBsys of each program (512 bytes at 1 Mbit/s, fed by the PAT and its PMT; H.222.0
-    /// §2.4.2.3), only to bound when a PMT switch is valid: admission uses the PID's own
-    /// transport buffer, as before.
+    /// §2.4.2.3): a PAT or PMT packet goes only when the TBsys of every program it enters
+    /// has room for it (`admitted`), and a PMT switch is valid once it has drained.
     tbsys: Vec<Leaky>,
     /// PMT switches in progress by PID: when the section is valid, once its last packet is out.
     switching: Vec<(Pid, Option<u64>)>,
@@ -273,25 +276,31 @@ pub open spec fn sys_of(bsys: Seq<Leaky>, tbsys: Seq<Leaky>) -> Seq<c::SysM> {
     Seq::new(bsys.len(), |i: int| c::SysM { tbsys: tbsys[i]@, bsys: bsys[i]@ })
 }
 
-/// The admission of one table packet of a PID at `now` (`Carousel::next_packet`): its
-/// transport buffer, its smoothing buffer when it is a PSIP PID, and the Bsys of every
-/// program it feeds, in this order, stopping at the first that refuses. (Was written out in
-/// `next_packet`; `feeds.iter().all(|&b| bsys.get_mut(b).is_some_and(|l| l.admits(now,
-/// 184)))` is the loop.)
+/// The admission of one table packet of a PID at `now` (`Carousel::next_packet`): the PID's
+/// own transport buffer, its smoothing buffer when it is a PSIP PID, and of every program it
+/// feeds (`feeds`: every program for the PAT, its program for a PMT) the system transport
+/// buffer TBsys and the system buffer Bsys, in this order, stopping at the first that refuses.
 ///
-/// The blind contract is `r ==> c::carousel_may_send(sys_of(bsys, tbsys), feeds, sb, now,
-/// 184)`. The body FAILS it in two clauses, each seen as a Verus error on this function with
-/// that postcondition (see the report):
-/// - TBsys of each program fed (`buf_fits(tbsys[b], now, 188)`): not checked here at all; the
-///   PID's own `tb` is checked in its place;
-/// - the smoothing buffer takes the whole packet (`buf_fits(sb, now, 188)`): 184 is checked.
-/// What is stated below is what the body does, so that the rest is checked.
+/// H.222.0 §2.4.2.3: the packets of PID 0 and of the selected program's program_map_PID
+/// enter ONE TBsys of 512 bytes, whole; §2.4.2.6: "TBn and TBsys shall not overflow". So a
+/// PAT packet needs 188 bytes of room in the TBsys of every program, and a PMT packet in its
+/// program's, which the PAT's packets fill too (`c::sys_fits`, of `c::carousel_may_send`).
+/// The PID's own buffer `tb` is what bounds a PID that feeds no program (a PSIP PID, as
+/// "systems data" of §2.4.2.3); for a PAT or PMT PID the TBsys it feeds is the stricter.
+///
+/// Of the blind contract `c::carousel_may_send` the body still FAILS one clause, stated
+/// below as the body does it so that the rest is checked: the smoothing buffer takes the
+/// whole packet (`buf_fits(sb, now, 188)`), and 184 is checked.
+///
+/// `tbsys` and `bsys` are one entry per program (`Carousel::new`, `add_program` and
+/// `remove_program` keep them so).
 #[allow(clippy::ptr_arg, clippy::single_match, reason = "the form Verus takes")]
 fn admitted(
     tb: &mut Leaky,
     smoothing: &mut Option<Leaky>,
     feeds: &Vec<usize>,
     bsys: &mut Vec<Leaky>,
+    tbsys: &mut Vec<Leaky>,
     now: u64,
 ) -> (r: bool)
     requires
@@ -301,6 +310,7 @@ fn admitted(
             None => true,
         },
         all_wf(old(bsys)@),
+        all_wf(old(tbsys)@),
     ensures
         final(tb).wf(),
         match *final(smoothing) {
@@ -310,14 +320,18 @@ fn admitted(
         final(smoothing).is_some() == old(smoothing).is_some(),
         all_wf(final(bsys)@),
         final(bsys)@.len() == old(bsys)@.len(),
+        all_wf(final(tbsys)@),
+        final(tbsys)@.len() == old(tbsys)@.len(),
         r ==> c::buf_fits(old(tb)@, now as int, 188),
         r ==> match *old(smoothing) {
             Some(s) => c::buf_fits(s@, now as int, 184),
             None => true,
         },
+        // H.222.0 §2.4.2.3, §2.4.2.6: TBsys and Bsys of every program the packet enters
         r ==> forall|k: int|
-            0 <= k < feeds@.len() ==> (#[trigger] feeds@[k]) < old(bsys)@.len() && c::buf_fits(
-                old(bsys)@[feeds@[k] as int]@,
+            0 <= k < feeds@.len() ==> (#[trigger] feeds@[k]) < old(bsys)@.len() && feeds@[k]
+                < old(tbsys)@.len() && c::sys_fits(
+                sys_of(old(bsys)@, old(tbsys)@)[feeds@[k] as int],
                 now as int,
                 184,
             ),
@@ -346,21 +360,32 @@ fn admitted(
             smoothing.is_some() == old(smoothing).is_some(),
             all_wf(bsys@),
             bsys@.len() == old(bsys)@.len(),
+            all_wf(tbsys@),
+            tbsys@.len() == old(tbsys)@.len(),
             k <= feeds@.len(),
             forall|j: int|
-                0 <= j < k ==> (#[trigger] feeds@[j]) < old(bsys)@.len() && c::buf_fits(
-                    old(bsys)@[feeds@[j] as int]@,
-                    now as int,
-                    184,
-                ),
+                0 <= j < k ==> (#[trigger] feeds@[j]) < old(bsys)@.len() && feeds@[j] < old(
+                    tbsys,
+                )@.len() && c::buf_fits(old(tbsys)@[feeds@[j] as int]@, now as int, 188)
+                    && c::buf_fits(old(bsys)@[feeds@[j] as int]@, now as int, 184),
             // a buffer already asked is the same buffer later (`admits` only drains to `now`)
             forall|i: int|
                 0 <= i < bsys@.len() ==> (#[trigger] bsys@[i])@ == old(bsys)@[i]@ || bsys@[i]@
                     == c::buf_at(old(bsys)@[i]@, now as int),
+            forall|i: int|
+                0 <= i < tbsys@.len() ==> (#[trigger] tbsys@[i])@ == old(tbsys)@[i]@
+                    || tbsys@[i]@ == c::buf_at(old(tbsys)@[i]@, now as int),
         decreases feeds@.len() - k,
     {
         let b = feeds[k];
-        if b >= bsys.len() {
+        if b >= bsys.len() || b >= tbsys.len() {
+            return false;
+        }
+        // the whole packet in the program's TBsys
+        let mut t = tbsys[b];
+        let ok = t.admits(now, 188);
+        tbsys.set(b, t);
+        if !ok {
             return false;
         }
         let mut l = bsys[b];
@@ -686,7 +711,14 @@ impl Carousel {
                 continue;
             }
             // (the three checks that were here, in their order: `admitted`)
-            if !admitted(&mut q.tb, &mut q.smoothing, &q.bsys, &mut self.bsys, now) {
+            if !admitted(
+                &mut q.tb,
+                &mut q.smoothing,
+                &q.bsys,
+                &mut self.bsys,
+                &mut self.tbsys,
+                now,
+            ) {
                 continue;
             }
             // The guide spends only what the base tables have left in a full bucket; a switch

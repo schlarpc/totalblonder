@@ -95,10 +95,10 @@ fn fat_pmt(set: &TableSet, body: usize) -> Table {
 ///
 /// One program. Its PMT is two packets and is switched to (`Carousel::switch`, what
 /// `Mux::pmt_at` does at any change of a stream) in the slot a PAT went: PAT, PMT, PMT in
-/// three slots are 564 bytes less 10 drained. The carousel admits each against a transport
-/// buffer of its own PID.
+/// three slots are 564 bytes less 10 drained. The carousel admitted each against a transport
+/// buffer of its own PID; it now holds the PMT's second packet until the program's TBsys has
+/// room.
 #[test]
-#[ignore = "finding 1: TBsys is per program in H.222.0, the carousel admits per PID"]
 fn tbsys_of_a_program_holds_the_pat_and_its_pmt() {
     let clock = SlotClock::new(TsRate::DEFAULT, Stc(0));
     let set = tables(1);
