@@ -4801,16 +4801,6 @@ pub fn run<D: SurfaceDevice>(
                     max_bps: p.max_bps,
                     weight: p.weight,
                 };
-                // The rate the new stream starts at (an H.264 encoder opens at it): what the
-                // program had, within the new limits (`Controller::restart`), given back if
-                // the new encoder cannot be opened.
-                let (index, carrier) = (sessions[i].plan.id.statmux(), sessions[i].carrier);
-                let es = match sm.as_mut().and_then(|m| m.ctl_mut(carrier)) {
-                    Some(ctl) => ctl
-                        .restart(index, params_of(&new_plan))
-                        .unwrap_or(new_plan.min_bps),
-                    None => new_plan.max_bps,
-                };
                 // Where the old stream ends: its last DTS at most the time of the last frame
                 // it was given, less its reordering (SPEC §12.1).
                 let per = period(new_plan.format);
@@ -4818,6 +4808,19 @@ pub fn run<D: SurfaceDevice>(
                 let old = &sessions[i].plan;
                 let lt = last_t[i];
                 let old_last_dts = lt.saturating_sub(u64::from(encs[i].reorder()) * old.period());
+                // The rate the new stream starts at (an H.264 encoder opens at it): what the
+                // program had, within the new limits (`Controller::restart`), given back if
+                // the new encoder cannot be opened. Under a lower ceiling the mux keeps the
+                // rate it has until the old stream's last DTS, when its last access unit
+                // that needs it has left the mux (what follows of it is the fill's repeats),
+                // and the difference is the pool's only then (SPEC §8.5).
+                let (index, carrier) = (sessions[i].plan.id.statmux(), sessions[i].carrier);
+                let es = match sm.as_mut().and_then(|m| m.ctl_mut(carrier)) {
+                    Some(ctl) => ctl
+                        .restart(index, params_of(&new_plan), old_last_dts)
+                        .unwrap_or(new_plan.min_bps),
+                    None => new_plan.max_bps,
+                };
                 // H.264: the new stream starts right after the old one, with a buffer filled
                 // for the time it has; its last random access point was its last IDR picture
                 let splice = match (old.codec, new_plan.codec) {
@@ -4911,11 +4914,13 @@ pub fn run<D: SurfaceDevice>(
                             // (decided again while the extent asked for is there)
                             g.refused(wake);
                         }
+                        // (the mux kept the rate the program had, so this is that rate:
+                        // nothing is lowered)
                         let old_params = params_of(&sessions[i].plan);
                         if let Some(Ok(r)) = sm
                             .as_mut()
                             .and_then(|m| m.ctl_mut(carrier))
-                            .map(|ctl| ctl.restart(index, old_params))
+                            .map(|ctl| ctl.restart(index, old_params, old_last_dts))
                             && let Err(e) = encs[i].set_rate(&mut cx, r)
                         {
                             tracing::warn!("step refused: set_rate: {e}");

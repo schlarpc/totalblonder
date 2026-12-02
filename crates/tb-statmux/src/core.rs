@@ -647,6 +647,20 @@ pub(crate) open spec fn ran(pre: Seq<Prog>, cmds: Seq<Command>, post: Seq<Prog>,
     &&& apply_all(cmds, plant(pre)) == plant(post)
 }
 
+/// What the caller does with the rate [`Core::restart`] returned, as the commands it amounts
+/// to (`restart` returns none): the new stream's encoder is given `rate`, after the mux is
+/// given what the program has now if that is more than it `had` (the caller reads it with the
+/// new stream's first access unit, SPEC §8.5 "A new stream").
+pub(crate) open spec fn restart_cmds(key: ProgramKey, had: u64, has: u64, rate: u64) -> Seq<Command> {
+    if has > had {
+        Seq::<Command>::empty().push(Command::Mux { program: key, bps: has }).push(
+            Command::Encoder { program: key, bps: rate },
+        )
+    } else {
+        Seq::<Command>::empty().push(Command::Encoder { program: key, bps: rate })
+    }
+}
+
 proof fn apply_all_push(c: Seq<Command>, x: Command, pl: Seq<Rate>)
     ensures
         apply_all(c.push(x), pl) == apply(x, apply_all(c, pl)),
@@ -1297,27 +1311,30 @@ impl Core {
 
     /// [`crate::Controller::restart`], the rates' part.
     ///
+    /// The blind contract's `restart_holds` (`final.mux >= old.mux`: the call itself frees
+    /// nothing), met since `release_at` is given (F1, fixed): the old stream is delivered at
+    /// the rate the program has until its last access unit has left the mux, so a new rate
+    /// below it is a pending release to that time, as in `set_inelastic` and `set_elastic`,
+    /// not a mux rate counted down at once. The plant: the caller's use of the rate returned
+    /// is [`restart_cmds`], and it runs within the pool, the mux before the encoder (`ran`).
+    ///
     /// What the blind contract had and the body does not meet:
     ///
-    /// - BLIND (a), F1, `restart_holds`: `final.mux >= old.mux`, because the caller gives
-    ///   the mux the new rate only with the new stream's first access unit, a second or more
-    ///   later, and the old stream is delivered at the old rate until then. The body sets
-    ///   `mux = r` at once (last arm below), which frees `old.mux - r` while the plant still
-    ///   uses it: `blind_contract_tests::a_restart_under_a_lower_ceiling_frees_nothing_before_`
-    ///   `the_new_stream`, and on a refused step `a_refused_step_lowers_the_mux_only_on_the_`
-    ///   `encoders_evidence`.
     /// - BLIND (a), F2, I-G: the floors are checked against `pool_bps`, not the pool the
     ///   allocation divides (as `set_limits`, `set_inelastic`, `add_program` and
     ///   `request_pool` do). Without `requires`' third line Verus refuses `core_inv` at the
     ///   end: the floors no longer fit the smaller pool on its way, which then is never
     ///   reached, or is and leaves a floor that can never be funded.
     ///   `blind_contract_tests::a_floor_accepted_while_the_pool_shrinks_fits_the_smaller_pool`.
-    /// - BLIND (c): "never more than it had" (the doc of `Controller::restart`, taken as
-    ///   `rate <= old.mux`). The body raises a program that is below its new floor toward
-    ///   it, from what is free of `pool_bps`. The doc is wrong, or the body.
-    /// - BLIND (c): a release is kept only while it still goes down (`r < mux`).
+    /// - BLIND (c): "never more than it had" (taken as `rate <= old.mux`). The body raises a
+    ///   program that is below its new floor toward it, from what is free of `pool_bps`
+    ///   (the doc of `Controller::restart` says so now).
+    /// - BLIND (c): a release is kept only while it still goes down (`r < mux`), and its
+    ///   time is the later of the one it had and `release_at` (the blind contract, written
+    ///   for a `restart` without a time, kept the one it had): two streams' access units
+    ///   may still be queued, the passed-through one's and the encoder's that ends now.
     /// - BLIND (b): `requires`' second line, for `+` not to wrap.
-    pub(crate) fn restart(&mut self, key: ProgramKey, limits: Limits) -> (r: Result<
+    pub(crate) fn restart(&mut self, key: ProgramKey, limits: Limits, release_at: u64) -> (r: Result<
         u64,
         ConfigError,
     >)
@@ -1364,12 +1381,31 @@ impl Core {
                         &&& (p.pending is None && limits.min_bps <= p.encoder <= limits.max_bps
                             ==> rate == p.encoder)
                         &&& !(q.pending matches Some(Pending::Lowering { .. }))
-                        &&& match p.pending {
-                            Some(Pending::Release { to, at }) if rate < p.mux => q.pending == Some(
-                                Pending::Release { to: rate, at },
-                            ) && q.mux == p.mux,
-                            _ => q.pending is None && q.mux == rate,
+                        // `restart_holds`: the call frees nothing
+                        &&& q.mux >= p.mux
+                        // a lower rate is a release at the time given, or at a later one that
+                        // was pending; nothing else is left pending
+                        &&& if rate < p.mux {
+                            &&& q.mux == p.mux
+                            &&& q.pending == Some(
+                                Pending::Release {
+                                    to: rate,
+                                    at: match p.pending {
+                                        Some(Pending::Release { to, at }) if at > release_at => at,
+                                        _ => release_at,
+                                    },
+                                },
+                            )
+                        } else {
+                            q.pending is None && q.mux == rate
                         }
+                        // the plant: the mux before the encoder, each within the pool
+                        &&& ran(
+                            old(self).progs@,
+                            restart_cmds(key, p.mux, q.mux, rate),
+                            final(self).progs@,
+                            old(self).pool_bps as int,
+                        )
                     })
                 },
     {
@@ -1404,16 +1440,47 @@ impl Core {
         let p = &mut self.progs[i];
         p.limits = limits;
         p.encoder = r;
-        match p.pending {
-            // A passed-through stream's last access units still need the rate it has: the
-            // release keeps its time and goes down to the new stream's rate.
-            Some(Pending::Release { at, .. }) if r < mux => {
-                p.pending = Some(Pending::Release { to: r, at });
-            },
-            _ => {
-                p.pending = None;
-                p.mux = r;
-            },
+        if r < mux {
+            // The old stream's last access units still need the rate the program has, and
+            // so may a passed-through stream's before it (a release already pending): the
+            // mux keeps it until both have left, then goes down to the new stream's rate.
+            let at = match p.pending {
+                Some(Pending::Release { at, .. }) if at > release_at => at,
+                _ => release_at,
+            };
+            p.pending = Some(Pending::Release { to: r, at });
+        } else {
+            p.pending = None;
+            p.mux = r;
+        }
+        proof {
+            let pool = self.pool_bps as int;
+            let q = self.progs@[i as int];
+            let none = Seq::<Command>::empty();
+            assert forall|j: int|
+                0 <= j < before.len() && live(#[trigger] before[j]) implies before[j].encoder
+                <= before[j].mux by {
+                assert(prog_inv(before[j]));
+            }
+            ran_none(before, pool);
+            if r > mux {
+                let g1 = Prog { mux: r, ..before[i as int] };
+                ran_mux(before, none, before, i as int, g1, pool);
+                unique_keys(before, before.update(i as int, g1));
+                ran_enc(
+                    before,
+                    none.push(Command::Mux { program: q.key, bps: r }),
+                    before.update(i as int, g1),
+                    i as int,
+                    q,
+                    pool,
+                );
+                assert(before.update(i as int, g1).update(i as int, q) =~= self.progs@);
+            } else {
+                ran_enc(before, none, before, i as int, q, pool);
+                assert(before.update(i as int, q) =~= self.progs@);
+            }
+            assert(ran(before, restart_cmds(key, mux, q.mux, r), self.progs@, pool));
         }
         proof {
             assert(self.progs@ =~= before.update(i as int, self.progs@[i as int]));

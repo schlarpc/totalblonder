@@ -1666,6 +1666,21 @@ order differs by direction (software-survey §5.3 item 4):
   Offline (`tests/reload.rs` `a_switch_drops_no_picture_as_late`, a 10 % ceiling raise by
   reload with the statmux): 28 pictures dropped before, none after; `tb-mux` test
   `a_rate_set_while_a_new_stream_waits_is_kept`.
+- **The old stream's rate** is held until its last access unit has left the mux
+  **[fixed 2026-12-02]**. When the new stream starts below what the mux delivers for the
+  program (a step to a format with a lower ceiling), `Controller::restart` takes the time the
+  old stream's last access unit that needs the rate has left the mux (`release_at`: the hub
+  gives the old stream's last DTS; what follows of the old stream is the fill's repeats, a few
+  hundred bytes each) and keeps the mux rate until then as a pending release, as
+  `set_inelastic`, `set_elastic` and `remove_program` do. The difference goes back to the pool
+  at that time, with a `Mux` command, and until then the allocation leaves the program
+  alone. Until this fix the controller counted the new rate from the decision and handed the
+  difference out at the next tick, while the mux still delivered the old stream at the old
+  rate, so the mux was asked for more than the pool until the new stream started (`tb-statmux`
+  test `a_restart_under_a_lower_ceiling_frees_nothing_before_the_new_stream`). A step that is
+  refused (the new session does not open) is taken back by a second `restart` with the old
+  limits, which returns the rate the mux kept: the old encoder goes on at it and nothing is
+  lowered (`a_refused_step_lowers_the_mux_only_on_the_encoders_evidence`).
 
 **Audio that follows its source [built].** An `auto` audio track (§8.3) codes mono at most
 96, stereo at most 192 and 5.1 at its `kbps` (the descriptor's `bit_rate_code` says "at most

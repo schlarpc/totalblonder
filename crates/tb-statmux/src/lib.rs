@@ -38,6 +38,11 @@
 //! ([`Controller::set_elastic`]) the program starts as after [`Controller::restart`], and keeps
 //! the passed-through stream's rate until its last access units have left the mux.
 //!
+//! **A new stream** ([`Controller::restart`]: a step to another format, a reload's switch): the
+//! old stream's last access units are still in the mux, at the rate the program has. A new
+//! rate below it (a lower ceiling) is counted only from a time the caller gives, when they
+//! have left; until then the difference is nobody's.
+//!
 //! **Membership changes** (a reload, SPEC §13.4): a program added ([`Controller::add_program`])
 //! starts with nothing and is funded as an inelastic need is, by lowering the others first;
 //! it is raised to its floor only once the whole floor is free, and its encoder may start
@@ -279,20 +284,39 @@ impl Controller {
     /// Program `i` starts over in another format with limits `params` (a program stepped to
     /// another resolution): its limits are replaced, a rate change in progress is forgotten
     /// (it was for the stream that ended) and so is its complexity. Returns the rate the new
-    /// stream starts at, for the encoder and the mux alike: what the program had, within the
-    /// new limits and never more than it had, so the pool stays within its budget. The caller
-    /// gives the mux that rate with the new stream's first access unit, not at once: the old
-    /// stream's last access units are still delivered at the old rate.
+    /// stream's encoder starts at: what the mux delivers for the program, within the new
+    /// limits. That is never more than it had, but for a program that has less than its new
+    /// floor, which gets the floor at once if the pool has it free (else what is free, and
+    /// the rest as an inelastic need is funded).
+    ///
+    /// The mux: the old stream's last access units are still delivered at the rate the
+    /// program has. So a rate below it (a lower ceiling) is not counted at once: the mux
+    /// keeps what it has until `release_at`, when the old stream's last access unit that
+    /// needs it has left the mux, and is then lowered to the new stream's rate by
+    /// [`Controller::poll`] and the difference goes back to the pool. Until then the
+    /// allocation leaves the program alone. The new stream takes what the controller has for
+    /// the mux ([`Controller::granted`]) with its first access unit.
     ///
     /// Only for an elastic program ([`ConfigError::Mode`] otherwise): an inelastic one goes
     /// back to an encoder with [`Controller::set_elastic`]. If the program still holds the
     /// rate of a passed-through stream ([`Controller::set_elastic`] with a later
-    /// `release_at`), the mux keeps it until then ([`Controller::granted`]).
-    pub fn restart(&mut self, key: ProgramKey, params: ProgramParams) -> Result<u64, ConfigError> {
+    /// `release_at`), the mux keeps it until the later of the two times. Refused, with
+    /// nothing changed, when the limits are not valid or the floors (and needs) with the new
+    /// one do not fit the pool.
+    ///
+    /// A step the caller cannot make after all (the new encoder does not open) is taken back
+    /// by a second call with the old limits: the old stream goes on at the rate returned,
+    /// which is what the mux has, so nothing is lowered.
+    pub fn restart(
+        &mut self,
+        key: ProgramKey,
+        params: ProgramParams,
+        release_at: u64,
+    ) -> Result<u64, ConfigError> {
         if !valid(&params) {
             return Err(ConfigError::Limits(key));
         }
-        let r = self.core.restart(key, limits(&params))?;
+        let r = self.core.restart(key, limits(&params), release_at)?;
         if let Some(s) = self.soft_mut(key) {
             s.weight = params.weight;
             s.forget();
@@ -596,8 +620,12 @@ mod tests {
         }
     }
 
-    /// A program restarted in another format: its rate is capped by the new ceiling, never
-    /// raised, the pool never exceeded; refused limits leave it as it was.
+    /// A program restarted in another format: its encoder's rate is capped by the new
+    /// ceiling, never raised, the pool never exceeded; the mux keeps the old stream's rate
+    /// until the time given; refused limits leave it as it was.
+    ///
+    /// (Until F1 was fixed this test asserted the fault: `rates == (r, r)` right after the
+    /// call, the mux counted down while the old stream was still delivered at `before`.)
     #[test]
     fn restart_in_another_format() {
         let (mut c, _) = Controller::new(
@@ -607,19 +635,57 @@ mod tests {
         .unwrap();
         let (_, before) = c.rates(K(0)).unwrap();
         assert!(before > 4_000_000);
-        // down: an HD program to 480i with a 4 Mbit/s ceiling
-        let r = c.restart(K(0), p(1_000_000, 4_000_000)).unwrap();
+        let committed = c.committed();
+        // down: an HD program to 480i with a 4 Mbit/s ceiling; its last access unit leaves
+        // the mux at 1 s
+        let r = c.restart(K(0), p(1_000_000, 4_000_000), S).unwrap();
         assert_eq!(r, 4_000_000.min(before));
-        assert_eq!(c.rates(K(0)), Some((r, r)));
-        assert!(c.committed() <= 30_000_000);
+        assert_eq!(c.rates(K(0)), Some((r, before)), "the old stream's rate is held");
+        assert_eq!(c.committed(), committed, "nothing is free yet");
         assert_eq!(c.complexity(K(0)), None);
+        assert!(c.poll(S - 1).is_empty());
+        assert_eq!(
+            c.poll(S),
+            vec![Command::Mux {
+                program: K(0),
+                bps: r
+            }]
+        );
+        assert_eq!(c.rates(K(0)), Some((r, r)));
+        assert_eq!(c.committed(), committed - (before - r));
         // up again: the ceiling rises, the rate does not until the allocation says so
-        let r2 = c.restart(K(0), p(4_000_000, 19_000_000)).unwrap();
+        let r2 = c.restart(K(0), p(4_000_000, 19_000_000), 2 * S).unwrap();
         assert_eq!(r2, 4_000_000);
+        assert_eq!(c.rates(K(0)), Some((r2, r2)));
         assert!(c.committed() <= 30_000_000);
         // floors over the pool are refused
-        assert!(c.restart(K(0), p(29_000_000, 29_000_000)).is_err());
+        assert!(c.restart(K(0), p(29_000_000, 29_000_000), 3 * S).is_err());
         assert_eq!(c.rates(K(0)), Some((r2, r2)));
+    }
+
+    /// A restart while the rate of a passed-through stream is still held (`set_elastic`
+    /// with a later release): the mux keeps it until the later of the two times.
+    #[test]
+    fn a_restart_keeps_the_later_of_two_releases() {
+        for (pass_until, old_until) in [(3 * S, 2 * S), (2 * S, 3 * S)] {
+            let (mut c, _) = Controller::new(
+                cfg(30_000_000),
+                &keyed(&[p(2_000_000, 15_000_000), p(2_000_000, 15_000_000)]),
+            )
+            .unwrap();
+            c.set_inelastic(K(0), 12_000_000, 0).unwrap();
+            c.poll(0);
+            // back on an encoder with a ceiling of 8, then at once a step to one of 4
+            c.set_elastic(K(0), p(2_000_000, 8_000_000), pass_until)
+                .unwrap();
+            assert_eq!(c.rates(K(0)), Some((8_000_000, 12_000_000)));
+            let r = c.restart(K(0), p(1_000_000, 4_000_000), old_until).unwrap();
+            assert_eq!(c.rates(K(0)), Some((r, 12_000_000)));
+            assert!(c.poll(3 * S - 1).is_empty());
+            assert_eq!(c.granted(K(0)), Some(12_000_000));
+            c.poll(3 * S);
+            assert_eq!(c.rates(K(0)), Some((4_000_000, 4_000_000)));
+        }
     }
 
     /// Plays the caller: executes commands, codes pictures whose size follows the content's
@@ -1040,6 +1106,28 @@ mod inelastic_tests {
             }
         }
 
+        /// A new stream: its encoder at the rate returned; the mux as the controller has it
+        /// (the old stream's rate, held until `release_at`, if the new one is lower).
+        fn restart(&mut self, i: usize, ps: ProgramParams, release_at: u64) -> bool {
+            let mux = self.mux[i];
+            match self.c.restart(K(i as u32), ps, release_at) {
+                Ok(r) => {
+                    self.enc[i] = r;
+                    let g = self.c.granted(K(i as u32)).unwrap();
+                    assert!(g >= mux, "a restart freed rate the old stream still holds");
+                    // Held only when the new stream starts below what the mux has (a release
+                    // pending from before may be the later one). Else nothing is pending, and a
+                    // lowering after it waits for a picture of the new stream.
+                    self.hold[i] =
+                        (r < g).then(|| self.hold[i].map_or(release_at, |h| h.max(release_at)));
+                    self.mux[i] = g;
+                    self.apply(vec![]);
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+
         fn set_elastic(&mut self, i: usize, ps: ProgramParams, release_at: u64) -> bool {
             let mux = self.mux[i];
             match self.c.set_elastic(K(i as u32), ps, release_at) {
@@ -1144,7 +1232,7 @@ mod inelastic_tests {
         assert!(s.c.request_pool(10_000_000).is_ok());
         // restart is for elastic programs, set_elastic for inelastic ones.
         assert_eq!(
-            s.c.restart(K(0), p(1_000_000, 4_000_000)),
+            s.c.restart(K(0), p(1_000_000, 4_000_000), 0),
             Err(ConfigError::Mode(K(0)))
         );
         assert!(s.c.set_elastic(K(1), p(1_000_000, 4_000_000), 0).is_err());
@@ -1165,9 +1253,8 @@ mod inelastic_tests {
             }
         };
         run(&mut s, 60, |i| i == 0);
-        let r = s.c.restart(K(0), p(1_000_000, 4_000_000)).unwrap();
-        s.mux[0] = s.c.granted(K(0)).unwrap();
-        s.enc[0] = r;
+        let at = s.now + S;
+        assert!(s.restart(0, p(1_000_000, 4_000_000), at));
         assert!(s.c.committed() <= pool);
         run(&mut s, 60, |i| i == 0);
         assert!(s.set_inelastic(0, 9_000_000, 0));
@@ -1181,9 +1268,8 @@ mod inelastic_tests {
         assert_eq!(s.mux[0], 9_000_000, "held until the stream left");
         run(&mut s, 300, |i| i == 1);
         assert!(s.mux[0] <= 6_000_000);
-        let r = s.c.restart(K(0), p(2_000_000, 15_000_000)).unwrap();
-        s.mux[0] = s.c.granted(K(0)).unwrap();
-        s.enc[0] = r;
+        let at = s.now + S;
+        assert!(s.restart(0, p(2_000_000, 15_000_000), at));
         run(&mut s, 300, |i| i == 0);
         assert!(s.mux[0] > s.mux[1], "elastic again: {:?}", s.mux);
     }
@@ -1281,12 +1367,7 @@ mod inelastic_tests {
                                 1_000_000 + rng.below(2_000_000),
                                 4_000_000 + rng.below(12_000_000),
                             );
-                            if let Ok(r) = s.c.restart(K(i as u32), q) {
-                                done[2] += 1;
-                                s.mux[i] = s.c.granted(K(i as u32)).unwrap();
-                                s.enc[i] = r;
-                                s.apply(vec![]);
-                            }
+                            done[2] += u32::from(s.restart(i, q, release_at));
                         }
                         _ => {
                             let to = pool - rng.below(4_000_000);
@@ -1468,7 +1549,7 @@ mod inelastic_tests {
 /// What the contracts written blind from SPEC §8.4 to §8.6 (`contracts/blind.rs`) found when
 /// Verus checked `core.rs` against them. Each test states an objective over the plant (what
 /// the mux delivers and the encoders produce, as the server executes the commands), fails on
-/// the code as it is, and is `#[ignore]`d. Nothing is fixed here.
+/// the code as it was, and stays `#[ignore]`d until the commit that fixes what it shows.
 #[cfg(test)]
 mod blind_contract_tests {
     use super::*;
@@ -1578,9 +1659,11 @@ mod blind_contract_tests {
     /// has: the controller counts the new rate at once, the old stream's last access units
     /// are delivered at the old rate until the new stream's first one, a second or more
     /// later (`Controller::restart`'s doc; `video.rs`: `ctl.restart` at the decision,
-    /// `mux_ts` read with the first access unit). The next tick hands the difference out.
+    /// `mux_ts` read with the first access unit). The next tick handed the difference out.
+    ///
+    /// Fixed: `restart` takes the time the old stream's last access unit has left the mux,
+    /// and keeps the rate until then as a pending release.
     #[test]
-    #[ignore = "fails: F1, a restart under a lower ceiling frees the difference at once"]
     fn a_restart_under_a_lower_ceiling_frees_nothing_before_the_new_stream() {
         let pool = 20 * M;
         let (c, cmds) = Controller::new(
@@ -1592,8 +1675,9 @@ mod blind_contract_tests {
         pl.run(cmds);
         assert_eq!(pl.mux, [10 * M, 10 * M]);
         // Program 0 steps down to a format whose ceiling is 4 Mbit/s.
-        let r = pl.c.restart(K(0), p(M, 4 * M)).unwrap();
+        let r = pl.c.restart(K(0), p(M, 4 * M), S).unwrap();
         assert_eq!(r, 4 * M);
+        pl.enc[0] = Some(r);
         // Its old stream goes on at 10 Mbit/s in the mux (`pl.mux[0]` is not touched) for the
         // second the switch takes. The statmux runs meanwhile.
         for _ in 0..30 {
@@ -1608,6 +1692,16 @@ mod blind_contract_tests {
                 pl.c.committed(),
             );
         }
+        // Then the old stream has left: the mux is lowered by a command, and the rate is the
+        // pool's again.
+        assert_eq!(pl.mux[0], 10 * M);
+        pl.frame();
+        assert_eq!(pl.mux[0], 4 * M);
+        for _ in 0..60 {
+            pl.frame();
+            assert!(pl.mux.iter().sum::<u64>() <= pl.c.pool());
+        }
+        assert!(pl.mux[1] > 10 * M, "the other program rose into it");
     }
 
     /// F1 again, on a step that is refused (found reading the callers after F1). When the
@@ -1617,8 +1711,10 @@ mod blind_contract_tests {
     /// lowering in the controller, and the program's next grant brings the mux down to it at
     /// once: a lowering with no ticket, no picture and no D, while the access units coded at
     /// the rate it had are still queued (SPEC §8.5 "Decrease").
+    ///
+    /// Fixed with F1: the first call keeps the mux rate, so the second returns it and the
+    /// old encoder goes on at the rate it had.
     #[test]
-    #[ignore = "fails: F1, a refused step lowers the mux without the encoder's evidence"]
     fn a_refused_step_lowers_the_mux_only_on_the_encoders_evidence() {
         let pool = 20 * M;
         let (c, cmds) = Controller::new(
@@ -1632,8 +1728,10 @@ mod blind_contract_tests {
             pl.frame();
         }
         // the step down to a 4 Mbit/s format, refused, and the rate given back
-        pl.c.restart(K(0), p(M, 4 * M)).unwrap();
-        let r = pl.c.restart(K(0), p(2 * M, 15 * M)).unwrap();
+        let at = pl.now + S;
+        pl.c.restart(K(0), p(M, 4 * M), at).unwrap();
+        let r = pl.c.restart(K(0), p(2 * M, 15 * M), at).unwrap();
+        assert_eq!(r, 10 * M, "the rate it had");
         // (`encs[i].set_rate(&mut cx, r)`: the old encoder, which goes on)
         pl.enc[0] = Some(r);
         let told = pl.now;
@@ -1671,7 +1769,7 @@ mod blind_contract_tests {
         pl.c.request_pool(6 * M).unwrap();
         assert_eq!(pl.c.pool(), pool);
         // program 1 restarts in a format whose floor is 5 Mbit/s: 7 Mbit/s of floors
-        let r = pl.c.restart(K(1), p(5 * M, 10 * M));
+        let r = pl.c.restart(K(1), p(5 * M, 10 * M), 0);
         if let Ok(r) = r {
             pl.enc[1] = Some(r);
         }

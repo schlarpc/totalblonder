@@ -516,6 +516,11 @@ pub open spec fn restart_ok(pre: Core, key: ProgramKey, limits: Limits, i: int) 
 /// more than it had. A lowering in flight is forgotten; a release of a passed-through
 /// stream's rate is kept.
 ///
+/// (Settled 2026-12-02, F1: `restart` takes a third argument, `release_at`, the time the old
+/// stream's last access unit has left the mux. `restart_holds` below verifies on the body; a
+/// rate below what the program has is a release pending to that time, or to a later one that
+/// was pending. The clause `at2 == at` below was written for a `restart` without a time.)
+///
 /// PLANT (objective T1 through a restart). The caller gives the mux `r` only "with the new
 /// stream's first access unit", "a second or more after the switch was decided"; until then
 /// the old stream is delivered at the old rate. So the difference `pre.mux - r` is NOT free
@@ -1180,6 +1185,8 @@ pub open spec fn increases_post(pre: Core, post: Core, want: Seq<u64>, cmds: Seq
 //     forgotten). The old stream is still delivered at the old rate. Formalized as
 //     `restart_holds`; no release time is passed to `restart`, so a correct release cannot
 //     be scheduled by it.
+//     SETTLED (2026-12-02): `restart` is given the release time; SPEC §8.5 "The old stream's
+//     rate" says what the controller counts until then (what the program had).
 // V2  "what the program had" in restart: its mux rate or its encoder's, when a lowering is
 //     in flight? Formalized only as bounds (<= mux, within the new limits where possible).
 // V3  restart / set_elastic of a program that has nothing yet (added, not funded): the
