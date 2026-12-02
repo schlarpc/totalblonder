@@ -233,6 +233,10 @@ pub open spec fn mux_bounded(told: Seq<Told>, max_bitrate: int) -> bool {
 //    model's cap() at the first picture is too large by (old - new) * D and the first picture
 //    (an I picture, the largest) can underflow the decoder (C.6). CONTRACT: see
 //    `set_rate_before_first_picture` below, which states the model-side version.
+//    SETTLED (phase 2, finding 1): the standard is right and the model forgets. The server
+//    opens every session at its ceiling and tells the mux the statmux's grant; `Vbv::set_rate`
+//    before the first picture replaces the opening rate, and the clause is an `ensures` of the
+//    real function (`src/vbv.rs`, `Vbv::unstarted`).
 // O5 (ceiling). Every rate given to `Vbv::new` / `set_rate` / `begin_picture(new_rate)` is
 //    <= max_bitrate: otherwise cap() > max_bitrate * D = vbv_bits and a picture larger than B,
 //    or a delivery above Rmax, is accepted (C.5 overflow, C.3.1).

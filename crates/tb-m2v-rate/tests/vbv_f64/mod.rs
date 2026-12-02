@@ -1,6 +1,12 @@
-//! The buffer model as it was in `f64` arithmetic (the port of the C++ `Vbv`), kept unchanged
-//! as the reference of the differential test: the exact model in `src/vbv.rs` must compute
-//! what this one computed, up to this one's rounding.
+//! The buffer model as it was in `f64` arithmetic (the port of the C++ `Vbv`), kept as the
+//! reference of the differential test: the exact model in `src/vbv.rs` must compute what
+//! this one computed, up to this one's rounding.
+//!
+//! Unchanged but for the corrections made to the model since, each marked `CORRECTION` where
+//! it is made, so that the test goes on comparing everything else:
+//!
+//! - a rate set before the session's first picture replaces the opening rate
+//!   (`contracts/blind.rs`, O4; H.222.0 2.4.2.6).
 #![allow(dead_code, missing_docs, reason = "a reference copy, used by one test")]
 
 /// Time of the first history entry, "since forever" (the C++ `-1e18`).
@@ -50,6 +56,15 @@ impl Vbv {
     /// Change the rate at time `at` (no entry when the rate is unchanged; an entry at or after
     /// `at` is overwritten).
     pub fn set_rate(&mut self, at: f64, rate: f64) {
+        // CORRECTION: no picture yet, so the session starts at this rate
+        if self.t == 0.0
+            && self.queue == 0.0
+            && self.changes.len() == 1
+            && self.changes[0].t == T_FIRST
+        {
+            self.changes[0].rate = rate;
+            return;
+        }
         match self.changes.last_mut() {
             Some(last) if rate != last.rate => {
                 if last.t >= at {

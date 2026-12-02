@@ -8,6 +8,11 @@
 //! - guarantee: every picture has completely left the queue by `e_n + D` (no decoder
 //!   underflow), and the decoder never holds more than `max_bitrate * D = vbv_bits`.
 //!
+//! The session exists from its first picture's time, time 0: the mux delivers nothing for it
+//! before. The rate it starts at is the one given to [`Vbv::new`] or, when one is set before
+//! the first picture, that one ([`Vbv::set_rate`]): the model promises the first picture the
+//! first D at the rate the mux was told, whatever the session was opened with.
+//!
 //! # Units
 //!
 //! A session has a constant frame rate `fps_n / fps_d`, `upf` display units per frame period
@@ -666,33 +671,6 @@ proof fn lemma_rbar_is_rhobar(h: Seq<RateChange>, d: int, x: int)
     assert(x - d <= s0 <= x);
 }
 
-/// FINDING 1 of the blind contracts (`contracts/blind.rs`, O1/O4; `tests/blind_findings.rs`),
-/// as a theorem about this model: a session opened at `h[0].rate` whose rate is lowered with
-/// its first picture (time 0, what [`Vbv::set_rate`] makes of the opening history) still
-/// counts the OPENING rate as deliverable for all of the first D. The blind contract
-/// (`set_rate_before_first_picture`: the first D at the rate set) does not hold of
-/// `set_rate`'s body; this does. Whether it is right depends on the mux: one that was told
-/// the lower rate from the start does not deliver it.
-proof fn lemma_opening_rate_counts(h: Seq<RateChange>, d: int)
-    requires
-        h.len() == 2,
-        h[0].t is None,
-        h[1].t == Some(0u128),
-        h[1].rate <= h[0].rate,
-        d >= 0,
-    ensures
-        delivered_spec(h, d, 0, d) == h[0].rate as int * d,
-{
-    assert forall|x: int| 0 <= x < d implies #[trigger] rbar_spec(h, d, x) == h[0].rate as int by {
-        assert(counts(h, d, x, 0));
-        assert(rbar_upto(h, d, x, 0) == 0);
-        assert(rbar_upto(h, d, x, 1) == h[0].rate as int);
-        assert(rbar_upto(h, d, x, 2) == h[0].rate as int);
-    }
-    lemma_sum_const(h, d, 0, 0, d, h[0].rate as int);
-    assert(delivered_spec(h, d, 0, 0) == 0);
-}
-
 /// The time of a rate change, or that time plus D, when it lies strictly inside `(a, b)`: an
 /// interior breakpoint of [`Vbv::delivered`] (what its two filters let through).
 fn point(t: Option<Ticks>, d: Ticks, a: Ticks, b: Ticks) -> (r: Option<Ticks>)
@@ -755,6 +733,15 @@ impl Vbv {
     /// A picture of `bits` bits fits now: it and all that is queued leave the mux within D.
     pub open spec fn fits(&self, bits: int) -> bool {
         self.queue as int + bits * self.per_second as int <= self.cap_spec()
+    }
+
+    /// The session has no picture yet: at its first picture's time, nothing queued, only the
+    /// opening entry in the history. Nothing has been promised at the opening rate.
+    pub open spec fn unstarted(&self) -> bool {
+        &&& self.t == 0
+        &&& self.queue == 0
+        &&& self.changes@.len() == 1
+        &&& self.changes@[0].t is None
     }
 
     /// The model of a session at `fps_n / fps_d` frames a second with `upf` display units per
@@ -846,6 +833,14 @@ impl Vbv {
 
     /// Change the rate at time `at` (no entry when the rate is unchanged; an entry at or after
     /// `at` is overwritten).
+    ///
+    /// Before the session's first picture ([`Vbv::unstarted`]) the rate set REPLACES the opening
+    /// rate: the session exists from its first picture's time, nothing was accepted against
+    /// the opening rate, and a mux that is told the new rate delivers the new rate from its
+    /// first byte (H.222.0 2.4.2.6; `contracts/blind.rs`, O4 and
+    /// `set_rate_before_first_picture`). All of the first D is then counted at `rate`, not at
+    /// the larger of the two. From the first picture on, a rate that was in force counts for D
+    /// after it is lowered: pictures were accepted against it, and the mux holds it that long.
     pub fn set_rate(&mut self, at: Ticks, rate: u64)
         requires
             wf_history(old(self).changes@),
@@ -862,19 +857,38 @@ impl Vbv {
             began(final(self).changes@.last(), at as int),
             // the rate from `at` on
             forall|s: int| s >= at ==> #[trigger] rho(final(self).changes@, s) == rate,
-            // the past is not rewritten
-            forall|s: int| s < at ==> #[trigger] rho(final(self).changes@, s) == rho(old(self).changes@, s),
+            // O4, before the first picture: the opening rate is forgotten, and what the first
+            // picture may be is the first D at the rate set (`set_rate_before_first_picture`)
+            old(self).unstarted() ==> final(self).unstarted() && final(self).changes@[0].rate == rate
+                && final(self).cap_spec() == rate as int * final(self).d as int,
+            // from the first picture on: the past is not rewritten
+            !old(self).unstarted() ==> forall|s: int|
+                s < at ==> #[trigger] rho(final(self).changes@, s) == rho(old(self).changes@, s),
             // the history, as the body leaves it: unchanged, the last entry's rate replaced, or
             // one entry more
-            rate == old(self).changes@.last().rate ==> final(self).changes@ == old(self).changes@,
-            rate != old(self).changes@.last().rate && old(self).changes@.last().t == Some(at) ==> final(self).changes@ == old(self).changes@.update(
+            !old(self).unstarted() && rate == old(self).changes@.last().rate ==> final(self).changes@ == old(self).changes@,
+            !old(self).unstarted() && rate != old(self).changes@.last().rate && old(self).changes@.last().t == Some(at) ==> final(self).changes@ == old(self).changes@.update(
                 old(self).changes@.len() - 1,
                 RateChange { t: Some(at), rate },
             ),
-            rate != old(self).changes@.last().rate && old(self).changes@.last().t != Some(at) ==> final(self).changes@ == old(self).changes@.push(RateChange { t: Some(at), rate }),
+            !old(self).unstarted() && rate != old(self).changes@.last().rate && old(self).changes@.last().t != Some(at) ==> final(self).changes@ == old(self).changes@.push(RateChange { t: Some(at), rate }),
     {
         let n = self.changes.len();
         let ghost h0 = self.changes@;
+        let opening = n == 1 && self.changes[0].t.is_none();
+        if opening && self.t == 0 && self.queue == 0 {
+            // no picture yet: the session starts at this rate
+            self.changes[0].rate = rate;
+            proof {
+                let h1 = self.changes@;
+                assert(h1.len() == 1 && h1[0] == RateChange { t: None, rate });
+                assert forall|s: int| #[trigger] rho(h1, s) == rate by {
+                    assert(began(h1.last(), s));
+                }
+                lemma_single(h1, self.d as int, 0, self.d as int);
+            }
+            return;
+        }
         if n > 0 {
             let last = self.changes[n - 1];
             if rate != last.rate {
@@ -1431,10 +1445,34 @@ mod tests {
     }
 
     #[test]
-    fn the_opening_rate_counts_for_the_first_d() {
-        // A change with the first picture: the rate since forever still counts until D.
+    fn a_rate_set_before_the_first_picture_is_the_opening_rate() {
+        // The session is opened at its ceiling and told its rate before its first picture
+        // (the server's start): the mux delivers that rate, and so does the model.
         let mut v = Vbv::new(20, 1, 1, 8_000_000, 4_000_000, 8_000_000);
         v.advance(0);
+        v.set_rate(0, 2_000_000);
+        assert_eq!(
+            v.changes,
+            [RateChange {
+                t: None,
+                rate: 2_000_000
+            }]
+        );
+        assert_eq!(v.rbar(0), 2_000_000);
+        assert_eq!(v.cap(), 2_000_000 * v.d);
+        // and again, upwards: still no picture
+        v.set_rate(0, 6_000_000);
+        assert_eq!(v.changes.len(), 1);
+        assert_eq!(v.cap(), 6_000_000 * v.d);
+    }
+
+    #[test]
+    fn the_rate_of_the_first_picture_counts_for_d_after_it() {
+        // A change after the first picture was accepted: the rate it was accepted against
+        // still counts until D.
+        let mut v = Vbv::new(20, 1, 1, 8_000_000, 4_000_000, 8_000_000);
+        v.advance(0);
+        v.add(1_000_000);
         v.set_rate(0, 2_000_000);
         assert_eq!(v.changes.len(), 2);
         assert_eq!(v.rbar(0), 8_000_000);
@@ -1462,6 +1500,8 @@ mod tests {
     fn set_rate_overwrites_or_appends() {
         let mut v = Vbv::new(1, 1, 2, 1_000_000, 500_000, 1_000_000);
         let (one, half) = (v.ticks(2), v.ticks(1));
+        // (a session with its first picture)
+        v.add(1000);
         v.set_rate(one, 1_000_000);
         assert_eq!(v.changes.len(), 1);
         v.set_rate(one, 2_000_000);
@@ -1483,6 +1523,7 @@ mod tests {
     #[test]
     fn delivered_backwards_is_one_piece() {
         let mut v = Vbv::new(20, 1, 1, 8_000_000, 4_000_000, 8_000_000);
+        v.add(1);
         v.set_rate(v.ticks(4), 1_000_000);
         v.set_rate(v.ticks(30), 3_000_000);
         // the middle of [0, 60 units] is unit 30: the rates in force over the D before it are
@@ -1590,10 +1631,14 @@ mod tests {
             let mut log = v.changes.clone();
             for n in 0..300 {
                 let t = v.ticks(n);
+                v.advance(t);
                 if rng.next().is_multiple_of(4) {
                     let r = rng.rate();
                     v.set_rate(t, r);
-                    if log.last().is_some_and(|l| l.rate == r) {
+                    if n == 0 {
+                        // before the first picture: the opening rate itself
+                        log[0].rate = r;
+                    } else if log.last().is_some_and(|l| l.rate == r) {
                     } else if let Some(last) = log.last_mut().filter(|l| l.t >= Some(t)) {
                         last.rate = r;
                     } else {
@@ -1603,7 +1648,6 @@ mod tests {
                         });
                     }
                 }
-                v.advance(t);
                 assert!(v.changes.iter().all(|c| log.contains(c)));
                 let x = t + rng.below(v.d);
                 // The rates in force somewhere in (x - D, x].

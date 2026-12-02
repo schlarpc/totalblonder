@@ -6,6 +6,8 @@
 #![allow(
     clippy::unwrap_used,
     clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
     reason = "test code: small integers"
 )]
 
@@ -68,7 +70,6 @@ fn rows() -> Vec<RowStat> {
 /// (`vbv.rs`, the test `the_opening_rate_counts_for_the_first_d`), so it believes that
 /// `max * D` (the whole buffer) can be delivered in the first D.
 #[test]
-#[ignore = "finding 1: the model promises the opening rate for the first D; the mux delivers the grant"]
 fn the_first_d_is_delivered_at_the_rate_the_mux_was_told() {
     let (max, grant) = (12_000_000u64, 3_000_000u64);
     let mut rc = opened_as_the_server_does(max);
@@ -87,7 +88,6 @@ fn the_first_d_is_delivered_at_the_rate_the_mux_was_told() {
 /// Finding 1, as a picture: rate control accepts a first picture that the mux cannot deliver
 /// by its decoding time.
 #[test]
-#[ignore = "finding 1: a first picture larger than grant * D is accepted"]
 fn the_first_picture_accepted_leaves_the_mux_within_d() {
     let (max, grant) = (12_000_000u64, 3_000_000u64);
     let mut rc = opened_as_the_server_does(max);
@@ -113,16 +113,43 @@ fn the_first_picture_accepted_leaves_the_mux_within_d() {
     assert!(accepted);
     let au_bits = 8 * u64::from(pic.bytes);
     rc.finish_picture(&c, pic, au_bits, &rowq);
-    // the ladder was not entered and no violation is counted: the model sees room to spare
-    assert_eq!((rc.cur.rung, rc.stats.violations), (0, 0));
-    // the mux, at the rate it was told, has D to deliver the picture
+    // the mux, at the rate it was told, has D to deliver the picture. This one stays 3 Mbit
+    // whatever is tried, so it is accepted only at the end of the ladder (the first picture of
+    // a stream: rung 36) and counted. (Before the fix: rung 0, no violation; the model saw
+    // room to spare.)
     let delivered = u128::from(grant) * rc.vbv.d;
     assert!(
-        u128::from(au_bits) * rc.vbv.per_second <= delivered,
+        u128::from(au_bits) * rc.vbv.per_second <= delivered
+            || (rc.cur.rung == 36 && rc.stats.violations > 0),
         "a first picture of {au_bits} bits was accepted without a violation; the mux delivers {} \
          bits before its decoding time",
         delivered / rc.vbv.per_second
     );
+    assert!(rc.vbv.room() < 0);
+}
+
+/// Finding 1, the other direction: a first picture that the mux delivers within D at the rate
+/// it was told is accepted as it is.
+#[test]
+fn a_first_picture_that_leaves_the_mux_within_d_is_accepted() {
+    let (max, grant) = (12_000_000u64, 3_000_000u64);
+    let mut rc = opened_as_the_server_does(max);
+    rc.begin_picture(0, Some(grant), PIC_I, 0);
+    let mut c = ctx(grant);
+    let rows = rows();
+    let mut rowq = vec![0u8; MBH as usize];
+    rc.plan_picture(&c, &rows, &mut rowq);
+    // exactly the target: nothing to correct
+    let bytes = (rc.cur.target / 8.0) as u32;
+    let pic = PicStat {
+        bytes,
+        tex_bits: 8 * bytes - 100_000,
+        ..PicStat::default()
+    };
+    assert_eq!(rc.after_pass(&mut c, &rows, pic, &mut rowq), Pass::Accept);
+    rc.finish_picture(&c, pic, 8 * u64::from(pic.bytes), &rowq);
+    assert_eq!((rc.cur.rung, rc.stats.violations), (0, 0));
+    assert!(u128::from(8 * pic.bytes) * rc.vbv.per_second <= u128::from(grant) * rc.vbv.d);
 }
 
 /// Finding 2 (contract O6 / N4): the floor that makes the first picture certain to fit
