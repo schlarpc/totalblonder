@@ -104,6 +104,7 @@ pub(super) struct StatmuxKeys {
 pub(super) struct OverloadKeys {
     pub enabled: O<bool>,
     pub recover_s: O<f64>,
+    pub ladder_1440: O<bool>,
 }
 
 /// `[modulator]`.

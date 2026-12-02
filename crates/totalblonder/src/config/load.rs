@@ -129,6 +129,22 @@ fn format_of(loc: &Loc, s: &str) -> Result<Format, ConfigError> {
     })
 }
 
+/// A format of a ladder: a format's name, or the 1440×1080 raster of a 1080-line format.
+fn rung_of(loc: &Loc, s: &str) -> Result<Format, ConfigError> {
+    Ok(match s {
+        "1080i1440" => Format::F1080i1440,
+        "1080p1440" => Format::F1080p1440,
+        _ => {
+            return format_of(loc, s).map_err(|_| {
+                loc.err(format!(
+                    "{s:?}: one of \"1080i\", \"1080p\", \"720p\", \"480i\", or a 1440x1080 \
+                     raster, \"1080i1440\" or \"1080p1440\""
+                ))
+            });
+        }
+    })
+}
+
 /// Parses and validates a configuration into the plan the server runs: a function of the text
 /// and of what [`Host`] says, nothing else.
 pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
@@ -548,6 +564,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
     let lov = root.key("overload");
     let tov = root.key("tuning").key("overload");
     let (ov_on, _) = cx.or(&lov.key("enabled"), &f.overload.enabled, true);
+    let (ladder_1440, _) = cx.or(&lov.key("ladder_1440"), &f.overload.ladder_1440, false);
     let (recover_s, lr) = cx.or(&lov.key("recover_s"), &f.overload.recover_s, 300.0);
     let (window_s, lw) = cx.or(&tov.key("window_s"), &f.tuning.overload.window_s, 10.0);
     let (threshold, lt) = cx.or(
@@ -652,6 +669,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
                 pcr_ms: pcr_interval_ms,
                 null_floor,
                 statmux: statmux_on,
+                ladder_1440,
                 modules: modules.as_ref(),
                 interfaces: &interfaces,
                 ports: &ports,
@@ -850,6 +868,8 @@ struct Cfg<'a> {
     pcr_ms: u64,
     null_floor: f64,
     statmux: bool,
+    /// `[overload] ladder_1440`: 1440×1080 is a rung of the default ladders.
+    ladder_1440: bool,
     modules: Option<&'a [ModuleKeys; 4]>,
     interfaces: &'a [InterfacePlan],
     ports: &'a HashMap<u8, usize>,
@@ -1573,11 +1593,10 @@ fn program(
     let ld = lv.video(|v| &v.ladder);
     let lloc = inherited(ploc, "video.ladder", ld);
     match ld {
-        None if format != Format::F480i => ladder.push(Format::F480i),
-        None => {}
+        None => ladder = default_ladder(format, codec, cfg.ladder_1440),
         Some((list, _)) => {
             for s in list.get_ref() {
-                let f = format_of(&lloc, s)?;
+                let f = rung_of(&lloc, s)?;
                 if let CodecPlan::H264 { .. } = codec
                     && f.h264().is_none()
                 {

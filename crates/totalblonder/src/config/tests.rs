@@ -1848,3 +1848,117 @@ fn the_audio_lead_is_refused() {
     let e = err("[tuning.output]\nstart_audio_lead_ms = 800\n");
     assert!(e.contains("start_audio_lead_ms"), "{e}");
 }
+
+/// The default ladders are made from the formats' work (SPEC §12.1): each rung sheds at
+/// least a fifth of the work of the rung above.
+#[test]
+fn default_ladders_from_the_work_of_formats() {
+    use Format::*;
+    let m2 = CodecPlan::Mpeg2;
+    // the work, macroblocks per second
+    assert_eq!(
+        [
+            F1080i, F1080p, F720p, F1080i1440, F480i720, F480i, F480i544, F480i352
+        ]
+        .map(Format::work),
+        [
+            244_555, 244_555, 215_784, 183_416, 40_459, 39_560, 30_569, 19_780
+        ]
+    );
+    assert_eq!(default_ladder(F1080i, m2, false), [F1080i, F480i]);
+    assert_eq!(default_ladder(F1080p, m2, false), [F1080p, F480i]);
+    assert_eq!(default_ladder(F720p, m2, false), [F720p, F480i]);
+    assert_eq!(default_ladder(F480i, m2, false), [F480i]);
+    // 1440x1080 only when it is turned on, and only under its own class
+    assert_eq!(
+        default_ladder(F1080i, m2, true),
+        [F1080i, F1080i1440, F480i]
+    );
+    assert_eq!(
+        default_ladder(F1080p, m2, true),
+        [F1080p, F1080p1440, F480i]
+    );
+    assert_eq!(default_ladder(F720p, m2, true), [F720p, F480i]);
+    assert_eq!(default_ladder(F480i, m2, true), [F480i]);
+    // every rung of every default ladder sheds a fifth at least, and no rung has a shorter
+    // frame period than the top (720p is never under 1080i: 11.8 % less work, twice the
+    // pictures)
+    for top in [F1080i, F1080p, F720p, F480i] {
+        for on in [false, true] {
+            let l = default_ladder(top, m2, on);
+            for w in l.windows(2) {
+                assert!(w[1].work() * 5 <= w[0].work() * 4, "{l:?}");
+                assert!(w[1].size().0 < w[0].size().0);
+            }
+            assert!(!l[1..].contains(&F720p));
+        }
+    }
+    // the setting, and a ladder that names the raster itself
+    let one = |video: &str, head: &str| plant(head, &[&format!("video = {{ {video} }}")], "");
+    let ladder = |text: String| load(&text).unwrap().carriers[0].programs[0].ladder.clone();
+    let hd = "format = \"1080i\", max_kbps = 15000";
+    assert_eq!(ladder(one(hd, "")), [F1080i, F480i]);
+    assert_eq!(
+        ladder(one(hd, "[overload]\nladder_1440 = true\n")),
+        [F1080i, F1080i1440, F480i]
+    );
+    assert_eq!(
+        ladder(one(&format!("{hd}, ladder = [\"1080i1440\"]"), "")),
+        [F1080i, F1080i1440]
+    );
+    assert!(
+        err(&one(
+            "format = \"720p\", max_kbps = 9000, ladder = [\"1080i1440\"]",
+            ""
+        ))
+        .contains("smaller")
+    );
+    assert!(err(&one(&format!("{hd}, ladder = [\"480i544\"]"), "")).contains("1080i1440"));
+}
+
+/// A rung is a ceiling for a program that follows its input's raster (SPEC §9.4.3): the
+/// coded width is the smaller of the rung's and the input's.
+#[test]
+fn a_rung_is_a_ceiling_for_the_inputs_raster() {
+    use Format::*;
+    let text = plant(
+        "[[input.udp]]\nid = \"in\"\nbind = \"127.0.0.1:5004\"\n[overload]\nladder_1440 = true\n",
+        &["live_input = \"in\"\nvideo = { format = \"1080i\", max_kbps = 15000 }"],
+        "",
+    );
+    let p = load(&text).unwrap();
+    let pp = &p.carriers[0].programs[0];
+    assert!(pp.follows_raster());
+    assert_eq!(pp.ladder, [F1080i, F1080i1440, F480i]);
+    let at = |rung: Format, (w, h): (u32, u32), sar: Option<(u32, u32)>| {
+        pp.at(rung)
+            .with_source(Some(SourceShape::of(w, h, sar)))
+            .format
+    };
+    // the top rung: the input's raster where it is legal, as before
+    assert_eq!(at(F1080i, (1920, 1080), None), F1080i);
+    assert_eq!(at(F1080i, (1440, 1080), Some((4, 3))), F1080i1440);
+    // the 1440 rung: an input of 1920 is coded at 1440 (not back at 1920); one of 1440 as it is
+    assert_eq!(at(F1080i1440, (1920, 1080), None), F1080i1440);
+    assert_eq!(at(F1080i1440, (1440, 1080), Some((4, 3))), F1080i1440);
+    // the 480i rung: its ceiling is the class's widest raster, 720; narrower inputs as they
+    // are; its display aspect is the input's (SPEC §9.4.3), so an HD input's is 16:9
+    assert_eq!(at(F480i, (720, 480), Some((8, 9))), F480i720);
+    assert_eq!(at(F480i, (720, 480), Some((32, 27))), F480i720Wide);
+    assert_eq!(at(F480i, (704, 480), Some((10, 11))), F480i);
+    assert_eq!(at(F480i, (544, 480), Some((40, 33))), F480i544);
+    assert_eq!(at(F480i, (1920, 1080), None), F480iWide);
+    assert_eq!(
+        [
+            F1080i,
+            F1080i1440,
+            F720p,
+            F480i,
+            F480iWide,
+            F480i720Wide,
+            F480i544
+        ]
+        .map(Format::ceiling),
+        [1920, 1440, 1280, 720, 720, 720, 544]
+    );
+}

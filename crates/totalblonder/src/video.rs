@@ -4099,11 +4099,6 @@ pub fn run<D: SurfaceDevice>(
                 .iter()
                 .enumerate()
                 .map(|(i, s)| {
-                    let work = |f: Format| {
-                        let (w, h) = f.size();
-                        let (n, d) = f.fps();
-                        u64::from(w.div_ceil(16) * h.div_ceil(16)) * u64::from(n) / u64::from(d)
-                    };
                     let rung = s.plan.rung.get();
                     // each rung in the frame the program would code there (SPEC §9.4.3: the
                     // input's raster and display aspect where it follows them; its own rung
@@ -4121,7 +4116,7 @@ pub fn run<D: SurfaceDevice>(
                                 p.with_source(src_shape[i]).format
                             };
                             Rung {
-                                mbs: work(f),
+                                mbs: f.work(),
                                 detail: crate::overload::detail(f.size(), wide(f.aspect()), source),
                             }
                         })
@@ -5676,6 +5671,59 @@ mod pool_tests {
 
     fn plans(plant: &crate::config::Plant) -> Vec<&ProgramPlan> {
         plant.carriers.iter().flat_map(|c| &c.programs).collect()
+    }
+
+    /// With `[overload] ladder_1440` the 1440x1080 rung is a class of the pool like any
+    /// other (each 1080i program has a slot of its own in it), and no flexible region is
+    /// kept for that raster.
+    #[test]
+    fn the_1440_rung_is_a_class_of_the_pool() {
+        let mut plant = lineup(&[(2, "1080i"), (1, "720p")]);
+        for c in &mut plant.carriers {
+            for p in &mut c.programs {
+                p.ladder = crate::config::default_ladder(p.format, p.codec, true);
+            }
+        }
+        let plans = plans(&plant);
+        assert_eq!(
+            plans[0].ladder,
+            [Format::F1080i, Format::F1080i1440, Format::F480i]
+        );
+        let sw = vec![false; plans.len()];
+        assert_eq!(
+            pool_counts(&plans, &sw, 1),
+            vec![
+                (Format::F1080i, 2 + 2),
+                (Format::F1080i1440, 2 + 2),
+                (Format::F480i, 3 + 2),
+                (Format::F480i720, 3 + 2),
+                (Format::F720p, 1 + 2),
+            ]
+        );
+        let pool = pool_plan(&plans, &sw, 1, 2).unwrap();
+        assert_eq!(pool.flex_regions(), 2);
+        let mut enc = Encoder::new(encoder_options(), pool.sizes());
+        enc.set_pool(pool).unwrap();
+        // down the whole ladder and back, the new session before the old one ends
+        let p = plans[0];
+        assert!(enc.entitle(p.id.get(), &entitled_configs(p)));
+        let open = |enc: &mut Encoder, f: Format| {
+            enc.open_for(p.id.get(), &session_config(&p.at(f), 0, 1))
+                .expect("never refused")
+        };
+        let mut now = open(&mut enc, Format::F1080i);
+        for f in [
+            Format::F1080i1440,
+            Format::F480i,
+            Format::F1080i1440,
+            Format::F1080i,
+        ] {
+            let next = open(&mut enc, f);
+            enc.close(now).unwrap();
+            enc.release(now).unwrap();
+            now = next;
+        }
+        assert_eq!(enc.batch_count(), 3);
     }
 
     /// The line-up of the plant test of 2026-12-02 (SPEC §13.4): the slots of each class,

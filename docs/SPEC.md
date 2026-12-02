@@ -2229,7 +2229,8 @@ frames at the live input's display aspect (`Format::frame_for`):
   standby input and the slate never decide). When the input's pictures have called for
   another format for half a second (another legal raster, none any more, or the other
   display aspect), the program switches to a session of the new format through the step-down
-  machinery (§12.1), at the same rung: a stream switch with its sequence_end_code and new
+  machinery (§12.1), at the same rung (its raster never wider than the rung, which is a
+  ceiling: §12.1): a stream switch with its sequence_end_code and new
   sequence header, the mux's parameters of the new stream, the slate redrawn in the new
   frame. A change of the aspect alone (a DVD going from a 4:3 title to a 16:9 one) is the
   same switch, to the same raster. A new input session of another shape is the same. A step
@@ -2927,10 +2928,49 @@ over OTLP/HTTP **[built]** (SERVER.md §6 "Telemetry").
 
 ### 12.1 Step-down under sustained overload **[built]**
 
-A program has a ladder of formats, best first: its own, then (by default, for a program above
-480i) 480i; `ladder = [...]` in its configuration lists others or `[]` for none. Lowering the
-bit rate saves no device time (the work per picture is set by its macroblocks), so only a
-smaller format helps.
+A program has a ladder of formats, best first: its own, then those it may step down to;
+`ladder = [...]` in its configuration lists them, or `[]` for none. Lowering the bit rate
+saves no device time (the work per picture is set by its macroblocks), so only a smaller
+format helps.
+
+**The default ladder [changed 2026-12-02]** is made from the formats' work
+(`config::default_ladder`), where it was "then 480i" before. A format's *work* is its
+macroblocks per second (`Format::work`). From the program's own format down, the next rung
+is the candidate of the most work that the codec may code on cable, that is narrower than
+the rung above, that has no shorter frame period than the program's own format (so the
+hub's tick and the captions' field rate stay as they are), and that sheds at least a fifth
+of the work of the rung above (`LADDER_MIN_SHED`). A fifth, because a step is a switch a
+viewer sees (about a second of freeze, below): a rung that sheds less is not worth one. The
+candidates are the A/53 formats (1080i, 1080p, 720p, 480i), and 1440×1080 of the program's
+own class only with `[overload] ladder_1440 = true`. The default is false: 1440×1080 MPEG-2
+is legal on cable (SCTE 43 Table 3, §9.4.1) and codes a quarter less work at full height,
+but it has not been shown on a real TV here. A ladder may name `"1080i1440"` or
+`"1080p1440"` itself without the setting.
+
+| Format | Work, macroblocks/s | Default ladder | What each rung sheds of the one above |
+|---|---|---|---|
+| 1080i, 1080p | 244,555 | 1080i → 480i | 83.8 % |
+| 1080i, 1080p with `ladder_1440` | 244,555 | 1080i → 1440×1080 (183,416) → 480i | 25.0 %, then 78.4 % |
+| 720p | 215,784 | 720p → 480i | 81.7 % |
+| 480i | 39,560 | none | |
+
+Not rungs by this rule: 720p under 1080i (11.8 % less work, and twice the pictures a
+second); the narrower 480-line rasters (544×480 would shed 22.7 % of a 480i session's work
+and 352×480 half, but they are not candidates: they are not A/53 formats, and a whole 480i
+session is a sixth of a 1080i one). A program still codes them when its input has them
+(§9.4.3).
+
+**A rung is a ceiling [built 2026-12-02].** A program that follows its input's raster
+(§9.4.3) codes, on each rung, the input's raster when it is legal for the rung's class and
+no wider than the rung: the coded width is the smaller of the rung's and the input's
+(`Format::ceiling`, `ProgramPlan::with_raster`). The width of a class's own format counts
+as the widest raster of the class, so the 480i rung takes a 720×480 input as it is (704 is
+the A/53 form of the same lines, eight columns less each side), as it did before; the
+1440×1080 rung codes a 1920×1080 input at 1440 (it does not go back to 1920) and a
+1440×1080 input as it is. The ceiling is of the raster, not of the display aspect: a 480i
+rung is 4:3 or 16:9 as the input is (or as `aspect` fixes it, §9.4.3), so the 480i rung of a
+program fed in HD is a 16:9 frame of 704×480. The governor counts each rung in the frame it
+would code.
 
 `overload.rs` decides, from each program's encoder counters sampled once a second and from
 what each rung of each ladder costs and shows **[changed 2026-12-02]**. Until then one
@@ -3720,6 +3760,7 @@ inherited keys are named under `defaults`.
 | `statmux.enabled` | restart | turning the statmux on or off changes every carrier's rate model |
 | `overload.enabled` | in place |  |
 | `overload.recover_s` | in place |  |
+| `overload.ladder_1440` | switch |  |
 | `modulator.clear_slots` | modulator |  |
 | `modulator.*` | restart | it changes how the modulator is reached or supervised, its owner mark or its RF plan (the supervisor is made with them at start) |
 | `telemetry.*` | restart | the exporters are set up at start |

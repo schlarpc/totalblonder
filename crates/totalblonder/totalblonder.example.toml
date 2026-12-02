@@ -61,7 +61,8 @@ destination = "udp://239.10.0.1:5000"   # udp://, rtp:// or file:/path.ts
   # allows it for the format, e.g. 720x480 at 480i) or "format" (always the format's own raster).
   # aspect: the display aspect of the program's 480-line frames: "input" (the default: 16:9 for a
   # 16:9 live input, else 4:3), "4:3" or "16:9". Frames of 720 and 1080 lines are always 16:9.
-  # ladder: formats to step down to under sustained overload (default: ["480i"] above 480i; [] none).
+  # ladder: formats to step down to under sustained overload (default: ["480i"] above 480i, each rung
+  # at least a fifth less work than the one above, SPEC §12.1; [] none).
   # video = { format = "720p", max_kbps = 12000, film = false, raster = "input", aspect = "input", ladder = ["480i"] }
   # Passthrough of the video: vbv_delay "accept" (the default: a coded vbv_delay is checked against
   # H.262 Annex C.3.1 and passes, and the PMT says the leak method applies) or "strict" (MPEG-2 only):
@@ -174,6 +175,9 @@ enabled = true                # (not a default) the default is false: every prog
 [overload]                    # step a program down its ladder under sustained overload (SPEC §12.1)
 enabled = true
 recover_s = 300               # without loss this long, step one back up (doubles if it does not fit)
+ladder_1440 = false           # true: a 1080-line program's default ladder has 1440x1080 before 480i (a
+                              # quarter less work, full height). Legal on cable (SCTE 43), but check it
+                              # on your TVs first; a ladder may name "1080i1440" itself without this
 
 [control]
 enabled = true

@@ -523,6 +523,31 @@ impl Format {
         }
     }
 
+    /// The work of a session of the format on the device: macroblocks per second (SPEC
+    /// §12.1). What the overload governor counts, and what the default ladders are made from.
+    pub fn work(self) -> u64 {
+        let (w, h) = self.size();
+        let (n, d) = self.fps();
+        u64::from(w.div_ceil(16) * h.div_ceil(16)) * u64::from(n) / u64::from(d)
+    }
+
+    /// The widest raster a session on a rung of this format may code when its program
+    /// follows its input's raster (SPEC §9.4.3, §12.1): a rung is a ceiling. For a class's
+    /// own format in either display aspect, the widest raster of the class (at 480i that
+    /// is 720: 704 is its A/53 form, and 720×480 is the same lines with eight more columns
+    /// each side); for a rung that names a narrower raster (1440×1080), that raster's width.
+    pub fn ceiling(self) -> u32 {
+        if self.plain() == self.class() {
+            self.rasters()
+                .iter()
+                .map(|f| f.size().0)
+                .max()
+                .unwrap_or(self.size().0)
+        } else {
+            self.size().0
+        }
+    }
+
     /// Width, height.
     pub fn size(self) -> (u32, u32) {
         match self {
@@ -1025,6 +1050,50 @@ impl PartialEq for Rung {
     }
 }
 
+/// The least share of a rung's work that the next rung of a default ladder sheds, as a
+/// fraction (SPEC §12.1): a fifth. A step is a switch a viewer sees (about a second), so a
+/// rung that sheds less is not worth one.
+pub const LADDER_MIN_SHED: (u64, u64) = (1, 5);
+
+/// The default ladder of a program of `format` coded by `codec` (SPEC §12.1): from its own
+/// format down, each next rung the format of the most work that
+///
+/// - is one of the candidates: the A/53 formats 1080i, 1080p, 720p and 480i, and, with
+///   `with_1440` (`[overload] ladder_1440`), the 1440×1080 raster of the program's own class;
+/// - `codec` may code on cable, is narrower than the rung above (as every ladder), and has no
+///   shorter frame period than the program's own format (the hub's tick and the program's
+///   captions stay as they are);
+/// - sheds at least [`LADDER_MIN_SHED`] of the work of the rung above ([`Format::work`]).
+pub fn default_ladder(format: Format, codec: CodecPlan, with_1440: bool) -> Vec<Format> {
+    let mut candidates = vec![Format::F1080i, Format::F1080p, Format::F720p, Format::F480i];
+    if with_1440 {
+        candidates.extend(
+            format
+                .class()
+                .rasters()
+                .iter()
+                .copied()
+                .filter(|f| f.size().0 == 1440),
+        );
+    }
+    let (n, d) = format.fps();
+    candidates.retain(|f| {
+        let (fnum, fden) = f.fps();
+        f.legal_for(codec) && u64::from(fnum) * u64::from(d) <= u64::from(n) * u64::from(fden)
+    });
+    // (the most work first; of two of equal work, the wider)
+    candidates.sort_by_key(|f| std::cmp::Reverse((f.work(), f.size().0)));
+    let mut ladder = vec![format];
+    let (num, den) = LADDER_MIN_SHED;
+    for f in candidates {
+        let last = ladder[ladder.len() - 1];
+        if f.size().0 < last.size().0 && f.work() * den <= last.work() * (den - num) {
+            ladder.push(f);
+        }
+    }
+    ladder
+}
+
 /// How the video hub reacts to sustained overload (SPEC §12.1, `[overload]`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OverloadPlan {
@@ -1063,7 +1132,9 @@ impl ProgramPlan {
     /// The program at `self`'s rung in the frame for a live input of shape `src`
     /// ([`Format::frame_for`]): the input's display aspect where the program follows it
     /// (else the program's own), and at that aspect the input's raster where the program
-    /// follows it and the class allows it to the codec, else the class's own. `self` is a
+    /// follows it, the class allows it to the codec and it is no wider than the rung's
+    /// ceiling ([`Format::ceiling`]: the coded width is the smaller of the rung's and the
+    /// input's), else the class's own. `self` is a
     /// plan of the ladder (its class's raster, in the fixed aspect if the program has one).
     /// Without a shape, or when the program follows nothing, `self`.
     pub fn with_source(&self, src: Option<SourceShape>) -> ProgramPlan {
@@ -1077,6 +1148,14 @@ impl ProgramPlan {
         };
         let size = self.follows_raster().then_some(src.size);
         let f = self.format.frame_for(self.codec, size, aspect);
+        // A rung is a ceiling (SPEC §12.1): a frame wider than the rung is not coded there;
+        // the rung's own raster then, in that display aspect (the 1440×1080 rung codes a
+        // 1920×1080 input at 1440).
+        let f = if f.size().0 > self.format.ceiling() {
+            self.format.shaped(aspect).unwrap_or(self.format)
+        } else {
+            f
+        };
         if f == self.format {
             self.clone()
         } else {

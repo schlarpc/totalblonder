@@ -770,7 +770,13 @@ destination = "udp://239.10.0.1:5000"
 ```
 
 `ladder` in a program's `video` sets the formats it may step down to, each smaller than the one
-before. `[]` means none. `[tuning.overload]` sets when steps are made and how many:
+before. `[]` means none. Without it a program has a default ladder: each rung is the next
+format that takes at least a fifth less work than the one above. That is 480i under 1080i,
+1080p and 720p. With `[overload] ladder_1440 = true` a 1080-line program first steps to
+1440×1080 (a quarter less work, the same height) and then to 480i; this raster is legal on
+cable, but check it on your TVs before you turn it on. A ladder may also name `"1080i1440"`
+or `"1080p1440"` itself. A program that follows its input's raster never codes a wider
+picture than its rung: on the 1440×1080 rung an HD input is coded at 1440. `[tuning.overload]` sets when steps are made and how many:
 `window_s` (10), the window over which the pictures given up are counted; `threshold_share`
 (0.02), the share of them at which programs step down; and `headroom_share` (0.1): a
 decision sheds the work that did not fit and this share of the work that did. Raise it if

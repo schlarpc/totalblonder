@@ -157,6 +157,7 @@ pub const KEYS: &[KeyRule] = &[
     r("statmux.enabled", STATMUX),
     r("overload.enabled", InPlace),
     r("overload.recover_s", InPlace),
+    r("overload.ladder_1440", Switch),
     // [modulator]
     r("modulator.clear_slots", Modulator),
     r("modulator.*", MODULATOR),
