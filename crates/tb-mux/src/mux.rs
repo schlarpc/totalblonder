@@ -2587,8 +2587,7 @@ impl Mux {
                         );
                         let held: u64 = a.held.iter().map(|&(_, b)| b).sum();
                         if now + a.cfg.lead < h.pts.0
-                            || held + h.data.len() as u64 + AUDIO_PES_HEADER
-                                > a.cfg.buffer_bytes
+                            || held + h.data.len() as u64 + AUDIO_PES_HEADER > a.cfg.buffer_bytes
                         {
                             continue;
                         }

@@ -1306,9 +1306,8 @@ fn a_pmt_that_could_outgrow_its_section_is_refused() {
 /// the default rate 1 ms is kept.
 #[test]
 fn a_pcr_interval_the_carrier_cannot_keep_is_refused() {
-    let slow = |ms: u32| {
-        format!("[tuning.output]\ncarrier_rate_bps = 1000000\npcr_interval_ms = {ms}\n")
-    };
+    let slow =
+        |ms: u32| format!("[tuning.output]\ncarrier_rate_bps = 1000000\npcr_interval_ms = {ms}\n");
     let e = err(&plant(&slow(6), &[&live("", "{}")], INPUTS));
     assert!(
         e.contains("pcr_interval_ms = 6 is shorter than carrier 1 keeps") && e.contains("7 ms"),
@@ -1316,7 +1315,10 @@ fn a_pcr_interval_the_carrier_cannot_keep_is_refused() {
     );
     // (7 ms is kept; what is refused then is the budget of a 1 Mbit/s carrier)
     let e = err(&plant(&slow(7), &[&live("", "{}")], INPUTS));
-    assert!(!e.contains("pcr_interval_ms") && e.contains("SHORT BY"), "{e}");
+    assert!(
+        !e.contains("pcr_interval_ms") && e.contains("SHORT BY"),
+        "{e}"
+    );
     load(&plant(
         "[tuning.output]\npcr_interval_ms = 1\n",
         &[&live("", "{}")],

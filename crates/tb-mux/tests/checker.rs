@@ -185,7 +185,10 @@ fn stream(sp: &Spec, t0: u64, n: usize, spare: u64, r: &mut Rng) -> Vec<VideoAu>
             };
             data.resize(data.len().max(bits as usize / 8), 0);
             let bits = data.len() as u64 * 8;
-            assert!(bits <= full, "picture {j}: the generator's own buffer underflows");
+            assert!(
+                bits <= full,
+                "picture {j}: the generator's own buffer underflows"
+            );
             full = (full - bits + per_frame).min(sp.vbv_bits);
             let dts = t0 + j as u64 * FRAME;
             VideoAu {
@@ -269,7 +272,9 @@ fn run(run: &Run) -> Found {
                     cfgs[i].0,
                     cfgs[i].1,
                 ),
-                audio: vec![AudioConfig::ac3(Pid::new(video_pid(i as u16 + 1) + 3).unwrap())],
+                audio: vec![AudioConfig::ac3(
+                    Pid::new(video_pid(i as u16 + 1) + 3).unwrap(),
+                )],
                 pcr_interval: run.pcr_ms * MS,
             })
             .collect(),
@@ -316,7 +321,11 @@ fn run(run: &Run) -> Found {
                         (1..=n)
                             .map(|k| {
                                 let sp = &run.programs[usize::from(k) - 1];
-                                lineup(k, sp.fat, sp.switch.is_some_and(|s| s <= next[k as usize - 1]))
+                                lineup(
+                                    k,
+                                    sp.fat,
+                                    sp.switch.is_some_and(|s| s <= next[k as usize - 1]),
+                                )
                             })
                             .collect(),
                         &mut versions,
@@ -407,19 +416,35 @@ fn run(run: &Run) -> Found {
         // every access unit pushed went, in order, none dropped and none made up (the last
         // one seen may still be going)
         assert_eq!(
-            (s.video_dropped, s.resync_dropped, s.repeats.total(), s.audio_dropped),
+            (
+                s.video_dropped,
+                s.resync_dropped,
+                s.repeats.total(),
+                s.audio_dropped
+            ),
             (0, 0, 0, 0),
             "program {i}: {s:?}"
         );
         // (the ones pushed and not yet due to start are still queued: `D` and two frames)
         let queued = (d / FRAME + 4) as usize;
-        assert!(sent.len() + queued >= next[i], "program {i}: {} of {}", sent.len(), next[i]);
+        assert!(
+            sent.len() + queued >= next[i],
+            "program {i}: {} of {}",
+            sent.len(),
+            next[i]
+        );
         for (k, (&(dts, first, last), au)) in sent.iter().zip(aus).enumerate() {
             // (PES time stamps are 90 kHz: within 300 ticks)
-            assert!(au.dts.0 - dts < 300, "program {i}: PES {k} is not access unit {k}");
+            assert!(
+                au.dts.0 - dts < 300,
+                "program {i}: PES {k} is not access unit {k}"
+            );
             // not before `DTS − D` (the encoder's buffer contract), and whole by its DTS
             let start = clock.stc(first).0;
-            assert!(start + d >= au.dts.0, "program {i}: PES {k} started before DTS − D");
+            assert!(
+                start + d >= au.dts.0,
+                "program {i}: PES {k} started before DTS − D"
+            );
             if k + 1 < sent.len() {
                 let end = clock.stc(last + 1).0;
                 assert!(end <= au.dts.0, "program {i}: PES {k} ended after its DTS");
@@ -459,7 +484,11 @@ fn assert_clean(what: &str, f: &Found, plant: bool) {
         .filter(|(k, _)| plant || **k != Rule::EqamVideoDry)
         .map(|(k, n)| (k.info().id, *n))
         .collect();
-    assert!(serious.is_empty(), "{what}: {serious:?}\n{}", f.report.details());
+    assert!(
+        serious.is_empty(),
+        "{what}: {serious:?}\n{}",
+        f.report.details()
+    );
     // (the rules the findings were about, by name, so that a change of a rule's severity
     // does not take them out of this test)
     for rule in [
@@ -619,5 +648,10 @@ fn a_pmt_switch_on_a_stream_with_no_lead_runs_its_pid_dry() {
             })
             .collect(),
     });
-    assert_eq!(f.report.count(Rule::EqamVideoDry), 0, "{}", f.report.details());
+    assert_eq!(
+        f.report.count(Rule::EqamVideoDry),
+        0,
+        "{}",
+        f.report.details()
+    );
 }

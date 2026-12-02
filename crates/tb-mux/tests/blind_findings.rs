@@ -362,7 +362,10 @@ fn the_base_tables_keep_their_intervals_or_are_refused() {
                 most = most.max(sent.len() - from);
             }
         }
-        assert!(most as u64 * 1504 <= budget, "{n}: {most} packets in a second");
+        assert!(
+            most as u64 * 1504 <= budget,
+            "{n}: {most} packets in a second"
+        );
         let p = Periods::default();
         let mut slow = 0;
         for st in car.stats() {
