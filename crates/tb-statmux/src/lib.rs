@@ -676,7 +676,11 @@ mod tests {
         // the mux at 1 s
         let r = c.restart(K(0), p(1_000_000, 4_000_000), S).unwrap();
         assert_eq!(r, 4_000_000.min(before));
-        assert_eq!(c.rates(K(0)), Some((r, before)), "the old stream's rate is held");
+        assert_eq!(
+            c.rates(K(0)),
+            Some((r, before)),
+            "the old stream's rate is held"
+        );
         assert_eq!(c.committed(), committed, "nothing is free yet");
         assert_eq!(c.complexity(K(0)), None);
         assert!(c.poll(S - 1).is_empty());
@@ -1979,7 +1983,11 @@ mod blind_contract_tests {
         for _ in 0..60 {
             pl.frame();
         }
-        assert_eq!(pl.mux[0], 10 * M, "not lowered without the encoder's evidence");
+        assert_eq!(
+            pl.mux[0],
+            10 * M,
+            "not lowered without the encoder's evidence"
+        );
         // Then program 1 shows its slate, for ten seconds: it is lowered to its floor, and
         // what it gives up is free for program 0.
         pl.c.set_slate(K(0), false);

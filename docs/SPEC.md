@@ -1700,6 +1700,15 @@ order differs by direction (software-survey §5.3 item 4):
   refused (the new session does not open) is taken back by a second `restart` with the old
   limits, which returns the rate the mux kept: the old encoder goes on at it and nothing is
   lowered (`a_refused_step_lowers_the_mux_only_on_the_encoders_evidence`).
+- **A rate the carrier does not take** (its queue is full: its thread is behind, and access
+  units are being dropped too) is owed **[fixed 2026-12-02]**: the hub gives it again at
+  every pass until it is taken, the newest of a program in place of an older one, and gives
+  the program's encoder no new rate meanwhile (the command is answered as refused), so a
+  raise does not reach the encoder before the mux. Until this fix the hub logged the rate
+  and dropped it, and the controller counted a rate the mux did not have until the program's
+  next command. What is left: a decrease that is owed leaves the mux above what the
+  controller counts until the carrier takes it. The bookkeeping has a test
+  (`video::owed_tests`); the hub with a full queue has none.
 - **A refusal** by the controller leaves it as it was, and the hub does not start a stream
   the controller does not count **[fixed 2026-12-02]**. `restart` refused (the new floor does
   not fit the pool, or the smaller one on its way): the step is not made, as when the new

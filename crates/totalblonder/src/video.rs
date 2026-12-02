@@ -1270,6 +1270,41 @@ struct Statmux {
     plan: crate::config::StatmuxPlan,
     /// Carriers a reload took off: each controller goes once the carrier's programs have.
     leaving: Vec<CarrierId>,
+    /// Mux rates the carriers were not given yet.
+    owed: RatesOwed,
+}
+
+/// Mux rates a carrier was not given: its queue was full when the statmux's command came
+/// (the carrier's thread is behind; access units are being dropped too). The controller
+/// counts the rate as the mux's from the command on, so it is given again at every pass of
+/// the hub until it is taken, the newest of a program in place of an older one; and while a
+/// program is owed one, its encoder is given no new rate ([`run_commands`]), so that a raise
+/// does not reach the encoder before the mux.
+#[derive(Default)]
+struct RatesOwed(Vec<(crate::ids::ProgramId, u64)>);
+
+impl RatesOwed {
+    fn owes(&self, id: crate::ids::ProgramId) -> bool {
+        self.0.iter().any(|(p, _)| *p == id)
+    }
+
+    /// The rate `ts` (transport) of program `id`, given through `send` (`false`: the queue
+    /// is full). One not given is owed; an older one owed is forgotten either way. Returns
+    /// whether it was given.
+    fn give(&mut self, id: crate::ids::ProgramId, ts: u64, send: impl FnOnce(u64) -> bool) -> bool {
+        self.0.retain(|(p, _)| *p != id);
+        let given = send(ts);
+        if !given {
+            self.0.push((id, ts));
+        }
+        given
+    }
+
+    /// Gives what is owed again. `send` returns `None` for a program that is gone (nothing
+    /// is owed to it).
+    fn again(&mut self, mut send: impl FnMut(crate::ids::ProgramId, u64) -> Option<bool>) {
+        self.0.retain(|&(id, ts)| send(id, ts) == Some(false));
+    }
 }
 
 impl Statmux {
@@ -1321,7 +1356,10 @@ fn run_commands<D: SurfaceDevice>(
                 // Every one is answered: the ticket, or that the encoder was not given the
                 // rate (it refused, or the program has no session yet). A lowering answered
                 // by neither would wait for good, and the program with it.
+                // (While the mux is owed a rate of the program, its encoder is given none:
+                // the mux first.)
                 let set = session_of(sessions, carrier, program)
+                    .filter(|si| !sm.owed.owes(sessions[*si].plan.id))
                     .and_then(|si| encs.get_mut(si))
                     .map(|enc| enc.set_rate(cx, bps));
                 let Some(ctl) = sm.ctl_mut(carrier) else {
@@ -1347,8 +1385,16 @@ fn run_commands<D: SurfaceDevice>(
                     _ => &s.plan,
                 };
                 let ts = plan.ts_bps_for(bps, sm.pcr_ms);
-                if s.tx.try_send(CarrierMsg::VideoRate(s.plan.id, ts)).is_err() {
-                    tracing::error!("statmux: rate change not delivered (queue full)");
+                let id = s.plan.id;
+                let given = sm.owed.give(id, ts, |ts| {
+                    s.tx.try_send(CarrierMsg::VideoRate(id, ts)).is_ok()
+                });
+                if !given {
+                    tracing::error!(
+                        parent: &s.ctx,
+                        "statmux: the carrier's queue is full: the mux rate of {ts} bit/s is \
+                         given again at the next pass"
+                    );
                 }
             }
         }
@@ -1469,6 +1515,7 @@ fn statmux_setup(setup: &StatmuxSetup, sessions: &[HubSession]) -> Result<Statmu
         next_tick: 0,
         plan: setup.plan,
         leaving: Vec::new(),
+        owed: RatesOwed::default(),
     };
     for (id, pool_ts, carrier_flex) in &setup.carriers {
         // (a carrier with no program has a controller too: a reload may add one)
@@ -4233,6 +4280,11 @@ pub fn run<D: SurfaceDevice>(
         }
         // The statmux: lowerings complete as the mux reaches them; allocation once per 0.5 s.
         if let Some(m) = sm.as_mut() {
+            // (a mux rate a carrier's queue had no room for, before anything new)
+            m.owed.again(|id, ts| {
+                let s = sessions.iter().find(|s| s.plan.id == id)?;
+                Some(s.tx.try_send(CarrierMsg::VideoRate(id, ts)).is_ok())
+            });
             let tick_now = wake >= m.next_tick;
             if tick_now {
                 m.next_tick = wake + HZ / 2;
@@ -5177,6 +5229,54 @@ pub fn run<D: SurfaceDevice>(
             tables.release(tag);
         }
         k += 1;
+    }
+}
+
+#[cfg(test)]
+mod owed_tests {
+    use super::RatesOwed;
+    use crate::ids::ProgramId;
+
+    /// A mux rate the carrier's queue had no room for is not lost (`run_commands` logged
+    /// and dropped it until 2026-12-02, and the controller counted a rate the mux did not
+    /// have until the program's next command): it is owed, given again until it is taken,
+    /// and replaced by a newer one of the program.
+    #[test]
+    fn a_rate_the_queue_had_no_room_for_is_given_again() {
+        let (a, b) = (ProgramId::new(1), ProgramId::new(2));
+        let mut owed = RatesOwed::default();
+        assert!(owed.give(a, 5_000_000, |_| true));
+        assert!(!owed.owes(a));
+        // the queue is full
+        assert!(!owed.give(a, 6_000_000, |_| false));
+        assert!(!owed.give(b, 3_000_000, |_| false));
+        assert!(owed.owes(a) && owed.owes(b));
+        // still full at the next pass: both stay owed, in order
+        let mut tried = Vec::new();
+        owed.again(|id, ts| {
+            tried.push((id, ts));
+            Some(false)
+        });
+        assert_eq!(tried, [(a, 6_000_000), (b, 3_000_000)]);
+        assert!(owed.owes(a) && owed.owes(b));
+        // a newer rate of program 1 replaces the one owed, and is owed itself
+        assert!(!owed.give(a, 7_000_000, |_| false));
+        // room again: each is given once, the newest of each; nothing is owed after
+        let mut given = Vec::new();
+        owed.again(|id, ts| {
+            given.push((id, ts));
+            Some(true)
+        });
+        assert_eq!(given, [(b, 3_000_000), (a, 7_000_000)]);
+        assert!(!owed.owes(a) && !owed.owes(b));
+        // a rate given at once forgets an older one owed; a program that is gone is owed
+        // nothing
+        assert!(!owed.give(a, 8_000_000, |_| false));
+        assert!(owed.give(a, 9_000_000, |_| true));
+        assert!(!owed.owes(a));
+        assert!(!owed.give(b, 1_000_000, |_| false));
+        owed.again(|_, _| None);
+        assert!(!owed.owes(b));
     }
 }
 
