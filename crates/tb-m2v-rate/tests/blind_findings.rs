@@ -243,3 +243,123 @@ fn one_picture_is_one_violation() {
     rc.finish_picture(&c, pic, 8 * u64::from(pic.bytes), &rowq);
     assert_eq!(rc.stats.violations, 1);
 }
+
+/// 480i at 29.97 (704 x 480: 44 x 30 macroblocks) at a 4 Mbit/s ceiling with the Main level
+/// buffer, lowered to 0.4 Mbit/s at the second key frame, which is coded large: the state an
+/// independent oracle found finding 5 in. Returns rate control with picture 16 (a B picture)
+/// planned, its context, the row statistics and the row quantizers.
+///
+/// At picture 16 the buffer has about 157 kbit of room and is fuller than the reserve kept
+/// for the next I picture (30 % of what is deliverable), so the picture's `limit` is 1.5
+/// times its target, and its target is the least there is (an eighth of what is delivered
+/// while it is shown): `limit` 2,502 bits, less than any picture of this size can be (the
+/// all-skipped picture is 2,880 bits).
+fn after_a_rate_drop() -> (RateControl, PicCtx, Vec<RowStat>, Vec<u8>) {
+    const SD_NMB: u32 = 44 * 30;
+    const SD_MBH: u32 = 30;
+    let (max, low) = (4_000_000u64, 400_000u64);
+    let mut rc = RateControl::new(max, max, 1_835_008, SD_NMB, SD_MBH, CLOCK).unwrap();
+    let rows = vec![
+        RowStat {
+            nz: [4000; 16],
+            ..RowStat::default()
+        };
+        SD_MBH as usize
+    ];
+    let mut rowq = vec![0u8; SD_MBH as usize];
+    for n in 0u32..=16 {
+        let g = n % 15;
+        let key = g == 0;
+        let ty = if key {
+            PIC_I
+        } else if g % 3 == 0 || g == 14 {
+            PIC_P
+        } else {
+            tb_kernel_abi::PIC_B
+        };
+        let rate = if n >= 15 { low } else { max };
+        rc.begin_picture(2 * u64::from(n), (n == 15).then_some(low), ty, 0);
+        let mut c = PicCtx {
+            pic_type: ty,
+            key,
+            have_ref: n > 0,
+            nmb: SD_NMB,
+            to_next_key: 15 - g,
+            gop_frames: f64::from(15 - g),
+            ..ctx(rate)
+        };
+        rc.plan_picture(&c, &rows, &mut rowq);
+        if n == 16 {
+            return (rc, c, rows, rowq);
+        }
+        // every picture on its target, but the key frame at the change: 1.4 Mbit, which
+        // fits, and stands after the one correction toward the target
+        let bytes = if n == 15 {
+            1_400_000 / 8
+        } else {
+            (rc.cur.target / 8.0) as u32
+        };
+        let pic = PicStat {
+            bytes,
+            tex_bits: 4 * bytes,
+            ..PicStat::default()
+        };
+        while rc.after_pass(&mut c, &rows, pic, &mut rowq) != Pass::Accept {}
+        rc.finish_picture(&c, pic, 8 * u64::from(bytes), &rowq);
+        assert_eq!((rc.cur.rung, rc.stats.violations), (0, 0), "picture {n}");
+    }
+    unreachable!()
+}
+
+/// Finding 5 (contract F2, the direction the other tests do not have: "a picture that fits
+/// the buffer is not a violation"; H.262 C.6). Not found by the blind contracts: an
+/// independent oracle reproduced it. `after_pass` judges the all-skipped picture, the last
+/// rung, by `limit`, which for a P or B picture is 1.5 times its target while the buffer is
+/// fuller than the reserve kept for the next I picture, not by the room the buffer has: an
+/// all-skipped picture of 2,880 bits with 157 kbit of room is "over" a limit of 2,502 bits,
+/// and is counted as a buffer violation.
+#[test]
+#[ignore = "finding 5: an all-skipped picture that fits the buffer is counted as a violation"]
+fn a_picture_that_fits_is_not_a_violation() {
+    let (mut rc, mut c, rows, mut rowq) = after_a_rate_drop();
+    let room = rc.cur.cap - rc.cur.e_before;
+    assert!(rc.cur.limit < 2880.0 && room > 150_000.0, "{:?}", rc.cur);
+    // the all-skipped picture of this size, whatever is tried
+    let pic = PicStat {
+        bytes: 360,
+        ..PicStat::default()
+    };
+    while rc.after_pass(&mut c, &rows, pic, &mut rowq) != Pass::Accept {}
+    rc.finish_picture(&c, pic, 2880, &rowq);
+    assert!(rc.vbv.room() > 0, "the picture fits");
+    assert_eq!(rc.stats.violations, 0);
+}
+
+/// Finding 5, its cause: the same comparison sends the picture to the all-skipped rung. The
+/// ladder's last step gives the picture up ("last resort": an all-skipped picture, an I
+/// picture replaced); `after_pass` documents it for a picture that "cannot fit". Here every
+/// pass is 20 kbit, an eighth of the room the buffer has, and the picture is given up
+/// because it is over `limit`, the 2,502 bits of the reserve's rule.
+#[test]
+#[ignore = "finding 5: a picture that fits the buffer is given up as an all-skipped picture"]
+fn a_picture_that_fits_is_not_given_up() {
+    let (mut rc, mut c, rows, mut rowq) = after_a_rate_drop();
+    assert!(rc.cur.hard > 150_000.0);
+    let pic = PicStat {
+        bytes: 2500,
+        tex_bits: 10_000,
+        ..PicStat::default()
+    };
+    loop {
+        match rc.after_pass(&mut c, &rows, pic, &mut rowq) {
+            Pass::Accept => break,
+            Pass::Again { all_skipped, .. } => {
+                assert!(!all_skipped, "given up with {} bits of room", rc.cur.hard);
+            }
+        }
+    }
+    // the reserve's rule still makes it as small as a coded picture can be
+    assert_eq!(rc.cur.rung, 36);
+    rc.finish_picture(&c, pic, 20_000, &rowq);
+    assert_eq!((rc.stats.skip_pics, rc.stats.violations), (0, 0));
+}
