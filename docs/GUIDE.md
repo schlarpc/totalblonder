@@ -741,10 +741,14 @@ have no effect. `[tuning.statmux]` holds the statmux's own tuning: `alpha` (the 
 exponent), `max_step_share` (the largest change of a program's share in one step) and
 `min_change_share` (the smallest change it makes).
 
-**Overload.** When the GPU cannot keep up, the program of the lowest `importance` steps down
-to a smaller format (by default 480i). A higher `importance` is kept longer; the default is 0.
-A busy decoder sheds the lowest-importance program first too. The program steps back up
-after `recover_s` (300 s) without loss.
+**Overload.** When the GPU cannot keep up, programs step down to a smaller format (by
+default 480i): as many as it takes to shed the work that does not fit, one switch after
+another. Programs of the lowest `importance` go first; a higher `importance` is kept longer
+(the default is 0). Among programs of one importance, those go first that lose the least
+picture: a program fed by a 480-line input loses nothing at 480i, so it steps before a
+program fed in HD. A busy decoder sheds the lowest-importance program first too. After
+`recover_s` (300 s) without loss the programs step back up, one every `recover_s`, those
+that lost picture first.
 
 ```toml
 [overload]
@@ -766,11 +770,13 @@ destination = "udp://239.10.0.1:5000"
 ```
 
 `ladder` in a program's `video` sets the formats it may step down to, each smaller than the one
-before. `[]` means none. `[tuning.overload]` sets when a step is made: `window_s` (10), the
-window over which the pictures given up are counted, and `threshold_share` (0.02), the share
-of them that steps a program down. An H.264 encoder that cannot keep up on the CPU counts
-the same way: pictures it had no room for, and coded pictures that came too late, step the
-lowest-importance program down.
+before. `[]` means none. `[tuning.overload]` sets when steps are made and how many:
+`window_s` (10), the window over which the pictures given up are counted; `threshold_share`
+(0.02), the share of them at which programs step down; and `headroom_share` (0.1): a
+decision sheds the work that did not fit and this share of the work that did. Raise it if
+the log shows one round of steps followed by another. An H.264 encoder that cannot keep up
+on the CPU counts the same way: pictures it had no room for, and coded pictures that came
+too late, step programs down.
 
 ## 9. The modulator
 

@@ -29,7 +29,7 @@ use crate::encode::x264::{Pictures, Start};
 use crate::encode::{Coded, Counters, Cx, Frame, ProgramEncoder};
 use crate::ids::CarrierId;
 use crate::metrics::{Counter, Gauge};
-use crate::overload::{Candidate, Governor, Step};
+use crate::overload::{Candidate, Governor, Rung, Step};
 use crate::pass::{PassLink, PassStats, PassVideo};
 use crate::surface::{CardMode, DevicePicture, Regions, SurfaceDevice};
 use crate::time::{Clock, HZ};
@@ -4099,40 +4099,60 @@ pub fn run<D: SurfaceDevice>(
                 .iter()
                 .enumerate()
                 .map(|(i, s)| {
+                    let work = |f: Format| {
+                        let (w, h) = f.size();
+                        let (n, d) = f.fps();
+                        u64::from(w.div_ceil(16) * h.div_ceil(16)) * u64::from(n) / u64::from(d)
+                    };
+                    let rung = s.plan.rung.get();
+                    // each rung in the frame the program would code there (SPEC §9.4.3: the
+                    // input's raster and display aspect where it follows them; its own rung
+                    // as it is on air), and what it shows of the live input
+                    let wide = |a| a == crate::config::DisplayAspect::SixteenByNine;
+                    let source = src_shape[i].map(|x| (x.size, wide(x.aspect)));
+                    let ladder = s
+                        .ladder
+                        .iter()
+                        .enumerate()
+                        .map(|(r, p)| {
+                            let f = if r == rung {
+                                s.plan.format
+                            } else {
+                                p.with_source(src_shape[i]).format
+                            };
+                            Rung {
+                                mbs: work(f),
+                                detail: crate::overload::detail(f.size(), wide(f.aspect()), source),
+                            }
+                        })
+                        .collect();
                     let (w, h) = s.plan.format.size();
-                    let (n, d) = s.plan.format.fps();
                     Candidate {
                         id: s.plan.id,
                         priority: s.plan.priority,
-                        rung: s.plan.rung.get(),
-                        rungs: s.ladder.len(),
-                        mbs: u64::from(w.div_ceil(16) * h.div_ceil(16)) * u64::from(n)
-                            / u64::from(d),
-                        // (a passing program costs no encoder: neither step it nor count it; a
-                        // film-mode program switches where its pictures end on a frame)
+                        rung,
+                        ladder,
+                        mb_per_picture: u64::from(w.div_ceil(16) * h.div_ceil(16)),
+                        // (a passing program costs no encoder: neither stepped nor counted)
+                        encoding: matches!(pass_state[i], PassState::Off),
                         switching: resume[i].is_some()
                             || pmt_pending[i].is_some()
                             || leaving[i].is_some()
-                            || announce[i].is_some()
-                            || !matches!(pass_state[i], PassState::Off)
-                            || !film_at_frame(film[i].as_ref()),
+                            || announce[i].is_some(),
+                        // (a film-mode program switches where its pictures end on a frame)
+                        ready: film_at_frame(film[i].as_ref()),
                     }
                 })
                 .collect();
             if let Some(st) = g.decide(wake, &cands) {
-                let (id, up) = match st {
-                    Step::Down(id) => (id, false),
-                    Step::Up(id) => (id, true),
+                let (id, to, why) = match st {
+                    Step::Down(id, to) => (id, to, "down"),
+                    Step::Up(id, to) => (id, to, "up"),
                 };
-                if let Some(i) = sessions.iter().position(|s| s.plan.id == id) {
-                    let (to, why) = if up {
-                        (sessions[i].plan.rung.get().saturating_sub(1), "up")
-                    } else {
-                        (sessions[i].plan.rung.get() + 1, "down")
-                    };
-                    if let Some(p) = sessions[i].ladder.get(to) {
-                        step = Some((i, p.clone(), to, why));
-                    }
+                if let Some(i) = sessions.iter().position(|s| s.plan.id == id)
+                    && let Some(p) = sessions[i].ladder.get(to)
+                {
+                    step = Some((i, p.clone(), to, why));
                 }
             }
         }

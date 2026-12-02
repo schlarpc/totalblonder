@@ -368,6 +368,7 @@ pub(super) struct TuneStatmux {
 pub(super) struct TuneOverload {
     pub window_s: O<f64>,
     pub threshold_share: O<f64>,
+    pub headroom_share: O<f64>,
 }
 
 /// `[tuning.passthrough]`: the gates of every program that passes.

@@ -2912,7 +2912,7 @@ over OTLP/HTTP **[built]** (SERVER.md §6 "Telemetry").
 | Video encoder stalls (or a GPU tick fails, a shed burst, a full carrier queue, the late drop) | Freeze | The mux sends repeats of the last picture on the cadence so the video PID never runs dry (§6.6; the carrier would drop otherwise, §10.5), and goes on at the next key frame; encoder restarted after `encoder_timeout` (2 s), resuming with a keyframe **[changed 2026-11-30]** | `video_repeats_total`, `video_buffer_dry_margin_microseconds`, `encoder_restarts_total` |
 | Encoder thread panics or libav returns a fatal error | Freeze of a few seconds | Same restart path. A crash of the whole process inside libav is systemd's to restart; see next row | Same |
 | Process crash or restart | All carriers lose input for the restart time (about 1 s on the plant, §5.6); TVs show their no-signal behavior or a frozen picture [unknown, M0] | systemd restarts the service; the new time base continues the old (each STC from the wall clock); each carrier starts with its preamble of tables and PCR, its programs' streams after it at a key frame (§5.6); table versions and `source_id`s continue from the state file | systemd, uptime metric, `start_first_datagram_milliseconds` |
-| CPU overload, encoders late | Occasional freeze of up to one GOP on the affected programs; under sustained overload one program at a time re-syncs (about a second of freeze or black on that channel) and continues at 480i | The deadline policy gives up pictures, lower priority first; if at least 2 % of pictures are given up over 10 s, the lowest-priority program steps one rung down its ladder, and steps back up after 5 min without loss (§12.1) **[built]** | `late_au_total`, `video_format_rung`, `video_format_switches_total` |
+| CPU overload, encoders late | Occasional freeze of up to one GOP on the affected programs; under sustained overload programs re-sync one after another (about a second of freeze or black on each channel) and continue at a lower rung of their ladders | The deadline policy gives up pictures, lower priority first; if at least 2 % of pictures are given up over 10 s, the governor steps down the programs that shed the work that did not fit for the least loss of picture, lowest priority first, and steps them back up one every 5 min without loss (§12.1) **[built]** | `late_au_total`, `video_format_rung`, `video_format_switches_total` |
 | H.264 encoder worker crashes, hangs or lies | The program's last picture for a moment (the pictures in flight are lost; the mux repeats it, §6.6), then a picture from an IDR | The client kills a hung or lying worker, restarts with back-off and an IDR; after repeated failures the circuit opens (ERROR log, `encoder.circuit_open`, `encoder_circuit_open` 1) and the program shows its last picture until it closes. Other programs are not touched **[built]** | `encoder_worker_exits_total`, `encoder_worker_restarts_total`, `encoder_failed_total` |
 | CPU overload, H.264 encoders late | As for the GPU: freezes, then the program steps down | A picture with no free slot of its worker is given up (`encoder_shed_total`); an access unit that reaches the hub after DTS − D counts as late (`encoder_late_total`); both feed the overload governor **[built]** | `encoder_shed_total`, `encoder_late_total`, `encoder_delay_ms` |
 | CPU overload, mux thread late | Brief glitch on that carrier | Pacer sends null datagrams for the missed slots; PCRs stay exact; mux skips ahead | `mux_underrun_slots_total` |
@@ -2932,12 +2932,74 @@ A program has a ladder of formats, best first: its own, then (by default, for a 
 bit rate saves no device time (the work per picture is set by its macroblocks), so only a
 smaller format helps.
 
-`overload.rs` decides from each program's encoder counters, sampled once a second: when at
-least `threshold` (2 %) of all pictures were given up over `window` (10 s), the lowest-priority
-program with a rung below it (ties: the larger format, then the later program) steps down one
-rung, and nothing else is decided for one window. When no picture was given up for `recover`
-(300 s) and nothing moved for as long, the highest-priority stepped-down program steps up one
-rung; a step down within two windows of a step up doubles `recover` (at most an hour).
+`overload.rs` decides, from each program's encoder counters sampled once a second and from
+what each rung of each ladder costs and shows **[changed 2026-12-02]**. Until then one
+program stepped one rung per window (10 s): the lowest priority, ties to the larger format.
+On the plant on 2026-12-02 (64 programs: 16 × 1080i, 32 × 720p, 16 × 480i on one RTX 2000
+Ada, coding about 12.5 ms of the 16.7 ms tick on late ticks) that rule stepped one 1080i
+program to 480i every 10 s for three minutes, eleven programs, with faults on air the whole
+time, and stopped with 40 % of ticks still late; and it stepped 1080i programs while the two
+programs of each carrier that are fed by 480-line inputs and coded at 720p would have lost
+nothing by stepping. Now:
+
+- **When.** Over `window` (10 s) at least `threshold` (2 %) of all pictures were given up
+  (unchanged).
+- **How much.** The work that did not fit, the *deficit*, is each program's pictures given
+  up per second times the macroblocks of one of its pictures, summed (macroblocks per
+  second; `Governor::deficit`). The deadline policy gives a picture up when its tick would
+  end late, so this is the work the device was asked for and did not get done by its
+  deadlines; a late access unit counts as a picture given up, as before. The governor sheds
+  the deficit plus `[tuning.overload] headroom_share` (0.1) of the work that was done
+  (`Governor::need`). The headroom is there because the policy gives up just enough for a
+  tick to end at its deadline: shedding the deficit alone leaves every tick ending there,
+  and the next heavier picture is given up again. The estimate has two known limits. It is
+  an average over the window, so an overload that began inside the window is underestimated
+  and a second decision follows the first; and it does not see ticks that end late without
+  a picture given up. The plant test above had such ticks (few pictures given up, 40 % of
+  ticks late), so on the plant the estimate may be low; the headroom is the setting to
+  raise then. 0.1 is a choice, not a measurement.
+- **Which steps** (`overload::choose`). A rung's *work* is the macroblocks per second of the
+  raster the program would code there (§9.4.3). A rung's *detail* is the part of the live
+  input's picture it shows: `min(raster width, input width) × min(raster height, input
+  height)` samples, from the size of the input's decoded pictures, where the raster's
+  width and height are the part of the frame the picture is fitted into (§9.4.3: a 16:9
+  picture in a 4:3 frame has three quarters of its lines, a 4:3 picture in a 16:9 frame
+  three quarters of its columns; a 480-line rung is counted in the display aspect the
+  program would code there, the input's unless `aspect` fixes it); with no live input
+  picture, the raster's own samples. A step's *loss* is the detail of the rung it leaves
+  less that of the rung it goes to. A 480-line input in a 720p program has the same detail
+  at 720p and at 480i: its step loses nothing. The steps chosen are, exactly: priorities are
+  strict (a program steps only when every program of a lower `priority` is on the rung of
+  its ladder that sheds the most work, and that was not enough); within the priority that
+  can cover what is left of the need, each program takes one rung at or below its own such
+  that the work shed is at least the need and, in this order, the summed loss is the least,
+  then the number of programs switched, then the work shed. Two sets that are still equal:
+  the later program steps. The search is exact (a covering knapsack with one choice per
+  program, by dynamic programming), with work counted in units of the greatest common
+  divisor of the steps or one 20,000th of the priority's work, whichever is larger; a step
+  is counted as shedding no more than it does. A program may go more than one rung in one
+  switch. A program that passes its input through is not encoded: it is neither stepped nor
+  counted (until 2026-12-02 one passing program stopped every decision).
+- **How fast.** The steps are issued in the order of loss per work shed, least first, back
+  to back: each as soon as the switch before it has ended (the hub makes one switch at a
+  time; a film-mode program's step waits for a frame). When the last has ended, a whole
+  window is measured before anything else is decided.
+- **Back up.** When no picture was given up for `recover` (300 s) and nothing moved for as
+  long, one program steps one rung up: in the highest priority that has a program below its
+  top rung, the step that gives the most detail back for the work it adds (ties: the less
+  work, then the earlier program), so steps that cost picture are undone first and steps
+  that cost none last. A decision to step down within two windows of a step up doubles
+  `recover` (at most an hour), as before.
+
+Checked by tests of the governor alone (`overload/tests.rs`, a plant model that gives up the
+work that does not fit, lowest priority first): with the line-up and the overload of the
+plant test (the work of eleven 1080i steps too much), one decision at the first whole
+window steps the sixteen programs fed by 480-line inputs first, then three 720p programs
+(the need: 2,255 thousand macroblocks a second that did not fit and a tenth of the 9,196
+thousand that did), one switch after another; nothing is given up afterwards and nothing
+else moves; after `recover` a 720p program fed in HD comes back first. Random line-ups: the
+need is covered whenever it can be, priorities are strict, no step of the set can be taken
+back. Not yet run on the plant: the estimate against real ticks is the open question.
 
 The hub carries a switch out (`video.rs`):
 

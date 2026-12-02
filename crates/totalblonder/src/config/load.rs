@@ -566,11 +566,20 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
     if !(threshold > 0.0 && threshold < 1.0) {
         return Err(lt.err(format!("{threshold} must be in (0, 1)")));
     }
+    let (headroom, lh) = cx.or(
+        &tov.key("headroom_share"),
+        &f.tuning.overload.headroom_share,
+        0.1,
+    );
+    if !(0.0..=0.5).contains(&headroom) {
+        return Err(lh.err(format!("{headroom} must be in [0, 0.5]")));
+    }
     let overload = OverloadPlan {
         enabled: ov_on,
         window: (window_s * crate::time::HZ as f64) as u64,
         threshold,
         recover: (recover_s * crate::time::HZ as f64) as u64,
+        headroom,
     };
 
     // ---------------------------------------------------------------- [tuning.passthrough]

@@ -282,7 +282,9 @@ min_change_share = 0.03       # smallest change made
 
 [tuning.overload]
 window_s = 10                 # pictures given up are counted over this window
-threshold_share = 0.02        # the share given up that steps the lowest-importance program down
+threshold_share = 0.02        # the share given up at which programs are stepped down
+headroom_share = 0.1          # a decision sheds the work that did not fit and this share of the work
+                              # that did, so that ticks end before their deadline again (0 to 0.5)
 
 [tuning.passthrough]          # the gates of every program that passes (GUIDE §12)
 # hold_ms = 2850              # how far a passing program is behind its input (default: the larger of

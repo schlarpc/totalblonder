@@ -1036,6 +1036,9 @@ pub struct OverloadPlan {
     pub threshold: f64,
     /// Time without a picture given up before a program steps back up, process ticks.
     pub recover: u64,
+    /// The share of the work the device got done that a decision sheds beyond the work that
+    /// did not fit (`[tuning.overload] headroom_share`).
+    pub headroom: f64,
 }
 
 impl ProgramPlan {
