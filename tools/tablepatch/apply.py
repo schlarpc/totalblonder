@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Apply, check or take back the defect D antidote on an EQAM-420B (firmware 1.1.13).
+"""Apply, check or take back the program-table patch on an EQAM-420B (firmware 1.1.13).
 
-The antidote changes one instruction of the running /bin/mux_sync in RAM, so that each pass
+mux_sync clears only a few bytes of its program table on each pass, so the table grows until
+it overruns its memory (docs/notes/corruption-48.md sections 2a and 9, "defect D" there). The
+patch changes one instruction of the running /bin/mux_sync in RAM, so that each pass
 clears the whole program table (docs/notes/corruption-48.md section 10). Nothing persistent
 is changed: a reboot of the box, or a restart of mux_sync, brings the original back.
 
-Usage: EQAM_TELNET_PW=... python3 -I tools/defectd/apply.py COMMAND [--user Admin]
+Usage: EQAM_TELNET_PW=... python3 -I tools/tablepatch/apply.py COMMAND [--user Admin]
        (typically EQAM_TELNET_PW=$(rbw get 10.42.0.184 | head -n1); EQAM_HOST overrides the
        address; EQAM_FTP_PW is used for FTP if set, else the telnet password)
   check    read only: firmware version, the one mux_sync process, its address map, and the
@@ -41,10 +43,16 @@ What a failure leaves behind:
                              it. Run `dry-run` a minute later; `revert` puts the old one back.
   connection lost            as above, by the last line printed; run `dry-run` to see.
 
-The password is read from the environment and is never printed, logged or stored."""
+The password is read from the environment and is never printed, logged or stored.
+
+The server does the same by itself while it supervises the modulator (crate tb-eqam, module
+table_patch; docs/SPEC.md section 10.4). This tool stays for work by hand: it alone can revert.
+The file it uploads is the one the server embeds, crates/tb-eqam/src/table_patch/pokeword.bflt."""
 import collections, hashlib, os, re, struct, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# The tool that runs on the unit: one committed file, embedded by the server and uploaded here.
+TOOL_FILE = os.path.join(HERE, "..", "..", "crates", "tb-eqam", "src", "table_patch", "pokeword.bflt")
 
 # ---- the target: /bin/mux_sync of firmware 1.1.13 ----------------------------------------
 MUX_SIZE = 114000
@@ -377,7 +385,7 @@ def main(argv):
     pw = os.environ.get("EQAM_TELNET_PW")
     if not pw:
         raise SystemExit("set EQAM_TELNET_PW")
-    tool = open(os.path.join(HERE, "pokeword.bflt"), "rb").read()
+    tool = open(TOOL_FILE, "rb").read()
     log = lambda s: print(s.replace(pw, "<password redacted>"), flush=True)
     unit = None
     try:

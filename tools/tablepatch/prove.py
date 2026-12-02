@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""The emulated evidence for the defect D antidote (docs/notes/corruption-48.md section 10).
+"""The emulated evidence for the program-table patch (docs/notes/corruption-48.md section 10).
 
-Usage: EQAM_WORK=.../work python3 -I tools/defectd/prove.py [--quick]
+Usage: EQAM_WORK=.../work python3 -I tools/tablepatch/prove.py [--quick]
   full run   about 15 minutes: the unpatched binary to the pass count of the live unit's
              dump and a day beyond, the patched binary for the same 13,544 passes (5 days),
              the recovery from the emulated overrun, and the short cases.

@@ -1,5 +1,5 @@
 # pokeword: check, and if told to, replace one aligned 32-bit word of the EQAM-420B's RAM.
-# For the defect D antidote (docs/notes/corruption-48.md section 10): the box has no MMU, so
+# For the program-table patch (docs/notes/corruption-48.md section 10): the box has no MMU, so
 # a root process can read and write the text of the running mux_sync. apply.py fills in the
 # parameter block below and uploads the file; nothing is built on or for a particular unit.
 #

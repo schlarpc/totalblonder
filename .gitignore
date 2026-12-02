@@ -14,3 +14,4 @@ result-*
 !/docs/external/README.md
 !/docs/external/**/SOURCES.txt
 !/docs/external/**/SHA256SUMS
+__pycache__/

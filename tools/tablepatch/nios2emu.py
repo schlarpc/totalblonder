@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """A small Nios II (R1) user-mode emulator for the EQAM-420B's bFLT programs.
 
-Purpose-built for docs/notes/corruption-48.md section 10 (defect D): it runs the real
-/bin/mux_sync, unmodified or patched, and the patch tool tools/defectd/pokeword.S, against
+Purpose-built for docs/notes/corruption-48.md section 10 (the program-table patch): it runs the real
+/bin/mux_sync, unmodified or patched, and the patch tool tools/tablepatch/pokeword.S, against
 fake hardware. It is a library; prove.py, build.py and test_apply.py drive it.
 
 What it models

@@ -1,5 +1,5 @@
 # memdump: bounded, read-only dump of a range of the EQAM-420B's RAM to /tmp/mem.bin.
-# For mux_sync's table (defect D, docs/notes/corruption-48.md 2a): the box has no MMU, so the
+# For mux_sync's program table (docs/notes/corruption-48.md 2a): the box has no MMU, so the
 # kernel writes the range straight from where it lies. BASE and LEN are set by build.py
 # (movhi operands: both are multiples of 0x10000). No loads or stores of its own, no FPGA
 # address, no data segment, no relocations.

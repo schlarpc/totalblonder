@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline tests of apply.py against a fake unit.
 
-Usage: EQAM_WORK=.../work python3 -I tools/defectd/test_apply.py
+Usage: EQAM_WORK=.../work python3 -I tools/tablepatch/test_apply.py
 The fake unit is the emulated mux_sync of muxsim.py behind the three things the driver
 uses: shell commands (sash over telnet), FTP get and FTP put. The uploaded pokeword really
 runs, in the emulator, against the emulated mux_sync's RAM. The last test puts the fake
@@ -13,76 +13,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import apply as drv                                                        # noqa: E402
 from nios2emu import bflt_image                                            # noqa: E402
-from muxsim import (Sim, run_tool, load_mux_sync, patched, MUX_SHA256, OLD_WORD, NEW_WORD,
-                    SITE_IMAGE, RECORD)                                    # noqa: E402
+from muxsim import patched, MUX_SHA256, OLD_WORD, NEW_WORD, SITE_IMAGE, RECORD   # noqa: E402
+from fakeunit import FakeUnit, RAW, PS, PASSWORD, telnet_server, ftp_server    # noqa: E402
 
-RAW = load_mux_sync()
-TOOL = open(os.path.join(HERE, "pokeword.bflt"), "rb").read()
-PS = """  PID PORT STAT  SIZE SHARED %CPU COMMAND
-    1      S     147K     0K  0.0 /init
-   41      S     535K     0K  0.0 crond
-   44      S     535K     0K  0.0 /bin/mux_sync
-   45      S     258K     0K  0.0 /bin/web_command_monitor
-  204      R     130K     0K  1.6 /bin/telnetd
-  205   p0 R     147K     0K  7.3 -sh"""
-
-
-class FakeUnit:
-    def __init__(self, passes=20, sim=None):
-        self.sim = sim or Sim(RAW)
-        for _ in range(passes):
-            self.sim.run_pass()
-        self.files = {"/bin/mux_sync": RAW, "/tmp/config_file.dat": b"x", "/tmp/syslog.dat": b"y",
-                      "/tmp/user_info.dat": b"z"}
-        self.exe = set()
-        self.cmds, self.puts = [], []
-        self.proc_version = ("uClinux version 2.6.26-rc6 (rsv@linux2.blondertongue) (gcc version "
-                             "3.4.6) #11804 PREEMPT Thu May 14 16:01:07 EDT 2015")
-        self.ps = PS
-        self.corrupt_put = False
-        self.stuck = False                   # sleep() does not let mux_sync run
-        self.wild = []
-
-    def maps(self):
-        return "\n".join(f"{lo:08x}-{hi:08x} rw-p 00000000 00:00 0" for lo, hi, _ in self.sim.p.maps)
-
-    def sh(self, cmd, wait=8):
-        self.cmds.append(cmd)
-        if cmd == "cat /proc/version":
-            return self.proc_version
-        if cmd == "cat /etc/version":
-            return "Altera/nios2 Version 3.2.0 --  Thu May 14 09:43:40 EDT 2015"
-        if cmd == "ps":
-            return self.ps
-        if cmd == "cat /proc/44/maps":
-            return self.maps()
-        if cmd == "ls /tmp":
-            return "\n".join(sorted(p[5:] for p in self.files if p.startswith("/tmp/")))
-        if cmd.startswith("chmod 755 "):
-            self.exe.add(cmd[10:])
-            return ""
-        if cmd.startswith("rm "):
-            self.exe.discard(cmd[3:])
-            return "" if self.files.pop(cmd[3:], None) is not None else "rm: No such file"
-        argv = tuple(cmd.split())
-        if argv[0] in self.files and argv[0] in self.exe:
-            out, status, wild = run_tool(self.sim, self.files[argv[0]], argv)
-            self.wild += wild
-            return out
-        return f"{argv[0]}: Permission denied or not found"
-
-    def get(self, path):
-        return self.files[path]
-
-    def put(self, path, data):
-        self.puts.append((path, data))
-        self.files[path] = data[:-1] + b"\x01" if self.corrupt_put else data
-
-    def sleep(self, seconds):
-        if not self.stuck:
-            for _ in range(int(seconds / 32.8)):
-                r = self.sim.run_pass()
-                self.wild_after = r["wild"]
+TOOL = open(drv.TOOL_FILE, "rb").read()
 
 
 def go(unit, command):
@@ -224,83 +158,6 @@ print("driver logic: all cases passed")
 
 
 # ---- the transport, against the fake behind real sockets ---------------------------------
-PASSWORD = "not-the-real-one"
-
-
-def telnet_server(sock, unit):
-    c, _ = sock.accept()
-    f = c.makefile("rwb", buffering=0)
-    c.sendall(bytes([255, 251, 1, 255, 251, 3]) + b"\r\nuClinux login: ")
-
-    def line():
-        buf = b""
-        while not buf.endswith(b"\n"):
-            d = c.recv(1)
-            if not d:
-                return None
-            if d[0] == 255:
-                c.recv(2)
-                continue
-            buf += d
-        return buf.strip().decode()
-    user = line()
-    c.sendall(user.encode() + b"\r\nPassword: ")
-    ok = line() == PASSWORD
-    c.sendall(b"\r\n\r\nSash command shell (version 1.1.1)\r\n/> " if ok else b"\r\nLogin incorrect\r\n")
-    while ok:
-        cmd = line()
-        if cmd in (None, "exit"):
-            break
-        out = unit.sh(cmd)
-        c.sendall((cmd + "\r\n" + (out.rstrip("\n").replace("\n", "\r\n") + "\r\n" if out else "") + "/> ").encode())
-    c.close()
-
-
-def ftp_server(sock, unit):
-    while True:
-        try:
-            c, _ = sock.accept()
-        except OSError:
-            return
-        f = c.makefile("rwb", buffering=0)
-        f.write(b"220 fake\r\n")
-        data = None
-        for raw in f:
-            cmd, _, arg = raw.decode().strip().partition(" ")
-            if cmd == "USER":
-                f.write(b"331 ok\r\n")
-            elif cmd == "PASS":
-                f.write(b"230 ok\r\n" if arg == PASSWORD else b"530 no\r\n")
-            elif cmd == "TYPE":
-                f.write(b"200 ok\r\n")
-            elif cmd == "PASV":
-                data = socket.socket()
-                data.bind(("127.0.0.1", 0))
-                data.listen(1)
-                p = data.getsockname()[1]
-                f.write(f"227 ok (127,0,0,1,{p >> 8},{p & 255})\r\n".encode())
-            elif cmd in ("RETR", "STOR"):
-                f.write(b"150 ok\r\n")
-                d, _ = data.accept()
-                if cmd == "RETR":
-                    d.sendall(unit.get(arg))
-                else:
-                    buf = b""
-                    while True:
-                        x = d.recv(65536)
-                        if not x:
-                            break
-                        buf += x
-                    unit.put(arg, buf)
-                d.close()
-                data.close()
-                f.write(b"226 done\r\n")
-            else:
-                f.write(b"221 bye\r\n")
-                break
-        c.close()
-
-
 def over_sockets(password):
     unit = FakeUnit()
     ts, fs = socket.socket(), socket.socket()
