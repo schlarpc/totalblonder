@@ -2583,10 +2583,12 @@ Nothing in the configuration prevents it (corruption-48 §2a "Workarounds"). The
 | Option | What it does | For | Against | State |
 |---|---|---|---|---|
 | 1. Patch the running `mux_sync` in RAM (corruption-48 §10) | One instruction changed (`slli r6,r2,2` to `muli r6,r2,2312` at text + 0x1494) so each pass clears the whole table. Written into the live process by a small program uploaded over FTP and run from telnet | Removes the defect; an overrun table recovers in the next pass; no process is stopped, no file or flash changed; both states of the one word are valid | Lost at every boot and at a restart of `mux_sync`, so it must be put back; needs the Administrator telnet and FTP login | **Chosen.** Proven in emulation; applied by hand to the live unit on 2026-12-02 (corruption-48 §10); kept in place by the server, below |
-| 2. Patched file in the RAM file system, `mux_sync` restarted | The same instruction in `/bin/mux_sync`, then `kill` and start | Resets the table too | A kill at the wrong moment leaves a semaphore taken for good; a restart sends a mode command to the FPGA that a running daemon never repeats; starting a daemon from the telnet shell is unproven (corruption-48 §10.4) | Rejected: the server has no operation that kills or starts a process |
+| 2. Patched file in the RAM file system, `mux_sync` restarted | The same instruction in `/bin/mux_sync`, then `kill` and start | Resets the table too | A kill at the wrong moment leaves a semaphore taken for good; a new `mux_sync` takes every carrier off the air for about 36 s as it starts, and the PCR begins again from zero (seen on the unit on 2026-12-02, corruption-48 §10, when one was killed and started from the telnet shell to test the server) | Rejected: the server has no operation that kills or starts a process |
 | 3. Reboot on a schedule | Reboot the box (telnet `epcs -c`, manual §7) at a quiet time, more often than the time to leave the block | Uses only vendor-documented behavior | Every carrier is off the air for one boot time (not yet measured). Each reboot runs defect B unless Manual mode is set. The safe interval depends on the line-up | Not built |
 
-**The server keeps the patch in place [built; not yet run against the unit].** While it
+**The server keeps the patch in place [built; run against the unit on 2026-12-02: after a
+boot, after a `mux_sync` killed and started again without one, and with no `mux_sync` to
+patch: corruption-48 §10, the last sections].** While it
 supervises the modulator it visits the unit over telnet and FTP as the Administrator, checks
 whether the patched instruction is there, and writes it if the firmware's is there and every
 guard holds. This does not depend on `[modulator] mode`: `report` and `apply` govern the web
@@ -2610,8 +2612,8 @@ A visit is made:
 - 75 s after a visit that wrote, and after one that found the patch in place with the
   table's counters still high, twice at most: `mux_sync` makes a pass every 33 s, and the
   first patched pass clears the table;
-- after a visit that failed (the unit not answering, a broken connection, no `mux_sync` yet),
-  1 minute later, then 2, 4 and so on up to the check interval;
+- after a visit that failed (the unit not answering, a broken connection, no `mux_sync` yet
+  or none any more), 1 minute later, then 2, 4 and so on up to the check interval;
 - after a visit that a guard refused, one check interval later. A unit with another firmware
   is not asked again in a loop.
 

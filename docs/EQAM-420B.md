@@ -84,9 +84,12 @@ Three defects in the firmware's configuration handling are confirmed in disassem
   server's supervisor puts it back by itself: it checks at start, after a boot and every 6
   hours, over telnet and FTP as the Administrator, and writes only where the patch is missing
   and the unit is firmware 1.1.13 ([`SPEC.md`](SPEC.md) §10.4, `[modulator.program_table]`).
-  The server's own visits have run against the emulated unit only, not yet against the real
-  one. It alarms when the patch cannot be confirmed and when the table has not been known
-  cleared for a set time.
+  The server's own visits have run against the real unit (2026-12-02): it wrote the patch
+  again after a boot, and again after `mux_sync` was killed and started by hand without a
+  boot; while there was no `mux_sync` it wrote nothing and raised its alarm. It alarms when
+  the patch cannot be confirmed and when the table has not been known cleared for a set
+  time. A `mux_sync` started again takes every carrier off the air for about 36 s (the PCR
+  starts again from zero); nothing on the unit restarts it by itself.
 
 ## Rules for working with the box
 

@@ -538,7 +538,7 @@ read); the emulation could have shown otherwise and did not.
 | What changes | One word of RAM at text + 0x1494 of pid 44 | The file, then a new process | The initramfs inside the gzip kernel inside `EPCS_1` |
 | Lost at | A reboot, or a restart of `mux_sync` | A reboot | Never |
 | Disturbs | Nothing else: no process is stopped, no file changed | `mux_sync` is gone until someone starts it; `init` does not respawn it (`/etc/rc` starts it once with `/bin/mux_sync &`; `inittab` has only the getty) **[P]** | The whole unit: a firmware update and a reboot |
-| Known hazards | The CPU has an 8 KB instruction cache and an 8 KB data cache (kernel flush loops at 0x48a8 **[P]**), so the writer must flush both lines; `pokeword` does, with the kernel's own sequence. If the flush instructions trapped, the tool would die after the store and the new word would take effect when the cache line is next reloaded **[I]** | `mux_sync` holds the EEPROM and modulator semaphores for 0.8 s of every 32.8 s pass and takes them without `SEM_UNDO` (**[D]** 0x100017ac, **[E]**): a `kill` in that window leaves a semaphore taken for good, and every CGI and daemon that waits for it spins. A new `mux_sync` sends mailbox command 0x18 (TS mode) once at start, which a running one never repeats **[E]**; what the FPGA does on it is not known. Whether sash can leave a daemon running after the telnet session ends is untested | A wrong image does not boot. `epcs` checks only the file name and reads back what it wrote (firmware §5); there is no known second image to fall back to, and recovery would need a JTAG programmer on the configuration flash **[I]** |
+| Known hazards | The CPU has an 8 KB instruction cache and an 8 KB data cache (kernel flush loops at 0x48a8 **[P]**), so the writer must flush both lines; `pokeword` does, with the kernel's own sequence. If the flush instructions trapped, the tool would die after the store and the new word would take effect when the cache line is next reloaded **[I]** | `mux_sync` holds the EEPROM and modulator semaphores for 0.8 s of every 32.8 s pass and takes them without `SEM_UNDO` (**[D]** 0x100017ac, **[E]**): a `kill` in that window leaves a semaphore taken for good, and every CGI and daemon that waits for it spins. A new `mux_sync` sends mailbox command 0x18 (TS mode) once at start, which a running one never repeats **[E]**; what the FPGA does on it is not known. Whether sash can leave a daemon running after the telnet session ends is untested (both tried on 2026-12-02: the last section) | A wrong image does not boot. `epcs` checks only the file name and reads back what it wrote (firmware §5); there is no known second image to fall back to, and recovery would need a JTAG programmer on the configuration flash **[I]** |
 | Worst case of a failed step | The word is old or new; both are valid programs | No `mux_sync` (nothing watches the modulator boards or re-reads the EEPROM into the FPGAs), or a stuck semaphore, until a reboot | A dead unit |
 | Tested offline | Yes: 10.3 and 10.5 | The patched file runs for 5 days in emulation (10.3). The kill and restart are not emulated | Not built. The image would need the initramfs and the kernel recompressed to fit their slots; nothing here was tried |
 
@@ -657,6 +657,121 @@ of the section above in its RAM. **[P]** from the server's log and metrics and t
 
 So the boot is caught by the uptime, the write is the server's, and the unit was unpatched
 for about two and a half minutes of a table that needs days to overrun. Not exercised on the
-live unit: a restart of `mux_sync` without a boot (the six-hour visit's case), and a guard
-that refuses.
+live unit by this run: a restart of `mux_sync` without a boot (the six-hour visit's case), and
+a guard that refuses. The next section does both.
+
+### `mux_sync` killed and started again without a boot, on the live unit (2026-12-02)
+
+The same server (f6be818, report mode, `[modulator.program_table]` at its defaults), the unit
+up since the boot of the section above, the patch in the RAM of `mux_sync` pid 44. One kill
+gave both cases: while there was no `mux_sync` the guard on `ps` held the server off, and
+once one was started the server patched it. **[P]** is the unit's own output, the server's
+log and metrics, and the tuner; **[I]** is marked. Times are UTC by nixark's clock (the
+unit's own clock was 37 s behind).
+
+Before, offline: the pass of `mux_sync` traced in the emulator (system calls with their
+times). The EEPROM semaphore (key 0x1e87) is taken and given back at once at the start of a
+pass; the modulator semaphore (0x115c) is held for 0.68 s, twice in every fifth pass, which
+also sleeps 5 s with neither held; then `sleep(30)` with neither held. A start sends mailbox
+command 0x18, sleeps 5 s and makes its first pass. `pokeword` against an emulated `mux_sync`
+loaded at other addresses than the boot's: checked, written, cleared in the next pass.
+
+What was done to the unit, from one telnet session each:
+
+- 09:46:40, before: 15 s off the tuner of 50.1 and 51.1, no continuity error, no
+  transport-error flag. `/proc/44/maps`: 0026c000–0026f000, 00479000–0047a000,
+  00ec0000–00f00000 (the program), 01000000–01025000 (the table).
+- The kill, timed by `voluntary_ctxt_switches` in `/proc/44/status`, which moves only while
+  a pass works (13 switches in under a second; 26 in 7 s in a fifth pass) and stands still
+  in the 30 s sleep: read about four times a second until it had stood for 8 s after a
+  burst (longer than the 5 s sleep inside a fifth pass), then `kill 44`, at 09:49:21,
+  uptime 7,132 s. `ps` 0.7 s later: no `mux_sync`.
+  Both semaphores' `otime` in `/proc/sysvipc/sem` went on advancing, the modulator's too
+  (the other processes take and give them): none was left taken.
+- 115 s without `mux_sync`. RF modules locked, both inputs present, the web pages answering,
+  nothing in the unit's log; on the tuner no error on either carrier but the server's own
+  restart (09:49:41: one continuity error and the 408 ms re-buffer).
+- 09:51:16: `/bin/mux_sync &`, the line of `/etc/rc`. Sash printed `[594]`. Its map:
+  0021f000–00220000, 00ec0000–00ee5000 (the table, where the old program was),
+  01000000–01040000 (the program, where the old table was), 010d4000–010d7000. It had the
+  shell's session and terminal (session 592, ttyp0) and the shell's ignored signals
+  (`SigIgn` 0x1001, SIGHUP and SIGPIPE, in both; the boot's `mux_sync` ignored none and had
+  no session). A `tail -f` started the same way had been tried first and had outlived its
+  session. The session was closed with `exit` at 09:51:27; 20 s later pid 594 was running, its
+  parent pid 1, no terminal. **So sash can leave a daemon running after its telnet session**
+  (10.4 had this as untested). Telnet sessions since get ttyp1 **[P]**; ttyp0 is held by
+  what 594 has open **[I]**, until the unit boots.
+- **The start takes both carriers off the air for about 36 s.** One capture of 50.1 and
+  51.1 off the tuner ran through all of it (840 s from 09:48:44). Within a second of the
+  start, on both: four packets with the transport-error flag on 50.1, then nothing; when the
+  programs are back the PCR has gone from 7,228.8 s to 35.6 s (50.1) and from 7,227.7 s to
+  34.5 s (51.1), with a continuity error on every PID and the 408 ms re-buffer that a
+  restart of the server also causes. The capture holds 803.2 s of stream by its PCR for
+  840.2 s of wall clock: 36 s are missing, and the PCR counted them from zero. So RF was
+  gone from 09:51:17 to about 09:51:53 **[I]** from those two numbers (how much of it is the
+  tuner finding the carrier again is not known; it needs about a second otherwise). The
+  unit's timestamp-error counts, 3 and 2 since the boot, read 0 and 0 afterwards. **[I]**
+  This is the start's mailbox command 0x18 (10.4, 10.6: "what the FPGA does on it is not
+  known"): the transport path is set up again as at a boot, where RF came back at 67 s of
+  uptime. The kill itself, and the 115 s without `mux_sync`, showed nothing on RF.
+
+What the server did:
+
+- Until it was restarted it reported `device_table_patch_in_place 1` (last check 08:52:49,
+  the next due 14:52:49): nothing tells it of a kill, as designed. The visit was brought
+  forward with `systemctl restart totalblonder` at 09:49:38, 17 s after the kill; every
+  later visit is the retry schedule's, in the one server process. The six-hour timer itself
+  was not waited for.
+- 09:49:47 `program-table patch visit: Failed(Process { found: 0 }), table None, file left
+  in /tmp: false (4235 ms)`; `device_table_patch_in_place 0`,
+  `device_table_patch_trouble{reason="process"} 1`, `runs_total{result="failed"} 1`, no
+  alarm yet (one failure is retried a minute later without one).
+- 09:50:51 the same again (4214 ms), and `device alarm: TablePatchTrouble(Failed(Process {
+  found: 0 }))`; `device_alarms_active 1`. Nothing was written in either visit; a visit
+  that stops at `ps` has uploaded nothing **[I]** (4.2 s against 7.8 s for a full look; `/tmp`
+  held its four entries afterwards **[P]**).
+- 09:53:02, the next retry (2 min later), `mux_sync` 594 up for 106 s: `device write:
+  program-table patch: 0x11824224 over 0x100c90ba at 0x10014d4 in the running mux_sync (the
+  table's largest counter was 4, its writes 0 bytes past the table's end)`; the visit took
+  10.4 s. `device_table_patch_writes_total 1`, `in_place 0`, the alarm still up. The
+  site is the new load address + 0x14d4: the guards and the tool's parameters follow the
+  map.
+- 09:54:25: `program-table patch in place, the table cleared (7846 ms)` and `device alarm
+  cleared: TablePatchTrouble`; `device_table_patch_in_place 1`, `runs_total` in_place 1,
+  written 1, refused 0, failed 2; `device_alarms_active 0`. No `Rebooted` alarm at any
+  point: `device_uptime_seconds` ran on (7,472 at 09:55).
+- After it: no drift, both inputs present, the four RF modules locked, no overflow, `/tmp`
+  its four entries, 113,172 of 127,844 kB free. The long capture from the programs' return
+  to its end at 10:02:44: no continuity error, no transport-error flag on either carrier.
+  At 10:05:25, 15 s of 50.1 and 51.1 again: the same; timestamp errors 0 on both carriers.
+
+So both cases hold on the unit. A `mux_sync` that is not the boot's (other pid, other
+addresses, the firmware's instruction, the unit's uptime unbroken) is found by the next
+visit and patched, and the write takes effect; with no `mux_sync` the server writes
+nothing, says so, alarms from the second visit, and recovers by itself, 3 min 9 s after the
+process was back. The new process ran unpatched for 106 s.
+
+What this does not show:
+
+- A visit that ends `Refused` (firmware strings, address map, binary, a word beside or at the
+  instruction, the login): alarm at once, the next look an interval later. Each needs a
+  firmware file, the Administrator password or the memory of `mux_sync` changed on the
+  unit, and none was. The guard exercised is the one on `ps`, which the code counts as a
+  failure to be retried (no `mux_sync` yet is the normal state shortly after a boot), not
+  as a refusal. The refusals stay proven against the model and the emulated unit only.
+- The six-hour timer firing (above): a pure decision, covered by the crate's tests
+  (`a_mux_sync_started_again_without_a_boot_is_patched_by_the_next_visit` is this run as a
+  test).
+- A kill inside the semaphore window, and two `mux_sync` at once.
+
+Seen on the way, changed in the server since (not deployed for this run): the visit that
+writes also logged `program-table patch in place, the table cleared`, as at 07:52:40 above
+and at 09:53:02 here, because a new process's table is still small. The schedule never
+took that for a confirmation; the log line now says the patch was written by this visit and
+its effect is the next visit's to see (`Report::confirms_cleared`, used by both).
+
+For work by hand: `mux_sync` can be killed and started from telnet without a boot if the
+kill is timed as above, at the price of about 36 s of every carrier and a PCR that starts
+again; a reboot costs about 77 s of RF. Nothing on the unit starts `mux_sync` again
+by itself.
 
