@@ -1719,8 +1719,9 @@ ticket; the encoder wrapper resolves it to the PTS of the first frame coded unde
   thread delay after the frame being submitted (software-survey §5.1). The wrapper resolves
   the ticket conservatively to the frame submitted at the time of the call; the decrease is
   complete when that frame's AU has left the encoder plus `D`. **[built]** Each access unit
-  carries the newest ticket at its submission (`tb-encoder-client`); the server reports a
-  lowering's ticket with the first access unit whose ticket is that one or newer.
+  carries the newest ticket at its submission (`tb-encoder-client`); the encoder's wrapper in
+  the server (`encode::x264`) reports the ticket of the last rate change with the first access
+  unit whose ticket is that one or newer.
 - mpeg2video: the encoder is closed and reopened at the next closed-GOP boundary with
   `rc_initial_buffer_occupancy` set from the wrapper's own model of buffer fullness, so the
   buffer model is continuous across the reopen (software-survey §5.1, §11 item 2). The ticket
@@ -1737,6 +1738,22 @@ ticket; the encoder wrapper resolves it to the PTS of the first frame coded unde
   at junctions). The CUDA encoder spike implements the continuous-sequence method and states
   what the mux must guarantee in return (`tb_m2v_rate::vbv`).
 - NVENC: as mpeg2video in timing, because each change forces an IDR (software-survey §9.2).
+
+**What the controller takes as evidence [settled 2026-12-02].** The controller is told each
+ticket with the rate the encoder was given for it (`Controller::ticket(program, bps,
+ticket)`), and a decrease takes a ticket only if that rate is the decrease's. It completes on
+the first access unit reported with exactly that ticket (`Controller::access_unit`), not
+with a newer one: a newer ticket is of a rate the controller did not command, which may be
+higher, and an access unit coded under it does not show that the encoder is under the
+decrease's cap. "That ticket or newer" is resolved one level down, by the encoder's wrapper,
+which knows the order of its own tickets (the bullet for libx264 above; our MPEG-2 encoder
+gives each ticket to the first picture it applies to). Until this was settled the sentence
+above read as if the controller compared, and the controller took any ticket for a waiting
+decrease: the ticket of the rate a joining program's encoder starts at (its grant, set by the
+hub, not a command) completed a decrease made while the program waited for its start, and
+the mux delivered below the encoder's rate (`tb-statmux` test
+`a_program_joining_is_delivered_at_the_rate_its_encoder_was_given`). The hub now starts a
+joining encoder at the rate the controller has for it.
 
 ## 9. Ingest and fallback
 Ingest turns a producer's connection into decoded frames and samples with the producer's

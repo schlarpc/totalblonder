@@ -525,9 +525,14 @@ impl Controller {
         }
     }
 
-    /// The ticket the encoder returned for the last [`Command::Encoder`] of program `i`.
-    pub fn ticket(&mut self, key: ProgramKey, ticket: u32) {
-        self.core.ticket(key, ticket);
+    /// The ticket the encoder of program `key` returned when it was given the rate `bps`, as
+    /// a [`Command::Encoder`] said. A lowering to `bps` that waits for its ticket has it
+    /// now, and completes on the first access unit that carries it
+    /// ([`Controller::access_unit`]). A ticket for any other rate changes nothing: a rate
+    /// the caller sets by itself (a program's encoder starting at what it was granted) is
+    /// not the lowering's, and the access units coded under it are no evidence for it.
+    pub fn ticket(&mut self, key: ProgramKey, bps: u64, ticket: u32) {
+        self.core.ticket(key, bps, ticket);
     }
 
     /// The last [`Command::Encoder`] of program `key` was not executed: its encoder refused
@@ -545,7 +550,11 @@ impl Controller {
     }
 
     /// An access unit of program `i`: its size, mean quantizer, display time (ticks), its
-    /// decoding time and the ticket of the first rate change it was coded under (0: none).
+    /// decoding time and the ticket of the rate change it is the first to be coded under (else
+    /// one that matches no change in progress, 0 where the encoder gives none). A lowering
+    /// completes on exactly its ticket: where an encoder's access units carry the newest
+    /// ticket at their submission, its wrapper reports the first one with the lowering's
+    /// ticket or a newer one as the lowering's (SPEC §8.6).
     ///
     /// The quantizer is on the scale of MPEG-2's quantiser_scale (H.262 §7.4.2.2, Table 7-6:
     /// the step value, 1 to 112, not quantiser_scale_code), averaged over the picture's
@@ -730,7 +739,7 @@ mod tests {
                         self.enc[program.0 as usize] = bps;
                         self.next_ticket += 1;
                         self.ticket[program.0 as usize] = self.next_ticket;
-                        self.c.ticket(program, self.next_ticket);
+                        self.c.ticket(program, bps, self.next_ticket);
                     }
                 }
                 assert!(
@@ -871,7 +880,11 @@ mod tests {
             bps: 4_250_000
         }));
         assert_eq!(c.rates(K(1)), Some((4_250_000, 5_000_000)));
-        c.ticket(K(1), 7);
+        // (a ticket for another rate is not the lowering's)
+        c.ticket(K(1), 5_000_000, 6);
+        c.access_unit(K(1), 1000, 2.0, S / 30, S / 2, 6);
+        assert!(c.poll(10 * S).is_empty());
+        c.ticket(K(1), 4_250_000, 7);
         // Pictures without the ticket do not release anything.
         c.access_unit(K(1), 1000, 2.0, S / 30, S, 0);
         assert!(c.poll(10 * S).is_empty());
@@ -1061,7 +1074,7 @@ mod inelastic_tests {
                         self.enc[program.0 as usize] = bps;
                         self.next_ticket += 1;
                         self.ticket[program.0 as usize] = self.next_ticket;
-                        self.c.ticket(program, self.next_ticket);
+                        self.c.ticket(program, bps, self.next_ticket);
                     }
                 }
                 assert!(
@@ -1453,7 +1466,7 @@ mod inelastic_tests {
                             enc.insert(program, bps);
                             ticket.set(ticket.get() + 1);
                             last.borrow_mut().insert(program, ticket.get());
-                            c.ticket(program, ticket.get());
+                            c.ticket(program, bps, ticket.get());
                         }
                     }
                     assert!(
@@ -1649,7 +1662,7 @@ mod blind_contract_tests {
                 Some(e) if !self.fixed[i] => {
                     *e = bps;
                     self.ticket[i] += 1;
-                    self.c.ticket(program, self.ticket[i]);
+                    self.c.ticket(program, bps, self.ticket[i]);
                 }
                 _ if self.silent => {}
                 _ => self.c.refused(program),
@@ -1869,8 +1882,11 @@ mod blind_contract_tests {
     /// encoder to `granted` (the MUX rate) and reports that ticket. If the controller lowered
     /// the program meanwhile, the ticket lands on that lowering: the first access unit,
     /// coded at the mux rate, completes it, and the mux goes below the encoder.
+    ///
+    /// Fixed: a ticket is reported with the rate the encoder was given, and is a lowering's
+    /// only if that is the lowering's rate. (The hub also starts a joining encoder at the
+    /// rate the controller has for it, and since P3 no lowering is left waiting there.)
     #[test]
-    #[ignore = "fails: P1, a joining program's dropped lowering is completed by its start ticket"]
     fn a_program_joining_is_delivered_at_the_rate_its_encoder_was_given() {
         let pool = 14 * M;
         let (c, cmds) = Controller::new(cfg(pool), &[(K(0), p(2 * M, 10 * M))]).unwrap();

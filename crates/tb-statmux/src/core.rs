@@ -2144,11 +2144,18 @@ impl Core {
         sum
     }
 
-    /// [`crate::Controller::ticket`].
+    /// [`crate::Controller::ticket`]: the encoder of program `key` returned `ticket` when it
+    /// was given the rate `bps`.
     ///
     /// The blind contract, met: a lowering that waits for its ticket has it; one that has a
-    /// ticket keeps it; nothing else changes.
-    pub(crate) fn ticket(&mut self, key: ProgramKey, ticket: u32)
+    /// ticket keeps it; nothing else changes. And the blind contract's part for the callers
+    /// ("the ticket is the one of the LAST `Command::Encoder` of the program"), which the
+    /// server did not keep where a program joins (P1,
+    /// `blind_contract_tests::a_program_joining_is_delivered_at_the_rate_its_encoder_was_given`),
+    /// is checked here as far as the core can see it: the ticket is taken only when the rate
+    /// the encoder was given is the lowering's. A ticket for any other rate changes nothing,
+    /// since an access unit that carries it was not coded under the lowering.
+    pub(crate) fn ticket(&mut self, key: ProgramKey, bps: u64, ticket: u32)
         requires
             core_inv(*old(self)),
         ensures
@@ -2162,7 +2169,7 @@ impl Core {
                     let q = #[trigger] final(self).progs@[i];
                     match p.pending {
                         Some(Pending::Lowering { to, ticket: None, release_at }) if p.key == key
-                            => q == Prog {
+                            && to == bps => q == Prog {
                             pending: Some(
                                 Pending::Lowering { to, ticket: Some(ticket), release_at: None },
                             ),
@@ -2176,8 +2183,13 @@ impl Core {
         let ghost before = self.progs@;
         if let Some(p) = self.prog_mut(key) {
             let ghost p0 = *p;
-            if let Some(Pending::Lowering { ticket: t @ None, .. }) = p.pending.as_mut() {
-                *t = Some(ticket);
+            match p.pending {
+                Some(Pending::Lowering { to, ticket: None, .. }) if to == bps => {
+                    p.pending = Some(
+                        Pending::Lowering { to, ticket: Some(ticket), release_at: None },
+                    );
+                },
+                _ => {},
             }
             proof {
                 assert(prog_inv(p0) ==> prog_inv(*p));
@@ -2268,14 +2280,18 @@ impl Core {
     /// An access unit of an elastic program `key`, decoded at `dts`, coded under the rate
     /// change of `ticket`: a lowering that waited for it has its release time.
     ///
-    /// BLIND (c)/(b): SPEC §8.6 says "the first access unit whose ticket is that one or
-    /// newer", and the blind contract had `ticket >= t`. The body takes only the ticket
-    /// itself. That is the same as long as no rate is set on the encoder between the
-    /// lowering's command and its first picture but by this core, which commands none while
-    /// the lowering is pending. The server does at one place, a program joining:
-    /// `blind_contract_tests::a_program_joining_is_delivered_at_the_rate_its_encoder_was_given`.
-    /// The rest of the blind contract is met: only a lowering that has
-    /// its ticket and no release time gets one, and only once.
+    /// BLIND, an error in the contract (settled 2026-12-02): SPEC §8.6 said "the first access
+    /// unit whose ticket is that one or newer", and the blind contract had `ticket >= t`.
+    /// The body takes only the ticket itself, and that is right. The core knows of a ticket
+    /// only what [`Core::ticket`] was told: that it is of the lowering's rate. A newer ticket
+    /// is of a rate this core did not command (it commands none while the lowering is
+    /// pending), which may be a higher one: it is no evidence that the encoder is under the
+    /// lowering's rate (T3). "Or newer" is the encoder's wrapper's to resolve, which knows
+    /// the order of its own tickets (`totalblonder::encode::x264`: the first access unit
+    /// with the lowering's ticket or a newer one is reported with the lowering's; the
+    /// MPEG-2 encoder gives each ticket to the first picture it applies to). SPEC §8.6 says
+    /// so now. The rest of the blind contract is met: only a lowering that has its ticket
+    /// and no release time gets one, and only once.
     #[allow(clippy::collapsible_if)]
     pub(crate) fn access_unit(&mut self, key: ProgramKey, dts: u64, ticket: u32)
         requires

@@ -1328,7 +1328,7 @@ fn run_commands<D: SurfaceDevice>(
                     continue;
                 };
                 match set {
-                    Some(Ok(t)) => ctl.ticket(program, t),
+                    Some(Ok(t)) => ctl.ticket(program, bps, t),
                     Some(Err(e)) => {
                         tracing::warn!("statmux set_rate: {e}");
                         ctl.refused(program);
@@ -4571,17 +4571,24 @@ pub fn run<D: SurfaceDevice>(
                     Ok(mut enc) => {
                         let mut mux = jn.mux.clone();
                         if let Some(m) = sm.as_mut() {
-                            let g = m
+                            // The encoder starts at the rate the controller has for it, the
+                            // mux at its grant (at least that), and the ticket is reported
+                            // with the rate it is of: it is a lowering's only if the
+                            // controller lowered the program to exactly that rate.
+                            let (e, g) = m
                                 .ctl(c)
-                                .and_then(|ctl| ctl.granted(key))
-                                .unwrap_or(plan.min_bps);
-                            match enc.set_rate(&mut cx, g) {
-                                Ok(tk) => {
-                                    if let Some(ctl) = m.ctl_mut(c) {
-                                        ctl.ticket(key, tk);
+                                .and_then(|ctl| ctl.rates(key))
+                                .unwrap_or((plan.min_bps, plan.min_bps));
+                            let set = enc.set_rate(&mut cx, e);
+                            match (set, m.ctl_mut(c)) {
+                                (Ok(tk), Some(ctl)) => ctl.ticket(key, e, tk),
+                                (Err(er), ctl) => {
+                                    tracing::warn!("statmux set_rate: {er}");
+                                    if let Some(ctl) = ctl {
+                                        ctl.refused(key);
                                     }
                                 }
-                                Err(e) => tracing::warn!("statmux set_rate: {e}"),
+                                (Ok(_), None) => {}
                             }
                             mux.video.rate_bps = plan.ts_bps_for(g, m.pcr_ms);
                         }

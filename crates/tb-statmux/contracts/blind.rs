@@ -881,6 +881,12 @@ pub open spec fn ticket_post(pre: Core, post: Core, key: ProgramKey, ticket: u32
 /// delay D after the access unit was coded (so "D has passed" at `dts`: the mux must drain at
 /// the highest rate of the last D). `ticket` is the newest ticket at the unit's submission.
 ///
+/// (Settled 2026-12-02, an error in this contract: `ticket >= t` below is SPEC §8.6's "that
+/// one or newer" read as the controller's comparison. It is the encoder wrapper's; the
+/// controller takes exactly the ticket, `ticket == t`, since a newer one is of a rate it did
+/// not command and is no evidence for the lowering. SPEC §8.6 says so now. `Core::ticket`
+/// takes the rate the ticket is of, and checks the callers' part above as far as it can.)
+///
 /// A lowering that has its ticket and no release time, on an access unit whose ticket is that
 /// one or newer: release time = `dts`. In EVERY other case nothing changes: no ticket yet (no
 /// evidence), an older ticket, a release time already set (the FIRST such unit counts: a
