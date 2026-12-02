@@ -132,8 +132,8 @@ frame clock and fallback selector are used by the server (`source.rs`).
 | `tb-output` | UDP and RTP framing, UDP (multicast with interface and TTL) and file sinks, the pacer that owns time and covers a late mux with nulls | real time on nixark: 99.8 % of datagrams within 50 µs |
 | `tb-ts-verify` | Independent checker (148 rules, one of them this plant's modulator's: `EQAM-VIDEO-DRY`): TR 101 290, cable table rules, PSIP cross-checks, T-STD; library and CLI | agrees with TSDuck; finds nothing in our streams, offline or real time |
 | `tb-statmux` | A carrier's video pool by complexity, lower before raise, never overcommitted; the pool moves for `auto` audio tracks (a smaller pool only once the mux fits it) | simulation tests; nixark, three live programs, 2026-11-28 |
-| The card's memory (`tb-pool`, `tb_m2v_encoder` extents, `memory`; SPEC §13.4) | The encoder's sessions lie in extents of 256 MiB, each a driver allocation taken and given back at run time by a memory thread, never by the tick thread; an extent is the batch of one kind of session, and sessions are moved between batches of their kind (device copies at the head of a tick, at most 64 MiB a tick) so that scattered free slots come free as extents. A program holds memory for the format it codes, and for a second during a switch. The decoders are admitted to the card by what decoders are measured to take (the card's memory in use less the server's own), kept in the state file from start to start, with picture regions the size the inputs' pictures needed; inputs that did not fit are let on when a measurement or a departure makes room. When the driver has no room for an extent a session waits for, decoders leave the card for it, the least important programs' first. The picture converter's classes are in one extent (it had 64 MiB and 32 MiB a program). **Not built: regions made on air** | The state machine, the rule of selections under a shortage and the budget are proven with Verus on the source the server compiles (flake check `proofs/x86_64-unknown-linux-gnu/variant-verus/check`, 79 verified, 0 errors; nine seeded faults rejected); streams with and without moves are equal on the model device; allocation beside a running encoder measured on an AMD card (about a millisecond off the tick thread, the ticks' median unchanged). Computed for 16 × 1080i + 32 × 720p + 16 × 480i: 2,304 MiB in nine extents (2,816 with the converter's and the spare) against the pool's 3,628 MiB and the converter's 2,112 MiB. The reload and film tests on an AMD card: 16 passed (`TB_RELOAD_TEST_GPU=hip`, `TB_FILM_TEST_GPU=hip`, 2026-12-02). Not run on NVIDIA or the plant |
-| Step-down: which programs (`overload.rs`; SPEC §12.1) | Since 2026-12-02 a decision estimates the work that did not fit (pictures given up, by their macroblocks), adds headroom (`[tuning.overload] headroom_share`), and chooses the steps that shed it for the least loss of the inputs' own detail, lowest importance first; a program fed by a 480-line input steps before one fed in HD. The steps go back to back, then a whole window is measured. Steps back up undo the costly steps first | Tests of the governor alone on a model of the plant test of 2026-12-02 (which took eleven windows and stepped only 1080i programs): one decision, the sixteen upscaled programs first, nineteen switches in a row, no loss after. Not yet run on the plant; the estimate against real late ticks is open |
+| The card's memory (`tb-pool`, `tb_m2v_encoder` extents, `memory`; SPEC §13.4) | The encoder's sessions lie in extents of 256 MiB, each a driver allocation taken and given back at run time by a memory thread, never by the tick thread; an extent is the batch of one kind of session, and sessions are moved between batches of their kind (device copies at the head of a tick, at most 64 MiB a tick) so that scattered free slots come free as extents. A program holds memory for the format it codes, and for a second during a switch. The decoders are admitted to the card by what decoders are measured to take (the card's memory in use less the server's own), kept in the state file from start to start, with picture regions the size the inputs' pictures needed; inputs that did not fit are let on when a measurement or a departure makes room. When the driver has no room for an extent a session waits for, decoders leave the card for it, the least important programs' first. The picture converter's classes are in one extent (it had 64 MiB and 32 MiB a program). **Not built: regions made on air** | The state machine, the rule of selections under a shortage and the budget are proven with Verus on the source the server compiles (flake check `proofs/x86_64-unknown-linux-gnu/variant-verus/check`, 79 verified, 0 errors; nine seeded faults rejected); streams with and without moves are equal on the model device; allocation beside a running encoder measured on an AMD card (about a millisecond off the tick thread, the ticks' median unchanged). Computed for 16 × 1080i + 32 × 720p + 16 × 480i: 2,304 MiB in nine extents (2,816 with the converter's and the spare) against the pool's 3,628 MiB and the converter's 2,112 MiB. The reload and film tests on an AMD card: 16 passed (`TB_RELOAD_TEST_GPU=hip`, `TB_FILM_TEST_GPU=hip`, 2026-12-02); not run on NVIDIA. **On the plant (RTX 2000 Ada, 64 inputs of 704×480, 2026-12-02, §1.6m):** all 64 decoders on the card at each of five starts (with the fault's 226 MiB kept: regions cut to 159 MiB, 15,307 MiB of 16,380 in use; with nothing kept: 55 MiB, 8,649 MiB; with 23 MiB kept: 6,601 MiB, then 6,345), no input in software in any sample; a step up that found no slot asked for an extent and was made with it 17 s later. Not seen on the plant: decoders leaving the card for an extent (the driver never refused one) |
+| Step-down: which programs (`overload.rs`; SPEC §12.1) | Since 2026-12-02 a decision estimates the work that did not fit (pictures given up, by their macroblocks; ticks that ran over), adds headroom (`[tuning.overload] headroom_share`), and chooses the steps that shed it for the least loss of the inputs' own detail, lowest importance first; a program fed by a 480-line input steps before one fed in HD. The steps go back to back, then a whole window is measured. A step that costs picture needs the threshold's share lost; a step that costs none needs a steady loss, something lost in at least half of the window's seconds (until 2026-12-02: any loss). Steps back up undo the costly steps first, and are made only into room the ticks have shown for all of `recover` (the hub gives the governor each second's longest tick); a step up the hub cannot place yet is decided again a window later | Tests of the governor alone, on a model of the plant test of 2026-12-02 (one decision, the sixteen upscaled programs first, nineteen switches in a row, no loss after) and on models of the plant runs of §1.6m (a single late tick steps nothing; steps up stop where the room ends, wait for room that lasts, and are decided again soon when refused). **On the plant (§1.6m, an hour, 64 programs on 480-line inputs):** four decisions in the first 68 s (24 steps), none in the 59 minutes after, no source switch; 1,035 pictures given up and 96 ticks late remain in the 58 minutes the gate counts, at single ticks. **Open:** a start takes several decisions (the first estimate is about half of what is needed); no step up was due in the hour; the costly path (HD inputs) was not run on the plant |
 | Default ladders (`config::default_ladder`; SPEC §12.1) | A program's default ladder is made from the formats' work (macroblocks per second): each rung sheds at least a fifth of the work of the rung above. 1080i, 1080p and 720p step to 480i as before; with `[overload] ladder_1440 = true` (default false) a 1080-line program has 1440×1080 between. A rung is a ceiling for a program that follows its input's raster | Unit tests of the ladders and of the raster each rung codes. 1440×1080 MPEG-2 has not been shown on a real TV, which is why it is off |
 | Step-down: the switch (`video.rs`) | Under sustained overload programs step down their ladders (default to 480i): new session opened first, the old one ended with `sequence_end_code`, a gap of the new buffer delay, the mux and statmux reconfigured with the new stream, the decoder worker re-specced; back up after 5 min without loss (SPEC §12.1) | 96 × 1080i on nixark: steps every window, the switched stream conformant at the switch |
 
@@ -1368,6 +1368,9 @@ Tests: the worker test above; `placement.rs`'s
 
 - **Not verified:** the plant run itself (64 programs: `in56`'s place, its fill and its
   sessions), and that an input behind at the start is ahead again at its next key frames.
+  The plant runs of the same day (§1.6m) do not show it either way: with f6be818 all 64
+  decoders are on the card, no input was in software or at key frames, and
+  `audio_fill_samples_total` stayed 0 after the first two minutes.
 - **Found on the way, not changed:** the 48 of 64 on the card are `surface::card_plan`'s
   sum, not the card's refusal: (10,818 MiB free − 768 MiB kept) / (144 MiB for a decoder in
   a worker of eight + 64 MiB for the least region) = 48.4. Both numbers are for any kind of
@@ -1379,6 +1382,162 @@ Tests: the worker test above; `placement.rs`'s
   frame sent alone has none of the decoder's delay) keeps that much less to spare for as
   long as it lasts; under 150 ms the input would stay behind though its decoder keeps up.
   Not seen.
+
+### 1.6m 64 programs on the plant: the decoders on the card, the governor's decisions (2026-12-02) **[measured; the governor changed]**
+
+Five runs of the 64-program line-up of §1.6l on nixark's RTX 2000 Ada in place of the
+service (`tools/scale/gate.sh`: 16 carriers of a 1080i program, two 720p programs and a
+480i program, 64 looping 704×480 H.264 clips, every carrier sent to the modulator), with
+the counters and `nvidia-smi` sampled every two seconds beside the gate, and the tuner on
+four carriers at a time.
+
+| Run (UTC) | Build | State file | Length |
+|---|---|---|---|
+| 1, 10:08 | f6be818, as deployed | the fault's: a region of 226 MiB kept | 20 min |
+| 2, 10:29 | a first change of the governor (not kept) | none | 20 min |
+| 3, 10:49 | a second (not kept) | run 2's | 16 min, stopped |
+| 4, 11:05 | a third (not kept) | run 2's | 8 min, stopped |
+| 5, 11:13 | the governor as committed | run 2's | 60 min |
+
+A Plex analysis of a film's sound (`Plex Transcoder … -af loudnorm`, one core, not on the
+card) started on nixark at 11:09:11 and ran through run 5; runs 1 to 3 had none. Run 5's
+ticks were about a tenth longer at the same rungs than run 1's (9.2 ms at 20 steps against
+8.4 ms at 19).
+
+**The decoders (f6be818) [shown on the card].** The fault: with 226 MiB kept as every
+input's region, 49 of 64 decoders fitted and 15 inputs were decoded in software.
+
+| Start | `decoders` / `on_card` | Region | Card in use, of 16,380 MiB | Of it the server | Kept after |
+|---|---|---|---|---|---|
+| Run 1: 226 MiB kept | 64 / 64 | 159 MiB (cut from 226) | 15,307 MiB | 11,900 MiB | 23 MiB |
+| Run 2: nothing kept | 64 / 64 | 55 MiB | 8,649 MiB | 6,524 MiB | 23 MiB; a decoder 34 MiB |
+| Runs 3 to 5: 23 MiB kept | 64 / 64 | 23 MiB | 6,601 MiB; 6,345 MiB a minute on | 4,476 MiB | the same |
+
+- In every run the log has `video admitted to the device` for all 64 inputs and
+  `admitted to the host` for none, and `decoder_inputs` read `card=64 software=0
+  key_frames=0` in every sample after the first second. The eight workers hold 257 MiB
+  each (32 MiB a decoder). The card's video decoder read 69 % (64 % to 78 %).
+  `decoded_late_pictures_total`, `decoder_behind_packets_total` and
+  `audio_fill_samples_total` did not move after the first two minutes of any run, nor
+  `decoder_worker_exits_total` in the three the gate ended (in run 5's first two minutes:
+  4 pictures decoded late, 29 packets skipped).
+- A region kept too large costs the card and no decoder: run 1 left 1,073 MiB free, and
+  its own measurement replaced the 226 MiB with 23.
+- **Not shown:** an input in software or at key frames (§1.6l's faults): none was ever
+  off the card. Decoders leaving the card for an extent (SPEC §13.4): the driver never
+  refused one.
+
+**The governor's bursts: what the decision lines show (run 1, f6be818).** Ten decisions,
+43 steps down, in 20 minutes. Every input is 704×480, so every step is free for the viewer
+(`free_only`). The mean tick is from its begin to its end, over the ten seconds before;
+the pictures are from the two-second samples around the window (the first line's go on
+into its steps). A tick's limit, where pictures begin to be given up, is 12.9 ms from the
+thread's wake.
+
+| At | `deficit` | Of it `overrun` | Pictures given up | Late ticks | Mean tick | `need` | Steps |
+|---|---|---|---|---|---|---|---|
+| 12 s | 605,093 | 86,347 | 1,472 | 21 | 9.0 ms | 1,689,676 | 9 |
+| 31 s | 12,571 | 0 | 15 | 1 | 9.7 ms | 986,296 | 5 |
+| 46 s | 32,061 | 17,246 | 39 | 3 | 9.2 ms | 904,217 | 5 |
+| 109 s | 26,711 | 8,612 | 58 | 4 | 8.5 ms | 808,413 | 4 |
+| 247 s | 2,721 | 1,547 | 2 | 1 | 7.8 ms | 704,824 | 4 |
+| 314 s | 1,367 | 1,367 | 0 | 1 | 7.0 ms | 630,238 | 4 |
+| 386 s | 67 | 67 | 0 | 1 | 6.4 ms | 558,579 | 3 |
+| 451 s | 1,436 | 0 | 18 | 0 | 5.8 ms | 501,190 | 3 |
+| 482 s | 159 | 159 | 0 | 1 | 5.6 ms | 447,173 | 3 |
+| 1,114 s | 735 | 735 | 0 | 1 | 5.2 ms | 412,447 | 3 |
+
+- **The cause.** `need` was the deficit and a tenth of all the work done, and any loss in
+  a window made a decision. From the fifth line on the deficit is one tick that ran over
+  or a few pictures, 0.001 % to 0.04 % of the work, and the need is the headroom, 8 % to
+  10 % of the work, whatever the ticks had to spare (their mean was 45 % to 65 % of the
+  limit). Three or four programs stepped for each such tick, and the next one bought the
+  headroom again. There the estimate of the deficit was not too small, and the windows
+  were not polluted by the switches: a window starts when the last switch has ended, and
+  these ticks came half a minute to two minutes after it.
+- **Those ticks.** Each was held before the encoder is called (`prepare_us` 1.2 to 8.5 ms
+  where the mean is 0.5 ms; up to 20.8 ms in run 5), or coded at twice the usual time
+  (20 and 22 ms at 42 s and 109 s). They did not stop as programs stepped: one came at
+  1,114 s with 40 of 48 programs down and the mean tick at 5.2 ms. **Cause not looked
+  for.**
+- **The start is another matter.** Its decisions follow a loss that is still steady after
+  the one before. The first sheds 14 % to 16 % of the work; what ended the steady loss
+  was 15 to 24 steps, 26 % to 40 % of the work. Two reasons, both in the estimate
+  (SPEC §12.1): the first window holds the start itself (the inputs come on 4.5 to 7.4 s
+  into it and the pictures given up rise through it: 96, 131, 283 and 470 in four
+  successive 2.2 s of run 1); and a tick has a fixed part (the mean tick at eight
+  line-ups of run 1 fits 2.1 ms + 8.8 ms × the share of the work), so shedding a share of
+  the work sheds four fifths of that share of the time. **Not changed.**
+- **Steps back up.** Run 1: the first, 300 s after the last step down, was made; the next
+  was refused (`no room on the card for the new session now: an extent was asked for`,
+  with 2 GiB of the card free), and 29 s later one late tick stepped three programs down.
+  Run 2 (8 GiB free): the same step up refused at 10:37:39, 10:42:39 and 10:47:40. A step
+  up must leave the spare extent; one was asked for each time, and the hub gives an extent
+  nobody took back after 30 s, while the governor came again after 300 s.
+- **A step and the slate.** About one step in four was followed, a second later, by its
+  program's source going from live to slate for 3.5 s (`source.switch from=live
+  to=slate`, back after 3.504 s): 9 of 44 steps in run 1, 6 of 20 in run 3, 6 of 23 in
+  run 4, 5 of 24 in run 5. That is what moves `source_switches_total` in the gate.
+  **Not looked into.**
+
+**What was changed (`overload.rs`, `video.rs`; SPEC §12.1), and what was tried first.**
+
+- Tried, runs 2 to 4: a decision sized by how full the ticks measure (each second's
+  longest tick against the limit, the median of a window). It ended the bursts at single
+  ticks, and made others: that measure moved between 0.83 and 0.93 at the same rungs, as
+  much as the headroom, so decisions of one to four steps came whenever it happened to
+  read high (run 2: 1, 2 and 1 steps at 0.92, 0.93 and 0.91; run 3: a step up at a low
+  reading, four steps down five minutes later at 0.99; run 4: six decisions in 166 s,
+  the last five at 0.95 to 0.97).
+- Kept: a step that costs nothing needs a **steady** loss, something lost in at least
+  half of the window's seconds, where any loss made a decision before; the size of a
+  decision is as it was. The measure of the ticks is kept for the steps back up only: a
+  step up is made into room that the ticks have shown for all of `recover`, and one the
+  hub cannot place yet is decided again a window later. The log has the seconds and the
+  load with every decision, and a line for a loss that made none
+  (`overload: lost, not steadily; no step`).
+
+**The hour (run 5).**
+
+| At | `deficit` | Of it `overrun` | `seconds` (of 9 or 10) | `need` | Steps |
+|---|---|---|---|---|---|
+| 12 s | 616,357 | 99,832 | 9 | 1,699,814 | 9 |
+| 31 s | 231,338 | 30,059 | 9 | 1,180,309 | 6 |
+| 47 s | 12,856 | 2,417 | 7 | 863,556 | 5 |
+| 68 s | 11,046 | 2,728 | 5 | 773,815 | 4 |
+
+- Then no decision in 59 minutes: 152 windows lost something and were logged as not
+  steady (137 in one of their seconds, 13 in two, 2 in three; 1,066 pictures between
+  them, 53 at most), at a load read as 0.85 to 1.00, 0.93 in the middle. No step up: the
+  room was never there.
+- **Gate** (after 120 s, over 3,460 s): eleven of thirteen counters did not move,
+  `source_switches_total` among them. `encoder_shed_total` 1,035 and
+  `video_ticks_late_total` 96 (of 208,582 ticks): **fails**. By ten minutes after the
+  first: 148, 197, 58, 202 and 211 pictures, 19, 14, 11, 20 and 20 late ticks; the mean
+  tick 8.3 ms all hour, the card's memory 5,833 MiB, its decoder at 69 %.
+- **Against the governor as it was** (run 1, after 120 s, over 1,060 s): 20 pictures, 6
+  late ticks, 21 switches, 8 programs sent to the slate. It lost fewer pictures because
+  it had stepped 23 to 40 of the 48 programs and its ticks were shorter; the governor now
+  stops at 24 with the load it has (and with Plex running, which run 1 did not have: run
+  2, without it, 18 steps: 139 pictures and 12 late ticks in 1,060 s). What a viewer has
+  instead of the steps is a picture repeated on one program every three or four seconds
+  somewhere in the 64.
+- **RF** (HDHomeRun, `tools/rfprobe/holes.py`, a program each): run 1 carriers 1, 8, 9,
+  16 for 150 s; run 2 carriers 3, 6, 12, 14 for 170 s; run 5 carriers 2, 7, 10, 15 and
+  then 4, 5, 11, 13 for 900 s each: no PCR gap and no continuity error in any. The box's
+  "Timestamp Error Count" (`device_timestamp_errors_total`) did not move on any of the 16
+  carriers within a run (each start of a server costs about one a carrier), no overflow,
+  all 16 inputs present, and no alarm but run 1's drift, which its write answered.
+- **The modulator.** Run 1 wrote the stream table once (one post, verified): slots 2 to 8
+  and 10 to 16 from empty to `UDP://239.10.0.N:5000` `TBN`; runs 2 to 5 wrote nothing.
+  After run 5 production's configuration was run once in apply mode with those slots in
+  `clear_slots` (one post, verified, 12:14:56): they are empty again, slots 1 and 9 as
+  before. Production back at 12:16:45: `device_table_patch_in_place 1`, no alarm, 50.1,
+  50.2 and 51.1 off the tuner for 120 s without a PCR gap or a continuity error.
+- **Not run:** the governor's costly path on the plant (HD inputs: every step here was
+  free); a step up by room that lasted (none was due; one was made in run 3 by the build
+  before, 17 s after it was refused); the hour without Plex beside it; the final build
+  deployed (production runs f6be818).
 
 ### 1.7 The modulator
 

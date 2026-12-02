@@ -750,9 +750,12 @@ default 480i): as many as it takes to shed the work that does not fit, one switc
 another. Programs of the lowest `importance` go first; a higher `importance` is kept longer
 (the default is 0). Among programs of one importance, those go first that lose the least
 picture: a program fed by a 480-line input loses nothing at 480i, so it steps before a
-program fed in HD. A busy decoder sheds the lowest-importance program first too. After
-`recover_s` (300 s) without loss the programs step back up, one every `recover_s`, those
-that lost picture first.
+program fed in HD. A busy decoder sheds the lowest-importance program first too. A step
+that loses picture is made when 2 % of the pictures are lost; a step that loses none is
+made for less, when something is lost in at least half of the last ten seconds. One late
+tick now and then steps nothing. After `recover_s` (300 s) in which the GPU has had room for one, a program steps
+back up, one every `recover_s`, those that lost picture first; they stop where the room
+ends.
 
 ```toml
 [overload]

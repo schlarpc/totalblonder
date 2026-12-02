@@ -3238,7 +3238,32 @@ extents) and stopped, with 0.25 % (0.9 %) of pictures given up every second and 
 `ticks_that_run_over_are_work_that_did_not_fit`: with those shares the governor goes on
 until nothing is left to step for free or no tick runs over and no picture is given up;
 `steps_that_cost_picture_wait_for_the_threshold`: with HD inputs it waits for the 2 %.
-Not yet run on the plant. Not yet run on the plant: the estimate against real ticks is the open question.
+
+**On the plant, 2026-12-02 [measured]** (64 programs on 704×480 inputs, every step free;
+STATUS §1.6m has the decision lines). The governor as it was made ten decisions and 43
+steps in 20 minutes. The first shed 605 thousand macroblocks a second that did not fit
+and a tenth of the rest, nine steps. From the fifth on, each followed a single tick that
+ran over or a few pictures given up (a deficit of 67 to 2,721, at most 0.04 % of the
+work) with the mean tick at 45 % to 65 % of its limit, and each stepped three or four
+programs: the need was the headroom, a tenth of all the work done, bought again for
+every window with any loss in it. With the rule of a steady loss, in an hour (a Plex
+analysis ran on the host throughout, which the runs before did not have): four decisions
+in the first 68 s (9, 6, 5 and 4 steps, each with something lost in 5 to 9 of its
+window's seconds), then none in 59 minutes with 152 windows that lost something in one to
+three of their seconds, no source switch, and 1,035 pictures given up and 96 ticks late
+in the 58 minutes the gate counts. (It counted 20 and 6 in 18 minutes of the governor as
+it was, which had 23 to 40 of its 48 programs stepped by then and so shorter ticks, with
+21 switches in that time and 8 programs sent to the slate by them.) Tests:
+`a_stalled_tick_steps_nothing_where_the_ticks_have_room` (that run's line-up, its first
+deficit and its three single ticks: nine steps, as on the plant, and none after, where
+the rule before chose five for each); `steps_back_up_stop_where_the_room_ends`,
+`a_step_up_waits_for_room_that_lasts`, `a_step_up_refused_is_decided_again_soon`.
+**Open:** a start still takes several decisions, because the first estimate is about
+half of what ends the steady loss (the two limits under "How much"); the pictures given
+up at single ticks (a tick held 1 to 21 ms before the encoder is called) are neither
+stepped away nor explained; a step up by the room measured was made once on the plant,
+by a build before the room had to last (refused, decided again 17 s later, made), and
+none was due in the hour.
 
 The hub carries a switch out (`video.rs`):
 
@@ -3641,6 +3666,21 @@ says (below). *restart*: refused.
   picture converter moved into an extent; with that, the server holds 34 MiB of base arena
   and ten extents at that point, 2,594 MiB, and about 9,650 MiB stay free with all 64
   decoders on the card, 9,390 MiB with the spare extent.)
+
+  *On the plant, 2026-12-02* (the RTX 2000 Ada, the 64 inputs of 704×480 of the run that
+  showed the fault, sixteen carriers to the modulator; five starts, `decoder_inputs` and
+  `nvidia-smi` read every two seconds beside the log; STATUS §1.6m). With the state file of
+  the fault, 226 MiB kept: all 64 decoders on the card (`decoders=64 on_card=64`), the
+  regions cut to 159 MiB, 15,307 MiB of the card's 16,380 in use (the server 11,900 MiB,
+  the eight workers 257 MiB each: 32 MiB a decoder), and the run kept 23 MiB in its place.
+  With nothing kept: all 64, regions of 55 MiB (the server holds less than the test's
+  4,450 MiB, so an input's share is more than its 29 MiB), 8,649 MiB in use, the decoders
+  measured at 34 MiB, 23 MiB kept. With that kept, three starts: all 64, regions of
+  23 MiB, 6,601 MiB in use 45 s after the start (the server 4,476 MiB) and 6,345 MiB a
+  minute on: 10,035 MiB free, where the test's arithmetic above has about 9,650. No input
+  was in software or at key frames in any sample of the five runs (two of 20 minutes, one
+  of an hour, two stopped after 16 and 8 minutes). What a region kept too large costs is
+  the card, not a decoder: 1,073 MiB were free in that run.
 
   *Who gives when memory is short [built 2026-12-02; on NVIDIA not yet run].* Sessions come first: a program that is on air is coded,
   and a decoder on the card is a saving of CPU time. When a session needs an extent and the
