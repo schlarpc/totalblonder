@@ -102,3 +102,121 @@ impl ThreadUse {
         }
     }
 }
+
+/// The CPUs that take the interrupts of the devices whose handler is one of `handlers` (the
+/// names in the last column of `/proc/interrupts`: `nvidia`, `amdgpu`), as the kernel routes
+/// them now. Empty when there is none, or `/proc/irq` cannot be read.
+pub fn irq_cpus(handlers: &[&str]) -> Vec<u32> {
+    let mut cpus = Vec::new();
+    let Ok(dir) = std::fs::read_dir("/proc/irq") else {
+        return cpus;
+    };
+    for irq in dir.flatten().map(|e| e.path()) {
+        if !handlers.iter().any(|h| irq.join(h).is_dir()) {
+            continue;
+        }
+        let Ok(list) = std::fs::read_to_string(irq.join("effective_affinity_list")) else {
+            continue;
+        };
+        for c in cpu_list(&list) {
+            if !cpus.contains(&c) {
+                cpus.push(c);
+            }
+        }
+    }
+    cpus.sort_unstable();
+    cpus
+}
+
+/// The CPUs of a kernel CPU list (`0-2,7`).
+fn cpu_list(s: &str) -> Vec<u32> {
+    let mut v = Vec::new();
+    for part in s.trim().split(',').filter(|p| !p.is_empty()) {
+        let (a, b) = part.split_once('-').unwrap_or((part, part));
+        if let (Ok(a), Ok(b)) = (a.trim().parse::<u32>(), b.trim().parse::<u32>())
+            && a <= b
+            && b < libc::CPU_SETSIZE as u32
+        {
+            v.extend(a..=b);
+        }
+    }
+    v
+}
+
+/// Takes `cpus` out of the CPUs the calling thread may run on. Threads it starts afterwards
+/// inherit that. Returns whether anything changed; the thread is left as it was when the
+/// rest would be no CPU at all.
+///
+/// For a thread with a deadline next to a device that interrupts often: on the CPU that
+/// takes the interrupts the thread is stopped for each one, and the scheduler puts a thread
+/// that the interrupt wakes on that very CPU.
+pub fn keep_off(cpus: &[u32]) -> io::Result<bool> {
+    // SAFETY: an all-zero cpu_set_t is the empty set; sched_getaffinity writes the one on
+    // this stack, for the calling thread (0).
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    // SAFETY: as above.
+    let r = unsafe { libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &raw mut set) };
+    if r < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut changed = false;
+    for &c in cpus {
+        let c = c as usize;
+        // SAFETY: CPU_ISSET and CPU_CLR read and write the set on this stack; `c` is below
+        // CPU_SETSIZE.
+        if c < libc::CPU_SETSIZE as usize && unsafe { libc::CPU_ISSET(c, &set) } {
+            // SAFETY: as above.
+            unsafe { libc::CPU_CLR(c, &mut set) };
+            changed = true;
+        }
+    }
+    // SAFETY: CPU_COUNT reads the set on this stack.
+    if !changed || unsafe { libc::CPU_COUNT(&set) } == 0 {
+        return Ok(false);
+    }
+    // SAFETY: sched_setaffinity reads the set on this stack, for the calling thread (0).
+    let r = unsafe { libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &raw const set) };
+    if r < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpu_lists() {
+        assert_eq!(cpu_list("3\n"), [3]);
+        assert_eq!(cpu_list("0-2,7"), [0, 1, 2, 7]);
+        assert!(cpu_list("").is_empty());
+        assert!(cpu_list("x,5-1").is_empty());
+    }
+
+    #[test]
+    fn a_thread_is_kept_off_a_cpu_but_not_off_all() {
+        std::thread::spawn(|| {
+            // SAFETY: an all-zero cpu_set_t is the empty set; the calls read and write it.
+            let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+            // SAFETY: as above.
+            unsafe { libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &raw mut set) };
+            let all: Vec<u32> = (0..libc::CPU_SETSIZE as u32)
+                // SAFETY: as above.
+                .filter(|&c| unsafe { libc::CPU_ISSET(c as usize, &set) })
+                .collect();
+            // every CPU it has: nothing changes
+            assert!(!keep_off(&all).unwrap());
+            if all.len() > 1 {
+                assert!(keep_off(&all[..1]).unwrap());
+                // SAFETY: as above.
+                unsafe { libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &raw mut set) };
+                // SAFETY: as above.
+                assert!(!unsafe { libc::CPU_ISSET(all[0] as usize, &set) });
+                assert!(!keep_off(&all[..1]).unwrap());
+            }
+        })
+        .join()
+        .unwrap();
+    }
+}

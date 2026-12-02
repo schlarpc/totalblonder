@@ -99,6 +99,28 @@ impl Crew {
                     );
                 }),
             }
+            // Not on the CPU that takes the card's interrupts: a thread there is stopped
+            // for each of them, and the scheduler puts a thread the card wakes on that very
+            // CPU. On nixark (2026-12-02, 64 programs, the card's one interrupt on CPU 3,
+            // 64 decoders on the card) the video hub's tick took 1.5 to 2 ms more of its
+            // 12.9 ms whenever it ran there, and most of the ticks that ended late had. The
+            // routing is read once at the start; one changed later (irqbalance) is not
+            // followed.
+            static CARD: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+            let card = CARD.get_or_init(|| {
+                let cpus = tb_sandbox::sched::irq_cpus(&["nvidia", "amdgpu"]);
+                if !cpus.is_empty() {
+                    tracing::info!(
+                        ?cpus,
+                        "the threads that keep the stream's time stay off the CPUs that take \
+                         the card's interrupts"
+                    );
+                }
+                cpus
+            });
+            if let Err(e) = tb_sandbox::sched::keep_off(card) {
+                tracing::debug!(thread = label, "sched_setaffinity: {e}");
+            }
             f()
         })
     }
