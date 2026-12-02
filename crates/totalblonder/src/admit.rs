@@ -934,6 +934,33 @@ mod tests {
         assert_eq!(d.promise(key), 40 * MIB);
     }
 
+    /// What was kept for a kind that this run does not see (an input that is gone) stays
+    /// that kind's: a kind never seen is taken as the largest measured in this run, once
+    /// the run has measured, and as the largest kept only until then.
+    #[test]
+    fn a_kind_kept_and_not_seen_weighs_on_no_other() {
+        let (key, gone, new) = (kind_key(&sd()), 3, 5);
+        let saved = Saved {
+            kinds: vec![(gone, 300 * MIB, 50 * MIB), (key, 40 * MIB, 0)],
+            region: 24 * MIB,
+        };
+        let mut d = Decoders::new(512 * MIB, 144 * MIB, &saved);
+        assert_eq!(d.promise(new), 350 * MIB);
+        let (on, _) = d.start(0, 4_000 * MIB, 3, 24 * MIB, Ticks(0));
+        assert!(on.iter().all(|x| *x));
+        for i in 0..3 {
+            d.report(i, key, true, 24 * MIB, 0);
+        }
+        assert!(d.sample(Ticks(HZ), 120 * MIB, 3_000 * MIB).is_empty());
+        assert_eq!(d.promise(new), 350 * MIB);
+        assert!(
+            d.sample(Ticks(HZ + SETTLE), 120 * MIB, 3_000 * MIB)
+                .is_empty()
+        );
+        assert_eq!(d.promise(new), 40 * MIB);
+        assert_eq!(d.promise(gone), 350 * MIB);
+    }
+
     /// FOUND on reading `sample` against `blind::measurement` (what the kinds are measured
     /// at sums to what was measured), fixed 2026-12-02. The sum of the estimates was taken
     /// before any kind was measured, each kind's own estimate after the kinds before it

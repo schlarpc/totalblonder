@@ -3722,8 +3722,10 @@ says (below). *restart*: refused.
   in this run; and a **margin**: the most a measurement of this run exceeded the estimate
   made before it. Before a kind's first measurement of the run its estimate and margin are
   the prior: what the last run kept in the state file (`decoders`), so a start admits by
-  what the last run measured; with nothing kept for the kind, the largest that is kept or
-  was measured for any; with nothing at all, the constant (`surface::worker_device_bytes`:
+  what the last run measured; with nothing kept for the kind, the largest measured for
+  any kind in this run, and until the run has measured, the largest that was kept for any
+  (so a value kept for an input that is gone weighs on no other once the run has
+  measured: `a_kind_kept_and_not_seen_weighs_on_no_other`); with nothing at all, the constant (`surface::worker_device_bytes`:
   144 MiB a decoder of a worker of eight, the constant the plan used before). **How an
   estimate comes down: what is kept is this run's.** The first measurement of a run takes
   the place of what was kept, estimate and margin, lower or higher, and what the run then

@@ -5,10 +5,11 @@
 //!
 //! This is the bookkeeping that was `admit.rs`'s own until 2026-12-02, moved here so that
 //! Verus checks the code the server runs: the iterator chains are loops, the sort of an
-//! eviction's order is a search for the next candidate. It was moved unchanged in what it did (a test ran it
-//! beside the code as it was); since then it differs where the contracts found that code
-//! wrong, and the server's test `admit::tests::the_ledger_keeps_its_invariants` checks the
-//! steps' preconditions and answers over random sequences of calls.
+//! eviction's order is a search for the next candidate. It was moved unchanged in what it
+//! did (a test ran it beside the code as it was); since then it differs where the
+//! contracts found that code wrong, and the server's test
+//! `admit::tests::the_ledger_keeps_its_invariants` checks the steps' preconditions and
+//! answers over random sequences of calls.
 //!
 //! The contracts are those written from SPEC alone (`blind`, section F), as far as the code
 //! keeps them:
@@ -55,7 +56,7 @@
 //! card is not in it: that decoder has its memory, the free memory read has lost it, and
 //! the promise ends within seconds. SPEC had "the extent, the floor and what is promised",
 //! which counted the memory of every decoder that had just started a second time (and at
-//! start its region a third): an extent 56 MiB short took all eight decoders off the card
+//! start its region with it): an extent 56 MiB short took all eight decoders off the card
 //! (`an_eviction_while_decoders_start_takes_what_is_short`). One that leaves gives its
 //! kind's estimate if its decoder is on the card (when it has left); if it is not, the
 //! promise it holds, at once. They are taken in the order of importance, the least first
@@ -322,8 +323,12 @@ impl Ledger {
         }
     }
 
-    /// A kind's estimate. A kind never measured: as the kinds that were, at their largest
-    /// (of several as large, the one measured last); else the prior.
+    /// A kind's estimate. A kind neither measured nor kept: as the kinds measured in this
+    /// run, at their largest (of several as large, the one measured last); if none was
+    /// yet, as the kinds that were kept, at their largest; else the prior. (What was kept
+    /// for a kind that this run has not seen is that kind's alone once the run has
+    /// measured: a value kept wrongly for an input that is gone does not weigh on the
+    /// others for good.)
     pub fn estimate(&self, kind: u32) -> (r: Estimate) {
         let n = self.est.len();
         let mut j: usize = 0;
@@ -341,6 +346,7 @@ impl Ledger {
         let mut best = Estimate::new(self.prior);
         let mut key: u64 = 0;
         let mut any = false;
+        let mut of_run = false;
         let mut j: usize = 0;
         while j < n
             invariant
@@ -350,10 +356,12 @@ impl Ledger {
         {
             let e = self.est[j].1;
             let k = e.bytes.saturating_add(e.surprise);
-            if !any || k >= key {
+            let run = e.seen > 0;
+            if !any || (run && !of_run) || (run == of_run && k >= key) {
                 best = e;
                 key = k;
                 any = true;
+                of_run = run;
             }
             j += 1;
         }
