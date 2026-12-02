@@ -958,8 +958,9 @@ fn passthrough_keys() {
         .contains("at least 32")
     );
     // the statmux's worst case: both programs passing at 15 Mbit/s fill more than the pool of
-    // a 20 Mbit/s carrier
-    let two = "live_input = \"in2\"\nvideo = { format = \"1080i\", max_kbps = 15000, min_kbps = 1000, passthrough = true }";
+    // a 20 Mbit/s carrier (the second's floor is a rate its 480i rung can start with while
+    // it keeps the passthrough margin of its buffer free: `the_floor_carries_the_first_picture`)
+    let two = "live_input = \"in2\"\nvideo = { format = \"1080i\", max_kbps = 15000, min_kbps = 3100, passthrough = true }";
     let head = "[tuning.output]\ncarrier_rate_bps = 20000000\n[statmux]\nenabled = true\n";
     let e = err(&plant(
         head,
@@ -980,6 +981,56 @@ fn passthrough_keys() {
     let subs = "live_input = \"in2\"\ncaptions = { from = \"file\", file = \"/nonexistent.srt\" }\n\
                 video = { format = \"480i\", max_kbps = 4000, passthrough = true }";
     load(&plant("", &[&live("", "{}"), subs], INPUTS)).unwrap();
+}
+
+/// A program's floor is a rate its sessions can start with: the first picture of a session,
+/// which can be neither skipped nor replaced, fits the buffer at it in every format of the
+/// ladder (`tb_m2v_rate`'s blind contract O6 / N4, finding 2). The default is raised to it, a
+/// floor given below it is refused, and without the statmux nobody is given the floor.
+#[test]
+fn the_floor_carries_the_first_picture() {
+    let head = "[statmux]\nenabled = true\n";
+    let prog = |v: &str| format!("video = {{ format = \"1080i\", max_kbps = 8000{v} }}");
+    let floors = |p: &Plant| {
+        let plan = &p.carriers[0].programs[0];
+        for f in &plan.ladder {
+            let at = plan.at(*f);
+            let lo = tb_m2v_encoder::tick::start_floor(&crate::video::session_config(&at, 0, 1));
+            assert!(at.min_bps >= lo.unwrap(), "{}", f.name());
+        }
+        plan.min_bps
+    };
+    // a quarter of the ceiling is 2000; the first picture of 1080i needs 2,050,391 bit/s
+    let p = load(&plant(head, &[&prog("")], "")).unwrap();
+    assert_eq!(floors(&p), 2_051_000);
+    assert!(
+        p.notes
+            .iter()
+            .any(|n| n.key.ends_with("video.min_kbps") && n.value == "2051"),
+        "{:?}",
+        p.notes
+    );
+    let e = err(&plant(head, &[&prog(", min_kbps = 2050")], ""));
+    assert!(
+        e.contains("a 1080i session cannot start below 2051 kbit/s"),
+        "{e}"
+    );
+    assert_eq!(
+        floors(&load(&plant(head, &[&prog(", min_kbps = 2051")], "")).unwrap()),
+        2_051_000
+    );
+    // where a quarter is enough, it is the floor as before
+    let sd = "video = { format = \"480i\", max_kbps = 8000 }";
+    assert_eq!(floors(&load(&plant(head, &[sd], "")).unwrap()), 2_000_000);
+    // a program that may pass its input's video keeps a margin of its buffer free: more rate
+    // for the same picture
+    let pass = format!("live_input = \"in\"\n{}", prog(", passthrough = true"));
+    assert_eq!(
+        floors(&load(&plant(head, &[&pass], INPUTS)).unwrap()),
+        2_367_000
+    );
+    // without the statmux the program always has its ceiling
+    load(&plant("", &[&prog(", min_kbps = 2000")], "")).unwrap();
 }
 
 fn audio_one(audio: &str, extra: &str) -> String {

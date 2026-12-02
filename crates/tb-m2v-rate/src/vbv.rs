@@ -802,6 +802,15 @@ impl Vbv {
         v
     }
 
+    /// The session has no picture yet ([`Vbv::unstarted`]): a rate set now is the rate it
+    /// starts at.
+    pub fn no_picture_yet(&self) -> (r: bool)
+        ensures
+            r == self.unstarted(),
+    {
+        self.t == 0 && self.queue == 0 && self.changes.len() == 1 && self.changes[0].t.is_none()
+    }
+
     /// The time of a picture `units` display units after the session's first picture
     /// (saturates).
     pub fn ticks(&self, units: u64) -> (r: Ticks)
@@ -875,8 +884,7 @@ impl Vbv {
     {
         let n = self.changes.len();
         let ghost h0 = self.changes@;
-        let opening = n == 1 && self.changes[0].t.is_none();
-        if opening && self.t == 0 && self.queue == 0 {
+        if self.no_picture_yet() {
             // no picture yet: the session starts at this rate
             self.changes[0].rate = rate;
             proof {

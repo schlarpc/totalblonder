@@ -648,6 +648,40 @@ pub struct Encoder {
     gold: Gold,
 }
 
+/// The rate control of a new session of configuration `c` with `nmb` macroblocks in `mbh`
+/// rows: with the reserve of its buffer kept free where the opening rate still carries the
+/// first picture with it, else with the whole buffer.
+fn rate_control(
+    c: &SessionConfig,
+    nmb: u32,
+    mbh: u32,
+) -> Result<RateControl, tb_m2v_rate::control::RateConfigError> {
+    // (its `fps()` is the session's `fps`)
+    let clock = PictureClock {
+        fps_n: c.fps_n,
+        fps_d: c.fps_d,
+        // display units per frame period: fields, or frames of a progressive sequence
+        upf: if c.interlaced { 2 } else { 1 },
+    };
+    let open = |vbv| RateControl::new(c.bitrate, c.max_bitrate, vbv, nmb, mbh, clock);
+    match open(c.vbv_bits.saturating_sub(c.vbv_reserve_bits)) {
+        Ok(rc) => Ok(rc),
+        Err(_) if c.vbv_reserve_bits > 0 => open(c.vbv_bits),
+        Err(e) => Err(e),
+    }
+}
+
+/// The lowest rate a session of configuration `c` can start with: the rate at which its first
+/// picture is certain to fit the buffer its rate control works with
+/// (`RateControl::rate_floor` of the session as [`Encoder::open`] makes it). A rate set before
+/// the first picture is raised to it ([`Encoder::set_rate`]), so whoever tells the mux a
+/// session's starting rate must not go below it: the configuration's floor of a program is
+/// checked against it for every format the program may open a session in.
+pub fn start_floor(c: &SessionConfig) -> Result<u64, EncoderError> {
+    let (g, _) = geometry(c, c.capacity.max(1))?;
+    Ok(rate_control(c, g.nmb.unsigned_abs(), g.mbh.unsigned_abs())?.rate_floor())
+}
+
 fn round_up(x: u64, to: u64) -> u64 {
     x.div_ceil(to) * to
 }
@@ -798,21 +832,7 @@ impl Encoder {
         };
         let rc = match rc {
             Some(rc) => rc,
-            None => {
-                // (its `fps()` is `fps`)
-                let clock = PictureClock {
-                    fps_n: c.fps_n,
-                    fps_d: c.fps_d,
-                    upf,
-                };
-                let open = |vbv| RateControl::new(c.bitrate, c.max_bitrate, vbv, nmb, mbh, clock);
-                // (the reserve where the rate still carries the first picture with it)
-                match open(c.vbv_bits.saturating_sub(c.vbv_reserve_bits)) {
-                    Ok(rc) => rc,
-                    Err(_) if c.vbv_reserve_bits > 0 => open(c.vbv_bits)?,
-                    Err(e) => return Err(e.into()),
-                }
-            }
+            None => rate_control(c, nmb, mbh)?,
         };
         // (the last step that can fail: a slot taken is a session opened)
         let mut place = None;
@@ -1406,24 +1426,19 @@ impl Encoder {
         Ok(self.batches[bi].ring_planes(ring, se.slot))
     }
 
-    /// New delivery rate in bit/s (clamped to the session's range). Takes effect at the next
+    /// New delivery rate in bit/s (clamped to the session's range,
+    /// `RateControl::admit_rate`: its ceiling, and its floor, which before the first picture
+    /// is [`start_floor`]). Takes effect at the next
     /// key frame (`at_gop`) or at the next coded picture. Returns a ticket; the first access
     /// unit coded under the new rate carries it. A later call replaces a change not yet applied.
     /// A repeat made on the host never applies a change.
     pub fn set_rate(&mut self, s: SessionId, bps: u64, at_gop: bool) -> Result<u32, EncoderError> {
         self.between_ticks()?;
         let (si, bi) = self.pair(s)?;
-        let mbh = self.batches[bi].lay.geo.mbh.unsigned_abs();
+        let _ = bi;
         let se = &mut self.sessions[si];
-        let (lo, hi) = (min_rate(mbh, se.fps), se.cfg.max_bitrate);
-        // std::clamp(bps, lo, hi)
-        se.pending_rate = if bps < lo {
-            lo
-        } else if hi < bps {
-            hi
-        } else {
-            bps
-        };
+        // (before the first picture the floor is the rate that carries it: `start_floor`)
+        se.pending_rate = se.rc.admit_rate(bps);
         se.pending_at_gop = at_gop;
         se.pending_ticket = se.next_ticket;
         se.next_ticket = se.next_ticket.wrapping_add(1).max(1);

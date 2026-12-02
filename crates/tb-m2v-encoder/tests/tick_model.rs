@@ -1725,6 +1725,59 @@ fn a_rate_change_on_a_fixed_quantizer_session_is_applied() {
     assert!(aus.iter().all(|a| a.rung == 0 && a.tries == 0));
 }
 
+/// A session is opened at its ceiling and given its rate before its first picture, as the
+/// server starts every session (`tb-m2v-rate`'s blind contract, findings 1 and 2): that rate is
+/// the one the buffer model starts at (nothing of the first D is counted at the ceiling), and
+/// it is not below the rate that carries the first picture ([`start_floor`]), whatever was
+/// asked. From the first picture on the floor is `min_rate`.
+#[test]
+fn a_rate_set_before_the_first_picture_is_the_rate_the_session_starts_at() {
+    use tb_m2v_encoder::tick::start_floor;
+    let c = SessionConfig {
+        max_bitrate: 15_000_000,
+        vbv_bits: 196_608,
+        bitrate: 15_000_000,
+        ..f1()
+    };
+    let floor = start_floor(&c).unwrap();
+    // 12 macroblocks in 3 rows: (125 * 12 + 45 * 3 + 1480 + 64) * 15e6 / 196608, rounded up
+    assert_eq!(floor, 242_539);
+    for (asked, want) in [
+        (1_000_000, 1_000_000),
+        (floor, floor),
+        (floor - 1, floor),
+        (16_000_000, 15_000_000),
+    ] {
+        let mut r = Rig::new(EncoderOptions::default());
+        let s = r.open(&c);
+        r.settle();
+        let ticket = r.enc.set_rate(s, asked, false).unwrap();
+        assert_eq!(
+            r.enc.snapshot(s).unwrap().pending_rate,
+            Some((want, false, ticket))
+        );
+        r.feed_c(s, 2);
+        r.tick();
+        let first = r.stream(s);
+        assert_eq!((first[0].rate, first[0].rate_ticket), (want, ticket));
+        let vbv = r.enc.snapshot(s).unwrap().rc.vbv;
+        // the model's history is the starting rate alone, since forever
+        assert_eq!(vbv.changes.len(), 1);
+        assert_eq!((vbv.changes[0].t, vbv.rate()), (None, want));
+        assert_eq!(vbv.cap(), u128::from(want) * vbv.d);
+        // the first picture left room: it was judged against the rate it is delivered at
+        assert!(vbv.room() >= 0, "asked {asked}");
+        // from here on a rate may go down to min_rate
+        let lo = r.enc.snapshot(s).unwrap().rc.min_rate;
+        assert!(lo < floor);
+        let t2 = r.enc.set_rate(s, 1, false).unwrap();
+        assert_eq!(
+            r.enc.snapshot(s).unwrap().pending_rate,
+            Some((lo, false, t2))
+        );
+    }
+}
+
 /// Caption bytes are checked when a frame is submitted: a `cc_data()` that is not legal
 /// (CTA-708-E 4.3), or that could emulate a start code (H.262 6.3.4.1), is refused and the
 /// frame is not queued.

@@ -54,7 +54,8 @@ destination = "udp://239.10.0.1:5000"   # udp://, rtp:// or file:/path.ts
   importance = 1
   # format: "1080i" (29.97), "1080p" (29.97), "720p" (59.94) or "480i" (29.97). codec: "mpeg2" (the
   # default, on the GPU) or "h264" (program "news" below). min_kbps and weight are the statmux's
-  # (default min_kbps: a quarter of max_kbps, 1000 at least; weight 1.0).
+  # (default min_kbps: a quarter of max_kbps, 1000 at least, and never less than the rate that
+  # carries a session's first picture, below which a min_kbps is refused; weight 1.0).
   video = { format = "720p", max_kbps = 12000, min_kbps = 3000, weight = 1.0 }
   # film = true: 24p sources coded as 24 pictures a second with 3:2 display flags (MPEG-2 and H.264;
   # check on your TVs first). raster: "input" (the default: the live input's raster where cable

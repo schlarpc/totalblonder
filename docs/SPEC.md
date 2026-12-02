@@ -3494,7 +3494,13 @@ ids and destinations; at most 6 programs per carrier and 3 audio streams per pro
 inside 0x0030–0x1FEF; the sum of the video rates (floors with the statmux, ceilings without)
 plus audio, tables and the null floor within the carrier rate; the carrier rate within its RF
 module's payload; video formats legal for the codec (§8.2) and `max_kbps` within the codec's
-buffer limit; every mode an audio track may send buildable by the encoder at its rate; audio
+buffer limit; with the statmux, an MPEG-2 program's `min_kbps` at least the rate at which the
+first picture of a session is certain to fit its buffer, in every format the program may open
+a session in (`tb_m2v_encoder::tick::start_floor`: the statmux may grant a session its floor
+before its first picture, which can be neither skipped nor replaced; 2,051 kbit/s for 1080i
+at an 8 Mbit/s ceiling, 2,367 where the program may pass its input's video and keeps §6.6's
+margin of its buffer free; the default, a quarter of `max_kbps` and 1000 at least, is raised
+to it) **[changed 2026-12-02]**; every mode an audio track may send buildable by the encoder at its rate; audio
 and caption languages that are ISO 639-2 codes; a network input feeding one program; each
 carrier's mux configuration accepted by `tb_mux`.
 

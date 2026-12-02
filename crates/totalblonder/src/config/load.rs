@@ -1605,19 +1605,10 @@ fn program(
             }
         }
     }
+    // (the default is settled below, with the program's formats: `start_floor`)
     let min_bps = match mn {
         Some((s, _)) => s.get_ref() * 1000,
-        None => {
-            let m = (max_bps / 4).max(1_000_000);
-            if cfg.statmux {
-                cx.derived(
-                    &ploc.key("video.min_kbps"),
-                    m / 1000,
-                    "a quarter of max_kbps, 1000 at least",
-                );
-            }
-            m
-        }
+        None => (max_bps / 4).max(1_000_000),
     };
     if min_bps == 0 || min_bps > max_bps {
         return Err(
@@ -1757,6 +1748,44 @@ fn program(
         film,
     };
     h264_checks(ploc, &mut plan, cfg.pcr_ms)?;
+    // The floor is a rate a session may start with (the statmux grants a program its floor at
+    // a start, a join, a format step, a return from passthrough): it carries the first
+    // picture of every format the program may open an MPEG-2 session in.
+    let (need, at) = start_floor(&plan).map_err(|e| mloc.err(e))?;
+    match mn {
+        Some(_) if cfg.statmux && plan.min_bps < need => {
+            return Err(inherited(ploc, "video.min_kbps", mn).err(format!(
+                "{}: a {} session cannot start below {} kbit/s at max_kbps {max_kbps} (its first \
+                 picture, which can be neither skipped nor replaced, must fit the buffer at the \
+                 rate the session starts with): {} or more, or leave it out",
+                plan.min_bps / 1000,
+                at.name(),
+                need.div_ceil(1000),
+                need.div_ceil(1000),
+            )));
+        }
+        Some(_) => {}
+        None => {
+            let raised = plan.min_bps < need;
+            // (within the ceiling: a session opens at it, so it is at least `need`)
+            plan.min_bps = plan.min_bps.max(need.div_ceil(1000) * 1000);
+            if cfg.statmux {
+                cx.derived(
+                    &ploc.key("video.min_kbps"),
+                    plan.min_bps / 1000,
+                    if raised {
+                        format!(
+                            "what the first picture of a {} session needs (more than a quarter \
+                             of max_kbps)",
+                            at.name()
+                        )
+                    } else {
+                        "a quarter of max_kbps, 1000 at least".to_owned()
+                    },
+                );
+            }
+        }
+    }
     let v = if cfg.statmux {
         plan.ts_bps_for(plan.min_bps, cfg.pcr_ms)
     } else {
@@ -1776,6 +1805,32 @@ fn program(
         v,
     );
     Ok(plan)
+}
+
+/// The lowest rate at which every MPEG-2 session the program may open carries its first
+/// picture, and the format that needs it: the largest
+/// [`tb_m2v_encoder::tick::start_floor`] over the formats of its ladder and, where it follows
+/// its input's raster, their rasters (each with the ceiling and buffer the program has in it,
+/// [`ProgramPlan::at`]; the session as the server opens it, `video::session_config`). 0 for
+/// an H.264 program, whose encoder has its own buffer model. An error where a session could
+/// not be opened at all.
+fn start_floor(plan: &ProgramPlan) -> Result<(u64, Format), String> {
+    let mut need = (0, plan.format);
+    if plan.codec != CodecPlan::Mpeg2 {
+        return Ok(need);
+    }
+    for f in &plan.ladder {
+        let rasters: &[Format] = if plan.raster_source { f.rasters() } else { &[] };
+        for f in rasters.iter().chain([f]) {
+            let c = crate::video::session_config(&plan.at(*f), 0, 1);
+            let lo = tb_m2v_encoder::tick::start_floor(&c)
+                .map_err(|e| format!("a {} session: {e}", f.name()))?;
+            if lo > need.0 {
+                need = (lo, *f);
+            }
+        }
+    }
+    Ok(need)
 }
 
 /// An ISO 639-2 language code.

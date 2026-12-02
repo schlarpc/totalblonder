@@ -290,6 +290,15 @@ pub struct RateControl {
     pub floor_hist: ByType<u8>,
     /// The buffer model.
     pub vbv: Vbv,
+    /// The session's ceiling, bit/s: the rate the sequence header names and the mux never
+    /// delivers above (H.262 C.3.1, R(n) <= Rmax).
+    pub max_bitrate: u64,
+    /// [`min_rate`] of the session: the lowest rate at which a picture can always end as an
+    /// all-skipped picture that fits.
+    pub min_rate: u64,
+    /// [`first_min`] of the session, for the buffer the model has: the lowest rate at which
+    /// its first picture is certain to fit.
+    pub first_min: u64,
     /// Working state of the picture being coded.
     pub cur: Working,
     /// Per macroblock row of the picture being coded: the lowest quantizer code the row may
@@ -524,6 +533,11 @@ pub fn min_rate(mbh: u32, fps: f64) -> u64 {
 
 verus! {
 
+/// [`first_picture_bits`], as the contracts name it.
+pub open spec fn first_picture_bits_spec(nmb: u32, mbh: u32) -> int {
+    125 * nmb + 45 * mbh + 8 * 185
+}
+
 /// Most bits of an I picture on ladder rung 36, where every block is its DC coefficient alone
 /// (the only form the first picture of a stream can take when nothing larger fits: it can be
 /// neither skipped nor replaced). Per macroblock: address increment 1, macroblock_type 2,
@@ -534,26 +548,64 @@ verus! {
 /// picture headers and the caption user data that [`min_rate`] counts (185 bytes).
 pub fn first_picture_bits(nmb: u32, mbh: u32) -> (r: u64)
     ensures
-        r == 125 * nmb + 45 * mbh + 8 * 185,
+        r == first_picture_bits_spec(nmb, mbh),
+        r <= 0xffff_ffff_ff,
 {
     125 * u64::from(nmb) + 45 * u64::from(mbh) + 8 * 185
 }
 
-} // verus!
-
 /// Lowest rate at which the first picture of a stream is certain to fit the buffer: delivered
 /// at `rate`, the buffer has room for `rate * vbv_bits / max_bitrate` bits (less the 64 that
-/// rate control keeps free), and [`first_picture_bits`] must fit.
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss,
-    reason = "bits and rates are far below 2^53"
-)]
-pub fn first_min(nmb: u32, mbh: u32, max_bitrate: u64, vbv_bits: u64) -> u64 {
-    let need = (first_picture_bits(nmb, mbh) + 64) as f64;
-    (need * max_bitrate as f64 / vbv_bits.max(1) as f64).ceil() as u64
+/// rate control keeps free), and [`first_picture_bits`] must fit. In whole numbers: at the
+/// result the picture fits, one bit/s below it does not (`u64::MAX` when no rate a `u64` holds
+/// is enough; a buffer of 0 bits counts as 1).
+pub fn first_min(nmb: u32, mbh: u32, max_bitrate: u64, vbv_bits: u64) -> (r: u64)
+    ensures
+        ({
+            let need = (first_picture_bits_spec(nmb, mbh) + 64) * max_bitrate as int;
+            let vbv = if vbv_bits == 0 { 1int } else { vbv_bits as int };
+            // at `r` it fits
+            &&& r < u64::MAX ==> r as int * vbv >= need
+            // and at no lower rate
+            &&& r > 0 ==> (r as int - 1) * vbv < need
+        }),
+{
+    let bits = u128::from(first_picture_bits(nmb, mbh) + 64);
+    let vbv = u128::from(if vbv_bits == 0 { 1 } else { vbv_bits });
+    assert(bits * max_bitrate <= 0xffff_ffff_ffff * 0xffff_ffff_ffff_ffff) by (nonlinear_arith)
+        requires
+            0 <= bits <= 0xffff_ffff_ffff,
+            max_bitrate <= 0xffff_ffff_ffff_ffff,
+    ;
+    let need = bits * u128::from(max_bitrate);
+    let q = need / vbv;
+    let m = need % vbv;
+    assert(need == vbv * q + m && 0 <= m < vbv) by {
+        vstd::arithmetic::div_mod::lemma_fundamental_div_mod(need as int, vbv as int);
+        vstd::arithmetic::div_mod::lemma_mod_bound(need as int, vbv as int);
+    }
+    // the ceiling of the quotient
+    let up = if m == 0 { q } else { q + 1 };
+    assert(up * vbv >= need && (up > 0 ==> (up - 1) * vbv < need)) by (nonlinear_arith)
+        requires
+            need == vbv * q + m,
+            0 <= m < vbv,
+            up == (if m == 0 { q } else { (q + 1) as u128 }),
+    ;
+    if up > 0xffff_ffff_ffff_ffff {
+        assert((0xffff_ffff_ffff_ffff - 1) * vbv < need) by (nonlinear_arith)
+            requires
+                (up - 1) * vbv < need,
+                up > 0xffff_ffff_ffff_ffff,
+                vbv > 0,
+        ;
+        u64::MAX
+    } else {
+        up as u64
+    }
 }
+
+} // verus!
 
 impl RateControl {
     /// State of a new session: fixed quantizer when `bitrate == 0`, else rate-controlled with
@@ -627,6 +679,9 @@ impl RateControl {
             last_qs: 16.0,
             floor_hist: [0; 4],
             vbv,
+            max_bitrate,
+            min_rate: min_rate(mbh, fps),
+            first_min: first_min(nmb, mbh, max_bitrate, vbv_bits),
             cur: Working::default(),
             row_floor: vec![0; mbh as usize],
             rowq_pass: vec![0; mbh as usize],
@@ -637,6 +692,34 @@ impl RateControl {
         })
     }
 
+    /// The lowest rate the session takes now. Before its first picture
+    /// `max(min_rate, first_min)`, the floor [`RateControl::new`] holds the opening rate to:
+    /// the first picture can be neither skipped nor replaced, and it is coded and delivered at
+    /// the rate the session starts with, whether that is the opening rate or one set before
+    /// the picture. From the first picture on, [`min_rate`].
+    pub fn rate_floor(&self) -> u64 {
+        if self.vbv.no_picture_yet() {
+            self.min_rate.max(self.first_min)
+        } else {
+            self.min_rate
+        }
+    }
+
+    /// `rate` within what the session takes now: `std::clamp(rate, rate_floor(), max_bitrate)`.
+    /// The one clamp of a session's rate: [`RateControl::begin_picture`] applies it to the
+    /// rate it is given, and whoever tells the mux a session's rate asks here for the rate the
+    /// session will have. A rate inside the range is returned as it is.
+    pub fn admit_rate(&self, rate: u64) -> u64 {
+        let (lo, hi) = (self.rate_floor(), self.max_bitrate);
+        if rate < lo {
+            lo
+        } else if hi < rate {
+            hi
+        } else {
+            rate
+        }
+    }
+
     /// `SessPar::keep` for the current pass: follows from the rung (see [`keep_for_rung`]).
     pub fn keep(&self) -> u8 {
         keep_for_rung(self.cur.rung)
@@ -644,7 +727,9 @@ impl RateControl {
 
     /// Start a picture at time `dec_units` (display units on the decoding clock; the coded
     /// index times the units of a frame period while every picture is shown for one): advance
-    /// the buffer, apply a rate change that takes effect with this picture, note the
+    /// the buffer, apply a rate change that takes effect with this picture (within the
+    /// session's range, [`RateControl::admit_rate`]: no session starts below the rate that
+    /// carries its first picture, none goes above its ceiling), note the
     /// deliverable bits. Returns what
     /// goes into the picture's `SessPar`. `fixed_q` is the picture's fixed quantizer code for a
     /// session without rate control. Resets the picture's `tries` and `rung`
@@ -683,6 +768,7 @@ impl RateControl {
         self.cur.e_before = approx::bits(&self.vbv, e_before);
         obs.vbv(VbvEvent::Advance { to: dec_units }, &self.vbv);
         if let Some(rate) = new_rate {
+            let rate = self.admit_rate(rate);
             self.vbv.set_rate(t, rate);
             obs.vbv(
                 VbvEvent::SetRate {

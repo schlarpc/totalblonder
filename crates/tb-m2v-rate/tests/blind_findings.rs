@@ -153,29 +153,47 @@ fn a_first_picture_that_leaves_the_mux_within_d_is_accepted() {
 }
 
 /// Finding 2 (contract O6 / N4): the floor that makes the first picture certain to fit
-/// ([`first_min`]) is checked against the rate the session is OPENED at (the ceiling), not
-/// against the rate the first picture is coded and delivered at. A change that takes effect
-/// with the first picture is clamped to [`min_rate`] only
-/// (`crates/tb-m2v-encoder/src/tick.rs`, `Encoder::set_rate`), and the server's default floor
-/// (`max_kbps / 4`, `config/load.rs`) can lie below `first_min`.
+/// ([`first_min`]) holds for the rate the first picture is coded and delivered at, not only
+/// for the rate the session is opened at. A rate set before the first picture is held to
+/// `max(min_rate, first_min)` ([`RateControl::admit_rate`], which
+/// `tb_m2v_encoder::Encoder::set_rate` clamps with), and the server's configuration gives no
+/// program a floor below it (`config/load.rs`, `start_floor`; before the fix the default
+/// floor, `max_kbps / 4`, lay below `first_min` for 1080i at 8 Mbit/s: 2,000,000 against
+/// 2,050,391).
 #[test]
-#[ignore = "finding 2: first_min is not applied to a rate set before the first picture"]
 fn the_first_picture_fits_at_every_rate_a_session_can_start_with() {
     let max = 8_000_000u64;
-    let floor = max / 4;
-    let mut rc = opened_as_the_server_does(max);
     let vbv_bits = (max / 2) / 16_384 * 16_384;
-    // Encoder::set_rate lets the floor through
-    assert!(floor >= min_rate(MBH, CLOCK.fps()));
-    rc.begin_picture(0, Some(floor), PIC_I, 0);
-    // the smallest form the first picture can take (rung 36), with the 64 bits kept free
-    let need = u128::from(first_picture_bits(NMB, MBH) + 64) * rc.vbv.per_second;
-    assert!(
-        need <= u128::from(floor) * rc.vbv.d,
-        "at {floor} bit/s the first picture's smallest form does not leave the mux within D \
-         (first_min is {})",
-        first_min(NMB, MBH, max, vbv_bits)
-    );
+    let fm = first_min(NMB, MBH, max, vbv_bits);
+    // (the case: a quarter of the ceiling is a rate later pictures can have, not the first)
+    assert!(min_rate(MBH, CLOCK.fps()) <= max / 4 && max / 4 < fm);
+    for asked in [1, max / 4, fm - 1, fm, fm + 1, 3_000_000, max, max + 1] {
+        let mut rc = opened_as_the_server_does(max);
+        assert_eq!(rc.rate_floor(), fm);
+        rc.begin_picture(0, Some(asked), PIC_I, 0);
+        // the rate the session starts with
+        let rate = rc.vbv.rate();
+        assert_eq!(rate, rc.admit_rate(asked));
+        // both directions: a rate in the range is taken as it is, one outside is not
+        assert_eq!(rate, asked.clamp(fm, max));
+        // the smallest form the first picture can take (rung 36), with the 64 bits kept free
+        let need = u128::from(first_picture_bits(NMB, MBH) + 64) * rc.vbv.per_second;
+        assert!(
+            need <= rc.vbv.cap() && rc.vbv.cap() == u128::from(rate) * rc.vbv.d,
+            "asked {asked}: at {rate} bit/s the first picture's smallest form does not leave \
+             the mux within D (first_min is {fm})"
+        );
+    }
+    // first_min is exact: one bit/s lower and the picture does not fit
+    let d = opened_as_the_server_does(max).vbv;
+    let need = u128::from(first_picture_bits(NMB, MBH) + 64) * d.per_second;
+    assert!(need > u128::from(fm - 1) * d.d);
+    // and from the first picture on the floor is min_rate
+    let mut rc = opened_as_the_server_does(max);
+    rc.repeat_picture(0, 1000, PIC_I);
+    assert_eq!(rc.rate_floor(), min_rate(MBH, CLOCK.fps()));
+    rc.begin_picture(2, Some(max / 4), PIC_P, 0);
+    assert_eq!(rc.vbv.rate(), max / 4);
 }
 
 /// Finding 3 (contract F2, H.262 C.6 in real arithmetic): a picture that does not fit the
