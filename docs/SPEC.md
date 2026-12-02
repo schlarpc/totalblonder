@@ -3861,21 +3861,34 @@ says (below). *restart*: refused.
 
   *The objectives, and what proves each.* The state machine is `tb_pool::extents::Pool`
   (which extent is mapped, its kind, who holds each slot, the move in flight), with the
-  steps `map`, `unmap`, `take`, `give`, `plan_move`, `begin_move`, `note_copied`, `wrote`,
-  `commit`, `abort`; the encoder drives it and does what it says. Verus checks the source
-  the server compiles (flake check `proofs/x86_64-unknown-linux-gnu/variant-verus/check`: 79 verified, 0 errors; no `assume`, no
-  `admit`, no `external_body`).
+  steps `map`, `unmap`, `take`, `give`, `plan_move`, `begin_move`, `note_copied`,
+  `commit`, `abort`; the encoder drives it and does what it says. The decoders' side is
+  `tb_pool::ledger::Ledger` (who is let on, what is promised to each, who was told to
+  leave) with the steps `start`, `report`, `sample`, `set_hold`, `evict`, which
+  `admit::Decoders` calls and nothing else does. Verus checks the source
+  the server compiles (flake check `proofs/x86_64-unknown-linux-gnu/variant-verus/check`,
+  which fails on any proof that does not go through; no `assume`, no `admit`, no
+  `external_body`; trusted are `vstd`'s specifications, Verus and Z3, and the erasure of
+  the `verus!` macro). A count of verified items says little: the table says which
+  objective is proven, of which steps, under which preconditions, and what is not. Every
+  step of `Pool` requires `wf` and keeps it, from `Pool::new`; every step of `Ledger`
+  that needs it requires that the budget counts what the inputs hold (`counted`), which
+  `Ledger::new` gives and every step keeps. The callers are not verified: that they call
+  nothing but the steps is by reading (`tick/extents.rs`, `admit.rs`), and tests run the
+  preconditions over random sequences (`tb-pool` `tests_dyn`,
+  `admit::tests::the_ledger_keeps_its_invariants`).
 
   | # | Objective | Statement | How it is known |
   |---|---|---|---|
-  | 1 | Regions apart | Two extents share no byte; a session is held in one slot, a slot holds one session | Proven: `lemma_extents_apart`, `wf` kept by every step, `lemma_one_place`; and of a batch's arrays, that the elements of two slots share no byte (`lemma_slots_apart`: the kernels' indexing, plane times slots plus slot). Left to the layout's tests: that each array is given its planes times slots times stride bytes and the arrays lie apart (`BatchLayout`, a cursor over its buffers); checked at run time: that a batch fits its extent and slab (the quantum is found by laying the batch out) |
-  | 2 | A move keeps the contents | `commit` makes the destination the session's slot only if it contains what the source contains; until then only the source is read, and the destination is nobody else's | Proven on the model's map of contents (`mem`): `commit` requires a copy (`note_copied`) with no write of the source since (`wrote`). Tied to the device by tests: the encoder queues the copies and commits in one call between ticks, and coded streams with moves equal those without, byte for byte, on the reference device and on a card |
+  | 1 | Regions apart | Two extents share no byte; a session is held in one slot, a slot holds one session | Proven: of the extents, as a postcondition of `extent_range` (every extent before extent `k` ends at or before its start), from which the encoder takes the place of every extent and of every host slab (`Encoder::extent_range`, `ext_take`); of the slots, `wf` kept by every step (`lemma_one_place`). Not proven, left to the encoder's tests: the layout of a batch inside its extent: that each array is given its planes times slots times stride bytes, that the arrays lie apart (`BatchLayout`, a cursor over its buffers), that the elements of two slots share no byte (`Batch::kept_of` and the kernels index by plane times slots plus slot). Until 2026-12-02 `tb-pool` had a proven layout function and a lemma on that indexing which no code called; they said nothing of the encoder's own arithmetic and are deleted. Checked at run time: that a batch fits its extent and slab (the quantum is found by laying the batch out) |
+  | 2 | A move keeps the contents | `commit` makes the destination the session's slot only if it contains what the source contains; until then only the source is read, and the destination is nobody else's | Proven on the model: `commit` succeeds only after `note_copied`, and `begin_move` reserves the destination. By construction, not proven: that the copy is queued ahead of everything that follows when the encoder calls `note_copied` (it is queued, not yet made: the model's contents are the device's when it has done what was queued), and that nothing writes the source between the copy and the commit: the encoder queues the copies, notes and commits in one function, between two ticks (`run_moves`). The model had a step for such a write (`wrote`) and the proof that `commit` then refuses; no code called it, so it proved nothing of the server, and it was deleted 2026-12-02. Tied to the device by tests: coded streams with moves equal those without, byte for byte, on the reference device and on a card |
   | 3 | No refusal with room | `take` is refused only when no extent of the kind has a free slot and no mapped extent holds nothing; `can_take` says beforehand exactly what `take` will do | Proven: one predicate, `has_room`, in the postconditions of both |
   | 4 | No loss by scattering | When `plan_move` has nothing to move for a kind, the free slots of its occupied extents are fewer than its quantum: under one extent per kind is tied up. Otherwise it gives a move that is accepted | Proven (`slack`, `MovePlan`). That an extent is emptied in fewer than `q` moves: proven as the step of the induction (`lemma_source_again`: the source holds fewer sessions than the quantum, a committed move leaves it one fewer, and it is the source again until it holds none); the test `consolidation_empties_an_extent_in_fewer_moves_than_the_quantum` runs the whole |
   | 5 | A move ends; a switch completes or leaves the old session | With a move in flight `abort` always succeeds, `commit` succeeds after a copy, and either leaves the session held in exactly one slot. A `take` for the new session of a switch changes no occupied slot, and giving it back changes only it | Proven (`kept` in every postcondition). That the encoder ends every move it begins within the tick: by construction (one function), and tests |
   | 6 | Who gives | A selection under a shortage picks somebody only when every less important one gives its most and together they do not cover the need (§12.1: priorities are strict), picks each at most once and for a real step, and covers the need or takes everything | Proven of `tb_pool::select::sound`, in both directions: what it passes keeps the rule, and what keeps the rule it passes unless a sum does not fit in 64 bits. The overload governor runs it on every selection it makes (`overload::sound`, from `Governor::decide`) and makes no step of one that fails it; its random test runs it on every random selection, and on the same with a step taken out or doubled, which it rejects. For memory, `tb_pool::ledger::Ledger::evict` (the decoders that leave the card for an extent) runs it on its selection and carries out none that fails it: proven, as a postcondition of `evict` (`by_the_rule`). Not proven: that the need the selection is made for is the one of "Who gives" (tests, `admit::tests`); that the selection is the one of least picture lost: tests (`overload::tests`) |
   | 7 | One account | What admission promises is what the allocator places: admission asks `can_take`; the budget grants only what the free memory read holds beside every promise and the floor, for an extent as for a decoder | Proven (`has_room`; `Budget::grant`, and of the decoders' ledger that the budget's promises are exactly what the inputs hold, `ledger::tight`, kept by every step). By construction and a test: the memory thread's grant of an extent is `Budget::grant` on the ledger's promises as the hub last published them (`memory::serve`; they are up to a second old). Not provable: that the driver's free memory is still free when the allocation is made (another process may take it; the allocation then fails and is tried again), and that a decoder takes no more than its estimate and margin (the floor is what is left when it does) |
   | 8 | No stall | The tick thread makes no driver call for memory | By construction: the adapter's `extent_adopt` and `extent_release` touch a table; the driver calls are in `ExtentMaker`, which the memory thread owns. Measured, below |
+  | 9 | The promises are a ledger | Every promise has a holder, an input that is let on; the budget's promises are the sum of what the inputs hold; a promise ends once, by its holder: when its decoder has been on the card for two seconds, or when the holder gives it up; one told to leave is not let on; when an input is let on, the free memory read holds every promise (at start every region too), what is held for the server, and the floor | Proven (`tb_pool::ledger`: `tight`, `left`, `after_taken`, the "one account" clauses), of `start`, `report`, `sample` and `evict`, each under `counted`. Not proven: that a waiting input is let on when there is room, and in which order (tests); the measurement, and what must come free for an extent (tests; the arithmetic is in the verified file, without a contract); that only as many leave as the need takes (a test); that a decoder the thread reports on the card has its memory (the report is made once a picture was decoded there); that an input let on which leaves the card by the placement governor's move and comes back is counted again (it is not: open, below) |
 
   *What was not chosen.*
 
@@ -3949,8 +3962,8 @@ says (below). *restart*: refused.
 
   *What is built* (this list is kept current).
 
-  - Built: the model with its proofs and tests (`tb-pool`: `extents`, `select`, `budget`;
-    nine seeded faults, each rejected by Verus). The adapters' extents (`tb_device::ExtentMap`,
+  - Built: the model with its proofs and tests (`tb-pool`: `extents`, `select`, `budget`,
+    `ledger`; nine seeded faults, each rejected by Verus). The adapters' extents (`tb_device::ExtentMap`,
     `Plan::validate_in`, `GpuDevice::set_extents`, `extent_adopt`, `extent_release`,
     `ExtentMaker`; the reference device's). The encoder's (`Encoder::set_extents`, `has_room`,
     the moves in `tick/extents.rs`), with tests that a session's stream is the same with and
@@ -3969,6 +3982,19 @@ says (below). *restart*: refused.
     here only "nothing changes there" was run (the reload and film tests). The estimator's
     assumption to check on the plant: that the card's memory in use, less the server's own,
     less what was in use before any decoder started, is the decoders'.
+  - Open in the decoders' ledger (2026-12-02), each known and not decided. (a) An input
+    that was let on and whose decoder has been on the card holds no promise any more; when
+    the placement governor moves it to software and later back, its decoder takes its
+    memory again without one, and in between those bytes may have been granted to an input
+    that waited or to an extent. The floor is what covers it. A promise made again when the
+    input is seen off the card would keep the account, and would keep a waiting input off
+    for one that may not come back. (b) An input that is let on and never comes onto the
+    card (no signal, or a stream the card's decoder does not take) holds its promise for
+    the run: the bytes stay reserved, until memory is short and it gives them, in the order
+    of importance. (c) Within a run an estimate does not fall; a measurement made too high
+    by another process's memory lasts until the next start. (d) `lemma_source_again` and
+    `lemma_one_place` are lemmas of `extents` that no step's contract uses: the first is
+    the step of an induction over moves that only the test runs.
   - Not built: a picture region made or resized on air, or of a size of its own per input
     (above); the measurement per worker process (the driver's per-process figures: NVML),
     which would tell kinds apart when several are on the card at once.

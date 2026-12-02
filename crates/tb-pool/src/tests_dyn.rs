@@ -8,7 +8,6 @@ use crate::NONE;
 use crate::budget::{Budget, Estimate};
 use crate::extents::{MovePlan, Place, Pool, Slot, extent_range};
 use crate::select::{Cand, Pick, sound};
-use crate::{place, round_up};
 
 /// A small deterministic generator (xorshift64*).
 struct Rng(u64);
@@ -155,20 +154,17 @@ fn random_steps_keep_every_guarantee() {
                     // a slot given twice, or by another, is refused
                     assert!(!p.give(pl, s.wrapping_add(1)));
                 }
-                // a session codes a picture: its contents change where it is held
+                // a session codes a picture: its contents change where it is held. (Not
+                // between the copy of a move and its commit: that is the caller's part of
+                // `note_copied`, and the encoder's moves are one step between two ticks)
                 55..=64 => {
                     if let Some((&s, &pl)) =
                         d.at.iter().nth(r.below(d.at.len().max(1) as u64) as usize)
+                        && !p.moving.is_some_and(|m| m.from == pl && m.copied)
                     {
                         let c = r.next();
                         d.want.insert(s, c);
                         d.mem.insert((pl.ext, pl.slot), c);
-                        // (the model's step: a copy made of this slot is stale)
-                        if let Some(m) = p.moving.as_mut()
-                            && m.from == pl
-                        {
-                            m.copied = false;
-                        }
                     }
                 }
                 // an extent's memory comes or goes
@@ -424,31 +420,6 @@ fn a_grant_leaves_the_floor_and_the_promises() {
     let mut e = Estimate::new(100);
     e.observe(140);
     assert_eq!((e.bytes, e.surprise), (140, 40));
-}
-
-#[test]
-fn regions_do_not_overlap_and_end_is_the_size() {
-    let mut rng = Rng(7);
-    for _ in 0..2000 {
-        let n = rng.below(20) as usize;
-        let lens: Vec<u64> = (0..n).map(|_| rng.below(1 << 30)).collect();
-        let align = 1 << rng.below(13);
-        let base = rng.below(1 << 20);
-        let (at, end) = place(base, &lens, align).expect("fits");
-        assert_eq!(at.len(), n);
-        let mut last = base;
-        for (o, l) in at.iter().zip(&lens) {
-            assert!(*o >= last && o % align == 0 && o + l <= end);
-            // (packed: no more than the alignment between two regions)
-            assert!(*o - last < align);
-            last = o + l;
-        }
-        assert!(end - last < align && end >= base);
-    }
-    assert_eq!(place(0, &[], 64), Some((vec![], 0)));
-    assert_eq!(place(0, &[u64::MAX, 2], 64), None);
-    assert_eq!(round_up(65, 64), Some(128));
-    assert_eq!(round_up(u64::MAX, 64), None);
 }
 
 /// FOUND by the contracts written from SPEC alone (`blind::strict_is` against `select::ok`;

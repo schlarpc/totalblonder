@@ -715,6 +715,10 @@ pub open spec fn post_note_copied(pre: PoolV, post: PoolV, r: bool) -> bool {
     }
 }
 
+/// (`Pool::wrote` was deleted 2026-12-02: nothing called it, in the server or in a test.
+/// The contract stays as what the step would have to keep if the encoder ever let a tick
+/// code between a move's copy and its commit.)
+///
 /// `wrote(p, c)`: "The contents of the slot at `p` changed to `c` ... A copy of it made for
 /// the move in flight is stale". Both ends of the move: a write of the destination makes the
 /// copy as stale as a write of the source does (objective 2: "`commit` makes the destination
@@ -775,6 +779,9 @@ pub open spec fn post_extent_range(ext0: nat, len: nat, k: nat, r: Option<(nat, 
     }
 }
 
+/// (`round_up` and `place` were deleted 2026-12-02: no code called them. Their contracts
+/// stay as written.)
+///
 /// `round_up(x, align)`: the least multiple of `align` at or above `x`.
 pub open spec fn rounded(x: nat, align: nat) -> nat
     recommends

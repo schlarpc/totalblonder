@@ -15,9 +15,8 @@
 //! | [`Pool::give`] | a session's slot is free again |
 //! | [`Pool::plan_move`] | the next move that empties an extent of a kind, if the kind's free slots are worth an extent |
 //! | [`Pool::begin_move`] | the destination slot is reserved (*arriving*): nobody else gets it, nobody reads it |
-//! | [`Pool::note_copied`] | the device copied the source slot's contents to the destination |
-//! | [`Pool::wrote`] | a session's contents changed where it is held (a tick coded a picture): a copy made before is stale |
-//! | [`Pool::commit`] | the session is held at the destination, the source is free; only after a copy that is not stale |
+//! | [`Pool::note_copied`] | the caller has queued the copy of the source slot's contents to the destination, ahead of everything it queues after |
+//! | [`Pool::commit`] | the session is held at the destination, the source is free; only after a copy |
 //! | [`Pool::abort`] | the destination is free again, the session stays where it was |
 //!
 //! Proven, for every sequence of steps from [`Pool::new`] ([`wf`] holds throughout):
@@ -25,10 +24,17 @@
 //! - **One place.** A session is held in one slot at most, and besides that in at most the
 //!   one arriving slot of the move in flight. A slot holds one session at most. Every step
 //!   but `give`, `commit` and `abort` leaves every occupied slot as it was ([`kept`]).
-//! - **Contents.** The ghost map `mem` is what each slot contains. Only `wrote` changes what
-//!   a held slot contains; `commit` makes the destination the session's slot only when it
-//!   contains what the source contains, so a session's contents are the same before and after
-//!   a move, and a reader of held slots never reads a slot that is being filled.
+//! - **Contents.** The ghost map `mem` is what each slot contains when the device has done
+//!   what was queued. `commit` makes the destination the session's slot only after
+//!   `note_copied`, which makes the destination contain what the source contains, so a
+//!   session's contents are the same before and after a move, and a reader of held slots
+//!   never reads a slot that is being filled. **What this leaves to the caller:** that the
+//!   copy is queued when it says so, and that it queues no write of the source between the
+//!   copy and the commit. The encoder does both in one function with nothing between
+//!   (`run_moves`: the copies, `note_copied`, `commit`), and its tests compare the coded
+//!   bytes with and without moves. (Until 2026-12-02 the model had a step `wrote` that made
+//!   a copy stale, and the proof that `commit` refuses a stale copy. No code called it: it
+//!   proved nothing about the server, and is gone.)
 //! - **No refusal with room** ([`has_room`]). `take` is refused only when no extent of the
 //!   kind has a free slot and no mapped extent holds nothing; [`Pool::can_take`] says the
 //!   same beforehand, so what admission is told and what `take` does are one statement.
@@ -38,8 +44,8 @@
 //!   that `begin_move` accepts, out of an occupied extent with the fewest sessions of the
 //!   kind into another occupied one.
 //! - **A move ends.** With a move in flight, `abort` always succeeds and `commit` succeeds
-//!   after `note_copied` with no `wrote` of the source in between; either leaves no move in
-//!   flight and the session held in exactly one slot.
+//!   after `note_copied`; either leaves no move in flight and the session held in exactly
+//!   one slot.
 //!
 //! - **An extent is emptied in fewer moves than the quantum** ([`lemma_source_again`]): the
 //!   source `plan_move` takes holds fewer sessions than the quantum, a committed move
@@ -1239,8 +1245,11 @@ impl Pool {
         true
     }
 
-    /// The device has copied the source slot's contents to the destination. `false`: no move
-    /// in flight.
+    /// The copy of the source slot's contents to the destination is queued on the device,
+    /// ahead of everything the caller queues after this: when the device reaches what
+    /// follows, the destination contains what the source contains. (The caller's word:
+    /// nothing here sees the device. It must queue no write of the source before
+    /// [`Pool::commit`].) `false`: no move in flight.
     pub fn note_copied(&mut self) -> (r: bool)
         requires
             wf(*old(self)),
@@ -1263,39 +1272,6 @@ impl Pool {
                 true
             },
             None => false,
-        }
-    }
-
-    /// The contents of the slot at `p` changed to `c` (the session held there coded a
-    /// picture). A copy of it made for the move in flight is stale: it must be made again
-    /// before [`Pool::commit`].
-    ///
-    /// A step of the model. The server never calls it between `note_copied` and `commit`:
-    /// the copy is queued and the move committed in one call, between two ticks.
-    pub fn wrote(&mut self, p: Place, Ghost(c): Ghost<int>)
-        requires
-            wf(*old(self)),
-            inb(old(self).ext@, p.ext as int, p.slot as int),
-            old(self).ext@[p.ext as int].slots@[p.slot as int].sess != NONE,
-            !old(self).ext@[p.ext as int].slots@[p.slot as int].arriving,
-        ensures
-            wf(*final(self)),
-            final(self).ext@ == old(self).ext@,
-            final(self).mem@ == old(self).mem@.insert(key(p), c),
-            match old(self).moving {
-                Some(m) => final(self).moving == Some(
-                    Moving { copied: m.copied && !(m.from.ext == p.ext && m.from.slot == p.slot), ..m },
-                ),
-                None => final(self).moving is None,
-            },
-    {
-        if let Some(m) = self.moving {
-            if m.from.ext == p.ext && m.from.slot == p.slot {
-                self.moving = Some(Moving { copied: false, ..m });
-            }
-        }
-        proof {
-            self.mem@ = self.mem@.insert(key(p), c);
         }
     }
 
@@ -1444,14 +1420,26 @@ impl Pool {
     }
 }
 
+/// Where extent `j` starts when extents of `len` bytes lie one after another from `ext0`.
+pub open spec fn extent_at(ext0: u64, len: u64, j: int) -> int {
+    ext0 + j * len
+}
+
 /// The bytes of extent `k`: extents of `len` bytes lie one after another from `ext0`.
 /// `None`: the range does not fit in 64 bits.
 ///
-/// Proven ([`lemma_extents_apart`]): two extents share no byte.
+/// Proven: the range is extent `k`'s, and **two extents share no byte**: every extent
+/// before it ends at or before its start ([`lemma_extents_apart`]). The encoder takes
+/// every extent's place from here, for the device and for the host slabs.
 pub fn extent_range(ext0: u64, len: u64, k: u64) -> (r: Option<(u64, u64)>)
     ensures
         match r {
-            Some((off, end)) => off == ext0 + k * len && end == off + len,
+            Some((off, end)) => {
+                &&& off == extent_at(ext0, len, k as int)
+                &&& off == ext0 + k * len
+                &&& end == off + len
+                &&& forall|j: int| 0 <= j < k ==> #[trigger] extent_at(ext0, len, j) + len <= off
+            },
             None => ext0 + (k + 1) * len > u64::MAX,
         },
 {
@@ -1472,45 +1460,16 @@ pub fn extent_range(ext0: u64, len: u64, k: u64) -> (r: Option<(u64, u64)>)
         },
     };
     match off.checked_add(len) {
-        Some(end) => Some((off, end)),
+        Some(end) => {
+            proof {
+                assert forall|j: int| 0 <= j < k implies #[trigger] extent_at(ext0, len, j) + len <= off by {
+                    lemma_extents_apart(ext0 as int, len as int, j, k as int);
+                }
+            }
+            Some((off, end))
+        },
         None => None,
     }
-}
-
-/// **Two slots of a batch share no byte of an array.** A batch's buffers are arrays over
-/// its `n` slots: the element of plane `r` (a frame of the ring, a reference picture) of
-/// slot `s` is `stride` bytes at `(r * n + s) * stride` (the kernels' indexing, and
-/// `Batch::kept` of the encoder; per-slot arrays are the case `r = 0`). Two different
-/// (plane, slot) pairs with slots below `n` are different elements, and the first ends at
-/// or before the second starts.
-///
-/// What this does not say: that the encoder's layout gives each array `planes * n *
-/// stride` bytes and puts the arrays apart (`BatchLayout`, whose buffers are laid one
-/// after another by a cursor: its tests).
-pub proof fn lemma_slots_apart(n: int, stride: int, r1: int, s1: int, r2: int, s2: int)
-    requires
-        0 <= s1 < n,
-        0 <= s2 < n,
-        0 <= r1,
-        0 <= r2,
-        stride >= 0,
-        (r1, s1) != (r2, s2),
-        r1 * n + s1 <= r2 * n + s2,
-    ensures
-        r1 * n + s1 < r2 * n + s2,
-        (r1 * n + s1) * stride + stride <= (r2 * n + s2) * stride,
-{
-    if r1 == r2 {
-    } else if r1 < r2 {
-        vstd::arithmetic::mul::lemma_mul_inequality(r1 + 1, r2, n);
-        vstd::arithmetic::mul::lemma_mul_is_distributive_add_other_way(n, r1, 1);
-    } else {
-        vstd::arithmetic::mul::lemma_mul_inequality(r2 + 1, r1, n);
-        vstd::arithmetic::mul::lemma_mul_is_distributive_add_other_way(n, r2, 1);
-    }
-    let (i, j) = (r1 * n + s1, r2 * n + s2);
-    vstd::arithmetic::mul::lemma_mul_inequality(i + 1, j, stride);
-    vstd::arithmetic::mul::lemma_mul_is_distributive_add_other_way(stride, i, 1);
 }
 
 /// Extent `i` ends at or before the start of a later extent `j`.

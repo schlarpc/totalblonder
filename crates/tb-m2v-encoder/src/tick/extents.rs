@@ -469,15 +469,23 @@ impl Encoder {
         {
             Some(bi) if self.batches[bi].kind == kind => bi,
             other => {
+                // where the extent and its host slab lie: the arithmetic that is proven to
+                // keep two extents apart (`tb_pool::extents::extent_range`)
+                let at = |base: u64, len: u64| {
+                    tb_pool::extents::extent_range(base, len, place.ext as u64).map(|r| r.0)
+                };
+                let (Some(dev_off), Some(host_off)) = (
+                    at(x.spec.device.off, x.spec.ext_len),
+                    at(x.host0, x.spec.slab_len),
+                ) else {
+                    x.pool.give(place, sess);
+                    return Err(EncoderError::State("an extent lies beyond the arena"));
+                };
                 // (the extent held nothing: the batch that lay in it, of another kind, goes)
                 if let Some(bi) = other {
                     let b = self.batches.remove(bi);
                     self.gold.drop_batch(b.dev_block);
                 }
-                let (dev_off, host_off) = (
-                    x.spec.device.off + place.ext as u64 * x.spec.ext_len,
-                    x.host0 + place.ext as u64 * x.spec.slab_len,
-                );
                 let alt = opt
                     .overlap
                     .then(|| HostBuf::new(host_off + k.lay.host_bytes, k.lay.h_frames.len));
