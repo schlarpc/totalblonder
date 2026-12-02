@@ -1700,6 +1700,17 @@ order differs by direction (software-survey §5.3 item 4):
   refused (the new session does not open) is taken back by a second `restart` with the old
   limits, which returns the rate the mux kept: the old encoder goes on at it and nothing is
   lowered (`a_refused_step_lowers_the_mux_only_on_the_encoders_evidence`).
+- **A refusal** by the controller leaves it as it was, and the hub does not start a stream
+  the controller does not count **[fixed 2026-12-02]**. `restart` refused (the new floor does
+  not fit the pool, or the smaller one on its way): the step is not made, as when the new
+  session cannot be opened (a reload's switch is tried again in a second, a raster is not
+  tried again until the input's shape changes, the governor decides again). `set_elastic`
+  refused when a program comes back from passthrough: its encoder starts at no more than
+  the mux delivers for it. Until this fix the new stream of a refused step started at its
+  floor while the controller went on commanding the old stream's limits, and an encoder back
+  from passthrough started at its ceiling. No test pins this: the carrier's budget keeps the
+  floors of a configuration within the smallest pool (§6.5), so a refusal inside the hub was
+  not produced; the handling is by reading.
 
 **Audio that follows its source [built].** An `auto` audio track (§8.3) codes mono at most
 96, stereo at most 192 and 5.1 at its `kbps` (the descriptor's `bit_rate_code` says "at most

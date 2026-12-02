@@ -1857,7 +1857,18 @@ fn to_encoder<D: SurfaceDevice>(
                 }
                 cmds = c;
             }
-            Some(Err(e)) => tracing::warn!("passthrough: back to elastic: {e}"),
+            // Refused: the controller keeps the program as it was, and the mux the rate it
+            // has for it. The encoder is given no more than that. (Until 2026-12-02 it
+            // started at its ceiling.)
+            Some(Err(e)) => {
+                tracing::warn!("passthrough: back to elastic: {e}");
+                let granted = m
+                    .ctl(s.carrier)
+                    .and_then(|ctl| ctl.granted(s.plan.id.statmux()));
+                if let Some(g) = granted.filter(|g| *g > 0) {
+                    rate = rate.min(g);
+                }
+            }
             None => {}
         }
     }
@@ -4766,7 +4777,7 @@ pub fn run<D: SurfaceDevice>(
             // (the grid the program's pictures are on: its own origin and tick count)
             let p0 = sessions[i].p0;
             let k = t.saturating_sub(p0) / tick;
-            {
+            'step: {
                 // a step of the governor goes to the new rung in the input's frame
                 let new_plan = if why == "down" || why == "up" {
                     new_plan.with_source(src_shape[i])
@@ -4827,9 +4838,31 @@ pub fn run<D: SurfaceDevice>(
                 // and the difference is the pool's only then (SPEC §8.5).
                 let (index, carrier) = (sessions[i].plan.id.statmux(), sessions[i].carrier);
                 let es = match sm.as_mut().and_then(|m| m.ctl_mut(carrier)) {
-                    Some(ctl) => ctl
-                        .restart(index, params_of(&new_plan), old_last_dts)
-                        .unwrap_or(new_plan.min_bps),
+                    Some(ctl) => match ctl.restart(index, params_of(&new_plan), old_last_dts) {
+                        Ok(r) => r,
+                        // Refused (the new floor does not fit the pool, or the smaller
+                        // one on its way): the controller keeps the program as it was, its
+                        // limits and its rates, and a stream of the new format would be
+                        // outside them. The step is not made, as when the new session
+                        // cannot be opened. (Until 2026-12-02 the new stream started at its
+                        // floor, and the controller went on commanding the old limits.)
+                        Err(e) => {
+                            step_ev.error(format!("the statmux refused the new stream: {e}"));
+                            if why == "raster" {
+                                raster_refused[i] = Some(new_plan.format);
+                            }
+                            if why == "reload" {
+                                reload_switch[i] = Some(wake + HZ);
+                            }
+                            if why == "up"
+                                && let Some(g) = gov.as_mut()
+                            {
+                                g.refused(wake);
+                            }
+                            step_ev.emit();
+                            break 'step;
+                        }
+                    },
                     None => new_plan.max_bps,
                 };
                 // H.264: the new stream starts right after the old one, with a buffer filled
