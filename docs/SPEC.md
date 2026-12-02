@@ -3482,8 +3482,8 @@ says (below). *restart*: refused.
 
   | Memory | Whose | Sized by | When |
   |---|---|---|---|
-  | The base arena | the server | the picture converter's tables and stages, the H.264 programs' pictures: as before | at start |
-  | **Extents**: blocks of `[tuning.gpu] extent_mib` (256), each a driver allocation of its own | the server | the sessions that are open | mapped and unmapped at run time, by the memory thread |
+  | The base arena | the server | the picture converter's staging area (32 MiB), the H.264 programs' pictures | at start |
+  | **Extents**: blocks of `[tuning.gpu] extent_mib` (256), each a driver allocation of its own | the server | the sessions that are open; one for the picture converter's classes | mapped and unmapped at run time, by the memory thread (the converter's at start) |
   | Picture regions: one per input decoded on the card (CUDA) | the server, written by the worker | the inputs: what their pictures needed in the last run (size, bit depth, the pictures the pipeline holds), one size for all | at start (not yet: on air, when an input's format changes) |
   | The decoders' own memory | the driver, inside the worker processes | not ours to size: measured, and admitted by the measurement | when a worker opens a decoder |
 
@@ -3574,6 +3574,10 @@ says (below). *restart*: refused.
   the decoders are measured at 37 MiB and the other eleven are let on; the next start
   admits all 64 with regions of 23 MiB, and 7,790 MiB of the card stay free (7,534 MiB
   with the spare extent mapped), where 19 inputs were in software with 6,000 MiB free.
+  (The test's 4,450 MiB are the server's arena and extents as they were before the
+  picture converter moved into an extent; with that, the server holds 34 MiB of base arena
+  and ten extents at that point, 2,594 MiB, and about 9,650 MiB stay free with all 64
+  decoders on the card, 9,390 MiB with the spare extent.)
 
   *Who gives when memory is short [built 2026-12-02; on NVIDIA not yet run].* Sessions come first: a program that is on air is coded,
   and a decoder on the card is a saving of CPU time. When a session needs an extent and the
@@ -3626,12 +3630,12 @@ says (below). *restart*: refused.
 
   *Sizes.* An extent of 256 MiB holds 4 sessions of 1080i, 9 of 720p or 25 of 704×480
   (`video::extent_tests`). The plant line-up above (16 × 1080i, 32 × 720p, 16 × 480i) takes
-  4 + 4 + 1 = 9 extents, 2,304 MiB, and a tenth is kept ready: 2,560 MiB mapped, where the
-  pool held 3,628 MiB (and the rule before it 4,626 MB). The 13 slots free in those extents
+  4 + 4 + 1 = 9 extents, 2,304 MiB, a tenth for the picture converter and an eleventh kept
+  ready: 2,816 MiB mapped, where the pool held 3,628 MiB and the converter 2,112 MiB beside it. The 13 slots free in those extents
   (4 of 720p, 9 of 480i) serve switches into those formats without another extent; a
   program stepping to a format none is coding takes the spare extent, and another is asked
-  for. The hub has 22 extents there (twice the nine and four), each with a host slab of
-  24.8 MiB of pinned memory set aside at start (545 MiB in all); the device memory of the 13 extents not mapped
+  for. The hub has 24 extents there (twice the ten and four), each with a host slab of
+  24.8 MiB of pinned memory set aside at start (595 MiB in all); the device memory of the 13 extents not mapped
   is the driver's, for decoders.
 
   *Measured* (bagel, RX 7900 XTX, HIP, 2026-12-02; `tb-m2venc --driver-churn`, `tb-m2venc
@@ -3659,6 +3663,22 @@ says (below). *restart*: refused.
   (`--driver-churn 256`: `cuMemAlloc` in the context the kernels run in; `extents_at_start`
   is the way around it if it holds up a launch), and `moves cuda::`. A move on air says so
   in the log ("sessions moved together on the card").
+
+  *The picture converter [built 2026-12-02]* had 64 MiB and 32 MiB for every program
+  with a live input in the base arena (2,112 MiB for 64 programs), for the tap tables and
+  intermediate planes of its conversion classes. A class is one conversion (a source size
+  and crop into a destination rectangle), shared by every program that makes it, and takes
+  about 3 MiB for a source of 1080 lines; what a plant needs is the classes of the
+  pictures at hand, a few dozen megabytes, whatever the number of programs. The converter
+  now takes one whole extent (`Encoder::reserve_extent`, made before the first tick like
+  the first sessions', `Memory::spare_now`): 256 MiB, the unit the card's memory is traded
+  in, and the same for two programs as for sixty-four. A converter whose memory is full
+  starts over with the classes of the pictures at hand, as it always did
+  (`video_card_converter_resets_total`). Its kernels read and write across segments (a
+  source in a decoder's memory, tables in its extent, the destination in a batch's
+  extent), which the adapters resolve buffer by buffer. Not built: a converter that takes
+  less than an extent, or a second one when the first is full. Run on the AMD card (the
+  reload and film tests convert live pictures there).
 
   *What is built* (this list is kept current).
 

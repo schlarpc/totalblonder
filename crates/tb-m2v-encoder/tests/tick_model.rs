@@ -2135,6 +2135,42 @@ fn a_moved_session_s_frames_keep_their_ticks() {
     }
 }
 
+/// A whole extent taken for the caller's own use: no session gets it, none is moved into
+/// it, it is not unmapped.
+#[test]
+fn a_reserved_extent_is_nobody_s() {
+    let mut r = extents_rig(EncoderOptions::default(), &f1(), 3, 3, 1 << 30);
+    let own = r.enc.reserve_extent().unwrap();
+    assert_eq!(Some(own), r.enc.extent_range(0));
+    let st = r.enc.extent_stats().unwrap();
+    assert_eq!((st.mapped, st.spare), (3, 2));
+    let open: Vec<SessionId> = (0..6).map(|_| r.open(&f1())).collect();
+    assert!(!r.enc.has_room(&f1()));
+    assert_eq!(r.enc.reserve_extent(), None);
+    r.settle();
+    for _ in 0..4 {
+        for s in r.sessions.clone() {
+            r.feed(s, 1);
+        }
+        r.tick();
+    }
+    for k in [0, 1, 3, 4] {
+        end_session(&mut r, open[k]);
+    }
+    for _ in 0..4 {
+        for s in r.sessions.clone() {
+            r.feed(s, 1);
+        }
+        r.tick();
+    }
+    // the two sessions left are in one extent; the one that came free is spare, the
+    // reserved one is neither spare nor theirs
+    let st = r.enc.extent_stats().unwrap();
+    assert_eq!((st.moves, st.spare, st.sessions), (1, 1, 2));
+    assert!(!r.enc.extent_unmap(0));
+    assert_ne!(r.enc.spare_extent(), Some(0));
+}
+
 /// An encoder with extents whose device was lost is not restored in place: the new
 /// adapter has none of the extents its batches lie in. It stays lost, and every picture is
 /// a repeat made on the host, until its owner starts again.

@@ -306,6 +306,15 @@ impl Memory {
         Ok(())
     }
 
+    /// Before the first tick: a mapped extent that holds nothing (for the picture
+    /// converter, which takes it whole).
+    pub fn spare_now<D: SurfaceDevice>(&mut self, eng: &mut Engine<D>) -> Result<(), String> {
+        while eng.enc().extent_stats().is_some_and(|s| s.spare == 0) {
+            self.make_now(eng)?;
+        }
+        Ok(())
+    }
+
     /// Before the first tick: the extents `[tuning.gpu] extents_at_start` asks for.
     pub fn at_start<D: SurfaceDevice>(&mut self, eng: &mut Engine<D>) -> Result<(), String> {
         let want = (self.setup.plan.at_start as usize).min(self.setup.cap);

@@ -97,6 +97,8 @@ pub(crate) struct Extents {
     turn: usize,
     /// Sessions moved by the plan in flight.
     pub moved_now: Vec<u32>,
+    /// Extents taken by [`Encoder::reserve_extent`].
+    reserved: u32,
     pub stats: ExtentStats,
 }
 
@@ -151,6 +153,9 @@ pub fn slab_bytes(
     Ok((lay.map_or(0, |l| host_len(&l, opt.overlap)), q))
 }
 
+/// The kinds (and the sessions) of reserved extents count down from here.
+const RESERVED_KIND: u32 = u32::MAX - 1;
+
 /// The most slots a batch is given, whatever the extent could hold.
 pub const QUANTUM_MAX: u32 = 256;
 
@@ -204,7 +209,8 @@ impl Extents {
                 .count();
             if self.pool.is_spare(i) {
                 s.spare += 1;
-            } else {
+            } else if (x.kind as usize) < self.kinds.len() {
+                // (not a reserved extent: its one slot is no session)
                 s.sessions += used;
                 s.slots += x.slots.len();
             }
@@ -309,6 +315,7 @@ impl Encoder {
             budget: 0,
             turn: 0,
             moved_now: Vec::new(),
+            reserved: 0,
             stats: ExtentStats::default(),
         });
         Ok(())
@@ -393,6 +400,32 @@ impl Encoder {
                 .iter()
                 .any(|e| e.kind == k as u32 && e.slots.iter().any(|s| s.sess == tb_pool::NONE))
         })
+    }
+
+    /// Takes a whole mapped extent that holds nothing out of the sessions' hands, for the
+    /// caller's own use (the picture converter's tables and planes): its device range. No
+    /// batch is laid out there, no session is moved into it, and it is not given back.
+    /// `None`: no extents, or no mapped extent holds nothing.
+    pub fn reserve_extent(&mut self) -> Option<DevBuf> {
+        if self.state != State::Idle {
+            return None;
+        }
+        let x = self.ext.as_mut()?;
+        x.reserved += 1;
+        // (a kind and a session of its own, which no session's are: kinds count up from 0
+        // and sessions from 0, and neither reaches these)
+        let place = x
+            .pool
+            .take(RESERVED_KIND - x.reserved, 1, RESERVED_KIND - x.reserved)?;
+        if let Some(bi) = self
+            .batches
+            .iter()
+            .position(|b| b.extent == Some(place.ext))
+        {
+            let b = self.batches.remove(bi);
+            self.gold.drop_batch(b.dev_block);
+        }
+        self.extent_range(place.ext)
     }
 
     /// The slots a batch of the kind of `c` has in one extent of this encoder (0: one session

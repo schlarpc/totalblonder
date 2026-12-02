@@ -780,8 +780,9 @@ pub fn extent_setup(
     })
 }
 
-/// The extents of `ext_len` bytes the MPEG-2 programs of `plans` need in their own formats:
-/// for each kind of session, its sessions over its quantum, rounded up.
+/// The extents of `ext_len` bytes the hub of `plans` needs: for each kind of session of
+/// the MPEG-2 programs in their own formats, its sessions over its quantum, rounded up; and
+/// one for the picture converter.
 pub fn extents_needed(plans: &[&ProgramPlan], ext_len: u64) -> Result<usize, String> {
     let opt = encoder_options();
     let mut kinds: Vec<(SessionConfig, u32, u32)> = Vec::new();
@@ -803,7 +804,11 @@ pub fn extents_needed(plans: &[&ProgramPlan], ext_len: u64) -> Result<usize, Str
             }
         }
     }
-    Ok(kinds.iter().map(|(_, n, q)| n.div_ceil(*q) as usize).sum())
+    // (and one for the picture converter)
+    Ok(1 + kinds
+        .iter()
+        .map(|(_, n, q)| n.div_ceil(*q) as usize)
+        .sum::<usize>())
 }
 
 /// The hub's base arenas (what is sized at start; the sessions' device memory is in extents
@@ -817,10 +822,12 @@ pub fn hub_arena_sizes(
     stage_bytes: u64,
     pictures: (u64, u64),
 ) -> ArenaSizes {
+    // (the converter's classes are in an extent, `DevConv::new`: only its staging area is
+    // in the device arena)
     let (conv_dev, conv_host) = match conv_bytes {
         0 => (0, 0),
-        n => (
-            n + stage_bytes + (1 << 20),
+        _ => (
+            stage_bytes + (1 << 20),
             devconv::SCRATCH + stage_bytes + (1 << 20),
         ),
     };
@@ -2573,6 +2580,13 @@ pub fn run<D: SurfaceDevice>(
     if let Some(c) = card {
         let mode = match eng.settle() {
             Ok(()) => {
+                // (the converter's classes lie in an extent of their own, made here if
+                // none holds nothing)
+                if let Some(m) = mem.as_mut()
+                    && let Err(e) = m.spare_now(&mut eng)
+                {
+                    tracing::error!("GPU memory for the picture converter: {e}");
+                }
                 dc = DevConv::new(&mut eng, c.conv_bytes, c.stage_bytes, c.stats);
                 match dc.as_mut() {
                     Some(d) if c.keep => {
@@ -5802,10 +5816,16 @@ mod extent_tests {
             (q(Format::F1080i), q(Format::F720p), q(Format::F480i)),
             (4, 9, 25)
         );
-        // 16 / 4 + 32 / 9 + 16 / 25, each rounded up
-        assert_eq!(extents_needed(&plans, ext.bytes).unwrap(), 4 + 4 + 1);
+        // 16 / 4 + 32 / 9 + 16 / 25, each rounded up, and the picture converter's
+        assert_eq!(extents_needed(&plans, ext.bytes).unwrap(), 4 + 4 + 1 + 1);
         let setup = extent_setup(&plans, ext).unwrap();
-        assert_eq!(setup.cap, 2 * 9 + 4);
+        assert_eq!(setup.cap, 2 * 10 + 4);
+        // the base arena has no part that grows with the programs any more: with the
+        // converter, its staging area and a megabyte (it was 64 MiB and 32 MiB a program)
+        assert_eq!(
+            hub_arena_sizes(&setup, crate::devconv::device_bytes(64), 32 << 20, (0, 0)).device,
+            34 << 20
+        );
         // the slab holds the largest batch's host memory, and is far below the extent
         assert!(
             setup.slab_len > 24 << 20 && setup.slab_len < 26 << 20,
@@ -5861,6 +5881,6 @@ mod extent_tests {
         let mut ext = plant.extents;
         ext.max = 2;
         let e = extent_setup(&plans, ext).unwrap_err();
-        assert!(e.contains("the programs need 2 extents"), "{e}");
+        assert!(e.contains("the programs need 3 extents"), "{e}");
     }
 }

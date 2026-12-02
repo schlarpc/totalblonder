@@ -35,8 +35,9 @@ use crate::surface::{DevicePicture, Shares, SurfaceDevice};
 /// Host scratch of the conversion path per plan (tap tables of new classes, job records).
 pub const SCRATCH: u64 = 8 << 20;
 
-/// Device memory of the conversion path for a line-up in which `programs` programs have a
-/// live input: room for the classes of a few source sizes per program (a class of a 1080-line
+/// Device memory of the conversion path in an encoder without extents (a test, a tool;
+/// the hub's converter has an extent, [`DevConv::new`]), for a line-up in which `programs`
+/// programs have a live input: room for the classes of a few source sizes per program (a class of a 1080-line
 /// source into a 1920-wide picture takes 3 MiB of intermediate planes; a 2160-line source
 /// twice that and 25 MiB of half-size frames).
 pub fn device_bytes(programs: usize) -> u64 {
@@ -243,16 +244,22 @@ pub struct DevConv {
 }
 
 impl DevConv {
-    /// Takes the conversion path's memory out of the encoder's arenas (`device_bytes` and
-    /// `stage_bytes` of the device arena, [`SCRATCH`] and `stage_bytes` of the host arena).
-    /// `None`: the arenas were not sized for it.
+    /// Takes the conversion path's memory: for its classes a whole extent of the encoder's
+    /// (SPEC §13.4: what the classes of the pictures at hand need is far less, and a
+    /// converter whose memory is full starts over, [`ConvStats::resets`]), or, from an
+    /// encoder without extents, `device_bytes` of the device arena; and `stage_bytes` of
+    /// the device arena, [`SCRATCH`] and `stage_bytes` of the host arena. `None`: there is
+    /// no extent that holds nothing, or the arenas were not sized for it.
     pub fn new<D: SurfaceDevice>(
         eng: &mut Engine<D>,
         device_bytes: u64,
         stage_bytes: u64,
         stats: ConvStats,
     ) -> Option<Self> {
-        let dev = eng.enc_mut().reserve_device(device_bytes)?;
+        let dev = match eng.enc().extent_stats() {
+            Some(_) => eng.enc_mut().reserve_extent()?,
+            None => eng.enc_mut().reserve_device(device_bytes)?,
+        };
         let scratch = eng.enc_mut().reserve_host(SCRATCH)?;
         let stage_dev = eng.enc_mut().reserve_device(stage_bytes)?;
         let stage_host = eng.enc_mut().reserve_host(stage_bytes)?;
