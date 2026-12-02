@@ -228,8 +228,7 @@ pub(crate) open spec fn prog_inv(p: Prog) -> bool {
 /// I-E  `Σ mux <= pool`: the pool is never promised twice (SPEC §8.4 "Invariant").
 /// I-G  `Σ floors <= target pool`: every accepted floor and need can be funded once the
 ///      others are down to their floors, also under a smaller pool that is on its way.
-///      `restart` and `set_elastic` keep it only under [`floor_fits_or_not_at_all`], which
-///      they do not check themselves: BLIND (a), F2, there.
+///      Every step that takes a floor or a need checks it against that pool.
 /// I-S  a smaller pool asked for is smaller.
 pub(crate) open spec fn core_inv(c: Core) -> bool {
     &&& unique(c.progs@)
@@ -237,18 +236,6 @@ pub(crate) open spec fn core_inv(c: Core) -> bool {
     &&& sum_mux(c.progs@) <= c.pool_bps
     &&& sum_floor(c.progs@) <= target(c)
     &&& (c.pending_pool matches Some(p) ==> p < c.pool_bps)
-}
-
-/// What `restart` and `set_elastic` need of their caller while a smaller pool is on its way:
-/// a floor `min_bps` for program `key` that fits the pool with the other floors fits the
-/// smaller pool too. (They check the floors against `pool_bps`; the other steps, against the
-/// pool the allocation divides.)
-pub(crate) open spec fn floor_fits_or_not_at_all(c: Core, key: ProgramKey, min_bps: u64) -> bool {
-    forall|i: int|
-        is_pos(c.progs@, key, i) ==> {
-            let with = sum_floor(c.progs@) - floor_of(#[trigger] c.progs@[i]) + min_bps;
-            with <= target(c) || with > c.pool_bps
-        }
 }
 
 pub(crate) open spec fn same(a: Core, b: Core) -> bool {
@@ -1321,14 +1308,16 @@ impl Core {
     /// not a mux rate counted down at once. The plant: the caller's use of the rate returned
     /// is [`restart_cmds`], and it runs within the pool, the mux before the encoder (`ran`).
     ///
+    /// The blind contract's `restart_ok`, met (F2, fixed): the floors are checked against the
+    /// pool the allocation divides, the smaller one if one is on its way, as `set_limits`,
+    /// `set_inelastic`, `add_program` and `request_pool` check them. They were checked
+    /// against `pool_bps`, and the body verified only under a precondition no caller kept
+    /// (`floor_fits_or_not_at_all`, gone): a floor accepted that way kept the smaller pool
+    /// from ever being reached
+    /// (`blind_contract_tests::a_floor_accepted_while_the_pool_shrinks_fits_the_smaller_pool`).
+    ///
     /// What the blind contract had and the body does not meet:
     ///
-    /// - BLIND (a), F2, I-G: the floors are checked against `pool_bps`, not the pool the
-    ///   allocation divides (as `set_limits`, `set_inelastic`, `add_program` and
-    ///   `request_pool` do). Without `requires`' third line Verus refuses `core_inv` at the
-    ///   end: the floors no longer fit the smaller pool on its way, which then is never
-    ///   reached, or is and leaves a floor that can never be funded.
-    ///   `blind_contract_tests::a_floor_accepted_while_the_pool_shrinks_fits_the_smaller_pool`.
     /// - BLIND (c): "never more than it had" (taken as `rate <= old.mux`). The body raises a
     ///   program that is below its new floor toward it, from what is free of `pool_bps`
     ///   (the doc of `Controller::restart` says so now).
@@ -1344,7 +1333,6 @@ impl Core {
         requires
             core_inv(*old(self)),
             old(self).pool_bps + limits.min_bps <= u64::MAX,
-            floor_fits_or_not_at_all(*old(self), key, limits.min_bps),
         ensures
             core_inv(*final(self)),
             r is Err ==> same(*final(self), *old(self)),
@@ -1358,7 +1346,9 @@ impl Core {
                     &&& (r is Ok <==> {
                         &&& p.mode is Elastic
                         &&& limits_valid(limits)
-                        &&& sum_floor(old(self).progs@) - floor_of(p) + limits.min_bps <= old(self).pool_bps
+                        &&& sum_floor(old(self).progs@) - floor_of(p) + limits.min_bps <= target(
+                            *old(self),
+                        )
                     })
                     &&& (r matches Ok(rate) ==> {
                         let capped = if p.mux < limits.max_bps {
@@ -1428,8 +1418,8 @@ impl Core {
             return Err(ConfigError::Mode(key));
         }
         let floors = self.floors_without(i) + limits.min_bps;
-        if floors > self.pool_bps {
-            return Err(ConfigError::Floors(floors, self.pool_bps));
+        if floors > self.target_pool() {
+            return Err(ConfigError::Floors(floors, self.target_pool()));
         }
         // what the mux delivers for it is what the pool has committed to it
         let (had, mux) = (p.mux, p.mux);
@@ -1676,10 +1666,12 @@ impl Core {
 
     /// [`crate::Controller::set_elastic`], the rates' part.
     ///
+    /// The blind contract's `set_elastic_ok`, met (F2, fixed as in `restart`): the floors are
+    /// checked against the pool the allocation divides
+    /// (`blind_contract_tests::a_floor_accepted_by_set_elastic_while_the_pool_shrinks_is_reached`).
+    ///
     /// What the blind contract had and the body does not meet:
     ///
-    /// - BLIND (a), F2, I-G: the floors are checked against `pool_bps` (as in `restart`):
-    ///   `requires`' third line, which the body does not check.
     /// - BLIND (c): the blind start rate of a program below its new floor was the floor or
     ///   what it has, nothing between. The body starts it at whatever is free up to the
     ///   floor; the rest is a deficit [`Core::fund`] makes up.
@@ -1688,7 +1680,6 @@ impl Core {
         requires
             core_inv(*old(self)),
             old(self).pool_bps + limits.min_bps <= u64::MAX,
-            floor_fits_or_not_at_all(*old(self), key, limits.min_bps),
         ensures
             core_inv(*final(self)),
             r is Err ==> same(*final(self), *old(self)),
@@ -1734,7 +1725,9 @@ impl Core {
                     &&& (r is Ok <==> {
                         &&& p.mode is Inelastic
                         &&& limits_valid(limits)
-                        &&& sum_floor(old(self).progs@) - floor_of(p) + limits.min_bps <= old(self).pool_bps
+                        &&& sum_floor(old(self).progs@) - floor_of(p) + limits.min_bps <= target(
+                            *old(self),
+                        )
                     })
                     &&& (r matches Ok(cmds) ==> {
                         &&& same_or_funded(m, q)
@@ -1770,8 +1763,8 @@ impl Core {
             return Err(ConfigError::Mode(key));
         }
         let floors = self.floors_without(i) + limits.min_bps;
-        if floors > self.pool_bps {
-            return Err(ConfigError::Floors(floors, self.pool_bps));
+        if floors > self.target_pool() {
+            return Err(ConfigError::Floors(floors, self.target_pool()));
         }
         let mux = p.mux;
         let others = self.committed() - mux;

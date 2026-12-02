@@ -1704,6 +1704,14 @@ by the difference (`tb_statmux::Controller::request_pool`: the decreases it need
 the next tick without hysteresis, and the pool shrinks only once the mux rates fit under
 it), and only then is it granted. A track that drops to a narrower mode does so at once and
 gives the rate back one second later, when its frames at the old rate have left the mux.
+While a smaller pool is on its way it is the pool every floor and need is checked against,
+in every call that takes one (`set_limits`, `set_inelastic`, `set_elastic`, `add_program`,
+`restart`): a floor that fits only the pool as it still is would keep the smaller one from
+ever being reached, and the track would wait for good. `restart` and `set_elastic` checked
+against the pool as it was until 2026-12-02 **[fixed]** (`tb-statmux` tests
+`a_floor_accepted_while_the_pool_shrinks_fits_the_smaller_pool`,
+`a_floor_accepted_by_set_elastic_while_the_pool_shrinks_is_reached`); a step or a return from
+passthrough whose floor does not fit the smaller pool is now refused.
 Checked on nixark (2026-11-28) with three live 720p programs filling the pool: a program
 gave up about 370 kbit/s before each grant, the track's frames were 1536 bytes in 5.1 and 768
 in stereo, and the self-check found nothing. An E-AC-3 `auto` track takes the same path: its

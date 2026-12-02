@@ -305,7 +305,8 @@ impl Controller {
     /// rate of a passed-through stream ([`Controller::set_elastic`] with a later
     /// `release_at`), the mux keeps it until the later of the two times. Refused, with
     /// nothing changed, when the limits are not valid or the floors (and needs) with the new
-    /// one do not fit the pool.
+    /// one do not fit the pool, or the smaller pool asked for if one is on its way
+    /// ([`Controller::request_pool`]).
     ///
     /// A step the caller cannot make after all (the new encoder does not open) is taken back
     /// by a second call with the old limits: the old stream goes on at the rate returned,
@@ -409,7 +410,9 @@ impl Controller {
     /// it), as after [`Controller::restart`]; the returned commands set the encoder to it and
     /// raise the mux at once if it is more. If it is less, the mux keeps the rate it has until
     /// `release_at`, when the passed-through stream's last access units have left the mux, and
-    /// is then lowered by [`Controller::poll`].
+    /// is then lowered by [`Controller::poll`]. Refused, with nothing changed, when the limits
+    /// are not valid or the floors (and needs) with the new one do not fit the pool, or the
+    /// smaller pool asked for if one is on its way ([`Controller::request_pool`]).
     pub fn set_elastic(
         &mut self,
         key: ProgramKey,
@@ -1797,8 +1800,9 @@ mod blind_contract_tests {
     /// `set_limits`, `set_inelastic`, `add_program` and `request_pool` do), so it accepts a
     /// floor with which the smaller pool can never be reached: whoever waits for it (an
     /// audio track's wider mode, `video.rs` `flex.step`) waits for good.
+    ///
+    /// Fixed: checked against the pool on its way; this restart is refused.
     #[test]
-    #[ignore = "fails: F2, restart checks the floors against the pool, not the pool on its way"]
     fn a_floor_accepted_while_the_pool_shrinks_fits_the_smaller_pool() {
         let pool = 10 * M;
         let (c, cmds) = Controller::new(
@@ -1833,8 +1837,9 @@ mod blind_contract_tests {
     /// reached. Here the smaller pool IS reached, below the floors, and the program that
     /// came back from passthrough stays under its floor for good, with rate left over that
     /// nobody may take.
+    ///
+    /// Fixed: checked against the pool on its way; this `set_elastic` is refused.
     #[test]
-    #[ignore = "fails: F2, set_elastic checks the floors against the pool, not the pool on its way"]
     fn a_floor_accepted_by_set_elastic_while_the_pool_shrinks_is_reached() {
         let pool = 10 * M;
         let (c, cmds) = Controller::new(

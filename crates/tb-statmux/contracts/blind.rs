@@ -1204,7 +1204,8 @@ pub open spec fn increases_post(pre: Core, post: Core, want: Seq<u64>, cmds: Seq
 //     start rate is 0 and an `Encoder { bps: 0 }` would be commanded. Not excluded here.
 // V4  Which pool "fits" means while a smaller pool is on its way: formalized as the target
 //     pool everywhere a floor or need is accepted (else I-G breaks and the smaller pool may
-//     never be reached). Which pool funding draws on: the docs say "under the smaller pool"
+//     never be reached). (Right all along: `restart` and `set_elastic` checked against
+//     `pool_bps`, F2, fixed 2026-12-02; SPEC §8.5 says which pool now.) Which pool funding draws on: the docs say "under the smaller pool"
 //     only for `increases`; for `fund` both are allowed here between the two bounds.
 // V5  ticket: what a second ticket for the same lowering does; whether ticket 0 ("none")
 //     can be reported; ticket order at u32 wrap; whether tickets continue across a restart
