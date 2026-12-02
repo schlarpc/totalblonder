@@ -132,27 +132,34 @@ impl Estimate {
         Estimate { bytes: prior, surprise: 0, seen: 0 }
     }
 
-    /// One decoder of the kind was measured to take `measured` bytes.
+    /// One decoder of the kind was measured to take `measured` bytes. The first measurement
+    /// takes the prior's place (a prior is a guess: the kind is taken to need what it was
+    /// measured to need, more or less than was guessed); later ones raise the estimate.
     ///
-    /// Proven: the estimate covers the measurement and never falls; the surprise covers the
-    /// amount by which the measurement exceeded the estimate, and never falls.
+    /// Proven: the estimate covers the measurement; after the first measurement it never
+    /// falls; the surprise never falls, and covers the amount by which the measurement
+    /// exceeded the estimate made before it (the prior, for the first).
     pub fn observe(&mut self, measured: u64)
         ensures
             final(self).bytes >= measured,
-            final(self).bytes >= old(self).bytes,
-            final(self).bytes == if measured > old(self).bytes {
+            old(self).seen == 0 ==> final(self).bytes == measured,
+            old(self).seen > 0 ==> final(self).bytes >= old(self).bytes,
+            old(self).seen > 0 ==> final(self).bytes == if measured > old(self).bytes {
                 measured
             } else {
                 old(self).bytes
             },
             final(self).surprise >= old(self).surprise,
             measured > old(self).bytes ==> final(self).surprise >= measured - old(self).bytes,
+            final(self).seen > 0,
     {
         if measured > self.bytes {
             let over = measured - self.bytes;
             if over > self.surprise {
                 self.surprise = over;
             }
+            self.bytes = measured;
+        } else if self.seen == 0 {
             self.bytes = measured;
         }
         if self.seen < u64::MAX {

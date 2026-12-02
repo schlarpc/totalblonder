@@ -30,6 +30,7 @@
 //! | [`telemetry`] | Metrics over OpenTelemetry, interval summaries, process statistics |
 #![forbid(unsafe_code)]
 
+pub mod admit;
 pub mod audio;
 pub mod audio_routes;
 pub mod calibration;

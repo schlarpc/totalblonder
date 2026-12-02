@@ -355,6 +355,23 @@ impl Place {
         self.admission.publish_levels(&g);
     }
 
+    /// The card has memory for this input's decoder now (`surface::Regions::allowed`): the
+    /// governor may move it there, as it moves any input up.
+    pub fn allow_card(&mut self) {
+        if self.admission.hw == HwDecode::Off || self.card {
+            return;
+        }
+        self.card = true;
+        if let Some(id) = self.id {
+            let mut g = self
+                .admission
+                .governor
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            g.set_top(id, Level::Card);
+        }
+    }
+
     /// The input starts a session: what was counted of the one before is forgotten, and the
     /// governor does not count this one's first pictures ([`Governor::session`]).
     pub fn session(&mut self) {

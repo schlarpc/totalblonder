@@ -724,6 +724,7 @@ pub fn run_decoder(
     let mut fell_back = false;
     // the input's place as measured, and whether the governor has moved it from the table's
     let mut load = admission.enter(name, target.priority.clone(), on_card);
+    let mut reported = Instant::now();
     let mut moved = false;
     // The input's stamps, carried on across its jumps, and its runs (`continuity`).
     let mut cont = crate::continuity::Continuity::new();
@@ -1446,6 +1447,31 @@ pub fn run_decoder(
         // Where the governor has the input now: a move makes the worker open its decoder
         // anew in the other place (pictures again from the next key frame).
         stats.behind_packets.add(load.take_skipped());
+        // What the hub admits decoders by (`admit`): this input's kind and where it is
+        // decoded, about once a second; and its leave to go onto the card, when the card has
+        // memory for a decoder it had none for at the start.
+        if let Some((regions, index, _)) = &target.card
+            && reported.elapsed() >= Duration::from_secs(1)
+        {
+            reported = Instant::now();
+            let kind = seat.as_ref().and_then(Seat::kind);
+            regions.report(
+                *index,
+                kind.as_ref()
+                    .map_or(crate::admit::UNKNOWN, crate::admit::kind_key),
+                seat.as_ref()
+                    .is_some_and(|s| s.placement() == Placement::Device),
+                kind.as_ref().map_or(0, crate::admit::region_need),
+            );
+            if !on_card && regions.allowed(*index) {
+                on_card = true;
+                load.allow_card();
+                tracing::info!(
+                    input = name,
+                    "the card has memory for this input's decoder now"
+                );
+            }
+        }
         if let Some(level) = load.poll(Instant::now())
             && let Some(st) = seat.as_mut()
         {

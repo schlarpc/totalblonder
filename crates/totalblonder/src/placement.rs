@@ -347,6 +347,17 @@ impl Governor {
         }
     }
 
+    /// The best place the input may have changed: the card has memory for its decoder now
+    /// (`crate::admit`), or has none any more. An input above its new top comes down to it at
+    /// once; one below goes up as any input does, when its hold is over and the place has
+    /// room.
+    pub fn set_top(&mut self, id: usize, top: Level) {
+        if let Some(Some(e)) = self.inputs.get_mut(id) {
+            e.top = top;
+            e.level = e.level.min(top);
+        }
+    }
+
     /// What the input takes in software, once its kind is known.
     pub fn set_cost(&mut self, id: usize, cost: f64) {
         if let Some(Some(e)) = self.inputs.get_mut(id) {
@@ -825,6 +836,16 @@ mod tests {
         run(&mut g, &[id], t0, 0, 200, |_, _| false);
         assert_eq!(g.level(id), Some(Level::Software));
         assert!(g.take_moves().is_empty());
+        // the card has memory for it now (`admit`): it goes up as any input does
+        g.set_top(id, Level::Card);
+        run(&mut g, &[id], t0, 200, 200, |_, _| false);
+        assert_eq!(g.level(id), Some(Level::Card));
+        assert_eq!(g.take_moves().len(), 1);
+        // and none any more: it comes down at once, and stays
+        g.set_top(id, Level::Software);
+        assert_eq!(g.level(id), Some(Level::Software));
+        run(&mut g, &[id], t0, 400, 200, |_, _| false);
+        assert_eq!(g.level(id), Some(Level::Software));
     }
 
     #[test]

@@ -402,14 +402,20 @@ fn a_grant_leaves_the_floor_and_the_promises() {
     assert_eq!(b.promised, 0);
     assert!(!b.grant(u64::MAX, u64::MAX, true));
 
+    // the first measurement takes the prior's place, lower or higher
     let mut e = Estimate::new(100);
     e.observe(60);
-    assert_eq!((e.bytes, e.surprise, e.seen), (100, 0, 1));
-    e.observe(130);
-    assert_eq!((e.bytes, e.surprise), (130, 30));
+    assert_eq!((e.bytes, e.surprise, e.seen), (60, 0, 1));
+    e.observe(50);
+    assert_eq!((e.bytes, e.surprise), (60, 0));
+    e.observe(90);
+    assert_eq!((e.bytes, e.surprise), (90, 30));
+    e.observe(100);
+    assert_eq!((e.bytes, e.surprise), (100, 30));
+    assert_eq!(e.promise(), Some(130));
+    let mut e = Estimate::new(100);
     e.observe(140);
-    assert_eq!((e.bytes, e.surprise), (140, 30));
-    assert_eq!(e.promise(), Some(170));
+    assert_eq!((e.bytes, e.surprise), (140, 40));
 }
 
 #[test]

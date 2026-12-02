@@ -232,9 +232,11 @@ pub struct CardSetup {
     pub decoders: usize,
     /// Bytes of each region.
     pub region_bytes: u64,
-    /// Device memory a decoder worker takes for each input
-    /// ([`crate::surface::worker_device_bytes`]).
+    /// Device memory a decoder worker is taken to need for each input until one was measured
+    /// ([`crate::surface::worker_device_bytes`]; `crate::admit`).
     pub worker_bytes: u64,
+    /// Where what the decoders were measured to take is kept from start to start.
+    pub state: Option<crate::tables::StateFile>,
     /// Bytes of the conversion path's part of the device arena
     /// ([`crate::devconv::device_bytes`], counted in the arena's size by [`arena_sizes`]).
     pub conv_bytes: u64,
@@ -2557,17 +2559,71 @@ pub fn run<D: SurfaceDevice>(
     // threads, which wait for it before they start their workers. The batches are set up on
     // the device first: a picture converted into a batch's planes before that would be wiped.
     let mut dc: Option<DevConv> = None;
+    // The decoders on the card (`admit`): the ledger, the bytes of the regions exported, the
+    // table the decoder threads report to, the state file.
+    let mut ledger: Option<crate::admit::Decoders> = None;
+    let mut regions_bytes = 0u64;
+    let card_live = card.as_ref().map(|c| (c.regions.clone(), c.state.clone()));
+    let extents_bytes = |eng: &Engine<D>, mem: &Option<crate::memory::Memory>| {
+        eng.dev().arenas().device
+            + mem.as_ref().map_or(0, |m| {
+                m.extent_bytes() * eng.enc().extent_stats().map_or(0, |s| s.mapped as u64)
+            })
+    };
     if let Some(c) = card {
         let mode = match eng.settle() {
             Ok(()) => {
                 dc = DevConv::new(&mut eng, c.conv_bytes, c.stage_bytes, c.stats);
                 match dc.as_mut() {
-                    Some(d) if c.keep => d.shares_mut().export_regions(
-                        eng.dev_mut(),
-                        c.decoders,
-                        c.region_bytes,
-                        c.worker_bytes,
-                    ),
+                    Some(d) if c.keep => {
+                        // Which decoders the card's free memory holds, by what decoders
+                        // were measured to take (the last run's, from the state file), and
+                        // the region each gets: as large as the inputs' pictures needed.
+                        let saved = c
+                            .state
+                            .as_ref()
+                            .and_then(|f| f.get(crate::admit::MEMBER))
+                            .map(|v| crate::admit::Saved::from_json(&v))
+                            .unwrap_or_default();
+                        let mut l = crate::admit::Decoders::new(
+                            crate::memory::FREE_FLOOR,
+                            c.worker_bytes,
+                            &saved,
+                        );
+                        let len = l
+                            .region_at_start(crate::surface::MIN_REGION_BYTES, c.region_bytes)
+                            & !((1 << 20) - 1);
+                        let on = match eng.dev().mem_bytes() {
+                            Some((free, total)) => {
+                                let ours = extents_bytes(&eng, &mem);
+                                let on = l.start(
+                                    total.saturating_sub(free).saturating_sub(ours),
+                                    free,
+                                    c.decoders,
+                                    len,
+                                    timing.p0,
+                                );
+                                ledger = Some(l);
+                                on
+                            }
+                            // (a device that does not say: every decoder, as before)
+                            None => vec![true; c.decoders],
+                        };
+                        let mode = d.shares_mut().export_regions(eng.dev_mut(), &on, len);
+                        match &mode {
+                            CardMode::Regions(v) => {
+                                regions_bytes = len
+                                    * v.iter()
+                                        .filter(|s| {
+                                            matches!(s, crate::surface::RegionSlot::Region(_))
+                                        })
+                                        .count() as u64;
+                            }
+                            // (surfaces are the workers' own: nothing is admitted here)
+                            _ => ledger = None,
+                        }
+                        mode
+                    }
                     Some(_) => CardMode::Off,
                     None => {
                         tracing::error!(
@@ -2751,6 +2807,7 @@ pub fn run<D: SurfaceDevice>(
     let mut k: u64 = 0;
     // The hub is making up frame periods it missed ([`MAX_BEHIND`]).
     let mut catching = false;
+    let mut next_admit = 0u64;
     loop {
         let t = timing.p0 + k * tick;
         let wake = t.saturating_sub(timing.delay);
@@ -2761,6 +2818,37 @@ pub fn run<D: SurfaceDevice>(
         // wait: SPEC §13.4).
         if let Some(m) = mem.as_mut() {
             m.poll(&mut eng, wake);
+        }
+        // The decoders on the card, once a second (`admit`): what the decoder threads report
+        // and the card's memory as the memory thread read it; the decoders are measured, and
+        // inputs that wait for the card are let onto it as far as the budget grants.
+        if wake >= next_admit
+            && let (Some(l), Some(m), Some((regions, state))) =
+                (ledger.as_mut(), mem.as_ref(), card_live.as_ref())
+            && let Some((free, total)) = m.card()
+        {
+            next_admit = wake + HZ;
+            regions.reports(|i, kind, on_card, need| l.report(i, kind, on_card, need));
+            let ours = extents_bytes(&eng, &mem) + regions_bytes;
+            let not_ours = total.saturating_sub(free).saturating_sub(ours);
+            for i in l.sample(wake, not_ours, free) {
+                regions.allow(i);
+            }
+            if let (Some(s), Some(file)) = (l.take_saved(), state.clone()) {
+                let (on, all) = l.counts();
+                tracing::info!(
+                    on_card = on,
+                    inputs = all,
+                    decoder_bytes = ?s.kinds,
+                    region_bytes = s.region,
+                    "decoders on the card: measured, and kept for the next start"
+                );
+                m.job(move || {
+                    if let Err(e) = file.update(crate::admit::MEMBER, |_| s.json()) {
+                        tracing::warn!("the decoders' measurements were not kept: {e}");
+                    }
+                });
+            }
         }
         // Membership decided at the last tick (SPEC §13.4): a program whose tables have gone
         // leaves every vector at once (its encoder released, its pictures back in the pool,

@@ -3442,7 +3442,7 @@ says (below). *restart*: refused.
   the CVCT's service location and what a receiver cached for the channel. A program made H.264
   takes picture memory from the spare slots; one made MPEG-2 takes a slot of an extent
   (below).
-- **The card's memory [built 2026-12-02: the encoder's sessions; proposed: the decoders]** (`tb-pool`,
+- **The card's memory [built 2026-12-02: the encoder's sessions, the decoders' admission]** (`tb-pool`,
   `tb_m2v_encoder` `tick/extents.rs`, `memory`, `video`). The pool of 2026-12-02 laid every batch out
   at start with a slot of its own for every program in every format of its ladder. On the
   plant (64 programs: 16 × 1080i, 32 × 720p, 16 × 480i, every input a 704×480 H.264 clip) it
@@ -3458,8 +3458,8 @@ says (below). *restart*: refused.
   |---|---|---|---|
   | The base arena | the server | the picture converter's tables and stages, the H.264 programs' pictures: as before | at start |
   | **Extents**: blocks of `[tuning.gpu] extent_mib` (256), each a driver allocation of its own | the server | the sessions that are open | mapped and unmapped at run time, by the memory thread |
-  | Picture regions: one per input decoded on the card (CUDA) | the server, written by the worker | proposed: the input (its pictures' size and bit depth, the pictures the pipeline holds). Today: one size for all, `surface::card_plan` | proposed: when the input's format is known, again when it changes. Today: at start |
-  | The decoders' own memory | the driver, inside the worker processes | not ours to size; proposed: measured. Today: budgeted at a constant | when a worker opens a decoder |
+  | Picture regions: one per input decoded on the card (CUDA) | the server, written by the worker | the inputs: what their pictures needed in the last run (size, bit depth, the pictures the pipeline holds), one size for all | at start (not yet: on air, when an input's format changes) |
+  | The decoders' own memory | the driver, inside the worker processes | not ours to size: measured, and admitted by the measurement | when a worker opens a decoder |
 
   *Extents and kinds.* A batch is still arrays over its sessions, and the kernels still run
   once per batch: that is what makes the encoder fast (below), and it means a batch cannot
@@ -3500,17 +3500,54 @@ says (below). *restart*: refused.
   `[tuning.gpu] extents_at_start` maps a number of extents before the first tick for a
   plant where it turns out to disturb.
 
-  *Decoders (proposed; not built).* The server cannot place a decoder's memory, so it measures it. It keeps, per
-  kind of input (codec, coded size, bit depth, and whether the decoder is the first of its
-  worker, which pays for the context), an **estimate**: the most a decoder of the kind was
-  ever measured to take, starting from a prior; and a **margin**: the largest amount by which
-  any measurement exceeded the estimate made before it. A decoder is admitted to the card
-  when the free memory the driver reports holds its estimate and margin, its picture region,
-  everything promised to decoders that have not taken their memory yet, and the floor
-  (512 MiB: what stays free for the driver). The measurement is
-  the fall of the card's free memory across the start of a decoder that started alone, less
-  what the server allocated itself in between, which it knows. An input not admitted is
-  decoded in software, as before: never refused.
+  *Decoders [built 2026-12-02; on NVIDIA not yet run]* (`admit`). The server cannot place
+  a decoder's memory, so it measures it. What it can read is the card's free memory (the
+  memory thread reads it once a second), and it knows what it holds itself: its arena, its
+  extents, the picture regions it exported. What else is in use is other processes' (read
+  once, before any decoder starts) and the decoders'. That remainder, taken when no decoder
+  is still starting (every promise is 20 s old), divided among the inputs that decode on the
+  card (each decoder thread reports its input's kind and place once a second) in
+  proportion to their kinds' estimates, is the **measurement** of each kind: with one kind
+  on the card, as on the plant, its mean, the workers' contexts included. A kind (codec,
+  coded size in macroblocks, bit depth) has an **estimate** (`tb_pool::budget::Estimate`):
+  the first measurement, then the most ever measured; and a **margin**: the most a
+  measurement ever exceeded the estimate made before it. Before any measurement the
+  estimate is the prior (`surface::worker_device_bytes`: 144 MiB a decoder of a worker of
+  eight, the constant the plan used before), and a kind never measured is taken as the
+  largest that was. The estimates are kept in the state file (`decoders`), so a start
+  admits by what the last run measured.
+
+  An input's decoder is let onto the card (`Budget::grant`) when the free memory read holds
+  its estimate and margin, its picture region if it gets one, everything promised to
+  decoders that are still starting, and the floor (512 MiB: what stays free for the
+  driver). At start the inputs are granted in their order as far as that goes and the rest
+  are decoded in software, as before: never refused. Every second after, the inputs that
+  wait are granted as far as the budget goes (after a measurement that came out below the
+  estimate, or when a decoder has left): the hub marks them (`surface::Regions::allow`),
+  their decoder threads raise the best place they may have (`placement::Governor::set_top`),
+  and the placement governor moves them onto the card as it moves any input up. An input
+  let on after the start has no picture region (a region is given to a decoder when its
+  thread starts): it is decoded on the card and its pictures come through host memory,
+  until the next start gives it one.
+
+  *Picture regions* are as large as the inputs' pictures need: a second of pictures and
+  sixteen (`admit::pictures_held`) of the input's coded size and bit depth
+  (`admit::region_need`: 23 MiB for 704×480 at 29.97 Hz, 137 MiB for 1080i, 101 MiB for
+  720p at 59.94 Hz, twice that at 10 bits). The decoder threads report what their inputs
+  need, the largest is kept in the state file, and the next start makes every region that
+  size (at most `[tuning.decode] decode_pool_mib`); the first start, which has seen no
+  picture, makes them 64 MiB. Not built: a region of its own size for each input, and a
+  region made or resized on air: the region is exported when the hub starts and handed to
+  the decoder when its thread starts, and an input whose pictures outgrow it gets the ones
+  that find no slot through host memory, as before (it costs CPU time, never pictures).
+
+  With the plant's numbers (`admit::tests::the_plant_s_inputs_all_come_onto_the_card`: a
+  16,380 MiB card, the server's 4,450 MiB of arena and nine extents, 300 MiB of the
+  driver's, 64 inputs of 704×480 whose decoders take 37 MiB): the first start takes a
+  decoder for 144 MiB and gives each a 64 MiB region, and 53 of 64 fit; twenty seconds on
+  the decoders are measured at 37 MiB and the other eleven are let on; the next start
+  admits all 64 with regions of 23 MiB, and 7,790 MiB of the card stay free (7,534 MiB
+  with the spare extent mapped), where 19 inputs were in software with 6,000 MiB free.
 
   *Who gives when memory is short (the rule for steps is built; taking decoders off the card is not).* Sessions come first: a program that is on air is coded,
   and a decoder on the card is a saving of CPU time. When a session needs an extent and the
@@ -3601,13 +3638,17 @@ says (below). *restart*: refused.
     `extents_at_start`, `move_mib`). The pool of 2026-12-02 is gone (`tb_pool::Class`,
     `tb_m2v_encoder::pool`, `[tuning.gpu] raster_sessions`; `spare_sessions` is the H.264
     pictures' alone). The server's reload and film tests on the AMD card with it: 16 passed (`TB_RELOAD_TEST_GPU=hip`, `TB_FILM_TEST_GPU=hip`, 2026-12-02).
-  - Not built: **the decoders' side.** Picture regions are still one size for every input,
-    made at start (`surface::card_plan`, `MIN_REGION_BYTES`, `worker_device_bytes`); no
-    decoder's memory is measured; `tb_pool::budget::Estimate` and promises are proven and
-    used by nothing; the budget is used for extents only (an extent is not taken unless
-    the driver reports it and 512 MiB free). So the encoder no longer holds memory it does
-    not use, and the decoders' plan at start now finds that memory free, but it still
-    divides it by the fixed 144 MiB and 64 MiB a decoder.
+  - Built: the decoders' admission (`admit::Decoders`, driven by the hub once a second;
+    `Regions::report`, `allow`; `Governor::set_top`; the state file's `decoders`). Tested as
+    a ledger with the plant's numbers, and the governor's part in `placement::tests`. **Not
+    run on a card:** regions and the admission are NVIDIA's path (CUDA exports regions; on
+    AMD the hub maps the workers' own surfaces and admits nothing), so on the AMD card
+    here only "nothing changes there" was run (the reload and film tests). The estimator's
+    assumption to check on the plant: that the card's memory in use, less the server's own,
+    less what was in use before any decoder started, is the decoders'.
+  - Not built: a picture region made or resized on air, or of a size of its own per input
+    (above); the measurement per worker process (the driver's per-process figures: NVML),
+    which would tell kinds apart when several are on the card at once.
   - Built: the moves against the real kernels (`tb-engine` test `moves`): seven sessions,
     interlaced with field prediction, B pictures and the temporal candidate, one of them
     moved, every session's bytes equal to the run without the move; on the reference adapter

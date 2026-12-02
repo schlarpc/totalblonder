@@ -504,8 +504,10 @@ with:
 - `keep_decoded_on_gpu` (true): pictures decoded on the card stay on the card and are
   scaled there. `false` brings them through host memory.
 - `decode_pool_mib` (256): the most card memory each input gets for its pictures. The server
-  shares what the card has free between the inputs. Those that do not fit are decoded in
-  software, and the server says so at start.
+  gives each what the inputs' pictures needed in the last run (64 MiB the first time), and
+  puts as many inputs' decoders on the card as its free memory holds, by what decoders were
+  measured to take (kept in the state file). Those that do not fit are decoded in software,
+  the server says so at start, and they are moved onto the card when it has room.
 - `inputs_per_worker` (1): how many inputs share one sandboxed decoder process. More than one
   saves about 90 MiB of card memory and 60 MiB of host memory for each input. But a worker
   that crashes or is killed then interrupts every input of its group, for the fraction of a

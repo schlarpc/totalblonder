@@ -22,7 +22,9 @@
 //! leaves `spare_extents` extents that hold nothing, or takes none: so the room a step down
 //! needs is not spent on a step up.
 
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::time::Duration;
 
 use tb_device::DevBuf;
@@ -44,8 +46,8 @@ pub trait ExtentSource: Send {
     fn make(&mut self, len: u64) -> Result<ExtentMem, String>;
     /// Frees memory [`ExtentSource::make`] gave.
     fn unmake(&mut self, mem: ExtentMem);
-    /// The card's free memory now, if the driver says.
-    fn free_bytes(&mut self) -> Option<u64>;
+    /// The card's free and total memory now, if the driver says.
+    fn mem_bytes(&mut self) -> Option<(u64, u64)>;
 }
 
 /// The hub's setup of its extents: what the arenas were sized with.
@@ -64,7 +66,20 @@ pub struct ExtentSetup {
 enum Req {
     Make,
     Unmake(ExtentMem),
+    /// Something to do off the tick thread (a write of the state file).
+    Job(Box<dyn FnOnce() + Send>),
 }
+
+/// The card's memory as the memory thread last read it: free and total bytes (`u64::MAX`:
+/// not read, or the driver does not say).
+#[derive(Debug)]
+struct CardMemory {
+    free: AtomicU64,
+    total: AtomicU64,
+}
+
+/// How often the memory thread reads the card's memory.
+const READ_EVERY: Duration = Duration::from_secs(1);
 
 enum Rep {
     Made(ExtentMem),
@@ -100,6 +115,7 @@ pub struct Memory {
     setup: ExtentSetup,
     tx: Sender<Req>,
     rx: Receiver<Rep>,
+    card: Arc<CardMemory>,
     /// A request is with the memory thread.
     pending: bool,
     /// Not before this time is the driver asked again.
@@ -126,19 +142,34 @@ impl std::fmt::Debug for Memory {
 /// The memory thread: one request at a time, each answered.
 fn serve(
     mut src: Box<dyn ExtentSource>,
-    len: u64,
-    floor: u64,
+    (len, floor): (u64, u64),
+    card: &CardMemory,
     rx: &Receiver<Req>,
     tx: &Sender<Rep>,
 ) {
     let budget = Budget::new(floor);
-    for req in rx {
+    let read = |src: &mut Box<dyn ExtentSource>| {
+        let (free, total) = src.mem_bytes().unwrap_or((u64::MAX, u64::MAX));
+        card.free.store(free, Ordering::Relaxed);
+        card.total.store(total, Ordering::Relaxed);
+    };
+    read(&mut src);
+    loop {
+        let req = match rx.recv_timeout(READ_EVERY) {
+            Ok(r) => r,
+            Err(RecvTimeoutError::Timeout) => {
+                read(&mut src);
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
         match req {
+            Req::Job(f) => f(),
             Req::Make => {
                 // (a copy: nothing here is a promise, the extent is taken at once)
                 let mut b = budget;
-                let granted = match src.free_bytes() {
-                    Some(free) if !b.grant(free, len, false) => Err(format!(
+                let granted = match src.mem_bytes() {
+                    Some((free, _)) if !b.grant(free, len, false) => Err(format!(
                         "the card has {} MiB free: not {} MiB for an extent beside the {} MiB \
                          that stay free",
                         free >> 20,
@@ -154,8 +185,12 @@ fn serve(
                 if tx.send(rep).is_err() {
                     return;
                 }
+                read(&mut src);
             }
-            Req::Unmake(mem) => src.unmake(mem),
+            Req::Unmake(mem) => {
+                src.unmake(mem);
+                read(&mut src);
+            }
         }
     }
 }
@@ -186,14 +221,20 @@ impl Memory {
         let (tx, thread_rx) = channel();
         let (thread_tx, rx) = channel();
         let (len, floor) = (setup.plan.bytes, setup.floor);
+        let card = Arc::new(CardMemory {
+            free: AtomicU64::new(u64::MAX),
+            total: AtomicU64::new(u64::MAX),
+        });
+        let seen = card.clone();
         std::thread::Builder::new()
             .name("video-memory".into())
-            .spawn(move || serve(src, len, floor, &thread_rx, &thread_tx))
+            .spawn(move || serve(src, (len, floor), &seen, &thread_rx, &thread_tx))
             .map_err(|e| format!("memory thread: {e}"))?;
         Ok(Some(Memory {
             setup,
             tx,
             rx,
+            card,
             pending: false,
             ask_at: 0,
             warn_at: 0,
@@ -206,6 +247,26 @@ impl Memory {
     /// The counters.
     pub fn stats(&self) -> MemoryStats {
         self.stats
+    }
+
+    /// The card's free and total memory as the memory thread last read them (about once a
+    /// second, and after every extent it took or freed). `None`: the driver does not say.
+    pub fn card(&self) -> Option<(u64, u64)> {
+        let (free, total) = (
+            self.card.free.load(Ordering::Relaxed),
+            self.card.total.load(Ordering::Relaxed),
+        );
+        (free != u64::MAX && total != u64::MAX).then_some((free, total))
+    }
+
+    /// Bytes of one extent.
+    pub fn extent_bytes(&self) -> u64 {
+        self.setup.plan.bytes
+    }
+
+    /// Has the memory thread do `f` (a write of the state file: nothing for the tick thread).
+    pub fn job(&self, f: impl FnOnce() + Send + 'static) {
+        let _ = self.tx.send(Req::Job(Box::new(f)));
     }
 
     /// Has the device and the encoder take an extent the thread made. `false`: no extent is
