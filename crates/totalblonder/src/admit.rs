@@ -123,6 +123,10 @@ struct Input {
     since: u64,
     /// The picture region it needs, as reported.
     need: u64,
+    /// Its program's importance, as reported.
+    prio: i32,
+    /// It was told to leave the card and its thread has not reported that it has.
+    leaving: bool,
 }
 
 /// The ledger of the decoders on one card.
@@ -137,6 +141,9 @@ pub struct Decoders {
     region: u64,
     /// Something changed that the state file does not have.
     dirty: bool,
+    /// Bytes of the card the server waits to take for itself (an extent a session needs):
+    /// no input is let on with them.
+    hold: u64,
 }
 
 impl Decoders {
@@ -165,6 +172,7 @@ impl Decoders {
             other: 0,
             region: saved.region,
             dirty: false,
+            hold: 0,
         }
     }
 
@@ -222,9 +230,10 @@ impl Decoders {
 
     /// What decoder thread `index` reports: its input's kind (once its pictures are seen),
     /// whether its decoder runs on the card now, and the picture region it needs.
-    pub fn report(&mut self, index: usize, kind: u32, on_card: bool, need: u64) {
+    pub fn report(&mut self, index: usize, kind: u32, on_card: bool, need: u64, prio: i32) {
         if let Some(i) = self.inputs.get_mut(index) {
-            (i.kind, i.on_card, i.need) = (kind, on_card, need);
+            (i.kind, i.on_card, i.need, i.prio) = (kind, on_card, need, prio);
+            i.leaving &= on_card;
         }
         if need > self.region {
             self.region = need;
@@ -281,7 +290,10 @@ impl Decoders {
                 continue;
             }
             let want = self.promise(self.inputs[k].kind);
-            if !self.budget.grant(free, want, true) {
+            if !self
+                .budget
+                .grant(free.saturating_sub(self.hold), want, true)
+            {
                 break;
             }
             let i = &mut self.inputs[k];
@@ -289,6 +301,72 @@ impl Decoders {
             let_on.push(k);
         }
         let_on
+    }
+
+    /// The server waits for `bytes` of the card for itself (0: no more): until then no
+    /// input is let on with them.
+    pub fn set_hold(&mut self, bytes: u64) {
+        self.hold = bytes;
+    }
+
+    /// The driver has no room for the `want` bytes a session's extent needs, with `free`
+    /// read: the inputs whose decoders leave the card for it, to software (SPEC §13.4).
+    ///
+    /// Sessions come first: a program on air is coded, and a decoder on the card is a saving
+    /// of CPU time. What must come free is `want`, the floor and what is promised, less what
+    /// is free and what the decoders already told to leave will give. The decoders of the
+    /// least important programs leave first (among equals, the one let on last), each
+    /// giving its kind's estimate. The selection is carried out only if it keeps the rule
+    /// proven in `tb_pool::select`: nobody leaves while less important ones together could
+    /// have covered the need. Inputs are degraded by this, never refused; they are let on
+    /// again when the card has room (and nothing is held).
+    pub fn evict(&mut self, want: u64, free: u64) -> Vec<usize> {
+        use tb_pool::select::{Cand, Pick, sound};
+        let leaving: u64 = self
+            .inputs
+            .iter()
+            .filter(|i| i.leaving)
+            .map(|i| self.estimate(i.kind).bytes)
+            .sum();
+        let need = want
+            .saturating_add(self.budget.floor)
+            .saturating_add(self.budget.promised)
+            .saturating_sub(free.saturating_add(leaving));
+        if need == 0 {
+            return Vec::new();
+        }
+        let cands: Vec<Cand> = self
+            .inputs
+            .iter()
+            .map(|i| Cand {
+                prio: i.prio,
+                most: match i.on_card && i.allowed && !i.leaving {
+                    true => self.estimate(i.kind).bytes,
+                    false => 0,
+                },
+            })
+            .collect();
+        let mut order: Vec<usize> = (0..cands.len()).filter(|&k| cands[k].most > 0).collect();
+        order.sort_by_key(|&k| (cands[k].prio, std::cmp::Reverse(k)));
+        let (mut picks, mut gain) = (Vec::new(), 0u64);
+        for k in order {
+            if gain >= need {
+                break;
+            }
+            gain = gain.saturating_add(cands[k].most);
+            picks.push(Pick {
+                cand: k,
+                gain: cands[k].most,
+            });
+        }
+        if !sound(&cands, need, &picks) {
+            return Vec::new();
+        }
+        let out: Vec<usize> = picks.iter().map(|p| p.cand).collect();
+        for &k in &out {
+            (self.inputs[k].allowed, self.inputs[k].leaving) = (false, true);
+        }
+        out
     }
 
     /// Inputs let onto the card, and inputs in all.
@@ -388,7 +466,7 @@ mod tests {
         p.decoders = 53 * 37 * MIB;
         let key = kind_key(&sd());
         for (i, on) in on.iter().enumerate() {
-            d.report(i, key, *on, region_need(&sd()));
+            d.report(i, key, *on, region_need(&sd()), 0);
         }
         // while they start nothing is measured, and nobody else is promised their memory
         assert!(d.sample(HZ, p.not_ours(), p.free()).is_empty());
@@ -399,7 +477,7 @@ mod tests {
         assert_eq!(more, (53..64).collect::<Vec<_>>());
         assert_eq!(d.counts(), (64, 64));
         for i in more {
-            d.report(i, key, true, region_need(&sd()));
+            d.report(i, key, true, region_need(&sd()), 0);
         }
         p.decoders = 64 * 37 * MIB;
         assert!(d.sample(3 * SETTLE, p.not_ours(), p.free()).is_empty());
@@ -446,7 +524,7 @@ mod tests {
         let on = d.start(0, free, 5, 24 * MIB, 0);
         assert_eq!(on, [true, true, true, false, false]);
         for (i, on) in on.iter().enumerate() {
-            d.report(i, key, *on, 24 * MIB);
+            d.report(i, key, *on, 24 * MIB, 0);
         }
         // they take 45 MiB each: the estimate is 45, the margin 8
         let (ours, decoders) = (3 * 24 * MIB, 3 * 45 * MIB);
@@ -456,7 +534,7 @@ mod tests {
         assert!(d.sample(2 * SETTLE, 3 * 40 * MIB, free).is_empty());
         assert_eq!(d.promise(key), 53 * MIB);
         // one leaves the card: its memory is free, and one that waited is let on
-        d.report(0, key, false, 24 * MIB);
+        d.report(0, key, false, 24 * MIB, 0);
         let now = d.sample(3 * SETTLE, 2 * 45 * MIB, free + 45 * MIB);
         assert_eq!(now, [3]);
         // (what it was promised counts until it has settled)
@@ -464,5 +542,57 @@ mod tests {
             d.sample(3 * SETTLE + HZ, 2 * 45 * MIB, free + 45 * MIB)
                 .is_empty()
         );
+    }
+
+    /// The driver has no room for an extent a session needs: decoders leave the card for
+    /// it, the least important programs' first and no more than the need; while they are
+    /// leaving nobody else is told to; while the extent is waited for nobody is let on;
+    /// afterwards the ones that left come back as the card has room.
+    #[test]
+    fn decoders_leave_the_card_for_an_extent() {
+        let key = kind_key(&sd());
+        let saved = Saved {
+            kinds: vec![(key, 40 * MIB, 0)],
+            region: 24 * MIB,
+        };
+        let floor = 512 * MIB;
+        let mut d = Decoders::new(floor, 144 * MIB, &saved);
+        let free0 = floor + 8 * 64 * MIB + 100 * MIB;
+        let on = d.start(0, free0, 8, 24 * MIB, 0);
+        assert!(on.iter().all(|x| *x));
+        // importance: inputs 0..4 are 5, 4 and 5 are 1, 6 and 7 are 0
+        let prio = |i: usize| [5, 5, 5, 5, 1, 1, 0, 0][i];
+        let report = |d: &mut Decoders, off: &[usize]| {
+            for i in 0..8 {
+                d.report(i, key, !off.contains(&i), 24 * MIB, prio(i));
+            }
+        };
+        report(&mut d, &[]);
+        let free = free0 - 8 * 64 * MIB;
+        assert!(d.sample(SETTLE, 8 * 40 * MIB, free).is_empty());
+        // an extent of 256 MiB: 100 MiB are free beyond the floor, so 156 MiB must come
+        // free: four decoders of 40 MiB, the two of importance 0 and the two of 1
+        d.set_hold(256 * MIB);
+        let out = d.evict(256 * MIB, free);
+        assert_eq!(out, [7, 6, 5, 4]);
+        // (asked again before they have left: nobody else)
+        assert!(d.evict(256 * MIB, free).is_empty());
+        report(&mut d, &[4, 5, 6, 7]);
+        let free = free + 4 * 40 * MIB;
+        assert!(d.evict(256 * MIB, free).is_empty());
+        // held: none of them is let back on, though there is room for them
+        assert!(d.sample(2 * SETTLE, 4 * 40 * MIB, free).is_empty());
+        // the extent is taken: 4 MiB are free beyond the floor, nobody comes back
+        d.set_hold(0);
+        let free = free - 256 * MIB;
+        assert!(d.sample(3 * SETTLE, 4 * 40 * MIB, free).is_empty());
+        // and when the extent has gone back to the driver, they do
+        let back = d.sample(4 * SETTLE, 4 * 40 * MIB, free + 256 * MIB);
+        assert_eq!(back, [4, 5, 6, 7]);
+        // a need that even every decoder cannot cover: all leave, the least important first
+        report(&mut d, &[]);
+        d.sample(6 * SETTLE, 8 * 40 * MIB, free);
+        let out = d.evict(4096 * MIB, free);
+        assert_eq!(out, [7, 6, 5, 4, 3, 2, 1, 0]);
     }
 }

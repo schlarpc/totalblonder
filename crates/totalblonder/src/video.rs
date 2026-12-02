@@ -2844,11 +2844,20 @@ pub fn run<D: SurfaceDevice>(
             && let Some((free, total)) = m.card()
         {
             next_admit = wake + HZ;
-            regions.reports(|i, kind, on_card, need| l.report(i, kind, on_card, need));
+            regions.reports(|i, kind, on_card, need, prio| l.report(i, kind, on_card, need, prio));
             let ours = extents_bytes(&eng, &mem) + regions_bytes;
             let not_ours = total.saturating_sub(free).saturating_sub(ours);
+            // A session waits for an extent the driver has no room for: decoders leave the
+            // card for it, the least important programs' first (SPEC §13.4), and nobody is
+            // let on meanwhile.
+            l.set_hold(if m.starved() { m.extent_bytes() } else { 0 });
+            if m.starved() {
+                for i in l.evict(m.extent_bytes(), free) {
+                    regions.allow(i, false);
+                }
+            }
             for i in l.sample(wake, not_ours, free) {
-                regions.allow(i);
+                regions.allow(i, true);
             }
             if let (Some(s), Some(file)) = (l.take_saved(), state.clone()) {
                 let (on, all) = l.counts();

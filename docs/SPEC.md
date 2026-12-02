@@ -3575,7 +3575,7 @@ says (below). *restart*: refused.
   admits all 64 with regions of 23 MiB, and 7,790 MiB of the card stay free (7,534 MiB
   with the spare extent mapped), where 19 inputs were in software with 6,000 MiB free.
 
-  *Who gives when memory is short (the rule for steps is built; taking decoders off the card is not).* Sessions come first: a program that is on air is coded,
+  *Who gives when memory is short [built 2026-12-02; on NVIDIA not yet run].* Sessions come first: a program that is on air is coded,
   and a decoder on the card is a saving of CPU time. When a session needs an extent and the
   driver has no room for one, decoders are taken off the card (to software) for the bytes an
   extent needs: the least important first, and no input while less important ones together
@@ -3694,9 +3694,20 @@ says (below). *restart*: refused.
     each fail a test: seven change the bytes on the card, the eighth the ticks on the model
     device (`a_moved_session_s_frames_keep_their_ticks`).
   - Built: the overload governor's selections checked by the proven rule (`overload::sound`).
-  - Not built: **taking decoders off the card for an extent** (objective 6 for memory): the
-    placement governor has no memory reason to move an input. When the driver has no room
-    for an extent the session that needs it waits and the log says so.
+  - Built: decoders leave the card for an extent (`admit::Decoders::evict`, from the hub
+    when `Memory::starved`: a session waits for an extent and the driver refused it). What
+    must come free is the extent, the floor and what is promised, less what is free and
+    what decoders already told to leave will give; the decoders of the least important
+    programs leave first, each giving its kind's estimate, and the selection is carried out
+    only if `tb_pool::select::sound` passes it (objective 6: nobody leaves while less
+    important ones together could have covered the need). Their threads are told
+    (`Regions::allow(i, false)`), the placement governor has them in software at once
+    (`set_top`), and while the extent is waited for nobody is let on (`set_hold`); they
+    come back when the card has room. Tested as a ledger
+    (`decoders_leave_the_card_for_an_extent`); not run on a card (above). **Not built:** a
+    program of lower importance stepping down to make room (when no decoder is left on the
+    card to give, the session still waits, and the log says so); the picture regions of
+    decoders that left stay exported.
   - Not proven or modeled: that the overload governor's selection is the one of least
     picture lost (its tests), and the placement governor's liveness (`placement::tests`: no
     place an input cannot leave; an input that keeps up goes back up).

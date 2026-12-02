@@ -1462,14 +1462,27 @@ pub fn run_decoder(
                 seat.as_ref()
                     .is_some_and(|s| s.placement() == Placement::Device),
                 kind.as_ref().map_or(0, crate::admit::region_need),
+                target.priority.get(),
             );
-            if !on_card && regions.allowed(*index) {
-                on_card = true;
-                load.allow_card();
-                tracing::info!(
-                    input = name,
-                    "the card has memory for this input's decoder now"
-                );
+            match regions.word(*index) {
+                Some(true) if !on_card => {
+                    on_card = true;
+                    load.allow_card(true);
+                    tracing::info!(
+                        input = name,
+                        "the card has memory for this input's decoder now"
+                    );
+                }
+                Some(false) if on_card => {
+                    on_card = false;
+                    load.allow_card(false);
+                    tracing::warn!(
+                        input = name,
+                        "this input's decoder leaves the card: its memory is needed for a \
+                         program's session"
+                    );
+                }
+                _ => {}
             }
         }
         if let Some(level) = load.poll(Instant::now())

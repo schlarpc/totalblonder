@@ -355,20 +355,21 @@ impl Place {
         self.admission.publish_levels(&g);
     }
 
-    /// The card has memory for this input's decoder now (`surface::Regions::allowed`): the
-    /// governor may move it there, as it moves any input up.
-    pub fn allow_card(&mut self) {
-        if self.admission.hw == HwDecode::Off || self.card {
+    /// The hub's word (`surface::Regions::word`). `on`: the card has memory for this input's
+    /// decoder now, and the governor may move it there, as it moves any input up. Not `on`:
+    /// its decoder leaves the card (the governor has it in software from its next report).
+    pub fn allow_card(&mut self, on: bool) {
+        if self.admission.hw == HwDecode::Off || self.card == on {
             return;
         }
-        self.card = true;
+        self.card = on;
         if let Some(id) = self.id {
             let mut g = self
                 .admission
                 .governor
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            g.set_top(id, Level::Card);
+            g.set_top(id, if on { Level::Card } else { Level::Software });
         }
     }
 

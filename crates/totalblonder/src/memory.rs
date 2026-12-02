@@ -122,6 +122,8 @@ pub struct Memory {
     ask_at: u64,
     /// Not before this time is a refusal logged again.
     warn_at: u64,
+    /// The last request was refused.
+    starved: bool,
     /// Since when more extents than wanted hold nothing.
     idle_since: Option<u64>,
     /// A switch waits for room: one more extent than `spare` is wanted until it is there.
@@ -238,6 +240,7 @@ impl Memory {
             pending: false,
             ask_at: 0,
             warn_at: 0,
+            starved: false,
             idle_since: None,
             wanted: false,
             stats: MemoryStats::default(),
@@ -345,10 +348,12 @@ impl Memory {
         match self.rx.try_recv() {
             Ok(Rep::Made(mem)) => {
                 self.pending = false;
+                self.starved = false;
                 self.adopt(eng, mem);
             }
             Ok(Rep::Refused(e)) => {
                 self.pending = false;
+                self.starved = true;
                 self.stats.refused += 1;
                 self.ask_at = now + ASK_AGAIN_AFTER;
                 // (said once in a while: it is asked again every second)
@@ -366,6 +371,7 @@ impl Memory {
         if st.spare > self.setup.plan.spare as usize {
             self.wanted = false;
         }
+        self.starved &= self.wanted;
         if st.spare < want {
             self.idle_since = None;
             if !self.pending && now >= self.ask_at && st.mapped < st.cap {
@@ -400,6 +406,12 @@ impl Memory {
                 eng.enc_mut().extent_map(k);
             }
         }
+    }
+
+    /// A session waits for an extent and the driver had no room for it when last asked:
+    /// something must give (`admit::Decoders::evict`).
+    pub fn starved(&self) -> bool {
+        self.wanted && self.starved
     }
 
     /// A session was refused for memory: one more extent is wanted.

@@ -678,7 +678,7 @@ pub enum RegionSlot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Grant {
     /// Decoded in software: the card has no memory for this input's decoder now
-    /// (`crate::admit`). It is let on when there is ([`Regions::allowed`]).
+    /// (`crate::admit`). It is let on when there is ([`Regions::word`]).
     Software,
     /// Pictures through host memory.
     Host,
@@ -694,7 +694,9 @@ struct Live {
     kind: u32,
     on_card: bool,
     need: u64,
-    allowed: bool,
+    prio: i32,
+    /// The hub's last word since the thread started: on the card, or off it.
+    word: Option<bool>,
 }
 
 /// The hub's answer on its way from the hub's thread, which knows it when its device is up,
@@ -726,7 +728,7 @@ impl Regions {
     /// A decoder thread's report, about once a second: its input's kind
     /// (`crate::admit::kind_key`; `UNKNOWN` until its pictures are seen), whether its
     /// decoder runs on the card now, and the picture region its input needs.
-    pub fn report(&self, index: usize, kind: u32, on_card: bool, need: u64) {
+    pub fn report(&self, index: usize, kind: u32, on_card: bool, need: u64, prio: i32) {
         let mut v = self.live.lock().unwrap_or_else(PoisonError::into_inner);
         if v.len() <= index {
             if index > 4096 {
@@ -734,32 +736,36 @@ impl Regions {
             }
             v.resize(index + 1, Live::default());
         }
-        (v[index].kind, v[index].on_card, v[index].need) = (kind, on_card, need);
+        let l = &mut v[index];
+        (l.kind, l.on_card, l.need, l.prio) = (kind, on_card, need, prio);
     }
 
-    /// Whether the hub has let decoder `index` onto the card since it was told
-    /// [`Grant::Software`].
-    pub fn allowed(&self, index: usize) -> bool {
+    /// The hub's last word to decoder `index` since its thread started: `Some(true)`, the
+    /// card has memory for its decoder now (after [`Grant::Software`], or after it was
+    /// told to leave); `Some(false)`, its decoder leaves the card (the memory is needed for
+    /// a session); `None`, nothing: what its grant said.
+    pub fn word(&self, index: usize) -> Option<bool> {
         let v = self.live.lock().unwrap_or_else(PoisonError::into_inner);
-        v.get(index).is_some_and(|l| l.allowed)
+        v.get(index).and_then(|l| l.word)
     }
 
-    /// The hub lets decoder `index` onto the card: the card has memory for its decoder now.
-    pub fn allow(&self, index: usize) {
+    /// The hub lets decoder `index` onto the card (`on`), or has it leave.
+    pub fn allow(&self, index: usize, on: bool) {
         let mut v = self.live.lock().unwrap_or_else(PoisonError::into_inner);
         if v.len() <= index && index <= 4096 {
             v.resize(index + 1, Live::default());
         }
         if let Some(l) = v.get_mut(index) {
-            l.allowed = true;
+            l.word = Some(on);
         }
     }
 
-    /// Every decoder thread's last report: index, kind, on the card, region needed.
-    pub fn reports(&self, mut f: impl FnMut(usize, u32, bool, u64)) {
+    /// Every decoder thread's last report: index, kind, on the card, region needed,
+    /// importance.
+    pub fn reports(&self, mut f: impl FnMut(usize, u32, bool, u64, i32)) {
         let v = self.live.lock().unwrap_or_else(PoisonError::into_inner);
         for (i, l) in v.iter().enumerate() {
-            f(i, l.kind, l.on_card, l.need);
+            f(i, l.kind, l.on_card, l.need, l.prio);
         }
     }
 
