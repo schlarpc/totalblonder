@@ -608,7 +608,8 @@ pub open spec fn tstd_mpeg2_post(level: int, vbv_bits: u64, bit_rate: u64, r: Ts
 }
 
 /// H.264 Table A-1: (MaxBR, MaxCPB) by level_idc, in units of cpbBrNalFactor bit/s and bits.
-/// [From memory of H.264 Annex A; the PDF is in the standards directory, no text extract.]
+/// [From memory of H.264 Annex A; the PDF is in the standards directory, no text extract.
+/// Compared 2026-12-02 with Table A-1 of the PDF (06/2026, p.298), every row: as here.]
 pub open spec fn avc_limits(level_idc: u8) -> Option<(int, int)> {
     if level_idc == 10 { Some((64int, 175int)) }
     else if level_idc == 9 { Some((128int, 350int)) }

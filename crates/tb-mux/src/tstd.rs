@@ -158,17 +158,15 @@ pub struct AvcHrd {
 }
 
 /// MaxBR and MaxCPB of H.264 Table A-1 (V16, p.298) by level_idc: the numbers of the table,
-/// in units of `cpbBrNalFactor` bit/s and bits for the byte stream. Level 1b is level_idc 9
-/// (or 11 with constraint_set3, which the caller maps to 9).
+/// in units of `cpbBrNalFactor` bit/s and bits for the byte stream, for every level of the
+/// table, 1 to 6.2 (levels 6, 6.1 and 6.2, level_idc 60 to 62, were missing until
+/// 2026-12-02). Level 1b is level_idc 9 (or 11 with constraint_set3, which the caller maps
+/// to 9). `None` for a level_idc the table does not have.
 pub const fn avc_level_limits(level_idc: u8) -> (r: Option<(u64, u64)>)
     ensures
         match r {
             Some((br, cpb)) => c::avc_limits(level_idc) == Some((br as int, cpb as int)),
-            // FAILS the blind contract as `c::avc_limits(level_idc).is_none()`: levels 6, 6.1
-            // and 6.2 of Table A-1 (level_idc 60, 61, 62) are not here. Stated as the code
-            // behaves so that the rest is checked.
-            None => c::avc_limits(level_idc).is_none() || level_idc == 60 || level_idc == 61
-                || level_idc == 62,
+            None => c::avc_limits(level_idc).is_none(),
         },
 {
     Some(match level_idc {
@@ -185,7 +183,9 @@ pub const fn avc_level_limits(level_idc: u8) -> (r: Option<(u64, u64)>)
         40 => (20_000, 25_000),
         41 | 42 => (50_000, 62_500),
         50 => (135_000, 135_000),
-        51 | 52 => (240_000, 240_000),
+        51 | 52 | 60 => (240_000, 240_000),
+        61 => (480_000, 480_000),
+        62 => (800_000, 800_000),
         _ => return None,
     })
 }
@@ -284,8 +284,7 @@ impl VideoTstd {
                 None => true,
             },
         ensures
-            // (not for levels 6 to 6.2: see `avc_level_limits`)
-            level_idc != 60 && level_idc != 61 && level_idc != 62 ==> c::tstd_h264_post(
+            c::tstd_h264_post(
                 profile_idc,
                 level_idc,
                 match hrd {
@@ -418,6 +417,11 @@ mod tests {
         let m = VideoTstd::h264(77, 30, None).unwrap();
         assert_eq!(m.rx_bps, 14_400_000);
         assert!(VideoTstd::h264(100, 43, None).is_none());
+        // Level 6.2, High profile: Rx = 1.2 × 1500 × 800,000; Rbx = 1200 × 800,000.
+        let t = VideoTstd::h264(100, 62, None).unwrap();
+        assert_eq!(t.rx_bps, 1_440_000_000);
+        assert_eq!(t.mb.rbx_bps, 960_000_000);
+        assert_eq!(t.eb_bytes, 960_000_000 / 8);
     }
 
     /// 192 kbit/s AC-3: 768 bytes, five packets a frame, 235 kbit/s (SPEC §6.2); 640 kbit/s

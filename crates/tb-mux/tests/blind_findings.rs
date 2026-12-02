@@ -195,9 +195,9 @@ fn the_smoothing_buffers_of_a_whole_table_set() {
 }
 
 /// H.264 Table A-1 has levels 6, 6.1 and 6.2 (level_idc 60, 61, 62; MaxBR 240 000, 480 000,
-/// 800 000); `avc_level_limits` says "None for a level H.264 does not define".
+/// 800 000); `avc_level_limits` says "None for a level H.264 does not define" and had none of
+/// the three (until 2026-12-02).
 #[test]
-#[ignore = "finding 3: levels 6 to 6.2 of H.264 Table A-1 are missing"]
 fn h264_levels_6_have_limits() {
     assert_eq!(tb_mux::tstd::avc_level_limits(60), Some((240_000, 240_000)));
     assert_eq!(tb_mux::tstd::avc_level_limits(61), Some((480_000, 480_000)));
