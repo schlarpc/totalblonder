@@ -385,6 +385,54 @@ fn rate_decrease_and_increase_take_effect_with_tickets() {
     eprintln!("lowest buffer fullness {lowest:.0} bits");
 }
 
+/// The question of finding 1 of `tb-m2v-rate`'s blind contracts, asked of H.264 (H.222.0
+/// 2.4.2.6: no access unit later than its decoding time). The server opens an H.264 encoder
+/// at its program's ceiling and gives it the statmux's grant before its first picture (the
+/// plant's start and a join: `X264::open` without a `Start`, then `set_rate`); the mux is told
+/// the grant. x264's buffer was filled for the ceiling at open (`vbv_buffer_init` of the
+/// opening buffer), and the worker's rate change sets the rate and the buffer's size, not
+/// what is in it. x264 holds the first picture to the new buffer all the same: here 414 kbit
+/// against the grant's 500 kbit, where the same picture without the change is 2.57 Mbit.
+/// The MPEG-2 model's gap is not in this path; this test is what says so.
+#[test]
+fn a_rate_set_before_the_first_picture_bounds_it() {
+    let (w, h, rate) = (1280, 720, FrameRate::Fps59_94);
+    let high = RateCap::with_standard_delay(12_000_000);
+    let low = RateCap::with_standard_delay(1_000_000);
+    let mut p = params(w, h, rate, Scan::Progressive, high.max_bps);
+    // a low CRF: the cap, not the quality target, decides the size
+    p.crf = 8;
+    let mut e = open(config(), p);
+    let src = Source::new(w, h);
+    let g = grid(rate, 0);
+    let r = run(
+        &mut e,
+        &src,
+        30,
+        &g,
+        |_| Vec::new(),
+        |i, e, _| {
+            if i == 0 {
+                e.set_rate(low).unwrap();
+            }
+        },
+    );
+    let first = r.aus.iter().min_by_key(|a| a.dts).unwrap();
+    let bits = first.data.len() as u64 * 8;
+    eprintln!(
+        "first picture {bits} bits; the grant's buffer {} bits",
+        low.vbv_bits
+    );
+    // (the cap decides: the picture is not small of its own)
+    assert!(bits > low.vbv_bits / 2);
+    assert!(
+        bits <= low.vbv_bits,
+        "the first picture has {bits} bits; a mux at the rate it was told delivers {} before \
+         its decoding time",
+        low.vbv_bits
+    );
+}
+
 #[test]
 fn a_session_with_hrd_signals_it_and_has_a_fixed_rate() {
     let (w, h, rate) = (704, 480, FrameRate::Fps29_97);
