@@ -2551,40 +2551,32 @@ Defect D: `mux_sync` rebuilds a per-stream program table every 30 s but clears o
 bytes of it and appends entries without limit. With input streaming, each program's write
 position advances 8 bytes per elementary stream per pass, through the following records and
 then past the end of the heap block into other memory; the CPU has no memory protection. The
-defect is proven in disassembly. Its consequences are inferred and have not been observed,
-because this unit has never had input (corruption-48 §2a). In MPTS mode the note estimates
-about 111 KB between the last stream's records and the end of the block, and "one to several
-days" to cross it, less if a counter is overwritten on the way (corruption-48 §2a
-"Consequences"). At 8 bytes per elementary stream per pass, a program with four streams
-advances 32 bytes per pass, which gives roughly 29 hours for 111 KB [I, arithmetic on the
-note's figures]. This is the defect that best fits the friend's report of corruption in MPTS
-mode (corruption-48 §0).
+defect is proven in disassembly (corruption-48 §2a) and seen on the live unit: at 97.5 h of
+uptime the two programs of stream 1 were writing 19 KB past the end of the table's mapping
+(corruption-48 §9). Nothing had broken, because the table sits in a 256 KB allocator block
+and the writes were still in that block's unused part [I]; they leave the block at about
+149.5 h of uptime with this line-up (corruption-48 §10.1). The table is never read by
+anything, so the only harm of the defect is where the stray writes land. This is the defect
+that best fits the friend's report of corruption in MPTS mode (corruption-48 §0).
 
-Nothing in the configuration prevents it (corruption-48 §2a "Workarounds"). Three operational
-mitigations are possible. All three are **untested**.
+Nothing in the configuration prevents it (corruption-48 §2a "Workarounds"). The mitigations:
 
-| Option | What it does | For | Against |
-|---|---|---|---|
-| 1. Restart `mux_sync` periodically from telnet (`kill`, then start it again) | Resets the table without a reboot | No carrier outage if the daemon restarts cleanly | `mux_sync` is the main control daemon that programs the FPGAs and modulators (firmware §3 inventory). What a restart does to RF output is unknown. Starting a daemon from a telnet shell and leaving it running is unproven on this shell |
-| 2. RAM-only binary patch after each boot | One instruction changed so the whole table is cleared each pass; the patched file replaces `/bin/mux_sync` in the RAM filesystem and the daemon is restarted (corruption-48 §2a "Workarounds") | Removes the defect instead of racing it; nothing persistent is changed | The patch is untested. It needs the restart of option 1 to work, an upload over FTP after every boot, and the owner's approval to run a modified binary |
-| 3. Monitor and reboot on a schedule | Reboot the box (telnet `epcs -c`, a documented method, manual §7) at a quiet time, at an interval shorter than the time to overrun | Uses only vendor-documented behavior | Every carrier is off the air for one boot time (not yet measured). Each reboot runs defect B unless Manual mode is set. The safe interval is not known |
+| Option | What it does | For | Against | State |
+|---|---|---|---|---|
+| 1. Patch the running `mux_sync` in RAM (corruption-48 §10) | One instruction changed (`slli r6,r2,2` to `muli r6,r2,2312` at text + 0x1494) so each pass clears the whole table. Written into the live process by a small program uploaded over FTP and run from telnet | Removes the defect; an overrun table recovers in the next pass; no process is stopped, no file or flash changed; both states of the one word are valid | Lost at every boot, so it must be re-applied; needs the Administrator telnet and FTP login and the owner's approval to run our code on the box | **Built and proven in emulation; not applied to the unit** |
+| 2. Patched file in the RAM file system, `mux_sync` restarted | The same instruction in `/bin/mux_sync`, then `kill` and start | Resets the table too | A kill at the wrong moment leaves a semaphore taken for good; a restart sends a mode command to the FPGA that a running daemon never repeats; starting a daemon from the telnet shell is unproven (corruption-48 §10.4) | Fallback only; the restart is untested |
+| 3. Reboot on a schedule | Reboot the box (telnet `epcs -c`, manual §7) at a quiet time, more often than the time to leave the block | Uses only vendor-documented behavior | Every carrier is off the air for one boot time (not yet measured). Each reboot runs defect B unless Manual mode is set. The safe interval depends on the line-up: 149 h for two programs of two streams on stream 1, less with more programs or streams | Fallback if 1 is refused |
 
-Recommendation **[proposed]**:
+Recommendation **[proposed]**: option 1, applied by hand first (`tools/defectd/apply.py`
+`check`, `dry-run`, then `apply`, with the owner present and the probe watching), then by the
+supervisor after each detected boot. The patch has run for 13,544 passes (5 days) in
+emulation with every hardware access equal to the unpatched binary's (corruption-48 §10.3).
 
-- From the first day input is applied: option 3, with a daily reboot at a configured time and
-  only after Manual mode is confirmed. A day is inside the 29-hour estimate above but that
-  estimate is weak, so M0 also watches for the symptoms (garbage on the Stream Info page,
-  unexpected reboots, event-log errors) with a stream left running.
-- In parallel, offline: run `mux_sync` under an emulator with fake FPGA registers
-  (corruption-48 §7) to measure the real growth rate and to validate the one-instruction
-  patch.
-- In M4, with the owner present and the probe watching: test whether killing and restarting
-  `mux_sync` disturbs the RF output. If it does not, adopt option 2 (patch applied by the
-  supervisor after each detected boot), with option 1 as its unpatched fallback, and drop the
-  daily reboot. If it does, stay on option 3 and tune the interval from the emulator result.
-
-Whichever is active, the supervisor exports the box's uptime and the time since the last
-table reset, and alarms when the configured limit is exceeded.
+**[not built]** The supervisor does not yet run the antidote. For that it needs the
+Administrator password for telnet and FTP, reach to ports 21 and 23, and the driver (the
+Python tool on the host, or the same procedure in `tb-eqam`); on success it calls
+`note_table_reset`. Until then the supervisor exports the box's uptime and the time since the
+last table reset, and alarms when the configured limit is exceeded.
 
 ### 10.5 Room for the box's own packets **[built]**
 
@@ -3854,7 +3846,7 @@ unit tests show each refused request is rejected before a socket is opened; with
 present, the client saves the RF plan (four modules) and 16 stream URLs and reads back
 identical values; a stream URL changed by hand is reported within 60 s and, in `apply` mode,
 corrected within 120 s; a reboot is detected within one poll and the configuration is
-verified afterwards; the `mux_sync` restart test of §10.4 has been run with the probe
+verified afterwards; the defect D antidote of §10.4 has been applied with the probe
 watching and its result recorded; the chosen defect D mitigation has run for 7 days with input
 on at least 4 carriers and no configuration drift.
 
@@ -4012,9 +4004,10 @@ For the owner:
    A bare GET of `admin.cgi` shows the mode and was done safely once (device §11.3). A Guest
    gets "Unauthorized Access", so the read happens only with an Administrator session (apply
    mode, or no read-only account configured).
-4. **Defect D.** Is a daily reboot of the modulator acceptable as the first mitigation, and
-   at what time of day? May a restart of `mux_sync` be tested, and may a RAM-only patched
-   `mux_sync` be run if it validates (§10.4)?
+4. **Defect D.** May the one-instruction patch be written into the running `mux_sync`
+   (§10.4 option 1; it validated in emulation), and may the server hold the Administrator
+   telnet and FTP login to re-apply it after a boot? If not: is a scheduled reboot of the
+   modulator acceptable, and at what time of day?
 5. **Host.** `nixark` is a VM with 8 threads (design-inputs "Host"). Should its vCPU count be raised, and to what, given contention with the other VMs?
 6. **Lineup.** How many channels, at what resolutions, and how many carriers at first?
 7. **TVs.** Which models are on the plant? Are integer frame rates and H.264 worth testing

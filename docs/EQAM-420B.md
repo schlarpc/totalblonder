@@ -74,8 +74,13 @@ Three defects in the firmware's configuration handling are confirmed in disassem
 - **B:** at boot, in Automatic configuration mode, the box overwrites its stream table from a
   flash file that it parses incorrectly. Set Manual mode once, by hand.
 - **D:** a per-stream program table in `mux_sync` grows every 30 seconds while streams are
-  present and is not cleared. Its consequences have not been observed yet; the supervisor
-  alarms when the box has run longer than a set time since its last boot.
+  present and is not cleared. On the live unit it had grown 19 KB past its mapping after 97
+  hours, still inside spare memory of its own; with two programs on a carrier it leaves that
+  after about 149 hours of uptime. The antidote is a one-instruction patch written into the
+  running `mux_sync` (`tools/defectd/`, [`notes/corruption-48.md`](notes/corruption-48.md)
+  §10): proven in emulation, not yet applied to the unit, and lost at every boot. Until it is
+  applied the supervisor alarms when the box has run longer than a set time since its last
+  boot.
 
 ## Rules for working with the box
 
@@ -93,7 +98,8 @@ Three defects in the firmware's configuration handling are confirmed in disassem
 ## Open questions
 
 - Which defect is the reported "more than 48 streams" corruption: none is dimensioned 48.
-- What defect D actually does once its table overruns, and how long that takes.
+- What defect D's stray writes hit once they leave the table's 256 KB block (not seen yet),
+  and whether the antidote works on the hardware as it does in emulation.
 - Why the second input FPGA's bitrate registers read 0 while its streams play
   (`notes/device.md` §11.3).
 - The EAS trigger packet format on UDP port 5050.

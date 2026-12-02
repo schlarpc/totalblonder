@@ -4,7 +4,8 @@ Scope: static analysis of the 1.1.13 userland (byte-identical on the live unit),
 device captures in `work/device/`. Nothing was sent to the device.
 
 Legend: **[P]** proven from the objdump disassembly. **[D]** read from the Ghidra decompilation and
-spot-checked. **[L]** matches saved live-device data. **[I]** inference. Addresses are in the
+spot-checked. **[L]** matches saved live-device data. **[I]** inference. **[E]** (section 10
+only) shown by emulating the real binary with fake hardware. Addresses are in the
 `tools/bflt.py` images (base 0x10000000). EEPROM offsets are offsets in the 8 KB image.
 
 ## 0. Verdict
@@ -18,7 +19,7 @@ installer would describe that way. Which of them the friend saw is **inference**
 |---|---|---|---|
 | A | `qamconfig.cgi` uses one mode-dependent offset for both RF-channel tables. In SPTS mode a QAM Config save for RF module 2, 3 or 4 writes 4 bytes outside the MPTS table. For **module 4 (streams 49–64) they land in Unit Name and Unit Location**. In MPTS mode it overwrites SPTS RF channels of other modules, and `mux_sync` later retunes modulators from those bytes. | **Confirmed [P]**, fingerprint matches the live export exactly [L] | Module 4 is the only one whose stray bytes hit fields shown on every page. |
 | B | `update_config` (boot, Automatic mode) parses `/tmp/config_file.dat` as CSV, zero-fills every stream that has no line, and writes the result over the EEPROM stream table. The live unit holds a **48-line** file and is in Automatic mode. | **Confirmed [P]** for the code; effect on this unit in SPTS mode is [I] (unit is in MPTS mode now) | Streams 49–64 are wiped at every boot; streams 1–48 are replaced by mis-parsed values. |
-| D | `mux_sync` rebuilds its per-stream program/ES table every 30 s but clears only `count*4` bytes of it, and appends ES entries with no limit. The write position of every streaming program moves forward 8 bytes per elementary stream per pass, through the following records and then past the end of the 0x24200-byte heap block. This CPU has no MMU, so that is other processes' or kernel memory. | **Defect confirmed [P]**; that it ends in config corruption is [I] | The table is laid out for 64 streams. Streams 1–48 have 16 unused records (37 KB) behind them; streams 49–64 have little or none. In MPTS mode more programs mean more moving write positions. |
+| D | (Antidote: section 10.) `mux_sync` rebuilds its per-stream program/ES table every 30 s but clears only `count*4` bytes of it, and appends ES entries with no limit. The write position of every streaming program moves forward 8 bytes per elementary stream per pass, through the following records and then past the end of the 0x24200-byte heap block. This CPU has no MMU, so that is other processes' or kernel memory. | **Defect confirmed [P]**; that it ends in config corruption is [I] | The table is laid out for 64 streams. Streams 1–48 have 16 unused records (37 KB) behind them; streams 49–64 have little or none. In MPTS mode more programs mean more moving write positions. |
 | C | Vendor-acknowledged FPGA I2C fault, "EEPROM corruption of IP address", fixed in 1.1.13. | Not analyzable here (FPGA). Residue in the EEPROM suggests it, see 4.3 | Unknown. Could be the original source of the folklore. |
 
 Operational context added later by the owner: the friend ran her unit in **MPTS mode** and probably
@@ -184,10 +185,12 @@ previous pass, so each pass appends the same ES list again, 8 bytes further on.
 
 ### Workarounds
 None by configuration, except fewer programs/ES and lower stream indices to buy time. A scheduled
-reboot (or `kill` + restart of `/bin/mux_sync` from telnet) resets the table. Binary patch
-(untested): change one instruction so the whole table is cleared each pass —
+reboot (or `kill` + restart of `/bin/mux_sync` from telnet) resets the table. Binary patch:
+change one instruction so the whole table is cleared each pass —
 `mux_sync` image 0x1494 `slli r6,r2,2` (100C90BA) → `muli r6,r2,2312` (11824224). bFLT file
 offset = 0x40 + 0x1494 (the file is an uncompressed bFLT, flags=1; the old word is there).
+Section 10 checks this patch against the disassembly, runs it in an emulator and gives the
+tool that applies it to the running process; it has not been applied to the unit.
 
 ## 2b. Who reads or writes `0,0,<ch>-<k>` and results.dat
 
@@ -387,5 +390,211 @@ uptime unbroken.
   about 46 KB a day.
 
 Open: what owns the memory past 0x3e9cdc; the same check after a restart of `mux_sync` (not
-tried on this unit) or a reboot.
+tried on this unit) or a reboot. Section 10 answers the first for the range that was dumped.
+
+## 10. The antidote for defect D: one instruction, patched in RAM (offline work)
+
+Nothing in this section was done on the unit. It is disassembly, emulation of the real
+binaries with fake hardware, and the saved captures. **[E]** marks what the emulator showed;
+10.3 says what the emulator is and is not. The tools are in `tools/defectd/`.
+
+### 10.1 What the dump of section 9 means
+
+- **[P]** The memory behind the table is the kernel image's own compressed initramfs. The 16
+  bytes the first dump had at 0x3e9cdc (words d62e6ce6 171b01b7) are the bytes of
+  `vmlinux.bin` at offset 0x3e9cdc; the image is loaded at address 0 and its initramfs gzip
+  runs from 0x21c4ac to 0x49df73. **[I]** The kernel frees its init sections after boot
+  (the image has the "Freeing unused kernel memory" message), the initramfs among them, so
+  the table was allocated out of that range, and what lay behind the table had not been
+  written since boot.
+- **[I]** The table sits in a 256 KB block, 0x3c0000–0x400000, and the 0x3e5000–0x400000
+  part belongs to the same allocation: unused slack that no other code will be given. For:
+  the kernel uses the SLAB allocator with power-of-two `size-N` caches (names in the image
+  **[P]**; the unit's `/proc/slabinfo` lists seven `size-262144` objects **[L]**); Linux
+  2.6.26 `mm/nommu.c` takes an anonymous mapping from `kmalloc(len)` and does not trim it;
+  0x3c0000 is 256 KB-aligned; and `mux_sync`'s own program mapping shows as exactly 0x40000
+  although it needs 0x2c4b4, as `binfmt_flat` stretches it to the block. This is why 97 hours
+  of overrun broke nothing.
+- **[I]** The slack ends at 0x400000. Program 2 of stream 1 reaches it in pass 16,347 and
+  program 1 in pass 16,371 (arithmetic on the code; the emulator confirms the positions up
+  to pass 13,544). At the live rate (10,664 passes in 97.5 h) that is 149.5 h of uptime,
+  52 hours after the first dump: about 2026-12-04 05:00 UTC if the unit has not rebooted.
+  After that the writes land in memory this process does not own: more of the freed
+  initramfs range up to 0x49e000, which the kernel may or may not have handed to something.
+- **[E]** Stream 9's counter (0x817, section 9) is what the code gives if stream 9 began to
+  play 971 passes (8.9 h) before the dump: the walk of stream 1 sets that counter to 0x41 in
+  pass 1,132 and to 0x81 in pass 1,156, and 0x81 + 2 × 971 = 0x817. The real history of
+  stream 9 is not known; this one reproduces all three counters.
+
+### 10.2 The patch
+
+`/bin/mux_sync` 1.1.13 (114,000 bytes, SHA-256 30e63ff3…e4b54c61), image 0x10001494, file
+offset 0x14d4:
+
+```
+old  100C90BA  slli r6,r2,2        memset(table, 0, count*4)
+new  11824224  muli r6,r2,2312     memset(table, 0, count*0x908)
+```
+
+File bytes `BA 90 0C 10` become `24 42 82 11`. Both encodings are what `nios2-elf-as`
+produces **[P]**. Why this is the right fix, from the disassembly **[P]**:
+
+- `r2` is the return of 0x10001424: 16 in MPTS mode, 64 in SPTS. 2312 = 0x908 fits the
+  signed 16-bit immediate. The CPU has the multiplier: the same function uses
+  `muli r21,r19,12` at 0x10001518.
+- `r6` is used once, as the length of `memset` (0x1000c320: `r4` table, `r5` 0, `r6` bytes),
+  set up at 0x1000149c–0x100014a8. The new length is 0x9080 in MPTS and 0x24200 in SPTS,
+  the size of the `malloc`. `memset` writes exactly `r6` bytes.
+- The walk that follows visits records 0 to count−1 and nothing else (`blt r18,r17` at
+  0x10001688), so the cleared range holds every counter the walk reads: the program count
+  (+0), the active count (+0xC4) and the 16 ES counters (+200 + k × 0x84) of each record. In
+  MPTS mode the live unit streams on records 0 and 8; both are below 16.
+- With the counters zero at the start of a pass, a pass can write at most 16 programs per
+  record and 16 ES entries per program (`movi r7,15`, `bge r7,r21` at 0x1000164c and
+  `bge r7,r19` at 0x10001670). The last byte it can write is byte 0x907 of a record. So a
+  bound on `es_count` adds nothing once the table is cleared, and it would need new code
+  where there is no room; it was not done.
+- Nothing needs the old contents. The table pointer is stored once (0x10000544) and loaded
+  twice: for the rebuild (0x100005d8) and as the fourth argument of 0x10008508
+  (0x100007d4). That function passes it to 0x10007a74 (`mov r7,r20` at 0x10008564), and
+  0x10007a74 never reads `r7`. The only loads from the table in the whole program are the
+  rebuild's own counter loads (0x10001514, 0x10001618, 0x1000162c, 0x10001640, 0x10001654,
+  0x1000165c). `mux_sync` is one thread and installs no handler that touches the table. **The
+  table is written and never used**: nothing `mux_sync` sends to the FPGAs or the modulator
+  boards comes from it, in either mode.
+- An overrun table recovers in one pass: the stale counters are in records 0 to count−1,
+  the first thing a patched pass does is clear them, and the walk then writes at the first
+  positions again. The stray entries already written past the table stay where they are;
+  in MPTS mode so does the litter in records 17–64, which no MPTS walk reads and which an
+  SPTS pass would clear.
+
+Considered and not chosen: turning the call at 0x100005ec into a `nop`, so the table is
+never built. It is as small, but it also removes the function's reads of the FPGA program
+registers, and whether those reads have an effect in the FPGA is not known. The chosen
+patch keeps every hardware access as it was (10.3).
+
+### 10.3 The emulator and what it showed
+
+`tools/defectd/nios2emu.py` is a Nios II interpreter with a loader for RAM-loaded bFLT v4
+that follows `fs/binfmt_flat.c` (text after the header, data four bytes further, the four
+Nios II relocation kinds, arguments on the stack) and stubs for the system calls `mux_sync`
+makes. `muxsim.py` adds the fake hardware: the saved EEPROM image with streams 1 and 9
+given an address, an always-ready mailbox, a register file for the two input FPGAs that
+presents the line-up (stream 1: PMT 0x30 with ES 0x31/type 2 and 0x34/type 0x81, PMT 0x40
+with 0x41 and 0x44; stream 9: one program like the first; the PIDs of stream 9 are a guess)
+and marks those streams as playing, and modulator boards that answer the two status queries
+with "locked, on the EEPROM's channel". QEMU was not used: current releases have no nios2
+target, and a user-mode bFLT needs this loader and kernel layer in any case.
+
+Stubbed, so not covered: everything the hardware does (the fake only records writes and
+answers reads), interrupts and timing, the kernel (semaphores never block, `msgsnd` only
+records, `nanosleep` returns at once and advances a clock), other processes, real caches
+(the model is harsher, below). Control registers and exceptions are not modeled; `mux_sync`
+uses neither.
+
+Checks on the emulator itself, before trusting it **[E]**:
+
+- Its decode table names all 18,560 text words of `mux_sync` as `objdump` does.
+- The process comes up with the live unit's map: 003c0000–003e5000, 005f5000–005f6000,
+  00624000–00627000, 00ec0000–00f00000, the size word 0x24204 at 0x3c0000 and the records
+  from 0x3c0004 (the addresses are given to the fake `mmap`; the sizes, the order and the
+  count are the program's).
+- With an assigned stream that does not play, the program logs `ERROR: Stream 8 from
+  UDP://239.1.1.9:5000 is assigned but not streaming.` and `ERROR: Expected 2 streams, but
+  found 1 stream.`: its formatted output, data relocations and EEPROM parsing work.
+- One pass sleeps 32.81 s (30 s, 5 s more every fifth pass, and the waits on the modulator
+  boards). The live unit made 10,664 passes in 97.5 h: 32.91 s.
+- **The unpatched binary reproduces section 9.** After pass 10,664: counters 0x5350 and
+  0x5371, next entries at 0x3e9b50 and 0x3e9cdc, stream 9's counter 0x817 with its entries
+  at 0x3c89c8, 1,205 pairs each of (0x31, 2) and (0x34, 0x81) between 0x3e5000 and
+  0x3e9b50, and the 16 bytes at 0x3e9cdc still the kernel image's. After pass 10,665:
+  0x5352 and 0x5373, and (0x41, 2), (0x44, 0x81) at 0x3e9cdc. Every pass adds two entries,
+  16 bytes, per program. The one jump: program 2's counter goes from 0x10 to 0x33 in pass 9,
+  when program 1's ninth pair lands on it; hence the 0x21 between the two live counters.
+  The first entry outside the mapping is written in pass 9,435 (86 h), at 0x3e5000.
+
+Results, `python3 -I tools/defectd/prove.py` (about 15 minutes; every line below is an assert in it) **[E]**:
+
+| Case | Passes | Result |
+|---|---|---|
+| Patched file from the start, same line-up history | 13,544 (5.1 days) | No store outside the process's own mappings. ES entries at the same six addresses every pass. After every pass the table equals, byte for byte over all 64 records, the table a new process has after its first pass. The sequence of hardware reads and writes, with values, equals the unpatched run's in every pass |
+| Recovery: the unpatched process in the state of section 9, patched in RAM by `pokeword` after pass 10,665 | 2,879 after the patch | In the first pass the three counters are 2 again and the entries are back at 0x3c00d0, 0x3c0154 and 0x3c4910. No store outside the mappings afterwards. Records 1–16 equal a new process's table; records 17–64 keep the litter. Hardware accesses equal the unpatched run's |
+| The write arriving mid-pass: `mux_sync` stopped at the instruction, just after it, in the walk, in `memset` | 2 each | Stopped at the instruction: that pass already clears. Otherwise the next pass does. A second `pokeword` reports the patch in place and writes nothing |
+| SPTS mode, streams 1, 2, 32, 33, 63, 64 playing | 600 | Unpatched: the first entry outside the mapping is written in pass 499 (4.5 h); stream 63's walk sets stream 64's counter back in pass 145 on its way. Patched: as the first row, with the SPTS code path that is handed the table (0x10008508) running |
+| Control: `pokeword` with its three cache flushes removed | 1 | The word in memory is new, the next pass still runs the old instruction: the test can fail |
+
+The equality of hardware accesses is what the disassembly predicts (the table is never
+read); the emulation could have shown otherwise and did not.
+
+### 10.4 Ways to apply it
+
+| | (a) patch the running process in RAM | (b) patch `/bin/mux_sync` in the RAM file system, kill and restart | (c) patch the firmware image in flash |
+|---|---|---|---|
+| What changes | One word of RAM at text + 0x1494 of pid 44 | The file, then a new process | The initramfs inside the gzip kernel inside `EPCS_1` |
+| Lost at | A reboot, or a restart of `mux_sync` | A reboot | Never |
+| Disturbs | Nothing else: no process is stopped, no file changed | `mux_sync` is gone until someone starts it; `init` does not respawn it (`/etc/rc` starts it once with `/bin/mux_sync &`; `inittab` has only the getty) **[P]** | The whole unit: a firmware update and a reboot |
+| Known hazards | The CPU has an 8 KB instruction cache and an 8 KB data cache (kernel flush loops at 0x48a8 **[P]**), so the writer must flush both lines; `pokeword` does, with the kernel's own sequence. If the flush instructions trapped, the tool would die after the store and the new word would take effect when the cache line is next reloaded **[I]** | `mux_sync` holds the EEPROM and modulator semaphores for 0.8 s of every 32.8 s pass and takes them without `SEM_UNDO` (**[D]** 0x100017ac, **[E]**): a `kill` in that window leaves a semaphore taken for good, and every CGI and daemon that waits for it spins. A new `mux_sync` sends mailbox command 0x18 (TS mode) once at start, which a running one never repeats **[E]**; what the FPGA does on it is not known. Whether sash can leave a daemon running after the telnet session ends is untested | A wrong image does not boot. `epcs` checks only the file name and reads back what it wrote (firmware §5); there is no known second image to fall back to, and recovery would need a JTAG programmer on the configuration flash **[I]** |
+| Worst case of a failed step | The word is old or new; both are valid programs | No `mux_sync` (nothing watches the modulator boards or re-reads the EEPROM into the FPGAs), or a stuck semaphore, until a reboot | A dead unit |
+| Tested offline | Yes: 10.3 and 10.5 | The patched file runs for 5 days in emulation (10.3). The kill and restart are not emulated | Not built. The image would need the initramfs and the kernel recompressed to fit their slots; nothing here was tried |
+
+**Recommended: (a).** It is the only one that touches nothing but the defect, and its
+failure states are both valid. (b) stays as the fallback if (a) cannot be made to work on
+the hardware. (c) is not worth its risk while the server can re-apply (a) after a boot.
+
+Re-applying after a reboot. (a) and (b) are gone when the box boots. The supervisor already
+sees a boot (`Alarm::Rebooted`, uptime dropped) and resets its defect D clock. To hold the
+antidote in place it has to run `apply` once the box is up (the driver is idempotent and
+refuses anything but 1.1.13) and call `note_table_reset` on exit 0. That needs: the
+Administrator password for telnet and FTP in the server's secrets (today the supervisor
+only makes web requests), ports 21 and 23 reachable from the server, and either
+`python3` with `tools/defectd/apply.py` and `pokeword.bflt` on the host or the same
+procedure in `tb-eqam`. None of that is built. With the patch confirmed after each boot the
+`DefectDLimit` alarm has nothing left to time; until then it stays as it is.
+
+### 10.5 The harness: `tools/defectd/`
+
+- `pokeword.S`, `pokeword.bflt` (844 bytes, 120 instructions, no relocations): the program
+  that runs on the unit. It checks up to 20 (address, word) pairs, then the site word, and
+  only then stores the new word with one aligned `stw`, flushes the data and instruction
+  cache lines, reads back, and prints one line (`PKWD <state> <site word> <aux> <probe
+  words>`). It writes only if the uploaded file's mode word is 1 and it was started with
+  one argument. `build.py` rebuilds it, requires the result to equal the committed file,
+  checks the disassembly (one `stw`, followed by the three flushes; every other store goes
+  to the line buffer) and runs every state in the emulator; all instructions but the last
+  `br` are reached.
+- `apply.py`: the driver. `check` only reads (kernel and `/etc/version` strings, exactly one
+  `/bin/mux_sync`, its map with one 0x25000 region and one program region, SHA-256 of
+  `/bin/mux_sync` over FTP). `dry-run` also uploads `pokeword` in check-only mode, reads it
+  back, runs it and removes it: this reads the site and the counters and cannot write.
+  `apply` then writes, re-reads, waits 75 s and requires every probed counter to be at most
+  16; `revert` writes the old word back. The context checked on the unit before a write is
+  the bFLT header at the start of the mapping, ten words around the site (three are calls,
+  whose encoding depends on the load address), the instruction that loads the table size,
+  and the allocator's size word in front of the table. A second `apply` finds the new word
+  and does nothing. The file is removed and `/tmp` compared with its listing from before.
+  The password comes from `EQAM_TELNET_PW` and is not printed.
+- `test_apply.py`: the driver against a fake unit whose RAM is the emulated `mux_sync` and
+  on which the uploaded `pokeword` really runs: check, dry-run, apply, idempotence, revert,
+  the overrun state, each guard refusing (wrong kernel, no or two processes, odd map, wrong
+  binary, a damaged upload, a different word at the site or beside it, a wrong load
+  address, a table that is not the table), the write not taking effect, and the same over
+  real sockets against a fake telnet and FTP server on localhost.
+
+What a failure leaves is in the head of `apply.py`. The way back is `apply.py revert`, a
+restart of `mux_sync`, or a reboot.
+
+### 10.6 What only the unit can tell (nothing here was tried on it)
+
+| Question | Read-only command |
+|---|---|
+| Do the driver's guards hold on the unit as it is now (map format, one process, file hash)? | `EQAM_TELNET_PW=… python3 -I tools/defectd/apply.py check` |
+| Is the text where the loader analysis puts it, is the site word the old one, where are the fronts now? Runs `pokeword` in check-only mode: our code on the unit, no write | `… apply.py dry-run` |
+| Is 0x400000–0x4a0000 still the untouched kernel image (free), or has something been given pages there? | `python3 -I tools/memdump/build.py memdump 0x400000 0xa0000`, run as in section 9, compare with `vmlinux.bin` at the same offsets |
+| Is the table's block one 256 KB object? | `cat /proc/slabinfo` (the `size-262144` line) and `cat /proc/buddyinfo` |
+| Has the unit rebooted since the dump (then the table is new and small)? | `cat /proc/uptime` |
+
+Not answerable offline: whether `flushda` and `flushi` execute in a user process on this
+CPU (a Nios II without MMU has no user mode, so they should **[I]**; `apply` tells by its
+effect check), and what the FPGA does with a repeated mailbox command 0x18 (matters only
+for (b)).
 
