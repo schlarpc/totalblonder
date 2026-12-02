@@ -202,6 +202,11 @@ impl Decoders {
     /// start than a start with nothing kept would** (test
     /// `what_is_kept_never_admits_fewer`); inputs a too-low promise lets on are measured
     /// within seconds, and a worker the card refuses decodes in software by itself.
+    ///
+    /// An input is let on when the free memory holds its decoder's promise and its region
+    /// beside those of the inputs before it and the floor. **The region is not a
+    /// promise**: the caller makes the regions right after this, before the free memory
+    /// is read again, so what the input holds in the ledger is its decoder's part.
     pub fn start(
         &mut self,
         in_use_not_ours: u64,
@@ -248,12 +253,15 @@ impl Decoders {
     /// read: the inputs whose decoders leave the card for it, to software (SPEC §13.4).
     ///
     /// Sessions come first: a program on air is coded, and a decoder on the card is a saving
-    /// of CPU time. What must come free is `want`, the floor and what is promised, less what
-    /// is free and what the decoders already told to leave will give. The decoders of the
-    /// least important programs leave first (among equals, the one let on last), each
-    /// giving its kind's estimate. The selection is carried out only if it keeps the rule
-    /// proven in `tb_pool::select`: nobody leaves while less important ones together could
-    /// have covered the need. Inputs are degraded by this, never refused; they are let on
+    /// of CPU time. What must come free is `want` and the floor, and what is still to be
+    /// taken out of the free memory read (the promises of inputs whose decoders are not on
+    /// the card yet), less what is free and what the decoders already told to leave will
+    /// give. The inputs of the least important programs leave first (among equals, the one
+    /// let on last): one whose decoder is on the card gives its kind's estimate, when it
+    /// has left; one that was let on and is not on the card yet gives the promise it
+    /// holds, at once. The selection is carried out only if it keeps the rule proven in
+    /// `tb_pool::select`: nobody leaves while less important ones together could have
+    /// covered the need. Inputs are degraded by this, never refused; they are let on
     /// again when the card has room (and nothing is held).
     pub fn evict(&mut self, want: u64, free: u64) -> Vec<usize> {
         self.ledger.evict(want, free)
@@ -599,9 +607,13 @@ mod tests {
             let mut d = Decoders::new(floor, prior, &saved);
             let n = rnd(12) as usize;
             let (other, free, region) = (rnd(500) * MIB, rnd(3_000) * MIB, rnd(300) * MIB);
-            let (on, _) = d.start(other, free, n, region, 0);
+            let (on, region) = d.start(other, free, n, region, 0);
             assert_eq!(on.len(), n);
             check(&d, "start");
+            // one account: the promises, the regions and the floor
+            let regions = on.iter().filter(|x| **x).count() as u128 * u128::from(region);
+            let all = u128::from(d.promised()) + regions + u128::from(floor);
+            assert!(regions == 0 || u128::from(free) >= all, "case {case}");
             let (mut now, mut hold) = (0, 0);
             for step in 0..80 {
                 let what = format!("case {case} step {step}");
@@ -642,8 +654,10 @@ mod tests {
                         let out = d.evict(want, free);
                         for &i in &out {
                             let (was, is) = (before[i], d.ledger.inputs[i]);
-                            assert!(was.on_card && was.allowed && !was.leaving, "{what}");
-                            assert!(!is.allowed && is.leaving && is.promised == 0, "{what}");
+                            assert!(was.allowed && !was.leaving, "{what}");
+                            assert!(was.on_card || was.promised > 0, "{what}");
+                            assert!(!is.allowed && is.promised == 0, "{what}");
+                            assert_eq!(is.leaving, was.on_card, "{what}");
                         }
                     }
                 }
@@ -686,7 +700,7 @@ mod tests {
     fn a_promise_is_not_lost_when_its_holder_leaves_and_comes_back() {
         let (mut d, key, free) = settled(2, 100 * MIB);
         // five seconds after the start a session needs an extent the driver has no room
-        // for: both decoders leave (their promises of the start, 64 MiB each, still stand)
+        // for: both decoders leave (their promises of the start, 40 MiB each, still stand)
         let free = free - 80 * MIB;
         d.set_hold(256 * MIB);
         assert_eq!(d.evict(256 * MIB, free), [1, 0]);
@@ -893,13 +907,14 @@ mod tests {
         assert_eq!(d.promise(key), 40 * MIB, "120 MiB among three decoders");
     }
 
-    /// FINDING (the words of SPEC §13.4 themselves; `blind`, VAGUE 2 and 6). "What must
-    /// come free is the extent, the floor and what is promised, less what is free": while
-    /// promises stand (20 s from the start, the regions' bytes in them) the free memory
-    /// read has already lost what the decoders and the regions took, so they are counted
-    /// twice, and an extent that is 56 MiB short takes every decoder off the card.
+    /// FOUND in the words of SPEC §13.4 themselves (`blind`, VAGUE 2 and 6), fixed with
+    /// SPEC 2026-12-02. "What must come free is the extent, the floor and what is
+    /// promised, less what is free": while promises stood (20 s from the start, the
+    /// regions' bytes in them) the free memory read had already lost what the decoders and
+    /// the regions took, so they were counted twice, and an extent that was 56 MiB short
+    /// took every decoder off the card. Now a region is not a promise, and what must come
+    /// free counts the promises of decoders that are not on the card yet, and no others.
     #[test]
-    #[ignore = "finding: an eviction while promises stand counts taken memory twice and takes every decoder"]
     fn an_eviction_while_decoders_start_takes_what_is_short() {
         let (mut d, _, free) = settled(8, 200 * MIB);
         // five seconds after the start: the regions are made, the decoders have opened
@@ -909,6 +924,34 @@ mod tests {
         d.set_hold(256 * MIB);
         let out = d.evict(256 * MIB, free);
         assert!(out.len() <= 2, "56 MiB short; {} decoders leave", out.len());
+        assert_eq!(out, [7, 6]);
+    }
+
+    /// An extent is short because of what is promised to inputs that are not on the card
+    /// yet: the least important leaves whether its decoder runs or not. One that has not
+    /// started gives its promise, at once (it is not leaving: it holds nothing on the
+    /// card); one that runs gives its decoder's memory when it has left.
+    #[test]
+    fn one_that_has_not_started_gives_its_promise() {
+        let (mut d, key, free) = settled(4, 0);
+        // inputs 0 and 1 run on the card (40 MiB each); 2 and 3 are let on and have not
+        // started: 80 MiB of the free memory are theirs. Input 3 is the least important
+        for i in 0..4 {
+            d.report(i, key, i < 2, 24 * MIB, [5, 0, 5, 0][i]);
+        }
+        let free = free - 80 * MIB;
+        assert_eq!(free, 512 * MIB + 80 * MIB);
+        assert!(d.sample(HZ, 80 * MIB, free).is_empty());
+        assert!(d.sample(3 * HZ, 80 * MIB, free).is_empty());
+        assert_eq!(d.promised(), 80 * MIB);
+        // an extent of 60 MiB: 60 + 512 + 80 promised, less 592 free: 60 MiB short
+        d.set_hold(60 * MIB);
+        assert_eq!(d.evict(60 * MIB, free), [3, 1]);
+        assert_eq!(d.promised(), 40 * MIB);
+        let l = &d.ledger.inputs;
+        assert!(!l[3].leaving && l[1].leaving && !l[3].allowed && !l[1].allowed);
+        // asked again before input 1 has left: 20 MiB short, and input 1 will give 40
+        assert!(d.evict(60 * MIB, free).is_empty());
     }
 
     /// FINDING (Verus: the sum of what the leaving give has no bound; an unmet

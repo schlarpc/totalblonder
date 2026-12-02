@@ -3766,7 +3766,12 @@ says (below). *restart*: refused.
   before regions** (`Decoders::start`): a decoder that does not fit sends its input to
   software, a region too small only sends pictures through host memory, so a region is at
   most each input's share of the free memory less its decoder's promise (and at least
-  16 MiB). And at start a decoder is promised no more than the prior, whatever was kept.
+  16 MiB). **A region is not a promise**: at start an input is let on when the free memory
+  holds its decoder's promise and its region beside those of the inputs before it and the
+  floor, the server makes the regions at once (they are in the next read of the free
+  memory), and what the input holds in the ledger is its decoder's part. (Until 2026-12-02
+  the region was in the promise, and was counted twice from the next read until the
+  promise ended.) And at start a decoder is promised no more than the prior, whatever was kept.
   So what a run keeps never lets fewer inputs onto the card at the next start than a start
   with nothing kept would (`what_is_kept_never_admits_fewer`, over random states).
 
@@ -3816,10 +3821,24 @@ says (below). *restart*: refused.
 
   *Who gives when memory is short [built 2026-12-02; on NVIDIA not yet run].* Sessions come first: a program that is on air is coded,
   and a decoder on the card is a saving of CPU time. When a session needs an extent and the
-  driver has no room for one, decoders are taken off the card (to software) for the bytes an
-  extent needs: the least important first, and no input while less important ones together
-  could have covered the need (the same rule, and the same check of it, as the overload
-  governor's steps, §12.1). A step **up** a ladder, or a raster followed, is granted when,
+  driver or the card's account has no room for one, decoders are taken off the card (to
+  software) for the bytes an extent needs: the least important first, and no input while
+  less important ones together could have covered the need (the same rule, and the same
+  check of it, as the overload governor's steps, §12.1). **What must come free** is the
+  extent and the floor, and what is still to be taken out of the free memory read (the
+  promises of inputs whose decoders are not on the card yet), less what is free and what
+  the decoders already told to leave will give. A promise whose holder's decoder is on
+  the card is not counted: that memory is already out of the free memory read, and the
+  promise ends two seconds on. **What each gives:** an input whose decoder is on the card
+  gives its kind's estimate, when its decoder has left (until its thread says so it is
+  *leaving*, and counted as about to give); an input that was let on and whose decoder is
+  not on the card yet gives the promise it holds, at once. (This paragraph said until
+  2026-12-02: "the extent, the floor and what is promised, less what is free". While
+  decoders were starting that counted their memory twice, once as taken and once as
+  promised, and their regions with it: an extent 56 MiB short took all eight decoders of
+  the test `an_eviction_while_decoders_start_takes_what_is_short` off the card. And only
+  decoders on the card could give, so one that ran left for the promise of a less
+  important one that had not started.) A step **up** a ladder, or a raster followed, is granted when,
   and only when, the session of the new format can be placed now (`Pool::can_take`: a free
   slot of its kind, or an extent that holds nothing, mapped or grantable by the budget
   without taking a decoder off the card) with `[tuning.gpu] spare_extents` (1) left over. A
@@ -3950,10 +3969,9 @@ says (below). *restart*: refused.
     device (`a_moved_session_s_frames_keep_their_ticks`).
   - Built: the overload governor's selections checked by the proven rule (`overload::sound`).
   - Built: decoders leave the card for an extent (`admit::Decoders::evict`, from the hub
-    when `Memory::starved`: a session waits for an extent and the driver refused it). What
-    must come free is the extent, the floor and what is promised, less what is free and
-    what decoders already told to leave will give; the decoders of the least important
-    programs leave first, each giving its kind's estimate, and the selection is carried out
+    when `Memory::starved`: a session waits for an extent and the driver or the account
+    refused it). What must come free and what each gives: "Who gives", above; the inputs
+    of the least important programs leave first, and the selection is carried out
     only if `tb_pool::select::sound` passes it (objective 6: nobody leaves while less
     important ones together could have covered the need). One that leaves gives up the
     promise it still holds: the ledger settles it there (until 2026-12-02 it stayed, was

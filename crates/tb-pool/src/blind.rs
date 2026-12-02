@@ -1331,37 +1331,57 @@ pub open spec fn leaving_gives(d: DecodersV, upto: int) -> nat
     }
 }
 
-/// "What must come free is the extent, the floor and what is promised, less what is free and
-/// what decoders already told to leave will give".
+/// What is still to be taken out of the free memory read: the promises of inputs whose
+/// decoders are not on the card.
+pub open spec fn reserved(d: DecodersV, upto: int) -> nat
+    decreases upto,
+{
+    if upto <= 0 {
+        0
+    } else {
+        reserved(d, upto - 1) + if d.inputs[upto - 1].on_card { 0 } else { d.inputs[upto - 1].promised.0 }
+    }
+}
+
+/// As first written, from SPEC as it was: "What must come free is the extent, the floor and
+/// what is promised, less what is free and what decoders already told to leave will give",
+/// with all of `d.budget.promised`. That sentence was wrong (VAGUE 2 and 6; the server's test
+/// `an_eviction_while_decoders_start_takes_what_is_short`): a promise whose holder's decoder
+/// has started is of memory the free memory read has already lost. SPEC, corrected
+/// 2026-12-02: "the extent and the floor, and what is still to be taken out of the free
+/// memory read (the promises of inputs whose decoders are not on the card yet), less what
+/// is free and what the decoders already told to leave will give".
 pub open spec fn evict_need(d: DecodersV, want: Bytes, free: Bytes) -> nat {
     sub0(
-        want.0 + d.budget.floor.0 + d.budget.promised.0,
+        want.0 + d.budget.floor.0 + reserved(d, d.inputs.len() as int),
         free.0 + leaving_gives(d, d.inputs.len() as int),
     )
 }
 
-/// Who can give: a decoder let onto the card and not yet told to leave. VAGUE 8: whether an
-/// input let on whose decoder is not on the card yet can give (it gives its promise back,
-/// not its estimate); taken as: it can.
+/// Who can give: an input let on and not yet told to leave. VAGUE 8, settled with SPEC
+/// 2026-12-02: one whose decoder is on the card gives its kind's estimate; one whose decoder
+/// is not on the card yet gives the promise it holds (and one that holds none gives
+/// nothing).
 pub open spec fn can_give(d: DecodersV, i: int) -> bool {
     0 <= i < d.inputs.len() && d.inputs[i].allowed && !d.inputs[i].leaving
 }
 
-/// The candidates of an eviction, as `select` sees them: one per input, giving its kind's
-/// estimate if it can give, nothing otherwise.
+/// What input `i` gives when it leaves.
+pub open spec fn gives(d: DecodersV, i: int) -> nat {
+    if d.inputs[i].on_card { estimate_bytes(d, d.inputs[i].kind) } else { d.inputs[i].promised.0 }
+}
+
+/// The candidates of an eviction, as `select` sees them: one per input, giving what it
+/// gives if it can give, nothing otherwise.
 pub open spec fn evict_cands(d: DecodersV) -> Seq<CandV> {
     Seq::new(
         d.inputs.len(),
-        |i: int|
-            CandV {
-                prio: d.inputs[i].prio,
-                most: if can_give(d, i) { estimate_bytes(d, d.inputs[i].kind) } else { 0 },
-            },
+        |i: int| CandV { prio: d.inputs[i].prio, most: if can_give(d, i) { gives(d, i) } else { 0 } },
     )
 }
 
 pub open spec fn evict_picks(d: DecodersV, r: Seq<int>) -> Seq<PickV> {
-    Seq::new(r.len(), |j: int| PickV { cand: r[j], gain: estimate_bytes(d, d.inputs[r[j]].kind) })
+    Seq::new(r.len(), |j: int| PickV { cand: r[j], gain: gives(d, r[j]) })
 }
 
 /// `Decoders::evict(want, free)`.

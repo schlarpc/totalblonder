@@ -625,13 +625,15 @@ mod tests {
             }
         }
         // four decoders are let on at the start, 144 MiB promised to each, with regions
-        // of 64 MiB; the regions are made, the decoders have not opened yet
+        // of 64 MiB (which are not promises: the server makes them at once); the regions
+        // are made, the decoders have not opened yet
         let mut d = crate::admit::Decoders::new(FREE_FLOOR, 144 * MIB, &Default::default());
         let free0 = FREE_FLOOR + 4 * 208 * MIB;
         let (on, region) = d.start(0, free0, 4, 64 * MIB, 0);
         assert!(on.iter().all(|x| *x) && region == 64 * MIB);
         let free = free0 - 4 * region;
-        let to_decoders = d.promised() - 4 * region;
+        let to_decoders = d.promised();
+        assert_eq!(to_decoders, 4 * 144 * MIB);
         assert_eq!(free, FREE_FLOOR + to_decoders);
         // the one budget of the card does not hold an extent beside them
         let mut one = Budget {

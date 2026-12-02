@@ -39,11 +39,27 @@
 //!   free memory was granted to the next input that waited, every 20 s
 //!   (`free_memory_is_granted_once_while_a_decoder_let_on_has_not_started`). SPEC had both
 //!   readings (`blind`, VAGUE 6); the ledger's is the one that keeps the account.
+//! - **A region is not a promise** (`start`): the grant at start holds each decoder's
+//!   promise and its picture region, and the input holds the decoder's part. The server
+//!   makes the regions before the free memory is read again.
 //! - **One account**: when `start` or `sample` lets an input on, the free memory read (less
 //!   what is held for the server) holds every promise the budget counts and the floor.
-//! - **Who leaves**: every input `evict` returns could give (on the card, let on, not
-//!   leaving), leaves once, and the selection keeps `select::ok` for the inputs'
-//!   importances ([`by_the_rule`]); nothing else changes.
+//! - **Who leaves**: every input `evict` returns could give (let on, not leaving, and
+//!   either its decoder is on the card or it holds a promise), leaves once, and the
+//!   selection keeps `select::ok` for the inputs' importances ([`by_the_rule`]); nothing
+//!   else changes.
+//!
+//! **What must come free** (`evict`; not a contract here: tests have the numbers). The
+//! extent and the floor, and what is still to be taken out of the free memory read: the
+//! promises of inputs whose decoders are not on the card. Less what is free, and what the
+//! decoders already told to leave will give. A promise of a holder whose decoder is on the
+//! card is not in it: that decoder has its memory, the free memory read has lost it, and
+//! the promise ends within seconds. SPEC had "the extent, the floor and what is promised",
+//! which counted the memory of every decoder that had just started a second time (and at
+//! start its region a third): an extent 56 MiB short took all eight decoders off the card
+//! (`an_eviction_while_decoders_start_takes_what_is_short`). One that leaves gives its
+//! kind's estimate if its decoder is on the card (when it has left); if it is not, the
+//! promise it holds, at once.
 //!
 //! **The measurement** (not a contract here: tests have it, `admit::tests`). What the
 //! decoders hold is read against the threads' reports, which are up to a second old and
@@ -161,9 +177,42 @@ pub open spec fn left(s: Seq<Input>) -> bool {
     forall|i: int| 0 <= i < s.len() ==> ((#[trigger] s[i]).leaving ==> !s[i].allowed)
 }
 
-/// An input can give: its decoder is on the card, it is let on and was not told to leave.
+/// An input can give: it is let on and was not told to leave, and its decoder is on the
+/// card (it gives the decoder's memory) or it holds a promise (it gives that).
 pub open spec fn can_give(x: Input) -> bool {
-    x.on_card && x.allowed && !x.leaving
+    x.allowed && !x.leaving && (x.on_card || x.promised > 0)
+}
+
+/// The picture regions of the first `n` inputs, of which `on` are let on, each `region`
+/// bytes.
+pub open spec fn regions_of(on: Seq<bool>, region: u64, n: nat) -> int
+    decreases n,
+{
+    if n == 0 {
+        0
+    } else {
+        regions_of(on, region, (n - 1) as nat) + if on[n - 1] {
+            region as int
+        } else {
+            0
+        }
+    }
+}
+
+/// The regions of the same inputs are the same, and not less than nothing.
+pub proof fn lemma_regions_same(s: Seq<bool>, t: Seq<bool>, region: u64, n: nat)
+    requires
+        n <= s.len(),
+        n <= t.len(),
+        forall|i: int| 0 <= i < n ==> s[i] == t[i],
+    ensures
+        regions_of(s, region, n) == regions_of(t, region, n),
+        regions_of(s, region, n) >= 0,
+    decreases n,
+{
+    if n > 0 {
+        lemma_regions_same(s, t, region, (n - 1) as nat);
+    }
 }
 
 /// The inputs `r` were chosen by the rule of every selection under a shortage
@@ -313,12 +362,20 @@ impl Ledger {
     /// At start, before any decoder runs (`admit::Decoders::start`): which of `n` inputs
     /// get a decoder on the card, and the bytes of the picture region each of them gets.
     ///
+    /// An input is let on when the free memory read holds its decoder's promise and its
+    /// region beside the promises and regions of those let on before it and the floor. What
+    /// it then holds as a promise is the decoder's part alone: the regions are the
+    /// server's, made right after this, and are in the next read of the free memory; the
+    /// decoder's memory is the driver's, taken when the worker opens it. (Until 2026-12-02
+    /// the region was in the promise, and from the next read until the promise ended it
+    /// was counted twice: `blind`, VAGUE 2.)
+    ///
     /// Proven: the inputs are these `n` and nobody else; each one let on holds a promise
-    /// made `now`, and together they hold exactly what the budget's promises grew by; a
-    /// ledger with nothing promised is tight afterwards; they are let on in their order as
-    /// far as that goes (one refused, all after it are); if any is let on, the free memory
-    /// read holds every promise and the floor; and one not let on would not have fitted
-    /// with what one let on was given.
+    /// made `now`, the same for all, and together they hold exactly what the budget's
+    /// promises grew by; a ledger with nothing promised is tight afterwards; they are let
+    /// on in their order as far as that goes (one refused, all after it are); if any is
+    /// let on, the free memory read holds every promise, every region ([`regions_of`]) and
+    /// the floor; and one not let on would not have fitted with what one let on was given.
     pub fn start(&mut self, in_use_not_ours: u64, free: u64, n: usize, region: u64, now: u64) -> (r: (
         Vec<bool>,
         u64,
@@ -339,6 +396,10 @@ impl Ledger {
                     &&& x.allowed ==> x.since == now
                     &&& !x.allowed ==> x.promised == 0
                 },
+            forall|i: int, j: int|
+                0 <= i < n && 0 <= j < n && (#[trigger] final(self).inputs@[i]).allowed && (
+                #[trigger] final(self).inputs@[j]).allowed ==> final(self).inputs@[i].promised
+                    == final(self).inputs@[j].promised,
             // the promises: exactly what the inputs hold
             held(final(self).inputs@, n as nat) == final(self).budget.promised - old(self).budget.promised,
             old(self).budget.promised == 0 ==> tight(*final(self)),
@@ -346,13 +407,21 @@ impl Ledger {
             left(final(self).inputs@),
             // in their order as far as that goes
             forall|i: int, j: int| 0 <= i < j < n && #[trigger] r.0@[j] ==> #[trigger] r.0@[i],
-            // one account
+            // one account: the promises, the regions and the floor
             forall|i: int|
-                0 <= i < n && #[trigger] r.0@[i] ==> free >= final(self).budget.promised + final(self).budget.floor,
+                0 <= i < n && #[trigger] r.0@[i] ==> free >= final(self).budget.promised + regions_of(
+                    r.0@,
+                    r.1,
+                    n as nat,
+                ) + final(self).budget.floor,
             // and the other direction: the rest did not fit
             forall|i: int, j: int|
                 0 <= i < n && 0 <= j < n && !(#[trigger] r.0@[i]) && #[trigger] r.0@[j] ==> free
-                    < final(self).inputs@[j].promised + final(self).budget.promised + final(self).budget.floor,
+                    < final(self).inputs@[j].promised + r.1 + final(self).budget.promised + regions_of(
+                    r.0@,
+                    r.1,
+                    n as nat,
+                ) + final(self).budget.floor,
     {
         self.other = in_use_not_ours;
         self.moved = false;
@@ -415,7 +484,13 @@ impl Ledger {
         } else {
             most
         };
-        let want = promise.saturating_add(region);
+        // what an input takes of the free memory read: its decoder's promise and its region
+        let (want, fits) = match promise.checked_add(region) {
+            Some(w) => (w, true),
+            None => (u64::MAX, false),
+        };
+        // the account with the regions counted beside the promises, for the grants here
+        let mut all = self.budget;
         let mut on: Vec<bool> = Vec::new();
         let ghost p0 = self.budget.promised;
         let ghost mut refused = false;
@@ -430,6 +505,11 @@ impl Ledger {
                 n == self.inputs@.len(),
                 on@.len() == k,
                 self.budget.floor == old(self).budget.floor,
+                all.floor == self.budget.floor,
+                all.promised == self.budget.promised + regions_of(on@, region, k as nat),
+                regions_of(on@, region, k as nat) >= 0,
+                fits ==> want == promise + region,
+                !fits ==> promise + region > u64::MAX,
                 self.other == in_use_not_ours,
                 self.hold == old(self).hold,
                 self.est@ == old(self).est@,
@@ -440,24 +520,31 @@ impl Ledger {
                     0 <= i < n ==> {
                         let x = #[trigger] self.inputs@[i];
                         &&& !x.leaving && !x.on_card
-                        &&& x.allowed ==> x.since == now && x.promised == want && i < k
+                        &&& x.allowed ==> x.since == now && x.promised == promise && i < k
                         &&& !x.allowed ==> x.promised == 0
                     },
                 held(self.inputs@, n as nat) == self.budget.promised - p0,
-                refused ==> free < want + self.budget.promised + self.budget.floor,
+                refused ==> free < promise + region + all.promised + all.floor,
                 forall|i: int| 0 <= i < k && !(#[trigger] on@[i]) ==> refused,
                 forall|i: int, j: int| 0 <= i < j < k && #[trigger] on@[j] ==> #[trigger] on@[i],
-                forall|i: int|
-                    0 <= i < k && #[trigger] on@[i] ==> free >= self.budget.promised + self.budget.floor,
+                forall|i: int| 0 <= i < k && #[trigger] on@[i] ==> free >= all.promised + all.floor,
             decreases n - k,
         {
             let ghost before = self.inputs@;
-            if self.budget.grant(free, want, true) {
+            let ghost on0 = on@;
+            if fits && all.grant(free, want, true) {
                 let x = self.inputs[k];
-                self.inputs[k] = Input { allowed: true, promised: want, since: now, ..x };
-                proof {
-                    lemma_held_update(before, k as int, self.inputs@[k as int], n as nat);
-                    assert(self.inputs@ == before.update(k as int, self.inputs@[k as int]));
+                if self.budget.grant(free, promise, true) {
+                    self.inputs[k] = Input { allowed: true, promised: promise, since: now, ..x };
+                    proof {
+                        lemma_held_update(before, k as int, self.inputs@[k as int], n as nat);
+                        assert(self.inputs@ == before.update(k as int, self.inputs@[k as int]));
+                    }
+                } else {
+                    // (not reached: the decoder's part fits wherever the whole did)
+                    proof {
+                        assert(false);
+                    }
                 }
             } else {
                 proof {
@@ -466,6 +553,9 @@ impl Ledger {
             }
             let a = self.inputs[k].allowed;
             on.push(a);
+            proof {
+                lemma_regions_same(on0, on@, region, k as nat);
+            }
             k += 1;
         }
         proof {
@@ -855,8 +945,10 @@ impl Ledger {
     /// The driver has no room for the `want` bytes a session's extent needs, with `free`
     /// read (`admit::Decoders::evict`): the inputs whose decoders leave the card for it.
     ///
-    /// Proven: each input returned could give (on the card, let on, not told to leave), is
-    /// returned once, and is not let on and is leaving afterwards, and the promise it held
+    /// What must come free, and what each gives: the module's text.
+    ///
+    /// Proven: each input returned could give ([`can_give`]), is returned once, and is not
+    /// let on afterwards; it is leaving if its decoder is on the card; the promise it held
     /// is settled (it gave it up: `blind::post_evict`); no other input changes, and no
     /// estimate; the selection keeps the rule of `select` for the inputs' importances; a
     /// ledger in which nobody leaving is let on stays so, and a tight ledger stays tight:
@@ -878,7 +970,7 @@ impl Ledger {
                     &&& can_give(old(self).inputs@[i])
                     &&& final(self).inputs@[i] == (Input {
                         allowed: false,
-                        leaving: true,
+                        leaving: old(self).inputs@[i].on_card,
                         promised: 0,
                         ..old(self).inputs@[i]
                     })
@@ -899,8 +991,10 @@ impl Ledger {
         let ghost e0 = self.inputs@;
         let ghost b0 = self.budget.promised;
         // what the decoders already told to leave will give (as the release build's sum
-        // was: it wraps)
+        // was: it wraps), and what is still to be taken out of the free memory read: the
+        // promises of inputs whose decoders are not on the card
         let mut leaving: u64 = 0;
+        let mut reserved: u64 = 0;
         let mut i: usize = 0;
         while i < n
             invariant
@@ -908,14 +1002,18 @@ impl Ledger {
                 n == self.inputs@.len(),
             decreases n - i,
         {
-            if self.inputs[i].leaving {
-                leaving = leaving.wrapping_add(self.estimate(self.inputs[i].kind).bytes);
+            let x = self.inputs[i];
+            if x.leaving {
+                leaving = leaving.wrapping_add(self.estimate(x.kind).bytes);
+            }
+            if !x.on_card {
+                reserved = reserved.saturating_add(x.promised);
             }
             i += 1;
         }
-        let need = want.saturating_add(self.budget.floor).saturating_add(
-            self.budget.promised,
-        ).saturating_sub(free.saturating_add(leaving));
+        let need = want.saturating_add(self.budget.floor).saturating_add(reserved).saturating_sub(
+            free.saturating_add(leaving),
+        );
         if need == 0 {
             return Vec::new();
         }
@@ -934,10 +1032,13 @@ impl Ledger {
             decreases n - i,
         {
             let x = self.inputs[i];
-            let most = if x.on_card && x.allowed && !x.leaving {
+            // (on the card: its decoder's memory, when it has left; not yet: its promise)
+            let most = if !x.allowed || x.leaving {
+                0
+            } else if x.on_card {
                 self.estimate(x.kind).bytes
             } else {
-                0
+                x.promised
             };
             cands.push(Cand { prio: x.prio, most });
             i += 1;
@@ -1026,7 +1127,7 @@ impl Ledger {
                 forall|a: int|
                     0 <= a < j ==> self.inputs@[(#[trigger] out@[a]) as int] == (Input {
                         allowed: false,
-                        leaving: true,
+                        leaving: e0[out@[a] as int].on_card,
                         promised: 0,
                         ..e0[out@[a] as int]
                     }),
@@ -1051,7 +1152,7 @@ impl Ledger {
                 lemma_held_one(before, k as int, n as nat);
             }
             self.budget.settle(x.promised);
-            self.inputs[k] = Input { allowed: false, leaving: true, promised: 0, ..x };
+            self.inputs[k] = Input { allowed: false, leaving: x.on_card, promised: 0, ..x };
             proof {
                 lemma_held_update(before, k as int, self.inputs@[k as int], n as nat);
                 assert(self.inputs@ == before.update(k as int, self.inputs@[k as int]));
@@ -1067,7 +1168,7 @@ impl Ledger {
                 }
                 assert forall|a: int| 0 <= a < j + 1 implies self.inputs@[(#[trigger] out@[a]) as int] == (Input {
                     allowed: false,
-                    leaving: true,
+                    leaving: e0[out@[a] as int].on_card,
                     promised: 0,
                     ..e0[out@[a] as int]
                 }) by {
