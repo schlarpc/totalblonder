@@ -30,6 +30,15 @@
 //!   leaving is let on). That is more than SPEC says ("they come back when the card has
 //!   room") and costs the input a minute in software for nothing when the card has room
 //!   again within the second: an error of the contract, decided for the code's reading.
+//! - **A promise ends on evidence** ([`after_taken`], `blind::settled_means_taken`): `sample`
+//!   settles a promise only when its holder's decoder is reported on the card and has been
+//!   for the time the caller gives (the memory is in the free memory read by then), and
+//!   `evict` when the holder gives it up. Until 2026-12-02 a promise ended by its age alone
+//!   (20 s): an input let on after the start is moved onto the card by the placement
+//!   governor a minute or more later, so its promise ended with no byte taken and the same
+//!   free memory was granted to the next input that waited, every 20 s
+//!   (`free_memory_is_granted_once_while_a_decoder_let_on_has_not_started`). SPEC had both
+//!   readings (`blind`, VAGUE 6); the ledger's is the one that keeps the account.
 //! - **One account**: when `start` or `sample` lets an input on, the free memory read (less
 //!   what is held for the server) holds every promise the budget counts and the floor.
 //! - **Who leaves**: every input `evict` returns could give (on the card, let on, not
@@ -70,9 +79,11 @@ pub struct Input {
     pub on_card: bool,
     /// It may: the budget granted it.
     pub allowed: bool,
-    /// What is promised to it and not yet settled, and since when.
+    /// What is promised to it and not yet settled: bytes of the card's free memory that its
+    /// decoder has yet to take.
     pub promised: u64,
-    /// Since when, 27 MHz ticks.
+    /// Since when its decoder may have been taking them, 27 MHz ticks: when the promise was
+    /// made, or the last time its decoder was seen not to be on the card.
     pub since: u64,
     /// The picture region it needs, as reported.
     pub need: u64,
@@ -469,19 +480,27 @@ impl Ledger {
         }
     }
 
-    /// Once a second (`admit::Decoders::sample`): settles the promises that are `settle`
-    /// old, measures the decoders when none is still starting, and lets the inputs that
-    /// wait onto the card as far as the budget grants: their indices, and whether an
-    /// estimate changed.
+    /// Once a second (`admit::Decoders::sample`): settles the promises whose holders have
+    /// taken their memory, measures the decoders when none on the card is still taking
+    /// its, and lets the inputs that wait onto the card as far as the budget grants: their
+    /// indices, and whether an estimate changed.
     ///
-    /// Proven: exactly the promises that are old enough are settled, each once, and the
-    /// budget lowered by them; each input let on waited, holds the promise the budget made
+    /// A promise is settled when its holder's decoder is on the card (the decoder thread's
+    /// report: it has decoded a picture there, so the driver has given it its memory) and
+    /// has been at every sample for `taken` ticks (so the free memory read is from after
+    /// that). A promise whose holder is not on the card stands, whatever its age: the
+    /// placement governor may move the input up a minute after it was let on, and until
+    /// then the bytes are in the free memory and are the input's.
+    ///
+    /// Proven: exactly those promises are settled ([`after_taken`]), each once, and the
+    /// budget lowered by them; no promise of a holder that is not on the card is settled
+    /// (`blind::settled_means_taken`); each input let on waited, holds the promise the budget made
     /// it `now`, and nobody else's leave changes; the indices rise; if any is let on, the
     /// free memory read, less what is held for the server, holds every promise the budget
     /// counts and the floor. A tight ledger stays tight. One let on is no longer leaving
     /// (it was told to leave and has not yet: the word is taken back), so nobody who is
     /// leaving is let on (`left`).
-    pub fn sample(&mut self, now: u64, in_use_not_ours: u64, free: u64, settle: u64) -> (r: (
+    pub fn sample(&mut self, now: u64, in_use_not_ours: u64, free: u64, taken: u64) -> (r: (
         Vec<usize>,
         bool,
     ))
@@ -515,21 +534,22 @@ impl Ledger {
                     &&& y.leaving == (x.leaving && !(y.allowed && !x.allowed))
                     &&& x.allowed ==> y.allowed
                     &&& y.allowed && !x.allowed ==> exists|j: int| 0 <= j < r.0@.len() && #[trigger] r.0@[j] == i
-                    // the promises that are old enough are settled, the others stand
-                    &&& x.allowed ==> y.promised == if x.promised > 0 && now >= settle_at(x.since, settle) {
-                        0
-                    } else {
-                        x.promised
-                    }
-                    &&& x.allowed ==> y.since == x.since
+                    // the promises whose holders have taken their memory are settled, the
+                    // others stand
+                    &&& x.allowed ==> y.promised == after_taken(x, now, taken).promised
+                    &&& x.allowed ==> y.since == after_taken(x, now, taken).since
                 },
+            // a promise ends on evidence: its holder's decoder is on the card
+            holders_on(old(self).inputs@) ==> forall|i: int|
+                0 <= i < old(self).inputs@.len() && old(self).inputs@[i].promised > 0 && (
+                #[trigger] final(self).inputs@[i]).promised == 0 ==> old(self).inputs@[i].on_card,
             // one account
             r.0@.len() > 0 ==> sub0(free, old(self).hold) >= final(self).budget.promised + final(self).budget.floor,
     {
         let n = self.inputs.len();
         let ghost e0 = self.inputs@;
         let ghost b0 = self.budget.promised;
-        // the promises that are old enough
+        // the promises whose holders have taken their memory
         let mut k: usize = 0;
         while k < n
             invariant
@@ -543,20 +563,19 @@ impl Ledger {
                 held(self.inputs@, n as nat) <= self.budget.promised,
                 b0 - held(e0, n as nat) == self.budget.promised - held(self.inputs@, n as nat),
                 forall|i: int| k <= i < n ==> (#[trigger] self.inputs@[i]) == e0[i],
-                forall|i: int|
-                    0 <= i < k ==> (#[trigger] self.inputs@[i]) == (Input {
-                        promised: if e0[i].promised > 0 && now >= settle_at(e0[i].since, settle) {
-                            0
-                        } else {
-                            e0[i].promised
-                        },
-                        ..e0[i]
-                    }),
+                forall|i: int| 0 <= i < k ==> (#[trigger] self.inputs@[i]) == after_taken(e0[i], now, taken),
             decreases n - k,
         {
             let x = self.inputs[k];
-            if x.promised > 0 && now >= x.since.saturating_add(settle) {
-                let ghost before = self.inputs@;
+            let ghost before = self.inputs@;
+            if x.promised > 0 && !x.on_card {
+                // not on the card: the bytes are still in the free memory, and its
+                self.inputs[k] = Input { since: now, ..x };
+                proof {
+                    lemma_held_update(before, k as int, self.inputs@[k as int], n as nat);
+                    assert(self.inputs@ == before.update(k as int, self.inputs@[k as int]));
+                }
+            } else if x.promised > 0 && now >= x.since.saturating_add(taken) {
                 proof {
                     lemma_held_one(before, k as int, n as nat);
                 }
@@ -570,7 +589,7 @@ impl Ledger {
             k += 1;
         }
         let ghost e1 = self.inputs@;
-        // the decoders, measured when none is still starting
+        // the decoders, measured when none on the card is still taking its memory
         let mut dirty = false;
         let mut starting = false;
         let mut on: Vec<u32> = Vec::new();
@@ -581,7 +600,7 @@ impl Ledger {
                 n == self.inputs@.len(),
             decreases n - k,
         {
-            if self.inputs[k].promised > 0 {
+            if self.inputs[k].promised > 0 && self.inputs[k].on_card {
                 starting = true;
             }
             if self.inputs[k].on_card {
@@ -1057,12 +1076,25 @@ pub open spec fn sub0(a: u64, b: u64) -> int {
     }
 }
 
-/// When a promise made at `since` is `settle` old (the time saturates).
+/// The time `settle` after `since` (the time saturates).
 pub open spec fn settle_at(since: u64, settle: u64) -> int {
     if since + settle > u64::MAX {
         u64::MAX as int
     } else {
         since + settle
+    }
+}
+
+/// An input after the promises were looked at, at `now` (`Ledger::sample`): a promise whose
+/// holder's decoder is not on the card stands, and its time starts over; one whose holder's
+/// decoder has been on the card for `taken` is settled; anything else is as it was.
+pub open spec fn after_taken(x: Input, now: u64, taken: u64) -> Input {
+    if x.promised > 0 && !x.on_card {
+        Input { since: now, ..x }
+    } else if x.promised > 0 && now >= settle_at(x.since, taken) {
+        Input { promised: 0, ..x }
+    } else {
+        x
     }
 }
 

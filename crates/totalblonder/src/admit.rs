@@ -8,8 +8,8 @@
 //! use is other processes' (`other`, read once before any decoder has started) and the
 //! decoders'. So:
 //!
-//! - **The measurement** is `in use − ours − other`, taken when no decoder is still starting
-//!   (every promise is at least [`SETTLE`] old), and divided among the kinds of the inputs
+//! - **The measurement** is `in use − ours − other`, taken when no decoder on the card is
+//!   still taking its memory (it holds a promise), and divided among the kinds of the inputs
 //!   that decode on the card in proportion to their estimates: with one kind on the card,
 //!   as on the plant, it is that kind's mean, the workers' contexts included.
 //! - **The estimate** of a kind (`tb_pool::budget::Estimate`) is the first measurement, then
@@ -18,7 +18,13 @@
 //!   file, so a start admits by what the last run measured.
 //! - **Admission** is `tb_pool::budget::Budget::grant`: an input's decoder is let onto the
 //!   card when the free memory read holds its estimate and margin (and, at start, its
-//!   picture region), everything promised to decoders that are still starting, and the floor.
+//!   picture region), everything promised to decoders that have yet to take their memory,
+//!   and the floor.
+//! - **A promise** is those bytes, held for the input from the moment it is let on. It ends
+//!   on evidence that the decoder has taken them: the input's thread reports its decoder on
+//!   the card (it has decoded a picture there) and has for [`TAKEN`]; or the input gives it
+//!   up (it is told to leave the card). Not by its age: an input let on after the start is
+//!   moved onto the card by the placement governor, a minute or more later (SPEC §10.7).
 //!   An input not admitted is decoded in software, and is admitted later, when a
 //!   measurement or a decoder that left has made room: the placement governor then moves it
 //!   up as it moves any input (`placement::Governor::set_top`).
@@ -34,10 +40,16 @@ use tb_timeline::admission::InputKind;
 
 use crate::time::HZ;
 
-/// How long a decoder that was let onto the card has to take its memory before the card is
-/// measured again, 27 MHz ticks: workers start a few at a time, and each opens its decoder
-/// at its input's first key frame.
+/// The time the tests step by, 27 MHz ticks. (Until 2026-12-02 the age at which a promise
+/// ended, whether or not its decoder had started.)
 pub const SETTLE: u64 = 20 * HZ;
+
+/// How long a decoder has been reported on the card when the free memory read is taken to
+/// have its memory, 27 MHz ticks: the report says it has decoded a picture there, so the
+/// driver gave it its memory before; the memory thread reads the free memory once a second
+/// and the hub looks once a second, so the read is from after the report by the second
+/// look.
+pub const TAKEN: u64 = 2 * HZ;
 
 /// The least picture region an input is given (the least `[tuning.decode] decode_pool_mib`).
 pub const REGION_LEAST: u64 = tb_pool::ledger::REGION_LEAST;
@@ -192,7 +204,8 @@ impl Decoders {
     }
 
     /// What decoder thread `index` reports: its input's kind (once its pictures are seen),
-    /// whether its decoder runs on the card now, and the picture region it needs.
+    /// whether its decoder runs on the card now (the last picture it decoded was decoded
+    /// there: the evidence a promise ends on), and the picture region it needs.
     pub fn report(&mut self, index: usize, kind: u32, on_card: bool, need: u64, prio: i32) {
         self.ledger.report(index, kind, on_card, need, prio);
         // (this run's inputs, as they are now: a need an input no longer has is forgotten)
@@ -203,11 +216,12 @@ impl Decoders {
         }
     }
 
-    /// Once a second: `in_use_not_ours` and `free` as just read. Settles the promises that
-    /// are old enough, measures the decoders when none is still starting, and lets the
-    /// inputs that wait onto the card as far as the budget grants: their indices.
+    /// Once a second: `in_use_not_ours` and `free` as just read. Settles the promises whose
+    /// holders' decoders have been on the card for [`TAKEN`], measures the decoders when
+    /// none on the card is still taking its memory, and lets the inputs that wait onto the
+    /// card as far as the budget grants: their indices.
     pub fn sample(&mut self, now: u64, in_use_not_ours: u64, free: u64) -> Vec<usize> {
-        let (let_on, changed) = self.ledger.sample(now, in_use_not_ours, free, SETTLE);
+        let (let_on, changed) = self.ledger.sample(now, in_use_not_ours, free, TAKEN);
         self.dirty |= changed;
         let_on
     }
@@ -592,6 +606,11 @@ mod tests {
                             assert!(!before[i].allowed && l.inputs[i].allowed, "{what}");
                             assert!(l.inputs[i].since == now, "{what}");
                         }
+                        // a promise ends on evidence: its holder's decoder is on the card
+                        for (was, is) in before.iter().zip(&l.inputs) {
+                            let ended = was.promised > 0 && is.promised == 0;
+                            assert!(!ended || was.on_card, "{what}");
+                        }
                         // one account: what is let on, the free memory read holds beside
                         // every promise, the floor and what is held for the server
                         if !let_on.is_empty() {
@@ -701,14 +720,14 @@ mod tests {
         assert_eq!(d.evict(256 * MIB, free), [1]);
     }
 
-    /// FINDING (reading `sample` against `blind::settled_means_taken`). A promise ends by
-    /// its age alone. An input let on after the start is moved onto the card by the
-    /// placement governor, which takes a minute or more (SPEC §10.7); its promise is
-    /// settled after 20 s with no byte taken, and the same free memory is granted to the
-    /// next input that waits, and so on every 20 s until every input is let on, whatever
-    /// the card holds.
+    /// FOUND on reading `sample` against `blind::settled_means_taken`, fixed 2026-12-02. A
+    /// promise ended by its age alone. An input let on after the start is moved onto the
+    /// card by the placement governor, which takes a minute or more (SPEC §10.7); its
+    /// promise was settled after 20 s with no byte taken, and the same free memory was
+    /// granted to the next input that waited, and so on every 20 s until every input was
+    /// let on, whatever the card held. Now a promise stands until its holder's decoder is
+    /// on the card.
     #[test]
-    #[ignore = "finding: a promise ends before its decoder has started; the bytes are granted again"]
     fn free_memory_is_granted_once_while_a_decoder_let_on_has_not_started() {
         let key = kind_key(&sd());
         let saved = Saved {
@@ -736,6 +755,17 @@ mod tests {
         // Twenty seconds on the card is as it was, and the 46 MiB are input 2's
         report(&mut d);
         assert!(d.sample(2 * SETTLE + HZ, 80 * MIB, free).is_empty());
+        // a minute on the governor moves it up; its decoder takes its 40 MiB; two seconds
+        // after its thread says so the promise has ended, and 6 MiB are free beyond the
+        // floor: input 3 still waits
+        assert!(d.sample(5 * SETTLE, 80 * MIB, free).is_empty());
+        assert_eq!(d.promised(), 40 * MIB);
+        d.report(2, key, true, 24 * MIB, 0);
+        let free = free - 40 * MIB;
+        assert!(d.sample(5 * SETTLE + HZ, 120 * MIB, free).is_empty());
+        assert_eq!(d.promised(), 40 * MIB);
+        assert!(d.sample(5 * SETTLE + 3 * HZ, 120 * MIB, free).is_empty());
+        assert_eq!(d.promised(), 0);
     }
 
     /// FINDING (`blind`, VAGUE 11, and reading the callers). The decoders are measured

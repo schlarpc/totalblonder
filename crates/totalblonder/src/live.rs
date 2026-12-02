@@ -726,6 +726,9 @@ pub fn run_decoder(
     let mut load = admission.enter(name, target.priority.clone(), on_card);
     let mut reported = Instant::now();
     let mut decoded_kind: Option<tb_timeline::admission::InputKind> = None;
+    // the last picture decoded was decoded on the card: its decoder there is open and has
+    // its memory (what the hub ends the decoder's promise on, `admit`)
+    let mut decoded_on_card = false;
     let mut moved = false;
     // The input's stamps, carried on across its jumps, and its runs (`continuity`).
     let mut cont = crate::continuity::Continuity::new();
@@ -1225,6 +1228,7 @@ pub fn run_decoder(
                         DecodeOn::Device => stats.device_pictures.inc(),
                         DecodeOn::Host => stats.host_pictures.inc(),
                     }
+                    decoded_on_card = src.decoded_on == DecodeOn::Device;
                     if let Some(st) = seat.as_mut() {
                         if st.placement() == Placement::Device && src.decoded_on == DecodeOn::Host {
                             stats.fallback_pictures.inc();
@@ -1466,8 +1470,13 @@ pub fn run_decoder(
                 *index,
                 kind.as_ref()
                     .map_or(crate::admit::UNKNOWN, crate::admit::kind_key),
-                seat.as_ref()
-                    .is_some_and(|s| s.placement() == Placement::Device),
+                // (on the card: placed there, and its pictures come from there. Placed
+                // there alone is not yet a decoder: the worker opens it at the next key
+                // frame, and a stream the card does not take is decoded in software)
+                decoded_on_card
+                    && seat
+                        .as_ref()
+                        .is_some_and(|s| s.placement() == Placement::Device),
                 kind.as_ref().map_or(0, crate::admit::region_need),
                 target.priority.get(),
             );

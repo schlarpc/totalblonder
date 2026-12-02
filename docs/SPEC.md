@@ -3690,8 +3690,9 @@ says (below). *restart*: refused.
   memory thread reads it once a second), and it knows what it holds itself: its arena, its
   extents, the picture regions it exported. What else is in use is other processes' (read
   once, before any decoder starts) and the decoders'. That remainder, taken when no decoder
-  is still starting (every promise is 20 s old), divided among the inputs that decode on the
-  card (each decoder thread reports its input's kind and place once a second) in
+  on the card is still taking its memory (it holds a promise, below), divided among the
+  inputs that decode on the card (each decoder thread reports its input's kind and place
+  once a second; on the card means placed there and its last picture decoded there) in
   proportion to their kinds' estimates, is the **measurement** of each kind: with one kind
   on the card, as on the plant, its mean, the workers' contexts included. A kind (codec,
   coded size in macroblocks, bit depth) has an **estimate** (`tb_pool::budget::Estimate`):
@@ -3704,8 +3705,19 @@ says (below). *restart*: refused.
 
   An input's decoder is let onto the card (`Budget::grant`) when the free memory read holds
   its estimate and margin, its picture region if it gets one, everything promised to
-  decoders that are still starting, and the floor (512 MiB: what stays free for the
-  driver). At start the inputs are granted in their order as far as that goes and the rest
+  decoders that have yet to take their memory, and the floor (512 MiB: what stays free for
+  the driver). What is granted is a **promise**: bytes of the free memory that are the
+  input's from then on, held in the ledger by the input (`tb_pool::ledger`: the budget's
+  promises are exactly what the inputs hold, and each is settled once, by its holder). A
+  promise ends on evidence, not by its age: when the input's thread has reported its
+  decoder on the card for two seconds (`admit::TAKEN`: it has decoded a picture there, so
+  the driver gave it its memory, and the free memory has been read since), or when the
+  input gives it up (it is told to leave the card, "Who gives" below). Until then it
+  stands: an input let on after the start is moved up by the placement governor, which
+  takes a minute or more (§10.7), and through that time the bytes are in the free memory
+  and are not granted to anyone else. (Until 2026-12-02 a promise ended when it was 20 s
+  old, and the same free bytes were granted to the next input that waited every 20 s:
+  `free_memory_is_granted_once_while_a_decoder_let_on_has_not_started`.) At start the inputs are granted in their order as far as that goes and the rest
   are decoded in software, as before: never refused. Every second after, the inputs that
   wait are granted as far as the budget goes (after a measurement that came out below the
   estimate, or when a decoder has left): the hub marks them (`surface::Regions::allow`),
