@@ -1,30 +1,27 @@
-//! The pool of encoder session memory (SPEC §12.1, §13.4): where regions lie in an arena
-//! sized once, and who holds each slot. Sans-io: no device, no clock, no allocation from a
-//! driver; the encoder drives it (`tb_m2v_encoder::pool`) and tests and proofs exercise it
-//! directly.
+//! The card's memory, sans-io (SPEC §12.1, §13.4): state machines the server drives, with
+//! their objectives as Verus specifications in the source. No device, no clock, no driver.
 //!
-//! Two parts:
-//!
-//! - [`place`] lays regions of given lengths out one after another. Proven: no two overlap,
-//!   each lies below the end it returns, each starts on the alignment. The end is the size the
-//!   arena needs, so sizing and placement are one function.
-//! - [`Class`] is the ledger of one class of equal slots (the slots of one batch of a format,
-//!   or regions of one size). A slot is free or held by one owner. An owner may be *entitled*
-//!   in the class: one slot is then its *home*, which nobody else can hold. Proven for every
-//!   sequence of calls: a slot has at most one holder; an entitled owner that holds no slot of
-//!   the class gets one when it asks ([`Class::take`], [`lemma_owed_slot_is_free`]); an
-//!   entitlement lasts until [`Class::disentitle`]; a request is refused only when every slot
-//!   that is nobody's home is held.
-//!
-//! There is no fragmentation to bound: a class's slots are equal and fixed at start, so any
-//! free slot serves any request of the class, and classes never trade memory.
+//! - [`extents`]: the encoder's device memory as extents of one size, each formatted for one
+//!   kind of session, and who holds each slot; taking and giving slots, and moving a session
+//!   between extents as steps (reserve, copy, commit).
+//! - [`select`]: the rule of every selection made under a shortage (importance is strict),
+//!   as a check run on the selection.
+//! - [`budget`]: what may still be taken from the driver, what is promised to decoders, and
+//!   the estimate of what a decoder takes.
+//! - [`place`] lays regions out one after another: none overlap, the end is the size.
+//! - [`Class`] is the ledger of the pool laid out at start (2026-12-02), which the server
+//!   runs until its hub is converted to extents.
 //!
 //! The specifications (`requires`, `ensures`, `invariant`, `proof`) are Verus's. The flake
-//! check `tb-pool-verus` verifies this file; the workspace's compiler builds the same file
-//! with the specifications erased by Verus's macro. Nothing here is assumed: no `assume`, no
+//! check `tb-pool-verus` verifies this crate; the workspace's compiler builds the same files
+//! with the specifications erased by Verus's macro. Nothing is assumed: no `assume`, no
 //! `admit`, no `external_body`.
 
 use vstd::prelude::*;
+
+pub mod budget;
+pub mod extents;
+pub mod select;
 
 verus! {
 
@@ -600,3 +597,5 @@ pub fn place(base: u64, lens: &[u64], align: u64) -> (r: Option<(Vec<u64>, u64)>
 } // verus!
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_dyn;

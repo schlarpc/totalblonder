@@ -1,0 +1,176 @@
+//! The card's memory as a budget (SPEC §13.4): what the server may still take from the
+//! driver, and what it has promised to decoders whose memory the driver has yet to take.
+//!
+//! The server does not place the driver's memory: its own blocks (the base arena, extents,
+//! picture regions) are driver allocations, and the video decoders' memory is allocated by
+//! the driver inside the decoder workers. What it can do is ask the driver how much of the
+//! card is free, and never grant more than that leaves:
+//!
+//! - [`Budget::grant`] answers a request for bytes against the free memory just read:
+//!   granted only when the free memory holds the request, everything promised and not yet
+//!   taken, and the floor that stays free.
+//! - A grant for a decoder is a *promise*: the worker takes the memory some time later.
+//!   [`Budget::settle`] ends a promise when the memory has shown up in the free memory read,
+//!   or the decoder is gone.
+//! - [`Estimate`] is what a decoder of one kind is taken to need: the most one of the kind
+//!   was ever measured to take, and, as the margin added to every promise, the largest
+//!   amount by which a measurement ever exceeded the estimate made before it. Nothing in it
+//!   is a guess after the first measurement of a kind; before it, the prior the caller gives.
+//!
+//! Proven: a grant leaves at least the floor and what is promised ([`Budget::grant`]); the
+//! promises never go below zero or above what was granted and not settled; an estimate never
+//! falls, covers every measurement it has seen, and the margin covers every surprise so far
+//! ([`Estimate::observe`]). Not proven, and not provable here: that a decoder takes no more
+//! than the estimate plus the margin (the driver decides; the floor is what is left when it
+//! takes more), and that the free memory read is true at the moment of the allocation (other
+//! processes allocate too).
+
+#![allow(
+    clippy::assign_op_pattern,
+    clippy::implicit_saturating_sub,
+    reason = "the forms the verifier takes: plain arithmetic it can bound"
+)]
+
+use vstd::prelude::*;
+
+verus! {
+
+/// The budget of one card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Budget {
+    /// Bytes that stay free whatever is asked: the driver's own needs.
+    pub floor: u64,
+    /// Bytes promised to decoders that the driver has not taken yet.
+    pub promised: u64,
+}
+
+impl Budget {
+    /// A budget with nothing promised.
+    pub fn new(floor: u64) -> (r: Budget)
+        ensures
+            r.floor == floor,
+            r.promised == 0,
+    {
+        Budget { floor, promised: 0 }
+    }
+
+    /// Whether `want` bytes may be taken when the driver says `free` bytes are free. With
+    /// `promise`, the bytes are a decoder's, taken later: they are added to what is promised.
+    ///
+    /// Proven: granted exactly when `free` holds the request, the promises and the floor, so
+    /// that after the request is taken in full the free memory still holds the promises made
+    /// before and the floor; a refusal changes nothing.
+    pub fn grant(&mut self, free: u64, want: u64, promise: bool) -> (r: bool)
+        ensures
+            final(self).floor == old(self).floor,
+            r <==> free >= want + old(self).promised + old(self).floor,
+            r && promise ==> final(self).promised == old(self).promised + want,
+            !(r && promise) ==> final(self).promised == old(self).promised,
+            // what is left when the request has been taken
+            r ==> free - want >= old(self).promised + old(self).floor,
+            // and with the new promise counted, the free memory read still holds everything
+            r ==> free >= final(self).promised + final(self).floor,
+    {
+        let need = match want.checked_add(self.promised) {
+            Some(x) => match x.checked_add(self.floor) {
+                Some(y) => y,
+                None => {
+                    return false;
+                },
+            },
+            None => {
+                return false;
+            },
+        };
+        if free < need {
+            return false;
+        }
+        if promise {
+            self.promised = self.promised + want;
+        }
+        true
+    }
+
+    /// A promise of `bytes` is over: the decoder's memory is in the free memory read now, or
+    /// the decoder is gone.
+    pub fn settle(&mut self, bytes: u64)
+        ensures
+            final(self).floor == old(self).floor,
+            final(self).promised == if bytes <= old(self).promised {
+                old(self).promised - bytes
+            } else {
+                0
+            },
+    {
+        self.promised = if bytes <= self.promised {
+            self.promised - bytes
+        } else {
+            0
+        };
+    }
+}
+
+/// What a decoder of one kind is taken to need.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Estimate {
+    /// Bytes: the prior, then the most ever measured.
+    pub bytes: u64,
+    /// The largest amount by which a measurement exceeded the estimate made before it.
+    pub surprise: u64,
+    /// Measurements taken.
+    pub seen: u64,
+}
+
+impl Estimate {
+    /// An estimate from a prior, with no measurement.
+    pub fn new(prior: u64) -> (r: Estimate)
+        ensures
+            r.bytes == prior,
+            r.surprise == 0,
+            r.seen == 0,
+    {
+        Estimate { bytes: prior, surprise: 0, seen: 0 }
+    }
+
+    /// One decoder of the kind was measured to take `measured` bytes.
+    ///
+    /// Proven: the estimate covers the measurement and never falls; the surprise covers the
+    /// amount by which the measurement exceeded the estimate, and never falls.
+    pub fn observe(&mut self, measured: u64)
+        ensures
+            final(self).bytes >= measured,
+            final(self).bytes >= old(self).bytes,
+            final(self).bytes == if measured > old(self).bytes {
+                measured
+            } else {
+                old(self).bytes
+            },
+            final(self).surprise >= old(self).surprise,
+            measured > old(self).bytes ==> final(self).surprise >= measured - old(self).bytes,
+    {
+        if measured > self.bytes {
+            let over = measured - self.bytes;
+            if over > self.surprise {
+                self.surprise = over;
+            }
+            self.bytes = measured;
+        }
+        if self.seen < u64::MAX {
+            self.seen = self.seen + 1;
+        }
+    }
+
+    /// What to promise a decoder of the kind: the estimate and the margin. `None`: it does
+    /// not fit in 64 bits.
+    pub fn promise(&self) -> (r: Option<u64>)
+        ensures
+            match r {
+                Some(p) => p == self.bytes + self.surprise,
+                None => self.bytes + self.surprise > u64::MAX,
+            },
+    {
+        self.bytes.checked_add(self.surprise)
+    }
+}
+
+} // verus!

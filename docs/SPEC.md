@@ -3438,112 +3438,129 @@ says (below). *restart*: refused.
   the CVCT's service location and what a receiver cached for the channel. A program made H.264
   takes picture memory from the spare slots; one made MPEG-2 takes one of the spare sessions
   of its format (below).
-- **The pool of session memory [built 2026-12-02]** (`tb-pool`, `tb_m2v_encoder::pool`,
-  `video::pool_plan`). The encoder's device and host memory is one block each, allocated when
-  the hub starts; nothing is allocated from the driver on air. Until 2026-12-02 the block was
-  sized by opening every session the plant could need in a probe encoder and adding a quarter
-  and 64 MB "for batches made at run time", and batches were then laid out by first fit as
-  sessions opened. Now the block is a pool laid out once.
+- **The card's memory [design 2026-12-02; what is built is marked below]** (`tb-pool`,
+  `tb_m2v_encoder::extents`, `video`, `surface`). The pool of 2026-12-02 laid every batch out
+  at start with a slot of its own for every program in every format of its ladder. On the
+  plant (64 programs: 16 × 1080i, 32 × 720p, 16 × 480i, every input a 704×480 H.264 clip) it
+  held 3,628 MiB in 184 slots for 64 sessions, each decoder was given a 66 MiB picture region
+  and budgeted at 144 MiB where the workers were measured at 37 MiB a decoder, and 19 of 64
+  inputs were decoded in software while 6,000 MiB of the card were free. Static budgets
+  waste what they do not use. Memory is now taken for what is in use, moved when it is
+  scattered, and granted from what the driver says is free.
 
-  *What a batch is decides the shape.* A batch holds a fixed number of sessions of one format
-  as arrays over its sessions (one array of reference pictures for all of them, one of
-  coefficients, and so on), and the kernels run once per batch. So a session's memory is not
-  a range that a session of another format could use, a batch cannot grow, and sessions of
-  one format belong in one batch (64 batches of one session each would be 64 times the kernel
-  launches). The memory a 1080i program leaves when it steps down can therefore serve only
-  another 1080i session.
+  *The memory, by who allocates it.*
 
-  *The pool.* One **class** per format: one batch with a fixed number of equal **slots**, at
-  a place fixed at start. A program is an **owner**; in the class of each format it may code
-  (its ladder's rungs, and 720×480 for a following program with a 480i rung, §9.4.3) one slot
-  is its **home**, which no other owner can hold. The other slots of a class are **shared**:
-  one for a switch within the format (`video::SWITCHES`; the new session opens before the
-  old one ends, and the hub makes one switch at a time) and `[tuning.gpu] spare_sessions`
-  (default 1) for a program a reload adds or makes MPEG-2. When a switch within a format ends,
-  the slot the program keeps becomes its home and its old home a shared slot, so the class
-  has as many shared slots as before. A format without a class (a raster a program follows
-  its input to: 640, 544, 528, 352 × 480; 1440×1080) takes a **flexible region**: a region
-  for one batch of one session, `[tuning.gpu] raster_sessions` (default 2) of them sized for
-  640×480 and as many for 1440×1080 where a program could need one. A class is a raster,
-  not a display aspect: the 16:9 formats of 480 lines (704×480 and 720×480 as 16:9 frames,
-  §9.4.3) are sessions of the 704×480 and 720×480 classes, and a program's change between
-  4:3 and 16:9 at a raster is a switch within the class, which takes the class's shared
-  slot (the "one more 720×480 session" the arenas kept for it before the pool).
+  | Memory | Whose | Sized by | When |
+  |---|---|---|---|
+  | The base arena | the server | the picture converter's tables and stages, the H.264 programs' pictures: as before | at start |
+  | **Extents**: blocks of `[tuning.gpu] extent_mib` (256), each a driver allocation of its own | the server | the sessions that are open | mapped and unmapped at run time, by the memory thread |
+  | Picture regions: one per input decoded on the card (CUDA) | the server, written by the worker | the input: its pictures' size and bit depth, and the pictures the pipeline holds | made when the input's format is known, made again when it changes |
+  | The decoders' own memory | the driver, inside the worker processes | not ours to size: measured | when a worker opens a decoder |
 
-  *What holds.* (1) No driver allocation on air: every batch lies in the block, at an offset
-  computed at start. (2) No two live sessions share memory: regions do not overlap, and a slot
-  has one holder. (3) A program can always return to its top rung, and (4) a step down is
-  never refused for memory, whatever steps of whatever programs came before and however many
-  are in progress: both are a request for the program's home in a class where it holds
-  nothing, and its home can be held by nobody else. A switch *within* a format (a reload that
-  restarts a session, the experiment's switch) is granted while a shared slot of the class is
-  free: with `S` shared slots, a refusal means `S` sessions are in shared slots, each one the
-  second session of a program in a switch within the format or the session of a program
-  without a home there. (5) Fragmentation: none to bound. A class's slots are equal and its
-  batch never moves; classes do not trade memory; a flexible region is whole or empty. Any
-  free slot of a class serves any request for the class. (6) Size: the block is the sum of
-  the classes' batches and the flexible regions, each rounded up to a page, as
-  `BatchLayout` sizes them; the same placement (`tb_pool::place`) gives the size and the
-  offsets, and `Encoder::set_pool` refuses a block smaller than its plan at start.
+  *Extents and kinds.* A batch is still arrays over its sessions, and the kernels still run
+  once per batch: that is what makes the encoder fast (below), and it means a batch cannot
+  grow and a slot of one format serves no other. So the unit that is traded is the **extent**:
+  one size for all, so any free extent serves any format and none is ever too small or in
+  the wrong place. An extent in use is formatted for one **kind** (the sessions that may
+  share a batch: `SessionConfig::same_format`) as one batch of `q` slots, the kind's
+  **quantum**: the most sessions whose batch fits the extent and its slab of the pinned host
+  arena. A session holds one slot. A program holds a slot for the format it codes now, and a
+  second one, of the new format, while it switches. An extent whose last session has closed
+  holds nothing: the next session of any kind takes it, or it goes back to the driver.
 
-  *Why not smaller.* With (3) and (4) as stated and batches as they are, a class needs a slot
-  for every program that may code its format: all of them can be in it at once (every
-  program stepped down; every following program on a 720×480 input), and the slots their
-  step left behind are owed back to them and fit nothing else. A pool that lent a stepped
-  program's memory to others would have to refuse a step up, or move a live session, which
-  is a switch a viewer sees. What the pool saves against the old rule is the quarter of
-  padding, the second batch the old count opened for a format when a program's own session
-  and its ladder's reserve asked for different capacities, and it serves the rasters that
-  took their memory from that padding out of regions with a number on them.
+  *Moves.* Sessions close where they are, so a kind's sessions end up thin over more extents
+  than they need. A session can be moved between two batches of its kind: what it keeps on
+  the device from tick to tick is its ring of input frames and its two reference pictures
+  with their reduced copies, 18 ranges, copied device to device on the kernel stream at the
+  head of a tick's first plan (after the frames the caller wrote, before any kernel of the
+  tick reads them). From the encoder's side the move is one step between two ticks: the tick
+  before used the old slot, this tick and all after it use the new one, and no tick sees
+  both. The other state of a slot is rewritten every tick and is not copied. What is in
+  host memory is not moved: a frame the caller wrote into the old slot's host region is
+  uploaded from there. A tick moves at most `[tuning.gpu] move_mib` (64) and at least one
+  session when it moves at all, and none while the encoder is behind (the tick before gave
+  a picture up or missed its deadline): a move is never worth a picture. Moving is what
+  makes scattered free slots usable: when a kind's free slots in its occupied extents add up
+  to an extent, sessions are moved out of its emptiest extent, fewer than `q` of them, until
+  that extent holds nothing.
 
-  *Sizes*, device arena, sessions only, `spare_sessions = 1` (computed by `video::pool_plan`
-  and by the old rule on the same plans, 2026-12-02; not a measurement on a card):
+  *The driver, off the tick.* The rule was "no driver allocation on air", because an
+  allocation can stall a tick. The rule now is **the tick thread never calls the driver for
+  memory**: a memory thread with its own stream allocates, clears and frees extents and
+  picture regions and reads the free memory, and the hub only adopts an extent that is
+  ready (an entry in a table) and gives up one that holds nothing. Measured beside a running
+  encoder on an AMD card: below. To be measured on the plant's card before it is relied on:
+  `[tuning.gpu] extents_at_start` maps a number of extents before the first tick for a
+  plant where it turns out to disturb.
 
-  | Line-up | Old rule | Pool |
-  |---|---|---|
-  | 16 × 1080i, 32 × 720p, 16 × 480i, default ladders (the plant test of 2026-12-02) | 4,626 MB (183 sessions) | 3,628 MB (184 slots, 4 regions) |
-  | the same with 1080i → 1440×1080 → 480i | 5,712 MB (201 sessions) | 4,399 MB (202 slots, 2 regions) |
-  | 2 × 1080i, 4 × 720p, 2 × 480i | 852 MB (29 sessions) | 754 MB (30 slots, 4 regions) |
+  *Decoders.* The server cannot place a decoder's memory, so it measures it. It keeps, per
+  kind of input (codec, coded size, bit depth, and whether the decoder is the first of its
+  worker, which pays for the context), an **estimate**: the most a decoder of the kind was
+  ever measured to take, starting from a prior; and a **margin**: the largest amount by which
+  any measurement exceeded the estimate made before it. A decoder is admitted to the card
+  when the free memory the driver reports holds its estimate and margin, its picture region,
+  everything promised to decoders that have not taken their memory yet, and the floor
+  (`[tuning.decode] free_floor_mib`, 512: what stays free for the driver). The measurement is
+  the fall of the card's free memory across the start of a decoder that started alone, less
+  what the server allocated itself in between, which it knows. An input not admitted is
+  decoded in software, as before: never refused.
 
-  A slot is 64.3 MB at 1080i, 48.2 MB at 1440×1080, 28.4 MB at 720p, 10.4 MB at 704×480 and
-  10.6 MB at 720×480 (device; a tenth of that on the host). The largest part a setting could
-  still remove is the 720×480 class (66 slots, 703 MB in the first line-up).
+  *Who gives when memory is short.* Sessions come first: a program that is on air is coded,
+  and a decoder on the card is a saving of CPU time. When a session needs an extent and the
+  driver has no room for one, decoders are taken off the card (to software) for the bytes an
+  extent needs: the least important first, and no input while less important ones together
+  could have covered the need (the same rule, and the same check of it, as the overload
+  governor's steps, §12.1). A step **up** a ladder, or a raster followed, is granted when,
+  and only when, the session of the new format can be placed now (`Pool::can_take`: a free
+  slot of its kind, or an extent that holds nothing, mapped or grantable by the budget
+  without taking a decoder off the card) with `[tuning.gpu] spare_extents` (1) left over. A
+  step **down**, a reload's switch and a program's start may take the spare, and may take
+  decoders off the card. If even that leaves no room, the switch is not carried out and is
+  tried again (the event says so): the program keeps the session it has.
 
-  *What is checked, and how.* `crates/tb-pool/src/lib.rs` carries its specifications in
-  Verus; the flake check `tb-pool-verus` runs Verus 0.2026.11.29 on it (20 verified, 0
-  errors; no `assume`, `admit` or `external_body`). Proven there: `place` puts no two regions
-  on the same byte, each below the end it returns and on the alignment; every call of
-  `Class` keeps its invariant (a home is held by its owner or nobody; an owner has one home
-  at most; an owner holding a shared slot holds its home); `take` grants only a free slot and
-  changes only it, grants a free home to its owner, and refuses only when every shared slot
-  is held; `give`, `entitle` and `disentitle` change nobody else's entitlement and no other
-  slot's holder; the home of an entitled owner that holds nothing is free
-  (`lemma_owed_slot_is_free`). The server compiles the same file: Verus's macro erases the
-  specifications (crate `vstd` of the same release). Not proven by Verus, and covered by
-  tests instead: that the compiled code behaves as the verified source (random sequences in
-  `tb-pool`'s tests check the same statements on the build; Verus is built on Rust 1.100.0,
-  the workspace on its own toolchain); the counting step from "every shared slot is held"
-  to "as many switches are in progress as the class has shared slots" (`tb-pool` test
-  `steps_in_any_order_are_never_refused`); that a slot of a batch does not overlap another
-  inside the batch (assumed of the batch's layout, whose arrays are indexed by slot; it is
-  the layout the golden vectors pin); that the encoder
-  asks the ledger with an owner that is not `NONE` and gives back only what it holds
-  (checked at run time in `pool.rs`); the hub's count of slots per class
-  (`video::pool_counts`, tests `pool_tests`). `tb-m2v-encoder` test
-  `a_pool_grants_what_it_was_planned_for` and `totalblonder` test
-  `every_program_gets_every_format_of_its_ladder` run an encoder in a block of exactly the
-  plan's size. The server's reload and film tests (`tests/reload.rs`, `tests/film.rs`:
-  switches, programs and carriers joining and leaving, with the hub's pool) pass on an AMD
-  card (bagel, `TB_RELOAD_TEST_GPU=hip`, 2026-12-02: 16 passed, the switch between 4:3 and 16:9 among them). Not yet run on the plant,
-  and not with more programs than those tests have.
+  *The objectives, and what proves each.* The state machine is `tb_pool::extents::Pool`
+  (which extent is mapped, its kind, who holds each slot, the move in flight), with the
+  steps `map`, `unmap`, `take`, `give`, `plan_move`, `begin_move`, `note_copied`, `wrote`,
+  `commit`, `abort`; the encoder drives it and does what it says. Verus checks the source
+  the server compiles (flake check `tb-pool-verus`: 92 verified, 0 errors; no `assume`, no
+  `admit`, no `external_body`).
 
-  A reload's plan is counted with the function that sized the classes (`video::pool_counts`:
-  each MPEG-2 program in each format it is entitled to, one slot per class for a switch),
-  against the slots made at start, and each H.264 program's pictures against the picture
-  slots; a plan that does not fit is refused with the numbers (`reload::Limits::fit`). The
-  encoders of tools and tests (`tb-m2venc`, `tb-pipe`, the timing of kernels) have no pool:
-  their batches are laid out by first fit as before, and the golden vectors record that
-  layout unchanged.
+  | # | Objective | Statement | How it is known |
+  |---|---|---|---|
+  | 1 | Regions apart | Two extents share no byte; a session is held in one slot, a slot holds one session | Proven: `lemma_extents_apart`, `wf` kept by every step, `lemma_one_place`. Assumed of the batch layout: that two slots of a batch share no byte (its arrays are indexed by slot; `tb-m2v-encoder` tests); checked at run time: that a batch fits its extent and slab (the quantum is found by laying the batch out) |
+  | 2 | A move keeps the contents | `commit` makes the destination the session's slot only if it contains what the source contains; until then only the source is read, and the destination is nobody else's | Proven on the model's map of contents (`mem`): `commit` requires a copy (`note_copied`) with no write of the source since (`wrote`). Tied to the device by tests: the encoder queues the copies and commits in one call between ticks, and coded streams with moves equal those without, byte for byte, on the reference device and on a card |
+  | 3 | No refusal with room | `take` is refused only when no extent of the kind has a free slot and no mapped extent holds nothing; `can_take` says beforehand exactly what `take` will do | Proven: one predicate, `has_room`, in the postconditions of both |
+  | 4 | No loss by scattering | When `plan_move` has nothing to move for a kind, the free slots of its occupied extents are fewer than its quantum: under one extent per kind is tied up. Otherwise it gives a move that is accepted | Proven (`slack`, `MovePlan`). That an extent is emptied in fewer than `q` moves: each move is proven to leave an extent with the fewest sessions; that it is the same extent each time is a test (`consolidation_empties_an_extent_in_fewer_moves_than_the_quantum`) |
+  | 5 | A move ends; a switch completes or leaves the old session | With a move in flight `abort` always succeeds, `commit` succeeds after a copy, and either leaves the session held in exactly one slot. A `take` for the new session of a switch changes no occupied slot, and giving it back changes only it | Proven (`kept` in every postcondition). That the encoder ends every move it begins within the tick: by construction (one function), and tests |
+  | 6 | Who gives | A selection under a shortage picks nobody while the less important together could have covered the need, picks each at most once and for a real step, and covers the need or takes everything | Proven of `tb_pool::select::sound`, which is run on every selection made (the overload governor's steps, the decoders taken off the card); a selection that fails it is not carried out. That the selection is the one of least picture lost: tests (`overload::tests`) |
+  | 7 | One account | What admission promises is what the allocator places: admission asks `can_take`; the budget grants only what the free memory read holds beside every promise and the floor | Proven (`has_room`; `Budget::grant`). Not provable: that the driver's free memory is still free when the allocation is made (another process may take it; the allocation then fails and is tried again), and that a decoder takes no more than its estimate and margin (the floor is what is left when it does) |
+  | 8 | No stall | The tick thread makes no driver call for memory | By construction: the adapter's `extent_adopt` and `extent_release` touch a table; the driver calls are in `ExtentMaker`, which the memory thread owns. Measured, below |
+
+  *What was not chosen.*
+
+  - *A batch per session*, so that memory is a row of equal session blocks: the kernels then
+    run once per session. Twelve 720p sessions on the AMD card here: 1.91 ms a tick in one
+    batch, 2.71 ms in three batches of four, 6.57 ms in twelve batches of one.
+  - *One arena with batches of any size and compaction.* Free memory is made usable by
+    sliding batches together, which needs a spare range as large as the largest batch and
+    copies whole batches (530 MB for sixteen 1080i sessions) in one gap between ticks; and
+    one arena cannot grow or shrink against the driver, which the decoders need.
+  - *Sessions addressed through a table in the kernels*, so that a batch is only scratch
+    and a session's pictures lie anywhere: every kernel's indexing and the golden records
+    change, for the same result that moving sessions between batches gives.
+  - *The driver's virtual memory* (`cuMemAddressReserve`, `cuMemMap`): one address range
+    with physical chunks mapped into it. HIP has none.
+  - *Extents of several sizes* (halves and quarters, so that a kind with few sessions takes
+    less): more batches for small formats and fragmentation between sizes. The cost of one
+    size is under one extent of free slots per kind in use (objective 4).
+
+  *What is built* (this list is kept current; the rest of this entry is the design).
+  - Built: the model with its proofs and tests (`tb-pool`: `extents`, `select`, `budget`).
+  - Not yet: the encoder's extents and moves, the adapters' extents, the hub, the decoders'
+    admission and regions. Until the hub is converted the server runs the pool of
+    2026-12-02 (`tb_pool::Class`, `tb_m2v_encoder::pool`, `video::pool_plan`): one batch per
+    format laid out at start, a slot of its own per program and rung, `reload::Limits`
+    counting slots.
 - **Audio tracks [built 2026-12-01]** (`audio`: a track added or taken off, a track's codec,
   layout, rate, language and `input_track`; class *track*). Tracks are matched by PID (a
   track's PID is its place: `base + 4 + k`). Each track that changes is a step

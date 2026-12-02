@@ -1,6 +1,6 @@
 [package]
 name = "tb-pool"
-description = "The pool of encoder session memory: placement of regions in an arena and ownership of slots, sans-io, proven with Verus"
+description = "The card's memory as sans-io state machines (extents and their slots, moves, who gives under a shortage, the budget against the driver), proven with Verus"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,7 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-# The specifications and proofs in src/lib.rs are Verus's (checked by the flake check
+# The specifications and proofs in src/ are Verus's (checked by the flake check
 # `tb-pool-verus`, nix/verus.nix). In this build Verus's macro erases them and what is compiled
 # is the plain Rust between them. The version is that of the Verus release the check runs.
 vstd = "=0.0.0-2026-11-29-0413"
