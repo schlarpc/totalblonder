@@ -30,6 +30,8 @@
 //!    bytes, 1 Mbit/s) and from it ONE Bsys. `carousel`'s module text gives "every table PID"
 //!    a transport buffer of its own. A PAT packet and a PMT packet back to back are then 376
 //!    bytes in two buffers by the code's account and in one by the standard's (`SysM`).
+//!    [Fixed 2026-12-02: the carousel admits a PAT or PMT packet against the TBsys of every
+//!    program it enters, and `carousel_may_send` is the contract of its admission, whole.]
 //! 2. **Rsys depends on the transport rate** (eq. 2-7); `Carousel::new` is not given the
 //!    rate. 80 kbit/s is the least value, so a model at 80 kbit/s is safe, and only slow
 //!    above 40 Mbit/s.
@@ -39,6 +41,10 @@
 //!    bit/s; the budget is fixed, the number of programs is not). `Mux::new` has no error
 //!    for either, and `Carousel::set` returns nothing. `TableStat::max_gap` is start to
 //!    start; the standards measure from the LAST byte of one occurrence to the next.
+//!    [2026-12-02: the budget follows what the base tables need (`carousel::budget_for`),
+//!    and `carousel::check_tables` says whether a table set keeps its intervals, which the
+//!    configuration loader asks for every carrier. A period is still not refused: one of 0
+//!    no longer divides.]
 //! 4. **The PCR limit is on the wire, the configuration's is on the timer.**
 //!    `ConfigError::PcrInterval` accepts "(0, 100 ms]"; a PCR due after exactly 100 ms goes
 //!    later than 100 ms (`program_legal`). [Settled 2026-12-02: the interval is the most on
@@ -48,16 +54,29 @@
 //! 5. **Zero rates below `Mux::new`.** `Mux::set_video_rate(key, 0)`, `VideoAu::max_bps =
 //!    Some(0)`, `VideoReconfig::rate_bps = Some(0)`, `Tokens::set_rate(_, 0)`,
 //!    `SlotClock::ticks_for(_, 0)` have no error to return; whatever divides by the rate
-//!    must be total.
+//!    must be total. [2026-12-02: it is, and a test gives each of them a 0:
+//!    `a_video_rate_of_zero_does_not_panic`.]
 //! 6. **MBn holds PES headers** until the payload after them is transferred; `LeakMb`'s text
 //!    counts "only PES payload". `VideoTstd::mpeg2` takes any `vbv_bits`; MBS at Main level
-//!    subtracts it from VBVmax.
+//!    subtracts it from VBVmax. [Open, 2026-12-02: checked against Rec. §2.4.2.3 and real by
+//!    its text. While EBn is not full a header leaves with the payload byte after it, at
+//!    once; while EBn is full, MBn keeps the header of every PES whose first payload byte
+//!    waits in it, 19 bytes each, which `LeakMb` does not count. Not pinned: `tb-ts-verify`
+//!    leaves the headers out too, and a stream that fills EBn is one sent ahead of its
+//!    encoder's schedule, which the mux holds within its vbv_buffer_size (`within`), where
+//!    MBn is then empty.]
 //! 7. **TBn and TBsys "shall empty at least once every second", MBn too** (Rec. §2.4.2.6).
 //!    No function reports or enforces it; it follows only if every stream's rate is below
 //!    its Rx (and Rbx), which `Mux::new` does not check (`rate_bps` against `rx_bps`).
 //! 8. **A packet arrives over its slot, a byte leaves TBn at Rx.** The API's times are slot
 //!    starts. "Delivered by its DTS" in the standard is: every byte in EBn (through TBn and
 //!    MBn) at `td`; `ProgramStats::min_dts_margin` is to the end of the last packet's slot.
+//!    [2026-12-02: the lateness test now leaves, after the last packet, the time of one
+//!    packet at the stream's rate and 32 slots (`late_decision_ok`). A stream below its Rx
+//!    has one packet in TBn, which leaves within a packet's time at the stream's rate, so
+//!    the way through TBn is inside that; MBn drains faster than a stream within its rate
+//!    fills it. Not a bound for the last packets of a stream sent back to back from owed
+//!    credit into a slow TBn (H.264 with a low HRD rate). Not pinned.]
 //! 9. **EBn** is the encoder's promise; the mux can only keep `DTS − D` and the rate.
 //!    `LeakMb::add` cannot refuse, and `Tokens::spend` cannot refuse ("the caller checked").
 //! 10. **The pacer.** `Mux::skip_to` drops slots; every interval above is then longer by

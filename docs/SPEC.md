@@ -758,6 +758,16 @@ and `vbv_bits = r·D` guarantees that a decoder fed at constant rate `r` after a
 item 1) and a constant `Δ`. §8.4 explains how `r_p` and the encoder's cap change together
 without breaking the guarantee.
 
+**Open [2026-12-02].** `tb_mux::ts_rate_for` is the transport rate for an elementary rate:
+the payload at 188/184, per access unit a PES header and a packet of stuffing, and 8 bytes
+per PCR. The PCR's bytes are not taken at 188/184 (each takes the place of a payload byte),
+and the PCRs now come up to their lead earlier than the interval (§6.3 item 1). The byte of
+stuffing counted too many per access unit covers both at the plant's 30 ms (245 bit/s to
+spare, about 75 used); under an interval of about 6 ms at 30 pictures a second it does not,
+and the rate is short of the worst case by up to a few kbit/s. Pinned
+(`ts_rate_for_is_a_bound_at_every_pcr_interval`, ignored), not fixed: the passthrough
+planner has a copy of the formula (`tb_passthrough::delivery`), and the two change together.
+
 ### 6.4 Decoder buffer models
 
 The mux runs the transport-level decoder model (T-STD) for its own output as it schedules,
@@ -774,6 +784,15 @@ and refuses any packet that would break it; the packet waits one slot. The quant
 | E-AC-3 audio main buffer | 12,896 bytes (A/52 §G3.6.1) | One access unit per 32 ms | Bounds `audio_lead` |
 | Video MBn | MPEG-2: BSmux + BSoh (+ VBVmax − vbv_buffer_size at Main level), Rbx = Rmax (H.222.0 §2.4.2.3); H.264: BSmux + BSoh with Rbx = 1200 × MaxBR (§2.14.3.1) | Leak method: into EBn at Rbx, *only while EBn is not full* | Video packets wait for room in a model of MBn and EBn together (`tb_mux::bucket::LeakMb`) **[changed 2026-12-01]**; a passed MPEG-2 stream's two together within its vbv_buffer_size (below) |
 | Video elementary buffer | The encoder's `vbv_bits` | Decoder removes one AU at each DTS | Guaranteed by the encoder if delivery is at `r_p`; the mux models it and counts violations |
+
+**Open [2026-12-02].** MBn also holds each PES packet's header until the payload byte after
+it is transferred (H.222.0 §2.4.2.3: "all PES packet header bytes that are in MBn and
+immediately precede that byte, are instantaneously removed and discarded"). The mux's model
+and the checker's count the payload alone. While EBn has room the header leaves with the
+next byte, at once; while EBn is full, MBn keeps 19 bytes for every PES whose first payload
+byte waits in it, which neither counts. A stream that fills EBn is one sent ahead of its
+encoder's schedule, which the mux holds within its vbv_buffer_size (below), where MBn is then
+empty; no input was found that shows it on the wire.
 
 MBn drains into EBn only while EBn has room (H.222.0 §2.4.2.3: "If EBn is full, data are not
 removed from MBn"), and EBn empties only as access units are decoded. A stream delivered
@@ -1337,6 +1356,17 @@ T-STD's system buffer: 1,536 bytes, fed through TBsys (512 bytes, drained at 1 M
 the PAT and the program's PMT, and drained at Rsys = max(80 kbit/s, transport rate / 500),
 which is 80 kbit/s at 38.8 Mbit/s (H.222.0 §2.4.2.3, p.15–16, and equation 2-7, p.18). So the
 PMT applies to bytes by the time they arrive at the T-STD, not by their PTS or DTS.
+
+**Open [found 2026-12-02 by the generated run of `tb-mux`'s `tests/checker.rs`].** The access
+unit of a video PMT change waits for the PMT to be valid, 18 ms for each of its packets
+through Bsys, and the mux holds the PID's repeats meanwhile (a repeat of the old stream would
+go under the new PMT; `repeats_held_for_switch`). A stream with its buffer's lead does not
+notice. One with none does: after a picture of 97 % of the buffer every picture arrives a
+few ms before its decoding time, and the one held for the change then starts 9 to 10 ms
+after the decoding time before it, which is the PID run dry of §6.6. The server ties a video
+PMT change to the first access unit of a new stream, which comes with its buffer's lead, so
+it does not make this input; the mux's API allows it. Pinned
+(`a_pmt_switch_on_a_stream_with_no_lead_runs_its_pid_dry`, ignored), not fixed.
 
 **The rule.** A PMT change tied to access unit *k* of a stream is frame-exact when:
 
