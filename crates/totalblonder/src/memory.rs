@@ -367,3 +367,139 @@ impl Memory {
         ok
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use tb_device::ArenaSizes;
+    use tb_device_ref::RefDevice;
+    use tb_m2v_encoder::EncoderOptions;
+    use tb_m2v_encoder::layout::BatchLayout;
+
+    use super::*;
+
+    const CAP: usize = 4;
+
+    fn format() -> SessionConfig {
+        SessionConfig {
+            w: 64,
+            h: 48,
+            gop: 6,
+            m: 3,
+            max_bitrate: 400_000,
+            vbv_bits: 196_608,
+            bitrate: 400_000,
+            profile: tb_m2v_encoder::Profile::H262,
+            ..SessionConfig::default()
+        }
+    }
+
+    /// An engine on the reference device with extents of three sessions of [`format`] each.
+    fn rig(spare: u32) -> (Engine<RefDevice>, Memory) {
+        let opt = EncoderOptions::default();
+        let lay = |n| BatchLayout::new(&format(), n, false).unwrap();
+        let bytes = ((lay(3).dev_bytes + lay(4).dev_bytes) / 2).div_ceil(4096) * 4096;
+        let slab_len = 4 * lay(4).host_bytes;
+        let dev = RefDevice::new(ArenaSizes {
+            device: 1 << 20,
+            host: (1 << 20) + CAP as u64 * slab_len,
+        })
+        .unwrap();
+        let mut eng = Engine::new(dev, opt, 5.0);
+        let setup = ExtentSetup {
+            plan: ExtentPlan {
+                bytes,
+                max: CAP as u32,
+                spare,
+                at_start: 0,
+                move_bytes: 1 << 30,
+            },
+            cap: CAP,
+            slab_len,
+            floor: FREE_FLOOR,
+        };
+        let mem = Memory::start(&mut eng, setup).unwrap().unwrap();
+        (eng, mem)
+    }
+
+    /// Polls until the memory thread's answer has been taken (it answers within moments).
+    fn settle(mem: &mut Memory, eng: &mut Engine<RefDevice>, now: u64) {
+        for _ in 0..2000 {
+            mem.poll(eng, now);
+            if !mem.pending {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("the memory thread does not answer");
+    }
+
+    #[test]
+    fn extents_are_taken_as_sessions_need_them_and_given_back() {
+        let (mut eng, mut mem) = rig(1);
+        let c = format();
+        let mapped = |eng: &Engine<RefDevice>| eng.enc().extent_stats().unwrap().mapped;
+        let spare = |eng: &Engine<RefDevice>| eng.enc().extent_stats().unwrap().spare;
+        // at start: an extent is made for the first session, and the hub waits for it
+        assert!(!eng.enc().has_room(&c));
+        mem.room_now(&mut eng, &c).unwrap();
+        assert_eq!((mapped(&eng), mem.stats().made), (1, 1));
+        let first = eng.enc_mut().open(&c).unwrap();
+        // on air: the spare one is asked for and taken when it is ready, without a wait
+        mem.poll(&mut eng, 0);
+        settle(&mut mem, &mut eng, 0);
+        assert_eq!((mapped(&eng), spare(&eng)), (2, 1));
+        // a session that takes no extent may always be opened
+        assert!(mem.may_open(&eng, &c, false));
+        let more = [
+            eng.enc_mut().open(&c).unwrap(),
+            eng.enc_mut().open(&c).unwrap(),
+        ];
+        // the next takes the spare extent: one the program must have may, one it could do
+        // without may not, and another extent is asked for
+        assert!(mem.may_open(&eng, &c, true));
+        assert!(!mem.may_open(&eng, &c, false));
+        mem.poll(&mut eng, 1);
+        settle(&mut mem, &mut eng, 1);
+        assert_eq!((mapped(&eng), spare(&eng)), (3, 2));
+        assert!(mem.may_open(&eng, &c, false));
+        // nobody took it: after a while the extent more than the spare goes back
+        mem.poll(&mut eng, 2);
+        mem.poll(&mut eng, 2 + GIVE_BACK_AFTER - 1);
+        assert_eq!((mapped(&eng), mem.stats().given_back), (3, 0));
+        mem.poll(&mut eng, 2 + GIVE_BACK_AFTER);
+        assert_eq!(
+            (mapped(&eng), spare(&eng), mem.stats().given_back),
+            (2, 1, 1)
+        );
+        // and when the sessions are gone, the one they were in is the spare; the other goes
+        for s in [first, more[0], more[1]] {
+            eng.enc_mut().close(s).unwrap();
+            eng.enc_mut().release(s).unwrap();
+        }
+        let t = 10 * GIVE_BACK_AFTER;
+        mem.poll(&mut eng, t);
+        mem.poll(&mut eng, t + GIVE_BACK_AFTER);
+        assert_eq!(
+            (mapped(&eng), spare(&eng), mem.stats().given_back),
+            (1, 1, 2)
+        );
+        assert_eq!(mem.stats().made, 3);
+    }
+
+    /// When every extent is in use, the start says so with the setting's name; on air the
+    /// session is not opened and nothing waits.
+    #[test]
+    fn no_extent_left_is_an_answer_not_a_wait() {
+        let (mut eng, mut mem) = rig(0);
+        let c = format();
+        for _ in 0..3 * CAP {
+            mem.room_now(&mut eng, &c).unwrap();
+            eng.enc_mut().open(&c).unwrap();
+        }
+        let e = mem.room_now(&mut eng, &c).unwrap_err();
+        assert!(e.contains("max_extents"), "{e}");
+        assert!(!mem.may_open(&eng, &c, true));
+        mem.poll(&mut eng, 0);
+        assert!(!mem.pending);
+    }
+}

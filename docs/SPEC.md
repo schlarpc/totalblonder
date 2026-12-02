@@ -3595,7 +3595,8 @@ says (below). *restart*: refused.
     `ExtentMaker`; the reference device's). The encoder's (`Encoder::set_extents`, `has_room`,
     the moves in `tick/extents.rs`), with tests that a session's stream is the same with and
     without moves on the model device, frames in host memory and the overlapped upload
-    included. The hub's (`memory::Memory` and its thread, `video::extent_setup`,
+    included. The hub's (`memory::Memory` and its thread, with its taking, keeping spare and
+    giving back tested on the reference device, `memory::tests`; `video::extent_setup`,
     `reload::Limits` by extents; `[tuning.gpu] extent_mib`, `max_extents`, `spare_extents`,
     `extents_at_start`, `move_mib`). The pool of 2026-12-02 is gone (`tb_pool::Class`,
     `tb_m2v_encoder::pool`, `[tuning.gpu] raster_sessions`; `spare_sessions` is the H.264
