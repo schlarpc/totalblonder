@@ -131,12 +131,12 @@ fn tbsys_of_a_program_holds_the_pat_and_its_pmt() {
 /// A/65 §7.1 and SCTE 54 §7.8.1.2: each PSIP PID "shall adhere to an STD model with …
 /// sb_leak_rate 625 (250,000 bps), sb_size 1024"; H.222.0 §2.6.30: "bytes of transport
 /// stream packets of the associated program element(s) … are input to a buffer SBn … The
-/// buffer SBn shall never overflow". The carousel counts 184 bytes a packet.
+/// buffer SBn shall never overflow". The carousel counted 184 bytes a packet (until
+/// 2026-12-02).
 ///
 /// A guide alone on its PID (no PAT, PMT or base PID beside it, so the budget of all tables
 /// leaves the PID more than 250 kbit/s).
 #[test]
-#[ignore = "finding 2: the smoothing buffer takes whole packets (188 bytes), the carousel counts 184"]
 fn the_smoothing_buffer_of_a_psip_pid_takes_whole_packets() {
     let clock = SlotClock::new(TsRate::DEFAULT, Stc(0));
     let mut set = flood_tables(1);
@@ -168,7 +168,6 @@ fn the_smoothing_buffer_of_a_psip_pid_takes_whole_packets() {
 /// The same with every table of a carrier (the flood of `flood_tables`): whether the budget
 /// of all tables keeps a guide PID under its 250 kbit/s by itself.
 #[test]
-#[ignore = "finding 2, on a whole table set"]
 fn the_smoothing_buffers_of_a_whole_table_set() {
     let clock = SlotClock::new(TsRate::DEFAULT, Stc(0));
     let set = flood_tables(2);

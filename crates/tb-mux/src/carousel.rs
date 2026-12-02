@@ -10,7 +10,8 @@
 //! - every table PID: a transport buffer of its own, 512 bytes at 1 Mbit/s (what bounds a
 //!   PSIP PID; for the PAT and a PMT the program's TBsys is the stricter);
 //! - PSIP PIDs (0x1FFB, EIT, ETT): the smoothing buffer, 1,024 bytes at 250 kbit/s (SCTE 54
-//!   Table 2; A/65 §7.1), which also caps each at 250 kbit/s.
+//!   Table 2; A/65 §7.1), which takes whole packets (188 bytes each, H.222.0 §2.6.30) and so
+//!   also caps each PID at 250 kbit/s of transport packets.
 //!
 //! The budget of all tables together ([`TABLE_BUDGET_BPS`]): the carrier's plan gives the
 //! tables a fixed share and the rest to audio and video, and the mux sends a table packet
@@ -288,9 +289,13 @@ pub open spec fn sys_of(bsys: Seq<Leaky>, tbsys: Seq<Leaky>) -> Seq<c::SysM> {
 /// The PID's own buffer `tb` is what bounds a PID that feeds no program (a PSIP PID, as
 /// "systems data" of §2.4.2.3); for a PAT or PMT PID the TBsys it feeds is the stricter.
 ///
-/// Of the blind contract `c::carousel_may_send` the body still FAILS one clause, stated
-/// below as the body does it so that the rest is checked: the smoothing buffer takes the
-/// whole packet (`buf_fits(sb, now, 188)`), and 184 is checked.
+/// A/65 §7.1 and SCTE 54 §7.8.1.2 give each PSIP PID a smoothing buffer of 1,024 bytes that
+/// leaks at 250,000 bit/s; H.222.0 §2.6.30: "bytes of transport stream packets of the
+/// associated program element(s) … are input to a buffer SBn", so a packet takes 188 bytes
+/// of it, its header too (184 were counted before 2026-12-02).
+///
+/// The blind contract is `c::carousel_may_send`, whole: a packet goes only if every buffer
+/// it enters has room.
 ///
 /// `tbsys` and `bsys` are one entry per program (`Carousel::new`, `add_program` and
 /// `remove_program` keep them so).
@@ -311,6 +316,11 @@ fn admitted(
         },
         all_wf(old(bsys)@),
         all_wf(old(tbsys)@),
+        // (the smoothing buffer of a PSIP PID as `Carousel::pid_queue` makes it)
+        match *old(smoothing) {
+            Some(s) => s@.size == c::SB_BYTES() && s@.rate == c::SB_BPS(),
+            None => true,
+        },
     ensures
         final(tb).wf(),
         match *final(smoothing) {
@@ -323,25 +333,28 @@ fn admitted(
         all_wf(final(tbsys)@),
         final(tbsys)@.len() == old(tbsys)@.len(),
         r ==> c::buf_fits(old(tb)@, now as int, 188),
-        r ==> match *old(smoothing) {
-            Some(s) => c::buf_fits(s@, now as int, 184),
-            None => true,
-        },
-        // H.222.0 §2.4.2.3, §2.4.2.6: TBsys and Bsys of every program the packet enters
         r ==> forall|k: int|
             0 <= k < feeds@.len() ==> (#[trigger] feeds@[k]) < old(bsys)@.len() && feeds@[k]
-                < old(tbsys)@.len() && c::sys_fits(
-                sys_of(old(bsys)@, old(tbsys)@)[feeds@[k] as int],
-                now as int,
-                184,
-            ),
+                < old(tbsys)@.len(),
+        // H.222.0 §2.4.2.3, §2.4.2.6: TBsys and Bsys of every program the packet enters;
+        // §2.6.30: the smoothing buffer of a PSIP PID
+        r ==> c::carousel_may_send(
+            sys_of(old(bsys)@, old(tbsys)@),
+            |i: int| exists|k: int| 0 <= k < feeds@.len() && (#[trigger] feeds@[k]) as int == i,
+            match *old(smoothing) {
+                Some(s) => Some(s@),
+                None => None,
+            },
+            now as int,
+            184,
+        ),
 {
     if !tb.admits(now, 188) {
         return false;
     }
     match *smoothing {
         Some(mut sb) => {
-            let ok = sb.admits(now, 184);
+            let ok = sb.admits(now, 188);
             *smoothing = Some(sb);
             if !ok {
                 return false;
@@ -761,7 +774,7 @@ impl Carousel {
         q.held = false;
         q.tb.add(now, 188);
         if let Some(sb) = &mut q.smoothing {
-            sb.add(now, 184);
+            sb.add(now, 188);
         }
         for &b in &q.bsys {
             if let Some(l) = self.bsys.get_mut(b) {
