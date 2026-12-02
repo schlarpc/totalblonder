@@ -725,6 +725,7 @@ pub fn run_decoder(
     // the input's place as measured, and whether the governor has moved it from the table's
     let mut load = admission.enter(name, target.priority.clone(), on_card);
     let mut reported = Instant::now();
+    let mut decoded_kind: Option<tb_timeline::admission::InputKind> = None;
     let mut moved = false;
     // The input's stamps, carried on across its jumps, and its runs (`continuity`).
     let mut cont = crate::continuity::Continuity::new();
@@ -1252,6 +1253,9 @@ pub fn run_decoder(
                         // the input as it really is: admitted again when it is not the kind
                         // it was admitted as (an estimate, or the source changed)
                         let kind = video_info.as_ref().and_then(|i| decode::decoded(i, &src));
+                        if kind.is_some() {
+                            decoded_kind = kind;
+                        }
                         if kind.is_some() && kind != st.kind() {
                             let was = st.placement();
                             st.readmit(kind);
@@ -1454,7 +1458,10 @@ pub fn run_decoder(
             && reported.elapsed() >= Duration::from_secs(1)
         {
             reported = Instant::now();
-            let kind = seat.as_ref().and_then(Seat::kind);
+            // (the kind of pictures that were decoded: until one is, the seat's kind is what
+            // the stream announces or what is assumed of an input that says nothing, 1080
+            // lines at 59.94 Hz, and neither is what its pictures need)
+            let kind = decoded_kind;
             regions.report(
                 *index,
                 kind.as_ref()

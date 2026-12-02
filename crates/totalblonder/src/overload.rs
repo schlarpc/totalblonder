@@ -580,6 +580,16 @@ impl Governor {
             if steps.is_empty() {
                 return None;
             }
+            // (what a decision was sized by, for the plant's log: the deficit in pictures
+            // given up and in ticks that ran over, and the work the steps are to shed)
+            tracing::info!(
+                deficit = self.deficit(c),
+                overrun = self.overrun(c),
+                need,
+                steps = steps.len(),
+                free_only = free,
+                "overload: steps decided"
+            );
             if !sound_of(c, need, &steps, free) {
                 // (never seen: the rule is what `choose` is written to; if it ever is, the
                 // steps are not made, and the next window decides again)

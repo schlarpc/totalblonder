@@ -3560,18 +3560,37 @@ says (below). *restart*: refused.
   sixteen (`admit::pictures_held`) of the input's coded size and bit depth
   (`admit::region_need`: 23 MiB for 704×480 at 29.97 Hz, 137 MiB for 1080i, 101 MiB for
   720p at 59.94 Hz, twice that at 10 bits). The decoder threads report what their inputs
-  need, the largest is kept in the state file, and the next start makes every region that
-  size (at most `[tuning.decode] decode_pool_mib`); the first start, which has seen no
-  picture, makes them 64 MiB. Not built: a region of its own size for each input, and a
-  region made or resized on air: the region is exported when the hub starts and handed to
-  the decoder when its thread starts, and an input whose pictures outgrow it gets the ones
-  that find no slot through host memory, as before (it costs CPU time, never pictures).
+  need, by the pictures they have decoded and by nothing else; the largest need of the
+  run's inputs is kept in the state file, and the next start asks for regions of that size
+  (at most `[tuning.decode] decode_pool_mib`; 64 MiB when nothing is kept). **Decoders come
+  before regions** (`Decoders::start`): a decoder that does not fit sends its input to
+  software, a region too small only sends pictures through host memory, so a region is at
+  most each input's share of the free memory less its decoder's promise (and at least
+  16 MiB). And at start a decoder is promised no more than the prior, whatever was kept.
+  So what a run keeps never lets fewer inputs onto the card at the next start than a start
+  with nothing kept would (`what_is_kept_never_admits_fewer`, over random states).
+
+  *The fault of 2026-12-03, and the rule above.* The first build with this reported each
+  input's need from the kind its thread held before any picture was decoded: what the
+  stream announces, or what is assumed of an input that says nothing, 1080 lines at 59.94
+  Hz, 226 MiB. The largest need ever reported was kept and never lowered, the next start
+  on the plant gave every input a region of 226 MiB, 49 of 64 decoders fitted where 61 had
+  with nothing kept, and the card was left with 1.5 GiB free. Fixed three ways: the need
+  is reported only from decoded pictures (`live.rs`); what is kept is this run's inputs'
+  need, so a kept value that is wrong is replaced by the next run; and a region is never
+  taken at a decoder's cost. Tests: `the_plant_s_inputs_all_come_onto_the_card` (nothing is
+  kept before a picture is decoded; the kept need of that line-up is 23 MiB; the second
+  start admits all 64), `a_region_kept_too_large_costs_no_decoder` (the plant's state
+  file as it was). Not built: a region of its own size for each input, and a region made
+  or resized on air: the region is exported when the hub starts and handed to the decoder
+  when its thread starts, and an input whose pictures outgrow it gets the ones that find
+  no slot through host memory, as before (it costs CPU time, never pictures).
 
   With the plant's numbers (`admit::tests::the_plant_s_inputs_all_come_onto_the_card`: a
-  16,380 MiB card, the server's 4,450 MiB of arena and nine extents, 300 MiB of the
-  driver's, 64 inputs of 704×480 whose decoders take 37 MiB): the first start takes a
-  decoder for 144 MiB and gives each a 64 MiB region, and 53 of 64 fit; twenty seconds on
-  the decoders are measured at 37 MiB and the other eleven are let on; the next start
+  16,380 MiB card, 4,450 MiB of the server's, 300 MiB of the driver's, 64 inputs of
+  704×480 whose decoders take 37 MiB): the first start takes a decoder for 144 MiB, all 64
+  fit beside regions cut to 29 MiB, and twenty seconds on they are measured at 37 MiB; the
+  next start
   admits all 64 with regions of 23 MiB, and 7,790 MiB of the card stay free (7,534 MiB
   with the spare extent mapped), where 19 inputs were in software with 6,000 MiB free.
   (The test's 4,450 MiB are the server's arena and extents as they were before the

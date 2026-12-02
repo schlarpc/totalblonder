@@ -2604,24 +2604,27 @@ pub fn run<D: SurfaceDevice>(
                             c.worker_bytes,
                             &saved,
                         );
-                        let len = l
-                            .region_at_start(crate::surface::MIN_REGION_BYTES, c.region_bytes)
+                        let want = match l.region_kept() {
+                            0 => crate::surface::MIN_REGION_BYTES,
+                            kept => kept,
+                        }
+                        .min(c.region_bytes)
                             & !((1 << 20) - 1);
-                        let on = match eng.dev().mem_bytes() {
+                        let (on, len) = match eng.dev().mem_bytes() {
                             Some((free, total)) => {
                                 let ours = extents_bytes(&eng, &mem);
-                                let on = l.start(
+                                let (on, len) = l.start(
                                     total.saturating_sub(free).saturating_sub(ours),
                                     free,
                                     c.decoders,
-                                    len,
+                                    want,
                                     timing.p0,
                                 );
                                 ledger = Some(l);
-                                on
+                                (on, len)
                             }
                             // (a device that does not say: every decoder, as before)
-                            None => vec![true; c.decoders],
+                            None => (vec![true; c.decoders], want),
                         };
                         let mode = d.shares_mut().export_regions(eng.dev_mut(), &on, len);
                         match &mode {

@@ -38,6 +38,9 @@ use crate::time::HZ;
 /// at its input's first key frame.
 pub const SETTLE: u64 = 20 * HZ;
 
+/// The least picture region an input is given (the least `[tuning.decode] decode_pool_mib`).
+pub const REGION_LEAST: u64 = 16 << 20;
+
 /// The kind of an input whose pictures have not been seen.
 pub const UNKNOWN: u32 = 0;
 
@@ -138,7 +141,10 @@ pub struct Decoders {
     inputs: Vec<Input>,
     /// Bytes in use on the card that are neither the server's nor the decoders'.
     other: u64,
+    /// The largest picture region this run's inputs need, by their pictures as decoded.
     region: u64,
+    /// What the last run kept of it.
+    kept_region: u64,
     /// Something changed that the state file does not have.
     dirty: bool,
     /// Bytes of the card the server waits to take for itself (an extent a session needs):
@@ -170,7 +176,8 @@ impl Decoders {
             est,
             inputs: Vec::new(),
             other: 0,
-            region: saved.region,
+            region: 0,
+            kept_region: saved.region,
             dirty: false,
             hold: 0,
         }
@@ -193,19 +200,26 @@ impl Decoders {
         self.estimate(kind).promise().unwrap_or(u64::MAX)
     }
 
-    /// The picture region to give each input at start: the largest any input needed in the
-    /// last run, else `fallback`; at most `most`.
-    pub fn region_at_start(&self, fallback: u64, most: u64) -> u64 {
-        match self.region {
-            0 => fallback.min(most),
-            n => n.min(most),
-        }
+    /// The picture region the last run's inputs needed (0: none kept).
+    pub fn region_kept(&self) -> u64 {
+        self.kept_region
     }
 
     /// At start, before any decoder runs: `in_use_not_ours` bytes of the card are in use
     /// that the server does not hold (other processes'), `free` are free. Which of `n`
-    /// inputs get a decoder on the card, each with a picture region of `region` bytes
-    /// (which the server allocates right after): the first as many as the budget grants.
+    /// inputs get a decoder on the card, and the bytes of the picture region each of them
+    /// gets (which the server allocates right after).
+    ///
+    /// Decoders come before regions: a decoder that does not fit sends its input to
+    /// software, a region too small only sends pictures through host memory. So the
+    /// region is `region` (what the inputs' pictures needed in the last run, or the
+    /// fallback) only as far as every input's decoder still fits beside it: at most each
+    /// input's share of the free memory less its decoder's promise, and at least
+    /// [`REGION_LEAST`]. And a decoder is promised no more than the prior here, whatever
+    /// was kept: **what a run keeps never lets fewer inputs onto the card at the next
+    /// start than a start with nothing kept would** (test
+    /// `what_is_kept_never_admits_fewer`); inputs a too-low promise lets on are measured
+    /// within seconds, and a worker the card refuses decodes in software by itself.
     pub fn start(
         &mut self,
         in_use_not_ours: u64,
@@ -213,11 +227,16 @@ impl Decoders {
         n: usize,
         region: u64,
         now: u64,
-    ) -> Vec<bool> {
+    ) -> (Vec<bool>, u64) {
         self.other = in_use_not_ours;
         self.inputs = vec![Input::default(); n];
-        let want = self.promise(UNKNOWN).saturating_add(region);
-        self.inputs
+        let promise = self.promise(UNKNOWN).min(self.prior);
+        let share = free.saturating_sub(self.budget.floor) / (n.max(1) as u64);
+        let room = share.saturating_sub(promise) & !((1 << 20) - 1);
+        let region = region.min(room.max(REGION_LEAST));
+        let want = promise.saturating_add(region);
+        let on = self
+            .inputs
             .iter_mut()
             .map(|i| {
                 if self.budget.grant(free, want, true) {
@@ -225,7 +244,8 @@ impl Decoders {
                 }
                 i.allowed
             })
-            .collect()
+            .collect();
+        (on, region)
     }
 
     /// What decoder thread `index` reports: its input's kind (once its pictures are seen),
@@ -235,8 +255,10 @@ impl Decoders {
             (i.kind, i.on_card, i.need, i.prio) = (kind, on_card, need, prio);
             i.leaving &= on_card;
         }
-        if need > self.region {
-            self.region = need;
+        // (this run's inputs, as they are now: a need an input no longer has is forgotten)
+        let most = self.inputs.iter().map(|i| i.need).max().unwrap_or(0);
+        if most != self.region && most > 0 {
+            self.region = most;
             self.dirty = true;
         }
     }
@@ -386,7 +408,11 @@ impl Decoders {
                 .filter(|(k, _)| *k != UNKNOWN)
                 .map(|(k, e)| (*k, e.bytes, e.surprise))
                 .collect(),
-            region: self.region,
+            region: if self.region > 0 {
+                self.region
+            } else {
+                self.kept_region
+            },
         })
     }
 }
@@ -455,33 +481,32 @@ mod tests {
             ours: 4_450 * MIB,
             decoders: 0,
         };
-        let region = d.region_at_start(64 * MIB, 256 * MIB);
-        assert_eq!(region, 64 * MIB);
-        let on = d.start(p.not_ours(), p.free(), 64, region, 0);
-        let n = on.iter().filter(|x| **x).count();
-        assert_eq!(n, 53);
-        assert!(on[..53].iter().all(|x| *x) && on[53..].iter().all(|x| !*x));
-        // their regions are made, their workers start, their pictures are seen
-        p.ours += 53 * region;
-        p.decoders = 53 * 37 * MIB;
-        let key = kind_key(&sd());
-        for (i, on) in on.iter().enumerate() {
-            d.report(i, key, *on, region_need(&sd()), 0);
+        assert_eq!(d.region_kept(), 0);
+        let (on, region) = d.start(p.not_ours(), p.free(), 64, 64 * MIB, 0);
+        // (every decoder fits beside a region of 29 MiB, none more beside one of 64)
+        assert_eq!(region, 29 * MIB);
+        assert!(on.iter().all(|x| *x));
+        // their regions are made, their workers start; no picture is decoded yet (what
+        // the threads report then is no kind and no need: the plant's first build with
+        // this reported what is assumed of an input that says nothing, 1080 lines at
+        // 59.94 Hz, 226 MiB, and that was kept)
+        p.ours += 64 * region;
+        p.decoders = 64 * 37 * MIB;
+        for i in 0..64 {
+            d.report(i, UNKNOWN, true, 0, 0);
         }
-        // while they start nothing is measured, and nobody else is promised their memory
         assert!(d.sample(HZ, p.not_ours(), p.free()).is_empty());
-        assert_eq!(d.promise(key), 144 * MIB);
-        // settled: measured, and the rest let on (their pictures through host memory)
-        let more = d.sample(SETTLE, p.not_ours(), p.free());
-        assert_eq!(d.promise(key), 37 * MIB);
-        assert_eq!(more, (53..64).collect::<Vec<_>>());
-        assert_eq!(d.counts(), (64, 64));
-        for i in more {
+        assert!(d.take_saved().is_none());
+        // their pictures are seen
+        let key = kind_key(&sd());
+        for i in 0..64 {
             d.report(i, key, true, region_need(&sd()), 0);
         }
-        p.decoders = 64 * 37 * MIB;
-        assert!(d.sample(3 * SETTLE, p.not_ours(), p.free()).is_empty());
+        assert_eq!(d.promise(key), 144 * MIB);
+        // settled: measured
+        assert!(d.sample(SETTLE, p.not_ours(), p.free()).is_empty());
         assert_eq!(d.promise(key), 37 * MIB);
+        assert_eq!(d.counts(), (64, 64));
         let saved = d.take_saved().unwrap();
         assert_eq!(
             saved,
@@ -499,9 +524,9 @@ mod tests {
             ours: 4_450 * MIB,
             decoders: 0,
         };
-        let region = d.region_at_start(64 * MIB, 256 * MIB);
+        assert_eq!(d.region_kept(), 23 * MIB);
+        let (on, region) = d.start(p.not_ours(), p.free(), 64, d.region_kept(), 0);
         assert_eq!(region, 23 * MIB);
-        let on = d.start(p.not_ours(), p.free(), 64, region, 0);
         assert!(on.iter().all(|x| *x));
         p.ours += 64 * region;
         p.decoders = 64 * 37 * MIB;
@@ -519,29 +544,30 @@ mod tests {
             region: 24 * MIB,
         };
         let mut d = Decoders::new(512 * MIB, 144 * MIB, &saved);
-        // room for three decoders and their regions beside the floor, not four
-        let free = 512 * MIB + 3 * 61 * MIB + 60 * MIB;
-        let on = d.start(0, free, 5, 24 * MIB, 0);
-        assert_eq!(on, [true, true, true, false, false]);
+        // 243 MiB beside the floor for five inputs: no room for five decoders of 37 MiB
+        // beside any region, so the least region, and four fit
+        let free = 755 * MIB;
+        let (on, region) = d.start(0, free, 5, 24 * MIB, 0);
+        assert_eq!(region, REGION_LEAST);
+        assert_eq!(on, [true, true, true, true, false]);
         for (i, on) in on.iter().enumerate() {
             d.report(i, key, *on, 24 * MIB, 0);
         }
         // they take 45 MiB each: the estimate is 45, the margin 8
-        let (ours, decoders) = (3 * 24 * MIB, 3 * 45 * MIB);
-        let free = free - ours - decoders;
-        assert!(d.sample(SETTLE, decoders, free).is_empty());
+        let free = free - 4 * region - 4 * 45 * MIB;
+        assert!(d.sample(SETTLE, 4 * 45 * MIB, free).is_empty());
         assert_eq!(d.promise(key), 53 * MIB);
-        assert!(d.sample(2 * SETTLE, 3 * 40 * MIB, free).is_empty());
+        assert!(d.sample(2 * SETTLE, 4 * 40 * MIB, free).is_empty());
         assert_eq!(d.promise(key), 53 * MIB);
-        // one leaves the card: its memory is free, and one that waited is let on
+        // one leaves the card: not room enough; two: the one that waited is let on
         d.report(0, key, false, 24 * MIB, 0);
-        let now = d.sample(3 * SETTLE, 2 * 45 * MIB, free + 45 * MIB);
-        assert_eq!(now, [3]);
-        // (what it was promised counts until it has settled)
         assert!(
-            d.sample(3 * SETTLE + HZ, 2 * 45 * MIB, free + 45 * MIB)
+            d.sample(3 * SETTLE, 3 * 45 * MIB, free + 45 * MIB)
                 .is_empty()
         );
+        d.report(1, key, false, 24 * MIB, 0);
+        let now = d.sample(4 * SETTLE, 2 * 45 * MIB, free + 90 * MIB);
+        assert_eq!(now, [4]);
     }
 
     /// The driver has no room for an extent a session needs: decoders leave the card for
@@ -558,8 +584,8 @@ mod tests {
         let floor = 512 * MIB;
         let mut d = Decoders::new(floor, 144 * MIB, &saved);
         let free0 = floor + 8 * 64 * MIB + 100 * MIB;
-        let on = d.start(0, free0, 8, 24 * MIB, 0);
-        assert!(on.iter().all(|x| *x));
+        let (on, region) = d.start(0, free0, 8, 24 * MIB, 0);
+        assert!(on.iter().all(|x| *x) && region == 24 * MIB);
         // importance: inputs 0..4 are 5, 4 and 5 are 1, 6 and 7 are 0
         let prio = |i: usize| [5, 5, 5, 5, 1, 1, 0, 0][i];
         let report = |d: &mut Decoders, off: &[usize]| {
@@ -594,5 +620,66 @@ mod tests {
         d.sample(6 * SETTLE, 8 * 40 * MIB, free);
         let out = d.evict(4096 * MIB, free);
         assert_eq!(out, [7, 6, 5, 4, 3, 2, 1, 0]);
+    }
+
+    /// The plant's second start of 2026-12-03, as it was: the state file held a region of
+    /// 226 MiB (what is assumed of an input that says nothing, kept before any picture was
+    /// decoded) and 49 of 64 inputs fitted, where the start before, with nothing kept, had
+    /// 61. With that same file now: every decoder fits, beside regions cut to what is left.
+    #[test]
+    fn a_region_kept_too_large_costs_no_decoder() {
+        let key = kind_key(&sd());
+        let saved = Saved {
+            kinds: vec![(key, 38_492_368, 3_145_903)],
+            region: 236_978_176,
+        };
+        let mut d = Decoders::new(512 * MIB, 144 * MIB, &saved);
+        let free = 14_000 * MIB;
+        let (on, region) = d.start(300 * MIB, free, 64, d.region_kept().min(256 * MIB), 0);
+        assert!(on.iter().all(|x| *x));
+        assert!((64 * MIB..226 * MIB).contains(&region), "{region}");
+        // and once their pictures are decoded, what is kept is their need
+        for i in 0..64 {
+            d.report(i, key, true, region_need(&sd()), 0);
+        }
+        assert_eq!(d.take_saved().unwrap().region, 23 * MIB);
+    }
+
+    /// Whatever a run kept (estimates too high or too low, a region of any size), the next
+    /// start lets at least as many inputs onto the card as a start with nothing kept.
+    #[test]
+    fn what_is_kept_never_admits_fewer() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = |n: u64| {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D) % n
+        };
+        for _ in 0..20_000 {
+            let n = 1 + rnd(80) as usize;
+            let free = rnd(16_000) * MIB;
+            let saved = Saved {
+                kinds: (0..rnd(3))
+                    .map(|k| (3 + k as u32, rnd(600) * MIB, rnd(100) * MIB))
+                    .collect(),
+                region: rnd(400) * MIB,
+            };
+            let count = |saved: &Saved| {
+                let mut d = Decoders::new(512 * MIB, 144 * MIB, saved);
+                let want = match d.region_kept() {
+                    0 => 64 * MIB,
+                    r => r.min(256 * MIB),
+                };
+                let (on, region) = d.start(300 * MIB, free, n, want, 0);
+                assert!(region <= want && (region >= REGION_LEAST || region == want));
+                on.iter().filter(|v| **v).count()
+            };
+            let (kept, none) = (count(&saved), count(&Saved::default()));
+            assert!(
+                kept >= none,
+                "{kept} < {none}: {n} inputs, {free} free, {saved:?}"
+            );
+        }
     }
 }
