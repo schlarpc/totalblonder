@@ -245,6 +245,9 @@ fn late(now: u64, k: u64, slot: u64, time_for_next: u64, wait: u64, dts: u64) ->
 /// more (SPEC §6.6).
 const LATE_WAIT_SLOTS: u64 = 32;
 
+/// The header of an audio PES packet with a PTS, bytes (H.222.0 §2.4.3.6).
+const AUDIO_PES_HEADER: u64 = 14;
+
 /// The header of a video PES packet with a PTS and a DTS, bytes (H.222.0 §2.4.3.6; 14 when
 /// the DTS is the PTS and is left out).
 const PES_HEADER: u64 = 19;
@@ -358,7 +361,10 @@ pub struct AudioConfig {
     /// How long before its PTS a frame may start, ticks (SPEC §6.3: 40 ms).
     pub lead: u64,
     /// The decoder's main buffer, bytes: 2,592 for AC-3 (A/53-5 §5.7; A/52 Annex A §A4.4),
-    /// 12,896 for E-AC-3 (A/52 Annex G §G3.6.1).
+    /// 12,896 for E-AC-3 (A/52 Annex G §G3.6.1). A frame takes its bytes and the 14 of its
+    /// PES header of it, from its first packet to its PTS (H.222.0 §2.4.2.3: "Bytes which
+    /// are part of the PES packet header or its contents are delivered to the main buffer
+    /// Bn"; the headers "are removed simultaneously with the removal of the access unit").
     pub buffer_bytes: u64,
 }
 
@@ -1190,7 +1196,8 @@ struct AudioState {
     cur: Option<(Cursor<Vec<u8>>, Stc)>,
     cc: Cc,
     tb: Leaky,
-    /// Frames in the decoder's buffer model: (removal time, bytes).
+    /// Frames in the decoder's buffer model: (removal time, bytes of the frame and its PES
+    /// header).
     held: VecDeque<(u64, u64)>,
     last_pts: Option<Stc>,
     /// The PMT switch that takes the stream off its program once its last frame has gone
@@ -2521,7 +2528,7 @@ impl Mux {
                         }
                         // Drop frames that can no longer arrive before their PTS.
                         while let Some(h) = a.queue.front() {
-                            let pk = (h.data.len() as u64 + 14).div_ceil(184);
+                            let pk = (h.data.len() as u64 + AUDIO_PES_HEADER).div_ceil(184);
                             if now + SlotClock::ticks_for(pk, 2_000_000) > h.pts.0 {
                                 let s = a.queue.pop_front().map(|h| h.switch).unwrap_or_default();
                                 pass_switch(&mut a.queue, &mut a.next_switch, s);
@@ -2548,7 +2555,8 @@ impl Mux {
                         );
                         let held: u64 = a.held.iter().map(|&(_, b)| b).sum();
                         if now + a.cfg.lead < h.pts.0
-                            || held + h.data.len() as u64 > a.cfg.buffer_bytes
+                            || held + h.data.len() as u64 + AUDIO_PES_HEADER
+                                > a.cfg.buffer_bytes
                         {
                             continue;
                         }
@@ -2589,7 +2597,8 @@ impl Mux {
                 au.data.len(),
             )
             .ok()?;
-            a.held.push_back((au.pts.0, au.data.len() as u64));
+            a.held
+                .push_back((au.pts.0, au.data.len() as u64 + AUDIO_PES_HEADER));
             a.cur = Some((Cursor::new(h, au.data), au.pts));
             p.audio_began.get_or_insert(now);
             p.trim_audio = false;

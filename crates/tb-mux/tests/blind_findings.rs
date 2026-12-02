@@ -684,13 +684,12 @@ fn a_refused_empty_access_unit_makes_the_next_wait_for_a_key_frame() {
 /// PES packet headers that are stored immediately before the access unit … are removed
 /// simultaneously with the removal of the access unit"; §2.4.2.6: "Bn shall not overflow".
 /// So a frame takes its 14-byte PES header of Bn too, until its PTS. The mux counted the
-/// frames alone.
+/// frames alone (until 2026-12-02).
 ///
 /// AC-3 at 128 kbit/s (512-byte frames) with a lead of 250 ms: five frames are 2,560 bytes
 /// of the 2,592, and with their headers 2,630. (With the 40 ms lead of the server no more
 /// than three frames are in the buffer, and it cannot happen.)
 #[test]
-#[ignore = "the audio main buffer Bn holds PES headers too (H.222.0 §2.4.2.3), the mux counts frames alone"]
 fn the_audio_main_buffer_holds_the_pes_headers() {
     let apid = Pid::new(0x34).unwrap();
     let mut m = Mux::new(MuxConfig {
