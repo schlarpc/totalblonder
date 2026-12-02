@@ -1022,8 +1022,9 @@ impl RateControl {
     /// buffer. Up to rung 36 the picture is judged by `cur.limit`, which for a P or B picture
     /// holds room back for the next I picture and can lie below the size of any picture (after
     /// the rate was lowered into a full buffer: 1.5 times the least target); a pass on rung 36
-    /// that is over `limit` and fits stands. Reaching the end of the ladder is a violation
-    /// only when the picture as it stands does not fit the buffer.
+    /// that is over `limit` and fits stands. A picture accepted at the end of the ladder that
+    /// does not fit the buffer is a violation, which [`RateControl::finish_picture`] counts,
+    /// as it counts every picture: nothing is counted here.
     ///
     /// A correction that ends with the same code and nearly the same fraction
     /// (`|frac - frac0| < 0.03`) is not worth a pass: the pass stands, and so do its row codes
@@ -1064,8 +1065,6 @@ impl RateControl {
         // `limit` says: `limit` is at most this, and below it by what the heuristics hold
         // back for the next I picture.
         let fits = !(bits > self.cur.hard - self.cur.hdr_bits || over_cap || big);
-        // It does not fit the buffer at all: a violation if it is accepted.
-        let overflows = bits + self.cur.hdr_bits > self.cur.cap - self.cur.e_before;
         let want = !must
             && self.cbr
             && self.cur.tries == 0
@@ -1210,9 +1209,6 @@ impl RateControl {
             // picture (not possible for the first picture of a stream, which keeps rung 36).
             if ctx.pic_type == PIC_I && !ctx.have_ref {
                 self.cur.rung = 36;
-                if overflows {
-                    self.stats.violations += 1;
-                }
                 return Pass::Accept;
             }
             if ctx.pic_type == PIC_I {
@@ -1223,9 +1219,6 @@ impl RateControl {
             }
             if self.cur.rung > RUNG_SKIP {
                 self.cur.rung = RUNG_SKIP;
-                if overflows {
-                    self.stats.violations += 1;
-                }
                 return Pass::Accept;
             }
             all_skipped = true;
@@ -1243,6 +1236,12 @@ impl RateControl {
     /// slices as written, `8 * len`), `pic` the slice size the kernels measured, `rowq` the row
     /// quantizers as they stand. Updates the buffer, the models, the GOP budget and the ladder
     /// memory (the C++ `Batch::collect`). `ctx.pic_type` is the type as coded.
+    ///
+    /// `stats.violations` counts the picture exactly when it does not fit the buffer: when it
+    /// and what was queued before it cannot leave the mux within D ([`Vbv::add`], in whole
+    /// numbers: an excess of any size counts, a picture that fits never does, and no picture
+    /// counts twice). The same holds for a picture made on the host
+    /// ([`RateControl::repeat_add`]).
     #[allow(
         clippy::cast_possible_truncation,
         reason = "the access unit reports avg_q as float"
@@ -1292,10 +1291,10 @@ impl RateControl {
             tries: self.cur.tries,
         };
         let cap = self.cur.cap;
-        if bits > cap - self.cur.e_before + 0.5 {
+        // one picture, one decision, on the model's whole numbers
+        if !self.vbv.add(au_bits) {
             self.stats.violations += 1;
         }
-        self.vbv.add(au_bits);
         obs.vbv(VbvEvent::Add { bits: au_bits }, &self.vbv);
         res.queue_bits = approx::queue_bits(&self.vbv);
         res.cap_bits = cap;
@@ -1389,10 +1388,9 @@ impl RateControl {
             tries: 0,
         };
         let cap = self.cur.cap;
-        if bits > cap - self.cur.e_before + 0.5 {
+        if !self.vbv.add(au_bits) {
             self.stats.violations += 1;
         }
-        self.vbv.add(au_bits);
         obs.vbv(VbvEvent::Add { bits: au_bits }, &self.vbv);
         res.queue_bits = approx::queue_bits(&self.vbv);
         res.cap_bits = cap;

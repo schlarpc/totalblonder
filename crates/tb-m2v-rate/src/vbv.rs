@@ -1310,8 +1310,13 @@ impl Vbv {
         signed(self.cap()) - signed(self.queue)
     }
 
-    /// Add a coded picture of `bits` (saturates).
-    pub fn add(&mut self, bits: u64)
+    /// Add a coded picture of `bits` (saturates). Returns whether it fits: whether it and all
+    /// that was queued before it leave the mux within D, at the rates known now (H.262 C.6
+    /// seen from the mux). The model takes the picture either way; a picture that does not fit
+    /// is a buffer violation, and this is the one place that says so, in whole numbers.
+    pub fn add(&mut self, bits: u64) -> (fit: bool)
+        requires
+            wf_history(old(self).changes@),
         ensures
             final(self).unit == old(self).unit,
             final(self).per_second == old(self).per_second,
@@ -1319,14 +1324,19 @@ impl Vbv {
             final(self).t == old(self).t,
             final(self).changes@ == old(self).changes@,
             final(self).queue as int == sat(old(self).queue as int + bits as int * old(self).per_second as int),
-            // both directions of the fit: the picture fitted before exactly when what is queued
-            // after it can be delivered within D
-            old(self).queue as int + bits as int * old(self).per_second as int <= u128::MAX ==> (old(self).fits(
-                bits as int,
-            ) <==> final(self).fits(0)),
+            // both directions of the fit, inside the module's bounds: the picture fitted
+            // before exactly when what is queued after it can be delivered within D
+            old(self).t as int + old(self).d as int <= u128::MAX
+                && old(self).queue as int + bits as int * old(self).per_second as int <= u128::MAX
+                ==> (fit <==> old(self).fits(bits as int)) && (fit <==> final(self).fits(0)),
     {
         assert(bits as int * self.per_second as int >= 0) by (nonlinear_arith);
         self.queue = self.queue.saturating_add(u128::from(bits).saturating_mul(self.per_second));
+        proof {
+            lemma_sum_nonneg(self.changes@, self.d as int, self.t as int, self.t as int + self.d as int);
+        }
+        // (a delivery too large to count is larger than any queue)
+        self.cap() >= self.queue
     }
 }
 

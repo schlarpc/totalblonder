@@ -872,7 +872,9 @@ fn a_first_picture_larger_than_the_output_buffer_is_not_cut() {
     }
     assert!(r.stream(s).is_empty());
     let snap = r.enc.snapshot(s).unwrap();
-    assert!(snap.rc.stats.violations >= 1);
+    // (no picture entered the buffer, so none broke it: a violation is a picture put out
+    // that does not fit. Until the count became the buffer model's, every try counted one.)
+    assert_eq!(snap.rc.stats.violations, 0);
     assert_eq!(snap.rc.cur.rung, 36);
     assert_eq!(snap.stats.pictures, 0);
 }

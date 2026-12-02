@@ -1,8 +1,7 @@
 //! Findings of the blind-contract experiment (`contracts/blind.rs`): each test states what
-//! H.262 Annex C / H.222.0 2.4.2.6 demand of the model against the mux that really delivers,
-//! and FAILS on the code as it is. They are `#[ignore]`d: nothing is fixed here.
-//!
-//! `cargo test -p tb-m2v-rate --test blind_findings -- --ignored` shows them failing.
+//! H.262 Annex C / H.222.0 2.4.2.6 demand of the model against the mux that really delivers.
+//! Each failed on the code as it was and was committed `#[ignore]`d; the commit that fixed a
+//! finding turned its test on. All are on.
 #![allow(
     clippy::unwrap_used,
     clippy::cast_precision_loss,
@@ -120,7 +119,7 @@ fn the_first_picture_accepted_leaves_the_mux_within_d() {
     let delivered = u128::from(grant) * rc.vbv.d;
     assert!(
         u128::from(au_bits) * rc.vbv.per_second <= delivered
-            || (rc.cur.rung == 36 && rc.stats.violations > 0),
+            || (rc.cur.rung == 36 && rc.stats.violations == 1),
         "a first picture of {au_bits} bits was accepted without a violation; the mux delivers {} \
          bits before its decoding time",
         delivered / rc.vbv.per_second
@@ -201,7 +200,6 @@ fn the_first_picture_fits_at_every_rate_a_session_can_start_with() {
 /// `f64` with half a bit of slack, so an excess of under half a bit is not counted, although
 /// the exact model has it (`Vbv::room` is negative).
 #[test]
-#[ignore = "finding 3: an excess of under half a bit is not counted as a violation"]
 fn a_picture_that_does_not_fit_is_counted() {
     let clock = PictureClock {
         fps_n: 30,
@@ -220,7 +218,6 @@ fn a_picture_that_does_not_fit_is_counted() {
 /// Finding 4 (contract F2): one picture that does not fit is one violation. At the end of the
 /// ladder `after_pass` counts it and `finish_picture` counts it again.
 #[test]
-#[ignore = "finding 4: a picture at the end of the ladder is counted twice"]
 fn one_picture_is_one_violation() {
     let max = 12_000_000u64;
     let mut rc = opened_as_the_server_does(max);

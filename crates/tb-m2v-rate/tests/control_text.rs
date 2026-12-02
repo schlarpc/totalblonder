@@ -167,11 +167,13 @@ fn i_becomes_p() {
     assert_eq!(r.cur.tries, 2);
     assert_eq!(r.mdl, mdl, "the model is restored on the ladder");
 
-    // The all-skipped P picture still does not fit: rung 37 stays, one violation, accepted.
+    // The all-skipped P picture still does not fit: rung 37 stays, accepted. (The violation
+    // is counted when the picture enters the buffer, by `finish_picture`, once:
+    // `blind_findings.rs`.)
     let out = ladder_pass(&mut r, &mut c, RUNG_SKIP, 1.1);
     assert_eq!(out, Pass::Accept);
     assert_eq!(r.cur.rung, RUNG_SKIP);
-    assert_eq!(r.stats.violations, 1);
+    assert_eq!(r.stats.violations, 0);
     assert_eq!(r.stats.isub, 1);
     assert_eq!(r.keep(), 0);
     assert_eq!(r.cur.tries, 1, "an accepted pass does not count");
@@ -179,7 +181,7 @@ fn i_becomes_p() {
     // It fits: accepted as it is.
     let out = ladder_pass(&mut r, &mut c, RUNG_SKIP, 0.5);
     assert_eq!(out, Pass::Accept);
-    assert_eq!(r.stats.violations, 1);
+    assert_eq!(r.stats.violations, 0);
 }
 
 #[test]
@@ -190,7 +192,8 @@ fn first_picture_stays_on_rung_36() {
     assert_eq!(out, Pass::Accept);
     assert_eq!(r.cur.rung, 36);
     assert_eq!(r.keep(), 0);
-    assert_eq!(r.stats.violations, 1);
+    // (counted by `finish_picture`)
+    assert_eq!(r.stats.violations, 0);
     assert_eq!(r.stats.isub, 0);
     assert_eq!(r.cur.tries, 1);
     assert_eq!(c, ctx(PIC_I, false));
