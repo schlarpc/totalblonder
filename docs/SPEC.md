@@ -926,7 +926,8 @@ outgoing stream's cadence goes on (§12.1, §9.4), the MPEG-2 encoder repeats a 
 sheds, a restarted H.264 worker begins with an IDR picture. The mux is the last line: whatever
 did not come (an encoder late or restarting, a GPU tick that failed, a shed burst, a full
 carrier queue, the passthrough gate's stall or its own late drop, a switch whose new stream
-may not enter yet), it fills. A refused push (queue full, order) or an access unit lost on the
+may not enter yet), it fills. A refused push (queue full, order, an empty access unit
+**[fixed 2026-12-02: an empty one did not count]**) or an access unit lost on the
 way to the carrier (`CarrierMsg::VideoLost`) makes the next one wait for a key frame. At the
 end of a run the hub says the stream ends (`end_video`): the queue is still kept from running
 dry, and no repeat follows its last access unit.

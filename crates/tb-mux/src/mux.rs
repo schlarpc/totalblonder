@@ -2157,7 +2157,10 @@ impl Mux {
         })
     }
 
-    /// Queues a video access unit of program `i`.
+    /// Queues a video access unit of program `i`. After a refusal (the queue is full, the
+    /// time stamps are out of order, the access unit is empty) the next access unit queued
+    /// and those after it wait for a key frame (SPEC §6.6): they may refer to the one
+    /// refused.
     pub fn push_video(&mut self, key: ProgramKey, au: VideoAu) -> Result<(), PushError> {
         let v = &mut find_mut(&mut self.programs, key)
             .ok_or(PushError::NoStream)?
@@ -2174,6 +2177,9 @@ impl Mux {
             return Err(PushError::Order);
         }
         if au.data.is_empty() {
+            // (a picture the stream does not have, like the other refusals: the next one
+            // may refer to it)
+            v.lost = true;
             return Err(PushError::Pes(tb_ts::pes::PesError::Empty));
         }
         v.last_dts = Some(au.dts);

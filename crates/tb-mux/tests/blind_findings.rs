@@ -649,9 +649,8 @@ fn a_pcr_interval_the_carrier_cannot_keep_is_refused() {
 /// SPEC §6.6: "A refused push (queue full, order) or an access unit lost on the way to the
 /// carrier … makes the next one wait for a key frame": the picture after a lost one may
 /// refer to it. `push_video` refuses an empty access unit (`PushError::Pes`) like the others,
-/// and did not mark the stream.
+/// and did not mark the stream (until 2026-12-02).
 #[test]
-#[ignore = "a refused empty access unit does not make the next one wait for a key frame"]
 fn a_refused_empty_access_unit_makes_the_next_wait_for_a_key_frame() {
     let mut m = mux(1, 4_000_000);
     let t0 = m.clock().stc(m.slot()).0 + D + 10 * MS;
