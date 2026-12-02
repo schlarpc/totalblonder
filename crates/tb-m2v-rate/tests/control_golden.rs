@@ -9,8 +9,8 @@
 
 use tb_golden::{GoldenError, Record, case};
 use tb_kernel_abi::{PicStat, RowStat, SessPar};
-use tb_m2v_rate::control::{Pass, PicCtx, min_rate};
-use tb_m2v_rate::{RateControl, RateModel};
+use tb_m2v_rate::control::{Pass, PicCtx, PictureClock, min_rate};
+use tb_m2v_rate::{RateControl, RateModel, approx};
 
 /// How many records of each kind a replay checked.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -46,13 +46,19 @@ fn replay(name: &str) -> Result<Counts, GoldenError> {
         let mbh = u32::try_from(open.int("mbh")?).unwrap();
         let fps = open.num("fps")?;
         assert_eq!(min_rate(mbh, fps), u("min_rate")?, "{name} s{s} min_rate");
+        let clock = PictureClock {
+            fps_n: u32::try_from(open.int("fps_n")?).unwrap(),
+            fps_d: u32::try_from(open.int("fps_d")?).unwrap(),
+            upf: if open.flag("interlaced")? { 2 } else { 1 },
+        };
+        assert_eq!(clock.fps(), fps, "{name} s{s} fps");
         let made = RateControl::new(
             u("bitrate")?,
             u("max_bitrate")?,
             u("vbv_bits")?,
             nmb,
             mbh,
-            fps,
+            clock,
         );
         if !open.text("error")?.is_empty() {
             assert!(made.is_err(), "{name} s{s}: opened, recorded run refused");
@@ -61,7 +67,7 @@ fn replay(name: &str) -> Result<Counts, GoldenError> {
         let mut rc = made.unwrap();
         n.open += 1;
         assert_eq!(rc.x.to_vec(), open.nums("X")?, "{name} s{s} X");
-        assert_eq!(rc.vbv.d, open.num("D")?, "{name} s{s} D");
+        assert_eq!(approx::d_seconds(&rc.vbv), open.num("D")?, "{name} s{s} D");
         let fixed_q = [
             u8::try_from(open.int("qi")?).unwrap(),
             u8::try_from(open.int("qp")?).unwrap(),
@@ -85,9 +91,12 @@ fn replay(name: &str) -> Result<Counts, GoldenError> {
                     assert_eq!(u8s(r.ints("floor_hist")?), rc.floor_hist, "{at}");
                     assert_eq!(rc.avg_act, r.num("avg_act")?, "{at}");
                     assert_eq!(rc.last_qs, r.num("last_qs")?, "{at}");
-                    let new_rate = (r.int("ticket")? != 0).then(|| r.num("rate")).transpose()?;
+                    let rate = u64::try_from(r.int("rate")?).unwrap();
+                    let new_rate = (r.int("ticket")? != 0).then_some(rate);
                     let fq = u8::try_from(r.int("fixed_q")?).unwrap();
-                    let par = rc.begin_picture(r.num("t")?, new_rate, ty(r), fq);
+                    // the picture's time in display units
+                    let dec = u64::try_from(r.int("dec")?).unwrap();
+                    let par = rc.begin_picture(dec, new_rate, ty(r), fq);
                     assert_eq!(rc.cur.e_before, r.num("e_before")?, "{at}");
                     assert_eq!(rc.cur.cap, r.num("cap")?, "{at}");
                     let p: SessPar = r.pods("par")?[0];
@@ -96,7 +105,7 @@ fn replay(name: &str) -> Result<Counts, GoldenError> {
                     assert_eq!(par.qfloor, p.qfloor, "{at}");
                     assert_eq!(p.keep, 64, "{at}");
                     if rc.cbr {
-                        assert_eq!(rc.vbv.rate(), r.num("rate")?, "{at}");
+                        assert_eq!(rc.vbv.rate(), rate, "{at}");
                     }
                     n.begin += 1;
                 }
@@ -237,15 +246,19 @@ fn replay(name: &str) -> Result<Counts, GoldenError> {
                     assert_eq!(rowq, r.bytes("rowq")?, "{at}");
                 }
                 "au" => {
-                    let bits = 8.0 * r.num("len")?;
-                    assert_eq!(bits, r.num("bits")?, "{at}");
+                    let bits = 8 * u64::try_from(r.int("len")?).unwrap();
+                    assert_eq!(bits, u64::try_from(r.int("bits")?).unwrap(), "{at}");
                     let res = if r.flag("repeat")? {
                         n.repeat += 1;
-                        // the decoding time: the record of a frame shown for other than one
-                        // frame period has it
-                        let t = r.num("t").unwrap_or(r.num("coded")? / fps);
+                        // the decoding time in display units: the record of a frame shown
+                        // for other than one frame period has it
+                        let coded = u64::try_from(r.int("coded")?).unwrap();
+                        let dec = match r.int("dec") {
+                            Ok(dec) => u64::try_from(dec).unwrap(),
+                            Err(_) => coded * u64::from(clock.upf),
+                        };
                         let pt = u8::try_from(r.int("position_type")?).unwrap();
-                        rc.repeat_picture(t, bits, pt)
+                        rc.repeat_picture(dec, bits, pt)
                     } else {
                         let c = ctx.take().unwrap();
                         assert_eq!(c.pic_type, ty(r), "{at}");

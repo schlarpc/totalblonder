@@ -11,17 +11,23 @@
 
 use tb_kernel_abi::{PIC_B, PIC_I, PIC_P, PicStat, RowStat};
 use tb_m2v_rate::control::{
-    Pass, PicCtx, RUNG_KEEP, RUNG_SKIP, RateConfigError, coarser, first_min, first_picture_bits,
-    keep_for_rung, min_rate,
+    Pass, PicCtx, PictureClock, RUNG_KEEP, RUNG_SKIP, RateConfigError, coarser, first_min,
+    first_picture_bits, keep_for_rung, min_rate,
 };
 use tb_m2v_rate::model::{QSCALE, nz_at};
-use tb_m2v_rate::{RateControl, RateModel};
+use tb_m2v_rate::{RateControl, RateModel, approx};
 
 const NMB: u32 = 99;
 const MBH: u32 = 9;
+/// 30 frames a second, progressive: picture times are counted in frame periods.
+const CLOCK: PictureClock = PictureClock {
+    fps_n: 30,
+    fps_d: 1,
+    upf: 1,
+};
 
 fn rc() -> RateControl {
-    RateControl::new(300_000, 300_000, 1_835_008, NMB, MBH, 30.0).unwrap()
+    RateControl::new(300_000, 300_000, 1_835_008, NMB, MBH, CLOCK).unwrap()
 }
 
 fn ctx(pic_type: u8, have_ref: bool) -> PicCtx {
@@ -314,7 +320,7 @@ fn plan_starts_on_the_ladder() {
     // min(r, 36) with its keep; rung 37 is never a starting point.
     for (last, rung, keep) in [(32, 32, 12), (35, 35, 1), (36, 36, 0), (37, 36, 0)] {
         let mut r = rc();
-        r.begin_picture(0.0, None, PIC_P, 0);
+        r.begin_picture(0, None, PIC_P, 0);
         r.last_rung[usize::from(PIC_P)] = last;
         r.mdl[usize::from(PIC_P)] = RateModel {
             theta: 1e6,
@@ -327,7 +333,7 @@ fn plan_starts_on_the_ladder() {
     }
     // choose() succeeds: no ladder, whatever the memory says.
     let mut r = rc();
-    r.begin_picture(0.0, None, PIC_P, 0);
+    r.begin_picture(0, None, PIC_P, 0);
     r.last_rung[usize::from(PIC_P)] = 36;
     let mut rowq = vec![0; MBH as usize];
     let k = r.plan_picture(&ctx(PIC_P, true), &[RowStat::default(); 9], &mut rowq);
@@ -338,7 +344,7 @@ fn plan_starts_on_the_ladder() {
 fn scene_cut_p_takes_an_i_share_from_the_buffer() {
     let plan = |intra: u32| {
         let mut r = rc();
-        r.begin_picture(0.0, None, PIC_I, 0);
+        r.begin_picture(0, None, PIC_I, 0);
         // A GOP in progress: budget and pictures left as after the key frame.
         r.r = 20_000.0;
         r.left = [0, 0, 1, 3];
@@ -385,7 +391,7 @@ fn finish_on_the_ladder() {
         (RUNG_SKIP, 10, 36),
     ] {
         let mut r = rc();
-        r.begin_picture(0.0, None, PIC_P, 0);
+        r.begin_picture(0, None, PIC_P, 0);
         r.cur.rung = rung;
         r.cur.tries = 3;
         r.cur.limit = 10_000.0;
@@ -397,12 +403,7 @@ fn finish_on_the_ladder() {
             tex_bits: 0,
             ..PicStat::default()
         };
-        let res = r.finish_picture(
-            &ctx(PIC_P, true),
-            pic,
-            8.0 * f64::from(bytes) + 400.0,
-            &rowq,
-        );
+        let res = r.finish_picture(&ctx(PIC_P, true), pic, 8 * u64::from(bytes) + 400, &rowq);
         let q = 112.0 * f64::from(1 + i32::from(rung) - 31);
         assert_eq!(res.avg_q, q);
         assert_eq!(r.last_qs, q);
@@ -423,7 +424,7 @@ fn finish_on_the_ladder() {
 #[test]
 fn violations_count_pictures_over_the_room() {
     let mut r = rc();
-    r.begin_picture(0.0, None, PIC_I, 0);
+    r.begin_picture(0, None, PIC_I, 0);
     let room = r.cur.cap - r.cur.e_before;
     let rowq = vec![10; MBH as usize];
     let pic = PicStat {
@@ -431,19 +432,20 @@ fn violations_count_pictures_over_the_room() {
         tex_bits: 0,
         ..PicStat::default()
     };
-    // bits > cap - e_before + 0.5
-    r.finish_picture(&ctx(PIC_I, false), pic, room + 0.5, &rowq);
+    // bits > cap - e_before + 0.5, bits being a whole number: the room itself still fits
+    assert_eq!(room, 1_835_008.0);
+    r.finish_picture(&ctx(PIC_I, false), pic, 1_835_008, &rowq);
     assert_eq!(r.stats.violations, 0);
     let mut r2 = rc();
-    r2.begin_picture(0.0, None, PIC_I, 0);
-    let res = r2.finish_picture(&ctx(PIC_I, false), pic, room + 1.0, &rowq);
+    r2.begin_picture(0, None, PIC_I, 0);
+    let res = r2.finish_picture(&ctx(PIC_I, false), pic, 1_835_009, &rowq);
     assert_eq!(r2.stats.violations, 1);
     assert_eq!(res.room_bits, -1.0);
     assert_eq!(r2.stats.room_min, -1.0);
     // A repeat counts the same way and takes one picture of its position type.
     let mut r3 = rc();
     r3.left = [0, 1, 2, 3];
-    let res = r3.repeat_picture(0.0, 1e9, PIC_B);
+    let res = r3.repeat_picture(0, 1_000_000_000, PIC_B);
     assert_eq!(r3.stats.violations, 1);
     assert_eq!(r3.left, [0, 1, 2, 2]);
     assert_eq!((res.rung, res.tries, res.avg_q), (RUNG_SKIP, 0, 0.0));
@@ -454,7 +456,7 @@ fn open_refusals() {
     // min_rate: 2 * 8 * (mbh * 10 + 185) * fps, truncated, + 1.
     assert_eq!(min_rate(9, 30.0), (16.0 * 275.0 * 30.0) as u64 + 1);
     assert_eq!(
-        RateControl::new(300_000, 300_000, 16383, NMB, MBH, 30.0),
+        RateControl::new(300_000, 300_000, 16383, NMB, MBH, CLOCK),
         Err(RateConfigError::NoBuffer)
     );
     // first_min: the DC-only first picture (125 bits a macroblock, 45 a row, 185 bytes of
@@ -465,36 +467,36 @@ fn open_refusals() {
     assert_eq!(first_min(NMB, MBH, 300_000, 16384), min);
     assert!(min > min_rate(MBH, 30.0));
     assert_eq!(
-        RateControl::new(min - 1, 300_000, 16384, NMB, MBH, 30.0),
+        RateControl::new(min - 1, 300_000, 16384, NMB, MBH, CLOCK),
         Err(RateConfigError::RateOutOfRange {
             rate: min - 1,
             min,
             max: 300_000
         })
     );
-    let ok = RateControl::new(min, 300_000, 16384, NMB, MBH, 30.0).unwrap();
+    let ok = RateControl::new(min, 300_000, 16384, NMB, MBH, CLOCK).unwrap();
     // at that rate the room of the empty buffer holds the first picture
-    assert!(ok.vbv.cap() - 64.0 >= first_picture_bits(NMB, MBH) as f64);
-    assert!(RateControl::new(300_001, 300_000, 1 << 20, NMB, MBH, 30.0).is_err());
+    assert!(approx::cap_bits(&ok.vbv) - 64.0 >= first_picture_bits(NMB, MBH) as f64);
+    assert!(RateControl::new(300_001, 300_000, 1 << 20, NMB, MBH, CLOCK).is_err());
     // Fixed quantizer: the same checks at the ceiling rate, and a buffer model.
     assert_eq!(
-        RateControl::new(0, 0, 0, NMB, MBH, 30.0),
+        RateControl::new(0, 0, 0, NMB, MBH, CLOCK),
         Err(RateConfigError::NoBuffer)
     );
     let low = min_rate(MBH, 30.0) - 1;
     assert_eq!(
-        RateControl::new(0, low, 1_835_008, NMB, MBH, 30.0),
+        RateControl::new(0, low, 1_835_008, NMB, MBH, CLOCK),
         Err(RateConfigError::RateOutOfRange {
             rate: low,
             min: low + 1,
             max: low
         })
     );
-    let f = RateControl::new(0, 15_000_000, 1_835_008, NMB, MBH, 30.0).unwrap();
+    let f = RateControl::new(0, 15_000_000, 1_835_008, NMB, MBH, CLOCK).unwrap();
     assert!(!f.cbr);
     assert_eq!(f.x, [0.0; 4]);
-    assert_eq!(f.vbv.d, 1_835_008.0 / 15_000_000.0);
-    assert_eq!(f.vbv.rate(), 15_000_000.0);
+    assert_eq!(approx::d_seconds(&f.vbv), 1_835_008.0 / 15_000_000.0);
+    assert_eq!(f.vbv.rate(), 15_000_000);
 }
 
 /// A fixed-quantizer session: the quantizer stands while the picture fits the buffer; a
@@ -504,10 +506,10 @@ fn open_refusals() {
 /// buffer).
 #[test]
 fn a_fixed_quantizer_picture_that_does_not_fit_gets_coarser() {
-    let mut r = RateControl::new(0, 400_000, 196_608, NMB, MBH, 30.0).unwrap();
+    let mut r = RateControl::new(0, 400_000, 196_608, NMB, MBH, CLOCK).unwrap();
     let mut c = ctx(PIC_I, false);
     c.fixed_q = [2, 3, 4];
-    let par = r.begin_picture(0.0, None, PIC_I, 2);
+    let par = r.begin_picture(0, None, PIC_I, 2);
     assert_eq!(par.qfloor, 2);
     let mut rowq = vec![0u8; MBH as usize];
     assert_eq!(r.plan_picture(&c, &rows(), &mut rowq), 64);
@@ -557,8 +559,8 @@ fn a_fixed_quantizer_picture_that_does_not_fit_gets_coarser() {
         }
     );
     // over the output buffer alone is refused as well
-    let mut r2 = RateControl::new(0, 400_000, 196_608, NMB, MBH, 30.0).unwrap();
-    r2.begin_picture(0.0, None, PIC_I, 2);
+    let mut r2 = RateControl::new(0, 400_000, 196_608, NMB, MBH, CLOCK).unwrap();
+    r2.begin_picture(0, None, PIC_I, 2);
     let mut rowq = vec![0u8; MBH as usize];
     r2.plan_picture(&c, &rows(), &mut rowq);
     c.cap_bytes = 1000;
@@ -571,10 +573,10 @@ fn a_fixed_quantizer_picture_that_does_not_fit_gets_coarser() {
         Pass::Again { .. }
     ));
     // the buffer counts the picture, and the next picture has less room
-    let res = r.finish_picture(&c, fits, 160_000.0, &rowq);
+    let res = r.finish_picture(&c, fits, 160_000, &rowq);
     assert_eq!(res.queue_bits, 160_000.0);
     assert_eq!(r.stats.violations, 0);
-    r.begin_picture(1.0 / 30.0, None, PIC_P, 3);
+    r.begin_picture(1, None, PIC_P, 3);
     c.pic_type = PIC_P;
     r.plan_picture(&c, &rows(), &mut rowq);
     let left = 160_000.0 - 400_000.0 / 30.0;
@@ -670,7 +672,7 @@ fn a_row_above_the_macroblock_limit_is_quantized_again() {
     let fits = pic_with_big_rows(on_target, &[]);
     assert_eq!(r.after_pass(&mut c, &rows(), fits, &mut rowq), Pass::Accept);
     // the floors last for one picture
-    r.begin_picture(1.0, None, PIC_P, 0);
+    r.begin_picture(30, None, PIC_P, 0);
     assert!(r.row_floor.iter().all(|f| *f == 0));
 }
 

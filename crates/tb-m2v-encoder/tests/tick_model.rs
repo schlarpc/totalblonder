@@ -1720,7 +1720,7 @@ fn a_rate_change_on_a_fixed_quantizer_session_is_applied() {
     assert!(aus[1..].iter().all(|a| a.rate == 2_000_000));
     let snap = r.enc.snapshot(s).unwrap();
     assert_eq!(snap.pending_rate, None);
-    assert_eq!(snap.rc.vbv.rate(), 2_000_000.0);
+    assert_eq!(snap.rc.vbv.rate(), 2_000_000);
     // the quantizer is still the fixed one
     assert!(aus.iter().all(|a| a.rung == 0 && a.tries == 0));
 }

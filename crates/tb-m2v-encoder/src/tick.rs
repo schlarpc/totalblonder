@@ -200,7 +200,7 @@ use tb_device::{
 };
 use tb_kernel_abi::Tables;
 use tb_m2v_rate::RateControl;
-use tb_m2v_rate::control::min_rate;
+use tb_m2v_rate::control::{PictureClock, min_rate};
 use tb_m2v_syntax::PicType;
 use tb_m2v_syntax::headers::{MAX_CC_TRIPLETS, SeqInfo};
 
@@ -775,6 +775,8 @@ impl Encoder {
         // SCTE 43 7.1): nothing that passes can be written as an illegal header.
         let seq_par = tb_m2v_syntax::profile::check(&c.seq_config(), c.profile)?;
         let fps = f64::from(c.fps_n) / f64::from(c.fps_d);
+        // display units per frame period: fields, or frames of a progressive sequence
+        let upf: u8 = if c.interlaced { 2 } else { 1 };
         let in_extents = self.ext.is_some();
         // (with extents the batch is the one the granted slot is in, taken below)
         let found = if in_extents {
@@ -797,7 +799,13 @@ impl Encoder {
         let rc = match rc {
             Some(rc) => rc,
             None => {
-                let open = |vbv| RateControl::new(c.bitrate, c.max_bitrate, vbv, nmb, mbh, fps);
+                // (its `fps()` is `fps`)
+                let clock = PictureClock {
+                    fps_n: c.fps_n,
+                    fps_d: c.fps_d,
+                    upf,
+                };
+                let open = |vbv| RateControl::new(c.bitrate, c.max_bitrate, vbv, nmb, mbh, clock);
                 // (the reserve where the rate still carries the first picture with it)
                 match open(c.vbv_bits.saturating_sub(c.vbv_reserve_bits)) {
                     Ok(rc) => rc,
@@ -827,8 +835,6 @@ impl Encoder {
             Some(at) => at.slot,
             None => b.sess.iter().position(Option::is_none).unwrap_or(0),
         };
-        // display units per frame period: fields, or frames of a progressive sequence
-        let upf: u8 = if c.interlaced { 2 } else { 1 };
         let id = self.next_session;
         self.next_session += 1;
         if self.gold.on() {
@@ -840,7 +846,7 @@ impl Encoder {
             ))
             .unwrap_or(i64::MAX);
             let (bid, min) = (b.id, min_rate(mbh, fps));
-            let (x, d) = (rc.x, rc.vbv.d);
+            let (x, d) = (rc.x, tb_m2v_rate::approx::d_seconds(&rc.vbv));
             self.gold.put("open", |r| {
                 r.i("s", i64::from(id))
                     .i("b", i64::from(bid))

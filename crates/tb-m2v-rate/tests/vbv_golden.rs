@@ -1,12 +1,28 @@
 //! The buffer model against the golden `vbv` records (work package R1): every session of the
-//! cases that run rate control, replayed on a fresh model, compared exactly.
+//! cases that run rate control, replayed on a fresh model, compared exactly. The records'
+//! operands are the integers the model takes; its state is in them as the nearest doubles
+//! (`tb_m2v_rate::approx`), which the replay must reproduce bit for bit.
+#![allow(
+    clippy::unwrap_used,
+    clippy::cast_precision_loss,
+    reason = "test code: the replay helpers are not #[test] functions; rates are far below 2^53"
+)]
 
 use tb_golden::{GoldenError, Record, case};
+use tb_m2v_rate::approx;
 use tb_m2v_rate::vbv::{RateChange, Vbv};
 
-/// The rate history as the records print it: `[t0, r0, t1, r1, ...]`.
+/// The rate history as the records print it: `[t0, r0, t1, r1, ...]`, times in seconds, the
+/// first -1e18 while it is the rate since forever.
 fn history(v: &Vbv) -> Vec<f64> {
-    v.changes.iter().flat_map(|c| [c.t, c.rate]).collect()
+    v.changes
+        .iter()
+        .flat_map(|c| [c.t.map_or(-1e18, |t| approx::seconds(v, t)), c.rate as f64])
+        .collect()
+}
+
+fn u(r: &Record, field: &str) -> Result<u64, GoldenError> {
+    Ok(u64::try_from(r.int(field)?).unwrap())
 }
 
 fn replay(name: &str) -> Result<usize, GoldenError> {
@@ -18,12 +34,19 @@ fn replay(name: &str) -> Result<usize, GoldenError> {
         if !open.text("error")?.is_empty() {
             continue;
         }
-        let d = open.num("D")?;
-        let mut v = Vbv::new(d, open.num("bitrate")?);
+        let mut v = Vbv::new(
+            u32::try_from(u(open, "fps_n")?).unwrap(),
+            u32::try_from(u(open, "fps_d")?).unwrap(),
+            if open.flag("interlaced")? { 2 } else { 1 },
+            u(open, "max_bitrate")?,
+            u(open, "vbv_bits")?,
+            u(open, "bitrate")?,
+        );
+        assert_eq!(approx::d_seconds(&v), open.num("D")?, "{name} s{s} D");
         assert_eq!(
             v.changes,
             [RateChange {
-                t: -1e18,
+                t: None,
                 rate: v.rate()
             }]
         );
@@ -35,19 +58,19 @@ fn replay(name: &str) -> Result<usize, GoldenError> {
             let at = format!("{name} s{s} vbv #{i}: {r:?}");
             match r.text("op")? {
                 "advance" => {
-                    v.advance(r.num("to")?);
-                    assert_eq!(v.cap(), r.num("cap")?, "{at}");
+                    v.advance(v.ticks(u(r, "to")?));
+                    assert_eq!(approx::cap_bits(&v), r.num("cap")?, "{at}");
                 }
-                "set_rate" => v.set_rate(r.num("at")?, r.num("rate")?),
+                "set_rate" => v.set_rate(v.ticks(u(r, "at")?), u(r, "rate")?),
                 "add" => {
-                    v.add(r.num("bits")?);
-                    assert_eq!(v.room(), r.num("room")?, "{at}");
+                    v.add(u(r, "bits")?);
+                    assert_eq!(approx::room_bits(&v), r.num("room")?, "{at}");
                 }
                 op => panic!("{at}: unknown op {op}"),
             }
-            assert_eq!(v.d, r.num("D")?, "{at}");
-            assert_eq!(v.queue, r.num("queue")?, "{at}");
-            assert_eq!(v.t, r.num("t")?, "{at}");
+            assert_eq!(approx::d_seconds(&v), r.num("D")?, "{at}");
+            assert_eq!(approx::queue_bits(&v), r.num("queue")?, "{at}");
+            assert_eq!(approx::t_seconds(&v), r.num("t")?, "{at}");
             assert_eq!(history(&v), r.nums("chg")?, "{at}");
             checked += 1;
         }

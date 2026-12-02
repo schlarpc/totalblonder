@@ -2,7 +2,8 @@
 //!
 //! - [`vbv`]: the operating model the encoder enforces and the mux relies on: a queue drained
 //!   at the maximum of the session's rates over the last D seconds, with rate changes at picture
-//!   times ("lower the encoder first and the mux D later; raise the mux first").
+//!   times ("lower the encoder first and the mux D later; raise the mux first"). Exact integer
+//!   arithmetic; [`approx`] rounds its values for the heuristics.
 //! - [`model`]: bits as a function of the quantizer, from the histogram the transform kernel
 //!   collects (the rho-domain model).
 //! - [`control`]: picture targets (Test Model 5 step 1 anchored to the buffer), row quantizers,
@@ -12,11 +13,13 @@
 //! frame rate, statistics are the records the kernels produced. Ported from the C++ encoder of the
 //! CUDA spike (docs/ARCHITECTURE.md, "History"): `Vbv`, `RateControl`, `nz_at`, `Batch::choose`,
 //! the rate control parts of `Batch::begin`, `quantize`, `retry`, `collect`, `host_repeat`.
-//! Floating point: the port reproduces the C++ encoder's `double` arithmetic operation for
-//! operation (same order, no fused multiply-add, `ln` where the C++ calls `std::log`), because
-//! the golden vectors compare decisions exactly.
+//! Floating point: outside the buffer model the port reproduces the C++ encoder's `double`
+//! arithmetic operation for operation (same order, no fused multiply-add, `ln` where the C++
+//! calls `std::log`), because the golden vectors compare decisions exactly. The buffer model,
+//! `double` arithmetic in the C++, counts in integers: the same model without its rounding.
 #![forbid(unsafe_code)]
 
+pub mod approx;
 pub mod control;
 pub mod model;
 pub mod vbv;

@@ -3,9 +3,10 @@
 //!
 //! Per picture the caller runs:
 //! 1. [`RateControl::begin_picture`] before the picture's parameters go to the device, with
-//!    `t` the picture's decoding time on the session's clock (`n_coded / fps` while every
-//!    picture is shown for one frame period; with repeat_first_field the intervals of H.262
-//!    Annex C.9 and C.11) and `new_rate = Some(rate)` when a pending rate change takes effect
+//!    `dec_units` the picture's decoding time on the session's clock in display units (fields
+//!    of an interlaced sequence, frame periods of a progressive one) from the first picture's
+//!    (`n_coded` frame periods while every picture is shown for one; with repeat_first_field
+//!    the intervals of H.262 Annex C.9 and C.11) and `new_rate = Some(rate)` when a pending rate change takes effect
 //!    with this picture (the C++: a pending ticket, and the picture is a key frame or the
 //!    change is not held for one). Its [`ParInputs`] go into the picture's `SessPar`;
 //!    `SessPar::keep` starts at 64.
@@ -33,9 +34,15 @@
 //! [`RateControl::repeat_picture`], at its decoding time, with the type the GOP structure
 //! gave the position; it does not apply a pending rate change (the C++ applies those only in
 //! `Batch::begin`).
+//!
+//! The buffer model ([`crate::vbv`]) is exact: it takes whole display units, bit/s and bits
+//! and counts in integers. Everything here that weighs and decides is `f64` arithmetic as the
+//! C++ had it, on the model's values rounded once ([`crate::approx`]): `cur.cap`,
+//! `cur.e_before`, the queue and D.
 
 use tb_kernel_abi::{NZ_BINS, PIC_B, PIC_I, PIC_P, PIC_ROW_WORDS, PicStat, RowStat};
 
+use crate::approx;
 use crate::model::{QSCALE, RateModel, nz_at};
 use crate::vbv::Vbv;
 
@@ -64,25 +71,44 @@ pub trait Observer {
 impl Observer for () {}
 
 /// An operation on the buffer model, with its operands.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VbvEvent {
     /// [`Vbv::advance`] to this time.
     Advance {
-        /// The time.
-        to: f64,
+        /// The time in display units ([`Vbv::ticks`] of it).
+        to: u64,
     },
     /// [`Vbv::set_rate`].
     SetRate {
-        /// From this time.
-        at: f64,
-        /// The rate.
-        rate: f64,
+        /// From this time, in display units.
+        at: u64,
+        /// The rate, bit/s.
+        rate: u64,
     },
     /// [`Vbv::add`] of a picture.
     Add {
         /// Its bits.
-        bits: f64,
+        bits: u64,
     },
+}
+
+/// The picture clock of a session: what the buffer model's time base is made of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PictureClock {
+    /// Frames per second, numerator.
+    pub fps_n: u32,
+    /// Frames per second, denominator.
+    pub fps_d: u32,
+    /// Display units per frame period: 2 (fields) in an interlaced sequence, 1 in a
+    /// progressive one. Picture times are counted in these.
+    pub upf: u8,
+}
+
+impl PictureClock {
+    /// Frames per second as the heuristics use it.
+    pub fn fps(self) -> f64 {
+        f64::from(self.fps_n) / f64::from(self.fps_d)
+    }
 }
 
 /// What [`RateControl::choose`] decided.
@@ -452,6 +478,9 @@ impl RateControl {
     /// picture of the stream fits the buffer whatever its content
     /// ([`RateConfigError::RateOutOfRange`]). With it the buffer guarantee has no exception:
     /// every later picture can end as an all-skipped picture, which [`min_rate`] covers.
+    ///
+    /// `clock` gives the frame rate ([`PictureClock::fps`] is the `fps` of [`min_rate`]) and
+    /// the display unit that picture times are counted in.
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -464,8 +493,9 @@ impl RateControl {
         vbv_bits: u64,
         nmb: u32,
         mbh: u32,
-        fps: f64,
+        clock: PictureClock,
     ) -> Result<Self, RateConfigError> {
+        let fps = clock.fps();
         let cbr = bitrate > 0;
         let mut x = [0.0; 4];
         let min = min_rate(mbh, fps).max(first_min(nmb, mbh, max_bitrate, vbv_bits));
@@ -487,7 +517,14 @@ impl RateControl {
             x[usize::from(PIC_P)] = 60.0 * b / 115.0;
             x[usize::from(PIC_B)] = 42.0 * b / 115.0;
         }
-        let vbv = Vbv::new(vbv_bits as f64 / max_bitrate as f64, rate as f64);
+        let vbv = Vbv::new(
+            clock.fps_n,
+            clock.fps_d,
+            clock.upf,
+            max_bitrate,
+            vbv_bits,
+            rate,
+        );
         Ok(Self {
             cbr,
             nmb,
@@ -515,8 +552,10 @@ impl RateControl {
         keep_for_rung(self.cur.rung)
     }
 
-    /// Start a picture at time `t` (coded index over frame rate): advance the buffer, apply a
-    /// rate change that takes effect with this picture, note the deliverable bits. Returns what
+    /// Start a picture at time `dec_units` (display units on the decoding clock; the coded
+    /// index times the units of a frame period while every picture is shown for one): advance
+    /// the buffer, apply a rate change that takes effect with this picture, note the
+    /// deliverable bits. Returns what
     /// goes into the picture's `SessPar`. `fixed_q` is the picture's fixed quantizer code for a
     /// session without rate control. Resets the picture's `tries` and `rung`
     /// (the C++ `Batch::begin`). `pic_type` must be 1, 2 or 3.
@@ -527,12 +566,12 @@ impl RateControl {
     )]
     pub fn begin_picture(
         &mut self,
-        t: f64,
-        new_rate: Option<f64>,
+        dec_units: u64,
+        new_rate: Option<u64>,
         pic_type: u8,
         fixed_q: u8,
     ) -> ParInputs {
-        self.begin_picture_obs(t, new_rate, pic_type, fixed_q, &mut ())
+        self.begin_picture_obs(dec_units, new_rate, pic_type, fixed_q, &mut ())
     }
 
     /// [`RateControl::begin_picture`], observed.
@@ -543,19 +582,27 @@ impl RateControl {
     )]
     pub fn begin_picture_obs<O: Observer + ?Sized>(
         &mut self,
-        t: f64,
-        new_rate: Option<f64>,
+        dec_units: u64,
+        new_rate: Option<u64>,
         pic_type: u8,
         fixed_q: u8,
         obs: &mut O,
     ) -> ParInputs {
-        self.cur.e_before = self.vbv.advance(t);
-        obs.vbv(VbvEvent::Advance { to: t }, &self.vbv);
+        let t = self.vbv.ticks(dec_units);
+        let e_before = self.vbv.advance(t);
+        self.cur.e_before = approx::bits(&self.vbv, e_before);
+        obs.vbv(VbvEvent::Advance { to: dec_units }, &self.vbv);
         if let Some(rate) = new_rate {
             self.vbv.set_rate(t, rate);
-            obs.vbv(VbvEvent::SetRate { at: t, rate }, &self.vbv);
+            obs.vbv(
+                VbvEvent::SetRate {
+                    at: dec_units,
+                    rate,
+                },
+                &self.vbv,
+            );
         }
-        self.cur.cap = self.vbv.cap();
+        self.cur.cap = approx::cap_bits(&self.vbv);
         let avg_act = clamp(self.avg_act, 1.0, 65535.0) as u16;
         let lam = clamp(self.last_qs / 2.0, 1.0, 400.0) as u16;
         let qfloor = if self.cbr {
@@ -632,7 +679,8 @@ impl RateControl {
             }
             // the budget is what the mux delivers until the next key frame: a matter of display
             // time, not of the number of pictures
-            self.r = rate * ctx.gop_frames * t + (0.15 * rate * self.vbv.d - self.cur.e_before);
+            self.r = rate * ctx.gop_frames * t
+                + (0.15 * rate * approx::d_seconds(&self.vbv) - self.cur.e_before);
         }
         let kp = 1.0;
         let kb = 1.4;
@@ -1014,7 +1062,7 @@ impl RateControl {
         &mut self,
         ctx: &PicCtx,
         pic: PicStat,
-        au_bits: f64,
+        au_bits: u64,
         rowq: &[u8],
     ) -> PicResult {
         self.finish_picture_obs(ctx, pic, au_bits, rowq, &mut ())
@@ -1023,18 +1071,19 @@ impl RateControl {
     /// [`RateControl::finish_picture`], observed.
     #[allow(
         clippy::cast_possible_truncation,
-        reason = "the access unit reports avg_q as float"
+        clippy::cast_precision_loss,
+        reason = "the access unit reports avg_q as float; a picture's bits are far below 2^53"
     )]
     pub fn finish_picture_obs<O: Observer + ?Sized>(
         &mut self,
         ctx: &PicCtx,
         pic: PicStat,
-        au_bits: f64,
+        au_bits: u64,
         rowq: &[u8],
         obs: &mut O,
     ) -> PicResult {
         let ty = usize::from(ctx.pic_type);
-        let bits = au_bits;
+        let bits = au_bits as f64;
         let mut qs = 0.0;
         for &q in rowq {
             qs += qscale(q);
@@ -1057,11 +1106,11 @@ impl RateControl {
         if bits > cap - self.cur.e_before + 0.5 {
             self.stats.violations += 1;
         }
-        self.vbv.add(bits);
-        obs.vbv(VbvEvent::Add { bits }, &self.vbv);
-        res.queue_bits = self.vbv.queue;
+        self.vbv.add(au_bits);
+        obs.vbv(VbvEvent::Add { bits: au_bits }, &self.vbv);
+        res.queue_bits = approx::queue_bits(&self.vbv);
         res.cap_bits = cap;
-        res.room_bits = cap - self.vbv.queue;
+        res.room_bits = cap - res.queue_bits;
         self.stats.room_min = min(self.stats.room_min, res.room_bits);
         if rung >= 32 {
             self.stats.rung_pics += 1;
@@ -1109,32 +1158,39 @@ impl RateControl {
         res
     }
 
-    /// A repeated picture made on the host, of `bits` bits at time `t`, in the position of a
+    /// A repeated picture made on the host, of `bits` bits at time `dec_units` (display units
+    /// on the decoding clock, as for [`RateControl::begin_picture`]), in the position of a
     /// picture of type `position_type` (the C++ `Batch::host_repeat`). Touches the
     /// buffer, `e_before`, `cap`, the GOP budget and the counters; not the models, `last_qs`,
     /// the working `rung` / `tries` or the ladder memory. The two halves are
     /// [`RateControl::repeat_advance`] and [`RateControl::repeat_add`].
-    pub fn repeat_picture(&mut self, t: f64, bits: f64, position_type: u8) -> PicResult {
-        self.repeat_advance(t, &mut ());
+    pub fn repeat_picture(&mut self, dec_units: u64, bits: u64, position_type: u8) -> PicResult {
+        self.repeat_advance(dec_units, &mut ());
         self.repeat_add(bits, position_type, &mut ())
     }
 
     /// First half of [`RateControl::repeat_picture`]: the buffer advances to the picture's time
     /// (before the picture is made, as in the C++).
-    pub fn repeat_advance<O: Observer + ?Sized>(&mut self, t: f64, obs: &mut O) {
-        self.cur.e_before = self.vbv.advance(t);
-        obs.vbv(VbvEvent::Advance { to: t }, &self.vbv);
-        self.cur.cap = self.vbv.cap();
+    pub fn repeat_advance<O: Observer + ?Sized>(&mut self, dec_units: u64, obs: &mut O) {
+        let e_before = self.vbv.advance(self.vbv.ticks(dec_units));
+        self.cur.e_before = approx::bits(&self.vbv, e_before);
+        obs.vbv(VbvEvent::Advance { to: dec_units }, &self.vbv);
+        self.cur.cap = approx::cap_bits(&self.vbv);
     }
 
     /// Second half of [`RateControl::repeat_picture`]: the picture of `bits` bits enters the
     /// buffer.
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "a picture's bits are far below 2^53"
+    )]
     pub fn repeat_add<O: Observer + ?Sized>(
         &mut self,
-        bits: f64,
+        au_bits: u64,
         position_type: u8,
         obs: &mut O,
     ) -> PicResult {
+        let bits = au_bits as f64;
         let mut res = PicResult {
             avg_q: 0.0,
             queue_bits: 0.0,
@@ -1147,11 +1203,11 @@ impl RateControl {
         if bits > cap - self.cur.e_before + 0.5 {
             self.stats.violations += 1;
         }
-        self.vbv.add(bits);
-        obs.vbv(VbvEvent::Add { bits }, &self.vbv);
-        res.queue_bits = self.vbv.queue;
+        self.vbv.add(au_bits);
+        obs.vbv(VbvEvent::Add { bits: au_bits }, &self.vbv);
+        res.queue_bits = approx::queue_bits(&self.vbv);
         res.cap_bits = cap;
-        res.room_bits = cap - self.vbv.queue;
+        res.room_bits = cap - res.queue_bits;
         self.stats.room_min = min(self.stats.room_min, res.room_bits);
         if self.cbr {
             self.r -= bits;

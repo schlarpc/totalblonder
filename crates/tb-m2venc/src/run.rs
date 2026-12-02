@@ -853,7 +853,7 @@ pub fn run<D: TickDevice>(o: &Opts, dev: D, console: &mut dyn Write) -> Result<O
             .transpose()
     };
     let d0 = match groups[0].sess[0] {
-        Some(sid) => eng.enc().snapshot(sid)?.rc.vbv.d,
+        Some(sid) => tb_m2v_rate::approx::d_seconds(&eng.enc().snapshot(sid)?.rc.vbv),
         None => 0.0,
     };
     let mut side = Side {

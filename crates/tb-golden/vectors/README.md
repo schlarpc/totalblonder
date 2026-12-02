@@ -118,7 +118,7 @@ records carry more fields, after the ones listed below:
 | `emit` | `start`, `units`, `top_first` |
 | `hdr` | `time` (display time of the first field in frame periods, rounded down: the GOP time code), `tff`, `rff` (top_field_first and repeat_first_field as written) |
 | `rc_plan` | `gop_frames` (display time to the next grid key frame in frame periods), `frames` (the picture's display time in frame periods). `to_next_key` is then an estimate of the picture count |
-| `au` | `units`, `top_first`, `t` (the picture's time on the decoding clock, seconds; `coded / fps` otherwise) |
+| `au` | `units`, `top_first`, `t` (the picture's time on the decoding clock, seconds; `coded / fps` otherwise), `dec` (the same in display units; `coded` frame periods otherwise) |
 
 In every record `next_key` is the display time of the next grid key frame in frame periods
 (the display index of that frame while every frame is shown for one frame period).
@@ -146,10 +146,13 @@ In every record `next_key` is the display time of the next grid key frame in fra
 
 | Kind | Written by | Fields |
 |---|---|---|
-| `vbv` | rate control, after each operation on the buffer model (`advance`, `set_rate`, `add`) | `s`, `op`; operands: `advance`: `to`, and `cap` (the result of `cap()` afterwards); `set_rate`: `at`, `rate`; `add`: `bits`, and `room` (the result of `room()` afterwards). State after the operation: `D`, `queue`, `t`, `chg` (the rate history as `[t0, r0, t1, r1, ...]`; the first time is -1e18) |
+| `vbv` | rate control, after each operation on the buffer model (`advance`, `set_rate`, `add`) | `s`, `op`; operands, the integers the model takes: `advance`: `to` (the time in display units: fields of an interlaced session, frame periods of a progressive one), and `cap` (the result of `cap()` afterwards, bits); `set_rate`: `at` (display units), `rate`; `add`: `bits`, and `room` (the result of `room()` afterwards, bits). State after the operation: `D` (seconds), `queue` (bits), `t` (seconds), `chg` (the rate history as `[t0, r0, t1, r1, ...]`, times in seconds; the first time is -1e18 while that rate is the one in force since forever) |
 
-Replaying the `vbv` records of a session in order on a fresh model (`D` and the initial rate
-from `open`) must reproduce `queue`, `t`, `chg`, `cap` and `room` exactly.
+The model counts in integers (`tb_m2v_rate::vbv`) and its state is exact; the records hold
+`cap`, `room`, `D`, `queue`, `t` and the times of `chg` as the nearest doubles
+(`tb_m2v_rate::approx`). Replaying the `vbv` records of a session in order on a fresh model
+(frame rate, `interlaced`, `max_bitrate`, `vbv_bits` and the initial rate from `open`) must
+reproduce `queue`, `t`, `chg`, `cap` and `room` exactly.
 
 ### The tick
 
@@ -160,7 +163,7 @@ from `open`) must reproduce `queue`, `t`, `chg`, `cap` and `room` exactly.
 | `shed_cand` | `Encoder::plan_shed`, per candidate, in collection order | `tick`, `s`, `class` (0 B, 1 P, 2 key), `mbs`, `rot`, `priority`, `have_ref` |
 | `shed_budget` | `Encoder::plan_shed` (`ShedState::plan_with_budget`), real-deadline path only | `budget`, `rate`, `allowed`, `mbs`. Measured |
 | `shed` | `Encoder::plan_shed`, after the decision | `tick`, `candidates`, `shed_count`, `shed` (sessions that give up their picture), `rng` after |
-| `begin` | `Batch::begin`, per picture to code | `tick`, `s`, `b`, `slot`, `type`, `key`, `disp`, `coded`, `t` (picture time), `cbr`, `e_before`, `cap`, `rate`, `ticket`, `fixed_q`, state before the picture: `floor_hist`, `avg_act`, `last_qs`, `newer`, `ref_disp`, `last_dist_f`, `last_dist_b`; `aq`, `tff`; `par`: the `SessPar` record that goes to the device |
+| `begin` | `Batch::begin`, per picture to code | `tick`, `s`, `b`, `slot`, `type`, `key`, `disp`, `coded`, `t` (picture time, seconds), `dec` (the same on the decoding clock in display units: what the buffer model takes), `cbr`, `e_before`, `cap`, `rate`, `ticket`, `fixed_q`, state before the picture: `floor_hist`, `avg_act`, `last_qs`, `newer`, `ref_disp`, `last_dist_f`, `last_dist_b`; `aq`, `tff`; `par`: the `SessPar` record that goes to the device |
 | `lists` | `Batch::begin` | `tick`, `b`, `code`, `intra`, `me`: the session lists (slots) |
 | `rowstat` | `Batch::quantize`, per picture | `tick`, `s`, `rows`: `mbh` `RowStat` records, as the device returned them |
 | `hdr` | after the headers of a picture are written (`Batch::quantize`; `Batch::collect` for an I picture replaced by P; `Session::host_repeat`) | `s`, `type`, `gop_hdr`, `seq_hdr`, `disp`, `tref_base`, `prog`, `cbr`, `cc`, `bytes` (the headers written). Static inputs are in `open` and `batch` |

@@ -600,14 +600,14 @@ impl Batch {
             // (for a fixed-quantizer session too: its buffer is drained at the new rate)
             if s.pending_ticket != 0 && (!s.pending_at_gop || wk.key) {
                 s.rate = s.pending_rate;
-                new_rate = Some(s.rate as f64);
+                new_rate = Some(s.rate);
                 wk.ticket = s.pending_ticket;
                 s.pending_ticket = 0;
             }
             let fixed_q = s.cfg.fixed_q[usize::from(wk.ty.clamp(1, 3)) - 1];
-            let t = s.t();
+            let dec = s.dec_units;
             let pi =
-                s.rc.begin_picture_obs(t, new_rate, wk.ty, fixed_q, &mut RcObs { g, s: s.id });
+                s.rc.begin_picture_obs(dec, new_rate, wk.ty, fixed_q, &mut RcObs { g, s: s.id });
             wk.old_tref_base = s.tref_base;
             if wk.key {
                 s.tref_base = wk.f.disp;
@@ -654,7 +654,8 @@ impl Batch {
                         .b("key", wk.key)
                         .u("disp", wk.f.disp)
                         .u("coded", s.n_coded)
-                        .d("t", t)
+                        .d("t", s.t())
+                        .u("dec", dec)
                         .b("cbr", rc.cbr)
                         .d("e_before", rc.cur.e_before)
                         .d("cap", rc.cur.cap)
@@ -1445,10 +1446,11 @@ impl Batch {
                 // its size, with stuffing in place of slices.
                 None => data.resize(wk.hdr.len() + pb, 0),
             }
-            let bits = 8.0 * data.len() as f64;
+            let au_bits = 8 * data.len() as u64;
+            let bits = au_bits as f64;
             let rq = &self.rowq[sidx * mbh..(sidx + 1) * mbh];
             let res =
-                s.rc.finish_picture_obs(&wk.ctx, pic, bits, rq, &mut RcObs { g, s: s.id });
+                s.rc.finish_picture_obs(&wk.ctx, pic, au_bits, rq, &mut RcObs { g, s: s.id });
             let qs = s.rc.last_qs;
             let mut au = AccessUnit {
                 data,

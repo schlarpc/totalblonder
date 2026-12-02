@@ -210,8 +210,9 @@ impl Session {
         self.stamp(i64::try_from(self.dec_units).unwrap_or(i64::MAX) - i64::from(self.upf))
     }
 
-    /// Time of the next coded picture in the buffer model: seconds from the first picture's
-    /// decoding time (`n_coded / fps` while every picture is shown for one frame period).
+    /// Time of the next coded picture on the decoding clock, for the records: seconds from
+    /// the first picture's decoding time (`n_coded / fps` while every picture is shown for one
+    /// frame period). The buffer model takes the exact time, `dec_units`.
     pub fn t(&self) -> f64 {
         self.dec_units as f64 / f64::from(self.upf.max(1)) / self.fps
     }
@@ -349,8 +350,8 @@ impl Session {
         };
         let missed = f.pic_type == PicType::I;
         // the buffer advances first, as in the C++ (the records come in that order)
-        let t = self.t();
-        self.rc.repeat_advance(t, &mut RcObs { g, s: self.id });
+        self.rc
+            .repeat_advance(self.dec_units, &mut RcObs { g, s: self.id });
         self.headers(geo, f, pic_type, false, false, scratch);
         golden::hdr(
             g,
@@ -371,10 +372,11 @@ impl Session {
             pic_type,
             geo.interlaced == 0 || self.frame_only(geo, f),
         );
-        let bits = 8.0 * scratch.len() as f64;
+        let au_bits = 8 * scratch.len() as u64;
+        let bits = au_bits as f64;
         let res = self
             .rc
-            .repeat_add(bits, f.pic_type.code(), &mut RcObs { g, s: self.id });
+            .repeat_add(au_bits, f.pic_type.code(), &mut RcObs { g, s: self.id });
         let au = AccessUnit {
             // the one allocation of the picture
             data: scratch.as_slice().to_vec(),
@@ -434,6 +436,7 @@ impl Session {
         AuState {
             film,
             t: self.t(),
+            dec: self.dec_units,
             s: self.id,
             rc: &self.rc,
             newer: self.newer,

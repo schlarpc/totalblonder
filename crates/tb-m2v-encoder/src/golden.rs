@@ -15,7 +15,7 @@
 
 use tb_device::{DevBuf, EventId, HostBuf, Op, Plan, StreamId};
 use tb_m2v_rate::control::{ChooseEvent, Observer, PassEvent, VbvEvent};
-use tb_m2v_rate::{RateControl, Vbv};
+use tb_m2v_rate::{RateControl, Vbv, approx};
 
 pub use tb_golden::write::{Rec, g17};
 
@@ -379,21 +379,37 @@ impl Observer for RcObs<'_> {
         if !self.g.on() {
             return;
         }
-        let (op, an, a, bn, b) = match event {
-            VbvEvent::Advance { to } => ("advance", "to", to, "cap", vbv.cap()),
-            VbvEvent::SetRate { at, rate } => ("set_rate", "at", at, "rate", rate),
-            VbvEvent::Add { bits } => ("add", "bits", bits, "room", vbv.room()),
-        };
         let s = self.s;
+        // The operands are the integers the model takes (times in display units); its state
+        // is exact too, and is written as the nearest doubles: seconds and bits.
         self.g.put("vbv", |r| {
-            r.i("s", i64::from(s))
-                .s("op", op)
-                .d(an, a)
-                .d(bn, b)
-                .d("D", vbv.d)
-                .d("queue", vbv.queue)
-                .d("t", vbv.t)
-                .da("chg", vbv.changes.iter().flat_map(|c| [c.t, c.rate]));
+            r.i("s", i64::from(s));
+            match event {
+                VbvEvent::Advance { to } => {
+                    r.s("op", "advance")
+                        .u("to", to)
+                        .d("cap", approx::cap_bits(vbv));
+                }
+                VbvEvent::SetRate { at, rate } => {
+                    r.s("op", "set_rate").u("at", at).u("rate", rate);
+                }
+                VbvEvent::Add { bits } => {
+                    r.s("op", "add")
+                        .u("bits", bits)
+                        .d("room", approx::room_bits(vbv));
+                }
+            }
+            r.d("D", approx::d_seconds(vbv))
+                .d("queue", approx::queue_bits(vbv))
+                .d("t", approx::t_seconds(vbv))
+                .da(
+                    "chg",
+                    vbv.changes.iter().flat_map(|c| {
+                        // (since forever: the -1e18 of the C++)
+                        let t = c.t.map_or(-1e18, |t| approx::seconds(vbv, t));
+                        [t, c.rate as f64]
+                    }),
+                );
         });
     }
 
@@ -522,6 +538,8 @@ pub(crate) struct AuState<'a> {
     pub film: Option<FilmRec>,
     /// The picture's time on the session's decoding clock, seconds.
     pub t: f64,
+    /// The same in display units: what the buffer model takes.
+    pub dec: u64,
 }
 
 /// An `au` record: a picture as it leaves the encoder, with the session's state after it.
@@ -587,7 +605,8 @@ pub(crate) fn au(
             // (the decoding time is `coded / fps` otherwise)
             r.u("units", u64::from(x.units))
                 .b("top_first", x.top_first)
-                .d("t", st.t);
+                .d("t", st.t)
+                .u("dec", st.dec);
         }
         if let Some(q) = rowq {
             r.hex("rowq", q);
