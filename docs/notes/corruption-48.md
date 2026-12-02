@@ -637,3 +637,26 @@ confirms it by itself came after this: `docs/SPEC.md` §10.4. It has not yet run
 the unit.) Not looked at: the memory the
 walk wrote over before the patch (§9), which nothing restores.
 
+### The server's own write, on the live unit (2026-12-02)
+
+With totalblonder f6be818 deployed on nixark (report mode, `[modulator.program_table]` at its
+defaults), the unit was rebooted from telnet (`reboot`) at 07:50:09 UTC, 104 h up, the patch
+of the section above in its RAM. **[P]** from the server's log and metrics and the tuner:
+
+- RF: nothing off 57 MHz at 23 s and 51 s after the command, a program again at 77 s (the
+  unit's uptime then 67 s).
+- 07:51:21 `device alarm: Rebooted { expected: 374917 s, observed: 51 s }`.
+- 07:52:40, the unit about 2 min 10 s up: `device write: program-table patch: 0x11824224 over
+  0x100c90ba at 0xec14d4 in the running mux_sync (the table's largest counter was 4, its
+  writes 0 bytes past the table's end)`; the visit took 10.4 s.
+- 07:54:03: `program-table patch in place, the table cleared` (7.8 s);
+  `device_table_patch_in_place 1`, `device_table_patch_writes_total 1`, no alarm active.
+- After it: no drift (the stream table survived the boot: slots 1 and 9), both inputs
+  present, the four RF modules locked, no overflow, timestamp errors 0 on both carriers; 15 s
+  off the tuner of 50.1, 50.2 and 51.1 with no continuity error and no transport-error flag.
+
+So the boot is caught by the uptime, the write is the server's, and the unit was unpatched
+for about two and a half minutes of a table that needs days to overrun. Not exercised on the
+live unit: a restart of `mux_sync` without a boot (the six-hour visit's case), and a guard
+that refuses.
+
