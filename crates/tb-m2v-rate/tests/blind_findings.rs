@@ -1,0 +1,200 @@
+//! Findings of the blind-contract experiment (`contracts/blind.rs`): each test states what
+//! H.262 Annex C / H.222.0 2.4.2.6 demand of the model against the mux that really delivers,
+//! and FAILS on the code as it is. They are `#[ignore]`d: nothing is fixed here.
+//!
+//! `cargo test -p tb-m2v-rate --test blind_findings -- --ignored` shows them failing.
+#![allow(
+    clippy::unwrap_used,
+    clippy::cast_precision_loss,
+    reason = "test code: small integers"
+)]
+
+use tb_kernel_abi::{PIC_I, PIC_P, PicStat, RowStat};
+use tb_m2v_rate::RateControl;
+use tb_m2v_rate::control::{Pass, PicCtx, PictureClock, first_min, first_picture_bits, min_rate};
+
+/// 1080i at 29.97: 120 x 68 macroblocks, picture times in fields.
+const NMB: u32 = 120 * 68;
+const MBH: u32 = 68;
+const CLOCK: PictureClock = PictureClock {
+    fps_n: 30000,
+    fps_d: 1001,
+    upf: 2,
+};
+
+/// As the server opens every session (`crates/totalblonder/src/video.rs`, `session_config`:
+/// `bitrate: p.max_bps`): at its ceiling, with the buffer of `max / 2` in units of 16384.
+fn opened_as_the_server_does(max: u64) -> RateControl {
+    let vbv = (max / 2) / 16_384 * 16_384;
+    RateControl::new(max, max, vbv, NMB, MBH, CLOCK).unwrap()
+}
+
+fn ctx(rate: u64) -> PicCtx {
+    PicCtx {
+        pic_type: PIC_I,
+        key: true,
+        have_ref: false,
+        nmb: NMB,
+        fps: CLOCK.fps(),
+        rate: rate as f64,
+        gop: 15,
+        m: 3,
+        to_next_key: 15,
+        gop_frames: 15.0,
+        frames: 1.0,
+        hdr_bits: 0.0,
+        cap_bytes: 1 << 24,
+        fixed_q: [6, 6, 8],
+    }
+}
+
+fn rows() -> Vec<RowStat> {
+    vec![
+        RowStat {
+            nz: [4000; 16],
+            ..RowStat::default()
+        };
+        MBH as usize
+    ]
+}
+
+/// Finding 1 (contract O1/O4; H.222.0 2.4.2.6 "EBn shall not underflow", H.262 C.6).
+///
+/// The server opens a session at its ceiling and gives it the statmux's grant before the
+/// first picture (`video.rs`: `enc.set_rate(g)` right after `open_encoder`, and the mux's
+/// `rate_bps` is the grant's). The grant takes effect with the first picture, at time 0. The
+/// mux was never told the ceiling; it delivers at the grant from the first byte. The model
+/// keeps the opening rate "since forever" in rhobar for the first D
+/// (`vbv.rs`, the test `the_opening_rate_counts_for_the_first_d`), so it believes that
+/// `max * D` (the whole buffer) can be delivered in the first D.
+#[test]
+#[ignore = "finding 1: the model promises the opening rate for the first D; the mux delivers the grant"]
+fn the_first_d_is_delivered_at_the_rate_the_mux_was_told() {
+    let (max, grant) = (12_000_000u64, 3_000_000u64);
+    let mut rc = opened_as_the_server_does(max);
+    rc.begin_picture(0, Some(grant), PIC_I, 0);
+    assert_eq!(rc.vbv.rate(), grant);
+    // what a mux told `grant` delivers in D, in bit-ticks
+    let delivered = u128::from(grant) * rc.vbv.d;
+    assert!(
+        rc.vbv.cap() <= delivered,
+        "the model counts {} bits deliverable in the first D; a mux at the grant delivers {}",
+        rc.vbv.cap() / rc.vbv.per_second,
+        delivered / rc.vbv.per_second
+    );
+}
+
+/// Finding 1, as a picture: rate control accepts a first picture that the mux cannot deliver
+/// by its decoding time.
+#[test]
+#[ignore = "finding 1: a first picture larger than grant * D is accepted"]
+fn the_first_picture_accepted_leaves_the_mux_within_d() {
+    let (max, grant) = (12_000_000u64, 3_000_000u64);
+    let mut rc = opened_as_the_server_does(max);
+    rc.begin_picture(0, Some(grant), PIC_I, 0);
+    let mut c = ctx(grant);
+    let rows = rows();
+    let mut rowq = vec![0u8; MBH as usize];
+    rc.plan_picture(&c, &rows, &mut rowq);
+    // a picture of 3 Mbit whatever the quantizer: twice what the mux delivers in D (1.5 Mbit),
+    // half of what the model believes (6 Mbit)
+    let pic = PicStat {
+        bytes: 3_000_000 / 8,
+        tex_bits: 2_000_000,
+        ..PicStat::default()
+    };
+    let mut accepted = false;
+    for _ in 0..64 {
+        if rc.after_pass(&mut c, &rows, pic, &mut rowq) == Pass::Accept {
+            accepted = true;
+            break;
+        }
+    }
+    assert!(accepted);
+    let au_bits = 8 * u64::from(pic.bytes);
+    rc.finish_picture(&c, pic, au_bits, &rowq);
+    // the ladder was not entered and no violation is counted: the model sees room to spare
+    assert_eq!((rc.cur.rung, rc.stats.violations), (0, 0));
+    // the mux, at the rate it was told, has D to deliver the picture
+    let delivered = u128::from(grant) * rc.vbv.d;
+    assert!(
+        u128::from(au_bits) * rc.vbv.per_second <= delivered,
+        "a first picture of {au_bits} bits was accepted without a violation; the mux delivers {} \
+         bits before its decoding time",
+        delivered / rc.vbv.per_second
+    );
+}
+
+/// Finding 2 (contract O6 / N4): the floor that makes the first picture certain to fit
+/// ([`first_min`]) is checked against the rate the session is OPENED at (the ceiling), not
+/// against the rate the first picture is coded and delivered at. A change that takes effect
+/// with the first picture is clamped to [`min_rate`] only
+/// (`crates/tb-m2v-encoder/src/tick.rs`, `Encoder::set_rate`), and the server's default floor
+/// (`max_kbps / 4`, `config/load.rs`) can lie below `first_min`.
+#[test]
+#[ignore = "finding 2: first_min is not applied to a rate set before the first picture"]
+fn the_first_picture_fits_at_every_rate_a_session_can_start_with() {
+    let max = 8_000_000u64;
+    let floor = max / 4;
+    let mut rc = opened_as_the_server_does(max);
+    let vbv_bits = (max / 2) / 16_384 * 16_384;
+    // Encoder::set_rate lets the floor through
+    assert!(floor >= min_rate(MBH, CLOCK.fps()));
+    rc.begin_picture(0, Some(floor), PIC_I, 0);
+    // the smallest form the first picture can take (rung 36), with the 64 bits kept free
+    let need = u128::from(first_picture_bits(NMB, MBH) + 64) * rc.vbv.per_second;
+    assert!(
+        need <= u128::from(floor) * rc.vbv.d,
+        "at {floor} bit/s the first picture's smallest form does not leave the mux within D \
+         (first_min is {})",
+        first_min(NMB, MBH, max, vbv_bits)
+    );
+}
+
+/// Finding 3 (contract F2, H.262 C.6 in real arithmetic): a picture that does not fit the
+/// buffer is a violation, whatever the excess. `finish_picture` / `repeat_add` compare in
+/// `f64` with half a bit of slack, so an excess of under half a bit is not counted, although
+/// the exact model has it (`Vbv::room` is negative).
+#[test]
+#[ignore = "finding 3: an excess of under half a bit is not counted as a violation"]
+fn a_picture_that_does_not_fit_is_counted() {
+    let clock = PictureClock {
+        fps_n: 30,
+        fps_d: 1,
+        upf: 1,
+    };
+    // D = 500000 / 1000001 s; a frame period delivers 33333.3667 bits
+    let mut rc = RateControl::new(1_000_001, 1_000_001, 500_000, 99, 9, clock).unwrap();
+    rc.repeat_picture(0, 100_000, PIC_P);
+    // two frame periods later the queue holds 33333.2667 bits and 466666.7333 fit
+    rc.repeat_picture(2, 466_667, PIC_P);
+    assert!(rc.vbv.room() < 0, "the picture does not fit");
+    assert_eq!(rc.stats.violations, 1);
+}
+
+/// Finding 4 (contract F2): one picture that does not fit is one violation. At the end of the
+/// ladder `after_pass` counts it and `finish_picture` counts it again.
+#[test]
+#[ignore = "finding 4: a picture at the end of the ladder is counted twice"]
+fn one_picture_is_one_violation() {
+    let max = 12_000_000u64;
+    let mut rc = opened_as_the_server_does(max);
+    rc.begin_picture(0, None, PIC_I, 0);
+    let mut c = ctx(max);
+    let rows = rows();
+    let mut rowq = vec![0u8; MBH as usize];
+    rc.plan_picture(&c, &rows, &mut rowq);
+    // 8 Mbit whatever is tried: more than the buffer
+    let pic = PicStat {
+        bytes: 1_000_000,
+        tex_bits: 1,
+        ..PicStat::default()
+    };
+    for _ in 0..64 {
+        if rc.after_pass(&mut c, &rows, pic, &mut rowq) == Pass::Accept {
+            break;
+        }
+    }
+    rc.finish_picture(&c, pic, 8 * u64::from(pic.bytes), &rowq);
+    assert_eq!(rc.stats.violations, 1);
+}
