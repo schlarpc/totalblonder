@@ -1106,14 +1106,6 @@ treats `settings`. So everything below holds for both.
   be at least what the configuration needs; an assertion says how much.
 - **`gpuVendor`** picks the GPU's device nodes the unit gets. `null`: AMD when
   `tuning.gpu.kind` is `"hip"`, else NVIDIA.
-- **`calibrateBeforeStart`** (off by default) runs `totalblonder --calibrate --if-missing`
-  before each start (`ExecStartPre`): when the state file has no timing of the GPU's
-  transform kernel for this card, driver, build and set of formats, the start waits about
-  1.5 s more while it is timed, off the air (§14). Every other start first asks the GPU
-  runtime which card it has: 0.07 s on an AMD RX 7900 XTX. A failed timing does not stop the
-  start. It is off because that check is paid at every restart, and without a timing the
-  server runs the size measured fastest on the card of its kind. Turn it on for a card of
-  another model.
 - **A configuration change reloads.** The unit reads the checked file from
   `/etc/totalblonder/config.toml`, a link into the store, and the file is in the unit's
   `reloadTriggers`. So when `nixos-rebuild switch` changes the configuration and nothing else
@@ -1584,10 +1576,15 @@ motion kernels add up their sums (`[tuning.gpu] motion_sums = "auto"`; `"plain"`
 is chosen. They are timed on the card once and kept in the state file, for that card, driver, server
 build and set of formats. The server never times them by itself while it is on air: on the
 plant that made the muxes skip slots on every carrier. After a new driver, card, server build
-or set of formats, a start finds no choice: it runs with the card's usual kernels, logs
-`GPU kernels: none timed …` at `warn`, and `gpu_transform_blocks_timed`
-is 0. To time them, with the server stopped (a deploy step, or the NixOS module's
-`calibrateBeforeStart`, §11):
+or set of formats, a start finds no choice and times them first, before its carriers begin
+(`[tuning.gpu] time_at_start`, on by default): that one start is 2 to 5 s longer (1.5 s for
+two 480i programs and a 720p one on an RTX 2000 Ada), it logs `GPU kernels: none timed …
+timing them now`, and every later start reads the choice from the state file. With
+`time_at_start = false`, or without a state file to keep the choice in, such a start runs the
+card's usual kernels, logs `GPU kernels: none timed …` at `warn`, and
+`gpu_transform_blocks_timed` is 0. A reload that changes the set of formats does the same
+until the next start: a running server does not time. To time them by hand, with the server
+stopped:
 
 ```sh
 systemctl stop totalblonder

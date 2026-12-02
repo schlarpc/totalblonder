@@ -605,7 +605,16 @@ formats coded (`tb_engine::calibrate`: the sizes first, then the forms with the 
 where they are different code). With `auto` it is kept in the state file (§13.3) under a key of
 exactly these: the runtime, the card's name and PCI bus id, the driver's version, a digest
 of the kernel image and the MPEG-2 formats of the plant. A start that finds it there takes
-it. One that does not (a new card, driver, build of the kernels or set of formats) runs with
+it. One that does not (a new card, driver, build of the kernels or set of formats) times
+the kernels then, before the GPU is set up for the hub and the time base is set, and keeps
+the choice (`[tuning.gpu] time_at_start`, on by default; `runtime::time_kernels_at_start`)
+**[changed 2026-12-02]**: the carriers have not begun, so nothing on air is disturbed, and the
+timing is paid once per card, driver, build and set of formats. Measured on the plant (RTX
+2000 Ada, production's 720p and two 480i programs, the service's own state file): the first
+start timed in 1.54 s and sent its first datagram 2,079 ms after the process started, the
+next read the choice and sent it at 358 ms; both logged `gpu_transform_blocks_timed 1`.
+Without that setting, or without a state file (the choice could not be kept, and every start
+would pay), it runs with
 the card's usual kernels (those measured fastest on the one card of its kind that was
 measured: the RTX 2000 Ada's 8 blocks and plain sums, the RX 7900 XTX's 64 blocks), logs once at `warn` that no timed choice exists and how to get one, and exports
 `gpu_transform_blocks_timed 0` (1 when the kernels that run were timed; the gauge exists when
@@ -626,9 +635,8 @@ request:
   (`tb_device_gpu::identify`: the runtime's initialization alone) and times only when the
   state file has no choice under the key; where a start would not use a timing (the
   reference kernels, neither setting `auto`, no MPEG-2 program, no state file) it does
-  nothing and succeeds. The NixOS module's `calibrateBeforeStart` runs it as `ExecStartPre`
-  (off by default, GUIDE §11: the check is paid at every start, 0.07 s for the whole command
-  on bagel's HIP; CUDA's initialization on the plant was not measured).
+  nothing and succeeds. (The NixOS module ran it as `ExecStartPre` under an option,
+  `calibrateBeforeStart`, until the server timed at start itself; the option is gone.)
 - `POST /api/gpu/calibrate` times them on air, now, beside the running encoder. Its
   answer begins with a warning that the output was disturbed, and the server logs one at
   `warn`.

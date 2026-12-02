@@ -180,10 +180,6 @@
               };
             };
             amd = eval { settings.tuning.gpu.kind = "hip"; };
-            calibrated = eval {
-              settings.tuning.gpu.kind = "hip";
-              calibrateBeforeStart = true;
-            };
             tel = eval {
               settings.tuning.gpu.kind = "ref";
               telemetry.logs = "https://192.0.2.2/insert/opentelemetry/v1/logs";
@@ -229,8 +225,6 @@
             grep -q '"service.version" = ' ${conf tel}
             grep -q 'logs_url = "http://127.0.0.1:4318/v1/logs"' ${conf telOwn}
             ! grep -q '^logs_url' ${conf plain}
-            ${check ((svc plain).ExecStartPre == [ ]) "no timing before a start by default"}
-            echo ${lib.escapeShellArg (lib.head (svc calibrated).ExecStartPre)} | grep -q -- '^-/nix/store/.*/totalblonder --config /etc/totalblonder/config.toml --calibrate --if-missing$'
             ${check (lib.elem "/dev/kfd rw" (svc amd).DeviceAllow) "AMD: /dev/kfd"}
             ${check (lib.elem "render" (svc amd).SupplementaryGroups) "AMD: render group"}
             ${check (lib.elem "/dev/nvidia0 rw" (svc plain).DeviceAllow) "NVIDIA nodes by default"}

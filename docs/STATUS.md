@@ -1053,8 +1053,9 @@ re-buffers 0.6–1.4 s in (SPEC §5.6). Built:
   start without a choice runs the usual kernels, warns once and exports
   `gpu_transform_blocks_timed 0`; the sizes, and since 2026-12-01 the two forms of the motion
   kernels with them (`motion_sums`), are timed off the air by `totalblonder --calibrate
-  [--if-missing]` (refused while a server answers on the control address; the NixOS
-  module's `calibrateBeforeStart`, off by default, runs it as `ExecStartPre`), or on air by
+  [--if-missing]` (refused while a server answers on the control address), by a start that
+  finds none kept (`[tuning.gpu] time_at_start`, since 2026-12-02: before its carriers begin;
+  on the plant 1.54 s once, first datagram at 2,079 ms against 358 ms at the next start), or on air by
   `POST /api/gpu/calibrate`, whose answer warns that it disturbed the output. Unit tests: a
   start's choice (kept, none, another kernel build: no timing, nothing written), the
   offline command's refusals; `module-eval`: no `ExecStartPre` by default, the command with

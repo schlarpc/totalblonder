@@ -1074,6 +1074,11 @@ pub fn differences(a: &Plant, b: &Plant) -> Vec<Refusal> {
     );
     field!(motion_sums, "motion sums", "the GPU is set up at start");
     field!(
+        time_kernels_at_start,
+        "kernel timing at start",
+        "the GPU is set up at start"
+    );
+    field!(
         decode,
         "[input] decode",
         "the decoder pool is set up at start"

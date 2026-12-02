@@ -355,6 +355,11 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
             "{spare_sessions}: at most 8 (each costs GPU memory for every format the plant uses)"
         )));
     }
+    let (time_kernels_at_start, _) = cx.or(
+        &tgpu.key("time_at_start"),
+        &f.tuning.gpu.time_at_start,
+        true,
+    );
     let (extent_mib, l) = cx.or(
         &tgpu.key("extent_mib"),
         &f.tuning.gpu.extent_mib,
@@ -864,6 +869,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
         video,
         transform_blocks,
         motion_sums,
+        time_kernels_at_start,
         spare_sessions,
         extents: ExtentPlan {
             bytes: extent_mib << 20,

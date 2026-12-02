@@ -1662,6 +1662,53 @@ impl VideoStart {
     }
 }
 
+/// Times the kernels now, before the GPU is set up for the hub and the time base is set, when
+/// a start would use a timing (`transform_blocks` or `motion_sums` is `auto`) and the state
+/// file has none for this card, driver, build of the kernels and set of formats: a new
+/// build, driver, card or line-up. That start is two to five seconds longer; the carriers
+/// have not begun, so nothing on air is disturbed, and every later start reads the choice
+/// from the state file (`kernel_choice`). Without a state file nothing is timed: the choice
+/// could not be kept, and every start would pay for it. Whatever goes wrong, the start goes
+/// on with the usual kernels.
+fn time_kernels_at_start(plant: &Plant) {
+    use crate::config::{MotionSums, TransformBlocks};
+    if !plant.time_kernels_at_start
+        || plant.video == VideoDevice::Ref
+        || (plant.transform_blocks != TransformBlocks::Auto
+            && plant.motion_sums != MotionSums::Auto)
+    {
+        return;
+    }
+    let cfgs = crate::calibration::formats(plant);
+    let Some(path) = &plant.state else {
+        return;
+    };
+    if cfgs.is_empty() {
+        return;
+    }
+    let file = tables::StateFile::new(path.clone());
+    let key = match crate::calibration::key_of(plant.video, &cfgs) {
+        Ok(k) => k,
+        Err(e) => {
+            tracing::warn!("GPU kernels: not timed at this start: {e}");
+            return;
+        }
+    };
+    if crate::calibration::cached(&file, &key).is_some() {
+        return;
+    }
+    tracing::info!(
+        card = key.card,
+        driver = key.driver,
+        kernels = key.kernels,
+        "GPU kernels: none timed for this card, driver, kernels and formats; timing them \
+         now, before the carriers start"
+    );
+    if let Err(e) = crate::calibration::time_and_keep(plant.video, &cfgs, Some(&file), unix_now()) {
+        tracing::warn!("GPU kernels: not timed at this start: {e}");
+    }
+}
+
 /// The kernels a setting fixes for the hub: the transform kernel's thread blocks and the form
 /// of the motion kernels; `None`: the device's usual one.
 type KernelsSet = (Option<u32>, Option<tb_device::kernel::Sad>);
@@ -1729,10 +1776,10 @@ fn kernel_choice(plant: &Plant, card: &CardOf) -> (KernelsSet, Option<bool>) {
                 driver = id.driver_version,
                 kernels = key.kernels,
                 "GPU kernels: none timed for this card, driver, kernels and formats; the \
-                 usual ones run. To time them off the air, stop the server and run \
-                 `totalblonder --config FILE --calibrate` (the NixOS module's \
-                 calibrateBeforeStart does it before a start that needs it); POST \
-                 /api/gpu/calibrate times them on air and disturbs the output"
+                 usual ones run. A start times them when `[tuning.gpu] time_at_start` is on \
+                 and there is a state file; `totalblonder --config FILE --calibrate` does \
+                 it with the server stopped; POST /api/gpu/calibrate times them on air and \
+                 disturbs the output"
             );
             (fixed, Some(false))
         }
@@ -2670,6 +2717,7 @@ pub fn run_with(
             // The slow part of a start first, before the time base is set: the GPU's
             // context, its arenas and the kernel image (SPEC §5.6).
             let link = CardLink::of(&plant);
+            time_kernels_at_start(&plant);
             let video_start = open_video(
                 &plant,
                 hub_arenas(&plant, Some(link.conv()))?,

@@ -184,23 +184,6 @@ in
         it has: kind "auto").
       '';
     };
-    calibrateBeforeStart = lib.mkOption {
-      type = lib.types.bool;
-      default = false;
-      description = ''
-        Before each start, time the GPU kernels that have a choice (the transform kernel's
-        thread blocks, the motion kernels' sums) off the air when the
-        state file holds no choice for this card, driver, build of the kernels and set of
-        formats (`ExecStartPre`: `totalblonder --calibrate --if-missing`; docs/SPEC.md §5.6).
-        Such a start then takes 2 to 5 s longer (after a new driver, card or server build);
-        every other start asks the GPU runtime for the card's identity first, which costs
-        the runtime's initialization (0.07 s on an RX 7900 XTX, HIP). A failed timing never
-        stops the start. Off by default: the check is paid at every restart, and without it
-        the server runs the kernels measured fastest on the card of its kind (RTX 2000 Ada,
-        RX 7900 XTX) and says so (`gpu_transform_blocks_timed 0`). Without this option, time
-        it by hand while the server is stopped: `totalblonder --config FILE --calibrate`.
-      '';
-    };
     workerPackage = lib.mkOption {
       type = lib.types.nullOr lib.types.package;
       default = packages.${system}.tb-avworker or null;
@@ -330,9 +313,6 @@ in
         # The configuration at a path that stays the same (below), so a change of it alone is
         # a reload (reloadTriggers), not a restart.
         ExecStart = "${lib.getExe' cfg.package "totalblonder"} --config ${configPath}";
-        # The transform kernel's sizes timed off the air when none are kept for this card
-        # and build (`-`: a failed timing never keeps the server off the air).
-        ExecStartPre = lib.optional cfg.calibrateBeforeStart "-${lib.getExe' cfg.package "totalblonder"} --config ${configPath} --calibrate --if-missing";
         # A reload asks the server through its control API and waits for its report: one the
         # server refuses (a key that needs a restart) or finds invalid fails the reload, so
         # `nixos-rebuild switch` says so, and the server goes on with the plan it had

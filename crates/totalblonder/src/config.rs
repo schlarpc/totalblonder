@@ -1626,6 +1626,9 @@ pub struct Plant {
     pub transform_blocks: TransformBlocks,
     /// The form of the motion kernels.
     pub motion_sums: MotionSums,
+    /// A start that finds no timing of the kernels kept for its card, driver, kernels and
+    /// formats times them before the carriers begin (`[tuning.gpu] time_at_start`).
+    pub time_kernels_at_start: bool,
     /// Room the arenas keep for the H.264 programs a reload adds (`[tuning.gpu]
     /// spare_sessions`, SPEC §13.4): this many more pictures of the plant's largest format.
     pub spare_sessions: u32,
