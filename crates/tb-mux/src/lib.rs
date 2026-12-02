@@ -12,6 +12,12 @@
 //! sends slot `n` at `epoch + clock.nanos(n)`.
 #![forbid(unsafe_code)]
 
+/// The contracts the verified bodies are checked against (written from the standards before
+/// the code was read; `contracts/blind.rs`).
+#[path = "../contracts/blind.rs"]
+#[allow(missing_docs)]
+pub mod contracts;
+
 pub mod bucket;
 pub mod carousel;
 pub mod clock;

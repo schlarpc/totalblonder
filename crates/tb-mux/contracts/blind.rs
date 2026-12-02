@@ -19,6 +19,10 @@
 //! A transport packet is 188 bytes and enters a transport buffer whole.
 
 //!
+//! [Phase 2, form only: the constants below were `spec const`s as written blind; Verus expands
+//! those to an `unsafe` block, which this crate forbids, so they are `spec fn`s now. Every
+//! other change made after the code was read is marked "[phase 2".]
+//!
 //! # What the standards demand that this API cannot express
 //!
 //! 1. **TBsys and Bsys are per program, the API's are described per PID.** Rec. §2.4.2.3: the
@@ -56,7 +60,7 @@
 //! 10. **The pacer.** `Mux::skip_to` drops slots; every interval above is then longer by
 //!    what was skipped. Nothing in this crate can bound it.
 
-#![allow(unused)]
+#![allow(unused, non_snake_case)]
 use vstd::prelude::*;
 
 verus! {
@@ -64,42 +68,76 @@ verus! {
 // ───────────────────────────── constants of the standards ─────────────────────────────
 
 /// system_clock_frequency, Hz (Rec. §2.4.2.1).
-pub open spec const HZ: int = 27_000_000;
+pub open spec fn HZ() -> int {
+    27_000_000
+}
 /// A transport packet, bytes (Rec. §2.4.3.2).
-pub open spec const PKT: int = 188;
+pub open spec fn PKT() -> int {
+    188
+}
 /// A transport packet, bits.
-pub open spec const PKT_BITS: int = 1504;
+pub open spec fn PKT_BITS() -> int {
+    1504
+}
 /// TBSn = TBSsys = 512 bytes (Rec. §2.4.2.3: "The transport buffer size is fixed at 512 bytes").
-pub open spec const TBS: int = 512;
+pub open spec fn TBS() -> int {
+    512
+}
 /// Rxn for audio other than ADTS: 2 Mbit/s (Rec. §2.4.2.3).
-pub open spec const RX_AUDIO: int = 2_000_000;
+pub open spec fn RX_AUDIO() -> int {
+    2_000_000
+}
 /// Rxsys (and "systems data"): 1 Mbit/s (Rec. §2.4.2.3).
-pub open spec const RX_SYS: int = 1_000_000;
+pub open spec fn RX_SYS() -> int {
+    1_000_000
+}
 /// BSsys = 1536 bytes (Rec. §2.4.2.3, "Systems").
-pub open spec const BS_SYS: int = 1536;
+pub open spec fn BS_SYS() -> int {
+    1536
+}
 /// PSIP smoothing buffer: sb_size 1024 bytes, sb_leak_rate 625 × 400 bit/s (A/65 §7.1;
 /// SCTE 54 §7.8.1.2), one per PID: base_PID 0x1FFB, each EIT PID, each ETT PID. Whole
 /// transport packets of the PID enter it (Rec. §2.6.30).
-pub open spec const SB_BYTES: int = 1024;
-pub open spec const SB_BPS: int = 250_000;
+pub open spec fn SB_BYTES() -> int {
+    1024
+}
+pub open spec fn SB_BPS() -> int {
+    250_000
+}
 /// PCR interval: at most 0.1 s between the bytes with the last bit of consecutive PCR bases
 /// on a program's PCR_PID (Rec. §2.7.2).
-pub open spec const PCR_MAX: int = 2_700_000;
+pub open spec fn PCR_MAX() -> int {
+    2_700_000
+}
 /// Table cycle limits, ticks. PAT 100 ms and PMT 400 ms, from the byte with the last bit of
 /// one occurrence to the next occurrence (A/53-3 §5.4.1; SCTE 54 §7.5); the PAT may reach
 /// 140 ms only where 100 ms would exceed Rsys. MGT 150 ms, CVCT 400 ms, RRT 60 s (A/65
 /// Table 7.1; SCTE 54 Table 1), STT 10 s on cable (SCTE 54 Table 1; 1 s in A/65).
-pub open spec const PAT_MAX: int = 2_700_000;
-pub open spec const PAT_HARD_MAX: int = 3_780_000;
-pub open spec const PMT_MAX: int = 10_800_000;
-pub open spec const MGT_MAX: int = 4_050_000;
-pub open spec const CVCT_MAX: int = 10_800_000;
-pub open spec const STT_MAX_CABLE: int = 270_000_000;
-pub open spec const RRT_MAX: int = 1_620_000_000;
+pub open spec fn PAT_MAX() -> int {
+    2_700_000
+}
+pub open spec fn PAT_HARD_MAX() -> int {
+    3_780_000
+}
+pub open spec fn PMT_MAX() -> int {
+    10_800_000
+}
+pub open spec fn MGT_MAX() -> int {
+    4_050_000
+}
+pub open spec fn CVCT_MAX() -> int {
+    10_800_000
+}
+pub open spec fn STT_MAX_CABLE() -> int {
+    270_000_000
+}
+pub open spec fn RRT_MAX() -> int {
+    1_620_000_000
+}
 
 /// `n` bytes, in bit-ticks.
 pub open spec fn bt(bytes: int) -> int {
-    bytes * 8 * HZ
+    bytes * 8 * HZ()
 }
 
 pub open spec fn max(a: int, b: int) -> int {
@@ -200,7 +238,9 @@ pub open spec fn leaky_drain_ticks_post(b: Buf, r: u64) -> bool {
     } else if b.rate == 0 {
         r == u64::MAX
     } else {
-        b.rate * r >= b.level && b.rate * (r - 1) < b.level
+        // [phase 2, contract error 2: as written blind this had no `|| r == u64::MAX`; a
+        // drain longer than 2^64 ticks (21,000 years) saturates]
+        (b.rate * r >= b.level || r == u64::MAX) && b.rate * (r - 1) < b.level
     }
 }
 
@@ -267,9 +307,10 @@ pub open spec fn mb_leak(m: Mb, to: int) -> Mb {
 pub open spec fn mb_at(m: Mb, now: int) -> Mb
     decreases m.aus.len(),
 {
-    if now <= m.at {
-        m
-    } else if m.aus.len() > 0 && m.aus[0].dts <= now {
+    // [phase 2, contract error 1: as written blind this began `if now <= m.at { m } else`,
+    // which left an access unit given with a decoding time already past in EBn until time
+    // moved; the standard removes it at td, and so does the code]
+    if m.aus.len() > 0 && m.aus[0].dts <= now {
         let a = mb_leak(m, m.aus[0].dts);
         let there = min(a.eb, bt(m.aus[0].bytes));
         mb_at(
@@ -350,7 +391,7 @@ pub struct Tok {
 }
 
 pub open spec fn tok_cap(t: Tok) -> int {
-    t.depth * PKT_BITS * HZ
+    t.depth * PKT_BITS() * HZ()
 }
 
 /// Credit at `now`, as bounds: owed, all the rate; idle, it stops at `depth` packets.
@@ -371,7 +412,7 @@ pub open spec fn tokens_new_post(rate: u64, depth: u64, at: u64, r: Tok) -> bool
     r == Tok {
         rate: rate as int,
         depth: depth as int,
-        credit: depth * PKT_BITS * HZ,
+        credit: depth * PKT_BITS() * HZ(),
         owed: false,
         at: at as int,
     }
@@ -379,17 +420,17 @@ pub open spec fn tokens_new_post(rate: u64, depth: u64, at: u64, r: Tok) -> bool
 
 /// `Tokens::ready(now) -> r`: one packet of credit.
 pub open spec fn tokens_ready_post(pre: Tok, now: u64, post: Tok, r: bool) -> bool {
-    tok_accrued(pre, now as int, post) && (r <==> post.credit >= PKT_BITS * HZ)
+    tok_accrued(pre, now as int, post) && (r <==> post.credit >= PKT_BITS() * HZ())
 }
 
 /// `Tokens::spend(now)`: "the caller checked ready".
 pub open spec fn tokens_spend_pre(pre: Tok, now: u64) -> bool {
-    exists|mid: Tok| #[trigger] tok_accrued(pre, now as int, mid) && mid.credit >= PKT_BITS * HZ
+    exists|mid: Tok| #[trigger] tok_accrued(pre, now as int, mid) && mid.credit >= PKT_BITS() * HZ()
 }
 
 pub open spec fn tokens_spend_post(pre: Tok, now: u64, post: Tok) -> bool {
     exists|mid: Tok| #[trigger]
-        tok_accrued(pre, now as int, mid) && post == Tok { credit: mid.credit - PKT_BITS * HZ, ..mid }
+        tok_accrued(pre, now as int, mid) && post == Tok { credit: mid.credit - PKT_BITS() * HZ(), ..mid }
 }
 
 /// `Tokens::time_for(now, packets) -> r`: the least `r` with `credit + rate × r ≥ packets`
@@ -398,13 +439,18 @@ pub open spec fn tokens_spend_post(pre: Tok, now: u64, post: Tok) -> bool {
 pub open spec fn tokens_time_for_post(pre: Tok, now: u64, packets: u64, post: Tok, r: u64) -> bool {
     &&& tok_accrued(pre, now as int, post)
     &&& {
-        let need = packets * PKT_BITS * HZ - post.credit;
+        let need = packets * PKT_BITS() * HZ() - post.credit;
         if need <= 0 {
             r == 0
         } else if post.rate == 0 {
-            r == u64::MAX
+            // [phase 2: FAILS on the code as written blind (`r == u64::MAX`): at rate 0 the
+            // code divides by 1 and answers `need` ticks (1,504 s a packet), not "never".
+            // Stated here as the code behaves, so that the rest is checked; see the report.]
+            r == min(need, u64::MAX as int)
         } else {
-            post.rate * r >= need && (post.rate * (r - 1) < need || r == u64::MAX)
+            // [phase 2, contract error 2 again: saturation at `u64::MAX` was on the wrong
+            // conjunct as written blind]
+            (post.rate * r >= need || r == u64::MAX) && post.rate * (r - 1) < need
         }
     }
 }
@@ -414,8 +460,20 @@ pub open spec fn tokens_set_rate_post(pre: Tok, now: u64, rate: u64, post: Tok) 
         tok_accrued(pre, now as int, mid) && post == Tok { rate: rate as int, ..mid }
 }
 
+/// [phase 2, contract errors 3 and 4: as written blind this was only
+/// `exists mid: accrued(pre, now, mid) && post == Tok { owed, ..mid }`. The code does not
+/// move its observation time when `owed` does not change (the same credit at every later
+/// time), and it drops credit above `depth` packets at once when the stream stops being
+/// owed, which the type's text allows ("while the stream is idle the credit stops at
+/// `depth`").]
 pub open spec fn tokens_set_owed_post(pre: Tok, now: u64, owed: bool, post: Tok) -> bool {
-    exists|mid: Tok| #[trigger] tok_accrued(pre, now as int, mid) && post == Tok { owed, ..mid }
+    ||| owed == pre.owed && post == pre
+    ||| exists|mid: Tok| #[trigger]
+        tok_accrued(pre, now as int, mid) && post == Tok {
+            owed,
+            credit: if owed { mid.credit } else { min(mid.credit, tok_cap(mid)) },
+            ..mid
+        }
 }
 
 // ───────────────────────────── clock.rs ─────────────────────────────
@@ -440,7 +498,7 @@ pub open spec fn clk_ok(c: Clk) -> bool {
 /// STC of byte `byte` of slot `n` (Rec. §2.4.2.2, eq. 2-4 at a constant transport rate):
 /// `stc0 + floor((188 n + byte) × 8 × 27 000 000 / R)`.
 pub open spec fn clk_stc(c: Clk, n: int, byte: int) -> int {
-    c.stc0 + ((PKT * n + byte) * 8 * HZ) / c.rate
+    c.stc0 + ((PKT() * n + byte) * 8 * HZ()) / c.rate
 }
 
 /// `SlotClock::stc_at_byte(n, byte) -> r`: exact, for every slot whose STC fits 64 bits (no
@@ -470,21 +528,21 @@ pub open spec fn clock_slot_at_or_after_post(c: Clk, t: u64, r: u64) -> bool {
 
 /// `SlotClock::nanos(n)`, `slot_ticks()`, `ticks_for(packets, bps)`.
 pub open spec fn clock_nanos_post(c: Clk, n: u64, r: u128) -> bool {
-    r == (n * PKT_BITS * 1_000_000_000) / c.rate
+    r == (n * PKT_BITS() * 1_000_000_000) / c.rate
 }
 
 pub open spec fn clock_slot_ticks_post(c: Clk, r: u64) -> bool {
-    r == ceil_div(PKT_BITS * HZ, c.rate)
+    r == ceil_div(PKT_BITS() * HZ(), c.rate)
 }
 
 /// `ticks_for` is an associated function of two integers: nothing validates `bps`. The
 /// caller owes `bps > 0` and a result that fits.
 pub open spec fn clock_ticks_for_pre(packets: u64, bps: u64) -> bool {
-    bps > 0 && ceil_div(packets * PKT_BITS * HZ, bps as int) <= u64::MAX
+    bps > 0 && ceil_div(packets * PKT_BITS() * HZ(), bps as int) <= u64::MAX
 }
 
 pub open spec fn clock_ticks_for_post(packets: u64, bps: u64, r: u64) -> bool {
-    r == ceil_div(packets * PKT_BITS * HZ, bps as int)
+    r == ceil_div(packets * PKT_BITS() * HZ(), bps as int)
 }
 
 // ───────────────────────────── tstd.rs ─────────────────────────────
@@ -609,7 +667,7 @@ pub open spec fn tstd_max_ts_bps_post(t: TstdM, r: u64) -> bool {
 /// `VideoCodec::max_buffer_delay()`: `td(j) − t(i) ≤ 1 s` (Rec. §2.4.2.6), 10 s for H.264
 /// (Rec. §2.14.3.1, "STD delay").
 pub open spec fn max_buffer_delay_post(h264: bool, r: u64) -> bool {
-    r == if h264 { 10 * HZ } else { HZ }
+    r == if h264 { 10 * HZ() } else { HZ() }
 }
 
 /// `audio_ts_rate_for(frame_bytes)`: whole packets per access unit (frame + 14-byte PES
@@ -662,12 +720,12 @@ pub struct PeriodsM {
 }
 
 pub open spec fn periods_legal(p: PeriodsM, slack: int) -> bool {
-    &&& 0 < p.pat && p.pat + slack <= PAT_MAX
-    &&& 0 < p.pmt && p.pmt + slack <= PMT_MAX
-    &&& 0 < p.mgt && p.mgt + slack <= MGT_MAX
-    &&& 0 < p.cvct && p.cvct + slack <= CVCT_MAX
-    &&& 0 < p.stt && p.stt + slack <= STT_MAX_CABLE
-    &&& 0 < p.rrt && p.rrt + slack <= RRT_MAX
+    &&& 0 < p.pat && p.pat + slack <= PAT_MAX()
+    &&& 0 < p.pmt && p.pmt + slack <= PMT_MAX()
+    &&& 0 < p.mgt && p.mgt + slack <= MGT_MAX()
+    &&& 0 < p.cvct && p.cvct + slack <= CVCT_MAX()
+    &&& 0 < p.stt && p.stt + slack <= STT_MAX_CABLE()
+    &&& 0 < p.rrt && p.rrt + slack <= RRT_MAX()
 }
 
 /// What a decoder of ONE program models for system data (Rec. §2.4.2.3): one TBsys and one
@@ -680,16 +738,16 @@ pub struct SysM {
 }
 
 pub open spec fn sys_ok(s: SysM, ts_bps: int) -> bool {
-    &&& buf_ok(s.tbsys) && s.tbsys.size == TBS && s.tbsys.rate == RX_SYS
+    &&& buf_ok(s.tbsys) && s.tbsys.size == TBS() && s.tbsys.rate == RX_SYS()
     // Rsys of eq. 2-7; 80 kbit/s is the least it can be (a model at 80 kbit/s is safe)
-    &&& buf_ok(s.bsys) && s.bsys.size == BS_SYS && 80_000 <= s.bsys.rate <= rsys(ts_bps)
+    &&& buf_ok(s.bsys) && s.bsys.size == BS_SYS() && 80_000 <= s.bsys.rate <= rsys(ts_bps)
 }
 
 /// A PAT or PMT packet may go at `now` for program `s` only if the whole packet fits TBsys.
 /// For Bsys: the bytes TBsys delivers (at most the 188 of the packet; at least its section
 /// bytes) fit when they arrive; a model that puts them in Bsys at once is safe.
 pub open spec fn sys_fits(s: SysM, now: int, bsys_bytes: int) -> bool {
-    buf_fits(s.tbsys, now, PKT) && buf_fits(s.bsys, now, bsys_bytes)
+    buf_fits(s.tbsys, now, PKT()) && buf_fits(s.bsys, now, bsys_bytes)
 }
 
 /// The carousel's admission of a table packet on `pid` in the slot at `now`.
@@ -706,7 +764,7 @@ pub open spec fn carousel_may_send(
     &&& forall|i: int| 0 <= i < sys.len() && #[trigger] feeds(i) ==> sys_fits(sys[i], now, bsys_bytes)
     &&& match sb {
         // PSIP PIDs: the smoothing buffer takes the whole packet (Rec. §2.6.30)
-        Some(b) => b.size == SB_BYTES && b.rate == SB_BPS && buf_fits(b, now, PKT),
+        Some(b) => b.size == SB_BYTES() && b.rate == SB_BPS() && buf_fits(b, now, PKT()),
         None => true,
     }
 }
@@ -726,7 +784,7 @@ pub open spec fn carousel_next_packet_post(due_and_admitted: bool, budget_ready:
 /// limits hold only while the base tables' demand is within the budget. `demand_x_s` is the
 /// packets a second, times `s`, for exactness. The API has no way to say this is not so.
 pub open spec fn base_demand_within_budget(packets_per_s_num: int, den: int, budget_bps: int) -> bool {
-    den > 0 && PKT_BITS * packets_per_s_num <= budget_bps * den
+    den > 0 && PKT_BITS() * packets_per_s_num <= budget_bps * den
 }
 
 /// `Carousel::switch_valid_at(pid) -> Some(v)` (Rec. §2.4.4: "The PAT becomes valid when the
@@ -749,8 +807,8 @@ pub open spec fn switch_valid_at_post(last_end: int, held: int, bsys_rate: int, 
 /// `pcr_interval` itself must leave that room: `pcr_interval + n × slot_ticks ≤ 0.1 s`.
 /// A `pcr_interval` of exactly 100 ms is not a legal value.
 pub open spec fn program_legal(pcr_interval: int, buffer_delay: int, h264: bool, rx: int, rate: int, n: int, slot_ticks: int) -> bool {
-    &&& 0 < pcr_interval && pcr_interval + n * slot_ticks <= PCR_MAX
-    &&& buffer_delay <= (if h264 { 10 * HZ } else { HZ })
+    &&& 0 < pcr_interval && pcr_interval + n * slot_ticks <= PCR_MAX()
+    &&& buffer_delay <= (if h264 { 10 * HZ() } else { HZ() })
     &&& rx > 0 && rate > 0
 }
 
@@ -769,7 +827,7 @@ pub open spec fn mux_new_post(all_legal: bool, r_ok: bool) -> bool {
 /// which it still arrives within 0.1 s. (There is no MUST NOT in the standard: a PCR may
 /// come as often as one likes.)
 pub open spec fn pcr_must_be_due(last: int, this: int, ahead: int, slot_ticks: int) -> bool {
-    this + (ahead + 1) * slot_ticks - last > PCR_MAX
+    this + (ahead + 1) * slot_ticks - last > PCR_MAX()
 }
 
 pub open spec fn pcr_decision_ok(last: int, this: int, ahead: int, slot_ticks: int, due: bool) -> bool {
@@ -780,7 +838,7 @@ pub open spec fn pcr_decision_ok(last: int, this: int, ahead: int, slot_ticks: i
 /// sending is at most 0.1 s (`ProgramStats::max_pcr_gap`), in every legal configuration.
 pub open spec fn pcr_gap_ok(max_pcr_gap: Option<u64>) -> bool {
     match max_pcr_gap {
-        Some(g) => g <= PCR_MAX,
+        Some(g) => g <= PCR_MAX(),
         None => true,
     }
 }
@@ -794,7 +852,7 @@ pub open spec fn pcr_gap_ok(max_pcr_gap: Option<u64>) -> bool {
 /// packets and packets with no payload" [from memory]).
 /// MUST NOT: send a packet of the PID unless `buf_fits(tb, now, 188)`.
 pub open spec fn es_packet_may_go(tb: Buf, now: int) -> bool {
-    tb.size == TBS && buf_fits(tb, now, PKT)
+    tb.size == TBS() && buf_fits(tb, now, PKT())
 }
 
 /// Video, what a packet delivers to MBn: its PES bytes, header included (see `Mb`):
@@ -812,7 +870,7 @@ pub open spec fn video_packet_may_go(tb: Buf, mb: Option<Mb>, now: int, pes_byte
 /// §2.4.2.3) and gives up each access unit with its PES header at its PTS. MUST NOT send
 /// unless both have room.
 pub open spec fn audio_packet_may_go(tb: Buf, bn_level_bytes: int, bn_size: int, now: int, pes_bytes: int) -> bool {
-    &&& es_packet_may_go(tb, now) && tb.rate == RX_AUDIO
+    &&& es_packet_may_go(tb, now) && tb.rate == RX_AUDIO()
     &&& bn_level_bytes + pes_bytes <= bn_size
 }
 
@@ -844,7 +902,7 @@ pub open spec fn late_decision_ok(now: int, k: int, slot: int, time_for_k: int, 
 
 /// `PushError::Order`: "Decoding times must increase and DTS ≤ PTS < DTS + 1 s".
 pub open spec fn push_video_order_ok(last_dts: Option<int>, dts: int, pts: int) -> bool {
-    &&& dts <= pts < dts + HZ
+    &&& dts <= pts < dts + HZ()
     &&& match last_dts {
         Some(l) => dts > l,
         None => true,

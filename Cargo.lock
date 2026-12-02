@@ -2021,6 +2021,7 @@ dependencies = [
  "tb-ts",
  "tb-ts-verify",
  "thiserror 2.0.21",
+ "vstd",
 ]
 
 [[package]]
