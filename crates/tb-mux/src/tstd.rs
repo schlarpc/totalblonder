@@ -299,6 +299,7 @@ impl VideoTstd {
             ),
     {
         // (was `let (max_br, max_cpb) = avc_level_limits(level_idc)?;`)
+        #[allow(clippy::question_mark, reason = "the form Verus takes")]
         let (max_br, max_cpb) = match avc_level_limits(level_idc) {
             Some(l) => l,
             None => return None,
@@ -365,6 +366,7 @@ pub const fn audio_ts_rate_for(frame_bytes: u64) -> (r: u64)
 {
     // (was `(frame_bytes + 14).div_ceil(184)`)
     let x = frame_bytes + 14;
+    #[allow(clippy::manual_is_multiple_of, reason = "the form Verus takes")]
     let packets = if x % 184 == 0 { x / 184 } else { x / 184 + 1 };
     packets * 1504 * 125 / 4
 }

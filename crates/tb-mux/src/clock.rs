@@ -35,6 +35,7 @@ const PACKET_LEN: usize = 188;
 
 /// `tb_ts::Stc`, for Verus: a struct of one public `u64`.
 #[verifier::external_type_specification]
+#[allow(dead_code, reason = "read by Verus only")]
 pub struct ExStc(Stc);
 
 /// A transport stream rate in bit/s, validated.

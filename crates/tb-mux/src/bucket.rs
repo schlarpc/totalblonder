@@ -8,6 +8,7 @@
 //!
 //! The bodies are checked by Verus against the contracts of `contracts/blind.rs`, which were
 //! written from the standards before this file was read.
+#![allow(clippy::manual_map, clippy::len_zero, reason = "the forms Verus takes")]
 
 use vstd::prelude::*;
 

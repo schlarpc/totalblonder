@@ -286,6 +286,7 @@ pub open spec fn sys_of(bsys: Seq<Leaky>, tbsys: Seq<Leaky>) -> Seq<c::SysM> {
 ///   PID's own `tb` is checked in its place;
 /// - the smoothing buffer takes the whole packet (`buf_fits(sb, now, 188)`): 184 is checked.
 /// What is stated below is what the body does, so that the rest is checked.
+#[allow(clippy::ptr_arg, clippy::single_match, reason = "the form Verus takes")]
 fn admitted(
     tb: &mut Leaky,
     smoothing: &mut Option<Leaky>,

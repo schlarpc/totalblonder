@@ -143,8 +143,11 @@ fn the_smoothing_buffer_of_a_psip_pid_takes_whole_packets() {
     set.tables.retain(|t| matches!(t.kind, TableKind::Eit(0)));
     assert_eq!(set.tables.len(), 1);
     let pid = set.tables[0].pid.get();
-    let mut periods = Periods::default();
-    periods.eit0 = MS; // always due
+    // (always due)
+    let periods = Periods {
+        eit0: MS,
+        ..Periods::default()
+    };
     let mut car = Carousel::new(periods, 1, None);
     car.set(&set, 0, |_| Some(0));
     let mut sb = Std::new(1024, 250_000);
@@ -273,7 +276,12 @@ fn run_pcr(m: &mut Mux, es_bps: u64, seconds: u64) -> u64 {
 #[test]
 #[ignore = "finding 4: a PCR interval of 100 ms on a slow carrier exceeds 0.1 s on the wire"]
 fn a_pcr_interval_of_100_ms_keeps_0_1_s() {
-    let mut m = one_program(TsRate::new(2_000_000).unwrap(), 100 * MS, 18_000_000, 1_000_000);
+    let mut m = one_program(
+        TsRate::new(2_000_000).unwrap(),
+        100 * MS,
+        18_000_000,
+        1_000_000,
+    );
     let worst = run_pcr(&mut m, 1_000_000, 30);
     assert!(worst > 0);
     assert!(
@@ -297,8 +305,7 @@ fn worst_pmt_gap(n: u16) -> u64 {
         .filter(|t| matches!(t.kind, TableKind::Pmt(_)))
         .map(|t| t.pid.get())
         .collect();
-    car
-        .stats()
+    car.stats()
         .iter()
         .filter(|s| pmt.contains(&s.pid.get()))
         .map(|s| s.max_gap)
@@ -315,7 +322,11 @@ fn worst_pmt_gap(n: u16) -> u64 {
 fn every_pmt_within_400_ms_with_many_programs() {
     // 37 programs keep it (392 ms), 38 do not (414 ms)
     let worst = worst_pmt_gap(38);
-    assert!(worst <= 400 * MS, "a PMT came {} ms after the one before", worst / MS);
+    assert!(
+        worst <= 400 * MS,
+        "a PMT came {} ms after the one before",
+        worst / MS
+    );
 }
 
 /// No public function refuses a delivery rate of 0 after `Mux::new`

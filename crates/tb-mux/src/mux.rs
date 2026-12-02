@@ -77,10 +77,10 @@ use vstd::prelude::*;
 
 use crate::bucket::{LeakMb, Leaky, Tokens};
 // (the contracts are used in specifications only, which the plain build erases)
-#[allow(unused_imports)]
-use crate::contracts as c;
 use crate::carousel::{Carousel, Periods, SttConfig, TableStat, WallClock};
 use crate::clock::{SlotClock, TsRate};
+#[allow(unused_imports)]
+use crate::contracts as c;
 use crate::dry::DryHistogram;
 use crate::repeat::{Tracker, end_code, first_field_top, resumable};
 use crate::tstd::{AC3_BUFFER_BYTES, EAC3_BUFFER_BYTES, Multiplex, VideoCodec, VideoTstd};
@@ -2152,7 +2152,9 @@ impl Mux {
             .filter_map(|(i, p)| match p.video.last_pcr {
                 None => Some((0, i)),
                 // Due one slot early, so the interval between PCR values never exceeds it.
-                Some(l) if pcr_due(now, slot, l, p.pcr_interval, Ghost::assume_new()) => Some((l, i)),
+                Some(l) if pcr_due(now, slot, l, p.pcr_interval, Ghost::assume_new()) => {
+                    Some((l, i))
+                }
                 _ => None,
             })
             .min()?;
@@ -2509,7 +2511,13 @@ impl Mux {
                         // counts, it is delivered first; but no faster than a packet a slot)
                         pace(&mut v.tokens, v.cfg.rate_bps, h.max_bps, now);
                         let needs = v.tokens.time_for(now, pk).max(pk * slot);
-                        if late(now, needs, h.dts.0, Ghost::assume_new(), Ghost::assume_new()) {
+                        if late(
+                            now,
+                            needs,
+                            h.dts.0,
+                            Ghost::assume_new(),
+                            Ghost::assume_new(),
+                        ) {
                             p.stats.last_late = Some(LateAu {
                                 bytes: h.data.len(),
                                 keyframe: h.keyframe,
