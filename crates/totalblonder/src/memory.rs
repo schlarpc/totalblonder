@@ -584,4 +584,66 @@ mod tests {
         mem.poll(&mut eng, 0);
         assert!(!mem.pending);
     }
+
+    /// FINDING (the contracts written from SPEC alone, `tb_pool::blind::one_account`;
+    /// seen on reading `serve`). SPEC §13.4, objective 7, "One account": "the budget grants
+    /// only what the free memory read holds beside every promise and the floor". There are
+    /// two budgets: the memory thread's own, which has the floor and no promise ever, and
+    /// the decoders' (`admit`). An extent is granted out of the bytes promised to decoders
+    /// that are still starting. Ignored: the code is as it was.
+    #[test]
+    #[ignore = "finding: the memory thread's budget does not count what is promised to decoders"]
+    fn an_extent_is_not_granted_from_what_is_promised_to_decoders() {
+        const MIB: u64 = 1 << 20;
+        struct Card(u64);
+        impl ExtentSource for Card {
+            fn make(&mut self, _len: u64) -> Result<ExtentMem, String> {
+                Ok(Box::new(()))
+            }
+            fn unmake(&mut self, _mem: ExtentMem) {}
+            fn mem_bytes(&mut self) -> Option<(u64, u64)> {
+                Some((self.0, 16_380 * MIB))
+            }
+        }
+        // four decoders are let on at the start, 144 MiB promised to each, with regions
+        // of 64 MiB; the regions are made, the decoders have not opened yet
+        let mut d = crate::admit::Decoders::new(FREE_FLOOR, 144 * MIB, &Default::default());
+        let free0 = FREE_FLOOR + 4 * 208 * MIB;
+        let (on, region) = d.start(0, free0, 4, 64 * MIB, 0);
+        assert!(on.iter().all(|x| *x) && region == 64 * MIB);
+        let free = free0 - 4 * region;
+        let to_decoders = d.promised() - 4 * region;
+        assert_eq!(free, FREE_FLOOR + to_decoders);
+        // the one budget of the card does not hold an extent beside them
+        let mut one = Budget {
+            floor: FREE_FLOOR,
+            promised: to_decoders,
+        };
+        assert!(!one.grant(free, 256 * MIB, false));
+        // the memory thread, asked for one
+        let (tx, thread_rx) = channel();
+        let (thread_tx, rx) = channel();
+        let card = Arc::new(CardMemory {
+            free: AtomicU64::new(u64::MAX),
+            total: AtomicU64::new(u64::MAX),
+        });
+        let seen = card.clone();
+        let t = std::thread::spawn(move || {
+            serve(
+                Box::new(Card(free)),
+                (256 * MIB, FREE_FLOOR),
+                &seen,
+                &thread_rx,
+                &thread_tx,
+            );
+        });
+        tx.send(Req::Make).unwrap();
+        let rep = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(tx);
+        t.join().unwrap();
+        assert!(
+            matches!(rep, Rep::Refused(_)),
+            "an extent was made of memory promised to decoders"
+        );
+    }
 }

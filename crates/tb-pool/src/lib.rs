@@ -8,6 +8,9 @@
 //!   as a check run on the selection.
 //! - [`budget`]: what may still be taken from the driver, what is promised to decoders, and
 //!   the estimate of what a decoder takes.
+//! - [`ledger`]: the decoders on the card: who is let on, what is promised to each, who was
+//!   told to leave (the server's `admit::Decoders` calls it).
+//! - [`blind`]: the contracts written from SPEC alone, as predicates over ghost views.
 //! - [`place`] lays regions out one after another: none overlap, the end is the size.
 //!
 //! The specifications (`requires`, `ensures`, `invariant`, `proof`) are Verus's. The flake
@@ -20,6 +23,7 @@ use vstd::prelude::*;
 pub mod blind;
 pub mod budget;
 pub mod extents;
+pub mod ledger;
 pub mod select;
 
 verus! {

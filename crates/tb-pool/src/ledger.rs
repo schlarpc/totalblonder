@@ -1,0 +1,1045 @@
+//! The decoders on the card as a ledger (SPEC §13.4): which inputs are let onto the card,
+//! what is promised to each and since when, who was told to leave. The server's
+//! `admit::Decoders` holds one and calls it; what `admit` keeps for itself is what touches
+//! the state file (the region kept, what changed since it was written).
+//!
+//! This is the bookkeeping that was `admit.rs`'s own until 2026-12-02, moved here unchanged
+//! in what it does so that Verus checks the code the server runs: the iterator chains are
+//! loops, the sort of an eviction's order is a search for the next candidate, the sum of
+//! what the leaving give wraps as the release build's did. The server's test
+//! `admit::tests::the_ledger_does_what_admit_did` runs this beside the code as it was, over
+//! random sequences of calls.
+//!
+//! The contracts are those written from SPEC alone (`blind`, section F), as far as the code
+//! keeps them:
+//!
+//! - **Every promise an input holds is in the budget** ([`counted`]): kept by every step.
+//! - **The budget holds nothing but what the inputs hold, and only an input that is let on
+//!   holds a promise** ([`tight`]): kept by `start`, `report` and `sample`. **Not kept by
+//!   `evict`**: it takes an input off the card without settling the promise the input
+//!   holds, and the next `sample` that lets the input on again writes a new promise over
+//!   the old one, which the budget then counts for good (the server's test
+//!   `a_promise_is_not_lost_when_its_holder_leaves_and_comes_back`, ignored).
+//! - **One told to leave is not let on** ([`left`]): kept by `start`, `report` and `evict`.
+//!   **Not kept by `sample`**: it lets an input on again that is still leaving, and the
+//!   mark stays (`one_told_to_leave_and_let_on_again_can_leave_again`, ignored).
+//! - **One account**: when `start` or `sample` lets an input on, the free memory read (less
+//!   what is held for the server) holds every promise the budget counts and the floor.
+//! - **Who leaves**: every input `evict` returns could give (on the card, let on, not
+//!   leaving), leaves once, and the selection keeps `select::ok` for the inputs'
+//!   importances ([`by_the_rule`]); nothing else changes.
+//!
+//! Not stated here (tests have it, `admit::tests`): how many `start` lets on, what the
+//! measurement gives each kind, that `evict` takes the least important first.
+
+#![allow(
+    clippy::ptr_arg,
+    clippy::collapsible_if,
+    clippy::needless_range_loop,
+    clippy::manual_unwrap_or,
+    clippy::assign_op_pattern,
+    reason = "the forms the verifier takes: loops over indices, plain conditions"
+)]
+
+use vstd::prelude::*;
+
+use crate::budget::{Budget, Estimate};
+use crate::select::{Cand, Pick, sound};
+
+verus! {
+
+/// The kind of an input whose pictures have not been seen.
+pub const UNKNOWN: u32 = 0;
+
+/// The least picture region an input is given, bytes (16 MiB).
+pub const REGION_LEAST: u64 = 16_777_216;
+
+/// One input.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Input {
+    /// Its kind's key ([`UNKNOWN`] until its pictures are seen).
+    pub kind: u32,
+    /// Its decoder runs on the card now (the decoder thread's report).
+    pub on_card: bool,
+    /// It may: the budget granted it.
+    pub allowed: bool,
+    /// What is promised to it and not yet settled, and since when.
+    pub promised: u64,
+    /// Since when, 27 MHz ticks.
+    pub since: u64,
+    /// The picture region it needs, as reported.
+    pub need: u64,
+    /// Its program's importance, as reported.
+    pub prio: i32,
+    /// It was told to leave the card and its thread has not reported that it has.
+    pub leaving: bool,
+}
+
+/// The ledger of the decoders on one card.
+#[derive(Debug)]
+pub struct Ledger {
+    /// The card's budget: the floor, and what is promised to the inputs.
+    pub budget: Budget,
+    /// What a decoder of a kind never measured is taken to need.
+    pub prior: u64,
+    /// Each kind's estimate, in the order the kinds were first measured.
+    pub est: Vec<(u32, Estimate)>,
+    /// The inputs, by index.
+    pub inputs: Vec<Input>,
+    /// Bytes in use on the card that are neither the server's nor the decoders'.
+    pub other: u64,
+    /// Bytes of the card the server waits to take for itself: no input is let on with them.
+    pub hold: u64,
+}
+
+/// What the first `n` inputs hold of promises, together.
+pub open spec fn held(s: Seq<Input>, n: nat) -> int
+    decreases n,
+{
+    if n == 0 {
+        0
+    } else {
+        held(s, (n - 1) as nat) + s[n - 1].promised
+    }
+}
+
+/// Every promise an input holds is in the budget.
+pub open spec fn counted(l: Ledger) -> bool {
+    held(l.inputs@, l.inputs@.len()) <= l.budget.promised
+}
+
+/// A promise is held only by an input that is let on.
+pub open spec fn holders_on(s: Seq<Input>) -> bool {
+    forall|i: int| 0 <= i < s.len() ==> ((#[trigger] s[i]).promised > 0 ==> s[i].allowed)
+}
+
+/// The budget holds what the inputs hold and nothing else, and only an input that is let on
+/// holds a promise (`blind::ledger`).
+pub open spec fn tight(l: Ledger) -> bool {
+    held(l.inputs@, l.inputs@.len()) == l.budget.promised && holders_on(l.inputs@)
+}
+
+/// One told to leave is not let on (`blind::ledger`).
+pub open spec fn left(s: Seq<Input>) -> bool {
+    forall|i: int| 0 <= i < s.len() ==> ((#[trigger] s[i]).leaving ==> !s[i].allowed)
+}
+
+/// An input can give: its decoder is on the card, it is let on and was not told to leave.
+pub open spec fn can_give(x: Input) -> bool {
+    x.on_card && x.allowed && !x.leaving
+}
+
+/// The inputs `r` were chosen by the rule of every selection under a shortage
+/// (`select::ok`), among candidates with the inputs' importances of which only those that
+/// can give give anything.
+pub open spec fn by_the_rule(s: Seq<Input>, r: Seq<usize>) -> bool {
+    exists|c: Seq<Cand>, need: u64, k: Seq<Pick>|
+        {
+            &&& #[trigger] crate::select::ok(c, need, k)
+            &&& c.len() == s.len()
+            &&& k.len() == r.len()
+            &&& forall|i: int| 0 <= i < c.len() ==> (#[trigger] c[i]).prio == s[i].prio
+            &&& forall|i: int| 0 <= i < c.len() ==> ((#[trigger] c[i]).most > 0 ==> can_give(s[i]))
+            &&& forall|j: int| 0 <= j < k.len() ==> (#[trigger] k[j]).cand == r[j]
+        }
+}
+
+pub proof fn lemma_held_nonneg(s: Seq<Input>, n: nat)
+    ensures
+        held(s, n) >= 0,
+    decreases n,
+{
+    if n > 0 {
+        lemma_held_nonneg(s, (n - 1) as nat);
+    }
+}
+
+/// One input holds no more than all of them.
+pub proof fn lemma_held_one(s: Seq<Input>, a: int, n: nat)
+    requires
+        0 <= a < n,
+    ensures
+        s[a].promised <= held(s, n),
+    decreases n,
+{
+    if a == n - 1 {
+        lemma_held_nonneg(s, (n - 1) as nat);
+    } else {
+        lemma_held_one(s, a, (n - 1) as nat);
+    }
+}
+
+/// What changing one input's promise does to what they hold.
+pub proof fn lemma_held_update(s: Seq<Input>, a: int, v: Input, n: nat)
+    requires
+        0 <= a < s.len(),
+        n <= s.len(),
+    ensures
+        held(s.update(a, v), n) == held(s, n) + if a < n {
+            v.promised - s[a].promised
+        } else {
+            0
+        },
+    decreases n,
+{
+    if n > 0 {
+        lemma_held_update(s, a, v, (n - 1) as nat);
+    }
+}
+
+/// Inputs with the same promises hold the same.
+pub proof fn lemma_held_same(s: Seq<Input>, t: Seq<Input>, n: nat)
+    requires
+        n <= s.len(),
+        n <= t.len(),
+        forall|i: int| 0 <= i < n ==> (#[trigger] s[i]).promised == t[i].promised,
+    ensures
+        held(s, n) == held(t, n),
+    decreases n,
+{
+    if n > 0 {
+        lemma_held_same(s, t, (n - 1) as nat);
+    }
+}
+
+impl Ledger {
+    /// A ledger that keeps `floor` bytes of the card free, takes a decoder of a kind never
+    /// measured to need `prior` bytes, and starts from the estimates `est`.
+    pub fn new(floor: u64, prior: u64, est: Vec<(u32, Estimate)>) -> (r: Ledger)
+        ensures
+            tight(r),
+            left(r.inputs@),
+            r.inputs@.len() == 0,
+            r.budget.floor == floor,
+            r.budget.promised == 0,
+            r.hold == 0,
+    {
+        Ledger { budget: Budget::new(floor), prior, est, inputs: Vec::new(), other: 0, hold: 0 }
+    }
+
+    /// A kind's estimate. A kind never measured: as the kinds that were, at their largest
+    /// (of several as large, the one measured last); else the prior.
+    pub fn estimate(&self, kind: u32) -> (r: Estimate) {
+        let n = self.est.len();
+        let mut j: usize = 0;
+        while j < n
+            invariant
+                j <= n,
+                n == self.est@.len(),
+            decreases n - j,
+        {
+            if self.est[j].0 == kind {
+                return self.est[j].1;
+            }
+            j += 1;
+        }
+        let mut best = Estimate::new(self.prior);
+        let mut key: u64 = 0;
+        let mut any = false;
+        let mut j: usize = 0;
+        while j < n
+            invariant
+                j <= n,
+                n == self.est@.len(),
+            decreases n - j,
+        {
+            let e = self.est[j].1;
+            let k = e.bytes.saturating_add(e.surprise);
+            if !any || k >= key {
+                best = e;
+                key = k;
+                any = true;
+            }
+            j += 1;
+        }
+        best
+    }
+
+    /// What is promised to a decoder of `kind`: its estimate and margin.
+    pub fn promise(&self, kind: u32) -> (r: u64) {
+        match self.estimate(kind).promise() {
+            Some(p) => p,
+            None => u64::MAX,
+        }
+    }
+
+    /// At start, before any decoder runs (`admit::Decoders::start`): which of `n` inputs
+    /// get a decoder on the card, and the bytes of the picture region each of them gets.
+    ///
+    /// Proven: the inputs are these `n` and nobody else; each one let on holds a promise
+    /// made `now`, and together they hold exactly what the budget's promises grew by; a
+    /// ledger with nothing promised is tight afterwards; they are let on in their order as
+    /// far as that goes (one refused, all after it are); if any is let on, the free memory
+    /// read holds every promise and the floor; and one not let on would not have fitted
+    /// with what one let on was given.
+    pub fn start(&mut self, in_use_not_ours: u64, free: u64, n: usize, region: u64, now: u64) -> (r: (
+        Vec<bool>,
+        u64,
+    ))
+        ensures
+            final(self).inputs@.len() == n,
+            r.0@.len() == n,
+            final(self).budget.floor == old(self).budget.floor,
+            final(self).other == in_use_not_ours,
+            final(self).hold == old(self).hold,
+            final(self).est@ == old(self).est@,
+            final(self).prior == old(self).prior,
+            forall|i: int| 0 <= i < n ==> r.0@[i] == (#[trigger] final(self).inputs@[i]).allowed,
+            forall|i: int|
+                0 <= i < n ==> {
+                    let x = #[trigger] final(self).inputs@[i];
+                    &&& !x.leaving && !x.on_card
+                    &&& x.allowed ==> x.since == now
+                    &&& !x.allowed ==> x.promised == 0
+                },
+            // the promises: exactly what the inputs hold
+            held(final(self).inputs@, n as nat) == final(self).budget.promised - old(self).budget.promised,
+            old(self).budget.promised == 0 ==> tight(*final(self)),
+            counted(*final(self)),
+            left(final(self).inputs@),
+            // in their order as far as that goes
+            forall|i: int, j: int| 0 <= i < j < n && #[trigger] r.0@[j] ==> #[trigger] r.0@[i],
+            // one account
+            forall|i: int|
+                0 <= i < n && #[trigger] r.0@[i] ==> free >= final(self).budget.promised + final(self).budget.floor,
+            // and the other direction: the rest did not fit
+            forall|i: int, j: int|
+                0 <= i < n && 0 <= j < n && !(#[trigger] r.0@[i]) && #[trigger] r.0@[j] ==> free
+                    < final(self).inputs@[j].promised + final(self).budget.promised + final(self).budget.floor,
+    {
+        self.other = in_use_not_ours;
+        let mut inputs: Vec<Input> = Vec::new();
+        let mut i: usize = 0;
+        while i < n
+            invariant
+                i <= n,
+                inputs@.len() == i,
+                forall|k: int|
+                    0 <= k < i ==> (#[trigger] inputs@[k]) == (Input {
+                        kind: 0,
+                        on_card: false,
+                        allowed: false,
+                        promised: 0,
+                        since: 0,
+                        need: 0,
+                        prio: 0,
+                        leaving: false,
+                    }),
+            decreases n - i,
+        {
+            inputs.push(
+                Input {
+                    kind: 0,
+                    on_card: false,
+                    allowed: false,
+                    promised: 0,
+                    since: 0,
+                    need: 0,
+                    prio: 0,
+                    leaving: false,
+                },
+            );
+            i += 1;
+        }
+        self.inputs = inputs;
+        let p = self.promise(UNKNOWN);
+        let promise = if p < self.prior {
+            p
+        } else {
+            self.prior
+        };
+        let d = if n > 1 {
+            n
+        } else {
+            1
+        } as u64;
+        let share = free.saturating_sub(self.budget.floor) / d;
+        let room = share.saturating_sub(promise) & !0x000f_ffffu64;
+        let most = if room > REGION_LEAST {
+            room
+        } else {
+            REGION_LEAST
+        };
+        let region = if region < most {
+            region
+        } else {
+            most
+        };
+        let want = promise.saturating_add(region);
+        let mut on: Vec<bool> = Vec::new();
+        let ghost p0 = self.budget.promised;
+        let ghost mut refused = false;
+        proof {
+            assert forall|k: int| 0 <= k < n implies (#[trigger] self.inputs@[k]).promised == 0 by {}
+            lemma_zero(self.inputs@, n as nat);
+        }
+        let mut k: usize = 0;
+        while k < n
+            invariant
+                k <= n,
+                n == self.inputs@.len(),
+                on@.len() == k,
+                self.budget.floor == old(self).budget.floor,
+                self.other == in_use_not_ours,
+                self.hold == old(self).hold,
+                self.est@ == old(self).est@,
+                self.prior == old(self).prior,
+                p0 == old(self).budget.promised,
+                forall|i: int| 0 <= i < k ==> on@[i] == (#[trigger] self.inputs@[i]).allowed,
+                forall|i: int|
+                    0 <= i < n ==> {
+                        let x = #[trigger] self.inputs@[i];
+                        &&& !x.leaving && !x.on_card
+                        &&& x.allowed ==> x.since == now && x.promised == want && i < k
+                        &&& !x.allowed ==> x.promised == 0
+                    },
+                held(self.inputs@, n as nat) == self.budget.promised - p0,
+                refused ==> free < want + self.budget.promised + self.budget.floor,
+                forall|i: int| 0 <= i < k && !(#[trigger] on@[i]) ==> refused,
+                forall|i: int, j: int| 0 <= i < j < k && #[trigger] on@[j] ==> #[trigger] on@[i],
+                forall|i: int|
+                    0 <= i < k && #[trigger] on@[i] ==> free >= self.budget.promised + self.budget.floor,
+            decreases n - k,
+        {
+            let ghost before = self.inputs@;
+            if self.budget.grant(free, want, true) {
+                let x = self.inputs[k];
+                self.inputs[k] = Input { allowed: true, promised: want, since: now, ..x };
+                proof {
+                    lemma_held_update(before, k as int, self.inputs@[k as int], n as nat);
+                    assert(self.inputs@ == before.update(k as int, self.inputs@[k as int]));
+                }
+            } else {
+                proof {
+                    refused = true;
+                }
+            }
+            let a = self.inputs[k].allowed;
+            on.push(a);
+            k += 1;
+        }
+        proof {
+            lemma_held_nonneg(self.inputs@, n as nat);
+        }
+        (on, region)
+    }
+
+    /// What decoder thread `index` reports: its input's kind, whether its decoder runs on
+    /// the card now, the picture region it needs, its importance. A report from an index
+    /// nobody is listed at changes nothing.
+    ///
+    /// Proven: no promise is made or settled, nobody is let on or off; one that reports it
+    /// has left is no longer leaving.
+    pub fn report(&mut self, index: usize, kind: u32, on_card: bool, need: u64, prio: i32)
+        ensures
+            final(self).inputs@.len() == old(self).inputs@.len(),
+            final(self).budget == old(self).budget,
+            final(self).est@ == old(self).est@,
+            final(self).other == old(self).other,
+            final(self).hold == old(self).hold,
+            final(self).prior == old(self).prior,
+            forall|i: int|
+                0 <= i < old(self).inputs@.len() && i != index ==> (#[trigger] final(self).inputs@[i]) == old(self).inputs@[i],
+            index < old(self).inputs@.len() ==> final(self).inputs@[index as int] == (Input {
+                kind,
+                on_card,
+                need,
+                prio,
+                leaving: old(self).inputs@[index as int].leaving && on_card,
+                ..old(self).inputs@[index as int]
+            }),
+            counted(*old(self)) ==> counted(*final(self)),
+            tight(*old(self)) ==> tight(*final(self)),
+            left(old(self).inputs@) ==> left(final(self).inputs@),
+    {
+        if index < self.inputs.len() {
+            let x = self.inputs[index];
+            let ghost before = self.inputs@;
+            self.inputs[index] = Input { kind, on_card, need, prio, leaving: x.leaving && on_card, ..x };
+            proof {
+                lemma_held_same(before, self.inputs@, before.len());
+            }
+        }
+    }
+
+    /// Once a second (`admit::Decoders::sample`): settles the promises that are `settle`
+    /// old, measures the decoders when none is still starting, and lets the inputs that
+    /// wait onto the card as far as the budget grants: their indices, and whether an
+    /// estimate changed.
+    ///
+    /// Proven: exactly the promises that are old enough are settled, each once, and the
+    /// budget lowered by them; each input let on waited, holds the promise the budget made
+    /// it `now`, and nobody else's leave changes; the indices rise; if any is let on, the
+    /// free memory read, less what is held for the server, holds every promise the budget
+    /// counts and the floor. A tight ledger stays tight.
+    ///
+    /// **Not proven, because it does not hold**: that one told to leave is not let on
+    /// (`left`). An input that waits is let on whether or not it is still leaving, and
+    /// keeps the mark.
+    pub fn sample(&mut self, now: u64, in_use_not_ours: u64, free: u64, settle: u64) -> (r: (
+        Vec<usize>,
+        bool,
+    ))
+        requires
+            counted(*old(self)),
+        ensures
+            final(self).inputs@.len() == old(self).inputs@.len(),
+            final(self).budget.floor == old(self).budget.floor,
+            final(self).other == old(self).other,
+            final(self).hold == old(self).hold,
+            final(self).prior == old(self).prior,
+            counted(*final(self)),
+            tight(*old(self)) ==> tight(*final(self)),
+            // who is let on
+            forall|j: int|
+                0 <= j < r.0@.len() ==> {
+                    let i = #[trigger] r.0@[j] as int;
+                    &&& i < old(self).inputs@.len()
+                    &&& !old(self).inputs@[i].allowed
+                    &&& final(self).inputs@[i].allowed
+                    &&& final(self).inputs@[i].since == now
+                },
+            forall|a: int, b: int| 0 <= a < b < r.0@.len() ==> #[trigger] r.0@[a] < #[trigger] r.0@[b],
+            // and nobody else: an input's leave changes only by being let on here
+            forall|i: int|
+                0 <= i < old(self).inputs@.len() ==> {
+                    let (x, y) = (old(self).inputs@[i], #[trigger] final(self).inputs@[i]);
+                    &&& y.kind == x.kind && y.on_card == x.on_card && y.need == x.need && y.prio == x.prio
+                        && y.leaving == x.leaving
+                    &&& x.allowed ==> y.allowed
+                    &&& y.allowed && !x.allowed ==> exists|j: int| 0 <= j < r.0@.len() && #[trigger] r.0@[j] == i
+                    // the promises that are old enough are settled, the others stand
+                    &&& x.allowed ==> y.promised == if x.promised > 0 && now >= settle_at(x.since, settle) {
+                        0
+                    } else {
+                        x.promised
+                    }
+                    &&& x.allowed ==> y.since == x.since
+                },
+            // one account
+            r.0@.len() > 0 ==> sub0(free, old(self).hold) >= final(self).budget.promised + final(self).budget.floor,
+    {
+        let n = self.inputs.len();
+        let ghost e0 = self.inputs@;
+        let ghost b0 = self.budget.promised;
+        // the promises that are old enough
+        let mut k: usize = 0;
+        while k < n
+            invariant
+                k <= n,
+                n == self.inputs@.len(),
+                n == e0.len(),
+                self.budget.floor == old(self).budget.floor,
+                self.other == old(self).other,
+                self.hold == old(self).hold,
+                self.prior == old(self).prior,
+                held(self.inputs@, n as nat) <= self.budget.promised,
+                b0 - held(e0, n as nat) == self.budget.promised - held(self.inputs@, n as nat),
+                forall|i: int| k <= i < n ==> (#[trigger] self.inputs@[i]) == e0[i],
+                forall|i: int|
+                    0 <= i < k ==> (#[trigger] self.inputs@[i]) == (Input {
+                        promised: if e0[i].promised > 0 && now >= settle_at(e0[i].since, settle) {
+                            0
+                        } else {
+                            e0[i].promised
+                        },
+                        ..e0[i]
+                    }),
+            decreases n - k,
+        {
+            let x = self.inputs[k];
+            if x.promised > 0 && now >= x.since.saturating_add(settle) {
+                let ghost before = self.inputs@;
+                proof {
+                    lemma_held_one(before, k as int, n as nat);
+                }
+                self.budget.settle(x.promised);
+                self.inputs[k] = Input { promised: 0, ..x };
+                proof {
+                    lemma_held_update(before, k as int, self.inputs@[k as int], n as nat);
+                    assert(self.inputs@ == before.update(k as int, self.inputs@[k as int]));
+                }
+            }
+            k += 1;
+        }
+        let ghost e1 = self.inputs@;
+        // the decoders, measured when none is still starting
+        let mut dirty = false;
+        let mut starting = false;
+        let mut on: Vec<u32> = Vec::new();
+        let mut k: usize = 0;
+        while k < n
+            invariant
+                k <= n,
+                n == self.inputs@.len(),
+            decreases n - k,
+        {
+            if self.inputs[k].promised > 0 {
+                starting = true;
+            }
+            if self.inputs[k].on_card {
+                on.push(self.inputs[k].kind);
+            }
+            k += 1;
+        }
+        let m = on.len();
+        if !starting && m > 0 {
+            let decoders = in_use_not_ours.saturating_sub(self.other);
+            let mut all: u128 = 0;
+            let mut j: usize = 0;
+            while j < m
+                invariant
+                    j <= m,
+                    m == on@.len(),
+                    all <= j * 0xffff_ffff_ffff_ffff,
+                decreases m - j,
+            {
+                let b = self.estimate(on[j]).bytes;
+                let b1 = if b > 1 {
+                    b
+                } else {
+                    1
+                };
+                all = all + b1 as u128;
+                j += 1;
+            }
+            let den: u128 = if all > 1 {
+                all
+            } else {
+                1
+            };
+            // each kind on the card once, in the order of the kinds' keys
+            let mut last: u32 = 0;
+            let mut first = true;
+            let mut rounds: usize = 0;
+            while rounds < m
+                invariant
+                    rounds <= m,
+                    m == on@.len(),
+                    den >= 1,
+                    self.inputs@ == e1,
+                    self.budget.floor == old(self).budget.floor,
+                    self.budget.promised - held(e1, n as nat) == b0 - held(e0, n as nat),
+                    self.other == old(self).other,
+                    self.hold == old(self).hold,
+                    self.prior == old(self).prior,
+                decreases m - rounds,
+            {
+                let mut next: u32 = 0;
+                let mut found = false;
+                let mut j: usize = 0;
+                while j < m
+                    invariant
+                        j <= m,
+                        m == on@.len(),
+                    decreases m - j,
+                {
+                    let x = on[j];
+                    if (first || x > last) && (!found || x < next) {
+                        next = x;
+                        found = true;
+                    }
+                    j += 1;
+                }
+                if !found {
+                    break;
+                }
+                let kind = next;
+                // the kind's share of what was measured, per decoder of the kind
+                let mb = self.estimate(kind).bytes;
+                let mine: u128 = if mb > 1 {
+                    mb
+                } else {
+                    1
+                } as u128;
+                assert((decoders as u128) * mine <= u128::MAX) by (nonlinear_arith)
+                    requires
+                        decoders <= 0xffff_ffff_ffff_ffff,
+                        mine <= 0xffff_ffff_ffff_ffff,
+                ;
+                let each = ((decoders as u128) * mine / den) as u64;
+                let before = self.estimate(kind);
+                let en = self.est.len();
+                let mut idx: usize = en;
+                let mut j: usize = 0;
+                while j < en
+                    invariant
+                        j <= en,
+                        en == self.est@.len(),
+                        idx == en || idx < j,
+                    decreases en - j,
+                {
+                    if idx == en && self.est[j].0 == kind {
+                        idx = j;
+                    }
+                    j += 1;
+                }
+                if idx == en {
+                    self.est.push((kind, Estimate::new(before.bytes)));
+                }
+                let mut e = self.est[idx].1;
+                e.observe(each);
+                self.est[idx] = (kind, e);
+                if e.bytes != before.bytes || e.surprise != before.surprise {
+                    dirty = true;
+                }
+                last = kind;
+                first = false;
+                rounds += 1;
+            }
+        }
+        // the inputs that wait, as far as the budget grants
+        let mut let_on: Vec<usize> = Vec::new();
+        let free_now = free.saturating_sub(self.hold);
+        let mut k: usize = 0;
+        while k < n
+            invariant
+                k <= n,
+                n == self.inputs@.len(),
+                n == e0.len(),
+                n == e1.len(),
+                self.budget.floor == old(self).budget.floor,
+                self.other == old(self).other,
+                self.hold == old(self).hold,
+                self.prior == old(self).prior,
+                free_now == sub0(free, old(self).hold),
+                held(self.inputs@, n as nat) <= self.budget.promised,
+                held(e0, n as nat) == b0 && holders_on(e0) ==> held(self.inputs@, n as nat)
+                    == self.budget.promised && holders_on(self.inputs@),
+                forall|i: int| k <= i < n ==> (#[trigger] self.inputs@[i]) == e1[i],
+                forall|i: int|
+                    0 <= i < k ==> {
+                        let (x, y) = (e1[i], #[trigger] self.inputs@[i]);
+                        &&& y.kind == x.kind && y.on_card == x.on_card && y.need == x.need && y.prio == x.prio
+                            && y.leaving == x.leaving
+                        &&& x.allowed ==> y == x
+                        &&& y.allowed && !x.allowed ==> y.since == now && exists|j: int|
+                            0 <= j < let_on@.len() && #[trigger] let_on@[j] == i
+                    },
+                forall|j: int|
+                    0 <= j < let_on@.len() ==> (#[trigger] let_on@[j]) < k && !e1[let_on@[j] as int].allowed
+                        && self.inputs@[let_on@[j] as int].allowed,
+                forall|a: int, b: int| 0 <= a < b < let_on@.len() ==> #[trigger] let_on@[a] < #[trigger] let_on@[b],
+                let_on@.len() > 0 ==> free_now >= self.budget.promised + self.budget.floor,
+            decreases n - k,
+        {
+            if !self.inputs[k].allowed {
+                let want = self.promise(self.inputs[k].kind);
+                if !self.budget.grant(free_now, want, true) {
+                    break;
+                }
+                let x = self.inputs[k];
+                let ghost before = self.inputs@;
+                self.inputs[k] = Input { allowed: true, promised: want, since: now, ..x };
+                proof {
+                    lemma_held_update(before, k as int, self.inputs@[k as int], n as nat);
+                    assert(self.inputs@ == before.update(k as int, self.inputs@[k as int]));
+                    lemma_held_nonneg(before, n as nat);
+                    lemma_held_one(before, k as int, n as nat);
+                }
+                let ghost old_on = let_on@;
+                let_on.push(k);
+                proof {
+                    assert forall|i: int| 0 <= i < k + 1 implies {
+                        let (x, y) = (e1[i], #[trigger] self.inputs@[i]);
+                        y.allowed && !x.allowed ==> exists|j: int|
+                            0 <= j < let_on@.len() && #[trigger] let_on@[j] == i
+                    } by {
+                        if i < k {
+                            if self.inputs@[i].allowed && !e1[i].allowed {
+                                let j = choose|j: int| 0 <= j < old_on.len() && #[trigger] old_on[j] == i;
+                                assert(let_on@[j] == i);
+                            }
+                        } else {
+                            assert(let_on@[let_on@.len() - 1] == i);
+                        }
+                    }
+                }
+            }
+            k += 1;
+        }
+        (let_on, dirty)
+    }
+
+    /// The server waits for `bytes` of the card for itself (0: no more).
+    pub fn set_hold(&mut self, bytes: u64)
+        ensures
+            *final(self) == (Ledger { hold: bytes, ..*old(self) }),
+    {
+        self.hold = bytes;
+    }
+
+    /// The driver has no room for the `want` bytes a session's extent needs, with `free`
+    /// read (`admit::Decoders::evict`): the inputs whose decoders leave the card for it.
+    ///
+    /// Proven: each input returned could give (on the card, let on, not told to leave), is
+    /// returned once, and is not let on and is leaving afterwards; no other input changes,
+    /// and no promise, estimate or budget; the selection keeps the rule of `select` for the
+    /// inputs' importances; a ledger in which nobody leaving is let on stays so.
+    ///
+    /// **Not proven, because it does not hold**: that a tight ledger stays tight. An input
+    /// that leaves keeps the promise it holds; it is then a promise of one that is not let
+    /// on, and `sample` writes the next promise over it.
+    pub fn evict(&mut self, want: u64, free: u64) -> (r: Vec<usize>)
+        ensures
+            final(self).inputs@.len() == old(self).inputs@.len(),
+            final(self).budget == old(self).budget,
+            final(self).est@ == old(self).est@,
+            final(self).other == old(self).other,
+            final(self).hold == old(self).hold,
+            final(self).prior == old(self).prior,
+            forall|j: int|
+                0 <= j < r@.len() ==> {
+                    let i = #[trigger] r@[j] as int;
+                    &&& i < old(self).inputs@.len()
+                    &&& can_give(old(self).inputs@[i])
+                    &&& final(self).inputs@[i] == (Input { allowed: false, leaving: true, ..old(self).inputs@[i] })
+                },
+            forall|a: int, b: int| 0 <= a < b < r@.len() ==> #[trigger] r@[a] != #[trigger] r@[b],
+            forall|i: int|
+                0 <= i < old(self).inputs@.len() ==> (#[trigger] final(self).inputs@[i]) == old(self).inputs@[i]
+                    || exists|j: int| 0 <= j < r@.len() && #[trigger] r@[j] == i,
+            r@.len() > 0 ==> by_the_rule(old(self).inputs@, r@),
+            counted(*old(self)) ==> counted(*final(self)),
+            left(old(self).inputs@) ==> left(final(self).inputs@),
+    {
+        let n = self.inputs.len();
+        let ghost e0 = self.inputs@;
+        // what the decoders already told to leave will give (as the release build's sum
+        // was: it wraps)
+        let mut leaving: u64 = 0;
+        let mut i: usize = 0;
+        while i < n
+            invariant
+                i <= n,
+                n == self.inputs@.len(),
+            decreases n - i,
+        {
+            if self.inputs[i].leaving {
+                leaving = leaving.wrapping_add(self.estimate(self.inputs[i].kind).bytes);
+            }
+            i += 1;
+        }
+        let need = want.saturating_add(self.budget.floor).saturating_add(
+            self.budget.promised,
+        ).saturating_sub(free.saturating_add(leaving));
+        if need == 0 {
+            return Vec::new();
+        }
+        let mut cands: Vec<Cand> = Vec::new();
+        let mut i: usize = 0;
+        while i < n
+            invariant
+                i <= n,
+                n == self.inputs@.len(),
+                self.inputs@ == e0,
+                cands@.len() == i,
+                forall|j: int|
+                    0 <= j < i ==> (#[trigger] cands@[j]).prio == e0[j].prio && (cands@[j].most > 0 ==> can_give(
+                        e0[j],
+                    )),
+            decreases n - i,
+        {
+            let x = self.inputs[i];
+            let most = if x.on_card && x.allowed && !x.leaving {
+                self.estimate(x.kind).bytes
+            } else {
+                0
+            };
+            cands.push(Cand { prio: x.prio, most });
+            i += 1;
+        }
+        // the least important first, among equals the one let on last (the later index),
+        // until the need is covered
+        let mut taken: Vec<bool> = Vec::new();
+        let mut i: usize = 0;
+        while i < n
+            invariant
+                i <= n,
+                taken@.len() == i,
+            decreases n - i,
+        {
+            taken.push(false);
+            i += 1;
+        }
+        let mut picks: Vec<Pick> = Vec::new();
+        let mut gain: u64 = 0;
+        let mut round: usize = 0;
+        while round < n && gain < need
+            invariant
+                round <= n,
+                taken@.len() == n,
+                cands@.len() == n,
+            decreases n - round,
+        {
+            let mut best: usize = n;
+            let mut k: usize = 0;
+            while k < n
+                invariant
+                    k <= n,
+                    best <= n,
+                    taken@.len() == n,
+                    cands@.len() == n,
+                decreases n - k,
+            {
+                if cands[k].most > 0 && !taken[k] && (best == n || cands[k].prio <= cands[best].prio) {
+                    best = k;
+                }
+                k += 1;
+            }
+            if best == n {
+                break;
+            }
+            taken[best] = true;
+            gain = gain.saturating_add(cands[best].most);
+            picks.push(Pick { cand: best, gain: cands[best].most });
+            round += 1;
+        }
+        if !sound(&cands, need, &picks) {
+            return Vec::new();
+        }
+        let m = picks.len();
+        let mut out: Vec<usize> = Vec::new();
+        let mut j: usize = 0;
+        while j < m
+            invariant
+                j <= m,
+                m == picks@.len(),
+                out@.len() == j,
+                forall|a: int| 0 <= a < j ==> (#[trigger] out@[a]) == picks@[a].cand,
+            decreases m - j,
+        {
+            out.push(picks[j].cand);
+            j += 1;
+        }
+        let mut j: usize = 0;
+        while j < m
+            invariant
+                j <= m,
+                m == picks@.len(),
+                m == out@.len(),
+                n == self.inputs@.len(),
+                n == e0.len(),
+                n == cands@.len(),
+                crate::select::ok(cands@, need, picks@),
+                forall|a: int| 0 <= a < m ==> (#[trigger] out@[a]) == picks@[a].cand,
+                self.budget == old(self).budget,
+                self.est@ == old(self).est@,
+                self.other == old(self).other,
+                self.hold == old(self).hold,
+                self.prior == old(self).prior,
+                forall|a: int|
+                    0 <= a < j ==> self.inputs@[(#[trigger] out@[a]) as int] == (Input {
+                        allowed: false,
+                        leaving: true,
+                        ..e0[out@[a] as int]
+                    }),
+                forall|i: int|
+                    0 <= i < n ==> (#[trigger] self.inputs@[i]) == e0[i] || exists|a: int|
+                        0 <= a < j && #[trigger] out@[a] == i,
+                forall|i: int| 0 <= i < n ==> (#[trigger] self.inputs@[i]).promised == e0[i].promised,
+            decreases m - j,
+        {
+            let k = out[j];
+            assert(picks@[j as int].cand == k);
+            let x = self.inputs[k];
+            let ghost before = self.inputs@;
+            // (a pick is of one candidate once: this input is as it was)
+            assert(x == e0[k as int]) by {
+                if x != e0[k as int] {
+                    let a = choose|a: int| 0 <= a < j && #[trigger] out@[a] == k as int;
+                    assert(picks@[a].cand == picks@[j as int].cand);
+                }
+            }
+            self.inputs[k] = Input { allowed: false, leaving: true, ..x };
+            proof {
+                assert forall|i: int| 0 <= i < n implies (#[trigger] self.inputs@[i]) == e0[i] || exists|a: int|
+                    0 <= a < j + 1 && #[trigger] out@[a] == i by {
+                    if i == k {
+                        assert(out@[j as int] == i);
+                    } else if self.inputs@[i] != e0[i] {
+                        assert(before[i] == self.inputs@[i]);
+                        let a = choose|a: int| 0 <= a < j && #[trigger] out@[a] == i;
+                        assert(out@[a] == i);
+                    }
+                }
+                assert forall|a: int| 0 <= a < j + 1 implies self.inputs@[(#[trigger] out@[a]) as int] == (Input {
+                    allowed: false,
+                    leaving: true,
+                    ..e0[out@[a] as int]
+                }) by {
+                    if a < j {
+                        assert(picks@[a].cand != picks@[j as int].cand);
+                        assert(self.inputs@[out@[a] as int] == before[out@[a] as int]);
+                    }
+                }
+            }
+            j += 1;
+        }
+        proof {
+            lemma_held_same(e0, self.inputs@, n as nat);
+            if m > 0 {
+                assert(by_the_rule(e0, out@));
+            }
+        }
+        out
+    }
+
+    /// Inputs let onto the card, and inputs in all.
+    pub fn counts(&self) -> (r: (usize, usize))
+        ensures
+            r.1 == self.inputs@.len(),
+            r.0 <= r.1,
+    {
+        let n = self.inputs.len();
+        let mut c: usize = 0;
+        let mut i: usize = 0;
+        while i < n
+            invariant
+                i <= n,
+                n == self.inputs@.len(),
+                c <= i,
+            decreases n - i,
+        {
+            if self.inputs[i].allowed {
+                c += 1;
+            }
+            i += 1;
+        }
+        (c, n)
+    }
+}
+
+/// `a - b`, or 0.
+pub open spec fn sub0(a: u64, b: u64) -> int {
+    if a >= b {
+        a - b
+    } else {
+        0
+    }
+}
+
+/// When a promise made at `since` is `settle` old (the time saturates).
+pub open spec fn settle_at(since: u64, settle: u64) -> int {
+    if since + settle > u64::MAX {
+        u64::MAX as int
+    } else {
+        since + settle
+    }
+}
+
+/// Inputs that hold nothing hold nothing together.
+pub proof fn lemma_zero(s: Seq<Input>, n: nat)
+    requires
+        n <= s.len(),
+        forall|i: int| 0 <= i < n ==> (#[trigger] s[i]).promised == 0,
+    ensures
+        held(s, n) == 0,
+    decreases n,
+{
+    if n > 0 {
+        lemma_zero(s, (n - 1) as nat);
+    }
+}
+
+} // verus!

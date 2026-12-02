@@ -442,3 +442,18 @@ fn regions_do_not_overlap_and_end_is_the_size() {
     assert_eq!(round_up(65, 64), Some(128));
     assert_eq!(round_up(u64::MAX, 64), None);
 }
+
+/// FINDING (the contracts written from SPEC alone, `blind::strict_is` against `select::ok`;
+/// Verus refuses it as a postcondition of `sound`). SPEC §12.1, "exactly": "a program steps
+/// only when every program of a lower `priority` is on the rung of its ladder that sheds
+/// the most work, and that was not enough". The checked rule asks only that those below
+/// *could* not have covered the need, not that they give: a selection that spares the
+/// less important altogether passes. (`overload::choose` and `Decoders::evict` do take the
+/// less important first; nothing checks that they do.) Ignored: the code is as it was.
+#[test]
+#[ignore = "finding: sound passes a selection that spares the less important"]
+fn a_selection_that_spares_the_less_important_is_not_sound() {
+    let c = vec![Cand { prio: 0, most: 10 }, Cand { prio: 1, most: 100 }];
+    // need 100: the more important gives it all, the less important nothing
+    assert!(!sound(&c, 100, &vec![Pick { cand: 1, gain: 100 }]));
+}

@@ -33,8 +33,6 @@
 
 use vstd::prelude::*;
 
-use crate::blind::{self, BudgetV, Bytes, EstimateV};
-
 verus! {
 
 /// The budget of one card.
@@ -48,8 +46,8 @@ pub struct Budget {
 
 impl Budget {
     /// The budget as the contracts written from SPEC alone see it (`blind`).
-    pub open spec fn v(self) -> BudgetV {
-        BudgetV { floor: Bytes(self.floor as nat), promised: Bytes(self.promised as nat) }
+    pub open spec fn v(self) -> crate::blind::BudgetV {
+        crate::blind::BudgetV { floor: crate::blind::Bytes(self.floor as nat), promised: crate::blind::Bytes(self.promised as nat) }
     }
 
     /// A budget with nothing promised.
@@ -57,7 +55,7 @@ impl Budget {
         ensures
             r.floor == floor,
             r.promised == 0,
-            blind::post_budget_new(Bytes(floor as nat), r.v()),
+            crate::blind::post_budget_new(crate::blind::Bytes(floor as nat), r.v()),
     {
         Budget { floor, promised: 0 }
     }
@@ -78,10 +76,10 @@ impl Budget {
             r ==> free - want >= old(self).promised + old(self).floor,
             // and with the new promise counted, the free memory read still holds everything
             r ==> free >= final(self).promised + final(self).floor,
-            blind::post_grant(
+            crate::blind::post_grant(
                 old(self).v(),
-                Bytes(free as nat),
-                Bytes(want as nat),
+                crate::blind::Bytes(free as nat),
+                crate::blind::Bytes(want as nat),
                 promise,
                 final(self).v(),
                 r,
@@ -119,9 +117,9 @@ impl Budget {
             },
             // (the ledger's reading: a holder settles what it holds; then nothing is
             // hidden by the floor at zero. Whether the callers keep it: `ledger`)
-            blind::pre_settle(old(self).v(), Bytes(bytes as nat)) ==> blind::post_settle(
+            crate::blind::pre_settle(old(self).v(), crate::blind::Bytes(bytes as nat)) ==> crate::blind::post_settle(
                 old(self).v(),
-                Bytes(bytes as nat),
+                crate::blind::Bytes(bytes as nat),
                 final(self).v(),
             ),
     {
@@ -146,10 +144,10 @@ pub struct Estimate {
 
 impl Estimate {
     /// The estimate as the contracts written from SPEC alone see it (`blind`).
-    pub open spec fn v(self) -> EstimateV {
-        EstimateV {
-            bytes: Bytes(self.bytes as nat),
-            surprise: Bytes(self.surprise as nat),
+    pub open spec fn v(self) -> crate::blind::EstimateV {
+        crate::blind::EstimateV {
+            bytes: crate::blind::Bytes(self.bytes as nat),
+            surprise: crate::blind::Bytes(self.surprise as nat),
             seen: self.seen as nat,
         }
     }
@@ -160,7 +158,7 @@ impl Estimate {
             r.bytes == prior,
             r.surprise == 0,
             r.seen == 0,
-            blind::post_estimate_new(Bytes(prior as nat), r.v()),
+            crate::blind::post_estimate_new(crate::blind::Bytes(prior as nat), r.v()),
     {
         Estimate { bytes: prior, surprise: 0, seen: 0 }
     }
@@ -198,7 +196,7 @@ impl Estimate {
             } else {
                 old(self).seen
             },
-            blind::post_observe(old(self).v(), Bytes(measured as nat), final(self).v()),
+            crate::blind::post_observe(old(self).v(), crate::blind::Bytes(measured as nat), final(self).v()),
     {
         if measured > self.bytes {
             let over = measured - self.bytes;
@@ -222,10 +220,10 @@ impl Estimate {
                 Some(p) => p == self.bytes + self.surprise,
                 None => self.bytes + self.surprise > u64::MAX,
             },
-            blind::post_promise(
+            crate::blind::post_promise(
                 self.v(),
                 match r {
-                    Some(p) => Some(Bytes(p as nat)),
+                    Some(p) => Some(crate::blind::Bytes(p as nat)),
                     None => None,
                 },
             ),

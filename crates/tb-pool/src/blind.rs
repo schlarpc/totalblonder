@@ -15,6 +15,11 @@
 //!
 //! "VAGUE n" marks a place where SPEC does not decide; the list is at the end.
 
+#![allow(
+    missing_docs,
+    reason = "a contract file: each item cites the sentence it transcribes"
+)]
+
 use vstd::prelude::*;
 
 verus! {
