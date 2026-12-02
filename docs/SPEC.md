@@ -3840,7 +3840,12 @@ says (below). *restart*: refused.
   promise ends two seconds on. **What each gives:** an input whose decoder is on the card
   gives its kind's estimate, when its decoder has left (until its thread says so it is
   *leaving*, and counted as about to give); an input that was let on and whose decoder is
-  not on the card yet gives the promise it holds, at once. (This paragraph said until
+  not on the card yet gives the promise it holds, at once. **Only as many as needed:**
+  they are taken in the order of importance, the least first and among equals the one let
+  on last, until the need is covered; of the importance of the last one taken, one whose
+  leaving the need does not take stays (a small decoder taken before a large one that
+  covers the need alone: `nobody_leaves_whom_the_need_does_not_take`; until 2026-12-02 it
+  left too). Those of less importance all leave: that is the rule. (This paragraph said until
   2026-12-02: "the extent, the floor and what is promised, less what is free". While
   decoders were starting that counted their memory twice, once as taken and once as
   promised, and their regions with it: an extent 56 MiB short took all eight decoders of

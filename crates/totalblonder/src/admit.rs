@@ -1002,6 +1002,51 @@ mod tests {
         assert!(d.evict(1 << 63, 0).is_empty());
     }
 
+    /// FOUND by an audit against `blind::minimal` ("only as many as needed": decoders are
+    /// taken off the card "for the bytes an extent needs"), fixed 2026-12-02. Those of one
+    /// importance left one after another until the need was covered, and all of them
+    /// then left: a small decoder taken first was not needed once a large one after it
+    /// covered the need alone. Now nobody of the most important class that gives leaves
+    /// whose leaving the need does not take. (Those of less importance all leave: that
+    /// is the rule of priorities, `tb_pool::select`.)
+    #[test]
+    fn nobody_leaves_whom_the_need_does_not_take() {
+        let (small, large) = (kind_key(&sd()), 3);
+        let saved = Saved {
+            kinds: vec![(small, 10 * MIB, 0), (large, 50 * MIB, 0)],
+            region: 0,
+        };
+        let mut d = Decoders::new(512 * MIB, 144 * MIB, &saved);
+        let (on, _) = d.start(0, 4_000 * MIB, 4, 0, 0);
+        assert!(on.iter().all(|x| *x));
+        // inputs 0 and 3 are less important; 1 has a large decoder, 2 a small one
+        for (i, (kind, prio)) in [(small, 0), (large, 1), (small, 1), (small, 0)]
+            .into_iter()
+            .enumerate()
+        {
+            d.report(i, kind, true, 0, prio);
+        }
+        assert!(d.sample(HZ, 80 * MIB, 2_000 * MIB).is_empty());
+        assert!(d.sample(3 * HZ, 80 * MIB, 2_000 * MIB).is_empty());
+        assert_eq!(d.promised(), 0);
+        // 70 MiB short: the two less important give 20, the large one the other 50; the
+        // small one beside it is not needed
+        d.set_hold(256 * MIB);
+        let free = 512 * MIB + 256 * MIB - 70 * MIB;
+        assert_eq!(d.evict(256 * MIB, free), [3, 0, 1]);
+        // 5 MiB short of the next: the small one covers it
+        report_left(&mut d, &[0, 1, 3], small);
+        let free = 512 * MIB + 256 * MIB - 5 * MIB;
+        assert_eq!(d.evict(256 * MIB, free), [2]);
+    }
+
+    /// The inputs `off` report that their decoders have left the card.
+    fn report_left(d: &mut Decoders, off: &[usize], kind: u32) {
+        for &i in off {
+            d.report(i, kind, false, 0, 0);
+        }
+    }
+
     /// The state file is read with bounds: an estimate, margin or region no card could
     /// hold is not taken, nor the kind that is no kind, nor a kind a second time, nor
     /// more kinds than any plant has; what a run writes is read back as it was.

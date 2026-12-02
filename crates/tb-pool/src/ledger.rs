@@ -58,7 +58,11 @@
 //! start its region a third): an extent 56 MiB short took all eight decoders off the card
 //! (`an_eviction_while_decoders_start_takes_what_is_short`). One that leaves gives its
 //! kind's estimate if its decoder is on the card (when it has left); if it is not, the
-//! promise it holds, at once.
+//! promise it holds, at once. They are taken in the order of importance, the least first
+//! and among equals the one let on last, until the need is covered; then, of the
+//! importance of the last one taken, whoever the need does not take stays (not proven:
+//! `admit::tests::nobody_leaves_whom_the_need_does_not_take`). What is proven of the
+//! selection is the rule of `select`, which is run on it.
 //!
 //! **The measurement** (not a contract here: tests have it, `admit::tests`). What the
 //! decoders hold is read against the threads' reports, which are up to a second old and
@@ -1057,7 +1061,7 @@ impl Ledger {
             taken.push(false);
             i += 1;
         }
-        let mut picks: Vec<Pick> = Vec::new();
+        let mut first: Vec<Pick> = Vec::new();
         let mut gain: u64 = 0;
         let mut round: usize = 0;
         while round < n && gain < need
@@ -1065,6 +1069,7 @@ impl Ledger {
                 round <= n,
                 taken@.len() == n,
                 cands@.len() == n,
+                forall|j: int| 0 <= j < first@.len() ==> (#[trigger] first@[j]).cand < n,
             decreases n - round,
         {
             let mut best: usize = n;
@@ -1087,8 +1092,39 @@ impl Ledger {
             }
             taken[best] = true;
             gain = gain.saturating_add(cands[best].most);
-            picks.push(Pick { cand: best, gain: cands[best].most });
+            first.push(Pick { cand: best, gain: cands[best].most });
             round += 1;
+        }
+        // Only as many as needed. Those less important than the last one taken all leave
+        // (the rule of priorities); of its own importance, one whose leaving the need does
+        // not take stays: a small decoder taken before a large one that covers the need
+        // alone.
+        let m0 = first.len();
+        let mut picks: Vec<Pick> = Vec::new();
+        if m0 > 0 {
+            let top = cands[first[m0 - 1].cand].prio;
+            let mut j: usize = 0;
+            while j < m0
+                invariant
+                    j <= m0,
+                    m0 == first@.len(),
+                    cands@.len() == n,
+                    forall|j: int| 0 <= j < first@.len() ==> (#[trigger] first@[j]).cand < n,
+                decreases m0 - j,
+            {
+                let pk = first[j];
+                let mut stays = false;
+                if cands[pk.cand].prio == top && gain >= pk.gain {
+                    if gain - pk.gain >= need {
+                        gain = gain - pk.gain;
+                        stays = true;
+                    }
+                }
+                if !stays {
+                    picks.push(pk);
+                }
+                j += 1;
+            }
         }
         if !sound(&cands, need, &picks) {
             return Vec::new();
