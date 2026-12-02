@@ -3,23 +3,24 @@
 //! `admit::Decoders` holds one and calls it; what `admit` keeps for itself is what touches
 //! the state file (the region kept, what changed since it was written).
 //!
-//! This is the bookkeeping that was `admit.rs`'s own until 2026-12-02, moved here unchanged
-//! in what it does so that Verus checks the code the server runs: the iterator chains are
-//! loops, the sort of an eviction's order is a search for the next candidate, the sum of
-//! what the leaving give wraps as the release build's did. The server's test
-//! `admit::tests::the_ledger_does_what_admit_did` runs this beside the code as it was, over
-//! random sequences of calls.
+//! This is the bookkeeping that was `admit.rs`'s own until 2026-12-02, moved here so that
+//! Verus checks the code the server runs: the iterator chains are loops, the sort of an
+//! eviction's order is a search for the next candidate, the sum of what the leaving give
+//! wraps as the release build's did. It was moved unchanged in what it did (a test ran it
+//! beside the code as it was); since then it differs where the contracts found that code
+//! wrong, and the server's test `admit::tests::the_ledger_keeps_its_invariants` checks the
+//! steps' preconditions and answers over random sequences of calls.
 //!
 //! The contracts are those written from SPEC alone (`blind`, section F), as far as the code
 //! keeps them:
 //!
 //! - **Every promise an input holds is in the budget** ([`counted`]): kept by every step.
 //! - **The budget holds nothing but what the inputs hold, and only an input that is let on
-//!   holds a promise** ([`tight`]): kept by `start`, `report` and `sample`. **Not kept by
-//!   `evict`**: it takes an input off the card without settling the promise the input
-//!   holds, and the next `sample` that lets the input on again writes a new promise over
-//!   the old one, which the budget then counts for good (the server's test
-//!   `a_promise_is_not_lost_when_its_holder_leaves_and_comes_back`, ignored).
+//!   holds a promise** ([`tight`]): kept by every step. `evict` settles the promise of each
+//!   input it takes off the card: the input gave it up (the server's test
+//!   `a_promise_is_not_lost_when_its_holder_leaves_and_comes_back`; until 2026-12-02 the
+//!   promise stayed with an input that was not let on, the next promise was written over
+//!   it, and the budget counted the first for good).
 //! - **One told to leave is not let on** ([`left`]): kept by `start`, `report` and `evict`.
 //!   **Not kept by `sample`**: it lets an input on again that is still leaving, and the
 //!   mark stays (`one_told_to_leave_and_let_on_again_can_leave_again`, ignored).
@@ -773,17 +774,17 @@ impl Ledger {
     /// read (`admit::Decoders::evict`): the inputs whose decoders leave the card for it.
     ///
     /// Proven: each input returned could give (on the card, let on, not told to leave), is
-    /// returned once, and is not let on and is leaving afterwards; no other input changes,
-    /// and no promise, estimate or budget; the selection keeps the rule of `select` for the
-    /// inputs' importances; a ledger in which nobody leaving is let on stays so.
-    ///
-    /// **Not proven, because it does not hold**: that a tight ledger stays tight. An input
-    /// that leaves keeps the promise it holds; it is then a promise of one that is not let
-    /// on, and `sample` writes the next promise over it.
+    /// returned once, and is not let on and is leaving afterwards, and the promise it held
+    /// is settled (it gave it up: `blind::post_evict`); no other input changes, and no
+    /// estimate; the selection keeps the rule of `select` for the inputs' importances; a
+    /// ledger in which nobody leaving is let on stays so, and a tight ledger stays tight:
+    /// the budget is lowered by exactly what those who leave held.
     pub fn evict(&mut self, want: u64, free: u64) -> (r: Vec<usize>)
+        requires
+            counted(*old(self)),
         ensures
             final(self).inputs@.len() == old(self).inputs@.len(),
-            final(self).budget == old(self).budget,
+            final(self).budget.floor == old(self).budget.floor,
             final(self).est@ == old(self).est@,
             final(self).other == old(self).other,
             final(self).hold == old(self).hold,
@@ -793,18 +794,28 @@ impl Ledger {
                     let i = #[trigger] r@[j] as int;
                     &&& i < old(self).inputs@.len()
                     &&& can_give(old(self).inputs@[i])
-                    &&& final(self).inputs@[i] == (Input { allowed: false, leaving: true, ..old(self).inputs@[i] })
+                    &&& final(self).inputs@[i] == (Input {
+                        allowed: false,
+                        leaving: true,
+                        promised: 0,
+                        ..old(self).inputs@[i]
+                    })
                 },
             forall|a: int, b: int| 0 <= a < b < r@.len() ==> #[trigger] r@[a] != #[trigger] r@[b],
             forall|i: int|
                 0 <= i < old(self).inputs@.len() ==> (#[trigger] final(self).inputs@[i]) == old(self).inputs@[i]
                     || exists|j: int| 0 <= j < r@.len() && #[trigger] r@[j] == i,
             r@.len() > 0 ==> by_the_rule(old(self).inputs@, r@),
-            counted(*old(self)) ==> counted(*final(self)),
+            counted(*final(self)),
+            // the promises of those who leave are settled, and nothing else
+            final(self).budget.promised - held(final(self).inputs@, final(self).inputs@.len()) == old(self).budget.promised
+                - held(old(self).inputs@, old(self).inputs@.len()),
+            tight(*old(self)) ==> tight(*final(self)),
             left(old(self).inputs@) ==> left(final(self).inputs@),
     {
         let n = self.inputs.len();
         let ghost e0 = self.inputs@;
+        let ghost b0 = self.budget.promised;
         // what the decoders already told to leave will give (as the release build's sum
         // was: it wraps)
         let mut leaving: u64 = 0;
@@ -923,21 +934,23 @@ impl Ledger {
                 n == cands@.len(),
                 crate::select::ok(cands@, need, picks@),
                 forall|a: int| 0 <= a < m ==> (#[trigger] out@[a]) == picks@[a].cand,
-                self.budget == old(self).budget,
+                self.budget.floor == old(self).budget.floor,
                 self.est@ == old(self).est@,
                 self.other == old(self).other,
                 self.hold == old(self).hold,
                 self.prior == old(self).prior,
+                held(self.inputs@, n as nat) <= self.budget.promised,
+                self.budget.promised - held(self.inputs@, n as nat) == b0 - held(e0, n as nat),
                 forall|a: int|
                     0 <= a < j ==> self.inputs@[(#[trigger] out@[a]) as int] == (Input {
                         allowed: false,
                         leaving: true,
+                        promised: 0,
                         ..e0[out@[a] as int]
                     }),
                 forall|i: int|
                     0 <= i < n ==> (#[trigger] self.inputs@[i]) == e0[i] || exists|a: int|
                         0 <= a < j && #[trigger] out@[a] == i,
-                forall|i: int| 0 <= i < n ==> (#[trigger] self.inputs@[i]).promised == e0[i].promised,
             decreases m - j,
         {
             let k = out[j];
@@ -951,8 +964,15 @@ impl Ledger {
                     assert(picks@[a].cand == picks@[j as int].cand);
                 }
             }
-            self.inputs[k] = Input { allowed: false, leaving: true, ..x };
+            // (it gives up the promise it holds: settled here, by its holder, once)
             proof {
+                lemma_held_one(before, k as int, n as nat);
+            }
+            self.budget.settle(x.promised);
+            self.inputs[k] = Input { allowed: false, leaving: true, promised: 0, ..x };
+            proof {
+                lemma_held_update(before, k as int, self.inputs@[k as int], n as nat);
+                assert(self.inputs@ == before.update(k as int, self.inputs@[k as int]));
                 assert forall|i: int| 0 <= i < n implies (#[trigger] self.inputs@[i]) == e0[i] || exists|a: int|
                     0 <= a < j + 1 && #[trigger] out@[a] == i by {
                     if i == k {
@@ -966,6 +986,7 @@ impl Ledger {
                 assert forall|a: int| 0 <= a < j + 1 implies self.inputs@[(#[trigger] out@[a]) as int] == (Input {
                     allowed: false,
                     leaving: true,
+                    promised: 0,
                     ..e0[out@[a] as int]
                 }) by {
                     if a < j {
@@ -977,9 +998,19 @@ impl Ledger {
             j += 1;
         }
         proof {
-            lemma_held_same(e0, self.inputs@, n as nat);
             if m > 0 {
                 assert(by_the_rule(e0, out@));
+            }
+            // (a holder is let on: one that left holds nothing, the others are as they were)
+            assert(holders_on(e0) ==> holders_on(self.inputs@)) by {
+                if holders_on(e0) {
+                    assert forall|i: int| 0 <= i < n && (#[trigger] self.inputs@[i]).promised > 0 implies self.inputs@[i].allowed by {
+                        if self.inputs@[i] != e0[i] {
+                            let a = choose|a: int| 0 <= a < m && #[trigger] out@[a] == i;
+                            assert(self.inputs@[out@[a] as int].promised == 0);
+                        }
+                    }
+                }
             }
         }
         out

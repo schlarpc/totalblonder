@@ -238,16 +238,6 @@ impl Decoders {
         self.ledger.counts()
     }
 
-    /// Everything the ledger holds, to compare.
-    #[cfg(test)]
-    fn dump(&self) -> String {
-        let l = &self.ledger;
-        format!(
-            "{:?} {:?} {:?} {} {}",
-            l.budget, l.est, l.inputs, l.other, l.hold
-        )
-    }
-
     /// What the budget counts as promised.
     #[cfg(test)]
     pub(crate) fn promised(&self) -> u64 {
@@ -270,327 +260,6 @@ impl Decoders {
                 self.kept_region
             },
         })
-    }
-}
-
-/// The ledger as it was in this file until it moved to `tb_pool::ledger`, word for word:
-/// what `the_ledger_does_what_admit_did` runs the moved code against.
-#[cfg(test)]
-#[allow(dead_code)]
-mod reference {
-    use tb_pool::budget::{Budget, Estimate};
-
-    use super::{REGION_LEAST, SETTLE, Saved, UNKNOWN};
-
-    #[derive(Debug, Clone, Copy, Default)]
-    struct Input {
-        kind: u32,
-        /// Its decoder runs on the card now (the decoder thread's report).
-        on_card: bool,
-        /// It may: the budget granted it.
-        allowed: bool,
-        /// What is promised to it and not yet settled, and since when.
-        promised: u64,
-        since: u64,
-        /// The picture region it needs, as reported.
-        need: u64,
-        /// Its program's importance, as reported.
-        prio: i32,
-        /// It was told to leave the card and its thread has not reported that it has.
-        leaving: bool,
-    }
-
-    /// The ledger of the decoders on one card.
-    #[derive(Debug)]
-    pub struct Decoders {
-        pub budget: Budget,
-        prior: u64,
-        est: Vec<(u32, Estimate)>,
-        inputs: Vec<Input>,
-        /// Bytes in use on the card that are neither the server's nor the decoders'.
-        other: u64,
-        /// The largest picture region this run's inputs need, by their pictures as decoded.
-        region: u64,
-        /// What the last run kept of it.
-        kept_region: u64,
-        /// Something changed that the state file does not have.
-        dirty: bool,
-        /// Bytes of the card the server waits to take for itself (an extent a session needs):
-        /// no input is let on with them.
-        hold: u64,
-    }
-
-    impl Decoders {
-        /// A ledger that keeps `floor` bytes of the card free, takes a decoder of a kind never
-        /// measured to need `prior` bytes, and starts from what the last run left.
-        pub fn new(floor: u64, prior: u64, saved: &Saved) -> Decoders {
-            let est = saved
-                .kinds
-                .iter()
-                .map(|&(k, bytes, surprise)| {
-                    (
-                        k,
-                        Estimate {
-                            bytes,
-                            surprise,
-                            seen: 1,
-                        },
-                    )
-                })
-                .collect();
-            Decoders {
-                budget: Budget::new(floor),
-                prior,
-                est,
-                inputs: Vec::new(),
-                other: 0,
-                region: 0,
-                kept_region: saved.region,
-                dirty: false,
-                hold: 0,
-            }
-        }
-
-        fn estimate(&self, kind: u32) -> Estimate {
-            let of = |k| self.est.iter().find(|(x, _)| *x == k).map(|(_, e)| *e);
-            // a kind never measured: as the kinds that were, at their largest; else the prior
-            of(kind).unwrap_or_else(|| {
-                self.est
-                    .iter()
-                    .map(|(_, e)| *e)
-                    .max_by_key(|e| e.bytes.saturating_add(e.surprise))
-                    .unwrap_or(Estimate::new(self.prior))
-            })
-        }
-
-        /// What is promised to a decoder of `kind`: its estimate and margin.
-        pub fn promise(&self, kind: u32) -> u64 {
-            self.estimate(kind).promise().unwrap_or(u64::MAX)
-        }
-
-        /// The picture region the last run's inputs needed (0: none kept).
-        pub fn region_kept(&self) -> u64 {
-            self.kept_region
-        }
-
-        /// At start, before any decoder runs: `in_use_not_ours` bytes of the card are in use
-        /// that the server does not hold (other processes'), `free` are free. Which of `n`
-        /// inputs get a decoder on the card, and the bytes of the picture region each of them
-        /// gets (which the server allocates right after).
-        ///
-        /// Decoders come before regions: a decoder that does not fit sends its input to
-        /// software, a region too small only sends pictures through host memory. So the
-        /// region is `region` (what the inputs' pictures needed in the last run, or the
-        /// fallback) only as far as every input's decoder still fits beside it: at most each
-        /// input's share of the free memory less its decoder's promise, and at least
-        /// [`REGION_LEAST`]. And a decoder is promised no more than the prior here, whatever
-        /// was kept: **what a run keeps never lets fewer inputs onto the card at the next
-        /// start than a start with nothing kept would** (test
-        /// `what_is_kept_never_admits_fewer`); inputs a too-low promise lets on are measured
-        /// within seconds, and a worker the card refuses decodes in software by itself.
-        pub fn start(
-            &mut self,
-            in_use_not_ours: u64,
-            free: u64,
-            n: usize,
-            region: u64,
-            now: u64,
-        ) -> (Vec<bool>, u64) {
-            self.other = in_use_not_ours;
-            self.inputs = vec![Input::default(); n];
-            let promise = self.promise(UNKNOWN).min(self.prior);
-            let share = free.saturating_sub(self.budget.floor) / (n.max(1) as u64);
-            let room = share.saturating_sub(promise) & !((1 << 20) - 1);
-            let region = region.min(room.max(REGION_LEAST));
-            let want = promise.saturating_add(region);
-            let on = self
-                .inputs
-                .iter_mut()
-                .map(|i| {
-                    if self.budget.grant(free, want, true) {
-                        (i.allowed, i.promised, i.since) = (true, want, now);
-                    }
-                    i.allowed
-                })
-                .collect();
-            (on, region)
-        }
-
-        /// What decoder thread `index` reports: its input's kind (once its pictures are seen),
-        /// whether its decoder runs on the card now, and the picture region it needs.
-        pub fn report(&mut self, index: usize, kind: u32, on_card: bool, need: u64, prio: i32) {
-            if let Some(i) = self.inputs.get_mut(index) {
-                (i.kind, i.on_card, i.need, i.prio) = (kind, on_card, need, prio);
-                i.leaving &= on_card;
-            }
-            // (this run's inputs, as they are now: a need an input no longer has is forgotten)
-            let most = self.inputs.iter().map(|i| i.need).max().unwrap_or(0);
-            if most != self.region && most > 0 {
-                self.region = most;
-                self.dirty = true;
-            }
-        }
-
-        /// Once a second: `in_use_not_ours` and `free` as just read. Settles the promises that
-        /// are old enough, measures the decoders when none is still starting, and lets the
-        /// inputs that wait onto the card as far as the budget grants: their indices.
-        pub fn sample(&mut self, now: u64, in_use_not_ours: u64, free: u64) -> Vec<usize> {
-            for i in &mut self.inputs {
-                if i.promised > 0 && now >= i.since.saturating_add(SETTLE) {
-                    self.budget.settle(i.promised);
-                    i.promised = 0;
-                }
-            }
-            let starting = self.inputs.iter().any(|i| i.promised > 0);
-            let on: Vec<u32> = self
-                .inputs
-                .iter()
-                .filter(|i| i.on_card)
-                .map(|i| i.kind)
-                .collect();
-            if !starting && !on.is_empty() {
-                let decoders = in_use_not_ours.saturating_sub(self.other);
-                let all: u128 = on
-                    .iter()
-                    .map(|k| u128::from(self.estimate(*k).bytes.max(1)))
-                    .sum();
-                let mut kinds = on.clone();
-                kinds.sort_unstable();
-                kinds.dedup();
-                for k in kinds {
-                    // the kind's share of what was measured, per decoder of the kind
-                    let mine = u128::from(self.estimate(k).bytes.max(1));
-                    let each = (u128::from(decoders) * mine / all.max(1)) as u64;
-                    let before = self.estimate(k);
-                    let e = match self.est.iter_mut().find(|(x, _)| *x == k) {
-                        Some((_, e)) => e,
-                        None => {
-                            self.est.push((k, Estimate::new(before.bytes)));
-                            let last = self.est.len() - 1;
-                            &mut self.est[last].1
-                        }
-                    };
-                    e.observe(each);
-                    self.dirty |= (e.bytes, e.surprise) != (before.bytes, before.surprise);
-                }
-            }
-            let mut let_on = Vec::new();
-            for k in 0..self.inputs.len() {
-                if self.inputs[k].allowed {
-                    continue;
-                }
-                let want = self.promise(self.inputs[k].kind);
-                if !self
-                    .budget
-                    .grant(free.saturating_sub(self.hold), want, true)
-                {
-                    break;
-                }
-                let i = &mut self.inputs[k];
-                (i.allowed, i.promised, i.since) = (true, want, now);
-                let_on.push(k);
-            }
-            let_on
-        }
-
-        /// The server waits for `bytes` of the card for itself (0: no more): until then no
-        /// input is let on with them.
-        pub fn set_hold(&mut self, bytes: u64) {
-            self.hold = bytes;
-        }
-
-        /// The driver has no room for the `want` bytes a session's extent needs, with `free`
-        /// read: the inputs whose decoders leave the card for it, to software (SPEC §13.4).
-        ///
-        /// Sessions come first: a program on air is coded, and a decoder on the card is a saving
-        /// of CPU time. What must come free is `want`, the floor and what is promised, less what
-        /// is free and what the decoders already told to leave will give. The decoders of the
-        /// least important programs leave first (among equals, the one let on last), each
-        /// giving its kind's estimate. The selection is carried out only if it keeps the rule
-        /// proven in `tb_pool::select`: nobody leaves while less important ones together could
-        /// have covered the need. Inputs are degraded by this, never refused; they are let on
-        /// again when the card has room (and nothing is held).
-        pub fn evict(&mut self, want: u64, free: u64) -> Vec<usize> {
-            use tb_pool::select::{Cand, Pick, sound};
-            let leaving: u64 = self
-                .inputs
-                .iter()
-                .filter(|i| i.leaving)
-                .map(|i| self.estimate(i.kind).bytes)
-                .sum();
-            let need = want
-                .saturating_add(self.budget.floor)
-                .saturating_add(self.budget.promised)
-                .saturating_sub(free.saturating_add(leaving));
-            if need == 0 {
-                return Vec::new();
-            }
-            let cands: Vec<Cand> = self
-                .inputs
-                .iter()
-                .map(|i| Cand {
-                    prio: i.prio,
-                    most: match i.on_card && i.allowed && !i.leaving {
-                        true => self.estimate(i.kind).bytes,
-                        false => 0,
-                    },
-                })
-                .collect();
-            let mut order: Vec<usize> = (0..cands.len()).filter(|&k| cands[k].most > 0).collect();
-            order.sort_by_key(|&k| (cands[k].prio, std::cmp::Reverse(k)));
-            let (mut picks, mut gain) = (Vec::new(), 0u64);
-            for k in order {
-                if gain >= need {
-                    break;
-                }
-                gain = gain.saturating_add(cands[k].most);
-                picks.push(Pick {
-                    cand: k,
-                    gain: cands[k].most,
-                });
-            }
-            if !sound(&cands, need, &picks) {
-                return Vec::new();
-            }
-            let out: Vec<usize> = picks.iter().map(|p| p.cand).collect();
-            for &k in &out {
-                (self.inputs[k].allowed, self.inputs[k].leaving) = (false, true);
-            }
-            out
-        }
-
-        /// Everything the ledger holds, to compare.
-        pub fn dump(&self) -> String {
-            format!(
-                "{:?} {:?} {:?} {} {}",
-                self.budget, self.est, self.inputs, self.other, self.hold
-            )
-        }
-
-        /// Inputs let onto the card, and inputs in all.
-        pub fn counts(&self) -> (usize, usize) {
-            (
-                self.inputs.iter().filter(|i| i.allowed).count(),
-                self.inputs.len(),
-            )
-        }
-
-        /// What to keep for the next start, if it changed since this was last asked.
-        pub fn take_saved(&mut self) -> Option<Saved> {
-            std::mem::take(&mut self.dirty).then(|| Saved {
-                kinds: self
-                    .est
-                    .iter()
-                    .filter(|(k, _)| *k != UNKNOWN)
-                    .map(|(k, e)| (*k, e.bytes, e.surprise))
-                    .collect(),
-                region: if self.region > 0 {
-                    self.region
-                } else {
-                    self.kept_region
-                },
-            })
-        }
     }
 }
 
@@ -860,10 +529,25 @@ mod tests {
         }
     }
 
-    /// The ledger in `tb_pool::ledger` (checked by Verus) beside the code as it was in this
-    /// file, through random sequences of calls: the same answers, the same state.
+    /// What the ledger holds, checked as the contracts state it (`tb_pool::ledger::tight`:
+    /// the budget counts what the inputs hold and nothing else, and only an input that is
+    /// let on holds a promise).
+    fn check(d: &Decoders, what: &str) {
+        let l = &d.ledger;
+        let held: u128 = l.inputs.iter().map(|i| u128::from(i.promised)).sum();
+        assert_eq!(held, u128::from(l.budget.promised), "{what}: {l:?}");
+        for i in &l.inputs {
+            assert!(i.promised == 0 || i.allowed, "{what}: {i:?}");
+        }
+    }
+
+    /// The preconditions of the ledger's steps (`tb_pool::ledger`, checked by Verus) are
+    /// its own invariants: through random sequences of calls, as the hub makes them, they
+    /// hold before every step, and each answer is what the contracts say of it. (Until the
+    /// findings below were fixed this test compared the ledger with the code as it was in
+    /// this file, answer by answer; that code had the faults.)
     #[test]
-    fn the_ledger_does_what_admit_did() {
+    fn the_ledger_keeps_its_invariants() {
         let mut x = 0x0123_4567_89AB_CDEFu64;
         let mut rnd = |n: u64| {
             x ^= x >> 12;
@@ -881,62 +565,61 @@ mod tests {
             };
             let floor = [512 * MIB, 0, 100 * MIB][rnd(3) as usize];
             let prior = [144 * MIB, 20 * MIB, 0][rnd(3) as usize];
-            let mut a = Decoders::new(floor, prior, &saved);
-            let mut b = reference::Decoders::new(floor, prior, &saved);
+            let mut d = Decoders::new(floor, prior, &saved);
             let n = rnd(12) as usize;
             let (other, free, region) = (rnd(500) * MIB, rnd(3_000) * MIB, rnd(300) * MIB);
-            assert_eq!(
-                a.start(other, free, n, region, 0),
-                b.start(other, free, n, region, 0),
-                "case {case}"
-            );
-            let mut now = 0;
+            let (on, _) = d.start(other, free, n, region, 0);
+            assert_eq!(on.len(), n);
+            check(&d, "start");
+            let (mut now, mut hold) = (0, 0);
             for step in 0..80 {
+                let what = format!("case {case} step {step}");
+                let before = d.ledger.inputs.clone();
                 match rnd(8) {
                     0..=2 => {
                         let (i, kind) = (rnd(n as u64 + 2) as usize, kinds[rnd(5) as usize]);
                         let (on, need, prio) = (rnd(3) > 0, rnd(300) * MIB, rnd(4) as i32 - 1);
-                        a.report(i, kind, on, need, prio);
-                        b.report(i, kind, on, need, prio);
+                        d.report(i, kind, on, need, prio);
                     }
                     3..=5 => {
                         now += rnd(4) * SETTLE / 3;
                         let (used, free) = (rnd(2_000) * MIB / 4, rnd(3_000) * MIB / 2);
-                        assert_eq!(
-                            a.sample(now, used, free),
-                            b.sample(now, used, free),
-                            "case {case} step {step}"
-                        );
+                        let let_on = d.sample(now, used, free);
+                        let l = &d.ledger;
+                        for &i in &let_on {
+                            assert!(!before[i].allowed && l.inputs[i].allowed, "{what}");
+                            assert!(l.inputs[i].since == now, "{what}");
+                        }
+                        // one account: what is let on, the free memory read holds beside
+                        // every promise, the floor and what is held for the server
+                        if !let_on.is_empty() {
+                            let all = u128::from(l.budget.promised) + u128::from(floor);
+                            assert!(u128::from(free.saturating_sub(hold)) >= all, "{what}");
+                        }
                     }
                     6 => {
-                        let hold = rnd(2) * 256 * MIB;
-                        a.set_hold(hold);
-                        b.set_hold(hold);
+                        hold = rnd(2) * 256 * MIB;
+                        d.set_hold(hold);
                     }
                     _ => {
                         let (want, free) = (rnd(600) * MIB, rnd(2_000) * MIB / 2);
-                        assert_eq!(
-                            a.evict(want, free),
-                            b.evict(want, free),
-                            "case {case} step {step}"
-                        );
+                        let out = d.evict(want, free);
+                        for &i in &out {
+                            let (was, is) = (before[i], d.ledger.inputs[i]);
+                            assert!(was.on_card && was.allowed && !was.leaving, "{what}");
+                            assert!(!is.allowed && is.leaving && is.promised == 0, "{what}");
+                        }
                     }
                 }
-                assert_eq!(a.dump(), b.dump(), "case {case} step {step}");
-                assert_eq!(a.counts(), b.counts());
-                for k in kinds {
-                    assert_eq!(a.promise(k), b.promise(k));
-                }
-                if rnd(4) == 0 {
-                    assert_eq!(a.take_saved(), b.take_saved(), "case {case} step {step}");
-                }
+                check(&d, &what);
+                assert_eq!(d.counts().1, n);
             }
         }
     }
 
-    // What follows fails: findings of the contracts written from SPEC alone
-    // (`tb_pool::blind`), each as the sequence of calls that shows it. Ignored: the code is
-    // as it was.
+    // What follows: findings of the contracts written from SPEC alone (`tb_pool::blind`),
+    // each as the sequence of calls that shows it. Those still ignored fail: the code is as
+    // it was.
 
     /// A ledger of `n` inputs of one kind measured at 40 MiB, all let on at the start with
     /// regions of 24 MiB, their decoders on the card: the ledger, the kind's key, and the
@@ -958,12 +641,12 @@ mod tests {
         (d, key, free0 - n as u64 * 24 * MIB)
     }
 
-    /// FINDING (Verus: `evict` does not keep `tb_pool::ledger::tight`). An input that is
-    /// told to leave while its promise stands keeps the promise; let on again before the
-    /// promise is old, it is given a new one over it, and the budget counts the first for
-    /// good: nobody holds it, so nobody settles it.
+    /// FOUND by Verus (`evict` did not keep `tb_pool::ledger::tight`), fixed 2026-12-02. An
+    /// input that was told to leave while its promise stood kept the promise; let on again
+    /// before the promise was old, it was given a new one over it, and the budget counted
+    /// the first for good: nobody held it, so nobody settled it. Now the one that leaves
+    /// gives its promise up.
     #[test]
-    #[ignore = "finding: a promise is lost when its holder leaves the card and comes back"]
     fn a_promise_is_not_lost_when_its_holder_leaves_and_comes_back() {
         let (mut d, key, free) = settled(2, 100 * MIB);
         // five seconds after the start a session needs an extent the driver has no room

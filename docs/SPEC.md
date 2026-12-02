@@ -3902,7 +3902,11 @@ says (below). *restart*: refused.
     what decoders already told to leave will give; the decoders of the least important
     programs leave first, each giving its kind's estimate, and the selection is carried out
     only if `tb_pool::select::sound` passes it (objective 6: nobody leaves while less
-    important ones together could have covered the need). Their threads are told
+    important ones together could have covered the need). One that leaves gives up the
+    promise it still holds: the ledger settles it there (until 2026-12-02 it stayed, was
+    written over when the input was let on again, and the budget counted it for the life
+    of the process; test `a_promise_is_not_lost_when_its_holder_leaves_and_comes_back`).
+    Their threads are told
     (`Regions::allow(i, false)`), the placement governor has them in software at once
     (`set_top`), and while the extent is waited for nobody is let on (`set_hold`); they
     come back when the card has room. Tested as a ledger
