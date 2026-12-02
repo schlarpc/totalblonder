@@ -643,7 +643,11 @@ pub open spec fn avc_nal_factor(profile_idc: u8) -> Option<int> {
 pub open spec fn tstd_h264_post(profile_idc: u8, level_idc: u8, hrd: Option<(int, int)>, r: Option<TstdM>) -> bool {
     match avc_limits(level_idc) {
         None => r.is_none(),
-        Some((max_br, max_cpb)) => r.is_some() && avc_nal_factor(profile_idc).is_some() ==> {
+        // [phase 2, contract error 5: as written blind this had no parentheses,
+        // `r.is_some() && factor.is_some() ==> {…}`, which Verus reads as `(a && b) ==> c`
+        // and a `None` for a level of the table satisfied. Meant, and now said: a level of
+        // Table A-1 gives `Some`.]
+        Some((max_br, max_cpb)) => r.is_some() && (avc_nal_factor(profile_idc).is_some() ==> {
             let f = avc_nal_factor(profile_idc).unwrap();
             let bit_rate = match hrd { Some((b, _)) => b, None => f * max_br };
             let cpb = match hrd { Some((_, c)) => c, None => 1200 * max_cpb };
@@ -655,7 +659,7 @@ pub open spec fn tstd_h264_post(profile_idc: u8, level_idc: u8, hrd: Option<(int
             &&& t.mb_ebs == t.ebs
             &&& t.mbs == (4 * b / 750 + max(0, 1200 * max_cpb - cpb)) / 8
             &&& t.rbx == 1200 * max_br
-        },
+        }),
     }
 }
 

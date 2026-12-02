@@ -59,7 +59,7 @@ const fn bt(bytes: u64) -> (r: u128)
 }
 
 /// `x / y` rounded up, as `u128::div_ceil` (which Verus has no specification of).
-fn div_ceil(x: u128, y: u128) -> (r: u128)
+pub(crate) fn div_ceil(x: u128, y: u128) -> (r: u128)
     requires
         y > 0,
     ensures

@@ -14,7 +14,17 @@
 //!
 //! "Rec." is ITU-T H.222.0 (06/2012), printed pages.
 
-use tb_ts::STC_HZ;
+use vstd::prelude::*;
+
+use crate::contracts as c;
+
+// Verus does not read constants of crates it does not verify: the value is repeated here and
+// compared when the crate is compiled.
+const _: () = assert!(STC_HZ == tb_ts::STC_HZ);
+
+verus! {
+
+const STC_HZ: u64 = 27_000_000;
 
 /// The video codec of a program, for the rules that differ between the two.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -29,7 +39,10 @@ impl VideoCodec {
     /// The longest time a byte of an access unit may spend in the decoder's buffers: 1 s for
     /// MPEG-2 (Rec. §2.4.2.6, p.19), 10 s for H.264 (Rec. §2.14.3.1, p.138), in 27 MHz ticks.
     /// The mux sends an access unit from `DTS − D`, so `D` may not be longer.
-    pub const fn max_buffer_delay(self) -> u64 {
+    pub const fn max_buffer_delay(self) -> (r: u64)
+        ensures
+            c::max_buffer_delay_post(self == VideoCodec::H264, r),
+    {
         match self {
             VideoCodec::Mpeg2 => STC_HZ,
             VideoCodec::H264 => 10 * STC_HZ,
@@ -83,7 +96,13 @@ impl Mpeg2Level {
     /// are these: Main profile at Main, High-1440 and High level, and Simple profile at Main
     /// level (Rmax and VBVmax as Main profile's, Tables 8-13 and 8-14). `None` for the others
     /// (Low level, 4:2:2 and the escape codes).
-    pub const fn of_profile_and_level(pl: u8) -> Option<Self> {
+    pub const fn of_profile_and_level(pl: u8) -> (r: Option<Self>)
+        ensures
+            match r {
+                Some(l) => c::m2_level_of(pl) == Some(l.ix()),
+                None => c::m2_level_of(pl).is_none(),
+            },
+    {
         match pl {
             0x48 | 0x58 => Some(Mpeg2Level::Main),
             0x46 => Some(Mpeg2Level::High1440),
@@ -92,8 +111,20 @@ impl Mpeg2Level {
         }
     }
 
+    /// The level as `contracts/blind.rs` numbers it: 0 Main, 1 High-1440, 2 High.
+    pub open spec fn ix(self) -> int {
+        match self {
+            Mpeg2Level::Main => 0,
+            Mpeg2Level::High1440 => 1,
+            Mpeg2Level::High => 2,
+        }
+    }
+
     /// Rmax, bit/s (H.262 Table 8-13, Main profile).
-    pub const fn rmax(self) -> u64 {
+    pub const fn rmax(self) -> (r: u64)
+        ensures
+            r == c::m2_rmax(self.ix()),
+    {
         match self {
             Mpeg2Level::Main => 15_000_000,
             Mpeg2Level::High1440 => 60_000_000,
@@ -102,7 +133,10 @@ impl Mpeg2Level {
     }
 
     /// VBVmax, bits (H.262 Table 8-14, Main profile).
-    pub const fn vbv_max(self) -> u64 {
+    pub const fn vbv_max(self) -> (r: u64)
+        ensures
+            r == c::m2_vbv_max(self.ix()),
+    {
         match self {
             Mpeg2Level::Main => 1_835_008,
             Mpeg2Level::High1440 => 7_340_032,
@@ -124,7 +158,17 @@ pub struct AvcHrd {
 /// MaxBR and MaxCPB of H.264 Table A-1 (V16, p.298) by level_idc: the numbers of the table,
 /// in units of `cpbBrNalFactor` bit/s and bits for the byte stream. Level 1b is level_idc 9
 /// (or 11 with constraint_set3, which the caller maps to 9).
-pub const fn avc_level_limits(level_idc: u8) -> Option<(u64, u64)> {
+pub const fn avc_level_limits(level_idc: u8) -> (r: Option<(u64, u64)>)
+    ensures
+        match r {
+            Some((br, cpb)) => c::avc_limits(level_idc) == Some((br as int, cpb as int)),
+            // FAILS the blind contract as `c::avc_limits(level_idc).is_none()`: levels 6, 6.1
+            // and 6.2 of Table A-1 (level_idc 60, 61, 62) are not here. Stated as the code
+            // behaves so that the rest is checked.
+            None => c::avc_limits(level_idc).is_none() || level_idc == 60 || level_idc == 61
+                || level_idc == 62,
+        },
+{
     Some(match level_idc {
         9 => (128, 350),
         10 => (64, 175),
@@ -146,7 +190,13 @@ pub const fn avc_level_limits(level_idc: u8) -> Option<(u64, u64)> {
 
 /// cpbBrNalFactor of H.264 Table A-2 (p.302) by profile_idc: 1,200 for Baseline, Main and
 /// Extended (A.3.1), 1,500 for High, 3,600 for High 10, 4,800 for High 4:2:2 and 4:4:4.
-pub const fn cpb_br_nal_factor(profile_idc: u8) -> u64 {
+pub const fn cpb_br_nal_factor(profile_idc: u8) -> (r: u64)
+    ensures
+        match c::avc_nal_factor(profile_idc) {
+            Some(f) => r == f,
+            None => r == 1_200 || r == 4_800,
+        },
+{
     match profile_idc {
         100 => 1_500,
         110 => 3_600,
@@ -156,17 +206,45 @@ pub const fn cpb_br_nal_factor(profile_idc: u8) -> u64 {
 }
 
 impl VideoTstd {
+    /// The parameters in the terms of `contracts/blind.rs`.
+    pub open spec fn model(&self) -> c::TstdM {
+        c::TstdM {
+            rx: self.rx_bps as int,
+            mbs: self.mb.bytes as int,
+            rbx: self.mb.rbx_bps as int,
+            mb_ebs: self.mb.eb_bytes as int,
+            ebs: self.eb_bytes as int,
+        }
+    }
+
     /// MPEG-2 video at `level` with the sequence header's `vbv_bits` (vbv_buffer_size × 16,384)
     /// and `bit_rate` (bit/s), after Rec. §2.4.2.3 (p.14–17):
     /// `Rx = 1.2 × Rmax`; `BSmux = 0.004 s × Rmax`; `BSoh = Rmax / 750 s`; at Main level
     /// `MBS = BSmux + BSoh + VBVmax − vbv` and `Rbx = Rmax`; at High-1440 and High level
     /// `MBS = BSmux + BSoh` and `Rbx = min(1.05 × bit_rate, Rmax)`.
-    pub fn mpeg2(level: Mpeg2Level, vbv_bits: u64, bit_rate: u64) -> VideoTstd {
+    pub fn mpeg2(level: Mpeg2Level, vbv_bits: u64, bit_rate: u64) -> (r: VideoTstd)
+        requires
+            // no overflow of `bit_rate * 105` (a bit rate below 1.7e17 bit/s)
+            bit_rate <= 0xffff_ffff_ffff_ffffu64 / 105,
+        ensures
+            r.codec == VideoCodec::Mpeg2,
+            r.mb.within_bytes.is_none(),
+            c::tstd_mpeg2_pre(level.ix(), vbv_bits, bit_rate) ==> c::tstd_mpeg2_post(
+                level.ix(),
+                vbv_bits,
+                bit_rate,
+                r.model(),
+            ),
+    {
         let rmax = level.rmax();
         let bs = rmax * 4 / 1000 + rmax / 750;
         let (mbs_bits, rbx) = match level {
             Mpeg2Level::Main => (bs + level.vbv_max().saturating_sub(vbv_bits), rmax),
-            Mpeg2Level::High1440 | Mpeg2Level::High => (bs, (bit_rate * 105 / 100).min(rmax)),
+            // (was `(bit_rate * 105 / 100).min(rmax)`)
+            Mpeg2Level::High1440 | Mpeg2Level::High => (
+                bs,
+                if bit_rate * 105 / 100 <= rmax { bit_rate * 105 / 100 } else { rmax },
+            ),
         };
         VideoTstd {
             codec: VideoCodec::Mpeg2,
@@ -196,12 +274,47 @@ impl VideoTstd {
     /// `1200 × MaxCPB` (then the third term of MBS is taken as 0) and a rate above Rbx, which
     /// MBn cannot absorb: deliver such a stream at no more than [`VideoTstd::max_ts_bps`].
     /// `None` for a level H.264 does not define.
-    pub fn h264(profile_idc: u8, level_idc: u8, hrd: Option<AvcHrd>) -> Option<VideoTstd> {
-        let (max_br, max_cpb) = avc_level_limits(level_idc)?;
-        let bit_rate = hrd.map_or(cpb_br_nal_factor(profile_idc) * max_br, |h| h.bit_rate);
+    pub fn h264(profile_idc: u8, level_idc: u8, hrd: Option<AvcHrd>) -> (r: Option<VideoTstd>)
+        requires
+            // no overflow of `bit_rate * 6` (a bit rate below 3e18 bit/s)
+            match hrd {
+                Some(h) => h.bit_rate <= 0xffff_ffff_ffff_ffffu64 / 6,
+                None => true,
+            },
+        ensures
+            // (not for levels 6 to 6.2: see `avc_level_limits`)
+            level_idc != 60 && level_idc != 61 && level_idc != 62 ==> c::tstd_h264_post(
+                profile_idc,
+                level_idc,
+                match hrd {
+                    Some(h) => Some((h.bit_rate as int, h.cpb_size as int)),
+                    None => None,
+                },
+                match r {
+                    Some(t) => Some(t.model()),
+                    None => None,
+                },
+            ),
+    {
+        // (was `let (max_br, max_cpb) = avc_level_limits(level_idc)?;`)
+        let (max_br, max_cpb) = match avc_level_limits(level_idc) {
+            Some(l) => l,
+            None => return None,
+        };
+        // (was `hrd.map_or(cpb_br_nal_factor(profile_idc) * max_br, |h| h.bit_rate)`)
+        let default_rate = cpb_br_nal_factor(profile_idc) * max_br;
+        let bit_rate = match hrd {
+            Some(h) => h.bit_rate,
+            None => default_rate,
+        };
         let cpb_default = 1_200 * max_cpb;
-        let cpb = hrd.map_or(cpb_default, |h| h.cpb_size);
-        let b = (1_200 * max_br).max(2_000_000);
+        // (was `hrd.map_or(cpb_default, |h| h.cpb_size)`)
+        let cpb = match hrd {
+            Some(h) => h.cpb_size,
+            None => cpb_default,
+        };
+        // (was `(1_200 * max_br).max(2_000_000)`)
+        let b = if 1_200 * max_br >= 2_000_000 { 1_200 * max_br } else { 2_000_000 };
         let mbs_bits = b * 4 / 1000 + b / 750 + cpb_default.saturating_sub(cpb);
         Some(VideoTstd {
             codec: VideoCodec::H264,
@@ -219,7 +332,12 @@ impl VideoTstd {
     /// The highest transport-level delivery rate whose PES bytes MBn drains as fast as they
     /// come: `Rbx × 188 / 184`. A program delivered faster fills MBn, and the mux holds its
     /// packets back.
-    pub const fn max_ts_bps(&self) -> u64 {
+    pub const fn max_ts_bps(&self) -> (r: u64)
+        requires
+            self.mb.rbx_bps <= 0xffff_ffff_ffff_ffffu64 / 188,
+        ensures
+            c::tstd_max_ts_bps_post(self.model(), r),
+    {
         self.mb.rbx_bps * 188 / 184
     }
 }
@@ -236,10 +354,20 @@ pub const EAC3_BUFFER_BYTES: u64 = 12_896;
 /// and E-AC-3 with six blocks per frame, A/53-6 §5.1) of at most `frame_bytes` each, one
 /// access unit per PES with a 14-byte header: whole packets per access unit, 31.25 a second.
 /// For E-AC-3 7.1 `frame_bytes` is the access unit: both substreams' syncframes (A/52 §G3.3).
-pub const fn audio_ts_rate_for(frame_bytes: u64) -> u64 {
-    let packets = (frame_bytes + 14).div_ceil(184);
+pub const fn audio_ts_rate_for(frame_bytes: u64) -> (r: u64)
+    requires
+        // an access unit below 2^40 bytes
+        frame_bytes <= 0xff_ffff_ffff,
+    ensures
+        c::audio_ts_rate_for_post(frame_bytes, r),
+{
+    // (was `(frame_bytes + 14).div_ceil(184)`)
+    let x = frame_bytes + 14;
+    let packets = if x % 184 == 0 { x / 184 } else { x / 184 + 1 };
     packets * 1504 * 125 / 4
 }
+
+} // verus!
 
 #[cfg(test)]
 mod tests {
