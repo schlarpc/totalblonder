@@ -3409,7 +3409,10 @@ says (below). *restart*: refused.
   (`video::pool_counts`, tests `pool_tests`). `tb-m2v-encoder` test
   `a_pool_grants_what_it_was_planned_for` and `totalblonder` test
   `every_program_gets_every_format_of_its_ladder` run an encoder in a block of exactly the
-  plan's size. Not yet run on the plant.
+  plan's size. The server's reload and film tests (`tests/reload.rs`, `tests/film.rs`:
+  switches, programs and carriers joining and leaving, with the hub's pool) pass on an AMD
+  card (bagel, `TB_RELOAD_TEST_GPU=hip`, 2026-12-02: 16 passed, the switch between 4:3 and 16:9 among them). Not yet run on the plant,
+  and not with more programs than those tests have.
 
   A reload's plan is counted with the function that sized the classes (`video::pool_counts`:
   each MPEG-2 program in each format it is entitled to, one slot per class for a switch),

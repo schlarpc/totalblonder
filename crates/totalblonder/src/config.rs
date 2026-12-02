@@ -1163,11 +1163,11 @@ impl ProgramPlan {
         }
     }
 
-    /// The rasters other than its ladder's for which the hub's arenas keep room for this
-    /// program's MPEG-2 sessions: 720×480 for a 480i rung of a program that would follow its
+    /// The rasters other than its ladder's in whose class of the hub's pool this program has
+    /// a slot of its own (SPEC §13.4): 720×480 for a 480i rung of a program that would follow its
     /// input's raster (the largest of the class and the one DVD-sourced inputs have), with
-    /// an input or without one (a reload may give it one, SPEC §13.4). Other rasters open in
-    /// what the arenas have to spare; where there is none the switch is refused and the
+    /// an input or without one (a reload may give it one, SPEC §13.4). Other rasters take a
+    /// flexible region of the pool; where none is free the switch is refused and the
     /// program keeps the frame it has (SPEC §9.4.3). Named by the raster
     /// ([`Format::plain`]): a 16:9 session at 720×480 takes the same room.
     pub fn reserved_rasters(&self) -> Vec<Format> {
