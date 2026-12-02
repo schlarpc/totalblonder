@@ -1105,12 +1105,19 @@ fn hub_sessions(
         .flat_map(|c| c.programs.iter())
         .collect();
     let cfgs = video::session_configs(&plans);
+    let tick = video::hub_tick(&plans);
+    // (the programs of a format take the ticks in turn, `video::grid_origin`)
+    let mut of_format: std::collections::HashMap<crate::config::Format, u64> =
+        std::collections::HashMap::new();
     let mut v = Vec::new();
     let mut n = 0;
     for (ci, c) in plant.carriers.iter().enumerate() {
         for p in &c.programs {
             let phase = cfgs.get(n).map_or(0, |c| c.gop_phase);
             n += 1;
+            let turn = of_format.entry(p.format).or_insert(0);
+            let origin = video::grid_origin(p0, tick, p, *turn);
+            *turn += 1;
             v.push(hub_session(
                 c.id,
                 p,
@@ -1122,7 +1129,7 @@ fn hub_sessions(
                 phase,
                 live.get_mut(&p.id),
                 plant,
-                (p0, delay),
+                (origin, delay),
             ));
         }
     }
@@ -1179,6 +1186,7 @@ fn hub_session(
         None => Box::new(SlateProvider(slate)),
     };
     HubSession {
+        p0,
         carrier,
         plan: p.clone(),
         stc0,
@@ -1339,6 +1347,13 @@ impl crate::reload::ProgramFactory for Factory {
             Some(&self.book),
             priority.clone(),
         );
+        // (a program a reload adds: its turn by its id, which counts on with every one)
+        let plans: Vec<&crate::config::ProgramPlan> = plant
+            .carriers
+            .iter()
+            .flat_map(|c| c.programs.iter())
+            .collect();
+        let origin = video::grid_origin(self.p0, video::hub_tick(&plans), p, u64::from(p.id.get()));
         let mut session = hub_session(
             carrier,
             p,
@@ -1346,7 +1361,7 @@ impl crate::reload::ProgramFactory for Factory {
             0,
             Some(&mut entry),
             plant,
-            (self.p0, self.delay),
+            (origin, self.delay),
         );
         series.extend(session_series(&session));
         let values: Vec<Value> = series.iter().map(|s| s.value.clone()).collect();

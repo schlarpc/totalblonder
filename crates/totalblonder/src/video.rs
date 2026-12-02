@@ -270,6 +270,9 @@ pub struct HubSession {
     pub plan: ProgramPlan,
     /// Its carrier's STC offset.
     pub stc0: u64,
+    /// The process time of frame 0 of its grid: its pictures are shown at whole frame periods
+    /// from here ([`grid_origin`]).
+    pub p0: u64,
     /// Where its access units go.
     pub tx: SyncSender<CarrierMsg>,
     /// Its pictures.
@@ -880,6 +883,31 @@ pub fn hub_tick(plans: &[&ProgramPlan]) -> u64 {
         })
         .min()
         .unwrap_or(HZ / 30)
+}
+
+/// Where the grid of the `n`th program of its format starts, the hub's at `p0` with a tick
+/// of `tick`: a program whose frame period is several ticks has its pictures on one tick in
+/// so many, and the programs take those ticks in turn.
+///
+/// With every grid at `p0`, every 30-frame program of a 60-tick plant had its picture on the
+/// even ticks: of 64 programs (sixteen 1080i, sixteen 480i, 32 at 720p) the even ticks coded
+/// 64 pictures and the odd ones 32 or fewer, 11.8 ms against 6 ms where 12.9 ms is the limit,
+/// and a tick in a few thousand ended late (nixark, 2026-12-02). A program that may step to
+/// a longer period (its ladder) has its turn from the start: a step does not move its grid.
+pub fn grid_origin(p0: u64, tick: u64, p: &ProgramPlan, n: u64) -> u64 {
+    let turns = p
+        .ladder
+        .iter()
+        .copied()
+        .chain([p.format])
+        .map(|f| {
+            let (n, d) = f.fps();
+            HZ * u64::from(d) / u64::from(n) / tick.max(1)
+        })
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    p0 + n % turns * tick
 }
 
 /// Bytes of one picture of `p`'s largest format: over its ladder, and the rasters of each
@@ -2399,7 +2427,7 @@ impl Per {
                 .and_then(|e| e.switch_every)
                 .map(|e| from + e),
         );
-        film.push(s.plan.film.then(|| FilmTrack::new(s.plan.format, p0, t)));
+        film.push(s.plan.film.then(|| FilmTrack::new(s.plan.format, s.p0, t)));
         chans.push(channel(s.plan.format));
         carried.push(None);
         leaving.push(None);
@@ -3136,6 +3164,8 @@ pub fn run<D: SurfaceDevice>(
         }
         // Passthrough: what each opted-in program's decoder thread sent, carried out.
         for i in 0..sessions.len() {
+            let p0 = sessions[i].p0;
+            let k = t.saturating_sub(p0) / tick;
             let (msgs, gone) = match &sessions[i].pass {
                 Some(p) => take_pass(&p.rx),
                 None => continue,
@@ -3323,7 +3353,7 @@ pub fn run<D: SurfaceDevice>(
                                 to_encoder(
                                     i,
                                     plan,
-                                    (k, tick, timing.p0, every[i]),
+                                    (k, tick, p0, every[i]),
                                     &mut sessions,
                                     &mut encs,
                                     &mut closing,
@@ -3355,6 +3385,13 @@ pub fn run<D: SurfaceDevice>(
                     longest_turn = Some((d, j));
                 }
             }
+            // The program's own grid: its pictures are at whole frame periods from its
+            // origin, which is not every program's (`HubSession::p0`).
+            let p0 = sessions[i].p0;
+            if t < p0 {
+                continue;
+            }
+            let k = (t - p0) / tick;
             // (a program being taken off: its encoder is closed, it takes no more pictures)
             if leaving[i].is_some() {
                 continue;
@@ -3401,7 +3438,7 @@ pub fn run<D: SurfaceDevice>(
                     to_encoder(
                         i,
                         plan,
-                        (k, tick, timing.p0, every[i]),
+                        (k, tick, p0, every[i]),
                         &mut sessions,
                         &mut encs,
                         &mut closing,
@@ -3430,7 +3467,7 @@ pub fn run<D: SurfaceDevice>(
                     };
                     let (shown, pts) = match f.film.as_mut() {
                         Some(ff) => {
-                            let (sh, pts) = ff.next(timing.p0, t, (f.until - t) / f.period + 1);
+                            let (sh, pts) = ff.next(p0, t, (f.until - t) / f.period + 1);
                             (Some(sh), pts)
                         }
                         None => (None, (t / 300) as i64),
@@ -4719,6 +4756,9 @@ pub fn run<D: SurfaceDevice>(
             s => s,
         };
         if let (Some((i, new_plan, to, why)), Some(setup)) = (step, overload.as_ref()) {
+            // (the grid the program's pictures are on: its own origin and tick count)
+            let p0 = sessions[i].p0;
+            let k = t.saturating_sub(p0) / tick;
             {
                 // a step of the governor goes to the new rung in the input's frame
                 let new_plan = if why == "down" || why == "up" {
@@ -4791,7 +4831,7 @@ pub fn run<D: SurfaceDevice>(
                                 u64::from(encs[i].reorder()) * old.longest_picture(),
                             )
                         });
-                        let earliest = timing.p0 + (k + 1).div_ceil(ev) * ev * tick;
+                        let earliest = p0 + (k + 1).div_ceil(ev) * ev * tick;
                         Some(h264_start(
                             &new_plan,
                             es,
@@ -4802,7 +4842,7 @@ pub fn run<D: SurfaceDevice>(
                                 rap,
                                 old.buffer_delay(),
                             ),
-                            (earliest, timing.p0, ev * tick),
+                            (earliest, p0, ev * tick),
                             sessions[i].exp.as_ref(),
                         ))
                     }
@@ -4972,8 +5012,7 @@ pub fn run<D: SurfaceDevice>(
                                     s.encoder.rap_late.inc();
                                     step_ev.set("rap_late", true);
                                 }
-                                (first.saturating_sub(timing.p0).div_ceil(tick).max(k + 1))
-                                    .div_ceil(ev)
+                                (first.saturating_sub(p0).div_ceil(tick).max(k + 1)).div_ceil(ev)
                                     * ev
                             }
                             // The new stream's first byte enters no earlier than the old
@@ -4992,7 +5031,7 @@ pub fn run<D: SurfaceDevice>(
                                     CodecPlan::Mpeg2 => per,
                                     CodecPlan::H264 { .. } => u64::from(encs[i].reorder()) * per,
                                 };
-                                let first = (old_last_dts + d_new + lag).saturating_sub(timing.p0);
+                                let first = (old_last_dts + d_new + lag).saturating_sub(p0);
                                 first.div_ceil(tick).div_ceil(ev).max((k + 1).div_ceil(ev)) * ev
                             }
                             // `switch_overlap_ms` (GUIDE §13): the first picture on the grid
@@ -5008,11 +5047,11 @@ pub fn run<D: SurfaceDevice>(
                             None => {
                                 let n = overlap.unwrap_or(0);
                                 let latest = (lt + d_new + per).saturating_sub(old_period + n);
-                                let at = latest.saturating_sub(timing.p0) / tick / ev * ev;
+                                let at = latest.saturating_sub(p0) / tick / ev * ev;
                                 at.max((k + 1).div_ceil(ev) * ev)
                             }
                         });
-                        let t_new = timing.p0 + resume[i].unwrap_or(k + 1) * tick;
+                        let t_new = p0 + resume[i].unwrap_or(k + 1) * tick;
                         // (a reload's next switch of the program waits until this stream has
                         // been on air for half a second: its fill and its first access units
                         // have left the mux long before)
@@ -5040,7 +5079,7 @@ pub fn run<D: SurfaceDevice>(
                             step_ev.set("fill_until_ms", until / 27_000);
                         }
                         if s.exp.as_ref().is_some_and(|e| e.continue_timecode) {
-                            encs[i].set_time_code_start(&mut cx, (t_new - timing.p0) / per);
+                            encs[i].set_time_code_start(&mut cx, (t_new - p0) / per);
                         }
                         every[i] = ev;
                         chans[i] = channel(new_plan.format);
@@ -5048,14 +5087,14 @@ pub fn run<D: SurfaceDevice>(
                         // (the new session's pictures go on the program's grid where it starts)
                         film[i] = new_plan
                             .film
-                            .then(|| FilmTrack::new(new_plan.format, timing.p0, t_new));
+                            .then(|| FilmTrack::new(new_plan.format, p0, t_new));
                         let (w, h) = new_plan.format.size();
                         let (fn_, fd) = new_plan.format.fps();
                         s.provider.reformat(
                             w,
                             h,
                             crate::source::Cadence {
-                                p0: timing.p0,
+                                p0,
                                 period: HZ * u64::from(fd) / u64::from(fn_),
                                 gop: new_plan.format.gop(),
                                 phase: phases[i],
