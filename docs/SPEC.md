@@ -3669,7 +3669,18 @@ says (below). *restart*: refused.
   allocation can stall a tick. The rule now is **the tick thread never calls the driver for
   memory**: a memory thread with its own stream allocates, clears and frees extents and
   picture regions and reads the free memory, and the hub only adopts an extent that is
-  ready (an entry in a table) and gives up one that holds nothing. Measured beside a running
+  ready (an entry in a table) and gives up one that holds nothing. **The card has one
+  account** (`tb_pool::budget::Budget`: the floor that stays free, and what is promised to
+  decoders that have yet to take their memory): the memory thread grants an extent only
+  when the free memory it has just read holds the extent beside every promise and the
+  floor, the same promises a decoder is let on beside. The promises are the decoders'
+  ledger's (below); the hub publishes their sum to the memory thread whenever it changes
+  (`Memory::set_promised`). (Until 2026-12-02 the memory thread had a budget of its own,
+  with the floor and no promise ever, and granted an extent out of what was promised to
+  decoders that were starting: `memory::tests::an_extent_is_not_granted_from_what_is_promised_to_decoders`.)
+  An extent the budget refuses is asked for again a second later, as one the driver
+  refuses is, and a session that waits for it has decoders leave the card ("Who gives",
+  below). Measured beside a running
   encoder on an AMD card: below. To be measured on the plant's card before it is relied on:
   `[tuning.gpu] extents_at_start` maps a number of extents before the first tick for a
   plant where it turns out to disturb.
@@ -3789,7 +3800,7 @@ says (below). *restart*: refused.
   | 4 | No loss by scattering | When `plan_move` has nothing to move for a kind, the free slots of its occupied extents are fewer than its quantum: under one extent per kind is tied up. Otherwise it gives a move that is accepted | Proven (`slack`, `MovePlan`). That an extent is emptied in fewer than `q` moves: proven as the step of the induction (`lemma_source_again`: the source holds fewer sessions than the quantum, a committed move leaves it one fewer, and it is the source again until it holds none); the test `consolidation_empties_an_extent_in_fewer_moves_than_the_quantum` runs the whole |
   | 5 | A move ends; a switch completes or leaves the old session | With a move in flight `abort` always succeeds, `commit` succeeds after a copy, and either leaves the session held in exactly one slot. A `take` for the new session of a switch changes no occupied slot, and giving it back changes only it | Proven (`kept` in every postcondition). That the encoder ends every move it begins within the tick: by construction (one function), and tests |
   | 6 | Who gives | A selection under a shortage picks nobody while the less important together could have covered the need, picks each at most once and for a real step, and covers the need or takes everything | Proven of `tb_pool::select::sound`. The overload governor runs it on every selection it makes (`overload::sound`, from `Governor::decide`) and makes no step of one that fails it; its random test runs it on every random selection, and on the same with a step taken out or doubled, which it rejects. For memory (decoders taken off the card) nothing selects yet That the selection is the one of least picture lost: tests (`overload::tests`) |
-  | 7 | One account | What admission promises is what the allocator places: admission asks `can_take`; the budget grants only what the free memory read holds beside every promise and the floor | Proven (`has_room`; `Budget::grant`). Not provable: that the driver's free memory is still free when the allocation is made (another process may take it; the allocation then fails and is tried again), and that a decoder takes no more than its estimate and margin (the floor is what is left when it does) |
+  | 7 | One account | What admission promises is what the allocator places: admission asks `can_take`; the budget grants only what the free memory read holds beside every promise and the floor, for an extent as for a decoder | Proven (`has_room`; `Budget::grant`, and of the decoders' ledger that the budget's promises are exactly what the inputs hold, `ledger::tight`, kept by every step). By construction and a test: the memory thread's grant of an extent is `Budget::grant` on the ledger's promises as the hub last published them (`memory::serve`; they are up to a second old). Not provable: that the driver's free memory is still free when the allocation is made (another process may take it; the allocation then fails and is tried again), and that a decoder takes no more than its estimate and margin (the floor is what is left when it does) |
   | 8 | No stall | The tick thread makes no driver call for memory | By construction: the adapter's `extent_adopt` and `extent_release` touch a table; the driver calls are in `ExtentMaker`, which the memory thread owns. Measured, below |
 
   *What was not chosen.*

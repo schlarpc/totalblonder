@@ -238,9 +238,10 @@ impl Decoders {
         self.ledger.counts()
     }
 
-    /// What the budget counts as promised.
-    #[cfg(test)]
-    pub(crate) fn promised(&self) -> u64 {
+    /// What the card's account counts as promised to decoders that have yet to take their
+    /// memory, bytes: what an extent the server takes is granted beside
+    /// (`memory::Memory::set_promised`).
+    pub fn promised(&self) -> u64 {
         self.ledger.budget.promised
     }
 

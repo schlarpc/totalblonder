@@ -6,9 +6,12 @@
 //! part with a driver in it:
 //!
 //! - a **memory thread** owns the driver calls: it allocates and clears an extent, frees
-//!   one, and reads the card's free memory. It grants an allocation by the budget
-//!   (`tb_pool::budget::Budget`): only when the free memory holds the extent and the floor
-//!   that stays free;
+//!   one, and reads the card's free memory. It grants an allocation by the card's one
+//!   account (`tb_pool::budget::Budget`, SPEC §13.4, objective 7): only when the free memory
+//!   holds the extent beside everything promised to decoders that have yet to take their
+//!   memory and the floor that stays free. The promises are the decoders' ledger's
+//!   (`admit::Decoders`); the hub publishes them here whenever they change
+//!   ([`Memory::set_promised`]);
 //! - the **hub** ([`Memory`]) never calls the driver: once a tick it takes what the thread
 //!   has ready and has the device adopt it (an entry in a table), asks for an extent when
 //!   fewer than `spare_extents` hold nothing, and gives one up when more do for a while.
@@ -71,11 +74,13 @@ enum Req {
 }
 
 /// The card's memory as the memory thread last read it: free and total bytes (`u64::MAX`:
-/// not read, or the driver does not say).
+/// not read, or the driver does not say); and the other way, what the decoders' ledger
+/// counts as promised, bytes, as the hub last published it.
 #[derive(Debug)]
 struct CardMemory {
     free: AtomicU64,
     total: AtomicU64,
+    promised: AtomicU64,
 }
 
 /// How often the memory thread reads the card's memory.
@@ -86,9 +91,11 @@ enum Rep {
     Refused(String),
 }
 
-/// Bytes of the card the server leaves free when it takes an extent: what the driver and the
-/// decoders that are starting take meanwhile. (The decoders' admission by the same budget is
-/// not built yet, SPEC §13.4: until it is, this is the whole of the margin between the two.)
+/// Bytes of the card that stay free whatever is granted: the floor of the card's one
+/// account (SPEC §13.4), for an extent the server takes and for a decoder let onto the card
+/// alike. It is what the driver takes for itself and what a decoder takes beyond its
+/// promise. What decoders that are starting have yet to take is not in it: that is the
+/// account's promises, which an extent is granted beside.
 pub const FREE_FLOOR: u64 = 512 << 20;
 
 /// How long an extent more than `spare_extents` holds nothing before it is given back, 27
@@ -149,7 +156,6 @@ fn serve(
     rx: &Receiver<Req>,
     tx: &Sender<Rep>,
 ) {
-    let budget = Budget::new(floor);
     let read = |src: &mut Box<dyn ExtentSource>| {
         let (free, total) = src.mem_bytes().unwrap_or((u64::MAX, u64::MAX));
         card.free.store(free, Ordering::Relaxed);
@@ -168,14 +174,20 @@ fn serve(
         match req {
             Req::Job(f) => f(),
             Req::Make => {
-                // (a copy: nothing here is a promise, the extent is taken at once)
-                let mut b = budget;
+                // The card's one account, as it is now: the floor, and what the decoders'
+                // ledger has promised. (Nothing here is a promise: the extent is taken at
+                // once, and is in the next read of the free memory.)
+                let mut b = Budget {
+                    floor,
+                    promised: card.promised.load(Ordering::Relaxed),
+                };
                 let granted = match src.mem_bytes() {
                     Some((free, _)) if !b.grant(free, len, false) => Err(format!(
                         "the card has {} MiB free: not {} MiB for an extent beside the {} MiB \
-                         that stay free",
+                         promised to decoders and the {} MiB that stay free",
                         free >> 20,
                         len >> 20,
+                        b.promised >> 20,
                         floor >> 20
                     )),
                     _ => Ok(()),
@@ -226,6 +238,7 @@ impl Memory {
         let card = Arc::new(CardMemory {
             free: AtomicU64::new(u64::MAX),
             total: AtomicU64::new(u64::MAX),
+            promised: AtomicU64::new(0),
         });
         let seen = card.clone();
         std::thread::Builder::new()
@@ -260,6 +273,12 @@ impl Memory {
             self.card.total.load(Ordering::Relaxed),
         );
         (free != u64::MAX && total != u64::MAX).then_some((free, total))
+    }
+
+    /// What the decoders' ledger counts as promised now (`admit::Decoders::promised`): an
+    /// extent is granted only beside it. The hub says so whenever it changes.
+    pub fn set_promised(&self, bytes: u64) {
+        self.card.promised.store(bytes, Ordering::Relaxed);
     }
 
     /// Bytes of one extent.
@@ -585,14 +604,14 @@ mod tests {
         assert!(!mem.pending);
     }
 
-    /// FINDING (the contracts written from SPEC alone, `tb_pool::blind::one_account`;
-    /// seen on reading `serve`). SPEC §13.4, objective 7, "One account": "the budget grants
-    /// only what the free memory read holds beside every promise and the floor". There are
-    /// two budgets: the memory thread's own, which has the floor and no promise ever, and
-    /// the decoders' (`admit`). An extent is granted out of the bytes promised to decoders
-    /// that are still starting. Ignored: the code is as it was.
+    /// FOUND by the contracts written from SPEC alone (`tb_pool::blind::one_account`; seen
+    /// on reading `serve`), fixed 2026-12-02. SPEC §13.4, objective 7, "One account": "the
+    /// budget grants only what the free memory read holds beside every promise and the
+    /// floor". There were two budgets: the memory thread's own, which had the floor and no
+    /// promise ever, and the decoders' (`admit`); an extent was granted out of the bytes
+    /// promised to decoders that were still starting. Now the memory thread grants by the
+    /// promises the ledger holds, as the hub publishes them.
     #[test]
-    #[ignore = "finding: the memory thread's budget does not count what is promised to decoders"]
     fn an_extent_is_not_granted_from_what_is_promised_to_decoders() {
         const MIB: u64 = 1 << 20;
         struct Card(u64);
@@ -623,9 +642,11 @@ mod tests {
         // the memory thread, asked for one
         let (tx, thread_rx) = channel();
         let (thread_tx, rx) = channel();
+        // (as the hub publishes them: `Memory::set_promised`)
         let card = Arc::new(CardMemory {
             free: AtomicU64::new(u64::MAX),
             total: AtomicU64::new(u64::MAX),
+            promised: AtomicU64::new(to_decoders),
         });
         let seen = card.clone();
         let t = std::thread::spawn(move || {
@@ -645,5 +666,24 @@ mod tests {
             matches!(rep, Rep::Refused(_)),
             "an extent was made of memory promised to decoders"
         );
+        // and with nothing promised, the same free memory holds one
+        let (tx, thread_rx) = channel();
+        let (thread_tx, rx) = channel();
+        card.promised.store(0, Ordering::Relaxed);
+        let seen = card.clone();
+        let t = std::thread::spawn(move || {
+            serve(
+                Box::new(Card(free)),
+                (256 * MIB, FREE_FLOOR),
+                &seen,
+                &thread_rx,
+                &thread_tx,
+            );
+        });
+        tx.send(Req::Make).unwrap();
+        let rep = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(tx);
+        t.join().unwrap();
+        assert!(matches!(rep, Rep::Made(_)));
     }
 }

@@ -2710,6 +2710,10 @@ pub fn run<D: SurfaceDevice>(
                                     want,
                                     timing.p0,
                                 );
+                                // (one account: an extent is granted beside these promises)
+                                if let Some(m) = mem.as_ref() {
+                                    m.set_promised(l.promised());
+                                }
                                 ledger = Some(l);
                                 (on, len)
                             }
@@ -2727,7 +2731,12 @@ pub fn run<D: SurfaceDevice>(
                                         .count() as u64;
                             }
                             // (surfaces are the workers' own: nothing is admitted here)
-                            _ => ledger = None,
+                            _ => {
+                                ledger = None;
+                                if let Some(m) = mem.as_ref() {
+                                    m.set_promised(0);
+                                }
+                            }
                         }
                         mode
                     }
@@ -2967,6 +2976,7 @@ pub fn run<D: SurfaceDevice>(
             for i in l.sample(wake, not_ours, free) {
                 regions.allow(i, true);
             }
+            m.set_promised(l.promised());
             if let (Some(s), Some(file)) = (l.take_saved(), state.clone()) {
                 let (on, all) = l.counts();
                 tracing::info!(
