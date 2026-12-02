@@ -3,6 +3,11 @@
 Scope: static analysis of the 1.1.13 userland (byte-identical on the live unit), plus the saved
 device captures in `work/device/`. Nothing was sent to the device.
 
+Names. The letters A to D are this note's own. Outside it, D is called by what it is: the
+program table that overruns its memory, and the fix of section 10 the program-table patch
+(`docs/SPEC.md` §10.4, `[modulator.program_table]`, `tb_eqam::table_patch`,
+`tools/tablepatch/`, which was `tools/defectd/` when sections 9 and 10 were written).
+
 Legend: **[P]** proven from the objdump disassembly. **[D]** read from the Ghidra decompilation and
 spot-checked. **[L]** matches saved live-device data. **[I]** inference. **[E]** (section 10
 only) shown by emulating the real binary with fake hardware. Addresses are in the
@@ -19,7 +24,7 @@ installer would describe that way. Which of them the friend saw is **inference**
 |---|---|---|---|
 | A | `qamconfig.cgi` uses one mode-dependent offset for both RF-channel tables. In SPTS mode a QAM Config save for RF module 2, 3 or 4 writes 4 bytes outside the MPTS table. For **module 4 (streams 49–64) they land in Unit Name and Unit Location**. In MPTS mode it overwrites SPTS RF channels of other modules, and `mux_sync` later retunes modulators from those bytes. | **Confirmed [P]**, fingerprint matches the live export exactly [L] | Module 4 is the only one whose stray bytes hit fields shown on every page. |
 | B | `update_config` (boot, Automatic mode) parses `/tmp/config_file.dat` as CSV, zero-fills every stream that has no line, and writes the result over the EEPROM stream table. The live unit holds a **48-line** file and is in Automatic mode. | **Confirmed [P]** for the code; effect on this unit in SPTS mode is [I] (unit is in MPTS mode now) | Streams 49–64 are wiped at every boot; streams 1–48 are replaced by mis-parsed values. |
-| D | (Antidote: section 10.) `mux_sync` rebuilds its per-stream program/ES table every 30 s but clears only `count*4` bytes of it, and appends ES entries with no limit. The write position of every streaming program moves forward 8 bytes per elementary stream per pass, through the following records and then past the end of the 0x24200-byte heap block. This CPU has no MMU, so that is other processes' or kernel memory. | **Defect confirmed [P]**; that it ends in config corruption is [I] | The table is laid out for 64 streams. Streams 1–48 have 16 unused records (37 KB) behind them; streams 49–64 have little or none. In MPTS mode more programs mean more moving write positions. |
+| D | (The program table's overrun. Antidote: section 10, the program-table patch.) `mux_sync` rebuilds its per-stream program/ES table every 30 s but clears only `count*4` bytes of it, and appends ES entries with no limit. The write position of every streaming program moves forward 8 bytes per elementary stream per pass, through the following records and then past the end of the 0x24200-byte heap block. This CPU has no MMU, so that is other processes' or kernel memory. | **Defect confirmed [P]**; that it ends in config corruption is [I] | The table is laid out for 64 streams. Streams 1–48 have 16 unused records (37 KB) behind them; streams 49–64 have little or none. In MPTS mode more programs mean more moving write positions. |
 | C | Vendor-acknowledged FPGA I2C fault, "EEPROM corruption of IP address", fixed in 1.1.13. | Not analyzable here (FPGA). Residue in the EEPROM suggests it, see 4.3 | Unknown. Could be the original source of the folklore. |
 
 Operational context added later by the owner: the friend ran her unit in **MPTS mode** and probably
@@ -396,7 +401,7 @@ tried on this unit) or a reboot. Section 10 answers the first for the range that
 
 Nothing in this section was done on the unit. It is disassembly, emulation of the real
 binaries with fake hardware, and the saved captures. **[E]** marks what the emulator showed;
-10.3 says what the emulator is and is not. The tools are in `tools/defectd/`.
+10.3 says what the emulator is and is not. The tools are in `tools/tablepatch/`.
 
 ### 10.1 What the dump of section 9 means
 
@@ -475,7 +480,7 @@ patch keeps every hardware access as it was (10.3).
 
 ### 10.3 The emulator and what it showed
 
-`tools/defectd/nios2emu.py` is a Nios II interpreter with a loader for RAM-loaded bFLT v4
+`tools/tablepatch/nios2emu.py` is a Nios II interpreter with a loader for RAM-loaded bFLT v4
 that follows `fs/binfmt_flat.c` (text after the header, data four bytes further, the four
 Nios II relocation kinds, arguments on the stack) and stubs for the system calls `mux_sync`
 makes. `muxsim.py` adds the fake hardware: the saved EEPROM image with streams 1 and 9
@@ -513,7 +518,7 @@ Checks on the emulator itself, before trusting it **[E]**:
   when program 1's ninth pair lands on it; hence the 0x21 between the two live counters.
   The first entry outside the mapping is written in pass 9,435 (86 h), at 0x3e5000.
 
-Results, `python3 -I tools/defectd/prove.py` (about 15 minutes; every line below is an assert in it) **[E]**:
+Results, `python3 -I tools/tablepatch/prove.py` (about 15 minutes; every line below is an assert in it) **[E]**:
 
 | Case | Passes | Result |
 |---|---|---|
@@ -547,11 +552,19 @@ antidote in place it has to run `apply` once the box is up (the driver is idempo
 refuses anything but 1.1.13) and call `note_table_reset` on exit 0. That needs: the
 Administrator password for telnet and FTP in the server's secrets (today the supervisor
 only makes web requests), ports 21 and 23 reachable from the server, and either
-`python3` with `tools/defectd/apply.py` and `pokeword.bflt` on the host or the same
+`python3` with `tools/tablepatch/apply.py` and `pokeword.bflt` on the host or the same
 procedure in `tb-eqam`. None of that is built. With the patch confirmed after each boot the
 `DefectDLimit` alarm has nothing left to time; until then it stays as it is.
 
-### 10.5 The harness: `tools/defectd/`
+Built since (the same procedure in `tb-eqam`, module `table_patch`; `docs/SPEC.md` §10.4):
+the server visits the unit at start, after a boot and every 6 hours, with the guards of
+`apply.py` and one more (a check uploads only an image that cannot write), and writes where
+the patch is missing. `note_table_reset` is `note_table_cleared`, called when a visit finds
+the patch in place and the counters low; the alarm is `ProgramTableUncleared`. `pokeword.bflt`
+is `crates/tb-eqam/src/table_patch/pokeword.bflt`, the one file the server embeds and
+`apply.py` uploads.
+
+### 10.5 The harness: `tools/tablepatch/`
 
 - `pokeword.S`, `pokeword.bflt` (844 bytes, 120 instructions, no relocations): the program
   that runs on the unit. It checks up to 20 (address, word) pairs, then the site word, and
@@ -573,6 +586,9 @@ procedure in `tb-eqam`. None of that is built. With the patch confirmed after ea
   and the allocator's size word in front of the table. A second `apply` finds the new word
   and does nothing. The file is removed and `/tmp` compared with its listing from before.
   The password comes from `EQAM_TELNET_PW` and is not printed.
+- `fakeunit.py` (added with the server's own driver): the fake unit of `test_apply.py` as a
+  module, and as a program that serves telnet and FTP on localhost for a driver in another
+  process (`crates/totalblonder/tests/table_patch.rs`).
 - `test_apply.py`: the driver against a fake unit whose RAM is the emulated `mux_sync` and
   on which the uploaded `pokeword` really runs: check, dry-run, apply, idempotence, revert,
   the overrun state, each guard refusing (wrong kernel, no or two processes, odd map, wrong
@@ -587,7 +603,7 @@ restart of `mux_sync`, or a reboot.
 
 | Question | Read-only command |
 |---|---|
-| Do the driver's guards hold on the unit as it is now (map format, one process, file hash)? | `EQAM_TELNET_PW=… python3 -I tools/defectd/apply.py check` |
+| Do the driver's guards hold on the unit as it is now (map format, one process, file hash)? | `EQAM_TELNET_PW=… python3 -I tools/tablepatch/apply.py check` |
 | Is the text where the loader analysis puts it, is the site word the old one, where are the fronts now? Runs `pokeword` in check-only mode: our code on the unit, no write | `… apply.py dry-run` |
 | Is 0x400000–0x4a0000 still the untouched kernel image (free), or has something been given pages there? | `python3 -I tools/memdump/build.py memdump 0x400000 0xa0000`, run as in section 9, compare with `vmlinux.bin` at the same offsets |
 | Is the table's block one 256 KB object? | `cat /proc/slabinfo` (the `size-262144` line) and `cat /proc/buddyinfo` |
@@ -613,6 +629,8 @@ After it: uptime unbroken, 112,644 of 127,844 kB free, both inputs present, the 
 modules locked, no overflow; 15 s captures off the tuner of 50.1, 50.2 and 51.1 with no
 continuity error and no transport-error flag. The supervisor's `DefectDLimit` alarm stays
 up: the server does not know of the patch (`note_table_reset` has no caller), and the patch
-is gone at the unit's next boot until it is applied again. Not looked at: the memory the
+is gone at the unit's next boot until it is applied again. (The server that applies and
+confirms it by itself came after this: `docs/SPEC.md` §10.4. It has not yet run against
+the unit.) Not looked at: the memory the
 walk wrote over before the patch (§9), which nothing restores.
 

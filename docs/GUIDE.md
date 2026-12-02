@@ -178,7 +178,9 @@ additions go with it:
   in it, interface addresses and their queueing discipline, free ports, the GPU's device
   node, the worker binaries.
 - `--check --device` logs in to the modulator, reads its status and RF pages, logs out, and
-  prints what `mode = "apply"` would write there now (§9.3). It writes nothing.
+  prints what `mode = "apply"` would write there now (§9.3). With the program-table patch on
+  it also looks at the patch, over telnet and FTP, and says whether the server would write it
+  (§9.4). It writes nothing.
 
 ## 4. Channels: carriers and programs
 
@@ -862,7 +864,8 @@ default a carrier is on where the file configures a carrier for its slot. A carr
 follows its module's `modulation` (§4).
 
 - **The credentials file** holds the Administrator's user name and password on two lines. A
-  read-only account (the box's Guest) may follow on lines 3 and 4.
+  read-only account (the box's Guest) may follow on lines 3 and 4. The Administrator's lines
+  are also the login for the program-table patch (§9.4), which uses telnet and FTP.
 - **`mode = "report"`** (the default) reads and alarms but never writes. With a read-only
   account in the file, the supervisor polls as that account, so it never logs a person out of
   the web interface.
@@ -890,9 +893,8 @@ reads the box and prints what apply would write there now, and writes nothing.
 
 - **Alarms:** unreachable, not in MPTS mode, not in Manual mode, drift, reboot, an input
   absent, an RF module not locked, oversubscription, rising TS sync errors, programs that
-  differ from what is sent, event-log lines that matter, and the time since the box's
-  tables were last reset (`defect_d_limit_h`, defect D in
-  [`notes/corruption-48.md`](notes/corruption-48.md)).
+  differ from what is sent, event-log lines that matter, and the two alarms of the program
+  table (§9.4).
 - **Polling:** `[tuning.modulator] status_interval_s` (30, 10 to 3600) is how often the
   status page is read.
 
@@ -914,6 +916,74 @@ curl -X POST http://127.0.0.1:8090/api/modulator/resume
 
 While it is paused the supervisor neither reads nor writes, `device_paused` is 1 and
 `/healthz` says `degraded` with the time left.
+
+### 9.4 The program table and its patch
+
+The box's firmware has a defect that the server repairs in the box's memory. A program of
+the box, `mux_sync`, keeps a table of the programs in each stream. Every 30 seconds it builds
+the table again, but it clears only the first few bytes first. So the table grows. With two
+programs on a carrier it overruns its memory after about 86 hours, and the box then writes
+over other memory
+([`notes/corruption-48.md`](notes/corruption-48.md) §2a and §9).
+
+The repair is a patch of one instruction in the running `mux_sync`, so that it clears the
+whole table. The patch is in RAM only: nothing in the box's flash or files changes, and no
+program of the box is stopped. A reboot of the box, or a restart of `mux_sync`, removes the
+patch. The server puts it back.
+
+```toml
+[modulator.program_table]
+patch = true              # keep the patch in the box (the default)
+check_interval_min = 360  # how often the patch is checked: 5 to 720
+alarm_after_h = 24        # alarm when the table was not known cleared for this long; 0: no alarm
+```
+
+- **When.** The server checks the patch when the supervisor starts, at once when the box has
+  rebooted (it waits until the box has been up for 2 minutes), and every
+  `check_interval_min`. Each check first looks: where the patch is in place, it writes
+  nothing. Where it is missing, it writes one word, and looks again 75 seconds later to see
+  that the table is now cleared.
+- **`mode` does not matter.** `mode = "report"` and `"apply"` are about the box's web forms.
+  The patch is applied in both.
+- **Guards.** The server writes only to a box with firmware 1.1.13, with exactly the
+  `mux_sync` binary of that firmware, loaded as expected, and with the expected instructions
+  around the one it changes. If any of these does not hold, it writes nothing, raises the
+  alarm `TablePatchTrouble` once with the reason, and tries again one check interval later.
+  If the box does not answer, it tries again after 1 minute, then 2, 4 and so on.
+- **The account.** The check uses telnet and FTP on the box (ports 23 and 21 of the address in
+  `url`), with the Administrator account of lines 1 and 2 of the credentials file. The box
+  has one Administrator password for its web interface, telnet and FTP. This is so even when
+  the supervisor polls the web interface with the read-only account of lines 3 and 4.
+- **Telnet and FTP are clear text.** At each check the Administrator's password crosses the
+  network between the server and the box's control port unencrypted, as it does when you use
+  the box's web interface. Keep that network private: a direct cable or a VLAN of its own,
+  with no other hosts on it. The server does not log the password, print it or put it in a
+  metric.
+- **What the server can send.** A fixed list: ten telnet command lines and three file
+  transfers (SPEC §10.4 has the list). It cannot stop or start a program on the box, reboot
+  it, or write a file other than its own small tool in `/tmp`, which it removes after each
+  check.
+- **To turn it off:** `patch = false`, by a reload (§15). The server then does not use telnet
+  or FTP. A patch that is already in the box stays until the box's next boot.
+
+Watch these:
+
+| Metric or alarm | What |
+|---|---|
+| `device_table_patch_in_place` | 1: the last check found the patch and a cleared table, and the box has not rebooted since. 0: not so, or not yet. No value: not checked yet, or the patch is turned off |
+| `device_table_patch_seconds_since_check` | Time since a check last found the patch in place |
+| `device_table_patch_writes_total`, `device_table_patch_seconds_since_write` | Writes by this server since it started, and the time since the last one. Each write is one `warn` line in the log (`device write: program-table patch: …`) |
+| `device_table_patch_runs_total{result}` | Checks, by result: `in_place`, `written`, `refused` (a guard did not hold), `failed` |
+| `device_table_patch_trouble{reason}` | 1 for the reason that stands now: `firmware`, `binary`, `address_map`, `context`, `site_word`, `login`, `link`, `process`, `not_effective` and others |
+| `device_seconds_since_table_reset` | How long the table can have gone without being cleared: since the box's boot, or since the last good check. With the patch in place it stays under the check interval |
+| Alarm `TablePatchTrouble` | The patch is not known to be in place and working, with the reason. A guard that does not hold raises it at once; a box that does not answer, from the second failed check |
+| Alarm `ProgramTableUncleared` | `device_seconds_since_table_reset` is past `alarm_after_h`. With `TablePatchTrouble` it means: the table is growing and the server cannot stop it. Find the reason. A reboot of the box starts the table anew, and takes every carrier off the air while the box boots |
+
+`totalblonder --check --device` says whether the patch is in place and whether the server
+would write it. It only looks.
+
+To work on the patch by hand, or to take it out again, use `tools/tablepatch/apply.py`
+(`check`, `dry-run`, `apply`, `revert`).
 
 ## 10. Monitoring
 
@@ -1560,7 +1630,7 @@ to keep a channel off its input for good, change its `live_input` in the file.
 | `/api/metrics` `audio_tracks_on_main_audio` | Tracks that carry the main audio because the input has none in their language (§6) |
 | `/api/metrics` `device_*`, and the modulator's alarms in the log | What the box reports: reachable, RF locked, TS sync errors, active alarms (§9.3) |
 | `--check --env` | Host problems: missing files, addresses, busy ports, the GPU, the worker binaries, a reused source id |
-| `--check --device` | What the box holds now, and what `mode = "apply"` would change |
+| `--check --device` | What the box holds now, what `mode = "apply"` would change, and whether the program-table patch is in place |
 
 ## 15. Reloading the configuration
 
@@ -1624,6 +1694,7 @@ the generation, when it was loaded, the last report) and in the metrics
 `start_preamble_ms`, as at a start); each of its programs joins it as a program added (above): its tables go with its first picture, and TVs list it after a scan. With the statmux it has a pool of its own. Its modulator slot: see `--dry-run` (report mode writes nothing; the box shows the input once the slot is set) |
 | A carrier taken off | Each of its programs is taken off as above (the last picture, then its channel leaves the tables); then its PAT, with no program, goes out for half a second, and then its stream stops: the box sees its input go away, as at a stop of the server. The slot is no longer managed: it is left as the box holds it (list it in `[modulator] clear_slots` to have apply mode clear it). The other carriers are not touched. A carrier with the same id, transport stream id or file can be added again once its stream has ended (a few seconds) |
 | `[input] clock` | Every program with an input: as for a new input (a freeze, a few seconds of standby or slate, its input back), all at once. Programs without an input are not touched |
+| `[modulator.program_table]` (`patch`, `check_interval_min`, `alarm_after_h`) | Nothing on air. The supervisor takes the new settings at once: turned on, it checks the patch now; turned off, it stops using telnet and FTP (§9.4) |
 | `[modulator] clear_slots` | Nothing on air. In `apply` mode the slot is cleared on the box (its URL and name) under the same guards as any write; in `report` mode it is reported as drift |
 | `audio` (a track added or taken off; a track's `codec`, `layout`, `rate_kbps`, `language`, `input_track`) | The picture and the other tracks are not touched. Each changed track changes at one audio frame (32 ms), one track at a time: the PMT (and the channel's entry in the guide's table of channels) names the new track from its first frame, or drops a removed one after its last. A TV playing that track restarts its sound decoder there: expect a short gap or click, and some sets switch to the main track or need the viewer to pick the language again. A track added appears in the TV's audio menu; one taken off disappears (a TV on it falls back to the main track). With the statmux, a wider or added track starts only once video has given up its rate (a fraction of a second); a narrower or removed one gives it back a second after its last frame. No rescan |
 

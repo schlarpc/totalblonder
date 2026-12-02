@@ -90,7 +90,7 @@ program's size through shared host memory, and the hub uploads them, as the slat
 | `tb-ac3` | pure | AC-3 and E-AC-3 encoder (A/52, Annex E), with a strict parser and a reference decoder for tests |
 | `tb-captions` | pure | SubRip/WebVTT cues to CEA-608 and CEA-708 bytes, per-picture `cc_data()` |
 | `tb-ts-verify` | pure + CLI | Independent transport stream checker (TR 101 290, cable table rules, PSIP cross-checks, T-STD) |
-| `tb-eqam` | pure | The modulator's web forms: refusal screen, typed pages, whole-form writes, supervisor |
+| `tb-eqam` | pure | The modulator's web forms: refusal screen, typed pages, whole-form writes, supervisor; the program-table patch over telnet and FTP (the visit, its closed set of operations, its schedule) |
 | `tb-sandbox`, `tb-decoder-proto`, `tb-avworker` | adapter / pure / binary | The decoder worker: a confined child process running libavcodec, its wire protocol and shared-memory rings, and supervision |
 | `tb-h264` | pure | H.264 parsing, access units, the cable verifier (SCTE 128-1/128-2, H.222.0 §2.14), and the SEI writers for captions, AFD and bar data |
 | `tb-encoder-proto`, `tb-encoder-client`, `tb-encworker` | pure / adapter / binary | The H.264 encoder worker: session parameters checked against SCTE 128-1, the wire protocol, the frame pool and output ring, supervision; the only program that links libx264 |

@@ -73,14 +73,20 @@ Three defects in the firmware's configuration handling are confirmed in disassem
   all four modules in order, in MPTS mode, is safe; the supervisor only writes that way.
 - **B:** at boot, in Automatic configuration mode, the box overwrites its stream table from a
   flash file that it parses incorrectly. Set Manual mode once, by hand.
-- **D:** a per-stream program table in `mux_sync` grows every 30 seconds while streams are
-  present and is not cleared. On the live unit it had grown 19 KB past its mapping after 97
-  hours, still inside spare memory of its own; with two programs on a carrier it leaves that
-  after about 149 hours of uptime. The antidote is a one-instruction patch written into the
-  running `mux_sync` (`tools/defectd/`, [`notes/corruption-48.md`](notes/corruption-48.md)
-  §10): proven in emulation, not yet applied to the unit, and lost at every boot. Until it is
-  applied the supervisor alarms when the box has run longer than a set time since its last
-  boot.
+- **The program table that overruns its memory:** a per-stream program
+  table in `mux_sync` grows every 30 seconds while streams are present and is not cleared.
+  On the live unit it had grown 19 KB past its mapping after 97 hours, still inside spare
+  memory of its own; with two programs on a carrier it leaves that after about 149 hours of
+  uptime. The fix is a one-instruction patch written into the running `mux_sync`, so that
+  each pass clears the whole table ([`notes/corruption-48.md`](notes/corruption-48.md) §10):
+  proven in emulation, applied by hand to the live unit on 2026-12-02
+  (`tools/tablepatch/apply.py`), and lost at every boot and at a restart of `mux_sync`. The
+  server's supervisor puts it back by itself: it checks at start, after a boot and every 6
+  hours, over telnet and FTP as the Administrator, and writes only where the patch is missing
+  and the unit is firmware 1.1.13 ([`SPEC.md`](SPEC.md) §10.4, `[modulator.program_table]`).
+  The server's own visits have run against the emulated unit only, not yet against the real
+  one. It alarms when the patch cannot be confirmed and when the table has not been known
+  cleared for a set time.
 
 ## Rules for working with the box
 
@@ -94,12 +100,18 @@ Three defects in the firmware's configuration handling are confirmed in disassem
 - **Recovery:** hold the front-panel IP RESET button for about 10 seconds, power-cycle, and
   reach the box at 172.16.70.1 on the 10/100 control port with the vendor's default logins.
 - Take an EEPROM dump before any change that writes it (`tools/eedump/`).
+- Telnet and FTP are root, in clear text, with the web interface's Administrator password.
+  The server uses them for the program-table patch only, with a closed set of commands
+  ([`SPEC.md`](SPEC.md) §10.4); keep the control port's network private.
+- Telnet and FTP logins have no known limit like the web interface's four, but each is a
+  process on the unit and `inetd` refuses port 21 for about a minute after many connections
+  in a row: close every session ([`notes/device.md`](notes/device.md) §8).
 
 ## Open questions
 
 - Which defect is the reported "more than 48 streams" corruption: none is dimensioned 48.
-- What defect D's stray writes hit once they leave the table's 256 KB block (not seen yet),
-  and whether the antidote works on the hardware as it does in emulation.
+- What the program table's stray writes hit once they leave the table's 256 KB block (not
+  seen: the patch was applied before they got there).
 - Why the second input FPGA's bitrate registers read 0 while its streams play
   (`notes/device.md` §11.3).
 - The EAS trigger packet format on UDP port 5050.

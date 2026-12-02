@@ -1092,7 +1092,7 @@ the SPEC section each implements; `docs/SERVER.md` describes how they run togeth
 | §9 ingest | `tb-media` (contract), `tb-rtmp`, `tb-tsin` | `totalblonder::ingest` (sockets) |
 | §9.3 decode | `tb-decoder-proto` | `tb-sandbox`, `tb-avworker` (the only binary linking libav), `tb-decoder-client` |
 | §7.7 captions | `tb-captions` | in the video hub |
-| §10 modulator client and supervisor | `tb-eqam` | `totalblonder::device` (HTTP/1.0) |
+| §10 modulator client and supervisor, the program-table patch | `tb-eqam` | `totalblonder::device` (HTTP/1.0; telnet and FTP for the patch, `device::unit_link`) |
 | §11 probe and self-checks | `tb-probe`, `tb-ts-verify` (independent of `tb-ts`/`tb-psip`/`tb-mux`) | CLI `tb-ts-verify`; the probe's adapter waits for the HDHomeRun |
 | §13 control API, configuration, persistence | config types | `totalblonder` binary (control API on std, JSON version file) |
 

@@ -157,9 +157,11 @@ in
       type = lib.types.nullOr lib.types.str;
       default = null;
       description = ''
-        A file with the modulator's user name and password on two lines, passed to the unit as
-        the systemd credential `eqam`. `modulator.credentials_file` points at it unless the
-        [modulator] table names another file.
+        A file with the modulator's Administrator user name and password on two lines (a
+        read-only account may follow on lines 3 and 4), passed to the unit as the systemd
+        credential `eqam`. `modulator.credentials_file` points at it unless the [modulator]
+        table names another file. The Administrator's lines are also the telnet and FTP login
+        of the program-table patch (`modulator.program_table.patch`, on by default).
       '';
     };
     gpu = lib.mkOption {
