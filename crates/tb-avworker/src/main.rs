@@ -342,6 +342,19 @@ struct Stream {
     denied: bool,
 }
 
+impl Stream {
+    /// A new parser in place of the stream's, if it has one. A parser that was flushed is
+    /// not fed again: it keeps the next unit to itself and stamps the one after with an old
+    /// time.
+    fn fresh_parser(&mut self) {
+        if self.parser.is_some()
+            && let Ok(c) = decoder_for(self.info.codec, &[], false)
+        {
+            self.parser = av::Parser::new(c);
+        }
+    }
+}
+
 struct Worker {
     chan: Chan,
     cfg: Configure,
@@ -863,6 +876,11 @@ impl Worker {
     /// anew (`PacketRef::alone`). A decoder hands out a picture when the ones after it have
     /// pushed it through its delay (reordering, its threads): a key frame with nothing sent
     /// after it would come out when later key frames have, seconds late.
+    ///
+    /// The parser starts anew as well, as at a session's end. (It did not: of an input at
+    /// key frames only, every other key frame then gave no picture, and the others came
+    /// with no time or the time of a key frame before, so that every picture was late and
+    /// the input was never found ahead again.)
     fn hand_out_now(&mut self, i: usize) {
         let mut units = Vec::new();
         {
@@ -875,9 +893,11 @@ impl Worker {
             self.send_unit(i, Some(&u));
         }
         self.send_unit(i, None);
-        if let Some(dec) = self.streams[i].dec.as_mut() {
+        let s = &mut self.streams[i];
+        if let Some(dec) = s.dec.as_mut() {
             dec.flush();
         }
+        s.fresh_parser();
     }
 
     fn decode(&mut self, i: usize, bytes: &[u8], p: PacketRef) {
@@ -2018,12 +2038,8 @@ impl Worker {
             if let Some(d) = s.dec.as_mut() {
                 d.flush();
             }
-            // a fresh parser for the next session
-            if s.parser.is_some()
-                && let Ok(c) = decoder_for(s.info.codec, &[], false)
-            {
-                s.parser = av::Parser::new(c);
-            }
+            // (for the next session)
+            s.fresh_parser();
         }
         self.send(&FromWorker::Ended);
     }
