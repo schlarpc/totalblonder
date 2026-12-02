@@ -44,7 +44,6 @@
 //! [`Vbv::advance`] only takes the smaller of the two.
 #![deny(clippy::float_arithmetic, clippy::float_cmp)]
 
-
 use vstd::prelude::*;
 
 verus! {
@@ -374,6 +373,8 @@ proof fn lemma_skip(h: Seq<RateChange>, d: int, a: int, b: int, i: int, lo: int)
 
 /// One step of the merge in [`Vbv::delivered`]: the point taken is the next breakpoint, no
 /// other lies strictly between it and the last one.
+#[verifier::spinoff_prover]
+#[verifier::rlimit(60)]
 proof fn lemma_merge(
     h: Seq<RateChange>,
     d: int,
@@ -523,6 +524,175 @@ proof fn lemma_piece(h: Seq<RateChange>, d: int, a: int, lo: int, hi: int, rate:
 }
 
 
+/// rho at `s` is the rate of the last entry that began at or before `s`.
+proof fn lemma_rho_is(h: Seq<RateChange>, s: int, k: int)
+    requires
+        wf_history(h),
+        0 <= k < h.len(),
+        began(h[k], s),
+        k + 1 == h.len() || !began(h[k + 1], s),
+    ensures
+        rho(h, s) == h[k].rate as int,
+    decreases h.len() - k,
+{
+    if k + 1 < h.len() {
+        let g = h.drop_last();
+        let n = h.len() as int;
+        assert(h[k + 1].t is Some);
+        if k + 1 < n - 1 {
+            assert(h[k + 1].t.unwrap() < h[n - 1].t.unwrap());
+        }
+        assert(!began(h.last(), s));
+        assert(g[k] == h[k]);
+        if k + 1 < g.len() {
+            assert(g[k + 1] == h[k + 1]);
+        }
+        assert(wf_history(g)) by {
+            assert forall|i: int| 1 <= i < g.len() implies (#[trigger] g[i]).t is Some by {
+                assert(g[i] == h[i]);
+            }
+            assert forall|i: int, j: int| 0 <= i < j < g.len() && g[i].t is Some implies (#[trigger] g[i]).t.unwrap()
+                < (#[trigger] g[j]).t.unwrap() by {
+                assert(g[i] == h[i]);
+                assert(g[j] == h[j]);
+            }
+        }
+        lemma_rho_is(g, s, k);
+    }
+}
+
+/// The last entry that began at or before `s`, searching down from `j`.
+proof fn lemma_in_force(h: Seq<RateChange>, s: int, j: int) -> (k: int)
+    requires
+        wf_history(h),
+        began(h[0], s),
+        0 <= j < h.len(),
+        j + 1 == h.len() || !began(h[j + 1], s),
+    ensures
+        0 <= k < h.len(),
+        began(h[k], s),
+        k + 1 == h.len() || !began(h[k + 1], s),
+    decreases j,
+{
+    if began(h[j], s) {
+        j
+    } else {
+        lemma_in_force(h, s, j - 1)
+    }
+}
+
+proof fn lemma_rbar_ge(h: Seq<RateChange>, d: int, x: int, n: int, i: int)
+    requires
+        0 <= i < n <= h.len(),
+        counts(h, d, x, i),
+    ensures
+        rbar_upto(h, d, x, n) >= h[i].rate as int,
+    decreases n,
+{
+    if i < n - 1 {
+        lemma_rbar_ge(h, d, x, n - 1, i);
+    }
+}
+
+/// An entry whose rate rhobar is, or -1 when rhobar is 0 for want of one.
+proof fn lemma_rbar_attained(h: Seq<RateChange>, d: int, x: int, n: int) -> (i: int)
+    requires
+        0 <= n <= h.len(),
+    ensures
+        (i == -1 && rbar_upto(h, d, x, n) == 0) || (0 <= i < n && counts(h, d, x, i) && rbar_upto(h, d, x, n)
+            == h[i].rate as int),
+    decreases n,
+{
+    if n <= 0 {
+        -1
+    } else {
+        let m = rbar_upto(h, d, x, n - 1);
+        if counts(h, d, x, n - 1) && h[n - 1].rate as int > m {
+            n - 1
+        } else {
+            lemma_rbar_attained(h, d, x, n - 1)
+        }
+    }
+}
+
+/// What [`Vbv::rbar`] computes entry by entry IS the module's rhobar, the maximum of rho over
+/// `[x - d, x]`, wherever the history reaches back to `x - d`.
+proof fn lemma_rbar_is_rhobar(h: Seq<RateChange>, d: int, x: int)
+    requires
+        wf_history(h),
+        d >= 0,
+        began(h[0], x - d),
+    ensures
+        is_rhobar(h, d, x, rbar_spec(h, d, x)),
+        rbar_spec(h, d, x) >= rho(h, x),
+{
+    let n = h.len() as int;
+    let r = rbar_spec(h, d, x);
+    assert forall|s: int| x - d <= s <= x implies #[trigger] rho(h, s) <= r by {
+        let k = lemma_in_force(h, s, n - 1);
+        lemma_rho_is(h, s, k);
+        assert(counts(h, d, x, k));
+        lemma_rbar_ge(h, d, x, n, k);
+    }
+    let i = lemma_rbar_attained(h, d, x, n);
+    let s0 = if i == -1 {
+        x
+    } else {
+        match h[i].t {
+            None => x - d,
+            Some(t) => if t as int > x - d {
+                t as int
+            } else {
+                x - d
+            },
+        }
+    };
+    if i == -1 {
+        let k = lemma_in_force(h, x, n - 1);
+        lemma_rho_is(h, x, k);
+        assert(counts(h, d, x, k));
+        lemma_rbar_ge(h, d, x, n, k);
+        assert(rho(h, s0) == r);
+    } else {
+        if i + 1 < n {
+            assert(h[i + 1].t is Some);
+            if h[i].t is Some {
+                assert(h[i].t.unwrap() < h[i + 1].t.unwrap());
+            }
+        }
+        lemma_rho_is(h, s0, i);
+        assert(rho(h, s0) == r);
+    }
+    assert(x - d <= s0 <= x);
+}
+
+/// FINDING 1 of the blind contracts (`contracts/blind.rs`, O1/O4; `tests/blind_findings.rs`),
+/// as a theorem about this model: a session opened at `h[0].rate` whose rate is lowered with
+/// its first picture (time 0, what [`Vbv::set_rate`] makes of the opening history) still
+/// counts the OPENING rate as deliverable for all of the first D. The blind contract
+/// (`set_rate_before_first_picture`: the first D at the rate set) does not hold of
+/// `set_rate`'s body; this does. Whether it is right depends on the mux: one that was told
+/// the lower rate from the start does not deliver it.
+proof fn lemma_opening_rate_counts(h: Seq<RateChange>, d: int)
+    requires
+        h.len() == 2,
+        h[0].t is None,
+        h[1].t == Some(0u128),
+        h[1].rate <= h[0].rate,
+        d >= 0,
+    ensures
+        delivered_spec(h, d, 0, d) == h[0].rate as int * d,
+{
+    assert forall|x: int| 0 <= x < d implies #[trigger] rbar_spec(h, d, x) == h[0].rate as int by {
+        assert(counts(h, d, x, 0));
+        assert(rbar_upto(h, d, x, 0) == 0);
+        assert(rbar_upto(h, d, x, 1) == h[0].rate as int);
+        assert(rbar_upto(h, d, x, 2) == h[0].rate as int);
+    }
+    lemma_sum_const(h, d, 0, 0, d, h[0].rate as int);
+    assert(delivered_spec(h, d, 0, 0) == 0);
+}
+
 /// The time of a rate change, or that time plus D, when it lies strictly inside `(a, b)`: an
 /// interior breakpoint of [`Vbv::delivered`] (what its two filters let through).
 fn point(t: Option<Ticks>, d: Ticks, a: Ticks, b: Ticks) -> (r: Option<Ticks>)
@@ -563,10 +733,7 @@ fn signed(x: u128) -> (r: i128)
         x <= i128::MAX ==> r == x,
         x > i128::MAX ==> r == i128::MAX,
 {
-    match i128::try_from(x) {
-        Ok(v) => v,
-        Err(_) => i128::MAX,
-    }
+    i128::try_from(x).unwrap_or(i128::MAX)
 }
 
 impl Vbv {
@@ -697,6 +864,14 @@ impl Vbv {
             forall|s: int| s >= at ==> #[trigger] rho(final(self).changes@, s) == rate,
             // the past is not rewritten
             forall|s: int| s < at ==> #[trigger] rho(final(self).changes@, s) == rho(old(self).changes@, s),
+            // the history, as the body leaves it: unchanged, the last entry's rate replaced, or
+            // one entry more
+            rate == old(self).changes@.last().rate ==> final(self).changes@ == old(self).changes@,
+            rate != old(self).changes@.last().rate && old(self).changes@.last().t == Some(at) ==> final(self).changes@ == old(self).changes@.update(
+                old(self).changes@.len() - 1,
+                RateChange { t: Some(at), rate },
+            ),
+            rate != old(self).changes@.last().rate && old(self).changes@.last().t != Some(at) ==> final(self).changes@ == old(self).changes@.push(RateChange { t: Some(at), rate }),
     {
         let n = self.changes.len();
         let ghost h0 = self.changes@;
@@ -743,7 +918,19 @@ impl Vbv {
         ensures
             // (at the last tick a `u128` holds, the successor's time plus D saturates)
             x < u128::MAX ==> r as int == rbar_spec(self.changes@, self.d as int, x as int),
+            // the module's definition: the maximum of rho over [x - D, x], where the history
+            // reaches back that far; never below the rate in force at x
+            x < u128::MAX && wf_history(self.changes@) && began(self.changes@[0], x as int - self.d as int)
+                ==> is_rhobar(self.changes@, self.d as int, x as int, r as int) && r as int >= rho(
+                self.changes@,
+                x as int,
+            ),
     {
+        proof {
+            if wf_history(self.changes@) && began(self.changes@[0], x as int - self.d as int) {
+                lemma_rbar_is_rhobar(self.changes@, self.d as int, x as int);
+            }
+        }
         let mut m = 0;
         let n = self.changes.len();
         let mut i: usize = 0;
@@ -828,7 +1015,8 @@ impl Vbv {
     /// With `a > b` the result is `rbar` at the middle of `[b, a]` times `a - b`, whatever
     /// changes lie in between (the C++ sorts `{b, a}` and looks for points strictly inside
     /// `(a, b)`, of which there are none).
-    #[verifier::rlimit(40)]
+    #[verifier::spinoff_prover]
+    #[verifier::rlimit(60)]
     pub fn delivered(&self, a: Ticks, b: Ticks) -> (r: BitTicks)
         requires
             wf_history(self.changes@),
