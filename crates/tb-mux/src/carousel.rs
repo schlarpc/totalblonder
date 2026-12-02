@@ -14,13 +14,20 @@
 //!   also caps each PID at 250 kbit/s of transport packets.
 //!
 //! The budget of all tables together ([`TABLE_BUDGET_BPS`]): the carrier's plan gives the
-//! tables a fixed share and the rest to audio and video, and the mux sends a table packet
-//! ahead of both. So the carousel never sends more than that share in any one second,
-//! whatever the tables hold: a token bucket over every table PID. The base tables (PAT, PMT,
-//! and the PSIP base PID with MGT, CVCT, STT and RRT) are sent first and may spend any credit;
-//! the guide (EIT and ETT PIDs) is sent only when the bucket is full, so it takes what the
-//! base tables leave and never the burst they need to keep their periods. A guide larger than
-//! its share repeats more slowly; [`Carousel::deferred`] counts the instances that cost.
+//! tables a share and the rest to audio and video, and the mux sends a table packet ahead of
+//! both. So the carousel never sends more than its budget in any one second, whatever the
+//! guide holds: a token bucket over every table PID. The base tables (PAT, PMT, and the PSIP
+//! base PID with MGT, CVCT, STT and RRT) are sent first and may spend any credit; the guide
+//! (EIT and ETT PIDs) is sent only when the bucket is full, so it takes what the base tables
+//! leave and never the burst they need to keep their periods. A guide larger than its share
+//! repeats more slowly; [`Carousel::deferred`] counts the instances that cost.
+//!
+//! The budget follows the base tables ([`budget_for`], [`Carousel::budget_bps`]): their
+//! intervals are the standards' (A/53-3 §5.4.1, SCTE 54 §7.5, A/65 Table 7.1), so what they
+//! need at their periods ([`Carousel::base_demand_bps`]) is not the carousel's to refuse.
+//! While they need no more than the plan's share has room for, the budget is the plan's
+//! (every carrier the configuration loader accepts: it refuses one whose tables need more);
+//! beyond it the budget is a quarter more than they need, and the guide takes the quarter.
 //!
 //! Sections on one PID are sent whole and in order; a new table set replaces the old one for
 //! everything not yet started, so a section in flight finishes with the content it began with.
@@ -48,17 +55,39 @@ const MS: u64 = STC_HZ / 1000;
 
 /// What the tables of one carrier may take of it, bit/s of transport packets: the figure the
 /// carrier's plan sets aside (SPEC §6.5: PAT 17, PMTs 30, PSIP base 25 and the guide up to 200
-/// kbit/s, rounded up). In any one second the carousel sends at most this.
+/// kbit/s, rounded up). In any one second the carousel sends at most this, while the base
+/// tables need no more than it has room for ([`budget_for`]).
 pub const TABLE_BUDGET_BPS: u64 = 300_000;
 
 /// Table packets that may go back to back from a full bucket: more than the base tables of a
 /// six-program carrier need when all fall due together (PAT 1, PMTs 6, MGT 2, CVCT 3, STT 1).
 const BURST: u64 = 16;
 
-/// The rate credit accrues at. A second can take a full bucket and a second's credit, so the
-/// burst is taken off the budget: [`BURST`] packets and this rate for one second are
-/// [`TABLE_BUDGET_BPS`].
-const FILL_BPS: u64 = TABLE_BUDGET_BPS - BURST * 188 * 8;
+/// The budget of all tables of a carrier whose base tables (PAT, PMTs, MGT, CVCT, STT, RRT)
+/// need `base_demand_bps` at their periods, bit/s of transport packets: the plan's
+/// [`TABLE_BUDGET_BPS`] while that has room for them, else a quarter more than they need
+/// and the burst. In any one second the carousel sends at most this.
+///
+/// A/53-3 §5.4.1 and SCTE 54 §7.5 bound the PAT's and each PMT's interval, A/65 Table 7.1
+/// the MGT's and the CVCT's, for any number of programs; a fixed budget kept them up to 35
+/// programs of one-packet PMTs (36: an MGT over 150 ms; 38: a PMT over 400 ms).
+pub const fn budget_for(base_demand_bps: u64) -> u64 {
+    let need = base_demand_bps
+        .saturating_add(base_demand_bps / 4)
+        .saturating_add(BURST * 188 * 8);
+    if need > TABLE_BUDGET_BPS {
+        need
+    } else {
+        TABLE_BUDGET_BPS
+    }
+}
+
+/// The rate credit accrues at for a budget of `budget_bps`. A second can take a full bucket
+/// and a second's credit, so the burst is taken off the budget: [`BURST`] packets and this
+/// rate for one second are the budget.
+const fn fill_bps(budget_bps: u64) -> u64 {
+    budget_bps.saturating_sub(BURST * 188 * 8)
+}
 
 /// Who goes first inside the budget. PAT and PMT have the least margin to their limits (90 of
 /// 100 ms; SPEC §7.2), the PAT the least.
@@ -254,8 +283,11 @@ pub struct Carousel {
     /// PMT switches in progress by PID: when the section is valid, once its last packet is out.
     switching: Vec<(Pid, Option<u64>)>,
     stt: Option<SttConfig>,
-    /// The budget of every table PID together.
+    /// The budget of every table PID together, at the rate the base tables' need gives it
+    /// ([`budget_for`]).
     budget: Tokens,
+    /// The STC of the last slot asked for, for a change of the budget's rate.
+    at: u64,
     /// Instances skipped because the previous one had not started yet.
     pub overruns: u64,
     /// Of those, the instances on a PID that the budget was holding back: repetitions that
@@ -414,6 +446,122 @@ fn admitted(
 
 } // verus!
 
+/// The longest a base table may take from one occurrence to the next, ticks: PAT 100 ms and
+/// PMT 400 ms (A/53-3 §5.4.1; SCTE 54 §7.5), MGT 150 ms, CVCT 400 ms and RRT 60 s (A/65
+/// Table 7.1; SCTE 54 Table 1), STT 10 s on cable (SCTE 54 Table 1). `None` for the guide's
+/// tables, which have no required interval on cable.
+fn interval_limit(kind: EntryKind) -> Option<u64> {
+    Some(match kind {
+        EntryKind::Table(TableKind::Pat) => 100 * MS,
+        EntryKind::Table(TableKind::Pmt(_)) => 400 * MS,
+        EntryKind::Table(TableKind::Mgt) => 150 * MS,
+        EntryKind::Table(TableKind::Cvct) => 400 * MS,
+        EntryKind::Table(TableKind::Rrt(_)) => 60_000 * MS,
+        EntryKind::Stt => 10_000 * MS,
+        EntryKind::Table(TableKind::Eit(_) | TableKind::EventEtt(_)) => return None,
+    })
+}
+
+/// A base table that does not keep its interval ([`check_tables`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlowTable {
+    /// Its PID.
+    pub pid: Pid,
+    /// Which table (`None`: the STT).
+    pub kind: Option<TableKind>,
+    /// The longest it took from the start of one occurrence to the start of the next, ticks.
+    pub gap: u64,
+    /// The most the standards allow, ticks.
+    pub limit: u64,
+}
+
+/// What [`check_tables`] found of a table set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableCheck {
+    /// What the base tables need at their periods, bit/s ([`Carousel::base_demand_bps`]).
+    pub base_demand_bps: u64,
+    /// The budget the carousel runs them at ([`budget_for`]): more than
+    /// [`TABLE_BUDGET_BPS`] when they need more than a carrier's plan sets aside.
+    pub budget_bps: u64,
+    /// The base tables that do not keep their intervals, however much the budget is.
+    pub slow: Vec<SlowTable>,
+}
+
+/// Whether the carousel keeps the standards' intervals of the base tables of `set` (PAT,
+/// PMTs, MGT, CVCT, STT, RRT) on a carrier at `rate`, and what they need of it: the carousel
+/// itself, run alone over the table set for ten seconds of slots (the periods' phases come
+/// round within nine).
+///
+/// The budget follows the tables, so what stops a table is its buffers: the tables of the
+/// PSIP base PID share one smoothing buffer (250 kbit/s) and go whole and in order, so the
+/// MGT waits behind a CVCT in flight. With the default periods that is within 150 ms up to
+/// about fifty programs of one audio track on a carrier, and not with 64 (174 ms). A caller
+/// that plans a carrier (the configuration loader) refuses a table set with a slow table,
+/// and one that needs more than its plan sets aside.
+pub fn check_tables(
+    set: &TableSet,
+    periods: Periods,
+    stt: Option<SttConfig>,
+    rate: crate::TsRate,
+) -> TableCheck {
+    let numbers: Vec<u16> = set
+        .tables
+        .iter()
+        .filter_map(|t| match t.kind {
+            TableKind::Pmt(n) => Some(n.get()),
+            _ => None,
+        })
+        .collect();
+    let clock = crate::SlotClock::new(rate, tb_ts::Stc(0));
+    let mut car = Carousel::new(periods, numbers.len(), stt);
+    car.set(set, 0, |n| numbers.iter().position(|&m| m == n));
+    // (any time will do for the STT's content: 2023-11-14)
+    let wall = WallClock {
+        stc: 0,
+        unix_nanos: 1_700_000_000 * 1_000_000_000,
+    };
+    let end = 10 * STC_HZ;
+    let mut n = 0u64;
+    loop {
+        let now = clock.stc(n).0;
+        if now >= end {
+            break;
+        }
+        let sent = car.next_packet(now, Some(&wall)).is_some();
+        // (nothing waits: on to the slot the next table is due in)
+        n = match car.idle_until() {
+            Some(t) if !sent && t > now => clock.slot_at_or_after(tb_ts::Stc(t)).max(n + 1),
+            _ => n + 1,
+        };
+    }
+    let slow = car
+        .entries
+        .iter()
+        .filter_map(|e| {
+            let limit = interval_limit(e.kind)?;
+            // (one that never came a second time is as late as the run is long)
+            let gap = match e.last_start {
+                Some(l) => e.max_gap.max(end.saturating_sub(l + e.period)),
+                None => end,
+            };
+            (gap > limit).then_some(SlowTable {
+                pid: e.pid,
+                kind: match e.kind {
+                    EntryKind::Table(k) => Some(k),
+                    EntryKind::Stt => None,
+                },
+                gap,
+                limit,
+            })
+        })
+        .collect();
+    TableCheck {
+        base_demand_bps: car.base_demand_bps(),
+        budget_bps: car.budget_bps(),
+        slow,
+    }
+}
+
 fn is_psip(pid: Pid) -> bool {
     pid == Pid::PSIP_BASE || (0x1D00..=0x1E80).contains(&pid.get())
 }
@@ -431,7 +579,8 @@ impl Carousel {
                 .collect(),
             switching: Vec::new(),
             stt,
-            budget: Tokens::new(FILL_BPS, BURST, 0),
+            budget: Tokens::new(fill_bps(TABLE_BUDGET_BPS), BURST, 0),
+            at: 0,
             overruns: 0,
             deferred: 0,
             stt_without_clock: 0,
@@ -541,6 +690,41 @@ impl Carousel {
             }
         }
         self.replace_entries(entries);
+        self.at = self.at.max(now);
+        self.rebudget();
+    }
+
+    /// What the base tables (every table but the guide's EITs and ETTs; a PMT not yet
+    /// announced left out) need to keep their periods, bit/s of transport packets: each
+    /// its packets once a period.
+    pub fn base_demand_bps(&self) -> u64 {
+        let ticks: u128 = self
+            .entries
+            .iter()
+            .filter(|e| !e.dormant && Class::of(e.kind) != Class::Guide)
+            .map(|e| {
+                let packets = match e.kind {
+                    EntryKind::Table(_) => e.sections.iter().map(Section::packets).sum(),
+                    EntryKind::Stt => 1,
+                };
+                (packets as u128 * 1504 * u128::from(STC_HZ)).div_ceil(u128::from(e.period.max(1)))
+            })
+            .sum();
+        u64::try_from(ticks).unwrap_or(u64::MAX)
+    }
+
+    /// The budget of all tables as the carousel runs it now ([`budget_for`] of
+    /// [`Carousel::base_demand_bps`]), bit/s.
+    pub fn budget_bps(&self) -> u64 {
+        budget_for(self.base_demand_bps())
+    }
+
+    /// Sets the budget's rate by what the base tables need now.
+    fn rebudget(&mut self) {
+        let fill = fill_bps(self.budget_bps());
+        if self.budget.rate() != fill {
+            self.budget.set_rate(self.at, fill);
+        }
     }
 
     /// Replaces the entries: pending instances refer to entries by index, so they are
@@ -607,6 +791,7 @@ impl Carousel {
             last_start: None,
             max_gap: 0,
         });
+        self.rebudget();
     }
 
     /// A program leaves the carrier (`crate::Mux::remove_program`): its PMT (program number
@@ -635,6 +820,20 @@ impl Carousel {
                 }
             }
         }
+        self.rebudget();
+    }
+
+    /// When no instance waits on any PID: the time the next table falls due. `None` while
+    /// one waits (or there is no table).
+    fn idle_until(&self) -> Option<u64> {
+        if self.pids.iter().any(|q| !q.pending.is_empty()) {
+            return None;
+        }
+        self.entries
+            .iter()
+            .filter(|e| !e.dormant)
+            .map(|e| e.next_due)
+            .min()
     }
 
     /// Lays the schedule out again from `now` (the output starts later than the tables were
@@ -710,6 +909,7 @@ impl Carousel {
     /// The table packet for the slot at STC `now`, if one is due and admitted: of the PIDs
     /// whose buffers and the budget admit a packet, the first class, and in it the most overdue.
     pub fn next_packet(&mut self, now: u64, wall: Option<&WallClock>) -> Option<Packet> {
+        self.at = self.at.max(now);
         self.enqueue_due(now, wall);
         let any = self.budget.ready(now);
         let full = self.budget.full(now);
@@ -850,6 +1050,8 @@ impl Carousel {
         );
         self.switching.retain(|s| s.0 != table.pid);
         self.switching.push((table.pid, None));
+        self.at = self.at.max(now);
+        self.rebudget();
         true
     }
 
@@ -893,6 +1095,8 @@ impl Carousel {
                 version: Some(table.version.get()),
             },
         );
+        self.at = self.at.max(now);
+        self.rebudget();
         true
     }
 
@@ -919,6 +1123,7 @@ impl Carousel {
         {
             Some(e) => {
                 e.sections = table.sections.clone();
+                self.rebudget();
                 true
             }
             None => false,

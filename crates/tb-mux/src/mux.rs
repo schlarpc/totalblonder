@@ -1565,6 +1565,19 @@ impl Mux {
         self.carousel.deferred
     }
 
+    /// The budget of all tables as the carousel runs it now, bit/s of transport packets:
+    /// [`crate::carousel::TABLE_BUDGET_BPS`], or more when the base tables (PAT, PMTs, MGT,
+    /// CVCT, STT, RRT) need more to keep their intervals ([`crate::carousel::budget_for`]).
+    /// A carrier's plan that set aside less has been given tables it did not count.
+    pub fn table_budget_bps(&self) -> u64 {
+        self.carousel.budget_bps()
+    }
+
+    /// What the base tables need at their periods, bit/s of transport packets.
+    pub fn table_base_demand_bps(&self) -> u64 {
+        self.carousel.base_demand_bps()
+    }
+
     /// Replaces the tables (atomically at section boundaries). The PMT of a program with a
     /// switch still waiting ([`Mux::pmt_at`]) is not replaced now: it takes effect after the
     /// switch, as it was given after it.

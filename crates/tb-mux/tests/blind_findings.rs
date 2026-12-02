@@ -313,19 +313,88 @@ fn worst_pmt_gap(n: u16) -> u64 {
 }
 
 /// A/53-3 §5.4.1 and SCTE 54 §7.5: a PMT's next occurrence at most 400 ms after the last
-/// byte of the one before, for any number of programs. The carousel's budget is a constant
+/// byte of the one before, for any number of programs. The carousel's budget was a constant
 /// (`TABLE_BUDGET_BPS`), a PMT is at least a packet per program per period, and nothing
-/// refuses a carrier whose base tables need more.
+/// refused a carrier whose base tables need more (until 2026-12-02: the budget follows
+/// them).
 #[test]
-#[ignore = "finding 5: the tables' budget is fixed, the number of programs is not"]
 fn every_pmt_within_400_ms_with_many_programs() {
-    // 37 programs keep it (392 ms), 38 do not (414 ms)
+    // (with the fixed budget 37 programs kept it, 392 ms, and 38 did not, 414 ms)
     let worst = worst_pmt_gap(38);
     assert!(
         worst <= 400 * MS,
         "a PMT came {} ms after the one before",
         worst / MS
     );
+}
+
+/// The same for every base table and other numbers of programs: PAT 100 ms, PMT 400 ms
+/// (A/53-3 §5.4.1, SCTE 54 §7.5), MGT 150 ms, CVCT 400 ms (A/65 Table 7.1), start to start
+/// (which is no less than from the last byte of one to the next). The budget follows what
+/// they need (`budget_for`): the plan's 300 kbit/s up to 18 programs here (164 kbit/s
+/// needed), more from 30 (248 kbit/s needed, 334 with the quarter and the burst). And in
+/// no second more than the budget.
+///
+/// What no budget mends is refused where a carrier is planned (`check_tables`, which the
+/// configuration loader asks): with 64 programs the CVCT is long enough on the PSIP base
+/// PID's smoothing buffer that the MGT behind it comes 174 ms after the one before.
+#[test]
+fn the_base_tables_keep_their_intervals_or_are_refused() {
+    use tb_mux::carousel::{budget_for, check_tables};
+    for n in [1u16, 6, 18, 30, 36, 40, 50, 64] {
+        let clock = SlotClock::new(TsRate::DEFAULT, Stc(0));
+        let set = tables(n);
+        let mut car = Carousel::new(Periods::default(), usize::from(n), None);
+        car.set(&set, 0, |p| Some(usize::from(p) - 1));
+        let budget = car.budget_bps();
+        assert_eq!(budget, budget_for(car.base_demand_bps()));
+        assert_eq!(budget == TABLE_BUDGET_BPS, n <= 18, "{n}: {budget}");
+        // (and never more than the budget in any one second)
+        let mut sent: Vec<u64> = Vec::new();
+        let mut most = 0;
+        for s in 0..(10 * 25_798u64) {
+            let now = clock.stc(s).0;
+            if car.next_packet(now, None).is_some() {
+                sent.push(now);
+                let from = sent.partition_point(|&t| t + STC_HZ <= now);
+                most = most.max(sent.len() - from);
+            }
+        }
+        assert!(most as u64 * 1504 <= budget, "{n}: {most} packets in a second");
+        let p = Periods::default();
+        let mut slow = 0;
+        for st in car.stats() {
+            let limit = match st.period {
+                x if x == p.pat => 100 * MS,
+                x if x == p.pmt => 400 * MS,
+                x if x == p.mgt => 150 * MS,
+                x if x == p.cvct => 400 * MS,
+                _ => continue,
+            };
+            if st.max_gap > limit {
+                slow += 1;
+                assert_eq!((n, st.period, st.pid.get()), (64, p.mgt, 0x1FFB));
+            }
+        }
+        assert_eq!(slow, usize::from(n == 64));
+        // the check a planner asks finds the same (with the STT, which the run above left out)
+        let stt = SttConfig {
+            leap: tb_psip::gps::LeapSeconds(18),
+            dst: tb_psip::gps::DstRule::Us,
+        };
+        let c = check_tables(&set, p, Some(stt), TsRate::DEFAULT);
+        assert!(c.budget_bps >= budget && c.budget_bps <= budget + 3_000);
+        assert_eq!(
+            c.slow.iter().map(|s| s.kind).collect::<Vec<_>>(),
+            if n == 64 {
+                vec![Some(TableKind::Mgt)]
+            } else {
+                vec![]
+            },
+            "{n}: {:?}",
+            c.slow
+        );
+    }
 }
 
 /// No public function refuses a delivery rate of 0 after `Mux::new`

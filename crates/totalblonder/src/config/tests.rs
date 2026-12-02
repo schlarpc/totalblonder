@@ -1331,6 +1331,43 @@ fn a_pcr_interval_the_carrier_cannot_keep_is_refused() {
     .unwrap();
 }
 
+/// A carrier whose base tables cannot keep their intervals is refused
+/// (`tb_mux::carousel::check_tables`; A/53-3 §5.4.1, A/65 Table 7.1), and so is one whose base
+/// tables need more than the budget sets aside for all tables: the mux would send them all
+/// the same and take the rate from the programs. The MGT lists every EIT and ETT of the guide
+/// and repeats within 150 ms: with the longest guide (384 hours, 128 windows) it is 2.9 kB
+/// ten times a second on a PID whose smoothing buffer leaks 250 kbit/s.
+#[test]
+fn tables_that_cannot_keep_their_intervals_are_refused() {
+    let guide = |h: u32| format!("[guide]\nlength_h = {h}\n");
+    let long = ["n".repeat(247), "o".repeat(247), "p".repeat(247)]
+        .map(|n| format!("{{ layout = \"mono\", label = \"{n}\" }}"))
+        .join(", ");
+    let fat = format!("video = {{ format = \"480i\", max_kbps = 2000 }}\naudio = [ {long} ]");
+    let thin = "video = { format = \"480i\", max_kbps = 2000 }";
+    // the longest guide loads with six programs of one track, and with one of three named ones
+    load(&plant(&guide(384), &[thin; 6], "")).unwrap();
+    load(&plant(&guide(384), &[&fat], "")).unwrap();
+    // six programs of three tracks with the longest names: PMTs of six packets, and a CVCT
+    // that names every track. With a four-day guide the base tables need 232 kbit/s, 314
+    // with the burst and the guide's quarter
+    let e = err(&plant(&guide(96), &[fat.as_str(); 6], ""));
+    assert!(
+        e.contains("carrier 1")
+            && e.contains("need 231954 bit/s")
+            && e.contains("gives all tables 300000"),
+        "{e}"
+    );
+    // with the default guide they fit the budget, and the MGT waits behind the CVCT on the
+    // PSIP base PID's smoothing buffer: 166 ms
+    let e = err(&plant(&guide(24), &[fat.as_str(); 6], ""));
+    assert!(
+        e.contains("the table Mgt on PID 0x1ffb would come 166 ms") && e.contains("150 ms"),
+        "{e}"
+    );
+    load(&plant(&guide(24), &[fat.as_str(); 3], "")).unwrap();
+}
+
 /// The budget: refused with the arithmetic, line by line, and the shortfall.
 #[test]
 fn budget_errors_show_the_arithmetic() {

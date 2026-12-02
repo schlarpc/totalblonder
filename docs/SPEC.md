@@ -1095,6 +1095,31 @@ MGT, CVCT, STT, RRT) go first; the guide (EIT, ETT) takes what they leave. So a 
 too large repeats more slowly, and cannot take rate from audio, video or the base tables. The
 mux counts the repetitions lost this way (`Mux::table_deferrals`).
 
+**The budget follows the base tables [fixed 2026-12-02].** Their intervals are the
+standards', for any number of programs (A/53-3 §5.4.1 and SCTE 54 §7.5 for the PAT and each
+PMT; A/65 Table 7.1 for the MGT and the CVCT), and a PMT is at least one packet per program
+per period. With the budget fixed at 300 kbit/s the MGT went over 150 ms from 36 programs of
+one-packet PMTs on a carrier and a PMT over 400 ms from 38, and nothing refused the carrier.
+Now the carousel adds up what the base tables need at their periods
+(`Carousel::base_demand_bps`: 80 kbit/s for six programs of one audio track, 164 for
+eighteen) and its budget is the 300 kbit/s while that has room for them, else a quarter more
+than they need and the burst (`tb_mux::carousel::budget_for`; the guide takes the quarter).
+So the mux keeps the intervals whatever the table set is, and takes the rate from the null
+floor and the programs when a table set needs more than the plan gave.
+
+The plan must then not be given such a table set: the configuration loader builds each
+carrier's tables as its lineup makes them (no guide events, no rating of a current event) and
+asks the carousel itself (`tb_mux::carousel::check_tables`, the carousel run alone for ten
+seconds of slots). It refuses a carrier whose base tables need more than the 300 kbit/s has
+room for (six programs of three audio tracks with 247-character names and a four-day guide:
+232 kbit/s, 314 with the burst and the quarter), and a carrier with a base table that cannot
+keep its interval at any budget: the tables of the PSIP base PID share one smoothing buffer
+(§6.4) and go whole and in order, so the MGT waits behind a CVCT in flight (the same six
+programs with the default guide: 166 ms; 64 programs of one track: 174 ms). What the loader
+cannot see is what changes while the server runs (an event's rating in a PMT, the ETTs the
+MGT lists once the guide has events): there the budget follows, and the plan is short by
+what it adds **[open: not measured on the plant]**.
+
 **[decided]** The minimum set (PAT, PMT, MGT, CVCT, STT) comes first. EIT and ETT, ratings,
 captions and multi-audio follow as independent increments, each of which only adds sections
 or descriptors.

@@ -811,6 +811,59 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
         })?;
     }
 
+    // The tables of each carrier as its lineup makes them (no guide events, no rating of a
+    // current event): the mux keeps the base tables' intervals whatever they need
+    // (`tb_mux::carousel::budget_for`), so a carrier is refused when they need more than its
+    // budget sets aside for all tables, or when one of them cannot keep its interval at any
+    // budget (the MGT behind a long CVCT on the PSIP base PID's smoothing buffer).
+    for c in &carriers {
+        let cloc = root.key("carrier").key(c.id);
+        // (any time will do: 2023-11-14)
+        let now = tb_psip::gps::GpsSeconds::from_unix(1_700_000_000, leap)
+            .ok_or_else(|| cloc.err("no GPS time"))?;
+        let set = tb_psip::build::build_with_ratings(
+            &c.lineup,
+            &[],
+            &guide,
+            &ratings,
+            now,
+            leap,
+            &mut tb_psip::version::Versions::new(),
+        )
+        .map_err(|e| cloc.err(format!("carrier {}: its tables: {e}", c.id)))?;
+        let t = tb_mux::carousel::check_tables(
+            &set,
+            tb_mux::Periods::default(),
+            Some(tb_mux::SttConfig { leap, dst }),
+            c.rate,
+        );
+        if t.budget_bps > tb_mux::TABLE_BUDGET_BPS {
+            return Err(cloc.err(format!(
+                "carrier {}: its PAT, PMTs, MGT, CVCT, STT and RRTs need {} bit/s at their \
+                 intervals, and with the burst and the guide's share {} bit/s; the carrier's \
+                 budget gives all tables {} (SPEC §6.5). Fewer programs on the carrier, \
+                 fewer or shorter audio labels, a shorter guide.length_h, or fewer rating \
+                 systems",
+                c.id,
+                t.base_demand_bps,
+                t.budget_bps,
+                tb_mux::TABLE_BUDGET_BPS
+            )));
+        }
+        if let Some(s) = t.slow.first() {
+            return Err(cloc.err(format!(
+                "carrier {}: the table {} on PID {:#06x} would come {} ms after the one \
+                 before, and the standards allow {} ms (A/53-3 §5.4.1, A/65 Table 7.1): the \
+                 tables of its PID are too long for its buffer. Fewer programs on the carrier",
+                c.id,
+                s.kind.map_or("STT".to_owned(), |k| format!("{k:?}")),
+                s.pid.get(),
+                s.gap / 27_000,
+                s.limit / 27_000
+            )));
+        }
+    }
+
     // ---------------------------------------------------------------- output plan, muxes
     let output = OutputPlan {
         per,
