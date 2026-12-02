@@ -435,7 +435,7 @@ impl Patcher {
                     self.in_place = Some(false);
                     self.settling = 0;
                     self.next_at = now.saturating_add(CONFIRM_DELAY);
-                } else if !reading.cleared() {
+                } else if !report.confirms_cleared() {
                     self.in_place = Some(false);
                     if self.settling < CONFIRM_TRIES {
                         // Written a moment ago (by hand, or by a visit whose effect has

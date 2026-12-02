@@ -404,8 +404,10 @@ pub struct Supervised {
 }
 
 /// Logs what a visit for the program-table patch found. A visit that found the patch in
-/// place and wrote nothing is routine; a refusal or a failure is a warning here too (the
-/// alarm, raised once, is the controller's).
+/// place and the table cleared, and wrote nothing, is routine. A visit that wrote says so
+/// and does not call the table cleared (its write has its own line, and its effect is the
+/// next visit's to see). A refusal or a failure is a warning here too (the alarm, raised
+/// once, is the controller's).
 fn log_visit(report: &Report, took: Duration) {
     let table = report.table();
     let ev = tb_telemetry::wide!(
@@ -420,12 +422,16 @@ fn log_visit(report: &Report, took: Duration) {
             .set("past_end_bytes", t.past_end_bytes)
             .set("past_block", t.past_block);
     }
-    let routine = matches!(report.verdict(), Verdict::InPlace)
-        && !report.left_behind()
-        && table.is_some_and(|t| t.cleared());
-    if routine {
+    let tidy = matches!(report.verdict(), Verdict::InPlace) && !report.left_behind();
+    if tidy && report.confirms_cleared() {
         tracing::info!(
             "device: program-table patch in place, the table cleared ({} ms)",
+            took.as_millis()
+        );
+    } else if tidy && report.wrote().is_some() {
+        tracing::info!(
+            "device: program-table patch written by this visit, its effect to be seen by the \
+             next ({} ms)",
             took.as_millis()
         );
     } else {

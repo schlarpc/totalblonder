@@ -29,6 +29,8 @@ struct Unit {
     proc_version: String,
     etc_version: String,
     ps: String,
+    /// The pid of the `mux_sync` whose map is served.
+    pid: u32,
     maps: Vec<(u32, u32)>,
     binary: Vec<u8>,
     tmp: BTreeSet<String>,
@@ -64,6 +66,7 @@ impl Unit {
             proc_version: format!("uClinux version {}", tool::PROC_VERSION),
             etc_version: "Altera/nios2 Version 3.2.0 --  Thu May 14 09:43:40 EDT 2015".into(),
             ps: PS.into(),
+            pid: 44,
             maps: LIVE_MAP.to_vec(),
             binary: tool::TEST_STAND_IN.to_vec(),
             tmp: ["config_file.dat", "syslog.dat", "user_info.dat"]
@@ -109,6 +112,26 @@ impl Unit {
         let log = std::mem::take(&mut self.log);
         *self = Unit::new();
         self.log = log;
+        for i in [0, 16, 8] {
+            self.ram.insert(self.target.probes[i], 0);
+        }
+    }
+
+    /// `mux_sync` killed by hand (`init` does not start it again): no such line in `ps`.
+    /// The unit's uptime, its files and `/tmp` are untouched.
+    fn kill_mux_sync(&mut self) {
+        self.ps = PS.replace("\r\n   44      S     535K     0K  0.0 /bin/mux_sync", "");
+    }
+
+    /// `mux_sync` started by hand after [`Unit::kill_mux_sync`]: a new process with a new
+    /// pid, the firmware's instruction, an empty table.
+    fn start_mux_sync(&mut self, pid: u32) {
+        self.ps = format!(
+            "{}\r\n{pid:5}      S     535K     0K  0.0 /bin/mux_sync",
+            self.ps
+        );
+        self.pid = pid;
+        self.ram.insert(self.target.site, OLD_WORD);
         for i in [0, 16, 8] {
             self.ram.insert(self.target.probes[i], 0);
         }
@@ -165,7 +188,7 @@ impl Unit {
             "cat /proc/version" => self.proc_version.clone(),
             "cat /etc/version" => self.etc_version.clone(),
             "ps" => self.ps.clone(),
-            "cat /proc/44/maps" => self
+            l if l == format!("cat /proc/{}/maps", self.pid) => self
                 .maps
                 .iter()
                 .map(|(a, b)| format!("{a:08x}-{b:08x} rw-p 00000000 00:00 0"))
@@ -329,6 +352,10 @@ fn an_unpatched_unit_is_patched_with_one_word() {
         ]
     );
     assert_eq!(r.verdict(), &Verdict::InPlace);
+    assert!(
+        !r.confirms_cleared(),
+        "a visit that wrote has seen no patched pass"
+    );
     assert_eq!(
         r.wrote(),
         Some(Written {
@@ -378,6 +405,13 @@ fn a_patched_unit_is_only_looked_at() {
     );
     assert_eq!((r.verdict(), r.wrote()), (&Verdict::InPlace, None));
     assert!(r.table().unwrap().cleared() && u.clean());
+    assert!(r.confirms_cleared());
+    // in place with the counters still high (written a moment ago by hand): not yet
+    let mut u = Unit::new();
+    u.ram.insert(u.target.site, NEW_WORD);
+    let r = visit(&mut u);
+    assert_eq!((r.verdict(), r.wrote()), (&Verdict::InPlace, None));
+    assert!(!r.confirms_cleared());
 }
 
 /// A run that is only to look has no writing step, whatever the unit holds.
@@ -861,6 +895,65 @@ fn a_refusal_is_reported_once_and_not_retried_soon() {
         go(&mut p, &mut u, secs(100_075)),
         [PatchEvent::TableCleared, PatchEvent::TroubleOver]
     );
+}
+
+/// `mux_sync` killed and started again by hand, the unit not booted (corruption-48 §10, the
+/// live test of 2026-12-02): nothing tells the patcher, so the next visit that is due finds
+/// it. While there is no `mux_sync` the visits fail (the guard on `ps`), with the alarm from
+/// the second; the visit after the new process is up writes the patch, and the one after
+/// that ends the trouble. No boot is involved.
+#[test]
+fn a_mux_sync_started_again_without_a_boot_is_patched_by_the_next_visit() {
+    let (mut p, mut u) = (patcher(), Unit::patched());
+    assert_eq!(go(&mut p, &mut u, secs(0)), [PatchEvent::TableCleared]);
+    u.kill_mux_sync();
+    // nothing is due before the interval: the patcher goes on saying "in place"
+    let due = DEFAULT_CHECK_INTERVAL;
+    assert!(!p.due(due - secs(1), UP));
+    assert_eq!(p.metrics(due - secs(1)).in_place, Some(true));
+    u.log.clear();
+    assert_eq!(go(&mut p, &mut u, due), []);
+    assert!(
+        !u.log
+            .iter()
+            .any(|l| l.contains("maps") || l.contains("STOR"))
+    );
+    assert_eq!(p.metrics(due).trouble, Some(TroubleReason::Process));
+    assert_eq!(p.next_at(), due + FIRST_RETRY);
+    let ev = go(&mut p, &mut u, due + secs(60));
+    assert_eq!(
+        ev,
+        [PatchEvent::Trouble(Trouble::Failed(Failure::Process {
+            found: 0
+        }))]
+    );
+    assert!(!u.wrote_anything() && u.clean());
+    assert_eq!(p.next_at(), due + secs(180));
+    // started again: another pid, the firmware's instruction
+    u.start_mux_sync(560);
+    u.pass();
+    let ev = go(&mut p, &mut u, due + secs(180));
+    assert!(
+        matches!(ev.as_slice(), [PatchEvent::Written { wrote, table: Some(t) }]
+        if wrote.old == OLD_WORD && wrote.new == NEW_WORD && t.largest_counter == 2)
+    );
+    assert!(u.log.iter().any(|l| l.contains("/proc/560/maps")));
+    // (the new process's table is small, as on the live unit: that is not the patch's doing)
+    assert!(!ev.contains(&PatchEvent::TableCleared));
+    assert_eq!(p.metrics(due + secs(180)).in_place, Some(false));
+    u.pass();
+    u.pass();
+    assert_eq!(
+        go(&mut p, &mut u, due + secs(255)),
+        [PatchEvent::TableCleared, PatchEvent::TroubleOver]
+    );
+    let m = p.metrics(due + secs(255));
+    assert_eq!(
+        (m.in_place, m.writes_total, m.trouble),
+        (Some(true), 1, None)
+    );
+    assert_eq!(m.runs_total, [2, 1, 0, 2]);
+    assert_eq!(p.next_at(), due + secs(255) + DEFAULT_CHECK_INTERVAL);
 }
 
 /// A boot: the patch is known gone, a visit is due at once whatever was waited for, and the

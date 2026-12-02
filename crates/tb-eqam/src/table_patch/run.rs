@@ -172,6 +172,16 @@ impl Report {
         self.table
     }
 
+    /// This visit found the patched instruction (it did not write it) and no counter above
+    /// what a cleared table holds: the patch is seen doing its work. A visit that wrote
+    /// never says so, whatever the counters read: no patched pass has run yet, and a table
+    /// that looks cleared then is only a young one.
+    pub fn confirms_cleared(&self) -> bool {
+        self.verdict == Verdict::InPlace
+            && self.wrote.is_none()
+            && self.table.is_some_and(|t| t.cleared())
+    }
+
     /// The tool's file may still be in the unit's `/tmp`: it could not be removed, or the
     /// listing afterwards still showed it.
     pub fn left_behind(&self) -> bool {
