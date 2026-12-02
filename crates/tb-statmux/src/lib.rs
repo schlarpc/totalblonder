@@ -1464,3 +1464,371 @@ mod inelastic_tests {
         assert!((h264_qp_to_quantiser_scale(51.0) - 90.5).abs() < 0.1);
     }
 }
+
+/// What the contracts written blind from SPEC §8.4 to §8.6 (`contracts/blind.rs`) found when
+/// Verus checked `core.rs` against them. Each test states an objective over the plant (what
+/// the mux delivers and the encoders produce, as the server executes the commands), fails on
+/// the code as it is, and is `#[ignore]`d. Nothing is fixed here.
+#[cfg(test)]
+mod blind_contract_tests {
+    use super::*;
+    use ProgramKey as K;
+
+    const S: u64 = 27_000_000;
+    const M: u64 = 1_000_000;
+
+    fn cfg(pool: u64) -> Config {
+        Config {
+            pool_bps: pool,
+            alpha: 0.85,
+            max_step: 0.15,
+            hysteresis: 0.03,
+            smoothing: 0.3,
+            delay: S / 2,
+        }
+    }
+
+    fn p(min: u64, max: u64) -> ProgramParams {
+        ProgramParams {
+            min_bps: min,
+            max_bps: max,
+            weight: 1.0,
+        }
+    }
+
+    /// The plant as the server drives it (`totalblonder::video::run_commands`): a command
+    /// for a program that has no session is dropped; an encoder's ticket is reported as soon
+    /// as it is set; every access unit carries its encoder's newest ticket.
+    struct Plant {
+        c: Controller,
+        /// What the mux delivers each program's stream at.
+        mux: Vec<u64>,
+        /// What each encoder was told last; `None`: the program has no session (yet).
+        enc: Vec<Option<u64>>,
+        ticket: Vec<u32>,
+        now: u64,
+        frames: u64,
+    }
+
+    impl Plant {
+        fn new(c: Controller, n: usize) -> Plant {
+            Plant {
+                c,
+                mux: vec![0; n],
+                enc: vec![Some(0); n],
+                ticket: vec![0; n],
+                now: 0,
+                frames: 0,
+            }
+        }
+
+        fn run(&mut self, cmds: Vec<Command>) {
+            for c in cmds {
+                match c {
+                    Command::Mux { program, bps } => {
+                        if self.enc[program.0 as usize].is_some() {
+                            self.mux[program.0 as usize] = bps;
+                        }
+                    }
+                    Command::Encoder { program, bps } => self.set_rate(program, bps),
+                }
+            }
+        }
+
+        /// `ProgramEncoder::set_rate` and `Controller::ticket`, as `run_commands` does.
+        fn set_rate(&mut self, program: ProgramKey, bps: u64) {
+            let i = program.0 as usize;
+            if let Some(e) = self.enc[i].as_mut() {
+                *e = bps;
+                self.ticket[i] += 1;
+                self.c.ticket(program, self.ticket[i]);
+            }
+        }
+
+        /// One frame period of 30 Hz: every encoder's access unit (decoded D from now),
+        /// then the statmux (a tick every half second, else a poll).
+        fn frame(&mut self) {
+            let frame = S / 30;
+            for i in 0..self.enc.len() {
+                if let Some(e) = self.enc[i] {
+                    self.c.access_unit(
+                        K(i as u32),
+                        e / 30,
+                        4.0,
+                        frame,
+                        self.now + S / 2,
+                        self.ticket[i],
+                    );
+                }
+            }
+            self.frames += 1;
+            let cmds = if self.frames.is_multiple_of(15) {
+                self.c.tick(self.now)
+            } else {
+                self.c.poll(self.now)
+            };
+            self.run(cmds);
+            self.now += frame;
+        }
+    }
+
+    /// F1 (`Core::restart`; `restart_holds` of the blind contract; found by Verus refusing
+    /// `final.mux >= old.mux` on the body). The mux is never asked for more than the pool,
+    /// through a restart too. A program that steps to a format with a ceiling below what it
+    /// has: the controller counts the new rate at once, the old stream's last access units
+    /// are delivered at the old rate until the new stream's first one, a second or more
+    /// later (`Controller::restart`'s doc; `video.rs`: `ctl.restart` at the decision,
+    /// `mux_ts` read with the first access unit). The next tick hands the difference out.
+    #[test]
+    #[ignore = "fails: F1, a restart under a lower ceiling frees the difference at once"]
+    fn a_restart_under_a_lower_ceiling_frees_nothing_before_the_new_stream() {
+        let pool = 20 * M;
+        let (c, cmds) = Controller::new(
+            cfg(pool),
+            &[(K(0), p(2 * M, 15 * M)), (K(1), p(2 * M, 15 * M))],
+        )
+        .unwrap();
+        let mut pl = Plant::new(c, 2);
+        pl.run(cmds);
+        assert_eq!(pl.mux, [10 * M, 10 * M]);
+        // Program 0 steps down to a format whose ceiling is 4 Mbit/s.
+        let r = pl.c.restart(K(0), p(M, 4 * M)).unwrap();
+        assert_eq!(r, 4 * M);
+        // Its old stream goes on at 10 Mbit/s in the mux (`pl.mux[0]` is not touched) for the
+        // second the switch takes. The statmux runs meanwhile.
+        for _ in 0..30 {
+            pl.frame();
+            let asked: u64 = pl.mux.iter().sum();
+            assert!(
+                asked <= pl.c.pool(),
+                "{:.2} s after the restart the mux is asked for {asked} bit/s of a pool of {} \
+                 (the controller counts {})",
+                pl.now as f64 / S as f64,
+                pl.c.pool(),
+                pl.c.committed(),
+            );
+        }
+    }
+
+    /// F1 again, on a step that is refused (found reading the callers after F1). When the
+    /// new session cannot be opened (`video.rs`), `restart` is called a second time with the
+    /// old limits, to give the rate back. The first call has already counted the program at
+    /// the new ceiling, so the second returns that; the old encoder is set to it with no
+    /// lowering in the controller, and the program's next grant brings the mux down to it at
+    /// once: a lowering with no ticket, no picture and no D, while the access units coded at
+    /// the rate it had are still queued (SPEC §8.5 "Decrease").
+    #[test]
+    #[ignore = "fails: F1, a refused step lowers the mux without the encoder's evidence"]
+    fn a_refused_step_lowers_the_mux_only_on_the_encoders_evidence() {
+        let pool = 20 * M;
+        let (c, cmds) = Controller::new(
+            cfg(pool),
+            &[(K(0), p(2 * M, 15 * M)), (K(1), p(2 * M, 15 * M))],
+        )
+        .unwrap();
+        let mut pl = Plant::new(c, 2);
+        pl.run(cmds);
+        for _ in 0..5 {
+            pl.frame();
+        }
+        // the step down to a 4 Mbit/s format, refused, and the rate given back
+        pl.c.restart(K(0), p(M, 4 * M)).unwrap();
+        let r = pl.c.restart(K(0), p(2 * M, 15 * M)).unwrap();
+        // (`encs[i].set_rate(&mut cx, r)`: the old encoder, which goes on)
+        pl.enc[0] = Some(r);
+        let told = pl.now;
+        for _ in 0..30 {
+            pl.frame();
+            // the first picture under a lower rate is decoded D after the encoder was told
+            assert!(
+                pl.mux[0] >= 10 * M || pl.now >= told + S / 2,
+                "{:.2} s after the encoder was told {r}, the mux is brought down from 10 Mbit/s \
+                 to {}",
+                (pl.now - told) as f64 / S as f64,
+                pl.mux[0],
+            );
+        }
+    }
+
+    /// F2 (`Core::restart`; I-G of the blind contract; found by Verus refusing `core_inv` at
+    /// the end of the body). A pool that was asked for and accepted is reached. `restart`
+    /// checks the new floor against the pool, not against the smaller pool on its way (as
+    /// `set_limits`, `set_inelastic`, `add_program` and `request_pool` do), so it accepts a
+    /// floor with which the smaller pool can never be reached: whoever waits for it (an
+    /// audio track's wider mode, `video.rs` `flex.step`) waits for good.
+    #[test]
+    #[ignore = "fails: F2, restart checks the floors against the pool, not the pool on its way"]
+    fn a_floor_accepted_while_the_pool_shrinks_fits_the_smaller_pool() {
+        let pool = 10 * M;
+        let (c, cmds) = Controller::new(
+            cfg(pool),
+            &[(K(0), p(2 * M, 10 * M)), (K(1), p(2 * M, 10 * M))],
+        )
+        .unwrap();
+        let mut pl = Plant::new(c, 2);
+        pl.run(cmds);
+        // floors 4 Mbit/s: a pool of 6 is accepted, and worked toward
+        pl.c.request_pool(6 * M).unwrap();
+        assert_eq!(pl.c.pool(), pool);
+        // program 1 restarts in a format whose floor is 5 Mbit/s: 7 Mbit/s of floors
+        let r = pl.c.restart(K(1), p(5 * M, 10 * M));
+        if let Ok(r) = r {
+            pl.enc[1] = Some(r);
+        }
+        for _ in 0..30 * 30 {
+            pl.frame();
+        }
+        assert!(
+            r.is_err() || pl.c.pool() == 6 * M,
+            "the restart was accepted ({r:?}) and 30 s later the pool asked for is not reached: \
+             pool {}, committed {}",
+            pl.c.pool(),
+            pl.c.committed(),
+        );
+    }
+
+    /// F2 again, through `Core::set_elastic` (the same check against the pool; found by
+    /// Verus refusing `fund`'s precondition `core_inv` in the body). Every accepted floor is
+    /// reached. Here the smaller pool IS reached, below the floors, and the program that
+    /// came back from passthrough stays under its floor for good, with rate left over that
+    /// nobody may take.
+    #[test]
+    #[ignore = "fails: F2, set_elastic checks the floors against the pool, not the pool on its way"]
+    fn a_floor_accepted_by_set_elastic_while_the_pool_shrinks_is_reached() {
+        let pool = 10 * M;
+        let (c, cmds) = Controller::new(
+            cfg(pool),
+            &[(K(0), p(2 * M, 10 * M)), (K(1), p(2 * M, 10 * M))],
+        )
+        .unwrap();
+        let mut pl = Plant::new(c, 2);
+        pl.run(cmds);
+        // program 1 passes its input through at 2 Mbit/s
+        let cmds = pl.c.set_inelastic(K(1), 2 * M, 0).unwrap();
+        pl.enc[1] = None;
+        pl.run(cmds);
+        for _ in 0..5 * 30 {
+            pl.frame();
+        }
+        pl.c.request_pool(6 * M).unwrap();
+        // back on an encoder, in a format whose floor is 5 Mbit/s
+        let now = pl.now;
+        let r = pl.c.set_elastic(K(1), p(5 * M, 10 * M), now);
+        if let Ok(cmds) = &r {
+            pl.enc[1] = Some(0);
+            pl.run(cmds.clone());
+        }
+        for _ in 0..30 * 30 {
+            pl.frame();
+        }
+        assert!(
+            r.is_err() || pl.c.granted(K(1)).unwrap() >= 5 * M,
+            "set_elastic was accepted and 30 s later the program has {} bit/s of its floor of \
+             {}: pool {}, committed {}",
+            pl.c.granted(K(1)).unwrap(),
+            5 * M,
+            pl.c.pool(),
+            pl.c.committed(),
+        );
+    }
+
+    /// P1 (an unmet precondition of `Core::ticket`: "the ticket is the one of the LAST
+    /// `Command::Encoder` of the program"; found reading the callers against the blind
+    /// contract's part for them). The mux delivers at least what the encoder was told. A
+    /// program a reload adds has no session while it waits in the hub (its table slot; its
+    /// session refused and tried again in a second), and `run_commands` drops the commands
+    /// for it (`video.rs`, `session_of(..) else continue`). When it joins, the hub sets its
+    /// encoder to `granted` (the MUX rate) and reports that ticket. If the controller lowered
+    /// the program meanwhile, the ticket lands on that lowering: the first access unit,
+    /// coded at the mux rate, completes it, and the mux goes below the encoder.
+    #[test]
+    #[ignore = "fails: P1, a joining program's dropped lowering is completed by its start ticket"]
+    fn a_program_joining_is_delivered_at_the_rate_its_encoder_was_given() {
+        let pool = 14 * M;
+        let (c, cmds) = Controller::new(cfg(pool), &[(K(0), p(2 * M, 10 * M))]).unwrap();
+        let mut pl = Plant::new(c, 2);
+        pl.enc[1] = None;
+        pl.run(cmds);
+        assert_eq!(pl.mux[0], 10 * M);
+        // A reload adds program 1; its floor is free, so it is funded at once. Its commands
+        // are dropped: no session.
+        let cmds = pl.c.add_program(K(1), p(2 * M, 10 * M)).unwrap();
+        pl.run(cmds);
+        assert_eq!(pl.c.granted(K(1)), Some(2 * M));
+        // It waits three seconds for its start. The allocation raises it meanwhile (program
+        // 0 is at its ceiling and the pool has room).
+        for _ in 0..3 * 30 {
+            pl.frame();
+        }
+        let (e0, m0) = pl.c.rates(K(1)).unwrap();
+        assert!(e0 > 2 * M && e0 == m0, "scenario: raised while joining");
+        // An audio track asks for a wider mode: the pool is to shrink, and the next tick
+        // lowers program 1's encoder. The command is dropped.
+        pl.c.request_pool(pool - 3 * M / 2).unwrap();
+        for _ in 0..15 {
+            pl.frame();
+        }
+        let (e1, m1) = pl.c.rates(K(1)).unwrap();
+        assert!(
+            e1 < m1,
+            "scenario: a lowering in flight at the join ({e1}, {m1})"
+        );
+        // The join (`video.rs`: `enc.set_rate(g)` with `g = ctl.granted(key)`, then
+        // `ctl.ticket(key, tk)`; the mux starts the program at `g`).
+        let g = pl.c.granted(K(1)).unwrap();
+        pl.enc[1] = Some(0);
+        pl.mux[1] = g;
+        pl.set_rate(K(1), g);
+        for _ in 0..30 {
+            pl.frame();
+            let (enc, mux) = (pl.enc[1].unwrap(), pl.mux[1]);
+            assert!(
+                mux >= enc,
+                "{:.2} s: the mux delivers program 1 at {mux} bit/s, its encoder was told {enc} \
+                 (the controller has {:?})",
+                pl.now as f64 / S as f64,
+                pl.c.rates(K(1)),
+            );
+        }
+    }
+
+    /// P2 (a precondition of `Core::new` Verus needed: the floors add up within 64 bits).
+    /// Limits that cannot work are refused. The server's configuration cannot hold such
+    /// limits, so only the crate's public API is exposed.
+    #[test]
+    #[ignore = "fails: P2, the floors are added up with a `+` that wraps (or panics in debug)"]
+    fn floors_past_64_bits_are_refused() {
+        let r = std::panic::catch_unwind(|| {
+            Controller::new(
+                cfg(10 * M),
+                &[(K(0), p(u64::MAX, u64::MAX)), (K(1), p(2, 2))],
+            )
+            .map(|(c, _)| c.committed())
+        });
+        assert!(
+            matches!(r, Ok(Err(ConfigError::Floors(..)))),
+            "floors of 2^64 + 1 bit/s in a pool of 10 Mbit/s: {r:?}"
+        );
+    }
+
+    /// P2, the other half (a precondition of `Core::start` Verus needed: the starting rates
+    /// fit the pool). `start` takes them from the allocation's floating point without
+    /// holding the pool around them (the module's first paragraph says it does). Above 2^53
+    /// bit/s the allocation's shares round up.
+    #[test]
+    #[ignore = "fails: P2, start trusts the allocation's floating point for the pool"]
+    fn the_starting_rates_fit_any_pool() {
+        let pool = (1u64 << 53) + 3 + 2;
+        let (c, _) = Controller::new(
+            cfg(pool),
+            &[(K(0), p(1, u64::MAX / 4)), (K(1), p(1, u64::MAX / 4))],
+        )
+        .unwrap();
+        assert!(
+            c.committed() <= c.pool(),
+            "committed {} of a pool of {}",
+            c.committed(),
+            c.pool()
+        );
+    }
+}

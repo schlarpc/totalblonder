@@ -2118,6 +2118,7 @@ name = "tb-statmux"
 version = "0.0.0"
 dependencies = [
  "thiserror 2.0.21",
+ "vstd",
 ]
 
 [[package]]
