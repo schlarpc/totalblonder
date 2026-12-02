@@ -47,12 +47,23 @@ The password is read from the environment and is never printed, logged or stored
 
 The server does the same by itself while it supervises the modulator (crate tb-eqam, module
 table_patch; docs/SPEC.md section 10.4). This tool stays for work by hand: it alone can revert.
-The file it uploads is the one the server embeds, crates/tb-eqam/src/table_patch/pokeword.bflt."""
+The file it uploads is the one the server embeds: pokeword.bflt as Nix builds it from
+pokeword.S (nix/eqam.nix; `nix build .#pokeword`). TB_POKEWORD names it, as in `nix develop`."""
 import collections, hashlib, os, re, struct, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # The tool that runs on the unit: one committed file, embedded by the server and uploaded here.
-TOOL_FILE = os.path.join(HERE, "..", "..", "crates", "tb-eqam", "src", "table_patch", "pokeword.bflt")
+
+
+def tool_file():
+    """The built pokeword.bflt (TB_POKEWORD; `nix develop` sets it, `nix build .#pokeword`
+    makes it)."""
+    f = os.environ.get("TB_POKEWORD")
+    if not f:
+        raise SystemExit("TB_POKEWORD is not set: run inside `nix develop`, or set it to "
+                         "$(nix build .#pokeword --no-link --print-out-paths)/pokeword.bflt")
+    return f
+
 
 # ---- the target: /bin/mux_sync of firmware 1.1.13 ----------------------------------------
 MUX_SIZE = 114000
@@ -385,7 +396,7 @@ def main(argv):
     pw = os.environ.get("EQAM_TELNET_PW")
     if not pw:
         raise SystemExit("set EQAM_TELNET_PW")
-    tool = open(TOOL_FILE, "rb").read()
+    tool = open(tool_file(), "rb").read()
     log = lambda s: print(s.replace(pw, "<password redacted>"), flush=True)
     unit = None
     try:

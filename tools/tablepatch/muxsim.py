@@ -275,7 +275,7 @@ def poke(sim, write=True, revert=False, noflush=False):
     """What apply.py does on the unit, without the transport: pokeword with the parameters
     apply.target() computes from the process's map. Returns the parsed line."""
     import apply as drv
-    tool = open(drv.TOOL_FILE, "rb").read()
+    tool = open(drv.tool_file(), "rb").read()
     site, checks, probes = drv.target(sim.p.textpos, sim._table() - 4)
     old, new = (NEW_WORD, OLD_WORD) if revert else (OLD_WORD, NEW_WORD)
     image = bytearray(drv.fill(tool, 1 if write else 0, site, old, new, checks, probes))

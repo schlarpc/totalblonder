@@ -651,6 +651,8 @@ for one tick. The workers' stderr is read by the group, not by a decoder.
 flake.nix          nixpkgs, breakbulk, rust-overlay; unfree by license
 nix/kernels.nix    abiHeader, abiLayout, deviceImage, refLib(Asan), and their checks
 nix/rust.nix       the breakbulk module: toolchain, clippy, fmt, nextest, package settings
+nix/eqam.nix       pokeword.bflt, the Nios II program the server runs on the modulator, and its assembler
+nix/verus.nix      Verus and the driver of the `proofs` workspace's `verus` variant
 nix/gate.nix       the gate's sandbox checks and apps, gpucomp (tools/gate/README.md)
 nix/verify.nix     the conformance verifier's checks on our streams and on independent encoders
 crates/tb-kernel-abi/kernels/           the kernel sources, translation units, kernel list, host shim, layout printer

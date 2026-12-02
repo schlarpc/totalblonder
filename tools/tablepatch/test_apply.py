@@ -16,7 +16,7 @@ from nios2emu import bflt_image                                            # noq
 from muxsim import patched, MUX_SHA256, OLD_WORD, NEW_WORD, SITE_IMAGE, RECORD   # noqa: E402
 from fakeunit import FakeUnit, RAW, PS, PASSWORD, telnet_server, ftp_server    # noqa: E402
 
-TOOL = open(drv.TOOL_FILE, "rb").read()
+TOOL = open(drv.tool_file(), "rb").read()
 
 
 def go(unit, command):

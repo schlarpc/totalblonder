@@ -561,8 +561,11 @@ the server visits the unit at start, after a boot and every 6 hours, with the gu
 `apply.py` and one more (a check uploads only an image that cannot write), and writes where
 the patch is missing. `note_table_reset` is `note_table_cleared`, called when a visit finds
 the patch in place and the counters low; the alarm is `ProgramTableUncleared`. `pokeword.bflt`
-is `crates/tb-eqam/src/table_patch/pokeword.bflt`, the one file the server embeds and
-`apply.py` uploads.
+is built by Nix (`nix/eqam.nix`: binutils 2.42 for nios2-elf, the last release with the
+target, then `build.py`, whose checks run in the build; `nix build .#pokeword`): the one
+file the server embeds and `apply.py` uploads, both through `TB_POKEWORD`. It was committed
+as a file until 2026-12-02; the Nix build gives the same 844 bytes (SHA-256 05ce7eed…6a90,
+which the crate's test holds).
 
 ### 10.5 The harness: `tools/tablepatch/`
 

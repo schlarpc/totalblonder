@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Build tools/tablepatch/pokeword.S into a bFLT v4 (RAM-loaded, no relocations) and check it.
-Usage: python3 -I build.py [--write]
-       (needs work/tools-build/inst/bin/nios2-elf-{as,ld,objcopy,objdump}; EQAM_WORK names
-       the work/ directory if it is not at the repository root)
-Without --write the build must be byte-identical to the committed pokeword.bflt
-(crates/tb-eqam/src/table_patch/pokeword.bflt), the one file that apply.py uploads and the
-server embeds; the crate's tests hold its size and SHA-256, which this script prints. Checks:
+Usage: NIOS2_BIN=DIR python3 -I build.py OUTFILE
+       (DIR has nios2-elf-{as,ld,objcopy,objdump}: binutils 2.42, the last release with the
+       Nios II target. Nix runs this: nix/eqam.nix, `nix build .#pokeword`)
+OUTFILE is the one file that apply.py uploads and the server embeds (TB_POKEWORD); the
+crate's tests hold its size and SHA-256, which this script prints. Checks:
   * the disassembly has only the expected mnemonics; exactly one `stw`, followed at once by
     flushda, flushi and flushp on the same register; every `stb` goes through r17 (the line
     buffer on the stack); no call;
@@ -20,9 +19,8 @@ sys.path.insert(0, HERE)
 import apply as drv                                            # noqa: E402
 from nios2emu import Machine, Kernel, Process                  # noqa: E402
 
-WORK = os.environ.get("EQAM_WORK") or os.path.join(HERE, "..", "..", "work")
-BIN = os.path.join(WORK, "tools-build", "inst", "bin")
-OUT = drv.TOOL_FILE
+BIN = os.environ["NIOS2_BIN"]
+OUT = sys.argv[1]
 tmp = tempfile.mkdtemp()
 run = lambda *a: subprocess.run(a, check=True, capture_output=True, text=True).stdout
 run(f"{BIN}/nios2-elf-as", "-o", f"{tmp}/e.o", f"{HERE}/pokeword.S")
@@ -138,10 +136,7 @@ assert r["parsed"].state == "W" and len(r["parsed"].probes) == drv.NPROBE and le
 unreached = [(hex(a), mn) for a, mn, _ in ins if a not in covered]
 assert len(unreached) <= 3, unreached
 
-if "--write" in sys.argv:
-    open(OUT, "wb").write(tool)
-else:
-    assert open(OUT, "rb").read() == tool, "pokeword.bflt is stale: run build.py --write"
+open(OUT, "wb").write(tool)
 import hashlib                                                 # noqa: E402
 print(f"OK: pokeword.bflt {len(tool)} bytes, {len(ins)} instructions, parameters at file offset "
       f"{0x40 + ncode:#x}, SHA-256 {hashlib.sha256(tool).hexdigest()}; not reached in emulation: "

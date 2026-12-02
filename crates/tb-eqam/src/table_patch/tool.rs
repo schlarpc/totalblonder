@@ -11,8 +11,9 @@ use super::sha256::{hex, sha256};
 /// The program that runs on the unit, as committed: `tools/tablepatch/build.py` requires this
 /// file to be what `pokeword.S` assembles to, checks its disassembly (one store outside its
 /// own stack, followed by the cache flushes) and runs every state of it in the emulator.
-pub(crate) const TOOL: &[u8] = include_bytes!("pokeword.bflt");
-/// Its size and SHA-256, as `build.py` prints them: a changed file fails the tests here.
+pub(crate) const TOOL: &[u8] = include_bytes!(env!("TB_POKEWORD"));
+/// Its size and SHA-256, as `build.py` prints them: the file is built by Nix (`nix/eqam.nix`,
+/// named by `TB_POKEWORD`), and a build that gives other bytes fails the tests here.
 #[cfg(test)]
 const TOOL_SHA256: &str = "05ce7eed52f4be640e696aea6ed17d23f53e38e3469245083a2edb7756dd6a90";
 /// Where its parameter block starts in the file.

@@ -6,6 +6,7 @@
   breakbulk,
   kernels,
   proofs,
+  eqam,
   ...
 }:
 let
@@ -73,6 +74,8 @@ in
   # The kernel builds enter the Rust units as store paths in the environment of the one
   # package that reads each.
   packages.tb-kernel-abi.env.TB_ABI_LAYOUT = kernels.abiLayout;
+  # The program the server uploads to the modulator and runs there (nix/eqam.nix).
+  packages.tb-eqam.env.TB_POKEWORD = "${eqam.pokeword}/pokeword.bflt";
   packages.tb-device-ref = {
     env = {
       TB_KERNELS_REF = kernels.refLib;

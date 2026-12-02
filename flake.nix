@@ -37,6 +37,11 @@
         inherit pkgs;
         root = ./.;
       };
+      # The program the server runs on the modulator, and the assembler for its CPU.
+      eqam = import ./nix/eqam.nix {
+        inherit pkgs;
+        root = ./.;
+      };
       # Verus and the driver of the `proofs` workspace's `verus` variant (nix/rust.nix).
       proofs = import ./nix/verus.nix {
         inherit pkgs;
@@ -49,7 +54,7 @@
           ./nix/rust.nix
           { checks = kernels.checks; }
         ];
-        specialArgs = { inherit kernels proofs; };
+        specialArgs = { inherit kernels proofs eqam; };
       };
       ws = repo.workspaces.default;
       gate = import ./nix/gate.nix {
@@ -252,6 +257,8 @@
 
       packages.${system} = repo.flake.packages // {
         default = ws.packages.tb-m2venc;
+        # pokeword.bflt, the program of the modulator's program-table patch (nix/eqam.nix)
+        pokeword = eqam.pokeword;
         kernels-device = kernels.deviceImage;
         # The same kernels as an sm_89 cubin: the listing of tools/gate/ncu_lines.py
         kernels-device-cubin = kernels.deviceCubin;
