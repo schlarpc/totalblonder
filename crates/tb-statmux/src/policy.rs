@@ -92,7 +92,7 @@ pub(crate) fn allocate(core: &Core, weights: &[f64]) -> Vec<u64> {
         if left == 0 || total <= 0.0 {
             break;
         }
-        let mut used = 0;
+        let mut used = 0u64;
         let mut capped = false;
         for i in 0..n {
             if !open[i] {
@@ -106,7 +106,8 @@ pub(crate) fn allocate(core: &Core, weights: &[f64]) -> Vec<u64> {
                 capped = true;
             }
             r[i] += add;
-            used += add;
+            // (ceilings of any size: what was handed out is never counted past 64 bits)
+            used = used.saturating_add(add);
         }
         left -= used.min(left);
         if !capped {

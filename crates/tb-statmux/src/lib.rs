@@ -174,13 +174,17 @@ pub fn check_worst_case(
             "inelastic_max must have one entry per program",
         ));
     }
-    let worst: u64 = params
+    // (in 128 bits: any rates add up)
+    let worst: u128 = params
         .iter()
         .zip(inelastic_max)
-        .map(|(p, m)| p.min_bps.max(m.unwrap_or(0)))
+        .map(|(p, m)| u128::from(p.min_bps.max(m.unwrap_or(0))))
         .sum();
-    if worst > pool_bps {
-        return Err(ConfigError::WorstCase(worst, pool_bps));
+    if worst > u128::from(pool_bps) {
+        return Err(ConfigError::WorstCase(
+            u64::try_from(worst).unwrap_or(u64::MAX),
+            pool_bps,
+        ));
     }
     Ok(())
 }
@@ -217,7 +221,10 @@ pub struct Controller {
 
 impl Controller {
     /// A controller whose programs start at their equal shares of the pool, within their
-    /// limits. Returns the commands that set the encoders and the mux to those rates.
+    /// limits. Returns the commands that set the encoders and the mux to those rates. Limits
+    /// of any size are taken or refused, never added up past 64 bits, and the starting rates
+    /// are within the limits and the pool whatever the allocation's floating point makes of
+    /// them (`core::Core::start`).
     pub fn new(
         cfg: Config,
         params: &[(ProgramKey, ProgramParams)],
@@ -1994,8 +2001,9 @@ mod blind_contract_tests {
     /// P2 (a precondition of `Core::new` Verus needed: the floors add up within 64 bits).
     /// Limits that cannot work are refused. The server's configuration cannot hold such
     /// limits, so only the crate's public API is exposed.
+    ///
+    /// Fixed: a sum past 64 bits is more than any pool, and refused as that.
     #[test]
-    #[ignore = "fails: P2, the floors are added up with a `+` that wraps (or panics in debug)"]
     fn floors_past_64_bits_are_refused() {
         let r = std::panic::catch_unwind(|| {
             Controller::new(
@@ -2010,12 +2018,50 @@ mod blind_contract_tests {
         );
     }
 
+    /// P2 in the calls that take one more floor or need (the precondition `pool + floor <=
+    /// u64::MAX` of `restart`, `set_limits`, `set_inelastic`, `set_elastic` and
+    /// `add_program`, which `Controller` did not supply: the same `+`). Written with the fix:
+    /// before it each of the five calls wrapped, or panicked in a debug build.
+    #[test]
+    fn a_floor_or_need_past_64_bits_is_refused() {
+        let big = u64::MAX - M;
+        let r = std::panic::catch_unwind(|| {
+            let (mut c, _) = Controller::new(
+                cfg(10 * M),
+                &[(K(0), p(2 * M, u64::MAX)), (K(1), p(2 * M, u64::MAX))],
+            )
+            .unwrap();
+            c.set_inelastic(K(1), 2 * M, 0).unwrap();
+            [
+                c.add_program(K(2), p(big, u64::MAX)).is_err(),
+                c.set_limits(K(0), p(big, u64::MAX)).is_err(),
+                c.set_inelastic(K(0), big, 0).is_err(),
+                c.restart(K(0), p(big, u64::MAX), 0).is_err(),
+                c.set_elastic(K(1), p(big, u64::MAX), 0).is_err(),
+            ]
+        });
+        assert!(
+            matches!(r, Ok([true, true, true, true, true])),
+            "a floor of 2^64 - 1000000 bit/s beside one of 2 Mbit/s in a pool of 10 Mbit/s: {r:?}"
+        );
+        // the worst case of a carrier is summed the same way
+        let r = std::panic::catch_unwind(|| {
+            check_worst_case(
+                10 * M,
+                &[p(2 * M, u64::MAX), p(2 * M, u64::MAX)],
+                &[Some(big), None],
+            )
+        });
+        assert!(matches!(r, Ok(Err(ConfigError::WorstCase(..)))), "{r:?}");
+    }
+
     /// P2, the other half (a precondition of `Core::start` Verus needed: the starting rates
     /// fit the pool). `start` takes them from the allocation's floating point without
     /// holding the pool around them (the module's first paragraph says it does). Above 2^53
     /// bit/s the allocation's shares round up.
+    ///
+    /// Fixed: `start` holds the limits and the pool around whatever it is given.
     #[test]
-    #[ignore = "fails: P2, start trusts the allocation's floating point for the pool"]
     fn the_starting_rates_fit_any_pool() {
         let pool = (1u64 << 53) + 3 + 2;
         let (c, _) = Controller::new(
@@ -2029,5 +2075,13 @@ mod blind_contract_tests {
             c.committed(),
             c.pool()
         );
+        // and rates that fit are taken as the allocation gave them
+        let (c, _) = Controller::new(
+            cfg(30 * M),
+            &[(K(0), p(2 * M, 8 * M)), (K(1), p(2 * M, 15 * M))],
+        )
+        .unwrap();
+        assert_eq!(c.rates(K(0)), Some((8 * M, 8 * M)));
+        assert_eq!(c.rates(K(1)), Some((15 * M, 15 * M)));
     }
 }

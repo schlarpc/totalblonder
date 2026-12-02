@@ -1610,6 +1610,13 @@ One controller per carrier, a pure function run on a fixed tick.
 
 `Rmax` for an MPEG-2 program is at most 15.99 Mbit/s with `D` = 0.5 s (§8.2).
 
+The allocation is computed in floating point and only proposes. The rates and their order
+are kept by a core of whole numbers (`tb-statmux` `core.rs`, checked by Verus), which holds
+every bound of this section around whatever is proposed: the limits, the pool, the starting
+rates too **[fixed 2026-12-02]** (above 2^53 bit/s the proposed starting shares summed to
+more than the pool), and limits of any size are refused or taken, never added up past 64
+bits.
+
 The quantizer in `C` is on the scale of MPEG-2's quantiser_scale (the step value, 1–112),
 which the MPEG-2 encoder reports. An H.264 encoder's mean QP is mapped onto it with
 `quantiser_scale ≈ 2^((QP − 12) / 6)` (`tb_statmux::h264_qp_to_quantiser_scale`). This is an

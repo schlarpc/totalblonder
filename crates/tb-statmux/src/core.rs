@@ -352,6 +352,14 @@ pub(crate) open spec fn rates_int(r: Seq<u64>) -> Seq<int> {
     Seq::new(r.len(), |i: int| r[i] as int)
 }
 
+/// Starting rates [`Core::start`] takes as they are: each within its program's limits, and
+/// the sum within the pool.
+pub(crate) open spec fn rates_fine(s: Seq<Prog>, rates: Seq<u64>, pool: int) -> bool {
+    &&& forall|i: int|
+        0 <= i < s.len() ==> s[i].limits.min_bps <= #[trigger] rates[i] <= s[i].limits.max_bps
+    &&& isum(rates_int(rates)) <= pool
+}
+
 // ------------------------------------------------------------------------------------------
 // Sums.
 // ------------------------------------------------------------------------------------------
@@ -465,6 +473,26 @@ proof fn isum_le(a: Seq<int>, b: Seq<int>)
 {
     if a.len() > 0 {
         isum_le(a.drop_last(), b.drop_last());
+    }
+}
+
+/// Of two lists, one at most the other term by term: so are their sums from any place on.
+proof fn isum_suffix_le(a: Seq<int>, b: Seq<int>, m: int)
+    requires
+        a.len() == b.len(),
+        forall|i: int| 0 <= i < a.len() ==> a[i] <= b[i],
+        0 <= m <= a.len(),
+    ensures
+        isum(a) - isum(a.take(m)) <= isum(b) - isum(b.take(m)),
+    decreases a.len() - m,
+{
+    if m == a.len() {
+        assert(a.take(m) =~= a);
+        assert(b.take(m) =~= b);
+    } else {
+        isum_suffix_le(a, b, m + 1);
+        isum_take_step(a, m);
+        isum_take_step(b, m);
     }
 }
 
@@ -914,14 +942,13 @@ impl Core {
     /// The programs of `limits` with no rate yet ([`Core::start`]). Refused when a key is
     /// given twice, limits are not valid, or the floors do not fit the pool.
     ///
-    /// BLIND (b): the blind contract had no precondition. The body adds the floors up with
-    /// `+`; `requires` is what it needs of the caller for the sum not to wrap.
+    /// The blind contract, met, with no precondition (P2, fixed): floors that do not add up
+    /// within 64 bits do not fit any pool, and are refused as such. The body added them up
+    /// with a `+` that wrapped (`blind_contract_tests::floors_past_64_bits_are_refused`).
     pub(crate) fn new(pool_bps: u64, limits: &[(ProgramKey, Limits)]) -> (r: Result<
         Core,
         ConfigError,
     >)
-        requires
-            isum(mins(limits@)) <= u64::MAX,
         ensures
             r is Ok <==> {
                 &&& forall|i: int, j: int|
@@ -990,14 +1017,18 @@ impl Core {
                 k <= n,
                 n == limits@.len(),
                 floors == isum(mins(limits@).take(k as int)),
-                isum(mins(limits@)) <= u64::MAX,
             decreases n - k,
         {
             proof {
                 isum_take_step(mins(limits@), k as int);
                 isum_take_le(mins(limits@), k as int + 1);
             }
-            floors += limits[k].1.min_bps;
+            let min = limits[k].1.min_bps;
+            if min > u64::MAX - floors {
+                // (more than any pool)
+                return Err(ConfigError::Floors(u64::MAX, pool_bps));
+            }
+            floors += min;
             k += 1;
         }
         proof {
@@ -1048,13 +1079,19 @@ impl Core {
         Ok(Core { pool_bps, progs, pending_pool: None })
     }
 
-    /// The programs start at `rates` (one each, in order): the commands that set the encoders
-    /// and the mux to them.
+    /// The programs start at `rates` (one each, in order), each brought within its limits
+    /// and the sum within the pool: the commands that set the encoders and the mux to them.
     ///
-    /// BLIND (b): the blind contract asked `start` to hold the limits and the pool around
-    /// whatever `rates` holds (the module's first paragraph). The body takes the rates as
-    /// given. So the last two lines of `requires` are the caller's to supply; the caller is
-    /// `policy::allocate`, in floating point.
+    /// The blind contract, met (P2, fixed): whatever `rates` holds (it comes from the
+    /// allocation's floating point), every program starts within its limits and the sum is
+    /// within the pool; rates that already are, are taken as given. The body took them as
+    /// given whatever they were, and the two bounds were preconditions on
+    /// `policy::allocate`, which does not keep the second above 2^53 bit/s
+    /// (`blind_contract_tests::the_starting_rates_fit_any_pool`).
+    ///
+    /// How: a rate outside its program's limits is brought to the nearer one; then each
+    /// program in order takes of what it has above its floor only what the pool still has
+    /// above every floor (those of the programs after it are kept for them).
     pub(crate) fn start(&mut self, rates: Vec<u64>) -> (cmds: Vec<Command>)
         requires
             core_inv(*old(self)),
@@ -1064,23 +1101,27 @@ impl Core {
                     let p = #[trigger] old(self).progs@[i];
                     live(p) && p.mux == 0 && p.encoder == 0 && p.pending is None
                 },
-            forall|i: int|
-                0 <= i < old(self).progs@.len() ==> #[trigger] rates@[i] <= old(self).progs@[i].limits.max_bps,
-            isum(rates_int(rates@)) <= old(self).pool_bps,
         ensures
             core_inv(*final(self)),
             final(self).pool_bps == old(self).pool_bps,
             final(self).pending_pool == old(self).pending_pool,
             final(self).progs@.len() == old(self).progs@.len(),
             forall|i: int|
-                0 <= i < old(self).progs@.len() ==> #[trigger] final(self).progs@[i] == (Prog {
-                    mux: rates@[i],
-                    encoder: rates@[i],
-                    ..old(self).progs@[i]
-                }),
+                0 <= i < old(self).progs@.len() ==> {
+                    let p = old(self).progs@[i];
+                    let q = #[trigger] final(self).progs@[i];
+                    &&& q == Prog { mux: q.mux, encoder: q.mux, ..p }
+                    &&& p.limits.min_bps <= q.mux <= p.limits.max_bps
+                },
+            rates_fine(old(self).progs@, rates@, old(self).pool_bps as int) ==> forall|i: int|
+                0 <= i < old(self).progs@.len() ==> (#[trigger] final(self).progs@[i]).mux
+                    == rates@[i],
             ran(old(self).progs@, cmds@, final(self).progs@, old(self).pool_bps as int),
     {
         let mut cmds = Vec::new();
+        let ghost fl = floor_seq(self.progs@);
+        let ghost ra = rates_int(rates@);
+        let ghost fine = rates_fine(self.progs@, rates@, self.pool_bps as int);
         proof {
             assert forall|i: int|
                 0 <= i < self.progs@.len() && live(#[trigger] self.progs@[i]) implies self.progs@[i].encoder
@@ -1090,10 +1131,13 @@ impl Core {
             ran_none(self.progs@, self.pool_bps as int);
             sums_bounds(self.progs@);
             isum_zero(mux_seq(self.progs@));
-            assert(rates_int(rates@).take(0) =~= Seq::<int>::empty());
+            assert(ra.take(0) =~= Seq::<int>::empty());
+            assert(fl.take(0) =~= Seq::<int>::empty());
         }
         // (was `for (p, r) in self.progs.iter_mut().zip(rates)`)
         let n = self.progs.len();
+        // what the pool has above the floors of the programs still to start
+        let mut left = self.pool_bps - self.floors_without(n);
         let mut k: usize = 0;
         while k < n && k < rates.len()
             invariant
@@ -1103,34 +1147,76 @@ impl Core {
                 n == rates@.len(),
                 self.pool_bps == old(self).pool_bps,
                 self.pending_pool == old(self).pending_pool,
+                fl == floor_seq(old(self).progs@),
+                ra == rates_int(rates@),
+                fine == rates_fine(old(self).progs@, rates@, old(self).pool_bps as int),
+                isum(fl) <= self.pool_bps,
                 forall|i: int|
-                    0 <= i < k ==> #[trigger] self.progs@[i] == (Prog {
-                        mux: rates@[i],
-                        encoder: rates@[i],
-                        ..old(self).progs@[i]
-                    }),
+                    0 <= i < k ==> {
+                        let p = old(self).progs@[i];
+                        let q = #[trigger] self.progs@[i];
+                        &&& q == Prog { mux: q.mux, encoder: q.mux, ..p }
+                        &&& p.limits.min_bps <= q.mux <= p.limits.max_bps
+                    },
                 forall|i: int| k <= i < n ==> #[trigger] self.progs@[i] == old(self).progs@[i],
-                sum_mux(self.progs@) == isum(rates_int(rates@).take(k as int)),
-                floor_seq(self.progs@) =~= floor_seq(old(self).progs@),
+                sum_mux(self.progs@) + left == self.pool_bps - isum(fl) + isum(fl.take(k as int)),
+                fine ==> forall|i: int| 0 <= i < k ==> (#[trigger] self.progs@[i]).mux == rates@[i],
+                fine ==> left == self.pool_bps - isum(fl) - isum(ra.take(k as int)) + isum(
+                    fl.take(k as int),
+                ),
                 forall|i: int| 0 <= i < n ==> (#[trigger] old(self).progs@[i]).mux == 0,
                 forall|i: int| 0 <= i < n ==> live(#[trigger] old(self).progs@[i]) && old(self).progs@[i].encoder == 0,
+                forall|i: int| 0 <= i < n ==> limits_valid((#[trigger] old(self).progs@[i]).limits),
                 unique(old(self).progs@),
-                isum(rates_int(rates@)) <= self.pool_bps,
                 ran(old(self).progs@, cmds@, self.progs@, self.pool_bps as int),
             decreases n - k,
         {
-            let r = rates[k];
             let ghost before = self.progs@;
             let ghost out0 = cmds@;
+            let ghost left0 = left;
+            proof {
+                assert(before[k as int] == old(self).progs@[k as int]);
+                assert(limits_valid(old(self).progs@[k as int].limits));
+                assert(fl[k as int] == before[k as int].limits.min_bps);
+                isum_take_step(fl, k as int);
+                isum_take_step(ra, k as int);
+                assert(ra[k as int] == rates@[k as int]);
+            }
+            let lim = self.progs[k].limits;
+            // within the limits
+            let want = if rates[k] < lim.min_bps {
+                lim.min_bps
+            } else if rates[k] > lim.max_bps {
+                lim.max_bps
+            } else {
+                rates[k]
+            };
+            // and within what the pool has above the floors
+            let extra = if want - lim.min_bps > left {
+                left
+            } else {
+                want - lim.min_bps
+            };
+            proof {
+                if fine {
+                    // the rates from here on are at least the floors from here on
+                    assert forall|i: int| 0 <= i < fl.len() implies fl[i] <= ra[i] by {
+                        assert(live(old(self).progs@[i]));
+                        assert(ra[i] == rates@[i]);
+                    }
+                    isum_suffix_le(fl, ra, k as int + 1);
+                    assert(extra == want - lim.min_bps);
+                    assert(want == rates@[k as int]);
+                }
+            }
+            let r = lim.min_bps + extra;
+            left -= extra;
             self.progs[k].encoder = r;
             self.progs[k].mux = r;
             proof {
-                assert(before[k as int] == old(self).progs@[k as int]);
                 assert(before[k as int].mux == 0);
                 assert(self.progs@ =~= before.update(k as int, self.progs@[k as int]));
                 sums_set(before, k as int, self.progs@[k as int]);
-                isum_take_step(rates_int(rates@), k as int);
-                assert(rates_int(rates@)[k as int] == r);
             }
             cmds.push(Command::Mux { program: self.progs[k].key, bps: r });
             cmds.push(Command::Encoder { program: self.progs[k].key, bps: r });
@@ -1144,8 +1230,8 @@ impl Core {
                     }
                 }
                 unique_keys(old(self).progs@, before);
-                assert forall|i: int| 0 <= i < n implies rates_int(rates@)[i] >= 0 by {}
-                isum_take_le(rates_int(rates@), k as int + 1);
+                assert forall|i: int| 0 <= i < fl.len() implies fl[i] >= 0 by {}
+                isum_take_le(fl, k as int + 1);
                 ran_mux(old(self).progs@, out0, before, k as int, g1, pool);
                 unique_keys(before, before.update(k as int, g1));
                 ran_enc(
@@ -1161,7 +1247,8 @@ impl Core {
             k += 1;
         }
         proof {
-            assert(rates_int(rates@).take(n as int) =~= rates_int(rates@));
+            assert(fl.take(n as int) =~= fl);
+            assert(floor_seq(self.progs@) =~= fl);
             assert forall|i: int| 0 <= i < n implies prog_inv(#[trigger] self.progs@[i]) by {
                 assert(prog_inv(old(self).progs@[i]));
             }
@@ -1299,6 +1386,33 @@ impl Core {
         sum
     }
 
+    /// The floors of every program but `i` and one more floor or need `x`; `None` when they
+    /// do not add up within 64 bits, which is more than any pool.
+    fn floors_with(&self, i: usize, x: u64) -> (r: Option<u64>)
+        requires
+            sum_floor(self.progs@) <= u64::MAX,
+        ensures
+            match r {
+                Some(v) => v == sum_floor(self.progs@) - (if i < self.progs@.len() {
+                    floor_of(self.progs@[i as int])
+                } else {
+                    0
+                }) + x,
+                None => sum_floor(self.progs@) - (if i < self.progs@.len() {
+                    floor_of(self.progs@[i as int])
+                } else {
+                    0
+                }) + x > u64::MAX,
+            },
+    {
+        let others = self.floors_without(i);
+        if x > u64::MAX - others {
+            None
+        } else {
+            Some(others + x)
+        }
+    }
+
     /// [`crate::Controller::restart`], the rates' part.
     ///
     /// The blind contract's `restart_holds` (`final.mux >= old.mux`: the call itself frees
@@ -1325,14 +1439,12 @@ impl Core {
     ///   time is the later of the one it had and `release_at` (the blind contract, written
     ///   for a `restart` without a time, kept the one it had): two streams' access units
     ///   may still be queued, the passed-through one's and the encoder's that ends now.
-    /// - BLIND (b): `requires`' second line, for `+` not to wrap.
     pub(crate) fn restart(&mut self, key: ProgramKey, limits: Limits, release_at: u64) -> (r: Result<
         u64,
         ConfigError,
     >)
         requires
             core_inv(*old(self)),
-            old(self).pool_bps + limits.min_bps <= u64::MAX,
         ensures
             core_inv(*final(self)),
             r is Err ==> same(*final(self), *old(self)),
@@ -1417,7 +1529,9 @@ impl Core {
         if !p.elastic() {
             return Err(ConfigError::Mode(key));
         }
-        let floors = self.floors_without(i) + limits.min_bps;
+        let Some(floors) = self.floors_with(i, limits.min_bps) else {
+            return Err(ConfigError::Floors(u64::MAX, self.target_pool()));
+        };
         if floors > self.target_pool() {
             return Err(ConfigError::Floors(floors, self.target_pool()));
         }
@@ -1500,7 +1614,6 @@ impl Core {
     >)
         requires
             core_inv(*old(self)),
-            old(self).pool_bps + limits.min_bps <= u64::MAX,
         ensures
             core_inv(*final(self)),
             r is Err ==> same(*final(self), *old(self)),
@@ -1540,8 +1653,10 @@ impl Core {
             Mode::Elastic => limits.min_bps,
             Mode::Inelastic { need } => need,
         };
-        let floors = self.floors_without(i) + floor;
         let pool = self.target_pool();
+        let Some(floors) = self.floors_with(i, floor) else {
+            return Err(ConfigError::Floors(u64::MAX, pool));
+        };
         if floors > pool {
             return Err(ConfigError::Floors(floors, pool));
         }
@@ -1573,7 +1688,6 @@ impl Core {
         Result<Vec<Command>, ConfigError>)
         requires
             core_inv(*old(self)),
-            old(self).pool_bps + need_bps <= u64::MAX,
         ensures
             core_inv(*final(self)),
             r is Err ==> same(*final(self), *old(self)),
@@ -1634,7 +1748,9 @@ impl Core {
         if need_bps == 0 {
             return Err(ConfigError::Range("an inelastic need must be positive"));
         }
-        let floors = self.floors_without(i) + need_bps;
+        let Some(floors) = self.floors_with(i, need_bps) else {
+            return Err(ConfigError::Floors(u64::MAX, self.target_pool()));
+        };
         if floors > self.target_pool() {
             return Err(ConfigError::Floors(floors, self.target_pool()));
         }
@@ -1679,7 +1795,6 @@ impl Core {
         Result<Vec<Command>, ConfigError>)
         requires
             core_inv(*old(self)),
-            old(self).pool_bps + limits.min_bps <= u64::MAX,
         ensures
             core_inv(*final(self)),
             r is Err ==> same(*final(self), *old(self)),
@@ -1762,7 +1877,9 @@ impl Core {
         if p.elastic() {
             return Err(ConfigError::Mode(key));
         }
-        let floors = self.floors_without(i) + limits.min_bps;
+        let Some(floors) = self.floors_with(i, limits.min_bps) else {
+            return Err(ConfigError::Floors(u64::MAX, self.target_pool()));
+        };
         if floors > self.target_pool() {
             return Err(ConfigError::Floors(floors, self.target_pool()));
         }
@@ -1850,7 +1967,6 @@ impl Core {
     >)
         requires
             core_inv(*old(self)),
-            old(self).pool_bps + limits.min_bps <= u64::MAX,
         ensures
             core_inv(*final(self)),
             r is Err ==> same(*final(self), *old(self)),
@@ -1943,6 +2059,10 @@ impl Core {
         }
         proof {
             assert(floor_seq(self.progs@).take(n as int) =~= floor_seq(self.progs@));
+        }
+        if limits.min_bps > u64::MAX - floors {
+            // (more than any pool)
+            return Err(ConfigError::Floors(u64::MAX, self.target_pool()));
         }
         let floors = floors + limits.min_bps;
         if floors > self.target_pool() {

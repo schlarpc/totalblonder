@@ -1233,6 +1233,9 @@ pub open spec fn increases_post(pre: Core, post: Core, want: Seq<u64>, cmds: Seq
 //     applies. Formalized as: stored, checked.
 // V13 Arithmetic: nothing bounds a rate. The contracts require no wrap for any u64 input;
 //     where that fails the bound is a caller's precondition to be found in phase 2.
+//     (Found: `Core::new`'s sum of the floors, `start`'s two bounds on the rates given, and
+//     `pool + floor <= u64::MAX` in five steps. No caller kept any; all are checks in the
+//     bodies since 2026-12-02, P2, and the core has no arithmetic precondition left.)
 // V14 The error returned when several conditions fail, and which variant reports a changed
 //     ceiling.
 } // verus!
