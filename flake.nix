@@ -66,6 +66,11 @@
         root = ./.;
         tb-ts-verify = ws.packages.tb-ts-verify;
       };
+      # Verus and the proofs of crates/tb-pool (the pool of session memory, SPEC §13.4).
+      proofs = import ./nix/verus.nix {
+        inherit pkgs;
+        root = ./.;
+      };
       triple = pkgs.stdenv.hostPlatform.rust.rustcTarget;
       script = name: text: {
         type = "app";
@@ -76,7 +81,7 @@
     {
       # Every sandbox-safe check: each product, each test binary's run (nextest), doctests,
       # clippy with warnings denied, rustfmt, and the kernel builds.
-      checks.${system} = repo.flake.checks // gate.checks // verify.checks // tsverify.checks // {
+      checks.${system} = repo.flake.checks // gate.checks // verify.checks // tsverify.checks // proofs.checks // {
         # docs/SPEC.md §13.4 carries the table of what a reload does with each key, as the
         # server classifies them (`reload::keys::KEYS`).
         reload-classes =
@@ -254,6 +259,9 @@
         kernels-ref = kernels.refLib;
         abi-header = kernels.abiHeader;
         gate-tools = gate.tools;
+        # The verifier of crates/tb-pool's proofs: `nix run .#verus -- --crate-type=lib
+        # --crate-name tb_pool crates/tb-pool/src/lib.rs` while working on them.
+        verus = proofs.verus;
         gpucomp = gate.gpucomp;
         # Nsight Systems and Compute of the pinned toolkit (tools/gate/nsys_*.sh, tools/gate/ncu_profile.sh)
         nsys = kernels.cuda.nsight_systems;
