@@ -3728,7 +3728,12 @@ says (below). *restart*: refused.
   gone after the next run's first measurement, twenty seconds after its decoders are on
   the card (`an_estimate_kept_too_high_comes_down_with_the_run_s_first_measurement`), as a
   region kept too large is replaced by the next run's (below; that one was the fault of
-  2026-12-03). Within a run the estimate does not fall: it is a most, and a measurement is
+  2026-12-03). What is read from the state file is bounded (`Saved::from_json`): an
+  estimate, a margin or a region above 64 GiB is not taken (no card holds it: it is not a
+  measurement), nor a kind listed twice, nor more than 256 kinds; what is not taken is as
+  if not kept. And the ledger's sums do not rely on it: they are counted up to what 64
+  bits hold (until 2026-12-02 the sum of what leaving decoders give wrapped:
+  `what_the_leaving_give_does_not_wrap`). Within a run the estimate does not fall: it is a most, and a measurement is
   already the least of twenty reads. (Until 2026-12-02 neither estimate nor margin fell in
   any run: a kept value counted as measured.)
 

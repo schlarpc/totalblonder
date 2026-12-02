@@ -5,8 +5,7 @@
 //!
 //! This is the bookkeeping that was `admit.rs`'s own until 2026-12-02, moved here so that
 //! Verus checks the code the server runs: the iterator chains are loops, the sort of an
-//! eviction's order is a search for the next candidate, the sum of what the leaving give
-//! wraps as the release build's did. It was moved unchanged in what it did (a test ran it
+//! eviction's order is a search for the next candidate. It was moved unchanged in what it did (a test ran it
 //! beside the code as it was); since then it differs where the contracts found that code
 //! wrong, and the server's test `admit::tests::the_ledger_keeps_its_invariants` checks the
 //! steps' preconditions and answers over random sequences of calls.
@@ -990,8 +989,10 @@ impl Ledger {
         let n = self.inputs.len();
         let ghost e0 = self.inputs@;
         let ghost b0 = self.budget.promised;
-        // what the decoders already told to leave will give (as the release build's sum
-        // was: it wraps), and what is still to be taken out of the free memory read: the
+        // what the decoders already told to leave will give (counted up to what 64 bits
+        // hold: an estimate is any number the state file had, and until 2026-12-02 the sum
+        // wrapped, so that four leaving decoders of a kind kept at 2^62 bytes gave nothing
+        // and two more left), and what is still to be taken out of the free memory read: the
         // promises of inputs whose decoders are not on the card
         let mut leaving: u64 = 0;
         let mut reserved: u64 = 0;
@@ -1004,7 +1005,7 @@ impl Ledger {
         {
             let x = self.inputs[i];
             if x.leaving {
-                leaving = leaving.wrapping_add(self.estimate(x.kind).bytes);
+                leaving = leaving.saturating_add(self.estimate(x.kind).bytes);
             }
             if !x.on_card {
                 reserved = reserved.saturating_add(x.promised);

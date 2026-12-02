@@ -102,6 +102,13 @@ pub struct Saved {
 }
 
 impl Saved {
+    /// The most an estimate, a margin or a region read from the state file may be, bytes:
+    /// 64 GiB, more than a card has. A larger number is not a measurement.
+    pub const MOST: u64 = 64 << 30;
+
+    /// The most kinds read from the state file.
+    pub const KINDS: usize = 256;
+
     /// As a member of the state file.
     pub fn json(&self) -> serde_json::Value {
         serde_json::json!({
@@ -110,25 +117,38 @@ impl Saved {
         })
     }
 
-    /// From the state file's member (anything else: nothing saved).
+    /// From the state file's member (anything else: nothing saved). The file is what a
+    /// run wrote, or what somebody edited: a kind is taken only if it is a kind
+    /// ([`kind_key`] is never [`UNKNOWN`]), is there once, and its estimate and margin are
+    /// at most [`Saved::MOST`]; at most [`Saved::KINDS`] of them; a region above
+    /// [`Saved::MOST`] is none. What is not taken is as if not kept: the prior.
     pub fn from_json(v: &serde_json::Value) -> Saved {
-        let kinds = v["kinds"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|e| {
-                        Some((
-                            u32::try_from(e[0].as_u64()?).ok()?,
-                            e[1].as_u64()?,
-                            e[2].as_u64()?,
-                        ))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut kinds: Vec<(u32, u64, u64)> = Vec::new();
+        for e in v["kinds"].as_array().map_or(&[][..], |a| a) {
+            let entry = (|| {
+                Some((
+                    u32::try_from(e[0].as_u64()?).ok()?,
+                    e[1].as_u64()?,
+                    e[2].as_u64()?,
+                ))
+            })();
+            let Some((k, bytes, surprise)) = entry else {
+                continue;
+            };
+            let known = kinds.iter().any(|x| x.0 == k);
+            if k != UNKNOWN && !known && bytes <= Self::MOST && surprise <= Self::MOST {
+                kinds.push((k, bytes, surprise));
+            }
+            if kinds.len() == Self::KINDS {
+                break;
+            }
+        }
         Saved {
             kinds,
-            region: v["region"].as_u64().unwrap_or(0),
+            region: v["region"]
+                .as_u64()
+                .filter(|r| *r <= Self::MOST)
+                .unwrap_or(0),
         }
     }
 }
@@ -954,13 +974,14 @@ mod tests {
         assert!(d.evict(60 * MIB, free).is_empty());
     }
 
-    /// FINDING (Verus: the sum of what the leaving give has no bound; an unmet
-    /// precondition). The estimates come from the state file as any 64-bit number
-    /// (`Saved::from_json`). With four leaving decoders of a kind kept at 2^62 bytes the
-    /// sum wraps to nothing (the debug build of the code as it was panicked there), and
-    /// two more leave for a need the four cover twice over.
+    /// FOUND by Verus (the sum of what the leaving give had no bound: an unmet
+    /// precondition), fixed 2026-12-02. The estimates came from the state file as any
+    /// 64-bit number (`Saved::from_json`). With four leaving decoders of a kind kept at
+    /// 2^62 bytes the sum wrapped to nothing (the debug build of the code as it was
+    /// panicked there), and two more left for a need the four covered twice over. Now the
+    /// sum is counted up to what 64 bits hold, whatever the estimates are, and what is
+    /// read from the state file is bounded (`what_the_state_file_holds_is_bounded`).
     #[test]
-    #[ignore = "finding: what the leaving give is summed without a bound on what the state file holds"]
     fn what_the_leaving_give_does_not_wrap() {
         let key = kind_key(&sd());
         let saved = Saved {
@@ -979,5 +1000,42 @@ mod tests {
         assert_eq!(d.evict(u64::MAX, 0), [2, 3]);
         // asked for less before they have left: the four cover it
         assert!(d.evict(1 << 63, 0).is_empty());
+    }
+
+    /// The state file is read with bounds: an estimate, margin or region no card could
+    /// hold is not taken, nor the kind that is no kind, nor a kind a second time, nor
+    /// more kinds than any plant has; what a run writes is read back as it was.
+    #[test]
+    fn what_the_state_file_holds_is_bounded() {
+        let key = kind_key(&sd());
+        let v = serde_json::json!({
+            "kinds": [
+                [key, 37 * MIB, MIB],
+                [key, 99 * MIB, 0],
+                [UNKNOWN, 37 * MIB, 0],
+                [key + 2, 1u64 << 62, 0],
+                [key + 4, 37 * MIB, u64::MAX],
+                [key + 6, Saved::MOST, Saved::MOST],
+                [1u64 << 40, 37 * MIB, 0],
+                [key + 8, -5, 0],
+                "kind",
+            ],
+            "region": u64::MAX,
+        });
+        let s = Saved::from_json(&v);
+        assert_eq!(
+            s,
+            Saved {
+                kinds: vec![(key, 37 * MIB, MIB), (key + 6, Saved::MOST, Saved::MOST)],
+                region: 0
+            }
+        );
+        assert_eq!(Saved::from_json(&s.json()), s);
+        let many: Vec<_> = (0..1000u32)
+            .map(|k| serde_json::json!([2 * k + 1, MIB, 0]))
+            .collect();
+        let s = Saved::from_json(&serde_json::json!({ "kinds": many, "region": 23 * MIB }));
+        assert_eq!((s.kinds.len(), s.region), (Saved::KINDS, 23 * MIB));
+        assert_eq!(Saved::from_json(&serde_json::json!(7)), Saved::default());
     }
 }
