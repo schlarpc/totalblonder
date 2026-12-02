@@ -544,7 +544,11 @@ fn film_equals_the_records() {
 fn skip_equals_the_records() {
     let out = replay("skip");
     let s = &out.streams[0];
-    assert!(s.iter().filter(|a| a.rung == 37 && !a.repeat).count() > 5);
+    // (two: the pictures that do not fit the buffer with no coefficient at all. Ten more
+    // were given up while they fitted it, until the ladder's last step was held to the
+    // buffer's room.)
+    assert_eq!(s.iter().filter(|a| a.rung == 37 && !a.repeat).count(), 2);
+    assert!(s.iter().filter(|a| a.rung == 36).count() > 5);
     assert!(
         s.iter()
             .any(|a| a.pic_type == 2 && !a.keyframe && a.disp % 2 == 0 && !a.repeat)

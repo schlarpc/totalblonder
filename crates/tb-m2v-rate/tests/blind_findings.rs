@@ -319,7 +319,6 @@ fn after_a_rate_drop() -> (RateControl, PicCtx, Vec<RowStat>, Vec<u8>) {
 /// all-skipped picture of 2,880 bits with 157 kbit of room is "over" a limit of 2,502 bits,
 /// and is counted as a buffer violation.
 #[test]
-#[ignore = "finding 5: an all-skipped picture that fits the buffer is counted as a violation"]
 fn a_picture_that_fits_is_not_a_violation() {
     let (mut rc, mut c, rows, mut rowq) = after_a_rate_drop();
     let room = rc.cur.cap - rc.cur.e_before;
@@ -341,7 +340,6 @@ fn a_picture_that_fits_is_not_a_violation() {
 /// pass is 20 kbit, an eighth of the room the buffer has, and the picture is given up
 /// because it is over `limit`, the 2,502 bits of the reserve's rule.
 #[test]
-#[ignore = "finding 5: a picture that fits the buffer is given up as an all-skipped picture"]
 fn a_picture_that_fits_is_not_given_up() {
     let (mut rc, mut c, rows, mut rowq) = after_a_rate_drop();
     assert!(rc.cur.hard > 150_000.0);

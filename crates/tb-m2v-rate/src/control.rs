@@ -16,8 +16,9 @@
 //!    (`launch_qent`): when a row code is below `SessPar::qfloor`, set `qfloor` to 1, repeat
 //!    the transform and count `stats.rexf`.
 //! 3. [`RateControl::after_pass`] when the sizes of a quantize-and-pack pass are back: accept,
-//!    or quantize again (once toward the target, always when the picture does not fit, down
-//!    the ladder to the all-skipped picture). On [`Pass::Again`] the caller sets
+//!    or quantize again (once toward the target, always when the picture is over its limit,
+//!    down the ladder to rung 36, and to the all-skipped picture when it does not fit the
+//!    buffer). On [`Pass::Again`] the caller sets
 //!    `SessPar::keep`; on `all_skipped` it also sets `want_pred = 1`, every macroblock to
 //!    forward with zero vectors, and repeats the transform; on `i_becomes_p` (`ctx.pic_type`
 //!    and `ctx.key` are already changed) it sets `pic_type = P`, `fwd = newer`, drops the GOP
@@ -1015,6 +1016,15 @@ impl RateControl {
     /// a row already at code 31 sends the picture up the ladder, whose rungs keep at most 12
     /// coefficients per block (at most 72 x 24 bits per macroblock) and so cannot break the rule.
     ///
+    /// The ladder's last step gives the picture up: the all-skipped picture, and for an I
+    /// picture its replacement by a P picture. It is taken only for a picture that does not
+    /// fit the buffer (`cur.hard`: the room it has, less the 64 bits kept free) or the output
+    /// buffer. Up to rung 36 the picture is judged by `cur.limit`, which for a P or B picture
+    /// holds room back for the next I picture and can lie below the size of any picture (after
+    /// the rate was lowered into a full buffer: 1.5 times the least target); a pass on rung 36
+    /// that is over `limit` and fits stands. Reaching the end of the ladder is a violation
+    /// only when the picture as it stands does not fit the buffer.
+    ///
     /// A correction that ends with the same code and nearly the same fraction
     /// (`|frac - frac0| < 0.03`) is not worth a pass: the pass stands, and so do its row codes
     /// and `code` / `frac` / `nzpred`, which describe the bits the picture has
@@ -1050,6 +1060,12 @@ impl RateControl {
         let must_size = bits > limit || over_cap;
         let big = pic.any_big_row();
         let must = must_size || big;
+        // It fits the buffer (with the 64 bits kept free) and the output buffer, whatever
+        // `limit` says: `limit` is at most this, and below it by what the heuristics hold
+        // back for the next I picture.
+        let fits = !(bits > self.cur.hard - self.cur.hdr_bits || over_cap || big);
+        // It does not fit the buffer at all: a violation if it is accepted.
+        let overflows = bits + self.cur.hdr_bits > self.cur.cap - self.cur.e_before;
         let want = !must
             && self.cbr
             && self.cur.tries == 0
@@ -1170,7 +1186,7 @@ impl RateControl {
                 }
             }
             redo = true;
-        } else if must {
+        } else if must && (self.cur.rung < 36 || !fits) {
             // larger steps when far over; the all-skipped picture only directly after rung 36
             let ratio = bits / max(limit, 1.0);
             let step = if ratio > 2.5 {
@@ -1194,7 +1210,9 @@ impl RateControl {
             // picture (not possible for the first picture of a stream, which keeps rung 36).
             if ctx.pic_type == PIC_I && !ctx.have_ref {
                 self.cur.rung = 36;
-                self.stats.violations += 1;
+                if overflows {
+                    self.stats.violations += 1;
+                }
                 return Pass::Accept;
             }
             if ctx.pic_type == PIC_I {
@@ -1205,7 +1223,9 @@ impl RateControl {
             }
             if self.cur.rung > RUNG_SKIP {
                 self.cur.rung = RUNG_SKIP;
-                self.stats.violations += 1;
+                if overflows {
+                    self.stats.violations += 1;
+                }
                 return Pass::Accept;
             }
             all_skipped = true;

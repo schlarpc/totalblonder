@@ -396,7 +396,11 @@ fn cases_of_the_rust_recorder() {
     }
     let recs = case("skip").unwrap();
     let au = |f: &dyn Fn(&Record) -> bool| recs.iter().filter(|r| r.kind() == "au" && f(r)).count();
-    assert!(au(&|r| r.int("rung").unwrap() == 37 && !r.flag("repeat").unwrap()) > 5);
+    // (the two pictures that do not fit the buffer even without coefficients)
+    assert_eq!(
+        au(&|r| r.int("rung").unwrap() == 37 && !r.flag("repeat").unwrap()),
+        2
+    );
     assert!(
         au(&|r| r.int("position_type").unwrap() == 1
             && r.int("type").unwrap() == 2

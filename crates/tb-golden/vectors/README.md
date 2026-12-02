@@ -16,7 +16,7 @@ regenerates them (below) and the diff of the vectors is part of the change's rev
 | `fixedq.jsonl` | 184x144 (width not a multiple of 16), 12 frames, fixed quantizer, a forced key frame |
 | `interlaced.jsonl` | 176x144 interlaced (coded height 160), 24 frames, overlapped upload, captions, a rate change inside a GOP |
 | `shed.jsonl` | Two staggered sessions, 30 frames each; pictures given up at random (`--force-shed`) and one session held for six frames: repeats, missed and off-grid key frames |
-| `skip.jsonl` | 176x144 noise at 132 kbit/s (the floor of the buffer guarantee), smallest buffer, a key frame every second picture: the all-skipped rung 37 and I pictures replaced by P pictures |
+| `skip.jsonl` | 176x144 noise at 132 kbit/s (the floor of the buffer guarantee), smallest buffer, a key frame every second picture: rung 36 (no coefficients) where that fits the buffer, the all-skipped rung 37 and I pictures replaced by P pictures where it does not |
 | `deadline.jsonl` | Three staggered sessions with a real deadline (`--test-deadline 1025000`: 1.025 ms of the reference adapter's step clock, 1 ms of it the margin): the budget path of the deadline policy, pictures given up by budget and rotation |
 | `churn.jsonl` | A running session beside a pool of three interlaced sessions opened and closed at run time (`--churn 5:15`, two slots per batch, empty batches reaped after three ticks): batches laid out in the arena and given back, four batches in all |
 | `devin.jsonl` | 184x144 frames written on the device (`--input-mode dev`: the driver copies them from the clip held there; the encoder pads the columns) |
