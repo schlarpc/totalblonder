@@ -41,7 +41,10 @@
 //!    start; the standards measure from the LAST byte of one occurrence to the next.
 //! 4. **The PCR limit is on the wire, the configuration's is on the timer.**
 //!    `ConfigError::PcrInterval` accepts "(0, 100 ms]"; a PCR due after exactly 100 ms goes
-//!    later than 100 ms (`program_legal`).
+//!    later than 100 ms (`program_legal`). [Settled 2026-12-02: the interval is the most on
+//!    the wire. A PCR is due early by what it may wait (`pcr_lead`), and an interval the
+//!    carrier cannot keep is refused (`min_pcr_interval`, `ConfigError::PcrIntervalShort`),
+//!    so 100 ms is a legal value again.]
 //! 5. **Zero rates below `Mux::new`.** `Mux::set_video_rate(key, 0)`, `VideoAu::max_bps =
 //!    Some(0)`, `VideoReconfig::rate_bps = Some(0)`, `Tokens::set_rate(_, 0)`,
 //!    `SlotClock::ticks_for(_, 0)` have no error to return; whatever divides by the rate
@@ -810,6 +813,13 @@ pub open spec fn switch_valid_at_post(last_end: int, held: int, bsys_rate: int, 
 /// after the PCRs of the other programs due in the same slots (one packet per slot). So
 /// `pcr_interval` itself must leave that room: `pcr_interval + n × slot_ticks ≤ 0.1 s`.
 /// A `pcr_interval` of exactly 100 ms is not a legal value.
+/// [phase 2, 2026-12-02: this is the legality of an interval that is a TIMER, as the API
+/// read in phase 1 ("a PCR is due `pcr_interval` after its last"). The code now takes the
+/// interval as the most on the wire and is due early by the room this clause asks for
+/// (`pcr_due`, which keeps `pcr_decision_ok` for every interval up to 0.1 s), so the room
+/// is the mux's to find, not the configuration's to leave: `Mux::new` refuses an interval
+/// with less than twice that room in it. Kept as written for the record; no function
+/// states it.]
 pub open spec fn program_legal(pcr_interval: int, buffer_delay: int, h264: bool, rx: int, rate: int, n: int, slot_ticks: int) -> bool {
     &&& 0 < pcr_interval && pcr_interval + n * slot_ticks <= PCR_MAX()
     &&& buffer_delay <= (if h264 { 10 * HZ() } else { HZ() })

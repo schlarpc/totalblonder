@@ -1238,6 +1238,21 @@ fn carrier(
         let plan = program(cx, &ploc, prog, &levels, cfg, seen, users, &mut budget)?;
         programs.push(plan);
     }
+    // The PCR interval is the most between two PCRs on the wire (H.222.0 §2.7.2), and the
+    // mux refuses one this carrier cannot keep (`tb_mux::min_pcr_interval`: a PCR that is
+    // due may wait a slot for each program and for room in its video transport buffer).
+    for p in &programs {
+        let least = tb_mux::min_pcr_interval(rate, programs.len(), p.mux_video(0).rx_bps);
+        if cfg.pcr_ms * 27_000 < least {
+            return Err(cloc.err(format!(
+                "tuning.output.pcr_interval_ms = {} is shorter than carrier {id} keeps at {}                  bit/s with {} programs: at least {} ms (H.222.0 §2.7.2: the interval is the                  most between two PCRs, and a PCR that is due may wait a slot of the carrier                  for each program and for its transport buffer)",
+                cfg.pcr_ms,
+                rate.bps(),
+                programs.len(),
+                least.div_ceil(27_000),
+            )));
+        }
+    }
     budget.finish(cloc, &programs, cfg)?;
     let lineup = Carrier::new(tsid, programs.iter().map(|p| p.psip.clone()).collect())
         .map_err(|e| cloc.wrap(e))?;

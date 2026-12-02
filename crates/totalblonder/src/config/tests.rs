@@ -1300,6 +1300,37 @@ fn a_pmt_that_could_outgrow_its_section_is_refused() {
     assert!(e.contains("carrier 1") && e.contains("its PMT"), "{e}");
 }
 
+/// A PCR interval the carrier cannot keep on the wire is refused (H.222.0 §2.7.2;
+/// `tb_mux::min_pcr_interval`): at 1 Mbit/s a slot is 1.5 ms, and a PCR that is due may wait
+/// two of them and its transport buffer, so the least interval is twice that, 6.2 ms. At
+/// the default rate 1 ms is kept.
+#[test]
+fn a_pcr_interval_the_carrier_cannot_keep_is_refused() {
+    let slow = |ms: u32| {
+        format!("[tuning.output]\ncarrier_rate_bps = 1000000\npcr_interval_ms = {ms}\n")
+    };
+    let e = err(&plant(&slow(6), &[&live("", "{}")], INPUTS));
+    assert!(
+        e.contains("pcr_interval_ms = 6 is shorter than carrier 1 keeps") && e.contains("7 ms"),
+        "{e}"
+    );
+    // (7 ms is kept; what is refused then is the budget of a 1 Mbit/s carrier)
+    let e = err(&plant(&slow(7), &[&live("", "{}")], INPUTS));
+    assert!(!e.contains("pcr_interval_ms") && e.contains("SHORT BY"), "{e}");
+    load(&plant(
+        "[tuning.output]\npcr_interval_ms = 1\n",
+        &[&live("", "{}")],
+        INPUTS,
+    ))
+    .unwrap();
+    load(&plant(
+        "[tuning.output]\npcr_interval_ms = 100\n",
+        &[&live("", "{}")],
+        INPUTS,
+    ))
+    .unwrap();
+}
+
 /// The budget: refused with the arithmetic, line by line, and the shortfall.
 #[test]
 fn budget_errors_show_the_arithmetic() {

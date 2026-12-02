@@ -707,10 +707,27 @@ For each slot the scheduler picks the first of the following that has something 
 later class never delays an earlier one, and every class is bounded so that it cannot starve
 the ones below it.
 
-1. **PCR due.** For each program, a PCR is due `pcr_interval` (default 30 ms) after the last
-   one. The required maximum is 100 ms (standards-digest §1.2); the margin allows for the
-   box's own retiming. The PCR goes on the next video packet of that program, or on an
-   adaptation-only packet.
+1. **PCR due.** `pcr_interval` (default 30 ms) is the most between two PCRs of a program on
+   the wire, by their own values. The required maximum is 100 ms (H.222.0 §2.7.2); the
+   margin allows for the box's own retiming. The PCR goes on the next video packet of that
+   program, or on an adaptation-only packet. The mux aims inside the interval **[fixed
+   2026-12-02]**: a PCR is due when it would be over the interval if it went a *lead*
+   later, and the lead is what it may wait once it is due: a slot, a slot for each other
+   program of the carrier (a slot carries one PCR), and the time the video PID's transport
+   buffer takes to make room for a packet (188 bytes at Rx: an adaptation-only packet
+   enters TBn too). Of the programs whose PCR is due the one that waited longest goes
+   first, and one whose transport buffer has no room does not hold the others'. So the
+   gaps on the wire are between the interval less the lead and the interval: 29.6 to 30 ms
+   for six MP@HL programs at 38.8 Mbit/s. An interval shorter than twice the lead cannot be
+   kept (the PCRs would take the carrier): the mux refuses it (`tb_mux::min_pcr_interval`,
+   `ConfigError::PcrIntervalShort`) and so does the configuration loader, per carrier
+   (0.7 ms for six programs at 38.8 Mbit/s, 21 ms for six at 1 Mbit/s; every value from 1 to
+   100 ms loads at the default rate). Before, a PCR was due "one slot early" by slot
+   starts, with 64 ticks for the PCR's place in its packet (80 bits: more than 64 ticks
+   below 33.75 Mbit/s): an interval of 100 ms gave 100.016 ms at 2 Mbit/s, and a PCR that
+   waited for the transport buffer or for another program's came later still. A stream
+   whose Rx changes while it runs (a passed stream's, §9.4) cannot be refused: its lead is
+   then held to half the interval.
 2. **Tables.** The carousel (§7.6) offers at most one section packet per slot, earliest
    deadline first, subject to the per-PID buffer models in §6.4.
 3. **Audio.** Each audio stream is delivered as a smooth constant-rate flow timed so that the

@@ -4,8 +4,10 @@
 //! send (SPEC §6.3), a later class never delaying an earlier one and each class bounded by its
 //! own model so it cannot starve the classes below:
 //!
-//! 1. **PCR due** for a program (`pcr_interval` after its last): on that program's next
-//!    video packet if one may go now, else on an adaptation-only packet of the video PID;
+//! 1. **PCR due** for a program (`pcr_interval` after its last, less what it may wait for
+//!    its slot, so the interval on the wire never exceeds it: `pcr_lead`): on that
+//!    program's next video packet if one may go now, else on an adaptation-only packet of
+//!    the video PID;
 //! 2. **tables**, from the carousel ([`crate::carousel`]);
 //! 3. **audio**: a frame may start `lead` before its PTS, if its transport buffer (512 bytes at
 //!    2 Mbit/s) and the main buffer (AC-3 2,592 bytes, A/53-5 §5.7; E-AC-3 12,896 bytes, A/52
@@ -92,33 +94,69 @@ const MS: u64 = STC_HZ / 1000;
 
 verus! {
 
-/// Whether a program's PCR is due in the slot at `now` (`Mux::pcr`; was written out there):
-/// "due one slot early, so the interval between PCR values never exceeds it". `last` is the
-/// value of its last PCR, `slot` the ticks of a slot rounded up.
+/// How long before its interval ends a program's PCR is due (`Mux::pcr`), ticks: what may
+/// pass between the slot it is due in and the slot it goes in.
 ///
-/// `delta` (ghost) is what the PCR of a slot is ahead of the slot's start: the 80 bits
-/// before the byte with the last bit of the PCR base (`SlotClock::pcr_stc`), `80 × 27e6 / R`
-/// ticks: 56 at 38.8 Mbit/s, 2,160 at 1 Mbit/s.
-///
-/// The blind contract (`c::pcr_decision_ok`, H.222.0 §2.7.2) is: if the PCR would be more
-/// than 0.1 s after the last when sent in the NEXT slot, it is due now, for every legal
-/// `interval` (`Mux::new`: at most 100 ms) and every legal carrier rate. The body FAILS it
-/// (a Verus error with only `interval <= 2_700_000` required): the 64 ticks it allows cover
-/// `delta` only from 33.75 Mbit/s up. It holds, and is checked, where
-/// `delta + interval <= 2_700_064`.
-fn pcr_due(now: u64, slot: u64, last: u64, interval: u64, Ghost(delta): Ghost<int>) -> (due: bool)
-    requires
-        now <= 0x7fff_ffff_ffff_ffff,
-        last <= 0x7fff_ffff_ffff_ffff,
-        slot <= 0xffff_ffff,
-        0 < interval <= 2_700_000,
-        0 <= delta,
-        delta + interval <= 2_700_064,
+/// - One slot: it is decided at a slot, and the PCR of the next slot is a slot later.
+/// - One slot for each other program of the carrier: a slot carries one PCR, and the PCRs
+///   of the others may be due in the same slots (`programs` counts this one too).
+/// - `tb_wait`: a PCR goes on a packet of the video PID, which waits for room in the PID's
+///   transport buffer (H.222.0 §2.4.2.3: every packet of the PID enters TBn whole, an
+///   adaptation-only one too). TBn holds at most 512 bytes, so room for 188 comes within
+///   the time TBn takes to drain 188 bytes at Rx.
+pub(crate) fn pcr_lead(slot: u64, programs: u64, tb_wait: u64) -> (lead: u64)
     ensures
-        due == (now + slot + 64 >= last + interval),
-        c::pcr_decision_ok(last as int, now + delta, 0, slot as int, due),
+        lead == c::min((programs + 1) * slot + tb_wait, u64::MAX as int),
 {
-    now + slot + 64 >= last + interval
+    proof {
+        assert((programs + 1) * slot <= 0x1_0000_0000_0000_0000 * 0xffff_ffff_ffff_ffff)
+            by (nonlinear_arith)
+            requires
+                0 <= programs <= 0xffff_ffff_ffff_ffff,
+                0 <= slot <= 0xffff_ffff_ffff_ffff,
+        ;
+    }
+    let l: u128 = (programs as u128 + 1) * slot as u128 + tb_wait as u128;
+    if l > u64::MAX as u128 {
+        u64::MAX
+    } else {
+        l as u64
+    }
+}
+
+/// Whether a program's PCR is due in the slot whose PCR would be `this`
+/// (`SlotClock::pcr_stc`, the time of the byte with the last bit of the PCR base), `last`
+/// being the value of its last PCR: when it would be more than `interval` after the last
+/// if it went `lead` later ([`pcr_lead`]).
+///
+/// The blind contract (`c::pcr_decision_ok`, H.222.0 §2.7.2: "the time interval between the
+/// bytes containing the last bit of program_clock_reference_base fields in successive
+/// occurrences of the PCRs … shall be less than or equal to 0.1 s"): if the PCR would be
+/// more than 0.1 s after the last when it goes after the `ahead` programs whose PCR goes
+/// first and a slot later, it is due now. It holds for every `interval` `Mux::new` accepts
+/// (at most 100 ms) at every carrier rate, with a `lead` of at least those slots.
+///
+/// Before 2026-12-02 the test was `now + slot + 64 >= last + interval` on slot starts: the
+/// 64 ticks stood for the PCR's place in its packet, 80 bits, which are more than 64 ticks
+/// below 33.75 Mbit/s; and nothing was allowed for the other programs or for TBn.
+fn pcr_due(
+    this: u64,
+    last: u64,
+    interval: u64,
+    lead: u64,
+    Ghost(ahead): Ghost<int>,
+    Ghost(slot): Ghost<int>,
+) -> (due: bool)
+    requires
+        0 < interval <= 2_700_000,
+        0 <= ahead,
+        0 <= slot,
+        lead >= (ahead + 1) * slot,
+    ensures
+        due == (this + lead > last + interval),
+        c::pcr_decision_ok(last as int, this as int, ahead, slot, due),
+{
+    this as u128 + lead as u128 > last as u128 + interval as u128
 }
 
 /// The transport packets of a PES packet of `pes` bytes (its header counted) whose packets
@@ -373,7 +411,8 @@ pub struct ProgramConfig {
     pub video: VideoConfig,
     /// Audio streams.
     pub audio: Vec<AudioConfig>,
-    /// PCR interval, ticks (SPEC §6.3: 30 ms; at most 100 ms).
+    /// PCR interval, ticks (SPEC §6.3: 30 ms; at most 100 ms, and at least
+    /// [`min_pcr_interval`]). The most between two PCRs on the wire (H.222.0 §2.7.2).
     pub pcr_interval: u64,
 }
 
@@ -408,6 +447,10 @@ pub enum ConfigError {
     /// The PCR interval is zero or above 100 ms (Rec. §2.7.2).
     #[error("PCR interval must be in (0, 100 ms]")]
     PcrInterval,
+    /// The PCR interval `.0` (ticks) is shorter than the carrier keeps with its programs:
+    /// at least `.1` ([`min_pcr_interval`]).
+    #[error("PCR interval {0} ticks is shorter than the carrier keeps: at least {1} ticks")]
+    PcrIntervalShort(u64, u64),
     /// The video delivery rates exceed the carrier rate.
     #[error("video rates {0} bit/s exceed the carrier rate {1} bit/s")]
     Overbooked(u64, u64),
@@ -420,6 +463,21 @@ pub enum ConfigError {
     /// The tables given to announce a program are not its PAT and its PMT.
     #[error("the tables do not announce program {0}")]
     Announce(ProgramKey),
+}
+
+/// The shortest PCR interval a carrier at `rate` with `programs` programs keeps on the wire
+/// for a program whose video transport buffer drains at `rx_bps`, 27 MHz ticks: twice the
+/// time its PCR may wait once it is due (a slot, a slot for each other program's PCR, and
+/// the room in TBn; `Mux::pcr`).
+///
+/// The mux aims inside the interval: a PCR is due that much before the interval ends, so
+/// the gaps on the wire are between the interval less that time and the interval. With an
+/// interval of less than twice that time the PCRs would take the carrier, and [`Mux::new`]
+/// refuses it ([`ConfigError::PcrIntervalShort`]): 0.7 ms for six MP@HL programs at 38.8
+/// Mbit/s, 21 ms for six at 1 Mbit/s.
+pub fn min_pcr_interval(rate: TsRate, programs: usize, rx_bps: u64) -> u64 {
+    let slot = SlotClock::new(rate, Stc(0)).slot_ticks();
+    pcr_lead(slot, programs as u64, SlotClock::ticks_for(1, rx_bps)).saturating_mul(2)
 }
 
 /// The transport-level rate needed to deliver `es_bps` of video in access units of
@@ -1410,6 +1468,10 @@ impl Mux {
             {
                 return Err(ConfigError::ZeroRate);
             }
+            let least = min_pcr_interval(cfg.rate, cfg.programs.len(), p.video.rx_bps);
+            if p.pcr_interval < least {
+                return Err(ConfigError::PcrIntervalShort(p.pcr_interval, least));
+            }
             if p.video.buffer_delay > p.video.codec.max_buffer_delay() {
                 return Err(ConfigError::BufferDelay(p.video.buffer_delay));
             }
@@ -1738,6 +1800,19 @@ impl Mux {
         }
         if cfg.video.buffer_delay > cfg.video.codec.max_buffer_delay() {
             return Err(ConfigError::BufferDelay(cfg.video.buffer_delay));
+        }
+        // (with one program more, every program's PCR may wait a slot longer)
+        let n = self.programs.len() + 1;
+        for (interval, rx) in self
+            .programs
+            .iter()
+            .map(|p| (p.pcr_interval, p.video.cfg.rx_bps))
+            .chain([(cfg.pcr_interval, cfg.video.rx_bps)])
+        {
+            let least = min_pcr_interval(self.clock.rate(), n, rx);
+            if interval < least {
+                return Err(ConfigError::PcrIntervalShort(interval, least));
+            }
         }
         let used: Vec<Pid> = self
             .programs
@@ -2233,44 +2308,75 @@ impl Mux {
         (n, pkt)
     }
 
+    /// How long before its interval ends the PCR of program `p` is due ([`pcr_lead`]), with
+    /// `n` programs on the carrier: never more than half the interval ([`min_pcr_interval`]:
+    /// `Mux::new` and `Mux::add_program` refuse a program for which it would be; a stream
+    /// that changes its Rx later, [`VideoReconfig::rx_bps`], is held to it here).
+    fn pcr_lead_of(p: &ProgramState, slot: u64, n: usize) -> u64 {
+        let tb_wait = SlotClock::ticks_for(1, p.video.cfg.rx_bps);
+        pcr_lead(slot, n as u64, tb_wait).min(p.pcr_interval / 2)
+    }
+
     fn pcr(&mut self, now: u64, pcr: Stc) -> Option<Packet> {
         let slot = self.clock.slot_ticks();
-        let due = self
-            .programs
-            .iter()
-            .enumerate()
-            // (a program not yet announced sends nothing, a PCR neither; in a preamble no
-            // PCR goes before its program's PMT)
-            .filter(|(_, p)| !p.unannounced() && (p.pmt_sent || !self.pcr_after_pmt))
-            .filter_map(|(i, p)| match p.video.last_pcr {
-                None => Some((0, i)),
-                // Due one slot early, so the interval between PCR values never exceeds it.
-                Some(l) if pcr_due(now, slot, l, p.pcr_interval, Ghost::assume_new()) => {
-                    Some((l, i))
+        let n = self.programs.len();
+        // The programs whose PCR is due, the one that has waited longest first. One that
+        // cannot go in this slot (its transport buffer has no room for a packet) does not
+        // hold the others'.
+        let mut after: Option<(u64, usize)> = None;
+        loop {
+            let due = self
+                .programs
+                .iter()
+                .enumerate()
+                // (a program not yet announced sends nothing, a PCR neither; in a preamble
+                // no PCR goes before its program's PMT)
+                .filter(|(_, p)| !p.unannounced() && (p.pmt_sent || !self.pcr_after_pmt))
+                .filter_map(|(i, p)| match p.video.last_pcr {
+                    None => Some((0, i)),
+                    // Due early by what it may wait, so the interval between PCR values
+                    // never exceeds the program's.
+                    Some(l)
+                        if pcr_due(
+                            pcr.0,
+                            l,
+                            p.pcr_interval,
+                            Self::pcr_lead_of(p, slot, n),
+                            Ghost::assume_new(),
+                            Ghost::assume_new(),
+                        ) =>
+                    {
+                        Some((l, i))
+                    }
+                    _ => None,
+                })
+                .filter(|d| after.is_none_or(|a| *d > a))
+                .min()?;
+            after = Some(due);
+            let i = due.1;
+            let pkt = self.video(now, Some(i), pcr, false).or_else(|| {
+                let p = &mut self.programs[i];
+                if !p.video.tb.admits(now, 188) {
+                    return None;
                 }
-                _ => None,
-            })
-            .min()?;
-        let i = due.1;
-        let pkt = self.video(now, Some(i), pcr, false).or_else(|| {
+                p.video.tb.add(now, 188);
+                p.stats.pcr_only_packets += 1;
+                Some(Packet::adaptation_only(
+                    p.video.cfg.pid,
+                    p.video.cc.prev(),
+                    &Adaptation::pcr(pcr.pcr()),
+                ))
+            });
+            let Some(pkt) = pkt else {
+                continue;
+            };
             let p = &mut self.programs[i];
-            if !p.video.tb.admits(now, 188) {
-                return None;
+            if let Some(l) = p.video.last_pcr {
+                p.stats.max_pcr_gap = Some(p.stats.max_pcr_gap.unwrap_or(0).max(pcr.0 - l));
             }
-            p.video.tb.add(now, 188);
-            p.stats.pcr_only_packets += 1;
-            Some(Packet::adaptation_only(
-                p.video.cfg.pid,
-                p.video.cc.prev(),
-                &Adaptation::pcr(pcr.pcr()),
-            ))
-        })?;
-        let p = &mut self.programs[i];
-        if let Some(l) = p.video.last_pcr {
-            p.stats.max_pcr_gap = Some(p.stats.max_pcr_gap.unwrap_or(0).max(pcr.0 - l));
+            p.video.last_pcr = Some(pcr.0);
+            return Some(pkt);
         }
-        p.video.last_pcr = Some(pcr.0);
-        Some(pkt)
     }
 
     /// Opens the start's gates whose condition is met or whose bound has passed
@@ -2500,10 +2606,12 @@ impl Mux {
         let carousel = &mut self.carousel;
         let streams_from = self.video_from;
         let carrier_waits = matches!(self.start, Some((StartOrder::AudioFirst { .. }, _)));
+        let programs = self.programs.len();
         for (i, p) in self.programs.iter_mut().enumerate() {
             if only.is_some_and(|o| o != i) {
                 continue;
             }
+            let pcr_lead = Self::pcr_lead_of(p, slot, programs);
             // (an audio-first start: no video packet yet)
             let gated = carrier_waits || matches!(p.gate, Some((StartOrder::AudioFirst { .. }, _)));
             let v = &mut p.video;
@@ -2603,7 +2711,8 @@ impl Mux {
                         // counts, it is delivered first; but no faster than a packet a slot)
                         pace(&mut v.tokens, v.cfg.rate_bps, h.max_bps, now);
                         let pes = h.data.len() as u64 + PES_HEADER;
-                        let gap = p.pcr_interval.saturating_sub(slot + 64);
+                        // (the least two PCRs of the program are apart)
+                        let gap = p.pcr_interval - pcr_lead;
                         let (pk, time_for) = packets_at_rate(&mut v.tokens, now, pes, slot, gap);
                         let wait = LATE_WAIT_SLOTS * slot;
                         let (dropped, needs) = late(now, pk, slot, time_for, wait, h.dts.0);

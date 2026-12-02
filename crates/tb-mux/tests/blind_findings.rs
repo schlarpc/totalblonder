@@ -268,13 +268,13 @@ fn run_pcr(m: &mut Mux, es_bps: u64, seconds: u64) -> u64 {
 /// program_clock_reference_base fields in successive occurrences of the PCRs … shall be less
 /// than or equal to 0.1 s". `Mux::new` accepts `pcr_interval` up to 100 ms, and the
 /// configuration `tuning.output.pcr_interval_ms` up to 100 with `carrier_rate_bps` from
-/// 1 Mbit/s. A PCR is due "one slot early" with 64 ticks allowed for the PCR's byte in its
+/// 1 Mbit/s. A PCR was due "one slot early" with 64 ticks allowed for the PCR's byte in its
 /// packet; that byte is 80 bits in, more than 64 ticks below 33.75 Mbit/s, so at exactly
-/// 100 ms and a slow carrier the PCR after a slot that was just not due is over 0.1 s
+/// 100 ms and a slow carrier the PCR after a slot that was just not due was over 0.1 s
 /// (2,700,432 ticks at 2 Mbit/s; at 38.8 Mbit/s 2,699,177 and at 26.97 Mbit/s 2,699,672 in
-/// 30 s, within).
+/// 30 s, within). Since 2026-12-02 it is due by the PCR's own time, early by what it may
+/// wait for its slot.
 #[test]
-#[ignore = "finding 4: a PCR interval of 100 ms on a slow carrier exceeds 0.1 s on the wire"]
 fn a_pcr_interval_of_100_ms_keeps_0_1_s() {
     let mut m = one_program(
         TsRate::new(2_000_000).unwrap(),
@@ -452,4 +452,67 @@ fn a_picture_that_cannot_arrive_is_dropped() {
     let s = m.program_stats(ProgramKey(0)).unwrap();
     assert_eq!((s.video_dropped, s.video_aus), (15, 0));
     assert_eq!((s.video_packets, s.video_sent_late), (0, 0));
+}
+
+/// The same at 8 Mbit/s with a stream that fills its transport buffer: MP@ML video (Rx 18
+/// Mbit/s on a carrier of 8) cannot, so the stream here is one whose Rx is 2.4 Mbit/s (H.264
+/// with an HRD of 2 Mbit/s) delivered at 2.3 Mbit/s in large pictures: its packets wait for
+/// TBn, and a PCR that is due waits behind them (H.222.0 §2.4.2.3: an adaptation-only packet
+/// enters TBn too). The PCR is due early by the time TBn takes to make room.
+#[test]
+fn a_pcr_behind_video_packets_in_tbn_keeps_0_1_s() {
+    for (rate, rx, es) in [
+        (8_000_000, 2_400_000, 2_200_000),
+        (8_000_000, 18_000_000, 6_000_000),
+        (1_000_000, 18_000_000, 500_000),
+        (26_970_000, 96_000_000, 15_000_000),
+        (38_800_000, 18_000_000, 12_000_000),
+    ] {
+        let mut m = one_program(TsRate::new(rate).unwrap(), 100 * MS, rx, es);
+        let worst = run_pcr(&mut m, es, 20);
+        assert!(worst > 0);
+        assert!(
+            worst <= STC_HZ / 10,
+            "{rate} bit/s, Rx {rx}: a PCR came {worst} ticks after the one before"
+        );
+        let s = m.program_stats(ProgramKey(0)).unwrap();
+        assert_eq!(s.max_pcr_gap, Some(worst));
+    }
+}
+
+/// An interval the carrier cannot keep is refused: at 1 Mbit/s a slot is 1.5 ms, and a PCR
+/// may wait two of them and the transport buffer.
+#[test]
+fn a_pcr_interval_the_carrier_cannot_keep_is_refused() {
+    let rate = TsRate::new(1_000_000).unwrap();
+    let least = min_pcr_interval(rate, 1, 18_000_000);
+    assert!(least > 6 * MS && least < 7 * MS, "{least}");
+    let cfg = |pcr_interval| MuxConfig {
+        rate,
+        stc0: Stc(0),
+        programs: vec![ProgramConfig {
+            key: ProgramKey(0),
+            number: 1,
+            video: VideoConfig {
+                pid: Pid::new(0x31).unwrap(),
+                rx_bps: 18_000_000,
+                rate_bps: 500_000,
+                buffer_delay: D,
+                es_priority_on_key: false,
+                codec: tb_mux::VideoCodec::Mpeg2,
+                mb: None,
+            },
+            audio: vec![],
+            pcr_interval,
+        }],
+        periods: Periods::default(),
+        stt: None,
+        queue_limit: 64,
+        token_depth: 2,
+    };
+    assert_eq!(
+        Mux::new(cfg(least - 1)).err(),
+        Some(ConfigError::PcrIntervalShort(least - 1, least))
+    );
+    assert!(Mux::new(cfg(least)).is_ok());
 }
