@@ -61,7 +61,11 @@ fn replay(name: &str) -> Result<usize, GoldenError> {
                     v.advance(v.ticks(u(r, "to")?));
                     assert_eq!(approx::cap_bits(&v), r.num("cap")?, "{at}");
                 }
-                "set_rate" => v.set_rate(v.ticks(u(r, "at")?), u(r, "rate")?),
+                "set_rate" => {
+                    // a change is made at the time of the picture it comes with
+                    assert_eq!(v.ticks(u(r, "at")?), v.t, "{at}");
+                    v.set_rate(u(r, "rate")?);
+                }
                 "add" => {
                     v.add(u(r, "bits")?);
                     assert_eq!(approx::room_bits(&v), r.num("room")?, "{at}");

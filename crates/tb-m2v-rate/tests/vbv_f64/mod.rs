@@ -6,7 +6,18 @@
 //! it is made, so that the test goes on comparing everything else:
 //!
 //! - a rate set before the session's first picture replaces the opening rate
-//!   (`contracts/blind.rs`, O4; H.222.0 2.4.2.6).
+//!   (`contracts/blind.rs`, O4; H.222.0 2.4.2.6);
+//! - a change is made now, at the time of the present picture: `set_rate` takes no time (one
+//!   before the last entry's replaced that entry's rate at its later time, and rewrote
+//!   `rhobar` for time already delivered);
+//! - a second change at one time that brings back the rate before undoes the change (it left
+//!   two neighbors with one rate);
+//! - time does not run backwards: `advance` to an earlier time does nothing, `delivered` over
+//!   an interval of negative length is nothing (H.262 C.9 to C.12; both took `rbar` at the
+//!   middle times the distance gone back).
+//!
+//! `rbar` and `delivered` answer for times from now on only, in both models: before now the
+//! history is pruned.
 #![allow(dead_code, missing_docs, reason = "a reference copy, used by one test")]
 
 /// Time of the first history entry, "since forever" (the C++ `-1e18`).
@@ -53,9 +64,11 @@ impl Vbv {
         self.changes.last().map_or(0.0, |c| c.rate)
     }
 
-    /// Change the rate at time `at` (no entry when the rate is unchanged; an entry at or after
-    /// `at` is overwritten).
-    pub fn set_rate(&mut self, at: f64, rate: f64) {
+    /// Change the rate from now on (no entry when the rate is unchanged; an entry made at
+    /// this time is overwritten).
+    pub fn set_rate(&mut self, rate: f64) {
+        // CORRECTION: a change is made now
+        let at = self.t;
         // CORRECTION: no picture yet, so the session starts at this rate
         if self.t == 0.0
             && self.queue == 0.0
@@ -65,10 +78,15 @@ impl Vbv {
             self.changes[0].rate = rate;
             return;
         }
+        let n = self.changes.len();
         match self.changes.last_mut() {
             Some(last) if rate != last.rate => {
                 if last.t >= at {
                     last.rate = rate;
+                    // CORRECTION: the rate before it again: the change is undone
+                    if n >= 2 && self.changes[n - 2].rate == rate {
+                        self.changes.pop();
+                    }
                 } else {
                     self.changes.push(RateChange { t: at, rate });
                 }
@@ -101,8 +119,9 @@ impl Vbv {
     /// same order.
     pub fn delivered(&self, a: f64, b: f64) -> f64 {
         if a > b {
-            // The C++ sorts {b, a}: no point lies strictly inside, one interval from b to a.
-            return self.rbar(0.5 * (b + a)) * (a - b);
+            // CORRECTION: nothing over an interval of negative length. (The C++ sorts {b, a}:
+            // no point lies strictly inside, one interval from b to a.)
+            return 0.0;
         }
         let d = self.d;
         let inside = move |x: &f64| *x > a && *x < b;
@@ -130,6 +149,10 @@ impl Vbv {
     /// Advance to the time of the next picture and drop history older than D. Returns the queue
     /// before the picture is added.
     pub fn advance(&mut self, t: f64) -> f64 {
+        // CORRECTION: an earlier time is now
+        if t < self.t {
+            return self.queue;
+        }
         let delivered = self.delivered(self.t, t);
         self.queue = max0(self.queue - delivered);
         self.t = t;

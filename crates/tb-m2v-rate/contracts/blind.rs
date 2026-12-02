@@ -248,6 +248,26 @@ pub open spec fn mux_bounded(told: Seq<Told>, max_bitrate: int) -> bool {
 //    t > self.t once a picture has been added at self.t.
 // O8 (rate changes "at a picture time"): set_rate(at, _) with at >= self.t, and at a time for
 //    which no delivery has been accounted yet (at >= the time of the last advance).
+//
+// SETTLED in phase 2 (2026-12-02; the clauses are on the real functions in `src/vbv.rs`, which
+// says under "Guarantee" what is proven):
+// O7  A precondition no caller could be held to (rate control is not verified): `advance` is
+//     total, and an earlier time is now. The encoder's picture times only grow
+//     (`Session::dec_units`).
+// O8  An error of this contract: `at >= t` here and `wf` (the entry in force began at or
+//     before now) in the postcondition leave only `at == t`. `set_rate` takes no time. The
+//     body's answer for an earlier time (the last entry's rate replaced at its later time)
+//     was wrong by the "past is not rewritten" clause below; `g_truncate` is gone with it.
+//     A second change at one time is the entry's; one that lowers the first is the one case
+//     that takes back what the model counted (`Vbv::lowers_again`), and rate control makes
+//     one change per picture.
+// `vbv_delivered` / `vbv_rbar`: private to the model, with `a >= t` checked at their two
+//     callers; nothing is delivered over `b <= a`. `wf` gained "the history reaches back D
+//     from now", so `is_rhobar` holds from now on without a hypothesis.
+// `vbv_cap`'s `r >= rate * D`, the idle-gap clause of `vbv_advance` and "after an idle gap of
+//     D only the rate in force counts" are proven. Of `guarantee`: the steps (a picture that
+//     fits; what fits goes on fitting through `advance` and `set_rate`) are proven, the
+//     induction over a session's calls and the mux's assumptions are not.
 
 // ======================================================================================
 // 4. Contracts on vbv.rs

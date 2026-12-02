@@ -2,11 +2,18 @@
 //!
 //! - coded picture n enters the mux queue at `e_n = n * T` (T = frame period) and is removed by
 //!   the decoder at `e_n + D`, `D = vbv_bits / max_bitrate`;
-//! - `rho(t)` is the session's rate, piecewise constant, changed at a picture time;
+//! - `rho(t)` is the session's rate, piecewise constant, changed at a picture time: an entry
+//!   of the history is in force from its time up to its successor's;
 //! - the mux drains the queue at a rate `a(t) >= rhobar(t) = max{rho(s) : t - D <= s <= t}`
-//!   while data is queued;
+//!   while data is queued (the window is closed; an entry replaced exactly D ago is not in
+//!   force anywhere in it);
 //! - guarantee: every picture has completely left the queue by `e_n + D` (no decoder
-//!   underflow), and the decoder never holds more than `max_bitrate * D = vbv_bits`.
+//!   underflow), and the decoder never holds more than `max_bitrate * D = vbv_bits`. See
+//!   "Guarantee" below for what of it is proven.
+//!
+//! Time does not run backwards (H.262 C.9 to C.12) and the model answers from now on: a
+//! change is made now ([`Vbv::set_rate`] takes no time), an advance to an earlier time does
+//! nothing, and what was in force more than D ago is forgotten.
 //!
 //! The session exists from its first picture's time, time 0: the mux delivers nothing for it
 //! before. The rate it starts at is the one given to [`Vbv::new`] or, when one is set before
@@ -47,6 +54,34 @@
 //! operations saturate instead of wrapping (each says how), and nothing panics. One saturation
 //! is exact: a delivery too large for a `u128` is larger than any queue, and
 //! [`Vbv::advance`] only takes the smaller of the two.
+//!
+//! # Guarantee
+//!
+//! What the verifier (Verus) proves of the functions below, the ones the server runs, from
+//! the contracts of `contracts/blind.rs` (H.262 Annex C seen from the mux):
+//!
+//! - [`Vbv::add`] says whether a picture fits: whether it and all that is queued leave the
+//!   mux within D at the rates known now. Both directions, in whole numbers.
+//! - What is queued and fits goes on fitting. [`Vbv::advance`] keeps it at every later time,
+//!   and after D all of it has left (an idle gap gives no credit: the queue is empty, not
+//!   negative). [`Vbv::set_rate`] takes nothing back: rhobar over the next D is nowhere lower
+//!   after a change, so neither is [`Vbv::cap`] ("lower the encoder first and the mux D
+//!   later"), with the one exception it names, which rate control does not make.
+//! - [`Vbv::cap`] is at least D of the rate in force, and exactly that once the rate has been
+//!   in force for D.
+//! - A session's first D is counted at the rate it starts with, the one the mux was told.
+//! - From now on, what `rbar` computes entry by entry is the maximum of rho over the closed
+//!   window of the last D, and the history kept reaches back that far.
+//!
+//! Not proven: the composition over a session's whole run of calls, which rate control makes
+//! (floating point around these calls); the unit test `a_picture_that_fits_has_left_within_d`
+//! walks it. And the mux, another crate, is assumed: it delivers at least rhobar while data is
+//! queued (then every picture that fitted is whole in the decoder at its decoding time: C.6,
+//! no underflow), never above `max_bitrate` and never data that is not made yet (then C.5
+//! holds whatever this model does: a picture is removed D after it is made, so the decoder
+//! holds only data made in the last D, and at most `max_bitrate * D = vbv_bits` of it
+//! arrived). That every rate is at most `max_bitrate` is rate control's
+//! (`RateControl::admit_rate`).
 #![deny(clippy::float_arithmetic, clippy::float_cmp)]
 
 use vstd::prelude::*;
@@ -301,8 +336,16 @@ proof fn lemma_drop_first(h: Seq<RateChange>, d: int, t: int)
         wf_history(h.remove(0)),
         h.remove(0).last() == h.last(),
         forall|x: int| x >= t ==> #[trigger] rbar_spec(h.remove(0), d, x) == rbar_spec(h, d, x),
+        no_repeat(h) ==> no_repeat(h.remove(0)),
 {
     let g = h.remove(0);
+    if no_repeat(h) {
+        assert forall|i: int, j: int| 0 <= i && j == i + 1 && j < g.len() implies (#[trigger] g[i]).rate != (
+        #[trigger] g[j]).rate by {
+            assert(g[i] == h[i + 1]);
+            assert(g[j] == h[j + 1]);
+        }
+    }
     assert forall|x: int| x >= t implies #[trigger] rbar_spec(g, d, x) == rbar_spec(h, d, x) by {
         lemma_drop_first_upto(h, d, t, x, h.len() - 1);
     }
@@ -671,6 +714,225 @@ proof fn lemma_rbar_is_rhobar(h: Seq<RateChange>, d: int, x: int)
     assert(x - d <= s0 <= x);
 }
 
+/// No two neighbors of the history have the same rate: every entry is a change.
+pub open spec fn no_repeat(h: Seq<RateChange>) -> bool {
+    forall|i: int, j: int| 0 <= i && j == i + 1 && j < h.len() ==> (#[trigger] h[i]).rate != (#[trigger] h[j]).rate
+}
+
+/// The first `m` entries count alike at `x` and have the same rates in both histories.
+proof fn lemma_upto_same(h1: Seq<RateChange>, h2: Seq<RateChange>, d: int, x: int, m: int)
+    requires
+        0 <= m <= h1.len(),
+        m <= h2.len(),
+        forall|i: int|
+            0 <= i < m ==> counts(h1, d, x, i) == counts(h2, d, x, i) && (#[trigger] h1[i]).rate == h2[i].rate,
+    ensures
+        rbar_upto(h1, d, x, m) == rbar_upto(h2, d, x, m),
+    decreases m,
+{
+    if m > 0 {
+        lemma_upto_same(h1, h2, d, x, m - 1);
+        assert(h1[m - 1].rate == h2[m - 1].rate);
+    }
+}
+
+/// No entry of the first `m` counts at `x`.
+proof fn lemma_none_counts(h: Seq<RateChange>, d: int, x: int, m: int)
+    requires
+        0 <= m <= h.len(),
+        forall|i: int| 0 <= i < m ==> !#[trigger] counts(h, d, x, i),
+    ensures
+        rbar_upto(h, d, x, m) == 0,
+    decreases m,
+{
+    if m > 0 {
+        lemma_none_counts(h, d, x, m - 1);
+        assert(!counts(h, d, x, m - 1));
+    }
+}
+
+/// A new entry at `t` takes nothing back before `t + d`: the entry it follows counts until
+/// then ("lower the encoder first and the mux D later").
+proof fn lemma_push_mono(h: Seq<RateChange>, c: RateChange, d: int, x: int)
+    requires
+        h.len() >= 1,
+        c.t is Some,
+        x < c.t.unwrap() as int + d,
+    ensures
+        rbar_spec(h.push(c), d, x) >= rbar_spec(h, d, x),
+{
+    let g = h.push(c);
+    let n = h.len() as int;
+    assert forall|i: int| 0 <= i < n implies counts(h, d, x, i) == counts(g, d, x, i) && (#[trigger] h[i]).rate
+        == g[i].rate by {
+        assert(g[i] == h[i]);
+        if i + 1 < n {
+            assert(g[i + 1] == h[i + 1]);
+        } else {
+            assert(g[i + 1] == c);
+            assert(!began(c, x - d));
+        }
+    }
+    lemma_upto_same(h, g, d, x, n);
+    assert(rbar_upto(g, d, x, n + 1) >= rbar_upto(g, d, x, n));
+}
+
+/// The last entry's rate raised: rhobar is nowhere lower.
+proof fn lemma_raise_mono(h: Seq<RateChange>, rate: u64, d: int, x: int)
+    requires
+        h.len() >= 1,
+        rate >= h.last().rate,
+    ensures
+        rbar_spec(h.update(h.len() - 1, RateChange { t: h.last().t, rate }), d, x) >= rbar_spec(h, d, x),
+{
+    let n = h.len() as int;
+    let g = h.update(n - 1, RateChange { t: h.last().t, rate });
+    assert forall|i: int| 0 <= i < n - 1 implies counts(h, d, x, i) == counts(g, d, x, i) && (#[trigger] h[i]).rate
+        == g[i].rate by {
+        assert(g[i] == h[i]);
+        assert(g[i + 1].t == h[i + 1].t);
+    }
+    lemma_upto_same(h, g, d, x, n - 1);
+    assert(g[n - 1].t == h[n - 1].t);
+    assert(counts(h, d, x, n - 1) == counts(g, d, x, n - 1));
+    assert(rbar_upto(g, d, x, n) >= rbar_upto(h, d, x, n));
+}
+
+/// The last entry taken away where the one before it has a rate at least as high: from the
+/// last entry's time on rhobar is nowhere lower.
+proof fn lemma_pop_mono(h: Seq<RateChange>, d: int, x: int)
+    requires
+        wf_history(h),
+        h.len() >= 2,
+        h[h.len() - 2].rate >= h.last().rate,
+        began(h.last(), x),
+    ensures
+        rbar_spec(h.drop_last(), d, x) >= rbar_spec(h, d, x),
+{
+    let n = h.len() as int;
+    let g = h.drop_last();
+    assert forall|i: int| 0 <= i < n - 2 implies counts(h, d, x, i) == counts(g, d, x, i) && (#[trigger] h[i]).rate
+        == g[i].rate by {
+        assert(g[i] == h[i]);
+        assert(g[i + 1] == h[i + 1]);
+    }
+    lemma_upto_same(h, g, d, x, n - 2);
+    assert(g[n - 2] == h[n - 2]);
+    assert(h[n - 1].t is Some);
+    assert(began(h[n - 2], x)) by {
+        if h[n - 2].t is Some {
+            assert(h[n - 2].t.unwrap() < h[n - 1].t.unwrap());
+        }
+    }
+    assert(counts(g, d, x, n - 2));
+    assert(rbar_upto(g, d, x, n - 1) >= h[n - 2].rate as int);
+    assert(rbar_upto(g, d, x, n - 1) >= rbar_upto(g, d, x, n - 2));
+    assert(rbar_upto(h, d, x, n - 1) <= rbar_upto(g, d, x, n - 1));
+    assert(rbar_upto(h, d, x, n) <= rbar_upto(g, d, x, n - 1));
+}
+
+/// Where one history's rhobar is at least the other's, so is what is delivered.
+proof fn lemma_sum_mono(h1: Seq<RateChange>, h2: Seq<RateChange>, d: int, a: int, b: int)
+    requires
+        forall|x: int| a <= x < b ==> #[trigger] rbar_spec(h2, d, x) >= rbar_spec(h1, d, x),
+    ensures
+        delivered_spec(h2, d, a, b) >= delivered_spec(h1, d, a, b),
+    decreases b - a,
+{
+    if b > a {
+        lemma_sum_mono(h1, h2, d, a, b - 1);
+    }
+}
+
+/// Where two histories have the same rhobar, the same is delivered.
+proof fn lemma_sum_same(h1: Seq<RateChange>, h2: Seq<RateChange>, d: int, a: int, b: int)
+    requires
+        forall|x: int| a <= x < b ==> #[trigger] rbar_spec(h2, d, x) == rbar_spec(h1, d, x),
+    ensures
+        delivered_spec(h2, d, a, b) == delivered_spec(h1, d, a, b),
+    decreases b - a,
+{
+    if b > a {
+        lemma_sum_same(h1, h2, d, a, b - 1);
+    }
+}
+
+/// What is delivered over `[a, b)` is what is delivered over `[a, m)` and over `[m, b)`.
+proof fn lemma_split(h: Seq<RateChange>, d: int, a: int, m: int, b: int)
+    requires
+        a <= m <= b,
+    ensures
+        delivered_spec(h, d, a, b) == delivered_spec(h, d, a, m) + delivered_spec(h, d, m, b),
+    decreases b - m,
+{
+    if b > m {
+        lemma_split(h, d, a, m, b - 1);
+    }
+}
+
+proof fn lemma_sum_ge(h: Seq<RateChange>, d: int, a: int, lo: int, hi: int, r: int)
+    requires
+        a <= lo <= hi,
+        forall|x: int| lo <= x < hi ==> #[trigger] rbar_spec(h, d, x) >= r,
+    ensures
+        delivered_spec(h, d, a, hi) >= delivered_spec(h, d, a, lo) + r * (hi - lo),
+    decreases hi - lo,
+{
+    if hi > lo {
+        lemma_sum_ge(h, d, a, lo, hi - 1, r);
+        assert(r * (hi - lo) == r * (hi - 1 - lo) + r) by (nonlinear_arith);
+    } else {
+        assert(r * (hi - lo) == 0) by (nonlinear_arith)
+            requires
+                hi - lo == 0,
+        ;
+    }
+}
+
+/// From the time the entry in force began, rhobar is at least its rate.
+proof fn lemma_in_force_counts(h: Seq<RateChange>, d: int, x: int)
+    requires
+        h.len() >= 1,
+        began(h.last(), x),
+    ensures
+        rbar_spec(h, d, x) >= h.last().rate as int,
+{
+    let n = h.len() as int;
+    assert(counts(h, d, x, n - 1));
+    lemma_rbar_ge(h, d, x, n, n - 1);
+}
+
+/// The entry in force began `d` or more before `t` (or since forever): no other counts from
+/// `t` on, and rhobar is its rate.
+pub open spec fn settled(h: Seq<RateChange>, d: int, t: int) -> bool {
+    match h.last().t {
+        None => true,
+        Some(e) => e as int + d <= t,
+    }
+}
+
+proof fn lemma_settled(h: Seq<RateChange>, d: int, t: int, x: int)
+    requires
+        wf_history(h),
+        d >= 0,
+        settled(h, d, t),
+        x >= t,
+    ensures
+        rbar_spec(h, d, x) == h.last().rate as int,
+{
+    let n = h.len() as int;
+    assert forall|i: int| 0 <= i < n - 1 implies !#[trigger] counts(h, d, x, i) by {
+        assert(h[i + 1].t is Some);
+        assert(h[n - 1].t is Some);
+        if i + 1 < n - 1 {
+            assert(h[i + 1].t.unwrap() < h[n - 1].t.unwrap());
+        }
+        assert(began(h[i + 1], x - d));
+    }
+    lemma_none_counts(h, d, x, n - 1);
+    assert(counts(h, d, x, n - 1));
+}
+
 /// The time of a rate change, or that time plus D, when it lies strictly inside `(a, b)`: an
 /// interior breakpoint of [`Vbv::delivered`] (what its two filters let through).
 fn point(t: Option<Ticks>, d: Ticks, a: Ticks, b: Ticks) -> (r: Option<Ticks>)
@@ -735,6 +997,28 @@ impl Vbv {
         self.queue as int + bits * self.per_second as int <= self.cap_spec()
     }
 
+    /// What every operation keeps (the fields are public, so it is a `requires` / `ensures`
+    /// pair): the history ascends and every entry is a change; the entry in force began at or
+    /// before now (no change lies in the future); and the history reaches back a whole D from
+    /// now, so that from now on what [`rbar_spec`] computes is the module's rhobar, the
+    /// maximum of rho over the last D (`lemma_rbar_is_rhobar`). Before now the model has
+    /// forgotten: nothing asks it.
+    pub open spec fn wf(&self) -> bool {
+        &&& wf_history(self.changes@)
+        &&& no_repeat(self.changes@)
+        &&& began(self.changes@.last(), self.t as int)
+        &&& match self.changes@[0].t {
+            None => true,
+            Some(e) => e as int + self.d as int <= self.t as int,
+        }
+    }
+
+    /// A second change at one time that lowers the first: the one case in which
+    /// [`Vbv::set_rate`] takes back what the model counted (see there).
+    pub open spec fn lowers_again(&self, rate: u64) -> bool {
+        self.changes@.last().t == Some(self.t) && rate < self.changes@.last().rate
+    }
+
     /// The session has no picture yet: at its first picture's time, nothing queued, only the
     /// opening entry in the history. Nothing has been promised at the opening rate.
     pub open spec fn unstarted(&self) -> bool {
@@ -761,7 +1045,7 @@ impl Vbv {
         rate: u64,
     ) -> (v: Self)
         ensures
-            wf_history(v.changes@),
+            v.wf(),
             v.unit as int == fps_d as int * max_bitrate as int,
             v.per_second as int == sat(fps_n as int * upf as int * max_bitrate as int),
             v.d as int == sat(vbv_bits as int * (fps_n as int * upf as int)),
@@ -840,50 +1124,64 @@ impl Vbv {
         }
     }
 
-    /// Change the rate at time `at` (no entry when the rate is unchanged; an entry at or after
-    /// `at` is overwritten).
+    /// Change the rate from now on: from the time of the present picture, [`Vbv::advance`]'s
+    /// (H.262 C.3.1: the rate is one value per picture). No entry when the rate is unchanged.
+    ///
+    /// There is no time to give: a change dated before now would rewrite what was delivered
+    /// and counted already, one dated later is not known to the mux yet. (Until 2026-12 the
+    /// function took the time; one earlier than the last entry's replaced that entry's rate at
+    /// its own, later, time.)
     ///
     /// Before the session's first picture ([`Vbv::unstarted`]) the rate set REPLACES the opening
     /// rate: the session exists from its first picture's time, nothing was accepted against
     /// the opening rate, and a mux that is told the new rate delivers the new rate from its
     /// first byte (H.222.0 2.4.2.6; `contracts/blind.rs`, O4 and
     /// `set_rate_before_first_picture`). All of the first D is then counted at `rate`, not at
-    /// the larger of the two. From the first picture on, a rate that was in force counts for D
-    /// after it is lowered: pictures were accepted against it, and the mux holds it that long.
-    pub fn set_rate(&mut self, at: Ticks, rate: u64)
+    /// the larger of the two.
+    ///
+    /// From the first picture on a change takes nothing back: a rate that was in force counts
+    /// for D after it is lowered (pictures were accepted against it, and the mux holds it that
+    /// long), so rhobar over the next D, [`Vbv::cap`], and whether what is queued fits are
+    /// never worse after the call. The one exception is a second change at the same time that
+    /// lowers the first ([`Vbv::lowers_again`]): the entry made at this time takes the new
+    /// rate (two entries cannot share a time), which is right while no picture was added
+    /// between the two and takes back the first's promise otherwise. Rate control makes one
+    /// change per picture and no two pictures share a time, so it does not arise there.
+    pub fn set_rate(&mut self, rate: u64)
         requires
-            wf_history(old(self).changes@),
-            // O8: a change at a picture time, not before the entry in force began
-            began(old(self).changes@.last(), at as int),
+            old(self).wf(),
         ensures
-            wf_history(final(self).changes@),
+            final(self).wf(),
             final(self).unit == old(self).unit,
             final(self).per_second == old(self).per_second,
             final(self).d == old(self).d,
             final(self).queue == old(self).queue,
             final(self).t == old(self).t,
             final(self).changes@.last().rate == rate,
-            began(final(self).changes@.last(), at as int),
-            // the rate from `at` on
-            forall|s: int| s >= at ==> #[trigger] rho(final(self).changes@, s) == rate,
+            // the rate from now on
+            forall|s: int| s >= old(self).t ==> #[trigger] rho(final(self).changes@, s) == rate,
             // O4, before the first picture: the opening rate is forgotten, and what the first
             // picture may be is the first D at the rate set (`set_rate_before_first_picture`)
             old(self).unstarted() ==> final(self).unstarted() && final(self).changes@[0].rate == rate
                 && final(self).cap_spec() == rate as int * final(self).d as int,
             // from the first picture on: the past is not rewritten
             !old(self).unstarted() ==> forall|s: int|
-                s < at ==> #[trigger] rho(final(self).changes@, s) == rho(old(self).changes@, s),
-            // the history, as the body leaves it: unchanged, the last entry's rate replaced, or
-            // one entry more
-            !old(self).unstarted() && rate == old(self).changes@.last().rate ==> final(self).changes@ == old(self).changes@,
-            !old(self).unstarted() && rate != old(self).changes@.last().rate && old(self).changes@.last().t == Some(at) ==> final(self).changes@ == old(self).changes@.update(
-                old(self).changes@.len() - 1,
-                RateChange { t: Some(at), rate },
-            ),
-            !old(self).unstarted() && rate != old(self).changes@.last().rate && old(self).changes@.last().t != Some(at) ==> final(self).changes@ == old(self).changes@.push(RateChange { t: Some(at), rate }),
+                s < old(self).t ==> #[trigger] rho(final(self).changes@, s) == rho(old(self).changes@, s),
+            // and nothing is taken back: rhobar over the next D is nowhere lower
+            !old(self).unstarted() && !old(self).lowers_again(rate) ==> forall|x: int|
+                old(self).t <= x < old(self).t + old(self).d ==> #[trigger] rbar_spec(
+                    final(self).changes@,
+                    final(self).d as int,
+                    x,
+                ) >= rbar_spec(old(self).changes@, old(self).d as int, x),
+            !old(self).unstarted() && !old(self).lowers_again(rate) ==> final(self).cap_spec() >= old(self).cap_spec(),
+            // what is queued still leaves within D
+            !old(self).lowers_again(rate) && old(self).fits(0) ==> final(self).fits(0),
     {
         let n = self.changes.len();
         let ghost h0 = self.changes@;
+        let ghost d = self.d as int;
+        let ghost t = self.t as int;
         if self.no_picture_yet() {
             // no picture yet: the session starts at this rate
             self.changes[0].rate = rate;
@@ -893,65 +1191,154 @@ impl Vbv {
                 assert forall|s: int| #[trigger] rho(h1, s) == rate by {
                     assert(began(h1.last(), s));
                 }
-                lemma_single(h1, self.d as int, 0, self.d as int);
+                lemma_single(h1, d, 0, d);
+                assert(rate as int * d >= 0) by (nonlinear_arith)
+                    requires
+                        rate >= 0,
+                        d >= 0,
+                ;
             }
             return;
         }
-        if n > 0 {
-            let last = self.changes[n - 1];
-            if rate != last.rate {
-                // (`None`, since forever, is before every `at`)
-                let at_or_after = match last.t {
-                    None => false,
-                    Some(lt) => lt >= at,
-                };
-                if at_or_after {
-                    self.changes[n - 1].rate = rate;
-                    proof {
-                        let h1 = self.changes@;
-                        assert(h1.drop_last() == h0.drop_last());
-                        assert(h1.last().t == Some(at));
-                        assert forall|i: int, j: int| 0 <= i < j < h1.len() && h1[i].t is Some implies (
-                        #[trigger] h1[i]).t.unwrap() < (#[trigger] h1[j]).t.unwrap() by {
-                            assert(h1[i].t == h0[i].t);
-                            assert(h1[j].t == h0[j].t);
-                        }
-                        assert forall|i: int| 1 <= i < h1.len() implies (#[trigger] h1[i]).t is Some by {
-                            assert(h1[i].t == h0[i].t);
+        let last = self.changes[n - 1];
+        if rate == last.rate {
+            return;
+        }
+        // (the entry in force began at or before now: at now, or earlier)
+        let now = match last.t {
+            None => false,
+            Some(lt) => lt >= self.t,
+        };
+        if !now {
+            self.changes.push(RateChange { t: Some(self.t), rate });
+            proof {
+                let h1 = self.changes@;
+                let c = RateChange { t: Some(self.t), rate };
+                assert(h1 == h0.push(c));
+                assert(h1.drop_last() == h0);
+                assert(h1[0] == h0[0]);
+                assert forall|i: int, j: int| 0 <= i && j == i + 1 && j < h1.len() implies (#[trigger] h1[i]).rate != (
+                #[trigger] h1[j]).rate by {
+                    if j < h0.len() {
+                        assert(h1[i] == h0[i] && h1[j] == h0[j]);
+                    } else {
+                        assert(h1[i] == h0.last() && h1[j] == c);
+                    }
+                }
+                assert forall|i: int, j: int| 0 <= i < j < h1.len() && h1[i].t is Some implies (#[trigger] h1[i]).t.unwrap()
+                    < (#[trigger] h1[j]).t.unwrap() by {
+                    if j < h0.len() {
+                        assert(h1[i] == h0[i] && h1[j] == h0[j]);
+                    } else {
+                        assert(h1[i] == h0[i]);
+                        if i < h0.len() - 1 {
+                            assert(h0[i].t.unwrap() < h0[h0.len() - 1].t.unwrap());
                         }
                     }
-                } else {
-                    self.changes.push(RateChange { t: Some(at), rate });
-                    proof {
-                        let h1 = self.changes@;
-                        assert(h1.drop_last() == h0);
+                }
+                assert forall|x: int| t <= x < t + d implies #[trigger] rbar_spec(h1, d, x) >= rbar_spec(h0, d, x) by {
+                    lemma_push_mono(h0, c, d, x);
+                }
+                lemma_sum_mono(h0, h1, d, t, t + d);
+            }
+        } else if n >= 2 && self.changes[n - 2].rate == rate {
+            // the change made at this time is undone: the entry before it is in force again
+            self.changes.pop();
+            proof {
+                let h1 = self.changes@;
+                assert(h1 == h0.drop_last());
+                assert(h0[n - 1].t == Some(self.t));
+                assert(h0[n - 2].t is Some ==> h0[n - 2].t.unwrap() < h0[n - 1].t.unwrap());
+                assert(began(h1.last(), t));
+                assert(h1[0] == h0[0]);
+                assert forall|i: int, j: int| 0 <= i && j == i + 1 && j < h1.len() implies (#[trigger] h1[i]).rate != (
+                #[trigger] h1[j]).rate by {
+                    assert(h1[i] == h0[i] && h1[j] == h0[j]);
+                }
+                assert forall|i: int, j: int| 0 <= i < j < h1.len() && h1[i].t is Some implies (#[trigger] h1[i]).t.unwrap()
+                    < (#[trigger] h1[j]).t.unwrap() by {
+                    assert(h1[i] == h0[i] && h1[j] == h0[j]);
+                }
+                assert forall|i: int| 1 <= i < h1.len() implies (#[trigger] h1[i]).t is Some by {
+                    assert(h1[i] == h0[i]);
+                }
+                assert forall|s: int| s >= t implies #[trigger] rho(h1, s) == rate by {
+                    assert(began(h1.last(), s));
+                }
+                assert forall|s: int| s < t implies #[trigger] rho(h1, s) == rho(h0, s) by {
+                    assert(!began(h0.last(), s));
+                }
+                if rate > last.rate {
+                    assert forall|x: int| t <= x < t + d implies #[trigger] rbar_spec(h1, d, x) >= rbar_spec(h0, d, x) by {
+                        lemma_pop_mono(h0, d, x);
                     }
+                    lemma_sum_mono(h0, h1, d, t, t + d);
                 }
             }
         } else {
-            self.changes.push(RateChange { t: Some(at), rate });
+            self.changes[n - 1].rate = rate;
+            proof {
+                let h1 = self.changes@;
+                assert(h1 == h0.update(n - 1, RateChange { t: h0.last().t, rate }));
+                assert(h1.drop_last() == h0.drop_last());
+                assert(h1.last().t == Some(self.t));
+                assert forall|i: int, j: int| 0 <= i < j < h1.len() && h1[i].t is Some implies (#[trigger] h1[i]).t.unwrap()
+                    < (#[trigger] h1[j]).t.unwrap() by {
+                    assert(h1[i].t == h0[i].t);
+                    assert(h1[j].t == h0[j].t);
+                }
+                assert forall|i: int| 1 <= i < h1.len() implies (#[trigger] h1[i]).t is Some by {
+                    assert(h1[i].t == h0[i].t);
+                }
+                assert forall|i: int, j: int| 0 <= i && j == i + 1 && j < h1.len() implies (#[trigger] h1[i]).rate != (
+                #[trigger] h1[j]).rate by {
+                    if j < n - 1 {
+                        assert(h1[i] == h0[i] && h1[j] == h0[j]);
+                    } else {
+                        assert(h1[i] == h0[i] && h0[i] == h0[n - 2]);
+                    }
+                }
+                assert(h1[0].t == h0[0].t);
+                if rate > last.rate {
+                    assert forall|x: int| t <= x < t + d implies #[trigger] rbar_spec(h1, d, x) >= rbar_spec(h0, d, x) by {
+                        lemma_raise_mono(h0, rate, d, x);
+                    }
+                    lemma_sum_mono(h0, h1, d, t, t + d);
+                }
+            }
         }
     }
 
-    /// `rhobar` at time `x`, from the history known now: the largest rate of the entries that
-    /// began at or before `x` and whose successor began after `x - D` (the last entry has
-    /// none: it runs until forever).
-    pub fn rbar(&self, x: Ticks) -> (r: u64)
+    /// `rhobar` at a time `x` from now on, from the history known now: the largest rate of
+    /// the entries that began at or before `x` and whose successor began after `x - D` (the
+    /// last entry has none: it runs until forever).
+    ///
+    /// The window is closed, `[x - D, x]`, as the module says; an entry is in force from its
+    /// time up to its successor's, which is the successor's from that tick on. So an entry
+    /// counts when its successor began AFTER `x - D`, a strict comparison (`end + D > x`):
+    /// one replaced exactly at `x - D` is not in force anywhere in the window.
+    /// [`lemma_rbar_is_rhobar`] proves this is the maximum over the closed window.
+    ///
+    /// Not for a time before now ([`Vbv::advance`] drops the entries that no longer count
+    /// from now on; what was in force before them is forgotten): the callers are
+    /// [`Vbv::cap`] and [`Vbv::advance`], and the verifier holds them to it.
+    fn rbar(&self, x: Ticks) -> (r: u64)
+        requires
+            self.wf(),
+            x >= self.t,
         ensures
             // (at the last tick a `u128` holds, the successor's time plus D saturates)
             x < u128::MAX ==> r as int == rbar_spec(self.changes@, self.d as int, x as int),
-            // the module's definition: the maximum of rho over [x - D, x], where the history
-            // reaches back that far; never below the rate in force at x
-            x < u128::MAX && wf_history(self.changes@) && began(self.changes@[0], x as int - self.d as int)
-                ==> is_rhobar(self.changes@, self.d as int, x as int, r as int) && r as int >= rho(
+            // the module's definition: the maximum of rho over [x - D, x]; never below the
+            // rate in force at x
+            x < u128::MAX ==> is_rhobar(self.changes@, self.d as int, x as int, r as int) && r as int >= rho(
                 self.changes@,
                 x as int,
             ),
     {
         proof {
-            if wf_history(self.changes@) && began(self.changes@[0], x as int - self.d as int) {
-                lemma_rbar_is_rhobar(self.changes@, self.d as int, x as int);
-            }
+            assert(began(self.changes@[0], x as int - self.d as int));
+            lemma_rbar_is_rhobar(self.changes@, self.d as int, x as int);
         }
         let mut m = 0;
         let n = self.changes.len();
@@ -1001,6 +1388,9 @@ impl Vbv {
     /// or after `hi - D`. The value is then `rhobar` on the whole open interval, the maximum of
     /// the rates in force over it.
     fn rbar_mid(&self, lo: Ticks, hi: Ticks) -> (r: u64)
+        requires
+            self.wf(),
+            lo >= self.t,
         ensures
             lo < hi && no_break(self.changes@, self.d as int, lo as int, hi as int) ==> forall|x: int|
                 lo <= x < hi ==> #[trigger] rbar_spec(self.changes@, self.d as int, x) == r,
@@ -1026,30 +1416,28 @@ impl Vbv {
         r
     }
 
-    /// Integral of `rhobar` over `[a, b]`: what the mux is assumed to deliver (saturates).
+    /// Integral of `rhobar` over `[a, b]`, from now on: what the mux is assumed to deliver
+    /// (saturates). Nothing when `b` is not after `a`: time does not run backwards (H.262 C.9
+    /// to C.12), and no interval of Annex C has a negative length. (The C++ returned `rbar` at
+    /// the middle times `a - b` there, a positive amount.)
     ///
     /// The C++ (`gint`) collects the breakpoints `a`, `b`, every change time and every change
     /// time plus D strictly inside `(a, b)`, sorts them and sums `rbar(midpoint) * width` from
     /// left to right. The change times ascend strictly and so do the times plus D, so both
     /// lists of interior points are already sorted and a merge yields the sorted sequence
     /// without allocating.
-    ///
-    /// With `a > b` the result is `rbar` at the middle of `[b, a]` times `a - b`, whatever
-    /// changes lie in between (the C++ sorts `{b, a}` and looks for points strictly inside
-    /// `(a, b)`, of which there are none).
     #[verifier::spinoff_prover]
     #[verifier::rlimit(60)]
-    pub fn delivered(&self, a: Ticks, b: Ticks) -> (r: BitTicks)
+    fn delivered(&self, a: Ticks, b: Ticks) -> (r: BitTicks)
         requires
-            wf_history(self.changes@),
-            // O7: time does not run backwards (H.262 C.9 to C.12). The body's answer for
-            // `a > b` is a positive delivery; Annex C has none.
-            a <= b,
+            self.wf(),
+            // from now on: before now the history is forgotten
+            a >= self.t,
         ensures
             r as int == sat(delivered_spec(self.changes@, self.d as int, a as int, b as int)),
     {
-        if a > b {
-            return u128::from(self.rbar_mid(b, a)).saturating_mul(a - b);
+        if a >= b {
+            return 0;
         }
         let d = self.d;
         let n = self.changes.len();
@@ -1074,6 +1462,8 @@ impl Vbv {
                 d == self.d,
                 n == h.len(),
                 wf_history(h),
+                self.wf(),
+                a >= self.t,
                 i <= n,
                 j <= n,
                 a <= lo <= b,
@@ -1206,34 +1596,71 @@ impl Vbv {
 
     /// Advance to the time of the next picture and drop history older than D. Returns the queue
     /// before the picture is added.
+    ///
+    /// Time does not run backwards (H.262 C.9 to C.12: every interval between pictures is
+    /// positive): a time before now is now, and nothing is delivered or forgotten. (The C++
+    /// drained the queue by the distance gone back.) No two pictures of a session share a
+    /// time either, but the model does not need that.
+    ///
+    /// The mux has nothing else to send for the session: the queue does not go below empty,
+    /// and an idle gap gives no credit. Whatever is queued when everything queued fits
+    /// ([`Vbv::fits`]`(0)`) is gone D later, and still fits at every time in between: with
+    /// [`Vbv::add`] and [`Vbv::set_rate`] this is the model's half of the guarantee, see the
+    /// module's "Guarantee".
     pub fn advance(&mut self, t: Ticks) -> (q: BitTicks)
         requires
-            wf_history(old(self).changes@),
-            // O7: picture times do not go backwards (H.262 C.9 to C.12)
-            t >= old(self).t,
+            old(self).wf(),
         ensures
-            wf_history(final(self).changes@),
+            final(self).wf(),
             final(self).unit == old(self).unit,
             final(self).per_second == old(self).per_second,
             final(self).d == old(self).d,
-            final(self).t == t,
+            // O7: picture times do not go backwards
+            final(self).t == (if t > old(self).t { t } else { old(self).t }),
             q == final(self).queue,
             // the queue drains by exactly what the mux is assumed to deliver, not below empty
-            q as int == old(self).drained(t as int),
+            q as int == old(self).drained(final(self).t as int),
             // no time, no delivery
-            t == old(self).t ==> q == old(self).queue,
-            // dropping history changes neither the rate in force nor rhobar from `t` on
+            t <= old(self).t ==> q == old(self).queue,
+            // dropping history changes neither the rate in force nor rhobar from now on
             final(self).changes@.last() == old(self).changes@.last(),
             forall|x: int|
-                x >= t ==> #[trigger] rbar_spec(final(self).changes@, final(self).d as int, x) == rbar_spec(
+                x >= final(self).t ==> #[trigger] rbar_spec(final(self).changes@, final(self).d as int, x) == rbar_spec(
                     old(self).changes@,
                     old(self).d as int,
                     x,
                 ),
+            // what was queued and fitted still fits: it leaves within D of the time it fitted at
+            old(self).fits(0) ==> final(self).fits(0),
+            // an idle gap: after D all of it is gone
+            old(self).fits(0) && final(self).t as int >= old(self).t as int + old(self).d as int ==> q == 0,
     {
+        // an earlier time is now
+        let t = if t < self.t {
+            self.t
+        } else {
+            t
+        };
+        let ghost t0 = self.t as int;
+        let ghost q0 = self.queue as int;
+        let ghost dd = self.d as int;
         let delivered = self.delivered(self.t, t);
         proof {
-            lemma_sum_nonneg(self.changes@, self.d as int, self.t as int, t as int);
+            let h = self.changes@;
+            lemma_sum_nonneg(h, dd, t0, t as int);
+            lemma_sum_nonneg(h, dd, t as int, t as int + dd);
+            if old(self).fits(0) {
+                if t as int <= t0 + dd {
+                    // what is left was to leave in [t, t0 + D), and that is within [t, t + D)
+                    lemma_split(h, dd, t0, t as int, t0 + dd);
+                    lemma_split(h, dd, t as int, t0 + dd, t as int + dd);
+                    lemma_sum_nonneg(h, dd, t0 + dd, t as int + dd);
+                } else {
+                    // more than D: all of it has left
+                    lemma_split(h, dd, t0, t0 + dd, t as int);
+                    lemma_sum_nonneg(h, dd, t0 + dd, t as int);
+                }
+            }
         }
         // max(0, queue - delivered); a saturated `delivered` is larger than any queue
         self.queue = self.queue.saturating_sub(delivered);
@@ -1262,6 +1689,7 @@ impl Vbv {
                 d == self.d,
                 self.changes@ == h0.subrange(k as int, n as int),
                 wf_history(self.changes@),
+                no_repeat(self.changes@),
                 self.changes@.last() == h0.last(),
                 forall|m: int| 1 <= m <= old_n ==> old_entry(#[trigger] h0[m], d as int, t as int),
                 forall|x: int|
@@ -1278,16 +1706,44 @@ impl Vbv {
             self.changes.remove(0);
             k += 1;
         }
+        proof {
+            // the first entry kept: the one there was, or one that began more than D ago
+            assert(self.changes@[0] == h0[old_n as int]);
+            if old_n > 0 {
+                assert(old_entry(h0[old_n as int], d as int, t as int));
+            }
+            lemma_sum_same(h0, self.changes@, dd, t as int, t as int + dd);
+        }
         self.queue
     }
 
-    /// What can be delivered in the next D (saturates).
+    /// What can be delivered in the next D, at the rates known now (saturates). At least D of
+    /// the rate in force; exactly that once the rate has been in force for D (an idle gap of
+    /// any length gives no more).
     pub fn cap(&self) -> (r: BitTicks)
         requires
-            wf_history(self.changes@),
+            self.wf(),
         ensures
             self.t as int + self.d as int <= u128::MAX ==> r as int == sat(self.cap_spec()),
+            self.cap_spec() >= self.changes@.last().rate as int * self.d as int,
+            settled(self.changes@, self.d as int, self.t as int) ==> self.cap_spec() == self.changes@.last().rate as int
+                * self.d as int,
     {
+        proof {
+            let (h, d, t) = (self.changes@, self.d as int, self.t as int);
+            let r = h.last().rate as int;
+            assert forall|x: int| t <= x < t + d implies #[trigger] rbar_spec(h, d, x) >= r by {
+                lemma_in_force_counts(h, d, x);
+            }
+            lemma_sum_ge(h, d, t, t, t + d, r);
+            assert(delivered_spec(h, d, t, t) == 0);
+            if settled(h, d, t) {
+                assert forall|x: int| t <= x < t + d implies #[trigger] rbar_spec(h, d, x) == r by {
+                    lemma_settled(h, d, t, x);
+                }
+                lemma_sum_const(h, d, t, t, t + d, r);
+            }
+        }
         self.delivered(self.t, self.t.saturating_add(self.d))
     }
 
@@ -1295,7 +1751,7 @@ impl Vbv {
     /// than can be delivered in D. (Each of the two saturates at `i128::MAX`.)
     pub fn room(&self) -> (r: i128)
         requires
-            wf_history(self.changes@),
+            self.wf(),
         ensures
             // inside the module's bounds: exactly cap - queue
             self.t as int + self.d as int <= u128::MAX && self.cap_spec() <= i128::MAX && self.queue <= i128::MAX
@@ -1316,8 +1772,9 @@ impl Vbv {
     /// is a buffer violation, and this is the one place that says so, in whole numbers.
     pub fn add(&mut self, bits: u64) -> (fit: bool)
         requires
-            wf_history(old(self).changes@),
+            old(self).wf(),
         ensures
+            final(self).wf(),
             final(self).unit == old(self).unit,
             final(self).per_second == old(self).per_second,
             final(self).d == old(self).d,
@@ -1347,7 +1804,7 @@ mod tests {
     use super::*;
 
     /// The C++ `gint` as written: a vector of breakpoints, sorted, summed left to right, the
-    /// rate of each piece the one of the tick at or below its middle.
+    /// rate of each piece the one of the tick at or below its middle. From now on (`a >= v.t`).
     fn gint_sorted(v: &Vbv, a: Ticks, b: Ticks) -> BitTicks {
         let mut bp = vec![a, b];
         for c in &v.changes {
@@ -1385,6 +1842,17 @@ mod tests {
         m
     }
 
+    /// What the contracts call `wf`, checked on a state.
+    fn wf(v: &Vbv) -> bool {
+        let h = &v.changes;
+        !h.is_empty()
+            && h.iter().skip(1).all(|c| c.t.is_some())
+            && h.windows(2)
+                .all(|w| w[0].t < w[1].t && w[0].rate != w[1].rate)
+            && h.last().is_some_and(|c| c.t.is_none_or(|t| t <= v.t))
+            && h[0].t.is_none_or(|t| t + v.d <= v.t)
+    }
+
     /// A fixed xorshift sequence.
     struct Rng(u64);
     impl Rng {
@@ -1404,8 +1872,9 @@ mod tests {
         }
     }
 
-    /// Random walks over the model: rate changes at picture times, pictures of random size.
-    /// The callback gets the model, the generator and the next picture's time.
+    /// Random walks over the model as rate control drives it: per picture the advance to its
+    /// time, then the callback (a rate change, queries, the picture). The callback gets the
+    /// model, the generator and the picture's time, which is the model's.
     fn walks(mut f: impl FnMut(&mut Vbv, &mut Rng, Ticks)) {
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
         for walk in 0..64 {
@@ -1417,7 +1886,9 @@ mod tests {
             let mut v = Vbv::new(fps_n, fps_d, upf, max, vbv_bits, rng.rate());
             for n in 0..300 {
                 let t = v.ticks(n * u64::from(upf));
+                v.advance(t);
                 f(&mut v, &mut rng, t);
+                assert!(wf(&v), "{v:?}");
             }
         }
     }
@@ -1441,6 +1912,7 @@ mod tests {
             }]
         );
         assert_eq!((v.queue, v.t), (0, 0));
+        assert!(v.no_picture_yet() && wf(&v));
     }
 
     #[test]
@@ -1450,7 +1922,7 @@ mod tests {
         let ps = v.per_second;
         let bits = |x: BitTicks| (x / ps, x % ps);
         v.advance(v.ticks(20));
-        v.set_rate(v.ticks(20), 4_000_000);
+        v.set_rate(4_000_000);
         let c0 = bits(v.cap());
         v.advance(v.ticks(25));
         let c1 = bits(v.cap());
@@ -1468,7 +1940,7 @@ mod tests {
         // (the server's start): the mux delivers that rate, and so does the model.
         let mut v = Vbv::new(20, 1, 1, 8_000_000, 4_000_000, 8_000_000);
         v.advance(0);
-        v.set_rate(0, 2_000_000);
+        v.set_rate(2_000_000);
         assert_eq!(
             v.changes,
             [RateChange {
@@ -1479,7 +1951,7 @@ mod tests {
         assert_eq!(v.rbar(0), 2_000_000);
         assert_eq!(v.cap(), 2_000_000 * v.d);
         // and again, upwards: still no picture
-        v.set_rate(0, 6_000_000);
+        v.set_rate(6_000_000);
         assert_eq!(v.changes.len(), 1);
         assert_eq!(v.cap(), 6_000_000 * v.d);
     }
@@ -1490,11 +1962,13 @@ mod tests {
         // still counts until D.
         let mut v = Vbv::new(20, 1, 1, 8_000_000, 4_000_000, 8_000_000);
         v.advance(0);
-        v.add(1_000_000);
-        v.set_rate(0, 2_000_000);
+        assert!(v.add(1_000_000));
+        v.set_rate(2_000_000);
         assert_eq!(v.changes.len(), 2);
         assert_eq!(v.rbar(0), 8_000_000);
         assert_eq!(v.rbar(v.d - 1), 8_000_000);
+        // the window is closed and the entry ended where its successor began: at D the old
+        // rate was last in force a tick before the window
         assert_eq!(v.rbar(v.d), 2_000_000);
         assert_eq!(v.cap(), 8_000_000 * v.d);
         // one unit before D has passed the entry is still there; at D it is not yet dropped
@@ -1504,6 +1978,8 @@ mod tests {
         v.advance(v.ticks(10));
         assert_eq!(v.ticks(10), v.d);
         assert_eq!(v.changes.len(), 2);
+        // (and it no longer counts: the rate in force alone, for a whole D)
+        assert_eq!(v.cap(), 2_000_000 * v.d);
         v.advance(v.ticks(11));
         assert_eq!(
             v.changes,
@@ -1512,19 +1988,22 @@ mod tests {
                 rate: 2_000_000
             }]
         );
+        assert_eq!(v.cap(), 2_000_000 * v.d);
     }
 
     #[test]
-    fn set_rate_overwrites_or_appends() {
+    fn one_entry_per_time_and_every_entry_a_change() {
         let mut v = Vbv::new(1, 1, 2, 1_000_000, 500_000, 1_000_000);
-        let (one, half) = (v.ticks(2), v.ticks(1));
         // (a session with its first picture)
-        v.add(1000);
-        v.set_rate(one, 1_000_000);
+        assert!(v.add(1000));
+        let one = v.ticks(2);
+        v.advance(one);
+        v.set_rate(1_000_000);
         assert_eq!(v.changes.len(), 1);
-        v.set_rate(one, 2_000_000);
+        v.set_rate(2_000_000);
         assert_eq!(v.changes.len(), 2);
-        v.set_rate(one, 3_000_000);
+        // a second change at the same time is the entry's
+        v.set_rate(3_000_000);
         assert_eq!(
             v.changes[1],
             RateChange {
@@ -1532,33 +2011,73 @@ mod tests {
                 rate: 3_000_000
             }
         );
-        v.set_rate(half, 4_000_000);
-        assert_eq!(v.changes.len(), 2);
-        assert_eq!(v.changes[1].t, Some(one));
-        assert_eq!(v.rate(), 4_000_000);
+        // back to the rate before: the change is undone, not kept as an entry that changes
+        // nothing
+        v.set_rate(1_000_000);
+        assert_eq!(
+            v.changes,
+            [RateChange {
+                t: None,
+                rate: 1_000_000
+            }]
+        );
+        assert!(wf(&v));
     }
 
     #[test]
-    fn delivered_backwards_is_one_piece() {
+    fn a_change_takes_nothing_back() {
+        // What is deliverable in the next D is never less after a change than before it, and
+        // what was queued and fitted still fits.
+        walks(|v, rng, _| {
+            let (cap, fits) = (v.cap(), v.room() >= 0);
+            let started = !v.no_picture_yet();
+            let r = rng.rate();
+            v.set_rate(r);
+            assert_eq!(v.rate(), r);
+            if started {
+                assert!(v.cap() >= cap);
+                assert!(!fits || v.room() >= 0);
+            }
+            assert!(v.cap() >= u128::from(r) * v.d);
+            // a picture of up to 1.2 times the room
+            let room = u128::try_from(v.room().max(0)).unwrap_or(0) / v.per_second;
+            v.add(u64::try_from((room * 6 / 5 * rng.below(1 << 20)) >> 20).unwrap_or(0));
+        });
+    }
+
+    #[test]
+    fn time_does_not_run_backwards() {
         let mut v = Vbv::new(20, 1, 1, 8_000_000, 4_000_000, 8_000_000);
-        v.add(1);
-        v.set_rate(v.ticks(4), 1_000_000);
-        v.set_rate(v.ticks(30), 3_000_000);
-        // the middle of [0, 60 units] is unit 30: the rates in force over the D before it are
-        // 1e6 and (from this tick on) 3e6
-        let (a, b) = (v.ticks(60), 0);
-        assert_eq!(v.delivered(a, b), 3_000_000 * (a - b));
-        // one tick less and the middle falls half a tick before the change: the tick below
-        let a = a - 1;
-        assert_eq!(v.delivered(a, b), 1_000_000 * (a - b));
-        // and going back takes from the queue like going on
-        v.add(1_000_000);
-        v.advance(v.ticks(60));
-        let q = v.queue;
+        assert!(v.add(1_000_000));
+        v.advance(v.ticks(4));
+        v.set_rate(1_000_000);
+        v.advance(v.ticks(30));
+        v.set_rate(3_000_000);
         v.add(4_000_000);
-        v.advance(v.ticks(59));
-        assert_eq!(v.t, v.ticks(59));
-        assert_eq!(v.queue, q + 4_000_000 * v.per_second - 3_000_000 * v.unit);
+        let was = v.clone();
+        // an earlier time is now: nothing is delivered, nothing forgotten
+        assert_eq!(v.advance(v.ticks(29)), was.queue);
+        assert_eq!(v.advance(0), was.queue);
+        assert_eq!(v, was);
+        // and no interval has a negative length
+        let (a, b) = (v.ticks(60), v.ticks(30));
+        assert_eq!(v.delivered(a, b), 0);
+        assert_eq!(v.delivered(a, a), 0);
+        assert!(v.delivered(b, a) > 0);
+    }
+
+    #[test]
+    fn an_idle_gap_gives_no_credit() {
+        let mut v = Vbv::new(20, 1, 1, 8_000_000, 4_000_000, 8_000_000);
+        assert!(v.add(3_000_000));
+        v.advance(v.ticks(3));
+        v.set_rate(2_000_000);
+        // D after the picture all of it has left; an hour later the queue is empty, not
+        // negative, and one D at the rate in force is deliverable, no more
+        assert_eq!(v.advance(v.ticks(10)), 0);
+        v.advance(v.ticks(20 * 3600));
+        assert_eq!((v.queue, v.cap()), (0, 2_000_000 * v.d));
+        assert_eq!(v.changes.len(), 1);
     }
 
     #[test]
@@ -1582,7 +2101,7 @@ mod tests {
         assert_eq!(v.queue, u128::MAX);
         assert_eq!(v.cap(), u128::MAX);
         assert_eq!(v.room(), 0);
-        v.set_rate(v.ticks(u64::MAX), 1);
+        v.set_rate(1);
         assert_eq!(v.advance(v.ticks(u64::MAX)), 0);
         // a delivery too large to count empties the queue, as the true one would
         let mut v = Vbv::new(60000, 1001, 2, 1 << 40, 1 << 33, 1 << 40);
@@ -1595,14 +2114,16 @@ mod tests {
     fn delivered_equals_sorted_breakpoints() {
         walks(|v, rng, t| {
             if rng.next().is_multiple_of(5) {
-                v.set_rate(t, rng.rate());
+                v.set_rate(rng.rate());
             }
             let two = 2 * v.per_second;
-            let a = t.saturating_sub(rng.below(two));
-            let b = t + rng.below(two);
+            let a = t + rng.below(two);
+            let b = a + rng.below(two);
             assert_eq!(v.delivered(a, b), gint_sorted(v, a, b));
+            assert_eq!(v.delivered(t, b), gint_sorted(v, t, b));
             assert_eq!(v.cap(), gint_sorted(v, v.t, v.t + v.d));
-            v.advance(t);
+            // (so that later changes are not the session's opening rate)
+            v.add(1);
         });
     }
 
@@ -1611,12 +2132,12 @@ mod tests {
     fn a_piece_has_one_rate() {
         walks(|v, rng, t| {
             if rng.next().is_multiple_of(3) {
-                v.set_rate(t, rng.rate());
+                v.set_rate(rng.rate());
             }
-            v.advance(t);
+            v.add(1);
             let two = 2 * v.per_second;
-            let a = t.saturating_sub(rng.below(two));
-            let b = t + rng.below(two);
+            let a = t + rng.below(two);
+            let b = a + rng.below(two);
             let mut bp = vec![a, b];
             for c in v.changes.iter().filter_map(|c| c.t) {
                 bp.extend([c, c + v.d].into_iter().filter(|x| *x > a && *x < b));
@@ -1652,23 +2173,23 @@ mod tests {
                 v.advance(t);
                 if rng.next().is_multiple_of(4) {
                     let r = rng.rate();
-                    v.set_rate(t, r);
+                    v.set_rate(r);
                     if n == 0 {
                         // before the first picture: the opening rate itself
                         log[0].rate = r;
-                    } else if log.last().is_some_and(|l| l.rate == r) {
-                    } else if let Some(last) = log.last_mut().filter(|l| l.t >= Some(t)) {
-                        last.rate = r;
-                    } else {
+                    } else if log.last().is_none_or(|l| l.rate != r) {
                         log.push(RateChange {
                             t: Some(t),
                             rate: r,
                         });
                     }
                 }
+                v.add(1);
                 assert!(v.changes.iter().all(|c| log.contains(c)));
-                let x = t + rng.below(v.d);
-                // The rates in force somewhere in (x - D, x].
+                // from now on, as far as two D ahead
+                let x = t + rng.below(2 * v.d);
+                // The rates in force somewhere in [x - D, x]: an entry is in force from its
+                // time up to its successor's.
                 let mut want = 0;
                 for (i, c) in log.iter().enumerate() {
                     let began = c.t.is_none_or(|ct| ct <= x);
@@ -1688,11 +2209,11 @@ mod tests {
     fn delivered_is_additive() {
         walks(|v, rng, t| {
             if rng.next().is_multiple_of(4) {
-                v.set_rate(t, rng.rate());
+                v.set_rate(rng.rate());
             }
-            v.advance(t);
+            v.add(1);
             let two = 2 * v.per_second;
-            let a = t.saturating_sub(rng.below(two / 2));
+            let a = t + rng.below(two / 2);
             let m = a + rng.below(two);
             let b = m + rng.below(two);
             assert_eq!(v.delivered(a, b), v.delivered(a, m) + v.delivered(m, b));
@@ -1701,18 +2222,73 @@ mod tests {
 
     #[test]
     fn queue_never_negative() {
-        walks(|v, rng, t| {
+        walks(|v, rng, _| {
             if rng.next().is_multiple_of(6) {
-                v.set_rate(t, rng.rate());
+                v.set_rate(rng.rate());
             }
-            let before = v.advance(t);
-            assert_eq!(before, v.queue);
             // up to 1.2 times the room, in whole bits
-            let room = u128::try_from(v.room().max(0)).unwrap_or(0) / v.per_second;
+            let before = v.room();
+            let room = u128::try_from(before.max(0)).unwrap_or(0) / v.per_second;
             let bits = u64::try_from((room * 6 / 5 * rng.below(1 << 20)) >> 20).unwrap_or(0);
             let q = v.queue;
-            v.add(bits);
+            let fit = v.add(bits);
             assert_eq!(v.queue, q + u128::from(bits) * v.per_second);
+            // the one decision: it fits exactly when it is no larger than the room there was,
+            // which is when the room left is not negative
+            assert_eq!(fit, v.room() >= 0);
+            assert_eq!(fit, i128::from(bits) * signed(v.per_second) <= before);
+        });
+    }
+
+    /// The guarantee, on walks (H.262 C.6 seen from the mux; the verifier has its steps, the
+    /// walk their composition): when every picture fits as it is added, every picture has
+    /// left the queue by its time plus D, whatever the rate does in between. The queue is
+    /// first in, first out: picture n has left when as much was delivered as was ever queued
+    /// up to and with it.
+    #[test]
+    fn a_picture_that_fits_has_left_within_d() {
+        let mut made: u128 = 0;
+        let mut sent: u128 = 0;
+        // (deadline, everything made up to and with the picture)
+        let mut due: std::collections::VecDeque<(Ticks, u128)> = std::collections::VecDeque::new();
+        let mut last: Option<(usize, BitTicks)> = None;
+        let mut session = 0;
+        walks(|v, rng, t| {
+            if v.no_picture_yet() && t == 0 {
+                session += 1;
+                (made, sent) = (0, 0);
+                due.clear();
+                last = None;
+            }
+            // what the advance to this time delivered
+            if let Some((s, q)) = last
+                && s == session
+            {
+                sent += q - v.queue;
+            }
+            while let Some(&(deadline, total)) = due.front() {
+                if deadline > t {
+                    break;
+                }
+                assert!(
+                    sent >= total,
+                    "a picture due at {deadline} is still queued at {t}"
+                );
+                due.pop_front();
+            }
+            if rng.next().is_multiple_of(3) {
+                v.set_rate(rng.rate());
+            }
+            // a picture that fits, often exactly
+            let room = u128::try_from(v.room().max(0)).unwrap_or(0) / v.per_second;
+            let bits = match rng.below(4) {
+                0 => room,
+                _ => (room * rng.below(1 << 20)) >> 20,
+            };
+            assert!(v.add(u64::try_from(bits).unwrap_or(0)));
+            made += bits * v.per_second;
+            due.push_back((t + v.d, made));
+            last = Some((session, v.queue));
         });
     }
 }

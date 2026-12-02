@@ -1,6 +1,11 @@
-//! The exact buffer model against the `f64` model it replaced (`vbv_f64`, the old source
-//! unchanged): random sequences of operations on both, every value compared after every
-//! operation.
+//! The exact buffer model against the `f64` model it replaced (`vbv_f64`, the old source with
+//! the corrections made to the model since, each marked there): random sequences of
+//! operations on both, every value compared after every operation.
+//!
+//! The operations are those the model has: an advance to a time (now or later; an earlier
+//! one does nothing in either), a rate change now, a picture. What is delivered is compared
+//! from now on (the models answer for no earlier time), through `cap` and through an advance
+//! of a copy of each.
 //!
 //! Two families of sessions:
 //!
@@ -12,9 +17,8 @@
 //! - **real**: 30000/1001, 60000/1001, 24000/1001, 25, 30, 50 and 60 frames a second, fields
 //!   and frames, any ceiling and buffer. The old model rounds its times (`units / upf / fps`)
 //!   and everything made of them, so the two agree within a tolerance ([`TOL`]) that follows
-//!   from that rounding. Where the old model's result hung on the rounding itself (an exact
-//!   tie decided by the last bit of a `f64`), the sequence says so and the case is counted:
-//!   see `Ties`.
+//!   from that rounding. Where the old model's history hung on the rounding itself (an exact
+//!   tie decided by the last bit of a `f64`), the case is counted: see `Ties`.
 //!
 //! `TB_VBV_DIFF_SEQS=n` sets the number of sequences per family (default 20000; the change
 //! that introduced the exact model ran 3 000 000 of each).
@@ -85,21 +89,6 @@ struct Ties {
     /// dropped the entry before it, or kept it, by the last bit of a sum. The entry is of no
     /// consequence from that time on; the two histories differ by it until the next advance.
     prune: u64,
-    /// ... and a step back in time while the histories differed, which would bring the entry
-    /// back into play: not made.
-    back_after_prune_tie: u64,
-    /// `delivered(a, b)` with `a > b` and the middle of `[b, a]` within the rounding of a
-    /// change time or of a change time plus D: the old model took the rate on one side or the
-    /// other by the last bit of `0.5 * (b + a)`. Queries: counted, and how many the old model
-    /// answered as the exact one does.
-    middle: u64,
-    middle_same: u64,
-    /// The same for a step back in time by `advance`: not made.
-    back_on_middle: u64,
-    /// `rbar(x)` with `x` within the rounding of such a point: counted, and how many the old
-    /// model answered as the exact one does.
-    rbar_near: u64,
-    rbar_near_same: u64,
 }
 
 /// Largest differences seen, in units of [`Pair::unit`].
@@ -184,19 +173,6 @@ impl Pair {
         self.rmax = self.rmax.max(rate);
         self.tmax = self.tmax.max(t);
         self.vmax = self.vmax.max(v.abs());
-    }
-
-    /// A time or a time plus D of the history within the guard of `x` (`twice`: of `x / 2`).
-    fn near_breakpoint(&self, x: Ticks, twice: bool) -> bool {
-        let g = self.guard() * if twice { 2 } else { 1 };
-        self.new.changes.iter().filter_map(|c| c.t).any(|t| {
-            let (a, b) = if twice {
-                (2 * t, 2 * (t + self.new.d))
-            } else {
-                (t, t + self.new.d)
-            };
-            a.abs_diff(x) <= g || b.abs_diff(x) <= g
-        })
     }
 
     fn close(&self, what: &str, old: f64, new: f64, worst: &mut (f64, f64), at: &str) {
@@ -291,16 +267,6 @@ impl Pair {
 
     fn advance(&mut self, units: u64, seen: &mut Seen, ties: &mut Ties, at: &str) -> bool {
         let to = self.new.ticks(units);
-        if to < self.new.t && !self.cfg.exact {
-            if self.desync {
-                ties.back_after_prune_tie += 1;
-                return false;
-            }
-            if self.near_breakpoint(to + self.new.t, true) {
-                ties.back_on_middle += 1;
-                return false;
-            }
-        }
         let t = self.secs_of_units(units);
         self.note(0.0, t, 0.0);
         let eo = self.old.advance(t);
@@ -313,11 +279,10 @@ impl Pair {
         true
     }
 
-    fn set_rate(&mut self, units: u64, rate: u64, seen: &mut Seen, ties: &mut Ties, at: &str) {
-        let t = self.secs_of_units(units);
-        self.note(rate as f64, t, 0.0);
-        self.old.set_rate(t, rate as f64);
-        self.new.set_rate(self.new.ticks(units), rate);
+    fn set_rate(&mut self, rate: u64, seen: &mut Seen, ties: &mut Ties, at: &str) {
+        self.note(rate as f64, 0.0, 0.0);
+        self.old.set_rate(rate as f64);
+        self.new.set_rate(rate);
         self.ops += 1.0;
         seen.ops += 1;
         self.compare(seen, ties, false, at);
@@ -332,49 +297,34 @@ impl Pair {
         self.compare(seen, ties, false, at);
     }
 
-    /// `rbar` and `delivered` at points around the current time.
-    fn queries(&mut self, rng: &mut Rng, seen: &mut Seen, ties: &mut Ties, at: &str) {
+    /// What the mux is assumed to deliver from now to a later time: `delivered` of the old
+    /// model against a copy of the exact one with more queued than can leave, advanced there.
+    fn queries(&mut self, rng: &mut Rng, seen: &mut Seen, at: &str) {
         if self.desync {
-            // (the entry that tied counts for the past in one model and not in the other)
+            // (the entry that tied counts in one model and not in the other until the next
+            // advance)
             return;
         }
         let ps = self.new.per_second;
         let grain = self.cfg.grain;
         let span = (3 * self.new.d + 4 * self.new.unit) / grain + 1;
         let unit = self.new.unit;
-        let point = |rng: &mut Rng, now: Ticks| {
-            let off = u128::from(rng.below(u64::try_from(span).unwrap_or(u64::MAX))) * grain;
-            let x = if rng.chance(40) {
-                (now / grain * grain).saturating_sub(off)
-            } else {
-                now / grain * grain + off
-            };
-            // half of them at picture times, where the changes are
-            if rng.chance(50) { x / unit * unit } else { x }
-        };
-        let secs = |x: Ticks| approx::ratio(x, ps);
         for _ in 0..2 {
-            let x = point(rng, self.new.t);
-            self.note(0.0, secs(x), 0.0);
-            let (o, e) = (self.old.rbar(secs(x)), self.new.rbar(x) as f64);
-            if self.near_breakpoint(x, false) && !self.cfg.exact {
-                ties.rbar_near += 1;
-                ties.rbar_near_same += u64::from(o == e);
-            } else {
-                assert_eq!(o, e, "rbar({x}) {at}");
+            let off = u128::from(rng.below(u64::try_from(span).unwrap_or(u64::MAX))) * grain;
+            let mut b = self.new.t / grain * grain + off;
+            // half of them at picture times, where the changes are
+            if rng.chance(50) {
+                b = b / unit * unit;
             }
-            let (a, b) = (point(rng, self.new.t), point(rng, self.new.t));
-            self.note(0.0, secs(a).max(secs(b)), 0.0);
-            let (o, e) = (
-                self.old.delivered(secs(a), secs(b)),
-                approx::bits(&self.new, self.new.delivered(a, b)),
-            );
+            let b = b.max(self.new.t);
+            let secs = approx::ratio(b, ps);
+            self.note(0.0, secs, 0.0);
+            let o = self.old.delivered(self.old.t, secs);
+            let mut copy = self.new.clone();
+            copy.add(o.ceil() as u64 + 1_000_000);
+            let queued = copy.queue;
+            let e = approx::bits(&self.new, queued - copy.advance(b));
             self.note(0.0, 0.0, o.max(e));
-            if a > b && !self.cfg.exact && self.near_breakpoint(a + b, true) {
-                ties.middle += 1;
-                ties.middle_same += u64::from((o - e).abs() <= TOL * self.unit());
-                continue;
-            }
             let mut w = (seen.delivered, seen.bits);
             self.close("delivered", o, e, &mut w, at);
             (seen.delivered, seen.bits) = w;
@@ -482,16 +432,14 @@ fn sequence(seed: u64, family: fn(&mut Rng) -> Cfg, seen: &mut Seen, ties: &mut 
                     75..=86 => units + rng.range(1, 7),
                     87..=91 => units + rng.range(8, 400),
                     92..=94 => units + rng.range(400, cfg.gap),
-                    // back in time (the `a > b` of `delivered`)
+                    // back in time: nothing happens, in either model
                     _ => units.saturating_sub(rng.range(1, 60)),
                 };
-                if !p.advance(to, seen, ties, &at) {
-                    continue;
-                }
-                units = to;
+                p.advance(to, seen, ties, &at);
+                units = units.max(to);
                 if rng.chance(25) {
                     let r = rate(&mut rng, &cfg);
-                    p.set_rate(units, r, seen, ties, &at);
+                    p.set_rate(r, seen, ties, &at);
                 }
                 // a picture of a size around the room, sometimes far over
                 let room = approx::room_bits(&p.new).max(0.0) as u64;
@@ -503,19 +451,14 @@ fn sequence(seed: u64, family: fn(&mut Rng) -> Cfg, seen: &mut Seen, ties: &mut 
                 };
                 p.add(bits, seen, ties, &at);
             }
-            // a rate change at a time of its own: now, earlier, later
+            // a rate change on its own: a second at one time, after a picture or not
             70..=84 => {
-                let when = match rng.below(4) {
-                    0 | 1 => units,
-                    2 => units.saturating_sub(rng.range(1, 30)),
-                    _ => units + rng.range(1, 30),
-                };
                 let r = rate(&mut rng, &cfg);
-                p.set_rate(when, r, seen, ties, &at);
+                p.set_rate(r, seen, ties, &at);
             }
             _ => {}
         }
-        p.queries(&mut rng, seen, ties, &at);
+        p.queries(&mut rng, seen, &at);
     }
 }
 
@@ -537,16 +480,7 @@ fn dyadic_sessions_agree_exactly() {
     eprintln!("dyadic: {seen:?}");
     assert!(seen.checks > 10 * sequences());
     // nothing hung on rounding
-    assert_eq!(
-        (
-            ties.prune,
-            ties.back_after_prune_tie,
-            ties.middle,
-            ties.back_on_middle,
-            ties.rbar_near
-        ),
-        (0, 0, 0, 0, 0)
-    );
+    assert_eq!(ties.prune, 0);
 }
 
 /// The old model rounds: the exact model's values are within that rounding.

@@ -770,7 +770,7 @@ impl RateControl {
         obs.vbv(VbvEvent::Advance { to: dec_units }, &self.vbv);
         if let Some(rate) = new_rate {
             let rate = self.admit_rate(rate);
-            self.vbv.set_rate(t, rate);
+            self.vbv.set_rate(rate);
             obs.vbv(
                 VbvEvent::SetRate {
                     at: dec_units,
