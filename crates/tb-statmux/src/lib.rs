@@ -9,7 +9,9 @@
 //!   encoder has *coded a picture under the new target* (the encoder's ticket comes back on an
 //!   access unit) **and** one buffer delay `D` has passed since that picture's decoding time
 //!   minus `D` (`tb_m2v_rate::vbv`: the mux must drain at ≥ the highest rate of the last `D`).
-//!   Only then is the mux lowered and the difference released to the pool.
+//!   Only then is the mux lowered and the difference released to the pool. A lowering ends in
+//!   one of two ways: with that evidence, or taken back when the caller says the encoder was
+//!   not given the rate ([`Controller::refused`]); the mux rate moves only in the first.
 //! - **Increase**: only from released budget. The mux is raised first, then the encoder.
 //!
 //! So `Σ mux rates ≤ pool` at every instant, by construction ([`Controller::committed`]).
@@ -123,7 +125,8 @@ pub enum ConfigError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
     /// Set the encoder's target of program `program` and report the ticket with
-    /// [`Controller::ticket`].
+    /// [`Controller::ticket`], or, if the encoder was not given the rate, say so with
+    /// [`Controller::refused`].
     Encoder {
         /// The program.
         program: ProgramKey,
@@ -525,6 +528,20 @@ impl Controller {
     /// The ticket the encoder returned for the last [`Command::Encoder`] of program `i`.
     pub fn ticket(&mut self, key: ProgramKey, ticket: u32) {
         self.core.ticket(key, ticket);
+    }
+
+    /// The last [`Command::Encoder`] of program `key` was not executed: its encoder refused
+    /// the rate, or the program has no encoder yet. A lowering that waits for its ticket is
+    /// taken back: the encoder is counted at the rate it had (what the mux delivers), nothing
+    /// is pending, and the allocation may move the program again (and will ask again if it
+    /// still wants it lower). The mux rate does not change: it is lowered only on the
+    /// encoder's evidence. Anything else is left as it is (a raise the encoder refused leaves
+    /// the mux above the encoder, which is safe).
+    ///
+    /// Every [`Command::Encoder`] is answered by this or by [`Controller::ticket`]: a
+    /// lowering answered by neither waits for good, and the program with it.
+    pub fn refused(&mut self, key: ProgramKey) {
+        self.core.refused(key);
     }
 
     /// An access unit of program `i`: its size, mean quantizer, display time (ticks), its
@@ -1579,7 +1596,8 @@ mod blind_contract_tests {
 
     /// The plant as the server drives it (`totalblonder::video::run_commands`): a command
     /// for a program that has no session is dropped; an encoder's ticket is reported as soon
-    /// as it is set; every access unit carries its encoder's newest ticket.
+    /// as it is set, and a rate it was not given is reported as refused; every access unit
+    /// carries its encoder's newest ticket.
     struct Plant {
         c: Controller,
         /// What the mux delivers each program's stream at.
@@ -1589,6 +1607,9 @@ mod blind_contract_tests {
         /// The encoder refuses every rate (`tb_encoder_client::RateError::Fixed`, a worker
         /// that is gone).
         fixed: Vec<bool>,
+        /// A rate the encoder was not given is dropped without a word, as the server did
+        /// until P3 was fixed.
+        silent: bool,
         ticket: Vec<u32>,
         now: u64,
         frames: u64,
@@ -1601,6 +1622,7 @@ mod blind_contract_tests {
                 mux: vec![0; n],
                 enc: vec![Some(0); n],
                 fixed: vec![false; n],
+                silent: false,
                 ticket: vec![0; n],
                 now: 0,
                 frames: 0,
@@ -1623,14 +1645,14 @@ mod blind_contract_tests {
         /// `ProgramEncoder::set_rate` and `Controller::ticket`, as `run_commands` does.
         fn set_rate(&mut self, program: ProgramKey, bps: u64) {
             let i = program.0 as usize;
-            if self.fixed[i] {
-                // (`Err(e) => tracing::warn!("statmux set_rate: {e}")`)
-                return;
-            }
-            if let Some(e) = self.enc[i].as_mut() {
-                *e = bps;
-                self.ticket[i] += 1;
-                self.c.ticket(program, self.ticket[i]);
+            match self.enc[i].as_mut() {
+                Some(e) if !self.fixed[i] => {
+                    *e = bps;
+                    self.ticket[i] += 1;
+                    self.c.ticket(program, self.ticket[i]);
+                }
+                _ if self.silent => {}
+                _ => self.c.refused(program),
             }
         }
 
@@ -1854,6 +1876,9 @@ mod blind_contract_tests {
         let (c, cmds) = Controller::new(cfg(pool), &[(K(0), p(2 * M, 10 * M))]).unwrap();
         let mut pl = Plant::new(c, 2);
         pl.enc[1] = None;
+        // (the server as it was when this was found: since P3 it reports a dropped rate,
+        // and the lowering below would be taken back. The controller must hold without.)
+        pl.silent = true;
         pl.run(cmds);
         assert_eq!(pl.mux[0], 10 * M);
         // A reload adds program 1; its floor is free, so it is funded at once. Its commands
@@ -1906,8 +1931,9 @@ mod blind_contract_tests {
     /// the program has no session: it logs and goes on. The lowering then waits for good,
     /// and with it the program: the allocation leaves a program with a change in flight
     /// alone, so it is never raised or lowered again.
+    ///
+    /// Fixed: the server says so (`Controller::refused`), and the lowering is taken back.
     #[test]
-    #[ignore = "fails: P3, a lowering whose ticket never comes holds the program for good"]
     fn a_lowering_the_encoder_refuses_does_not_hold_the_program_for_good() {
         let pool = 20 * M;
         let (c, cmds) = Controller::new(

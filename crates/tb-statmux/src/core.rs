@@ -195,7 +195,9 @@ pub(crate) open spec fn unique(s: Seq<Prog>) -> bool {
 }
 
 /// The per-program invariant (blind I-D, I-F, I-P, I-N, unchanged but for the first line: a
-/// removed program is recorded as needing nothing).
+/// removed program is recorded as needing nothing; and for a lowering's `mux <= max_bps`:
+/// the mux rate it holds is the rate the encoder had before it, which [`Core::refused`]
+/// gives back).
 pub(crate) open spec fn prog_inv(p: Prog) -> bool {
     &&& p.gone ==> (p.pending matches Some(Pending::Release { to, at }) && to == 0) && p.mode
         == (Mode::Inelastic { need: 0 })
@@ -208,6 +210,7 @@ pub(crate) open spec fn prog_inv(p: Prog) -> bool {
             Some(Pending::Lowering { to, ticket, release_at }) => {
                 &&& to == p.encoder
                 &&& to < p.mux
+                &&& p.mux <= p.limits.max_bps
                 &&& (release_at is Some ==> ticket is Some)
             },
             Some(Pending::Release { to, at }) => to == p.encoder && to < p.mux,
@@ -2175,6 +2178,53 @@ impl Core {
             let ghost p0 = *p;
             if let Some(Pending::Lowering { ticket: t @ None, .. }) = p.pending.as_mut() {
                 *t = Some(ticket);
+            }
+            proof {
+                assert(prog_inv(p0) ==> prog_inv(*p));
+                assert(floor_of(*p) == floor_of(p0) && p.mux == p0.mux && p.key == p0.key);
+            }
+        }
+        proof {
+            Self::one_changed(before, self.progs@, key);
+        }
+    }
+
+    /// [`crate::Controller::refused`]: the last `Command::Encoder` of program `key` was not
+    /// executed (its encoder refused the rate, or it has none yet).
+    ///
+    /// Not in the blind contract, which left the report of every ticket to the callers
+    /// (`ticket_post`, "the caller's part"); no caller can keep that when the encoder
+    /// refuses (P3, `blind_contract_tests::a_lowering_the_encoder_refuses_does_not_hold_`
+    /// `the_program_for_good`). Written to T5 ("nothing stalls") and T3 ("a lowering
+    /// completes only on evidence"), in both directions: a lowering that waits for its
+    /// ticket is taken back, the encoder counted at the rate it had before the command (the
+    /// mux rate, I-P) and nothing pending, so the mux rate does not move; a lowering that
+    /// has its ticket stays (the encoder took that rate), and so does everything else.
+    pub(crate) fn refused(&mut self, key: ProgramKey)
+        requires
+            core_inv(*old(self)),
+        ensures
+            core_inv(*final(self)),
+            final(self).pool_bps == old(self).pool_bps,
+            final(self).pending_pool == old(self).pending_pool,
+            final(self).progs@.len() == old(self).progs@.len(),
+            forall|i: int|
+                0 <= i < old(self).progs@.len() ==> {
+                    let p = old(self).progs@[i];
+                    let q = #[trigger] final(self).progs@[i];
+                    match p.pending {
+                        Some(Pending::Lowering { to, ticket: None, release_at }) if p.key == key
+                            => q == Prog { encoder: p.mux, pending: None, ..p },
+                        _ => q == p,
+                    }
+                },
+    {
+        let ghost before = self.progs@;
+        if let Some(p) = self.prog_mut(key) {
+            let ghost p0 = *p;
+            if let Some(Pending::Lowering { ticket: None, .. }) = p.pending {
+                p.encoder = p.mux;
+                p.pending = None;
             }
             proof {
                 assert(prog_inv(p0) ==> prog_inv(*p));

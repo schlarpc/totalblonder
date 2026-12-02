@@ -1649,6 +1649,18 @@ order differs by direction (software-survey §5.3 item 4):
 - **Decrease.** Lower the encoder's cap first. Lower `r_p` only after the change has taken
   effect in the encoder *and* one buffer delay `D` has passed, because AUs coded under the old
   cap are still in the queue and need the old rate.
+  A decrease ends in one of two ways **[fixed 2026-12-02]**: with that evidence, or taken
+  back. When the encoder was not given the lower cap (it refused: an H.264 session that
+  signals the HRD has a fixed rate, a worker may be gone; or the program has no session
+  yet), the server says so (`Controller::refused`) and the controller counts the encoder at
+  the cap it had; `r_p` does not move, and the next tick decides again. Until this fix the
+  server logged the refusal and reported nothing: the decrease waited for a ticket that never
+  came, and the allocation, which leaves a program with a change in progress alone, never
+  moved the program again (`tb-statmux` test
+  `a_lowering_the_encoder_refuses_does_not_hold_the_program_for_good`). No time bound ends a
+  decrease: the controller cannot tell a lost ticket from a slow encoder, and the server
+  answers every encoder command with a ticket or a refusal in the same call
+  (`video::run_commands`).
 - **Increase.** Raise `r_p` first, then the encoder's cap.
 - **Funding.** An increase may use only rate released by decreases that have completed. In
   between, the released rate is sent as nulls.

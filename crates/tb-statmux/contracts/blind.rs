@@ -842,6 +842,11 @@ pub open spec fn settle_post(pre: Core, post: Core) -> bool {
 /// The caller's part: `ticket` is what the encoder returned for the LAST `Command::Encoder`
 /// of this program, reported before the next one is executed, and a new stream's tickets
 /// (after `restart`) cannot be mistaken for the old stream's.
+///
+/// (Settled 2026-12-02, P3: a caller cannot report a ticket the encoder did not give. T5
+/// needs the other answer too: `Core::refused`, in `src/core.rs` with its contract, takes a
+/// lowering that waits for its ticket back. It was written after the bodies were read, so
+/// it is not a blind contract.)
 pub open spec fn ticket_post(pre: Core, post: Core, key: ProgramKey, ticket: u32) -> bool {
     &&& core_inv(pre) ==> core_inv(post)
     &&& post.pool_bps == pre.pool_bps && post.pending_pool == pre.pending_pool

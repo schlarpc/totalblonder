@@ -1318,18 +1318,22 @@ fn run_commands<D: SurfaceDevice>(
     for c in cmds {
         match c {
             tb_statmux::Command::Encoder { program, bps } => {
-                let Some(enc) =
-                    session_of(sessions, carrier, program).and_then(|si| encs.get_mut(si))
-                else {
+                // Every one is answered: the ticket, or that the encoder was not given the
+                // rate (it refused, or the program has no session yet). A lowering answered
+                // by neither would wait for good, and the program with it.
+                let set = session_of(sessions, carrier, program)
+                    .and_then(|si| encs.get_mut(si))
+                    .map(|enc| enc.set_rate(cx, bps));
+                let Some(ctl) = sm.ctl_mut(carrier) else {
                     continue;
                 };
-                match enc.set_rate(cx, bps) {
-                    Ok(t) => {
-                        if let Some(ctl) = sm.ctl_mut(carrier) {
-                            ctl.ticket(program, t);
-                        }
+                match set {
+                    Some(Ok(t)) => ctl.ticket(program, t),
+                    Some(Err(e)) => {
+                        tracing::warn!("statmux set_rate: {e}");
+                        ctl.refused(program);
                     }
-                    Err(e) => tracing::warn!("statmux set_rate: {e}"),
+                    None => ctl.refused(program),
                 }
             }
             tb_statmux::Command::Mux { program, bps } => {
