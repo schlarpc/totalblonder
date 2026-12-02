@@ -61,7 +61,7 @@ in
   };
   packages.tb-device-gpu = {
     env = {
-      TB_KERNEL_IMAGE_CUDA = "${kernels.deviceImage}/tb_kernels.cubin";
+      TB_KERNEL_IMAGE_CUDA = "${kernels.deviceImage}/tb_kernels.ptx";
       TB_KERNEL_SYMBOLS_CUDA = "${kernels.deviceImage}/tb_kernels.sym";
       TB_KERNEL_IMAGE_HIP = "${kernels.deviceImageHip}/tb_kernels.hsaco";
       TB_KERNEL_SYMBOLS_HIP = "${kernels.deviceImageHip}/tb_kernels.sym";

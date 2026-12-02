@@ -660,8 +660,12 @@ crates/tb-golden/vectors/            the golden vectors and their generator
 - **breakbulk** (`github:schlarpc/breakbulk`) builds the workspace, one derivation per Cargo
   unit. `mkRepository` gets `nix/rust.nix` and the kernel checks.
 - **Kernel derivations** are ordinary derivations outside Cargo:
-  - `deviceImage`: `nvcc -O3 -std=c++17 -arch=sm_89 -lineinfo -fmad=false -cubin` (the C++ spike's flags) on
-    `crates/tb-kernel-abi/kernels/tb_kernels.cu`, CUDA 13.2 pinned as in the spike; plus `tb_kernels.sym`, the
+  - `deviceImage`: `nvcc -O3 -std=c++17 -arch=sm_75 -lineinfo -fmad=false -ptx` on
+    `crates/tb-kernel-abi/kernels/tb_kernels.cu`, CUDA 13.2 pinned as in the spike. The image is PTX with a
+    NUL at its end, not machine code: it loads on every NVIDIA card from the RTX 20 series
+    on, and the driver compiles it for the card at load (2.2 s on the RTX 2000 Ada, then
+    from the driver's cache, `CUDA_CACHE_PATH`; same tick times and streams as the sm_89
+    cubin it replaced, `docs/notes/gpu-load-and-power.md` §8). Plus `tb_kernels.sym`, the
     mangled name of each kernel read from the image, and a check that every kernel of
     `crates/tb-kernel-abi/kernels/tb_kernel_list.h` is present.
   - `deviceImageHip`: `hipcc -x hip -O3 -std=c++17 -ffp-contract=off --genco` for the RDNA
@@ -679,7 +683,7 @@ crates/tb-golden/vectors/            the golden vectors and their generator
   ```nix
   packages.tb-kernel-abi.env.TB_ABI_LAYOUT = kernels.abiLayout;
   packages.tb-device-ref.env.TB_KERNELS_REF = kernels.refLib;        # build.rs links it
-  packages.tb-device-gpu.env = { TB_KERNEL_IMAGE_CUDA = "…/tb_kernels.cubin"; TB_KERNEL_SYMBOLS_CUDA = "…";
+  packages.tb-device-gpu.env = { TB_KERNEL_IMAGE_CUDA = "…/tb_kernels.ptx"; TB_KERNEL_SYMBOLS_CUDA = "…";
                                  TB_KERNEL_IMAGE_HIP = "…/tb_kernels.hsaco"; TB_KERNEL_SYMBOLS_HIP = "…"; };
   packages.tb-golden.extraSources = [ "vectors" ];
   ```

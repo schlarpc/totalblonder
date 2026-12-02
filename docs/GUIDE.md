@@ -1494,6 +1494,11 @@ only when no choice is kept. `curl -X POST http://127.0.0.1:8090/api/gpu/calibra
 them on air instead: **it disturbs every carrier's output for 2 to 5 seconds**, and says so
 in its answer. Use it only when a restart is worse.
 
+On an NVIDIA card the first start after a new server build or driver also takes about 2 s
+longer: the driver compiles the kernels for the card and keeps the result (the NixOS module
+puts its cache in the state directory, `CUDA_CACHE_PATH`; without a writable cache every start
+pays it). Any NVIDIA card from the RTX 20 series on loads the same build.
+
 **When a channel's input is bad**, force the program off it, then fix the input at leisure:
 
 ```sh

@@ -248,6 +248,8 @@
       packages.${system} = repo.flake.packages // {
         default = ws.packages.tb-m2venc;
         kernels-device = kernels.deviceImage;
+        # The same kernels as an sm_89 cubin: the listing of tools/gate/ncu_lines.py
+        kernels-device-cubin = kernels.deviceCubin;
         kernels-device-hip = kernels.deviceImageHip;
         kernels-ref = kernels.refLib;
         abi-header = kernels.abiHeader;

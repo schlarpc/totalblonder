@@ -114,7 +114,10 @@ pub(crate) mod sys {
         /// Destroy the device's primary context and everything in it (after `leave`, or when
         /// `enter` never succeeded). Statuses are ignored.
         unsafe fn reset(&self, device: i32);
-        unsafe fn module_load(&self, module: &mut Handle, image: *const c_void) -> Status;
+        /// Load a device image in the runtime's own format. An image the runtime could read
+        /// beyond its end (CUDA reads PTX as a C string) is refused with a status of the
+        /// runtime's, without a call.
+        unsafe fn module_load(&self, module: &mut Handle, image: &[u8]) -> Status;
         unsafe fn module_unload(&self, module: Handle) -> Status;
         unsafe fn module_function(
             &self,

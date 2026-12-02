@@ -339,10 +339,10 @@ impl sys::Api for Hip {
         }
     }
 
-    unsafe fn module_load(&self, module: &mut Handle, image: *const c_void) -> Status {
+    unsafe fn module_load(&self, module: &mut Handle, image: &[u8]) -> Status {
         // SAFETY: the caller's contract (`sys::Api`). The image is an ELF code object (or an
         // offload bundle) whose length the runtime reads from its headers.
-        unsafe { (self.0.hipModuleLoadData)(module, image) }
+        unsafe { (self.0.hipModuleLoadData)(module, image.as_ptr().cast()) }
     }
     unsafe fn module_unload(&self, module: Handle) -> Status {
         // SAFETY: the caller's contract (`sys::Api`).

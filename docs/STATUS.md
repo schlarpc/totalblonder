@@ -39,6 +39,7 @@ Crates: `tb-m2v-syntax`, `tb-m2v-rate`, `tb-m2v-encoder`, `tb-device`, `tb-devic
 | Active Format Description and bar data | `DTG1` in every picture and `bar_data()` with every boxed one, from the rectangle the converter fitted the source into, numbered per SMPTE ST 2016-1 Table 2 (SPEC §7.7) | ST 2016-1 Annex B examples as tests; on nixark 4:3, 16:9 and 2.39:1 sources give 1001, 1010 and 0100 with their bars, `tb-m2v-verify` clean |
 | Capacity, card to itself | 67 × 1080i, 75 × 1080p, 90 × 720p, 400 × 480i | `docs/SPEC.md` §14.x |
 | Kernels chosen per card | The transform kernel's thread blocks (four sizes) and the motion kernels' sums (two forms: an RTX 3090 gains 8 to 9 % from the one an RTX 2000 Ada loses 2 to 3 % with) are timed on the card off the air and kept (`[tuning.gpu] transform_blocks`, `motion_sums`); same streams whatever is chosen | `docs/notes/gpu-load-and-power.md` §6.4, §7; `docs/SPEC.md` §5.6 |
+| NVIDIA cards | One image for every card from the RTX 20 series on (PTX, compiled by the driver at load: 2.2 s once per build and driver on the RTX 2000 Ada, same tick times and streams as the sm_89 cubin before); loaded on the RTX 2000 Ada only | `docs/notes/gpu-load-and-power.md` §8 |
 | AMD cards (HIP) | Same kernels, same output: golden cases and float parity identical on an RX 7900 XTX; a kernel fault is `Lost` as on CUDA (core files turned off for that); capacity not measured | `docs/ARCHITECTURE.md` §5.2, §7.3 |
 
 ### 1.1b Video encode (H.264, libx264 in a sandboxed worker)

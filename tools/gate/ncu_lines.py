@@ -5,8 +5,10 @@ Nsight Compute samples warp states per instruction, but its CSV export of the so
 carries the numbers only in the SASS view. This joins that view with the line table of the
 device image:
 
-  LISTING   `nvdisasm -g -c tb_kernels.cubin` (nix build .#nvdisasm, .#kernels-device): the
-            image built from the same sources as the profiled binary
+  LISTING   `nvdisasm -g -c tb_kernels.cubin` (nix build .#nvdisasm, .#kernels-device-cubin):
+            the kernels of the profiled binary's sources as an sm_89 cubin. The binary loads
+            PTX, which the driver compiles for the card: on another architecture, or where
+            the driver's code differs from nvcc's, the instructions do not line up
   SASS.csv  `ncu --import X.ncu-rep --page source --print-source sass --csv -k regex:'^KERNEL$'`
             of a report from tools/gate/ncu_profile.sh (every profiled launch of the kernel)
 

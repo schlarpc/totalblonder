@@ -4,7 +4,8 @@
 #
 #   abiHeader    tb_kernel_abi.h, generated from crates/tb-kernel-abi by cbindgen
 #   abiLayout    the layout of every ABI record as C++ sees that header (a text file)
-#   deviceImage  tb_kernels.cubin (nvcc, sm_89, nvflags below) and tb_kernels.sym
+#   deviceImage  tb_kernels.ptx (nvcc -ptx for sm_75 and later, nvflags below; the driver
+#                compiles it for the card at load) and tb_kernels.sym
 #   deviceImageHip  tb_kernels.hsaco (hipcc, the AMD targets of hipArchs, hipflags below) and
 #                tb_kernels.sym
 #   refLib       lib/libtbkernels_ref.a: the same kernels compiled for the host
@@ -31,7 +32,16 @@ let
   # multiply-add; the kernels write each fused operation as fmaf, so the image is the machine
   # code nvcc's default contraction made of them before, and refLib (-ffp-contract=off, fmaf
   # from libm, correctly rounded) computes the same bits (docs/ARCHITECTURE.md section 7.3).
-  nvflags = "-O3 -std=c++17 -arch=sm_89 -lineinfo -fmad=false";
+  #
+  # The image is PTX, not machine code: a cubin runs on the one architecture it was compiled
+  # for (sm_89: the RTX 40 series and the Ada cards) and the driver refuses it on any other.
+  # PTX for sm_75 loads on every card from the RTX 20 series on; the driver compiles it for
+  # the card when the image is loaded (2.2 s on an RTX 2000 Ada, then kept in its cache:
+  # CUDA_CACHE_PATH, which the NixOS module points into the state directory). Measured on
+  # that card: the same tick times as the sm_89 cubin, the same streams
+  # (docs/notes/gpu-load-and-power.md section 8). -fmad=false reaches the PTX as explicitly
+  # rounded multiplications, which the driver's compiler may not contract either.
+  nvflags = "-O3 -std=c++17 -arch=sm_75 -lineinfo -fmad=false";
 
   # AMD: ROCm of this nixpkgs (7.2; the runtime the adapter loads is the system's libamdhip64,
   # ROCm 6.2 or later). The same kernel sources through shim/hip/cuda_runtime.h, the HIP
@@ -86,7 +96,7 @@ let
       '';
 
   deviceImage = pkgs.stdenv.mkDerivation {
-    name = "tb-kernels-sm89";
+    name = "tb-kernels-ptx";
     src = kernelSrc;
     nativeBuildInputs = [ cuda.cuda_nvcc ];
     buildInputs = [
@@ -97,10 +107,12 @@ let
     dontFixup = true;
     buildPhase = ''
       runHook preBuild
-      nvcc ${nvflags} ${includes} -cubin -o tb_kernels.cubin crates/tb-kernel-abi/kernels/tb_kernels.cu
+      nvcc ${nvflags} ${includes} -ptx -o tb_kernels.ptx crates/tb-kernel-abi/kernels/tb_kernels.cu
+      # cuModuleLoadData reads PTX as a C string: the image ends with a NUL (the adapter
+      # refuses one that does not).
+      printf '\0' >> tb_kernels.ptx
       # The kernels' symbols: "<name> <mangled symbol>" per line, for cuModuleGetFunction.
-      readelf -sW tb_kernels.cubin \
-        | awk '$4 == "FUNC" && $5 == "GLOBAL" { print $NF }' \
+      sed -n 's/^\.visible \.entry \([A-Za-z_0-9]*\)(.*/\1/p' tb_kernels.ptx \
         | while read -r sym; do
             name=$(c++filt "$sym" | sed 's/(.*//')
             echo "$name $sym"
@@ -113,7 +125,29 @@ let
     '';
     installPhase = ''
       mkdir -p $out
-      cp tb_kernels.cubin tb_kernels.sym $out/
+      cp tb_kernels.ptx tb_kernels.sym $out/
+    '';
+  };
+
+  # The image as machine code for one architecture (sm_89: the plant's RTX 2000 Ada), for the
+  # disassembly and line table of tools/gate/ncu_lines.py only. No binary loads it; what a
+  # card runs is the driver's compilation of deviceImage, which may differ from it.
+  deviceCubin = pkgs.stdenv.mkDerivation {
+    name = "tb-kernels-sm89-cubin";
+    src = kernelSrc;
+    nativeBuildInputs = [ cuda.cuda_nvcc ];
+    buildInputs = [
+      cuda.cuda_cudart
+      cuda.cccl
+    ];
+    dontConfigure = true;
+    dontFixup = true;
+    buildPhase = ''
+      nvcc ${lib.replaceStrings [ "sm_75" ] [ "sm_89" ] nvflags} ${includes} -cubin -o tb_kernels.cubin crates/tb-kernel-abi/kernels/tb_kernels.cu
+    '';
+    installPhase = ''
+      mkdir -p $out
+      cp tb_kernels.cubin $out/
     '';
   };
 
@@ -240,6 +274,7 @@ in
     abiHeader
     abiLayout
     deviceImage
+    deviceCubin
     refLib
     refLibAsan
     ;

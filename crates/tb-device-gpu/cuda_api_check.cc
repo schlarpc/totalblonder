@@ -102,6 +102,7 @@ static_assert(std::is_same<decltype(static_cast<CUresult (*)(float*, CUevent, CU
 static_assert((long long)CUDA_SUCCESS == 0LL, "CUDA_SUCCESS");
 static_assert((long long)CUDA_ERROR_NOT_READY == 600LL, "CUDA_ERROR_NOT_READY");
 static_assert((long long)CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES == 701LL, "CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES");
+static_assert((long long)CUDA_ERROR_INVALID_IMAGE == 200LL, "CUDA_ERROR_INVALID_IMAGE");
 static_assert((long long)CUDA_ERROR_DEINITIALIZED == 4LL, "CUDA_ERROR_DEINITIALIZED");
 static_assert((long long)CUDA_ERROR_INVALID_CONTEXT == 201LL, "CUDA_ERROR_INVALID_CONTEXT");
 static_assert((long long)CUDA_ERROR_ECC_UNCORRECTABLE == 214LL, "CUDA_ERROR_ECC_UNCORRECTABLE");

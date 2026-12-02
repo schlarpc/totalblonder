@@ -68,6 +68,8 @@ consts! {
     /// The launch needs more registers, threads or shared memory than a multiprocessor has.
     /// Reported by `cuLaunchKernel` itself; the context stays usable.
     CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES: CUresult = 701;
+    /// The device image is not one the driver can load.
+    CUDA_ERROR_INVALID_IMAGE: CUresult = 200;
     /// Lost-context statuses (see [`context_lost`]).
     CUDA_ERROR_DEINITIALIZED: CUresult = 4;
     /// See [`context_lost`].
@@ -366,10 +368,15 @@ impl sys::Api for Cuda {
         let _ = unsafe { (self.0.cuDevicePrimaryCtxReset_v2)(device) };
     }
 
-    unsafe fn module_load(&self, module: &mut Handle, image: *const c_void) -> Status {
-        // SAFETY: the caller's contract (`sys::Api`). The image is an ELF cubin whose length the driver reads from
-        // its headers.
-        unsafe { (self.0.cuModuleLoadData)(module, image) }
+    unsafe fn module_load(&self, module: &mut Handle, image: &[u8]) -> Status {
+        // The image is PTX, which the driver reads as a C string: without the NUL at its end
+        // the driver would read on.
+        if image.last() != Some(&0) {
+            return CUDA_ERROR_INVALID_IMAGE;
+        }
+        // SAFETY: the caller's contract (`sys::Api`); the image ends where the driver stops
+        // reading (the check above).
+        unsafe { (self.0.cuModuleLoadData)(module, image.as_ptr().cast()) }
     }
     unsafe fn module_unload(&self, module: Handle) -> Status {
         // SAFETY: the caller's contract (`sys::Api`).

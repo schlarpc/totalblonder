@@ -259,5 +259,46 @@ round of 8; `totalblonder --calibrate` runs with the server stopped, where that 
 measured. A timing of both takes 1.9 s at 1 × 1080i and 4.4 to 5.0 s at 4 × 1080i on that
 card.
 
-Not measured: the accumulated form on any other NVIDIA card than the RTX 3090; the image is
-built for sm_89, so an RTX 3090 needs its own build (`nvflags` in `nix/kernels.nix`).
+Not measured: the accumulated form on any other NVIDIA card than the RTX 3090 (which the
+image did not load on until §8).
+
+## 8. One image for every card: PTX on NVIDIA, a bundle on AMD (2026-12-01)
+
+The CUDA image was a cubin for sm_89: machine code for the RTX 40 series and the Ada cards,
+which the driver refuses on any other architecture (the RTX 3090 of §7 ran its own build).
+It is now PTX for sm_75 and later (`nvcc -ptx`), which the driver compiles for the card when
+the image is loaded. Measured on the RTX 2000 Ada next to the live server, the same sources
+both ways:
+
+| | sm_89 cubin | PTX (sm_75) |
+|---|---|---|
+| A two-picture run, first load after a new build or driver | 0.33 to 0.47 s | 2.58 s |
+| The same, the driver's cache warm | the same | 0.33, 0.34 s |
+| Median tick, 1 × 1080i (three rounds) | 0.454 to 0.455 ms | 0.457 to 0.461 ms |
+| Median tick, 7 × 1080i | 2.665 to 2.686 ms | 2.664 to 2.701 ms |
+| `gate-bench --mode free`, PTX against cubin by median tick | | 1080i 0.997, 1080p 0.993, 720p 0.998, 480i 1.008, mixed 0.995 |
+| Golden cases on the card | equal | equal |
+
+(The card was busy during the `gate-bench` run: 45 of 91 runs were disturbed and repeated or
+marked; 2 of 5 rounds of 1080i were clean.) So the cost is the compilation, 2.2 s, once per
+build of the kernels and driver, if the driver can keep its result: its cache is
+`~/.nv/ComputeCache` unless `CUDA_CACHE_PATH` names another place, and the service has no
+home directory, so the NixOS module sets `CUDA_CACHE_PATH` to `cuda-cache` in the state
+directory. `-fmad=false` reaches the PTX as explicitly rounded multiplications, so the float
+kernels stay bit-exact. Nsight Compute's per-line join (`ncu_lines.py`) takes its listing
+from a cubin built beside the image (`.#kernels-device-cubin`), which is no longer the code
+that runs.
+
+Not measured: a load on any card but the RTX 2000 Ada (the RTX 20, 30 and 50 series are what
+the change is for).
+
+AMD keeps one code object per chip in one bundle (`hipArchs`). The alternatives:
+
+- One code object per family (`--offload-arch=gfx11-generic`) on the RX 7900 XTX, five
+  interleaved rounds of `gate-bench --mode free --seconds 15` against the gfx1100 code: by
+  median tick 0.842 (1080i), 0.858 (1080p), 0.866 (720p), 0.868 (480i), 0.850 (mixed); a
+  second build of the gfx1100 code in the same rounds read 0.997 to 1.008. 13 to 16 %
+  slower: not taken.
+- SPIR-V (`--offload-arch=amdgcnspirv`, compiled for the card at load like PTX) could not be
+  built or loaded with the ROCm 7.2.4 of the pinned nixpkgs: its compiler has no
+  `amd-llvm-spirv`, and its `libamd_comgr` is built without SPIR-V support. Not measured.

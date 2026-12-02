@@ -391,7 +391,13 @@ in
         ];
       };
       environment =
-        lib.optionalAttrs (cfg.workerPackage != null) {
+        # NVIDIA: the kernel image is PTX, which the driver compiles for the card when it is
+        # loaded (about 2 s) and keeps in this cache; without a place to keep it (the unit has
+        # no home directory) every start would compile again, before the carriers begin.
+        lib.optionalAttrs (cfg.gpu && vendor == "nvidia") {
+          CUDA_CACHE_PATH = "%S/totalblonder/cuda-cache";
+        }
+        // lib.optionalAttrs (cfg.workerPackage != null) {
           TB_AVWORKER = lib.getExe' cfg.workerPackage "tb-avworker";
         }
         // lib.optionalAttrs (cfg.encoderWorkerPackage != null) {

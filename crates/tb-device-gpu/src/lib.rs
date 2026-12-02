@@ -5,8 +5,8 @@
 //! `libcuda.so.1`; [`Hip`]: `libamdhip64.so`), which HIP mirrors nearly name for name. Both
 //! runtimes are bound by hand and loaded at run time, so one binary runs on either vendor and
 //! builds and starts without either. Each embeds its device image, built by Nix from the same
-//! kernel sources (`nix/kernels.nix`: `nvcc -cubin` for sm_89; `hipcc` for the AMD targets of
-//! `deviceImageHip`).
+//! kernel sources (`nix/kernels.nix`: `nvcc -ptx` for sm_75 and later, which the driver
+//! compiles for the card at load; `hipcc` for the AMD targets of `deviceImageHip`).
 //!
 //! The device: its primary context with blocking-sync scheduling, the kernel image, three
 //! streams, two events, one block of device memory and one block of pinned host memory taken
@@ -79,7 +79,7 @@ const SUCCESS: Status = 0;
 /// package's build and in the dev shell; each runtime embeds its own ([`Runtime::IMAGE`]).
 #[derive(Clone, Copy, Debug)]
 pub struct KernelImage {
-    /// The cubin (CUDA) or the code object or offload bundle (HIP).
+    /// The PTX, ending with a NUL (CUDA), or the code object or offload bundle (HIP).
     pub image: &'static [u8],
     /// One line per kernel: its name, a space, its (mangled) symbol in the image.
     pub symbols: &'static str,
@@ -770,12 +770,9 @@ impl<R: Runtime> GpuDevice<R> {
         self.retained = true;
         self.ctx = ctx;
         let mut module = null;
-        // SAFETY: the image is the runtime's own format (a cubin, a code object), which the
-        // runtime reads up to the length its headers give; the out-pointer is to a local.
-        let s = unsafe {
-            self.api
-                .module_load(&mut module, self.image.image.as_ptr().cast())
-        };
+        // SAFETY: the image is the runtime's own format, which `module_load` checks it can
+        // read to its end; the out-pointer is to a local.
+        let s = unsafe { self.api.module_load(&mut module, self.image.image) };
         self.ck("module load", s)?;
         self.module = module;
         self.functions.clear();
