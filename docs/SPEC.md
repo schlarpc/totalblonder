@@ -600,16 +600,19 @@ frame); `tb-ts-verify` nothing at S1 to S3. **Not yet run on the plant.**
 four sizes of thread block (`[tuning.gpu] transform_blocks`) and the motion kernels in two
 forms of adding up their sums (`[tuning.gpu] motion_sums`: `plain`, or `accumulated` through
 NVIDIA's difference instruction; `tb_device::kernel::Sad`). The coded streams do not depend
-on either. The fastest choice is a property of the card, its driver, the kernels and the
-formats coded (`tb_engine::calibrate`: the sizes first, then the forms with the size chosen,
-where they are different code). With `auto` it is kept in the state file (§13.3) under a key of
-exactly these: the runtime, the card's name and PCI bus id, the driver's version, a digest
-of the kernel image and the MPEG-2 formats of the plant. A start that finds it there takes
-it. One that does not (a new card, driver, build of the kernels or set of formats) times
+on either. The fastest choice is a property of the card, its driver and the kernels
+(`tb_engine::calibrate`: the sizes first, then the forms with the size chosen, where they are
+different code). With `auto` it is kept in the state file (§13.3) under a key of exactly
+these: the runtime, the card's name and PCI bus id, the driver's version and a digest of the
+kernel image. The MPEG-2 formats it was timed with are recorded in the entry and are not part
+of the key **[changed 2026-12-02]**: on both cards measured the same choice won on every
+line-up (`notes/gpu-load-and-power.md` §6.4), and with them in the key every change of the
+line-up, a third program of a format already coded included, made a start without a timing. A start that finds it there takes
+it. One that does not (a new card, driver or build of the kernels) times
 the kernels then, before the GPU is set up for the hub and the time base is set, and keeps
 the choice (`[tuning.gpu] time_at_start`, on by default; `runtime::time_kernels_at_start`)
 **[changed 2026-12-02]**: the carriers have not begun, so nothing on air is disturbed, and the
-timing is paid once per card, driver, build and set of formats. Measured on the plant (RTX
+timing is paid once per card, driver and build. Measured on the plant (RTX
 2000 Ada, production's 720p and two 480i programs, the service's own state file): the first
 start timed in 1.54 s and sent its first datagram 2,079 ms after the process started, the
 next read the choice and sent it at 358 ms; both logged `gpu_transform_blocks_timed 1`.

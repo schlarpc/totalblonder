@@ -1573,17 +1573,16 @@ first datagram and first picture`), and so do the metrics
 the transform kernel's thread blocks (`[tuning.gpu] transform_blocks = "auto"`) and how the
 motion kernels add up their sums (`[tuning.gpu] motion_sums = "auto"`; `"plain"` or
 `"accumulated"` fix it, and on AMD cards both are the same). The picture is the same whatever
-is chosen. They are timed on the card once and kept in the state file, for that card, driver, server
-build and set of formats. The server never times them by itself while it is on air: on the
-plant that made the muxes skip slots on every carrier. After a new driver, card, server build
-or set of formats, a start finds no choice and times them first, before its carriers begin
+is chosen. They are timed on the card once and kept in the state file, for that card, driver and server
+build (whatever the line-up). The server never times them by itself while it is on air: on the
+plant that made the muxes skip slots on every carrier. After a new driver, card or server
+build, a start finds no choice and times them first, before its carriers begin
 (`[tuning.gpu] time_at_start`, on by default): that one start is 2 to 5 s longer (1.5 s for
 two 480i programs and a 720p one on an RTX 2000 Ada), it logs `GPU kernels: none timed …
 timing them now`, and every later start reads the choice from the state file. With
 `time_at_start = false`, or without a state file to keep the choice in, such a start runs the
 card's usual kernels, logs `GPU kernels: none timed …` at `warn`, and
-`gpu_transform_blocks_timed` is 0. A reload that changes the set of formats does the same
-until the next start: a running server does not time. To time them by hand, with the server
+`gpu_transform_blocks_timed` is 0. To time them by hand, with the server
 stopped:
 
 ```sh

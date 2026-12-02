@@ -266,7 +266,7 @@ pacing = "auto"               # who sends each datagram at its time: "auto" (the
 kind = "auto"                 # "auto" (the card the host has), "cuda", "hip" or "ref" (the reference
                               # kernels on the CPU: tests and offline runs)
 transform_blocks = "auto"     # the transform kernel's thread blocks: "auto" (timed on the card once, kept
-                              # in the state file per card, driver, kernels and formats; a start without
+                              # in the state file per card, driver and kernels; a start without
                               # one times them first, see time_at_start; never timed by the running
                               # server on its own, only on request: POST /api/gpu/calibrate, which
                               # disturbs the output), "usual" (what the measured card
@@ -274,8 +274,8 @@ transform_blocks = "auto"     # the transform kernel's thread blocks: "auto" (ti
 motion_sums = "auto"          # how the motion kernels add up pixel differences: "auto" (timed and kept with
                               # the thread blocks), "usual", "plain" or "accumulated" (the running sum fed
                               # through NVIDIA's difference instruction; the same code as "plain" on AMD)
-time_at_start = true          # a start that finds no timing kept for its card, driver, kernels and formats
-                              # (a new build, driver, card or line-up) times them before the carriers
+time_at_start = true          # a start that finds no timing kept for its card, driver and kernels
+                              # (a new build, driver or card) times them before the carriers
                               # begin and keeps the choice: that start is 2 to 5 s longer. Needs [state]
 spare_sessions = 1            # picture memory the arenas keep for programs a reload makes H.264: this many
                               # more pictures of the largest format (SPEC §13.4; 0 to 8)

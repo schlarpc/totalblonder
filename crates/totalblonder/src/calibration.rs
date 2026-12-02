@@ -2,17 +2,18 @@
 //! transform kernel's thread blocks (`[tuning.gpu] transform_blocks = "auto"`) and the form of
 //! the motion kernels (`[tuning.gpu] motion_sums = "auto"`; SPEC §5.6, §13.3).
 //!
-//! The fastest choice is a property of the card, its driver, the kernels and the formats
-//! coded (`tb_engine::calibrate`). Timing it takes one to two and a half seconds of the card
-//! for the sizes, and on an NVIDIA card about as much again for the forms. A start cannot spend that (every carrier would be silent that much longer),
-//! and a running server cannot either: on the plant a timing beside the live encoder made
-//! one hub tick 20.4 ms against 16.7 ms and the muxes skip about 190 slots on each carrier.
-//! So the choice is kept in the state file, keyed by what it depends on ([`XfKey`]), and a
-//! start reads it there. A start that finds none (a new card, driver, build of the kernels or
-//! set of formats) runs with the card's usual kernels, says so once and exports
-//! `gpu_transform_blocks_timed 0`; it never times on its own. The choices are timed only off
-//! the air, by `totalblonder --calibrate` before the server starts ([`offline`]; the NixOS
-//! module can run it as `ExecStartPre` when the key is missing), or on request by `POST
+//! The fastest choice is a property of the card, its driver and the kernels
+//! (`tb_engine::calibrate`); on the two cards measured it was the same for every line-up.
+//! Timing it takes one to two and a half seconds of the card for the sizes, and on an NVIDIA
+//! card about as much again for the forms. A running server cannot spend that: on the plant a
+//! timing beside the live encoder made one hub tick 20.4 ms against 16.7 ms and the muxes
+//! skip about 190 slots on each carrier. So the choice is kept in the state file under what
+//! it depends on ([`XfKey`]), and a start reads it there. A start that finds none (a new
+//! card, driver or build of the kernels) times the kernels itself before its carriers begin
+//! (`[tuning.gpu] time_at_start`, `runtime::time_kernels_at_start`); with that off, or
+//! without a state file, it runs with the card's usual kernels, says so once and exports
+//! `gpu_transform_blocks_timed 0`. Otherwise the choices are timed by `totalblonder
+//! --calibrate` with the server stopped ([`offline`]), or on request by `POST
 //! /api/gpu/calibrate`, which disturbs the output while it runs.
 
 use tb_device::kernel::Sad;
@@ -26,7 +27,10 @@ use crate::tables::StateFile;
 /// The state file's member that holds the choices, one per card.
 pub const MEMBER: &str = "transform_blocks";
 
-/// What a choice depends on: the card and its driver, the kernels and the formats timed.
+/// What a choice is kept under: the card, its driver and the kernels. The formats it was
+/// timed with are recorded beside it and are not part of the key: on both cards measured the
+/// same choice won on every line-up (`docs/notes/gpu-load-and-power.md` §6.4), and a key that
+/// named them made every change of the line-up a start without a timing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct XfKey {
     /// The runtime ("CUDA", "HIP").
@@ -39,7 +43,8 @@ pub struct XfKey {
     pub driver: i32,
     /// The kernels' digest (`tb_device_gpu::KernelImage::digest`), hexadecimal.
     pub kernels: String,
-    /// The sessions timed: each MPEG-2 format of the plant, in order.
+    /// The sessions it was timed with: each MPEG-2 format of the plant, in order. Recorded,
+    /// not compared.
     pub formats: Vec<String>,
 }
 
@@ -87,9 +92,12 @@ impl XfKey {
             && e["pci_bus_id"] == self.pci_bus_id.as_str()
     }
 
-    /// The entry was measured under this key.
+    /// The entry was measured under this key (whatever formats it was timed with).
     fn matches(&self, e: &serde_json::Value) -> bool {
-        self.json().iter().all(|(k, v)| &e[k] == v)
+        self.json()
+            .iter()
+            .filter(|(k, _)| k.as_str() != "formats")
+            .all(|(k, v)| &e[k] == v)
     }
 }
 
@@ -295,7 +303,7 @@ pub fn offline(plant: &crate::config::Plant, mode: Offline) -> Result<String, St
         let key = key_of(plant.video, &cfgs)?;
         if let Some(k) = cached(&file, &key) {
             return Ok(format!(
-                "kept for this card, driver, kernels and formats: transform blocks of {}, \
+                "kept for this card, driver and kernels: transform blocks of {}, \
                  motion sums {} (nothing timed)",
                 k.xf_blocks,
                 k.sad.name()
@@ -355,7 +363,7 @@ mod tests {
     }
 
     /// A choice is read back under its key and under no other: another driver, build of the
-    /// kernels or set of formats is timed again; another card's choice is kept beside it.
+    /// kernels is timed again, another line-up is not; another card's choice is kept beside it.
     #[test]
     fn a_choice_is_kept_per_card_under_its_key() {
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
@@ -373,9 +381,10 @@ mod tests {
             cached(&file, &XfKey::new(&card(60_342_131), 0xABCE, &formats)),
             None
         );
+        // another line-up on the same card, driver and kernels: the same choice
         assert_eq!(
             cached(&file, &XfKey::new(&card(60_342_131), 0xABCD, &formats[..1])),
-            None
+            Some(kept(32))
         );
         // another card beside it; the same card measured again replaces its entry
         let mut other = card(1);

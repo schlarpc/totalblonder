@@ -1664,9 +1664,9 @@ impl VideoStart {
 
 /// Times the kernels now, before the GPU is set up for the hub and the time base is set, when
 /// a start would use a timing (`transform_blocks` or `motion_sums` is `auto`) and the state
-/// file has none for this card, driver, build of the kernels and set of formats: a new
-/// build, driver, card or line-up. That start is two to five seconds longer; the carriers
-/// have not begun, so nothing on air is disturbed, and every later start reads the choice
+/// file has none for this card, driver and build of the kernels: a new build, driver or
+/// card (not a new line-up: the formats are not part of the key). That start is two to five
+/// seconds longer; the carriers have not begun, so nothing on air is disturbed, and every later start reads the choice
 /// from the state file (`kernel_choice`). Without a state file nothing is timed: the choice
 /// could not be kept, and every start would pay for it. Whatever goes wrong, the start goes
 /// on with the usual kernels.
@@ -1701,7 +1701,7 @@ fn time_kernels_at_start(plant: &Plant) {
         card = key.card,
         driver = key.driver,
         kernels = key.kernels,
-        "GPU kernels: none timed for this card, driver, kernels and formats; timing them \
+        "GPU kernels: none timed for this card, driver and kernels; timing them \
          now, before the carriers start"
     );
     if let Err(e) = crate::calibration::time_and_keep(plant.video, &cfgs, Some(&file), unix_now()) {
@@ -1715,8 +1715,7 @@ type KernelsSet = (Option<u32>, Option<tb_device::kernel::Sad>);
 
 /// The kernels the hub runs (`[tuning.gpu] transform_blocks`, `motion_sums`), and when either
 /// is `auto` whether they were timed on this card (`gpu_transform_blocks_timed`). `auto`
-/// takes what is kept in the state file for this card, driver, build of the kernels and set of
-/// formats (`crate::calibration`); without it the usual kernels run, and the log says once how
+/// takes what is kept in the state file for this card, driver and build of the kernels (`crate::calibration`); without it the usual kernels run, and the log says once how
 /// to get timed ones. A running server never times on its own: the timing takes seconds of
 /// the card, and beside the live encoder it makes the muxes skip slots (SPEC §5.6).
 fn kernel_choice(plant: &Plant, card: &CardOf) -> (KernelsSet, Option<bool>) {
@@ -1775,7 +1774,7 @@ fn kernel_choice(plant: &Plant, card: &CardOf) -> (KernelsSet, Option<bool>) {
                 card = id.name,
                 driver = id.driver_version,
                 kernels = key.kernels,
-                "GPU kernels: none timed for this card, driver, kernels and formats; the \
+                "GPU kernels: none timed for this card, driver and kernels; the \
                  usual ones run. A start times them when `[tuning.gpu] time_at_start` is on \
                  and there is a state file; `totalblonder --config FILE --calibrate` does \
                  it with the server stopped; POST /api/gpu/calibrate times them on air and \
