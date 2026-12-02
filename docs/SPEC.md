@@ -2269,7 +2269,9 @@ frames at the live input's display aspect (`Format::frame_for`):
   class has a shared slot for a switch within it, which a switch between 4:3 and 16:9 at
   one raster is; a session at another raster (640, 544, 528 or 352 × 480, 1440×1080) takes
   a flexible region, of which there are `[tuning.gpu] raster_sessions` (2) of each of the
-  two sizes.
+  two sizes. A step of the governor or a reload's switch never waits for one: when the
+  input's raster has no place at the new rung (`Encoder::pool_has`), the program goes to the
+  rung's own raster in the same display aspect, where it has its slot.
 - **`raster = "format"`** pins the class's A/53 raster. SCTE 54 2024 §7.4 asks MPEG-2 video on
   cable to comply with A/53 Part 4, whose table has only 704 and 640 at 480 lines and no
   1440×1080; SCTE 43 allows the rest (§9.4.1). A plant that follows SCTE 54 to the letter sets
@@ -3045,7 +3047,9 @@ The hub carries a switch out (`video.rs`):
 
 1. It opens the session of the new format first. A step to a rung of the program's ladder is
    never refused for memory: the program has a slot of its own in the pool for each rung
-   (§13.4). If the open fails for another reason, nothing changes.
+   (§13.4), and where its input's raster at that rung has no class and no flexible region is
+   free, the step goes to the rung's own format. If the open fails for another reason,
+   nothing changes.
 2. It closes the old session: its queued frames are coded and its last access unit ends with
    `sequence_end_code`.
 3. MPEG-2: it leaves a gap of `D_new` plus three frame periods before the new session's first

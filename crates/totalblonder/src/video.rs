@@ -4528,6 +4528,30 @@ pub fn run<D: SurfaceDevice>(
                 } else {
                     new_plan
                 };
+                // A raster the pool has no place for now (one without a class, the flexible
+                // regions taken: SPEC §13.4) must not hold a step or a reload up: the rung's
+                // own raster then, where the program has its slot, and the raster is not
+                // tried again until the input's shape changes (SPEC §9.4.3).
+                let new_plan = match sessions[i].ladder.get(to) {
+                    Some(own)
+                        if why != "raster"
+                            && new_plan.codec == CodecPlan::Mpeg2
+                            && own.format != new_plan.format
+                            && own.format.class() == new_plan.format.class()
+                            && !cx
+                                .eng
+                                .enc()
+                                .pool_has(new_plan.id.get(), &session_config(&new_plan, 0, 1)) =>
+                    {
+                        raster_refused[i] = Some(new_plan.format);
+                        // (in the display aspect the step was going to)
+                        match own.format.shaped(new_plan.format.aspect()) {
+                            Some(f) if f != own.format => own.at(f),
+                            _ => own.clone(),
+                        }
+                    }
+                    _ => new_plan,
+                };
                 // the new encoder first: if it cannot be opened, nothing changes
                 let cfg = session_config(&new_plan, phases[i], capacity_of(new_plan.format));
                 let down = why == "down";

@@ -1984,8 +1984,12 @@ fn a_pool_grants_what_it_was_planned_for() {
     // a format without a class: the flexible region, one session; the next of another
     // format that fits takes the region when it is free
     assert_eq!(r.enc.pool_flex(), Some((1, 0)));
+    assert!(r.enc.pool_has(10, &f3) && r.enc.pool_has(10, &f4));
     let x = r.enc.open(&f3).unwrap();
     assert_eq!(r.enc.pool_flex(), Some((1, 1)));
+    // (what `pool_has` says is what an open would get)
+    assert!(!r.enc.pool_has(10, &f4));
+    assert!(r.enc.pool_has(10, &f1()) && r.enc.pool_has(12, &f1()));
     assert_eq!(
         r.enc.open(&f4),
         Err(EncoderError::PoolFull { w: 32, h: 32 })

@@ -766,6 +766,40 @@ impl Encoder {
         pool.ledgers.get(pool.class_of(c)?).map(Slots::of)
     }
 
+    /// Whether a session of `c` for `owner` would get a slot now ([`Encoder::open_for`]):
+    /// its home in the format's class when that is free, a free shared slot of the class,
+    /// or, for a format without a class, a free flexible region that fits. Without a pool:
+    /// `true` (the arenas are asked when the session opens).
+    pub fn pool_has(&self, owner: u32, c: &SessionConfig) -> bool {
+        let Some(pool) = self.pool.as_ref() else {
+            return true;
+        };
+        if owner == tb_pool::NONE {
+            return false;
+        }
+        if let Some(k) = pool.class_of(c) {
+            return pool.ledgers.get(k).is_some_and(|l| {
+                l.home_of(owner)
+                    .is_some_and(|j| l.holder(j) == tb_pool::NONE)
+                    || Slots::of(l).shared_free > 0
+            });
+        }
+        let cfg = SessionConfig { capacity: 1, ..*c };
+        let Ok(lay) = BatchLayout::new(&cfg, 1, self.opt.keep_recon) else {
+            return false;
+        };
+        let host = crate::pool::host_len(&lay, self.opt.overlap);
+        let n = pool.plan.classes.len();
+        pool.plan.flex.iter().enumerate().any(|(fi, f)| {
+            f.dev_len >= lay.dev_bytes
+                && f.host_len >= host
+                && pool
+                    .ledgers
+                    .get(n + fi)
+                    .is_some_and(|l| Slots::of(l).shared_free > 0)
+        })
+    }
+
     /// With a pool: how many flexible regions it has, and how many are held.
     pub fn pool_flex(&self) -> Option<(usize, usize)> {
         let pool = self.pool.as_ref()?;
