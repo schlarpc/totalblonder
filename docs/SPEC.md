@@ -3131,12 +3131,17 @@ nothing by stepping. Now:
   the deficit plus `[tuning.overload] headroom_share` (0.1) of the work that was done
   (`Governor::need`). The headroom is there because the policy gives up just enough for a
   tick to end at its deadline: shedding the deficit alone leaves every tick ending there,
-  and the next heavier picture is given up again. The estimate has two known limits. It is
-  an average over the window, so an overload that began inside the window is underestimated
-  and a second decision follows the first; and it does not see ticks that end late without
-  a picture given up. The plant test above had such ticks (few pictures given up, 40 % of
-  ticks late), so on the plant the estimate may be low; the headroom is the setting to
-  raise then. 0.1 is a choice, not a measurement.
+  and the next heavier picture is given up again. That reasoning holds where the ticks are
+  full, which is why a decision needs a loss of the threshold's share or a steady one
+  (below, "When a step is made"). The estimate has known limits, and on the plant they are
+  why a start takes three or four decisions (below). It is an average over the window, so
+  an overload that began inside the window is underestimated and a second decision follows
+  the first: the first window of a start holds the start itself, the inputs coming on five
+  to seven seconds into it. And a tick's time is taken as proportional to its work, while a
+  tick has a fixed part (on the plant the mean tick at eight line-ups of one run, 34 % to
+  85 % of the work, fits 2.1 ms and 8.8 ms times the share of the work: a fifth of a tick
+  at the whole line-up), so a step sheds less time than its share of the work. 0.1 is a
+  choice, not a measurement.
 - **Which steps** (`overload::choose`). A rung's *work* is the macroblocks per second of the
   raster the program would code there (§9.4.3). A rung's *detail* is the part of the live
   input's picture it shows: `min(raster width, input width) × min(raster height, input
@@ -3167,8 +3172,28 @@ nothing by stepping. Now:
   long, one program steps one rung up: in the highest priority that has a program below its
   top rung, the step that gives the most detail back for the work it adds (ties: the less
   work, then the earlier program), so steps that cost picture are undone first and steps
-  that cost none last. A decision to step down within two windows of a step up doubles
-  `recover` (at most an hour), as before.
+  that cost none last. **Only a step that fits [changed 2026-12-02].** The hub gives the
+  governor, each second, its longest tick of that second (from the thread's wake to the
+  tick's end) and the time of a tick at which the deadline policy begins to give pictures
+  up (the tick's budget over the policy's safety factor, 1.1: 12.9 ms of a 16.7 ms
+  period). The *load* (`Governor::load`) is the median over the window's seconds of that
+  longest tick as a share of that time, at most 1. A step up is made only when the work it
+  adds fits the *room* (`Governor::room`): the work that fits with one and a half times
+  the headroom to spare, `done × (1 − 1.5 × headroom) / load`, less the work asked for;
+  and only when it has fitted for all of `recover`, not in one window of it. So the
+  programs come back as far as they fit and stop there, without a picture given up to
+  find the end. All of `recover`, and one and a half times, because the load measured
+  moves with nothing changed (on the plant between 0.83 and 0.93 at the same rungs): a
+  step up made in a window that read low was stepped down again, with three more, in one
+  that read high. For the same reason a step down is not sized by the load (a build that
+  did so made six decisions in three minutes, each at a load read as 0.95). "No picture
+  given up for `recover`" is "no loss that called for a step for `recover`": a stalled
+  tick does not put the steps back up off. A step up the hub cannot place yet (step 1
+  below: it asks for an extent, which it keeps half a minute) is as if not issued and is
+  decided again a window later, then two, doubling up to `recover`
+  (`Governor::refused`); decided again only after `recover`, it found the extent gone
+  each time. A decision to step down within two windows of a step up doubles `recover`
+  (at most an hour), as before.
 
 Checked by tests of the governor alone (`overload/tests.rs`, a plant model that gives up the
 work that does not fit, lowest priority first): with the line-up and the overload of the
@@ -3197,10 +3222,16 @@ tenth of the budget, and the next window measures again.
 When a step is made: a step that **costs the viewer picture** (the input is larger than
 the rung below) when the pictures given up, or the ticks that ran over, are
 `threshold_share` of all (2 %); a step that **costs nothing** (the input is no larger than
-the rung below, §12.1's `detail`) whenever any picture is given up or any tick runs over
-in the window: there is nothing to weigh it against, and a steady loss under the threshold
-is not a resting state. In that case the selection is made among the free steps only
-(`choose_of`), and checked by the same rule. Why: the plant, 64 programs on inputs of 480
+the rung below, §12.1's `detail`) for less, there being nothing to weigh it against: a
+steady loss under the threshold is not a resting state. **Steady [changed 2026-12-02]**
+(`Governor::steady`): something was lost, a picture given up or a tick that ran over, in
+at least half of the window's seconds. Until then any loss in the window made a decision,
+sized like every decision by the deficit and a tenth of all the work done: on the plant
+one tick that ran over stepped four programs (below). One tick stalled in a window is not
+lack of room: the ticks beside it had room, and the log says so
+(`overload: lost, not steadily; no step`, once a window, with the deficit, the seconds
+and the load). The selection is made among the free steps only (`choose_of`), and checked
+by the same rule. Why: the plant, 64 programs on inputs of 480
 lines, 2026-12-02. The governor of that day stepped 16 programs (8 on the build with
 extents) and stopped, with 0.25 % (0.9 %) of pictures given up every second and 1,381
 (126) of 42,000 ticks late in the 700 s after, every further step free. Test

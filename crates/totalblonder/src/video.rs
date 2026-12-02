@@ -29,7 +29,7 @@ use crate::encode::x264::{Pictures, Start};
 use crate::encode::{Coded, Counters, Cx, Frame, ProgramEncoder};
 use crate::ids::CarrierId;
 use crate::metrics::{Counter, Gauge};
-use crate::overload::{Candidate, Governor, Rung, Step};
+use crate::overload::{Candidate, Governor, Rung, Step, Ticks};
 use crate::pass::{PassLink, PassStats, PassVideo};
 use crate::surface::{CardMode, DevicePicture, Regions, SurfaceDevice};
 use crate::time::{Clock, HZ};
@@ -2827,7 +2827,8 @@ pub fn run<D: SurfaceDevice>(
     let mut next_admit = 0u64;
     let mut moves_seen = 0u64;
     // the ticks run, those that ran over their budget, and the time they ran over by
-    let mut tick_counts = (0u64, 0u64, 0u64);
+    let mut tick_counts = Ticks::default();
+    let shed_safety = encoder_options().shed_safety.max(1.0);
     loop {
         let t = timing.p0 + k * tick;
         let wake = t.saturating_sub(timing.delay);
@@ -3805,11 +3806,16 @@ pub fn run<D: SurfaceDevice>(
             if deadline.is_some() {
                 let budget = tick * crate::overload::BUDGET.0 / crate::overload::BUDGET.1;
                 let took = ended.duration_since(woke).as_nanos() as u64 * 27 / 1000;
-                tick_counts.0 += 1;
+                tick_counts.ticks += 1;
                 if took > budget {
-                    tick_counts.1 += 1;
-                    tick_counts.2 += took - budget;
+                    tick_counts.over += 1;
+                    tick_counts.over_time += took - budget;
                 }
+                // (and how full the ticks are: the longest since the governor's last sample,
+                // against the time at which the deadline policy begins to give pictures up,
+                // which plans a tick to use `1 / shed_safety` of its time)
+                tick_counts.longest = tick_counts.longest.max(took);
+                tick_counts.limit = (budget as f64 / shed_safety) as u64;
             }
             if deadline.is_some_and(|d| ended > d) {
                 timing.stats.late.inc();
@@ -4188,7 +4194,8 @@ pub fn run<D: SurfaceDevice>(
             && wake >= next_sample
         {
             next_sample = wake + HZ;
-            g.sample_ticks(wake, tick_counts.0, tick_counts.1, tick_counts.2);
+            g.sample_ticks(wake, tick_counts);
+            tick_counts.longest = 0;
             for (i, e) in encs.iter().enumerate() {
                 if resume[i].is_none()
                     && let Some(c) = e.counters(&cx)
@@ -4781,6 +4788,12 @@ pub fn run<D: SurfaceDevice>(
                         if why == "reload" {
                             // (the arenas had no room now: tried again in a second)
                             reload_switch[i] = Some(wake + HZ);
+                        }
+                        if why == "up"
+                            && let Some(g) = gov.as_mut()
+                        {
+                            // (decided again while the extent asked for is there)
+                            g.refused(wake);
                         }
                         let old_params = params_of(&sessions[i].plan);
                         if let Some(Ok(r)) = sm

@@ -73,7 +73,26 @@ struct Sim {
     /// A switch in progress: the program and the seconds it still takes.
     switching: Option<(usize, u64)>,
     switch_s: u64,
+    /// The hub measures its ticks: a tick takes its limit's time for `capacity` of work,
+    /// and in proportion for less.
+    measured: bool,
+    ticks: Ticks,
+    /// Seconds in which one tick is stalled: it runs over by half a millisecond and two
+    /// pictures are given up, whatever room the ticks have.
+    stalls: Vec<u64>,
+    /// Steps up the hub refuses yet (it has no place for the session), and when each was
+    /// tried, seconds.
+    refuse_ups: u32,
+    refused: Vec<u64>,
+    /// Seconds in which the ticks read fuller than their work makes them, with nothing
+    /// lost: their longest at 93 % of the limit.
+    tight: Vec<u64>,
 }
+
+/// A tick's budget in the models (85 % of a 59.94 Hz period) and the time at which the
+/// deadline policy begins to give pictures up (the budget over its safety factor, 1.1).
+const TICK_BUDGET: u64 = S * 1001 / 60_000 * 85 / 100;
+const TICK_LIMIT: u64 = TICK_BUDGET * 10 / 11;
 
 impl Sim {
     fn new(c: Vec<Candidate>, capacity: u64) -> Sim {
@@ -91,6 +110,12 @@ impl Sim {
             steps: Vec::new(),
             switching: None,
             switch_s: 2,
+            measured: false,
+            ticks: Ticks::default(),
+            stalls: Vec::new(),
+            refuse_ups: 0,
+            refused: Vec::new(),
+            tight: Vec::new(),
         }
     }
 
@@ -117,6 +142,26 @@ impl Sim {
             self.counters[i].0 += give;
             self.counters[i].1 += pictures;
         }
+        let stalled = self.stalls.contains(&(self.t / S));
+        if stalled && let Some(k) = self.counters.last_mut() {
+            k.0 += 2;
+        }
+        if self.measured {
+            let (work, cap) = (self.work(), self.capacity.max(1));
+            self.ticks.ticks += 60;
+            self.ticks.limit = TICK_LIMIT;
+            self.ticks.longest =
+                (u128::from(TICK_LIMIT) * u128::from(work.min(cap)) / u128::from(cap)) as u64;
+            if self.tight.contains(&(self.t / S)) {
+                self.ticks.longest = self.ticks.longest.max(TICK_LIMIT * 93 / 100);
+            }
+            if stalled {
+                self.ticks.over += 1;
+                self.ticks.over_time += S / 2000;
+                self.ticks.longest = TICK_BUDGET + S / 2000;
+            }
+            self.g.sample_ticks(self.t, self.ticks);
+        }
         for (i, k) in self.counters.iter().enumerate() {
             self.g.sample(self.t, p(i), k.0, k.1);
         }
@@ -128,6 +173,12 @@ impl Sim {
             }
         }
         let d = self.g.decide(self.t, &self.c);
+        if matches!(d, Some(Step::Up(..))) && self.refuse_ups > 0 {
+            self.refuse_ups -= 1;
+            self.refused.push(self.t / S);
+            self.g.refused(self.t);
+            return None;
+        }
         if let Some(st) = d {
             let (id, to) = match st {
                 Step::Down(id, to) | Step::Up(id, to) => (id, to),
@@ -514,6 +565,8 @@ struct Late {
     ticks: (u64, u64, u64),
     counters: Vec<(u64, u64)>,
     steps: Vec<Step>,
+    /// The longest tick of a second in which none runs over.
+    usual: u64,
 }
 
 impl Late {
@@ -536,6 +589,8 @@ impl Late {
             t: 0,
             ticks: (0, 0, 0),
             steps: Vec::new(),
+            // (ticks that end where pictures begin to be given up)
+            usual: TICK_LIMIT,
         }
     }
 
@@ -546,8 +601,20 @@ impl Late {
         self.ticks.0 += 60;
         self.ticks.1 += late;
         self.ticks.2 += late * 2 * (S / 1000);
-        self.g
-            .sample_ticks(self.t, self.ticks.0, self.ticks.1, self.ticks.2);
+        self.g.sample_ticks(
+            self.t,
+            Ticks {
+                ticks: self.ticks.0,
+                over: self.ticks.1,
+                over_time: self.ticks.2,
+                longest: if late > 0 {
+                    TICK_BUDGET + 2 * (S / 1000)
+                } else {
+                    self.usual
+                },
+                limit: TICK_LIMIT,
+            },
+        );
         let who = (self.t / S) as usize % self.c.len();
         for (i, k) in self.counters.iter_mut().enumerate() {
             k.1 += 30;
@@ -557,11 +624,9 @@ impl Late {
             self.g.sample(self.t, p(i), k.0, k.1);
         }
         if let Some(st) = self.g.decide(self.t, &self.c) {
-            let Step::Down(id, to) = st else {
-                panic!("a step up while ticks run over: {st:?}");
-            };
+            let (Step::Down(id, to) | Step::Up(id, to)) = st;
             let x = self.c.iter_mut().find(|x| x.id == id).unwrap();
-            assert!(to > x.rung);
+            assert_eq!(to > x.rung, matches!(st, Step::Down(..)));
             x.rung = to;
             let i = self.c.iter().position(|x| x.id == id).unwrap();
             self.counters[i] = (0, 0);
@@ -603,12 +668,32 @@ fn ticks_that_run_over_are_work_that_did_not_fit() {
         "{over} of {work}"
     );
     assert!(s.g.deficit(&s.c) >= over);
-    // it goes on while ticks run over, also with no picture given up and far fewer ticks
-    // than the threshold (one in ten seconds), until nothing is left to step for free
+    // it goes on while the loss is steady, also with no picture given up and far fewer
+    // ticks than the threshold (one every other second), until nothing is left to step
+    // for free
     for k in 0..3000 {
-        s.second(u64::from(k % 10 == 0), 0);
+        s.second(u64::from(k % 2 == 0), 0);
     }
     assert_eq!(s.at_top(), 0, "{} steps", s.steps.len());
+    // (and never a step up meanwhile)
+    assert!(s.steps.iter().all(|st| matches!(st, Step::Down(..))));
+    // but a tick that runs over in one second of ten is not a steady loss: no step,
+    // whether the other ticks end at their limit or well before it
+    for usual in [100, 85] {
+        let mut s = Late::new((704, 480));
+        s.usual = TICK_LIMIT * usual / 100;
+        for k in 0..3000 {
+            s.second(u64::from(k % 10 == 0), 0);
+            assert!(!s.g.steady());
+        }
+        assert!(
+            !s.steps.iter().any(|st| matches!(st, Step::Down(..))),
+            "{usual}: {:?}",
+            s.steps
+        );
+        let load = s.g.load().unwrap();
+        assert!((load * 100.0 - usual as f64).abs() < 0.1, "{load}");
+    }
     // and stops when no tick runs over
     let mut s = Late::new((704, 480));
     for _ in 0..40 {
@@ -641,4 +726,145 @@ fn steps_that_cost_picture_wait_for_the_threshold() {
         s.second(2, 0);
     }
     assert!(!s.steps.is_empty());
+}
+
+/// The line-up of the plant run of 2026-12-02 on which the headroom was corrected: sixteen
+/// carriers of a 1080i program, two 720p programs and a 480i program, every input 704x480
+/// (so every step is free for the viewer).
+fn plant64() -> Vec<Candidate> {
+    let sd_in = (704, 480);
+    let mut c = Vec::new();
+    for _ in 0..16 {
+        c.push(prog(0, 0, &[I1080, I480], sd_in));
+        c.push(prog(0, 0, &[P720, I480], sd_in));
+        c.push(prog(0, 0, &[P720, I480], sd_in));
+        c.push(prog(0, 0, &[I480], sd_in));
+    }
+    c
+}
+
+/// That run, as the governor of the day made it and as it is made now. The first window
+/// had 605 thousand macroblocks a second that did not fit; the decision shed that and a
+/// tenth of the rest in nine steps, as now. Then, with the ticks at nine tenths of their
+/// limit and less, single ticks ran over (247 s, 314 s and 386 s after the start, by the
+/// work of 2,721, 1,367 and 67 macroblocks a second), and each stepped four programs more:
+/// the headroom, a tenth of all the work, was added for any loss in a window whatever room
+/// the ticks had. Now a loss under the threshold calls for a step only when it is steady.
+#[test]
+fn a_stalled_tick_steps_nothing_where_the_ticks_have_room() {
+    let c = plant64();
+    let work: u64 = c.iter().map(Candidate::work).sum();
+    assert_eq!(work, 11_450_928);
+    let mut s = Sim::new(c, work - 605_093);
+    s.measured = true;
+    s.stalls = vec![247, 314, 386];
+    s.run(40);
+    // one decision: four 1080i programs and five 720p programs, as on the plant
+    let first: Vec<(u64, Step)> = s.steps.clone();
+    assert_eq!(first.len(), 9, "{first:?}");
+    assert!(first.iter().all(|(_, st)| matches!(st, Step::Down(_, 1))));
+    let hd = first
+        .iter()
+        .filter(|(_, st)| matches!(st, Step::Down(id, _) if id.get() % 4 == 0))
+        .count();
+    assert_eq!(hd, 4);
+    assert_eq!(first[8].0 - first[0].0, 8 * 2, "back to back");
+    // the ticks have their headroom now
+    s.run(200);
+    let load = s.g.load().unwrap();
+    assert!((0.89..=0.9).contains(&load), "{load}");
+    // a stalled tick: what the rule before shed for it (the deficit and a tenth of the
+    // work done: five steps), and what is shed now
+    s.run(8);
+    assert_eq!(s.t / S, 248);
+    let deficit = s.g.deficit(&s.c);
+    assert!(deficit > 0 && deficit < 3_000, "{deficit}");
+    let before = deficit + (s.work() - deficit) / 10;
+    assert_eq!(choose(&s.c, before).len(), 5);
+    assert_eq!(s.g.need(deficit, &s.c), before);
+    assert!(!s.g.steady());
+    s.run(452);
+    assert_eq!(
+        s.steps, first,
+        "nothing stepped for the three stalled ticks"
+    );
+    // and nothing came back up: the room the ticks show holds no step
+    assert_eq!(s.g.room(0, &s.c), Some(0));
+}
+
+/// A step up is made when the room the ticks show holds its work, and not otherwise: the
+/// programs come back one every `recover` as far as they fit with the headroom to spare,
+/// and stop there, without a picture given up and without the back-off.
+#[test]
+fn steps_back_up_stop_where_the_room_ends() {
+    let c = plant64();
+    let work: u64 = c.iter().map(Candidate::work).sum();
+    let mut s = Sim::new(c, work - 605_093);
+    s.measured = true;
+    s.run(40);
+    assert_eq!(s.steps.len(), 9);
+    // (the overload passes: the device does a tenth more)
+    s.capacity = s.capacity * 11 / 10;
+    for _ in 0..3 * 3600 {
+        s.second();
+        assert!(s.work() <= s.capacity, "nothing is given up");
+    }
+    let ups: Vec<&(u64, Step)> = s.steps[9..].iter().collect();
+    assert!(
+        !ups.is_empty() && ups.iter().all(|(_, st)| matches!(st, Step::Up(_, 0))),
+        "{ups:?}"
+    );
+    // one every `recover`
+    assert!(ups.windows(2).all(|w| w[1].0 - w[0].0 >= 300));
+    // as many as fit with half as much headroom again as a decision restores (under 85 %
+    // of what the device does), and no more
+    let fits = s.capacity * 85 / 100;
+    assert!(s.work() <= fits, "{} of {fits}", s.work());
+    assert!(s.work() + 205_000 > fits, "{} of {fits}", s.work());
+    assert_eq!(s.g.recover(), plan().recover);
+}
+
+/// A step up the hub refuses (no place on the card for the session yet: it asks for an
+/// extent, which it keeps half a minute) is decided again a window later, then two, and so
+/// on, not after `recover`: on the plant on 2026-12-02 the same step up was refused every
+/// five minutes, the extent asked for each time gone again before the next.
+#[test]
+fn a_step_up_refused_is_decided_again_soon() {
+    let mut s = Sim::new(vec![hd(0, 1), hd(0, 0)], u64::MAX);
+    s.refuse_ups = 3;
+    s.run(400);
+    assert_eq!(s.refused, [300, 310, 330]);
+    // (made the fourth time, forty seconds on)
+    assert_eq!(s.steps, [(370, Step::Up(p(0), 0))]);
+    // and the next step up that is refused waits a window again
+    s.c[1].rung = 1;
+    s.refuse_ups = 1;
+    s.run(400);
+    assert_eq!(s.refused[3..], [670]);
+    assert_eq!(s.steps[1], (680, Step::Up(p(1), 0)));
+    assert_eq!(s.g.recover(), plan().recover);
+}
+
+/// The room is to be there for all of `recover`, not in one window of it. The load measured
+/// moves with nothing changed (on the plant on 2026-12-02 between 0.83 and 0.93 at the same
+/// rungs): a step up made in a window that read low was stepped down again, with three
+/// more, in one that read high.
+#[test]
+fn a_step_up_waits_for_room_that_lasts() {
+    let c = plant64();
+    let work: u64 = c.iter().map(Candidate::work).sum();
+    let mut s = Sim::new(c, work - 605_093);
+    s.measured = true;
+    s.run(40);
+    assert_eq!(s.steps.len(), 9);
+    // (the device does a tenth more: the ticks read 0.82, with room for two steps up; but
+    // every 200 s they read 0.93 for most of a window)
+    s.capacity = s.capacity * 11 / 10;
+    s.tight = (0..3600).filter(|t| t % 200 < 7).collect();
+    s.run(3560);
+    assert_eq!(s.steps.len(), 9, "{:?}", &s.steps[9..]);
+    // once they read 0.82 for all of `recover`, a step up
+    s.run(320);
+    assert_eq!(s.steps.len(), 10);
+    assert!(matches!(s.steps[9], (t, Step::Up(_, 0)) if (3700..3725).contains(&t)));
 }

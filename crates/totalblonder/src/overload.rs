@@ -16,11 +16,15 @@
 //!   shed. A step that still shows all the input has (a 480-line input in a 720p program)
 //!   loses nothing and so goes first. The steps are issued back to back, each when the one
 //!   before has been carried out; then a whole window is measured before the next decision.
+//!   Under the threshold, steps that lose nothing are still made, but only for a loss that
+//!   is steady ([`Governor::steady`]): one tick stalled is not lack of room.
 //! - **up** when no picture was given up for `recover`, and nothing moved for as long: in
 //!   the highest priority with a program below its top rung, the step that gives the most
-//!   picture back for the work it adds moves one rung up (ties: the earlier program). A
-//!   decision to step down within two windows of a step up doubles `recover` (at most an
-//!   hour), so a program that does not fit is not switched back and forth.
+//!   picture back for the work it adds moves one rung up (ties: the earlier program), if
+//!   the room the ticks show has held the work it adds for as long ([`Governor::room`]). A
+//!   decision to step
+//!   down within two windows of a step up doubles `recover` (at most an hour), so a program
+//!   that does not fit is not switched back and forth.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -99,6 +103,25 @@ pub enum Step {
     Up(ProgramId, usize),
 }
 
+/// The hub's ticks as it counts them, for [`Governor::sample_ticks`]. Times in 27 MHz ticks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Ticks {
+    /// Ticks run since the hub's start.
+    pub ticks: u64,
+    /// Those that took longer than their budget from the moment the thread woke (work that
+    /// did not fit; a tick that ended late because the thread was woken late did not run
+    /// over).
+    pub over: u64,
+    /// The time by which they did, summed.
+    pub over_time: u64,
+    /// The longest tick since the sample before, from the thread's wake to the tick's end
+    /// (0: none ran, or not measured).
+    pub longest: u64,
+    /// The time of a tick at which the deadline policy begins to give pictures up: the
+    /// tick's budget over the policy's safety factor (0: not known).
+    pub limit: u64,
+}
+
 /// The governor of one hub.
 #[derive(Debug, Clone)]
 pub struct Governor {
@@ -107,7 +130,8 @@ pub struct Governor {
     samples: BTreeMap<ProgramId, VecDeque<(u64, u64, u64)>>,
     /// No decision before this time.
     quiet_until: u64,
-    /// Time of the last sample in which a picture was given up (or of the start).
+    /// The last time work was found not to fit (a loss of the threshold's share or a steady
+    /// one) or no step up to fit the room measured; or the start.
     last_shed: u64,
     last_up: Option<u64>,
     last_move: u64,
@@ -116,8 +140,20 @@ pub struct Governor {
     queue: VecDeque<(ProgramId, usize)>,
     /// A step was issued and its window has not started: it starts when the switch has ended.
     settling: bool,
-    /// The hub's ticks as sampled: (time, ticks, ticks that ran over, time they ran over by).
-    ticks: VecDeque<(u64, u64, u64, u64)>,
+    /// The hub's ticks as sampled, with the time of each sample.
+    ticks: VecDeque<(u64, Ticks)>,
+    /// A loss that was not steady is logged once a window: not before this time.
+    noted_until: u64,
+    /// Whether anything was lost (a picture given up, a tick that ran over) since the
+    /// decision before, and the seconds of the window with whether anything was lost in
+    /// each ([`Governor::steady`]).
+    lost_now: bool,
+    seconds: VecDeque<(u64, bool)>,
+    /// A step up was issued and is not yet known to be made: what `last_move` and `last_up`
+    /// were before it ([`Governor::refused`]).
+    undo: Option<(u64, Option<u64>)>,
+    /// How long after a step up that was refused the next is tried.
+    retry: u64,
 }
 
 /// The share of a tick's period that is its budget: a tick is due 85 % of a period after its
@@ -360,24 +396,25 @@ impl Governor {
             queue: VecDeque::new(),
             settling: false,
             ticks: VecDeque::new(),
+            noted_until: 0,
+            lost_now: false,
+            seconds: VecDeque::new(),
+            undo: None,
+            retry: plan.window,
         }
     }
 
-    /// The hub's ticks at `now`, counted from its start: how many it ran, how many of them
-    /// took longer than their budget from the moment the thread woke (work that did not
-    /// fit; a tick that ended late because the thread was woken late did not run over), and
-    /// the time by which they did, 27 MHz ticks.
-    pub fn sample_ticks(&mut self, now: u64, ticks: u64, over: u64, over_time: u64) {
-        if self.ticks.back().is_some_and(|&(_, _, o, _)| over > o) {
-            // (no step up while ticks run over, as while pictures are given up)
-            self.last_shed = now;
+    /// The hub's ticks at `now` ([`Ticks`]).
+    pub fn sample_ticks(&mut self, now: u64, t: Ticks) {
+        if self.ticks.back().is_some_and(|(_, b)| t.over > b.over) {
+            self.lost_now = true;
         }
-        self.ticks.push_back((now, ticks, over, over_time));
+        self.ticks.push_back((now, t));
         while self.ticks.len() > 2
             && self
                 .ticks
                 .get(1)
-                .is_some_and(|&(t, ..)| t + self.plan.window <= now)
+                .is_some_and(|&(at, _)| at + self.plan.window <= now)
         {
             self.ticks.pop_front();
         }
@@ -386,15 +423,43 @@ impl Governor {
     /// The ticks of the window, where a whole window was seen: its length, the ticks, those
     /// that ran over, and the time they ran over by.
     fn ticks_seen(&self) -> Option<(u64, u64, u64, u64)> {
-        let (&(t0, n0, o0, x0), &(t1, n1, o1, x1)) = (self.ticks.front()?, self.ticks.back()?);
+        let (&(t0, a), &(t1, b)) = (self.ticks.front()?, self.ticks.back()?);
         (t1 >= t0 + self.plan.window * 9 / 10).then(|| {
             (
                 t1 - t0,
-                n1.saturating_sub(n0),
-                o1.saturating_sub(o0),
-                x1.saturating_sub(x0),
+                b.ticks.saturating_sub(a.ticks),
+                b.over.saturating_sub(a.over),
+                b.over_time.saturating_sub(a.over_time),
             )
         })
+    }
+
+    /// How full the window's ticks were: the usual longest tick of a second as a share of
+    /// the time at which pictures begin to be given up ([`Ticks::limit`]), at most 1. "Usual":
+    /// the median over the window's samples of each sample's longest tick, so that the few
+    /// seconds of a window in which a tick was stalled (the thread not run, the device held
+    /// by another process) do not count, and a second in which any tick reached the limit
+    /// does when most seconds have one. `None` where no whole window was seen or the hub
+    /// does not measure it. It is what a step up is weighed by ([`Governor::room`]), and
+    /// logged with every decision; a step down is not sized by it: at the same rungs it
+    /// moved between 0.83 and 0.93 on the plant (2026-12-02), as much as a decision's
+    /// headroom.
+    pub fn load(&self) -> Option<f64> {
+        self.ticks_seen()?;
+        // (the first sample is where the window starts: its longest tick was before it)
+        let mut l: Vec<f64> = self
+            .ticks
+            .iter()
+            .skip(1)
+            .filter(|(_, t)| t.limit > 0 && t.longest > 0)
+            .map(|(_, t)| t.longest.min(t.limit) as f64 / t.limit as f64)
+            .collect();
+        if l.is_empty() {
+            return None;
+        }
+        l.sort_by(f64::total_cmp);
+        // (of an even number, the larger of the middle two)
+        Some(l[l.len() / 2])
     }
 
     /// The work the ticks' overruns stand for, macroblocks per second. The ticks of the
@@ -423,7 +488,7 @@ impl Governor {
     pub fn sample(&mut self, now: u64, id: ProgramId, shed: u64, made: u64) {
         let q = self.samples.entry(id).or_default();
         if q.back().is_some_and(|&(_, s, _)| shed > s) {
-            self.last_shed = now;
+            self.lost_now = true;
         }
         q.push_back((now, shed, made));
         while q.len() > 2
@@ -438,6 +503,22 @@ impl Governor {
     pub fn reset(&mut self, id: ProgramId) {
         if let Some(q) = self.samples.get_mut(&id) {
             q.clear();
+        }
+    }
+
+    /// The step up issued last was not made (the hub had no place for the new session yet:
+    /// it has asked for one, SPEC §12.1 step 1). It is as if it had not been issued, and it
+    /// is decided again a window later, then two, doubling up to `recover`: soon enough
+    /// that the memory asked for is still there (the hub gives an extent nobody took back
+    /// after half a minute; a governor that came back after `recover` found it gone, and
+    /// the same step was refused every five minutes, the plant, 2026-12-02), and not every
+    /// window for ever where there is none to have.
+    pub fn refused(&mut self, now: u64) {
+        if let Some((moved, up)) = self.undo.take() {
+            (self.last_move, self.last_up) = (moved, up);
+            self.settling = false;
+            self.quiet_until = now + self.retry;
+            self.retry = (self.retry * 2).min(self.plan.recover.max(self.plan.window));
         }
     }
 
@@ -495,11 +576,61 @@ impl Governor {
     /// the work the device did get done. The deadline policy gives up just enough for a tick
     /// to end at its deadline, so shedding the deficit alone would leave every tick ending
     /// there, and the next heavier picture would be given up again; the headroom is what the
-    /// ticks then have to spare.
+    /// ticks then have to spare. That holds where the ticks are full, which is why a
+    /// decision is made only for a loss of the threshold's share or a steady one
+    /// ([`Governor::steady`]): until 2026-12-02 any loss in a window made one, and on the
+    /// plant a single tick that ran over, in ten seconds of ticks that took two thirds of
+    /// their time on average, stepped four programs (the headroom: a tenth of all the work,
+    /// for a deficit of four hundredths of a percent of it), and the next such tick four
+    /// more.
     pub fn need(&self, deficit: u64, c: &[Candidate]) -> u64 {
         let work: u64 = c.iter().filter(|x| x.encoding).map(Candidate::work).sum();
         let done = work.saturating_sub(deficit);
         deficit.saturating_add((done as f64 * self.plan.headroom) as u64)
+    }
+
+    /// Whether the window's loss is steady: something was lost (a picture given up, a tick
+    /// that ran over) in at least half of its seconds, of a whole window seen. Then the
+    /// ticks are at their limit as a rule, and a step that costs the viewer nothing is
+    /// worth making whatever the share lost. A loss in one second or two of ten is a tick
+    /// that was stalled (the thread not run, the device held): the ticks beside it had
+    /// room, and no step is sized to cure it.
+    pub fn steady(&self) -> bool {
+        self.lost_seconds()
+            .is_some_and(|(lost, all)| 2 * lost >= all)
+    }
+
+    /// The seconds of the window in which something was lost, and all its seconds; `None`
+    /// until a whole window was seen.
+    fn lost_seconds(&self) -> Option<(usize, usize)> {
+        let (&(t0, _), &(t1, _)) = (self.seconds.front()?, self.seconds.back()?);
+        // (the first entry is where the window starts: what it says was lost before it)
+        (t1 >= t0 + self.plan.window * 9 / 10).then(|| {
+            (
+                self.seconds.iter().skip(1).filter(|(_, l)| *l).count(),
+                self.seconds.len() - 1,
+            )
+        })
+    }
+
+    /// The work a step up may add, by the load measured ([`Governor::load`]): the work
+    /// that fits with one and a half times the headroom of the ticks' time to spare, less
+    /// the work asked for. The work done took `load` of the time at which pictures begin to
+    /// be given up; in `1 - 1.5 * headroom` of that time the device does
+    /// `done * (1 - 1.5 * headroom) / load`. (One and a half times: the load measured moves
+    /// a few hundredths from window to window with nothing changed, and a step up is to
+    /// leave the ticks clear of their limit by more than that.) `None` where the load is
+    /// not measured.
+    pub fn room(&self, deficit: u64, c: &[Candidate]) -> Option<u64> {
+        let load = self.load()?;
+        let headroom = self.plan.headroom * 1.5;
+        let work: u64 = c.iter().filter(|x| x.encoding).map(Candidate::work).sum();
+        let done = work.saturating_sub(deficit);
+        let fits = match load > 0.0 {
+            true => (done as f64 * (1.0 - headroom).max(0.0) / load) as u64,
+            false => done,
+        };
+        Some(fits.saturating_sub(work))
     }
 
     /// The next of the steps decided, if it can be issued now.
@@ -511,6 +642,7 @@ impl Governor {
                         return None;
                     }
                     self.queue.pop_front();
+                    self.undo = None;
                     self.moved(now, id);
                     return Some(Step::Down(id, to));
                 }
@@ -526,11 +658,26 @@ impl Governor {
     /// The decision at `now`, if any, among the programs `c`: one switch at most, and none
     /// while one is in progress.
     pub fn decide(&mut self, now: u64, c: &[Candidate]) -> Option<Step> {
+        // (the seconds of the window, each with whether anything was lost in it)
+        self.seconds
+            .push_back((now, std::mem::take(&mut self.lost_now)));
+        while self.seconds.len() > 2
+            && self
+                .seconds
+                .get(1)
+                .is_some_and(|&(t, _)| t + self.plan.window <= now)
+        {
+            self.seconds.pop_front();
+        }
         if !self.plan.enabled {
             self.queue.clear();
             return None;
         }
         if c.iter().any(|x| x.switching) {
+            // (a step up that is being made was not refused)
+            if self.undo.take().is_some() {
+                self.retry = self.plan.window;
+            }
             return None;
         }
         // the steps of the last decision, back to back
@@ -550,6 +697,8 @@ impl Governor {
                 q.clear();
             }
             self.ticks.clear();
+            self.seconds.clear();
+            self.seconds.push_back((now, false));
         }
         if now < self.quiet_until {
             return None;
@@ -566,25 +715,46 @@ impl Governor {
         }
         // A step a viewer sees is worth making when the share of pictures given up, or of
         // ticks that ran over, is the threshold's. A step that costs the viewer nothing (the
-        // input is no larger than the rung below) is worth making while any tick runs over
-        // or any picture is given up: there is nothing to weigh it against.
+        // input is no larger than the rung below) is worth making for less, there being
+        // nothing to weigh it against, but only for a loss that is steady: one tick stalled
+        // in a window is not lack of room.
         let ticks = self.ticks_seen();
         let over =
             ticks.is_some_and(|(_, n, o, _)| n > 0 && o as f64 >= self.plan.threshold * n as f64);
         let any = shed > 0 || ticks.is_some_and(|(_, _, o, _)| o > 0);
         let costly = (made > 0 && shed as f64 >= self.plan.threshold * made as f64) || over;
-        if costly || any {
-            let need = self.need(self.deficit(c), c).max(1);
+        let steady = self.steady();
+        let deficit = self.deficit(c);
+        if any && !costly && !steady && now >= self.noted_until {
+            self.noted_until = now + self.plan.window;
+            tracing::info!(
+                deficit,
+                overrun = self.overrun(c),
+                pictures = shed,
+                ticks_over = ticks.map_or(0, |t| t.2),
+                seconds = self.lost_seconds().map_or(0, |s| s.0),
+                load = self.load().map(|l| (l * 1000.0) as u64),
+                "overload: lost, not steadily; no step"
+            );
+        }
+        if costly || (any && steady) {
+            // (no step up while work does not fit)
+            self.last_shed = now;
+            let need = self.need(deficit, c).max(1);
             let free = !costly;
             let steps = choose_of(c, need, free);
             if steps.is_empty() {
                 return None;
             }
             // (what a decision was sized by, for the plant's log: the deficit in pictures
-            // given up and in ticks that ran over, and the work the steps are to shed)
+            // given up and in ticks that ran over, the seconds of the window in which
+            // something was lost, how full the ticks were (thousandths of their limit),
+            // and the work the steps are to shed)
             tracing::info!(
-                deficit = self.deficit(c),
+                deficit,
                 overrun = self.overrun(c),
+                seconds = self.lost_seconds().map_or(0, |s| s.0),
+                load = self.load().map(|l| (l * 1000.0) as u64),
                 need,
                 steps = steps.len(),
                 free_only = free,
@@ -609,33 +779,48 @@ impl Governor {
             self.quiet_until = now + self.plan.window;
             return self.next_queued(now, c);
         }
+        // The step up that gives the most picture back for the work it adds, in the highest
+        // priority that has one: of those whose work the room measured holds (where the hub
+        // does not measure its ticks, of all: the back-off of `recover` is then all there
+        // is).
+        let up = |x: &Candidate| {
+            let (a, b) = (x.ladder.get(x.rung)?, x.ladder.get(x.rung.checked_sub(1)?)?);
+            Some((
+                b.detail.saturating_sub(a.detail),
+                b.mbs.saturating_sub(a.mbs).max(1),
+            ))
+        };
+        let room = self.room(deficit, c);
+        let pick = c
+            .iter()
+            .filter(|x| x.encoding)
+            .filter_map(|x| Some((x, up(x)?)))
+            .filter(|(_, (_, w))| room.is_none_or(|r| *w <= r))
+            .max_by(|(x, (ga, wa)), (y, (gb, wb))| {
+                let l = u128::from(*ga) * u128::from(*wb);
+                let r = u128::from(*gb) * u128::from(*wa);
+                x.priority
+                    .cmp(&y.priority)
+                    .then(l.cmp(&r))
+                    .then(wb.cmp(wa))
+                    .then(y.id.cmp(&x.id))
+            })
+            .map(|(x, _)| x);
+        let Some(pick) = pick else {
+            // (no step fits now: the room is to be there for all of `recover`, not in one
+            // window of it. The load measured moves with nothing changed; a step up made
+            // in a window that happened to read low is stepped down again in one that
+            // reads high, the plant, 2026-12-02.)
+            if room.is_some() {
+                self.last_shed = now;
+            }
+            return None;
+        };
         if now >= self.last_shed + self.recover && now >= self.last_move + self.recover {
-            // the step up that gives the most picture back for the work it adds, in the
-            // highest priority that has one
-            let up = |x: &Candidate| {
-                let (a, b) = (x.ladder.get(x.rung)?, x.ladder.get(x.rung.checked_sub(1)?)?);
-                Some((
-                    b.detail.saturating_sub(a.detail),
-                    b.mbs.saturating_sub(a.mbs).max(1),
-                ))
-            };
-            let pick = c
-                .iter()
-                .filter(|x| x.encoding)
-                .filter_map(|x| Some((x, up(x)?)))
-                .max_by(|(x, (ga, wa)), (y, (gb, wb))| {
-                    let l = u128::from(*ga) * u128::from(*wb);
-                    let r = u128::from(*gb) * u128::from(*wa);
-                    x.priority
-                        .cmp(&y.priority)
-                        .then(l.cmp(&r))
-                        .then(wb.cmp(wa))
-                        .then(y.id.cmp(&x.id))
-                })
-                .map(|(x, _)| x)?;
             if !pick.ready {
                 return None;
             }
+            self.undo = Some((self.last_move, self.last_up));
             self.last_up = Some(now);
             self.moved(now, pick.id);
             return Some(Step::Up(pick.id, pick.rung - 1));
