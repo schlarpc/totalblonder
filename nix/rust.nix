@@ -65,7 +65,10 @@ in
     variants.default.packages = false;
     variants.verus = {
       mode = "check";
-      packages = [ "tb-pool" ];
+      packages = [
+        "tb-pool"
+        "tb-m2v-rate"
+      ];
       rustcWrapper = "${proofs.driver}";
       sideFiles = [ ".vir" ];
     };

@@ -1959,6 +1959,7 @@ dependencies = [
  "tb-golden",
  "tb-kernel-abi",
  "thiserror 2.0.21",
+ "vstd",
 ]
 
 [[package]]

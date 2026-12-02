@@ -7,8 +7,16 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+# The buffer model (src/vbv.rs) and the integer decisions of rate control (src/decide.rs) are
+# verified by Verus against contracts written from H.262 Annex C (contracts/blind.rs): the
+# `verus` variant of the `proofs` workspace (nix/rust.nix). The server's build erases them.
+[package.metadata.verus]
+verify = true
+
 [dependencies]
 tb-kernel-abi.workspace = true
+# Verus's library, of the release that checks the proofs (nix/verus.nix fails when they differ).
+vstd = "=0.0.0-2026-11-29-0413"
 thiserror.workspace = true
 
 [dev-dependencies]
