@@ -1434,8 +1434,7 @@ impl Encoder {
     /// A repeat made on the host never applies a change.
     pub fn set_rate(&mut self, s: SessionId, bps: u64, at_gop: bool) -> Result<u32, EncoderError> {
         self.between_ticks()?;
-        let (si, bi) = self.pair(s)?;
-        let _ = bi;
+        let (si, _) = self.pair(s)?;
         let se = &mut self.sessions[si];
         // (before the first picture the floor is the rate that carries it: `start_floor`)
         se.pending_rate = se.rc.admit_rate(bps);
