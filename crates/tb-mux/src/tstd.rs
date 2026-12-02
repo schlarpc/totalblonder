@@ -16,6 +16,8 @@
 
 use vstd::prelude::*;
 
+// (the contracts are used in specifications only, which the plain build erases)
+#[allow(unused_imports)]
 use crate::contracts as c;
 
 // Verus does not read constants of crates it does not verify: the value is repeated here and

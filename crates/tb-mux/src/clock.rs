@@ -19,6 +19,8 @@ use tb_ts::Stc;
 use vstd::prelude::*;
 
 use crate::bucket::div_ceil;
+// (the contracts are used in specifications only, which the plain build erases)
+#[allow(unused_imports)]
 use crate::contracts as c;
 
 // Verus does not read constants of crates it does not verify: the values are repeated here
@@ -271,8 +273,7 @@ impl SlotClock {
             ;
         }
         // (was `(…).div_ceil(u128::from(bps)) as u64`)
-        #[verifier::truncate]
-        (div_ceil(u128::from(packets) * BITS * u128::from(STC_HZ), u128::from(bps)) as u64)
+        div_ceil(u128::from(packets) * BITS * u128::from(STC_HZ), u128::from(bps)) as u64
     }
 }
 

@@ -73,7 +73,12 @@ use tb_ts::packet::{Adaptation, MAX_PAYLOAD};
 use tb_ts::pes::{self, Cursor, StreamId, VideoStreamNumber};
 use tb_ts::{Cc, Packet, Pid, STC_HZ, Stc};
 
+use vstd::prelude::*;
+
 use crate::bucket::{LeakMb, Leaky, Tokens};
+// (the contracts are used in specifications only, which the plain build erases)
+#[allow(unused_imports)]
+use crate::contracts as c;
 use crate::carousel::{Carousel, Periods, SttConfig, TableStat, WallClock};
 use crate::clock::{SlotClock, TsRate};
 use crate::dry::DryHistogram;
@@ -81,6 +86,63 @@ use crate::repeat::{Tracker, end_code, first_field_top, resumable};
 use crate::tstd::{AC3_BUFFER_BYTES, EAC3_BUFFER_BYTES, Multiplex, VideoCodec, VideoTstd};
 
 const MS: u64 = STC_HZ / 1000;
+
+verus! {
+
+/// Whether a program's PCR is due in the slot at `now` (`Mux::pcr`; was written out there):
+/// "due one slot early, so the interval between PCR values never exceeds it". `last` is the
+/// value of its last PCR, `slot` the ticks of a slot rounded up.
+///
+/// `delta` (ghost) is what the PCR of a slot is ahead of the slot's start: the 80 bits
+/// before the byte with the last bit of the PCR base (`SlotClock::pcr_stc`), `80 × 27e6 / R`
+/// ticks: 56 at 38.8 Mbit/s, 2,160 at 1 Mbit/s.
+///
+/// The blind contract (`c::pcr_decision_ok`, H.222.0 §2.7.2) is: if the PCR would be more
+/// than 0.1 s after the last when sent in the NEXT slot, it is due now, for every legal
+/// `interval` (`Mux::new`: at most 100 ms) and every legal carrier rate. The body FAILS it
+/// (a Verus error with only `interval <= 2_700_000` required): the 64 ticks it allows cover
+/// `delta` only from 33.75 Mbit/s up. It holds, and is checked, where
+/// `delta + interval <= 2_700_064`.
+fn pcr_due(now: u64, slot: u64, last: u64, interval: u64, Ghost(delta): Ghost<int>) -> (due: bool)
+    requires
+        now <= 0x7fff_ffff_ffff_ffff,
+        last <= 0x7fff_ffff_ffff_ffff,
+        slot <= 0xffff_ffff,
+        0 < interval <= 2_700_000,
+        0 <= delta,
+        delta + interval <= 2_700_064,
+    ensures
+        due == (now + slot + 64 >= last + interval),
+        c::pcr_decision_ok(last as int, now + delta, 0, slot as int, due),
+{
+    now + slot + 64 >= last + interval
+}
+
+/// Whether an access unit that needs `needs` ticks from `now` is late for its decoding time
+/// `dts` (`Mux::video`; was written out there). `needs` is at least `pk` slots, `pk` an upper
+/// bound of its packets.
+///
+/// The blind contract (`c::late_decision_ok`, H.222.0 §2.4.2.6, EBn shall not underflow) has
+/// two directions. MUST drop what cannot arrive even with every slot: checked here, with
+/// `through` (the last byte's way through TBn and MBn) taken as 0, which the code does not
+/// count. MUST NOT drop what arrives in time at its rate: the body does not keep that, by
+/// design (`pk` counts 176 bytes a packet and one packet more); not stated.
+fn late(now: u64, needs: u64, dts: u64, Ghost(k): Ghost<int>, Ghost(slot): Ghost<int>) -> (dropped: bool)
+    requires
+        now <= 0x7fff_ffff_ffff_ffff,
+        needs <= 0x7fff_ffff_ffff_ffff,
+        0 <= k,
+        0 <= slot,
+        // the caller's `needs`: at least a slot for each packet
+        needs >= k * slot,
+    ensures
+        dropped == (now + needs > dts),
+        now + k * slot + 0 > dts ==> dropped,
+{
+    now + needs > dts
+}
+
+} // verus!
 
 /// How long before the largest DTS already sent on a video PID the next PES's first byte has
 /// left the mux at the latest, 27 MHz ticks: 66.7 ms, two frame periods at 29.97 Hz (the
@@ -2090,7 +2152,7 @@ impl Mux {
             .filter_map(|(i, p)| match p.video.last_pcr {
                 None => Some((0, i)),
                 // Due one slot early, so the interval between PCR values never exceeds it.
-                Some(l) if now + slot + 64 >= l + p.pcr_interval => Some((l, i)),
+                Some(l) if pcr_due(now, slot, l, p.pcr_interval, Ghost::assume_new()) => Some((l, i)),
                 _ => None,
             })
             .min()?;
@@ -2447,7 +2509,7 @@ impl Mux {
                         // counts, it is delivered first; but no faster than a packet a slot)
                         pace(&mut v.tokens, v.cfg.rate_bps, h.max_bps, now);
                         let needs = v.tokens.time_for(now, pk).max(pk * slot);
-                        if now + needs > h.dts.0 {
+                        if late(now, needs, h.dts.0, Ghost::assume_new(), Ghost::assume_new()) {
                             p.stats.last_late = Some(LateAu {
                                 bytes: h.data.len(),
                                 keyframe: h.keyframe,

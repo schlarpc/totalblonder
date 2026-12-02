@@ -68,6 +68,7 @@ in
       packages = [
         "tb-pool"
         "tb-m2v-rate"
+        "tb-mux"
         "tb-statmux"
       ];
       rustcWrapper = "${proofs.driver}";

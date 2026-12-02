@@ -1,0 +1,346 @@
+//! What the contracts written from the standards before the code was read
+//! (`contracts/blind.rs`) found in the code. Each test states the standard's rule on the
+//! mux's own output with the smallest input found, and FAILS today: all are `#[ignore]`d.
+//! Run with `cargo test -p tb-mux --test blind_findings -- --ignored`.
+#![allow(clippy::unwrap_used, clippy::expect_used, missing_docs)]
+
+mod common;
+
+use common::*;
+use tb_mux::carousel::Carousel;
+use tb_mux::*;
+use tb_psip::build::{Table, TableKind, TableSet};
+use tb_ts::section::{Kind, Long, Section, TableId};
+use tb_ts::{Packet, Pid, STC_HZ, Stc};
+
+fn pid_of(p: &Packet) -> u16 {
+    u16::from_be_bytes([p.0[1], p.0[2]]) & 0x1FFF
+}
+
+/// A buffer of the T-STD in the standard's units, exact: `size` bytes, drained at `rate`
+/// bit/s while it holds anything; a transport packet enters whole (188 bytes) at the start
+/// of its slot (the convention of the code under test; over the slot would be kinder by a
+/// few bytes at most).
+struct Std {
+    size: u128,
+    rate: u128,
+    level: u128, // bits × 27 000 000
+    at: u64,
+    worst: u128,
+}
+
+impl Std {
+    fn new(size_bytes: u64, rate: u64) -> Self {
+        Std {
+            size: u128::from(size_bytes) * 8 * u128::from(STC_HZ),
+            rate: u128::from(rate),
+            level: 0,
+            at: 0,
+            worst: 0,
+        }
+    }
+    fn packet(&mut self, now: u64) {
+        self.level = self
+            .level
+            .saturating_sub(u128::from(now.saturating_sub(self.at)) * self.rate);
+        self.at = now;
+        self.level += 188 * 8 * u128::from(STC_HZ);
+        self.worst = self.worst.max(self.level);
+    }
+    /// The most it held, bytes (rounded up).
+    fn worst_bytes(&self) -> u64 {
+        self.worst.div_ceil(8 * u128::from(STC_HZ)) as u64
+    }
+    fn size_bytes(&self) -> u64 {
+        (self.size / (8 * u128::from(STC_HZ))) as u64
+    }
+}
+
+/// The PMT of program 1 as `tables(1)` has it, with `body` bytes of descriptors more: two
+/// transport packets, as a program with several audio tracks has (SPEC §6.5: "a PMT may take
+/// two").
+fn fat_pmt(set: &TableSet, body: usize) -> Table {
+    let old = set
+        .tables
+        .iter()
+        .find(|t| matches!(t.kind, TableKind::Pmt(_)))
+        .unwrap();
+    let section = Section::long(
+        Kind::Psi,
+        Long {
+            table_id: TableId::PMT,
+            extension: 1,
+            version: old.version.next(),
+            current: true,
+            number: 0,
+            last: 0,
+        },
+        &vec![0xAA; body],
+    )
+    .unwrap();
+    assert_eq!(section.packets(), 2);
+    Table {
+        pid: old.pid,
+        kind: old.kind,
+        version: old.version.next(),
+        sections: vec![section],
+    }
+}
+
+/// H.222.0 §2.4.2.3: "Complete transport stream packets containing system information, for
+/// the program selected for decoding, enter the system transport buffer, TBsys … whose PID
+/// values are 0 … and all transport stream packets identified via the program association
+/// table as having the program_map_PID value for the selected program"; "The transport
+/// buffer size is fixed at 512 bytes"; §2.4.2.6: "TBn and TBsys shall not overflow".
+///
+/// One program. Its PMT is two packets and is switched to (`Carousel::switch`, what
+/// `Mux::pmt_at` does at any change of a stream) in the slot a PAT went: PAT, PMT, PMT in
+/// three slots are 564 bytes less 10 drained. The carousel admits each against a transport
+/// buffer of its own PID.
+#[test]
+#[ignore = "finding 1: TBsys is per program in H.222.0, the carousel admits per PID"]
+fn tbsys_of_a_program_holds_the_pat_and_its_pmt() {
+    let clock = SlotClock::new(TsRate::DEFAULT, Stc(0));
+    let set = tables(1);
+    let pmt = fat_pmt(&set, 200);
+    let mut car = Carousel::new(Periods::default(), 1, None);
+    car.set(&set, 0, |_| Some(0));
+    let mut tbsys = Std::new(512, 1_000_000);
+    let mut switched = false;
+    for n in 0..30_000u64 {
+        let now = clock.stc(n).0;
+        let Some(p) = car.next_packet(now, None) else {
+            continue;
+        };
+        let pid = pid_of(&p);
+        if pid == 0 || pid == pmt.pid.get() {
+            tbsys.packet(now);
+        }
+        if pid == 0 && !switched && n > 5_000 {
+            switched = car.switch(&pmt, now);
+        }
+    }
+    assert!(switched);
+    assert!(
+        tbsys.worst_bytes() <= tbsys.size_bytes(),
+        "TBsys of program 1 held {} bytes of 512",
+        tbsys.worst_bytes()
+    );
+}
+
+/// A/65 §7.1 and SCTE 54 §7.8.1.2: each PSIP PID "shall adhere to an STD model with …
+/// sb_leak_rate 625 (250,000 bps), sb_size 1024"; H.222.0 §2.6.30: "bytes of transport
+/// stream packets of the associated program element(s) … are input to a buffer SBn … The
+/// buffer SBn shall never overflow". The carousel counts 184 bytes a packet.
+///
+/// A guide alone on its PID (no PAT, PMT or base PID beside it, so the budget of all tables
+/// leaves the PID more than 250 kbit/s).
+#[test]
+#[ignore = "finding 2: the smoothing buffer takes whole packets (188 bytes), the carousel counts 184"]
+fn the_smoothing_buffer_of_a_psip_pid_takes_whole_packets() {
+    let clock = SlotClock::new(TsRate::DEFAULT, Stc(0));
+    let mut set = flood_tables(1);
+    set.tables.retain(|t| matches!(t.kind, TableKind::Eit(0)));
+    assert_eq!(set.tables.len(), 1);
+    let pid = set.tables[0].pid.get();
+    let mut periods = Periods::default();
+    periods.eit0 = MS; // always due
+    let mut car = Carousel::new(periods, 1, None);
+    car.set(&set, 0, |_| Some(0));
+    let mut sb = Std::new(1024, 250_000);
+    for n in 0..(5 * 25_798u64) {
+        let now = clock.stc(n).0;
+        if let Some(p) = car.next_packet(now, None) {
+            assert_eq!(pid_of(&p), pid);
+            sb.packet(now);
+        }
+    }
+    assert!(
+        sb.worst_bytes() <= sb.size_bytes(),
+        "the smoothing buffer of PID {pid:#x} held {} bytes of 1024",
+        sb.worst_bytes()
+    );
+}
+
+/// The same with every table of a carrier (the flood of `flood_tables`): whether the budget
+/// of all tables keeps a guide PID under its 250 kbit/s by itself.
+#[test]
+#[ignore = "finding 2, on a whole table set"]
+fn the_smoothing_buffers_of_a_whole_table_set() {
+    let clock = SlotClock::new(TsRate::DEFAULT, Stc(0));
+    let set = flood_tables(2);
+    let mut car = Carousel::new(Periods::default(), 2, None);
+    car.set(&set, 0, |n| Some(usize::from(n) - 1));
+    let mut sb: std::collections::HashMap<u16, Std> = std::collections::HashMap::new();
+    for n in 0..(20 * 25_798u64) {
+        let now = clock.stc(n).0;
+        if let Some(p) = car.next_packet(now, None) {
+            let pid = pid_of(&p);
+            if pid == 0x1FFB || (0x1D00..=0x1E80).contains(&pid) {
+                sb.entry(pid)
+                    .or_insert_with(|| Std::new(1024, 250_000))
+                    .packet(now);
+            }
+        }
+    }
+    for (pid, b) in &sb {
+        assert!(
+            b.worst_bytes() <= 1024,
+            "the smoothing buffer of PID {pid:#x} held {} bytes of 1024",
+            b.worst_bytes()
+        );
+    }
+}
+
+/// H.264 Table A-1 has levels 6, 6.1 and 6.2 (level_idc 60, 61, 62; MaxBR 240 000, 480 000,
+/// 800 000); `avc_level_limits` says "None for a level H.264 does not define".
+#[test]
+#[ignore = "finding 3: levels 6 to 6.2 of H.264 Table A-1 are missing"]
+fn h264_levels_6_have_limits() {
+    assert_eq!(tb_mux::tstd::avc_level_limits(60), Some((240_000, 240_000)));
+    assert_eq!(tb_mux::tstd::avc_level_limits(61), Some((480_000, 480_000)));
+    assert_eq!(tb_mux::tstd::avc_level_limits(62), Some((800_000, 800_000)));
+    assert!(VideoTstd::h264(100, 60, None).is_some());
+}
+
+fn one_program(rate: TsRate, pcr_interval: u64, rx_bps: u64, es_bps: u64) -> Mux {
+    let mut m = Mux::new(MuxConfig {
+        rate,
+        stc0: Stc(1_000_000_000),
+        programs: vec![ProgramConfig {
+            key: ProgramKey(0),
+            number: 1,
+            video: VideoConfig {
+                pid: Pid::new(0x31).unwrap(),
+                rx_bps,
+                rate_bps: ts_rate_for(es_bps, 30_000, 1001, 30),
+                buffer_delay: D,
+                es_priority_on_key: false,
+                codec: tb_mux::VideoCodec::Mpeg2,
+                mb: None,
+            },
+            audio: vec![],
+            pcr_interval,
+        }],
+        periods: Periods::default(),
+        stt: None,
+        queue_limit: 64,
+        token_depth: 2,
+    })
+    .expect("a PCR interval of 100 ms is accepted");
+    m.set_tables(&tables(1));
+    m
+}
+
+/// The gaps between the PCRs of PID 0x31 in the output, by their own values (27 MHz).
+fn run_pcr(m: &mut Mux, es_bps: u64, seconds: u64) -> u64 {
+    let mut enc = FakeVideo {
+        t0: 1_000_000_000 + D + 10 * MS,
+        coded: 0,
+        es_bps,
+    };
+    let mut next = enc.next_au();
+    let (mut last, mut worst) = (None::<u64>, 0u64);
+    let slots = seconds * m.clock().rate().bps() / 1504;
+    for _ in 0..slots {
+        let now = m.clock().stc(m.slot()).0;
+        while next.dts.0 <= now + D + 40 * MS {
+            let _ = m.push_video(ProgramKey(0), next);
+            next = enc.next_au();
+        }
+        let (n, p) = m.next_slot();
+        // adaptation field with PCR_flag on the video PID
+        if pid_of(&p) == 0x31 && p.0[3] & 0x20 != 0 && p.0[4] >= 7 && p.0[5] & 0x10 != 0 {
+            let v = m.clock().pcr_stc(n).0;
+            if let Some(l) = last {
+                worst = worst.max(v - l);
+            }
+            last = Some(v);
+        }
+    }
+    worst
+}
+
+/// H.222.0 §2.7.2: "the time interval between the bytes containing the last bit of
+/// program_clock_reference_base fields in successive occurrences of the PCRs … shall be less
+/// than or equal to 0.1 s". `Mux::new` accepts `pcr_interval` up to 100 ms, and the
+/// configuration `tuning.output.pcr_interval_ms` up to 100 with `carrier_rate_bps` from
+/// 1 Mbit/s. A PCR is due "one slot early" with 64 ticks allowed for the PCR's byte in its
+/// packet; that byte is 80 bits in, more than 64 ticks below 33.75 Mbit/s, so at exactly
+/// 100 ms and a slow carrier the PCR after a slot that was just not due is over 0.1 s
+/// (2,700,432 ticks at 2 Mbit/s; at 38.8 Mbit/s 2,699,177 and at 26.97 Mbit/s 2,699,672 in
+/// 30 s, within).
+#[test]
+#[ignore = "finding 4: a PCR interval of 100 ms on a slow carrier exceeds 0.1 s on the wire"]
+fn a_pcr_interval_of_100_ms_keeps_0_1_s() {
+    let mut m = one_program(TsRate::new(2_000_000).unwrap(), 100 * MS, 18_000_000, 1_000_000);
+    let worst = run_pcr(&mut m, 1_000_000, 30);
+    assert!(worst > 0);
+    assert!(
+        worst <= STC_HZ / 10,
+        "a PCR came {worst} ticks after the one before (0.1 s is 2,700,000)"
+    );
+}
+
+/// The longest start-to-start gap of any PMT of `n` programs over ten seconds.
+fn worst_pmt_gap(n: u16) -> u64 {
+    let clock = SlotClock::new(TsRate::DEFAULT, Stc(0));
+    let set = tables(n);
+    let mut car = Carousel::new(Periods::default(), usize::from(n), None);
+    car.set(&set, 0, |p| Some(usize::from(p) - 1));
+    for s in 0..(10 * 25_798u64) {
+        let _ = car.next_packet(clock.stc(s).0, None);
+    }
+    let pmt: Vec<u16> = set
+        .tables
+        .iter()
+        .filter(|t| matches!(t.kind, TableKind::Pmt(_)))
+        .map(|t| t.pid.get())
+        .collect();
+    car
+        .stats()
+        .iter()
+        .filter(|s| pmt.contains(&s.pid.get()))
+        .map(|s| s.max_gap)
+        .max()
+        .unwrap()
+}
+
+/// A/53-3 §5.4.1 and SCTE 54 §7.5: a PMT's next occurrence at most 400 ms after the last
+/// byte of the one before, for any number of programs. The carousel's budget is a constant
+/// (`TABLE_BUDGET_BPS`), a PMT is at least a packet per program per period, and nothing
+/// refuses a carrier whose base tables need more.
+#[test]
+#[ignore = "finding 5: the tables' budget is fixed, the number of programs is not"]
+fn every_pmt_within_400_ms_with_many_programs() {
+    // 37 programs keep it (392 ms), 38 do not (414 ms)
+    let worst = worst_pmt_gap(38);
+    assert!(worst <= 400 * MS, "a PMT came {} ms after the one before", worst / MS);
+}
+
+/// No public function refuses a delivery rate of 0 after `Mux::new`
+/// (`Mux::set_video_rate`). With the credit of an idle bucket an access unit of a packet or
+/// two still starts, and its model time is `from + SlotClock::ticks_for(packets, 0)`, which
+/// is `u64::MAX`: an overflow (a panic where overflow is checked).
+#[test]
+#[ignore = "unmet precondition (met by the server): a video rate of 0 overflows the model time"]
+fn a_video_rate_of_zero_does_not_panic() {
+    let mut m = mux(1, 4_000_000);
+    m.set_video_rate(ProgramKey(0), 0);
+    let t = m.clock().stc(m.slot()).0;
+    m.push_video(
+        ProgramKey(0),
+        VideoAu {
+            data: vec![0; 100],
+            pts: Stc(t + D / 2),
+            dts: Stc(t + D / 2),
+            keyframe: true,
+            reconfig: None,
+            max_bps: None,
+        },
+    )
+    .unwrap();
+    for _ in 0..30_000 {
+        m.next_slot();
+    }
+}

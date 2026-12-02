@@ -33,7 +33,12 @@ use tb_psip::gps::{DstRule, GpsSeconds, LeapSeconds};
 use tb_ts::section::{Cursor, Section};
 use tb_ts::{Cc, Packet, Pid, STC_HZ};
 
+use vstd::prelude::*;
+
 use crate::bucket::{Leaky, Tokens};
+// (the contracts are used in specifications only, which the plain build erases)
+#[allow(unused_imports)]
+use crate::contracts as c;
 
 const MS: u64 = STC_HZ / 1000;
 
@@ -255,6 +260,120 @@ pub struct Carousel {
     /// STT instances skipped for want of a wall clock.
     pub stt_without_clock: u64,
 }
+
+verus! {
+
+/// Every buffer of `v` is one `Leaky::new` made and its methods kept.
+pub open spec fn all_wf(v: Seq<Leaky>) -> bool {
+    forall|i: int| 0 <= i < v.len() ==> (#[trigger] v[i]).wf()
+}
+
+/// The system buffers of each program, in the terms of `contracts/blind.rs`.
+pub open spec fn sys_of(bsys: Seq<Leaky>, tbsys: Seq<Leaky>) -> Seq<c::SysM> {
+    Seq::new(bsys.len(), |i: int| c::SysM { tbsys: tbsys[i]@, bsys: bsys[i]@ })
+}
+
+/// The admission of one table packet of a PID at `now` (`Carousel::next_packet`): its
+/// transport buffer, its smoothing buffer when it is a PSIP PID, and the Bsys of every
+/// program it feeds, in this order, stopping at the first that refuses. (Was written out in
+/// `next_packet`; `feeds.iter().all(|&b| bsys.get_mut(b).is_some_and(|l| l.admits(now,
+/// 184)))` is the loop.)
+///
+/// The blind contract is `r ==> c::carousel_may_send(sys_of(bsys, tbsys), feeds, sb, now,
+/// 184)`. The body FAILS it in two clauses, each seen as a Verus error on this function with
+/// that postcondition (see the report):
+/// - TBsys of each program fed (`buf_fits(tbsys[b], now, 188)`): not checked here at all; the
+///   PID's own `tb` is checked in its place;
+/// - the smoothing buffer takes the whole packet (`buf_fits(sb, now, 188)`): 184 is checked.
+/// What is stated below is what the body does, so that the rest is checked.
+fn admitted(
+    tb: &mut Leaky,
+    smoothing: &mut Option<Leaky>,
+    feeds: &Vec<usize>,
+    bsys: &mut Vec<Leaky>,
+    now: u64,
+) -> (r: bool)
+    requires
+        old(tb).wf(),
+        match *old(smoothing) {
+            Some(s) => s.wf(),
+            None => true,
+        },
+        all_wf(old(bsys)@),
+    ensures
+        final(tb).wf(),
+        match *final(smoothing) {
+            Some(s) => s.wf(),
+            None => true,
+        },
+        final(smoothing).is_some() == old(smoothing).is_some(),
+        all_wf(final(bsys)@),
+        final(bsys)@.len() == old(bsys)@.len(),
+        r ==> c::buf_fits(old(tb)@, now as int, 188),
+        r ==> match *old(smoothing) {
+            Some(s) => c::buf_fits(s@, now as int, 184),
+            None => true,
+        },
+        r ==> forall|k: int|
+            0 <= k < feeds@.len() ==> (#[trigger] feeds@[k]) < old(bsys)@.len() && c::buf_fits(
+                old(bsys)@[feeds@[k] as int]@,
+                now as int,
+                184,
+            ),
+{
+    if !tb.admits(now, 188) {
+        return false;
+    }
+    match *smoothing {
+        Some(mut sb) => {
+            let ok = sb.admits(now, 184);
+            *smoothing = Some(sb);
+            if !ok {
+                return false;
+            }
+        },
+        None => {},
+    }
+    let mut k: usize = 0;
+    while k < feeds.len()
+        invariant
+            tb.wf(),
+            match *smoothing {
+                Some(s) => s.wf(),
+                None => true,
+            },
+            smoothing.is_some() == old(smoothing).is_some(),
+            all_wf(bsys@),
+            bsys@.len() == old(bsys)@.len(),
+            k <= feeds@.len(),
+            forall|j: int|
+                0 <= j < k ==> (#[trigger] feeds@[j]) < old(bsys)@.len() && c::buf_fits(
+                    old(bsys)@[feeds@[j] as int]@,
+                    now as int,
+                    184,
+                ),
+            // a buffer already asked is the same buffer later (`admits` only drains to `now`)
+            forall|i: int|
+                0 <= i < bsys@.len() ==> (#[trigger] bsys@[i])@ == old(bsys)@[i]@ || bsys@[i]@
+                    == c::buf_at(old(bsys)@[i]@, now as int),
+        decreases feeds@.len() - k,
+    {
+        let b = feeds[k];
+        if b >= bsys.len() {
+            return false;
+        }
+        let mut l = bsys[b];
+        let ok = l.admits(now, 184);
+        bsys.set(b, l);
+        if !ok {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+} // verus!
 
 fn is_psip(pid: Pid) -> bool {
     pid == Pid::PSIP_BASE || (0x1D00..=0x1E80).contains(&pid.get())
@@ -565,19 +684,8 @@ impl Carousel {
             if best.is_some_and(|(k, _)| k <= key) {
                 continue;
             }
-            if !q.tb.admits(now, 188) {
-                continue;
-            }
-            if let Some(sb) = &mut q.smoothing
-                && !sb.admits(now, 184)
-            {
-                continue;
-            }
-            if !q
-                .bsys
-                .iter()
-                .all(|&b| self.bsys.get_mut(b).is_some_and(|l| l.admits(now, 184)))
-            {
+            // (the three checks that were here, in their order: `admitted`)
+            if !admitted(&mut q.tb, &mut q.smoothing, &q.bsys, &mut self.bsys, now) {
                 continue;
             }
             // The guide spends only what the base tables have left in a full bucket; a switch
