@@ -1539,6 +1539,50 @@ thread's wake.
   before, 17 s after it was refused); the hour without Plex beside it; the final build
   deployed (production runs f6be818).
 
+### 1.6n The late ticks at 64 programs: what they were (2026-12-02) **[measured; three causes changed, not zero]**
+
+Three runs of 15 minutes of §1.6m's line-up on nixark in place of the service, without the
+modulator (`rf64x.toml`), each with a late or held tick's own account in the log
+(`video tick: where its time went`: the thread's CPU time against the clock, its context
+switches and faults, the program whose turn was the longest, the encoder's phases, the CPUs).
+After 120 s, over 760 s:
+
+| Run (UTC) | Build | Steps down | Late ticks | Pictures given up | Mean tick | Each second's longest tick, median |
+|---|---|---|---|---|---|---|
+| r6, 16:44 | 85b6ee7 and the account | 22 | 65 | 54 | 9.0 ms | 11.8 ms |
+| r7, 17:04 | and a grid origin a program | 18, and 4 at 13 min | 58 | 111 | 10.0 ms | 12.4 ms |
+| r8, 17:21 | and the timely threads off the card's CPU | 18 | 15 | 55 | 10.0 ms | 12.7 ms |
+
+- **The slates at a start.** The six late ticks a second apart in the first seconds of every
+  run were the 64 slates stepping their marker on the same tick: 8 ms of the thread's own CPU
+  before the encoder was called (r6: `prepare_us` 8,076 and 8,845 with as much CPU time, no
+  fault, no switch). A slate now steps at its own instant of the second
+  (`Slate::stepping_as`). Not looked at on the plant after the change (r7 and r8 started
+  with the inputs already there).
+- **Every 30-frame program on the even ticks.** Their grids all started at frame 0, so an
+  even tick coded 64 pictures and an odd one the 60-frame programs' only (r6: `programs=64`
+  and `programs=26`). Now a program's grid has its own origin (`video::grid_origin`), the
+  programs of a format taking the ticks in turn: 43 and 44 pictures a tick in r7. The
+  governor stopped four steps earlier with it (18 of 48), and so the ticks are as full as
+  before: it steps until the loss is not steady, wherever that is.
+- **The card's interrupt.** The card has one interrupt and nixark routes it to CPU 3. Of
+  r6's and r7's late ticks more than half ran on CPU 3 from wake to end, with 3.5 to 4.5 ms
+  of the thread's CPU in the encoder's part against 1.5 to 2.7 ms on another CPU, and none of
+  the ticks reported for another reason was there. The timely threads now leave the CPUs
+  that take the card's interrupts (`Crew::spawn_timely`, read from `/proc/irq` at the
+  start): 15 late ticks in r8 against 58.
+- **What is left (r8's 15).** A turn of one program held for 1 to 4 ms where the thread gave
+  the CPU up or lost it (`longest_turn_us` 3,985 with two waits; 1,358 and 1,024 with three
+  preemptions); the pictures' choice taking 3.5 ms of CPU once; one plan's submit held in
+  the driver for 22.7 ms (17:34:09, three late ticks); and ticks 1 to 2 ms over with nothing
+  to tell them from the others. With each second's longest tick at 12.7 ms of 12.9 any of
+  these ends a tick late. **Not done:** room kept below the limit by the governor (it has
+  `headroom_share` for the size of a decision, and none for where it stops); the 7 to 21 ms
+  holds of §1.6m's hour did not come in these three runs (5.9 ms the longest), so their
+  account is still to be read; the hour; RF.
+- The switch tests on an AMD card with the grid origins: reload 15 passed
+  (`TB_RELOAD_TEST_GPU=hip`).
+
 ### 1.7 The modulator
 
 | Item | State |

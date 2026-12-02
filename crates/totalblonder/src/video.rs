@@ -3908,12 +3908,8 @@ pub fn run<D: SurfaceDevice>(
                     encode_us = encoded.duration_since(submitted).as_micros() as u64,
                     convert_finish_us = ended.duration_since(encoded).as_micros() as u64,
                     period_us = tick / 27,
-                    // TODO: not explained at 50 programs on nixark: 5 to 55 of these an hour, each
-                    // with `woke_late_us` of 5 to 9 ms (the thread is SCHED_FIFO and was simply not
-                    // run) and a few dozen pictures not coded. Nothing in the server happens at
-                    // those times. The machine is a KVM guest that shares its cores (Plex, jellyfin);
-                    // that it is the host has been assumed, not shown (`perf sched` on the guest, steal
-                    // time in /proc/stat around a late tick).
+                    // (what the thread used in it is in the line below; STATUS §1.6n has what
+                    // the late ticks at 64 programs were, and what is left)
                     "video tick ended after its deadline"
                 );
             }
