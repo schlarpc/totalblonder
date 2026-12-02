@@ -21,10 +21,22 @@
 //! When the inputs on the card are late, one goes to software: the one that takes the most
 //! off the card among those a software decoder holds. When the machine has no cores to
 //! spare, the input of the lowest priority goes to key frames instead; and a software input
-//! that is late by itself goes to key frames, since its decoder is not enough for it. One move at a time, then a wait to see what it
-//! did. After a minute without late pictures one input goes back up a place; one that had to
-//! come down again soon after is held down for twice as long the next time, up to half an
-//! hour, so that a plant at its limit settles instead of trying for ever.
+//! that is late by itself goes to key frames, since its decoder is not enough for it. One
+//! move at a time, then a wait to see what it did. After a minute without late pictures one
+//! input goes back up a place; one that had to come down again soon after is held down for
+//! twice as long the next time, up to half an hour, so that a plant at its limit settles
+//! instead of trying for ever.
+//!
+//! No place is one an input cannot leave. Whatever brought an input down, it goes up again
+//! when its hold is over, no place is behind and there is room above it (cores for software,
+//! the card's decoder for the card): also an input that was late in software by itself,
+//! which is tried there again, at its doubling hold. What was measured once may have been
+//! the moment's doing (the server's start, a busy minute), and an input left at key frames
+//! for good has been refused in all but name. (Seen on nixark: of 16 inputs of one kind in
+//! software, one was found late two seconds after the server's start and showed a picture
+//! every two seconds for the twenty minutes the run lasted.) And an input's first pictures
+//! are not counted, as those after a move are not ([`Policy::grace`]): its decoder has just
+//! been opened, as have those of every other input when the server starts.
 //!
 //! Going up is a trial of the place, not of the input: the one that comes down when the trial
 //! fails is the one that frees the most, seldom the one that went up. So the wait before the
@@ -84,9 +96,10 @@ pub struct Policy {
     pub clean: Duration,
     /// The longest an input is held down.
     pub hold_max: Duration,
-    /// How long after its move an input's pictures are not counted. A move makes the worker
-    /// open the decoder anew in the other place: pictures stop until the next key frame, and
-    /// the first ones after it may be late. Those are the move's doing, not the new place's.
+    /// How long after its move, and after it came, an input's pictures are not counted. A
+    /// move makes the worker open the decoder anew in the other place: pictures stop until
+    /// the next key frame, and the first ones after it may be late. Those are the move's
+    /// doing, not the new place's.
     /// (Seen on nixark: every input moved to software while the card was overloaded was
     /// found "late in software" at the very next step, four seconds later, and sent on to key
     /// frames, though each of them decodes in software at five times real time or more.)
@@ -149,7 +162,9 @@ struct Entry {
     hold_until: Instant,
     /// How long it is held the next time it comes down.
     hold: Duration,
-    /// It was late in software by itself: not tried there again.
+    /// It was late in software by itself, and has not kept up there since: the card gives
+    /// it to software last, and it goes there from key frames at its hold like any other
+    /// (it is never left at key frames for good).
     too_much_for_software: bool,
     /// Its pictures are not counted before this ([`Policy::grace`]).
     counted_from: Instant,
@@ -239,7 +254,9 @@ impl Governor {
             hold_until: now,
             hold: self.policy.clean,
             too_much_for_software: false,
-            counted_from: now,
+            // (its first pictures are the start's doing: its decoder is just open, and at
+            // the server's start so is every other input's)
+            counted_from: now + self.policy.grace,
             raise_below: self.policy.card_room,
         };
         match self.inputs.iter().position(Option::is_none) {
@@ -434,13 +451,15 @@ impl Governor {
         let soft_late = self.late_in_software();
         if card_behind || soft_late.is_some() {
             self.clean_since = now;
-            // behind soon after an input went up: the places are full, and the next trial
-            // waits twice as long
-            if let Some(t) = self.tried.take()
-                && now.duration_since(t) < self.wait * 2
-            {
-                self.wait = (self.wait * 2).min(self.policy.hold_max);
-            }
+        }
+        // The card behind soon after an input went up to it: it is full, and the next trial
+        // waits twice as long. (A software input late by itself says nothing of the places:
+        // its own hold doubles, and the others do not wait for it.)
+        if card_behind
+            && let Some(t) = self.tried.take()
+            && now.duration_since(t) < self.wait * 2
+        {
+            self.wait = (self.wait * 2).min(self.policy.hold_max);
         }
         if let Some(i) = soft_late {
             if let Some(e) = self.inputs[i].as_mut() {
@@ -565,7 +584,9 @@ impl Governor {
                 let to = match e.level {
                     // from key frames to where it may be: the card if it may, else software
                     Level::KeyFrames if e.top == Level::Card && card => Level::Card,
-                    Level::KeyFrames if room && !e.too_much_for_software => Level::Software,
+                    // (also one that was late there by itself: its hold, which doubles
+                    // each time it comes down again, is what keeps the trials apart)
+                    Level::KeyFrames if room => Level::Software,
                     Level::Software if card => Level::Card,
                     _ => return None,
                 };
@@ -581,9 +602,15 @@ impl Governor {
                 to,
                 why: "no place has been behind",
             });
+            if e.level == Level::Software {
+                // it kept up in software for as long as it was held there
+                e.too_much_for_software = false;
+            }
             e.level = to;
             e.raised = Some(now);
-            self.tried = Some(now);
+            if to == Level::Card {
+                self.tried = Some(now);
+            }
             e.seen.clear();
             e.counted_from = now + self.policy.grace;
             self.next_move = now + self.policy.settle;
@@ -844,5 +871,84 @@ mod tests {
         }
         // it stays in software: nothing went to key frames
         assert_eq!(g.counts().0, [0, 1, 1], "{:?}", g.take_moves());
+    }
+
+    /// What an input's decoder does in its first seconds is the start's doing, at the
+    /// server's start and for an input that comes later.
+    #[test]
+    fn the_first_pictures_of_an_input_are_not_counted() {
+        let t0 = Instant::now();
+        let mut g = Governor::new(Policy::new(2.0), t0);
+        g.set_idle(12.0);
+        let mut ids = vec![
+            g.enter("soft", 0, Level::Software, Level::Software, 0.3, t0),
+            g.enter("card", 0, Level::Card, Level::Card, 0.3, t0),
+        ];
+        // every picture of the first six seconds late, then none
+        run(&mut g, &ids, t0, 0, 6, |_, _| true);
+        run(&mut g, &ids, t0, 6, 94, |_, _| false);
+        assert!(g.take_moves().is_empty());
+        let c = g.enter(
+            "later",
+            0,
+            Level::Software,
+            Level::Software,
+            0.3,
+            secs(t0, 100.0),
+        );
+        ids.push(c);
+        run(&mut g, &ids, t0, 100, 6, |_, id| id == c);
+        run(&mut g, &ids, t0, 106, 94, |_, _| false);
+        assert!(g.take_moves().is_empty());
+        // (late after that is late)
+        run(&mut g, &ids, t0, 200, 10, |_, id| id == c);
+        assert_eq!(g.level(c), Some(Level::KeyFrames));
+    }
+
+    /// Whatever brought an input to key frames, it is back at the highest place it may
+    /// have once nothing is late and there is room: no place is one it cannot leave.
+    #[test]
+    fn an_input_at_key_frames_goes_back_up_when_it_can() {
+        for top in [Level::Software, Level::Card] {
+            // late in software by itself
+            let t0 = Instant::now();
+            let mut g = Governor::new(Policy::new(2.0), t0);
+            g.set_idle(12.0);
+            let id = g.enter("a", 0, Level::Software, top, 0.3, t0);
+            run(&mut g, &[id], t0, 0, 30, |_, _| true);
+            assert_eq!(g.level(id), Some(Level::KeyFrames), "{top:?}");
+            run(&mut g, &[id], t0, 30, 300, |_, _| false);
+            assert_eq!(g.level(id), Some(top), "{:?}", g.take_moves());
+        }
+        // the card behind and no cores to spare; then cores
+        let t0 = Instant::now();
+        let mut g = Governor::new(Policy::new(2.0), t0);
+        g.set_idle(0.0);
+        let id = g.enter("a", 0, Level::Card, Level::Card, 0.3, t0);
+        run(&mut g, &[id], t0, 0, 30, |_, _| true);
+        assert_eq!(g.level(id), Some(Level::KeyFrames));
+        run(&mut g, &[id], t0, 30, 300, |_, _| false);
+        assert_eq!(g.level(id), Some(Level::Card));
+    }
+
+    /// An input that is too much for software every time is tried there again all the
+    /// same, less and less often, and the other inputs do not wait for it.
+    #[test]
+    fn an_input_that_is_always_late_in_software_is_tried_at_its_doubling_hold() {
+        let t0 = Instant::now();
+        let mut g = Governor::new(Policy::new(2.0), t0);
+        g.set_idle(12.0);
+        let heavy = g.enter("heavy", 0, Level::Software, Level::Software, 3.0, t0);
+        let light = g.enter("light", 0, Level::Software, Level::Software, 0.3, t0);
+        let late = |g: &Governor, id: usize| id == heavy && g.level(id) == Some(Level::Software);
+        run(&mut g, &[heavy, light], t0, 0, 3600, late);
+        let m = g.take_moves();
+        let ups: Vec<&Move> = m.iter().filter(|m| m.to == Level::Software).collect();
+        // (held a minute, then 2, 4, 8, 16 and 30)
+        assert!((4..=6).contains(&ups.len()), "{m:?}");
+        assert!(m.iter().all(|m| m.input == "heavy"));
+        assert_eq!(g.level(light), Some(Level::Software));
+        // the governor's own wait is for a card that was tried
+        assert_eq!(g.wait, g.policy.clean);
     }
 }

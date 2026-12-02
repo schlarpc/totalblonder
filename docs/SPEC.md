@@ -2650,9 +2650,16 @@ its sound whole; an input is never taken off the air):
   one that takes the most off the card among those a software decoder holds, if the machine
   has cores to spare (`spare_cpu_cores`, against the idle time in `/proc/stat`); else the
   input of the lowest `priority` goes to key frames;
-- a software input late by itself: to key frames, and not to software again;
+- a software input late by itself: to key frames;
 - one move every 4 s; after a minute without late pictures one input goes back up, and one
   that comes down again soon is held down twice as long the next time (to half an hour);
+- no place is one an input cannot leave: whatever brought it down, an input goes up again
+  when its hold is over, no place is behind and there is room above it (cores for software,
+  the card's decoder for the card). That holds for an input that was late in software by
+  itself too: it is tried there again at its doubling hold, and the other inputs do not
+  wait for it. An input left at key frames for good has been refused in all but name;
+- an input's first ten seconds are not counted, as the ten after a move are not: its decoder
+  has just been opened, and at the server's start so has every other input's;
 - the wait before an input goes up is the governor's own as well: it doubles (to half an
   hour) each time a place falls behind after an input went up, and is a minute again when
   an input leaves. The input that comes down is seldom the one that went up, so the hold of
@@ -2705,9 +2712,16 @@ until one comes with 150 ms to spare, and then every packet from the next key fr
 packets it is spared count as late pictures for the governor
 (`decoder_behind_packets_total`). A key frame sent with nothing after it (this, and the
 governor's lowest place) is handed out at once (`PacketRef::alone`: the worker drains the
-decoder and starts it anew); left to the decoder's delay it came out seconds late, which
-moved the input's time line and left its sound outside the sample clock's buffer: an input at
-key frames had no sound for as long as it stayed there.
+decoder and starts it and the stream's parser anew); left to the decoder's delay it came out
+seconds late, which moved the input's time line and left its sound outside the sample
+clock's buffer: an input at key frames had no sound for as long as it stayed there. Every
+such key frame must give its picture with its own time, since those pictures are the only
+measure of whether the decoder is ahead again. (With the parser flushed and fed again, every
+other key frame of an H.264 input gave no picture and the rest came with no time or the time
+of a key frame one or two before: each read as late, so an input once behind or at key
+frames was never found ahead. On nixark, 64 inputs: one of 16 in software was behind for a
+moment two seconds after the start, was moved to key frames for the packets it was spared,
+and stayed for the twenty minutes of the run, with six minutes of its sound filled in.)
 
 The sound that is missing is counted: `audio_underruns_total` and `audio_fill_samples_total`
 (samples sent as fill because the source on air had none). Measured on nixark with the 50

@@ -27,7 +27,13 @@ fn every_key_frame_sent_alone_gives_its_picture_at_once() {
     let frames = 330usize;
     let aus = split_aud(&std::fs::read(h264(&d, "704x480", frames as u32, &["-bf", "2"])).unwrap());
     assert_eq!(aus.len(), frames);
-    let pkt = |k: usize| match packet(0, k as i64 * 3000, 3000, k % 30 == 0, aus[k].clone()) {
+    let pkt = |k: usize| match packet(
+        0,
+        k as i64 * 3000,
+        3000,
+        k.is_multiple_of(30),
+        aus[k].clone(),
+    ) {
         InputEvent::Packet(p) => p,
         _ => unreachable!(),
     };

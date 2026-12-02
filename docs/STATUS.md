@@ -1293,6 +1293,56 @@ granted. A passing program can be added, taken off and moved. `[input] clock` re
 - **Not verified:** H.264 programs opting in or out in real time (offline plan and unit
   tests only); the plant.
 
+### 1.6l An input that stayed at key frames (2026-12-02) **[fixed; measured offline, not yet on the plant]**
+
+On the plant with 64 programs (64 looping 704x480 H.264 files, 48 decoded on the card, 16 in
+software), one software input (`in56`) was moved to key frames two seconds after the start
+and stayed there for the twenty minutes of the run: a picture every two seconds, 356 of its
+612 pictures late, `decoded_picture_spare_ms` 0, 120 sessions of its time line where every
+other input had one, `audio_fill_samples_total` 17.3 M. The 15 other inputs of its kind had
+about 420 ms to spare at the end. Three faults, each enough to keep it there:
+
+- **A key frame sent alone did not give its picture** (`tb-avworker`; the cause of what was
+  seen). The worker flushed the stream's parser to hand the picture out and fed the same
+  parser again. Made at once by `tb-avworker`'s test
+  `every_key_frame_sent_alone_gives_its_picture_at_once` (ten key frames of an H.264 stream
+  with B pictures, a second apart): before, a picture at the 1st, 3rd, 5th, 7th and 9th key
+  frame only, with the times its own, none, the 3rd's, the 4th's and the 7th's; now one
+  picture each, 3 to 30 ms after its packet, with its own time. That is the run: the clip
+  has a key frame a second and the input showed a picture every two; a picture with an old
+  time has nothing to spare, so the input was never ahead (SPEC §10.7). The sessions (two
+  for each 20 s of the clip) and the sound that went with them fit a time line fed such
+  times; which of its rules ended them was not traced.
+- **The start counted against the input** (`placement.rs`). An input's pictures were
+  counted from its first second (the ten seconds not counted after a move or at a new
+  session did not apply to an input's first session), so the packets `in56` was spared
+  while it was behind for a moment, with 64 decoders being opened, made it "late in
+  software". Now an input's first ten seconds are not counted.
+- **Key frames was a place a software input could not leave** (`placement.rs`). An input
+  found late in software by itself was never tried there again, and one the card has no
+  memory for has no other place to go up to. Now it goes back to software when its hold is
+  over (a minute, doubling to half an hour each time it comes down again soon), and a
+  software input late by itself no longer doubles the wait of the other inputs.
+
+Tests: the worker test above; `placement.rs`'s
+`the_first_pictures_of_an_input_are_not_counted`,
+`an_input_at_key_frames_goes_back_up_when_it_can` and
+`an_input_that_is_always_late_in_software_is_tried_at_its_doubling_hold`.
+
+- **Not verified:** the plant run itself (64 programs: `in56`'s place, its fill and its
+  sessions), and that an input behind at the start is ahead again at its next key frames.
+- **Found on the way, not changed:** the 48 of 64 on the card are `surface::card_plan`'s
+  sum, not the card's refusal: (10,818 MiB free − 768 MiB kept) / (144 MiB for a decoder in
+  a worker of eight + 64 MiB for the least region) = 48.4. Both numbers are for any kind of
+  input (the decoder's from a mix with 1080-line and 10-bit clips); what 64 decoders of 480
+  lines really take was not measured.
+- **Open:** a decoder is "ahead" by the time its pictures have to spare on a time line
+  that its session's first picture placed (`tb-timeline`'s mapper has a TODO on that). A
+  session that starts with a picture that came out sooner than the ones after it (a key
+  frame sent alone has none of the decoder's delay) keeps that much less to spare for as
+  long as it lasts; under 150 ms the input would stay behind though its decoder keeps up.
+  Not seen.
+
 ### 1.7 The modulator
 
 | Item | State |
