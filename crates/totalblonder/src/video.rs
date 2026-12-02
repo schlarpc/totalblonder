@@ -3001,6 +3001,15 @@ pub fn run<D: SurfaceDevice>(
             }
         }
         let woke = Instant::now();
+        // For a tick that takes too long: what the thread used, and where the hub's own work
+        // before the encoder went (the programs' pictures chosen, their conversions queued,
+        // the program whose turn was the longest).
+        let used_woke = tb_sandbox::sched::ThreadUse::now();
+        let mut scene_time = Duration::ZERO;
+        let mut convert_time = Duration::ZERO;
+        let mut turn_at: Option<(usize, Instant)> = None;
+        let mut longest_turn: Option<(Duration, usize)> = None;
+        let mut given = 0u32;
         // A reload (SPEC §13.4): what it changes in place now; a program's new stream is
         // switched to below, when no other switch is in progress.
         for r in reload
@@ -3339,6 +3348,13 @@ pub fn run<D: SurfaceDevice>(
         // of pictures in host memory) does not always run out for the same ones.
         let turn = (k % sessions.len().max(1) as u64) as usize;
         for i in (turn..sessions.len()).chain(0..turn) {
+            let at = Instant::now();
+            if let Some((j, since)) = turn_at.replace((i, at)) {
+                let d = at.duration_since(since);
+                if longest_turn.is_none_or(|(l, _)| d > l) {
+                    longest_turn = Some((d, j));
+                }
+            }
             // (a program being taken off: its encoder is closed, it takes no more pictures)
             if leaving[i].is_some() {
                 continue;
@@ -3481,6 +3497,7 @@ pub fn run<D: SurfaceDevice>(
                 continue;
             }
             any = true;
+            given += 1;
             let enc = &mut encs[i];
             let mut cx = Cx {
                 eng: &mut eng,
@@ -3489,7 +3506,9 @@ pub fn run<D: SurfaceDevice>(
             let format = s.plan.format;
             let (w, h) = format.size();
             let il = format.interlaced();
+            let scene_at = Instant::now();
             let scene = s.provider.scene(t);
+            scene_time += scene_at.elapsed();
             // The live input's shape (feed 0: not the standby's, not the slate's), for the
             // program that follows its raster or its display aspect.
             if s.plan.follows_input()
@@ -3607,7 +3626,10 @@ pub fn run<D: SurfaceDevice>(
                             }
                         }
                     }
-                    if enc.convert(&mut cx, &parts) {
+                    let convert_at = Instant::now();
+                    let converted = enc.convert(&mut cx, &parts);
+                    convert_time += convert_at.elapsed();
+                    if converted {
                         Frame::Converted { progressive }
                     } else {
                         instead(enc, &mut cx, first[i])?
@@ -3712,7 +3734,10 @@ pub fn run<D: SurfaceDevice>(
                             })
                         })
                         .collect();
-                    if parts.len() == jobs.len() && enc.convert(&mut cx, &parts) {
+                    let convert_at = Instant::now();
+                    let converted = parts.len() == jobs.len() && enc.convert(&mut cx, &parts);
+                    convert_time += convert_at.elapsed();
+                    if converted {
                         Frame::Converted { progressive }
                     } else {
                         instead(enc, &mut cx, first[i])?
@@ -3777,6 +3802,19 @@ pub fn run<D: SurfaceDevice>(
                 )
             });
             let began = Instant::now();
+            if let Some((j, since)) = turn_at.take() {
+                let d = began.duration_since(since);
+                if longest_turn.is_none_or(|(l, _)| d > l) {
+                    longest_turn = Some((d, j));
+                }
+            }
+            let used_began = tb_sandbox::sched::ThreadUse::now();
+            let waits = |e: &tb_engine::Engine<D>| -> (f64, f64) {
+                e.classes
+                    .iter()
+                    .fold((0.0, 0.0), |(s, w), c| (s + c.submit, w + c.wait))
+            };
+            let waits_began = waits(&eng);
             // the conversions of pictures on the card run ahead of the tick's kernels
             let conv = dc.as_mut().and_then(|d| d.submit(&mut eng));
             let submitted = Instant::now();
@@ -3840,6 +3878,48 @@ pub fn run<D: SurfaceDevice>(
                     // that it is the host has been assumed, not shown (`perf sched` on the guest, steal
                     // time in /proc/stat around a late tick).
                     "video tick ended after its deadline"
+                );
+            }
+            // A tick that ended late, or was held before the encoder for an eighth of its
+            // period: whether the thread worked through that time, waited in it or was not
+            // run, and what it was at.
+            let prepare = began.duration_since(woke);
+            if deadline.is_some_and(|d| ended > d)
+                || prepare > Duration::from_nanos(tick * 1000 / 27 / 8)
+            {
+                let used_ended = tb_sandbox::sched::ThreadUse::now();
+                let (a, b, c) = (used_woke, used_began, used_ended);
+                let us = |d: Duration| d.as_micros() as u64;
+                let (submit_s, wait_s) = waits(&eng);
+                let times = eng.times;
+                tracing::info!(
+                    late = deadline.is_some_and(|d| ended > d),
+                    prepare_us = us(prepare),
+                    prepare_cpu_us = us(b.cpu.saturating_sub(a.cpu)),
+                    prepare_gave_up = b.voluntary - a.voluntary,
+                    prepare_taken = b.involuntary - a.involuntary,
+                    prepare_faults = b.minor_faults - a.minor_faults,
+                    scenes_us = us(scene_time),
+                    converts_us = us(convert_time),
+                    programs = given,
+                    longest_turn_us = longest_turn.map(|(d, _)| us(d)),
+                    longest_turn = longest_turn
+                        .and_then(|(_, j)| sessions.get(j))
+                        .map(|s| s.plan.service.as_str()),
+                    work_us = us(ended.duration_since(began)),
+                    work_cpu_us = us(c.cpu.saturating_sub(b.cpu)),
+                    work_gave_up = c.voluntary - b.voluntary,
+                    work_taken = c.involuntary - b.involuntary,
+                    work_faults = c.minor_faults - b.minor_faults,
+                    major_faults = c.major_faults - a.major_faults,
+                    plans_submit_us = ((submit_s - waits_began.0) * 1e6) as u64,
+                    plans_wait_us = ((wait_s - waits_began.1) * 1e6) as u64,
+                    upload_wait_us = (times.upwait * 1e3) as u64,
+                    begin_us = (times.phase[0] * 1e3) as u64,
+                    quant_us = (times.phase[1] * 1e3) as u64,
+                    finish_us = (times.phase[2] * 1e3) as u64,
+                    cpus = %format_args!("{},{},{}", a.on, b.on, c.on),
+                    "video tick: where its time went"
                 );
             }
             tick_max_us = tick_max_us.max(us);
