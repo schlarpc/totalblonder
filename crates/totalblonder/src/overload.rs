@@ -203,9 +203,9 @@ fn options_of(c: &Candidate, free: bool) -> Vec<Option_> {
 
 /// Whether `steps` among `c` for `need` keep the rule of every selection the server makes
 /// under a shortage (`tb_pool::select::ok`, SPEC §13.4): each a real step down of its
-/// program, one a program, no program stepping while those of lower priority, each at the
-/// rung that sheds its most, could have covered the need, and the need covered or every
-/// program at its most. The check is proven to imply the rule (Verus, `tb-pool`); the
+/// program, one a program, a program stepping only when every program of lower priority
+/// steps to the rung that sheds its most and that does not cover the need, and the need
+/// covered or every program at its most. The check is proven to imply the rule (Verus, `tb-pool`); the
 /// governor runs it on every selection [`choose`] makes and carries out none that fails it.
 /// (That the selection is also the one of least picture lost is `choose`'s, and tested.)
 pub fn sound(c: &[Candidate], need: u64, steps: &[(ProgramId, usize)]) -> bool {

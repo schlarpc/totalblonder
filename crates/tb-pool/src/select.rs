@@ -14,9 +14,14 @@
 //! - **A real step each.** A pick names a candidate and gives more than nothing and no more
 //!   than that candidate can give.
 //! - **One step per candidate.** No candidate is picked twice.
-//! - **Importance is strict.** Whenever a candidate is picked, all candidates of lower
-//!   importance together, each giving its most, could not have covered the need
-//!   ([`most_below`]): nobody gives while those below it could have covered it.
+//! - **Importance is strict** (SPEC §12.1: "a program steps only when every program of a
+//!   lower `priority` is on the rung of its ladder that sheds the most work, and that was
+//!   not enough"). Whenever a candidate is picked, every candidate of lower importance
+//!   gives its most in this selection ([`at_most`]), and all of them together, each giving
+//!   its most, do not cover the need ([`most_below`]). Until 2026-12-02 the rule had the
+//!   second half alone: that those below *could* not have covered it. A selection that
+//!   spared the less important altogether passed
+//!   (`a_selection_that_spares_the_less_important_is_not_sound`).
 //! - **The need is covered, or everything is given.** The picks give at least the need, or
 //!   every candidate gives its most.
 //!
@@ -89,6 +94,12 @@ pub open spec fn gain_all(k: Seq<Pick>, n: nat) -> int
     }
 }
 
+/// Candidate `i` gives its most in selection `k`: a pick of it gives that, or it can give
+/// nothing.
+pub open spec fn at_most(c: Seq<Cand>, k: Seq<Pick>, i: int) -> bool {
+    c[i].most == 0 || exists|y: int| 0 <= y < k.len() && (#[trigger] k[y]).cand == i && k[y].gain == c[i].most
+}
+
 /// The rule of a selection `k` among candidates `c` for `need`.
 pub open spec fn ok(c: Seq<Cand>, need: u64, k: Seq<Pick>) -> bool {
     // a real step each
@@ -96,9 +107,13 @@ pub open spec fn ok(c: Seq<Cand>, need: u64, k: Seq<Pick>) -> bool {
         0 <= x < k.len() ==> (#[trigger] k[x]).cand < c.len() && 0 < k[x].gain <= c[k[x].cand as int].most
     // one step per candidate
     &&& forall|x: int, y: int| 0 <= x < y < k.len() ==> (#[trigger] k[x]).cand != (#[trigger] k[y]).cand
-    // importance is strict
+    // importance is strict: those below one that gives could not have covered the need
     &&& forall|x: int|
         0 <= x < k.len() ==> most_below(c, c[(#[trigger] k[x]).cand as int].prio, c.len()) < need
+    // and each of them gives its most
+    &&& forall|x: int, i: int|
+        0 <= x < k.len() && 0 <= i < c.len() && c[i].prio < c[(#[trigger] k[x]).cand as int].prio
+            ==> #[trigger] at_most(c, k, i)
     // the need is covered, or everything is given
     &&& (gain_all(k, k.len()) >= need || gain_all(k, k.len()) == most_all(c, c.len()))
 }
@@ -186,6 +201,12 @@ pub fn sound(c: &Vec<Cand>, need: u64, k: &Vec<Pick>) -> (r: bool)
                 0 <= z < x ==> (#[trigger] k@[z]).cand < n && 0 < k@[z].gain <= c@[k@[z].cand as int].most,
             forall|z: int, y: int| 0 <= z < y < x ==> (#[trigger] k@[z]).cand != (#[trigger] k@[y]).cand,
             forall|z: int| 0 <= z < x ==> most_below(c@, c@[(#[trigger] k@[z]).cand as int].prio, n as nat) < need,
+            forall|z: int, i: int|
+                0 <= z < x && 0 <= i < n && c@[i].prio < c@[(#[trigger] k@[z]).cand as int].prio ==> #[trigger] at_most(
+                    c@,
+                    k@,
+                    i,
+                ),
         decreases m - x,
     {
         let pk = k[x];
@@ -207,8 +228,53 @@ pub fn sound(c: &Vec<Cand>, need: u64, k: &Vec<Pick>) -> (r: bool)
             }
             y += 1;
         }
-        if !below_is_short(c, c[pk.cand].prio, need) {
+        let p = c[pk.cand].prio;
+        if !below_is_short(c, p, need) {
             return false;
+        }
+        // every candidate below it gives its most
+        let mut i: usize = 0;
+        while i < n
+            invariant
+                i <= n,
+                n == c@.len(),
+                m == k@.len(),
+                x < m,
+                pk == k@[x as int],
+                pk.cand < n,
+                p == c@[pk.cand as int].prio,
+                forall|j: int| 0 <= j < i && c@[j].prio < p ==> #[trigger] at_most(c@, k@, j),
+            decreases n - i,
+        {
+            let ci = c[i];
+            if ci.prio < p && ci.most > 0 {
+                let mut gives = false;
+                let mut y: usize = 0;
+                while y < m
+                    invariant
+                        y <= m,
+                        m == k@.len(),
+                        i < n,
+                        ci == c@[i as int],
+                        gives ==> at_most(c@, k@, i as int),
+                        !gives ==> forall|w: int|
+                            0 <= w < y ==> !((#[trigger] k@[w]).cand == i && k@[w].gain == ci.most),
+                    decreases m - y,
+                {
+                    if k[y].cand == i && k[y].gain == ci.most {
+                        gives = true;
+                    }
+                    y += 1;
+                }
+                if !gives {
+                    proof {
+                        assert(!at_most(c@, k@, i as int));
+                        assert(c@[i as int].prio < c@[k@[x as int].cand as int].prio);
+                    }
+                    return false;
+                }
+            }
+            i += 1;
         }
         x += 1;
     }

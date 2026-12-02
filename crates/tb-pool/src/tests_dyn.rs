@@ -319,9 +319,17 @@ fn ok(c: &[Cand], need: u64, k: &[Pick]) -> bool {
             .sum();
         below < u128::from(need)
     });
+    // each of those below one that gives, gives its most
+    let at_most = k.iter().all(|p| {
+        c.iter().enumerate().all(|(i, x)| {
+            x.prio >= c[p.cand].prio
+                || x.most == 0
+                || k.iter().any(|q| q.cand == i && q.gain == x.most)
+        })
+    });
     let gain: u128 = k.iter().map(|p| u128::from(p.gain)).sum();
     let all: u128 = c.iter().map(|x| u128::from(x.most)).sum();
-    once && strict && (gain >= u128::from(need) || gain == all)
+    once && strict && at_most && (gain >= u128::from(need) || gain == all)
 }
 
 #[test]
@@ -443,17 +451,26 @@ fn regions_do_not_overlap_and_end_is_the_size() {
     assert_eq!(round_up(u64::MAX, 64), None);
 }
 
-/// FINDING (the contracts written from SPEC alone, `blind::strict_is` against `select::ok`;
-/// Verus refuses it as a postcondition of `sound`). SPEC §12.1, "exactly": "a program steps
-/// only when every program of a lower `priority` is on the rung of its ladder that sheds
-/// the most work, and that was not enough". The checked rule asks only that those below
-/// *could* not have covered the need, not that they give: a selection that spares the
-/// less important altogether passes. (`overload::choose` and `Decoders::evict` do take the
-/// less important first; nothing checks that they do.) Ignored: the code is as it was.
+/// FOUND by the contracts written from SPEC alone (`blind::strict_is` against `select::ok`;
+/// Verus refused it as a postcondition of `sound`), fixed 2026-12-02. SPEC §12.1,
+/// "exactly": "a program steps only when every program of a lower `priority` is on the
+/// rung of its ladder that sheds the most work, and that was not enough". The checked rule
+/// asked only that those below *could* not have covered the need, not that they give: a
+/// selection that spared the less important altogether passed. (`overload::choose` and
+/// `Decoders::evict` do take the less important first; nothing checked that they do.) Now
+/// the rule has both.
 #[test]
-#[ignore = "finding: sound passes a selection that spares the less important"]
 fn a_selection_that_spares_the_less_important_is_not_sound() {
     let c = vec![Cand { prio: 0, most: 10 }, Cand { prio: 1, most: 100 }];
     // need 100: the more important gives it all, the less important nothing
     assert!(!sound(&c, 100, &vec![Pick { cand: 1, gain: 100 }]));
+    // or less than its most
+    let pick = |cand, gain| Pick { cand, gain };
+    assert!(!sound(&c, 100, &vec![pick(0, 9), pick(1, 100)]));
+    // with the less important at its most, the more important gives the rest
+    assert!(sound(&c, 100, &vec![pick(0, 10), pick(1, 90)]));
+    assert!(sound(&c, 100, &vec![pick(1, 90), pick(0, 10)]));
+    // one that can give nothing is at its most
+    let c = vec![Cand { prio: 0, most: 0 }, Cand { prio: 1, most: 100 }];
+    assert!(sound(&c, 100, &vec![pick(1, 100)]));
 }

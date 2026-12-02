@@ -322,7 +322,12 @@ pub open spec fn minimal(need: nat, k: Seq<PickV>) -> bool {
     forall|j: int| 0 <= j < k.len() ==> gains(k) - (#[trigger] k[j]).gain < need
 }
 
-/// The rule as `select.rs` words it (its four bullets).
+/// The rule as `select.rs` worded it when this was written (its four bullets). Since
+/// 2026-12-02 `select::ok` has `strict_is` (the finding
+/// `a_selection_that_spares_the_less_important_is_not_sound`); `minimal` it has not: the
+/// overload governor's choice is minimal by its search and its tests, and the decoders
+/// leave one after another in the order of importance until the need is covered, so the
+/// last one taken is always needed (`ledger`).
 pub open spec fn ok_api(c: Seq<CandV>, need: nat, k: Seq<PickV>) -> bool {
     real_steps(c, k) && strict_could(c, need, k) && covers(c, need, k)
 }
