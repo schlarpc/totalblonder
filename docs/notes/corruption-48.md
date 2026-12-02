@@ -351,3 +351,41 @@ to the original four entries, uptime unbroken, no new event-log lines. Both dump
 * Confirmed: defect A, with the exact predicted bytes.
 * Open: defect B's behavior at the last boot; who wrote the 0xF10 table; defect D's practical
   reach (needs live inputs).
+
+## 9. Defect D on the live unit: the table has overrun (2026-12-02)
+
+Read from the unit at 97.5 h of uptime (boot about 2026-11-27 23:42 UTC), with the production
+line-up (stream 1: two programs of two elementary streams; stream 9: one), by telnet and a
+dump of RAM. **[P]** for what the dump shows, **[I]** for what it means.
+
+Method: `tools/memdump/` (`memdump.S`, `build.py`): a 208-byte bFLT that opens `/tmp/mem.bin`
+and has the kernel `write` a range of RAM into it (the box has no MMU); no load or store of
+its own. Uploaded to `/tmp` by FTP, `chmod 755`, run twice about 40 s apart for
+0x3c0000–0x400000, both outputs fetched, both files removed, `/tmp` back to its four entries,
+uptime unbroken.
+
+- `mux_sync` is PID 44 as at boot (never restarted). `/proc/44/maps`: 003c0000–003e5000 rw
+  (the table: the word at 0x3c0000 is 0x24204, records from 0x3c0004, end 0x3e4204),
+  005f5000–005f6000, 00624000–00627000, 00ec0000–00f00000. `free`: 113,036 of 127,844 kB.
+- **[P]** Stream 1's two programs write past the block. Their ES counters (record 0, slots 0
+  and 1, at 0x3c00cc and 0x3c0150) read 0x5350 and 0x5371, and 0x5352 and 0x5373 in the second
+  dump; the entries they then wrote are at 0x3e9b50 and 0x3e9cdc (0x3c00d0 + 8 × count,
+  0x3c0154 + 8 × count): 19.3 and 19.7 KB past the end of the mapping. 16 bytes per program
+  per pass, as the code says.
+- **[P]** 0x3e4204–0x3e9b50 holds nothing but the pairs (0x31, 2) and (0x34, 0x81), 1,205 of
+  each past 0x3e5000. In the second dump the 16 bytes at 0x3e9cdc, which had been other data
+  (d62e6ce6 171b01b7 …), were (0x41, 2), (0x44, 0x81).
+- **[P]** Stream 9's counter (record 8, 0x3c490c) reads 0x817 and its entries are inside the
+  block at 0x3c89c8: a walk crossed its counter and set it back (section 2a predicted jumps;
+  this one went down).
+- **[P]** From the fronts to 0x400000 (the end of the dump) the memory is dense data of
+  entropy 7.7 to 7.9 bits per byte, with no strings and no file-system or bFLT marker.
+- **[I]** That is probably the compressed initramfs of the kernel image, freed after boot:
+  free pages, which would be why nothing has broken (no reboot, the pages a Guest reads are
+  healthy, RF clean on both carriers). If so, the risk is a page the kernel hands out while
+  `mux_sync` still writes into it. Where that region ends is not known. The fronts move
+  about 46 KB a day.
+
+Open: what owns the memory past 0x3e9cdc; the same check after a restart of `mux_sync` (not
+tried on this unit) or a reboot.
+
