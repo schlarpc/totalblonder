@@ -383,10 +383,10 @@ fn the_deficit_is_the_work_given_up() {
     let c = plant();
     let work: u64 = c.iter().map(Candidate::work).sum();
     let mut s = Sim::new(c, work - 1_000_000);
-    // (a threshold nothing reaches: the estimate without a decision)
+    // (a governor that is off: the estimate without a decision)
     s.g = Governor::new(
         OverloadPlan {
-            threshold: 0.99,
+            enabled: false,
             ..plan()
         },
         0,
@@ -501,4 +501,144 @@ fn random_choices_cover_the_need_within_the_rules() {
             }
         }
     }
+}
+
+/// The plant of 2026-12-02 after the governor of that day had stopped: 64 programs whose
+/// inputs are all 704x480, 16 of them stepped down and 48 at their own format, 0.25 % of
+/// pictures given up (under the threshold) and 3.3 % of ticks ending late. `late`: ticks a
+/// second that run over, of sixty, each by 2 ms; `shed`: pictures given up a second.
+struct Late {
+    g: Governor,
+    c: Vec<Candidate>,
+    t: u64,
+    ticks: (u64, u64, u64),
+    counters: Vec<(u64, u64)>,
+    steps: Vec<Step>,
+}
+
+impl Late {
+    fn new(source: (u32, u32)) -> Late {
+        let mut c = Vec::new();
+        for k in 0..64 {
+            let x = match k % 4 {
+                0 => prog(0, 0, &[I1080, P720, I480], source),
+                1 => prog(0, 0, &[P720, I480], source),
+                // (stepped already)
+                2 => prog(0, 1, &[P720, I480], source),
+                _ => prog(0, 0, &[I480], source),
+            };
+            c.push(Candidate { id: p(k), ..x });
+        }
+        Late {
+            g: Governor::new(plan(), 0),
+            counters: vec![(0, 0); c.len()],
+            c,
+            t: 0,
+            ticks: (0, 0, 0),
+            steps: Vec::new(),
+        }
+    }
+
+    /// One second with `late` ticks running over and `shed` pictures given up; a step the
+    /// governor issues is made at once.
+    fn second(&mut self, late: u64, shed: u64) {
+        self.t += S;
+        self.ticks.0 += 60;
+        self.ticks.1 += late;
+        self.ticks.2 += late * 2 * (S / 1000);
+        self.g
+            .sample_ticks(self.t, self.ticks.0, self.ticks.1, self.ticks.2);
+        let who = (self.t / S) as usize % self.c.len();
+        for (i, k) in self.counters.iter_mut().enumerate() {
+            k.1 += 30;
+            if i == who {
+                k.0 += shed;
+            }
+            self.g.sample(self.t, p(i), k.0, k.1);
+        }
+        if let Some(st) = self.g.decide(self.t, &self.c) {
+            let Step::Down(id, to) = st else {
+                panic!("a step up while ticks run over: {st:?}");
+            };
+            let x = self.c.iter_mut().find(|x| x.id == id).unwrap();
+            assert!(to > x.rung);
+            x.rung = to;
+            let i = self.c.iter().position(|x| x.id == id).unwrap();
+            self.counters[i] = (0, 0);
+            self.g.reset(id);
+            self.steps.push(st);
+        }
+    }
+
+    fn at_top(&self) -> usize {
+        self.c
+            .iter()
+            .filter(|x| x.rung == 0 && x.ladder.len() > 1)
+            .count()
+    }
+}
+
+/// Work that did not fit is also the ticks that ran over, not only the pictures given up:
+/// with the plant's numbers the governor goes on stepping (every step is free for the
+/// viewer there: no input is larger than the rung below), as long as a tick runs over, and
+/// stops when none does.
+#[test]
+fn ticks_that_run_over_are_work_that_did_not_fit() {
+    let mut s = Late::new((704, 480));
+    assert_eq!(s.at_top(), 32);
+    // 2 of 60 ticks a second run over (3.3 %), 7 of 1,920 pictures are given up (0.36 %)
+    for _ in 0..12 {
+        s.second(2, 7);
+    }
+    assert!(
+        !s.steps.is_empty(),
+        "the pictures alone are under the threshold"
+    );
+    // the estimate: the pictures given up, and of the work the share of the budget the
+    // ticks ran over by (2 x 2 ms a second of 850 ms)
+    let work: u64 = s.c.iter().map(Candidate::work).sum();
+    let over = s.g.overrun(&s.c);
+    assert!(
+        (work * 4 / 860..=work * 4 / 850).contains(&over),
+        "{over} of {work}"
+    );
+    assert!(s.g.deficit(&s.c) >= over);
+    // it goes on while ticks run over, also with no picture given up and far fewer ticks
+    // than the threshold (one in ten seconds), until nothing is left to step for free
+    for k in 0..3000 {
+        s.second(u64::from(k % 10 == 0), 0);
+    }
+    assert_eq!(s.at_top(), 0, "{} steps", s.steps.len());
+    // and stops when no tick runs over
+    let mut s = Late::new((704, 480));
+    for _ in 0..40 {
+        s.second(2, 7);
+    }
+    // (the steps already decided are still made, back to back)
+    for _ in 0..30 {
+        s.second(0, 0);
+    }
+    let n = s.steps.len();
+    assert!(n > 0 && s.at_top() > 0);
+    for _ in 0..200 {
+        s.second(0, 0);
+    }
+    assert_eq!(s.steps.len(), n);
+}
+
+/// Where a step costs the viewer picture (the inputs are HD), a few ticks running over call
+/// for none; the threshold's share of them does, as that share of pictures given up does.
+#[test]
+fn steps_that_cost_picture_wait_for_the_threshold() {
+    let mut s = Late::new((1920, 1080));
+    for k in 0..600 {
+        s.second(u64::from(k % 2 == 0), 0);
+    }
+    // (the 720p programs' step to 480 lines costs picture: half a tick a second in sixty
+    // is under 2 %)
+    assert!(s.steps.is_empty(), "{:?}", s.steps);
+    for _ in 0..30 {
+        s.second(2, 0);
+    }
+    assert!(!s.steps.is_empty());
 }

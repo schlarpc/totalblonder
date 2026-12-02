@@ -116,7 +116,13 @@ pub struct Governor {
     queue: VecDeque<(ProgramId, usize)>,
     /// A step was issued and its window has not started: it starts when the switch has ended.
     settling: bool,
+    /// The hub's ticks as sampled: (time, ticks, ticks that ran over, time they ran over by).
+    ticks: VecDeque<(u64, u64, u64, u64)>,
 }
+
+/// The share of a tick's period that is its budget: a tick is due 85 % of a period after its
+/// wake (`video::run`).
+pub const BUDGET: (u64, u64) = (85, 100);
 
 /// The longest `recover` the back-off reaches.
 const RECOVER_MAX: u64 = 3600 * HZ;
@@ -134,7 +140,14 @@ struct Option_ {
     loss: u64,
 }
 
+#[cfg(test)]
 fn options(c: &Candidate) -> Vec<Option_> {
+    options_of(c, false)
+}
+
+/// The steps a program could make; `free`: only those that lose nothing of its input's
+/// picture (the input is no larger than the rung it would step to).
+fn options_of(c: &Candidate, free: bool) -> Vec<Option_> {
     let Some(now) = c.ladder.get(c.rung) else {
         return Vec::new();
     };
@@ -148,6 +161,7 @@ fn options(c: &Candidate) -> Vec<Option_> {
             shed: now.mbs - r.mbs,
             loss: now.detail.saturating_sub(r.detail),
         })
+        .filter(|o| !free || o.loss == 0)
         .collect()
 }
 
@@ -159,7 +173,13 @@ fn options(c: &Candidate) -> Vec<Option_> {
 /// governor runs it on every selection [`choose`] makes and carries out none that fails it.
 /// (That the selection is also the one of least picture lost is `choose`'s, and tested.)
 pub fn sound(c: &[Candidate], need: u64, steps: &[(ProgramId, usize)]) -> bool {
+    sound_of(c, need, steps, false)
+}
+
+/// [`sound`] among the steps [`choose_of`] chooses from (`free`: those that lose nothing).
+pub fn sound_of(c: &[Candidate], need: u64, steps: &[(ProgramId, usize)], free: bool) -> bool {
     use tb_pool::select::{Cand, Pick};
+    let options = |x: &Candidate| options_of(x, free);
     let most = |x: &Candidate| match x.encoding {
         true => options(x).iter().map(|o| o.shed).max().unwrap_or(0),
         false => 0,
@@ -210,6 +230,13 @@ fn gcd(a: u64, b: u64) -> u64 {
 /// The steps are ordered by the picture they lose for the work they shed, least first
 /// (ties: the larger step, then the later program), so that what costs nothing is done first.
 pub fn choose(c: &[Candidate], need: u64) -> Vec<(ProgramId, usize)> {
+    choose_of(c, need, false)
+}
+
+/// [`choose`]; with `free`, among the steps that lose nothing of their input's picture only
+/// (what is decided while ticks run over and nothing yet calls for a step a viewer sees).
+pub fn choose_of(c: &[Candidate], need: u64, free: bool) -> Vec<(ProgramId, usize)> {
+    let options = |x: &Candidate| options_of(x, free);
     let mut left = need;
     let mut picked: Vec<(ProgramId, Option_)> = Vec::new();
     let mut prios: Vec<i32> = c.iter().map(|x| x.priority).collect();
@@ -332,7 +359,63 @@ impl Governor {
             recover: plan.recover,
             queue: VecDeque::new(),
             settling: false,
+            ticks: VecDeque::new(),
         }
+    }
+
+    /// The hub's ticks at `now`, counted from its start: how many it ran, how many of them
+    /// took longer than their budget from the moment the thread woke (work that did not
+    /// fit; a tick that ended late because the thread was woken late did not run over), and
+    /// the time by which they did, 27 MHz ticks.
+    pub fn sample_ticks(&mut self, now: u64, ticks: u64, over: u64, over_time: u64) {
+        if self.ticks.back().is_some_and(|&(_, _, o, _)| over > o) {
+            // (no step up while ticks run over, as while pictures are given up)
+            self.last_shed = now;
+        }
+        self.ticks.push_back((now, ticks, over, over_time));
+        while self.ticks.len() > 2
+            && self
+                .ticks
+                .get(1)
+                .is_some_and(|&(t, ..)| t + self.plan.window <= now)
+        {
+            self.ticks.pop_front();
+        }
+    }
+
+    /// The ticks of the window, where a whole window was seen: its length, the ticks, those
+    /// that ran over, and the time they ran over by.
+    fn ticks_seen(&self) -> Option<(u64, u64, u64, u64)> {
+        let (&(t0, n0, o0, x0), &(t1, n1, o1, x1)) = (self.ticks.front()?, self.ticks.back()?);
+        (t1 >= t0 + self.plan.window * 9 / 10).then(|| {
+            (
+                t1 - t0,
+                n1.saturating_sub(n0),
+                o1.saturating_sub(o0),
+                x1.saturating_sub(x0),
+            )
+        })
+    }
+
+    /// The work the ticks' overruns stand for, macroblocks per second. The ticks of the
+    /// window had `budget` of time between them (85 % of the window) and took `over` more:
+    /// the device did in `budget + over` what it was given `budget` for, so of the work it
+    /// was asked for, `over / (budget + over)` did not fit. (It takes the ticks that ran
+    /// over to have carried as much work as the others. They carried more, so this reads
+    /// low, by less than the headroom of [`Governor::need`] while ticks run over by less
+    /// than a tenth of their budget; and a window later it is measured again.)
+    pub fn overrun(&self, c: &[Candidate]) -> u64 {
+        let Some((dt, _, _, over)) = self.ticks_seen() else {
+            return 0;
+        };
+        let work: u128 = c
+            .iter()
+            .filter(|x| x.encoding)
+            .map(|x| u128::from(x.work()))
+            .sum();
+        let budget = u128::from(dt) * u128::from(BUDGET.0) / u128::from(BUDGET.1);
+        let over = u128::from(over);
+        u64::try_from(work * over / (budget + over).max(1)).unwrap_or(u64::MAX)
     }
 
     /// The counters of program `id` at `now`: pictures given up and pictures made, since its
@@ -384,12 +467,16 @@ impl Governor {
     }
 
     /// The work that did not fit over the window, macroblocks per second: each program's
-    /// pictures given up per second, times the macroblocks of one of its pictures. The
-    /// deadline policy gives a picture up when its tick would end late, so this is the work
-    /// the device was asked for and did not get done by its deadlines. Programs of which no
-    /// whole window was seen do not count.
+    /// pictures given up per second, times the macroblocks of one of its pictures, and what
+    /// the ticks that ran over stand for ([`Governor::overrun`]). The deadline policy gives
+    /// a picture up when it expects its tick to end late; where it expected wrongly, or had
+    /// nothing it could give up, the tick ran over instead: both are work the device was
+    /// asked for and did not get done by its deadlines. (Counting the pictures alone read
+    /// low on the plant, 2026-12-02: 0.25 % of pictures were given up, under the threshold,
+    /// while 3.3 % of ticks ended late, and the governor stopped stepping.) Programs of
+    /// which no whole window was seen do not count.
     pub fn deficit(&self, c: &[Candidate]) -> u64 {
-        let mut sum = 0u128;
+        let mut sum = u128::from(self.overrun(c));
         for x in c.iter().filter(|x| x.encoding) {
             if let Some(q) = self.samples.get(&x.id)
                 && let (Some(&(t0, s0, _)), Some(&(t1, s1, _))) = (q.front(), q.back())
@@ -462,6 +549,7 @@ impl Governor {
             for q in self.samples.values_mut() {
                 q.clear();
             }
+            self.ticks.clear();
         }
         if now < self.quiet_until {
             return None;
@@ -476,13 +564,23 @@ impl Governor {
                 made += m1.saturating_sub(m0);
             }
         }
-        if made > 0 && shed as f64 >= self.plan.threshold * made as f64 {
+        // A step a viewer sees is worth making when the share of pictures given up, or of
+        // ticks that ran over, is the threshold's. A step that costs the viewer nothing (the
+        // input is no larger than the rung below) is worth making while any tick runs over
+        // or any picture is given up: there is nothing to weigh it against.
+        let ticks = self.ticks_seen();
+        let over =
+            ticks.is_some_and(|(_, n, o, _)| n > 0 && o as f64 >= self.plan.threshold * n as f64);
+        let any = shed > 0 || ticks.is_some_and(|(_, _, o, _)| o > 0);
+        let costly = (made > 0 && shed as f64 >= self.plan.threshold * made as f64) || over;
+        if costly || any {
             let need = self.need(self.deficit(c), c).max(1);
-            let steps = choose(c, need);
+            let free = !costly;
+            let steps = choose_of(c, need, free);
             if steps.is_empty() {
                 return None;
             }
-            if !sound(c, need, &steps) {
+            if !sound_of(c, need, &steps, free) {
                 // (never seen: the rule is what `choose` is written to; if it ever is, the
                 // steps are not made, and the next window decides again)
                 tracing::error!(

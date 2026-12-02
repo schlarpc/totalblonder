@@ -2808,6 +2808,9 @@ pub fn run<D: SurfaceDevice>(
     // The hub is making up frame periods it missed ([`MAX_BEHIND`]).
     let mut catching = false;
     let mut next_admit = 0u64;
+    let mut moves_seen = 0u64;
+    // the ticks run, those that ran over their budget, and the time they ran over by
+    let mut tick_counts = (0u64, 0u64, 0u64);
     loop {
         let t = timing.p0 + k * tick;
         let wake = t.saturating_sub(timing.delay);
@@ -2818,6 +2821,19 @@ pub fn run<D: SurfaceDevice>(
         // wait: SPEC §13.4).
         if let Some(m) = mem.as_mut() {
             m.poll(&mut eng, wake);
+        }
+        // (what says that sessions were moved: one line for the moves of a tick)
+        if let Some(st) = eng.enc().extent_stats()
+            && st.moves > moves_seen
+        {
+            tracing::info!(
+                sessions = st.moves - moves_seen,
+                bytes = st.tick_moved_bytes,
+                extents_mapped = st.mapped,
+                extents_spare = st.spare,
+                "sessions moved together on the card"
+            );
+            moves_seen = st.moves;
         }
         // The decoders on the card, once a second (`admit`): what the decoder threads report
         // and the card's memory as the memory thread read it; the decoders are measured, and
@@ -3756,6 +3772,19 @@ pub fn run<D: SurfaceDevice>(
             let us = ended.duration_since(began).as_micros() as u64;
             timing.stats.ticks.inc();
             timing.stats.busy_us.add(us);
+            // What the overload governor counts as work that did not fit: the time from the
+            // thread's wake to the tick's end beyond the tick's budget (a tick that ends
+            // late only because the thread was woken late did not run over: no step of a
+            // program cures that).
+            if deadline.is_some() {
+                let budget = tick * crate::overload::BUDGET.0 / crate::overload::BUDGET.1;
+                let took = ended.duration_since(woke).as_nanos() as u64 * 27 / 1000;
+                tick_counts.0 += 1;
+                if took > budget {
+                    tick_counts.1 += 1;
+                    tick_counts.2 += took - budget;
+                }
+            }
             if deadline.is_some_and(|d| ended > d) {
                 timing.stats.late.inc();
                 // Where the time went: the thread woke late, or the tick's work was long
@@ -4133,6 +4162,7 @@ pub fn run<D: SurfaceDevice>(
             && wake >= next_sample
         {
             next_sample = wake + HZ;
+            g.sample_ticks(wake, tick_counts.0, tick_counts.1, tick_counts.2);
             for (i, e) in encs.iter().enumerate() {
                 if resume[i].is_none()
                     && let Some(c) = e.counters(&cx)

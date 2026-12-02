@@ -3168,7 +3168,33 @@ need is covered whenever it can be, priorities are strict, no step of the set ca
 back. Each selection the governor makes is checked, before a step of it is made, against the
 rule of selections proven in `tb-pool` (`overload::sound`; §13.4, objective 6): one real step
 a program, nobody stepping while those of lower priority could have covered the need, the
-need covered or everybody at the rung that sheds its most. Not yet run on the plant: the estimate against real ticks is the open question.
+need covered or everybody at the rung that sheds its most.
+
+**Work that did not fit [changed 2026-12-02]** is counted in two ways, added
+(`Governor::deficit`): the pictures given up, as before, and the **ticks that ran over**
+(`Governor::overrun`). The hub counts, of each tick, the time from the thread's wake to the
+tick's end beyond its budget (85 % of the period). A tick that ends late only because the
+thread was woken late did not run over: no step cures that. Over a window whose ticks had
+`budget` between them and ran over by `over` in all, the device did in `budget + over` what
+it was given `budget` for, so `over / (budget + over)` of the work asked for did not fit.
+The estimate takes the ticks that ran over to have carried as much work as the others;
+they carried more, so it reads low, by less than the headroom while overruns are under a
+tenth of the budget, and the next window measures again.
+
+When a step is made: a step that **costs the viewer picture** (the input is larger than
+the rung below) when the pictures given up, or the ticks that ran over, are
+`threshold_share` of all (2 %); a step that **costs nothing** (the input is no larger than
+the rung below, §12.1's `detail`) whenever any picture is given up or any tick runs over
+in the window: there is nothing to weigh it against, and a steady loss under the threshold
+is not a resting state. In that case the selection is made among the free steps only
+(`choose_of`), and checked by the same rule. Why: the plant, 64 programs on inputs of 480
+lines, 2026-12-02. The governor of that day stepped 16 programs (8 on the build with
+extents) and stopped, with 0.25 % (0.9 %) of pictures given up every second and 1,381
+(126) of 42,000 ticks late in the 700 s after, every further step free. Test
+`ticks_that_run_over_are_work_that_did_not_fit`: with those shares the governor goes on
+until nothing is left to step for free or no tick runs over and no picture is given up;
+`steps_that_cost_picture_wait_for_the_threshold`: with HD inputs it waits for the 2 %.
+Not yet run on the plant. Not yet run on the plant: the estimate against real ticks is the open question.
 
 The hub carries a switch out (`video.rs`):
 
@@ -3619,10 +3645,20 @@ says (below). *restart*: refused.
   a tick's 64 MiB of moves is under 0.2 ms, and the clearing of a batch laid out in an
   extent on air under half a millisecond. One batch against several, for the cost of
   extents smaller than the line-up's formats would fill: above ("What was not chosen").
-  **Not measured: any of it on NVIDIA.** There the allocation is `cuMemAlloc` in the
-  context the encoder's kernels run in; whether it holds up a launch is what
-  `--driver-churn 256` beside the plant's encoder would show, and `extents_at_start` is the
-  way around it if it does.
+  On the plant's card (nixark, RTX 2000 Ada, driver 595, 2026-12-02, `memtime cuda`): a
+  device-to-device copy runs at 89 to 96 GiB/s (32 MiB in 0.33 ms, 128 MiB in 1.31 ms), a
+  quarter of the AMD card's rate, and a fill of 256 MiB takes 1.27 ms. So there a session
+  of 1080 lines moves in about a third of a millisecond, a tick's 64 MiB of moves is at
+  most 0.66 ms of a 16.7 ms tick whose work took 10.0 ms on average with the 64-program
+  line-up, and the clearing of a batch laid out on air 1.3 ms. `move_mib` is a setting and
+  not derived from the card's rate: it bounds a tick's moves in bytes, and the time is the
+  rate's; 64 is right for both cards measured, and a slower card wants it lower. The
+  64-program line-up ran 900 s on the plant with extents (22 extents of 256 MiB, slabs of
+  24.8 MiB; the server's process 7,804 MiB where it was 8,664 MiB with the pool; no error,
+  no late access unit). **Not measured on NVIDIA yet:** the allocation beside the encoder
+  (`--driver-churn 256`: `cuMemAlloc` in the context the kernels run in; `extents_at_start`
+  is the way around it if it holds up a launch), and `moves cuda::`. A move on air says so
+  in the log ("sessions moved together on the card").
 
   *What is built* (this list is kept current).
 
