@@ -48,16 +48,10 @@ pub struct PoolSpec {
     pub flex: Vec<(SessionConfig, u32)>,
 }
 
-/// Whether sessions of two configurations go in one batch (`Batch::matches`).
+/// Whether sessions of two configurations go in one batch: [`SessionConfig::same_format`],
+/// the rule a batch matches a session by.
 pub fn same_batch(a: &SessionConfig, b: &SessionConfig) -> bool {
-    a.w == b.w
-        && a.h == b.h
-        && a.fps_n == b.fps_n
-        && a.fps_d == b.fps_d
-        && a.interlaced == b.interlaced
-        && (a.interlaced && a.field_pred) == (b.interlaced && b.field_pred)
-        && a.range2 == b.range2
-        && a.tpred == b.tpred
+    a.same_format(b)
 }
 
 /// One class as placed.
