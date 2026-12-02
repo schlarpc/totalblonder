@@ -41,16 +41,22 @@
 //! `cur.e_before`, the queue and D.
 
 use tb_kernel_abi::{NZ_BINS, PIC_B, PIC_I, PIC_P, PIC_ROW_WORDS, PicStat, RowStat};
+use vstd::prelude::*;
 
 use crate::approx;
 use crate::model::{QSCALE, RateModel, nz_at};
 use crate::vbv::Vbv;
 
+verus! {
+
 /// Ladder rung of the all-skipped picture. Rungs 32..=36 keep the first 12, 6, 3, 1, 0
 /// coefficients of each block at quantizer code 31.
 pub const RUNG_SKIP: u8 = 37;
+
 /// Coefficients kept per block on rungs 32.. (`k_rung_keep`).
 pub const RUNG_KEEP: [u8; 6] = [12, 6, 3, 1, 0, 0];
+
+} // verus!
 /// Quantizer codes below the last picture's lowest for which the transform keeps coefficients
 /// (`QFLOOR_MARGIN`).
 pub const QFLOOR_MARGIN: u8 = 3;
@@ -406,24 +412,101 @@ fn model_hdr(m: &RateModel, nmb: u32, pic_type: u8) -> f64 {
     }
 }
 
+// The integer decisions, verified by Verus against `contracts/blind.rs` (section 5): what
+// follows a rung, a code, a size, without the heuristics' floating point.
+verus! {
+
 /// The next quantizer code that at least doubles quantiser_scale (31 at the end of the scale):
 /// the step by which a row is made coarser when its macroblocks are too large.
-pub fn coarser(code: u8) -> u8 {
-    let want = 2 * u32::from(QSCALE[usize::from(code.min(31))]);
-    (code.saturating_add(1)..=31)
-        .find(|c| u32::from(QSCALE[usize::from(*c)]) >= want)
-        .unwrap_or(31)
+pub fn coarser(code: u8) -> (r: u8)
+    ensures
+        r <= 31,
+        // a real step, but at the end of the scale
+        code < 31 ==> r > code,
+        // the least code that doubles the scale, when there is one
+        ({
+            let from = if code < 31 { code } else { 31 };
+            &&& r < 31 ==> QSCALE[r as int] as int >= 2 * QSCALE[from as int] as int
+            &&& forall|c: int| code < c < r ==> ((#[trigger] QSCALE[c]) as int) < 2 * QSCALE[from as int] as int
+        }),
+{
+    let from = if code < 31 { code } else { 31 };
+    let want = 2 * u32::from(QSCALE[usize::from(from)]);
+    let mut c = code.saturating_add(1);
+    while c <= 31
+        invariant
+            code < c || code == 255,
+            from == (if code < 31 { code } else { 31u8 }),
+            want == 2 * QSCALE[from as int] as int,
+            forall|k: int| code < k < c ==> ((#[trigger] QSCALE[k]) as int) < want,
+        decreases 256 - c,
+    {
+        if u32::from(QSCALE[usize::from(c)]) >= want {
+            return c;
+        }
+        c += 1;
+    }
+    31
 }
 
 /// `SessPar::keep` that goes with a ladder rung: 64 below rung 32, `RUNG_KEEP` on rungs
 /// 32..=36, 0 on the all-skipped rung.
-pub fn keep_for_rung(rung: u8) -> u8 {
-    match rung {
-        0..=31 => 64,
-        32..=36 => RUNG_KEEP[usize::from(rung - 32)],
-        _ => 0,
+pub fn keep_for_rung(rung: u8) -> (r: u8)
+    ensures
+        rung < 32 ==> r == 64,
+        32 <= rung <= 36 ==> r == RUNG_KEEP[rung - 32],
+        rung >= 37 ==> r == 0,
+        r <= 64,
+{
+    if rung <= 31 {
+        64
+    } else if rung <= 36 {
+        RUNG_KEEP[usize::from(rung - 32)]
+    } else {
+        0
     }
 }
+
+/// The rung after `rung` for a pass that still does not fit: `step` rungs up, to 36 at most,
+/// and past 36 one at a time (the all-skipped picture only directly after rung 36).
+fn ladder_next(rung: u8, step: u8) -> (r: u8)
+    requires
+        // (no rung above 38 is ever stored: `after_pass` brings 38 back to 37)
+        rung <= 38,
+        1 <= step <= 3,
+    ensures
+        // progress: the caller's "repeat until Accept" ends
+        r > rung,
+        r <= 39,
+        // the all-skipped picture is reached from rung 36 only
+        r >= RUNG_SKIP ==> rung >= 36,
+        rung < 36 ==> r <= 36,
+{
+    if rung == 31 {
+        32
+    } else if rung >= 36 {
+        rung + 1
+    } else {
+        let up = rung + step;
+        if up < 36 {
+            up
+        } else {
+            36
+        }
+    }
+}
+
+/// The slices and the 64 bytes kept free do not fit the output buffer (`uint32_t + int` stays
+/// `uint32_t` in the C++: the sum wraps).
+fn over_cap(bytes: u32, cap_bytes: u32) -> (r: bool)
+    ensures
+        // where the sum does not wrap, the plain comparison
+        bytes <= u32::MAX - 64 ==> r == (bytes + 64 > cap_bytes),
+{
+    u64::from(bytes.wrapping_add(64)) > u64::from(cap_bytes)
+}
+
+} // verus!
 
 /// Lowest rate at which the buffer guarantee holds: one frame period of delivery covers twice
 /// the all-skipped picture with its headers and captions (the C++ `Session::min_rate`).
@@ -439,6 +522,8 @@ pub fn min_rate(mbh: u32, fps: f64) -> u64 {
     (16.0 * bytes * fps) as i64 as u64 + 1
 }
 
+verus! {
+
 /// Most bits of an I picture on ladder rung 36, where every block is its DC coefficient alone
 /// (the only form the first picture of a stream can take when nothing larger fits: it can be
 /// neither skipped nor replaced). Per macroblock: address increment 1, macroblock_type 2,
@@ -447,9 +532,14 @@ pub fn min_rate(mbh: u32, fps: f64) -> u64 {
 /// 8 + 8 (Table B.13), six End of Block codes of at most 4 bits (Table B.15): 125 bits. Per
 /// row: the slice header (38 bits) and up to 7 bits of alignment. Plus the sequence, GOP and
 /// picture headers and the caption user data that [`min_rate`] counts (185 bytes).
-pub fn first_picture_bits(nmb: u32, mbh: u32) -> u64 {
+pub fn first_picture_bits(nmb: u32, mbh: u32) -> (r: u64)
+    ensures
+        r == 125 * nmb + 45 * mbh + 8 * 185,
+{
     125 * u64::from(nmb) + 45 * u64::from(mbh) + 8 * 185
 }
+
+} // verus!
 
 /// Lowest rate at which the first picture of a stream is certain to fit the buffer: delivered
 /// at `rate`, the buffer has room for `rate * vbv_bits / max_bitrate` bits (less the 64 that
@@ -867,7 +957,7 @@ impl RateControl {
         let bits = 8.0 * f64::from(pic.bytes);
         let tex = f64::from(pic.tex_bits);
         // uint32_t + int stays uint32_t in the C++.
-        let over_cap = u64::from(pic.bytes.wrapping_add(64)) > u64::from(ctx.cap_bytes);
+        let over_cap = over_cap(pic.bytes, ctx.cap_bytes);
         let tgt = self.cur.target - self.cur.hdr_bits;
         let limit = self.cur.limit - self.cur.hdr_bits;
         // The picture does not fit; or it has a row that H.262 Table 8-6 forbids.
@@ -1004,14 +1094,7 @@ impl RateControl {
             } else {
                 1
             };
-            let rung = self.cur.rung;
-            self.cur.rung = if rung == 31 {
-                32
-            } else if rung >= 36 {
-                rung + 1
-            } else {
-                36.min(rung + step)
-            };
+            self.cur.rung = ladder_next(self.cur.rung, step);
             redo = true;
         }
         self.mdl[ty] = saved;

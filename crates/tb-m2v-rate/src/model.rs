@@ -1,6 +1,7 @@
 //! Bits as a function of the quantizer (the rho-domain model of He and Mitra):
 //! `bits ~ theta * non-zero levels + header bits`.
 use tb_kernel_abi::{NZ_BINS, RowStat};
+use vstd::prelude::*;
 
 /// Lower edges of the histogram bins of [`RowStat::nz`]: a coefficient in bin i becomes zero
 /// when the base quantiser_scale exceeds a value in `[edge[i], edge[i + 1])`
@@ -27,12 +28,16 @@ impl Default for RateModel {
     }
 }
 
+verus! {
+
 /// quantiser_scale for each quantiser_scale_code with `q_scale_type = 1` (Table 7-6; the C++
 /// `k_qscale`).
 pub const QSCALE: [u8; 32] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 18, 20, 22, 24, 28, 32, 36, 40, 44, 48, 52, 56, 64,
     72, 80, 88, 96, 104, 112,
 ];
+
+} // verus!
 
 /// Non-zero levels of a row (or of a sum of rows) at quantiser_scale `q`, interpolated
 /// logarithmically inside a bin (the C++ `nz_at`).
