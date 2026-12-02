@@ -1,8 +1,9 @@
 //! What the contracts written from the standards before the code was read
 //! (`contracts/blind.rs`) found in the code. Each test states the standard's rule on the
 //! mux's own output with the smallest input found. Each failed when it was written and was
-//! `#[ignore]`d until the commit that fixed its finding (2026-12-02): none is ignored now. A
-//! new finding is added here the same way: failing, `#[ignore]`d with the clause it breaks.
+//! `#[ignore]`d until the commit that fixed its finding (2026-12-02). A new finding is added
+//! here the same way: failing, `#[ignore]`d with the clause it breaks. The ones still
+//! ignored are open (`cargo test -p tb-mux --test blind_findings -- --ignored`).
 #![allow(clippy::unwrap_used, clippy::expect_used, missing_docs)]
 
 mod common;
@@ -640,4 +641,145 @@ fn a_pcr_interval_the_carrier_cannot_keep_is_refused() {
         Some(ConfigError::PcrIntervalShort(least - 1, least))
     );
     assert!(Mux::new(cfg(least)).is_ok());
+}
+
+// ------------------------------------------------------------------------------------------
+// Read in the first pass and not confirmed then; checked against the standards 2026-12-02.
+
+/// SPEC §6.6: "A refused push (queue full, order) or an access unit lost on the way to the
+/// carrier … makes the next one wait for a key frame": the picture after a lost one may
+/// refer to it. `push_video` refuses an empty access unit (`PushError::Pes`) like the others,
+/// and did not mark the stream.
+#[test]
+#[ignore = "a refused empty access unit does not make the next one wait for a key frame"]
+fn a_refused_empty_access_unit_makes_the_next_wait_for_a_key_frame() {
+    let mut m = mux(1, 4_000_000);
+    let t0 = m.clock().stc(m.slot()).0 + D + 10 * MS;
+    let au = |j: u64, len: usize, keyframe: bool| VideoAu {
+        data: vec![j as u8; len],
+        pts: Stc(t0 + j * FRAME),
+        dts: Stc(t0 + j * FRAME),
+        keyframe,
+        reconfig: None,
+        max_bps: None,
+    };
+    m.push_video(ProgramKey(0), au(0, 4_000, true)).unwrap();
+    m.push_video(ProgramKey(0), au(1, 2_000, false)).unwrap();
+    assert!(matches!(
+        m.push_video(ProgramKey(0), au(2, 0, false)),
+        Err(PushError::Pes(_))
+    ));
+    // (this one may refer to the one refused)
+    m.push_video(ProgramKey(0), au(3, 2_000, false)).unwrap();
+    m.push_video(ProgramKey(0), au(4, 4_000, true)).unwrap();
+    m.set_dry_guard(ProgramKey(0), false);
+    for _ in 0..(25_798 * 3 / 2) {
+        m.next_slot();
+    }
+    let s = m.program_stats(ProgramKey(0)).unwrap();
+    assert_eq!((s.video_aus, s.video_dropped), (3, 1), "{s:?}");
+}
+
+/// H.222.0 §2.4.2.3: "Bytes which are part of the PES packet header or its contents are
+/// delivered to the main buffer Bn for audio elementary streams"; "In the case of audio, all
+/// PES packet headers that are stored immediately before the access unit … are removed
+/// simultaneously with the removal of the access unit"; §2.4.2.6: "Bn shall not overflow".
+/// So a frame takes its 14-byte PES header of Bn too, until its PTS. The mux counted the
+/// frames alone.
+///
+/// AC-3 at 128 kbit/s (512-byte frames) with a lead of 250 ms: five frames are 2,560 bytes
+/// of the 2,592, and with their headers 2,630. (With the 40 ms lead of the server no more
+/// than three frames are in the buffer, and it cannot happen.)
+#[test]
+#[ignore = "the audio main buffer Bn holds PES headers too (H.222.0 §2.4.2.3), the mux counts frames alone"]
+fn the_audio_main_buffer_holds_the_pes_headers() {
+    let apid = Pid::new(0x34).unwrap();
+    let mut m = Mux::new(MuxConfig {
+        rate: TsRate::DEFAULT,
+        stc0: Stc(1_000_000_000),
+        programs: vec![ProgramConfig {
+            key: ProgramKey(0),
+            number: 1,
+            video: VideoConfig {
+                pid: Pid::new(0x31).unwrap(),
+                rx_bps: 18_000_000,
+                rate_bps: 4_000_000,
+                buffer_delay: D,
+                es_priority_on_key: false,
+                codec: tb_mux::VideoCodec::Mpeg2,
+                mb: None,
+            },
+            audio: vec![AudioConfig {
+                pid: apid,
+                lead: 250 * MS,
+                buffer_bytes: tb_mux::tstd::AC3_BUFFER_BYTES,
+            }],
+            pcr_interval: 30 * MS,
+        }],
+        periods: Periods::default(),
+        stt: None,
+        queue_limit: 64,
+        token_depth: 2,
+    })
+    .unwrap();
+    m.set_tables(&tables(1));
+    let t0 = m.clock().stc(0).0 + 300 * MS;
+    let mut pushed = 0u64;
+    // (when each PES leaves Bn, and its bytes so far) and the most Bn held
+    let mut held: std::collections::VecDeque<(u64, u64)> = std::collections::VecDeque::new();
+    let mut most = 0;
+    for _ in 0..(3 * 25_798u64) {
+        let now = m.clock().stc(m.slot()).0;
+        while t0 + pushed * AC3 < now + 400 * MS {
+            let au = AudioAu {
+                data: vec![0x0B; 512],
+                pts: Stc(t0 + pushed * AC3),
+                reconfig: None,
+            };
+            m.push_audio(ProgramKey(0), apid, au).unwrap();
+            pushed += 1;
+        }
+        let (_, p) = m.next_slot();
+        while held.front().is_some_and(|&(pts, _)| pts <= now) {
+            held.pop_front();
+        }
+        let v = p.view().unwrap();
+        if v.pid() != apid {
+            continue;
+        }
+        if v.pusi() {
+            let h = tb_ts::pes::parse(v.payload()).unwrap();
+            held.push_back((h.pts.unwrap().get() * 300, 0));
+        }
+        held.back_mut().unwrap().1 += v.payload().len() as u64;
+        most = most.max(held.iter().map(|&(_, b)| b).sum::<u64>());
+    }
+    assert!(most > 2_000, "{most}");
+    assert!(most <= 2_592, "Bn held {most} bytes of 2,592");
+}
+
+/// `ts_rate_for`: "A conservative bound, not an estimate". What a stream needs at most:
+/// its bytes, per access unit a PES header (19 bytes) and the stuffing of its last packet
+/// (up to 183), and 8 bytes of adaptation field per PCR, all at 188/184: every byte of an
+/// adaptation field takes the place of a byte of payload in a packet of 184. The PCR term
+/// is not scaled, and one byte of stuffing too many per access unit makes up for it only
+/// while the PCRs are few: at 30 pictures a second, from an interval of 6 ms up (the
+/// plant's is 30 ms). Below, the bound is short: by 1.1 kbit/s at 1 ms.
+#[test]
+#[ignore = "open: ts_rate_for is not a bound for PCR intervals under 6 ms (its PCR term is not at 188/184)"]
+fn ts_rate_for_is_a_bound_at_every_pcr_interval() {
+    for pcr_ms in [1u64, 2, 5, 6, 30, 100] {
+        for es in [500_000u64, 6_000_000, 19_000_000] {
+            let r = ts_rate_for(es, 30_000, 1001, pcr_ms);
+            // × 184 × 1001 × pcr_ms
+            let need = 188
+                * (u128::from(es) * 1001 * u128::from(pcr_ms)
+                    + 8 * (19 + 183) * 30_000 * u128::from(pcr_ms)
+                    + 8 * 8 * 1000 * 1001);
+            assert!(
+                u128::from(r) * 184 * 1001 * u128::from(pcr_ms) >= need,
+                "{es} bit/s, a PCR every {pcr_ms} ms: {r}"
+            );
+        }
+    }
 }
