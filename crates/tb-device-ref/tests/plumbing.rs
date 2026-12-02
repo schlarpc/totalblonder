@@ -111,3 +111,92 @@ fn kernel_signatures_agree() {
         assert_eq!(library_param_sizes(i), ours, "{}", k.name());
     }
 }
+
+/// Extents beyond the arena: mapped ones take fills, copies between segments and downloads;
+/// a plan that names one that is not mapped is refused whole.
+#[test]
+fn extents_map_and_unmap() {
+    use tb_device::{ArenaSizes, DevBuf, HostBuf, Op, Plan, Segment};
+    const LEN: u64 = 4096;
+    let arenas = ArenaSizes {
+        device: 10_000,
+        host: 3 * LEN,
+    };
+    let mut dev = RefDevice::new(arenas).unwrap();
+    assert!(dev.extent_map().is_none());
+    let all = dev.set_extents(LEN, 3).unwrap();
+    assert_eq!(all, DevBuf::new(12_288, 3 * LEN));
+    assert_eq!(dev.set_extents(LEN, 3), None);
+    let map = dev.extent_map().unwrap().clone();
+    let (e0, e1) = (map.range(0).unwrap(), map.range(1).unwrap());
+    let base = DevBuf::new(1000, LEN);
+    let fill = |dst| {
+        let mut p = Plan::new();
+        p.main(Op::Fill { dst, byte: 0xa5 });
+        p
+    };
+    // Nothing is mapped yet.
+    assert!(matches!(
+        dev.submit(&fill(e0)),
+        Err(DeviceError::BadPlan { step: 0, .. })
+    ));
+    assert!(dev.extent_adopt(0) && dev.extent_adopt(1));
+    assert!(!dev.extent_adopt(1) && !dev.extent_adopt(3));
+    assert_eq!(
+        dev.extent_map().unwrap().segment(e1),
+        Some(Segment::Extent(1))
+    );
+
+    // A pattern into extent 0, from there into extent 1 and into the base arena, all back.
+    let pattern: Vec<u8> = (0..LEN).map(|i| (i * 7 + i / 256) as u8).collect();
+    dev.host_mut()[..LEN as usize].copy_from_slice(&pattern);
+    let host = |i: u64| HostBuf::new(i * LEN, LEN);
+    let mut p = Plan::new();
+    p.main(Op::Upload {
+        dst: e0,
+        src: host(0),
+    });
+    p.main(Op::Copy { dst: e1, src: e0 });
+    p.main(Op::Copy { dst: base, src: e0 });
+    p.main(Op::Fill {
+        dst: e0,
+        byte: 0xa5,
+    });
+    p.main(Op::Download {
+        dst: host(0),
+        src: e0,
+    });
+    p.main(Op::Download {
+        dst: host(1),
+        src: e1,
+    });
+    p.main(Op::Download {
+        dst: host(2),
+        src: base,
+    });
+    let t = dev.submit(&p).unwrap();
+    assert_eq!(dev.wait(t, None).status, Ok(()));
+    let n = LEN as usize;
+    assert!(dev.host()[..n].iter().all(|b| *b == 0xa5));
+    assert_eq!(&dev.host()[n..2 * n], &pattern[..]);
+    assert_eq!(&dev.host()[2 * n..], &pattern[..]);
+
+    // Released: refused, and the extent that stays mapped still works.
+    assert!(dev.extent_release(0) && !dev.extent_release(0));
+    assert!(matches!(
+        dev.submit(&p),
+        Err(DeviceError::BadPlan { step: 0, .. })
+    ));
+    let t = dev.submit(&fill(e1)).unwrap();
+    assert_eq!(dev.wait(t, None).status, Ok(()));
+    // Mapped again: cleared.
+    assert!(dev.extent_adopt(0));
+    let mut p = Plan::new();
+    p.main(Op::Download {
+        dst: host(0),
+        src: e0,
+    });
+    let t = dev.submit(&p).unwrap();
+    assert_eq!(dev.wait(t, None).status, Ok(()));
+    assert!(dev.host()[..n].iter().all(|b| *b == 0));
+}

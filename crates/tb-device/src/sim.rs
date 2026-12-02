@@ -102,6 +102,9 @@ impl<D: Device> Device for Recorder<D> {
     fn arenas(&self) -> ArenaSizes {
         self.inner.arenas()
     }
+    fn extent_map(&self) -> Option<&crate::ExtentMap> {
+        self.inner.extent_map()
+    }
     fn host(&self) -> &[u8] {
         self.inner.host()
     }

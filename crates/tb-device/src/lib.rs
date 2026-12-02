@@ -16,7 +16,8 @@
 //!   completion, device error), with no kernel code at all.
 //!
 //! What is static and what is dynamic:
-//! - static: the two arenas (sizes fixed when the adapter is made), the set of kernels and their
+//! - static: the two arenas (sizes fixed when the adapter is made; an adapter may have device
+//!   memory beyond its arena that comes and goes, [`mem::ExtentMap`]), the set of kernels and their
 //!   signatures ([`kernel`]), the streams and events ([`StreamId`], [`EventId`]), the order of
 //!   operations inside a phase (straight-line code in the core, like the C++ `launch_begin`);
 //! - dynamic: buffer placement inside the arenas ([`mem::ArenaAlloc`], pure arithmetic), which
@@ -33,7 +34,7 @@ pub mod selftest;
 pub mod sim;
 
 pub use kernel::{Kernel, Launch};
-pub use mem::{ArenaAlloc, DevBuf, HostBuf};
+pub use mem::{ArenaAlloc, DevBuf, ExtentMap, HostBuf, Segment};
 pub use plan::{EventId, Op, Plan, Step, StreamId};
 
 /// A point on the adapter's monotonic clock, in nanoseconds. The origin is arbitrary; only
@@ -116,6 +117,10 @@ pub struct Completion {
 pub trait Device {
     /// Sizes of the arenas.
     fn arenas(&self) -> ArenaSizes;
+    /// The extents beyond the base arena, if the adapter has any.
+    fn extent_map(&self) -> Option<&ExtentMap> {
+        None
+    }
     /// The host arena, for reading results after a completion.
     fn host(&self) -> &[u8];
     /// The host arena, for writing parameters and frames before a submit.

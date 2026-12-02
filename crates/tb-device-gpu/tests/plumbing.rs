@@ -599,6 +599,163 @@ fn ten_thousand_plans_without_growth<R: Card>() {
     assert!(after <= before + 256, "{before} -> {after} KiB");
 }
 
+/// What the test's second thread does with its [`tb_device_gpu::ExtentMaker`].
+enum Make {
+    Alloc(u64),
+    Free(tb_device_gpu::Extent),
+    Reset,
+}
+
+fn extents_come_and_go_from_a_second_thread<R: Card + Send>() {
+    use std::sync::mpsc;
+    use tb_device::Segment;
+    let _card = card();
+    const LEN: u64 = 4 << 20;
+    let arenas = ArenaSizes {
+        device: 10 << 20,
+        host: 3 * LEN,
+    };
+    let mut dev = GpuDevice::<R>::new(0, arenas, &R::IMAGE).unwrap();
+    assert!(dev.extent_map().is_none());
+    let free0 = dev.mem_info().unwrap().0;
+    // 10 MiB rounded up to the extents' length.
+    assert_eq!(dev.set_extents(LEN, 3), Ok(DevBuf::new(12 << 20, 3 * LEN)));
+    assert!(matches!(dev.set_extents(LEN, 3), Err(GpuError::Extents(_))));
+    let map = dev.extent_map().unwrap().clone();
+    let (e0, e1) = (map.range(0).unwrap(), map.range(1).unwrap());
+    let base = DevBuf::new(1 << 20, LEN);
+
+    // The maker lives on its own thread, as it does beside a tick loop.
+    let mut maker = dev.extent_maker().unwrap();
+    let (ask, asked) = mpsc::channel::<Make>();
+    let (answer, answers) = mpsc::channel::<Result<Option<tb_device_gpu::Extent>, GpuError>>();
+    let worker = std::thread::spawn(move || {
+        for m in asked {
+            let r = match m {
+                Make::Alloc(len) => maker.alloc(len).map(Some),
+                Make::Free(mem) => maker.free(mem).map(|()| None),
+                Make::Reset => {
+                    maker.reset();
+                    Ok(None)
+                }
+            };
+            if answer.send(r).is_err() {
+                break;
+            }
+        }
+    });
+    let make = |m: Make| {
+        ask.send(m).unwrap();
+        answers.recv().unwrap()
+    };
+
+    let fill = |dst, byte| {
+        let mut p = Plan::new();
+        p.main(Op::Fill { dst, byte });
+        p
+    };
+    // Nothing is mapped yet.
+    assert!(matches!(
+        dev.submit(&fill(e0, 1)),
+        Err(DeviceError::BadPlan { step: 0, .. })
+    ));
+    let alloc = |len| make(Make::Alloc(len)).unwrap().unwrap();
+    let (m0, m1) = (alloc(LEN), alloc(LEN));
+    let a0 = m0.addr();
+    assert!(a0 != 0 && m1.addr() != 0 && a0 != m1.addr() && m0.size() == LEN);
+    assert_eq!(dev.extent_adopt(0, m0), Ok(()));
+    assert_eq!(dev.extent_adopt(1, m1), Ok(()));
+    // Mapped already, no such extent, too short: the allocation comes back.
+    let m = dev.extent_adopt(1, alloc(LEN)).unwrap_err();
+    let m = dev.extent_adopt(3, m).unwrap_err();
+    make(Make::Free(m)).unwrap();
+    let short = dev.extent_adopt(2, alloc(LEN - 1)).unwrap_err();
+    make(Make::Free(short)).unwrap();
+    assert_eq!(
+        dev.extent_map().unwrap().segment(e1),
+        Some(Segment::Extent(1))
+    );
+
+    // A fresh extent reads as zeros (the maker cleared it).
+    let host = |i: u64| HostBuf::new(i * LEN, LEN);
+    let n = LEN as usize;
+    dev.host_mut().fill(0x5a);
+    let mut p = Plan::new();
+    p.main(Op::Download {
+        dst: host(0),
+        src: e1,
+    });
+    let t = dev.submit(&p).unwrap();
+    assert_eq!(dev.wait(t, None).status, Ok(()));
+    assert!(dev.host()[..n].iter().all(|b| *b == 0));
+
+    // A pattern into extent 0, from there into extent 1 and into the arena, all back.
+    let pattern: Vec<u8> = (0..LEN).map(|i| (i * 7 + i / 256) as u8).collect();
+    dev.host_mut()[..n].copy_from_slice(&pattern);
+    let mut p = Plan::new();
+    p.main(Op::Upload {
+        dst: e0,
+        src: host(0),
+    });
+    p.main(Op::Copy { dst: e1, src: e0 });
+    p.main(Op::Copy { dst: base, src: e0 });
+    p.main(Op::Fill {
+        dst: e0,
+        byte: 0xa5,
+    });
+    p.main(Op::Download {
+        dst: host(0),
+        src: e0,
+    });
+    p.main(Op::Download {
+        dst: host(1),
+        src: e1,
+    });
+    p.main(Op::Download {
+        dst: host(2),
+        src: base,
+    });
+    let t = dev.submit(&p).unwrap();
+    // In flight: the extent stays.
+    assert_eq!(dev.extent_release(0), None);
+    assert_eq!(dev.wait(t, None).status, Ok(()));
+    assert!(dev.host()[..n].iter().all(|b| *b == 0xa5));
+    assert!(dev.host()[n..2 * n] == pattern[..]);
+    assert!(dev.host()[2 * n..] == pattern[..]);
+
+    // Released and freed: plans that name it are refused; the other extent still works.
+    let m0 = dev.extent_release(0).unwrap();
+    assert_eq!((m0.addr(), m0.size()), (a0, LEN));
+    assert_eq!(dev.extent_release(0), None);
+    make(Make::Free(m0)).unwrap();
+    assert!(matches!(
+        dev.submit(&p),
+        Err(DeviceError::BadPlan { step: 0, .. })
+    ));
+    let t = dev.submit(&fill(e1, 3)).unwrap();
+    assert_eq!(dev.wait(t, None).status, Ok(()));
+
+    // A restore forgets what was mapped (the reset freed it); the maker starts over.
+    dev.restore().unwrap();
+    assert_eq!(dev.extent_map().unwrap().mapped(), [false; 3]);
+    assert!(dev.submit(&fill(e1, 3)).is_err());
+    make(Make::Reset).unwrap();
+    // (the adapter frees this one when it is dropped)
+    assert_eq!(dev.extent_adopt(2, alloc(LEN)), Ok(()));
+    let t = dev.submit(&fill(map.range(2).unwrap(), 9)).unwrap();
+    assert_eq!(dev.wait(t, None).status, Ok(()));
+    let out = selftest::run(&mut dev).unwrap();
+    assert_eq!(selftest::digest(&out), selftest::EXPECTED_DIGEST);
+
+    drop(ask);
+    worker.join().unwrap();
+    let mapped = dev.mem_info().unwrap().0;
+    println!(
+        "extents on {}: free memory {free0} at the start, {mapped} with one extent of {LEN} mapped",
+        dev.name()
+    );
+}
+
 /// Every test above, on one runtime.
 macro_rules! tests_on {
     ($m:ident, $rt:ty, $why:literal) => {
@@ -670,6 +827,12 @@ macro_rules! tests_on {
             #[ignore = $why]
             fn ten_thousand_plans_without_growth() {
                 super::ten_thousand_plans_without_growth::<$rt>();
+            }
+
+            #[test]
+            #[ignore = $why]
+            fn extents_come_and_go_from_a_second_thread() {
+                super::extents_come_and_go_from_a_second_thread::<$rt>();
             }
 
             #[test]

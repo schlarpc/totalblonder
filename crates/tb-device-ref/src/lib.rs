@@ -19,7 +19,9 @@
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 
 use tb_device::plan::{Op, Plan};
-use tb_device::{ArenaSizes, Completion, Device, DeviceError, Kernel, Nanos, Ticket};
+use tb_device::{
+    ArenaSizes, Completion, DevBuf, Device, DeviceError, ExtentMap, Kernel, Nanos, Ticket,
+};
 
 mod ffi {
     use super::{c_char, c_int, c_uint, c_void};
@@ -171,8 +173,13 @@ pub fn run_launcher_test(
 #[derive(Debug)]
 pub struct RefDevice {
     arenas: ArenaSizes,
-    /// The device arena, as u64 words so that every kernel's loads are aligned.
+    /// The device arena and behind it the extents, each at its offsets (an offset into the
+    /// device memory is an index here), as u64 words so that every kernel's loads are aligned.
     dev: Vec<u64>,
+    /// The extents; none until `set_extents`.
+    ext: ExtentMap,
+    /// Whether each extent was ever mapped (its memory may hold what a plan wrote).
+    ext_used: Vec<bool>,
     /// The host arena.
     host: Vec<u64>,
     /// Foreign regions by slot (memory "on the device" outside the arena: what a decoder's
@@ -204,6 +211,8 @@ impl RefDevice {
         let d = Self {
             arenas,
             dev: vec![0; words(arenas.device)?],
+            ext: ExtentMap::none(arenas.device),
+            ext_used: Vec::new(),
             host: vec![0; words(arenas.host)?],
             foreign: Vec::new(),
             lib_index,
@@ -246,15 +255,57 @@ impl RefDevice {
         self.foreign.clear();
     }
 
+    /// Give the device `cap` extents of `ext_len` bytes beyond its arena, none mapped yet
+    /// ([`ExtentMap`]); returns the offsets of all of them. Once: `None` when there are
+    /// extents already, `ext_len` is 0 or the memory does not fit this machine. The memory of
+    /// every extent is taken here (the offsets are indices into one vector); what the card
+    /// does at run time, taking an extent's memory and giving it back, is here only the mark
+    /// that it is mapped.
+    pub fn set_extents(&mut self, ext_len: u64, cap: usize) -> Option<DevBuf> {
+        if self.ext.ext_len() != 0 {
+            return None;
+        }
+        let ext = ExtentMap::new(self.arenas.device, ext_len, cap)?;
+        // A new vector of zeros (pages the system gives when they are first written: the
+        // extents nobody uses cost nothing), with the arena's contents carried over.
+        let mut dev = vec![0u64; usize::try_from(ext.end().div_ceil(8)).ok()?];
+        dev[..self.dev.len()].copy_from_slice(&self.dev);
+        self.dev = dev;
+        self.ext_used = vec![false; cap];
+        self.ext = ext;
+        Some(self.ext.all())
+    }
+
+    /// Map extent `k`, cleared. `false` when it is mapped already or is no extent.
+    pub fn extent_adopt(&mut self, k: usize) -> bool {
+        if !self.ext.set_mapped(k, true) {
+            return false;
+        }
+        // (an extent that was never mapped is zeros still)
+        if let (Some(r), Some(true)) = (self.ext.range(k), self.ext_used.get(k).copied()) {
+            self.dev_bytes()[r.off as usize..r.end() as usize].fill(0);
+        }
+        if let Some(u) = self.ext_used.get_mut(k) {
+            *u = true;
+        }
+        true
+    }
+
+    /// Unmap extent `k`: a plan that names it is a `BadPlan` from now on. `false` when it is
+    /// not mapped.
+    pub fn extent_release(&mut self, k: usize) -> bool {
+        self.ext.set_mapped(k, false)
+    }
+
     fn dev_bytes(&mut self) -> &mut [u8] {
-        let n = self.arenas.device as usize;
-        &mut bytemuck::cast_slice_mut(&mut self.dev)[..n]
+        bytemuck::cast_slice_mut(&mut self.dev)
     }
 
     fn run(&mut self, plan: &Plan) -> Result<(), DeviceError> {
         for (i, step) in plan.steps.iter().enumerate() {
             self.clock += 1;
-            // The plan was validated: every region lies inside its arena, copy lengths agree.
+            // The plan was validated: every region lies inside its arena or a mapped extent
+            // (all inside `dev`), copy lengths agree.
             match step.op {
                 Op::Fill { dst, byte } => {
                     self.dev_bytes()[dst.off as usize..dst.end() as usize].fill(byte);
@@ -267,12 +318,18 @@ impl RefDevice {
                         .copy_from_slice(&h[src.off as usize..src.end() as usize]);
                 }
                 Op::Copy { dst, src } => {
-                    // validated: equal lengths, inside the arena, not overlapping
+                    // validated: equal lengths, inside the device memory, not overlapping
                     self.dev_bytes()
                         .copy_within(src.off as usize..src.end() as usize, dst.off as usize);
                 }
                 Op::UploadRefs { dst, src, kind } => {
                     let base = self.dev.as_mut_ptr() as u64;
+                    let ext = &self.ext;
+                    // (a handle names a byte: a region of one)
+                    let arena = |off: u64| {
+                        ext.segment(DevBuf::new(off, 1))
+                            .map(|_| base.wrapping_add(off))
+                    };
                     let foreign = &self.foreign;
                     let lookup = |slot: u16| {
                         foreign
@@ -282,7 +339,7 @@ impl RefDevice {
                     };
                     let h: &[u8] = bytemuck::cast_slice(&self.host);
                     let mut recs = h[src.off as usize..src.end() as usize].to_vec();
-                    kind.resolve(&mut recs, (base, self.arenas.device), &lookup)
+                    kind.resolve(&mut recs, &arena, &lookup)
                         .map_err(|what| DeviceError::BadPlan { step: i, what })?;
                     self.dev_bytes()[dst.off as usize..dst.end() as usize].copy_from_slice(&recs);
                 }
@@ -321,7 +378,8 @@ impl RefDevice {
                     // parameter's size (`args` outlives the call; sizes are compared with the
                     // library's in the tests of this crate). Every address among the values
                     // points into `self.dev`, which is not otherwise borrowed during the call
-                    // and whose regions `Plan::validate` has checked against the arena size.
+                    // and whose regions `Plan::validate_in` has checked against the arena and
+                    // the mapped extents (all inside `self.dev`: `set_extents`).
                     // Job records on the device (the conversion kernels) hold addresses
                     // resolved by `UploadRefs` into `self.dev` or a bound foreign region, each
                     // checked against its space; they stay valid while the region stays bound,
@@ -346,6 +404,9 @@ impl Device for RefDevice {
     fn arenas(&self) -> ArenaSizes {
         self.arenas
     }
+    fn extent_map(&self) -> Option<&ExtentMap> {
+        (self.ext.ext_len() != 0).then_some(&self.ext)
+    }
     fn host(&self) -> &[u8] {
         &bytemuck::cast_slice(&self.host)[..self.arenas.host as usize]
     }
@@ -357,7 +418,7 @@ impl Device for RefDevice {
         Nanos(self.clock * 1_000)
     }
     fn submit(&mut self, plan: &Plan) -> Result<Ticket, DeviceError> {
-        plan.validate(self.arenas)?;
+        plan.validate_in(self.arenas, &self.ext)?;
         let ticket = Ticket(self.next_ticket);
         self.next_ticket += 1;
         let submitted = self.now();

@@ -25,11 +25,14 @@ tb-m2venc [group options] [--group [group options]]... [global options]
          [--input-mode host|dev] [--deadline] [--force-shed P:SEED] [--hold G:S:FROM:TO]
          [--churn SEED:OPS_PER_S[:naive|reserve]] [--churn-chunk K] [--reap-after TICKS]
          [--oplog f.txt] [--arena MB]
+         [--driver-churn MIB[:PERIOD_MS]]  (cuda|hip: a second thread allocates, holds for
+         the period (200 ms) and frees MIB of device memory throughout; its times are reported)
          [--output prefix] [--write N] [--recon f.yuv] [--stats f.jsonl] [--json f.json] [--log]
          [--ticklog f.txt] [--golden f.jsonl]
          [--paced] [--warmup ticks] [--profile] [--overlap] [--max-in-frames K] [--tickmark]
          [--blocking-wait] [--xf-blocks auto|8|16|32|64] [--sad auto|plain|accumulated]
  other:  tb-m2venc plumb ref|cuda            the plumbing proof (k_pyr through an adapter)
+         tb-m2venc memtime cuda|hip          device-to-device copies and a fill, timed
          tb-m2venc --golden-tables f.jsonl   the table record the kernels read
          tb-m2venc --make-clip W H FRAMES SEED [interlaced|noisy|white|patch] > clip.yuv
  test switches: [--test-input-copy] [--test-deadline NS] [--test-progressive P]";
@@ -255,6 +258,9 @@ pub struct Opts {
     pub reap_after: u64,
     /// Device memory in MiB for the batches of pool groups.
     pub arena_mb: u64,
+    /// `--driver-churn MIB[:PERIOD_MS]`: MiB a second thread keeps allocating and freeing
+    /// through the driver during the run, and the milliseconds it holds them.
+    pub driver_churn: Option<(u64, u64)>,
     /// The adapter.
     pub device: DeviceKind,
     /// CUDA device ordinal.
@@ -307,6 +313,7 @@ impl Default for Opts {
             churn_chunk: 4,
             reap_after: 120,
             arena_mb: 0,
+            driver_churn: None,
             device: DeviceKind::Cuda,
             gpu: 0,
             check_arena: cfg!(debug_assertions),
@@ -490,6 +497,13 @@ pub fn parse(args: &[String]) -> Result<Opts, OptError> {
             "--reap-after" => o.reap_after = num(a, val()?)?,
             "--oplog" => o.oplog = Some(PathBuf::from(val()?)),
             "--arena" => o.arena_mb = num(a, val()?)?,
+            "--driver-churn" => {
+                let v = val()?;
+                o.driver_churn = Some(match v.split_once(':') {
+                    Some((mib, ms)) => (num(a, mib)?, num(a, ms)?),
+                    None => (num(a, v)?, 200),
+                });
+            }
             "--golden" => o.golden = Some(PathBuf::from(val()?)),
             "--output" => o.output = Some(val()?.to_owned()),
             "--recon" => o.recon = Some(PathBuf::from(val()?)),
@@ -624,6 +638,16 @@ mod tests {
         assert_eq!(o.output.as_deref(), Some("out/check/x"));
         assert_eq!(o.force_shed, (0.0, 1));
         assert_eq!(o.device, DeviceKind::Cuda);
+        assert_eq!(o.driver_churn, None);
+        let churn = |s: &str| {
+            parse(&words(&format!(
+                "--input a --size 16x16 --driver-churn {s}"
+            )))
+            .map(|o| o.driver_churn)
+        };
+        assert_eq!(churn("256"), Ok(Some((256, 200))));
+        assert_eq!(churn("64:50"), Ok(Some((64, 50))));
+        assert!(churn("64:x").is_err());
     }
 
     #[test]

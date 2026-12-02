@@ -12,6 +12,11 @@
 //! streams, two events, one block of device memory and one block of pinned host memory taken
 //! when the adapter is made (the C++ `Encoder::Encoder` with `--overlap` and `--arena`).
 //!
+//! Device memory beyond that block comes and goes in *extents* (`tb_device::ExtentMap`,
+//! [`GpuDevice::set_extents`]): each a driver allocation of its own, made, cleared and freed by
+//! an [`ExtentMaker`] on another thread (the calls take milliseconds), and mapped into the
+//! adapter's offsets or out of them on the adapter's thread without a driver call.
+//!
 //! - `submit` validates the plan, queues every step in order and records a completion event of
 //!   its own at the end of the plan's wait stream; it does not wait.
 //! - Several plans may be in flight on different streams; each is waited for by its own event,
@@ -61,7 +66,9 @@ pub use hip::Hip;
 use runtime::{Handle, Status};
 pub use runtime::{IPC_HANDLE_BYTES, Runtime};
 use tb_device::plan::{EventId, Op, Plan, StreamId};
-use tb_device::{ArenaSizes, Completion, Device, DeviceError, Kernel, Nanos, Ticket};
+use tb_device::{
+    ArenaSizes, Completion, DevBuf, Device, DeviceError, ExtentMap, Kernel, Nanos, Segment, Ticket,
+};
 pub use wait::WaitMode;
 use wait::{Schedule, WaitStats};
 
@@ -189,6 +196,9 @@ pub enum GpuError {
         /// The status the runtime keeps returning.
         status: i32,
     },
+    /// [`GpuDevice::set_extents`] was refused.
+    #[error("extents: {0}")]
+    Extents(&'static str),
 }
 
 /// Device memory outside the arena that this adapter shares with another process: memory it
@@ -294,6 +304,10 @@ pub struct GpuDevice<R: Runtime> {
     arenas: ArenaSizes,
     dev_base: u64,
     host_base: *mut u8,
+    /// The extents beyond the device arena; none until `set_extents`.
+    ext: ExtentMap,
+    /// Address and length of each extent's allocation; (0, 0): not mapped.
+    ext_mem: Vec<(u64, u64)>,
     in_flight: Vec<InFlight>,
     /// Foreign device regions by slot: base address and length (length 0: not bound).
     foreign: Vec<(u64, u64)>,
@@ -368,6 +382,8 @@ impl<R: Runtime> GpuDevice<R> {
             arenas,
             dev_base: 0,
             host_base: std::ptr::null_mut(),
+            ext: ExtentMap::none(arenas.device),
+            ext_mem: Vec::new(),
             in_flight: Vec::with_capacity(MAX_IN_FLIGHT),
             foreign: Vec::new(),
             foreign_share: Vec::new(),
@@ -452,6 +468,80 @@ impl<R: Runtime> GpuDevice<R> {
         // SAFETY: out-pointers to locals; the context is current on this thread.
         let s = unsafe { self.api.mem_info(&mut free, &mut total) };
         (s == SUCCESS).then_some((free as u64, total as u64))
+    }
+
+    /// Give the adapter `cap` extents of `ext_len` bytes beyond its arena, none mapped yet
+    /// (`tb_device::ExtentMap`); returns the offsets of all of them. Once, before any extent is
+    /// mapped. No driver call.
+    pub fn set_extents(&mut self, ext_len: u64, cap: usize) -> Result<DevBuf, GpuError> {
+        if self.ext.ext_len() != 0 {
+            return Err(GpuError::Extents("set already"));
+        }
+        let ext = ExtentMap::new(self.arenas.device, ext_len, cap)
+            .ok_or(GpuError::Extents("no length, or offsets beyond 64 bits"))?;
+        // Handle records name offsets in 48 bits (`tb_device::kernel::DevRef`).
+        if ext.end() > 1 << 48 {
+            return Err(GpuError::Extents("offsets beyond 48 bits"));
+        }
+        self.ext_mem = vec![(0, 0); cap];
+        self.ext = ext;
+        Ok(self.ext.all())
+    }
+
+    /// Map extent `k` onto the allocation `mem`: from now on plans may name its offsets. The
+    /// adapter owns the allocation until [`GpuDevice::extent_release`] hands it back; it frees
+    /// what is still mapped when it is dropped, and forgets it on [`GpuDevice::restore`] (the
+    /// reset of the context frees it). Refused, with the allocation handed back, when `k` is
+    /// no extent or is mapped already, the allocation is shorter than an extent or the context
+    /// is lost. No driver call.
+    ///
+    /// `mem` is of this adapter's context as it is now: one of a maker of another device, or
+    /// made before a [`GpuDevice::restore`], names memory that is not there, and plans on it
+    /// fail on the device.
+    pub fn extent_adopt(&mut self, k: usize, mem: Extent) -> Result<(), Extent> {
+        if self.lost.is_some() || mem.len < self.ext.ext_len() || !self.ext.set_mapped(k, true) {
+            return Err(mem);
+        }
+        self.ext_mem[k] = (mem.addr, mem.len);
+        Ok(())
+    }
+
+    /// Unmap extent `k` and hand its allocation back, for freeing ([`ExtentMaker::free`]): a
+    /// plan that names its offsets is a `BadPlan` from now on. `None`, and it stays mapped,
+    /// while any plan is in flight (it may still use the memory) or when `k` is not mapped.
+    /// No driver call.
+    pub fn extent_release(&mut self, k: usize) -> Option<Extent> {
+        if !self.in_flight.is_empty() || !self.ext.set_mapped(k, false) {
+            return None;
+        }
+        let (addr, len) = std::mem::take(&mut self.ext_mem[k]);
+        Some(Extent { addr, len })
+    }
+
+    /// What makes and frees the allocations of extents on another thread, with a load of the
+    /// runtime's library and a stream of its own.
+    pub fn extent_maker(&self) -> Result<ExtentMaker<R>, GpuError> {
+        let api = R::load().map_err(|detail| GpuError::Driver {
+            runtime: R::NAME,
+            detail,
+        })?;
+        Ok(ExtentMaker {
+            api,
+            device: self.device,
+            thread: None,
+            enters: 0,
+            stream: std::ptr::null_mut(),
+        })
+    }
+
+    /// The device address of the start of region `b`: in the arena, or in the allocation of
+    /// the extent it lies in. For regions of a plan that `Plan::validate_in` accepted against
+    /// `self.ext`; any other gets the arena's address (not reached).
+    fn addr(&self, b: DevBuf) -> u64 {
+        match self.ext.locate(b) {
+            Some((Segment::Extent(k), off)) => self.ext_mem[k].0.wrapping_add(off),
+            _ => self.dev_base.wrapping_add(b.off),
+        }
     }
 
     /// A stream of the adapter's context that no plan uses, for another user of the context
@@ -719,7 +809,9 @@ impl<R: Runtime> GpuDevice<R> {
     /// time. The primary context is reset (every allocation of it is freed by the runtime, the
     /// pinned arena included), then made again with the same arena sizes and image. Plans in
     /// flight are forgotten (their tickets become unknown), the host arena is zeroed and may
-    /// move, the device arena is cleared. If it fails, the adapter stays lost (no host arena,
+    /// move, the device arena is cleared, every extent is unmapped and its allocation gone
+    /// (an [`ExtentMaker`] of before needs [`ExtentMaker::reset`]). If it fails, the adapter
+    /// stays lost (no host arena,
     /// every submit `Lost`) and `restore` may be tried again.
     ///
     /// After a fault on the device this cannot succeed where the runtime keeps the fault for
@@ -839,6 +931,8 @@ impl<R: Runtime> GpuDevice<R> {
         // SAFETY: every handle is either null (never made: skipped) or one `setup` or
         // `slot_for` made and nothing has freed. Streams are synchronized before the memory
         // they may still be using is freed. Each handle is set to null after it is freed.
+        // An extent's address is 0 or an allocation of this context that the adapter owns
+        // (an `Extent` given to `extent_adopt`).
         unsafe {
             if self.lost.is_none() {
                 for s in self.streams {
@@ -854,6 +948,12 @@ impl<R: Runtime> GpuDevice<R> {
             if self.dev_base != 0 {
                 let _ = api.mem_free(self.dev_base);
                 self.dev_base = 0;
+            }
+            for m in &mut self.ext_mem {
+                if m.0 != 0 {
+                    let _ = api.mem_free(m.0);
+                    *m = (0, 0);
+                }
             }
             for sh in self.shares.drain(..).chain(self.retired.drain(..)) {
                 if sh.object.is_null() {
@@ -899,6 +999,7 @@ impl<R: Runtime> GpuDevice<R> {
         self.in_flight.clear();
         self.foreign.clear();
         self.foreign_share.clear();
+        self.ext.unmap_all();
     }
 
     /// A free slot with the events a plan needs, made if there is none yet.
@@ -941,34 +1042,35 @@ impl<R: Runtime> GpuDevice<R> {
         let api = &self.api;
         for (i, step) in plan.steps.iter().enumerate() {
             let stream = self.streams[usize::from(step.stream.0)];
-            // SAFETY: (all arms) the plan was validated against the arena sizes, so every
-            // device address `dev_base + off .. + len` lies in the device allocation and every
-            // host address in the pinned allocation, both owned by `self` and alive until
-            // teardown (after all streams are synchronized). Streams, events and functions are
+            // SAFETY: (all arms) the plan was validated against the arena sizes and the mapped
+            // extents, so every device region lies in the device allocation or in one mapped
+            // extent's (`addr` gives its address there) and every host address in the pinned
+            // allocation. The arenas are owned by `self` and alive until teardown (after all
+            // streams are synchronized); an extent's allocation is the adapter's while it is
+            // mapped (`extent_adopt` took the `Extent`, at least an extent long) and is handed
+            // back only when no plan is in flight (`extent_release`). Streams, events and
+            // functions are
             // the handles made in `setup`. The runtime copies kernel arguments and the 2-D copy
             // descriptor during the call, so pointers into `args` need to live only across it.
             let status = unsafe {
                 match step.op {
                     Op::Fill { dst, byte } => {
-                        api.memset_d8(self.dev_base + dst.off, byte, dst.len as usize, stream)
+                        api.memset_d8(self.addr(dst), byte, dst.len as usize, stream)
                     }
                     // The handles were resolved in place by `submit_keyed` before anything was
                     // queued: from here it is a copy like any other.
                     Op::Upload { dst, src } | Op::UploadRefs { dst, src, .. } => api.htod(
-                        self.dev_base + dst.off,
+                        self.addr(dst),
                         self.host_base.add(src.off as usize).cast(),
                         src.len as usize,
                         stream,
                     ),
-                    Op::Copy { dst, src } => api.dtod(
-                        self.dev_base + dst.off,
-                        self.dev_base + src.off,
-                        src.len as usize,
-                        stream,
-                    ),
+                    Op::Copy { dst, src } => {
+                        api.dtod(self.addr(dst), self.addr(src), src.len as usize, stream)
+                    }
                     Op::Download { dst, src } => api.dtoh(
                         self.host_base.add(dst.off as usize).cast(),
-                        self.dev_base + src.off,
+                        self.addr(src),
                         src.len as usize,
                         stream,
                     ),
@@ -980,7 +1082,7 @@ impl<R: Runtime> GpuDevice<R> {
                         width,
                         rows,
                     } => api.htod_2d(
-                        self.dev_base + dst.off,
+                        self.addr(dst),
                         dst_pitch as usize,
                         self.host_base.add(src.off as usize).cast(),
                         src_pitch as usize,
@@ -989,7 +1091,9 @@ impl<R: Runtime> GpuDevice<R> {
                         stream,
                     ),
                     Op::Launch(l) => {
-                        let mut args = l.kernel.resolve(self.dev_base);
+                        // Every argument by its own segment: a launch may name a batch's
+                        // planes in an extent and an overlay's in the arena.
+                        let mut args = l.kernel.resolve_with(&|b| self.addr(b));
                         let mut ptrs = args.pointers();
                         api.launch(
                             self.functions[l.kernel.index()],
@@ -1021,7 +1125,7 @@ impl<R: Runtime> GpuDevice<R> {
         if let Some(code) = self.lost {
             return Err(DeviceError::Lost { code });
         }
-        plan.validate(self.arenas)?;
+        plan.validate_in(self.arenas, &self.ext)?;
         if self.in_flight.len() >= MAX_IN_FLIGHT {
             return Err(DeviceError::BadPlan {
                 step: 0,
@@ -1033,6 +1137,11 @@ impl<R: Runtime> GpuDevice<R> {
         for (i, step) in plan.steps.iter().enumerate() {
             if let Op::UploadRefs { src, kind, .. } = step.op {
                 let foreign = &self.foreign;
+                // (a handle names a byte: a region of one)
+                let arena = |off: u64| {
+                    let b = DevBuf::new(off, 1);
+                    self.ext.segment(b).map(|_| self.addr(b))
+                };
                 let lookup = |slot: u16| {
                     foreign
                         .get(usize::from(slot))
@@ -1049,7 +1158,7 @@ impl<R: Runtime> GpuDevice<R> {
                         src.len as usize,
                     )
                 };
-                kind.resolve(bytes, (self.dev_base, self.arenas.device), &lookup)
+                kind.resolve(bytes, &arena, &lookup)
                     .map_err(|what| DeviceError::BadPlan { step: i, what })?;
             }
         }
@@ -1232,6 +1341,9 @@ impl<R: Runtime> Device for GpuDevice<R> {
     fn arenas(&self) -> ArenaSizes {
         self.arenas
     }
+    fn extent_map(&self) -> Option<&ExtentMap> {
+        (self.ext.ext_len() != 0).then_some(&self.ext)
+    }
     fn host(&self) -> &[u8] {
         if self.host_base.is_null() {
             // Only after a failed `restore`: there is no host arena.
@@ -1326,6 +1438,182 @@ impl<R: Runtime> Device for GpuDevice<R> {
 impl<R: Runtime> Drop for GpuDevice<R> {
     fn drop(&mut self) {
         self.teardown(false);
+    }
+}
+
+/// A device allocation for an extent: made by [`ExtentMaker::alloc`], owned by whoever holds
+/// the value. An adapter takes it with [`GpuDevice::extent_adopt`] and hands it back with
+/// [`GpuDevice::extent_release`]; [`ExtentMaker::free`] ends it. One that is dropped instead
+/// stays allocated until the context ends.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Extent {
+    addr: u64,
+    len: u64,
+}
+
+impl Extent {
+    /// The device address of the first byte.
+    pub fn addr(&self) -> u64 {
+        self.addr
+    }
+    /// Bytes asked for.
+    pub fn size(&self) -> u64 {
+        self.len
+    }
+}
+
+/// Makes and frees the device allocations of extents ([`GpuDevice::extent_maker`]) on a thread
+/// other than the adapter's: an allocation and its clearing take milliseconds, which a tick
+/// does not have. It has its own load of the runtime's library and its own stream; the
+/// device's primary context, which every thread of the process shares, is made current on the
+/// thread that calls, at its first call there.
+///
+/// Drop it on the thread that used it (elsewhere its stream is left to the context's end).
+pub struct ExtentMaker<R: Runtime> {
+    api: R,
+    device: i32,
+    /// The thread on which the context was last made current by this value.
+    thread: Option<std::thread::ThreadId>,
+    /// How often `enter` succeeded (each is left again on drop).
+    enters: u32,
+    /// The stream the clears run on; null until the first call.
+    stream: Handle,
+}
+
+// SAFETY: the one field that is not `Send` is the stream's handle. The runtime ties a stream to
+// its context, not to a thread: any thread on which that context is current may use it, and
+// `ready` makes it current on the calling thread before every use.
+unsafe impl<R: Runtime + Send> Send for ExtentMaker<R> {}
+
+impl<R: Runtime> std::fmt::Debug for ExtentMaker<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExtentMaker")
+            .field("runtime", &R::NAME)
+            .field("device", &self.device)
+            .finish()
+    }
+}
+
+impl<R: Runtime> ExtentMaker<R> {
+    fn error(&self, call: &'static str, status: Status) -> GpuError {
+        if R::poisons_process(status) {
+            GpuError::ProcessPoisoned { status }
+        } else {
+            GpuError::Call {
+                call,
+                status,
+                name: self
+                    .api
+                    .status_name(status)
+                    .unwrap_or_else(|| "unknown".to_owned()),
+            }
+        }
+    }
+
+    /// Free and total memory of the card in bytes, as [`GpuDevice::mem_info`] reads them:
+    /// read here so that the adapter's thread does not ask the driver.
+    pub fn mem_info(&mut self) -> Option<(u64, u64)> {
+        self.ready().ok()?;
+        let (mut free, mut total) = (0usize, 0usize);
+        // SAFETY: out-pointers to locals; `ready` made the context current on this thread.
+        let s = unsafe { self.api.mem_info(&mut free, &mut total) };
+        (s == SUCCESS).then_some((free as u64, total as u64))
+    }
+
+    /// The context current on this thread and the stream made.
+    fn ready(&mut self) -> Result<(), GpuError> {
+        let me = std::thread::current().id();
+        if self.thread != Some(me) {
+            // SAFETY: `device` is the handle the adapter's `init` returned (the same in every
+            // load of the library); the runtime is initialized, because the adapter exists.
+            unsafe { self.api.enter(self.device) }.map_err(|c| self.error(c.call, c.status))?;
+            self.enters += 1;
+            self.thread = Some(me);
+        }
+        if self.stream.is_null() {
+            let mut s = std::ptr::null_mut();
+            // SAFETY: the out-pointer is to a local; the context is current on this thread
+            // (above). Non-blocking: work on it neither waits for the default stream nor holds
+            // it up.
+            let status = unsafe { self.api.stream_create(&mut s, true) };
+            if status != SUCCESS {
+                return Err(self.error("stream create", status));
+            }
+            self.stream = s;
+        }
+        Ok(())
+    }
+
+    /// Allocate `len` bytes of device memory and clear them, waiting for the clear: when the
+    /// allocation is returned nothing is queued on the memory. Milliseconds: on a thread that
+    /// may wait.
+    pub fn alloc(&mut self, len: u64) -> Result<Extent, GpuError> {
+        self.ready()?;
+        let n = usize::try_from(len.max(1)).map_err(|_| GpuError::Extents("length"))?;
+        let mut base = 0u64;
+        // SAFETY: the context is current on this thread and the stream is this value's
+        // (`ready`); the out-pointer is to a local; `base .. base + n` is the allocation just
+        // made when it is cleared and, on a failure, freed (after the stream has drained).
+        unsafe {
+            let s = self.api.mem_alloc(&mut base, n);
+            if s != SUCCESS {
+                return Err(self.error("device alloc", s));
+            }
+            let mut s = self.api.memset_d8(base, 0, n, self.stream);
+            let call = if s == SUCCESS {
+                s = self.api.stream_sync(self.stream);
+                "stream synchronize"
+            } else {
+                let _ = self.api.stream_sync(self.stream);
+                "memset"
+            };
+            if s != SUCCESS {
+                let _ = self.api.mem_free(base);
+                return Err(self.error(call, s));
+            }
+        }
+        Ok(Extent { addr: base, len })
+    }
+
+    /// Free an allocation: one never adopted, or handed back by
+    /// [`GpuDevice::extent_release`].
+    pub fn free(&mut self, mem: Extent) -> Result<(), GpuError> {
+        self.ready()?;
+        // SAFETY: the context is current on this thread (`ready`). `mem` is an allocation of
+        // `alloc` that nothing uses: it is not mapped (the adapter holds the value of a mapped
+        // one and hands it back only when no plan is in flight) and, taken by value, is freed
+        // once. One of a context that a restore destroyed is an address the runtime does not
+        // know, which it refuses with a status.
+        let s = unsafe { self.api.mem_free(mem.addr) };
+        if s != SUCCESS {
+            return Err(self.error("device free", s));
+        }
+        Ok(())
+    }
+
+    /// Forget the stream and the thread: after [`GpuDevice::restore`], which destroyed the
+    /// context the stream was in (and every allocation: none is to be freed). The next call
+    /// enters the new context.
+    pub fn reset(&mut self) {
+        self.stream = std::ptr::null_mut();
+        self.thread = None;
+    }
+}
+
+impl<R: Runtime> Drop for ExtentMaker<R> {
+    fn drop(&mut self) {
+        // SAFETY: the stream is null or the one `ready` made, destroyed only where its context
+        // is current (the thread of the last call); `leave` gives back what each `enter` of
+        // `ready` took. Statuses are ignored: the context may be lost or gone.
+        unsafe {
+            if !self.stream.is_null() && self.thread == Some(std::thread::current().id()) {
+                let _ = self.api.stream_sync(self.stream);
+                let _ = self.api.stream_destroy(self.stream);
+            }
+            for _ in 0..self.enters {
+                self.api.leave(self.device);
+            }
+        }
     }
 }
 

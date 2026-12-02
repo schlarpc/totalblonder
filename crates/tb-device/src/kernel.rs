@@ -160,14 +160,16 @@ impl RefKind {
     }
 
     /// Turn the handle-form records in `bytes` into the kernels' records, in place: every
-    /// handle becomes the address `space(slot) + offset`. `arena` is the device arena's base
-    /// address and length; `foreign` gives base address and length of a bound foreign slot.
-    /// Fails, leaving `bytes` in an unspecified state, when the length is not a whole number of
-    /// records, an offset lies outside its space or a slot is not bound.
+    /// handle becomes an address. `arena` gives the address of an offset into the device
+    /// memory (the base arena or a mapped extent, [`crate::mem::ExtentMap`]), or `None` for an
+    /// offset at which there is none; `foreign` gives base address and length of a bound
+    /// foreign slot, to which the offset is added. Fails, leaving `bytes` in an unspecified
+    /// state, when the length is not a whole number of records, an offset lies outside its
+    /// space or a slot is not bound.
     pub fn resolve(
         self,
         bytes: &mut [u8],
-        arena: (u64, u64),
+        arena: &dyn Fn(u64) -> Option<u64>,
         foreign: &dyn Fn(u16) -> Option<(u64, u64)>,
     ) -> Result<(), &'static str> {
         let rec = self.record();
@@ -177,14 +179,19 @@ impl RefKind {
         for r in bytes.chunks_exact_mut(rec) {
             for h in r.as_chunks_mut::<8>().0.iter_mut().take(self.handles()) {
                 let d = DevRef(u64::from_ne_bytes(*h));
-                let (base, len) = match d.slot() {
-                    None => arena,
-                    Some(s) => foreign(s).ok_or("handle records: foreign slot not bound")?,
+                const OUTSIDE: &str = "handle records: offset outside its space";
+                let addr = match d.slot() {
+                    None => arena(d.off()).ok_or(OUTSIDE)?,
+                    Some(s) => {
+                        let (base, len) =
+                            foreign(s).ok_or("handle records: foreign slot not bound")?;
+                        if d.off() >= len {
+                            return Err(OUTSIDE);
+                        }
+                        base.wrapping_add(d.off())
+                    }
                 };
-                if d.off() >= len {
-                    return Err("handle records: offset outside its space");
-                }
-                *h = (base + d.off()).to_ne_bytes();
+                *h = addr.to_ne_bytes();
             }
         }
         Ok(())
@@ -204,20 +211,26 @@ pub struct TapsRef {
 }
 
 impl TapsRef {
-    fn fits(&self, arena: u64) -> bool {
+    /// The start indices and the coefficients as regions.
+    fn bufs(&self) -> [DevBuf; 2] {
         let (n, nt) = (
             u64::from(self.n.max(0) as u32),
             u64::from(self.nt.max(0) as u32),
         );
-        if n == 0 {
-            return true;
-        }
-        DevBuf::new(self.start, n * 4).fits(arena) && DevBuf::new(self.coef, n * nt * 2).fits(arena)
+        [
+            DevBuf::new(self.start, n * 4),
+            DevBuf::new(self.coef, n * nt * 2),
+        ]
     }
-    fn resolve(&self, base: u64) -> Taps {
+    fn all(&self, ok: &impl Fn(DevBuf) -> bool) -> bool {
+        // (no taps: the offsets mean nothing)
+        self.n <= 0 || self.bufs().into_iter().all(ok)
+    }
+    fn resolve(&self, at: &impl Fn(DevBuf) -> u64) -> Taps {
+        let [start, coef] = self.bufs();
         Taps {
-            start: (base + self.start) as *const i32,
-            coef: (base + self.coef) as *const i16,
+            start: at(start) as *const i32,
+            coef: at(coef) as *const i16,
             n: self.n,
             nt: self.nt,
         }
@@ -296,11 +309,15 @@ pub enum Arg {
 impl Arg {
     /// Whether every buffer the argument names lies inside a device arena of `arena` bytes.
     pub fn fits(&self, arena: u64) -> bool {
+        self.all(&|b: DevBuf| b.fits(arena))
+    }
+    /// Whether `ok` holds for every buffer the argument names.
+    pub fn all(&self, ok: &impl Fn(DevBuf) -> bool) -> bool {
         match self {
-            Arg::Ptr(b) => b.fits(arena),
-            Arg::Bufs(b) => b.all().iter().all(|b| b.fits(arena)),
-            Arg::Class(c) => [c.hy, c.hc, c.vy, c.vc].iter().all(|t| t.fits(arena)),
-            Arg::Rect(r) => r.all().iter().all(|b| b.fits(arena)),
+            Arg::Ptr(b) => ok(*b),
+            Arg::Bufs(b) => b.all().into_iter().all(ok),
+            Arg::Class(c) => [c.hy, c.hc, c.vy, c.vc].iter().all(|t| t.all(ok)),
+            Arg::Rect(r) => r.all().into_iter().all(ok),
             Arg::Size(_) | Arg::Int(_) | Arg::Geo(_) | Arg::Csc(_) => true,
         }
     }
@@ -338,9 +355,10 @@ impl Args {
     }
     /// The argument values for a device arena that starts at address `base`.
     pub fn resolve(&self, base: u64) -> Resolved {
+        let at = |b: DevBuf| base.wrapping_add(b.off);
         let mut r = Resolved::empty();
         for a in self.as_slice() {
-            r.push(a, base);
+            r.push(a, &at);
         }
         r
     }
@@ -388,11 +406,11 @@ impl Resolved {
         }
     }
 
-    /// Append the value of `a` for a device arena that starts at address `base`.
-    fn push(&mut self, a: &Arg, base: u64) {
-        let p = |b: DevBuf| (base + b.off) as *mut u8;
+    /// Append the value of `a`, where `at` gives the address of the start of a device region.
+    fn push(&mut self, a: &Arg, at: &impl Fn(DevBuf) -> u64) {
+        let p = |b: DevBuf| at(b) as *mut u8;
         let slot = match *a {
-            Arg::Ptr(b) => Slot::Addr(base + b.off),
+            Arg::Ptr(b) => Slot::Addr(at(b)),
             Arg::Size(s) => Slot::Size(s),
             Arg::Int(i) => Slot::Int(i),
             Arg::Geo(g) => {
@@ -428,10 +446,10 @@ impl Resolved {
                     tstride: c.tstride,
                     copy_w: c.copy_w,
                     copy_h: c.copy_h,
-                    hy: c.hy.resolve(base),
-                    hc: c.hc.resolve(base),
-                    vy: c.vy.resolve(base),
-                    vc: c.vc.resolve(base),
+                    hy: c.hy.resolve(at),
+                    hc: c.hc.resolve(at),
+                    vy: c.vy.resolve(at),
+                    vc: c.vc.resolve(at),
                 });
                 Slot::Class
             }
@@ -594,17 +612,32 @@ macro_rules! kernels {
             /// Whether every buffer argument lies inside a device arena of `arena` bytes
             /// (as [`Args::bufs_fit`], without building the list).
             pub fn bufs_fit(&self, arena: u64) -> bool {
+                self.bufs_all(&|b: DevBuf| b.fits(arena))
+            }
+
+            /// Whether `ok` holds for every buffer argument (for a device memory of several
+            /// segments: [`crate::mem::ExtentMap::segment`]).
+            pub fn bufs_all(&self, ok: &impl Fn(DevBuf) -> bool) -> bool {
                 match self {
-                    $( Kernel::$rec(r) => { let _ = r; true $( && arg_of!($k, r.$f).fits(arena) )* } ),*
+                    $( Kernel::$rec(r) => { let _ = (r, ok); true $( && arg_of!($k, r.$f).all(ok) )* } ),*
                 }
             }
 
             /// The argument values for a device arena that starts at address `base`, in the
-            /// order of the C signature (as `args().resolve(base)`, without the list).
+            /// order of the C signature (as `args().resolve(base)`, without the list). The
+            /// addition wraps.
             pub fn resolve(&self, base: u64) -> Resolved {
+                self.resolve_with(&|b: DevBuf| base.wrapping_add(b.off))
+            }
+
+            /// The argument values where `at` gives the address of the start of each device
+            /// region: for a device memory of several segments, in which the arguments of one
+            /// launch may lie in different ones (a batch's planes in an extent, an overlay's
+            /// in the base arena).
+            pub fn resolve_with(&self, at: &impl Fn(DevBuf) -> u64) -> Resolved {
                 let mut out = Resolved::empty();
                 match self {
-                    $( Kernel::$rec(r) => { let _ = r; $( out.push(&arg_of!($k, r.$f), base); )* } ),*
+                    $( Kernel::$rec(r) => { let _ = (r, at); $( out.push(&arg_of!($k, r.$f), at); )* } ),*
                 }
                 out
             }
@@ -1166,8 +1199,9 @@ mod tests {
         ];
         let mut bytes = bytemuck::cast_slice::<_, u8>(&jobs).to_vec();
         let foreign = |s: u16| (s == 3).then_some((0x7000_0000_0000u64, 8192u64));
+        let arena = |off: u64| (off < 1024).then_some(0x1000 + off);
         RefKind::ConvJobs
-            .resolve(&mut bytes, (0x1000, 1024), &foreign)
+            .resolve(&mut bytes, &arena, &foreign)
             .unwrap();
         let words: Vec<u64> = bytes
             .as_chunks::<8>()
@@ -1185,21 +1219,23 @@ mod tests {
         let mut b = bytemuck::bytes_of(&jobs[0]).to_vec();
         assert!(
             RefKind::ConvJobs
-                .resolve(&mut b, (0, 1024), &|_| None)
+                .resolve(&mut b, &arena, &|_| None)
                 .is_err()
         );
         let mut b = bytemuck::bytes_of(&jobs[0]).to_vec();
         assert!(
             RefKind::ConvJobs
-                .resolve(&mut b, (0, 1024), &|_| Some((0, 4096)))
+                .resolve(&mut b, &arena, &|_| Some((0, 4096)))
                 .is_err()
+        );
+        // an arena offset at which there is no memory
+        let mut b = bytemuck::bytes_of(&jobs[0]).to_vec();
+        assert_eq!(
+            RefKind::ConvJobs.resolve(&mut b, &|off| (off < 512).then_some(off), &foreign),
+            Err("handle records: offset outside its space")
         );
         let mut b = vec![0u8; 55];
-        assert!(
-            RefKind::ConvJobs
-                .resolve(&mut b, (0, 1024), &foreign)
-                .is_err()
-        );
+        assert!(RefKind::ConvJobs.resolve(&mut b, &arena, &foreign).is_err());
         assert_eq!(DevRef::foreign(7, 5).slot(), Some(7));
         assert_eq!(DevRef::foreign(7, 5).add(3).off(), 8);
         assert_eq!(DevRef::arena(9).slot(), None);
@@ -1218,5 +1254,20 @@ mod tests {
         assert_eq!(r.sizes().collect::<Vec<_>>(), [8, 4, 8, 4, 4]);
         let p = r.pointers();
         assert!(!p[4].is_null() && p[5].is_null());
+        let addrs = |r: &Resolved| -> Vec<u64> {
+            let s = &r.slots[..r.len];
+            s.iter()
+                .filter_map(|s| match s {
+                    Slot::Addr(a) => Some(*a),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(addrs(&r), [0x1100, 0x1200]);
+        // the addition wraps: a segment's base may lie below zero by its own offset
+        assert_eq!(addrs(&k.resolve(0u64.wrapping_sub(256))), [0, 256]);
+        // every region by its own segment
+        let at = |b: DevBuf| if b.off < 512 { 0x1000 + b.off } else { b.off };
+        assert_eq!(addrs(&k.resolve_with(&at)), [0x1100, 512]);
     }
 }

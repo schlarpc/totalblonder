@@ -1,7 +1,7 @@
 //! Plans: what the core asks a device to do in one phase of a tick.
 
 use crate::kernel::{Launch, RefKind};
-use crate::mem::{DevBuf, HostBuf};
+use crate::mem::{DevBuf, ExtentMap, HostBuf};
 
 /// A queue of operations that the device runs in order. Operations on different streams may
 /// overlap unless an event orders them.
@@ -83,8 +83,8 @@ pub enum Op {
         /// Source on the device.
         src: DevBuf,
     },
-    /// Copy device to device inside the arena. Lengths must be equal; the regions must not
-    /// overlap.
+    /// Copy device to device. Lengths must be equal; the regions must not overlap. They may
+    /// lie in different segments of the device memory (the arena and an extent, two extents).
     Copy {
         /// Destination on the device.
         dst: DevBuf,
@@ -164,8 +164,43 @@ impl Plan {
     }
     /// Check everything an adapter must be able to rely on: regions inside the arenas, equal
     /// lengths of copies, stream and event numbers in range, launch dimensions in range.
+    /// For an adapter without extents: [`Plan::validate_in`] with `ExtentMap::none`.
     pub fn validate(&self, arenas: crate::ArenaSizes) -> Result<(), crate::DeviceError> {
+        self.check(arenas.host, |b| b.fits(arenas.device), false)
+    }
+
+    /// As [`Plan::validate`] for an adapter with extents: every device region lies wholly
+    /// inside the base arena or inside one mapped extent of `map` ([`ExtentMap::segment`]).
+    /// The regions of one step may lie in different segments: a copy between two extents, a
+    /// launch whose arguments name a batch's planes in an extent and tables in the base arena
+    /// (an adapter resolves every address by its own segment, [`Kernel::resolve_with`]).
+    /// `arenas.device` is not consulted: the base arena is `map`'s.
+    ///
+    /// [`Kernel::resolve_with`]: crate::Kernel::resolve_with
+    pub fn validate_in(
+        &self,
+        arenas: crate::ArenaSizes,
+        map: &ExtentMap,
+    ) -> Result<(), crate::DeviceError> {
+        self.check(arenas.host, |b| map.segment(b).is_some(), true)
+    }
+
+    /// The validation, with what "inside the device memory" means. `ext`: one message for
+    /// every device region outside it (extents), not the arena's messages.
+    fn check(
+        &self,
+        host: u64,
+        dev: impl Fn(DevBuf) -> bool,
+        ext: bool,
+    ) -> Result<(), crate::DeviceError> {
         let bad = |step, what| Err(crate::DeviceError::BadPlan { step, what });
+        let out = |arena: &'static str| {
+            if ext {
+                "outside the device memory"
+            } else {
+                arena
+            }
+        };
         if usize::from(self.wait.0) >= StreamId::COUNT {
             return bad(0, "wait stream out of range");
         }
@@ -175,15 +210,18 @@ impl Plan {
             }
             match &s.op {
                 Op::Fill { dst, .. } => {
-                    if !dst.fits(arenas.device) {
-                        return bad(i, "fill outside the device arena");
+                    if !dev(*dst) {
+                        return bad(i, out("fill outside the device arena"));
                     }
                 }
                 Op::Upload { dst, src } => {
                     if dst.len != src.len {
                         return bad(i, "upload lengths differ");
                     }
-                    if !dst.fits(arenas.device) || !src.fits(arenas.host) {
+                    if !dev(*dst) {
+                        return bad(i, out("upload outside an arena"));
+                    }
+                    if !src.fits(host) {
                         return bad(i, "upload outside an arena");
                     }
                 }
@@ -191,8 +229,8 @@ impl Plan {
                     if dst.len != src.len {
                         return bad(i, "copy lengths differ");
                     }
-                    if !dst.fits(arenas.device) || !src.fits(arenas.device) {
-                        return bad(i, "copy outside the device arena");
+                    if !dev(*dst) || !dev(*src) {
+                        return bad(i, out("copy outside the device arena"));
                     }
                     if dst.off < src.end() && src.off < dst.end() && dst.len > 0 {
                         return bad(i, "copy regions overlap");
@@ -202,7 +240,10 @@ impl Plan {
                     if dst.len != src.len || src.len % kind.record() as u64 != 0 {
                         return bad(i, "handle upload lengths");
                     }
-                    if !dst.fits(arenas.device) || !src.fits(arenas.host) {
+                    if !dev(*dst) {
+                        return bad(i, out("handle upload outside an arena"));
+                    }
+                    if !src.fits(host) {
                         return bad(i, "handle upload outside an arena");
                     }
                 }
@@ -222,7 +263,10 @@ impl Plan {
                     if dst.len < need(*dst_pitch) || src.len < need(*src_pitch) {
                         return bad(i, "2-D upload region too small");
                     }
-                    if !dst.fits(arenas.device) || !src.fits(arenas.host) {
+                    if !dev(*dst) {
+                        return bad(i, out("2-D upload outside an arena"));
+                    }
+                    if !src.fits(host) {
                         return bad(i, "2-D upload outside an arena");
                     }
                 }
@@ -230,7 +274,10 @@ impl Plan {
                     if dst.len != src.len {
                         return bad(i, "download lengths differ");
                     }
-                    if !src.fits(arenas.device) || !dst.fits(arenas.host) {
+                    if !dev(*src) {
+                        return bad(i, out("download outside an arena"));
+                    }
+                    if !dst.fits(host) {
                         return bad(i, "download outside an arena");
                     }
                 }
@@ -238,8 +285,8 @@ impl Plan {
                     if l.grid == 0 || l.block == 0 || l.block > 1024 {
                         return bad(i, "launch dimensions");
                     }
-                    if !l.kernel.bufs_fit(arenas.device) {
-                        return bad(i, "kernel argument outside the device arena");
+                    if !l.kernel.bufs_all(&dev) {
+                        return bad(i, out("kernel argument outside the device arena"));
                     }
                 }
                 Op::Record(e) | Op::WaitFor(e) => {
@@ -250,5 +297,157 @@ impl Plan {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::{Kernel, Launch, SetMode};
+    use crate::{ArenaSizes, DeviceError};
+
+    const ARENAS: ArenaSizes = ArenaSizes {
+        device: 1000,
+        host: 4096,
+    };
+
+    fn one(op: Op) -> Plan {
+        let mut p = Plan::new();
+        p.main(op);
+        p
+    }
+
+    fn set_mode(info: DevBuf, list: DevBuf) -> Op {
+        Op::Launch(Launch {
+            kernel: Kernel::SetMode(SetMode {
+                info,
+                nmb: 1,
+                list,
+                na: 1,
+                mode: 0,
+            }),
+            grid: 1,
+            block: 32,
+        })
+    }
+
+    #[test]
+    fn without_extents_the_arena_is_all_there_is() {
+        let none = ExtentMap::none(ARENAS.device);
+        let fill = |off, len| {
+            one(Op::Fill {
+                dst: DevBuf::new(off, len),
+                byte: 0,
+            })
+        };
+        for p in [fill(0, 1000), fill(1000, 0), fill(1, 1000), fill(1024, 8)] {
+            assert_eq!(
+                p.validate(ARENAS).is_ok(),
+                p.validate_in(ARENAS, &none).is_ok()
+            );
+        }
+        assert_eq!(
+            fill(1, 1000).validate(ARENAS),
+            Err(DeviceError::BadPlan {
+                step: 0,
+                what: "fill outside the device arena"
+            })
+        );
+    }
+
+    #[test]
+    fn regions_lie_in_the_arena_or_in_a_mapped_extent() {
+        // extents of 256 bytes at 1024, 1280, 1536; the last is not mapped
+        let mut map = ExtentMap::new(ARENAS.device, 256, 3).unwrap();
+        map.set_mapped(0, true);
+        map.set_mapped(1, true);
+        let outside = Err(DeviceError::BadPlan {
+            step: 0,
+            what: "outside the device memory",
+        });
+        let host = HostBuf::new(0, 64);
+        let dev = |off| DevBuf::new(off, 64);
+        let ops = |b: DevBuf| {
+            [
+                Op::Fill { dst: b, byte: 1 },
+                Op::Upload { dst: b, src: host },
+                Op::Download { dst: host, src: b },
+                Op::UploadRefs {
+                    dst: b,
+                    src: HostBuf::new(0, 56),
+                    kind: RefKind::ConvJobs,
+                },
+                Op::Upload2d {
+                    dst: b,
+                    dst_pitch: 8,
+                    src: host,
+                    src_pitch: 8,
+                    width: 8,
+                    rows: 8,
+                },
+                Op::Copy {
+                    dst: b,
+                    src: dev(0),
+                },
+                Op::Copy {
+                    dst: dev(0),
+                    src: b,
+                },
+                set_mode(b, dev(0)),
+            ]
+        };
+        for (i, op) in ops(dev(1024)).into_iter().enumerate() {
+            // (the handle upload names 56 bytes of the 64)
+            let op = match op {
+                Op::UploadRefs { src, kind, .. } => Op::UploadRefs {
+                    dst: DevBuf::new(1024, 56),
+                    src,
+                    kind,
+                },
+                op => op,
+            };
+            assert_eq!(one(op).validate_in(ARENAS, &map), Ok(()), "{i}");
+            // the base arena alone has no such offsets
+            assert!(one(op).validate(ARENAS).is_err(), "{i}");
+        }
+        // an extent that is not mapped, a region across two mapped extents, the gap
+        for off in [1536, 1280 - 32, 1000 - 32] {
+            for (i, op) in ops(dev(off)).into_iter().enumerate() {
+                if matches!(op, Op::UploadRefs { .. }) {
+                    continue;
+                }
+                assert_eq!(one(op).validate_in(ARENAS, &map), outside, "{off} {i}");
+            }
+        }
+        // a copy from one extent to another, and inside one; overlap is still refused
+        let copy = |dst, src| one(Op::Copy { dst, src }).validate_in(ARENAS, &map);
+        assert_eq!(copy(dev(1280), dev(1024)), Ok(()));
+        assert_eq!(copy(dev(1088), dev(1024)), Ok(()));
+        assert_eq!(
+            copy(dev(1056), dev(1024)),
+            Err(DeviceError::BadPlan {
+                step: 0,
+                what: "copy regions overlap"
+            })
+        );
+        // a launch with arguments in two extents, and with one in the base arena
+        assert_eq!(
+            one(set_mode(dev(1024), dev(1280))).validate_in(ARENAS, &map),
+            Ok(())
+        );
+        assert_eq!(
+            one(set_mode(dev(1024), dev(1536))).validate_in(ARENAS, &map),
+            outside
+        );
+        // unmapped again: refused
+        map.set_mapped(0, false);
+        assert_eq!(
+            one(Op::Fill {
+                dst: dev(1024),
+                byte: 0
+            })
+            .validate_in(ARENAS, &map),
+            outside
+        );
     }
 }

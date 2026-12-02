@@ -7,6 +7,7 @@
 //! tb-m2venc --input clip.yuv --size 704x480 --interlaced --bitrate 4000000 --output out
 //! tb-m2venc --device ref ...           # the kernels compiled for the host (small pictures)
 //! tb-m2venc plumb ref|cuda             # the plumbing proof: k_pyr through an adapter
+//! tb-m2venc memtime cuda|hip           # device-to-device copies and a fill, timed
 //! tb-m2venc --golden-tables f.jsonl    # the table record the kernels read
 //! tb-m2venc --make-clip 176 144 30 1 > qcif.yuv
 //! ```
@@ -28,6 +29,7 @@ use anyhow::{Context, bail};
 use tb_device::{Device, selftest};
 use tb_device_gpu::{Cuda, CudaDevice, Hip, HipDevice, Runtime};
 use tb_engine::device::Guarded;
+use tb_m2venc::churn::{DriverChurn, MEM_TIME_ARENAS, mem_times};
 use tb_m2venc::clip::{ClipKind, make_clip};
 use tb_m2venc::opts::{self, DeviceKind, Opts};
 use tb_m2venc::{Outcome, RunError, Status, arena_sizes, run};
@@ -98,6 +100,50 @@ fn make_clip_cmd(a: &[&str]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `memtime`: the copies and the fill of [`mem_times`] on a card.
+fn memtime<R: Runtime + Send>(ordinal: i32) -> anyhow::Result<ExitCode> {
+    let mut d = tb_device_gpu::GpuDevice::<R>::new(ordinal, MEM_TIME_ARENAS, &R::IMAGE)
+        .with_context(|| format!("{} device", R::NAME))?;
+    let rows = mem_times(&mut d, 20).map_err(anyhow::Error::msg)?;
+    println!("{} ({}), submit to completion, 20 each:", d.name(), R::NAME);
+    for r in rows {
+        println!(
+            "{} {} MiB: median {:.3} ms (min {:.3} max {:.3}), {:.1} GiB/s",
+            r.what,
+            r.bytes >> 20,
+            r.median_ms,
+            r.min_ms,
+            r.max_ms,
+            r.gib_per_s()
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Run on a card, with the driver churn beside it if the options ask for one.
+fn run_gpu<R: Runtime + Send>(
+    o: &Opts,
+    d: tb_device_gpu::GpuDevice<R>,
+    console: &mut dyn Write,
+) -> anyhow::Result<Result<Outcome, RunError>> {
+    let churn = match o.driver_churn {
+        Some((mib, hold_ms)) => {
+            let maker = d.extent_maker().context("--driver-churn")?;
+            Some(DriverChurn::start(maker, mib, hold_ms))
+        }
+        None => None,
+    };
+    let out = if o.check_arena {
+        run(o, Guarded::with_snapshots(d), console)
+    } else {
+        run(o, d, console)
+    };
+    if let Some(c) = churn {
+        writeln!(console, "{}", c.finish().line())?;
+    }
+    Ok(out)
+}
+
 /// Make the adapter the options name and run.
 fn encode(o: &Opts) -> anyhow::Result<Result<Outcome, RunError>> {
     let arenas = match arena_sizes(o) {
@@ -110,6 +156,9 @@ fn encode(o: &Opts) -> anyhow::Result<Result<Outcome, RunError>> {
         "arena sizes for this line-up"
     );
     let mut console = std::io::stdout().lock();
+    if o.driver_churn.is_some() && o.device == DeviceKind::Ref {
+        bail!("--driver-churn needs --device cuda or hip");
+    }
     Ok(match (o.device, o.check_arena) {
         (DeviceKind::Ref, check) => {
             let d = tb_device_ref::RefDevice::new(arenas).context("reference device")?;
@@ -119,21 +168,13 @@ fn encode(o: &Opts) -> anyhow::Result<Result<Outcome, RunError>> {
                 run(o, d, &mut console)
             }
         }
-        (DeviceKind::Cuda, check) => {
+        (DeviceKind::Cuda, _) => {
             let d = CudaDevice::new(o.gpu, arenas, &Cuda::IMAGE).context("CUDA device")?;
-            if check {
-                run(o, Guarded::with_snapshots(d), &mut console)
-            } else {
-                run(o, d, &mut console)
-            }
+            run_gpu(o, d, &mut console)?
         }
-        (DeviceKind::Hip, check) => {
+        (DeviceKind::Hip, _) => {
             let d = HipDevice::new(o.gpu, arenas, &Hip::IMAGE).context("HIP device")?;
-            if check {
-                run(o, Guarded::with_snapshots(d), &mut console)
-            } else {
-                run(o, d, &mut console)
-            }
+            run_gpu(o, d, &mut console)?
         }
     })
 }
@@ -156,6 +197,8 @@ fn real_main() -> anyhow::Result<ExitCode> {
             let mut d = HipDevice::new(0, selftest::ARENAS, &Hip::IMAGE).context("HIP device")?;
             return Ok(plumb(&mut d, "hip"));
         }
+        ["memtime", "cuda"] => return memtime::<Cuda>(0),
+        ["memtime", "hip"] => return memtime::<Hip>(0),
         ["--golden-tables", path] => {
             golden_tables(path)?;
             return Ok(ExitCode::SUCCESS);

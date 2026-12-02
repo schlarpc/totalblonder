@@ -173,23 +173,21 @@ enum Raw {
 }
 
 fn raw<R: Runtime>(dev: &GpuDevice<R>, plan: &Plan) -> Result<Vec<Raw>, DeviceError> {
-    plan.validate(dev.arenas)?;
+    plan.validate_in(dev.arenas, &dev.ext)?;
     let mut out = Vec::with_capacity(plan.steps.len());
     for (i, s) in plan.steps.iter().enumerate() {
         let st = dev.streams[usize::from(s.stream.0)];
         out.push(match s.op {
-            Op::Fill { dst, byte } => {
-                Raw::Memset(dev.dev_base + dst.off, byte, dst.len as usize, st)
-            }
+            Op::Fill { dst, byte } => Raw::Memset(dev.addr(dst), byte, dst.len as usize, st),
             Op::Upload { dst, src } => Raw::HtoD(
-                dev.dev_base + dst.off,
+                dev.addr(dst),
                 dev.host_base.wrapping_add(src.off as usize).cast(),
                 src.len as usize,
                 st,
             ),
             Op::Download { dst, src } => Raw::DtoH(
                 dev.host_base.wrapping_add(dst.off as usize).cast(),
-                dev.dev_base + src.off,
+                dev.addr(src),
                 src.len as usize,
                 st,
             ),
@@ -198,7 +196,7 @@ fn raw<R: Runtime>(dev: &GpuDevice<R>, plan: &Plan) -> Result<Vec<Raw>, DeviceEr
                 l.grid,
                 l.block,
                 st,
-                l.kernel.resolve(dev.dev_base),
+                l.kernel.resolve_with(&|b| dev.addr(b)),
             ),
             Op::Record(e) => Raw::Record(dev.events[usize::from(e.0)], st),
             Op::WaitFor(e) => Raw::Wait(st, dev.events[usize::from(e.0)]),
@@ -263,7 +261,7 @@ pub fn measure<R: Runtime>(dev: &mut GpuDevice<R>, reps: usize) -> Result<Vec<Ro
         let (mut v, mut s, mut d) = (Vec::new(), Vec::new(), Vec::new());
         for rep in 0..reps + reps / 10 {
             let t = Instant::now();
-            plan.validate(dev.arenas)?;
+            plan.validate_in(dev.arenas, &dev.ext)?;
             let tv = t.elapsed();
             let t = Instant::now();
             let ticket = dev.submit(&plan)?;
