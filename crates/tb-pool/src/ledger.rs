@@ -655,16 +655,24 @@ impl Ledger {
             let decoders = self.low;
             self.quiet = now;
             self.low = u64::MAX;
+            // The estimates as they are before any kind is measured: what the remainder is
+            // divided by, and what each kind's measurement is held against. (A kind never
+            // measured is taken as the largest that was, which the measurement of another
+            // kind changes: read after it, the kind's share was of the wrong whole.)
+            let mut was: Vec<Estimate> = Vec::new();
             let mut all: u128 = 0;
             let mut j: usize = 0;
             while j < m
                 invariant
                     j <= m,
                     m == on@.len(),
+                    was@.len() == j,
                     all <= j * 0xffff_ffff_ffff_ffff,
                 decreases m - j,
             {
-                let b = self.estimate(on[j]).bytes;
+                let e = self.estimate(on[j]);
+                was.push(e);
+                let b = e.bytes;
                 let b1 = if b > 1 {
                     b
                 } else {
@@ -686,6 +694,7 @@ impl Ledger {
                 invariant
                     rounds <= m,
                     m == on@.len(),
+                    m == was@.len(),
                     den >= 1,
                     self.inputs@ == e1,
                     self.budget.floor == old(self).budget.floor,
@@ -696,17 +705,20 @@ impl Ledger {
                 decreases m - rounds,
             {
                 let mut next: u32 = 0;
+                let mut at: usize = 0;
                 let mut found = false;
                 let mut j: usize = 0;
                 while j < m
                     invariant
                         j <= m,
                         m == on@.len(),
+                        found ==> at < m,
                     decreases m - j,
                 {
                     let x = on[j];
                     if (first || x > last) && (!found || x < next) {
                         next = x;
+                        at = j;
                         found = true;
                     }
                     j += 1;
@@ -715,8 +727,9 @@ impl Ledger {
                     break;
                 }
                 let kind = next;
+                let before = was[at];
                 // the kind's share of what was measured, per decoder of the kind
-                let mb = self.estimate(kind).bytes;
+                let mb = before.bytes;
                 let mine: u128 = if mb > 1 {
                     mb
                 } else {
@@ -728,7 +741,6 @@ impl Ledger {
                         mine <= 0xffff_ffff_ffff_ffff,
                 ;
                 let each = ((decoders as u128) * mine / den) as u64;
-                let before = self.estimate(kind);
                 let en = self.est.len();
                 let mut idx: usize = en;
                 let mut j: usize = 0;

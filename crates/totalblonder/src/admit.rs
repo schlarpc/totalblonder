@@ -868,14 +868,14 @@ mod tests {
         assert_eq!(d.promise(key), 40 * MIB);
     }
 
-    /// FINDING (reading `sample` against `blind::measurement`: what the kinds are measured
-    /// at sums to what was measured). The sum of the estimates is taken before any kind is
-    /// measured, each kind's own estimate after the kinds before it were: a kind never
-    /// measured is "as the largest that was", which the kind measured just before it has
-    /// changed. On a first start with one input whose pictures are not seen yet beside the
-    /// others, the others' kind is measured at a quarter of what its decoders take.
+    /// FOUND on reading `sample` against `blind::measurement` (what the kinds are measured
+    /// at sums to what was measured), fixed 2026-12-02. The sum of the estimates was taken
+    /// before any kind was measured, each kind's own estimate after the kinds before it
+    /// were: a kind never measured is "as the largest that was", which the kind measured
+    /// just before it had changed. On a first start with one input whose pictures were not
+    /// seen yet beside the others, the others' kind was measured at a quarter of what its
+    /// decoders take. Now every estimate is read before any is changed.
     #[test]
-    #[ignore = "finding: a kind first measured beside another is not given its share"]
     fn a_kind_first_measured_beside_another_gets_its_share() {
         let key = kind_key(&sd());
         let mut d = Decoders::new(512 * MIB, 144 * MIB, &Saved::default());
@@ -885,7 +885,10 @@ mod tests {
         d.report(0, UNKNOWN, true, 0, 0);
         d.report(1, key, true, 24 * MIB, 0);
         d.report(2, key, true, 24 * MIB, 0);
-        assert!(d.sample(SETTLE, 120 * MIB, 3_000 * MIB).is_empty());
+        // (measured twenty seconds after the reports last changed: fixed with the finding
+        // before this one, when this test had one sample)
+        assert!(d.sample(HZ, 120 * MIB, 3_000 * MIB).is_empty());
+        assert!(d.sample(HZ + SETTLE, 120 * MIB, 3_000 * MIB).is_empty());
         assert_eq!(d.promise(UNKNOWN), 40 * MIB);
         assert_eq!(d.promise(key), 40 * MIB, "120 MiB among three decoders");
     }

@@ -3706,7 +3706,13 @@ says (below). *restart*: refused.
   promise stood: one decoder that opened in between made two decoders of 40 MiB measure
   60, and that was kept: `a_decoder_that_opens_is_not_measured_as_the_others`.) What a
   thread's report cannot show still errs: if another process takes memory of the card
-  during a quiet time, the decoders are measured too large (toward software).
+  during a quiet time, the decoders are measured too large (toward software). With several
+  kinds on the card the estimates the remainder is divided by are all read before any is
+  changed, so the kinds' measurements, each times its decoders, add up to the remainder
+  (less the rounding; until 2026-12-02 a kind never measured was read after the kind
+  before it had been, and on a first start beside an input whose pictures were not seen
+  yet a kind got a quarter of what its decoders take:
+  `a_kind_first_measured_beside_another_gets_its_share`).
 
   A kind (codec, coded size in macroblocks, bit depth) has an **estimate**
   (`tb_pool::budget::Estimate`): the first measurement of this run, then the most measured
