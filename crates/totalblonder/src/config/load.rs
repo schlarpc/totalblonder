@@ -2475,18 +2475,45 @@ fn device_plan(
         }
     }
     let (write_rf, _) = cx.or(&lm.key("write_rf_plan"), &m.write_rf_plan, false);
+    // The program table (SPEC §10.4): the patch, how often it is checked, and when a table
+    // not known to be cleared is an alarm.
+    let pl = lm.key("program_table");
+    let pt = &m.program_table;
+    let (patch, _) = cx.or(&pl.key("patch"), &pt.patch, true);
+    let default_min = tb_eqam::table_patch::DEFAULT_CHECK_INTERVAL.as_secs() / 60;
+    let (check_min, l) = cx.or(
+        &pl.key("check_interval_min"),
+        &pt.check_interval_min,
+        default_min,
+    );
+    within(
+        &l,
+        check_min,
+        5..=720,
+        " min (each check is an Administrator login over telnet and FTP)",
+    )?;
+    let (alarm_h, l) = cx.or(&pl.key("alarm_after_h"), &pt.alarm_after_h, 24);
+    within(&l, alarm_h, 0..=8760, " h (0: no alarm)")?;
+    if patch && alarm_h != 0 && alarm_h * 60 <= check_min {
+        return Err(l.err(format!(
+            "{alarm_h} h is not longer than check_interval_min ({check_min} min): the alarm \
+             would be raised between two good checks of the patch"
+        )));
+    }
     Ok(DevicePlan {
         base_url: url.get_ref().trim_end_matches('/').to_owned(),
         credentials_file: PathBuf::from(creds.get_ref()),
         supervisor: SupervisorConfig {
             mode,
             status_interval: std::time::Duration::from_secs(every),
-            defect_d_limit: m
-                .defect_d_limit_h
-                .as_ref()
-                .map(|h| std::time::Duration::from_secs(h.get_ref() * 3600)),
+            table_uncleared_limit: (alarm_h != 0)
+                .then(|| std::time::Duration::from_secs(alarm_h * 3600)),
             write_rf_plan: write_rf,
             ..SupervisorConfig::default()
+        },
+        table_patch: tb_eqam::table_patch::PatchConfig {
+            enabled: patch,
+            check_interval: std::time::Duration::from_secs(check_min * 60),
         },
         desired: DesiredState {
             rf,

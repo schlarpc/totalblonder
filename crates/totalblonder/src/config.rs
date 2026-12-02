@@ -1914,6 +1914,10 @@ pub struct DevicePlan {
     pub credentials_file: PathBuf,
     /// Supervisor settings.
     pub supervisor: tb_eqam::supervisor::SupervisorConfig,
+    /// The program-table patch (SPEC §10.4, `[modulator.program_table]`): kept in the running
+    /// `mux_sync` or not, and how often it is checked. It does not depend on the
+    /// supervisor's mode.
+    pub table_patch: tb_eqam::table_patch::PatchConfig,
     /// What the box should hold: the RF plan and one stream per carrier.
     pub desired: tb_eqam::plan::DesiredState,
 }

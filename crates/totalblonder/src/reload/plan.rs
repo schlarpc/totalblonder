@@ -235,6 +235,9 @@ pub struct Plan {
     /// carriers added and taken off and `clear_slots` make them (written only in `apply` mode,
     /// within every guard of the supervisor: [`crate::reload::modulator_lines`]).
     pub modulator: Option<tb_eqam::plan::DesiredState>,
+    /// `[modulator.program_table]`, when it changes: the supervisor's thread takes the new
+    /// settings of the program-table patch and of the table's alarm (SPEC §10.4).
+    pub program_table: Option<crate::device::TableSettings>,
     /// Carriers added (the new plan's; their programs are in [`Plan::added`]): a mux, its
     /// thread, its socket on its interface's pacer, its self-check, its tables, its statmux
     /// controller, made before anything is applied.
@@ -259,6 +262,7 @@ impl Plan {
             && !self.inputs
             && !self.gates
             && self.modulator.is_none()
+            && self.program_table.is_none()
             && self.carriers_added.is_empty()
             && self.carriers_removed.is_empty()
             && self.experiment.is_none()
@@ -366,6 +370,18 @@ impl Plan {
         }
         if self.modulator.is_some() {
             v.push("the modulator supervisor's desired state (the writes it implies below)".into());
+        }
+        if let Some(t) = &self.program_table {
+            v.push(format!(
+                "the modulator's program-table patch: {}, checked every {} min; the table's \
+                 alarm {}",
+                if t.patch.enabled { "on" } else { "off" },
+                t.patch.check_interval.as_secs() / 60,
+                match t.uncleared_limit {
+                    Some(d) => format!("after {} h", d.as_secs() / 3600),
+                    None => "off".into(),
+                }
+            ));
         }
         v
     }
@@ -952,8 +968,9 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
     }
     // the modulator's desired state: what Stream Info should list (programs added, taken off,
     // a codec or track changed), the slots of carriers added and taken off and of
-    // `clear_slots`, and the RF plan's `carriers_on` that follow them; the owner, the RF plan
-    // otherwise and the supervisor's settings never (refused, below)
+    // `clear_slots`, and the RF plan's `carriers_on` that follow them; and the program-table
+    // patch's settings. The owner, the RF plan otherwise and the supervisor's other settings
+    // never (refused, below)
     if let (Some(a), Some(b)) = (&old.device, &new.device)
         && a != b
     {
@@ -965,9 +982,18 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
         if let Some(rf) = carriers_on_of(&x.desired.rf, &b.desired.rf) {
             x.desired.rf = rf;
         }
+        // the program-table patch and the table's alarm: taken by the supervisor's thread
+        x.table_patch = b.table_patch;
+        x.supervisor.table_uncleared_limit = b.supervisor.table_uncleared_limit;
         if x == *b {
             m.device = Some(x);
-            out.modulator = Some(b.desired.clone());
+            if a.desired != b.desired {
+                out.modulator = Some(b.desired.clone());
+            }
+            let table = |d: &crate::config::DevicePlan| crate::device::TableSettings::of(d);
+            if table(a) != table(b) {
+                out.program_table = Some(table(b));
+            }
         }
     }
     // the experiment (its own file): the hub's settings and the muxes' guard, at once; its
@@ -1372,6 +1398,49 @@ mod tests {
         assert!(p.modulator.is_some(), "{p:?}");
         let level = more.replace("level_dbmv = 40", "level_dbmv = 39");
         assert!(refused(&a, &level).contains("[modulator]"));
+    }
+
+    /// `[modulator.program_table]` is taken in place: the patch turned off or on, its
+    /// interval, the alarm's limit. Nothing else of the plan moves, and the supervisor's
+    /// desired state is not given again.
+    #[test]
+    fn the_program_tables_settings_are_taken_in_place() {
+        use std::time::Duration;
+        let m = |table: &str| {
+            format!(
+                "[modulator]\nenabled = true\nurl = \"http://10.0.0.1\"\n\
+                 credentials_file = \"/x\"\nlevel_dbmv = 40\n{table}\
+                 [[modulator.rf_module]]\nfirst_rf_channel = 2\n\
+                 [[modulator.rf_module]]\nfirst_rf_channel = 10\n\
+                 [[modulator.rf_module]]\nfirst_rf_channel = 6\n\
+                 [[modulator.rf_module]]\nfirst_rf_channel = 140\n{}",
+                base("", "")
+            )
+        };
+        let a = m("");
+        assert!(
+            run(&a, &m("[modulator.program_table]\npatch = true\n"))
+                .unwrap()
+                .is_empty()
+        );
+        let p = run(&a, &m("[modulator.program_table]\npatch = false\n")).unwrap();
+        let t = p.program_table.unwrap();
+        assert!(!t.patch.enabled && p.modulator.is_none(), "{p:?}");
+        assert_eq!(t.uncleared_limit, Some(Duration::from_secs(24 * 3600)));
+        assert!(p.describe().join("\n").contains("program-table patch: off"));
+        let p = run(
+            &a,
+            &m("[modulator.program_table]\ncheck_interval_min = 30\nalarm_after_h = 0\n"),
+        )
+        .unwrap();
+        let t = p.program_table.unwrap();
+        assert!(t.patch.enabled);
+        assert_eq!(t.patch.check_interval, Duration::from_secs(1800));
+        assert_eq!(t.uncleared_limit, None);
+        // with another key of [modulator], the reload is refused as before
+        let both = m("[modulator.program_table]\npatch = false\n")
+            .replace("level_dbmv = 40", "level_dbmv = 39");
+        assert!(refused(&a, &both).contains("[modulator]"));
     }
 
     /// Carriers added and taken off (SPEC §13.4): a carrier added brings its programs as

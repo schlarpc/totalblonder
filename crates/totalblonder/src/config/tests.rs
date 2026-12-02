@@ -1794,6 +1794,82 @@ pub(crate) fn example_with_modulator() -> String {
     t
 }
 
+/// `[modulator.program_table]` (SPEC §10.4): the patch is on unless turned off, whatever the
+/// supervisor's mode; the interval and the alarm have their defaults and bounds; the key the
+/// alarm had before is gone.
+#[test]
+fn the_program_table_patch_is_on_by_default() {
+    use std::time::Duration;
+    let example = example_with_modulator();
+    let d = load(&example).unwrap().device.unwrap();
+    assert_eq!(
+        d.supervisor.mode,
+        tb_eqam::supervisor::ReconcileMode::Report
+    );
+    assert!(d.table_patch.enabled);
+    assert_eq!(d.table_patch.check_interval, Duration::from_secs(6 * 3600));
+    assert_eq!(
+        d.supervisor.table_uncleared_limit,
+        Some(Duration::from_secs(24 * 3600))
+    );
+    // the example's three lines are the defaults: without the table, the same plan
+    let cut: String = example
+        .lines()
+        .filter(|l| {
+            !["patch = ", "check_interval_min = ", "alarm_after_h = "]
+                .iter()
+                .any(|k| l.starts_with(k))
+        })
+        .map(|l| format!("{l}\n"))
+        .collect();
+    assert_ne!(cut, example);
+    assert_eq!(load(&cut).unwrap().device.unwrap(), d);
+    let with = |from: &str, to: &str| {
+        assert!(example.contains(from), "{from}");
+        example.replacen(from, to, 1)
+    };
+    let off = load(&with("patch = true ", "patch = false "))
+        .unwrap()
+        .device
+        .unwrap();
+    assert!(!off.table_patch.enabled);
+    let quiet = load(&with("alarm_after_h = 24 ", "alarm_after_h = 0 "))
+        .unwrap()
+        .device
+        .unwrap();
+    assert_eq!(quiet.supervisor.table_uncleared_limit, None);
+    for (from, to, says) in [
+        (
+            "check_interval_min = 360 ",
+            "check_interval_min = 4 ",
+            "5..=720",
+        ),
+        (
+            "check_interval_min = 360 ",
+            "check_interval_min = 721 ",
+            "5..=720",
+        ),
+        (
+            "alarm_after_h = 24 ",
+            "alarm_after_h = 6 ",
+            "not longer than",
+        ),
+        ("alarm_after_h = 24 ", "alarm_after_h = 9000 ", "0..=8760"),
+        (
+            "patch = true ",
+            "defect_d_limit_h = 24\npatch = true ",
+            "defect_d_limit_h",
+        ),
+    ] {
+        let e = err(&with(from, to));
+        assert!(e.contains(says), "{to}: {e}");
+    }
+    // an alarm no longer than the interval is fine with the patch off: nothing is checked
+    let t = with("patch = true ", "patch = false ")
+        .replace("alarm_after_h = 24 ", "alarm_after_h = 1 ");
+    assert!(load(&t).is_ok());
+}
+
 /// The GPU kind follows the host unless set; the spare cores follow its cores.
 #[test]
 fn the_host_decides_what_the_file_leaves_open() {

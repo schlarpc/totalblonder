@@ -207,10 +207,10 @@ fn real_main() -> anyhow::Result<()> {
                 .device
                 .as_ref()
                 .context("--device: the modulator is off ([modulator] enabled = false)")?;
-            let (creds, _) = runtime::read_credentials(&d.credentials_file, true)?;
+            let logins = runtime::read_credentials(&d.credentials_file, true)?;
             print!(
                 "{}",
-                totalblonder::device::dry_run(d, creds, Duration::from_secs(120))?
+                totalblonder::device::dry_run(d, logins, None, Duration::from_secs(120))?
             );
         }
         return Ok(());

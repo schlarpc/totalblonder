@@ -56,8 +56,10 @@ pub struct SupervisorConfig {
     pub confirm_polls: u32,
     /// An uptime this much below the expected value means a reboot (60 s).
     pub reboot_tolerance: Duration,
-    /// Defect D: alarm when the time since the last table reset exceeds this.
-    pub defect_d_limit: Option<Duration>,
+    /// Alarm when `mux_sync`'s program table has not been known to be cleared for this long
+    /// (SPEC §10.4): since the unit's boot, or since the last check that found the
+    /// program-table patch in place and working, whichever is later. `None`: no alarm.
+    pub table_uncleared_limit: Option<Duration>,
     /// Consecutive failed status reads before the device is declared unreachable (3).
     pub unreachable_after: u32,
     /// The session is an Administrator's, so `admin.cgi` can be read: the configuration mode
@@ -80,7 +82,7 @@ impl Default for SupervisorConfig {
             same_drift_limit: 3,
             confirm_polls: 2,
             reboot_tolerance: Duration::from_secs(60),
-            defect_d_limit: None,
+            table_uncleared_limit: None,
             unreachable_after: 3,
             admin_reads: false,
             write_rf_plan: false,
@@ -180,11 +182,15 @@ pub enum Alarm {
     WriteAborted(Box<WriteReport>),
     /// An RF module is not locked.
     ModuleNotLocked(RfModule, String),
-    /// Defect D: time since the last table reset is past the limit.
-    DefectDLimit {
-        /// Time since the reset.
-        since_reset: Duration,
+    /// `mux_sync`'s program table has not been known to be cleared for longer than the
+    /// limit: without the program-table patch it grows until it overruns its memory.
+    ProgramTableUncleared {
+        /// Time since it was last known cleared (the unit's boot, or the last good check
+        /// of the patch).
+        since_cleared: Duration,
     },
+    /// The program-table patch is not known to be in place and working, and why.
+    TablePatchTrouble(crate::table_patch::Trouble),
     /// Stream Info shows programs or elementary streams in a slot's stream that differ from
     /// what the server sends there.
     ProgramsMismatch {
@@ -244,8 +250,10 @@ pub enum AlarmKey {
     WritesHalted,
     /// [`Alarm::ModuleNotLocked`].
     ModuleNotLocked(RfModule),
-    /// [`Alarm::DefectDLimit`].
-    DefectD,
+    /// [`Alarm::ProgramTableUncleared`].
+    ProgramTableUncleared,
+    /// [`Alarm::TablePatchTrouble`].
+    TablePatchTrouble,
     /// [`Alarm::ProgramsMismatch`].
     ProgramsMismatch(Slot),
     /// [`Alarm::Oversubscribed`].
@@ -274,6 +282,14 @@ pub enum Action {
     /// An event-log line not seen before (all of them after a reboot or a restart), for the
     /// log store: the box's own syslog is not collected.
     EventLogLine(EventLine),
+    /// The server wrote the program-table patch into the unit's memory: one word.
+    TablePatchWritten {
+        /// The word and its address.
+        wrote: crate::table_patch::Written,
+        /// The table's counters as the unit's tool read them after the write (the first
+        /// patched pass has not run yet: they show how far the table had grown).
+        table: Option<crate::table_patch::TableReading>,
+    },
     /// A write was due but held back by the rate limit.
     RateLimited {
         /// When the next write may start.
@@ -306,8 +322,12 @@ pub struct DeviceMetrics {
     pub ts_sync_errors: [Option<u64>; 16],
     /// `device_rf_locked{module}`.
     pub rf_locked: [Option<bool>; 4],
-    /// `device_seconds_since_table_reset`.
+    /// `device_seconds_since_table_reset`: how long `mux_sync`'s program table can have gone
+    /// without being cleared: since the unit's boot, or since the last check that found the
+    /// program-table patch in place and the table cleared, whichever is later.
     pub seconds_since_table_reset: Option<u64>,
+    /// The program-table patch (`device_table_patch_*`).
+    pub table_patch: crate::table_patch::TablePatchMetrics,
     /// `device_temperature_decifahrenheit`: chassis temperature in tenths of °F.
     pub temperature_tenths_f: Option<i32>,
     /// `device_alarms_active`: persistent alarms raised and not yet cleared.
@@ -403,6 +423,37 @@ impl DeviceMetrics {
         if let Some(s) = self.seconds_since_table_reset {
             push("device_seconds_since_table_reset", vec![], s as f64);
         }
+        let p = &self.table_patch;
+        let flag = |b: bool| if b { 1.0 } else { 0.0 };
+        push("device_table_patch_enabled", vec![], flag(p.enabled));
+        if let Some(b) = p.in_place {
+            push("device_table_patch_in_place", vec![], flag(b));
+        }
+        if let Some(s) = p.seconds_since_check {
+            push("device_table_patch_seconds_since_check", vec![], s as f64);
+        }
+        if let Some(s) = p.seconds_since_write {
+            push("device_table_patch_seconds_since_write", vec![], s as f64);
+        }
+        push(
+            "device_table_patch_writes_total",
+            vec![],
+            p.writes_total as f64,
+        );
+        for (r, n) in crate::table_patch::RunResult::ALL.iter().zip(p.runs_total) {
+            push(
+                "device_table_patch_runs_total",
+                vec![("result", r.as_str().to_owned())],
+                n as f64,
+            );
+        }
+        for r in crate::table_patch::TroubleReason::ALL {
+            push(
+                "device_table_patch_trouble",
+                vec![("reason", r.as_str().to_owned())],
+                flag(p.trouble == Some(r)),
+            );
+        }
         if let Some(t) = self.temperature_tenths_f {
             push("device_temperature_decifahrenheit", vec![], f64::from(t));
         }
@@ -440,7 +491,10 @@ pub struct Supervisor {
     seen_log: SeenLines,
     /// When the last reboot was reacted to.
     reboot_reaction_at: Option<Duration>,
-    table_reset_at: Option<Duration>,
+    /// Boots reacted to since start.
+    boots: u64,
+    /// When the program table was last known cleared, other than by the unit's boot.
+    table_cleared_at: Option<Duration>,
     status_failures: u32,
     /// Consecutive status polls showing each slot's input absent.
     absent_polls: [u32; 16],
@@ -500,7 +554,8 @@ impl Supervisor {
             active: BTreeSet::new(),
             seen_log: SeenLines::default(),
             reboot_reaction_at: None,
-            table_reset_at: None,
+            boots: 0,
+            table_cleared_at: None,
             status_failures: 0,
             absent_polls: [0; 16],
             rate_limited_noted: false,
@@ -609,9 +664,50 @@ impl Supervisor {
         }
     }
 
-    /// The server restarted `mux_sync` (defect D options 1 and 2): the table was reset.
-    pub fn note_table_reset(&mut self, now: Duration) {
-        self.table_reset_at = Some(now);
+    /// The program table is known to be cleared at `now`: a check found the program-table
+    /// patch in place and the table's counters those of a cleared table (SPEC §10.4). With
+    /// the patch in place every pass of `mux_sync` clears it again.
+    pub fn note_table_cleared(&mut self, now: Duration) {
+        self.table_cleared_at = Some(now);
+    }
+
+    /// A new limit for [`Alarm::ProgramTableUncleared`] (a reload). Without one the alarm, if
+    /// raised, clears.
+    pub fn set_table_uncleared_limit(&mut self, limit: Option<Duration>) -> Vec<Action> {
+        self.config.table_uncleared_limit = limit;
+        match limit {
+            Some(_) => Vec::new(),
+            None => self
+                .clear(AlarmKey::ProgramTableUncleared)
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    /// How many boots of the unit have been reacted to since start ([`Alarm::Rebooted`]).
+    pub fn boots_seen(&self) -> u64 {
+        self.boots
+    }
+
+    /// The unit's uptime at `now`, by its last reading, while the unit is reached and the
+    /// supervisor is not paused; `None` otherwise.
+    pub fn unit_uptime(&self, now: Duration) -> Option<Duration> {
+        if !self.metrics.reachable || self.paused_until.is_some_and(|u| now < u) {
+            return None;
+        }
+        self.uptime
+            .map(|(up, at)| up.get().saturating_add(now.saturating_sub(at)))
+    }
+
+    /// The program-table patch's metrics, as the controller's patcher has them.
+    pub(crate) fn set_table_patch_metrics(&mut self, m: crate::table_patch::TablePatchMetrics) {
+        self.metrics.table_patch = m;
+    }
+
+    /// Raises `alarm` under `key`, again if one stands there already (its detail changed).
+    pub(crate) fn raise_anew(&mut self, key: AlarmKey, alarm: Alarm) -> Option<Action> {
+        self.active.remove(&key);
+        self.raise(key, alarm)
     }
 
     /// Replace the desired state (configuration reload). Re-apply counts start over.
@@ -631,7 +727,7 @@ impl Supervisor {
         }
     }
 
-    fn clear(&mut self, key: AlarmKey) -> Option<Action> {
+    pub(crate) fn clear(&mut self, key: AlarmKey) -> Option<Action> {
         if self.active.remove(&key) {
             self.metrics.alarms_active = self.active.len();
             Some(Action::Clear(key))
@@ -651,7 +747,7 @@ impl Supervisor {
     }
 
     /// Advance to `now`: polls that are due, a reconcile if one is needed and allowed, the
-    /// defect-D check.
+    /// program table's time uncleared.
     pub fn tick(&mut self, now: Duration) -> Vec<Action> {
         let mut out = Vec::new();
         if let Some(u) = self.paused_until {
@@ -670,29 +766,31 @@ impl Supervisor {
             self.outstanding.insert(p);
             out.push(Action::Job(Job::Read(p)));
         }
-        self.defect_d(now, &mut out);
+        self.table_uncleared(now, &mut out);
         self.reconcile(now, &mut out);
         out
     }
 
-    fn defect_d(&mut self, now: Duration, out: &mut Vec<Action>) {
+    fn table_uncleared(&mut self, now: Duration, out: &mut Vec<Action>) {
         let Some((uptime, at)) = self.uptime else {
             return;
         };
         let up_now = uptime.get().saturating_add(now.saturating_sub(at));
-        let since = match self.table_reset_at {
+        let since = match self.table_cleared_at {
             Some(r) => up_now.min(now.saturating_sub(r)),
             None => up_now,
         };
         self.metrics.seconds_since_table_reset = Some(since.as_secs());
-        if let Some(limit) = self.config.defect_d_limit {
+        if let Some(limit) = self.config.table_uncleared_limit {
             if since > limit {
                 out.extend(self.raise(
-                    AlarmKey::DefectD,
-                    Alarm::DefectDLimit { since_reset: since },
+                    AlarmKey::ProgramTableUncleared,
+                    Alarm::ProgramTableUncleared {
+                        since_cleared: since,
+                    },
                 ));
             } else {
-                out.extend(self.clear(AlarmKey::DefectD));
+                out.extend(self.clear(AlarmKey::ProgramTableUncleared));
             }
         }
     }
@@ -830,8 +928,10 @@ impl Supervisor {
                 out.push(Action::Alarm(Alarm::Rebooted { expected, observed }));
                 // The event log lives in RAM; after a boot every line is new.
                 self.seen_log.clear();
-                // A boot resets mux_sync's table (defect D).
-                self.table_reset_at = Some(now.saturating_sub(observed));
+                self.boots = self.boots.saturating_add(1);
+                // A boot starts mux_sync with an empty table, and without the patch: what
+                // was known of the table before does not hold any more.
+                self.table_cleared_at = Some(now.saturating_sub(observed));
                 self.compare_now(now);
             }
         }
@@ -1153,6 +1253,20 @@ fn transient(e: &WriteError) -> bool {
 }
 
 #[cfg(test)]
+impl Supervisor {
+    /// For the crate's tests: the unit is reached and shows this uptime at `now`, as a
+    /// status page would say.
+    pub(crate) fn test_reach(&mut self, now: Duration, uptime: Duration) -> Vec<Action> {
+        let mut out = Vec::new();
+        self.metrics.reachable = true;
+        if let Ok(u) = Uptime::new(uptime) {
+            self.observe_uptime(now, u, &mut out);
+        }
+        out
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1317,7 +1431,7 @@ mod tests {
             slow_interval: Duration::MAX,
             min_reconcile_gap: Duration::MAX,
             reboot_tolerance: Duration::MAX,
-            defect_d_limit: Some(Duration::MAX),
+            table_uncleared_limit: Some(Duration::MAX),
             ..SupervisorConfig::default()
         };
         let longest = Uptime::new(Uptime::MAX).unwrap();

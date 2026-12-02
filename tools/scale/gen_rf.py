@@ -42,7 +42,6 @@ multicast_ttl = 1
 enabled = true
 url = "http://10.42.0.184"
 credentials_file = "/run/credentials/tb-scale.service/eqam"
-defect_d_limit_h = 24
 level_dbmv = 40
 mode = "apply"
 ''')

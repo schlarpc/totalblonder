@@ -160,6 +160,11 @@ pub const KEYS: &[KeyRule] = &[
     r("overload.ladder_1440", Switch),
     // [modulator]
     r("modulator.clear_slots", Modulator),
+    // the program-table patch: the supervisor's thread takes the new settings (turned on, a
+    // check is due at once; turned off, the box is not visited again)
+    r("modulator.program_table.patch", InPlace),
+    r("modulator.program_table.check_interval_min", InPlace),
+    r("modulator.program_table.alarm_after_h", InPlace),
     r("modulator.*", MODULATOR),
     // [telemetry]
     r("telemetry.*", TELEMETRY),

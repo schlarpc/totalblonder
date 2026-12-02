@@ -506,34 +506,34 @@ fn reboot_triggers_a_full_comparison_and_event_log_alarms_again() {
 }
 
 #[test]
-fn defect_d_limit_alarms_and_clears_on_reset() {
+fn the_uncleared_table_alarms_and_clears_when_known_cleared() {
     let mut dev = FakeDevice::surveyed();
     dev.uptime = secs(86_400 - 120);
     let mut s = Sim::new(
         ReconcileMode::Report,
         StreamTable::new(Owner::default()),
         dev,
-        |c| c.defect_d_limit = Some(secs(86_400)),
+        |c| c.table_uncleared_limit = Some(secs(86_400)),
     );
     s.run_until(secs(60), |_, _| {});
     assert!(
         !s.alarms()
             .iter()
-            .any(|a| matches!(a, Alarm::DefectDLimit { .. }))
+            .any(|a| matches!(a, Alarm::ProgramTableUncleared { .. }))
     );
     s.run_until(secs(300), |_, _| {});
     assert!(
         s.alarms()
             .iter()
-            .any(|a| matches!(a, Alarm::DefectDLimit { .. }))
+            .any(|a| matches!(a, Alarm::ProgramTableUncleared { .. }))
     );
     let now = s.now;
-    s.ctl.supervisor_mut().note_table_reset(now);
+    s.ctl.supervisor_mut().note_table_cleared(now);
     s.run_until(now + secs(60), |_, _| {});
     assert!(
         s.actions
             .iter()
-            .any(|(_, a)| *a == Action::Clear(AlarmKey::DefectD))
+            .any(|(_, a)| *a == Action::Clear(AlarmKey::ProgramTableUncleared))
     );
 }
 

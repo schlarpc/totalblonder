@@ -1501,6 +1501,9 @@ impl Reloader {
         if let (Some(d), Some(h)) = (&p.modulator, &self.targets.device) {
             h.set(d.clone());
         }
+        if let (Some(t), Some(h)) = (&p.program_table, &self.targets.device) {
+            h.set_table(*t);
+        }
         if let Some(t) = &p.tables {
             *self
                 .targets

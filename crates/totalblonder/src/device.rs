@@ -2,7 +2,12 @@
 //! over plain HTTP/1.0 to the box's Boa server. Every request has passed `tb_eqam::screen`
 //! before it reaches [`Http::send`]: this module cannot build a request of its own.
 //!
-//! Mode `report` (the default) never writes; `apply` must be configured explicitly.
+//! Mode `report` (the default) never writes the web forms; `apply` must be configured
+//! explicitly.
+//!
+//! The same thread keeps the program-table patch in the unit (SPEC §10.4), whatever the mode:
+//! when the controller says a visit is due, [`unit_link::UnitLink`] carries out the telnet
+//! and FTP operations the visit asks for, one visit at a time, between two web requests.
 //!
 //! The modulator is not trusted to answer, to answer briefly or to answer in time. A request
 //! has one deadline for everything ([`REQUEST_TIMEOUT`]): the socket is only reachable through
@@ -18,12 +23,16 @@ use tb_eqam::client::{ClientConfig, Next};
 use tb_eqam::controller::Controller;
 use tb_eqam::plan::DesiredState;
 use tb_eqam::supervisor::{Action, DeviceMetrics, Sample, SupervisorConfig};
+use tb_eqam::table_patch::{PatchConfig, Report, TablePatchMetrics, Verdict};
 use tb_eqam::types::{Credentials, Slot};
 use tb_eqam::{Method, Request, Response, TransportFailure};
 
 use crate::control::Registry;
 use crate::metrics::{Gauge, Reading};
 use crate::time::Clock;
+
+mod unit_link;
+pub use unit_link::UnitLink;
 
 /// The most bytes of a response that are read: the largest body the page reader accepts
 /// (`tb_eqam::html::MAX_PAGE_BYTES`) and room for the headers. A longer response is an error,
@@ -205,6 +214,12 @@ impl DeviceGauges {
             rf_locked: [Some(false); 4],
             seconds_since_table_reset: Some(0),
             temperature_tenths_f: Some(0),
+            table_patch: TablePatchMetrics {
+                in_place: Some(false),
+                seconds_since_check: Some(0),
+                seconds_since_write: Some(0),
+                ..TablePatchMetrics::default()
+            },
             ..DeviceMetrics::default()
         };
         for s in Slot::all() {
@@ -236,10 +251,16 @@ impl DeviceGauges {
     }
 
     /// Copies the samples into the registered series: a carrier's only for the slots
-    /// `assigned` (the desired state's), the other slots' cleared; others are ignored.
+    /// `assigned` (the desired state's), the other slots' cleared; others are ignored. A
+    /// series of the program-table patch that has no sample has nothing again (the patch
+    /// turned off: whether it is in place is not known any more).
     fn set(&self, samples: Vec<Sample>, assigned: &std::collections::BTreeSet<Slot>) {
-        for (g, slot) in self.series.values() {
-            if slot.is_some_and(|s| !assigned.contains(&s)) {
+        for ((name, labels), (g, slot)) in &self.series {
+            let gone = name.starts_with("device_table_patch_")
+                && !samples
+                    .iter()
+                    .any(|x| x.name == *name && x.labels == *labels);
+            if gone || slot.is_some_and(|s| !assigned.contains(&s)) {
                 g.clear();
             }
         }
@@ -288,36 +309,136 @@ impl Drop for Link {
 #[derive(Debug, Clone, Default)]
 pub struct DevicePause(std::sync::Arc<std::sync::Mutex<Option<Instant>>>);
 
+/// `[modulator.program_table]` as the supervisor's thread takes it (SPEC §10.4): the
+/// program-table patch's settings, and when a table not known to be cleared is an alarm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableSettings {
+    /// The patch: kept in the unit or not, and how often it is checked.
+    pub patch: PatchConfig,
+    /// The alarm's limit (`None`: no alarm).
+    pub uncleared_limit: Option<Duration>,
+}
+
+impl TableSettings {
+    /// The settings of a plan.
+    pub fn of(d: &crate::config::DevicePlan) -> Self {
+        TableSettings {
+            patch: d.table_patch,
+            uncleared_limit: d.supervisor.table_uncleared_limit,
+        }
+    }
+}
+
+/// What the supervisor is to keep, as the running plan has it, each with its generation.
+#[derive(Debug, Clone)]
+struct Wanted {
+    desired: (u64, DesiredState),
+    table: (u64, TableSettings),
+}
+
 /// The supervisor's desired state, as the running plan has it: a reload that changes the
 /// programs a carrier's stream carries (what the box's Stream Info should list, SPEC §10.2,
 /// §13.4) replaces it, and the supervisor (or the one started again in its place) takes the
-/// newest. Nothing is written to the box for it: Stream Info is read, not written.
+/// newest. Nothing is written to the box for it: Stream Info is read, not written. The
+/// program table's settings ([`TableSettings`]) follow a reload the same way.
 #[derive(Debug, Clone)]
-pub struct DeviceDesired(std::sync::Arc<std::sync::Mutex<(u64, DesiredState)>>);
+pub struct DeviceDesired(std::sync::Arc<std::sync::Mutex<Wanted>>);
 
 impl DeviceDesired {
     /// The state at start.
-    pub fn new(d: DesiredState) -> Self {
-        DeviceDesired(std::sync::Arc::new(std::sync::Mutex::new((0, d))))
+    pub fn new(d: DesiredState, table: TableSettings) -> Self {
+        DeviceDesired(std::sync::Arc::new(std::sync::Mutex::new(Wanted {
+            desired: (0, d),
+            table: (0, table),
+        })))
+    }
+
+    fn wanted(&self) -> std::sync::MutexGuard<'_, Wanted> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Replaces it (a reload).
     pub fn set(&self, d: DesiredState) {
-        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        g.0 += 1;
-        g.1 = d;
+        let mut g = self.wanted();
+        g.desired = (g.desired.0 + 1, d);
     }
 
     /// Its generation and the state.
     pub fn get(&self) -> (u64, DesiredState) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.wanted().desired.clone()
     }
 
     /// The state, if newer than generation `seen`.
     pub fn newer(&self, seen: u64) -> Option<(u64, DesiredState)> {
-        let g = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        (g.0 > seen).then(|| g.clone())
+        let g = self.wanted();
+        (g.desired.0 > seen).then(|| g.desired.clone())
     }
+
+    /// Replaces the program table's settings (a reload).
+    pub fn set_table(&self, t: TableSettings) {
+        let mut g = self.wanted();
+        g.table = (g.table.0 + 1, t);
+    }
+
+    /// The program table's settings and their generation.
+    pub fn table(&self) -> (u64, TableSettings) {
+        self.wanted().table
+    }
+}
+
+/// What the supervisor's thread is started with.
+#[derive(Debug, Clone)]
+pub struct Supervised {
+    /// The web interface, `http://host[:port]`.
+    pub base: String,
+    /// The account of the web session: the read-only one in report mode, where there is one.
+    pub credentials: Credentials,
+    /// The Administrator account, for the program-table patch's telnet and FTP. Without it
+    /// the patch is not applied.
+    pub admin: Option<Credentials>,
+    /// The supervisor's settings.
+    pub supervisor: SupervisorConfig,
+    /// The unit's telnet and FTP addresses, when they are not ports 23 and 21 of the web
+    /// interface's host (a test's).
+    pub unit: Option<(SocketAddr, SocketAddr)>,
+}
+
+/// Logs what a visit for the program-table patch found. A visit that found the patch in
+/// place and wrote nothing is routine; a refusal or a failure is a warning here too (the
+/// alarm, raised once, is the controller's).
+fn log_visit(report: &Report, took: Duration) {
+    let table = report.table();
+    let ev = tb_telemetry::wide!(
+        "device.table_patch_visit",
+        verdict = format!("{:?}", report.verdict()),
+        wrote = report.wrote().is_some(),
+        left_behind = report.left_behind(),
+        ms = took.as_millis() as u64,
+    );
+    if let Some(t) = table {
+        ev.set("largest_counter", t.largest_counter)
+            .set("past_end_bytes", t.past_end_bytes)
+            .set("past_block", t.past_block);
+    }
+    let routine = matches!(report.verdict(), Verdict::InPlace)
+        && !report.left_behind()
+        && table.is_some_and(|t| t.cleared());
+    if routine {
+        tracing::info!(
+            "device: program-table patch in place, the table cleared ({} ms)",
+            took.as_millis()
+        );
+    } else {
+        ev.level(tracing::Level::WARN);
+        tracing::warn!(
+            "device: program-table patch visit: {:?}, table {table:?}, file left in /tmp: {} \
+             ({} ms)",
+            report.verdict(),
+            report.left_behind(),
+            took.as_millis()
+        );
+    }
+    ev.emit();
 }
 
 impl DevicePause {
@@ -345,15 +466,41 @@ impl DevicePause {
 /// Runs the controller until the clock stops, then logs out; `pause` is the control API's
 /// pause.
 pub fn run(
-    base: String,
-    credentials: Credentials,
-    supervisor: SupervisorConfig,
+    setup: Supervised,
     want_desired: &DeviceDesired,
     gauges: DeviceGauges,
     pause: &DevicePause,
     clock: &dyn Clock,
 ) {
+    let Supervised {
+        base,
+        credentials,
+        admin,
+        supervisor,
+        unit,
+    } = setup;
     let (mut seen, desired) = want_desired.get();
+    let (mut seen_table, table) = want_desired.table();
+    // The telnet and FTP side, for the program-table patch. Its drop closes a session that
+    // is open, however this function ends.
+    let mut unit = match (unit, &admin) {
+        (_, None) => {
+            if table.patch.enabled {
+                tracing::warn!(
+                    "device: no Administrator account: the program-table patch is not applied"
+                );
+            }
+            None
+        }
+        (Some((telnet, ftp)), Some(_)) => Some(UnitLink::at(telnet, ftp)),
+        (None, Some(_)) => match UnitLink::new(&base) {
+            Ok(u) => Some(u),
+            Err(e) => {
+                tracing::error!(base, "device: telnet and FTP: {e}");
+                None
+            }
+        },
+    };
     // the slots whose series are set (a reload's carriers added and taken off move them)
     let mut assigned = desired.streams.assigned();
     let http = match Http::new(&base) {
@@ -364,13 +511,19 @@ pub fn run(
         }
     };
     let t0 = Instant::now();
-    let ctl = Controller::new(
+    let mut ctl = Controller::new(
         credentials,
         ClientConfig::default(),
-        supervisor,
+        SupervisorConfig {
+            table_uncleared_limit: table.uncleared_limit,
+            ..supervisor
+        },
         desired,
         t0.elapsed(),
     );
+    if let Some(admin) = admin {
+        ctl = ctl.with_table_patch(table.patch, admin, t0.elapsed());
+    }
     // From here the transport and the controller are reached through the link, which logs
     // out when this function ends, however it ends.
     let mut link = Link { http, ctl, t0 };
@@ -414,6 +567,29 @@ pub fn run(
                 Action::RateLimited { until } => {
                     tracing::info!("device write held back until {until:?}")
                 }
+                Action::TablePatchWritten { wrote, table } => {
+                    // The one write this server makes to the unit's memory, said once.
+                    let (largest, past_end) =
+                        table.map_or((0, 0), |t| (t.largest_counter, t.past_end_bytes));
+                    tracing::warn!(
+                        "device write: program-table patch: {:#010x} over {:#010x} at {:#x} in \
+                         the running mux_sync (the table's largest counter was {largest}, its \
+                         writes {past_end} bytes past the table's end)",
+                        wrote.new,
+                        wrote.old,
+                        wrote.site
+                    );
+                    let ev = tb_telemetry::wide!(
+                        "device.table_patch_write",
+                        site = format!("{:#x}", wrote.site),
+                        old = format!("{:#010x}", wrote.old),
+                        new = format!("{:#010x}", wrote.new),
+                        largest_counter = largest,
+                        past_end_bytes = past_end,
+                    );
+                    ev.level(tracing::Level::WARN);
+                    ev.emit();
+                }
                 Action::Job(_) => {}
             }
         }
@@ -429,6 +605,23 @@ pub fn run(
             assigned = d.streams.assigned();
             ctl.supervisor_mut().set_desired(d, now);
             tracing::info!("device: the desired state follows a reload");
+        }
+        // (a reload's [modulator.program_table])
+        let (g, t) = want_desired.table();
+        if g > seen_table {
+            seen_table = g;
+            let mut acts = ctl.set_table_patch(t.patch, now);
+            acts.extend(
+                ctl.supervisor_mut()
+                    .set_table_uncleared_limit(t.uncleared_limit),
+            );
+            gauges.alarms.set(log(acts));
+            tracing::info!(
+                patch = t.patch.enabled,
+                check_interval_s = t.patch.check_interval.as_secs(),
+                alarm_after_s = t.uncleared_limit.map(|d| d.as_secs()),
+                "device: the program table's settings follow a reload"
+            );
         }
         let want = pause.until();
         if want != paused {
@@ -481,6 +674,17 @@ pub fn run(
             Next::WaitUntil(t) => Some(t.saturating_sub(now)),
             Next::Idle | Next::AwaitingResponse => Some(Duration::from_secs(1)),
         };
+        // A visit for the program-table patch, when one is due: the whole of it here,
+        // between two web requests (a few seconds; it ends early when the server stops).
+        if let Some(link) = unit.as_mut()
+            && let Some(visit) = ctl.table_patch_run(t0.elapsed())
+        {
+            let began = Instant::now();
+            let report = link.visit(visit, &|| clock.stopping());
+            log_visit(&report, began.elapsed());
+            let acts = ctl.table_patch_finished(t0.elapsed(), &report);
+            gauges.alarms.set(log(acts));
+        }
         gauges.set(
             ctl.supervisor().metrics().samples(ctl.client().refused()),
             &assigned,
@@ -494,12 +698,17 @@ pub fn run(
 /// `--check --device`: logs in to the modulator (with the read-only account where the
 /// credentials file has one), reads the status page and the four RF module pages, logs out,
 /// and returns what `reconcile = "apply"` would write there now, value by value, and what it
-/// would hold back and why. Nothing is written, whatever the configured mode.
+/// would hold back and why. With the program-table patch on, it then looks at the patch over
+/// telnet and FTP as the Administrator, with a visit that has no writing step, and says
+/// whether the server would write it. Nothing is written, whatever the configured mode.
+/// `unit` is as in [`Supervised`].
 pub fn dry_run(
     plan: &crate::config::DevicePlan,
-    credentials: Credentials,
+    logins: crate::runtime::DeviceLogins,
+    unit: Option<(SocketAddr, SocketAddr)>,
     limit: Duration,
 ) -> anyhow::Result<String> {
+    let credentials = logins.web;
     use tb_eqam::request::ReadPage;
     use tb_eqam::supervisor::{Alarm, ReconcileMode};
     use tb_eqam::types::RfModule;
@@ -596,7 +805,65 @@ pub fn dry_run(
             out += &format!("slot {slot} holds {name:?}, which is not this server's\n");
         }
     }
+    drop(link);
+    out += &match (plan.table_patch.enabled, logins.admin) {
+        (false, _) => "program-table patch: off ([modulator.program_table] patch = false)\n".into(),
+        (true, None) => {
+            "program-table patch: no Administrator account in the credentials file\n".to_owned()
+        }
+        (true, Some(admin)) => {
+            let mut unit = match unit {
+                Some((telnet, ftp)) => UnitLink::at(telnet, ftp),
+                None => UnitLink::new(&plan.base_url)
+                    .map_err(|e| anyhow::anyhow!("modulator {}: {e}", plan.base_url))?,
+            };
+            let look = tb_eqam::table_patch::Run::new(admin, tb_eqam::table_patch::Intent::Check);
+            patch_line(&unit.visit(look, &|| false))
+        }
+    };
     Ok(out)
+}
+
+/// What a look at the program-table patch found, for `--check --device`.
+fn patch_line(report: &Report) -> String {
+    let table = match report.table() {
+        Some(t) if t.cleared() => "the table is cleared".to_owned(),
+        Some(t) => format!(
+            "the table's largest counter is {} (a cleared table has at most 16), its writes \
+             {} bytes past the table's end{}",
+            t.largest_counter,
+            t.past_end_bytes,
+            if t.past_block {
+                ", PAST THE 256 KB BLOCK it sits in"
+            } else {
+                ""
+            }
+        ),
+        None => "the table was not read".to_owned(),
+    };
+    let left = if report.left_behind() {
+        "; /tmp/pokeword could NOT be removed from the box"
+    } else {
+        ""
+    };
+    match report.verdict() {
+        Verdict::InPlace => {
+            format!(
+                "program-table patch: in place; {table}; the server would write nothing{left}\n"
+            )
+        }
+        Verdict::Unpatched => format!(
+            "program-table patch: NOT in place (the firmware's instruction is there, every \
+             guard holds); {table}; the server would write one word{left}\n"
+        ),
+        Verdict::Refused(r) => format!(
+            "program-table patch: a guard does not hold: {r:?}; the server would write \
+             nothing{left}\n"
+        ),
+        Verdict::Failed(f) => {
+            format!("program-table patch: could not be looked at: {f:?}{left}\n")
+        }
+    }
 }
 
 #[cfg(test)]
@@ -767,12 +1034,17 @@ mod tests {
             .unwrap();
         let clock = crate::time::RealClock::new(Instant::now(), stop.clone());
         let creds = Credentials::new("Guest", "pw").unwrap();
+        let table = TableSettings::of(&d);
         let runner = std::thread::spawn(move || {
             run(
-                base,
-                creds,
-                d.supervisor,
-                &DeviceDesired::new(d.desired),
+                Supervised {
+                    base,
+                    credentials: creds,
+                    admin: None,
+                    supervisor: d.supervisor,
+                    unit: None,
+                },
+                &DeviceDesired::new(d.desired, table),
                 DeviceGauges::default(),
                 &DevicePause::default(),
                 &clock,
@@ -836,8 +1108,15 @@ mod tests {
         let assigned = d.desired.streams.assigned();
         g.set(m.samples(&Default::default()), &assigned);
         let text = reg.prometheus();
+        // (the program-table patch: off, never checked)
+        assert!(text.lines().any(|l| l == "device_table_patch_enabled 0"));
+        assert!(!text.contains("device_table_patch_in_place"), "{text}");
+        assert!(!text.contains("device_table_patch_seconds_since"), "{text}");
         for line in [
             "device_reachable 1",
+            "device_table_patch_writes_total 0",
+            "device_table_patch_runs_total{result=\"written\"} 0",
+            "device_table_patch_trouble{reason=\"firmware\"} 0",
             "device_timestamp_errors_total{carrier=\"1\"} 83",
             "device_refused_total{rule=\"admin_page\"} 0",
             "device_temperature_decifahrenheit 804",
@@ -850,16 +1129,35 @@ mod tests {
         // (not read from the box: not exported, rather than an unlocked module or 0 errors)
         assert!(!text.contains("device_rf_locked"), "{text}");
         assert!(!text.contains("device_ts_sync_errors_total"), "{text}");
-        // a later poll that reads them
+        // a later poll that reads them; the patch confirmed in place, with trouble before
         m.rf_locked[3] = Some(false);
         m.ts_sync_errors[0] = Some(0);
+        m.table_patch = TablePatchMetrics {
+            enabled: true,
+            in_place: Some(true),
+            seconds_since_check: Some(12),
+            ..TablePatchMetrics::default()
+        };
         g.set(m.samples(&Default::default()), &assigned);
         let text = reg.prometheus();
         for line in [
+            "device_table_patch_enabled 1",
+            "device_table_patch_in_place 1",
+            "device_table_patch_seconds_since_check 12",
             "device_ts_sync_errors_total{carrier=\"1\"} 0",
             "device_rf_locked{module=\"4\"} 0",
         ] {
             assert!(text.lines().any(|l| l == line), "{line} missing:\n{text}");
         }
+        // turned off by a reload: whether it is in place is not known any more
+        m.table_patch = TablePatchMetrics::default();
+        g.set(m.samples(&Default::default()), &assigned);
+        let text = reg.prometheus();
+        assert!(text.lines().any(|l| l == "device_table_patch_enabled 0"));
+        assert!(!text.contains("device_table_patch_in_place"), "{text}");
+        assert!(
+            !text.contains("device_table_patch_seconds_since_check"),
+            "{text}"
+        );
     }
 }

@@ -24,8 +24,11 @@
 //! * [`session`]: login, session id, Logged Out, backoff, idle timeout, pacing.
 //! * [`client`]: one request at a time; reads retried once; jobs.
 //! * [`supervisor`]: polls, drift, report/apply, write limits, reboot and event-log alarms,
-//!   defect-D bookkeeping, metrics.
-//! * [`controller`]: the supervisor and client wired together.
+//!   the program table's time uncleared, metrics.
+//! * [`table_patch`]: the patch that keeps `mux_sync`'s program table from overrunning its
+//!   memory: one visit to the unit over telnet and FTP as a step machine, the closed set of
+//!   what may be sent there, and when a visit is due.
+//! * [`controller`]: the supervisor, the client and the patcher wired together.
 #![forbid(unsafe_code)]
 
 mod channels;
@@ -38,6 +41,7 @@ pub mod refusal;
 pub mod request;
 pub mod session;
 pub mod supervisor;
+pub mod table_patch;
 pub mod types;
 pub mod write;
 

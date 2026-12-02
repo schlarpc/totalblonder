@@ -2485,7 +2485,7 @@ and covered by unit tests that need no network:
 | `config.cgi` upload | The restore parser has unbounded copies and index bugs (corruption-48 §3 row L4, §5 item 3) |
 | `mode.cgi` writes | The unit is already in MPTS mode; a switch to SPTS would retune RF module 2 from stale bytes (corruption-48 §1 "Knock-on") |
 | `eas.cgi`, `license.cgi`, `time.cgi`, `network.cgi`, `errorlog.cgi`, `diagnostic.cgi`, `debug.cgi` writes | Not needed in MPTS mode; EAS actions replace every program (manual §4.5) |
-| Telnet commands outside a fixed list of exact strings; all FTP at run time | Telnet and FTP are root (device §8) |
+| Telnet and FTP outside the closed set of the program-table patch (§10.4): ten exact command lines, one of them with a pid, and three FTP transfers of two fixed paths | Telnet and FTP are root (device §8). The set has no command that kills or starts a process, reboots or writes outside `/tmp/pokeword`, and none can be added from outside `tb_eqam::table_patch` |
 
 Reads use bare GETs with only `session_id`, which were all exercised safely during the survey
 (device §3, §11.3).
@@ -2511,7 +2511,7 @@ Drift is any difference between desired and observed state. The supervisor has t
 are rate-limited (one reconcile per 10 minutes, three per day). If the same drift returns
 after three re-applies, the supervisor stops writing and raises an alarm, because something
 else is changing the configuration. A drop in uptime means the box rebooted; that triggers an
-immediate full comparison.
+immediate full comparison, and a visit for the program-table patch (§10.4).
 
 ### 10.3 Firmware defects A and B
 
@@ -2551,38 +2551,161 @@ mode writes nothing until it has seen Manual (§18 item 3). Independently, the s
 event-log line "Difference detected in Config File" as an alarm and re-checks everything after
 any reboot.
 
-### 10.4 Firmware defect D
+### 10.4 The program table that overruns its memory, and its patch
 
-Defect D: `mux_sync` rebuilds a per-stream program table every 30 s but clears only a few
-bytes of it and appends entries without limit. With input streaming, each program's write
-position advances 8 bytes per elementary stream per pass, through the following records and
-then past the end of the heap block into other memory; the CPU has no memory protection. The
-defect is proven in disassembly (corruption-48 §2a) and seen on the live unit: at 97.5 h of
-uptime the two programs of stream 1 were writing 19 KB past the end of the table's mapping
-(corruption-48 §9). Nothing had broken, because the table sits in a 256 KB allocator block
-and the writes were still in that block's unused part [I]; they leave the block at about
-149.5 h of uptime with this line-up (corruption-48 §10.1). The table is never read by
-anything, so the only harm of the defect is where the stray writes land. This is the defect
-that best fits the friend's report of corruption in MPTS mode (corruption-48 §0).
+`mux_sync` rebuilds a per-stream program table every 30 s but clears only a few
+bytes of it and appends entries without limit (corruption-48 §2a).
+With input streaming, each program's write position advances 8 bytes per elementary stream
+per pass, through the following records and then past the end of the heap block into other
+memory; the CPU has no memory protection. The defect is proven in disassembly and seen on
+the live unit: at 97.5 h of uptime the two programs of stream 1 were writing 19 KB past the
+end of the table's mapping (corruption-48 §9). Nothing had broken, because the table sits in
+a 256 KB allocator block and the writes were still in that block's unused part [I]; they
+leave the mapping after about 86 h and the block at about 149.5 h of uptime with that line-up
+(corruption-48 §10.1, §10.3). The table is never read by anything, so the only harm of the
+defect is where the stray writes land. This is the defect that best fits the friend's report
+of corruption in MPTS mode (corruption-48 §0).
 
 Nothing in the configuration prevents it (corruption-48 §2a "Workarounds"). The mitigations:
 
 | Option | What it does | For | Against | State |
 |---|---|---|---|---|
-| 1. Patch the running `mux_sync` in RAM (corruption-48 §10) | One instruction changed (`slli r6,r2,2` to `muli r6,r2,2312` at text + 0x1494) so each pass clears the whole table. Written into the live process by a small program uploaded over FTP and run from telnet | Removes the defect; an overrun table recovers in the next pass; no process is stopped, no file or flash changed; both states of the one word are valid | Lost at every boot, so it must be re-applied; needs the Administrator telnet and FTP login and the owner's approval to run our code on the box | **Built and proven in emulation; not applied to the unit** |
-| 2. Patched file in the RAM file system, `mux_sync` restarted | The same instruction in `/bin/mux_sync`, then `kill` and start | Resets the table too | A kill at the wrong moment leaves a semaphore taken for good; a restart sends a mode command to the FPGA that a running daemon never repeats; starting a daemon from the telnet shell is unproven (corruption-48 §10.4) | Fallback only; the restart is untested |
-| 3. Reboot on a schedule | Reboot the box (telnet `epcs -c`, manual §7) at a quiet time, more often than the time to leave the block | Uses only vendor-documented behavior | Every carrier is off the air for one boot time (not yet measured). Each reboot runs defect B unless Manual mode is set. The safe interval depends on the line-up: 149 h for two programs of two streams on stream 1, less with more programs or streams | Fallback if 1 is refused |
+| 1. Patch the running `mux_sync` in RAM (corruption-48 §10) | One instruction changed (`slli r6,r2,2` to `muli r6,r2,2312` at text + 0x1494) so each pass clears the whole table. Written into the live process by a small program uploaded over FTP and run from telnet | Removes the defect; an overrun table recovers in the next pass; no process is stopped, no file or flash changed; both states of the one word are valid | Lost at every boot and at a restart of `mux_sync`, so it must be put back; needs the Administrator telnet and FTP login | **Chosen.** Proven in emulation; applied by hand to the live unit on 2026-12-02 (corruption-48 §10); kept in place by the server, below |
+| 2. Patched file in the RAM file system, `mux_sync` restarted | The same instruction in `/bin/mux_sync`, then `kill` and start | Resets the table too | A kill at the wrong moment leaves a semaphore taken for good; a restart sends a mode command to the FPGA that a running daemon never repeats; starting a daemon from the telnet shell is unproven (corruption-48 §10.4) | Rejected: the server has no operation that kills or starts a process |
+| 3. Reboot on a schedule | Reboot the box (telnet `epcs -c`, manual §7) at a quiet time, more often than the time to leave the block | Uses only vendor-documented behavior | Every carrier is off the air for one boot time (not yet measured). Each reboot runs defect B unless Manual mode is set. The safe interval depends on the line-up | Not built |
 
-Recommendation **[proposed]**: option 1, applied by hand first (`tools/defectd/apply.py`
-`check`, `dry-run`, then `apply`, with the owner present and the probe watching), then by the
-supervisor after each detected boot. The patch has run for 13,544 passes (5 days) in
-emulation with every hardware access equal to the unpatched binary's (corruption-48 §10.3).
+**The server keeps the patch in place [built; not yet run against the unit].** While it
+supervises the modulator it visits the unit over telnet and FTP as the Administrator, checks
+whether the patched instruction is there, and writes it if the firmware's is there and every
+guard holds. This does not depend on `[modulator] mode`: `report` and `apply` govern the web
+forms, and production, which runs in `report`, gets the patch. The decisions are a state
+machine without I/O in `tb_eqam::table_patch`; `totalblonder::device::unit_link` moves the
+bytes.
 
-**[not built]** The supervisor does not yet run the antidote. For that it needs the
-Administrator password for telnet and FTP, reach to ports 21 and 23, and the driver (the
-Python tool on the host, or the same procedure in `tb-eqam`); on success it calls
-`note_table_reset`. Until then the supervisor exports the box's uptime and the time since the
-last table reset, and alarms when the configured limit is exceeded.
+A visit is made:
+
+- when the supervisor starts, once it has read the unit's status page;
+- at once when the supervisor sees the unit's uptime fall (a boot: §10.2), once the unit has
+  been up for 2 minutes (`mux_sync` may not have started before);
+- `[modulator.program_table] check_interval_min` after a visit that found the patch in place
+  and the table cleared (360, 5 to 720). This is what catches a `mux_sync` started again
+  without a boot, which nothing on the unit does by itself (`init` does not respawn it,
+  corruption-48 §10.4). The default is 6 hours: the table needs about 86 hours to leave its
+  mapping with the plant's line-up of 2026-12-02 and, by the same arithmetic, more than 40
+  with every carrier full (16 to 24 bytes a pass per program, 111 KB from the last MPTS
+  record to the table's end), so 6 hours is a seventh of the shortest of those times, at four
+  clear-text Administrator logins a day;
+- 75 s after a visit that wrote, and after one that found the patch in place with the
+  table's counters still high, twice at most: `mux_sync` makes a pass every 33 s, and the
+  first patched pass clears the table;
+- after a visit that failed (the unit not answering, a broken connection, no `mux_sync` yet),
+  1 minute later, then 2, 4 and so on up to the check interval;
+- after a visit that a guard refused, one check interval later. A unit with another firmware
+  is not asked again in a loop.
+
+It makes none while the supervisor is paused (§13.1), while the unit is not reached, or with
+`patch = false`.
+
+The guards of a visit, in the order they act. Each must hold before the next step is taken,
+and none is skipped on any visit:
+
+1. `/proc/version` and `/etc/version` hold the strings of firmware 1.1.13.
+2. `ps` shows exactly one `/bin/mux_sync`. Its address map has exactly one region of the
+   table's size (0x25000) and exactly one other region large enough for the program.
+3. `/bin/mux_sync`, fetched over FTP, has the size and SHA-256 of the 1.1.13 binary.
+4. The tool (`pokeword`, 844 bytes, embedded in the server; `tools/tablepatch/pokeword.S`)
+   is uploaded to `/tmp` with a parameter block that cannot write (mode word 0), read back
+   over FTP and compared before it is made executable.
+5. On the unit the tool compares 17 words with what they must be (the program's header, ten
+   words around the instruction, three of them calls whose encoding depends on the load
+   address, the instruction that loads the table's size, the allocator's size word in front
+   of the table), then the instruction itself, which must be exactly the firmware's or the
+   patched one. It prints the counters of 24 program slots of the table.
+6. Only when that reports the firmware's instruction is the tool uploaded again with mode
+   word 1, read back and compared, run again without its argument (it must report the same),
+   and then run with its argument `w`: the two switches of the tool, both needed for its one
+   store. A visit that finds the patch in place never puts a writing image on the unit.
+7. The tool is run again and must report the patched instruction.
+8. The tool is removed and `/tmp` listed; the file must be gone. This is done on every path
+   once the file may exist, including a stop of the server in the middle of a visit, with one
+   new telnet session for it if the first broke. A file that could not be removed is
+   reported, and the next visit removes it first.
+
+What can be sent on the two root channels is a closed set, bounded the way the web requests
+are (§10.1): the adapter can only carry out an `Operation`, only a visit can make one, and
+there is none that takes a command line or a path from a caller, a file or the unit.
+
+| Channel | Everything that is ever sent |
+|---|---|
+| Telnet | The Administrator's user name and password at the login prompts; `ls /tmp`; `cat /proc/version`; `cat /etc/version`; `ps`; `cat /proc/<pid>/maps` (the pid one to five digits read from `ps`); `chmod 755 /tmp/pokeword`; `/tmp/pokeword`; `/tmp/pokeword w`; `rm /tmp/pokeword`; `exit` |
+| FTP | `USER`, `PASS`, `TYPE I`, `PASV`, `QUIT`; `RETR /bin/mux_sync`; `STOR /tmp/pokeword` (the embedded tool with its parameter block filled in from the address map); `RETR /tmp/pokeword` |
+
+No operation kills or starts a process, reboots, or writes any path but `/tmp/pokeword` in
+the RAM file system. The one change to the unit is the tool's single aligned word store at
+the instruction's address: the word there is the firmware's or the patched one, both valid
+programs, with no state in between (corruption-48 §10.4).
+
+Sessions. A visit is one telnet session and one FTP session per file (three, or five when it
+writes); each FTP session ends with its transfer, the telnet session with the visit, on every
+path. Nothing is known to limit telnet or FTP logins as the web interface limits its own
+(`inetd` starts one process per connection; it refuses port 21 for about a minute after many
+connections in a row, device §8). Every operation has one deadline (20 s; 3 s once the
+server is stopping) and a bound on what is read.
+
+Credentials. The unit's telnet and FTP take the web interface's Administrator login (device
+§8), so the patch uses lines 1 and 2 of `credentials_file` (§13.2), also when the web
+interface is polled with the read-only account of lines 3 and 4. The password is written to
+the telnet and FTP sockets and nowhere else: no log line, error, metric or file holds it.
+Both protocols are clear text; the network between the server and the unit's control port
+carries the password at every visit.
+
+What the supervisor knows afterwards. With the patched instruction in place every pass
+clears the table, so the table cannot grow. `device_seconds_since_table_reset` is how long
+the table can have gone without being cleared: since the unit's boot, or since the last visit
+that found the patched instruction and no counter above what a cleared table holds (16),
+whichever is later. The alarm `ProgramTableUncleared` is raised when that passes
+`[modulator.program_table] alarm_after_h` (24; 0 for no alarm).
+
+| State | `device_table_patch_in_place` | `device_seconds_since_table_reset` | Alarms |
+|---|---|---|---|
+| Patch confirmed in place, table cleared | 1 | Falls to 0 at each good visit; at most the check interval | None |
+| Written, effect not seen yet (75 s to 150 s) | 0 | Still counting from the boot or the last good visit | `ProgramTableUncleared` if it was already raised |
+| In place and the counters stay high after two more looks | 0 | Counting | `TablePatchTrouble(NotEffective)` at once; `ProgramTableUncleared` at the limit |
+| A guard refused (another firmware, another binary, an unexpected map or word, the telnet login not accepted) | 0 | The unit's uptime | `TablePatchTrouble(Refused(…))` at once, raised once; `ProgramTableUncleared` at the limit. Nothing is written |
+| Visits fail (telnet or FTP not reachable, no `mux_sync` found, a damaged upload) | 0, or 1 if a visit before had confirmed it and no boot was seen since | Counting from the last good visit | `TablePatchTrouble(Failed(…))` from the second failure in a row; `ProgramTableUncleared` at the limit |
+| The unit has booted | 0 until the next good visit | The unit's uptime | `Rebooted`; the others as above |
+| `patch = false` | No value | The unit's uptime | `ProgramTableUncleared` at the limit |
+| The file could not be removed from `/tmp` | As the visit found | As the visit found | `TablePatchTrouble(LeftBehind)` from the second visit in a row |
+
+A unit that cannot be patched while its table grows therefore raises two alarms: the reason
+at once, and the table's own at the limit, which stays until a visit confirms the patch or
+the unit boots. A write is logged once at `warn` with the address, the old and the new word
+and how far the table had grown (`device.table_patch_write`); every visit is one
+`device.table_patch_visit` event, a warning unless it found the patch in place and the table
+cleared. Metrics: §11.3.
+
+The settings (`[modulator.program_table]`: `patch`, `check_interval_min`, `alarm_after_h`)
+are taken in place by a reload (§13.4). Turned on, a visit is due at once; turned off, the
+unit is not visited again and the patch already in its memory stays until its next boot.
+
+`totalblonder --check --device` also looks at the patch, with a visit that has no
+writing step, and says whether the server would write.
+
+Verified. `tb-eqam`'s unit tests run the visit and the schedule against a model of the unit:
+every guard refusing, a failure and a stop at every operation, the back-off, a boot during a
+visit, the settings reloaded. `crates/totalblonder/tests/table_patch.rs` (ignored by default:
+it needs the firmware's files) runs the server's own telnet and FTP, and the supervisor's
+whole thread, against `tools/tablepatch/fakeunit.py`: the firmware's real `mux_sync` in the
+Nios II emulator behind a telnet and an FTP server, where the uploaded tool really executes.
+It shows one store at the instruction's address on an unpatched unit, the table's counters
+back at 2 after the next passes, a later visit that stores nothing and uploads no writing
+image, the patch written again after a boot and after a `mux_sync` loaded at another
+address, and nothing left in `/tmp`. `tools/tablepatch/build.py` holds the embedded tool to
+its source and checks its disassembly; the crate's tests hold its SHA-256. **Not verified:**
+the server's visits on the real unit. The live unit is firmware 1.1.13 and has had the patch
+since 2026-12-02 (by `tools/tablepatch/apply.py`, which stays as the tool for work by hand:
+it alone can revert), so the server's first visit there should find it in place and write
+nothing.
 
 ### 10.5 Room for the box's own packets **[built]**
 
@@ -2894,7 +3017,7 @@ over OTLP/HTTP **[built]** (SERVER.md §6 "Telemetry").
 | Statmux | `rate_cap_bps{carrier,program}`; `delivery_rate_bps{carrier,program}`; `complexity{carrier,program}`; `avg_qp{carrier,program}`; `rate_changes_total`; `pool_unallocated_bps{carrier}` |
 | Audio | `loudness_lkfs{carrier,program,track}`; `gain_db{…}`; `silence_frames_total{…}` |
 | Clock | `clock_frequency_error_ppm`; `clock_synchronized`; `stt_utc_error_seconds` |
-| Device | `device_reachable`; `device_uptime_seconds`; `device_drift_items`; `device_writes_total{form}`; `device_refused_total{rule}`; `device_input_present{carrier}`; `device_bitrate_bps{carrier}`; `device_overflow_total{carrier}`; `device_timestamp_errors_total{carrier}`; `device_ts_sync_errors_total{carrier}`; `device_rf_locked{module}`; `device_seconds_since_table_reset`; `device_temperature_decifahrenheit`; `device_alarms_active`; `device_alarms_total` |
+| Device | `device_reachable`; `device_uptime_seconds`; `device_drift_items`; `device_writes_total{form}`; `device_refused_total{rule}`; `device_input_present{carrier}`; `device_bitrate_bps{carrier}`; `device_overflow_total{carrier}`; `device_timestamp_errors_total{carrier}`; `device_ts_sync_errors_total{carrier}`; `device_rf_locked{module}`; `device_seconds_since_table_reset` (how long the program table can have gone uncleared, §10.4); `device_table_patch_enabled`; `device_table_patch_in_place`; `device_table_patch_seconds_since_check`; `device_table_patch_seconds_since_write`; `device_table_patch_writes_total`; `device_table_patch_runs_total{result}` (`in_place`, `written`, `refused`, `failed`); `device_table_patch_trouble{reason}` (1 for the reason standing now); `device_temperature_decifahrenheit`; `device_alarms_active`; `device_alarms_total` |
 | Probe | `probe_reachable`; `probe_lock{carrier}`; `probe_ss{carrier}`; `probe_snq{carrier}`; `probe_seq{carrier}`; `probe_lineup_match{carrier}`; `probe_cc_errors_total{carrier}`; `probe_last_scan_age_seconds{carrier}` |
 | Process | CPU seconds per thread class; RSS; uptime |
 
@@ -2921,7 +3044,7 @@ over OTLP/HTTP **[built]** (SERVER.md §6 "Telemetry").
 | CPU overload, mux thread late | Brief glitch on that carrier | Pacer sends null datagrams for the missed slots; PCRs stay exact; mux skips ahead | `mux_underrun_slots_total` |
 | Output socket error | Carrier content missing for the duration | Datagram skipped, socket reopened after repeated errors, timing unchanged | `send_errors_total` |
 | Network path to the box lost | Carrier carries no programs; the box reports "assigned but not streaming" (device §11.4) | Nothing changes on our side; supervisor and probe alarm | Supervisor status poll, probe |
-| Modulator reboots | All 16 carriers off for the boot time [unknown] | Supervisor sees uptime drop, runs a full comparison, re-applies if in `apply` mode, re-applies the defect D mitigation | Supervisor, probe |
+| Modulator reboots | All 16 carriers off for the boot time [unknown] | Supervisor sees uptime drop, runs a full comparison, re-applies if in `apply` mode, and writes the program-table patch again once the box has been up for 2 minutes, in any mode (§10.4) | Supervisor, probe |
 | Modulator configuration lost or changed | Depends on what changed: wrong or missing channels | Drift reported; re-applied in `apply` mode within the write limits; alarm if it recurs | Supervisor |
 | Modulator web UI unreachable | Nothing | Output continues; alarm | Supervisor |
 | Probe lost | Nothing | Output continues; alarm for loss of verification | Probe driver |
@@ -3625,7 +3748,8 @@ says (below). *restart*: refused.
   one has ended. **The modulator** (`Plan::modulator`): the supervisor's desired state
   follows (its slot managed or not, the programs Stream Info should list, the RF plan's
   `carriers_on`, which the load derives from the carriers), and nothing else of
-  `[modulator]` may change but `clear_slots`. Report mode writes nothing. Apply mode keeps
+  `[modulator]` may change but `clear_slots` and `[modulator.program_table]`, whose
+  settings the supervisor's thread takes in place (§10.4). Report mode writes nothing. Apply mode keeps
   every guard: only the slots the file names are written, each only while the box names it
   nothing or the owner's mark, after `confirm_polls` polls of drift, within the write
   limits; `clear_slots` and `write_rf_plan` stay explicit. `--reload --dry-run` lists the
@@ -3769,6 +3893,9 @@ inherited keys are named under `defaults`.
 | `overload.recover_s` | in place |  |
 | `overload.ladder_1440` | switch |  |
 | `modulator.clear_slots` | modulator |  |
+| `modulator.program_table.patch` | in place |  |
+| `modulator.program_table.check_interval_min` | in place |  |
+| `modulator.program_table.alarm_after_h` | in place |  |
 | `modulator.*` | restart | it changes how the modulator is reached or supervised, its owner mark or its RF plan (the supervisor is made with them at start) |
 | `telemetry.*` | restart | the exporters are set up at start |
 | `defaults.video.format` | switch |  |
@@ -3997,10 +4124,10 @@ Instruments: the box's own pages by bare GET (`status.cgi`, `streaminfo.cgi`,
 | 5 | Behavior near the rate ceiling | Mux rate stepped through 37.0, 38.0, 38.5, 38.80, 38.81, 38.82 and 39.0 Mbit/s; Oversubscription column, overflow counters, probe continuity and null share | Confirms 38.80 Mbit/s or lowers it; the null floor (§6.5) |
 | 6 | Do EIT sections pass in MPTS mode? | Probe capture decoded with `tstables --atsc`; guide entry on a TV | Whether the guide (M5) is possible on this unit |
 | 7 | What does the box rewrite? | Bytes sent (tee to a file) compared per PID with the probe capture: table sections, continuity counters, PCR values, adaptation-field flags, null share | Whether probe checks may compare section bytes; how PCR checks after the modulator are interpreted (§11.1) |
-| 8 | Defect D with live input | Stream left running at least 48 h; every 10 minutes record uptime, `streaminfo.cgi`, event log, `status.cgi`; look for garbage rows, reboots, errors | Which mitigation and what interval (§10.4) |
+| 8 | The program table's overrun (§10.4) with live input | Stream left running at least 48 h; every 10 minutes record uptime, `streaminfo.cgi`, event log, `status.cgi`; look for garbage rows, reboots, errors | Which mitigation and what interval (§10.4) |
 | 9 | Loss and recovery | Stream stopped for 1 s, 10 s, 60 s and restarted; time for the box and the TV to recover; what the TV shows | Process-restart behavior (§12); whether a restart needs anything special |
 | 10 | Does a TV show the channels? | Scan on at least one TV: numbers 50.1 and 50.2, names, clock, guide entry | Whether the minimum PSIP set is enough; whether RRT or ETT is needed (software-survey §12 item 2) |
-| 11 | Reboot time of the box | With the owner's approval, one telnet `epcs -c`; time until carriers lock again; check that settings survived | Cost of defect D option 3 |
+| 11 | Reboot time of the box | With the owner's approval, one telnet `epcs -c`; time until carriers lock again; check that settings survived | Cost of §10.4's option 3 |
 | 12 | H.264 through the box (optional) | The same pipeline with `libx264` | Early evidence for the codec mix (M7) |
 
 Exit criteria: every question has a recorded answer, or a recorded reason it could not be
@@ -4056,9 +4183,9 @@ unit tests show each refused request is rejected before a socket is opened; with
 present, the client saves the RF plan (four modules) and 16 stream URLs and reads back
 identical values; a stream URL changed by hand is reported within 60 s and, in `apply` mode,
 corrected within 120 s; a reboot is detected within one poll and the configuration is
-verified afterwards; the defect D antidote of §10.4 has been applied with the probe
-watching and its result recorded; the chosen defect D mitigation has run for 7 days with input
-on at least 4 carriers and no configuration drift.
+verified afterwards; the program-table patch of §10.4 has been applied with the probe
+watching and its result recorded; the server has kept it in place for 7 days with input on at
+least 4 carriers and no configuration drift.
 
 ### M5 — program guide
 
@@ -4214,10 +4341,10 @@ For the owner:
    A bare GET of `admin.cgi` shows the mode and was done safely once (device §11.3). A Guest
    gets "Unauthorized Access", so the read happens only with an Administrator session (apply
    mode, or no read-only account configured).
-4. **Defect D.** May the one-instruction patch be written into the running `mux_sync`
-   (§10.4 option 1; it validated in emulation), and may the server hold the Administrator
-   telnet and FTP login to re-apply it after a boot? If not: is a scheduled reboot of the
-   modulator acceptable, and at what time of day?
+4. **The program table's overrun. [done 2026-12-02: patched by hand; the server keeps it]**
+   The one-instruction patch was written into the running `mux_sync` on 2026-12-02 (§10.4
+   option 1), and the server holds the Administrator telnet and FTP login to put it back
+   after a boot (`[modulator.program_table] patch`, on by default).
 5. **Host.** `nixark` is a VM with 8 threads (design-inputs "Host"). Should its vCPU count be raised, and to what, given contention with the other VMs?
 6. **Lineup.** How many channels, at what resolutions, and how many carriers at first?
 7. **TVs.** Which models are on the plant? Are integer frame rates and H.264 worth testing

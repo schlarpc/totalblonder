@@ -2,7 +2,7 @@
 """Apply, check or take back the program-table patch on an EQAM-420B (firmware 1.1.13).
 
 mux_sync clears only a few bytes of its program table on each pass, so the table grows until
-it overruns its memory (docs/notes/corruption-48.md sections 2a and 9, "defect D" there). The
+it overruns its memory (docs/notes/corruption-48.md sections 2a and 9). The
 patch changes one instruction of the running /bin/mux_sync in RAM, so that each pass
 clears the whole program table (docs/notes/corruption-48.md section 10). Nothing persistent
 is changed: a reboot of the box, or a restart of mux_sync, brings the original back.

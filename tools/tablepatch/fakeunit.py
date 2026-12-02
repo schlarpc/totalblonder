@@ -19,7 +19,7 @@ one per line, and answers each with one line of JSON:
   restart M  the same, loaded at another address (M is 0 or 1)
   quit
 Needs the firmware files of the untracked work/ directory. Nothing here talks to a device."""
-import json, os, socket, struct, sys, threading
+import json, os, socket, struct, sys, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -221,6 +221,10 @@ def serve(password):
             box["unit"] = FakeUnit(sim=Sim(RAW, textpos=textpos))
             out = {"passes": box["unit"].sim.passes}
         elif cmd == "state":
+            for _ in range(200):             # a session that was just closed is seen closed
+                if not box["open"]:
+                    break
+                time.sleep(0.01)
             out = {"site_word": u.sim.site_word(),
                    "counters": [u.sim.counter(0, 0), u.sim.counter(0, 1), u.sim.counter(8, 0)],
                    "tmp": sorted(p for p in u.files if p.startswith("/tmp/")),

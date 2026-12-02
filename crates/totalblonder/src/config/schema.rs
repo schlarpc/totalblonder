@@ -119,8 +119,18 @@ pub(super) struct ModulatorKeys {
     pub clear_slots: O<Vec<u8>>,
     pub write_rf_plan: O<bool>,
     pub level_dbmv: O<u8>,
-    pub defect_d_limit_h: O<u64>,
+    pub program_table: ProgramTableKeys,
     pub rf_module: Vec<S<RfModuleKeys>>,
+}
+
+/// `[modulator.program_table]`: `mux_sync`'s program table, which the firmware lets overrun
+/// its memory, and the patch that makes it clear the whole table (SPEC §10.4).
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub(super) struct ProgramTableKeys {
+    pub patch: O<bool>,
+    pub check_interval_min: O<u64>,
+    pub alarm_after_h: O<u64>,
 }
 
 /// `[[modulator.rf_module]]`: modules 1 to 4, in order.

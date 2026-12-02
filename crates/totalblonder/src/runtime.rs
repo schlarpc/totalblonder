@@ -2656,16 +2656,24 @@ pub fn run_with(
             let device = match plant.device.clone() {
                 Some(mut d) => {
                     let report = d.supervisor.mode == tb_eqam::supervisor::ReconcileMode::Report;
-                    let (creds, admin) = read_credentials(&d.credentials_file, report)
-                        .context("the modulator's supervisor ([device]) cannot start")?;
+                    let logins = read_credentials(&d.credentials_file, report)
+                        .context("the modulator's supervisor ([modulator]) cannot start")?;
+                    if d.table_patch.enabled && logins.admin.is_none() {
+                        bail!(
+                            "the modulator's supervisor ([modulator]) cannot start: the \
+                             program-table patch ([modulator.program_table] patch = true) needs \
+                             the Administrator's user name and password on lines 1 and 2 of {}",
+                            d.credentials_file.display()
+                        );
+                    }
                     crate::device::Http::new(&d.base_url).with_context(|| {
                         format!(
                             "the modulator's supervisor ([device]) cannot start: {}",
                             d.base_url
                         )
                     })?;
-                    d.supervisor.admin_reads = admin;
-                    Some((d, creds))
+                    d.supervisor.admin_reads = logins.web_is_admin;
+                    Some((d, logins))
                 }
                 None => None,
             };
@@ -2886,9 +2894,12 @@ pub fn run_with(
             })?;
             // The reload transaction (SPEC §13.4): run by this thread, below.
             let services = Arc::new(std::sync::Mutex::new(service_infos(&plant)));
-            let device_desired = device
-                .as_ref()
-                .map(|(d, _)| crate::device::DeviceDesired::new(d.desired.clone()));
+            let device_desired = device.as_ref().map(|(d, _)| {
+                crate::device::DeviceDesired::new(
+                    d.desired.clone(),
+                    crate::device::TableSettings::of(d),
+                )
+            });
             // The muxes and pacers stop last, on their own flag: after the producers have
             // stopped and every access unit they queued has gone out (SPEC §3: "a mux and its
             // pacer are the last things to stop").
@@ -3035,7 +3046,7 @@ pub fn run_with(
                     .zip(&flags)
                     .map(|((id, s), own)| (id, s, own.clone())),
             );
-            if let (Some((d, creds)), Some(want)) = (device, device_desired) {
+            if let (Some((d, logins)), Some(want)) = (device, device_desired) {
                 let g = crate::device::DeviceGauges::register(&mut reg);
                 let clock = RealClock::new(epoch, stop.clone());
                 // `POST /api/modulator/pause` and `/resume` (SPEC §13.1)
@@ -3046,9 +3057,13 @@ pub fn run_with(
                 threads.push(crew.respawn("device".into(), &stop, move || {
                     let _ctx = tracing::info_span!("device").entered();
                     crate::device::run(
-                        d.base_url.clone(),
-                        creds.clone(),
-                        d.supervisor.clone(),
+                        crate::device::Supervised {
+                            base: d.base_url.clone(),
+                            credentials: logins.web.clone(),
+                            admin: logins.admin.clone(),
+                            supervisor: d.supervisor.clone(),
+                            unit: None,
+                        },
                         &want,
                         g.clone(),
                         &pause,
@@ -3238,22 +3253,46 @@ pub fn run_with(
 /// report mode, which never writes, that one is used, so the supervisor does not hold the
 /// single Administrator session and log people out of the web UI (SPEC §18 item 10).
 /// Returns the account and whether it is the Administrator (who alone may read `admin.cgi`).
-pub fn read_credentials(
-    p: &std::path::Path,
-    report: bool,
-) -> anyhow::Result<(tb_eqam::types::Credentials, bool)> {
+pub fn read_credentials(p: &std::path::Path, report: bool) -> anyhow::Result<DeviceLogins> {
     let text = std::fs::read_to_string(p).with_context(|| p.display().to_string())?;
     let l: Vec<&str> = text.lines().map(str::trim).collect();
     let at = |i: usize| l.get(i).copied().unwrap_or("");
-    let (u, pw, admin) = if report && !at(2).is_empty() && !at(3).is_empty() {
-        tracing::info!(user = at(2), "device: polling with the read-only account");
-        (at(2), at(3), false)
-    } else {
-        (at(0), at(1), true)
+    let account = |i: usize| {
+        tb_eqam::types::Credentials::new(at(i), at(i + 1))
+            .map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))
     };
-    tb_eqam::types::Credentials::new(u, pw)
-        .map(|c| (c, admin))
-        .map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))
+    let admin = account(0);
+    if report && !at(2).is_empty() && !at(3).is_empty() {
+        tracing::info!(user = at(2), "device: polling with the read-only account");
+        Ok(DeviceLogins {
+            web: account(2)?,
+            web_is_admin: false,
+            admin: admin.ok(),
+        })
+    } else {
+        let admin = admin?;
+        Ok(DeviceLogins {
+            web: admin.clone(),
+            web_is_admin: true,
+            admin: Some(admin),
+        })
+    }
+}
+
+/// The modulator's accounts, from its credentials file (GUIDE §9): lines 1 and 2 are the
+/// Administrator's user name and password, lines 3 and 4, where present, a read-only
+/// account's.
+#[derive(Debug, Clone)]
+pub struct DeviceLogins {
+    /// The account the web interface is polled with: the read-only one in report mode,
+    /// where the file has one, else the Administrator's.
+    pub web: tb_eqam::types::Credentials,
+    /// That account is the Administrator's.
+    pub web_is_admin: bool,
+    /// The Administrator's account, for the program-table patch: the unit's telnet and FTP
+    /// take the same login as its web interface (notes/device.md §8). `None` when lines 1
+    /// and 2 do not hold one and the web session does not need it.
+    pub admin: Option<tb_eqam::types::Credentials>,
 }
 
 #[cfg(test)]
@@ -3360,12 +3399,24 @@ mod tests {
         let admin_only = dir.join("admin");
         std::fs::write(&admin_only, "Admin\nsecret\n").unwrap();
         let user = |p: &std::path::Path, report| {
-            let (c, admin) = read_credentials(p, report).unwrap();
-            (c.username().to_owned(), admin)
+            let l = read_credentials(p, report).unwrap();
+            // the patch's telnet and FTP are the Administrator's, whoever polls the web
+            assert_eq!(l.admin.unwrap().username(), "Admin");
+            (l.web.username().to_owned(), l.web_is_admin)
         };
         assert_eq!(user(&both, true), ("Guest".into(), false));
         assert_eq!(user(&both, false), ("Admin".into(), true));
         assert_eq!(user(&admin_only, true), ("Admin".into(), true));
+        // a file whose first two lines are no account: the read-only one still polls, and
+        // there is no Administrator for the patch
+        let guest_only = dir.join("guest");
+        std::fs::write(&guest_only, "\n\nGuest\nother\n").unwrap();
+        let l = read_credentials(&guest_only, true).unwrap();
+        assert_eq!((l.web.username(), l.admin.is_none()), ("Guest", true));
+        assert!(read_credentials(&guest_only, false).is_err());
+        // nothing printed of an account holds its password
+        let l = read_credentials(&both, true).unwrap();
+        assert!(!format!("{l:?}").contains("secret") && !format!("{l:?}").contains("other"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
