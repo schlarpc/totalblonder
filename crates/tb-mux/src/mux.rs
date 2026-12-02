@@ -18,7 +18,10 @@
 //! 5. **null**.
 //!
 //! An access unit that can no longer be delivered by its decoding time is dropped, and with it
-//! every picture up to the next key frame (SPEC §6.6). Late audio frames are dropped alone.
+//! every picture up to the next key frame (SPEC §6.6): one after which the next PES could
+//! not start by its DTS when it is delivered from here at its rate, in the packets it takes
+//! (184 bytes each, 176 with a PCR; `late`). One that leaves that room at its rate is never
+//! dropped. Late audio frames are dropped alone.
 //!
 //! **A video PID never runs dry** (SPEC §6.6, §10.5). The modulator of this plant drops the
 //! whole carrier when the first packet of a video PES arrives after the largest DTS already
@@ -75,7 +78,7 @@ use tb_ts::{Cc, Packet, Pid, STC_HZ, Stc};
 
 use vstd::prelude::*;
 
-use crate::bucket::{LeakMb, Leaky, Tokens};
+use crate::bucket::{LeakMb, Leaky, Tokens, div_ceil};
 // (the contracts are used in specifications only, which the plain build erases)
 use crate::carousel::{Carousel, Periods, SttConfig, TableStat, WallClock};
 use crate::clock::{SlotClock, TsRate};
@@ -118,31 +121,121 @@ fn pcr_due(now: u64, slot: u64, last: u64, interval: u64, Ghost(delta): Ghost<in
     now + slot + 64 >= last + interval
 }
 
-/// Whether an access unit that needs `needs` ticks from `now` is late for its decoding time
-/// `dts` (`Mux::video`; was written out there). `needs` is at least `pk` slots, `pk` an upper
-/// bound of its packets.
+/// The transport packets of a PES packet of `pes` bytes (its header counted) whose packets
+/// carry `fields` bytes of adaptation fields besides.
 ///
-/// The blind contract (`c::late_decision_ok`, H.222.0 §2.4.2.6, EBn shall not underflow) has
-/// two directions. MUST drop what cannot arrive even with every slot: checked here, with
-/// `through` (the last byte's way through TBn and MBn) taken as 0, which the code does not
-/// count. MUST NOT drop what arrives in time at its rate: the body does not keep that, by
-/// design (`pk` counts 176 bytes a packet and one packet more); not stated.
-fn late(now: u64, needs: u64, dts: u64, Ghost(k): Ghost<int>, Ghost(slot): Ghost<int>) -> (dropped: bool)
-    requires
-        now <= 0x7fff_ffff_ffff_ffff,
-        needs <= 0x7fff_ffff_ffff_ffff,
-        0 <= k,
-        0 <= slot,
-        // the caller's `needs`: at least a slot for each packet
-        needs >= k * slot,
+/// H.222.0 §2.4.3.2: a transport packet is 188 bytes, 4 of them its header, so it carries
+/// 184 bytes of the PES packet; §2.4.3.4, §2.4.3.5: the adaptation field of a PCR is 8 bytes
+/// (its length, its flags, the PCR), and a packet with one carries 176. So the PES packet
+/// takes no fewer than `pes / 184` packets and, whatever PCRs the mux puts on them, no more
+/// than `pes / 176` (both rounded up): `c::pes_packets_ok`. Within those it is the packets
+/// of `pes + fields` bytes.
+fn pes_packets(pes: u64, fields: u64) -> (k: u64)
     ensures
-        dropped == (now + needs > dts),
-        now + k * slot + 0 > dts ==> dropped,
+        c::pes_packets_ok(pes as int, k as int),
+        k == c::min(c::ceil_div(pes + fields, 184), c::ceil_div(pes as int, 176)),
 {
-    now + needs > dts
+    let all: u128 = pes as u128 + fields as u128;
+    let with = div_ceil(all, 184);
+    let worst = div_ceil(pes as u128, 176);
+    if with <= worst {
+        with as u64
+    } else {
+        worst as u64
+    }
+}
+
+/// Whether an access unit at the head of its queue is late for its decoding time `dts`, in
+/// the slot at `now` (`Mux::video`), and the ticks its delivery needs. `k` is its packets
+/// ([`pes_packets`]), `slot` the ticks of a slot, `time_for_next` the ticks until the packet
+/// after its last (the first of the PES after it) may start at the stream's delivery rate
+/// (`Tokens::time_for` of `k + 1` packets), `wait` the ticks that packet may wait for a slot
+/// once it has its token ([`LATE_WAIT_SLOTS`]).
+///
+/// The blind contract (`c::late_decision_ok`; H.222.0 §2.4.2.6, "EBn shall not underflow":
+/// every byte of the access unit is in EBn at its decoding time; SPEC §6.6: the first packet
+/// of the PES after it leaves by that time too, or the PID runs dry), both directions:
+/// - it MUST be dropped when it cannot arrive even with every slot from here
+///   (`now + k × slot > dts`);
+/// - it MUST NOT be dropped when at its rate it has arrived and the PES after it may start
+///   by `dts`: that packet may start `time_for_next` from now, no packet goes faster than
+///   one a slot, and it has its slot within `wait`
+///   (`now + max(time_for_next, k × slot) + wait <= dts`).
+///
+/// The body decides by the second, which implies the first.
+///
+/// Before 2026-12-02 the caller counted 176 bytes for every packet, and this function was
+/// checked in the first direction only: a picture that needed 96 % of the time it had was
+/// dropped, with the pictures after it up to the next key frame.
+fn late(now: u64, k: u64, slot: u64, time_for_next: u64, wait: u64, dts: u64) -> (r: (bool, u64))
+    ensures
+        c::late_decision_ok(
+            now as int,
+            k as int,
+            slot as int,
+            time_for_next as int,
+            wait as int,
+            dts as int,
+            r.0,
+        ),
+        r.1 == c::min(c::max(time_for_next as int, k * slot) + wait, u64::MAX as int),
+{
+    proof {
+        assert(k * slot <= 0xffff_ffff_ffff_ffff * 0xffff_ffff_ffff_ffff) by (nonlinear_arith)
+            requires
+                0 <= k <= 0xffff_ffff_ffff_ffff,
+                0 <= slot <= 0xffff_ffff_ffff_ffff,
+        ;
+    }
+    let at_rate: u128 = time_for_next as u128;
+    let every: u128 = k as u128 * slot as u128;
+    // (below 2^128 − 2^65 + 1 + 2^64, and `now` more is below 2^128)
+    let needs = (if at_rate >= every { at_rate } else { every }) + wait as u128;
+    let dropped = now as u128 + needs > dts as u128;
+    (dropped, if needs > u64::MAX as u128 { u64::MAX } else { needs as u64 })
 }
 
 } // verus!
+
+/// The slots the lateness test ([`late`]) leaves between the time the first packet of the
+/// next PES has its token and the access unit's decoding time: 1.2 ms at 38.8 Mbit/s. That
+/// packet goes in the first slot after its token (one slot), and the classes above video
+/// may hold slots just then: a full burst of tables is 16 packets back to back
+/// (`crate::carousel`), and audio and the other programs' PCRs take theirs. A stream that
+/// is owed keeps its credit while it waits (SPEC §6.3), so only the slots lost at the very
+/// end count. An allowance, not a bound: the audio of many programs due together can hold
+/// more (SPEC §6.6).
+const LATE_WAIT_SLOTS: u64 = 32;
+
+/// The header of a video PES packet with a PTS and a DTS, bytes (H.222.0 §2.4.3.6; 14 when
+/// the DTS is the PTS and is left out).
+const PES_HEADER: u64 = 19;
+
+/// The packets the PES packet of `pes` bytes at the head of a queue takes, and the ticks
+/// from `now` until the packet after them (the first of the next PES) may start at the
+/// stream's rate (`tokens`, with the credit it holds), for the lateness test ([`late`]).
+///
+/// The packets depend on the PCRs they carry (8 bytes each, [`pes_packets`]), and those on
+/// the time the delivery takes: one on the first packet (a key frame's, or one that is due)
+/// and one each `pcr_gap` ticks after (the least two PCRs of a program are apart), and 2
+/// bytes for `elementary_stream_priority_indicator` alone, counted as a PCR. At 6 Mbit/s
+/// and 30 ms that is one packet in 120, so the count settles in a round or two; where it
+/// does not (a rate of a few kbit/s), every packet is taken to carry one.
+fn packets_at_rate(tokens: &mut Tokens, now: u64, pes: u64, slot: u64, pcr_gap: u64) -> (u64, u64) {
+    let mut k = pes_packets(pes, 0);
+    for _ in 0..8 {
+        let t = tokens.time_for(now, k.saturating_add(1));
+        let span = t.max(k.saturating_mul(slot));
+        let pcrs = (span / pcr_gap.max(1)).saturating_add(2);
+        let with = pes_packets(pes, pcrs.saturating_mul(8));
+        if with <= k {
+            return (k, t);
+        }
+        k = with;
+    }
+    let k = pes_packets(pes, u64::MAX);
+    (k, tokens.time_for(now, k.saturating_add(1)))
+}
 
 /// How long before the largest DTS already sent on a video PID the next PES's first byte has
 /// left the mux at the latest, 27 MHz ticks: 66.7 ms, two frame periods at 29.97 Hz (the
@@ -2506,18 +2599,15 @@ impl Mux {
                             cause = Some(Cause::Resync);
                             continue;
                         }
-                        let pk = (h.data.len() as u64 + 19).div_ceil(176) + 1;
                         // (at its planned rate, if it has one; the credit of an owed stream
                         // counts, it is delivered first; but no faster than a packet a slot)
                         pace(&mut v.tokens, v.cfg.rate_bps, h.max_bps, now);
-                        let needs = v.tokens.time_for(now, pk).max(pk * slot);
-                        if late(
-                            now,
-                            needs,
-                            h.dts.0,
-                            Ghost::assume_new(),
-                            Ghost::assume_new(),
-                        ) {
+                        let pes = h.data.len() as u64 + PES_HEADER;
+                        let gap = p.pcr_interval.saturating_sub(slot + 64);
+                        let (pk, time_for) = packets_at_rate(&mut v.tokens, now, pes, slot, gap);
+                        let wait = LATE_WAIT_SLOTS * slot;
+                        let (dropped, needs) = late(now, pk, slot, time_for, wait, h.dts.0);
+                        if dropped {
                             p.stats.last_late = Some(LateAu {
                                 bytes: h.data.len(),
                                 keyframe: h.keyframe,
@@ -2964,7 +3054,8 @@ fn next_in_time(v: &VideoState, x_dts: u64) -> bool {
     };
     let rate = s.max_bps.filter(|&c| c > 0).map_or(rate, |c| c.min(rate));
     let at = s.dts.0.saturating_sub(d).max(nb);
-    let pk = (s.data.len() as u64 + 19).div_ceil(176) + 1;
+    // (sure: as if every packet carried a PCR, and one packet more)
+    let pk = (s.data.len() as u64 + PES_HEADER).div_ceil(176) + 1;
     !s.repeat
         && s.keyframe
         && s.dts.0 > x_dts

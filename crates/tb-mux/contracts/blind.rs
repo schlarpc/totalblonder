@@ -889,19 +889,51 @@ pub open spec fn au_may_start(now: int, dts: int, d: int, not_before: Option<int
     }
 }
 
+/// The transport packets `k` of a PES packet of `pes` bytes (header and data). Rec.
+/// §2.4.3.2: "Transport stream packets shall be 188 bytes long", 4 of them the header (Table
+/// 2-2), so a packet carries at most 184 bytes of the PES packet; with an adaptation field
+/// that holds only a PCR (Rec. §2.4.3.4, Table 2-6: adaptation_field_length, the flags, 48
+/// bits of PCR: 8 bytes) it carries 176. The mux puts nothing else in a packet of a PES but
+/// the stuffing that completes the last one.
+/// [phase 2, added 2026-12-02: as written blind the lateness clause took `k` as known. It is
+/// not until the PCRs have gone; these are its bounds, and the code's own count of 176 bytes
+/// for every packet "by design" was the upper one taken as the number.]
+pub open spec fn pes_packets_ok(pes: int, k: int) -> bool {
+    ceil_div(pes, 184) <= k <= ceil_div(pes, 176)
+}
+
 /// Lateness (Rec. §2.4.2.6: "EBn shall not underflow": every byte of `An(j)` is in EBn at
 /// `td(j)`; for audio "Bn shall not … underflow"). An access unit of `k` packets not yet
 /// sent, judged in the slot at `now`:
 /// - `best_end = now + k × slot`: the end of its last packet if it had every slot from here;
-/// - `rate_end = now + time_for(k) + slot`: the same at its delivery rate (`time_for` of
-///   [`tokens_time_for_post`]: when the k-th packet may START, plus that packet's slot);
-/// - `through`: the time its last byte then needs through TBn (and MBn for video) to reach
-///   the buffer the decoder takes it from; at least 0.
-/// MUST drop (must not send) when even `best_end + through > dts`: it cannot arrive.
-/// MUST NOT drop when `rate_end + through ≤ dts`: it arrives in time at its rate.
-pub open spec fn late_decision_ok(now: int, k: int, slot: int, time_for_k: int, through: int, dts: int, dropped: bool) -> bool {
-    &&& (now + k * slot + through > dts ==> dropped)
-    &&& (now + time_for_k + slot + through <= dts ==> !dropped)
+/// - `rate_next = now + max(time_for(k + 1), k × slot)`: when the packet after its last may
+///   start at its delivery rate (`time_for` of [`tokens_time_for_post`]: when the (k+1)-th
+///   packet may START), and no faster than a packet a slot. Its own last packet has ended
+///   by then;
+/// - `wait`: what that packet may wait for a slot once it has its token, and the time the
+///   access unit's last byte needs through TBn (and MBn for video) to reach the buffer the
+///   decoder takes it from; at least 0.
+/// MUST drop (must not send) when even `best_end > dts`: it cannot arrive.
+/// MUST NOT drop when `rate_next + wait ≤ dts`: it arrives in time at its rate, and the
+/// PES after it may start by its decoding time.
+/// [phase 2, contract errors 6 to 8 (2026-12-02): as written blind this was
+/// `(now + k × slot + through > dts ==> dropped) && (now + time_for(k) + slot + through ≤
+/// dts ==> !dropped)`. (6) A stream with credit for all its packets reaches the second
+/// before `best_end`: the two clauses contradicted each other between the two; no packet
+/// goes faster than one a slot at any rate. (7) It left out the rule of SPEC §6.6, read in
+/// phase 1 and not carried here: "the first byte of every video PES leaves the mux no later
+/// than the largest DTS already sent on its PID", which for the PES that follows this one
+/// back to back is this one's decoding time. An access unit that ends at its decoding time
+/// and whose successor's first packet has its token a packet's time later runs the PID dry,
+/// and the modulator drops the carrier (§10.5). So the access unit is "delivered by its
+/// DTS" when the packet after it may start by then: one packet's time at the stream's rate
+/// more than the standard alone asks. The code's "one packet more" was this; its 176 bytes
+/// a packet was not (`pes_packets_ok`). (8) One `through` stood in both clauses, as if it
+/// were known: what is known is that it is at least 0 (the first clause, where the access
+/// unit has every slot) and an allowance for it (the second).]
+pub open spec fn late_decision_ok(now: int, k: int, slot: int, time_for_next: int, wait: int, dts: int, dropped: bool) -> bool {
+    &&& (now + k * slot > dts ==> dropped)
+    &&& (now + max(time_for_next, k * slot) + wait <= dts ==> !dropped)
 }
 
 /// `PushError::Order`: "Decoding times must increase and DTS ≤ PTS < DTS + 1 s".

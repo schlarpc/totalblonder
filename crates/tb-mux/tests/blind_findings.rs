@@ -406,19 +406,20 @@ fn near_the_buffer(first: usize, lead: u64, rate: u64) -> Mux {
 /// its decoding time. SPEC §6.6: "If an AU can no longer be delivered by its DTS, the mux
 /// drops it and the pictures after it up to the next keyframe". The other direction is the
 /// encoder's promise (SPEC §6.3): a picture that fits the buffer arrives when the mux
-/// delivers it at the stream's rate from `DTS − D`, so the mux must not drop it.
+/// delivers it at the stream's rate from `DTS − D`, so the mux must not drop it (when it
+/// leaves a packet's time for the PES after it to start by its DTS, SPEC §6.6).
 ///
 /// A transport packet is 188 bytes of which 4 are its header (H.222.0 §2.4.3.2): it carries
 /// 184 bytes of the PES packet, and 176 only when it has the adaptation field of a PCR (8
 /// bytes, §2.4.3.4), which one packet in about a hundred has at this rate. The lateness test
-/// counted 176 for every packet and one packet more: 4.6 % more time than the picture needs.
+/// counted 176 for every packet: 4.6 % more time than the picture needs.
 ///
 /// A picture of 97 % of the buffer (222,494 bytes): 1,210 packets, 1,211 with the PCRs they
 /// carry, take 294.6 ms of the 305.8 ms the picture has, and the mux's own model of the
 /// encoder's channel (`video_model_late`) says so; the lateness test asked for 1,266
-/// packets, more time than there is, and dropped the picture and the fourteen after it.
+/// packets, more time than there is, and dropped the picture and the fourteen after it
+/// (until 2026-12-02).
 #[test]
-#[ignore = "finding 8: the lateness test counts 176 bytes a packet, a packet carries 184"]
 fn a_picture_that_arrives_in_time_is_not_dropped() {
     let d = 112 * 16_384 * STC_HZ / 6_000_000;
     let first = 112 * 16_384 / 8 * 97 / 100;
@@ -428,7 +429,8 @@ fn a_picture_that_arrives_in_time_is_not_dropped() {
     // (one each 30 ms less a slot, and one on its first packet), and the slot it ends in
     let pcrs = 2 + d / (29 * MS);
     let packets = (first as u64 + 19 + 8 * pcrs).div_ceil(184);
-    let needs = SlotClock::ticks_for(packets, rate) + m.clock().slot_ticks();
+    // (and the first packet of the picture after it, with the 32 slots it may wait for one)
+    let needs = SlotClock::ticks_for(packets + 1, rate) + 32 * m.clock().slot_ticks();
     assert!(needs < d, "{needs} of {d} ticks");
     let s = m.program_stats(ProgramKey(0)).unwrap();
     assert_eq!(s.video_model_late, 0);

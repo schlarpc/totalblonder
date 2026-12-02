@@ -917,7 +917,39 @@ dry, and no repeat follows its last access unit.
 **Late access units.** If an AU can no longer be delivered by its DTS, the mux drops it and
 the pictures after it up to the next keyframe, and counts them (`late_au_total`); the hole is
 filled with repeats. The viewer sees a freeze of at most one GOP, as before, now without a
-carrier drop.
+carrier drop. "Can no longer be delivered" is decided when the AU is at the head of its queue,
+in both directions (H.222.0 §2.4.2.6, EBn shall not underflow; `tb_mux` `late`, checked by
+Verus against `c::late_decision_ok`):
+
+- it is dropped when, delivered from this slot at the program's rate (with the credit the
+  program is owed, and no faster than a packet a slot), the packet after its last could not
+  start by its DTS less 32 slots (1.2 ms). That packet is the first of the next PES, which
+  must leave by the DTS or the PID runs dry (the rule above); the AU's own last byte has
+  arrived a packet's time at the program's rate before. The 32 slots are what that packet
+  may wait for a slot once it has its token: the slot grid, a burst of tables (16 packets),
+  audio and the other programs' PCRs. That covers the AU that cannot arrive even with every
+  slot of the carrier;
+- it is **not** dropped when at that rate that packet may start by then: the mux keeps the
+  encoder's promise (§6.3) and does not give up a picture that fits the buffer with that
+  much to spare.
+
+The 32 slots are an allowance, not a bound **[open]**: the audio frames of many programs due
+in the same milliseconds can hold more slots than that (50 streams of five packets), and a
+picture at the very edge then ends late (`video_sent_late`) and the PES after it starts after
+its DTS. Making the tail of a PES urgent in its last milliseconds, as the first packet of a
+PES is, would bound it by construction; not built.
+
+The packets counted are the ones it takes: 184 bytes of the PES packet each (a 188-byte packet
+less its header, H.222.0 §2.4.3.2), 176 for a packet with a PCR (an 8-byte adaptation field),
+of which there is one on the first packet and one per PCR interval of the delivery
+(`pes_packets`, `packets_at_rate`). **[fixed 2026-12-02]** Until then every packet was counted
+at 176 bytes, 4.6 % more time than a picture needs: a picture that needed
+96 to 100 % of the time it had was dropped with the rest of its GOP while the mux's own model
+of the encoder's channel (`video_model_late`) said it was in time (one program at 6 Mbit/s,
+vbv_buffer_size 112, a picture of 97 % of the buffer: 294.6 ms needed of 305.8 ms, judged
+late, 15 pictures dropped). The passthrough planner and the x264 size cap still plan with the
+old count (`tb_passthrough::delivery`, `encode/x264.rs`): they are now stricter than the mux,
+which is the safe side.
 
 **Repeats of film pictures [built 2026-12-01].** A repeat is presented where the picture shown
 last ends: its PTS and the fields it is shown for (three for a film picture with
