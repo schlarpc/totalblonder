@@ -355,3 +355,99 @@ fn a_video_rate_of_zero_does_not_panic() {
         m.next_slot();
     }
 }
+
+/// One MPEG-2 program at Main level: 6 Mbit/s, vbv_buffer_size 112 (1,835,008 bits), so D is
+/// 305.8 ms. Its first picture is `first` bytes and has `lead` ticks to its decoding time
+/// when the mux starts; fourteen small pictures follow. Delivered at `rate`.
+fn near_the_buffer(first: usize, lead: u64, rate: u64) -> Mux {
+    let (vbv, es) = (112 * 16_384u64, 6_000_000u64);
+    let d = vbv * STC_HZ / es;
+    let tstd = VideoTstd::mpeg2(Mpeg2Level::Main, vbv, es);
+    let mut m = Mux::new(MuxConfig {
+        rate: TsRate::DEFAULT,
+        stc0: Stc(1_000_000_000),
+        programs: vec![ProgramConfig {
+            key: ProgramKey(0),
+            number: 1,
+            video: VideoConfig::new(Pid::new(0x31).unwrap(), &tstd, rate, d),
+            audio: vec![],
+            pcr_interval: 30 * MS,
+        }],
+        periods: Periods::default(),
+        stt: None,
+        queue_limit: 64,
+        token_depth: 2,
+    })
+    .unwrap();
+    m.set_tables(&tables(1));
+    let t0 = m.clock().stc(0).0 + lead;
+    for j in 0..15u64 {
+        let dts = Stc(t0 + j * FRAME);
+        m.push_video(
+            ProgramKey(0),
+            VideoAu {
+                data: vec![0x55; if j == 0 { first } else { 2_000 }],
+                pts: dts,
+                dts,
+                keyframe: j == 0,
+                reconfig: None,
+                max_bps: None,
+            },
+        )
+        .unwrap();
+    }
+    for _ in 0..(TsRate::DEFAULT.bps() / 1504) {
+        m.next_slot();
+    }
+    m
+}
+
+/// H.222.0 §2.4.2.6: "EBn shall not underflow": every byte of an access unit is in EBn at
+/// its decoding time. SPEC §6.6: "If an AU can no longer be delivered by its DTS, the mux
+/// drops it and the pictures after it up to the next keyframe". The other direction is the
+/// encoder's promise (SPEC §6.3): a picture that fits the buffer arrives when the mux
+/// delivers it at the stream's rate from `DTS − D`, so the mux must not drop it.
+///
+/// A transport packet is 188 bytes of which 4 are its header (H.222.0 §2.4.3.2): it carries
+/// 184 bytes of the PES packet, and 176 only when it has the adaptation field of a PCR (8
+/// bytes, §2.4.3.4), which one packet in about a hundred has at this rate. The lateness test
+/// counted 176 for every packet and one packet more: 4.6 % more time than the picture needs.
+///
+/// A picture of 97 % of the buffer (222,494 bytes): 1,210 packets, 1,211 with the PCRs they
+/// carry, take 294.6 ms of the 305.8 ms the picture has, and the mux's own model of the
+/// encoder's channel (`video_model_late`) says so; the lateness test asked for 1,266
+/// packets, more time than there is, and dropped the picture and the fourteen after it.
+#[test]
+#[ignore = "finding 8: the lateness test counts 176 bytes a packet, a packet carries 184"]
+fn a_picture_that_arrives_in_time_is_not_dropped() {
+    let d = 112 * 16_384 * STC_HZ / 6_000_000;
+    let first = 112 * 16_384 / 8 * 97 / 100;
+    let rate = ts_rate_for(6_000_000, 30_000, 1001, 30);
+    let m = near_the_buffer(first, d + 10 * MS, rate);
+    // it arrives in time on the channel the encoder counts on, with the PCRs it can carry
+    // (one each 30 ms less a slot, and one on its first packet), and the slot it ends in
+    let pcrs = 2 + d / (29 * MS);
+    let packets = (first as u64 + 19 + 8 * pcrs).div_ceil(184);
+    let needs = SlotClock::ticks_for(packets, rate) + m.clock().slot_ticks();
+    assert!(needs < d, "{needs} of {d} ticks");
+    let s = m.program_stats(ProgramKey(0)).unwrap();
+    assert_eq!(s.video_model_late, 0);
+    assert_eq!(
+        (s.video_dropped, s.video_aus, s.video_sent_late),
+        (0, 15, 0),
+        "dropped as late: {:?}",
+        s.last_late
+    );
+}
+
+/// The other direction: a picture that cannot arrive even with every slot of the carrier is
+/// dropped, with the pictures after it up to the next key frame, and none of it is sent. (The
+/// carrier takes this picture's 1.83 Mbit in 49 ms; it has 40 ms. Its delivery rate would
+/// do: only the slots are short.)
+#[test]
+fn a_picture_that_cannot_arrive_is_dropped() {
+    let m = near_the_buffer(229_000, 40 * MS, 38_000_000);
+    let s = m.program_stats(ProgramKey(0)).unwrap();
+    assert_eq!((s.video_dropped, s.video_aus), (15, 0));
+    assert_eq!((s.video_packets, s.video_sent_late), (0, 0));
+}
