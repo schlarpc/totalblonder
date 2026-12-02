@@ -1586,6 +1586,9 @@ mod blind_contract_tests {
         mux: Vec<u64>,
         /// What each encoder was told last; `None`: the program has no session (yet).
         enc: Vec<Option<u64>>,
+        /// The encoder refuses every rate (`tb_encoder_client::RateError::Fixed`, a worker
+        /// that is gone).
+        fixed: Vec<bool>,
         ticket: Vec<u32>,
         now: u64,
         frames: u64,
@@ -1597,6 +1600,7 @@ mod blind_contract_tests {
                 c,
                 mux: vec![0; n],
                 enc: vec![Some(0); n],
+                fixed: vec![false; n],
                 ticket: vec![0; n],
                 now: 0,
                 frames: 0,
@@ -1619,6 +1623,10 @@ mod blind_contract_tests {
         /// `ProgramEncoder::set_rate` and `Controller::ticket`, as `run_commands` does.
         fn set_rate(&mut self, program: ProgramKey, bps: u64) {
             let i = program.0 as usize;
+            if self.fixed[i] {
+                // (`Err(e) => tracing::warn!("statmux set_rate: {e}")`)
+                return;
+            }
             if let Some(e) = self.enc[i].as_mut() {
                 *e = bps;
                 self.ticket[i] += 1;
@@ -1888,6 +1896,52 @@ mod blind_contract_tests {
                 pl.c.rates(K(1)),
             );
         }
+    }
+
+    /// P3 (the callers' part of `Core::ticket` in the blind contract, "the ticket of the last
+    /// `Command::Encoder` is reported", which no caller can always keep; found reading
+    /// `run_commands` against it, no test until now). Nothing stalls (T5): every pending
+    /// change ends. A lowering waits for its ticket, and the server has none to report when
+    /// `set_rate` fails (`tb_encoder_client::RateError::Fixed`, a worker that is gone) or
+    /// the program has no session: it logs and goes on. The lowering then waits for good,
+    /// and with it the program: the allocation leaves a program with a change in flight
+    /// alone, so it is never raised or lowered again.
+    #[test]
+    #[ignore = "fails: P3, a lowering whose ticket never comes holds the program for good"]
+    fn a_lowering_the_encoder_refuses_does_not_hold_the_program_for_good() {
+        let pool = 20 * M;
+        let (c, cmds) = Controller::new(
+            cfg(pool),
+            &[(K(0), p(2 * M, 15 * M)), (K(1), p(2 * M, 15 * M))],
+        )
+        .unwrap();
+        let mut pl = Plant::new(c, 2);
+        pl.run(cmds);
+        assert_eq!(pl.mux, [10 * M, 10 * M]);
+        // Program 0's encoder refuses rates from here. It shows its slate for two seconds:
+        // the allocation lowers it toward its floor, and the encoder refuses.
+        pl.fixed[0] = true;
+        pl.c.set_slate(K(0), true);
+        for _ in 0..60 {
+            pl.frame();
+        }
+        assert_eq!(pl.mux[0], 10 * M, "not lowered without the encoder's evidence");
+        // Then program 1 shows its slate, for ten seconds: it is lowered to its floor, and
+        // what it gives up is free for program 0.
+        pl.c.set_slate(K(0), false);
+        pl.c.set_slate(K(1), true);
+        for _ in 0..300 {
+            pl.frame();
+        }
+        assert!(pl.mux[1] < 10 * M, "scenario: program 1 gave rate up");
+        assert!(
+            pl.mux[0] > 10 * M,
+            "ten seconds after program 1 gave up {} bit/s, program 0 still has {} in the mux: \
+             the controller has {:?} for it, a change that never ends",
+            10 * M - pl.mux[1],
+            pl.mux[0],
+            pl.c.rates(K(0)),
+        );
     }
 
     /// P2 (a precondition of `Core::new` Verus needed: the floors add up within 64 bits).
