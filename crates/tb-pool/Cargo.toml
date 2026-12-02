@@ -7,10 +7,14 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+# Verified by Verus: the `verus` variant of the `proofs` workspace (nix/rust.nix) runs Verus's
+# driver on this crate, as `cargo verus verify` would. In the server's build Verus's macro
+# erases the specifications and what is compiled is the plain Rust between them.
+[package.metadata.verus]
+verify = true
+
 [dependencies]
-# The specifications and proofs in src/ are Verus's (checked by the flake check
-# `tb-pool-verus`, nix/verus.nix). In this build Verus's macro erases them and what is compiled
-# is the plain Rust between them. The version is that of the Verus release the check runs.
+# Verus's library, of the release that checks the proofs (nix/verus.nix fails when they differ).
 vstd = "=0.0.0-2026-11-29-0413"
 
 [lints]

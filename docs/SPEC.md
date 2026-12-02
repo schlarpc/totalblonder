@@ -3596,7 +3596,7 @@ says (below). *restart*: refused.
   (which extent is mapped, its kind, who holds each slot, the move in flight), with the
   steps `map`, `unmap`, `take`, `give`, `plan_move`, `begin_move`, `note_copied`, `wrote`,
   `commit`, `abort`; the encoder drives it and does what it says. Verus checks the source
-  the server compiles (flake check `tb-pool-verus`: 79 verified, 0 errors; no `assume`, no
+  the server compiles (flake check `proofs/x86_64-unknown-linux-gnu/variant-verus/check`: 79 verified, 0 errors; no `assume`, no
   `admit`, no `external_body`).
 
   | # | Objective | Statement | How it is known |

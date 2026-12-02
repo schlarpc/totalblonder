@@ -37,6 +37,11 @@
         inherit pkgs;
         root = ./.;
       };
+      # Verus and the driver of the `proofs` workspace's `verus` variant (nix/rust.nix).
+      proofs = import ./nix/verus.nix {
+        inherit pkgs;
+        root = ./.;
+      };
       repo = breakbulk.lib.mkRepository {
         inherit pkgs;
         root = self;
@@ -44,7 +49,7 @@
           ./nix/rust.nix
           { checks = kernels.checks; }
         ];
-        specialArgs = { inherit kernels; };
+        specialArgs = { inherit kernels proofs; };
       };
       ws = repo.workspaces.default;
       gate = import ./nix/gate.nix {
@@ -66,11 +71,6 @@
         root = ./.;
         tb-ts-verify = ws.packages.tb-ts-verify;
       };
-      # Verus and the proofs of crates/tb-pool (the card's memory, SPEC §13.4).
-      proofs = import ./nix/verus.nix {
-        inherit pkgs;
-        root = ./.;
-      };
       triple = pkgs.stdenv.hostPlatform.rust.rustcTarget;
       script = name: text: {
         type = "app";
@@ -81,7 +81,7 @@
     {
       # Every sandbox-safe check: each product, each test binary's run (nextest), doctests,
       # clippy with warnings denied, rustfmt, and the kernel builds.
-      checks.${system} = repo.flake.checks // gate.checks // verify.checks // tsverify.checks // proofs.checks // {
+      checks.${system} = repo.flake.checks // gate.checks // verify.checks // tsverify.checks // {
         # docs/SPEC.md §13.4 carries the table of what a reload does with each key, as the
         # server classifies them (`reload::keys::KEYS`).
         reload-classes =
@@ -259,8 +259,7 @@
         kernels-ref = kernels.refLib;
         abi-header = kernels.abiHeader;
         gate-tools = gate.tools;
-        # The verifier of crates/tb-pool's proofs: `nix run .#verus -- --crate-type=lib
-        # --crate-name tb_pool crates/tb-pool/src/lib.rs` while working on them.
+        # The verifier of the workspace's proofs, as the `verus` variant runs it (nix/verus.nix)
         verus = proofs.verus;
         gpucomp = gate.gpucomp;
         # Nsight Systems and Compute of the pinned toolkit (tools/gate/nsys_*.sh, tools/gate/ncu_profile.sh)

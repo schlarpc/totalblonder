@@ -11,7 +11,7 @@
 //! - [`place`] lays regions out one after another: none overlap, the end is the size.
 //!
 //! The specifications (`requires`, `ensures`, `invariant`, `proof`) are Verus's. The flake
-//! check `tb-pool-verus` verifies this crate; the workspace's compiler builds the same files
+//! check `proofs/x86_64-unknown-linux-gnu/variant-verus/check` verifies this crate; the workspace's compiler builds the same files
 //! with the specifications erased by Verus's macro. Nothing is assumed: no `assume`, no
 //! `admit`, no `external_body`.
 

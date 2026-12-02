@@ -5,6 +5,7 @@
   root,
   breakbulk,
   kernels,
+  proofs,
   ...
 }:
 let
@@ -43,6 +44,29 @@ in
       tests = [ "tb-device-ref" ];
       features = [ "asan" ];
       checks.products = false;
+    };
+  };
+
+  # The proofs (nix/verus.nix): the same Cargo workspace once more, planned with the compiler
+  # Verus is built against and compiled through Verus's driver, one unit per crate. A crate
+  # whose Cargo.toml says `[package.metadata.verus] verify = true` is verified, and imports
+  # the proofs of the verified crates it depends on (their .vir files, kept beside their
+  # metadata); every other crate is only checked. The check
+  # `proofs/<triple>/variant-verus/check` builds every unit, so `nix flake check` fails when
+  # a proof does. A crate with proofs is added to `packages` here.
+  workspaces.proofs = {
+    path = ".";
+    toolchain = {
+      rustc = proofs.rust;
+      cargo = proofs.rust;
+    };
+    # nothing is built with this compiler but the proofs
+    variants.default.packages = false;
+    variants.verus = {
+      mode = "check";
+      packages = [ "tb-pool" ];
+      rustcWrapper = "${proofs.driver}";
+      sideFiles = [ ".vir" ];
     };
   };
 
