@@ -2708,7 +2708,7 @@ pub fn run<D: SurfaceDevice>(
                                     free,
                                     c.decoders,
                                     want,
-                                    timing.p0,
+                                    crate::admit::Ticks(timing.p0),
                                 );
                                 // (one account: an extent is granted beside these promises)
                                 if let Some(m) = mem.as_ref() {
@@ -2973,7 +2973,7 @@ pub fn run<D: SurfaceDevice>(
                     regions.allow(i, false);
                 }
             }
-            for i in l.sample(wake, not_ours, free) {
+            for i in l.sample(crate::admit::Ticks(wake), not_ours, free) {
                 regions.allow(i, true);
             }
             m.set_promised(l.promised());

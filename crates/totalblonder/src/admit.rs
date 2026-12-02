@@ -43,6 +43,7 @@
 
 use tb_pool::budget::Estimate;
 use tb_pool::ledger::Ledger;
+pub use tb_pool::ledger::Ticks;
 use tb_timeline::admission::InputKind;
 
 use crate::time::HZ;
@@ -207,8 +208,9 @@ impl Decoders {
         self.kept_region
     }
 
-    /// At start, before any decoder runs: `in_use_not_ours` bytes of the card are in use
-    /// that the server does not hold (other processes'), `free` are free. Which of `n`
+    /// At start, before any decoder runs, at the time `now`: `in_use_not_ours` bytes of the
+    /// card are in use that the server does not hold (other processes'), `free` are free;
+    /// `region` is bytes too. Which of `n`
     /// inputs get a decoder on the card, and the bytes of the picture region each of them
     /// gets (which the server allocates right after).
     ///
@@ -233,7 +235,7 @@ impl Decoders {
         free: u64,
         n: usize,
         region: u64,
-        now: u64,
+        now: Ticks,
     ) -> (Vec<bool>, u64) {
         self.ledger.start(in_use_not_ours, free, n, region, now)
     }
@@ -251,14 +253,14 @@ impl Decoders {
         }
     }
 
-    /// Once a second: `in_use_not_ours` and `free` as just read. Settles the promises whose
+    /// Once a second, at the time `now`: `in_use_not_ours` and `free`, bytes, as just read. Settles the promises whose
     /// holders' decoders have been on the card for [`TAKEN`], measures the decoders when
     /// the reports have not changed for [`SETTLE`], and lets the inputs that wait onto the
     /// card as far as the budget grants: their indices.
-    pub fn sample(&mut self, now: u64, in_use_not_ours: u64, free: u64) -> Vec<usize> {
-        let (let_on, changed) = self
-            .ledger
-            .sample(now, in_use_not_ours, free, TAKEN, SETTLE);
+    pub fn sample(&mut self, now: Ticks, in_use_not_ours: u64, free: u64) -> Vec<usize> {
+        let (let_on, changed) =
+            self.ledger
+                .sample(now, in_use_not_ours, free, Ticks(TAKEN), Ticks(SETTLE));
         self.dirty |= changed;
         let_on
     }
@@ -383,7 +385,7 @@ mod tests {
             decoders: 0,
         };
         assert_eq!(d.region_kept(), 0);
-        let (on, region) = d.start(p.not_ours(), p.free(), 64, 64 * MIB, 0);
+        let (on, region) = d.start(p.not_ours(), p.free(), 64, 64 * MIB, Ticks(0));
         // (every decoder fits beside a region of 29 MiB, none more beside one of 64)
         assert_eq!(region, 29 * MIB);
         assert!(on.iter().all(|x| *x));
@@ -396,7 +398,7 @@ mod tests {
         for i in 0..64 {
             d.report(i, UNKNOWN, true, 0, 0);
         }
-        assert!(d.sample(HZ, p.not_ours(), p.free()).is_empty());
+        assert!(d.sample(Ticks(HZ), p.not_ours(), p.free()).is_empty());
         assert!(d.take_saved().is_none());
         // their pictures are seen
         let key = kind_key(&sd());
@@ -405,9 +407,12 @@ mod tests {
         }
         assert_eq!(d.promise(key), 144 * MIB);
         // twenty seconds after the last of them came onto the card: measured
-        assert!(d.sample(SETTLE, p.not_ours(), p.free()).is_empty());
+        assert!(d.sample(Ticks(SETTLE), p.not_ours(), p.free()).is_empty());
         assert_eq!(d.promise(key), 144 * MIB);
-        assert!(d.sample(HZ + SETTLE, p.not_ours(), p.free()).is_empty());
+        assert!(
+            d.sample(Ticks(HZ + SETTLE), p.not_ours(), p.free())
+                .is_empty()
+        );
         assert_eq!(d.promise(key), 37 * MIB);
         assert_eq!(d.counts(), (64, 64));
         let saved = d.take_saved().unwrap();
@@ -428,7 +433,7 @@ mod tests {
             decoders: 0,
         };
         assert_eq!(d.region_kept(), 23 * MIB);
-        let (on, region) = d.start(p.not_ours(), p.free(), 64, d.region_kept(), 0);
+        let (on, region) = d.start(p.not_ours(), p.free(), 64, d.region_kept(), Ticks(0));
         assert_eq!(region, 23 * MIB);
         assert!(on.iter().all(|x| *x));
         p.ours += 64 * region;
@@ -450,7 +455,7 @@ mod tests {
         // 243 MiB beside the floor for five inputs: no room for five decoders of 37 MiB
         // beside any region, so the least region, and four fit
         let free = 755 * MIB;
-        let (on, region) = d.start(0, free, 5, 24 * MIB, 0);
+        let (on, region) = d.start(0, free, 5, 24 * MIB, Ticks(0));
         assert_eq!(region, REGION_LEAST);
         assert_eq!(on, [true, true, true, true, false]);
         for (i, on) in on.iter().enumerate() {
@@ -458,19 +463,19 @@ mod tests {
         }
         // they take 45 MiB each: the estimate is 45, the margin 8
         let free = free - 4 * region - 4 * 45 * MIB;
-        assert!(d.sample(HZ, 4 * 45 * MIB, free).is_empty());
-        assert!(d.sample(HZ + SETTLE, 4 * 45 * MIB, free).is_empty());
+        assert!(d.sample(Ticks(HZ), 4 * 45 * MIB, free).is_empty());
+        assert!(d.sample(Ticks(HZ + SETTLE), 4 * 45 * MIB, free).is_empty());
         assert_eq!(d.promise(key), 53 * MIB);
-        assert!(d.sample(2 * SETTLE, 4 * 40 * MIB, free).is_empty());
+        assert!(d.sample(Ticks(2 * SETTLE), 4 * 40 * MIB, free).is_empty());
         assert_eq!(d.promise(key), 53 * MIB);
         // one leaves the card: not room enough; two: the one that waited is let on
         d.report(0, key, false, 24 * MIB, 0);
         assert!(
-            d.sample(3 * SETTLE, 3 * 45 * MIB, free + 45 * MIB)
+            d.sample(Ticks(3 * SETTLE), 3 * 45 * MIB, free + 45 * MIB)
                 .is_empty()
         );
         d.report(1, key, false, 24 * MIB, 0);
-        let now = d.sample(4 * SETTLE, 2 * 45 * MIB, free + 90 * MIB);
+        let now = d.sample(Ticks(4 * SETTLE), 2 * 45 * MIB, free + 90 * MIB);
         assert_eq!(now, [4]);
     }
 
@@ -488,7 +493,7 @@ mod tests {
         let floor = 512 * MIB;
         let mut d = Decoders::new(floor, 144 * MIB, &saved);
         let free0 = floor + 8 * 64 * MIB + 100 * MIB;
-        let (on, region) = d.start(0, free0, 8, 24 * MIB, 0);
+        let (on, region) = d.start(0, free0, 8, 24 * MIB, Ticks(0));
         assert!(on.iter().all(|x| *x) && region == 24 * MIB);
         // importance: inputs 0..4 are 5, 4 and 5 are 1, 6 and 7 are 0
         let prio = |i: usize| [5, 5, 5, 5, 1, 1, 0, 0][i];
@@ -499,7 +504,7 @@ mod tests {
         };
         report(&mut d, &[]);
         let free = free0 - 8 * 64 * MIB;
-        assert!(d.sample(SETTLE, 8 * 40 * MIB, free).is_empty());
+        assert!(d.sample(Ticks(SETTLE), 8 * 40 * MIB, free).is_empty());
         // an extent of 256 MiB: 100 MiB are free beyond the floor, so 156 MiB must come
         // free: four decoders of 40 MiB, the two of importance 0 and the two of 1
         d.set_hold(256 * MIB);
@@ -511,17 +516,17 @@ mod tests {
         let free = free + 4 * 40 * MIB;
         assert!(d.evict(256 * MIB, free).is_empty());
         // held: none of them is let back on, though there is room for them
-        assert!(d.sample(2 * SETTLE, 4 * 40 * MIB, free).is_empty());
+        assert!(d.sample(Ticks(2 * SETTLE), 4 * 40 * MIB, free).is_empty());
         // the extent is taken: 4 MiB are free beyond the floor, nobody comes back
         d.set_hold(0);
         let free = free - 256 * MIB;
-        assert!(d.sample(3 * SETTLE, 4 * 40 * MIB, free).is_empty());
+        assert!(d.sample(Ticks(3 * SETTLE), 4 * 40 * MIB, free).is_empty());
         // and when the extent has gone back to the driver, they do
-        let back = d.sample(4 * SETTLE, 4 * 40 * MIB, free + 256 * MIB);
+        let back = d.sample(Ticks(4 * SETTLE), 4 * 40 * MIB, free + 256 * MIB);
         assert_eq!(back, [4, 5, 6, 7]);
         // a need that even every decoder cannot cover: all leave, the least important first
         report(&mut d, &[]);
-        d.sample(6 * SETTLE, 8 * 40 * MIB, free);
+        d.sample(Ticks(6 * SETTLE), 8 * 40 * MIB, free);
         let out = d.evict(4096 * MIB, free);
         assert_eq!(out, [7, 6, 5, 4, 3, 2, 1, 0]);
     }
@@ -539,7 +544,13 @@ mod tests {
         };
         let mut d = Decoders::new(512 * MIB, 144 * MIB, &saved);
         let free = 14_000 * MIB;
-        let (on, region) = d.start(300 * MIB, free, 64, d.region_kept().min(256 * MIB), 0);
+        let (on, region) = d.start(
+            300 * MIB,
+            free,
+            64,
+            d.region_kept().min(256 * MIB),
+            Ticks(0),
+        );
         assert!(on.iter().all(|x| *x));
         assert!((64 * MIB..226 * MIB).contains(&region), "{region}");
         // and once their pictures are decoded, what is kept is their need
@@ -575,7 +586,7 @@ mod tests {
                     0 => 64 * MIB,
                     r => r.min(256 * MIB),
                 };
-                let (on, region) = d.start(300 * MIB, free, n, want, 0);
+                let (on, region) = d.start(300 * MIB, free, n, want, Ticks(0));
                 assert!(region <= want && (region >= REGION_LEAST || region == want));
                 on.iter().filter(|v| **v).count()
             };
@@ -627,7 +638,7 @@ mod tests {
             let mut d = Decoders::new(floor, prior, &saved);
             let n = rnd(12) as usize;
             let (other, free, region) = (rnd(500) * MIB, rnd(3_000) * MIB, rnd(300) * MIB);
-            let (on, region) = d.start(other, free, n, region, 0);
+            let (on, region) = d.start(other, free, n, region, Ticks(0));
             assert_eq!(on.len(), n);
             check(&d, "start");
             // one account: the promises, the regions and the floor
@@ -647,7 +658,7 @@ mod tests {
                     3..=5 => {
                         now += rnd(4) * SETTLE / 3;
                         let (used, free) = (rnd(2_000) * MIB / 4, rnd(3_000) * MIB / 2);
-                        let let_on = d.sample(now, used, free);
+                        let let_on = d.sample(Ticks(now), used, free);
                         let l = &d.ledger;
                         for &i in &let_on {
                             assert!(!before[i].allowed && l.inputs[i].allowed, "{what}");
@@ -703,7 +714,7 @@ mod tests {
         let floor = 512 * MIB;
         let mut d = Decoders::new(floor, 144 * MIB, &saved);
         let free0 = floor + n as u64 * 64 * MIB + spare;
-        let (on, region) = d.start(0, free0, n, 24 * MIB, 0);
+        let (on, region) = d.start(0, free0, n, 24 * MIB, Ticks(0));
         assert!(on.iter().all(|x| *x) && region == 24 * MIB);
         for i in 0..n {
             d.report(i, key, true, 24 * MIB, 0);
@@ -729,12 +740,15 @@ mod tests {
         }
         // the card has room again a second later (the session closed): they come back
         d.set_hold(0);
-        assert_eq!(d.sample(6 * HZ, 0, free + 1_000 * MIB), [0, 1]);
+        assert_eq!(d.sample(Ticks(6 * HZ), 0, free + 1_000 * MIB), [0, 1]);
         for i in 0..2 {
             d.report(i, key, true, 24 * MIB, 0);
         }
         // long after, every promise is old and was settled
-        assert!(d.sample(10 * SETTLE, 80 * MIB, free + 920 * MIB).is_empty());
+        assert!(
+            d.sample(Ticks(10 * SETTLE), 80 * MIB, free + 920 * MIB)
+                .is_empty()
+        );
         assert_eq!(d.promised(), 0, "nobody is starting: nothing is promised");
         // (what it does: with 300 MiB free beyond the floor and an extent of 256 MiB
         // wanted, nothing is short, and yet a decoder is told to leave)
@@ -753,17 +767,20 @@ mod tests {
         // the decoders have opened (40 MiB each); 226 MiB are free beyond the floor
         let free = free - 80 * MIB + 226 * MIB;
         assert_eq!(free, 512 * MIB + 226 * MIB);
-        assert!(d.sample(SETTLE, 80 * MIB, free).is_empty());
+        assert!(d.sample(Ticks(SETTLE), 80 * MIB, free).is_empty());
         // an extent of 256 MiB: 30 MiB short, one decoder leaves
         d.set_hold(256 * MIB);
         assert_eq!(d.evict(256 * MIB, free), [1]);
         // another process gives memory back within the second; the extent is made; the
         // input is let on again, and its thread, which had not read the word, goes on
         d.set_hold(0);
-        assert_eq!(d.sample(SETTLE + HZ, 80 * MIB, free + 100 * MIB), [1]);
+        assert_eq!(
+            d.sample(Ticks(SETTLE + HZ), 80 * MIB, free + 100 * MIB),
+            [1]
+        );
         d.report(1, key, true, 24 * MIB, 0);
         d.report(0, key, true, 24 * MIB, 5);
-        assert!(d.sample(3 * SETTLE, 80 * MIB, free).is_empty());
+        assert!(d.sample(Ticks(3 * SETTLE), 80 * MIB, free).is_empty());
         // the same shortage again: the less important input 1 is on the card and must go
         d.set_hold(256 * MIB);
         assert_eq!(d.evict(256 * MIB, free), [1]);
@@ -787,7 +804,7 @@ mod tests {
         let mut d = Decoders::new(floor, 144 * MIB, &saved);
         // room for two decoders and their regions (the least, 16 MiB) at the start
         let free0 = floor + 138 * MIB;
-        let (on, region) = d.start(0, free0, 4, 24 * MIB, 0);
+        let (on, region) = d.start(0, free0, 4, 24 * MIB, Ticks(0));
         assert_eq!((on, region), (vec![true, true, false, false], 16 * MIB));
         let report = |d: &mut Decoders| {
             for i in 0..4 {
@@ -796,24 +813,27 @@ mod tests {
         };
         report(&mut d);
         let free = free0 - 2 * region - 80 * MIB;
-        assert!(d.sample(SETTLE, 80 * MIB, free).is_empty());
+        assert!(d.sample(Ticks(SETTLE), 80 * MIB, free).is_empty());
         // another process ends: 46 MiB are free beyond the floor, room for one decoder
         let free = free + 20 * MIB;
-        assert_eq!(d.sample(SETTLE + HZ, 80 * MIB, free), [2]);
+        assert_eq!(d.sample(Ticks(SETTLE + HZ), 80 * MIB, free), [2]);
         // input 2 is still decoded in software (the governor's hold): nothing was taken.
         // Twenty seconds on the card is as it was, and the 46 MiB are input 2's
         report(&mut d);
-        assert!(d.sample(2 * SETTLE + HZ, 80 * MIB, free).is_empty());
+        assert!(d.sample(Ticks(2 * SETTLE + HZ), 80 * MIB, free).is_empty());
         // a minute on the governor moves it up; its decoder takes its 40 MiB; two seconds
         // after its thread says so the promise has ended, and 6 MiB are free beyond the
         // floor: input 3 still waits
-        assert!(d.sample(5 * SETTLE, 80 * MIB, free).is_empty());
+        assert!(d.sample(Ticks(5 * SETTLE), 80 * MIB, free).is_empty());
         assert_eq!(d.promised(), 40 * MIB);
         d.report(2, key, true, 24 * MIB, 0);
         let free = free - 40 * MIB;
-        assert!(d.sample(5 * SETTLE + HZ, 120 * MIB, free).is_empty());
+        assert!(d.sample(Ticks(5 * SETTLE + HZ), 120 * MIB, free).is_empty());
         assert_eq!(d.promised(), 40 * MIB);
-        assert!(d.sample(5 * SETTLE + 3 * HZ, 120 * MIB, free).is_empty());
+        assert!(
+            d.sample(Ticks(5 * SETTLE + 3 * HZ), 120 * MIB, free)
+                .is_empty()
+        );
         assert_eq!(d.promised(), 0);
     }
 
@@ -830,20 +850,23 @@ mod tests {
         // input 2 was let on at the start and is decoded in software (the governor's)
         d.report(2, key, false, 24 * MIB, 0);
         let free = free - 80 * MIB;
-        assert!(d.sample(SETTLE, 80 * MIB, free).is_empty());
+        assert!(d.sample(Ticks(SETTLE), 80 * MIB, free).is_empty());
         assert_eq!(d.promise(key), 40 * MIB);
         // the governor moves it up: its decoder opens, 40 MiB as the others'; its thread
         // reports once a second and has not yet
-        assert!(d.sample(SETTLE + HZ, 120 * MIB, free - 40 * MIB).is_empty());
+        assert!(
+            d.sample(Ticks(SETTLE + HZ), 120 * MIB, free - 40 * MIB)
+                .is_empty()
+        );
         d.report(2, key, true, 24 * MIB, 0);
         assert!(
-            d.sample(SETTLE + 2 * HZ, 120 * MIB, free - 40 * MIB)
+            d.sample(Ticks(SETTLE + 2 * HZ), 120 * MIB, free - 40 * MIB)
                 .is_empty()
         );
         assert_eq!(d.promise(key), 40 * MIB, "three decoders of 40 MiB");
         // and twenty quiet seconds on they are measured, the three of them
         assert!(
-            d.sample(2 * SETTLE + 2 * HZ, 120 * MIB, free - 40 * MIB)
+            d.sample(Ticks(2 * SETTLE + 2 * HZ), 120 * MIB, free - 40 * MIB)
                 .is_empty()
         );
         assert_eq!(d.promise(key), 40 * MIB);
@@ -858,15 +881,18 @@ mod tests {
         d.report(2, key, false, 24 * MIB, 0);
         let free = free - 80 * MIB;
         for s in 0..20 {
-            assert!(d.sample(s * HZ, 80 * MIB, free).is_empty());
+            assert!(d.sample(Ticks(s * HZ), 80 * MIB, free).is_empty());
         }
-        assert!(d.sample(SETTLE, 120 * MIB, free - 40 * MIB).is_empty());
+        assert!(
+            d.sample(Ticks(SETTLE), 120 * MIB, free - 40 * MIB)
+                .is_empty()
+        );
         assert_eq!(d.promise(key), 40 * MIB);
         assert_eq!(d.ledger.est[0].1.seen, 1, "measured");
         // a read at which a change is first seen is not counted: it may be from before
         d.report(2, key, true, 24 * MIB, 0);
-        assert!(d.sample(SETTLE + HZ, 80 * MIB, free).is_empty());
-        assert!(d.sample(2 * SETTLE + HZ, 120 * MIB, free).is_empty());
+        assert!(d.sample(Ticks(SETTLE + HZ), 80 * MIB, free).is_empty());
+        assert!(d.sample(Ticks(2 * SETTLE + HZ), 120 * MIB, free).is_empty());
         assert_eq!(d.promise(key), 40 * MIB);
         assert_eq!(d.ledger.est[0].1.seen, 2);
     }
@@ -883,14 +909,17 @@ mod tests {
         };
         let mut d = Decoders::new(512 * MIB, 144 * MIB, &saved);
         assert_eq!(d.promise(key), 80 * MIB);
-        let (on, _) = d.start(0, 4_000 * MIB, 3, 24 * MIB, 0);
+        let (on, _) = d.start(0, 4_000 * MIB, 3, 24 * MIB, Ticks(0));
         assert!(on.iter().all(|x| *x));
         for i in 0..3 {
             d.report(i, key, true, 24 * MIB, 0);
         }
-        assert!(d.sample(HZ, 120 * MIB, 3_000 * MIB).is_empty());
+        assert!(d.sample(Ticks(HZ), 120 * MIB, 3_000 * MIB).is_empty());
         assert_eq!(d.promise(key), 80 * MIB);
-        assert!(d.sample(HZ + SETTLE, 120 * MIB, 3_000 * MIB).is_empty());
+        assert!(
+            d.sample(Ticks(HZ + SETTLE), 120 * MIB, 3_000 * MIB)
+                .is_empty()
+        );
         assert_eq!(d.promise(key), 40 * MIB);
         assert_eq!(
             d.take_saved().unwrap().kinds,
@@ -898,7 +927,10 @@ mod tests {
             "what is kept is this run's"
         );
         // within the run it does not fall: a lower measurement changes nothing
-        assert!(d.sample(HZ + 2 * SETTLE, 90 * MIB, 3_000 * MIB).is_empty());
+        assert!(
+            d.sample(Ticks(HZ + 2 * SETTLE), 90 * MIB, 3_000 * MIB)
+                .is_empty()
+        );
         assert_eq!(d.promise(key), 40 * MIB);
     }
 
@@ -913,7 +945,7 @@ mod tests {
     fn a_kind_first_measured_beside_another_gets_its_share() {
         let key = kind_key(&sd());
         let mut d = Decoders::new(512 * MIB, 144 * MIB, &Saved::default());
-        let (on, _) = d.start(0, 4_000 * MIB, 3, 64 * MIB, 0);
+        let (on, _) = d.start(0, 4_000 * MIB, 3, 64 * MIB, Ticks(0));
         assert!(on.iter().all(|x| *x));
         // three decoders of 40 MiB on the card; the pictures of the first are not seen yet
         d.report(0, UNKNOWN, true, 0, 0);
@@ -921,8 +953,11 @@ mod tests {
         d.report(2, key, true, 24 * MIB, 0);
         // (measured twenty seconds after the reports last changed: fixed with the finding
         // before this one, when this test had one sample)
-        assert!(d.sample(HZ, 120 * MIB, 3_000 * MIB).is_empty());
-        assert!(d.sample(HZ + SETTLE, 120 * MIB, 3_000 * MIB).is_empty());
+        assert!(d.sample(Ticks(HZ), 120 * MIB, 3_000 * MIB).is_empty());
+        assert!(
+            d.sample(Ticks(HZ + SETTLE), 120 * MIB, 3_000 * MIB)
+                .is_empty()
+        );
         assert_eq!(d.promise(UNKNOWN), 40 * MIB);
         assert_eq!(d.promise(key), 40 * MIB, "120 MiB among three decoders");
     }
@@ -961,8 +996,8 @@ mod tests {
         }
         let free = free - 80 * MIB;
         assert_eq!(free, 512 * MIB + 80 * MIB);
-        assert!(d.sample(HZ, 80 * MIB, free).is_empty());
-        assert!(d.sample(3 * HZ, 80 * MIB, free).is_empty());
+        assert!(d.sample(Ticks(HZ), 80 * MIB, free).is_empty());
+        assert!(d.sample(Ticks(3 * HZ), 80 * MIB, free).is_empty());
         assert_eq!(d.promised(), 80 * MIB);
         // an extent of 60 MiB: 60 + 512 + 80 promised, less 592 free: 60 MiB short
         d.set_hold(60 * MIB);
@@ -989,12 +1024,12 @@ mod tests {
             region: 0,
         };
         let mut d = Decoders::new(0, 1, &saved);
-        let (on, _) = d.start(0, 1 << 40, 6, 0, 0);
+        let (on, _) = d.start(0, 1 << 40, 6, 0, Ticks(0));
         assert!(on.iter().all(|x| *x));
         for i in 0..6 {
             d.report(i, key, true, 0, i as i32);
         }
-        d.sample(SETTLE, 0, 1 << 40);
+        d.sample(Ticks(SETTLE), 0, 1 << 40);
         // two leave, then two more for a larger need
         assert_eq!(d.evict(1 << 63, 0), [0, 1]);
         assert_eq!(d.evict(u64::MAX, 0), [2, 3]);
@@ -1017,7 +1052,7 @@ mod tests {
             region: 0,
         };
         let mut d = Decoders::new(512 * MIB, 144 * MIB, &saved);
-        let (on, _) = d.start(0, 4_000 * MIB, 4, 0, 0);
+        let (on, _) = d.start(0, 4_000 * MIB, 4, 0, Ticks(0));
         assert!(on.iter().all(|x| *x));
         // inputs 0 and 3 are less important; 1 has a large decoder, 2 a small one
         for (i, (kind, prio)) in [(small, 0), (large, 1), (small, 1), (small, 0)]
@@ -1026,8 +1061,8 @@ mod tests {
         {
             d.report(i, kind, true, 0, prio);
         }
-        assert!(d.sample(HZ, 80 * MIB, 2_000 * MIB).is_empty());
-        assert!(d.sample(3 * HZ, 80 * MIB, 2_000 * MIB).is_empty());
+        assert!(d.sample(Ticks(HZ), 80 * MIB, 2_000 * MIB).is_empty());
+        assert!(d.sample(Ticks(3 * HZ), 80 * MIB, 2_000 * MIB).is_empty());
         assert_eq!(d.promised(), 0);
         // 70 MiB short: the two less important give 20, the large one the other 50; the
         // small one beside it is not needed

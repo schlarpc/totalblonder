@@ -629,7 +629,7 @@ mod tests {
         // are made, the decoders have not opened yet
         let mut d = crate::admit::Decoders::new(FREE_FLOOR, 144 * MIB, &Default::default());
         let free0 = FREE_FLOOR + 4 * 208 * MIB;
-        let (on, region) = d.start(0, free0, 4, 64 * MIB, 0);
+        let (on, region) = d.start(0, free0, 4, 64 * MIB, crate::admit::Ticks(0));
         assert!(on.iter().all(|x| *x) && region == 64 * MIB);
         let free = free0 - 4 * region;
         let to_decoders = d.promised();

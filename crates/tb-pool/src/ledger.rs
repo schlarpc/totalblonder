@@ -101,6 +101,12 @@ pub const UNKNOWN: u32 = 0;
 /// The least picture region an input is given, bytes (16 MiB).
 pub const REGION_LEAST: u64 = 16_777_216;
 
+/// A time, or a length of time, in 27 MHz ticks. A type of its own where the ledger is
+/// called: its steps take times beside bytes, both 64-bit numbers, and a time passed for
+/// bytes is then not a program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ticks(pub u64);
+
 /// One input.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Input {
@@ -379,7 +385,7 @@ impl Ledger {
     /// on in their order as far as that goes (one refused, all after it are); if any is
     /// let on, the free memory read holds every promise, every region ([`regions_of`]) and
     /// the floor; and one not let on would not have fitted with what one let on was given.
-    pub fn start(&mut self, in_use_not_ours: u64, free: u64, n: usize, region: u64, now: u64) -> (r: (
+    pub fn start(&mut self, in_use_not_ours: u64, free: u64, n: usize, region: u64, now: Ticks) -> (r: (
         Vec<bool>,
         u64,
     ))
@@ -396,7 +402,7 @@ impl Ledger {
                 0 <= i < n ==> {
                     let x = #[trigger] final(self).inputs@[i];
                     &&& !x.leaving && !x.on_card
-                    &&& x.allowed ==> x.since == now
+                    &&& x.allowed ==> x.since == now.0
                     &&& !x.allowed ==> x.promised == 0
                 },
             forall|i: int, j: int|
@@ -426,6 +432,7 @@ impl Ledger {
                     n as nat,
                 ) + final(self).budget.floor,
     {
+        let now = now.0;
         self.other = in_use_not_ours;
         self.moved = false;
         self.quiet = now;
@@ -630,7 +637,7 @@ impl Ledger {
     /// counts and the floor. A tight ledger stays tight. One let on is no longer leaving
     /// (it was told to leave and has not yet: the word is taken back), so nobody who is
     /// leaving is let on (`left`).
-    pub fn sample(&mut self, now: u64, in_use_not_ours: u64, free: u64, taken: u64, settle: u64) -> (r: (
+    pub fn sample(&mut self, now: Ticks, in_use_not_ours: u64, free: u64, taken: Ticks, settle: Ticks) -> (r: (
         Vec<usize>,
         bool,
     ))
@@ -653,7 +660,7 @@ impl Ledger {
                     &&& !old(self).inputs@[i].allowed
                     &&& final(self).inputs@[i].allowed
                     &&& !final(self).inputs@[i].leaving
-                    &&& final(self).inputs@[i].since == now
+                    &&& final(self).inputs@[i].since == now.0
                 },
             forall|a: int, b: int| 0 <= a < b < r.0@.len() ==> #[trigger] r.0@[a] < #[trigger] r.0@[b],
             // and nobody else: an input's leave changes only by being let on here
@@ -666,8 +673,8 @@ impl Ledger {
                     &&& y.allowed && !x.allowed ==> exists|j: int| 0 <= j < r.0@.len() && #[trigger] r.0@[j] == i
                     // the promises whose holders have taken their memory are settled, the
                     // others stand
-                    &&& x.allowed ==> y.promised == after_taken(x, now, taken).promised
-                    &&& x.allowed ==> y.since == after_taken(x, now, taken).since
+                    &&& x.allowed ==> y.promised == after_taken(x, now.0, taken.0).promised
+                    &&& x.allowed ==> y.since == after_taken(x, now.0, taken.0).since
                 },
             // a promise ends on evidence: its holder's decoder is on the card
             holders_on(old(self).inputs@) ==> forall|i: int|
@@ -676,6 +683,9 @@ impl Ledger {
             // one account
             r.0@.len() > 0 ==> sub0(free, old(self).hold) >= final(self).budget.promised + final(self).budget.floor,
     {
+        let now = now.0;
+        let taken = taken.0;
+        let settle = settle.0;
         let n = self.inputs.len();
         let ghost e0 = self.inputs@;
         let ghost b0 = self.budget.promised;
