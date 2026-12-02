@@ -17,6 +17,7 @@
 
 use vstd::prelude::*;
 
+pub mod blind;
 pub mod budget;
 pub mod extents;
 pub mod select;
@@ -26,14 +27,24 @@ verus! {
 /// None: no session in a slot, no kind of an extent.
 pub const NONE: u32 = u32::MAX;
 
+/// `x` rounded up to a multiple of `align`.
+pub open spec fn up(x: u64, align: u64) -> int {
+    if x % align == 0 {
+        x as int
+    } else {
+        x + (align - x % align)
+    }
+}
+
 /// `x` rounded up to a multiple of `align`. `None`: it does not fit in 64 bits.
 pub fn round_up(x: u64, align: u64) -> (r: Option<u64>)
     requires
         align > 0,
     ensures
         match r {
-            Some(y) => y >= x && y - x < align && y % align == 0,
-            None => true,
+            Some(y) => y >= x && y - x < align && y % align == 0 && y == up(x, align),
+            // (blind contract, `blind::post_round_up`: the other direction)
+            None => up(x, align) > u64::MAX,
         },
 {
     let rem = x % align;
@@ -81,6 +92,16 @@ pub fn place(base: u64, lens: &[u64], align: u64) -> (r: Option<(Vec<u64>, u64)>
                 &&& placed(lens@, align, at@, end)
                 &&& end >= base
                 &&& forall|i: int| 0 <= i < at@.len() ==> (#[trigger] at@[i]) >= base
+                // (blind contract, `blind::post_place`: one after another, nothing between
+                // but the alignment; the end is that of the last, rounded up)
+                &&& at@.len() > 0 ==> at@[0] == up(base, align)
+                &&& forall|i: int|
+                    0 < i < at@.len() ==> (#[trigger] at@[i]) == up((at@[i - 1] + lens@[i - 1]) as u64, align)
+                &&& end == if at@.len() == 0 {
+                    up(base, align)
+                } else {
+                    up((at@[at@.len() - 1] + lens@[at@.len() - 1]) as u64, align)
+                }
             },
             None => true,
         },
@@ -106,6 +127,13 @@ pub fn place(base: u64, lens: &[u64], align: u64) -> (r: Option<(Vec<u64>, u64)>
             forall|k: int| 0 <= k < i ==> (#[trigger] at@[k]) % align == 0,
             forall|k: int| 0 <= k < i ==> (#[trigger] at@[k]) >= base,
             forall|k: int, l: int| 0 <= k < l < i ==> (#[trigger] at@[k]) + lens@[k] <= (#[trigger] at@[l]),
+            i > 0 ==> at@[0] == up(base, align),
+            forall|k: int| 0 < k < i ==> (#[trigger] at@[k]) == up((at@[k - 1] + lens@[k - 1]) as u64, align),
+            pos == if i == 0 {
+                up(base, align)
+            } else {
+                up((at@[i - 1] + lens@[i - 1]) as u64, align)
+            },
         decreases n - i,
     {
         let len = lens[i];

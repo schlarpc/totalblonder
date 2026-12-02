@@ -149,6 +149,11 @@ pub open spec fn has_room(e: Seq<Extent>, kind: u32) -> bool {
     ||| exists|i: int| 0 <= i < e.len() && (#[trigger] e[i]).mapped && empty_slots(e[i].slots@)
 }
 
+/// An extent of `kind` has a free slot.
+pub open spec fn has_slot(e: Seq<Extent>, kind: u32) -> bool {
+    exists|i: int, a: int| inb(e, i, a) && e[i].kind == kind && (#[trigger] e[i].slots@[a]).sess == NONE
+}
+
 /// Every occupied slot of `e0` is the same slot in `e1`, in an extent of the same kind.
 pub open spec fn kept(e0: Seq<Extent>, e1: Seq<Extent>) -> bool {
     forall|i: int, a: int|
@@ -445,7 +450,8 @@ pub proof fn lemma_one_place(p: Pool, i: int, a: int, j: int, b: int)
 fn first_free(s: &Vec<Slot>) -> (r: Option<usize>)
     ensures
         match r {
-            Some(a) => a < s@.len() && s@[a as int].sess == NONE,
+            Some(a) => a < s@.len() && s@[a as int].sess == NONE && forall|b: int|
+                0 <= b < a ==> (#[trigger] s@[b]).sess != NONE,
             None => forall|a: int| 0 <= a < s@.len() ==> (#[trigger] s@[a]).sess != NONE,
         },
 {
@@ -771,6 +777,29 @@ impl Pool {
                 },
                 None => final(self).ext@ == old(self).ext@,
             },
+            // (blind contract, `blind::post_take`: which slot. "the first free slot of an
+            // extent of the kind, else the first mapped extent that holds nothing": no
+            // extent is formatted while the kind has a free slot)
+            r matches Some(p) ==> {
+                let e0 = old(self).ext@;
+                let (x, s) = (p.ext as int, p.slot as int);
+                if has_slot(e0, kind) {
+                    &&& inb(e0, x, s) && e0[x].kind == kind && e0[x].slots@[s].sess == NONE
+                    &&& final(self).ext@[x].slots@ == e0[x].slots@.update(s, Slot { sess, arriving: false })
+                    &&& forall|i: int, a: int|
+                        inb(e0, i, a) && i < x && e0[i].kind == kind ==> (#[trigger] e0[i].slots@[a]).sess != NONE
+                    &&& forall|a: int| 0 <= a < s ==> (#[trigger] e0[x].slots@[a]).sess != NONE
+                } else {
+                    &&& e0[x].mapped && empty_slots(e0[x].slots@)
+                    &&& forall|i: int| 0 <= i < x ==> !((#[trigger] e0[i]).mapped && empty_slots(e0[i].slots@))
+                    &&& s == 0
+                    &&& forall|j: int|
+                        0 <= j < e0.len() && (#[trigger] e0[j]).kind == kind ==> final(self).ext@[x].slots@.len()
+                            == e0[j].slots@.len()
+                    &&& (forall|j: int| 0 <= j < e0.len() ==> (#[trigger] e0[j]).kind != kind)
+                        ==> final(self).ext@[x].slots@.len() == q
+                }
+            },
     {
         if kind == NONE || sess == NONE || q == 0 || self.moving.is_some() {
             return None;
@@ -974,6 +1003,9 @@ impl Pool {
                     ) < self.ext@[i].slots@.len(),
                 MovePlan::Move(from, to) => {
                     let e = self.ext@;
+                    // (blind contract, `blind::post_plan_move`: the other direction. A
+                    // move is given only when the free slots add up to an extent)
+                    &&& slack(e, kind, e.len() as nat) >= e[from.ext as int].slots@.len()
                     &&& self.moving is None
                     &&& kind != NONE
                     &&& inb(e, from.ext as int, from.slot as int)

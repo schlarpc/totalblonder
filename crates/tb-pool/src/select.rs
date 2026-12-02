@@ -103,6 +103,36 @@ pub open spec fn ok(c: Seq<Cand>, need: u64, k: Seq<Pick>) -> bool {
     &&& (gain_all(k, k.len()) >= need || gain_all(k, k.len()) == most_all(c, c.len()))
 }
 
+/// What the first picks give is no more than what more of them give.
+pub proof fn lemma_gain_grows(k: Seq<Pick>, a: nat, b: nat)
+    requires
+        a <= b,
+    ensures
+        0 <= gain_all(k, a) <= gain_all(k, b),
+    decreases b,
+{
+    if a < b {
+        lemma_gain_grows(k, a, (b - 1) as nat);
+    } else if a > 0 {
+        lemma_gain_grows(k, (a - 1) as nat, (a - 1) as nat);
+    }
+}
+
+/// What the first candidates can give is no more than what more of them can.
+pub proof fn lemma_most_grows(c: Seq<Cand>, a: nat, b: nat)
+    requires
+        a <= b,
+    ensures
+        0 <= most_all(c, a) <= most_all(c, b),
+    decreases b,
+{
+    if a < b {
+        lemma_most_grows(c, a, (b - 1) as nat);
+    } else if a > 0 {
+        lemma_most_grows(c, (a - 1) as nat, (a - 1) as nat);
+    }
+}
+
 /// Whether the candidates of importance below `p` can give less than `need` together.
 fn below_is_short(c: &Vec<Cand>, p: i32, need: u64) -> (r: bool)
     ensures
@@ -139,6 +169,10 @@ fn below_is_short(c: &Vec<Cand>, p: i32, need: u64) -> (r: bool)
 pub fn sound(c: &Vec<Cand>, need: u64, k: &Vec<Pick>) -> (r: bool)
     ensures
         r ==> ok(c@, need, k@),
+        // (blind contract, `blind::post_sound`: the other direction. A selection that keeps
+        // the rule is passed, unless a sum does not fit: the check stops no sound decision)
+        ok(c@, need, k@) && gain_all(k@, k@.len()) <= u64::MAX && most_all(c@, c@.len()) <= u64::MAX
+            ==> r,
 {
     let (n, m) = (c.len(), k.len());
     // a real step each, one per candidate, importance strict
@@ -191,6 +225,9 @@ pub fn sound(c: &Vec<Cand>, need: u64, k: &Vec<Pick>) -> (r: bool)
         gain = match gain.checked_add(k[x].gain) {
             Some(g) => g,
             None => {
+                proof {
+                    lemma_gain_grows(k@, (x + 1) as nat, m as nat);
+                }
                 return false;
             },
         };
@@ -211,6 +248,9 @@ pub fn sound(c: &Vec<Cand>, need: u64, k: &Vec<Pick>) -> (r: bool)
         all = match all.checked_add(c[i].most) {
             Some(a) => a,
             None => {
+                proof {
+                    lemma_most_grows(c@, (i + 1) as nat, n as nat);
+                }
                 return false;
             },
         };
