@@ -71,6 +71,9 @@ pub(crate) struct Batch {
     pub host_block: (u64, u64),
     /// Second set of host frame regions (overlapped upload).
     pub h_frames_alt: Option<HostBuf>,
+    /// With a pool: the ledger of the batch's class or flexible regions, and its region
+    /// there (0 for a class).
+    pub pool: Option<(usize, usize)>,
     /// Session ids by slot.
     pub sess: Vec<Option<u32>>,
     pub used: u32,
@@ -158,6 +161,7 @@ impl Batch {
             dev_block,
             host_block,
             h_frames_alt,
+            pool: None,
             sess: vec![None; n],
             used: 0,
             nstep: 0,

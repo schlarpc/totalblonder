@@ -38,12 +38,14 @@ pub mod config;
 pub mod golden;
 pub mod gop;
 pub mod layout;
+pub mod pool;
 pub mod shed;
 pub mod tick;
 
 pub use au::AccessUnit;
 pub use config::{EncoderOptions, SessionConfig};
 // What a session's configuration names of the syntax crate.
+pub use pool::{PoolError, PoolPlan, PoolSpec};
 pub use tb_m2v_syntax::profile::{Color, Profile};
 pub use tb_m2v_syntax::{captions, profile};
 pub use tick::{

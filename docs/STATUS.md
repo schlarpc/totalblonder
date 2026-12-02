@@ -1,6 +1,6 @@
 # Status: what is built and what is needed
 
-As of 2026-12-01.
+As of 2026-12-02.
 
 The goal is a server that takes video from the network, makes compliant MPEG-2 transport
 streams from it, and feeds a Blonder Tongue EQAM-420B so that cable-ready TVs show numbered
@@ -132,6 +132,7 @@ frame clock and fallback selector are used by the server (`source.rs`).
 | `tb-output` | UDP and RTP framing, UDP (multicast with interface and TTL) and file sinks, the pacer that owns time and covers a late mux with nulls | real time on nixark: 99.8 % of datagrams within 50 µs |
 | `tb-ts-verify` | Independent checker (148 rules, one of them this plant's modulator's: `EQAM-VIDEO-DRY`): TR 101 290, cable table rules, PSIP cross-checks, T-STD; library and CLI | agrees with TSDuck; finds nothing in our streams, offline or real time |
 | `tb-statmux` | A carrier's video pool by complexity, lower before raise, never overcommitted; the pool moves for `auto` audio tracks (a smaller pool only once the mux fits it) | simulation tests; nixark, three live programs, 2026-11-28 |
+| Session memory (`tb-pool`, `tb_m2v_encoder::pool`; SPEC §13.4) | The GPU's session memory is a pool laid out at start: a batch per format with a slot of its own for every program that may code the format, shared slots for a switch and for a reload, and regions for unusual rasters (`[tuning.gpu] raster_sessions`). A step up or down a ladder cannot be refused for memory; nothing is placed by search on air | The ownership rules and the placement are proven with Verus (flake check `tb-pool-verus`, 20 verified, 0 errors) in the source the server compiles; tests run encoders in a block of exactly the planned size. Computed for 16 × 1080i + 32 × 720p + 16 × 480i: 3,628 MB of device memory against 4,626 MB by the rule before. Not yet run on the plant |
 | Step-down (`overload.rs`, `video.rs`) | Under sustained overload the lowest-priority program steps down its ladder (default to 480i): new session opened first, the old one ended with `sequence_end_code`, a gap of the new buffer delay, the mux and statmux reconfigured with the new stream, the decoder worker re-specced; back up after 5 min without loss (SPEC §12.1) | 96 × 1080i on nixark: steps every window, the switched stream conformant at the switch |
 
 ### 1.4 Audio

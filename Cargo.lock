@@ -1946,6 +1946,7 @@ dependencies = [
  "tb-kernel-abi",
  "tb-m2v-rate",
  "tb-m2v-syntax",
+ "tb-pool",
  "tb-timeline",
  "thiserror 2.0.21",
 ]

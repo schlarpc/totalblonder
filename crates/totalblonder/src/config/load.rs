@@ -339,6 +339,17 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
             "{spare_sessions}: at most 8 (each costs GPU memory for every format the plant uses)"
         )));
     }
+    let (raster_sessions, l) = cx.or(
+        &tgpu.key("raster_sessions"),
+        &f.tuning.gpu.raster_sessions,
+        DEFAULT_RASTER_SESSIONS,
+    );
+    if raster_sessions > 64 {
+        return Err(l.err(format!(
+            "{raster_sessions}: at most 64 (each is GPU memory for one session at 640x480, and \
+             one at 1440x1080 where a 1080-line program follows its input's raster)"
+        )));
+    }
     let li = root.key("input");
     let (decode_on, l) = cx.or(&li.key("decode"), &f.input.decode, "gpu".to_owned());
     let decode = match (one_of(&l, &decode_on, &["gpu", "cpu"])?, video) {
@@ -796,6 +807,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
         transform_blocks,
         motion_sums,
         spare_sessions,
+        raster_sessions,
         decode,
         card,
         inputs_per_worker,

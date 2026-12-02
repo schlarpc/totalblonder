@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use tb_convert::Rows;
 use tb_device::ArenaSizes;
 use tb_engine::Engine;
-use tb_m2v_encoder::{Encoder, EncoderOptions, SessionConfig};
+use tb_m2v_encoder::{Encoder, EncoderOptions, PoolPlan, PoolSpec, SessionConfig};
 use tb_mux::{VideoAu, VideoReconfig};
 use tb_ts::Stc;
 
@@ -725,84 +725,140 @@ pub fn session_configs(plans: &[&ProgramPlan]) -> Vec<SessionConfig> {
         .collect()
 }
 
-/// Every MPEG-2 session the hub's arenas are sized for, with its format (SPEC §12.1, §13.4):
-/// each MPEG-2 program's own; one more for each lower rung of its ladder and each raster it
-/// may follow its input to (SPEC §9.4.3); a second of its format for the experiment's
-/// `switch_every_s` (`switching`, per program); and per format of the MPEG-2 programs' ladders,
-/// `1 + spare` more: one for a switch (the new session opened while the old one ends; the hub
-/// makes one at a time), and `spare` (`[tuning.gpu] spare_sessions`) for programs a reload
-/// adds or makes MPEG-2 (`crate::reload::Limits`, which counts the same way); and per raster
-/// a program may follow its input to that no ladder has, `1 + spare` more: one for a switch
-/// between that raster's two display aspects, and `spare` for the reserve of a program a
-/// reload adds (SPEC §9.4.3, §13.4). Sessions are counted by raster ([`Format::plain`]): a
-/// 16:9 session of 480 lines takes the room of the 4:3 one.
-pub fn arena_configs(
-    plans: &[&ProgramPlan],
-    switching: &[bool],
-    spare: u32,
-) -> Vec<(Format, SessionConfig)> {
-    let all = session_configs(plans);
-    let mpeg2 = |p: &ProgramPlan| p.codec == CodecPlan::Mpeg2;
-    let mut cfgs: Vec<(Format, SessionConfig)> = all
-        .iter()
-        .zip(plans)
-        .filter(|(_, p)| mpeg2(p))
-        .map(|(c, p)| (p.format.plain(), *c))
-        .collect();
-    for (i, p) in plans.iter().enumerate().filter(|(_, p)| mpeg2(p)) {
-        let phase = all.get(i).map_or(0, |c| c.gop_phase);
-        for &f in p.ladder.iter().skip(1) {
-            let n = plans
-                .iter()
-                .filter(|o| mpeg2(o) && o.ladder.iter().any(|g| g.plain() == f.plain()))
-                .count() as u32;
-            cfgs.push((f.plain(), session_config(&p.at(f), phase, n)));
-        }
-        for f in p.reserved_rasters() {
-            let n = plans
-                .iter()
-                .filter(|o| mpeg2(o) && o.reserved_rasters().contains(&f))
-                .count() as u32;
-            cfgs.push((f, session_config(&p.at(f), phase, n)));
-        }
-        if switching.get(i).copied().unwrap_or(false) {
-            cfgs.push((p.format.plain(), session_config(p, phase, 1)));
-        }
-    }
-    let mut formats: Vec<Format> = Vec::new();
-    for p in plans.iter().filter(|p| mpeg2(p)) {
-        for &f in &p.ladder {
-            if !formats.contains(&f.plain()) {
-                formats.push(f.plain());
-                for _ in 0..=spare {
-                    cfgs.push((f.plain(), session_config(&p.at(f), 0, 1)));
-                }
+/// How many switches within one format the pool keeps a shared slot for (SPEC §13.4): the
+/// hub makes one switch at a time. (A step between two formats of a program's ladder needs
+/// none: the program has its own slot in each.)
+pub const SWITCHES: u32 = 1;
+
+/// The formats an MPEG-2 program is entitled to in the pool (SPEC §12.1, §13.4): its
+/// ladder's, and the rasters kept for it (SPEC §9.4.3), each named by its raster
+/// ([`Format::plain`]): a 16:9 session of 480 lines is in the class of the 4:3 one (the same
+/// batch, the same slot size), so a switch between the two display aspects of a raster is a
+/// switch within the class. None for an H.264 program.
+pub fn entitled_formats(p: &ProgramPlan) -> Vec<Format> {
+    let mut v: Vec<Format> = Vec::new();
+    if p.codec == CodecPlan::Mpeg2 {
+        for f in p.ladder.iter().copied().chain(p.reserved_rasters()) {
+            if !v.contains(&f.plain()) {
+                v.push(f.plain());
             }
         }
     }
-    for p in plans.iter().filter(|p| mpeg2(p)) {
-        for f in p.reserved_rasters() {
-            if !formats.contains(&f) {
-                formats.push(f);
-                for _ in 0..=spare {
-                    cfgs.push((f, session_config(&p.at(f), 0, 1)));
-                }
-            }
-        }
-    }
-    cfgs
+    v
 }
 
-/// How many MPEG-2 sessions of each format [`arena_configs`] counts.
-pub fn session_counts(cfgs: &[(Format, SessionConfig)]) -> Vec<(Format, u32)> {
+/// The session configurations program `p` is entitled to ([`entitled_formats`]), for
+/// `Encoder::entitle`.
+pub fn entitled_configs(p: &ProgramPlan) -> Vec<SessionConfig> {
+    entitled_formats(p)
+        .into_iter()
+        .map(|f| session_config(&p.at(f), 0, 1))
+        .collect()
+}
+
+/// The slots of each class of the hub's pool (SPEC §13.4), by format, in the order the
+/// programs name them: one for each MPEG-2 program entitled to the format
+/// ([`entitled_formats`]); one more of its own format for a program of the experiment's
+/// `switch_every_s` (`switching`, per program); and per class [`SWITCHES`] for a switch
+/// within the format (a reload's restart, or the change between 4:3 and 16:9 at a 480-line
+/// raster, SPEC §9.4.3) and `spare` (`[tuning.gpu] spare_sessions`) for programs a reload adds
+/// or makes MPEG-2 (`crate::reload::Limits` counts a new plan with this function).
+pub fn pool_counts(plans: &[&ProgramPlan], switching: &[bool], spare: u32) -> Vec<(Format, u32)> {
     let mut m: Vec<(Format, u32)> = Vec::new();
-    for (f, _) in cfgs {
-        match m.iter_mut().find(|(g, _)| g == f) {
-            Some((_, n)) => *n += 1,
-            None => m.push((*f, 1)),
+    let mut add = |f: Format, n: u32| match m.iter_mut().find(|(g, _)| *g == f) {
+        Some((_, k)) => *k += n,
+        None => m.push((f, n + SWITCHES + spare)),
+    };
+    for (i, p) in plans.iter().enumerate() {
+        for f in entitled_formats(p) {
+            add(f, 1);
+        }
+        if p.codec == CodecPlan::Mpeg2 && switching.get(i).copied().unwrap_or(false) {
+            add(p.format.plain(), 1);
         }
     }
     m
+}
+
+/// The hub's pool for `plans` (SPEC §13.4): a class for each format of [`pool_counts`], and
+/// `raster_sessions` flexible regions of each kind the programs may need: one for a 480-line
+/// session (640×480, the largest raster without a class) when an MPEG-2 program that follows
+/// its input's raster has a 480i rung, and one for 1440×1080 when one has a 1080-line rung
+/// and 1440×1080 is not a class.
+pub fn pool_spec(
+    plans: &[&ProgramPlan],
+    switching: &[bool],
+    spare: u32,
+    raster_sessions: u32,
+) -> PoolSpec {
+    let counts = pool_counts(plans, switching, spare);
+    let of = |f: Format| {
+        plans
+            .iter()
+            .find(|p| entitled_formats(p).contains(&f) || p.format.plain() == f)
+            .map(|p| session_config(&p.at(f), 0, 1))
+    };
+    let classes = counts
+        .iter()
+        .filter_map(|(f, n)| of(*f).map(|c| (c, *n)))
+        .collect();
+    let mut flex: Vec<(SessionConfig, u32)> = Vec::new();
+    for &(class, raster) in &[
+        (Format::F480i, Format::F480i640),
+        (Format::F1080i, Format::F1080i1440),
+        (Format::F1080p, Format::F1080p1440),
+    ] {
+        let user = plans.iter().find(|p| {
+            p.codec == CodecPlan::Mpeg2
+                && p.raster_source
+                && p.ladder.iter().any(|f| f.class() == class)
+        });
+        if let Some(p) = user
+            && !counts.iter().any(|(f, _)| *f == raster)
+        {
+            flex.push((session_config(&p.at(raster), 0, 1), raster_sessions));
+        }
+    }
+    PoolSpec { classes, flex }
+}
+
+/// [`pool_spec`] placed for the hub's encoder: where every batch lies, and the bytes of the
+/// arenas it takes. The arenas are sized from it ([`hub_arena_sizes`]) and the hub's encoder
+/// is given it (`Encoder::set_pool`), so what is sized is what is used.
+pub fn pool_plan(
+    plans: &[&ProgramPlan],
+    switching: &[bool],
+    spare: u32,
+    raster_sessions: u32,
+) -> Result<PoolPlan, tb_m2v_encoder::PoolError> {
+    PoolPlan::new(
+        &encoder_options(),
+        &pool_spec(plans, switching, spare, raster_sessions),
+    )
+}
+
+/// The hub's arenas: the pool's bytes, and beyond them, for the conversion of live inputs'
+/// pictures, if any, `conv_bytes` of the device arena, the scratch that goes with them, and
+/// `stage_bytes` of both arenas; and `pictures` (device, host) for the H.264 programs'
+/// pictures ([`h264_picture_bytes`]).
+pub fn hub_arena_sizes(
+    pool: &PoolPlan,
+    conv_bytes: u64,
+    stage_bytes: u64,
+    pictures: (u64, u64),
+) -> ArenaSizes {
+    let sizes = pool.sizes();
+    let (conv_dev, conv_host) = match conv_bytes {
+        0 => (0, 0),
+        n => (
+            n + stage_bytes + (1 << 20),
+            devconv::SCRATCH + stage_bytes + (1 << 20),
+        ),
+    };
+    ArenaSizes {
+        device: sizes.device + conv_dev + pictures.0,
+        host: sizes.host + conv_host + pictures.1,
+    }
 }
 
 /// The configurations of the MPEG-2 programs among `plans` ([`session_configs`]: those the
@@ -864,8 +920,9 @@ pub fn h264_picture_bytes_of(p: &ProgramPlan) -> u64 {
         .unwrap_or(0)
 }
 
-/// The arenas a set of sessions needs, measured by opening them in a probe encoder, with a
-/// quarter more for batches made at run time, and for the conversion of live inputs'
+/// The arenas of an encoder without a pool (a timing of the kernels, a test; the hub's are
+/// [`hub_arena_sizes`]): what a set of sessions needs, measured by opening them in a probe
+/// encoder, with a quarter more for batches made at run time, and for the conversion of live inputs'
 /// pictures, if any, `conv_bytes` of the device arena, the scratch that goes with them, and
 /// `stage_bytes` of both arenas; and `pictures` (device, host) for the H.264 programs'
 /// pictures ([`h264_picture_bytes`]).
@@ -1602,7 +1659,21 @@ fn open_encoder<D: SurfaceDevice>(
 ) -> Result<Box<dyn ProgramEncoder<D>>, String> {
     match plan.codec {
         CodecPlan::Mpeg2 => {
-            let sid = eng.enc_mut().open(cfg).map_err(|e| e.to_string())?;
+            // The program's own slots of the pool (SPEC §13.4): one in the class of each
+            // format of its ladder and of the rasters kept for it, as its plan is now. A
+            // session of one of them is then never refused.
+            let owner = plan.id.get();
+            if !eng.enc_mut().entitle(owner, &entitled_configs(plan)) {
+                tracing::warn!(
+                    parent: &s.ctx,
+                    "the GPU's pool has no slot of its own left for this program in a format \
+                     of its ladder: its steps take shared slots, and may be refused"
+                );
+            }
+            let sid = eng
+                .enc_mut()
+                .open_for(owner, cfg)
+                .map_err(|e| e.to_string())?;
             Ok(Box::new(Mpeg2::new(sid, plan.format)))
         }
         CodecPlan::H264 { .. } => {
@@ -2661,31 +2732,9 @@ pub fn run<D: SurfaceDevice>(
             ),
         );
     }
-    // Step-down: batch capacities per format (every program that may use it), the governor,
-    // and the switches in progress.
-    let capacity_of = {
-        let mut v: Vec<(Format, u32)> = Vec::new();
-        for s in sessions.iter().filter(|s| s.plan.codec == CodecPlan::Mpeg2) {
-            // (and the rasters the arenas keep room for, SPEC §9.4.3)
-            for f in s
-                .ladder
-                .iter()
-                .map(|p| p.format.plain())
-                .chain(s.plan.reserved_rasters())
-            {
-                match v.iter_mut().find(|(g, _)| *g == f) {
-                    Some((_, n)) => *n += 1,
-                    None => v.push((f, 1)),
-                }
-            }
-        }
-        // (by raster: a batch holds sessions of either display aspect)
-        move |f: Format| {
-            v.iter()
-                .find(|(g, _)| *g == f.plain())
-                .map_or(1, |(_, n)| *n)
-        }
-    };
+    // Step-down: the governor, and the switches in progress. (A session's batch and slot are
+    // the pool's, `Encoder::set_pool`; without a pool, in tests, a batch of one.)
+    let capacity_of = |_: Format| 1u32;
     // (made whether or not it is on, or any program has a ladder: a reload may change both;
     // off, or with nothing to step, it decides nothing)
     let mut gov = overload.as_ref().map(|o| Governor::new(o.plan, timing.p0));
@@ -2754,6 +2803,8 @@ pub fn run<D: SurfaceDevice>(
             let mut s = sessions.remove(i);
             let e = encs.remove(i);
             e.release(&mut cx);
+            // (its slots of the pool are shared ones again)
+            cx.eng.enc_mut().entitle(s.plan.id.get(), &[]);
             if let Some(p) = pics.remove(i) {
                 pic_pool.push((p.host.len, p));
             }
@@ -3837,6 +3888,13 @@ pub fn run<D: SurfaceDevice>(
                 }
                 if enc.closed(&cx) {
                     enc.release(&mut cx);
+                    // (what its program is entitled to in the pool is what its plan says
+                    // now: a format it left for good is given back)
+                    if let Some(s) = sessions.get(o) {
+                        cx.eng
+                            .enc_mut()
+                            .entitle(s.plan.id.get(), &entitled_configs(&s.plan));
+                    }
                     // (an H.264 encoder whose program is MPEG-2 now gives its pictures back)
                     if let Some(s) = sessions.get(o)
                         && s.plan.codec == CodecPlan::Mpeg2
@@ -5343,8 +5401,8 @@ mod reserve_tests {
 
     /// SPEC §9.4.3: the sequence header's aspect_ratio_information is the format's, and
     /// the encoder accepts every format of the 480i class with it (SCTE 43 Table 3); a 16:9
-    /// session of 480 lines shares the batch of the 4:3 one; the arenas count sessions by
-    /// raster, with one more 720×480 session for a switch between its two display aspects.
+    /// session of 480 lines shares the batch of the 4:3 one; the pool has a class a
+    /// raster, whose shared slot serves a switch between the raster's two display aspects.
     #[test]
     fn a_session_says_its_format_s_aspect_and_is_counted_by_its_raster() {
         use crate::config::{Format, SourceShape};
@@ -5391,22 +5449,38 @@ mod reserve_tests {
         let (cw, cn) = (session_config(&wide, 0, 1), session_config(&narrow, 0, 1));
         assert_eq!((cw.aspect, cn.aspect), (3, 2));
         assert!(cw.same_format(&cn));
-        // the arenas: the same sessions whatever the programs' aspect key says, named by
-        // the raster
+        // the pool: the same slots whatever the programs' aspect key says, classes named
+        // by the raster
         let plans: Vec<&ProgramPlan> = ps.iter().collect();
-        let counts = session_counts(&arena_configs(&plans, &[false, false], 1));
+        let counts = pool_counts(&plans, &[false, false], 1);
         let all43 = load("", "");
         let plans43: Vec<&ProgramPlan> = all43.carriers[0].programs.iter().collect();
-        assert_eq!(
-            counts,
-            session_counts(&arena_configs(&plans43, &[false, false], 1))
-        );
-        // 704×480: the two programs', one for a switch, one spare. 720×480: the two
-        // programs' reserves, one for a switch between 4:3 and 16:9 there, one spare.
+        assert_eq!(counts, pool_counts(&plans43, &[false, false], 1));
+        // 704×480: the two programs' homes, one shared slot for a switch within the class
+        // (between 4:3 and 16:9 there, or a reload's), one spare. 720×480: the same.
         assert_eq!(counts, vec![(Format::F480i, 4), (Format::F480i720, 4)]);
-        // each program's own session has the batch of both
+        assert_eq!(
+            entitled_formats(&ps[1]),
+            vec![Format::F480i, Format::F480i720]
+        );
+        // a switch between the two aspects of a raster (only this program entitled here:
+        // one home, three shared slots): its home, then a shared slot, and the class is as it was when the old session has ended
+        let pool = pool_plan(&plans, &[false, false], 1, 2).unwrap();
+        let mut enc = Encoder::new(encoder_options(), pool.sizes());
+        enc.set_pool(pool).unwrap();
+        let owner = ps[0].id.get();
+        assert!(enc.entitle(owner, &entitled_configs(&ps[0])));
+        let a = enc.open_for(owner, &cn).unwrap();
+        let b = enc.open_for(owner, &cw).unwrap();
+        assert_eq!(enc.batch_count(), 1);
+        let slots = enc.pool_slots(&cw).unwrap();
+        assert_eq!((slots.held, slots.shared_free), (2, 2));
+        enc.close(a).unwrap();
+        enc.release(a).unwrap();
+        let slots = enc.pool_slots(&cn).unwrap();
+        assert_eq!((slots.held, slots.homes, slots.shared_free), (1, 1, 3));
+        let _ = b;
         let cfgs = session_configs(&plans);
-        assert_eq!((cfgs[0].capacity, cfgs[1].capacity), (2, 2));
         assert_eq!((cfgs[0].aspect, cfgs[1].aspect), (2, 3));
     }
 }
@@ -5547,5 +5621,148 @@ mod experiment_tests {
             (r.rate_bps, r.rx_bps, r.buffer_delay, r.not_before),
             (None, 15_000_000, 8_000_000, Some(Stc(5)))
         );
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+
+    /// A plant of `v` programs (how many, their format), four to a carrier.
+    fn lineup(v: &[(usize, &str)]) -> crate::config::Plant {
+        let mut s = String::from("[tuning.gpu]\nkind = \"ref\"\n");
+        let (mut k, mut car) = (0, 0);
+        for (n, f) in v {
+            for _ in 0..*n {
+                if k % 4 == 0 {
+                    car += 1;
+                    s += &format!(
+                        "[[carrier]]\nid = {car}\ndestination = \"udp://239.1.1.{car}:5000\"\n"
+                    );
+                }
+                k += 1;
+                let n = (k - 1) % 4 + 1;
+                s += &format!(
+                    "[[carrier.program]]\nnumber = {n}\nid = \"p{k}\"\nshort_name = \"P{k}\"\n\
+                     virtual_channel = \"{}.{n}\"\nsource_id = {k}\n\
+                     video = {{ format = \"{f}\", max_kbps = 3000 }}\n\
+                     audio = [ {{ rate_kbps = 192 }} ]\n",
+                    20 + car,
+                );
+            }
+        }
+        crate::config::load(&s).unwrap()
+    }
+
+    fn plans(plant: &crate::config::Plant) -> Vec<&ProgramPlan> {
+        plant.carriers.iter().flat_map(|c| &c.programs).collect()
+    }
+
+    /// The line-up of the plant test of 2026-12-02 (SPEC §13.4): the slots of each class,
+    /// and the pool's size against the rule it replaced (measured with that rule: 4,626,364,544
+    /// bytes of the device arena for 183 sessions).
+    #[test]
+    fn the_pool_of_sixty_four_programs() {
+        let plant = lineup(&[(16, "1080i"), (32, "720p"), (16, "480i")]);
+        let plans = plans(&plant);
+        let sw = vec![false; plans.len()];
+        let counts = pool_counts(&plans, &sw, plant.spare_sessions);
+        // each program of the format, each that may step to it or follow its raster to it,
+        // one for a switch within the format, one spare
+        assert_eq!(
+            counts,
+            vec![
+                (Format::F1080i, 16 + 2),
+                (Format::F480i, 64 + 2),
+                (Format::F480i720, 64 + 2),
+                (Format::F720p, 32 + 2),
+            ]
+        );
+        let pool = pool_plan(&plans, &sw, plant.spare_sessions, plant.raster_sessions).unwrap();
+        // two regions for a 480-line raster without a class, two for 1440x1080
+        assert_eq!(pool.flex_regions(), 4);
+        let dev = pool.sizes().device;
+        assert!(dev < 3_700_000_000, "{dev}");
+        // no more than its batches and regions: the sum of their layouts, a page each at most
+        let lay = |f: Format, n: u32| {
+            let c = session_config(&plans[0].at(f), 0, n);
+            tb_m2v_encoder::layout::BatchLayout::new(&c, n, false)
+                .unwrap()
+                .dev_bytes
+        };
+        let sum: u64 = counts.iter().map(|(f, n)| lay(*f, *n)).sum::<u64>()
+            + 2 * lay(Format::F480i640, 1)
+            + 2 * lay(Format::F1080i1440, 1);
+        assert!(dev >= sum && dev < sum + 8 * 4096, "{dev} {sum}");
+        // a reload's count is the same function with no spare
+        let limits = crate::reload::Limits::of(&plant);
+        assert_eq!(limits.mpeg2_sessions, counts);
+        assert!(limits.fit(&plant).is_empty());
+    }
+
+    /// In arenas of exactly the pool's size, every program holds a session of every format
+    /// it is entitled to at once (more than any sequence of steps asks: a program is in one
+    /// format, and in two during a switch), and each class still has its slot for a switch
+    /// within the format and its spare one. Nothing was laid out by search: the batches are
+    /// the classes'.
+    #[test]
+    fn every_program_gets_every_format_of_its_ladder() {
+        let plant = lineup(&[(2, "1080i"), (3, "720p"), (2, "480i")]);
+        let plans = plans(&plant);
+        let sw = vec![false; plans.len()];
+        let pool = pool_plan(&plans, &sw, 1, 2).unwrap();
+        let mut enc = Encoder::new(encoder_options(), pool.sizes());
+        enc.set_pool(pool).unwrap();
+        // in an order that mixes programs and formats: the lower rungs first, then the tops
+        let mut opened = Vec::new();
+        for rung in (0..3).rev() {
+            for p in &plans {
+                let formats = entitled_formats(p);
+                let Some(f) = formats.get(rung) else {
+                    continue;
+                };
+                assert!(enc.entitle(p.id.get(), &entitled_configs(p)));
+                let cfg = session_config(&p.at(*f), 0, 1);
+                let s = enc.open_for(p.id.get(), &cfg).expect("never refused");
+                opened.push((p.id.get(), *f, s));
+            }
+        }
+        assert_eq!(enc.batch_count(), 4);
+        let cfg = |f: Format| session_config(&plans[0].at(f), 0, 1);
+        for (f, held) in [
+            (Format::F1080i, 2),
+            (Format::F720p, 3),
+            (Format::F480i, 7),
+            (Format::F480i720, 7),
+        ] {
+            let s = enc.pool_slots(&cfg(f)).unwrap();
+            assert_eq!((s.held, s.homes, s.shared_free), (held, held, 2), "{f:?}");
+        }
+        // a switch within a format: the shared slots, then refused
+        let p = plans[0];
+        let c = session_config(p, 0, 1);
+        let a = enc.open_for(p.id.get(), &c).unwrap();
+        let _b = enc.open_for(plans[1].id.get(), &c).unwrap();
+        assert!(enc.open_for(p.id.get(), &c).is_err());
+        // the old session of the first switch ends: the class is as it was before it
+        let old = opened
+            .iter()
+            .find(|(o, f, _)| *o == p.id.get() && *f == p.format)
+            .unwrap()
+            .2;
+        enc.close(old).unwrap();
+        enc.release(old).unwrap();
+        let s = enc.pool_slots(&c).unwrap();
+        assert_eq!((s.homes, s.shared_free), (2, 1));
+        // a program taken off gives its slots back to the shared ones
+        enc.close(a).unwrap();
+        enc.release(a).unwrap();
+        assert!(enc.entitle(p.id.get(), &[]));
+        assert_eq!(enc.pool_slots(&c).unwrap().homes, 1);
+        // a raster without a class: the flexible regions that fit it, two of them
+        let narrow = session_config(&p.at(Format::F480i352), 0, 1);
+        assert!(enc.open_for(p.id.get(), &narrow).is_ok());
+        assert!(enc.open_for(p.id.get(), &narrow).is_ok());
+        assert_eq!(enc.pool_flex(), Some((4, 2)));
     }
 }

@@ -262,6 +262,10 @@ motion_sums = "auto"          # how the motion kernels add up pixel differences:
 spare_sessions = 1            # room the GPU keeps for a reload (SPEC §13.4): per format of the MPEG-2
                               # programs' ladders this many more MPEG-2 sessions, and this many more H.264
                               # pictures of the largest format (0 to 8)
+raster_sessions = 2           # MPEG-2 sessions at once at a raster the GPU's pool has no class for (a
+                              # program following its input to 640, 544, 528 or 352 x 480, or to
+                              # 1440x1080): this many of each kind; one more is refused and the program
+                              # keeps its format's raster, scaled (SPEC §9.4.3, §13.4; 0 to 64)
 
 [tuning.decode]
 keep_decoded_on_gpu = true    # pictures decoded on the card stay on it (false: through host memory)

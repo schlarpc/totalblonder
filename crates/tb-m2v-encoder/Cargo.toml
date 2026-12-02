@@ -12,6 +12,7 @@ tb-kernel-abi.workspace = true
 tb-m2v-syntax.workspace = true
 tb-m2v-rate.workspace = true
 tb-device.workspace = true
+tb-pool.workspace = true
 bytemuck.workspace = true
 thiserror.workspace = true
 tb-golden.workspace = true

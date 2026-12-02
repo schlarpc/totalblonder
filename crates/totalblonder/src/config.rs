@@ -243,6 +243,11 @@ pub const DEFAULT_TS_RATE: u64 = 38_600_000;
 /// MPEG-2 or H.264 at each format (SPEC §13.4).
 pub const DEFAULT_SPARE_SESSIONS: u32 = 1;
 
+/// `[tuning.gpu] raster_sessions` when not given: two sessions at a raster no class of the
+/// pool was planned for, of each kind the plant's programs may follow their inputs to (SPEC
+/// §9.4.3, §13.4).
+pub const DEFAULT_RASTER_SESSIONS: u32 = 2;
+
 /// The modulator's 64-QAM Annex B payload rate, bit/s (ITU-T J.83 Annex B; SCTE 07).
 pub const QAM64_PAYLOAD: u64 = 26_970_350;
 
@@ -1520,6 +1525,11 @@ pub struct Plant {
     /// SPEC §13.4): per format of the MPEG-2 programs' ladders this many more MPEG-2
     /// sessions, and this many more H.264 pictures of the plant's largest format.
     pub spare_sessions: u32,
+    /// Flexible regions of the GPU's pool (`[tuning.gpu] raster_sessions`, SPEC §13.4): how
+    /// many MPEG-2 sessions at once may code a raster that no class was planned for (a
+    /// 480-line raster other than 704 and 720, or 1440×1080, which a program follows its
+    /// input to, SPEC §9.4.3), of each of the two kinds.
+    pub raster_sessions: u32,
     /// Where live inputs' video is decoded.
     pub decode: DecodePlan,
     /// Pictures decoded on the card stay there (`None`: all come through host memory).

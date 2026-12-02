@@ -19,8 +19,8 @@ pub struct Limits {
     /// The hub's tick, 27 MHz ticks: the shortest frame period of every format at start
     /// (`video::hub_tick`). A format must be a whole number of ticks.
     pub tick: u64,
-    /// The MPEG-2 sessions the arenas were sized for at start, per format
-    /// (`video::arena_configs`, with `[tuning.gpu] spare_sessions`).
+    /// The slots of each class of the pool made at start, per format
+    /// (`video::pool_counts`, with `[tuning.gpu] spare_sessions`).
     pub mpeg2_sessions: Vec<(Format, u32)>,
     /// The H.264 picture slots the hub took at start, bytes each, largest first: one for each
     /// H.264 program's largest format (`video::h264_picture_bytes_of`), and the spare ones of
@@ -47,8 +47,6 @@ impl Limits {
     /// The limits of the hub made for `plant`.
     pub fn of(plant: &Plant) -> Limits {
         let plans: Vec<&ProgramPlan> = plant.carriers.iter().flat_map(|c| &c.programs).collect();
-        let cfgs =
-            crate::video::arena_configs(&plans, &switching(plant, &plans), plant.spare_sessions);
         let largest = plans
             .iter()
             .map(|p| crate::video::h264_picture_bytes_of(p))
@@ -63,7 +61,11 @@ impl Limits {
         h264_slots.sort_unstable_by(|a, b| b.cmp(a));
         Limits {
             tick: crate::video::hub_tick(&plans),
-            mpeg2_sessions: crate::video::session_counts(&cfgs),
+            mpeg2_sessions: crate::video::pool_counts(
+                &plans,
+                &switching(plant, &plans),
+                plant.spare_sessions,
+            ),
             h264_slots,
             spare: plant.spare_sessions,
         }
@@ -76,11 +78,7 @@ impl Limits {
     pub fn fit(&self, plant: &Plant) -> Vec<Refusal> {
         let plans: Vec<&ProgramPlan> = plant.carriers.iter().flat_map(|c| &c.programs).collect();
         let mut v = Vec::new();
-        let need = crate::video::session_counts(&crate::video::arena_configs(
-            &plans,
-            &switching(plant, &plans),
-            0,
-        ));
+        let need = crate::video::pool_counts(&plans, &switching(plant, &plans), 0);
         for (f, n) in need {
             let have = self
                 .mpeg2_sessions

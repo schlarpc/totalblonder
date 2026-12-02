@@ -14,6 +14,7 @@ tb-kernel-abi = { path = "crates/tb-kernel-abi" }
 tb-m2v-syntax = { path = "crates/tb-m2v-syntax" }
 tb-m2v-rate = { path = "crates/tb-m2v-rate" }
 tb-device = { path = "crates/tb-device" }
+tb-pool = { path = "crates/tb-pool" }
 tb-m2v-encoder = { path = "crates/tb-m2v-encoder" }
 tb-timeline = { path = "crates/tb-timeline" }
 tb-convert = { path = "crates/tb-convert" }

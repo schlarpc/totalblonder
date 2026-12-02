@@ -40,6 +40,8 @@ pub(crate) struct Session {
     pub batch: u32,
     /// Slot in the batch.
     pub slot: usize,
+    /// With a pool: the slot of the ledger the session holds.
+    pub held: Option<crate::pool::Held>,
     pub fps: f64,
     pub seq: SeqInfo,
     // input and GOP structure

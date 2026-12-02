@@ -2260,12 +2260,15 @@ frames at the live input's display aspect (`Format::frame_for`):
   written at 720 and 704 (ST 2016-1 numbers no other 480-line raster); at 640, 544, 528 and
   352 a fitted picture has no AFD.
 - **Refused or scaled.** A raster outside the table (1280×1080, 720×576, 960×720) is scaled
-  to the class's raster as before. A session the arenas have no room for is refused: the
+  to the class's raster as before. A session the pool has no room for is refused: the
   program keeps the frame it has, the picture fitted into it, and the format is not tried
   again until the input's shape changes. Sessions are counted by raster (a 16:9 session takes
-  the room of the 4:3 one and shares its batch). The arenas keep room for one 720×480 session
-  per following 480i MPEG-2 program and one more for a switch between 4:3 and 16:9 at
-  720×480; other rasters open in what the arenas have to spare.
+  the room of the 4:3 one and shares its batch). The pool (§13.4) has a 720×480 slot of its
+  own for each following MPEG-2 program with a 480i rung, which is never refused, and every
+  class has a shared slot for a switch within it, which a switch between 4:3 and 16:9 at
+  one raster is; a session at another raster (640, 544, 528 or 352 × 480, 1440×1080) takes
+  a flexible region, of which there are `[tuning.gpu] raster_sessions` (2) of each of the
+  two sizes.
 - **`raster = "format"`** pins the class's A/53 raster. SCTE 54 2024 §7.4 asks MPEG-2 video on
   cable to comply with A/53 Part 4, whose table has only 704 and 640 at 480 lines and no
   1440×1080; SCTE 43 allows the rest (§9.4.1). A plant that follows SCTE 54 to the letter sets
@@ -2279,7 +2282,7 @@ frames at the live input's display aspect (`Format::frame_for`):
   encoder's parameters (every format of the 480i class passes
   `tb_m2v_syntax::profile::check` under `scte43-256qam` with its aspect_ratio_information,
   and `SessionParams::check` with aspect_ratio_idc 3 or 5), the fit and the AFD of 4:3 and
-  16:9 pictures in both frames (`devconv::tests`), the arenas' counts, and the gate's rule
+  16:9 pictures in both frames (`devconv::tests`), the pool's counts, and the gate's rule
   (`tb-passthrough` `tests/formats.rs`). The server offline on the reference kernels
   (`tests/reload.rs`, `a_480_line_program_is_made_16_9_and_back`, run by hand, 996 s): a
   480i MPEG-2 program with `aspect = "16:9"` from the start has 704×480 sequence headers
@@ -2938,8 +2941,9 @@ rung; a step down within two windows of a step up doubles `recover` (at most an 
 
 The hub carries a switch out (`video.rs`):
 
-1. It opens the session of the new format first; if that is refused (no room in the arenas,
-   which are sized at start for every rung), nothing changes.
+1. It opens the session of the new format first. A step to a rung of the program's ladder is
+   never refused for memory: the program has a slot of its own in the pool for each rung
+   (§13.4). If the open fails for another reason, nothing changes.
 2. It closes the old session: its queued frames are coded and its last access unit ends with
    `sequence_end_code`.
 3. MPEG-2: it leaves a gap of `D_new` plus three frame periods before the new session's first
@@ -3160,10 +3164,10 @@ says (below). *restart*: refused.
 - A program's format, ceiling, film mode, raster, ladder and x264 preset and threads: a switch,
   within what the hub was built for at start (`reload::Limits`): every format must be a whole
   number of the hub's tick (the shortest frame period at start: a plant with no 720p program
-  cannot take one), an MPEG-2 program's formats must be among those its arena reservation
-  counted at start (its ladder and reserved rasters), and an H.264 program's largest picture
-  must fit the picture memory it was given. The arenas keep room for one more session of each
-  MPEG-2 format the plant uses, which a reload's switch opens while the old one ends. Not for a
+  cannot take one), an MPEG-2 program's formats must have a class in the pool made at start
+  with a slot left for it (its ladder and reserved rasters, below), and an H.264 program's
+  largest picture must fit the picture memory it was given. Each class keeps one slot for a
+  switch within its format, which a reload's switch opens while the old session ends. Not for a
   program that passes its input through (its gates were made for its format).
 - **The PMT's video entry [built 2026-12-01]**: the codec (MPEG-2 to H.264 and back), an
   H.264 level, the captions (on, off, from the input, their language: the caption service
@@ -3205,14 +3209,109 @@ says (below). *restart*: refused.
   the CVCT's service location and what a receiver cached for the channel. A program made H.264
   takes picture memory from the spare slots; one made MPEG-2 takes one of the spare sessions
   of its format (below).
-- **What the arenas hold** (`[tuning.gpu] spare_sessions`, default 1): per format of the
-  MPEG-2 programs' ladders, one more MPEG-2 session than the plant needs, and one more H.264
-  picture slot of the plant's largest picture. A reload's plan is counted the way the arenas
-  were sized (`video::arena_configs`: each MPEG-2 program, its ladder's and rasters' reserves,
-  one session per format for a switch; each H.264 program's pictures), against what they
-  hold; a plan that does not fit is refused with the numbers (`reload::Limits::fit`). Measured
-  on bagel: the default adds 116 MB of device memory to a plant of three formats (364 to
-  480 MB).
+- **The pool of session memory [built 2026-12-02]** (`tb-pool`, `tb_m2v_encoder::pool`,
+  `video::pool_plan`). The encoder's device and host memory is one block each, allocated when
+  the hub starts; nothing is allocated from the driver on air. Until 2026-12-02 the block was
+  sized by opening every session the plant could need in a probe encoder and adding a quarter
+  and 64 MB "for batches made at run time", and batches were then laid out by first fit as
+  sessions opened. Now the block is a pool laid out once.
+
+  *What a batch is decides the shape.* A batch holds a fixed number of sessions of one format
+  as arrays over its sessions (one array of reference pictures for all of them, one of
+  coefficients, and so on), and the kernels run once per batch. So a session's memory is not
+  a range that a session of another format could use, a batch cannot grow, and sessions of
+  one format belong in one batch (64 batches of one session each would be 64 times the kernel
+  launches). The memory a 1080i program leaves when it steps down can therefore serve only
+  another 1080i session.
+
+  *The pool.* One **class** per format: one batch with a fixed number of equal **slots**, at
+  a place fixed at start. A program is an **owner**; in the class of each format it may code
+  (its ladder's rungs, and 720×480 for a following program with a 480i rung, §9.4.3) one slot
+  is its **home**, which no other owner can hold. The other slots of a class are **shared**:
+  one for a switch within the format (`video::SWITCHES`; the new session opens before the
+  old one ends, and the hub makes one switch at a time) and `[tuning.gpu] spare_sessions`
+  (default 1) for a program a reload adds or makes MPEG-2. When a switch within a format ends,
+  the slot the program keeps becomes its home and its old home a shared slot, so the class
+  has as many shared slots as before. A format without a class (a raster a program follows
+  its input to: 640, 544, 528, 352 × 480; 1440×1080) takes a **flexible region**: a region
+  for one batch of one session, `[tuning.gpu] raster_sessions` (default 2) of them sized for
+  640×480 and as many for 1440×1080 where a program could need one. A class is a raster,
+  not a display aspect: the 16:9 formats of 480 lines (704×480 and 720×480 as 16:9 frames,
+  §9.4.3) are sessions of the 704×480 and 720×480 classes, and a program's change between
+  4:3 and 16:9 at a raster is a switch within the class, which takes the class's shared
+  slot (the "one more 720×480 session" the arenas kept for it before the pool).
+
+  *What holds.* (1) No driver allocation on air: every batch lies in the block, at an offset
+  computed at start. (2) No two live sessions share memory: regions do not overlap, and a slot
+  has one holder. (3) A program can always return to its top rung, and (4) a step down is
+  never refused for memory, whatever steps of whatever programs came before and however many
+  are in progress: both are a request for the program's home in a class where it holds
+  nothing, and its home can be held by nobody else. A switch *within* a format (a reload that
+  restarts a session, the experiment's switch) is granted while a shared slot of the class is
+  free: with `S` shared slots, a refusal means `S` sessions are in shared slots, each one the
+  second session of a program in a switch within the format or the session of a program
+  without a home there. (5) Fragmentation: none to bound. A class's slots are equal and its
+  batch never moves; classes do not trade memory; a flexible region is whole or empty. Any
+  free slot of a class serves any request for the class. (6) Size: the block is the sum of
+  the classes' batches and the flexible regions, each rounded up to a page, as
+  `BatchLayout` sizes them; the same placement (`tb_pool::place`) gives the size and the
+  offsets, and `Encoder::set_pool` refuses a block smaller than its plan at start.
+
+  *Why not smaller.* With (3) and (4) as stated and batches as they are, a class needs a slot
+  for every program that may code its format: all of them can be in it at once (every
+  program stepped down; every following program on a 720×480 input), and the slots their
+  step left behind are owed back to them and fit nothing else. A pool that lent a stepped
+  program's memory to others would have to refuse a step up, or move a live session, which
+  is a switch a viewer sees. What the pool saves against the old rule is the quarter of
+  padding, the second batch the old count opened for a format when a program's own session
+  and its ladder's reserve asked for different capacities, and it serves the rasters that
+  took their memory from that padding out of regions with a number on them.
+
+  *Sizes*, device arena, sessions only, `spare_sessions = 1` (computed by `video::pool_plan`
+  and by the old rule on the same plans, 2026-12-02; not a measurement on a card):
+
+  | Line-up | Old rule | Pool |
+  |---|---|---|
+  | 16 × 1080i, 32 × 720p, 16 × 480i, default ladders (the plant test of 2026-12-02) | 4,626 MB (183 sessions) | 3,628 MB (184 slots, 4 regions) |
+  | the same with 1080i → 1440×1080 → 480i | 5,712 MB (201 sessions) | 4,399 MB (202 slots, 2 regions) |
+  | 2 × 1080i, 4 × 720p, 2 × 480i | 852 MB (29 sessions) | 754 MB (30 slots, 4 regions) |
+
+  A slot is 64.3 MB at 1080i, 48.2 MB at 1440×1080, 28.4 MB at 720p, 10.4 MB at 704×480 and
+  10.6 MB at 720×480 (device; a tenth of that on the host). The largest part a setting could
+  still remove is the 720×480 class (66 slots, 703 MB in the first line-up).
+
+  *What is checked, and how.* `crates/tb-pool/src/lib.rs` carries its specifications in
+  Verus; the flake check `tb-pool-verus` runs Verus 0.2026.11.29 on it (20 verified, 0
+  errors; no `assume`, `admit` or `external_body`). Proven there: `place` puts no two regions
+  on the same byte, each below the end it returns and on the alignment; every call of
+  `Class` keeps its invariant (a home is held by its owner or nobody; an owner has one home
+  at most; an owner holding a shared slot holds its home); `take` grants only a free slot and
+  changes only it, grants a free home to its owner, and refuses only when every shared slot
+  is held; `give`, `entitle` and `disentitle` change nobody else's entitlement and no other
+  slot's holder; the home of an entitled owner that holds nothing is free
+  (`lemma_owed_slot_is_free`). The server compiles the same file: Verus's macro erases the
+  specifications (crate `vstd` of the same release). Not proven by Verus, and covered by
+  tests instead: that the compiled code behaves as the verified source (random sequences in
+  `tb-pool`'s tests check the same statements on the build; Verus is built on Rust 1.100.0,
+  the workspace on its own toolchain); the counting step from "every shared slot is held"
+  to "as many switches are in progress as the class has shared slots" (`tb-pool` test
+  `steps_in_any_order_are_never_refused`); that a slot of a batch does not overlap another
+  inside the batch (assumed of the batch's layout, whose arrays are indexed by slot; it is
+  the layout the golden vectors pin); that the encoder
+  asks the ledger with an owner that is not `NONE` and gives back only what it holds
+  (checked at run time in `pool.rs`); the hub's count of slots per class
+  (`video::pool_counts`, tests `pool_tests`). `tb-m2v-encoder` test
+  `a_pool_grants_what_it_was_planned_for` and `totalblonder` test
+  `every_program_gets_every_format_of_its_ladder` run an encoder in a block of exactly the
+  plan's size. Not yet run on the plant.
+
+  A reload's plan is counted with the function that sized the classes (`video::pool_counts`:
+  each MPEG-2 program in each format it is entitled to, one slot per class for a switch),
+  against the slots made at start, and each H.264 program's pictures against the picture
+  slots; a plan that does not fit is refused with the numbers (`reload::Limits::fit`). The
+  encoders of tools and tests (`tb-m2venc`, `tb-pipe`, the timing of kernels) have no pool:
+  their batches are laid out by first fit as before, and the golden vectors record that
+  layout unchanged.
 - **Audio tracks [built 2026-12-01]** (`audio`: a track added or taken off, a track's codec,
   layout, rate, language and `input_track`; class *track*). Tracks are matched by PID (a
   track's PID is its place: `base + 4 + k`). Each track that changes is a step
@@ -3360,9 +3459,10 @@ says (below). *restart*: refused.
   counts it (the pool shrinks first): its floor is funded as an inelastic need is, the others
   lowered first, so `Σ mux rates ≤ pool` holds throughout (`tb-statmux` property test
   `the_pool_holds_across_random_membership_changes`). Once its floor is granted and the table
-  thread has built with it, the hub takes the carrier's slot, opens its session (from the
-  arenas' spare: `[tuning.gpu] spare_sessions` now also keeps room for the raster reserve of
-  an added program; a plan that does not fit is refused with the numbers, `Limits::fit`),
+  thread has built with it, the hub takes the carrier's slot, opens its session (shared
+  slots of the pool's classes become its homes: `[tuning.gpu] spare_sessions` in every class,
+  the 720×480 one included; a plan that does not fit is refused with the numbers,
+  `Limits::fit`),
   and with its first access unit, a key frame, announces it (`CarrierTables::announce`, the
   mux's `add_program`): the PAT, its PMT and the tables that change are valid before its
   first packet. A program added that passes its input has its passthrough made with its
@@ -3511,7 +3611,7 @@ invalid or failed: the file on disk is not what runs), in `GET /api/config`'s `r
 |---|---|
 | Programs and carriers are vectors indexed by place, in threads and metric labels (the hub's sessions, the statmux's programs, the mux's programs, the audio tracks, the table thread's lineups) | **Keyed by id** (`crate::ids`, 2026-12-01): a program is a `ProgramId` (given once per process; kept by a reload for a program that stays on its carrier at its number, `ids::carry`), a carrier its `CarrierId`, a track its `TrackId` (program and PID). Every `CarrierMsg`, every call into `tb-mux` (`ProgramKey`, audio by PID) and `tb-statmux` (`ProgramKey`), the audio tracks, the PMT switches (by program number and PID), the hub's statmux (per carrier id), the overload governor and the live wiring use them. Metric labels say the program number. Programs join and leave by reload (below) |
 | The hub's tick is the shortest period of the formats at start | `Limits::tick`: a format that is not a whole number of ticks is refused |
-| The GPU arenas are sized at start for every rung and reserved raster | **Counted** (2026-12-01): the arenas hold `[tuning.gpu] spare_sessions` more sessions per format and H.264 picture slots; `Limits::fit` counts the new plan per format the way they were sized and refuses with the numbers; one session per format is reserved for a reload's switch, which is serialized, and a program is not switched again until its last switch's stream has been on air half a second |
+| The GPU arenas are sized at start for every rung and reserved raster | **Counted** (2026-12-01; a pool of slots since 2026-12-02, above): the classes hold `[tuning.gpu] spare_sessions` more slots per format, and there are as many more H.264 picture slots; `Limits::fit` counts the new plan per format the way they were sized and refuses with the numbers; one session per format is reserved for a reload's switch, which is serialized, and a program is not switched again until its last switch's stream has been on air half a second |
 | A program's PMT video entry (stream_type, AVC level, caption service descriptor) is fixed | **Dynamic** (2026-12-01): held in the tables, switched at the new stream's first access unit |
 | The statmux controller's program list, floors and weights | Limits through `set_limits` (floors checked against the pool), tuning through `set_tuning`; membership through `add_program` (funded as a need, others lowered first) and `remove_program` (the share back at the last access unit's DTS), 2026-12-01 |
 | The overload governor exists only with a ladder and `enabled` | It is always made (off, or with nothing to step, it decides nothing), and takes new settings (`set_plan`) |
