@@ -988,3 +988,250 @@ fn keep_zero_leaves_intra_dc_only() {
         }
     }
 }
+
+// ---- IEEE Std 1180-1990: accuracy of the inverse transform (H.262 Annex A) ----------------
+
+/// The random numbers of IEEE 1180-1990 (its C listing): uniform in `-l ..= h`.
+struct Rand1180(u32);
+
+impl Rand1180 {
+    fn next(&mut self, l: i32, h: i32) -> i32 {
+        self.0 = self.0.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        let i = self.0 & 0x7fff_fffe;
+        let x = f64::from(i) / f64::from(0x7fff_ffff_u32) * f64::from(l + h + 1);
+        x as i32 - l
+    }
+}
+
+/// `cos((2x + 1) u pi / 16) C(u) / 2`: the 8-point transform of H.262 Annex A in `f64`.
+fn basis() -> [[f64; 8]; 8] {
+    core::array::from_fn(|x| {
+        core::array::from_fn(|u| {
+            let c = if u == 0 { 0.5_f64.sqrt() } else { 1.0 };
+            0.5 * c
+                * (f64::from((2 * x as u32 + 1) * u as u32) * core::f64::consts::PI / 16.0).cos()
+        })
+    })
+}
+
+/// The reference forward transform: `f64`, rounded to the nearest integer, clipped to the
+/// coefficient range of H.262 (-2048 ..= 2047).
+fn fdct_f64(px: &[i32; 64]) -> [i32; 64] {
+    let b = basis();
+    core::array::from_fn(|i| {
+        let (v, u) = (i / 8, i % 8);
+        let mut s = 0.0;
+        for y in 0..8 {
+            for x in 0..8 {
+                s += f64::from(px[y * 8 + x]) * b[x][u] * b[y][v];
+            }
+        }
+        ((s + 0.5).floor() as i32).clamp(-2048, 2047)
+    })
+}
+
+/// The reference inverse transform: `f64`, rounded, clipped to -256 ..= 255.
+fn idct_f64(f: &[i32; 64]) -> [i32; 64] {
+    let b = basis();
+    core::array::from_fn(|i| {
+        let (y, x) = (i / 8, i % 8);
+        let mut s = 0.0;
+        for v in 0..8 {
+            for u in 0..8 {
+                s += f64::from(f[v * 8 + u]) * b[x][u] * b[y][v];
+            }
+        }
+        ((s + 0.5).floor() as i32).clamp(-256, 255)
+    })
+}
+
+/// The kernel's inverse transform of a block as `k_recon` applies it (rows, then columns,
+/// `floor(x + 0.5)`, clipped to -256 ..= 255), on the port of `idct8` above.
+fn idct_port(f: &[i32; 64]) -> [i32; 64] {
+    let mut g: [f32; 64] = core::array::from_fn(|i| f[i] as f32);
+    for v in 0..8 {
+        let row: [f32; 8] = core::array::from_fn(|u| g[v * 8 + u]);
+        g[v * 8..v * 8 + 8].copy_from_slice(&idct8(&row));
+    }
+    let mut out = [0i32; 64];
+    for x in 0..8 {
+        let t: [f32; 8] = core::array::from_fn(|v| g[v * 8 + x]);
+        let o = idct8(&t);
+        for y in 0..8 {
+            out[y * 8 + x] = ((o[y] + 0.5).floor() as i32).clamp(-256, 255);
+        }
+    }
+    out
+}
+
+/// Mismatch control as H.262 7.4.4 words it: when the sum of the 64 coefficients is even,
+/// F[7][7] becomes F[7][7] - 1 if it is odd and F[7][7] + 1 if it is even.
+fn mismatch_7_4_4(f: &[i32; 64]) -> [i32; 64] {
+    let mut o = *f;
+    if f.iter().sum::<i32>() % 2 == 0 {
+        o[63] += if f[63] % 2 != 0 { -1 } else { 1 };
+    }
+    o
+}
+
+/// `k_recon` on these coefficient blocks as non-intra blocks at quantiser_scale 1, where the
+/// reconstructed coefficient of level `l` is `l` (7.4.2.3: `(2 l + sign) * 16 * 1 / 32`), over
+/// a flat prediction `pred`: the reconstructed blocks. The kernel applies mismatch control
+/// itself.
+fn recon_blocks(blocks: &[[i32; 64]], pred: u8) -> Vec<[u8; 64]> {
+    let side = (blocks.len().div_ceil(6) as f64).sqrt().ceil() as i32;
+    let mut c = random_case(7, side, side, false, &[0]);
+    assert_eq!(
+        c.t.qscale[1], 1,
+        "quantiser_scale_code 1 is quantiser_scale 1"
+    );
+    let (nmbtot, g) = (c.nmbtot(), c.g);
+    c.info.fill(MbInfo {
+        mode: MODE_FWD,
+        ..MbInfo::default()
+    });
+    c.predbuf.fill(pred);
+    c.lev.fill(0);
+    c.nzmask.fill(0);
+    c.nz.fill(0);
+    c.mbq.fill(1);
+    let ras = c.t.scan_ras[g.alt_scan as usize];
+    // block i of the list is block i % 6 of macroblock i / 6
+    let at = |i: usize| (i % 6) * nmbtot + i / 6;
+    for (i, f) in blocks.iter().enumerate() {
+        let blkn = at(i);
+        let mut k = 0;
+        for p in 0..64 {
+            let v = f[usize::from(ras[p])];
+            if v != 0 {
+                c.nzmask[blkn] |= 1 << p;
+                c.lev[lev_at(blkn) + lev_idx(k)] = v as i16;
+                k += 1;
+            }
+        }
+        c.nz[blkn] = u8::from(k != 0);
+    }
+    let d = run_device(&c, Upto::ReconOnly);
+    let rec = usize::from(c.par[0].rec);
+    (0..blocks.len())
+        .map(|i| {
+            let (b, mb) = (i % 6, i / 6);
+            let (pw, ph, x0, y0) = blk(&g, b, mb);
+            let plane = match b {
+                0..4 => &d.ref_y,
+                4 => &d.ref_u,
+                _ => &d.ref_v,
+            };
+            let base = rec * c.n() * pw * ph + x0;
+            core::array::from_fn(|j| plane[base + (y0 + j / 8) * pw + j % 8])
+        })
+        .collect()
+}
+
+/// The kernel's inverse transform of blocks whose coefficient sums are odd (so that its
+/// mismatch control leaves them alone), from two reconstructions over flat predictions of 0
+/// and 255: every value in -255 ..= 255 exactly (a value of -256 reads as -255).
+fn idct_kernel(blocks: &[[i32; 64]]) -> Vec<[i32; 64]> {
+    let (lo, hi) = (recon_blocks(blocks, 0), recon_blocks(blocks, 255));
+    lo.iter()
+        .zip(&hi)
+        .map(|(a, b)| core::array::from_fn(|j| i32::from(a[j]) + i32::from(b[j]) - 255))
+        .collect()
+}
+
+/// The figures of IEEE 1180-1990 section 3 for one set of blocks.
+#[derive(Debug, Default, Clone, Copy)]
+struct Accuracy {
+    /// Largest difference of any sample (limit 1).
+    peak: i32,
+    /// Largest mean square error of a sample position (limit 0.06).
+    worst_mse: f64,
+    /// Mean square error over all samples (limit 0.02).
+    mse: f64,
+    /// Largest absolute mean error of a sample position (limit 0.015).
+    worst_mean: f64,
+    /// Absolute mean error over all samples (limit 0.0015).
+    mean: f64,
+}
+
+impl Accuracy {
+    fn of(got: &[[i32; 64]], want: &[[i32; 64]]) -> Self {
+        let n = got.len() as f64;
+        let (mut sq, mut sum) = ([0f64; 64], [0f64; 64]);
+        let mut a = Accuracy::default();
+        for (g, w) in got.iter().zip(want) {
+            for j in 0..64 {
+                let e = g[j] - w[j];
+                a.peak = a.peak.max(e.abs());
+                sq[j] += f64::from(e * e);
+                sum[j] += f64::from(e);
+            }
+        }
+        a.worst_mse = sq.iter().fold(0.0, |m, v| m.max(v / n));
+        a.mse = sq.iter().sum::<f64>() / (64.0 * n);
+        a.worst_mean = sum.iter().fold(0.0, |m, v| m.max((v / n).abs()));
+        a.mean = (sum.iter().sum::<f64>() / (64.0 * n)).abs();
+        a
+    }
+    fn passes(&self) -> bool {
+        self.peak <= 1
+            && self.worst_mse <= 0.06
+            && self.mse <= 0.02
+            && self.worst_mean <= 0.015
+            && self.mean <= 0.0015
+    }
+}
+
+/// IEEE Std 1180-1990, which H.262 Annex A names for the accuracy of the inverse transform:
+/// 10 000 random blocks in each of the ranges (-256, 255), (-5, 5) and (-300, 300), and the
+/// same with the sign of every sample changed, through the reference forward transform; the
+/// inverse transform under test against the reference inverse transform in `f64`.
+///
+/// Under test, on every set: the port of the kernel's transform on the blocks as the
+/// procedure makes them (the figures of the standard), and `k_recon` itself on the same
+/// blocks after mismatch control (7.4.4), which is what a decoder's transform is given in
+/// MPEG-2: the kernel must equal the port there bit for bit (so the figures of the port are
+/// the kernel's) and must toggle exactly the coefficient the clause names.
+#[test]
+#[allow(clippy::print_stderr, reason = "the figures are the test's report")]
+fn inverse_transform_meets_ieee_1180() {
+    assert_eq!(idct_port(&[0; 64]), [0; 64], "zero in, zero out");
+    for (l, h) in [(256, 255), (5, 5), (300, 300)] {
+        for negate in [false, true] {
+            let mut rng = Rand1180(1);
+            let blocks: Vec<[i32; 64]> = (0..10_000)
+                .map(|_| {
+                    let px: [i32; 64] = core::array::from_fn(|_| {
+                        let v = rng.next(l, h);
+                        if negate { -v } else { v }
+                    });
+                    fdct_f64(&px)
+                })
+                .collect();
+            let want: Vec<[i32; 64]> = blocks.iter().map(idct_f64).collect();
+            let port: Vec<[i32; 64]> = blocks.iter().map(idct_port).collect();
+            let pure = Accuracy::of(&port, &want);
+
+            // the kernel, on the blocks a decoder would transform
+            let odd: Vec<[i32; 64]> = blocks.iter().map(mismatch_7_4_4).collect();
+            let kernel = idct_kernel(&odd);
+            let clip = |b: [i32; 64]| b.map(|v| v.max(-255));
+            let port_odd: Vec<[i32; 64]> = odd.iter().map(|b| clip(idct_port(b))).collect();
+            assert!(kernel == port_odd, "({l}, {h}): k_recon is not the port");
+            let want_odd: Vec<[i32; 64]> = odd.iter().map(|b| clip(idct_f64(b))).collect();
+            let mpeg = Accuracy::of(&kernel, &want_odd);
+            // and its own mismatch control: the blocks before it give the same pictures
+            assert!(
+                idct_kernel(&blocks) == kernel,
+                "({l}, {h}): k_recon's mismatch control is not 7.4.4"
+            );
+            eprintln!(
+                "IEEE 1180 ({l}, {h}) sign {}: {pure:?}",
+                if negate { "-" } else { "+" }
+            );
+            eprintln!("   k_recon after 7.4.4: {mpeg:?}");
+            assert!(pure.passes(), "({l}, {h}) negate {negate}: {pure:?}");
+            assert!(mpeg.passes(), "({l}, {h}) negate {negate}: {mpeg:?}");
+        }
+    }
+}
