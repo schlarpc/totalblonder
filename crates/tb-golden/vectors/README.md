@@ -17,7 +17,7 @@ regenerates them (below) and the diff of the vectors is part of the change's rev
 | `interlaced.jsonl` | 176x144 interlaced (coded height 160), 24 frames, overlapped upload, captions, a rate change inside a GOP |
 | `shed.jsonl` | Two staggered sessions, 30 frames each; pictures given up at random (`--force-shed`) and one session held for six frames: repeats, missed and off-grid key frames |
 | `skip.jsonl` | 176x144 noise at 132 kbit/s (the floor of the buffer guarantee), smallest buffer, a key frame every second picture: rung 36 (no coefficients) where that fits the buffer, the all-skipped rung 37 and I pictures replaced by P pictures where it does not |
-| `deadline.jsonl` | Three staggered sessions with a real deadline (`--test-deadline 1025000`: 1.025 ms of the reference adapter's step clock, 1 ms of it the margin): the budget path of the deadline policy, pictures given up by budget and rotation |
+| `deadline.jsonl` | Three staggered sessions with a real deadline (`--test-deadline 1025000`: 1.025 ms of the reference adapter's step clock, 1 ms of it the margin): the budget path of the deadline policy, every tick past the warm-up coded at reduced effort (without the second motion pass) and pictures given up by budget and rotation |
 | `churn.jsonl` | A running session beside a pool of three interlaced sessions opened and closed at run time (`--churn 5:15`, two slots per batch, empty batches reaped after three ticks): batches laid out in the arena and given back, four batches in all |
 | `devin.jsonl` | 184x144 frames written on the device (`--input-mode dev`: the driver copies them from the clip held there; the encoder pads the columns) |
 | `twofmt.jsonl` | Two formats in one encoder (176x144 progressive with captions, 176x144 interlaced): two batches in every phase |
@@ -159,9 +159,9 @@ reproduce `queue`, `t`, `chg`, `cap` and `room` exactly.
 | Kind | Written by | Fields |
 |---|---|---|
 | `tick` | `Encoder::begin_tick`, on entry | `tick`, `deadline` (given or not), `rng` (state of the test hook's generator before the tick), `force_shed` |
-| `shed_hist` | same | `rate_hist`: the policy's throughput history. Measured: differs between runs |
+| `shed_hist` | same | `rate_hist`: the policy's throughput history (work per second: macroblocks, and the second motion pass's cost on those it ran on). Measured: differs between runs. Once the pass's cost was sampled also `pass_hist`, the samples (newest first, five at most); an encoder that never shed effort writes the record as it was |
 | `shed_cand` | `Encoder::plan_shed`, per candidate, in collection order | `tick`, `s`, `class` (0 B, 1 P, 2 key), `mbs`, `rot`, `priority`, `have_ref` |
-| `shed_budget` | `Encoder::plan_shed` (`ShedState::plan_with_budget`), real-deadline path only | `budget`, `rate`, `allowed`, `mbs`. Measured |
+| `shed_budget` | `Encoder::plan_shed` (`ShedState::plan_with_budget`), real-deadline path only | `budget`, `rate`, `allowed`, `mbs`; `pass` (the candidates' macroblocks the second motion pass would run on), `pass_cost` (its cost planned with, in units of a macroblock's other work: the work at full effort is `mbs + pass_cost * pass`), `reduced` (1: the tick is coded at reduced effort, its `k_mvsmooth` launched with no neighbor to try; the `op` records do not say so, a launch being recorded by kernel, grid and block). Measured |
 | `shed` | `Encoder::plan_shed`, after the decision | `tick`, `candidates`, `shed_count`, `shed` (sessions that give up their picture), `rng` after |
 | `begin` | `Batch::begin`, per picture to code | `tick`, `s`, `b`, `slot`, `type`, `key`, `disp`, `coded`, `t` (picture time, seconds), `dec` (the same on the decoding clock in display units: what the buffer model takes), `cbr`, `e_before`, `cap`, `rate`, `ticket`, `fixed_q`, state before the picture: `floor_hist`, `avg_act`, `last_qs`, `newer`, `ref_disp`, `last_dist_f`, `last_dist_b`; `aq`, `tff`; `par`: the `SessPar` record that goes to the device |
 | `lists` | `Batch::begin` | `tick`, `b`, `code`, `intra`, `me`: the session lists (slots) |
@@ -174,7 +174,7 @@ reproduce `queue`, `t`, `chg`, `cap` and `room` exactly.
 | `pass_out` | same, at every way out | `action` (`accept` or `again`), and the state after: `type`, `key`, `rung`, `keep`, `want_pred`, `code`, `frac`, `nzpred`, `tries`, `violations`, `isub`, `theta`, `hdr`, `rowq` |
 | `finish` | `Batch::finish_gpu` | `tick`, `b`, `out_words`, `outpos` (per coded picture: first word, words reserved) |
 | `au` | `Batch::collect` and `Session::host_repeat` | the access unit: `tick`, `s`, `coded`, `disp`, `type`, `position_type` (the type the GOP structure gave the frame), `key`, `off_grid`, `repeat`, `key_missed`, `len`, `fnv` (FNV-1a 64 of the bytes), `pts`, `dts`, `avg_q`, `complexity`, `bits`, `rate`, `ticket`, `queue`, `room`, `cap`, `rung`, `tries`, `intra`, `field`, `slice_bytes`, `tex_bits`; the session after it: `cbr`, `theta`, `mdl_hdr`, `X`, `R`, `left`, `floor_hist`, `last_rung`, `last_qs`, `avg_act`, `violations`, `newer`, `ref_disp`, `dup`, `have_ref`, `rekey`, `tref_base`; `rowq` (coded pictures); `data`: the whole access unit (headers and slices), when it is at most 65536 bytes, which is every picture of the committed cases |
-| `tick_end` | `Encoder::end_tick`, when the tick coded something | `mbs`, `seconds`, `rate_hist`. Measured (deterministic on the reference adapter) |
+| `tick_end` | `Encoder::end_tick`, when the tick coded something | `mbs`, `seconds`, `rate_hist`. Measured (deterministic on the reference adapter). In a tick at reduced effort, and in every tick once the pass's cost was sampled, also `pass` (the macroblocks coded that the second motion pass is configured for), `reduced` and `pass_hist` (after the tick) |
 
 ### Device operations
 

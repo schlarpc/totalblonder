@@ -492,6 +492,9 @@ pub struct TickStats {
     pub candidates: u32,
     /// Pictures it gave up.
     pub shed: u32,
+    /// The effort it had the tick coded at: reduced when the tick would not have fitted at
+    /// full effort ([`crate::shed`]).
+    pub effort: Effort,
     /// Correction rounds of the quantization.
     pub rounds: u32,
     /// Pictures quantized again, summed over the rounds.
@@ -515,6 +518,9 @@ pub struct SessionStats {
     pub keys_missed: u64,
     /// Pictures given up by the deadline policy.
     pub shed: u64,
+    /// Pictures coded at reduced effort by the deadline policy: P and B pictures of ticks
+    /// that ran without the second pass of the motion search the session is configured for.
+    pub reduced: u64,
     /// Pictures that became repeats because their plan failed.
     pub failed: u64,
     /// Bits of all access units.
@@ -622,7 +628,8 @@ pub struct Encoder {
     /// The extents the batches lie in ([`Encoder::set_extents`]); without them a batch is
     /// laid out where the arenas have room when a session needs one.
     ext: Option<extents::Extents>,
-    /// The tick before gave a picture up or failed: this one moves no session.
+    /// The tick before gave a picture up, was coded at reduced effort or failed: this one
+    /// moves no session.
     behind: bool,
     batches: Vec<Batch>,
     /// Ascending by id.
@@ -977,6 +984,7 @@ impl Encoder {
             repeats: 0,
             keys_missed: 0,
             shed_count: 0,
+            reduced: 0,
             failed: 0,
             pictures: 0,
             rc,
@@ -1602,6 +1610,11 @@ impl Encoder {
             });
             self.gold.put("shed_hist", |r| {
                 r.i("tick", tick).da("rate_hist", sh.rate_hist);
+                // (only once the cost of the second motion pass was sampled: the records of
+                // an encoder that never shed effort are what they were)
+                if sh.pass_n > 0 {
+                    r.da("pass_hist", sh.pass_hist[..sh.pass_n].iter().copied());
+                }
             });
         }
         self.plan_shed(now, deadline);
@@ -1614,7 +1627,7 @@ impl Encoder {
             for b in &mut self.batches {
                 b.select(&mut self.sessions, true, &mut self.scratch, &mut self.gold);
             }
-            self.end_tick(now, 0.0);
+            self.end_tick(now, 0.0, 0.0);
             return Step::Done;
         }
         if self.opt.overlap && !self.opt.frames_event {
@@ -1657,6 +1670,7 @@ impl Encoder {
                 {
                     continue;
                 }
+                let mbs = f64::from(b.nmb());
                 self.cands.push(Candidate {
                     session: s.id,
                     priority: s.cfg.priority,
@@ -1665,9 +1679,12 @@ impl Encoder {
                         PicType::P => 1,
                         PicType::I => 2,
                     },
-                    mbs: f64::from(b.nmb()),
-                    // (no effort to shed yet: the policy gives pictures up, as before)
-                    pass: 0.0,
+                    mbs,
+                    pass: match t {
+                        PicType::I => 0.0,
+                        _ if self.opt.shed_effort && b.lay.geo.smooth > 0 => mbs,
+                        _ => 0.0,
+                    },
                     first: !s.have_ref,
                 });
                 if self.gold.on() {
@@ -1713,6 +1730,7 @@ impl Encoder {
         }
         self.stats.candidates = self.cands.len() as u32;
         self.stats.shed = n;
+        self.stats.effort = budget.map_or(Effort::Full, |b| b.effort);
         if self.gold.on() {
             let steps = self.shed.steps;
             if let Some(b) = budget {
@@ -1721,7 +1739,10 @@ impl Encoder {
                         .d("budget", b.budget)
                         .d("rate", b.rate)
                         .d("allowed", b.allowed)
-                        .d("mbs", b.mbs);
+                        .d("mbs", b.mbs)
+                        .d("pass", b.pass)
+                        .d("pass_cost", b.pass_cost)
+                        .b("reduced", b.effort == Effort::Reduced);
                 });
             }
             // in the order of the batches and their slots
@@ -1755,6 +1776,7 @@ impl Encoder {
         }
         self.setup(host, plan);
         self.run_moves(plan);
+        let effort = self.stats.effort;
         let Self {
             opt,
             batches,
@@ -1783,13 +1805,13 @@ impl Encoder {
         for b in batches.iter_mut() {
             gold.at(plan);
             b.select(sessions, false, scratch, gold);
-            b.begin(sessions, opt, host, plan, gold);
+            b.begin(sessions, opt, effort, host, plan, gold);
         }
         if overlap {
             plan.main(Op::Record(EventId::PARAMS));
         }
         for b in batches.iter() {
-            b.launch_begin(plan);
+            b.launch_begin(plan, effort);
         }
         if overlap {
             // while the device works on this tick
@@ -1919,12 +1941,13 @@ impl Encoder {
                     self.fail_tick(lost, false, now);
                     return Step::Done;
                 }
-                let mut mbs = 0.0;
+                let (mut mbs, mut pass) = (0.0, 0.0);
                 for b in &mut self.batches {
                     mbs += b.na() as f64 * f64::from(b.nmb());
+                    pass += b.pass_mbs();
                     b.collect(&mut self.sessions, host, &mut self.spare, &mut self.gold);
                 }
-                self.end_tick(now, mbs);
+                self.end_tick(now, mbs, pass);
                 Step::Done
             }
         }
@@ -2009,22 +2032,34 @@ impl Encoder {
         self.moves_done(false);
         self.lost |= lost;
         self.stats.failed = true;
-        self.end_tick(now, 0.0);
+        self.end_tick(now, 0.0, 0.0);
     }
 
-    /// The end of `Encoder::step`.
-    fn end_tick(&mut self, now: Nanos, mbs: f64) {
+    /// The end of `Encoder::step`. `mbs`: the macroblocks the tick coded; `pass`: those of
+    /// them the second pass of the motion search is configured for.
+    fn end_tick(&mut self, now: Nanos, mbs: f64, pass: f64) {
         self.stats.mbs = mbs;
-        // What the deadline policy plans with: macroblocks per second of this tick.
+        // What the deadline policy plans with: the work per second of this tick, and from a
+        // tick at each effort what the second motion pass costs.
         let seconds = now.0.saturating_sub(self.t0.0) as f64 * 1e-9;
-        self.shed.observe(mbs, 0.0, seconds, Effort::Full);
+        let effort = self.stats.effort;
+        // (with the policy's effort step off, no tick is at reduced effort and none is to
+        // be compared with one)
+        let pass = if self.opt.shed_effort { pass } else { 0.0 };
+        self.shed.observe(mbs, pass, seconds, effort);
         if mbs > 0.0 && self.gold.on() {
-            let (tick, hist) = (self.gold.tick(), self.shed.rate_hist);
+            let (tick, sh) = (self.gold.tick(), self.shed);
             self.gold.put("tick_end", |r| {
                 r.i("tick", tick)
                     .d("mbs", mbs)
                     .d("seconds", seconds.max(1e-6))
-                    .da("rate_hist", hist);
+                    .da("rate_hist", sh.rate_hist);
+                // (as `shed_hist`: only where effort was shed)
+                if effort == Effort::Reduced || sh.pass_n > 0 {
+                    r.d("pass", pass)
+                        .b("reduced", effort == Effort::Reduced)
+                        .da("pass_hist", sh.pass_hist[..sh.pass_n].iter().copied());
+                }
             });
         }
         for si in 0..self.sessions.len() {
@@ -2037,7 +2072,10 @@ impl Encoder {
             b.idle_steps = if b.used > 0 { 0 } else { b.idle_steps + 1 };
         }
         self.shed.steps += 1;
-        self.behind = self.stats.shed > 0 || self.stats.failed;
+        // (a tick at reduced effort had no time to spare either: before the policy had an
+        // effort to shed it would have given a picture up)
+        self.behind =
+            self.stats.shed > 0 || self.stats.failed || self.stats.effort == Effort::Reduced;
         self.state = State::Idle;
     }
 
@@ -2214,6 +2252,7 @@ impl Encoder {
                 repeats: se.repeats,
                 keys_missed: se.keys_missed,
                 shed: se.shed_count,
+                reduced: se.reduced,
                 failed: se.failed,
                 total_bits: se.total_bits,
                 rate: se.rc.stats,
@@ -2265,6 +2304,7 @@ impl Encoder {
         se.repeats = snap.stats.repeats;
         se.keys_missed = snap.stats.keys_missed;
         se.shed_count = snap.stats.shed;
+        se.reduced = snap.stats.reduced;
         se.failed = snap.stats.failed;
         se.total_bits = snap.stats.total_bits;
         se.shown = snap.stats.shown;

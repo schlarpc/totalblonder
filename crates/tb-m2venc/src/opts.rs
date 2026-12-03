@@ -22,7 +22,8 @@ tb-m2venc [group options] [--group [group options]]... [global options]
  global: [--device cuda|hip|ref] [--gpu ORDINAL] [--check-arena] [--device-timeout S]
          [--conformance h262|a53|scte43-64qam|scte43-256qam]  (every session; default
          scte43-256qam: a configuration outside the profile is refused)
-         [--input-mode host|dev] [--deadline] [--force-shed P:SEED] [--hold G:S:FROM:TO]
+         [--input-mode host|dev] [--deadline] [--shed-effort 0|1] [--force-shed P:SEED]
+         [--hold G:S:FROM:TO]
          [--churn SEED:OPS_PER_S[:naive|reserve]] [--churn-chunk K] [--reap-after TICKS]
          [--oplog f.txt] [--arena MB]
          [--driver-churn MIB[:PERIOD_MS]]  (cuda|hip: a second thread allocates, holds for
@@ -253,6 +254,9 @@ pub struct Opts {
     pub test_progressive: u64,
     /// `--force-shed P:SEED` (seed 1 without the option, as in the C++ driver).
     pub force_shed: (f64, u64),
+    /// `--shed-effort 0|1`: the deadline policy sheds effort (the second motion pass) before
+    /// pictures (1, the default), or pictures only.
+    pub shed_effort: bool,
     /// `--hold`.
     pub hold: Option<Hold>,
     /// `--churn`.
@@ -314,6 +318,7 @@ impl Default for Opts {
             test_deadline_ns: 0,
             test_progressive: 0,
             force_shed: (0.0, 1),
+            shed_effort: true,
             hold: None,
             churn: None,
             churn_chunk: 4,
@@ -468,6 +473,7 @@ pub fn parse(args: &[String]) -> Result<Opts, OptError> {
             "--test-deadline" => o.test_deadline_ns = num(a, val()?)?,
             "--test-progressive" => o.test_progressive = num(a, val()?)?,
             "--force-shed" => o.force_shed = pair(a, val()?, ':')?,
+            "--shed-effort" => o.shed_effort = flag01(a, val()?)?,
             "--hold" => {
                 let v = val()?;
                 let f: Vec<&str> = v.split(':').collect();

@@ -19,8 +19,8 @@
 //! before that upload has completed: an extent is not given to another kind while a plan is
 //! in flight, and the host slab of an extent is its own).
 //!
-//! **While the encoder is behind** (the tick before gave a picture up, or failed) nothing is
-//! moved: a move is never worth a picture.
+//! **While the encoder is behind** (the tick before gave a picture up, was coded at reduced
+//! effort, or failed) nothing is moved: a move is never worth a picture.
 
 use tb_device::{DevBuf, HostBuf, Op, Plan};
 use tb_pool::extents::{MovePlan, Place, Pool};

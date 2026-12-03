@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use tb_device::{ArenaSizes, DevBuf, DeviceError, HostBuf, Nanos, Op, Plan, StreamId};
 use tb_m2v_encoder::layout::geometry;
+use tb_m2v_encoder::shed::Effort;
 use tb_m2v_encoder::{
     AccessUnit, Encoder, EncoderError, EncoderOptions, FrameSource, SessionConfig, SessionId,
 };
@@ -304,6 +305,7 @@ pub fn encoder_options(o: &Opts) -> EncoderOptions {
         // The C++ driver always seeded the hook's generator (seed 1 without the option);
         // probability 0 leaves the hook off.
         force_shed: Some(o.force_shed),
+        shed_effort: o.shed_effort,
         split_plans: true,
         ..EncoderOptions::default()
     }
@@ -891,6 +893,7 @@ pub fn run<D: TickDevice>(o: &Opts, dev: D, console: &mut dyn Write) -> Result<O
     let mut kernel_before: Vec<u64> = eng.dev().kernel_ns().to_vec();
     let mut kernel_ticks: Vec<Vec<f64>> = vec![Vec::new(); kernel_before.len()];
     let (mut late, mut late_dl, mut late_op, mut op_ticks) = (0u64, 0u64, 0u64, 0u64);
+    let mut reduced_ticks = 0u64;
     let (mut worst_tick, mut sum_tick) = (0.0f64, 0.0f64);
     let load0 = loadavg();
     let mut tot = Totals::default();
@@ -1289,7 +1292,7 @@ pub fn run<D: TickDevice>(o: &Opts, dev: D, console: &mut dyn Write) -> Result<O
             writeln!(
                 f,
                 "{t} {:.3} {} {} {} {:.3} {:.3} {:.3} {:.3} {} {} {} {:.3} {:.3} {} {ops} \
-                 {op_ms:.3} {} {}",
+                 {op_ms:.3} {} {} {}",
                 1e3 * dt,
                 tick_mb[1],
                 tick_mb[2],
@@ -1306,6 +1309,7 @@ pub fn run<D: TickDevice>(o: &Opts, dev: D, console: &mut dyn Write) -> Result<O
                 stats.shed,
                 stats.candidates,
                 u8::from(is_late),
+                u8::from(stats.effort == Effort::Reduced),
             )
             .map_err(|source| RunError::Io {
                 path: path.clone(),
@@ -1343,6 +1347,9 @@ pub fn run<D: TickDevice>(o: &Opts, dev: D, console: &mut dyn Write) -> Result<O
             }
             if is_late {
                 late_dl += 1;
+            }
+            if stats.effort == Effort::Reduced {
+                reduced_ticks += 1;
             }
             if ops > 0 {
                 op_ticks += 1;
@@ -1414,6 +1421,7 @@ pub fn run<D: TickDevice>(o: &Opts, dev: D, console: &mut dyn Write) -> Result<O
     let video_s = groups[0].frames as f64 / g0.fps();
     let mut rate = tb_m2v_encoder::SessionStats::default().rate;
     let (mut room_min, mut bits_all, mut shed_total) = (1e18f64, 0.0f64, 0u64);
+    let mut reduced_total = 0u64;
     let mut s0_cbr = false;
     let mut group_reports = Vec::with_capacity(groups.len());
     let enc = eng.enc();
@@ -1438,6 +1446,7 @@ pub fn run<D: TickDevice>(o: &Opts, dev: D, console: &mut dyn Write) -> Result<O
             }
             bits += snap.stats.total_bits;
             shed_total += snap.stats.shed;
+            reduced_total += snap.stats.reduced;
             if gi == 0 && s == 0 {
                 s0_cbr = snap.rc.cbr;
             }
@@ -1506,6 +1515,10 @@ pub fn run<D: TickDevice>(o: &Opts, dev: D, console: &mut dyn Write) -> Result<O
         load_after: load1,
         repeats: tot.repeats,
         shed: shed_total,
+        reduced: reduced_total,
+        reduced_ticks,
+        pass_cost: eng.enc().shed_state().pass_cost(),
+        pass_samples: eng.enc().shed_state().pass_n as u64,
         keys_missed: tot.keys_missed,
         shown: tot.shown,
         churn: o.churn.is_some(),

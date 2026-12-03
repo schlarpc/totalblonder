@@ -107,6 +107,16 @@ pub struct Report {
     pub repeats: u64,
     /// Pictures given up by the deadline policy.
     pub shed: u64,
+    /// Pictures it had coded at reduced effort (without the second motion pass), over the
+    /// whole run,
+    pub reduced: u64,
+    /// and the timed ticks it had coded so.
+    pub reduced_ticks: u64,
+    /// What the policy learned the second motion pass to cost, in units of a macroblock's
+    /// other work (the median of its last samples; 0 with none),
+    pub pass_cost: f64,
+    /// and how many samples that is of (five at most).
+    pub pass_samples: u64,
     pub keys_missed: u64,
     /// Access units by display duration in display units (index 1, 2, 3): fields of an
     /// interlaced session, frame periods of a progressive one. Film mode shows as pictures of
@@ -289,12 +299,17 @@ impl Report {
         let _ = writeln!(
             s,
             "repeated pictures (made on the host) {} of {} = {:.2}%, of them by the deadline \
-             policy {}; key frames missed {}",
+             policy {}; key frames missed {}; at reduced effort {} pictures, {} ticks (the \
+             second motion pass learned at {:.4} of a macroblock, {} samples)",
             self.repeats,
             self.pictures,
             100.0 * self.repeats as f64 / pics,
             self.shed,
-            self.keys_missed
+            self.keys_missed,
+            self.reduced,
+            self.reduced_ticks,
+            self.pass_cost,
+            self.pass_samples
         );
         if self.shown[3] > 0 {
             let _ = writeln!(
@@ -442,11 +457,17 @@ impl Report {
         );
         let _ = writeln!(
             s,
-            " \"repeats\":{},\"shed\":{},\"keys_missed\":{},\"dev_input\":{},\"pool_opens\":{},\
+            " \"repeats\":{},\"shed\":{},\"reduced\":{},\"reduced_ticks\":{},\"pass_cost\":{:.5},\
+             \"pass_samples\":{},\"keys_missed\":{},\
+             \"dev_input\":{},\"pool_opens\":{},\
              \"pool_closes\":{},\"op_ticks\":{},\"op_ticks_late\":{},\"up_mb_s\":{:.2},\
              \"down_mb_s\":{:.3},\"shown\":[{},{},{}],",
             self.repeats,
             self.shed,
+            self.reduced,
+            self.reduced_ticks,
+            self.pass_cost,
+            self.pass_samples,
             self.keys_missed,
             u8::from(self.dev_input),
             self.pool_opens,

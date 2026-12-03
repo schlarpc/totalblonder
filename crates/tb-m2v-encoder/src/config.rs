@@ -165,6 +165,11 @@ pub struct EncoderOptions {
     pub shed_safety: f64,
     /// Nanoseconds kept free before the deadline.
     pub shed_margin_ns: u64,
+    /// The deadline policy sheds effort before pictures: a tick that would not fit is coded
+    /// without the second pass of the motion search ([`crate::shed::Effort::Reduced`]), and
+    /// gives pictures up only for what that does not cover. `false`: pictures only, as the
+    /// policy was before it had an effort to shed.
+    pub shed_effort: bool,
     /// Test hook: every candidate gives up its picture with this probability (`--force-shed`),
     /// with the seed of the C++ driver's generator.
     pub force_shed: Option<(f64, u64)>,
@@ -198,6 +203,7 @@ impl Default for EncoderOptions {
             shed: true,
             shed_safety: 1.10,
             shed_margin_ns: 1_000_000,
+            shed_effort: true,
             force_shed: None,
             split_plans: false,
             frames_event: false,

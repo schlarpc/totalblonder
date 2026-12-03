@@ -215,11 +215,13 @@ fn the_files_of_a_run() {
         "coded order is not display order with B pictures"
     );
 
-    // the tick log: one line of 19 fields per tick, the macroblocks of the tick by type
+    // the tick log: one line of 20 fields per tick, the macroblocks of the tick by type
     let ticks = String::from_utf8(dir.read("ticks.txt")).unwrap();
     let rows: Vec<Vec<&str>> = ticks.lines().map(|l| l.split(' ').collect()).collect();
     assert!(rows.len() >= 18);
-    assert!(rows.iter().all(|f| f.len() == 19));
+    assert!(rows.iter().all(|f| f.len() == 20));
+    // (the last: the tick was coded at reduced effort; never without a deadline)
+    assert!(rows.iter().all(|f| f[19] == "0"));
     assert_eq!(rows[0][0], "0");
     assert_eq!(&rows[0][2..5], ["12", "0", "0"]);
     let mb: u64 = rows

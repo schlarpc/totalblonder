@@ -115,6 +115,9 @@ pub(crate) struct Session {
     pub repeats: u64,
     pub keys_missed: u64,
     pub shed_count: u64,
+    /// Pictures coded without the second pass of the motion search they are configured
+    /// for, in ticks at reduced effort.
+    pub reduced: u64,
     pub failed: u64,
     pub pictures: u64,
     // rate

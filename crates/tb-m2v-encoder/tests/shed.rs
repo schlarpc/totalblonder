@@ -49,7 +49,7 @@ fn golden_hook() {
                     priority: r.int("priority").unwrap() as i32,
                     class: r.int("class").unwrap() as u8,
                     mbs: r.num("mbs").unwrap(),
-                    pass: 0.0,
+                    pass: pass_of(r),
                     first: !r.flag("have_ref").unwrap(),
                 });
             }
@@ -78,17 +78,32 @@ fn golden_hook() {
     assert!(with_shed > 0);
 }
 
+/// The macroblocks of a recorded candidate that the second motion pass runs on: all of a P
+/// or B picture (the cases' sessions are configured with the pass).
+fn pass_of(r: &tb_golden::Record) -> f64 {
+    match (r.int("class"), r.num("mbs")) {
+        (Ok(2), _) => 0.0,
+        (Ok(_), Ok(mbs)) => mbs,
+        _ => panic!("a candidate without class or macroblocks: {r:?}"),
+    }
+}
+
 /// Case `deadline` (a real deadline on the reference adapter's step clock): per tick, the
-/// throughput history of `shed_hist`, the candidates of `shed_cand` and the budget of
-/// `shed_budget` give the `shed` record and the budget itself; without a `shed_budget` record
-/// the policy stops before it computes one (the warm-up).
+/// throughput history and the samples of the pass's cost of `shed_hist`, the candidates of
+/// `shed_cand` and the budget of `shed_budget` give the `shed` record and the budget itself,
+/// with the effort the tick was coded at; without a `shed_budget` record the policy stops
+/// before it computes one (the warm-up). And the `tick_end` records give the next tick's
+/// `shed_hist`: what the policy learned from each tick.
 #[test]
 fn golden_deadline() {
     let recs = tb_golden::case("deadline").unwrap();
     let mut st = ShedState::seeded(1);
+    // (the same policy fed by the ticks' ends alone)
+    let mut learned = ShedState::seeded(1);
     let mut cands: Vec<Candidate> = Vec::new();
     let mut budget = None;
-    let (mut ticks, mut planned, mut with_shed) = (0, 0, 0);
+    let (mut ticks, mut planned, mut with_shed, mut reduced) = (0, 0, 0, 0);
+    let mut effort = Effort::Full;
     for r in &recs {
         match r.kind() {
             "tick" => {
@@ -101,13 +116,36 @@ fn golden_deadline() {
             "shed_hist" => {
                 let h = r.nums("rate_hist").unwrap();
                 st.rate_hist = [h[0], h[1], h[2]];
+                let p = r.nums("pass_hist").unwrap_or_default();
+                st.pass_n = p.len();
+                st.pass_hist = [0.0; 5];
+                st.pass_hist[..p.len()].copy_from_slice(&p);
+                assert_eq!(learned.rate_hist, st.rate_hist, "tick {}", st.steps);
+                assert_eq!(learned.pass_hist, st.pass_hist, "tick {}", st.steps);
+                assert_eq!(learned.pass_n, st.pass_n, "tick {}", st.steps);
+                learned.steps = st.steps;
+                effort = Effort::Full;
+            }
+            "tick_end" => {
+                // (`pass` is recorded once effort was shed; before, nothing compares it)
+                let pass = r.num("pass").unwrap_or(0.0);
+                assert_eq!(
+                    r.flag("reduced").unwrap_or(false),
+                    effort == Effort::Reduced
+                );
+                learned.observe(
+                    r.num("mbs").unwrap(),
+                    pass,
+                    r.num("seconds").unwrap(),
+                    effort,
+                );
             }
             "shed_cand" => cands.push(Candidate {
                 session: r.int("s").unwrap() as u32,
                 priority: r.int("priority").unwrap() as i32,
                 class: r.int("class").unwrap() as u8,
                 mbs: r.num("mbs").unwrap(),
-                pass: 0.0,
+                pass: pass_of(r),
                 first: !r.flag("have_ref").unwrap(),
             }),
             "shed_budget" => budget = Some(r.clone()),
@@ -120,6 +158,14 @@ fn golden_deadline() {
                         assert_eq!(g.rate, b.num("rate").unwrap(), "tick {}", st.steps);
                         assert_eq!(g.allowed, b.num("allowed").unwrap());
                         assert_eq!(g.mbs, b.num("mbs").unwrap());
+                        assert_eq!(g.pass, b.num("pass").unwrap());
+                        assert_eq!(g.pass_cost, b.num("pass_cost").unwrap());
+                        assert_eq!(g.effort == Effort::Reduced, b.flag("reduced").unwrap());
+                        effort = g.effort;
+                        reduced += usize::from(g.effort == Effort::Reduced);
+                        // a picture is given up only in a tick at reduced effort, if the
+                        // pass runs on any of its candidates
+                        assert!(n == 0 || g.pass == 0.0 || g.effort == Effort::Reduced);
                         planned += 1;
                     }
                     (None, None) => {}
@@ -140,8 +186,8 @@ fn golden_deadline() {
         }
     }
     assert!(
-        ticks > 30 && planned > 10 && with_shed > 10,
-        "{ticks} {planned} {with_shed}"
+        ticks > 30 && planned > 10 && with_shed > 10 && reduced > 10,
+        "{ticks} {planned} {with_shed} {reduced}"
     );
 }
 

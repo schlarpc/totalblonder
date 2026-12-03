@@ -22,6 +22,7 @@ use tb_device::{
 };
 use tb_kernel_abi::{PIC_B, PIC_I, PIC_P, SessPar};
 use tb_m2v_encoder::layout::BatchLayout;
+use tb_m2v_encoder::shed::Effort;
 use tb_m2v_encoder::tick::CLASS_QUANT_RETRY;
 use tb_m2v_encoder::{
     AccessUnit, Encoder, EncoderError, EncoderOptions, FrameSource, Phase, SessionConfig,
@@ -1264,6 +1265,162 @@ fn a_late_completion_sheds_in_policy_order() {
 /// A key frame given up: its position carries a repeat flagged `key_missed`; the next frame
 /// submitted is the key frame, off the grid; the cadence stays on its grid. If the make-up
 /// key frame is given up as well there is no second attempt.
+/// The neighbors that each launch of the second motion pass in a tick was told to try
+/// (`Geo::smooth` as the kernel gets it with the launch).
+fn neighbors(t: &TickLog) -> Vec<i32> {
+    t.order
+        .iter()
+        .filter_map(|s| match &s.op {
+            Op::Launch(l) => match &l.kernel {
+                tb_device::Kernel::MvSmooth(k) => Some(k.g.smooth),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// Effort before pictures (SPEC §12.1): a tick that is left too little time is coded without
+/// the second motion pass. The pass is launched with no neighbor to try, for that tick
+/// only; every other operation of the tick is what it would have been (no batch is laid
+/// out again, nothing else is uploaded); the sessions count their P and B pictures coded
+/// so. With the effort step off the tick is coded at full effort and gives up the same
+/// pictures (the model's pass costs no time, so nothing is gained here: `tests/shed.rs` has
+/// the arithmetic).
+#[test]
+fn a_tick_that_does_not_fit_drops_the_second_motion_pass() {
+    let run = |shed_effort: bool| {
+        let mut r = Rig::new(EncoderOptions {
+            shed_margin_ns: 0,
+            shed_effort,
+            ..EncoderOptions::default()
+        });
+        for k in 0..6u32 {
+            r.open(&SessionConfig {
+                capacity: 6,
+                priority: i32::from(k >= 3),
+                gop_phase: k % 3 * 2,
+                ..f1()
+            });
+        }
+        r.settle();
+        r.period = Some(PERIOD);
+        for t in 0..40u64 {
+            if t == 24 {
+                // (as in `a_late_completion_sheds_in_policy_order`: the next tick has 55 %
+                // of a typical tick left)
+                let typical = r.ticks[23].end.0 - r.ticks[23].start.0;
+                r.trouble.push((
+                    Phase::Finish,
+                    0,
+                    Trouble::Delay(2 * PERIOD - typical * 55 / 100 - typical),
+                ));
+            }
+            feed_all(&mut r);
+            r.tick();
+        }
+        r.period = None;
+        r.drain();
+        r
+    };
+    let (on, off) = (run(true), run(false));
+    assert_eq!(f1().smooth, 1, "the sessions are configured with the pass");
+    for (t, (a, b)) in on.ticks.iter().zip(&off.ticks).enumerate() {
+        // the effort step off: every tick at full effort, the pass with its neighbor
+        assert_eq!(b.stats.effort, Effort::Full, "tick {t}");
+        assert!(neighbors(b).iter().all(|n| *n == 1), "tick {t}");
+        // on: tick 25 alone at reduced effort, its pass launched with none
+        let want = if t == 25 {
+            Effort::Reduced
+        } else {
+            Effort::Full
+        };
+        assert_eq!(a.stats.effort, want, "tick {t}");
+        assert_eq!(neighbors(a).len(), neighbors(b).len());
+        assert!(
+            neighbors(a).iter().all(|n| *n == i32::from(t != 25)),
+            "tick {t}"
+        );
+        // and nothing else of the tick differs: the same operations in the same order
+        // (the launches by their kernels, grids and blocks), the same pictures given up
+        assert_eq!(a.stats.shed, b.stats.shed, "tick {t}");
+        assert_eq!(a.order.len(), b.order.len(), "tick {t}");
+        for (x, y) in a.order.iter().zip(&b.order) {
+            match (&x.op, &y.op) {
+                (Op::Launch(k), Op::Launch(l)) => assert_eq!(
+                    (k.kernel.name(), k.grid, k.block),
+                    (l.kernel.name(), l.grid, l.block),
+                    "tick {t}"
+                ),
+                (p, q) => assert_eq!(p, q, "tick {t}"),
+            }
+            assert_eq!(x.stream, y.stream);
+        }
+    }
+    assert!(on.ticks[25].stats.shed > 0 && on.ticks[25].stats.shed < 6);
+    // the sessions' counts: the P and B pictures coded in tick 25, none with the step off
+    for s in on.sessions.clone() {
+        let coded = on.ticks[25]
+            .aus
+            .iter()
+            .any(|(id, a)| *id == s.0 && !a.repeat && a.pic_type != PIC_I);
+        assert_eq!(
+            on.enc.snapshot(s).unwrap().stats.reduced,
+            u64::from(coded),
+            "session {}",
+            s.0
+        );
+        assert_eq!(off.enc.snapshot(s).unwrap().stats.reduced, 0);
+    }
+    assert!(
+        on.sessions
+            .iter()
+            .any(|s| on.enc.snapshot(*s).unwrap().stats.reduced == 1)
+    );
+}
+
+/// What a tick tells the policy of the second motion pass: the macroblocks of the P and B
+/// pictures it coded, batch by batch; a batch without a picture in the tick counts none
+/// (its lists are those of the last tick it had one in).
+#[test]
+fn the_pass_is_counted_on_the_pictures_of_the_tick() {
+    let mut r = Rig::new(EncoderOptions::default());
+    let s1 = r.open(&f1());
+    let s2 = r.open(&f2());
+    assert_eq!(r.enc.batch_count(), 2);
+    r.settle();
+    let nmb = |r: &Rig, s| f64::from(r.enc.batch_layout(s).unwrap().0.geo.nmb);
+    let (n1, n2) = (nmb(&r, s1), nmb(&r, s2));
+    let mut alone = 0;
+    for t in 0..80u64 {
+        // the second format has no frame in two ticks of seven from the tenth on (so that
+        // the picture before a gap is of every type in turn)
+        r.feed(s1, 1);
+        if t < 10 || t % 7 > 1 {
+            r.feed(s2, 2);
+        }
+        let log = r.tick().clone();
+        let (mut mbs, mut pass) = (0.0, 0.0);
+        for (id, a) in log.aus.iter().filter(|(_, a)| !a.repeat) {
+            let n = if *id == s1.0 { n1 } else { n2 };
+            mbs += n;
+            if a.pic_type != PIC_I {
+                pass += n;
+            }
+        }
+        assert_eq!(log.stats.mbs, mbs, "tick {t}");
+        if mbs > 0.0 {
+            let seen = r.enc.shed_state().seen_full[0].unwrap();
+            assert_eq!((seen.step, seen.mbs, seen.pass), (t, mbs, pass), "tick {t}");
+            alone += usize::from(mbs == n1 && pass > 0.0);
+        }
+    }
+    assert!(
+        alone > 5,
+        "{alone} ticks with a P or B picture of one batch only"
+    );
+}
+
 #[test]
 fn a_missed_key_frame_is_made_up_once_and_the_grid_stays() {
     let mut base = paced(PERIOD);

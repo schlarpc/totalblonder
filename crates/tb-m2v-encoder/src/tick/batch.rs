@@ -24,6 +24,7 @@ use crate::config::{EncoderOptions, SessionConfig};
 use crate::golden::{self, Gold, RcObs};
 use crate::gop::Frame;
 use crate::layout::{BS, BatchLayout, List, ME_BS, RECON_BS, RING};
+use crate::shed::Effort;
 
 /// A picture being coded in this tick (`Batch::Work`).
 #[derive(Debug)]
@@ -584,6 +585,7 @@ impl Batch {
         &mut self,
         sess: &mut [Session],
         opt: &EncoderOptions,
+        effort: Effort,
         host: &mut [u8],
         plan: &mut Plan,
         g: &mut Gold,
@@ -685,6 +687,9 @@ impl Batch {
             } else {
                 self.lists[List::Me as usize][nme] = wk.idx as i32;
                 nme += 1;
+                if effort == Effort::Reduced && self.lay.geo.smooth > 0 {
+                    s.reduced += 1;
+                }
             }
         }
         if g.on() {
@@ -755,9 +760,26 @@ impl Batch {
         );
     }
 
+    /// Macroblocks of this tick's pictures that the second pass of the motion search is
+    /// configured for (it runs on them at full effort).
+    pub fn pass_mbs(&self) -> f64 {
+        // (`n_me` is of the last tick the batch had a picture in)
+        if !self.work.is_empty() && self.lay.geo.smooth > 0 {
+            self.n_me as f64 * f64::from(self.nmb())
+        } else {
+            0.0
+        }
+    }
+
     /// The kernels of the first phase, queued after every batch's parameters
     /// (the C++ `Batch::launch_begin`).
-    pub fn launch_begin(&self, plan: &mut Plan) {
+    ///
+    /// At reduced effort the second pass of the motion search is launched with no neighbor to
+    /// try, as for a session configured without it (`Geo::smooth` 0: the kernel copies the
+    /// search's decisions to where the rest of the tick reads them). The kernel takes its
+    /// `Geo` by value with the launch, so nothing on the device is rewritten and the batch
+    /// stays as it is laid out.
+    pub fn launch_begin(&self, plan: &mut Plan, effort: Effort) {
         let na = self.work.len();
         if na == 0 {
             return;
@@ -802,7 +824,10 @@ impl Batch {
             .with_sad(self.sad);
             launch(plan, m, k, nme as u64 * nmb, ME_BS);
             let k = MvSmooth {
-                g,
+                g: match effort {
+                    Effort::Full => g,
+                    Effort::Reduced => Geo { smooth: 0, ..g },
+                },
                 b,
                 par: l.d_par,
                 list,
