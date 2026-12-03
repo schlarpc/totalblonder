@@ -261,6 +261,12 @@ __device__ inline unsigned field_refine(const uint8_t *cur, const uint8_t *ref, 
   return best;
 }
 
+// The row loops of the search stages (field_seed here, three in me_search) are unrolled for
+// CUDA and stay loops for HIP. Unrolled, hipcc issues the loads of a stage's rows ahead of
+// their use and keeps the words in scratch memory until then (k_me for gfx1100: 572 spilled
+// registers, 1.9 KB of private memory per thread), and scratch memory is slow: on an RX 7900
+// XTX k_me takes 2.7 times as long with the rows unrolled (docs/notes/gpu-load-and-power.md 9).
+// nvcc keeps the unrolled rows in registers (139 for sm_89, 29 loads from local memory).
 // Full-sample search of one field of the macroblock (16 x 8 field lines) in reference field
 // `sel`, the nine positions around (x0, L0) (pixels, field lines), packed pixels. Updates the
 // best SAD and position when it finds a better one; returns true in that case.
@@ -273,7 +279,11 @@ __device__ inline bool field_seed(const uint8_t *cur, const uint8_t *ref, int w,
   int a = (x0 - 1) & ~3, s8 = ((x0 - 1) - a) * 8;
   uint32_t cm[4] = {0, 0, 0, 0}, cc[4] = {0, 0, 0, 0}, cn[4];   // current field lines i - 1, i, i + 1
   { const uint32_t *cp = (const uint32_t *)cur; cn[0] = cp[0]; cn[1] = cp[1]; cn[2] = cp[2]; cn[3] = cp[3]; }
+#ifdef __HIP__
+#pragma clang loop unroll(disable)
+#else
 #pragma unroll
+#endif
   for (int i = -1; i <= 8; i++) {
     int rl = iclamp(L0 + i, 0, hf - 1);
     const uint32_t *wp = (const uint32_t *)(ref + (size_t)(2 * rl + sel) * w + a);
@@ -387,7 +397,11 @@ __device__ inline unsigned me_search(const Geo &g, const uint8_t *y0, const uint
     }
     unsigned acc[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
     int x0 = px + cx - 1, a = x0 & ~3, s8 = (x0 - a) * 8;
+#ifdef __HIP__
+#pragma clang loop unroll(disable)
+#else
 #pragma unroll
+#endif
     for (int i = -1; i <= 8; i++) {
       int ry = iclamp(py + cy + i, 0, h1 - 1);
       const uint32_t *wp = (const uint32_t *)(y1 + (size_t)ry * w1 + a);
@@ -424,7 +438,11 @@ __device__ inline unsigned me_search(const Geo &g, const uint8_t *y0, const uint
     int x0 = px + cx - 1, a = x0 & ~3, s8 = (x0 - a) * 8;
     uint32_t cm[4] = {0, 0, 0, 0}, cc[4] = {0, 0, 0, 0}, cn[4];
     { const uint32_t *cp = (const uint32_t *)curp; cn[0] = cp[0]; cn[1] = cp[1]; cn[2] = cp[2]; cn[3] = cp[3]; }
+#ifdef __HIP__
+#pragma clang loop unroll(disable)
+#else
 #pragma unroll
+#endif
     for (int i = -1; i <= 16; i++) {
       // cm, cc, cn: current rows i - 1, i, i + 1
       int ry = iclamp(py + cy + i, 0, h - 1);
@@ -511,7 +529,11 @@ __device__ inline unsigned me_search(const Geo &g, const uint8_t *y0, const uint
     unsigned acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     int x0 = px + ix - 1, a = x0 & ~3, s8 = (x0 - a) * 8;
     uint32_t pL[4], pC[4], pR[4], cprev[4] = {0, 0, 0, 0};
+#ifdef __HIP__
+#pragma clang loop unroll(disable)
+#else
 #pragma unroll
+#endif
     for (int i = -1; i <= 16; i++) {
       int ry = iclamp(py + iy + i, 0, h - 1);
       const uint32_t *wp = (const uint32_t *)(y0 + (size_t)ry * w + a);
