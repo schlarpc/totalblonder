@@ -1080,9 +1080,12 @@ __device__ __forceinline__ void xf_body(float *sm, int nb, Geo g, const Tables *
     // the coarsest quantizer at which a coefficient must still be kept: the floor of the picture, for this macroblock
     float qf = (float)T->qscale[mb_qcode(g, T, sp, sp.qfloor, a_mb)];
     float invf = 0.25f / qf;
-    // non-intra: (int)(|l| * invf) != 0 exactly when |l| >= thr
-    int thr = 4 * (int)qf;
-    if ((int)((float)thr * invf) == 0) thr++;
+    // non-intra: (int)(|l| * invf + Q_ROUND_INTER) != 0 exactly when |l| >= thr (the expression
+    // does not fall as |l| grows, so the smallest |l| that passes is the threshold; found from
+    // its approximate place, (1 - round) / invf)
+    int thr = (int)((1.0f - Q_ROUND_INTER) * 4.0f * qf);
+    while (thr > 0 && (int)((float)(thr - 1) * invf + Q_ROUND_INTER) != 0) thr--;
+    while ((int)((float)thr * invf + Q_ROUND_INTER) == 0) thr++;
     uint64_t h0 = 0, h1 = 0;
     bool intra = mode == MODE_INTRA;
     for (int v = 0; v < 8; v++) {
@@ -1094,10 +1097,12 @@ __device__ __forceinline__ void xf_body(float *sm, int nb, Geo g, const Tables *
         keepit = 1;
       } else {
         l = iclamp((int)floorf(fmaf(F[v], 4.0f, 0.5f)), -32768, 32767);
-        // the level is non-zero while quantiser_scale <= m (intra: |F|*16/(W*q) + 0.375 >= 1)
-        m = intra ? fabsf(F[v]) * (16.0f / 0.625f) / (float)T->intra_q[r] * inv_n : fabsf(F[v]) * inv_n;
+        // the level is non-zero while quantiser_scale <= m (|F|*16/(W*q) + round >= 1; W = 16
+        // for the others)
+        m = intra ? fabsf(F[v]) * (16.0f / (1.0f - Q_ROUND_INTRA)) / (float)T->intra_q[r] * inv_n
+                  : fabsf(F[v]) * (1.0f / (1.0f - Q_ROUND_INTER)) * inv_n;
         // the same expressions as in k_quant, at the floor quantizer: zero here means zero there
-        keepit = intra ? (int)((float)iabs(l) * 4.0f / ((float)T->intra_q[r] * qf) + 0.375f) != 0 : iabs(l) >= thr;
+        keepit = intra ? (int)((float)iabs(l) * 4.0f / ((float)T->intra_q[r] * qf) + Q_ROUND_INTRA) != 0 : iabs(l) >= thr;
       }
       lv[v] = l;
       if (keepit) {
@@ -1257,7 +1262,7 @@ __global__ void k_quant(Geo g, const Tables *T, const SessPar *par, const int *l
       cm &= cm - 1;
       if (i >= keep) break;
       int c = cp[LEV_IDX(kc)]; kc++;
-      int a = (int)((float)iabs(c) * 4.0f / ((float)T->intra_q[ras[i]] * q) + 0.375f);
+      int a = (int)((float)iabs(c) * 4.0f / ((float)T->intra_q[ras[i]] * q) + Q_ROUND_INTRA);
       if (a > 2047) a = 2047;
       if (a) { lp[LEV_IDX(kl)] = (int16_t)(c < 0 ? -a : a); kl++; mask |= 1ull << i; }
     }
@@ -1268,7 +1273,7 @@ __global__ void k_quant(Geo g, const Tables *T, const SessPar *par, const int *l
       cm &= cm - 1;
       if (i >= keep) break;
       int c = cp[LEV_IDX(kc)]; kc++;
-      int a = (int)((float)iabs(c) * inv);
+      int a = (int)((float)iabs(c) * inv + Q_ROUND_INTER);
       if (a > 2047) a = 2047;
       if (a) { lp[LEV_IDX(kl)] = (int16_t)(c < 0 ? -a : a); kl++; mask |= 1ull << i; }
     }

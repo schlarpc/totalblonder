@@ -39,6 +39,10 @@ const DC5: f32 = 0.555_570_233_019_602_224_74;
 const DC6: f32 = 0.382_683_432_365_089_771_73;
 const DC7: f32 = 0.195_090_322_016_128_267_85;
 const DC4H: f32 = 0.353_553_390_593_273_762_20;
+/// The rounding of the quantizer (`Q_ROUND_INTRA`, `Q_ROUND_INTER` of the kernels' common.h):
+/// the level is `floor(|F| * 16 / (W * quantiser_scale) + round)`.
+const ROUND_INTRA: f32 = 0.375;
+const ROUND_INTER: f32 = -0.125;
 
 thread_local! {
     /// Set by `host_fmaf_is_fused` only: the port's fused operations as a multiply and an add
@@ -305,10 +309,6 @@ fn model_xf(c: &mut Case) {
             let qf =
                 f32::from(c.t.qscale[mb_qcode(&g, &c.t, &sp, i32::from(sp.qfloor), a_mb) as usize]);
             let invf = 0.25 / qf;
-            let mut thr = 4 * qf as i32;
-            if (thr as f32 * invf) as i32 == 0 {
-                thr += 1;
-            }
             let (mut mask, mut h0, mut h1) = (0u64, 0u64, 0u64);
             let mut kept: Vec<(usize, i16)> = Vec::new();
             for u in 0..8 {
@@ -326,14 +326,14 @@ fn model_xf(c: &mut Case) {
                         let l = (fma(fv, 4.0, 0.5).floor() as i32).clamp(-32768, 32767);
                         let iq = f32::from(c.t.intra_q[r]);
                         let m = if intra {
-                            fv.abs() * (16.0f32 / 0.625f32) / iq * inv_n
+                            fv.abs() * (16.0f32 / (1.0 - ROUND_INTRA)) / iq * inv_n
                         } else {
-                            fv.abs() * inv_n
+                            fv.abs() * (1.0f32 / (1.0 - ROUND_INTER)) * inv_n
                         };
                         let keep = if intra {
-                            (l.abs() as f32 * 4.0 / (iq * qf) + 0.375) as i32 != 0
+                            (l.abs() as f32 * 4.0 / (iq * qf) + ROUND_INTRA) as i32 != 0
                         } else {
-                            l.abs() >= thr
+                            (l.abs() as f32 * invf + ROUND_INTER) as i32 != 0
                         };
                         (l, m, keep)
                     };
@@ -398,9 +398,9 @@ fn model_quant(c: &mut Case) {
                 kc += 1;
                 let mut a = if intra {
                     (cf.abs() as f32 * 4.0 / (f32::from(c.t.intra_q[usize::from(ras[i])]) * q)
-                        + 0.375) as i32
+                        + ROUND_INTRA) as i32
                 } else {
-                    (cf.abs() as f32 * (0.25 / q)) as i32
+                    (cf.abs() as f32 * (0.25 / q) + ROUND_INTER) as i32
                 };
                 a = a.min(2047);
                 if a != 0 {

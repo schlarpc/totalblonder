@@ -42,6 +42,19 @@ static const uint8_t k_intra_q[64] = {
   26, 27, 29, 34, 38, 46, 56, 69,
   27, 29, 35, 38, 46, 56, 69, 83 };
 
+// Rounding of the quantizer (the inverse of 7.4.2.3 leaves it to the encoder): the level of a
+// coefficient F is floor(|F| * 16 / (W * quantiser_scale) + round), with its sign. An intra
+// level is reconstructed at level * W * quantiser_scale / 16, so 0.5 would be the nearest
+// level; the others at (level + 1/2) * quantiser_scale, so 0 is the widest interval that still
+// reconstructs inside itself. Less than those costs a little distortion and saves the bits
+// of the smallest levels, which are most of the levels. Measured (docs/SPEC.md section 14.x:
+// 13 clips at four rates, grid 0.25 to 0.5 by -0.375 to 0.125): 0.375 is the best intra value
+// or within 0.2 % of it; -0.125 for the others saves 3.3 % of the rate at equal PSNR and loses
+// on no clip. -0.25 saves 4.1 % on average and loses 1.4 % on one clip.
+// k_xf (what it stores, and the row histogram of the rate model) and k_quant use both.
+#define Q_ROUND_INTRA 0.375f
+#define Q_ROUND_INTER (-0.125f)
+
 // quantiser_scale for q_scale_type = 1 (H.262 Table 7-6), indexed by quantiser_scale_code.
 static const uint8_t k_qscale[32] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 18, 20, 22, 24,
                                      28, 32, 36, 40, 44, 48, 52, 56, 64, 72, 80, 88, 96, 104, 112};

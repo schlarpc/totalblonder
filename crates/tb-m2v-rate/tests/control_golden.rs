@@ -307,7 +307,7 @@ fn cbr() {
         Counts {
             open: 1,
             begin: 30,
-            choose: 39,
+            choose: 38,
             plan: 30,
             pass: 33,
             au: 30,
@@ -324,7 +324,7 @@ fn ladder() {
         Counts {
             open: 1,
             begin: 24,
-            choose: 33,
+            choose: 34,
             plan: 24,
             pass: 41,
             au: 24,
@@ -358,7 +358,7 @@ fn interlaced() {
         Counts {
             open: 1,
             begin: 24,
-            choose: 28,
+            choose: 27,
             plan: 24,
             pass: 27,
             au: 24,
