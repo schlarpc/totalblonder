@@ -129,6 +129,19 @@ let
       export LD_LIBRARY_PATH=/run/opengl-driver/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
       exec python3 -I tools/gate/gate_small.py --enc ${enc} "$@"
     '';
+    # The golden cases on an NVIDIA card under the toolkit's compute-sanitizer: every kernel
+    # launch of every case checked for reads and writes outside the device allocations
+    # (memcheck), for reads of device memory nothing wrote (initcheck) or for races on shared
+    # memory (racecheck); a report fails the case, and the streams must still be the recorded
+    # ones: nix run .#gate-memcheck -- [--tool memcheck|initcheck|racecheck] [--work DIR]
+    gate-memcheck = ''
+      export M2V_VERIFY=${verify}
+      export LD_LIBRARY_PATH=/run/opengl-driver/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+      tool=memcheck
+      if [ "''${1:-}" = --tool ]; then tool=''${2:?--tool memcheck|initcheck|racecheck}; shift 2; fi
+      exec python3 -I tools/gate/gate_small.py --enc ${enc} --device cuda --golden \
+        --under "${cuda.cuda_sanitizer_api}/bin/compute-sanitizer --tool $tool --error-exitcode 86 --print-limit 20" "$@"
+    '';
     # The golden cases on the card: every record (but the measured times) and every stream as
     # the reference adapter recorded them: nix run .#gate-golden -- [--device cuda|hip] [DIR]
     gate-golden = ''

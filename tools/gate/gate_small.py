@@ -12,7 +12,19 @@ checked on their own merits with the gate's machinery (check.py):
            no broadcast format; S1/S2 fail, S3 fails unless gate-allow.txt allows it)
   golden   with --golden: SHA-256 of every stream equals crates/tb-golden/vectors/<case>.sha256
 
-Usage: gate_small.py --enc tb-m2venc [--device ref|cuda|hip] [--golden] [--work DIR]
+Usage: gate_small.py --enc tb-m2venc [--device ref|cuda|hip] [--golden] [--work DIR] [--under "COMMAND"]
+
+--under runs every encoder under a checker, whose words go in front of the encoder's, and a
+case fails when the checker's exit status is not zero. On an NVIDIA card that is the toolkit's
+compute-sanitizer (`nix run .#gate-memcheck`):
+
+  --under "compute-sanitizer --tool memcheck --error-exitcode 86"
+
+memcheck reports every read and write of a kernel outside the device allocations (the arena
+and each extent are one allocation each, so it sees a load that leaves the encoder's memory,
+not a load that runs from one plane into the next: the reference adapter's isolation check
+sees those, crates/tb-m2venc/tests/isolation.rs); `--tool initcheck` reports reads of device
+memory nothing wrote, `--tool racecheck` races on shared memory.
 Needs ffmpeg, ffprobe, mpeg2dec on PATH and the verifier (M2V_VERIFY). No GPU is needed with
 --device ref: this is the gate that runs in `nix flake check` (check gate/ref-small).
 Exit status 0 only if every case passes.
@@ -93,13 +105,15 @@ def run_case(c, a, work):
     clip = os.path.join(work, c["clip"] + ".yuv")
     base = os.path.join(work, c["id"])
     recon, stats = base + ".recon.yuv", base + ".stats.jsonl"
-    cmd = [a.enc, "--device", a.device, "--conformance", "h262", "--input", clip] + c["args"].format(work=work).split() + [
+    cmd = a.under.split() + [a.enc, "--device", a.device, "--conformance", "h262", "--input", clip] + c["args"].format(work=work).split() + [
         "--output", base, "--recon", recon, "--stats", stats, "--json", base + ".json"]
     for old in glob.glob(glob.escape(base) + ".*m2v"):
         os.remove(old)
     p = sh(cmd)
     if p.returncode:
-        return [f"encoder failed (status {p.returncode}): " + (p.stderr or p.stdout)[-300:].replace("\n", " ")]
+        # (under a checker: its report is on stdout, the encoder's last words on stderr)
+        return [f"encoder failed (status {p.returncode}): " + (p.stderr[-300:] + " " + p.stdout[-600:] if a.under else
+                                                               (p.stderr or p.stdout)[-300:]).replace("\n", " ")]
     if c.get("generic"):
         return generic(c, a, base, fmt, stats)
     if c.get("film"):
@@ -279,6 +293,7 @@ def main():
     ap.add_argument("--device", default="ref", choices=["ref", "cuda", "hip"])
     ap.add_argument("--golden", action="store_true", help="also require the streams of crates/tb-golden/vectors/*.sha256")
     ap.add_argument("--work", help="directory for clips and outputs (default: a temporary one)")
+    ap.add_argument("--under", default="", help="a command to run every encoder under (a memory checker; see above)")
     a = ap.parse_args()
     tmp = None
     if not a.work:
