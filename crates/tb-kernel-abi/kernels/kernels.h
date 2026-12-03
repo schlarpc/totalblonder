@@ -618,11 +618,7 @@ __device__ __forceinline__ void me_body(Geo g, Bufs B, const SessPar *par, const
   unsigned sads[2] = {0, 0};
   int lam = sp.lam;
   unsigned fpen = (unsigned)(g.field_bits * lam);
-  // The reference planes are two pointers computed from the kernel's arguments, not an array
-  // indexed by the reference: a pointer read back from an array in local memory has lost its
-  // address space for nvcc, and every load through it is a generic one (ld instead of
-  // ld.global: 40 loads of the bidirectional sums were).
-  const uint8_t *ref_f = B.ref_y + ((size_t)sp.fwd * g.n + s) * ysz, *ref_b = B.ref_y + ((size_t)sp.bwd * g.n + s) * ysz;
+  const uint8_t *refy[2];
   // Motion of the co-located macroblock of the session's previous coded picture, in half
   // samples per frame of display time (a field vector's vertical component counts double).
   float vx = 0, vy = 0;
@@ -638,8 +634,9 @@ __device__ __forceinline__ void me_body(Geo g, Bufs B, const SessPar *par, const
   }
   for (int r = 0; r < nref; r++) {
     size_t of = (size_t)(r ? sp.bwd : sp.fwd) * g.n + s;
+    refy[r] = B.ref_y + of * ysz;
     int dist = r ? sp.dist_b : sp.dist_f;
-    sads[r] = me_search<ACC>(g, B.ref_y + of * ysz, B.ref_y1 + of * (ysz / 4), B.ref_y2 + of * (ysz / 16), cury, cur1, cur2, mbx, mby, mvs[r],
+    sads[r] = me_search<ACC>(g, refy[r], B.ref_y1 + of * (ysz / 4), B.ref_y2 + of * (ysz / 16), cury, cur1, cur2, mbx, mby, mvs[r],
                         fld ? &fres[r] : nullptr, lam, 2 * dist, sp.tff, tp, (int)floorf(fmaf(vx * dist, 0.5f, 0.5f)),
                         (int)floorf(fmaf(vy * dist, 0.5f, 0.5f)));
   }
@@ -655,7 +652,7 @@ __device__ __forceinline__ void me_body(Geo g, Bufs B, const SessPar *par, const
     for (int j = 0; j < 16; j++) {
       uint32_t a[4], b[4];
       int yf = 2 * (mby * 16 + j) + mvs[0][1], yb = 2 * (mby * 16 + j) + mvs[1][1];
-      const uint8_t *ra = ref_f + (size_t)(yf >> 1) * w, *rb = ref_b + (size_t)(yb >> 1) * w;
+      const uint8_t *ra = refy[0] + (size_t)(yf >> 1) * w, *rb = refy[1] + (size_t)(yb >> 1) * w;
       hp16x(ra, ra + w, 2 * mbx * 16 + mvs[0][0], yf, a);
       hp16x(rb, rb + w, 2 * mbx * 16 + mvs[1][0], yb, b);
       avg4w(a, b, a);
@@ -667,7 +664,7 @@ __device__ __forceinline__ void me_body(Geo g, Bufs B, const SessPar *par, const
     if (fld) {
       unsigned t = fres[1].sad[0] + fres[1].sad[1] + fpen;
       if (t < bestsad) { bestsad = t; mode = MODE_BWD; field = 1; }
-      t = field_bi_sad<ACC>(cury, ref_f, ref_b, w, h, mbx * 16, mby * 16, fres[0], fres[1]) + bipen + 2 * fpen;
+      t = field_bi_sad<ACC>(cury, refy[0], refy[1], w, h, mbx * 16, mby * 16, fres[0], fres[1]) + bipen + 2 * fpen;
       if (t < bestsad) { bestsad = t; mode = MODE_BI; field = 1; }
     }
   }
