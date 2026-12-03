@@ -29,7 +29,8 @@ tb-m2venc [group options] [--group [group options]]... [global options]
          the period (200 ms) and frees MIB of device memory throughout; its times are reported)
          [--output prefix] [--write N] [--recon f.yuv] [--stats f.jsonl] [--json f.json] [--log]
          [--ticklog f.txt] [--golden f.jsonl]
-         [--paced] [--warmup ticks] [--profile] [--overlap] [--max-in-frames K] [--tickmark]
+         [--paced] [--warmup ticks] [--profile] [--profile-kernels] [--overlap]
+         [--max-in-frames K] [--tickmark]
          [--blocking-wait] [--xf-blocks auto|8|16|32|64] [--sad auto|plain|accumulated]
  other:  tb-m2venc plumb ref|cuda            the plumbing proof (k_pyr through an adapter)
          tb-m2venc memtime cuda|hip          device-to-device copies and a fill, timed
@@ -216,6 +217,10 @@ pub struct Opts {
     pub write_n: u32,
     /// Per-phase times (blocking waits, device-side times).
     pub profile: bool,
+    /// `--profile-kernels`: every kernel launch timed by itself on the device (cuda, hip),
+    /// reported per kernel and tick. The launches no longer queue behind each other, so the
+    /// tick times of such a run are not those of the encoder.
+    pub profile_kernels: bool,
     /// One tick per frame period on the clock.
     pub paced: bool,
     /// A line per picture of session 0.
@@ -295,6 +300,7 @@ impl Default for Opts {
             args: String::new(),
             write_n: 1,
             profile: false,
+            profile_kernels: false,
             paced: false,
             log: false,
             overlap: false,
@@ -512,6 +518,7 @@ pub fn parse(args: &[String]) -> Result<Opts, OptError> {
             "--ticklog" => o.ticklog = Some(PathBuf::from(val()?)),
             "--write" => o.write_n = num::<i64>(a, val()?)?.max(0) as u32,
             "--profile" => o.profile = true,
+            "--profile-kernels" => o.profile_kernels = true,
             "--paced" => o.paced = true,
             "--overlap" => o.overlap = true,
             "--tickmark" => o.tickmark = true,

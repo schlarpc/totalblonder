@@ -33,6 +33,13 @@ pub trait TickDevice: Device {
     fn device_time(&self, _ticket: Ticket) -> Option<Nanos> {
         None
     }
+    /// Time every kernel launch by itself from now on (a measuring mode: plans take longer).
+    fn set_kernel_timing(&mut self, _on: bool) {}
+    /// Device-side nanoseconds of the launches timed so far, per kernel in the order of
+    /// `tb_device::Kernel::NAMES`; empty on a device that does not time launches.
+    fn kernel_ns(&self) -> &[u64] {
+        &[]
+    }
     /// Whether the adapter's clock is the wall clock (deadlines mean something).
     fn real_time(&self) -> bool;
     /// Whether results appear in the host arena only inside `submit` and `wait`.
@@ -64,6 +71,12 @@ impl<R: Runtime> TickDevice for GpuDevice<R> {
     fn device_time(&self, ticket: Ticket) -> Option<Nanos> {
         self.last_device_time()
             .and_then(|(t, d)| (t == ticket).then_some(d))
+    }
+    fn set_kernel_timing(&mut self, on: bool) {
+        GpuDevice::set_kernel_timing(self, on);
+    }
+    fn kernel_ns(&self) -> &[u64] {
+        GpuDevice::kernel_ns(self)
     }
     fn real_time(&self) -> bool {
         true
@@ -193,6 +206,12 @@ impl<D: TickDevice> TickDevice for Guarded<D> {
     }
     fn device_time(&self, ticket: Ticket) -> Option<Nanos> {
         self.inner.device_time(ticket)
+    }
+    fn set_kernel_timing(&mut self, on: bool) {
+        self.inner.set_kernel_timing(on);
+    }
+    fn kernel_ns(&self) -> &[u64] {
+        self.inner.kernel_ns()
     }
     fn real_time(&self) -> bool {
         self.inner.real_time()

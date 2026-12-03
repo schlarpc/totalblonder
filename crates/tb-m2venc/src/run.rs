@@ -19,7 +19,7 @@ use tb_m2v_encoder::{
 use tb_m2v_syntax::headers::SEQUENCE_END;
 
 use crate::opts::{FilmStep, Group, Opts};
-use crate::report::{GroupReport, Report, TypeStats};
+use crate::report::{GroupReport, KernelTime, Report, TypeStats};
 use tb_engine::device::TickDevice;
 use tb_engine::engine::{Engine, EngineError};
 use tb_engine::rng::{Mt19937, rate_walk};
@@ -669,6 +669,7 @@ pub fn run<D: TickDevice>(o: &Opts, dev: D, console: &mut dyn Write) -> Result<O
     let mut dev = dev;
     dev.set_blocking(o.blocking || o.profile);
     dev.set_timing(o.profile);
+    dev.set_kernel_timing(o.profile_kernels);
     let device = dev.describe();
     // `--xf-blocks`, `--sad`: the transform kernel's thread blocks and the form of the motion
     // kernels as given, or (`auto`) as a timing of the choices on this card with the sessions
@@ -885,6 +886,10 @@ pub fn run<D: TickDevice>(o: &Opts, dev: D, console: &mut dyn Write) -> Result<O
     // ---- main loop
     let total_frames: u64 = groups.iter().map(|g| g.frames).max().unwrap_or(0);
     let mut tick_times: Vec<f64> = Vec::with_capacity((2 * total_frames + 64) as usize);
+    // `--profile-kernels`: the device's running sums at the last tick, and per kernel its
+    // microseconds in each timed tick.
+    let mut kernel_before: Vec<u64> = eng.dev().kernel_ns().to_vec();
+    let mut kernel_ticks: Vec<Vec<f64>> = vec![Vec::new(); kernel_before.len()];
     let (mut late, mut late_dl, mut late_op, mut op_ticks) = (0u64, 0u64, 0u64, 0u64);
     let (mut worst_tick, mut sum_tick) = (0.0f64, 0.0f64);
     let load0 = loadavg();
@@ -1320,6 +1325,15 @@ pub fn run<D: TickDevice>(o: &Opts, dev: D, console: &mut dyn Write) -> Result<O
             }
         }
         // Timing statistics leave out the warm-up and the ticks after the input has ended.
+        if !kernel_before.is_empty() {
+            let now = eng.dev().kernel_ns();
+            if t >= o.warmup && more {
+                for ((ticks, a), b) in kernel_ticks.iter_mut().zip(now).zip(&kernel_before) {
+                    ticks.push(a.saturating_sub(*b) as f64 * 1e-3);
+                }
+            }
+            kernel_before.copy_from_slice(now);
+        }
         if t >= o.warmup && more {
             tick_times.push(dt);
             sum_tick += dt;
@@ -1509,6 +1523,20 @@ pub fn run<D: TickDevice>(o: &Opts, dev: D, console: &mut dyn Write) -> Result<O
         s0: tot.s0,
         s0_cbr,
         profile: o.profile,
+        kernels: tb_device::Kernel::NAMES
+            .iter()
+            .zip(&mut kernel_ticks)
+            .filter(|(_, us)| us.iter().any(|x| *x > 0.0))
+            .map(|(name, us)| {
+                us.sort_by(f64::total_cmp);
+                KernelTime {
+                    name,
+                    mean_us: us.iter().sum::<f64>() / us.len() as f64,
+                    median_us: us[us.len() / 2],
+                    min_us: us[0],
+                }
+            })
+            .collect(),
         total_ticks: t,
         classes: eng.classes,
         host_between_s: eng.host_between,

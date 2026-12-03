@@ -20,6 +20,20 @@ pub struct TypeStats {
     pub qsum: f64,
 }
 
+/// The device-side time of one kernel's launches (`--profile-kernels`), per tick, over the
+/// timed ticks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KernelTime {
+    /// The kernel.
+    pub name: &'static str,
+    /// Mean of the ticks, microseconds.
+    pub mean_us: f64,
+    /// Median of the ticks (a stall of the card does not move it).
+    pub median_us: f64,
+    /// The fastest tick.
+    pub min_us: f64,
+}
+
 /// One group of the line-up.
 #[derive(Clone, Debug, PartialEq)]
 #[allow(missing_docs, reason = "the fields of the C++ report line")]
@@ -115,6 +129,8 @@ pub struct Report {
     pub s0: [TypeStats; 4],
     pub s0_cbr: bool,
     pub profile: bool,
+    /// `--profile-kernels`: the kernels that ran, in the order of the image.
+    pub kernels: Vec<KernelTime>,
     /// Ticks run in all.
     pub total_ticks: u64,
     pub classes: [ClassTimes; CLASSES],
@@ -340,6 +356,19 @@ impl Report {
         let _ = writeln!(s, "host and device time, ms per tick:");
         for (name, ms) in self.stages_ms() {
             let _ = writeln!(s, "  {name:<34} {ms:8.3} ms");
+        }
+        if !self.kernels.is_empty() {
+            let _ = writeln!(
+                s,
+                "device time per kernel, us per tick (median, mean, least; each launch timed by itself):"
+            );
+            for k in &self.kernels {
+                let _ = writeln!(
+                    s,
+                    "  {:<16} {:9.1} {:9.1} {:9.1}",
+                    k.name, k.median_us, k.mean_us, k.min_us
+                );
+            }
         }
         if self.failed_ticks > 0 || self.device_errors > 0 || self.device_lost {
             let _ = writeln!(

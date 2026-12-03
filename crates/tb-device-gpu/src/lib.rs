@@ -324,6 +324,12 @@ pub struct GpuDevice<R: Runtime> {
     stats: WaitStats,
     timing: bool,
     last_time: Option<(Ticket, Nanos)>,
+    /// Time every launch on its own ([`GpuDevice::set_kernel_timing`]).
+    kernel_timing: bool,
+    /// The pair of timing events around a launch; null until the first timed launch.
+    kernel_events: [Handle; 2],
+    /// Device-side time of the timed launches of each kernel of `Kernel::NAMES`, nanoseconds.
+    kernel_ns: Vec<u64>,
     next_ticket: u64,
     epoch: Instant,
     name: String,
@@ -395,6 +401,9 @@ impl<R: Runtime> GpuDevice<R> {
             stats: WaitStats::default(),
             timing: false,
             last_time: None,
+            kernel_timing: false,
+            kernel_events: [std::ptr::null_mut(); 2],
+            kernel_ns: vec![0; Kernel::NAMES.len()],
             next_ticket: 0,
             epoch: Instant::now(),
             name: String::new(),
@@ -453,6 +462,21 @@ impl<R: Runtime> GpuDevice<R> {
     /// [`GpuDevice::last_device_time`]. Off by default (the events cost a little).
     pub fn set_timing(&mut self, on: bool) {
         self.timing = on;
+    }
+
+    /// Time every kernel launch submitted from now on by itself, for
+    /// [`GpuDevice::kernel_ns`]: a pair of timing events around the launch, and a wait for
+    /// its stream before the next step is queued. A measuring mode: the launches of a plan no
+    /// longer queue behind each other, so plans take longer than they do without it (the
+    /// whole tick is measured with this off).
+    pub fn set_kernel_timing(&mut self, on: bool) {
+        self.kernel_timing = on;
+    }
+
+    /// Device-side time of the launches timed so far ([`GpuDevice::set_kernel_timing`]), in
+    /// nanoseconds per kernel, in the order of `Kernel::NAMES`.
+    pub fn kernel_ns(&self) -> &[u64] {
+        &self.kernel_ns
     }
 
     /// The device-side duration of the last plan waited for that was submitted with timing on:
@@ -969,7 +993,7 @@ impl<R: Runtime> GpuDevice<R> {
                     }
                 }
             }
-            for e in &mut self.events {
+            for e in self.events.iter_mut().chain(&mut self.kernel_events) {
                 if !e.is_null() {
                     let _ = api.event_destroy(*e);
                     *e = null;
@@ -1039,9 +1063,58 @@ impl<R: Runtime> GpuDevice<R> {
 
     /// Queue the steps. Returns the first error with its step; earlier steps stay queued.
     fn queue(&mut self, plan: &Plan) -> Result<(), DeviceError> {
+        if self.kernel_timing {
+            for k in 0..2 {
+                if self.kernel_events[k].is_null() {
+                    let mut e = std::ptr::null_mut();
+                    // SAFETY: out-pointer to a local; a timing event, stored as soon as it
+                    // exists, so that teardown destroys it.
+                    let s = unsafe { self.api.event_create(&mut e, false, true) };
+                    ok(s).map_err(|s| device_error::<R>(0, s))?;
+                    self.kernel_events[k] = e;
+                }
+            }
+        }
         let api = &self.api;
         for (i, step) in plan.steps.iter().enumerate() {
             let stream = self.streams[usize::from(step.stream.0)];
+            if self.kernel_timing
+                && let Op::Launch(l) = step.op
+            {
+                let [start, end] = self.kernel_events;
+                let mut args = l.kernel.resolve_with(&|b| self.addr(b));
+                let mut ptrs = args.pointers();
+                let mut ms: f32 = 0.0;
+                // SAFETY: as for the launch below; the events are the two made above, and the
+                // elapsed time is asked for after the wait for the stream they were recorded on.
+                let status = unsafe {
+                    let mut s = api.event_record(start, stream);
+                    if s == SUCCESS {
+                        s = api.launch(
+                            self.functions[l.kernel.index()],
+                            l.grid,
+                            l.block,
+                            stream,
+                            ptrs.as_mut_ptr(),
+                        );
+                    }
+                    if s == SUCCESS {
+                        s = api.event_record(end, stream);
+                    }
+                    if s == SUCCESS {
+                        s = api.stream_sync(stream);
+                    }
+                    if s == SUCCESS {
+                        s = api.event_elapsed(&mut ms, start, end);
+                    }
+                    s
+                };
+                if status != SUCCESS {
+                    return Err(device_error::<R>(i, status));
+                }
+                self.kernel_ns[l.kernel.index()] += (f64::from(ms) * 1e6).round() as u64;
+                continue;
+            }
             // SAFETY: (all arms) the plan was validated against the arena sizes and the mapped
             // extents, so every device region lies in the device allocation or in one mapped
             // extent's (`addr` gives its address there) and every host address in the pinned
