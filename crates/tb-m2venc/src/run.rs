@@ -916,6 +916,8 @@ pub fn run<D: TickDevice>(o: &Opts, dev: D, console: &mut dyn Write) -> Result<O
     let t_start = Instant::now();
     let c_start = cpu_seconds();
     let due = |t: u64| t_start + Duration::from_secs_f64(t as f64 * period);
+    // (`--budget`: a tick's output is to exist this share of a period after the tick is due)
+    let due_out = |t: u64| t_start + Duration::from_secs_f64((t as f64 + o.budget) * period);
 
     let mut t = 0u64;
     loop {
@@ -1201,7 +1203,7 @@ pub fn run<D: TickDevice>(o: &Opts, dev: D, console: &mut dyn Write) -> Result<O
                 Err(e) => eng.device_error(&e),
             }
         }
-        let deadline = (o.deadline && o.paced).then(|| due(t + 1));
+        let deadline = (o.deadline && o.paced).then(|| due_out(t));
         let ticked = if o.test_deadline_ns > 0 {
             eng.tick_within(Nanos(o.test_deadline_ns))
         } else {
@@ -1286,7 +1288,7 @@ pub fn run<D: TickDevice>(o: &Opts, dev: D, console: &mut dyn Write) -> Result<O
         write_golden(eng.enc_mut(), &mut golden)?;
         let now = Instant::now();
         let dt = now.duration_since(tick0).as_secs_f64();
-        let is_late = o.paced && now > due(t + 1);
+        let is_late = o.paced && now > due_out(t);
         if let Some((f, path)) = &mut ticklog {
             let tm = eng.times;
             writeln!(

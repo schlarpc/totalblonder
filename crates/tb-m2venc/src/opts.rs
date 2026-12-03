@@ -30,7 +30,7 @@ tb-m2venc [group options] [--group [group options]]... [global options]
          the period (200 ms) and frees MIB of device memory throughout; its times are reported)
          [--output prefix] [--write N] [--recon f.yuv] [--stats f.jsonl] [--json f.json] [--log]
          [--ticklog f.txt] [--golden f.jsonl]
-         [--paced] [--warmup ticks] [--profile] [--profile-kernels] [--overlap]
+         [--paced] [--budget SHARE] [--warmup ticks] [--profile] [--profile-kernels] [--overlap]
          [--max-in-frames K] [--tickmark]
          [--blocking-wait] [--xf-blocks auto|8|16|32|64] [--sad auto|plain|accumulated]
  other:  tb-m2venc plumb ref|cuda            the plumbing proof (k_pyr through an adapter)
@@ -244,6 +244,10 @@ pub struct Opts {
     pub max_in: u64,
     /// The tick gets the next tick as its deadline (paced runs).
     pub deadline: bool,
+    /// `--budget SHARE`: a paced tick's deadline is this share of a period after the tick is
+    /// due, and a tick is late by it (1: when the next tick is due; the server's ticks have
+    /// 0.85). Less loads a card that holds no more sessions as more sessions would.
+    pub budget: f64,
     /// `--test-deadline NS` (a test switch): every tick's deadline is NS nanoseconds of the
     /// device's clock after its start, whatever the clock is. On the reference adapter, whose
     /// clock counts executed steps, the deadline policy then decides deterministically (the
@@ -315,6 +319,7 @@ impl Default for Opts {
             warmup: 0,
             max_in: 600,
             deadline: false,
+            budget: 1.0,
             test_deadline_ns: 0,
             test_progressive: 0,
             force_shed: (0.0, 1),
@@ -470,6 +475,13 @@ pub fn parse(args: &[String]) -> Result<Opts, OptError> {
                 v => return Err(OptError::Value(a.to_owned(), v.to_owned())),
             },
             "--deadline" => o.deadline = true,
+            "--budget" => {
+                let v = val()?;
+                o.budget = num(a, v)?;
+                if !(o.budget > 0.0 && o.budget <= 1.0) {
+                    return Err(OptError::Value(a.to_string(), v.to_owned()));
+                }
+            }
             "--test-deadline" => o.test_deadline_ns = num(a, val()?)?,
             "--test-progressive" => o.test_progressive = num(a, val()?)?,
             "--force-shed" => o.force_shed = pair(a, val()?, ':')?,
@@ -768,5 +780,28 @@ mod tests {
             parse(&words("--input a --size 16by16")),
             Err(OptError::Value(..))
         ));
+    }
+
+    /// `--budget`: the share of a period a paced tick has; the whole period without it, and
+    /// nothing outside (0, 1]. `--shed-effort 0`: the deadline policy without its effort step.
+    #[test]
+    fn budget_and_effort() {
+        let o = parse(&words("--input a --size 16x16")).unwrap();
+        assert_eq!((o.budget, o.shed_effort), (1.0, true));
+        let o = parse(&words(
+            "--input a --size 16x16 --paced --deadline --budget 0.85 --shed-effort 0",
+        ))
+        .unwrap();
+        assert_eq!((o.budget, o.shed_effort), (0.85, false));
+        assert!(!crate::run::encoder_options(&o).shed_effort);
+        for bad in ["0", "1.5", "-1", "nan"] {
+            assert!(
+                matches!(
+                    parse(&words(&format!("--input a --size 16x16 --budget {bad}"))),
+                    Err(OptError::Value(..))
+                ),
+                "{bad}"
+            );
+        }
     }
 }
