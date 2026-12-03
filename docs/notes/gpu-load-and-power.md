@@ -172,7 +172,9 @@ median ticks, and runs of 15 s of video. Identical builds differ by up to 1.4 % 
 
 (Rows two and three against the start, with the layout.) What the RTX 2000 Ada gains from
 small blocks in `k_xf` this card loses several times over, so the block size is chosen per
-card (§6.4). The other block sizes do not matter here.
+card (§6.4). The other block sizes do not matter here. (2026-12-02: what this card lost with
+small blocks was 24 KB of shared memory that every block of `k_xf` carried beside its own;
+without it the four sizes are within 3 % of each other: §9.5.)
 
 ### 6.4 The size is timed at start
 
@@ -302,3 +304,208 @@ AMD keeps one code object per chip in one bundle (`hipArchs`). The alternatives:
 - SPIR-V (`--offload-arch=amdgcnspirv`, compiled for the card at load like PTX) could not be
   built or loaded with the ROCm 7.2.4 of the pinned nixpkgs: its compiler has no
   `amd-llvm-spirv`, and its `libamd_comgr` is built without SPIR-V support. Not measured.
+
+## 9. Another encoder's kernel ideas, and what the generated code showed (2026-12-02)
+
+nepeat's `mpeg2_cuda` (an FFmpeg encoder for NVIDIA cards, measured by its author on an RTX
+3090) records its kernel-level changes with what each gave. Three of them were tried here,
+each alone, and the compilers' output was read while doing so, which found more than the
+ideas did. Everything below is measured on the RX 7900 XTX of bagel (HIP); **nothing was
+measured on an NVIDIA card** (§9.6 says how to). No change alters a coded bit: the golden
+cases are equal on the reference adapter and on the card
+(`crates/tb-golden/vectors/generate.sh [--device hip] --check`), and the streams of both
+line-ups below are byte-identical between all builds.
+
+How it was measured: `tools/gate/kernel_ab.py`, builds in turn over ten rounds. Per round
+and build a free run for the tick (its median) and a run with `tb-m2venc --profile-kernels`,
+which times every launch by itself on the device (a pair of events around it and a wait for
+its stream; the tick of such a run is not the encoder's). Two line-ups on crowd_run: one
+1080i session (3000 pictures), and 16 × 1080i + 32 × 720p59.94 + 16 × 480i staggered with the
+input on the card, as on the plant. A kernel's figure is its microseconds in the median tick
+of a run; the tables give the median of the ten runs and their least and greatest. Other
+users of the card took turns with every run (a lock), and compiled beside some rounds of the
+first set, which shows in its ranges.
+
+### 9.1 The verdicts
+
+| Change | Her figure (RTX 3090) | Here (RX 7900 XTX) | What became of it |
+|---|---|---|---|
+| The search window of a macroblock staged in shared memory, the full-sample step and the half-sample steps served from it (her patches 0014, 0019, 0020) | −17 µs a picture | `k_me` +0.5 % for one 1080i session (first form +52 %), twice as long for 64 sessions | Not in the image. A branch has it as `k_me_win` behind `tb-m2venc --me-window` for a measurement on NVIDIA (§9.3) |
+| Shared memory of the transform padded against bank conflicts (0013) | 77.7 → 72.1 µs of her kernel | `k_xf64` −0.5 % (one session), −0.3 to −1.1 % (64) | The code: rows 9 and blocks 72 words apart |
+| Address arithmetic that loses a pointer's address space (0018: `(uintptr_t)p & ~3`) | −1 to −2 µs a picture | `k_me` within the spread: +0.1 % and +2.6 % on the unrolled search, 0.0 % and −1.0 % on the tree's | Ours has no such arithmetic, but had the same loss by another road: fixed (§9.4) |
+| (found) A macroblock record copied and then indexed | – | `k_xf64` −6 to −10 %, `k_mvsmooth` −6 to −14 % | The code: the record read as words |
+| (found) On HIP the unrolled row loops of the search live in scratch memory | – | `k_me` −60 to −64 %, the tick −30 to −34 % | The code, for HIP only; the CUDA image is unchanged |
+
+### 9.2 The figures
+
+One 1080i session. Tick in milliseconds, kernels in microseconds per tick; median of ten runs
+(least to greatest). Each set against the baseline (`main` at f795405) of its own rounds.
+
+| Build | Median tick | `k_me` | `k_mvsmooth` | `k_xf64` | All kernels |
+|---|---|---|---|---|---|
+| baseline | 0.793 (0.740–0.916) | 401.8 (366.9–406.3) | 33.0 (29.1–33.7) | 42.4 (39.6–43.0) | 643.9 (591.2–649.0) |
+| reference pointers (§9.4) | 0.796 (0.789–0.815) | 402.3 (398.0–407.4) | 33.1 | 42.5 | 646.3 (640.5–650.5) |
+| padded `k_xf` | 0.797 (0.786–0.955) | 402.9 | 33.1 | 42.2 (41.7–42.6) | 644.7 (643.3–649.3) |
+| window, first form (§9.3) | 1.008 (0.996–1.844) | 612.1 (608.5–615.1) | 33.2 | 42.6 | 855.2 (851.9–863.1) |
+| no promotion to shared memory (§9.5) | 0.901 (0.836–2.757) | 402.8 | 126.4 (125.9–126.9) | 50.7 (50.1–52.2) | 749.2 (745.0–751.4) |
+| baseline (second set) | 0.790 (0.738–0.793) | 401.0 (366.5–402.9) | 33.2 (29.2–33.6) | 42.5 (39.1–42.9) | 644.8 (586.7–647.1) |
+| records as words (§9.5) | 0.786 (0.730–0.793) | 402.2 | 31.1 (26.6–31.6) | 39.9 (39.2–40.4) | 639.8 (564.8–641.4) |
+| pointers, padding and records | 0.792 (0.788–0.798) | 402.4 | 31.0 | 40.6 (39.3–43.2) | 642.6 (595.1–646.8) |
+| all of it with the row loops (§9.5): the tree | 0.520 (0.495–0.524) | 146.1 (139.7–146.6) | 29.2 (25.8–29.5) | 41.8 (39.2–42.9) | 385.8 (371.9–389.9) |
+
+(The baseline has two speeds on this card, about a tenth apart, in every kernel at once: 367
+and 402 µs for `k_me`. The medians are of the slower, usual one.)
+
+16 × 1080i + 32 × 720p + 16 × 480i:
+
+| Build | Median tick | `k_me` | `k_mvsmooth` | `k_xf64` | `k_recon` | All kernels |
+|---|---|---|---|---|---|---|
+| baseline | 5.460 (5.375–6.133) | 2407.5 (2380.2–2633.8) | 257.0 | 694.3 (690.4–716.7) | 379.1 | 4682.6 (4654.1–4985.1) |
+| reference pointers | 5.559 (5.395–5.626) | 2469.2 (2399.1–2632.4) | 254.4 | 692.8 | 379.5 | 4742.6 (4665.6–4960.6) |
+| padded `k_xf` | 5.527 (5.348–6.524) | 2375.5 (2352.1–2525.6) | 257.6 | 686.9 (685.4–697.2) | 378.8 | 4647.6 (4624.8–4827.6) |
+| window, first form | 8.665 (8.615–8.895) | 5865.7 (5718.0–5935.2) | 217.9 | 692.6 | 380.4 | 8109.5 (7956.8–8177.6) |
+| no promotion to shared memory | 5.807 (5.682–6.893) | 2373.6 | 540.6 (537.9–551.0) | 742.2 (738.5–758.7) | 379.0 | 4988.1 (4968.4–5152.9) |
+| baseline (second set) | 5.303 (5.281–5.372) | 2296.9 (2281.6–2350.6) | 254.4 (251.7–256.2) | 689.0 (688.0–689.9) | 376.5 | 4559.3 (4544.0–4610.7) |
+| records as words | 5.207 (5.195–5.364) | 2300.4 | 218.7 (215.4–220.2) | 619.6 (617.6–623.1) | 377.0 | 4460.1 (4448.4–4498.2) |
+| pointers, padding and records | 5.228 (5.211–5.314) | 2319.6 (2307.2–2372.9) | 218.3 | 617.7 (615.5–620.3) | 376.3 | 4476.8 (4459.5–4527.1) |
+| all of it with the row loops: the tree | 3.675 (3.666–3.711) | 919.9 (918.1–923.1) | 160.6 (159.8–160.8) | 619.0 (616.6–619.9) | 280.6 (279.8–280.9) | 2927.2 (2920.9–2933.7) |
+
+(`k_mvsmooth` and `k_recon` are the same code in the last two rows and still a quarter
+shorter in the last: with the search's 1.9 KB of private memory per thread gone, the kernels
+launched after it run faster. Not looked into.)
+
+### 9.3 The search window in shared memory
+
+Hers is one warp per macroblock: 32 lanes share one window of 22 rows of 7 words, loaded
+with a few coalesced loads. Ours is one thread per macroblock, so the adaptation is a window
+per thread: 22 rows of six words (528 bytes), 34 KB for a block of 64 threads, written once
+around the vector of the half-resolution level; the full-sample step, the half-sample ring
+and the half-sample steps of both fields read their rows from it where they lie inside and
+from the plane where they do not (a temporal or second field seed that won). Word k of
+thread t is at `k * 64 + t`, so the threads of a warp, which are at the same k, are on 32
+different banks.
+
+Two forms were timed. The first, on the baseline's unrolled search: `k_me` 612 against 402 µs
+for one session and 5866 against 2408 for 64 (the tables). The second on the tree's search
+(§9.5), with the block's shared memory at the window's 34 KB (the first form's block held
+58 KB: §9.5), `k_me_win` against `k_me` in one binary, ten rounds:
+
+| Line-up | Median tick, usual | Median tick, window | `k_me` | `k_me_win` |
+|---|---|---|---|---|
+| One 1080i | 0.520 (0.516–0.529) | 0.522 (0.519–0.550) | 146.5 (146.0–146.8) | 147.3 (146.5–147.7) |
+| 16 × 1080i + 32 × 720p + 16 × 480i | 3.724 (3.659–3.925) | 4.688 (4.557–27.052) | 920.7 (918.2–924.3) | 1877.1 (1873.3–1881.1) |
+
+A card with one session's macroblocks is not full; with 64 it is, and a block that holds
+34 KB of shared memory leaves room for few blocks beside it. The arithmetic is the same on
+NVIDIA: three such blocks fit the 100 KB of shared memory of an Ada SM, where the registers
+of `k_me` allow seven.
+
+So it is a trade of shared memory against occupancy whose sign changes with the load, a
+second motion kernel to time at every start, and a loss at the load that matters on the one
+card measured. It is not in the image. The branch `idea-kern-me-window` (one commit on top of
+this work) has the two kernels (`k_me_win`, `k_me_win_acc`) and `tb-m2venc --me-window`.
+
+### 9.4 Pointers that lose their address space
+
+Her kernels masked an address through `uintptr_t` to align it, and nvcc then emitted generic
+loads (`ld`: the address space decided at run time) for every load through it. Ours align
+the offset, not the pointer (`x & ~3`, then `row + a`): `uintptr_t` appears nowhere in the
+kernels. The PTX still had 80 generic loads, 40 each in `k_me` and `k_me_acc`, all in the
+half-sample fetches of the bidirectional sums: `me_body` kept the two reference planes in an
+array indexed by the reference (`refy[r]`, filled in the loop over the references), the array
+lived in local memory, and a pointer read back from local memory has no address space. hipcc
+does the same: 24 flat loads (`flat_load`, AMD's generic form) in `k_me`. With the two
+pointers computed from the kernel's arguments, the PTX has no generic load and the gfx1100
+code no flat one.
+
+On the RX 7900 XTX it makes no difference that the spread does not cover: `k_me` 402.3
+against 401.8 µs and 2469 against 2408 µs on the unrolled search (the tables), and on the
+tree's search, ten rounds with the change and without it, 146.4 (146.0–146.8) against 146.4
+(146.0–146.6) µs for one session and 931.7 (920.3–968.2) against 941.0 (920.8–989.2) µs for
+64, the median tick 0.519 against 0.520 ms and 3.753 against 3.784 ms. On NVIDIA it is not
+measured, and it is not free of doubt there: nvcc's code for sm_89 (the cubin of `.#kernels-device-cubin`, read with `nvdisasm`;
+the driver's own compilation of the PTX may differ) uses 139 registers for `k_me` where it
+used 128, which is 14 warps of the kernel in an SM instead of 16. The earlier finding that
+more warps do not make `k_me` faster (§3) says that should not matter.
+
+How to look: `grep -cE '^\s+(ld|st)\.(v[24]\.)?[usfb](8|16|32|64)\s'` on the PTX counts the
+generic loads and stores (0 now); `llvm-objdump -d --mcpu=gfx1100` on the code object that
+`clang-offload-bundler --unbundle` takes out of the bundle shows `flat_load`, `scratch_load`
+and `ds_load`.
+
+### 9.5 What the generated code showed
+
+**A copied record that is then indexed lives in memory.** `k_xf` and `k_mvsmooth` copied a
+macroblock's `MbInfo` into a variable and indexed its vectors by a value of the thread (the
+field of a line, the direction). Such a copy cannot be kept in registers. nvcc puts it in
+local memory. hipcc moves it into shared memory, for every thread a block may have: 24 bytes
+× 1024 = 24 KB a copy, which the block then holds whatever it uses. `k_xf` held 26.6 KB with
+blocks of 8 (2 KB of it its own) and 41 KB with blocks of 64; `k_mvsmooth`, which declares no
+shared memory, 48 KB. Now both read the record's words where they lie (`mbinfo_flags`,
+`mbinfo_mv`): no copy, less to load, and each kernel holds the shared memory it declares.
+`k_xf64` −6 % and −10 %, `k_mvsmooth` −6 % and −14 % (one session, 64). In nvcc's sm_89 code
+`k_xf` loses its 2 loads from and 3 stores to local memory and 3 of 55 global loads, and
+`k_mvsmooth` goes from 712 instructions and 80 registers to 488 and 64.
+
+It also explains §6.3. The transform kernel's block size mattered on this card (blocks of 8
+were a fifth slower than blocks of 64) because every block carried the 24 KB whatever its
+size. Without them the timing of §6.4 reads 0.972, 0.968, 0.972, 0.978 ms for 8, 16, 32 and
+64 blocks at one 1080i session and 1.77 to 2.01, 1.77, 1.76 to 1.78, 1.82 at four (the
+baseline in the same minutes: 1.65, 1.57, 1.51, 1.50 and 3.38, 2.87, 2.65, 2.64). The sizes
+are within the 3 % a choice must gain, so 64 stays the usual size of HIP and a timing may
+keep it or take 16 or 32.
+
+The other way to stop the promotion, `-mllvm -disable-promote-alloca-to-lds` with the
+sources as they were, moves the copies to scratch memory instead, which is far slower:
+`k_mvsmooth` 33 → 126 µs, `k_xf64` 42 → 51 µs (the rows "no promotion"). Not taken.
+
+**On HIP the rows of the search stages must stay loops.** The four row loops of the search
+(18 rows of six words at full resolution, twice; 10 rows at half resolution and in the field
+seed) were unrolled with `#pragma unroll`. hipcc then issues the loads of a stage's rows ahead
+of their use and parks the words in scratch memory until the sums take them: for gfx1100
+`k_me` had 572 spilled registers, 1.9 KB of private memory per thread and about 800 loads
+from scratch memory in 12,200 instructions. With the loops kept (`#pragma clang loop
+unroll(disable)` under `__HIP__`) it has none and 80 bytes, and takes 146 µs instead of 402
+for a 1080i picture and 920 instead of 2320 µs for the 64 sessions. Keeping only the two
+18-row loops gives the same time (146.3 µs in single runs) and leaves 66 spills; all four are
+kept. The PTX is the same but for line numbers, and nvcc had no such trouble: its sm_89 code
+keeps the unrolled rows in 139 registers, with 29 loads from local memory in 9400
+instructions.
+
+Left on this card: `k_recon` keeps its 64 coefficients in scratch memory (272 bytes of
+private memory; 281 µs of the 2927 at 64 sessions), and it and `k_mvsmooth` run a quarter
+faster after a `k_me` without private memory than after one with it, for a reason not
+looked for.
+
+Seen in nvcc's sm_89 code and not followed: `k_me_acc` uses 255 registers, the most a thread
+may have, against 139 for `k_me` (4 blocks of 64 threads in an SM against 7), which may be
+why the accumulated sums lose on the RTX 2000 Ada (§7).
+
+### 9.6 Hers that ours lacks, and the NVIDIA measurement
+
+Speed techniques of her kernels, with her figures:
+
+| Technique | Her figure | Here |
+|---|---|---|
+| The search split into kernels (coarse, refine, field, bidirectional), a warp per macroblock, with `__launch_bounds__` (96 or 128 threads) | none for the split | Ours is one kernel, one thread per macroblock, no launch bounds. Not small; not tried. Launch bounds alone are small and change what nvcc may spend in registers: for a measurement on NVIDIA |
+| Tables that every lane reads at the same index in constant memory (`__constant__`) | none | Ours reads `Tables` through a pointer into device memory. Not tried |
+| The source's quarter-size plane written by the kernel that loads the picture (0022) | −2.4 to −3.1 µs a picture | Ours pads and builds the pyramid in kernels of their own (`k_pad_rows` 29 µs and `k_pyr` 12 µs of a 1080i tick here, most of it the launch). Not tried |
+| The coarse search loads each reference word once for four candidates (0012) | 30 → 23 µs a call | Ours does (level 2 of `me_search`) |
+| The sums carried in the difference instruction (0017) | −2.4 µs a picture | Ours has both forms and times them (§7) |
+| A reference's quarter-size plane made once (0021) | −7 µs a picture | Ours keeps the pyramid per reference |
+| Her three streams (pack and concatenation beside the next search, uploads on their own) | −24 and −6 µs a picture | Out of scope: ours batches sessions |
+
+What wants a measurement on the RTX 2000 Ada, in the order of doubt: the reference pointers
+(11 more registers in nvcc's code against 40 generic loads), the padded shared memory of
+`k_xf` (eight single-word stores without conflicts where there were two four-word stores
+with eight threads to a bank), the records as words (less memory traffic by every count;
+no doubt of the sign), and, from the branch, `k_me_win`. With the server stopped or beside
+it as in §7, two builds of `tb-m2venc` (this tree and f795405):
+
+    python3 -I tools/gate/kernel_ab.py --device cuda base=OLD/bin/tb-m2venc new=NEW/bin/tb-m2venc
+
+and for the window, from a build of the branch:
+
+    python3 -I tools/gate/kernel_ab.py --device cuda usual=WIN/bin/tb-m2venc window=WIN/bin/tb-m2venc,--me-window
+
+Each kernel alone is `tb-m2venc --device cuda ... --profile-kernels`.
