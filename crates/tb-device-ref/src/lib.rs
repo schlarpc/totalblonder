@@ -20,8 +20,11 @@ use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 
 use tb_device::plan::{Op, Plan};
 use tb_device::{
-    ArenaSizes, Completion, DevBuf, Device, DeviceError, ExtentMap, Kernel, Nanos, Ticket,
+    ArenaSizes, Completion, DevBuf, Device, DeviceError, ExtentMap, Kernel, Launch, Nanos, Ticket,
 };
+
+pub mod isolate;
+pub use isolate::{IsolationHandle, IsolationReport};
 
 mod ffi {
     use super::{c_char, c_int, c_uint, c_void};
@@ -192,6 +195,8 @@ pub struct RefDevice {
     next_ticket: u64,
     /// A deterministic clock: one tick per executed step.
     clock: u64,
+    /// The report of the isolation check, when it is on ([`RefDevice::check_isolation`]).
+    isolation: Option<IsolationHandle>,
 }
 
 impl RefDevice {
@@ -219,6 +224,7 @@ impl RefDevice {
             done: Vec::new(),
             next_ticket: 0,
             clock: 0,
+            isolation: None,
         };
         tracing::debug!(
             device = arenas.device,
@@ -226,6 +232,15 @@ impl RefDevice {
             "reference device ready"
         );
         Ok(d)
+    }
+
+    /// Check, from now on, every launch of a kernel that reads pictures by session: that no
+    /// byte outside the session's own planes reaches a result, and (feature `asan`) that no
+    /// load reaches further outside a plane than [`isolate::planes`] states. See [`isolate`].
+    /// The plans run as without the check (the same results, the same clock); what the check
+    /// finds is in the report this returns.
+    pub fn check_isolation(&mut self) -> IsolationHandle {
+        self.isolation.get_or_insert_with(Default::default).clone()
     }
 
     /// Bind foreign slot `slot` to a region of `len` zeroed bytes owned by the adapter and
@@ -301,6 +316,153 @@ impl RefDevice {
         bytemuck::cast_slice_mut(&mut self.dev)
     }
 
+    /// Run one launch of a validated plan; the library's status.
+    fn launch(&mut self, l: &Launch) -> c_int {
+        let base = self.dev.as_mut_ptr() as u64;
+        let mut args = l.kernel.resolve(base);
+        let mut ptrs = args.pointers();
+        let k = self.lib_index[l.kernel.index()];
+        // SAFETY: `k` is a library index found by name in `new`. `ptrs` holds one
+        // pointer per parameter of that kernel, each to a live value of the
+        // parameter's size (`args` outlives the call; sizes are compared with the
+        // library's in the tests of this crate). Every address among the values
+        // points into `self.dev`, which is not otherwise borrowed during the call
+        // and whose regions `Plan::validate_in` has checked against the arena and
+        // the mapped extents (all inside `self.dev`: `set_extents`).
+        // Job records on the device (the conversion kernels) hold addresses
+        // resolved by `UploadRefs` into `self.dev` or a bound foreign region, each
+        // checked against its space; they stay valid while the region stays bound,
+        // which is the caller's rule on the card as well.
+        // What a kernel reads and writes through those addresses is determined by
+        // its integer arguments, which the core derives from the same layout; a
+        // wrong plan can corrupt the arena's contents or read outside it, as it
+        // would on the card.
+        unsafe { ffi::tbk_launch(k, l.grid, l.block, ptrs.as_mut_ptr()) }
+    }
+
+    /// The isolation check of one launch ([`isolate`]): every listed session on its own,
+    /// twice, with the bytes it may not use set to a pattern and to its complement. Leaves
+    /// the device memory as it found it.
+    fn isolated(&mut self, l: &Launch, report: &IsolationHandle) {
+        /// Bytes around the launch's buffers that are part of the check.
+        const AROUND: u64 = 4096;
+        let Some(sub) = isolate::subject(&l.kernel) else {
+            return;
+        };
+        let name = l.kernel.name();
+        let named = isolate::named(&l.kernel);
+        let total = self.dev.len() as u64 * 8;
+        let lo = named.iter().map(|b| b.off).min().unwrap_or(0);
+        let hi = named.iter().map(|b| b.end()).max().unwrap_or(0);
+        let (lo, hi) = (lo.saturating_sub(AROUND), (hi + AROUND).min(total));
+        let (Ok(wlo), Ok(whi)) = (usize::try_from(lo), usize::try_from(hi)) else {
+            return;
+        };
+        if wlo >= whi {
+            return;
+        }
+        let saved = self.dev_bytes()[wlo..whi].to_vec();
+        let sessions: Vec<u32> = (0..sub.na.max(0) as usize)
+            .filter_map(|k| {
+                let at = usize::try_from(sub.list.off).ok()? + 4 * k;
+                let v: i32 = bytemuck::pod_read_unaligned(self.dev_bytes().get(at..at + 4)?);
+                u32::try_from(v).ok()
+            })
+            .collect();
+        let one = Launch {
+            kernel: isolate::single(&l.kernel),
+            grid: l.grid.div_ceil(sub.na.max(1).unsigned_abs()),
+            block: l.block,
+        };
+        let mut found = Vec::new();
+        let mut poisoned = 0u64;
+        for &s in &sessions {
+            let Some(par) = isolate::par_of(self.dev_bytes(), sub.par, s) else {
+                continue;
+            };
+            let Some(planes) = isolate::planes(&l.kernel, &par, s) else {
+                continue;
+            };
+            // usable: what a result may depend on; reachable: what a load may touch
+            let mut usable = vec![false; whi - wlo];
+            for b in &named {
+                isolate::mark(&mut usable, lo, b.off, b.len, true);
+            }
+            for b in &sub.stores {
+                isolate::mark(&mut usable, lo, b.off, b.len, false);
+            }
+            let mut reachable = usable.clone();
+            for p in &planes {
+                isolate::mark(&mut usable, lo, p.off, p.len, true);
+                let from = p.off.saturating_sub(p.before);
+                let len = p.off + p.len + p.after - from;
+                isolate::mark(&mut reachable, lo, from, len, true);
+            }
+            let foreign = isolate::runs(&usable, false);
+            let own = isolate::runs(&usable, true);
+            let mut out: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
+            for (v, kept) in out.iter_mut().enumerate() {
+                let dev = self.dev_bytes();
+                dev[wlo..whi].copy_from_slice(&saved);
+                for r in &foreign {
+                    isolate::fill_pattern(
+                        &mut dev[wlo + r.start..wlo + r.end],
+                        wlo + r.start,
+                        v == 1,
+                    );
+                    poisoned += r.len() as u64;
+                }
+                if let Ok(at) = usize::try_from(sub.list.off)
+                    && let Some(first) = dev.get_mut(at..at + 4)
+                {
+                    first.copy_from_slice(&(s as i32).to_ne_bytes());
+                }
+                isolate::fence(&self.dev_bytes()[wlo..whi], &reachable);
+                let r = self.launch(&one);
+                isolate::unfence(&self.dev_bytes()[wlo..whi]);
+                if r != 0 {
+                    found.push(format!("{name}, session {s} alone: status {r}"));
+                }
+                let dev = self.dev_bytes();
+                let mut want = Vec::new();
+                for r in &foreign {
+                    want.resize(r.len(), 0);
+                    isolate::fill_pattern(&mut want, wlo + r.start, v == 1);
+                    let got = &dev[wlo + r.start..wlo + r.end];
+                    if let Some(i) = (0..want.len()).find(|&i| got[i] != want[i]) {
+                        found.push(format!(
+                            "{name}, session {s}: wrote outside its buffers, at device offset {}",
+                            wlo + r.start + i
+                        ));
+                        break;
+                    }
+                }
+                *kept = dev[wlo..whi].to_vec();
+            }
+            for r in &own {
+                let (x, y) = (&out[0][r.clone()], &out[1][r.clone()]);
+                if let Some(i) = (0..x.len()).find(|&i| x[i] != y[i]) {
+                    let at = (wlo + r.start + i) as u64;
+                    let which = named
+                        .iter()
+                        .position(|b| b.off <= at && at < b.end())
+                        .map_or_else(String::new, |k| format!(" (buffer {k} of the launch)"));
+                    found.push(format!(
+                        "{name}, session {s}: a result depends on bytes outside the session's \
+                         planes, first at device offset {at}{which}"
+                    ));
+                    break;
+                }
+            }
+        }
+        self.dev_bytes()[wlo..whi].copy_from_slice(&saved);
+        if let Ok(mut r) = report.lock() {
+            *r.runs.entry(name).or_default() += 2 * sessions.len() as u64;
+            r.poisoned += poisoned;
+            r.findings.extend(found);
+        }
+    }
+
     fn run(&mut self, plan: &Plan) -> Result<(), DeviceError> {
         for (i, step) in plan.steps.iter().enumerate() {
             self.clock += 1;
@@ -369,26 +531,10 @@ impl RefDevice {
                         .copy_from_slice(&d[src.off as usize..src.end() as usize]);
                 }
                 Op::Launch(l) => {
-                    let base = self.dev.as_mut_ptr() as u64;
-                    let mut args = l.kernel.resolve(base);
-                    let mut ptrs = args.pointers();
-                    let k = self.lib_index[l.kernel.index()];
-                    // SAFETY: `k` is a library index found by name in `new`. `ptrs` holds one
-                    // pointer per parameter of that kernel, each to a live value of the
-                    // parameter's size (`args` outlives the call; sizes are compared with the
-                    // library's in the tests of this crate). Every address among the values
-                    // points into `self.dev`, which is not otherwise borrowed during the call
-                    // and whose regions `Plan::validate_in` has checked against the arena and
-                    // the mapped extents (all inside `self.dev`: `set_extents`).
-                    // Job records on the device (the conversion kernels) hold addresses
-                    // resolved by `UploadRefs` into `self.dev` or a bound foreign region, each
-                    // checked against its space; they stay valid while the region stays bound,
-                    // which is the caller's rule on the card as well.
-                    // What a kernel reads and writes through those addresses is determined by
-                    // its integer arguments, which the core derives from the same layout; a
-                    // wrong plan can corrupt the arena's contents or read outside it, as it
-                    // would on the card.
-                    let r = unsafe { ffi::tbk_launch(k, l.grid, l.block, ptrs.as_mut_ptr()) };
+                    if let Some(report) = self.isolation.clone() {
+                        self.isolated(&l, &report);
+                    }
+                    let r = self.launch(&l);
                     if r != 0 {
                         return Err(DeviceError::Failed { step: i, code: r });
                     }
