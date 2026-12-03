@@ -567,6 +567,10 @@ struct Late {
     steps: Vec<Step>,
     /// The longest tick of a second in which none runs over.
     usual: u64,
+    /// Ticks a second, of sixty, that the deadline policy has coded at reduced effort, and
+    /// their count so far.
+    reduced: u64,
+    reduced_total: u64,
 }
 
 impl Late {
@@ -591,6 +595,8 @@ impl Late {
             steps: Vec::new(),
             // (ticks that end where pictures begin to be given up)
             usual: TICK_LIMIT,
+            reduced: 0,
+            reduced_total: 0,
         }
     }
 
@@ -601,6 +607,7 @@ impl Late {
         self.ticks.0 += 60;
         self.ticks.1 += late;
         self.ticks.2 += late * 2 * (S / 1000);
+        self.reduced_total += self.reduced;
         self.g.sample_ticks(
             self.t,
             Ticks {
@@ -613,6 +620,7 @@ impl Late {
                     self.usual
                 },
                 limit: TICK_LIMIT,
+                reduced: self.reduced_total,
             },
         );
         let who = (self.t / S) as usize % self.c.len();
@@ -726,6 +734,117 @@ fn steps_that_cost_picture_wait_for_the_threshold() {
         s.second(2, 0);
     }
     assert!(!s.steps.is_empty());
+}
+
+/// Reduced effort (SPEC §12.1, "Reduced effort"): ticks coded without the second motion
+/// pass are a loss the governor sees, a smaller one than a picture given up. Both
+/// directions of each rule: when a step is made and when none is.
+#[test]
+fn reduced_effort_steps_what_costs_nothing_and_nothing_else() {
+    // Inputs of 480 lines (every step is free for the viewer), no picture given up, no
+    // tick over. A third of the ticks at reduced effort is what the effort step is for:
+    // no step in ten minutes, and the governor does not call it resting.
+    let mut s = Late::new((704, 480));
+    s.reduced = 20;
+    for _ in 0..600 {
+        s.second(0, 0);
+        assert!(!s.g.eased());
+    }
+    assert!(s.steps.is_empty(), "{:?}", s.steps);
+    // Half of the ticks and more: the encoder rests at reduced effort. The steps that
+    // cost nothing are made, sized by the headroom alone (nothing did not fit: a tenth of
+    // the work, in one decision), and when the effort is back nothing more moves.
+    let mut s = Late::new((704, 480));
+    let work: u64 = s.c.iter().map(Candidate::work).sum();
+    s.reduced = 30;
+    for k in 0..11 {
+        // (of a whole window seen, not of its first seconds)
+        assert!(k > 8 || !s.g.eased(), "second {k}");
+        s.second(0, 0);
+    }
+    assert!(s.g.eased());
+    assert_eq!(s.g.deficit(&s.c), 0, "reduced effort is no deficit");
+    for _ in 0..60 {
+        s.second(0, 0);
+        if !s.steps.is_empty() && s.g.queued() == 0 {
+            break;
+        }
+    }
+    let n = s.steps.len();
+    assert!(n > 0 && s.steps.iter().all(|st| matches!(st, Step::Down(..))));
+    let shed = work - s.c.iter().map(Candidate::work).sum::<u64>();
+    assert!(
+        shed >= work / 10 && shed < work / 10 + 244_555,
+        "{shed} of {work}: the headroom, within one 1080i program's work"
+    );
+    s.reduced = 0;
+    for _ in 0..250 {
+        s.second(0, 0);
+    }
+    assert_eq!(s.steps.len(), n, "{:?}", &s.steps[n..]);
+    assert!(!s.g.eased());
+    // It goes on while the encoder rests there, until nothing is left to step for free.
+    let mut s = Late::new((704, 480));
+    s.reduced = 60;
+    for _ in 0..3000 {
+        s.second(0, 0);
+    }
+    assert_eq!(s.at_top(), 0, "{} steps", s.steps.len());
+    assert!(s.steps.iter().all(|st| matches!(st, Step::Down(..))));
+
+    // HD inputs (the 720p programs' and the 1080i programs' steps cost picture): every
+    // tick at reduced effort for ten minutes steps nothing. Three hundredths of the bit
+    // rate are not worth a format.
+    let mut s = Late::new((1920, 1080));
+    s.reduced = 60;
+    for _ in 0..600 {
+        s.second(0, 0);
+    }
+    assert!(s.g.eased());
+    assert!(s.steps.is_empty(), "{:?}", s.steps);
+    // and reduced effort adds nothing to what makes a costly step: with it, as without
+    // it, half a tick a second running over is under the threshold, and two are over it
+    for k in 0..600 {
+        s.second(u64::from(k % 2 == 0), 0);
+    }
+    assert!(s.steps.is_empty(), "{:?}", s.steps);
+    for _ in 0..30 {
+        s.second(2, 0);
+    }
+    assert!(!s.steps.is_empty());
+}
+
+/// No program steps up while the encoder rests at reduced effort: a step up adds work to
+/// an encoder that does less than it is configured for. With the effort back, the step up
+/// is made after `recover`.
+#[test]
+fn no_step_up_at_reduced_effort() {
+    let run = |reduced: u64| {
+        let mut s = Late::new((1920, 1080));
+        // (the ticks have room by their times: the load alone would let a program up)
+        s.usual = TICK_LIMIT * 60 / 100;
+        s.reduced = reduced;
+        for _ in 0..700 {
+            s.second(0, 0);
+        }
+        s
+    };
+    let mut s = run(60);
+    assert!(s.steps.is_empty(), "{:?}", s.steps);
+    // (under half of the ticks does not hold a step up back: the room does that, by the
+    // ticks' times)
+    let free = run(20);
+    assert!(matches!(free.steps.first(), Some(Step::Up(..))));
+    assert!(matches!(run(0).steps.first(), Some(Step::Up(..))));
+    s.reduced = 0;
+    for _ in 0..320 {
+        s.second(0, 0);
+    }
+    assert!(
+        matches!(s.steps.first(), Some(Step::Up(..))),
+        "{:?}",
+        s.steps
+    );
 }
 
 /// The line-up of the plant run of 2026-12-02 on which the headroom was corrected: sixteen

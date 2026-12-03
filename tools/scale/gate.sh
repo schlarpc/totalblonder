@@ -31,5 +31,10 @@ for k in audio_fill_samples_total audio_underruns_total audio_input_blocks_shed_
   if [ "$d" -ne 0 ]; then fail=1; r=FAIL; else r=ok; fi
   printf "%-38s %12d  %s\n" "$k" "$d" "$r"
 done
+# (not a failure: the deadline policy's first tool, effort shed where a picture would have
+# been given up, SPEC 12.1; of how many ticks)
+for k in video_ticks_reduced_total encoder_reduced_total video_ticks_total; do
+  printf "%-38s %12d  %s\n" "$k" "$(( $(sum /tmp/gate_b $k) - $(sum /tmp/gate_a $k) ))" "(counted)"
+done
 echo "inputs: $(grep -E '^decoder_inputs' /tmp/gate_b | sed -E 's/.*place="([a-z_]+)"\} /\1=/' | tr '\n' ' ')"
 exit $fail

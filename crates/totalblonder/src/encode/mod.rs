@@ -109,6 +109,9 @@ pub struct Counters {
     pub repeats: u64,
     /// Pictures given up because the encoder was behind (the overload signal).
     pub shed: u64,
+    /// Pictures coded at reduced effort because the encoder was behind (MPEG-2: without the
+    /// second motion pass, in a tick that would not have fitted with it).
+    pub reduced: u64,
     /// Pictures lost to a failure.
     pub failed: u64,
     /// Key frame positions that carried a repeat.

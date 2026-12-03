@@ -694,6 +694,8 @@ impl<D: SurfaceDevice> ProgramEncoder<D> for X264 {
             pictures: self.sent,
             repeats: 0,
             shed: self.shed,
+            // (x264 has no effort the hub sheds: a frame without a slot is given up)
+            reduced: 0,
             failed: self.failed + self.lost,
             keys_missed: 0,
             bits: self.bits,

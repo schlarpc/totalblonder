@@ -363,6 +363,10 @@ pub struct EncoderStats {
     /// Pictures given up because the encoder was behind: by the MPEG-2 deadline policy, or
     /// for want of a free slot of the H.264 worker (the overload signal).
     pub shed: Counter,
+    /// Pictures coded at reduced effort because the encoder was behind: by the MPEG-2
+    /// deadline policy, which drops the second motion pass of a tick before it gives a
+    /// picture up (SPEC §12.1). The picture is there, a little worse.
+    pub reduced: Counter,
     /// Pictures whose plan failed (MPEG-2), or that no worker took or that were lost with
     /// one (H.264).
     pub failed: Counter,
@@ -402,6 +406,7 @@ impl EncoderStats {
         reg.add("encoder_pictures_total", l(), C(self.pictures.clone()));
         reg.add("encoder_repeats_total", l(), C(self.repeats.clone()));
         reg.add("encoder_shed_total", l(), C(self.shed.clone()));
+        reg.add("encoder_reduced_total", l(), C(self.reduced.clone()));
         reg.add("encoder_failed_total", l(), C(self.failed.clone()));
         reg.add(
             "encoder_keys_missed_total",
@@ -434,7 +439,7 @@ impl EncoderStats {
 
     /// Adds what an encoder's counters gained since `last` (that encoder's values when last
     /// seen; zeros for a new encoder).
-    fn update(&self, st: &Counters, last: &mut [u64; 6]) {
+    fn update(&self, st: &Counters, last: &mut [u64; 7]) {
         let now = [
             st.pictures,
             st.repeats,
@@ -442,6 +447,7 @@ impl EncoderStats {
             st.failed,
             st.keys_missed,
             st.bits,
+            st.reduced,
         ];
         let c = [
             &self.pictures,
@@ -450,6 +456,7 @@ impl EncoderStats {
             &self.failed,
             &self.keys_missed,
             &self.bits,
+            &self.reduced,
         ];
         for ((c, n), l) in c.iter().zip(now).zip(last.iter_mut()) {
             c.add(n.saturating_sub(*l));
@@ -993,6 +1000,9 @@ pub struct HubStats {
     pub phase_us: [Counter; 4],
     /// Ticks that ended after their deadline (85 % of a tick period after the wake).
     pub late: Counter,
+    /// Ticks the MPEG-2 encoder's deadline policy had coded at reduced effort (without the
+    /// second motion pass), because they would not have fitted at full effort.
+    pub reduced: Counter,
     /// Frame periods no picture was made for, because the hub was too far behind
     /// ([`MAX_BEHIND`]).
     pub skipped: Counter,
@@ -1030,6 +1040,7 @@ impl HubStats {
             );
         }
         reg.add("video_ticks_late_total", vec![], C(self.late.clone()));
+        reg.add("video_ticks_reduced_total", vec![], C(self.reduced.clone()));
         reg.add(
             "video_tick_max_microseconds",
             vec![],
@@ -1856,7 +1867,7 @@ fn to_encoder<D: SurfaceDevice>(
     closing: &mut Vec<(usize, Box<dyn ProgramEncoder<D>>)>,
     resume: &mut [Option<u64>],
     reconfig: &mut [Option<VideoReconfig>],
-    enc_last: &mut [[u64; 6]],
+    enc_last: &mut [[u64; 7]],
     mut sm: Option<&mut Statmux>,
     cx: &mut Cx<'_, D>,
     (phases, h264, pics, offline): (&[u32], Option<&H264Setup>, Option<Pictures>, bool),
@@ -1982,7 +1993,7 @@ fn to_encoder<D: SurfaceDevice>(
     let mut pass = std::mem::replace(&mut encs[i], new_enc);
     let _ = pass.close(cx);
     closing.push((i, pass));
-    enc_last[i] = [0; 6];
+    enc_last[i] = [0; 7];
     resume[i] = Some((at_tick(first).max(k + 1)).div_ceil(ev) * ev);
     if filled.is_some() {
         fill_tail[i] = Some(Vec::new());
@@ -2342,7 +2353,7 @@ struct Per {
     /// The presentation time before which a reload does not switch it again.
     settled: Vec<u64>,
     /// Each encoder's counters when last copied out.
-    enc_last: Vec<[u64; 6]>,
+    enc_last: Vec<[u64; 7]>,
     /// The tick index at which its new encoder starts, while switching.
     resume: Vec<Option<u64>>,
     /// The mux parameters to send with the new encoder's first access unit.
@@ -2469,7 +2480,7 @@ impl Per {
         pmt_tag.push(None);
         capt_pending.push(None);
         settled.push(0);
-        enc_last.push([0; 6]);
+        enc_last.push([0; 7]);
         resume.push(None);
         reconfig.push(None);
         first.push(true);
@@ -3484,7 +3495,7 @@ pub fn run<D: SurfaceDevice>(
                     tracing::warn!("closing the encoder for passthrough: {e}");
                 }
                 closing.push((i, old));
-                enc_last[i] = [0; 6];
+                enc_last[i] = [0; 7];
                 resume[i] = None;
                 let s = &sessions[i];
                 if let Some(hp) = s.pass.as_ref() {
@@ -3932,6 +3943,12 @@ pub fn run<D: SurfaceDevice>(
                 tracing::error!("video tick: {e}");
             }
             let encoded = Instant::now();
+            // Which tool the deadline policy used (SPEC §12.1): the governor counts the
+            // ticks at reduced effort apart from the pictures given up.
+            if eng.enc().tick_stats().effort == tb_m2v_encoder::shed::Effort::Reduced {
+                timing.stats.reduced.inc();
+                tick_counts.reduced += 1;
+            }
             if let Some(d) = dc.as_mut() {
                 d.finish(&mut eng, conv);
             }
@@ -5035,7 +5052,7 @@ pub fn run<D: SurfaceDevice>(
                     }
                     Ok(new_enc) => {
                         let s = &mut sessions[i];
-                        enc_last[i] = [0; 6];
+                        enc_last[i] = [0; 7];
                         // MPEG-2 to MPEG-2 (SPEC §12.1): the old session goes on with repeats to
                         // the frame before the new one's first (below); not with the experiment's
                         // `switch_fill = "none"` or `switch_overlap_ms`

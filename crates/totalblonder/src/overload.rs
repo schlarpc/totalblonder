@@ -18,6 +18,12 @@
 //!   before has been carried out; then a whole window is measured before the next decision.
 //!   Under the threshold, steps that lose nothing are still made, but only for a loss that
 //!   is steady ([`Governor::steady`]): one tick stalled is not lack of room.
+//! - **reduced effort** is a loss too, a smaller one. The deadline policy codes a tick that
+//!   would not fit without the second motion pass before it gives a picture up
+//!   (`tb_m2v_encoder::shed`): the pictures are all there, a little worse. It is no work
+//!   that did not fit and never calls for a step a viewer sees. But an encoder that codes
+//!   most of its ticks so is resting at reduced effort ([`Governor::eased`]): then the
+//!   steps that lose nothing are made, as for a steady loss, and no program steps up.
 //! - **up** when no picture was given up for `recover`, and nothing moved for as long: in
 //!   the highest priority with a program below its top rung, the step that gives the most
 //!   picture back for the work it adds moves one rung up (ties: the earlier program), if
@@ -120,6 +126,9 @@ pub struct Ticks {
     /// The time of a tick at which the deadline policy begins to give pictures up: the
     /// tick's budget over the policy's safety factor (0: not known).
     pub limit: u64,
+    /// Ticks the deadline policy had coded at reduced effort (without the second motion
+    /// pass), since the hub's start.
+    pub reduced: u64,
 }
 
 /// The governor of one hub.
@@ -418,6 +427,25 @@ impl Governor {
         {
             self.ticks.pop_front();
         }
+    }
+
+    /// Whether the encoder rests at reduced effort: of a whole window seen, at least half of
+    /// the ticks were coded without the second motion pass, so the usual tick is. Fewer are
+    /// what the effort step is for (a burst, a heavy picture, a stalled tick), and cost
+    /// about three hundredths of the bit rate on the pictures of those ticks. At half and
+    /// more the viewer has the lesser picture as a rule, and the ticks are at their limit:
+    /// a step that costs nothing is worth making ([`Governor::decide`]), one that costs
+    /// picture is not (a format lost for a twentieth of the device's time), and a step up
+    /// would add work to an encoder that already does less than it is configured for.
+    pub fn eased(&self) -> bool {
+        let (Some(&(t0, a)), Some(&(t1, b))) = (self.ticks.front(), self.ticks.back()) else {
+            return false;
+        };
+        let (n, r) = (
+            b.ticks.saturating_sub(a.ticks),
+            b.reduced.saturating_sub(a.reduced),
+        );
+        t1 >= t0 + self.plan.window * 9 / 10 && n > 0 && 2 * r >= n
     }
 
     /// The ticks of the window, where a whole window was seen: its length, the ticks, those
@@ -724,6 +752,11 @@ impl Governor {
         let any = shed > 0 || ticks.is_some_and(|(_, _, o, _)| o > 0);
         let costly = (made > 0 && shed as f64 >= self.plan.threshold * made as f64) || over;
         let steady = self.steady();
+        // Reduced effort is not work that did not fit (it adds nothing to the deficit and
+        // nothing to the share that makes a step costly); resting at it calls for the
+        // steps that cost nothing, sized as for a steady loss: the deficit (none, if no
+        // picture was given up and no tick ran over) and the headroom.
+        let eased = self.eased();
         let deficit = self.deficit(c);
         if any && !costly && !steady && now >= self.noted_until {
             self.noted_until = now + self.plan.window;
@@ -737,8 +770,8 @@ impl Governor {
                 "overload: lost, not steadily; no step"
             );
         }
-        if costly || (any && steady) {
-            // (no step up while work does not fit)
+        if costly || (any && steady) || eased {
+            // (no step up while work does not fit, or fits only at reduced effort)
             self.last_shed = now;
             let need = self.need(deficit, c).max(1);
             let free = !costly;
@@ -758,6 +791,7 @@ impl Governor {
                 need,
                 steps = steps.len(),
                 free_only = free,
+                reduced_effort = eased,
                 "overload: steps decided"
             );
             if !sound_of(c, need, &steps, free) {

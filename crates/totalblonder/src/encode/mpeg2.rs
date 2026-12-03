@@ -224,6 +224,7 @@ impl<D: SurfaceDevice> ProgramEncoder<D> for Mpeg2 {
             pictures: sn.stats.pictures,
             repeats: sn.stats.repeats,
             shed: sn.stats.shed,
+            reduced: sn.stats.reduced,
             failed: sn.stats.failed,
             keys_missed: sn.stats.keys_missed,
             bits: sn.stats.total_bits as u64,
