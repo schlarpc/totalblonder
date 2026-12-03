@@ -4782,7 +4782,7 @@ of rates (the one above, and the second pass's: 1080i 8, 11, 15, 19 Mbit/s; 720p
   `49a37a3` (the kernels after the speed work, which had made the old second pass cheaper than
   it was when the new one was measured alone). A desktop application (a game) was drawing on
   the same card during these runs: the builds took turns under it, so the differences stand
-  and the absolute times may be long. The plant's line-up (16 × 1080i, 32 × 720p and 16 ×
+  and the absolute times may be long. The mix of 64 sessions (16 × 1080i, 32 × 720p and 16 ×
   480i): all kernels 3086 → 3230 µs per tick (+4.7 %), median tick 4.181 → 4.300 ms (+2.8 %;
   sd 0.06 and 0.13). `k_mvsmooth` 171 → 295 µs, `k_xf64` 653 → 668,
   `k_rowstat` 51.2 → 54.0; `k_me` (1001), `k_quant` (200), `k_recon` and the entropy kernels
