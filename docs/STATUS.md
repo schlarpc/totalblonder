@@ -1806,6 +1806,29 @@ in the stream as the picture before it, as on a TV); the mean of the streams of 
   a setting for the effort step in the server's configuration (`EncoderOptions::shed_effort`
   is on; `tb-m2venc --shed-effort 0` turns it off); the learned cost as a metric.
 
+**On the RTX 2000 Ada (2026-12-03, production stopped, the card to the encoder alone;
+`tools/gate/effort_ab.py --device cuda --budget 0.85`, 20 s a run, crowd_run on the card):**
+the policy that gives up pictures only (`--shed-effort 0`, 3 runs) against effort first
+(5 runs), median (least to greatest) of pictures given up in a run:
+
+| Line-up | Pictures only | Effort first | Ticks at reduced effort, of | Pass cost learned |
+|---|---|---|---|---|
+| 66 × 1080i | 100 (54–145) | 0 (0–0) | 476 of 486 | 0.11 |
+| 68 × 1080i | 1,299 (1,271–1,378) | 0 (0–0) | 486 of 486 | 0.13 |
+| 372 × 480i | 139 (39–823) | 0 (0–279) | 255 of 486 | 0.06 |
+| 376 × 480i | 943 (739–1,663) | 0 (0–310) | 483 of 486 | 0.10 |
+| mix of 92 | 328 (277–372) | 0 (0–0) | 164 of 886 | 0.09 |
+| mix of 96 | 1,284 (1,256–1,288) | 1 (0–6) | 788 of 886 | 0.13 |
+
+Late ticks 0 in the median of every row on both (at most 4 and 5 in a run). The pass costs
+this card more of a tick than the RX 7900 XTX (0.06 to 0.13 of a macroblock's other work
+against 0.02 to 0.10), so it covers more: two sessions of 1080i, four of a mix. Without the
+policy's deadline in the way the old policy holds 64 × 1080i (a tick of 24.4 ms of 28.4),
+364 × 480i and a mix of 88 with nothing given up. The two policies' runs were not
+interleaved (the old one's were made after). **Not measured here:** the streams' quality
+(the cost of a picture without the pass is the same on any card: 0.05 to 0.12 dB); the
+server at 64 programs with it.
+
 ### 1.7 The modulator
 
 | Item | State |
