@@ -1630,6 +1630,48 @@ memory that the blind contracts found (2026-12-02), with the decoder worker of t
   integers; the hour without the modulator's write inside the tuner's first round; HD
   inputs (every step here cost nothing).
 
+### 1.6p The hour at 64 programs with the encoder's motion pass, f_codes and rounding (2026-12-03) **[measured: gate fails on two counters, more than §1.6o]**
+
+One hour of §1.6m's line-up on nixark in place of the service, every carrier to the modulator
+(`runs/r11`), on d7c4765: §1.6o's build and the second motion pass with two neighbors, the
+f_codes of each picture and the inter rounding (SPEC §14), which cost 4 to 8 % of a tick on
+this card (below).
+
+- **Gate** (after 120 s, over 3,460 s): eleven of thirteen counters did not move.
+  `encoder_shed_total` 420 and `video_ticks_late_total` 138: **fails**, and by more than
+  §1.6o's 54 and 53. The governor made three decisions in the first 62 s (18 steps: 7, 6 and
+  5) and none after, where §1.6o's run made a fourth (23 steps); 93 windows lost something
+  and made no step. The mean tick 10.3 ms (8.9 ms in §1.6o). So the ticks are fuller for two
+  reasons that this run does not part: the encoder does more, and five programs fewer were
+  stepped.
+- **RF** (as §1.6o, the tuner started 90 s in, after the table's write): 57, 63, 69, 79, 85,
+  195, 201 and 213 MHz, 1,500 s each, no PCR gap and no continuity error on any.
+- **The box's "Timestamp Error Count"** did not move on any of the 16 carriers between the
+  gate's two readings.
+- All 64 decoders on the card in every sample; two measurements of the decoders.
+- The slots cleared and production back after it.
+
+**The encoder's changes on the RTX 2000 Ada** (`tools/gate/kernel_ab.py`, beside
+production; median tick, 49a37a3 against d7c4765, 6 rounds; the golden cases on the card as
+the reference adapter recorded them, 24 files):
+
+| Line-up | Before | After | |
+|---|---|---|---|
+| one 1080i | 0.661 ms | 0.691 ms | +4.5 % |
+| one 720p | 0.349 ms | 0.376 ms | +7.7 % |
+| one 480i | 0.260 ms | 0.281 ms | +8.1 % |
+| 64 × 1080i | 26.71 ms | 28.18 ms | +5.5 % |
+| 64 × 480i | 4.49 ms | 4.68 ms | +4.3 % |
+| 16 × 1080i, 32 × 720p, 16 × 480i | 9.12 ms | 9.56 ms | +4.8 % |
+
+`k_mvsmooth` is nearly all of it (1,564 to 2,781 us at 64 × 1080i); the other kernels are
+as they were. By `motion_neighbors`, 5 rounds, the tick at 64 × 1080i and at 64 × 480i
+against the build before: 0 neighbors 25.36 ms and 4.26 ms (−5 %), 1: 26.87 and 4.52
+(+0.4 %), 2: 27.95 and 4.70 (+4.5 %), 4: 29.96 and 5.04 (+12 %). One neighbor costs this
+card nothing and has 2.9 % of the bit rate where two have 3.6 % (the motion change alone,
+SPEC §14). **Not measured:** one neighbor with the f_codes and the rounding; the hour with
+one neighbor.
+
 ### 1.7 The modulator
 
 | Item | State |
