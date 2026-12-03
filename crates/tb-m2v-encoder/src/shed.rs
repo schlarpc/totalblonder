@@ -6,6 +6,22 @@
 //! pictures, then P, key frames last; in rotation. A tick that starts after its deadline gives
 //! up everything; while there is time, one picture is always coded so that the next tick has a
 //! measurement.
+//!
+//! **Effort before pictures.** A tick whose pictures do not fit is first coded at reduced
+//! effort ([`Effort::Reduced`]): without the second pass of the motion search
+//! (`k_mvsmooth`, [`crate::SessionConfig::smooth`]), for every batch of the tick. Its
+//! pictures are all coded, a little worse; pictures are given up only for what that does not
+//! cover. The policy counts in *work*: a macroblock is one unit, and the second pass on it
+//! [`ShedState::pass_cost`] more. That cost is learned as the throughput is, from measured
+//! ticks: a tick at full effort and one at reduced effort close together, of about the same
+//! size, say what the pass took ([`ShedState::observe`]). Until the first such pair the cost
+//! is taken as nothing, so the first tick that does not fit drops the pass and gives up
+//! what the policy gave up before there was an effort to shed; never more than that
+//! (`tests/shed.rs`, `effort_never_gives_up_more`).
+//!
+//! One step for the whole tick, not a step per batch or per priority: the policy has one
+//! throughput for the tick and learns one cost; priorities keep deciding whose picture is
+//! given up, which is the loss a viewer sees.
 
 /// Initial state of the test hook's generator (the C++ `Encoder::rng`).
 pub const RNG_INIT: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -17,6 +33,30 @@ pub const ROT_MOD: u64 = 1_000_003;
 pub const WARMUP_TICKS: u64 = 16;
 /// Shortest tick duration the history uses, seconds.
 const MIN_TICK_S: f64 = 1e-6;
+/// Samples of the second pass's cost the policy keeps; it plans with their median.
+pub const PASS_SAMPLES: usize = 5;
+/// The most a sample of the pass's cost may say, in units of a macroblock's other work. (Four
+/// neighbors cost 0.12 to 0.18 on the cards measured; a sample above this is a stalled tick.)
+pub const PASS_COST_MAX: f64 = 0.5;
+/// A tick at full effort and one at reduced effort are compared when they are at most this
+/// many ticks apart,
+const PAIR_STEPS: u64 = 8;
+/// their macroblocks differ by at most this share of the larger (a tick has a fixed part: a
+/// small tick and a large one differ in throughput without any pass),
+const PAIR_SIZE: f64 = 0.125;
+/// and the pass ran on at least this share of the full tick's macroblocks (the sample's
+/// error is the ticks' own over this share).
+const PAIR_PASS: f64 = 0.25;
+
+/// How a tick's pictures are coded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Effort {
+    /// Everything the sessions are configured for.
+    #[default]
+    Full,
+    /// Without the second pass of the motion search, for every batch of the tick.
+    Reduced,
+}
 
 /// A session with a picture due in this tick that the policy may give up.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -29,6 +69,9 @@ pub struct Candidate {
     pub class: u8,
     /// Macroblocks the picture costs.
     pub mbs: f64,
+    /// Macroblocks of it the second pass of the motion search runs on at full effort: all of
+    /// a P or B picture of a session configured with the pass, none otherwise.
+    pub pass: f64,
     /// The session has no reference picture yet (`!have_ref` in the C++): its key frame is the
     /// first picture of a stream and cannot be a repeat.
     pub first: bool,
@@ -46,24 +89,58 @@ impl Candidate {
 pub struct Budget {
     /// Seconds left to the deadline, less the margin.
     pub budget: f64,
-    /// Macroblocks per second, the best of the last three ticks.
+    /// Work per second, the best of the last three ticks.
     pub rate: f64,
-    /// Macroblocks that fit.
+    /// Work that fits.
     pub allowed: f64,
-    /// Macroblocks of all candidates.
+    /// Macroblocks of all candidates: their work at reduced effort.
     pub mbs: f64,
+    /// Macroblocks of them the second pass would run on.
+    pub pass: f64,
+    /// The cost of the pass the tick was planned with ([`ShedState::pass_cost`]): the
+    /// candidates' work at full effort is `mbs + pass_cost * pass`.
+    pub pass_cost: f64,
+    /// The effort the tick is to be coded at.
+    pub effort: Effort,
+}
+
+/// A tick the policy measured, kept to compare with one of the other effort.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Seen {
+    /// The tick ([`ShedState::steps`]).
+    pub step: u64,
+    /// Macroblocks coded.
+    pub mbs: f64,
+    /// Macroblocks of them of pictures with the second pass configured.
+    pub pass: f64,
+    /// The tick's duration.
+    pub seconds: f64,
+    /// It has given a sample of the pass's cost: each tick gives one at most, so that one
+    /// stalled tick is one sample of the five.
+    pub used: bool,
 }
 
 /// State the policy keeps between ticks.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ShedState {
-    /// Macroblocks per second of the last three ticks that coded something, newest first.
+    /// Work per second of the last three ticks that coded something, newest first: the
+    /// macroblocks coded, and for a tick at full effort [`ShedState::pass_cost`] for each
+    /// macroblock the second pass ran on.
     pub rate_hist: [f64; 3],
     /// Ticks so far (no shedding during the first 16). The caller advances it at the end of
     /// every tick (`steps++` of `Encoder::step`); [`ShedState::plan`] only reads it.
     pub steps: u64,
     /// State of the test hook's generator.
     pub rng: u64,
+    /// The last samples of the second pass's cost, newest first (`pass_n` of them are
+    /// measured).
+    pub pass_hist: [f64; PASS_SAMPLES],
+    /// How many of `pass_hist` are measured.
+    pub pass_n: usize,
+    /// The last three ticks that coded something at full effort, newest first,
+    pub seen_full: [Option<Seen>; 3],
+    /// and at reduced effort.
+    pub seen_reduced: [Option<Seen>; 3],
 }
 
 /// `std::max(a, b)` for doubles: `a` unless `a < b`.
@@ -77,9 +154,8 @@ impl ShedState {
     /// `int` converted to `uint64_t`; a caller with a negative seed passes `seed as i64 as u64`.
     pub fn seeded(seed: u64) -> Self {
         Self {
-            rate_hist: [0.0; 3],
-            steps: 0,
             rng: RNG_INIT.wrapping_add(seed.wrapping_mul(RNG_SEED_MUL)),
+            ..Self::default()
         }
     }
 
@@ -88,6 +164,22 @@ impl ShedState {
     /// value is given up first.
     pub fn rotation(steps: u64, k: u64) -> u64 {
         k.wrapping_add(steps.wrapping_mul(7)) % ROT_MOD
+    }
+
+    /// What the second pass of the motion search costs on a macroblock, in units of the
+    /// macroblock's other work: the median of the last samples ([`ShedState::observe`]); 0
+    /// while there is none (the pass is then dropped for a tick that does not fit, and the
+    /// policy counts on nothing from it).
+    pub fn pass_cost(&self) -> f64 {
+        let n = self.pass_n.min(PASS_SAMPLES);
+        if n == 0 {
+            return 0.0;
+        }
+        let mut v = self.pass_hist;
+        let v = &mut v[..n];
+        v.sort_by(f64::total_cmp);
+        // (of an even number, the smaller of the middle two: the estimate that gives up more)
+        v[(n - 1) / 2]
     }
 
     /// Decide which candidates give up their picture. `left_s`: seconds from now to the
@@ -111,7 +203,13 @@ impl ShedState {
 
     /// [`ShedState::plan`], and the budget it planned with when it got as far as computing one
     /// (a deadline, candidates, a measured rate, past the warm-up; the golden record
-    /// `shed_budget`).
+    /// `shed_budget`). The budget says at which effort the tick is to be coded; without a
+    /// budget, at full effort.
+    ///
+    /// The candidates' work at full effort is their macroblocks and the pass's cost on those
+    /// it runs on. If that fits, nothing changes. If not, and the pass runs on any of them,
+    /// the tick is coded at reduced effort, where the work is the macroblocks alone, and
+    /// pictures are given up until what is left of that fits.
     pub fn plan_with_budget(
         &mut self,
         cands: &[Candidate],
@@ -140,9 +238,10 @@ impl ShedState {
             return (count, None);
         }
 
-        let mut mb = 0.0;
+        let (mut mb, mut pass) = (0.0, 0.0);
         for c in cands {
             mb += c.mbs;
+            pass += c.pass;
         }
         let rate = cmax(
             self.rate_hist[0],
@@ -159,11 +258,26 @@ impl ShedState {
         } else {
             0.0
         };
-        let planned = Some(Budget {
-            budget,
-            rate,
-            allowed,
-            mbs: mb,
+        let pass_cost = self.pass_cost();
+        let planned = |effort| {
+            Some(Budget {
+                budget,
+                rate,
+                allowed,
+                mbs: mb,
+                pass,
+                pass_cost,
+                effort,
+            })
+        };
+        if mb + pass_cost * pass <= allowed {
+            return (0, planned(Effort::Full));
+        }
+        // Effort before pictures: without the pass the work is the macroblocks alone.
+        let planned = planned(if pass > 0.0 {
+            Effort::Reduced
+        } else {
+            Effort::Full
         });
         if mb <= allowed {
             return (0, planned);
@@ -207,14 +321,61 @@ impl ShedState {
         (count, planned)
     }
 
-    /// Record what a tick did: `mbs` macroblocks coded in `seconds`. A tick that coded nothing
-    /// leaves the history as it is; the duration is taken as at least a microsecond.
-    pub fn observe(&mut self, mbs: f64, seconds: f64) {
-        if mbs > 0.0 {
-            let tick_s = cmax(MIN_TICK_S, seconds);
-            self.rate_hist[2] = self.rate_hist[1];
-            self.rate_hist[1] = self.rate_hist[0];
-            self.rate_hist[0] = mbs / tick_s;
+    /// Record what a tick did: `mbs` macroblocks coded in `seconds` at `effort`, `pass` of
+    /// them in pictures the second pass of the motion search is configured for (it ran on
+    /// them if the effort was full). A tick that coded nothing leaves the history as it is;
+    /// the duration is taken as at least a microsecond.
+    ///
+    /// The pass's cost is sampled here. This tick and the newest tick of the other effort
+    /// that has given no sample yet, was at most eight ticks ago and coded about as many
+    /// macroblocks are taken to have run at one throughput: the reduced one's macroblocks
+    /// per second. What the full one took beyond its macroblocks at that throughput is the
+    /// pass, spread over the macroblocks it ran on. The sample is kept within 0 and
+    /// [`PASS_COST_MAX`].
+    pub fn observe(&mut self, mbs: f64, pass: f64, seconds: f64, effort: Effort) {
+        if mbs <= 0.0 {
+            return;
         }
+        let tick_s = cmax(MIN_TICK_S, seconds);
+        let mut me = Seen {
+            step: self.steps,
+            mbs,
+            pass,
+            seconds: tick_s,
+            used: false,
+        };
+        let (mine, other) = match effort {
+            Effort::Full => (&mut self.seen_full, &mut self.seen_reduced),
+            Effort::Reduced => (&mut self.seen_reduced, &mut self.seen_full),
+        };
+        let pair = other.iter_mut().flatten().find(|o| {
+            !o.used
+                && me.step.saturating_sub(o.step) <= PAIR_STEPS
+                && (mbs - o.mbs).abs() <= PAIR_SIZE * cmax(mbs, o.mbs)
+        });
+        if let Some(o) = pair {
+            let (full, reduced) = match effort {
+                Effort::Full => (me, *o),
+                Effort::Reduced => (*o, me),
+            };
+            if full.pass > 0.0 && full.pass >= PAIR_PASS * full.mbs {
+                let at_reduced = reduced.mbs / reduced.seconds * full.seconds;
+                let sample = ((at_reduced - full.mbs) / full.pass).clamp(0.0, PASS_COST_MAX);
+                self.pass_hist.copy_within(0..PASS_SAMPLES - 1, 1);
+                self.pass_hist[0] = sample;
+                self.pass_n = (self.pass_n + 1).min(PASS_SAMPLES);
+                o.used = true;
+                me.used = true;
+            }
+        }
+        mine.copy_within(0..2, 1);
+        mine[0] = Some(me);
+        let work = match effort {
+            Effort::Full => mbs + self.pass_cost() * pass,
+            Effort::Reduced => mbs,
+        };
+        self.rate_hist[2] = self.rate_hist[1];
+        self.rate_hist[1] = self.rate_hist[0];
+        self.rate_hist[0] = work / tick_s;
     }
 }

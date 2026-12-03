@@ -211,7 +211,7 @@ use crate::config::{EncoderOptions, SessionConfig};
 use crate::golden::Gold;
 use crate::gop::{Frame, GopState};
 use crate::layout::{BatchLayout, geometry};
-use crate::shed::{Candidate, ShedState};
+use crate::shed::{Candidate, Effort, ShedState};
 
 /// Names a session of an [`Encoder`]. Ids count up from 0 in the order of opening and are not
 /// used again. Stays valid until [`Encoder::release`].
@@ -1666,6 +1666,8 @@ impl Encoder {
                         PicType::I => 2,
                     },
                     mbs: f64::from(b.nmb()),
+                    // (no effort to shed yet: the policy gives pictures up, as before)
+                    pass: 0.0,
                     first: !s.have_ref,
                 });
                 if self.gold.on() {
@@ -2015,7 +2017,7 @@ impl Encoder {
         self.stats.mbs = mbs;
         // What the deadline policy plans with: macroblocks per second of this tick.
         let seconds = now.0.saturating_sub(self.t0.0) as f64 * 1e-9;
-        self.shed.observe(mbs, seconds);
+        self.shed.observe(mbs, 0.0, seconds, Effort::Full);
         if mbs > 0.0 && self.gold.on() {
             let (tick, hist) = (self.gold.tick(), self.shed.rate_hist);
             self.gold.put("tick_end", |r| {
