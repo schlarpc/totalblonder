@@ -13,6 +13,19 @@ __device__ inline int iabs(int a) { return a < 0 ? -a : a; }
 __device__ inline int iclamp(int a, int lo, int hi) { return a < lo ? lo : (a > hi ? hi : a); }
 __device__ inline int slot_of(const SessPar &p, int sel) { return sel == SL_CUR ? p.cur : sel == SL_REC ? p.rec : 0; }
 
+// A MbInfo read as words. A kernel that copies the record into a variable and then indexes its
+// vectors by a value of the thread (the field of a line, the direction) keeps the copy in
+// memory: local memory on CUDA, and on HIP shared memory for 1024 threads per copy, which the
+// block then holds whatever it uses (k_xf 24 KB beside its own 2 to 16, k_mvsmooth 48 KB).
+// These read what they need from the record where it lies.
+static_assert(sizeof(MbInfo) == 24, "MbInfo is read as words");
+// mode | dct_type << 8 | field_pred << 16 | fsel << 24
+__device__ inline uint32_t mbinfo_flags(const MbInfo *m) { return ((const uint32_t *)m)[4]; }
+// mv[r][s][0] in the low half, mv[r][s][1] in the high half
+__device__ inline uint32_t mbinfo_mv(const MbInfo *m, int r, int s) { return ((const uint32_t *)m)[2 * r + s]; }
+__device__ inline int mvw_x(uint32_t w) { return (int16_t)(w & 0xffffu); }
+__device__ inline int mvw_y(uint32_t w) { return (int16_t)(w >> 16); }
+
 // Padding of the source frames (the upload copies the picture straight into the padded planes).
 // plane: one plane of the ring, frames `stride` bytes apart; the frame of session s is in slot[s].
 // k_pad_cols: columns sw .. pw-1 of rows 0 .. sh-1 repeat column sw-1.
@@ -654,14 +667,15 @@ __device__ __forceinline__ void me_body(Geo g, Bufs B, const SessPar *par, const
 __global__ void k_me(Geo g, Bufs B, const SessPar *par, const int *list, int na, const MbInfo *prev, MbInfo *out) { me_body<0>(g, B, par, list, na, prev, out); }
 __global__ void k_me_acc(Geo g, Bufs B, const SessPar *par, const int *list, int na, const MbInfo *prev, MbInfo *out) { me_body<1>(g, B, par, list, na, prev, out); }
 
-// SAD of the macroblock at (px, py) against a frame-based prediction with the vectors of `m`
-// (mode FWD, BWD or BI). Returns 0xffffffff when a vector points outside the picture.
+// SAD of the macroblock at (px, py) against a frame-based prediction of mode `mode` (FWD, BWD
+// or BI) with the frame vectors mvf, mvb (mbinfo_mv). Returns 0xffffffff when a vector points
+// outside the picture.
 template <int ACC>
 __device__ inline unsigned frame_pred_sad(const uint8_t *cur, const uint8_t *rf, const uint8_t *rb, int w, int h, int px,
-                                          int py, const MbInfo &m) {
+                                          int py, int mode, uint32_t mvf, uint32_t mvb) {
   for (int s = 0; s < 2; s++) {
-    if (!(m.mode & (s ? MODE_BWD : MODE_FWD))) continue;
-    int x = 2 * px + m.mv[0][s][0], y = 2 * py + m.mv[0][s][1];
+    if (!(mode & (s ? MODE_BWD : MODE_FWD))) continue;
+    int x = 2 * px + mvw_x(s ? mvb : mvf), y = 2 * py + mvw_y(s ? mvb : mvf);
     if (x < 0 || y < 0 || ((x + 1) >> 1) + 16 > w || ((y + 1) >> 1) + 16 > h) return 0xffffffffu;
   }
   unsigned sad = 0;
@@ -669,11 +683,11 @@ __device__ inline unsigned frame_pred_sad(const uint8_t *cur, const uint8_t *rf,
     uint32_t a[4], b[4];
     bool have = false;
     for (int s = 0; s < 2; s++) {
-      if (!(m.mode & (s ? MODE_BWD : MODE_FWD))) continue;
+      if (!(mode & (s ? MODE_BWD : MODE_FWD))) continue;
       const uint8_t *ref = s ? rb : rf;
-      int yh = 2 * (py + j) + m.mv[0][s][1];
+      int yh = 2 * (py + j) + mvw_y(s ? mvb : mvf);
       const uint8_t *ra = ref + (size_t)(yh >> 1) * w;
-      hp16x(ra, ra + w, 2 * px + m.mv[0][s][0], yh, have ? b : a);
+      hp16x(ra, ra + w, 2 * px + mvw_x(s ? mvb : mvf), yh, have ? b : a);
       if (have) avg4w(a, b, a);
       have = true;
     }
@@ -693,27 +707,32 @@ __device__ __forceinline__ void mvsmooth_body(Geo g, Bufs B, const SessPar *par,
   if (idx >= na * g.nmb) return;
   int s = list[idx / g.nmb], mb = idx % g.nmb, mbx = mb % g.mbw, mby = mb / g.mbw;
   size_t mbi = (size_t)s * g.nmb + mb;
-  MbInfo o = in[mbi];
-  if (g.smooth && mbx > 0 && o.mode != MODE_INTRA) {
-    MbInfo l = in[mbi - 1];
-    bool same = l.mode == o.mode && l.field_pred == o.field_pred && l.fsel == o.fsel;
-    for (int i = 0; i < 8 && same; i++) same = l.mv[i >> 2][(i >> 1) & 1][i & 1] == o.mv[i >> 2][(i >> 1) & 1][i & 1];
-    if (!same && l.mode != MODE_INTRA && !l.field_pred) {
+  // The record as words (mbinfo_flags, mbinfo_mv): o[0..3] the vectors, o[4] the flags, o[5] the cost.
+  const uint32_t *ow = (const uint32_t *)(in + mbi);
+  uint32_t o[6] = {ow[0], ow[1], ow[2], ow[3], ow[4], ow[5]};
+  if (g.smooth && mbx > 0 && (o[4] & 255u) != MODE_INTRA) {
+    const uint32_t *lw = (const uint32_t *)(in + mbi - 1);
+    uint32_t l[5] = {lw[0], lw[1], lw[2], lw[3], lw[4]};
+    // the same mode, field_pred and fsel (dct_type is not compared) and the same eight components
+    bool same = ((l[4] ^ o[4]) & 0xffff00ffu) == 0 && l[0] == o[0] && l[1] == o[1] && l[2] == o[2] && l[3] == o[3];
+    if (!same && (l[4] & 255u) != MODE_INTRA && !((l[4] >> 16) & 255u)) {
       SessPar sp = par[s];
       size_t ysz = (size_t)g.w * g.h;
       const uint8_t *cury = B.ring_y + ((size_t)sp.cur * g.n + s) * B.ring_stride;
       const uint8_t *rf = B.ref_y + ((size_t)sp.fwd * g.n + s) * ysz, *rb = B.ref_y + ((size_t)sp.bwd * g.n + s) * ysz;
-      unsigned sl = frame_pred_sad<ACC>(cury, rf, rb, g.w, g.h, mbx * 16, mby * 16, l);
+      unsigned sl = frame_pred_sad<ACC>(cury, rf, rb, g.w, g.h, mbx * 16, mby * 16, (int)(l[4] & 255u), l[0], l[1]);
       // bits saved: the vector differences vanish, and a B macroblock without coefficients is skipped
       unsigned save = (unsigned)((sp.pic_type == PIC_B ? 12 : 6) * sp.lam);
-      if (sl != 0xffffffffu && sl <= o.cost + save) {
-        o.mode = l.mode; o.field_pred = 0; o.fsel = 0;
-        for (int i = 0; i < 8; i++) o.mv[i >> 2][(i >> 1) & 1][i & 1] = l.mv[i >> 2][(i >> 1) & 1][i & 1];
-        o.cost = sl;
+      if (sl != 0xffffffffu && sl <= o[5] + save) {
+        // the neighbor's mode and vectors, frame-based (field_pred = fsel = 0); dct_type stays
+        o[4] = (o[4] & 0x0000ff00u) | (l[4] & 255u);
+        o[0] = l[0]; o[1] = l[1]; o[2] = l[2]; o[3] = l[3];
+        o[5] = sl;
       }
     }
   }
-  out[mbi] = o;
+  uint32_t *dw = (uint32_t *)(out + mbi);
+  dw[0] = o[0]; dw[1] = o[1]; dw[2] = o[2]; dw[3] = o[3]; dw[4] = o[4]; dw[5] = o[5];
 }
 __global__ void k_mvsmooth(Geo g, Bufs B, const SessPar *par, const int *list, int na, const MbInfo *in, MbInfo *out) { mvsmooth_body<0>(g, B, par, list, na, in, out); }
 __global__ void k_mvsmooth_acc(Geo g, Bufs B, const SessPar *par, const int *list, int na, const MbInfo *in, MbInfo *out) { mvsmooth_body<1>(g, B, par, list, na, in, out); }
@@ -890,9 +909,11 @@ __device__ __forceinline__ void xf_body(float *sm, int nb, Geo g, const Tables *
   SessPar sp;
   if (bg.valid) {
     sp = par[bg.s];
-    MbInfo mi = info[bg.mbi];
-    mode = mi.mode;
-    int line = blk_line(bg, mi.dct_type, j);
+    const MbInfo *mip = info + bg.mbi;
+    uint32_t mf = mbinfo_flags(mip);
+    mode = (int)(mf & 255u);
+    int field_pred = (int)((mf >> 16) & 255u), fsel = (int)(mf >> 24);
+    int line = blk_line(bg, (int)((mf >> 8) & 255u), j);
     size_t psz = (size_t)bg.pw * bg.ph;
     const uint8_t *cp = (bg.b < 4 ? B.ring_y : bg.b == 4 ? B.ring_u : B.ring_v) + ((size_t)sp.cur * g.n + bg.s) * B.ring_stride;
     uint32_t pr[2] = {0, 0};
@@ -902,14 +923,15 @@ __device__ __forceinline__ void xf_body(float *sm, int nb, Geo g, const Tables *
         if (!(mode & (dir ? MODE_BWD : MODE_FWD))) continue;
         const uint8_t *ref = (bg.b < 4 ? B.ref_y : bg.b == 4 ? B.ref_u : B.ref_v) +
                              ((size_t)(dir ? sp.bwd : sp.fwd) * g.n + bg.s) * psz;
-        int r = mi.field_pred ? (line & 1) : 0;   // the field this line belongs to selects the vector
-        int mvx = mi.mv[r][dir][0], mvy = mi.mv[r][dir][1];
+        int r = field_pred ? (line & 1) : 0;   // the field this line belongs to selects the vector
+        uint32_t mvw = mbinfo_mv(mip, r, dir);
+        int mvx = mvw_x(mvw), mvy = mvw_y(mvw);
         if (bg.b >= 4) { mvx /= 2; mvy /= 2; }    // 7.6.3.7: truncation toward zero, frame and field vectors alike
         int ya, yb;
-        if (mi.field_pred) {
+        if (field_pred) {
           // 7.6.4 with field-based prediction in a frame picture: the line is predicted from the
           // reference field chosen by motion_vertical_field_select, vertical vector in field lines.
-          int sel = (mi.fsel >> (2 * dir + r)) & 1, hf = bg.ph >> 1;
+          int sel = (fsel >> (2 * dir + r)) & 1, hf = bg.ph >> 1;
           int fl = (line >> 1) + (mvy >> 1);
           ya = 2 * iclamp(fl, 0, hf - 1) + sel;
           yb = 2 * iclamp(fl + (mvy & 1), 0, hf - 1) + sel;
