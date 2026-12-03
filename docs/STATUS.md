@@ -1611,6 +1611,15 @@ memory that the blind contracts found (2026-12-02), with the decoder worker of t
   stream's last DTS and the tables' admission and the PCR's timing have changed (SPEC §8.5,
   §6): a step on a carrier with the tuner on it and the carrier's datagrams captured is the
   test.
+- **A step looked at again** (`runs/r10`, 300 s, 03:00): every datagram of carrier 13
+  captured on the host from 50 s to 240 s (696,181 datagrams, none dropped) with the step
+  of s49 (720p to 480i, 03:01:37) in it, and the box's counts read every 2 s. `tb-ts-verify`
+  on the capture: nothing at S1 or S2, no finding of the buffer models, the longest PCR
+  interval 29.65 ms on each of the four PCR PIDs, the PCR's place within 19 ns. No count of
+  the box moved on any carrier in the run, with 20 steps and three on carrier 13. So the
+  count in the hour was not made again and the server's output at a step is as it should
+  be on the wire. **Not seen on RF:** the tuner was given 891 MHz for carrier 13 and
+  answered 503 (the frequency of the fourth module's carriers was guessed).
 - **At the start** as before the fixes: 260 warnings of the self-check on the PCR's place in
   the first two seconds on 13 carriers (340 in §1.6m's hour), 2,904 datagrams skipped.
 - After the run production's configuration was run once in apply mode with the test's slots
