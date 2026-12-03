@@ -30,7 +30,7 @@ use super::tool::TableReading;
 
 /// The check interval unless configured: 6 hours.
 ///
-/// The table needs about 86 hours to leave its memory with the plant's line-up of
+/// The table needs about 86 hours to leave its memory with the mix of 64 sessions of
 /// 2026-12-02 and, by the same arithmetic, more than 40 with every carrier full (16 to 24
 /// bytes a pass per program, 111 KB from the last MPTS record to the table's end:
 /// docs/notes/corruption-48.md §2a, §9, §10.3). A boot is seen by the uptime within a status

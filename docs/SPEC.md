@@ -2796,7 +2796,7 @@ A visit is made:
   and the table cleared (360, 5 to 720). This is what catches a `mux_sync` started again
   without a boot, which nothing on the unit does by itself (`init` does not respawn it,
   corruption-48 §10.4). The default is 6 hours: the table needs about 86 hours to leave its
-  mapping with the plant's line-up of 2026-12-02 and, by the same arithmetic, more than 40
+  mapping with the mix of 64 sessions of 2026-12-02 and, by the same arithmetic, more than 40
   with every carrier full (16 to 24 bytes a pass per program, 111 KB from the last MPTS
   record to the table's end), so 6 hours is a seventh of the shortest of those times, at four
   clear-text Administrator logins a day;
@@ -4029,7 +4029,7 @@ says (below). *restart*: refused.
     size is under one extent of free slots per kind in use (objective 4).
 
   *Sizes.* An extent of 256 MiB holds 4 sessions of 1080i, 9 of 720p or 25 of 704×480
-  (`video::extent_tests`). The plant line-up above (16 × 1080i, 32 × 720p, 16 × 480i) takes
+  (`video::extent_tests`). The mix of 64 sessions above (16 × 1080i, 32 × 720p, 16 × 480i) takes
   4 + 4 + 1 = 9 extents, 2,304 MiB, a tenth for the picture converter and an eleventh kept
   ready: 2,816 MiB mapped, where the pool held 3,628 MiB and the converter 2,112 MiB beside it. The 13 slots free in those extents
   (4 of 720p, 9 of 480i) serve switches into those formats without another extent; a
@@ -4794,7 +4794,7 @@ of rates (the one above, and the second pass's: 1080i 8, 11, 15, 19 Mbit/s; 720p
   words where they lie: 302 µs against 307 with its own record copied into a variable.
 - Not measured on the RTX 2000 Ada: `k_mvsmooth` first (its registers and whether nvcc keeps
   the four neighbor offsets in local memory), then `k_xf*`, `k_rowstat`, `k_ent_pack` and
-  `k_me` (the zero vector as a candidate), the tick at the plant's line-up, and the capacity
+  `k_me` (the zero vector as a candidate), the tick at the mix of 64 sessions, and the capacity
   gate.
 
 ## 15. Test strategy
