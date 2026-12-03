@@ -106,7 +106,7 @@ impl Default for SessionConfig {
             range2: 8,
             lambda: 4,
             field_bits: 12,
-            smooth: 2,
+            smooth: 1,
             tpred: true,
             intra_vlc: true,
             alt_scan: None,

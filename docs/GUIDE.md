@@ -1602,8 +1602,11 @@ in its answer. Use it only when a restart is worse.
 **The motion search's neighbors.** After its own motion search, every macroblock of an MPEG-2
 program also tries the motion its neighbors found, and takes the cheapest in prediction error
 and in the bits its vectors cost. `[tuning.gpu] motion_neighbors` says how many neighbors: 1
-the left one, 2 (the default) also the one above, 3 also the right one, 4 also the one below;
-0 none. Each one more gives the same picture in fewer bits and costs GPU time. Measured on
+(the default) the left one, 2 also the one above, 3 also the right one, 4 also the one below;
+0 none. One is the default because on the RTX 2000 Ada it costs no more than the search took
+before it had this pass (0.3 to 1.6 % of a tick over six line-ups) where two cost 4 to 10 %,
+and with the f_codes and the rounding it has 5.9 % of the bit rate where two have 6.4 %
+(STATUS §1.6p). Each one more gives the same picture in fewer bits and costs GPU time. Measured on
 an RX 7900 XTX on 13 clips (crowd_run, park_joy, pedestrian_area and FourPeople as 1080i, 720p
 and 480i, football as 480i; four rates each; 2026-12-02), against the search before it tried
 any neighbor but the left one:

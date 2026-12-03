@@ -238,8 +238,8 @@ fn fixedq_trace_carries_the_golden_bytes() {
     assert_eq!(
         pic,
         PicStat {
-            bytes: 10303,
-            tex_bits: 79898,
+            bytes: 10578,
+            tex_bits: 82128,
             ..PicStat::default()
         }
     );
@@ -255,14 +255,14 @@ fn fixedq_trace_carries_the_golden_bytes() {
         f.uploads,
         [(
             h("h_outpos").slice(0, 8).unwrap(),
-            [0u32, 2578]
+            [0u32, 2647]
                 .iter()
                 .flat_map(|x| x.to_le_bytes())
                 .collect::<Vec<_>>()
         )]
     );
     assert_eq!(f.downloads.len(), 1);
-    assert_eq!(f.downloads[0].0, h("h_out").slice(0, 10303).unwrap());
+    assert_eq!(f.downloads[0].0, h("h_out").slice(0, 10578).unwrap());
     assert!(au.bytes("data").unwrap().ends_with(&f.downloads[0].1));
 }
 

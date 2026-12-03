@@ -326,7 +326,7 @@ fn ladder() {
             begin: 24,
             choose: 34,
             plan: 24,
-            pass: 45,
+            pass: 46,
             au: 24,
             repeat: 0
         }
@@ -358,9 +358,9 @@ fn interlaced() {
         Counts {
             open: 1,
             begin: 24,
-            choose: 27,
+            choose: 26,
             plan: 24,
-            pass: 27,
+            pass: 26,
             au: 24,
             repeat: 0
         }
