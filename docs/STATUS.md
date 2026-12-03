@@ -1829,6 +1829,28 @@ interleaved (the old one's were made after). **Not measured here:** the streams'
 (the cost of a picture without the pass is the same on any card: 0.05 to 0.12 dB); the
 server at 64 programs with it.
 
+**The hour at 64 programs with it (`runs/r12`, 2026-12-03, §1.6m's line-up, every carrier to
+the modulator, one neighbor in the second pass):**
+
+- **Gate** (after 120 s, over 3,460 s): ten of thirteen counters did not move.
+  `encoder_shed_total` 96, `video_ticks_late_total` 62, `source_switches_total` 2: **fails**.
+  187 ticks at reduced effort in that time (of 207,000; 309 in the first 120 s) and 8,144
+  pictures coded in them.
+- **The governor** made two decisions, at 12 s and at 5 min 13 s, six steps each, all of
+  steps that cost nothing: 12 programs stepped where §1.6o's hour had 23 and §1.6p's 18. So
+  36 of the 48 programs in HD stay as configured, for about what §1.6o lost (54 pictures, 53
+  late ticks). The second decision is inside the gate's time, and one of its steps was
+  followed by the program's source at the slate for 3.5 s (the two switches; §1.6m "A step
+  and the slate", not looked into).
+- **RF**: 57, 63, 69, 79, 85, 195, 201 and 213 MHz, 1,500 s each from 90 s in: no PCR gap
+  and no continuity error.
+- **The box's "Timestamp Error Count"** rose by one on carriers 4, 5, 6, 7 and 10 between
+  the readings of 15:55:28 and 15:59:56 (the run began at 15:54:11, the table's write was at
+  15:54:54). None of the five had a step. The tuner was on carrier 5 from 15:55:41 for 25
+  minutes and saw no gap, so that carrier's count is of before then: counts of the write
+  read late by the supervisor is the likely account, **not shown**.
+- The mean tick 10.3 ms, all 64 decoders on the card, the slots cleared and production back.
+
 ### 1.7 The modulator
 
 | Item | State |
