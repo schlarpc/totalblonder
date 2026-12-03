@@ -4732,6 +4732,71 @@ against the source, BD-rate over the four points.
   instructions each; the finer quantizers at the same rate are the part that could show) and
   the capacity gate at 64 programs.
 
+**The second motion pass with the f_codes and the rounding [measured 2026-12-02].** The
+second pass of the motion search (the zero vector as a candidate, two neighbors costed by
+their SAD and the bits of their vectors; GUIDE, "The motion search's neighbors") and the two
+ideas above were each built and measured alone against `f795405`. Together, on the same 13
+clips and the same card, BD-rate in percent as PSNR-Y / SSIM-Y, on each change's own ladder
+of rates (the one above, and the second pass's: 1080i 8, 11, 15, 19 Mbit/s; 720p 6, 9, 12,
+16; 480i 2, 3, 4, 6):
+
+| Ladder | | 1080i | 720p | 480i | All | Least gain of a clip (PSNR-Y) |
+|---|---|---|---|---|---|---|
+| The one above | Second pass alone | −3.98 / −5.51 | −4.90 / −6.31 | −2.80 / −3.66 | −3.81 / −5.05 | −1.76 |
+| | f_codes and rounding alone | −2.59 / −2.53 | −5.24 / −5.34 | −2.77 / −2.72 | −3.47 / −3.47 | +0.10 |
+| | Together (built) | −6.08 / −7.47 | −8.68 / −10.10 | −4.74 / −5.56 | −6.37 / −7.54 | −2.36 |
+| | The two alone, multiplied | −6.45 / −7.87 | −9.91 / −11.33 | −5.49 / −6.30 | −7.14 / −8.33 | |
+| The second pass's | Second pass alone | −3.64 / −5.34 | −4.69 / −6.08 | −2.64 / −3.48 | −3.58 / −4.85 | −1.60 |
+| | f_codes and rounding alone | −2.98 / −2.93 | −5.57 / −5.65 | −2.74 / −2.74 | −3.69 / −3.69 | −0.32 |
+| | Together (built) | −5.86 / −7.50 | −9.42 / −10.77 | −4.85 / −5.84 | −6.57 / −7.87 | −2.36 |
+| | The two alone, multiplied | −6.50 / −8.09 | −10.03 / −11.42 | −5.31 / −6.13 | −7.13 / −8.36 | |
+
+- The gains add to about nine tenths: 6.4 to 6.6 % of the rate together against 7.1 % if they
+  were independent. No clip loses on either ladder (the least is pedestrian_area at 480i,
+  −2.4 %; the most FourPeople at 720p, −14.6 and −17.6 %).
+- **The two tuned values under the combination: neither changed.** Swept on the built tree,
+  each ladder, against the built values (3/8 of lam per bit of a vector, −0.125): the weight
+  at 2/8 is +0.19 / +0.06 % and +0.11 / −0.05 %, at 4/8 +0.02 / +0.25 % and −0.06 / +0.24 %:
+  within a quarter of a percent, and PSNR and SSIM do not agree on the sign. The rounding at
+  −0.0625 costs 0.5 to 1.1 % (10 or 11 of the 13 clips lose). At −0.1875 the mean is −0.62 /
+  −0.88 % and −0.28 / −0.46 %, as it was alone, and as alone it is a trade by content:
+  FourPeople gains (−5.8 and −2.9 % at 720p, −0.4 to −1.8 % at 480i and 1080i), pedestrian_area
+  loses 0.6 to 0.95 % at 1080i and 0.45 % at 480i, football 0.3 %; without FourPeople the
+  mean of 1080i and of 480i is above zero, and on the second pass's ladder the mean of 1080i
+  is +0.07 % by PSNR with FourPeople. The nine combinations of the two values show no
+  interaction: every row of the grid orders the roundings the same way.
+- The second pass counts the bits of a vector at the largest f_code of the batch
+  (`Geo::f_code`): the picture's own f_codes are known only when the pass is done. Where a
+  picture is then coded with smaller ones, its vectors divide into motion_code and
+  motion_residual otherwise than the pass counted. The sweep of the weight above is with
+  that.
+- **The rate model [measured].** Extra passes per picture over the 52 runs of the first
+  ladder (4320 pictures): 0.0204 as it was, 0.0213 with the second pass alone, 0.0167 with the
+  f_codes and the rounding alone, 0.0178 together; pictures on the ladder 58, 35, 36 and 29;
+  no picture skipped, no I picture replaced and no underflow in any run of any build on that
+  ladder, the sweep included (least room of the buffer 0.20 of it together, 0.195 as it was). In the
+  golden cases (489 pictures, 422 coded): 56 correction passes as it was, 57 with the second
+  pass, 54 with the f_codes, 64 with the f_codes and the rounding, 68 together; 41 pictures on
+  the ladder in each.
+- **Time on the RX 7900 XTX [measured]**, `tools/gate/kernel_ab.py`, ten rounds, against
+  `49a37a3` (the kernels after the speed work, which had made the old second pass cheaper than
+  it was when the new one was measured alone). A desktop application (a game) was drawing on
+  the same card during these runs: the builds took turns under it, so the differences stand
+  and the absolute times may be long. The plant's line-up (16 × 1080i, 32 × 720p and 16 ×
+  480i): all kernels 3086 → 3230 µs per tick (+4.7 %), median tick 4.181 → 4.300 ms (+2.8 %;
+  sd 0.06 and 0.13). `k_mvsmooth` 171 → 295 µs, `k_xf64` 653 → 668,
+  `k_rowstat` 51.2 → 54.0; `k_me` (1001), `k_quant` (200), `k_recon` and the entropy kernels
+  within their spread. One 1080i session: all kernels 393 → 416 µs (+5.9 %), `k_mvsmooth` 29.3
+  → 47.7, `k_xf64` 41.8 → 44.4; median tick 0.552 → 0.567 ms, inside the spread of the rounds
+  (sd 0.03). The second pass is nearly all of it: with the second pass alone the kernels take
+  3230 µs in the line-up (a run of its own, six rounds). Its code on the card has no stack and
+  no shared memory (private and group segment 0, no spilled register), reading the records as
+  words where they lie: 302 µs against 307 with its own record copied into a variable.
+- Not measured on the RTX 2000 Ada: `k_mvsmooth` first (its registers and whether nvcc keeps
+  the four neighbor offsets in local memory), then `k_xf*`, `k_rowstat`, `k_ent_pack` and
+  `k_me` (the zero vector as a candidate), the tick at the plant's line-up, and the capacity
+  gate.
+
 ## 15. Test strategy
 
 Four layers, from fastest to slowest. The first two run in `nix flake check`.

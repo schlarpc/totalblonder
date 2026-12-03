@@ -1610,13 +1610,17 @@ any neighbor but the left one:
 
 | `motion_neighbors` | Bit rate at equal luma PSNR, mean (range) | Tick, one 1080i program | Tick, 16 × 1080i + 32 × 720p + 16 × 480i |
 |---|---|---|---|
-| 1 | −2.9 % (−1.2 to −5.7) | −0.4 % | −0.3 to −4 % |
-| 2 | −3.6 % (−1.6 to −7.0) | +1.8 % | −0.2 to −1.3 % |
+| 1 | −2.9 % (−1.2 to −5.7) | +0.4 % | not timed |
+| 2 | −3.6 % (−1.6 to −7.0) | +3.1 % | +2.8 to +3.8 % |
 | 3 | −4.5 % (−2.0 to −8.2) | not timed | not timed |
-| 4 | −4.7 % (−2.2 to −8.5) | +7.3 % | +1.6 to +7.5 % |
+| 4 | −4.7 % (−2.2 to −8.5) | +9.1 % | not timed |
 
-(Ticks are medians of free-running ticks; the line-up's vary by 3 % between runs on that
-machine, so 1 and 2 cost nothing that can be measured there.) The times are the AMD card's:
+(Ticks are medians of free-running ticks, `tools/gate/kernel_ab.py`, six and ten rounds,
+against the server before it had this pass, whose own second pass had been made cheaper in
+the meantime: 0.550 ms for one program, 4.14 to 4.18 ms for the line-up. The rounds of one
+build spread by 1 to 3 %. With 0 the tick of one program is 2.9 % shorter. With the
+quantizer's rounding and the f_codes of each picture, which the server also has since then,
+2 saves 6.4 to 6.6 % of the bit rate in all: SPEC section 14.) The times are the AMD card's:
 on an NVIDIA card they are not measured yet. The key is read at start; a reload refuses a
 change of it.
 
