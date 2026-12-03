@@ -4674,6 +4674,64 @@ passed through a transport stream, the modulator or a TV; host CPU for decode, s
 and mux is not included and is now the binding resource on 8 vCPUs. The encoder enforces the
 buffer model strictly and changes rate under a constant sequence header (§8.5).
 
+**Two ideas from another GPU encoder, measured [measured 2026-12-02].** nepeat's `mpeg2_cuda`
+codes each picture with the f_code of its largest vector and rounds its quantizer at +0.25
+(intra) and −0.25 (the others). Both were written into this encoder and measured against
+the encoder as it was (`f795405`): 13 clips (crowd_run, park_joy, pedestrian_area and
+FourPeople at 1080i, 720p and 480i, made as `tools/gate/prep_media.sh` makes the corpus, 60
+frames interlaced and 120 progressive, and football at 480i), four rates each (1080i 6, 9, 13,
+18 Mbit/s; 720p 4, 7, 11, 16; 480i 1.5, 2.5, 4, 6), rate control on, on an RX 7900 XTX
+(the streams are the reference adapter's), decoded by ffmpeg, PSNR and SSIM of the luminance
+against the source, BD-rate over the four points.
+
+| | BD-rate, PSNR-Y (SSIM-Y agrees within 0.1) | 1080i | 720p | 480i | Worst clip | Extra passes per picture | Ladder pictures of 4320 |
+|---|---|---|---|---|---|---|---|
+| As it was | 0 | | | | | 0.0204 | 58 |
+| f_codes per picture | −0.20 % | +0.05 % | −0.62 % | −0.07 % | +0.20 % | 0.0213 | 57 |
+| Rounding 0.375 / −0.125 | −3.26 % | −2.59 % | −4.78 % | −2.57 % | +0.10 % | 0.0160 | 36 |
+| Both (built) | −3.47 % | −2.59 % | −5.24 % | −2.77 % | +0.10 % | 0.0167 | 36 |
+
+- **f_codes per picture [built].** The row statistics say how far the vectors of each row
+  reach, so the host knows the picture's four f_codes before it writes the picture header
+  and gives them to the bit packer with the quantization pass: no round trip is added. The
+  gain is small. At a fixed quantizer the streams are 0 to 0.9 % smaller (most on quiet
+  720p and 480i) and the pictures are the same; on 1080i with motion nothing changes,
+  because one vector of 8160 macroblocks always needs the largest code. Limiting the search
+  to make the codes smaller costs more than it saves (range 3 instead of 8 on 1080i
+  FourPeople: +0.2 % at a fixed quantizer). The vertical component of a field vector counts
+  double (H.262 7.6.3.1, Table 7-8), so its predictor always stays in range: the encoder had
+  no stream outside that rule before either (the fixed f_code left room for it), and the
+  conformance verifier decodes every vector against it (MV-FIELD-HALF-RANGE).
+- **Rounding [built: intra 0.375 as before, the others −0.125 instead of 0].** Swept over intra
+  0.25, 0.3125, 0.375, 0.5 and the others −0.375 to +0.125. Intra: 0.375 is the best on average
+  whatever the other is; 0.3125 costs 0.2 to 0.5 %, 0.25 costs 0.8 % and 0.5 costs 1.9 %. The
+  others: +0.125 costs 7.4 %, −0.0625 saves 2.3 %, −0.125 3.3 %, −0.1875 3.8 %, −0.25 4.1 %,
+  −0.375 3.6 %. −0.125 is built because no clip loses with it (the worst is pedestrian_area at
+  1080i, +0.10 %, −0.12 dB at 6 Mbit/s and gains at 13 and 18); the rate model predicts as
+  before (fewer extra passes and ladder pictures; a session's first B pictures take a correction
+  pass more often, because the model starts from 6.5 bits per level and the levels that the
+  larger dead zone leaves cost 7 to 9: in the golden cases 64 passes instead of 54 in 489
+  pictures). More dead zone is a trade by content: −0.25 saves 20.6 % on FourPeople at 720p and
+  9.5 % at 1080i, and costs 1.4 % on pedestrian_area at 1080i (−0.27 dB at 6 Mbit/s). By format
+  the best value is −0.25 to −0.375 at 720p, −0.19 at 1080i, and anything from −0.125 to −0.25
+  at 480i; by rate, pedestrian_area at 1080i wants less at 6 and 9 Mbit/s and no less at 13 and
+  18. A value per picture type or per quantizer is the open question; a setting could not know
+  the content.
+- No cost in time was resolved on the RX 7900 XTX (free-running, builds alternating, the
+  card to one run at a time; the runs of one build differ by more than the builds). Sixteen
+  1080i sessions, 4000 pictures, ten runs each: 4145 pictures/s as it was, 4090 with the
+  f_codes, 4124 with both (the walls of a build spread 4 to 8 %); device time per tick 3.353,
+  3.373 and 3.376 ms. The one difference outside the spread is quantization and packing with
+  the new rounding, 0.294 ms against 0.287 per tick: at the same rate the quantizers are finer
+  (quantiser_scale of the P pictures 39.9 against 44.3), so more coefficients are stored and
+  quantized, and the transform is repeated for 2.1 % of the pictures instead of 1.4 %. One
+  1080i session, nine runs: median tick 0.791 ms as it was (sd 0.003), 0.802 (0.007) with
+  the f_codes, 0.799 (0.006) with both; a line-up of 4 × 1080i, 4 × 720p and 16 × 480i:
+  2.154 (0.009), 2.155 (0.012), 2.169 (0.011).
+- Not measured on the RTX 2000 Ada: the speed (k_rowstat, k_xf and k_quant changed by a few
+  instructions each; the finer quantizers at the same rate are the part that could show) and
+  the capacity gate at 64 programs.
+
 ## 15. Test strategy
 
 Four layers, from fastest to slowest. The first two run in `nix flake check`.
