@@ -1097,7 +1097,7 @@ fn a_switch_drops_no_picture_as_late() {
                 &input,
                 "A",
                 &format!(
-                    "format = \"1080i\", max_kbps = {kbps}, min_kbps = 1000, raster = \"format\""
+                    "format = \"1080i\", max_kbps = {kbps}, min_kbps = 2100, raster = \"format\""
                 ),
             )
             .replace("id = \"b\"\n", "id = \"b\"\nlive_input = \"x\"\n")
