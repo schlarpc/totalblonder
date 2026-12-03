@@ -1,8 +1,8 @@
 //! The motion kernels: `k_me` (hierarchical search and mode decision) and `k_mvsmooth`
-//! (adopting the left neighbor's vectors).
+//! (taking a neighbor's vectors where they cost less, bits included).
 //!
-//! `k_mvsmooth` is integer arithmetic: compared exactly with a model written from its comment
-//! and H.262 7.6.4 (half-sample prediction).
+//! `k_mvsmooth` is integer arithmetic: compared exactly with a model written from its comment,
+//! H.262 7.6.4 (half-sample prediction) and 7.6.3 with Table B.10 (the bits of a vector).
 //!
 //! `k_me` is integer except for the temporal candidate and the scaled second field seed, which
 //! use `float`: structural checks only, which hold on any build (the card's too): a picture
@@ -17,6 +17,7 @@ use tb_device::DevBuf;
 use tb_device::kernel::{BufsRef, Kernel, Me, MvSmooth};
 use tb_kernel_abi::{
     Geo, ME_MAX_RANGE2, MODE_BI, MODE_BWD, MODE_FWD, MODE_INTRA, MbInfo, PIC_B, PIC_P, SessPar,
+    Tables,
 };
 
 const N: usize = 2;
@@ -431,41 +432,126 @@ fn frame_pred_sad(p: &Pics, s: usize, px: usize, py: usize, m: &MbInfo) -> u32 {
     sad
 }
 
-/// `k_mvsmooth` as its comment says: a macroblock that is not intra adopts the mode and
-/// vectors of its left neighbor (frame-predicted, not intra, different) when the
-/// neighbor's prediction costs at most its own cost plus the bits saved. Returns (adopted,
-/// considered): how many macroblocks took their neighbor's vectors, and how many were
-/// candidates.
+/// Bits of one vector component whose difference from its prediction is `d` half samples
+/// (H.262 7.6.3.1): the difference taken into the range of the f_code, motion_code with its
+/// sign from Table B.10 (the table record's `motion`), and `f_code - 1` bits of
+/// motion_residual when the code is not zero.
+fn mv_comp_bits(t: &Tables, d: i32, f_code: i32) -> i64 {
+    let r_size = f_code - 1;
+    let f = 1 << r_size;
+    let (low, high, range) = (-16 * f, 16 * f - 1, 32 * f);
+    let d = if d < low {
+        d + range
+    } else if d > high {
+        d - range
+    } else {
+        d
+    };
+    if d == 0 {
+        return i64::from(t.motion[16].len);
+    }
+    let code = (d.abs() - 1) / f + 1;
+    i64::from(t.motion[(16 + code) as usize].len) + i64::from(r_size)
+}
+
+/// Bits of the vectors of `m` when it follows `l` in its slice (`l` is `None` for the
+/// slice's first macroblock), as `k_mvsmooth`'s comment counts them: against the predictors
+/// `l` leaves (7.6.3.3: reset by an intra macroblock; a frame vector sets both; a field
+/// vector sets its own with the vertical component doubled), a direction `l` does not use
+/// predicting zero; a field vector's vertical component against half the predictor (7.6.3.1)
+/// and one select bit per field vector; nothing for the zero frame vector of a P picture.
+fn mv_bits_after(t: &Tables, m: &MbInfo, l: Option<&MbInfo>, f_code: i32, p_picture: bool) -> i64 {
+    if p_picture && m.field_pred == 0 && m.mv[0][0] == [0, 0] {
+        return 0;
+    }
+    let mut bits = 0;
+    for (d, flag) in [(0, MODE_FWD), (1, MODE_BWD)] {
+        if m.mode & flag == 0 {
+            continue;
+        }
+        for r in 0..if m.field_pred != 0 { 2 } else { 1 } {
+            let mut pmv = [0i32; 2];
+            if let Some(l) = l.filter(|l| l.mode != MODE_INTRA && l.mode & flag != 0) {
+                pmv = if l.field_pred != 0 {
+                    [i32::from(l.mv[r][d][0]), 2 * i32::from(l.mv[r][d][1])]
+                } else {
+                    [i32::from(l.mv[0][d][0]), i32::from(l.mv[0][d][1])]
+                };
+            }
+            if m.field_pred != 0 {
+                pmv[1] = pmv[1].div_euclid(2);
+                bits += 1;
+            }
+            bits += mv_comp_bits(t, i32::from(m.mv[r][d][0]) - pmv[0], f_code)
+                + mv_comp_bits(t, i32::from(m.mv[r][d][1]) - pmv[1], f_code);
+        }
+    }
+    bits
+}
+
+fn same_pred(a: &MbInfo, b: &MbInfo) -> bool {
+    a.mode == b.mode && a.field_pred == b.field_pred && a.fsel == b.fsel && a.mv == b.mv
+}
+
+/// `k_mvsmooth` as its comment says: a macroblock that is not intra takes the mode and
+/// vectors of a neighbor (the first `Geo::smooth` of left, above, right, below; frame-predicted,
+/// not intra, different from its own decision and from the earlier neighbors') when that costs
+/// less than its own decision, in SAD plus 3/8 of `lam` times the bits of the vectors after the
+/// left neighbor's; a tie goes to the left neighbor. Returns (adopted, considered): how many macroblocks took a
+/// neighbor's vectors, and how many candidates were compared.
 fn model_mvsmooth(p: &Pics, list: &[i32], input: &[MbInfo], out: &mut [MbInfo]) -> (usize, usize) {
     let g = p.g;
-    let nmb = g.nmb as usize;
+    let t = common::tables();
+    let (nmb, mbw, mbh) = (g.nmb as usize, g.mbw as usize, g.mbh as usize);
     let (mut adopted, mut considered) = (0, 0);
     for &s in list {
         let s = s as usize;
         for mb in 0..nmb {
             let mbi = s * nmb + mb;
             let mut o = input[mbi];
-            let mbx = mb % g.mbw as usize;
-            if g.smooth != 0 && mbx > 0 && o.mode != MODE_INTRA {
-                let l = input[mbi - 1];
-                let same = l.mode == o.mode
-                    && l.field_pred == o.field_pred
-                    && l.fsel == o.fsel
-                    && l.mv == o.mv;
-                if !same && l.mode != MODE_INTRA && l.field_pred == 0 {
-                    let (px, py) = (16 * mbx, 16 * (mb / g.mbw as usize));
-                    let sl = frame_pred_sad(p, s, px, py, &l);
-                    considered += 1;
-                    let sp = p.par[s];
-                    let save = u32::from(if sp.pic_type == PIC_B { 12u16 } else { 6 } * sp.lam);
-                    if sl != u32::MAX && u64::from(sl) <= u64::from(o.cost) + u64::from(save) {
-                        o.mode = l.mode;
-                        o.field_pred = 0;
-                        o.fsel = 0;
-                        o.mv = l.mv;
-                        o.cost = sl;
-                        adopted += 1;
+            let (mbx, mby) = (mb % mbw, mb / mbw);
+            if g.smooth != 0 && o.mode != MODE_INTRA {
+                let sp = p.par[s];
+                let p_picture = sp.pic_type == PIC_P;
+                let lam = i64::from(3 * sp.lam / 8);
+                let left = (mbx > 0).then(|| &input[mbi - 1]);
+                let at = [
+                    (mbx > 0).then(|| mbi - 1),
+                    (mby > 0).then(|| mbi - mbw),
+                    (mbx < mbw - 1).then(|| mbi + 1),
+                    (mby < mbh - 1).then(|| mbi + mbw),
+                ];
+                let mut best =
+                    i64::from(o.cost) + lam * mv_bits_after(&t, &o, left, g.f_code, p_picture);
+                let mut taken = None;
+                for k in 0..g.smooth.clamp(0, 4) as usize {
+                    let Some(ci) = at[k] else { continue };
+                    let c = input[ci];
+                    if c.mode == MODE_INTRA || c.field_pred != 0 || same_pred(&c, &input[mbi]) {
+                        continue;
                     }
+                    if at[..k].iter().flatten().any(|&j| same_pred(&c, &input[j])) {
+                        continue;
+                    }
+                    considered += 1;
+                    let sc = frame_pred_sad(p, s, 16 * mbx, 16 * mby, &c);
+                    if sc == u32::MAX {
+                        continue;
+                    }
+                    let cost =
+                        i64::from(sc) + lam * mv_bits_after(&t, &c, left, g.f_code, p_picture);
+                    if cost < best || (k == 0 && cost == best) {
+                        best = cost;
+                        taken = Some((c, sc));
+                    }
+                }
+                if let Some((c, sc)) = taken {
+                    o.mode = c.mode;
+                    o.field_pred = 0;
+                    o.fsel = 0;
+                    o.mv = c.mv;
+                    o.cost = sc;
+                    adopted += 1;
                 }
             }
             out[mbi] = o;
@@ -474,10 +560,14 @@ fn model_mvsmooth(p: &Pics, list: &[i32], input: &[MbInfo], out: &mut [MbInfo]) 
     (adopted, considered)
 }
 
-fn mvsmooth_case(pic_type: u8, smooth: bool, seed: u64) -> (usize, usize) {
+fn mvsmooth_case(pic_type: u8, smooth: i32, lam: u16, seed: u64) -> (usize, usize) {
     let mut g = me_geo(5, 4, true, false);
-    g.smooth = i32::from(smooth);
-    let mut p = Pics::new(g, vec![session(pic_type, 1), session(pic_type, 0)]);
+    g.smooth = smooth;
+    let par = |cur| SessPar {
+        lam,
+        ..session(pic_type, cur)
+    };
+    let mut p = Pics::new(g, vec![par(1), par(0)]);
     let (w, h) = (g.w as usize, g.h as usize);
     let mut rng = Rng::new(seed);
     for s in 0..N {
@@ -556,22 +646,45 @@ fn mvsmooth_case(pic_type: u8, smooth: bool, seed: u64) -> (usize, usize) {
     let got: Vec<MbInfo> = b.run().pods(out);
     let mut want = input.clone();
     let counts = model_mvsmooth(&p, &list, &input, &mut want);
-    assert_eq!(got, want, "type {pic_type} smooth {smooth} seed {seed}");
+    assert_eq!(
+        got, want,
+        "type {pic_type} smooth {smooth} lam {lam} seed {seed}"
+    );
     counts
 }
 
-/// Both outcomes occur: some candidates adopt their neighbor's vectors, some do not.
+/// Both outcomes occur with every number of neighbors, and with a `lam` at which the bits
+/// decide (40: 15 SAD units per bit against costs below 40,000): some macroblocks take a
+/// neighbor's vectors, some candidates lose.
 fn both_outcomes(pic_type: u8, seeds: std::ops::Range<u64>) {
-    let (mut adopted, mut considered) = (0, 0);
-    for seed in seeds {
-        let (a, c) = mvsmooth_case(pic_type, true, seed);
-        adopted += a;
-        considered += c;
+    for smooth in 1..=4 {
+        let (mut adopted, mut considered) = (0, 0);
+        for seed in seeds.clone() {
+            for lam in [4, 40, 400] {
+                let (a, c) = mvsmooth_case(pic_type, smooth, lam, seed);
+                adopted += a;
+                considered += c;
+            }
+        }
+        assert!(
+            adopted > 3 && considered > adopted + 3,
+            "smooth {smooth}: {adopted} of {considered}"
+        );
     }
+}
+
+/// More neighbors are more candidates: the count of the model is the kernel's work.
+#[test]
+fn mvsmooth_tries_as_many_neighbors_as_it_is_told() {
+    let considered: Vec<usize> = (0..=5)
+        .map(|smooth| mvsmooth_case(PIC_B, smooth, 4, 30).1)
+        .collect();
+    assert_eq!(considered[0], 0);
     assert!(
-        adopted > 3 && considered > adopted + 3,
-        "{adopted} of {considered}"
+        considered.windows(2).take(4).all(|w| w[0] < w[1]),
+        "{considered:?}"
     );
+    assert_eq!(considered[4], considered[5], "a count above four is four");
 }
 
 #[test]
@@ -586,5 +699,5 @@ fn mvsmooth_b_pictures() {
 
 #[test]
 fn mvsmooth_off_copies_its_input() {
-    assert_eq!(mvsmooth_case(PIC_B, false, 20), (0, 0));
+    assert_eq!(mvsmooth_case(PIC_B, 0, 4, 20), (0, 0));
 }

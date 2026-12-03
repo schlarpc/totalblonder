@@ -894,7 +894,7 @@ impl Encoder {
                     .i("range2", i64::from(c.range2))
                     .i("lambda", i64::from(c.lambda))
                     .i("field_bits", i64::from(c.field_bits))
-                    .b("smooth", c.smooth)
+                    .u("smooth", u64::from(c.smooth))
                     .b("tpred", c.tpred)
                     .b("intra_vlc", c.intra_vlc)
                     .i("alt_scan", c.alt_scan.map_or(-1, i64::from))

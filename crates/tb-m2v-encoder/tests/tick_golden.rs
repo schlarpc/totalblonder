@@ -527,9 +527,16 @@ fn film_equals_the_records() {
         "a held film picture"
     );
     assert!(s.iter().any(|a| !a.top_first && a.units == 2));
-    // a tick without a picture is a tick like any other: three plans
+    // a tick without a picture is a tick like any other: three plans (a tick whose picture
+    // needs a correction pass has a fourth)
     assert!(out.ticks > 40);
-    assert_eq!(out.plans.len() % out.ticks, 0);
+    let per_tick: Vec<usize> = out
+        .plans
+        .chunk_by(|a, b| a.0 == b.0)
+        .map(<[_]>::len)
+        .collect();
+    assert_eq!(per_tick.len(), out.ticks);
+    assert!(per_tick.iter().all(|n| *n >= 3), "{per_tick:?}");
 
     let out = replay("film60");
     let s = &out.streams[0];

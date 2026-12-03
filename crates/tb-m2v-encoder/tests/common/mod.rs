@@ -41,7 +41,7 @@ pub fn config(o: &Record) -> SessionConfig {
         range2: int("range2").try_into().unwrap(),
         lambda: int("lambda").try_into().unwrap(),
         field_bits: int("field_bits").try_into().unwrap(),
-        smooth: o.flag("smooth").unwrap(),
+        smooth: int("smooth").try_into().unwrap(),
         tpred: o.flag("tpred").unwrap(),
         intra_vlc: o.flag("intra_vlc").unwrap(),
         alt_scan: (alt >= 0).then_some(alt != 0),

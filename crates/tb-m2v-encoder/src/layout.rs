@@ -161,7 +161,7 @@ pub fn geometry(c: &SessionConfig, capacity: u32) -> Result<(Geo, u32), LayoutEr
         lambda: c.lambda,
         field_bits: c.field_bits,
         aq_s: c.aq_strength,
-        smooth: i32::from(c.smooth),
+        smooth: i32::from(c.smooth.min(crate::config::MAX_SMOOTH)),
         tpred: i32::from(c.tpred),
     };
     // row_bs is at most 256 here.

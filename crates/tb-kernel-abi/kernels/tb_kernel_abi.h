@@ -167,7 +167,8 @@ struct Geo {
   int32_t field_bits;
   /// Strength of the activity modulation: factor range 1/aq_s .. aq_s (Test Model 5: 2).
   float aq_s;
-  /// 1: second pass that lets a macroblock adopt its left neighbor's vectors.
+  /// Neighbors whose decisions the second pass tries for a macroblock, in the order left,
+  /// above, right, below (0 to 4; 0: no second pass).
   int32_t smooth;
   /// 1: the search also tries the vector of the co-located macroblock of the previous coded
   /// picture, scaled by the temporal distances.

@@ -224,6 +224,7 @@ impl Batch {
             && (c.interlaced && c.field_pred) == (g.field_pred != 0)
             && c.range2 == g.range2
             && c.tpred == (g.tpred != 0)
+            && i32::from(c.smooth.min(crate::config::MAX_SMOOTH)) == g.smooth
     }
 
     /// The host frame region of a slot.

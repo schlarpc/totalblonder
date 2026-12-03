@@ -14,7 +14,7 @@ tb-m2venc [group options] [--group [group options]]... [global options]
  group:  --input f.yuv --size WxH [--fps N/D] [--interlaced] [--bff] [--gop 15] [--bframes 2]
          [--bitrate bps [--max-bitrate bps] [--vbv bits] | --q Q [--qi --qp --qb]]
          [--sessions N] [--frames F] [--stagger] [--aq 0|1] [--aq-strength S] [--field-pred 0|1]
-         [--field-dct 0|1] [--range R2] [--lambda L] [--field-bits B] [--smooth 0|1] [--tpred 0|1]
+         [--field-dct 0|1] [--range R2] [--lambda L] [--field-bits B] [--smooth 0..4] [--tpred 0|1]
          [--intra-vlc 0|1] [--alt-scan 0|1] [--rate-plan K:bps,K:bps...] [--rate-now D:bps,...]
          [--rate-walk lo:hi:seed] [--force-key D,D...] [--cc | --cc-text f.srt|f.vtt]
          [--pool] [--priority P]
@@ -407,7 +407,7 @@ pub fn parse(args: &[String]) -> Result<Opts, OptError> {
             "--range" => g.c.range2 = num(a, val()?)?,
             "--lambda" => g.c.lambda = num(a, val()?)?,
             "--field-bits" => g.c.field_bits = num(a, val()?)?,
-            "--smooth" => g.c.smooth = flag01(a, val()?)?,
+            "--smooth" => g.c.smooth = num(a, val()?)?,
             "--tpred" => g.c.tpred = flag01(a, val()?)?,
             "--intra-vlc" => g.c.intra_vlc = flag01(a, val()?)?,
             "--alt-scan" => {

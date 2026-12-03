@@ -192,7 +192,8 @@ pub struct Geo {
     pub field_bits: i32,
     /// Strength of the activity modulation: factor range 1/aq_s .. aq_s (Test Model 5: 2).
     pub aq_s: f32,
-    /// 1: second pass that lets a macroblock adopt its left neighbor's vectors.
+    /// Neighbors whose decisions the second pass tries for a macroblock, in the order left,
+    /// above, right, below (0 to 4; 0: no second pass).
     pub smooth: i32,
     /// 1: the search also tries the vector of the co-located macroblock of the previous coded
     /// picture, scaled by the temporal distances.

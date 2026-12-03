@@ -42,7 +42,7 @@ pub mod shed;
 pub mod tick;
 
 pub use au::AccessUnit;
-pub use config::{EncoderOptions, SessionConfig};
+pub use config::{EncoderOptions, MAX_SMOOTH, SessionConfig};
 // What a session's configuration names of the syntax crate.
 pub use tb_m2v_syntax::profile::{Color, Profile};
 pub use tb_m2v_syntax::{captions, profile};

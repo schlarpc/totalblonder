@@ -42,7 +42,7 @@ fn config(o: &Record) -> SessionConfig {
         range2: int("range2").try_into().unwrap(),
         lambda: int("lambda").try_into().unwrap(),
         field_bits: int("field_bits").try_into().unwrap(),
-        smooth: o.flag("smooth").unwrap(),
+        smooth: int("smooth").try_into().unwrap(),
         tpred: o.flag("tpred").unwrap(),
         intra_vlc: o.flag("intra_vlc").unwrap(),
         alt_scan: (alt >= 0).then_some(alt != 0),
@@ -335,6 +335,21 @@ fn geometry_options() {
     assert_eq!(geometry(&p, 1).unwrap().0.alt_scan, 1);
     // Capacity 0 is one slot, as in the C++.
     assert_eq!(geometry(&p, 0).unwrap().0.n, 1);
+    // The neighbors of the second pass of the search: the count the kernels take, four at
+    // most; sessions that differ in it do not share a batch (the batch has one count).
+    assert_eq!(
+        geometry(&p, 1).unwrap().0.smooth,
+        i32::from(SessionConfig::default().smooth)
+    );
+    for (smooth, want) in [(0, 0), (1, 1), (4, 4), (5, 4), (255, 4)] {
+        let mut q = p;
+        q.smooth = smooth;
+        assert_eq!(geometry(&q, 1).unwrap().0.smooth, want);
+        assert_eq!(q.same_format(&p), want == i32::from(p.smooth), "{smooth}");
+    }
+    let (mut four, mut more) = (p, p);
+    (four.smooth, more.smooth) = (4, 9);
+    assert!(four.same_format(&more));
 }
 
 #[test]

@@ -54,8 +54,10 @@ pub struct SessionConfig {
     pub lambda: i32,
     /// Bits charged to a field-based candidate.
     pub field_bits: i32,
-    /// Motion vector smoothing pass.
-    pub smooth: bool,
+    /// Neighbors whose motion decisions the second pass of the search tries for a macroblock
+    /// (left, above, right, below, in that order; 0 to [`MAX_SMOOTH`], 0: no second pass).
+    /// Each one more costs device time and saves bits: [`tb_kernel_abi::Geo::smooth`].
+    pub smooth: u8,
     /// Temporal candidate in the motion search.
     pub tpred: bool,
     /// intra_vlc_format.
@@ -76,6 +78,9 @@ pub struct SessionConfig {
     /// produced); `None`: BT.709 above 576 lines, SMPTE 170M otherwise.
     pub color: Option<Color>,
 }
+
+/// The most neighbors [`SessionConfig::smooth`] may name: a macroblock has four.
+pub const MAX_SMOOTH: u8 = 4;
 
 impl Default for SessionConfig {
     fn default() -> Self {
@@ -101,7 +106,7 @@ impl Default for SessionConfig {
             range2: 8,
             lambda: 4,
             field_bits: 12,
-            smooth: true,
+            smooth: 2,
             tpred: true,
             intra_vlc: true,
             alt_scan: None,
@@ -140,6 +145,7 @@ impl SessionConfig {
             && (self.interlaced && self.field_pred) == (o.interlaced && o.field_pred)
             && self.range2 == o.range2
             && self.tpred == o.tpred
+            && self.smooth.min(MAX_SMOOTH) == o.smooth.min(MAX_SMOOTH)
     }
 }
 
