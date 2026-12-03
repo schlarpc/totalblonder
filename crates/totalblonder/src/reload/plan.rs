@@ -1198,6 +1198,11 @@ fn carrier(a: &CarrierPlan, b: &CarrierPlan, v: &mut Vec<Refusal>) {
             "a program added, moved or given another number is a new program"
         );
         field!(audio, "audio", "a program's audio tracks are made at start");
+        field!(
+            motion_neighbors,
+            "motion neighbors",
+            "the encoder's batches are laid out with it at start"
+        );
         field!(live, "live input", "a program's inputs are wired at start");
         field!(
             standby,

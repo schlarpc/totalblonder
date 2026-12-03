@@ -350,6 +350,7 @@ pub(super) struct TuneGpu {
     pub kind: O<String>,
     pub transform_blocks: O<String>,
     pub motion_sums: O<String>,
+    pub motion_neighbors: O<u8>,
     pub time_at_start: O<bool>,
     pub spare_sessions: O<u32>,
     pub extent_mib: O<u64>,

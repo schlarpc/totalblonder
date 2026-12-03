@@ -697,6 +697,7 @@ pub fn session_config(p: &ProgramPlan, phase: u32, capacity: u32) -> SessionConf
         capacity,
         priority: p.priority,
         aspect: p.format.aspect_ratio_information(),
+        smooth: p.motion_neighbors,
         ..SessionConfig::default()
     }
 }

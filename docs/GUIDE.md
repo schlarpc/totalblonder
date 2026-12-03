@@ -1599,6 +1599,27 @@ only when no choice is kept. `curl -X POST http://127.0.0.1:8090/api/gpu/calibra
 them on air instead: **it disturbs every carrier's output for 2 to 5 seconds**, and says so
 in its answer. Use it only when a restart is worse.
 
+**The motion search's neighbors.** After its own motion search, every macroblock of an MPEG-2
+program also tries the motion its neighbors found, and takes the cheapest in prediction error
+and in the bits its vectors cost. `[tuning.gpu] motion_neighbors` says how many neighbors: 1
+the left one, 2 (the default) also the one above, 3 also the right one, 4 also the one below;
+0 none. Each one more gives the same picture in fewer bits and costs GPU time. Measured on
+an RX 7900 XTX on 13 clips (crowd_run, park_joy, pedestrian_area and FourPeople as 1080i, 720p
+and 480i, football as 480i; four rates each; 2026-12-02), against the search before it tried
+any neighbor but the left one:
+
+| `motion_neighbors` | Bit rate at equal luma PSNR, mean (range) | Tick, one 1080i program | Tick, 16 × 1080i + 32 × 720p + 16 × 480i |
+|---|---|---|---|
+| 1 | −2.9 % (−1.2 to −5.7) | −0.4 % | −0.3 to −4 % |
+| 2 | −3.6 % (−1.6 to −7.0) | +1.8 % | −0.2 to −1.3 % |
+| 3 | −4.5 % (−2.0 to −8.2) | not timed | not timed |
+| 4 | −4.7 % (−2.2 to −8.5) | +7.3 % | +1.6 to +7.5 % |
+
+(Ticks are medians of free-running ticks; the line-up's vary by 3 % between runs on that
+machine, so 1 and 2 cost nothing that can be measured there.) The times are the AMD card's:
+on an NVIDIA card they are not measured yet. The key is read at start; a reload refuses a
+change of it.
+
 On an NVIDIA card the first start after a new server build or driver also takes about 2 s
 longer: the driver compiles the kernels for the card and keeps the result (the NixOS module
 puts its cache in the state directory, `CUDA_CACHE_PATH`; without a writable cache every start

@@ -345,6 +345,17 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
             }
         },
     };
+    let (motion_neighbors, l) = cx.or(
+        &tgpu.key("motion_neighbors"),
+        &f.tuning.gpu.motion_neighbors,
+        tb_m2v_encoder::SessionConfig::default().smooth,
+    );
+    if motion_neighbors > tb_m2v_encoder::MAX_SMOOTH {
+        return Err(l.err(format!(
+            "{motion_neighbors}: 0 to {} (a macroblock's neighbors: left, above, right, below)",
+            tb_m2v_encoder::MAX_SMOOTH
+        )));
+    }
     let (spare_sessions, l) = cx.or(
         &tgpu.key("spare_sessions"),
         &f.tuning.gpu.spare_sessions,
@@ -703,6 +714,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
             Cfg {
                 delay_ms,
                 pcr_ms: pcr_interval_ms,
+                motion_neighbors,
                 null_floor,
                 statmux: statmux_on,
                 ladder_1440,
@@ -962,6 +974,8 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
 struct Cfg<'a> {
     delay_ms: u64,
     pcr_ms: u64,
+    /// `[tuning.gpu] motion_neighbors`, which every program's sessions are opened with.
+    motion_neighbors: u8,
     null_floor: f64,
     statmux: bool,
     /// `[overload] ladder_1440`: 1440×1080 is a rung of the default ladders.
@@ -1814,6 +1828,7 @@ fn program(
         aspect,
         rung: Rung::default(),
         film,
+        motion_neighbors: cfg.motion_neighbors,
     };
     h264_checks(ploc, &mut plan, cfg.pcr_ms)?;
     // The floor is a rate a session may start with (the statmux grants a program its floor at

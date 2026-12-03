@@ -1042,6 +1042,9 @@ pub struct ProgramPlan {
     /// Which of `ladder` it is on now, shared by every copy of the plan (the video hub sets
     /// it, the program's decoder threads follow it).
     pub rung: Rung,
+    /// Neighbors whose motion decisions its MPEG-2 encoder tries for a macroblock (`[tuning.gpu]
+    /// motion_neighbors`, the same for every program; `tb_m2v_encoder::SessionConfig::smooth`).
+    pub motion_neighbors: u8,
 }
 
 impl ProgramPlan {
