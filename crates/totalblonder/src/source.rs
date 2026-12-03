@@ -225,6 +225,8 @@ pub struct Cadence {
 /// One stored frame.
 struct Stored {
     id: FrameId,
+    /// Its place on the presentation timeline, as the frame clock was given it.
+    at: Ticks27,
     pic: Arc<DevicePicture>,
 }
 
@@ -298,7 +300,11 @@ impl Feed {
                             self.cc.pop_front();
                         }
                     }
-                    self.frames.push_back(Stored { id, pic });
+                    self.frames.push_back(Stored {
+                        id,
+                        at: Ticks27(at as i64),
+                        pic,
+                    });
                     while self.frames.len() > STORE {
                         self.frames.pop_front();
                     }
@@ -357,6 +363,9 @@ pub struct LiveProvider {
     since: u64,
     /// The live feed's placements of the last two seconds.
     placed: PlacementWindow,
+    /// The program's format changed and no picture has been asked for since
+    /// ([`FrameProvider::reformat`]).
+    stepped: bool,
 }
 
 /// Frames whose caption data waits at most for the hub to take it (a second's worth and
@@ -405,6 +414,7 @@ impl LiveProvider {
             ctx: tracing::Span::none(),
             since: 0,
             placed: PlacementWindow::default(),
+            stepped: false,
         }
     }
 
@@ -417,6 +427,9 @@ impl LiveProvider {
     /// The source and frame to show at display time `t` (`None` frame: the slate).
     fn choose(&mut self, t: u64) -> (Source, Option<FrameId>) {
         let tt = Ticks27(t as i64);
+        if std::mem::take(&mut self.stepped) {
+            self.fallback.resume(tt);
+        }
         // (a role a reload rewired while on air is parked until the chain has left it)
         let on = self.stats.source.get();
         let mut parked = [false; 2];
@@ -558,13 +571,21 @@ impl FrameProvider for LiveProvider {
     }
 
     fn reformat(&mut self, w: u32, h: u32, cadence: Cadence) {
-        // The frame clock starts over on the new format's unit; the frames waiting for the
-        // old one go with it (the new session starts after a gap longer than they cover).
+        // The frame clock starts over on the new format's unit, with the frames it had still
+        // to show: the new session starts after a gap that may be shorter than they cover.
+        // (Until 2026-12-03 they were dropped. A session that began inside their time then
+        // had no picture of the input for its first frames, and with a gap of the chain's
+        // `hold` or more the input counted as lost: the slate for 3.5 s after about one
+        // step in four, STATUS §1.6m.)
         let unit = cadence.period / u64::from(cadence.units.max(1));
         for f in self.feeds.iter_mut().flatten() {
-            f.frames.clear();
             f.clock = FrameClock::new(Ticks27(unit as i64));
+            for s in &f.frames {
+                f.clock.push(s.id, s.at);
+            }
         }
+        // (and the time in which the hub asks for no picture is not time without the input)
+        self.stepped = true;
         self.slate = self.slate.resized(w, h);
         self.cadence = cadence;
         self.before = None;
@@ -621,6 +642,66 @@ mod tests {
     fn picture(n: u8) -> Arc<DevicePicture> {
         let d = crate::surface::tests::nv12(64, 32, 64);
         Arc::new(DevicePicture::from_bytes(&d, vec![n; 64 * 48]).unwrap())
+    }
+
+    /// A format step (SPEC §12.1): the program's new session starts after a gap in which the
+    /// hub asks for no picture, the input going on all the while. The gap is not the input
+    /// failing, whatever its length: the program stays on its input.
+    #[test]
+    fn a_format_step_is_not_a_lost_input() {
+        for gap in [20u64, 29, 31, 36, 45] {
+            let (tx, rx) = channel();
+            let cad = Cadence {
+                p0: 0,
+                period: P,
+                gop: 15,
+                phase: 0,
+                delay: 27_000_000,
+                units: 1,
+            };
+            let stats = SourceStats::default();
+            let mut p = LiveProvider::new(
+                Some(rx),
+                None,
+                Slate::new(64, 32, "T"),
+                cad,
+                FallbackTimes::default(),
+                stats.clone(),
+            );
+            let step = 300u64;
+            for k in 0..600u64 {
+                let t = k * P;
+                tx.send(LiveEvent::Frame {
+                    at: t + 27_000_000,
+                    pic: picture((k % 200) as u8 + 20),
+                })
+                .unwrap();
+                if k == step {
+                    p.reformat(64, 32, cad);
+                }
+                // (the frame periods of the switch: the old session has ended, the new one
+                // has not begun)
+                if (step..step + gap).contains(&k) {
+                    continue;
+                }
+                let scene = p.scene(t);
+                if k > step {
+                    assert_eq!(
+                        stats.source.get(),
+                        1,
+                        "a gap of {gap} frame periods: the chain left the input at frame {k}"
+                    );
+                }
+                // (the new session's first picture is the input's, not the slate's)
+                if k == step + gap {
+                    assert!(
+                        matches!(scene, Scene::Live { .. }),
+                        "a gap of {gap} frame periods: no picture of the input at frame {k}"
+                    );
+                }
+            }
+            assert_eq!(stats.switches.get(), 1, "a gap of {gap} frame periods");
+        }
     }
 
     #[test]

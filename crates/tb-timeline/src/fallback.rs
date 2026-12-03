@@ -96,6 +96,22 @@ impl Fallback {
         self.selected
     }
 
+    /// The output asked for nothing between the last tick and `t` (a program's session ended
+    /// and its next one begins at `t`): that time is not time without the sources. Their
+    /// health is as it was at the last tick, as if that tick had been just before `t`.
+    pub fn resume(&mut self, t: Ticks27) {
+        let Some(last) = self.last_t else { return };
+        let gap = t.0.saturating_sub(last);
+        if gap <= 0 {
+            return;
+        }
+        for h in [&mut self.live, &mut self.standby] {
+            h.last_ok = h.last_ok.map(|l| l.saturating_add(gap));
+            h.run_start = h.run_start.map(|s| s.saturating_add(gap));
+        }
+        self.last_t = Some(t.0);
+    }
+
     /// The source the selector would cut to at a GOP start at the last tick.
     pub fn wanted(&self) -> Source {
         match self.last_t {
@@ -144,6 +160,35 @@ mod tests {
 
     fn fb() -> Fallback {
         Fallback::new(Ticks27::from_secs(1), Ticks27::from_secs(3))
+    }
+
+    /// Two seconds in which the output asks for nothing (a program's session ends and its
+    /// next one begins) are not two seconds without the source: resumed, the source that
+    /// was on stays on through a tick without a new frame; not resumed, the same tick takes
+    /// it off.
+    #[test]
+    fn a_pause_of_the_output_is_not_a_loss() {
+        for resumed in [true, false] {
+            let mut f = fb();
+            let mut k = 0;
+            // five seconds of a healthy live source: on air
+            while k < 150 {
+                f.tick(Ticks27(k * P), true, false, k % GOP == 0);
+                k += 1;
+            }
+            assert_eq!(f.selected(), Source::Live);
+            // no tick for two seconds, then a GOP start with no new frame
+            k += 60;
+            k += (GOP - k % GOP) % GOP;
+            if resumed {
+                f.resume(Ticks27(k * P));
+            }
+            let s = f.tick(Ticks27(k * P), false, false, true);
+            assert_eq!(s == Source::Live, resumed, "resumed: {resumed}");
+            // and a source that goes on is healthy at once
+            let s = f.tick(Ticks27((k + GOP) * P), true, false, true);
+            assert_eq!(s == Source::Live, resumed);
+        }
     }
 
     /// Runs ticks `k0..k1`, with `live(k)` / `standby(k)` delivery, GOP every 15 ticks.
