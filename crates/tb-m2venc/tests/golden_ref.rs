@@ -24,36 +24,9 @@
 
 mod common;
 
-use common::{Scratch, sha256};
+use common::{Scratch, command, sha256};
 use tb_golden::Record;
 use tb_m2venc::Status;
-
-/// The recorded command line with this test's file names.
-fn command(recs: &[Record], dir: &Scratch, case: &str) -> String {
-    let args = recs[0].text("args").unwrap();
-    let mut out = Vec::new();
-    let mut it = args.split(' ');
-    while let Some(w) = it.next() {
-        out.push(w.to_owned());
-        match w {
-            "--input" => {
-                let clip = it.next().unwrap();
-                let name = clip.trim_start_matches("../").trim_end_matches(".yuv");
-                out.push(dir.clip(name));
-            }
-            "--output" => {
-                assert_eq!(it.next(), Some(case));
-                out.push(dir.path(case));
-            }
-            "--golden" => {
-                it.next().unwrap();
-                out.push(dir.path("au.jsonl"));
-            }
-            _ => {}
-        }
-    }
-    out.join(" ")
-}
 
 fn run_case(case: &str) {
     let recs = tb_golden::case(case).unwrap();

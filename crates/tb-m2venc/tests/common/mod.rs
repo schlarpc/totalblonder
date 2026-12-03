@@ -93,6 +93,45 @@ pub fn encode_args(args: &str) -> Outcome {
     encode(&parse(args))
 }
 
+/// Run a command line on the reference device with the isolation check on
+/// (`tb_device_ref::isolate`): the outcome and what the check saw.
+pub fn encode_isolated(o: &Opts) -> (Outcome, tb_device_ref::IsolationReport) {
+    let mut dev = RefDevice::new(arena_sizes(o).unwrap()).unwrap();
+    let report = dev.check_isolation();
+    let mut console = Vec::new();
+    let out = run(o, Guarded::with_snapshots(dev), &mut console).unwrap();
+    let report = report.lock().unwrap().clone();
+    (out, report)
+}
+
+/// The command line a golden case was recorded with (its `golden` record), with this
+/// test's file names.
+pub fn command(recs: &[tb_golden::Record], dir: &Scratch, case: &str) -> String {
+    let args = recs[0].text("args").unwrap();
+    let mut out = Vec::new();
+    let mut it = args.split(' ');
+    while let Some(w) = it.next() {
+        out.push(w.to_owned());
+        match w {
+            "--input" => {
+                let clip = it.next().unwrap();
+                let name = clip.trim_start_matches("../").trim_end_matches(".yuv");
+                out.push(dir.clip(name));
+            }
+            "--output" => {
+                assert_eq!(it.next(), Some(case));
+                out.push(dir.path(case));
+            }
+            "--golden" => {
+                it.next().unwrap();
+                out.push(dir.path("au.jsonl"));
+            }
+            _ => {}
+        }
+    }
+    out.join(" ")
+}
+
 /// What a coded stream contains, by its start codes.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Shape {
