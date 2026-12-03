@@ -1480,7 +1480,16 @@ thread's wake.
   program's source going from live to slate for 3.5 s (`source.switch from=live
   to=slate`, back after 3.504 s): 9 of 44 steps in run 1, 6 of 20 in run 3, 6 of 23 in
   run 4, 5 of 24 in run 5. That is what moves `source_switches_total` in the gate.
-  **Not looked into.**
+  **Since 2026-12-03 not any more:** a step dropped the input's pictures that its frame clock
+  had still to show, so the new session, which begins 0.7 to 1 s later, had none for its
+  first frames, and where the gap was the chain's `hold` (1 s) or more the input counted as
+  lost and the slate stayed for the 3.5 s a source needs to come back. The pictures now go
+  to the new session's clock and the gap does not count against the input
+  (`LiveProvider::reformat`, `Fallback::resume`). On nixark (`runs/r13`, 320 s, 64
+  programs): 23 steps, none followed by the slate. In that run the box's "Timestamp Error
+  Count", read every 2 s from 25 s in, did not move on any carrier, through the table's
+  write and the steps: the five counts of §1.6q's hour were not made again and are **not
+  explained** (they were not of every start).
 
 **What was changed (`overload.rs`, `video.rs`; SPEC §12.1), and what was tried first.**
 
