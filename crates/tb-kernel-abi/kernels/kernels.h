@@ -802,6 +802,19 @@ HD inline float n_act(int act, int avg, float s) { return fmaf(s, (float)act, (f
 
 struct BlkGeo { int b, mbi, s, pw, ph, x0, y0; size_t blk; bool valid; };
 
+// Where the transform kernels keep value (row, column) of 8x8 block lb in shared memory: rows 9
+// words apart, blocks 72. Shared memory has 32 banks of one word each, and the threads of a
+// warp that ask for different words of one bank are served one after the other. A warp is
+// four blocks of eight threads (lb, j); in the first pass thread j stores row j (words
+// XF_SM(lb, j, u)), in the second it loads column j (words XF_SM(lb, v, j)), every thread at
+// the same u or v. With rows 8 and blocks 64 words apart (a plain [NB][8][8]) the stores of a
+// warp fall on four banks (eight threads each) and the loads on eight (four each); with 9 and
+// 72 both fall on 32 different banks: 72 lb + 9 j and 72 lb + j are each different modulo 32
+// for lb < 4, j < 8.
+#define XF_SM_ROW 9
+#define XF_SM_BLOCK 72
+#define XF_SM(lb, row, col) sm[(lb) * XF_SM_BLOCK + (row) * XF_SM_ROW + (col)]
+
 // Picture line of row j of a block. Field DCT (luma only, 6.1.3 / Figure 6-13): blocks 0,1 hold
 // the top-field lines of the macroblock and blocks 2,3 the bottom-field lines.
 __device__ inline int blk_line(const BlkGeo &bg, int dct_type, int j) {
@@ -868,7 +881,7 @@ __device__ inline int mb_qcode(const Geo &g, const Tables *T, const SessPar &sp,
 // becomes zero (normalized by the macroblock's activity factor when adaptive quantization is on),
 // which is what the rate control needs to choose quantizers before any entropy coding.
 // (The body of the kernels; sm: the block's shared memory, for nb 8x8 blocks.)
-__device__ __forceinline__ void xf_body(float (*sm)[8][8], int nb, Geo g, const Tables *T, Bufs B, const SessPar *par,
+__device__ __forceinline__ void xf_body(float *sm, int nb, Geo g, const Tables *T, Bufs B, const SessPar *par,
                                         const int *list, int na, const MbInfo *info, const uint16_t *act, int16_t *coef,
                                         uint8_t *predbuf, uint64_t *hist, uint64_t *cmask) {
   int lb = threadIdx.x >> 3, j = threadIdx.x & 7;
@@ -921,7 +934,7 @@ __device__ __forceinline__ void xf_body(float (*sm)[8][8], int nb, Geo g, const 
       pd[0] = pr[0]; pd[1] = pr[1];
     }
     fdct8(f, o);
-    for (int u = 0; u < 8; u++) sm[lb][j][u] = o[u];
+    for (int u = 0; u < 8; u++) XF_SM(lb, j, u) = o[u];
   }
   __syncthreads();
   int lv[8] = {0, 0, 0, 0, 0, 0, 0, 0}, kb = 0;   // this thread's eight coefficients; bit v: coefficient v is stored
@@ -931,7 +944,7 @@ __device__ __forceinline__ void xf_body(float (*sm)[8][8], int nb, Geo g, const 
   if (bg.valid) {
     int u = j;
     float t[8], F[8];
-    for (int v = 0; v < 8; v++) t[v] = sm[lb][v][u];
+    for (int v = 0; v < 8; v++) t[v] = XF_SM(lb, v, u);
     fdct8(t, F);
     int a_mb = act[bg.mbi];
     float inv_n = sp.aq ? 1.0f / n_act(a_mb, sp.avg_act, g.aq_s) : 1.0f;
@@ -1002,7 +1015,7 @@ __device__ __forceinline__ void xf_body(float (*sm)[8][8], int nb, Geo g, const 
   __global__ void NAME(Geo g, const Tables *T, Bufs B, const SessPar *par, const int *list, int na,              \
                        const MbInfo *info, const uint16_t *act, int16_t *coef, uint8_t *predbuf, uint64_t *hist, \
                        uint64_t *cmask) {                                                                         \
-    __shared__ float sm[NB][8][8];                                                                                \
+    __shared__ float sm[NB * XF_SM_BLOCK];                                                                        \
     xf_body(sm, NB, g, T, B, par, list, na, info, act, coef, predbuf, hist, cmask);                              \
   }
 XF_KERNEL(k_xf, XB)
