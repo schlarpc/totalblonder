@@ -1,6 +1,6 @@
 # Status: what is built and what is needed
 
-As of 2026-12-02.
+As of 2026-12-03.
 
 The goal is a server that takes video from the network, makes compliant MPEG-2 transport
 streams from it, and feeds a Blonder Tongue EQAM-420B so that cable-ready TVs show numbered
@@ -38,6 +38,7 @@ Crates: `tb-m2v-syntax`, `tb-m2v-rate`, `tb-m2v-encoder`, `tb-device`, `tb-devic
 | Captions | Caption bytes per frame validated and written; text captions from SubRip/WebVTT through `tb-captions` | Gate caption case |
 | Active Format Description and bar data | `DTG1` in every picture and `bar_data()` with every boxed one, from the rectangle the converter fitted the source into, numbered per SMPTE ST 2016-1 Table 2 (SPEC §7.7) | ST 2016-1 Annex B examples as tests; on nixark 4:3, 16:9 and 2.39:1 sources give 1001, 1010 and 0100 with their bars, `tb-m2v-verify` clean |
 | Capacity, card to itself | 67 × 1080i, 75 × 1080p, 90 × 720p, 400 × 480i | `docs/SPEC.md` §14.x |
+| Deadline policy | A tick that would not end by its deadline is coded at reduced effort first (without the second motion pass, its cost learned from the ticks) and gives pictures up, lower priority first, only for what that does not cover | SPEC §12.1; §1.6q: on an RX 7900 XTX at loads just past what fits, no picture given up where there were 24 a run (74 × 1080i), 17 (312 × 480i) and 46 (a mix of 68), and 2, 4 and 158 where there were 728, 1,462 and 802 further past; 0.05 to 0.12 dB on the pictures coded so. Not measured on the RTX 2000 Ada |
 | Motion search | Three levels (1/4, 1/2, full sample) and half samples, with the previous picture's motion and the zero vector as candidates; then a second pass in which a macroblock takes a neighbor's motion where that is cheaper in prediction error and vector bits (H.262 Table B.10 against the left neighbor's vectors). `[tuning.gpu] motion_neighbors` (1; two: 3.6 % less bit rate at equal PSNR than the left neighbor alone by a fixed allowance, at no measurable cost on an RX 7900 XTX; 4 gives 4.7 % for 2 to 7 % of the tick. Not timed on an NVIDIA card | `docs/GUIDE.md` §14 ("The motion search's neighbors"); 13 clips, four rates each |
 | Kernels chosen per card | The transform kernel's thread blocks (four sizes) and the motion kernels' sums (two forms: an RTX 3090 gains 8 to 9 % from the one an RTX 2000 Ada loses 2 to 3 % with) are timed on the card off the air and kept (`[tuning.gpu] transform_blocks`, `motion_sums`); same streams whatever is chosen | `docs/notes/gpu-load-and-power.md` §6.4, §7; `docs/SPEC.md` §5.6 |
 | NVIDIA cards | One image for every card from the RTX 20 series on (PTX, compiled by the driver at load: 2.2 s once per build and driver on the RTX 2000 Ada, same tick times and streams as the sm_89 cubin before); loaded on the RTX 2000 Ada only | `docs/notes/gpu-load-and-power.md` §8 |
@@ -134,7 +135,7 @@ frame clock and fallback selector are used by the server (`source.rs`).
 | `tb-ts-verify` | Independent checker (148 rules, one of them this plant's modulator's: `EQAM-VIDEO-DRY`): TR 101 290, cable table rules, PSIP cross-checks, T-STD; library and CLI | agrees with TSDuck; finds nothing in our streams, offline or real time |
 | `tb-statmux` | A carrier's video pool by complexity, lower before raise, never overcommitted; the pool moves for `auto` audio tracks (a smaller pool only once the mux fits it) | simulation tests; nixark, three live programs, 2026-11-28 |
 | The card's memory (`tb-pool`, `tb_m2v_encoder` extents, `memory`; SPEC §13.4) | The encoder's sessions lie in extents of 256 MiB, each a driver allocation taken and given back at run time by a memory thread, never by the tick thread; an extent is the batch of one kind of session, and sessions are moved between batches of their kind (device copies at the head of a tick, at most 64 MiB a tick) so that scattered free slots come free as extents. A program holds memory for the format it codes, and for a second during a switch. The decoders are admitted to the card by what decoders are measured to take (the card's memory in use less the server's own), kept in the state file from start to start, with picture regions the size the inputs' pictures needed; inputs that did not fit are let on when a measurement or a departure makes room. When the driver has no room for an extent a session waits for, decoders leave the card for it, the least important programs' first. The picture converter's classes are in one extent (it had 64 MiB and 32 MiB a program). **Not built: regions made on air** | The state machine, the rule of selections under a shortage and the budget are proven with Verus on the source the server compiles (flake check `proofs/x86_64-unknown-linux-gnu/variant-verus/check`, 79 verified, 0 errors; nine seeded faults rejected); streams with and without moves are equal on the model device; allocation beside a running encoder measured on an AMD card (about a millisecond off the tick thread, the ticks' median unchanged). Computed for 16 × 1080i + 32 × 720p + 16 × 480i: 2,304 MiB in nine extents (2,816 with the converter's and the spare) against the pool's 3,628 MiB and the converter's 2,112 MiB. The reload and film tests on an AMD card: 16 passed (`TB_RELOAD_TEST_GPU=hip`, `TB_FILM_TEST_GPU=hip`, 2026-12-02); not run on NVIDIA. **On the plant (RTX 2000 Ada, 64 inputs of 704×480, 2026-12-02, §1.6m):** all 64 decoders on the card at each of five starts (with the fault's 226 MiB kept: regions cut to 159 MiB, 15,307 MiB of 16,380 in use; with nothing kept: 55 MiB, 8,649 MiB; with 23 MiB kept: 6,601 MiB, then 6,345), no input in software in any sample; a step up that found no slot asked for an extent and was made with it 17 s later. Not seen on the plant: decoders leaving the card for an extent (the driver never refused one) |
-| Step-down: which programs (`overload.rs`; SPEC §12.1) | Since 2026-12-02 a decision estimates the work that did not fit (pictures given up, by their macroblocks; ticks that ran over), adds headroom (`[tuning.overload] headroom_share`), and chooses the steps that shed it for the least loss of the inputs' own detail, lowest importance first; a program fed by a 480-line input steps before one fed in HD. The steps go back to back, then a whole window is measured. A step that costs picture needs the threshold's share lost; a step that costs none needs a steady loss, something lost in at least half of the window's seconds (until 2026-12-02: any loss). Steps back up undo the costly steps first, and are made only into room the ticks have shown for all of `recover` (the hub gives the governor each second's longest tick); a step up the hub cannot place yet is decided again a window later | Tests of the governor alone, on a model of the plant test of 2026-12-02 (one decision, the sixteen upscaled programs first, nineteen switches in a row, no loss after) and on models of the plant runs of §1.6m (a single late tick steps nothing; steps up stop where the room ends, wait for room that lasts, and are decided again soon when refused). **On the plant (§1.6m, an hour, 64 programs on 480-line inputs):** four decisions in the first 68 s (24 steps), none in the 59 minutes after, no source switch; 1,035 pictures given up and 96 ticks late remain in the 58 minutes the gate counts, at single ticks. **Open:** a start takes several decisions (the first estimate is about half of what is needed); no step up was due in the hour; the costly path (HD inputs) was not run on the plant |
+| Step-down: which programs (`overload.rs`; SPEC §12.1) | Since 2026-12-02 a decision estimates the work that did not fit (pictures given up, by their macroblocks; ticks that ran over), adds headroom (`[tuning.overload] headroom_share`), and chooses the steps that shed it for the least loss of the inputs' own detail, lowest importance first; a program fed by a 480-line input steps before one fed in HD. The steps go back to back, then a whole window is measured. A step that costs picture needs the threshold's share lost; a step that costs none needs a steady loss, something lost in at least half of the window's seconds (until 2026-12-02: any loss). Steps back up undo the costly steps first, and are made only into room the ticks have shown for all of `recover` (the hub gives the governor each second's longest tick); a step up the hub cannot place yet is decided again a window later | Tests of the governor alone, on a model of the plant test of 2026-12-02 (one decision, the sixteen upscaled programs first, nineteen switches in a row, no loss after) and on models of the plant runs of §1.6m (a single late tick steps nothing; steps up stop where the room ends, wait for room that lasts, and are decided again soon when refused). **On the plant (§1.6m, an hour, 64 programs on 480-line inputs):** four decisions in the first 68 s (24 steps), none in the 59 minutes after, no source switch; 1,035 pictures given up and 96 ticks late remain in the 58 minutes the gate counts, at single ticks. **Open:** a start takes several decisions (the first estimate is about half of what is needed); no step up was due in the hour; the costly path (HD inputs) was not run on the plant. **Reduced effort (2026-12-03, §1.6q):** ticks the deadline policy coded without the second motion pass are no deficit and never make a step that costs picture; half of a window's ticks and more make the steps that cost nothing and hold steps up back (tests only: not run on the plant) |
 | Default ladders (`config::default_ladder`; SPEC §12.1) | A program's default ladder is made from the formats' work (macroblocks per second): each rung sheds at least a fifth of the work of the rung above. 1080i, 1080p and 720p step to 480i as before; with `[overload] ladder_1440 = true` (default false) a 1080-line program has 1440×1080 between. A rung is a ceiling for a program that follows its input's raster | Unit tests of the ladders and of the raster each rung codes. 1440×1080 MPEG-2 has not been shown on a real TV, which is why it is off |
 | Step-down: the switch (`video.rs`) | Under sustained overload programs step down their ladders (default to 480i): new session opened first, the old one ended with `sequence_end_code`, a gap of the new buffer delay, the mux and statmux reconfigured with the new stream, the decoder worker re-specced; back up after 5 min without loss (SPEC §12.1) | 96 × 1080i on nixark: steps every window, the switched stream conformant at the switch |
 
@@ -1671,6 +1672,139 @@ against the build before: 0 neighbors 25.36 ms and 4.26 ms (−5 %), 1: 26.87 an
 card nothing and has 2.9 % of the bit rate where two have 3.6 % (the motion change alone,
 SPEC §14). **Not measured:** one neighbor with the f_codes and the rounding; the hour with
 one neighbor.
+
+### 1.6q The deadline policy sheds effort before pictures (2026-12-03) **[built; measured on an RX 7900 XTX, not on the plant's card]**
+
+Until now a tick that was predicted not to end by its deadline gave whole pictures up, each
+a frozen frame on its channel (§1.6o: 54 in an hour at 64 programs; §1.6p: 420). Now such a
+tick is first coded without the second motion pass (`k_mvsmooth`), every picture of it, and
+gives pictures up only for what that does not cover; what the pass costs is learned from
+the ticks (SPEC §12.1, "Reduced effort"). The governor sees reduced effort as a smaller
+loss: no step that costs picture for it, the steps that cost nothing when half of the
+ticks and more are coded so, no step up meanwhile.
+
+**Measured** on bagel's RX 7900 XTX with `tools/gate/effort_ab.py`: paced runs with the
+deadline policy, f030c84 (with the driver's `--budget` added) against the change, the two
+taking turns, crowd_run on the card, staggered; counted are the timed ticks, after a
+warm-up and before the last sixteen. The card holds about 110 sessions of 1080i in one
+allocation and codes them in half a period, so the load is made with time, not with
+sessions: `--budget 0.5`, a tick is due half a period after its start (the server's ticks
+have 0.85). Per line-up the count was found at which f030c84 gives up a trickle
+(`--scan`; for the mix, whose counts go in fours, the budget 0.52 at 68 sessions), and
+counts further past it. None of the line-ups is anybody's: the claim is what holds on all
+of them.
+
+| Line-up | Build | Runs | Pictures given up a run, median (least to greatest) | Share | Ticks at reduced effort | Late ticks | Pass cost learned |
+|---|---|---|---|---|---|---|---|
+| 74 × 1080i | f030c84 | 6 | 24 (7 to 38) of 32,264 | 0.08 % | | 0 | |
+| | the change | 6 | 0 (0 to 0) | 0 | 27 (20 to 48) of 436 | 0 | 0.045 (0.039 to 0.060) |
+| | the change, `--shed-effort 0` | 6 | 25 (13 to 40) | 0.08 % | 0 | 0 (0 to 1) | |
+| 76 × 1080i | f030c84 | 3 | 728 (604 to 734) of 33,136 | 2.2 % | | 0 | |
+| | the change | 3 | 2 (1 to 3) | 0.01 % | 436 (434 to 436) of 436 | 0 | 0.024 (0.024 to 0.042) |
+| 312 × 480i | f030c84 | 6 | 17 (4 to 37) of 136,032 | 0.01 % | | 0 | |
+| | the change | 6 | 0 (0 to 11) | 0 | 3 (2 to 4) of 436 | 0 | 0.049 (0.041 to 0.064) |
+| 320 × 480i | f030c84 | 3 | 1,462 (1,286 to 1,605) of 139,520 | 1.05 % | | 0 | |
+| | the change | 3 | 4 (0 to 12) | 0.00 % | 389 (374 to 431) of 436 | 0 | 0.033 (0.018 to 0.037) |
+| 17 × 1080i, 34 × 720p, 17 × 480i, budget 0.52 | f030c84 | 6 | 46 (46 to 49) of 31,926 | 0.15 % | | 0 (0 to 1) | |
+| | the change | 6 | 0 (0 to 0) | 0 | 59 (55 to 61) of 626 | 0 | 0.064 (0.058 to 0.084) |
+| the same, budget 0.5 | f030c84 | 3 | 291 (274 to 336) | 0.91 % | | 0 (0 to 1) | |
+| | the change | 3 | 40 (40 to 52) | 0.13 % | 222 (219 to 230) of 626 | 0 (0 to 1) | 0.065 (0.058 to 0.066) |
+| 18 × 1080i, 36 × 720p, 18 × 480i | f030c84 | 3 | 802 (792 to 841) of 33,800 | 2.4 % | | 0 | |
+| | the change | 3 | 158 (157 to 164) | 0.47 % | 626 of 626 | 1 (0 to 1) | 0.104 (0.102 to 0.105) |
+
+The streams of the first two sessions of each format, at the counts with six runs, decoded
+by ffmpeg and compared with their sources over the timed pictures (a picture given up is
+in the stream as the picture before it, as on a TV); the mean of the streams of a run:
+
+| Line-up | Build | PSNR-Y, dB, median (least to greatest run) | Worst stream of any run | SSIM-Y | Mbit/s |
+|---|---|---|---|---|---|
+| 74 × 1080i | f030c84 | 26.48 (26.06 to 26.78) | 25.26 | 0.7735 (0.7682 to 0.7766) | 15.02 |
+| | the change | 27.01 (27.01 to 27.01) | 27.00 | 0.7790 (0.7789 to 0.7791) | 15.05 |
+| 312 × 480i | f030c84 | 26.18 (26.10 to 26.31) | 26.01 | 0.8164 (0.8154 to 0.8180) | 4.01 |
+| | the change | 26.35 (26.28 to 26.35) | 26.27 | 0.8186 (0.8176 to 0.8186) | 4.01 |
+| 17 × 1080i, 34 × 720p, 17 × 480i | f030c84 | 26.79 (26.75 to 26.80) | 25.58 | 0.8059 (0.8055 to 0.8061) | 10.38 |
+| | the change | 27.12 (27.12 to 27.12) | 26.33 | 0.8097 (0.8097 to 0.8098) | 10.38 |
+
+- **Frozen frames.** Fewer on every line-up and count. Where f030c84 gives up a trickle
+  (0.01 to 0.15 % of the pictures) the change gives up none: 0 in all six runs at
+  74 × 1080i and on the mix, 0 in four of six at 312 × 480i (2 and 11 in the others, the
+  11 inside f030c84's range of 4 to 37: that line-up alone is not clear of it). Further
+  past what fits the pass covers the load to its own cost, 2 for 728 and 4 for 1,462,
+  and beyond that only the remainder is given up: 40 for 291 and 158 for 802 on the mix,
+  with every tick at reduced effort at the last. The same binary with `--shed-effort 0`
+  is f030c84 (25 a run against 24).
+- **The price** is small beside what a frozen frame costs. Coded without the pass on every
+  picture, crowd_run loses 0.09 dB (1080i, 15 Mbit/s), 0.12 dB (720p, 12 Mbit/s) and
+  0.05 dB (480i, 4 Mbit/s) of PSNR-Y and 0.002 to 0.004 of SSIM-Y at the same bit rate
+  (one session each, `--smooth 0` against 1). In the runs with streams 0.5 to 11 % of the
+  ticks were coded so: a few thousandths of a dB, which the runs do not resolve, and the
+  bit rate is the rate control's either way. The pictures given up cost f030c84 0.2 to
+  0.95 dB of a run's mean at 74 × 1080i, 0.04 to 0.25 at 312 × 480i and 0.3 to 0.4 on the mix,
+  and 1.7 dB on its worst stream (a frozen frame of this clip is at about 15 dB, and the
+  pictures predicted from it follow).
+- **Late ticks**: none more (one tick of 626 in two runs of three at the heaviest mix, as
+  f030c84 has in other mix runs). The cost the policy learns on the one-format line-ups,
+  0.02 to 0.06 of a macroblock's other work, is under the kernel's share of the device's
+  time (7 %, 6 % and 4 % for 1080i, 720p and 480i: `--profile-kernels`), by the fixed
+  part of a tick, as the throughput is. On the mix it reads 0.06 to 0.10: ticks of
+  different formats are compared there. A cost learned too high would show as late
+  ticks; it is the thing to look at on another card.
+- **An earlier set of runs** that also counted the last ticks of a run (in which every
+  session of a mix codes its last pictures at once, and some are given up whatever the
+  load) read the same: 30 a run against 0 at 74 × 1080i, 763 against 6 at 76, 33 against
+  9 and 1,297 against 25 at 312 and 320 × 480i, 855 against 168 on the mix of 72. Two
+  mixes of 60 and 64 sessions gave up 5 and 11 against 3 and 3: those were the last
+  ticks, not a load.
+- **This machine's stalls.** About half of all runs had a tick of 80 to 400 ms and were
+  run again (`--disturbed 3`: 71 runs discarded beside the 66 counted, 35 of f030c84's,
+  31 of the change's, 5 with `--shed-effort 0`). No other process had the card. The
+  kernel was migrating 21,000 pages a second (`pgmigrate_success`: compaction), and pinned
+  host memory that is moved stops a process's queues on amdgpu, which would be such a
+  stall. **Not shown.** After one, `tb-m2venc --paced` is behind for hundreds of ticks (it
+  does not skip periods as the server does), which is why a stalled run says nothing
+  about the policy.
+- **The golden vectors**: `deadline` alone changed (`generate.sh --check`: the other 24
+  files the same, on the reference adapter and on the RX 7900 XTX). Its sixteen ticks past
+  the warm-up never fit (25 us of the step clock for 198 or 297 macroblocks), so all
+  sixteen are at reduced effort and give up the same 23 pictures as before; the 11 P and
+  B pictures coded in them have the search's own vectors, and the three streams are 51
+  bytes longer in all. The reference adapter's clock counts steps and a tick at reduced
+  effort has as many, and no full tick of the same size is near one, so no cost is
+  learned there (`pass_cost` 0 in every `shed_budget` record); the arithmetic of a cost
+  is in `tests/shed.rs`.
+- **Not measured: the RTX 2000 Ada**, on which the pass is the same 5 % of a free-running
+  tick (§1.6p) but nothing else is known to carry over: how a paced tick's time spreads
+  there, beside production. In the tree, on nixark, with the card as free as it can be
+  made (a run is 20 s of 60 to 380 sessions and takes pictures from whatever else codes
+  on the card):
+
+  ```sh
+  nix build .#tb-m2venc -o /tmp/effort && N=/tmp/effort/bin/tb-m2venc
+  export M2V_MEDIA=~/totalblonder-spike/media
+  T="python3 -I tools/gate/effort_ab.py --device cuda --budget 0.85 --disturbed 0"
+  # 1. the count at which the policy as it was gives up 0.05 to 1 % of the pictures
+  $T --lineup hd --scan 54,56,58,60,62,64 pictures=$N,--shed-effort,0
+  $T --lineup sd --scan 300,320,340,360,380 pictures=$N,--shed-effort,0
+  $T --lineup mix --warmup 300 --scan 64,72,80,88 pictures=$N,--shed-effort,0
+  # 2. at each count found, six rounds, the streams compared (ffmpeg on the PATH)
+  $T --lineup hd --sessions HD --rounds 6 --quality /tmp/effort-q pictures=$N,--shed-effort,0 effort=$N
+  $T --lineup sd --sessions SD --rounds 6 --quality /tmp/effort-q pictures=$N,--shed-effort,0 effort=$N
+  $T --lineup mix --warmup 300 --sessions MIX --rounds 6 --quality /tmp/effort-q pictures=$N,--shed-effort,0 effort=$N
+  ```
+
+  It **confirms** the change if on all three line-ups `effort` gives up fewer pictures than
+  `pictures` (medians, and the ranges apart where `pictures` gives up 0.1 % and more), with
+  ticks at reduced effort counted, no more late ticks, and a `pass cost` between 0.02 and
+  0.10. It **refutes** it if `effort` has more late ticks than `pictures` (the policy then
+  counts on more than dropping the pass gives that card: the learned cost is too high), or
+  gives up as many pictures with its ticks at reduced effort (the pass costs a paced tick
+  nothing there: `pass cost` near 0, and then nothing is lost either). Then the hour
+  (`tools/scale/gate.sh`, which now prints `video_ticks_reduced_total` and
+  `encoder_reduced_total`): `encoder_shed_total` against an hour of f030c84, which is not
+  measured either (§1.6p's 420 was with two neighbors).
+- **Not built:** further steps of effort (SPEC §12.1 lists them with what each could save);
+  a setting for the effort step in the server's configuration (`EncoderOptions::shed_effort`
+  is on; `tb-m2venc --shed-effort 0` turns it off); the learned cost as a metric.
 
 ### 1.7 The modulator
 

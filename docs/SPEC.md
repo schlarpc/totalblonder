@@ -3216,7 +3216,7 @@ over OTLP/HTTP **[built]** (SERVER.md §6 "Telemetry").
 | Conformance (self-check) | `cc_errors_total{carrier}`; `pcr_interval_seconds_max{carrier,program}`; `table_interval_seconds_max{carrier,table}`; `tstd_violations_total{carrier,buffer}`; `late_au_total{carrier,program}`; `section_crc_errors_total{carrier}` |
 | Pacer | `datagrams_sent_total{iface}`; `send_errors_total{iface}`; `send_lateness_seconds{iface}` (histogram); `null_datagrams_total{carrier}` |
 | Program | `program_source{carrier,program}` (1 live, 2 standby, 3 slate); `source_switches_total`; `frames_repeated_total`; `frames_dropped_total`; `encoder_restarts_total`; `encode_seconds` (histogram); `video_queue_seconds`; `audio_queue_seconds` |
-| Video hub **[built]** | `video_ticks_total`; `video_tick_microseconds_total` (the encoder's work per tick, summed: over an interval, its gain divided by the gain of `video_ticks_total` and by the period is the share of the frame period the encoder needs); `video_tick_max_microseconds` (the longest tick of the last second); `video_tick_period_microseconds`; `video_ticks_late_total` (ticks that ended after their deadline, 85 % of the period) |
+| Video hub **[built]** | `video_ticks_total`; `video_tick_microseconds_total` (the encoder's work per tick, summed: over an interval, its gain divided by the gain of `video_ticks_total` and by the period is the share of the frame period the encoder needs); `video_tick_max_microseconds` (the longest tick of the last second); `video_tick_period_microseconds`; `video_ticks_late_total` (ticks that ended after their deadline, 85 % of the period); `video_ticks_reduced_total` (ticks the deadline policy had coded at reduced effort, §12.1; per program `encoder_reduced_total` counts the pictures coded so, beside `encoder_shed_total`, the pictures given up) |
 | Timeline | `timeline_resets_total{input}`; `skew_ppm{input}`; `jitter_buffer_seconds{input}`; `decode_errors_total{input}`; `input_connected{input}` |
 | Video PID margin (§6.6) **[built]** | `video_buffer_dry_margin_microseconds`, `video_buffer_dry_over_total`, `video_repeats_total{cause}` and the others of §6.6; over the last minute `video_dry_margin_least_microseconds{stream}`, `video_dry_margin_p1_microseconds{stream}`, `video_dry_pes{stream}` with stream = passed, encoded **[built 2026-12-01]** |
 | Statmux | `rate_cap_bps{carrier,program}`; `delivery_rate_bps{carrier,program}`; `complexity{carrier,program}`; `avg_qp{carrier,program}`; `rate_changes_total`; `pool_unallocated_bps{carrier}` |
@@ -3243,7 +3243,7 @@ over OTLP/HTTP **[built]** (SERVER.md §6 "Telemetry").
 | Video encoder stalls (or a GPU tick fails, a shed burst, a full carrier queue, the late drop) | Freeze | The mux sends repeats of the last picture on the cadence so the video PID never runs dry (§6.6; the carrier would drop otherwise, §10.5), and goes on at the next key frame; encoder restarted after `encoder_timeout` (2 s), resuming with a keyframe **[changed 2026-11-30]** | `video_repeats_total`, `video_buffer_dry_margin_microseconds`, `encoder_restarts_total` |
 | Encoder thread panics or libav returns a fatal error | Freeze of a few seconds | Same restart path. A crash of the whole process inside libav is systemd's to restart; see next row | Same |
 | Process crash or restart | All carriers lose input for the restart time (about 1 s on the plant, §5.6); TVs show their no-signal behavior or a frozen picture [unknown, M0] | systemd restarts the service; the new time base continues the old (each STC from the wall clock); each carrier starts with its preamble of tables and PCR, its programs' streams after it at a key frame (§5.6); table versions and `source_id`s continue from the state file | systemd, uptime metric, `start_first_datagram_milliseconds` |
-| CPU overload, encoders late | Occasional freeze of up to one GOP on the affected programs; under sustained overload programs re-sync one after another (about a second of freeze or black on each channel) and continue at a lower rung of their ladders | The deadline policy gives up pictures, lower priority first; if at least 2 % of pictures are given up over 10 s, the governor steps down the programs that shed the work that did not fit for the least loss of picture, lowest priority first, and steps them back up one every 5 min without loss (§12.1) **[built]** | `late_au_total`, `video_format_rung`, `video_format_switches_total` |
+| CPU overload, encoders late | First nothing a viewer can name: the pictures of the ticks that would not fit are coded with less effort (about 3 % more bits for the same picture, or as much less picture for the bits). Beyond that an occasional freeze of up to one GOP on the affected programs; under sustained overload programs re-sync one after another (about a second of freeze or black on each channel) and continue at a lower rung of their ladders | The deadline policy sheds effort before pictures **[built 2026-12-03]**: a tick that would not fit is coded without the second motion pass, and pictures are given up, lower priority first, only for what that does not cover (§12.1 "Reduced effort"). If at least 2 % of pictures are given up over 10 s, the governor steps down the programs that shed the work that did not fit for the least loss of picture, lowest priority first, and steps them back up one every 5 min without loss (§12.1) **[built]** | `video_ticks_reduced_total`, `encoder_reduced_total`, `encoder_shed_total`, `late_au_total`, `video_format_rung`, `video_format_switches_total` |
 | H.264 encoder worker crashes, hangs or lies | The program's last picture for a moment (the pictures in flight are lost; the mux repeats it, §6.6), then a picture from an IDR | The client kills a hung or lying worker, restarts with back-off and an IDR; after repeated failures the circuit opens (ERROR log, `encoder.circuit_open`, `encoder_circuit_open` 1) and the program shows its last picture until it closes. Other programs are not touched **[built]** | `encoder_worker_exits_total`, `encoder_worker_restarts_total`, `encoder_failed_total` |
 | CPU overload, H.264 encoders late | As for the GPU: freezes, then the program steps down | A picture with no free slot of its worker is given up (`encoder_shed_total`); an access unit that reaches the hub after DTS − D counts as late (`encoder_late_total`); both feed the overload governor **[built]** | `encoder_shed_total`, `encoder_late_total`, `encoder_delay_ms` |
 | CPU overload, mux thread late | Brief glitch on that carrier | Pacer sends null datagrams for the missed slots; PCRs stay exact; mux skips ahead | `mux_underrun_slots_total` |
@@ -3432,6 +3432,96 @@ extents) and stopped, with 0.25 % (0.9 %) of pictures given up every second and 
 `ticks_that_run_over_are_work_that_did_not_fit`: with those shares the governor goes on
 until nothing is left to step for free or no tick runs over and no picture is given up;
 `steps_that_cost_picture_wait_for_the_threshold`: with HD inputs it waits for the 2 %.
+
+**Reduced effort [built 2026-12-03].** Until then the deadline policy had one tool: a tick
+that was predicted not to end by its deadline gave whole pictures up, each a frozen frame
+on its channel. Now it sheds effort first (`tb_m2v_encoder::shed`):
+
+- **The step.** One: the second pass of the motion search (`k_mvsmooth`, `[tuning.gpu]
+  motion_neighbors`, §14.x). A tick at *reduced effort* is coded without it, in every batch
+  of the tick; its pictures are all coded, with the vectors the search left. Measured, the
+  pass is 5 % of a tick's time on the RTX 2000 Ada and on an RX 7900 XTX, and its vectors
+  save 2.9 % of the bit rate when every picture has them (STATUS §1.6p, §1.6q).
+- **The prediction.** The policy counts a tick's *work*: a macroblock is one unit, and the
+  second pass on it `pass_cost` more (P and B pictures of sessions configured with the
+  pass; a key frame has none). The throughput, work per second, is the best of the last
+  three ticks, as before. `pass_cost` is learned, not set: a tick at full effort and a
+  tick at reduced effort at most eight ticks apart, with macroblocks within an eighth of
+  each other (and the pass on a quarter of the full one's at least), are taken to have
+  run at one throughput, and what the full one took beyond its macroblocks is the pass
+  (`ShedState::observe`); each tick gives one sample at most, and the policy plans with
+  the median of the last five, each within 0 and 0.5, so one stalled tick does not move
+  it. It differs by card and by format, which is why it is not a constant: learned on an
+  RX 7900 XTX at 0.02 to 0.06 on line-ups of one format and 0.06 to 0.10 on a mix.
+- **The decision**, per tick, for all batches: if the candidates' work at full effort fits
+  the time left (over the safety factor, as before), nothing changes. If not, the tick is
+  coded at reduced effort, and pictures are given up in the policy's order until the work
+  left, now the macroblocks alone, fits. Until the first sample `pass_cost` is 0: the first
+  tick that does not fit drops the pass and gives up what the policy gave up before. For
+  the same ticks seen and the same candidates the policy never gives up a picture that
+  the policy before it kept (`tests/shed.rs`, `effort_never_gives_up_more`, against the
+  text of the policy as it was). One step for the tick and not a step per batch or per
+  priority: the policy has one throughput and learns one cost, and priorities keep
+  deciding whose picture is given up, which is the loss a viewer sees.
+- **On the device** nothing is laid out or uploaded for it: `k_mvsmooth` takes its `Geo`
+  by value with the launch, and a tick at reduced effort launches it with `smooth` 0, as a
+  session configured without the pass has it (the kernel then copies the search's
+  decisions to where the rest of the tick reads them). The batches, their memory and
+  every other operation of the tick are the same (`tick_model.rs`,
+  `a_tick_that_does_not_fit_drops_the_second_motion_pass`). After a tick at reduced
+  effort, as after one that gave a picture up, no session is moved between extents
+  (§13.4): the encoder is behind.
+- **Counted**: `video_ticks_reduced_total` (ticks) and `encoder_reduced_total` (per
+  program, the P and B pictures coded so), beside `encoder_shed_total`.
+- **The governor's rule.** Reduced effort is a loss, a smaller one than a picture given
+  up: the picture is there. (a) It is *not work that did not fit*: it adds nothing to the
+  deficit and nothing to the shares that make a step that costs the viewer picture. A
+  format is never given up for the pass. (b) An encoder that codes **at least half of a
+  window's ticks** at reduced effort *rests* there (`Governor::eased`): the usual tick is
+  coded so, the viewer has the lesser picture as a rule, and the ticks are at their
+  limit. Then the steps that cost nothing are made (the input is no larger than the rung
+  below), as for a steady loss, sized by the deficit, if any, and the headroom; and no
+  program steps up. (c) Under half, nothing: a burst, a heavy picture, a stalled tick are
+  what the effort step is for. Why half and not any: at the limit some tick is predicted
+  not to fit in most seconds, and a rule of "any" would step for what costs a few
+  thousandths of the bit rate; why not "never": the encoder would then sit at reduced
+  effort for good with the governor believing all is well, where a step that loses nothing
+  ends it. With inputs larger than every rung below (HD into HD), an encoder at its limit
+  stays at reduced effort, and the two counters say so. Tests
+  (`overload/tests.rs`): `reduced_effort_steps_what_costs_nothing_and_nothing_else` (a
+  third of the ticks: no step; half: the free steps, one decision of the headroom's
+  size, and none once the effort is back; HD inputs: none at any share, and the
+  threshold of ticks that run over is what it was), `no_step_up_at_reduced_effort`.
+- **Measured [2026-12-03, an RX 7900 XTX; not the RTX 2000 Ada]** (STATUS §1.6q): at
+  loads just past what fits, no picture given up a run where there were 24 (74 × 1080i),
+  17 (312 × 480i) and 46 (a mix of 68); further past, 2 for 728, 4 for 1,462 and 158 for
+  802; no more late ticks; 0.05 to 0.12 dB on the pictures coded without the pass, where
+  the frozen frames cost a run's mean 0.2 to 0.95 dB at 74 × 1080i.
+- **Not built** (further steps of effort; each needs its own measurement of time and of
+  picture before it is one). What a step can save is bounded by its kernel's share of a
+  tick's device time, measured on an RX 7900 XTX (`tb-m2venc --profile-kernels`, 32
+  sessions, 1080i / 720p / 480i): `k_me` 34 / 28 / 30 %, `k_xf` 25 / 25 / 20 %, `k_recon`
+  9 / 12 / 9 %, the bit packer 9 / 13 / 17 %, `k_mvsmooth` 7 / 6 / 4 %, `k_pyr` 5 %,
+  `k_mbstat` 2 %. The shares on the RTX 2000 Ada are not measured. Estimates from those
+  shares, none measured:
+  1. B pictures searched in one direction (the nearer anchor): a B picture has two
+     searches and ten of a GOP's fifteen pictures are B, so about 40 % of `k_me`, 11 to
+     14 % of a tick, the largest step there is; it costs bits on every B picture
+     (no interpolated prediction), not measured.
+  2. No field-based candidates for the tick (`field_pred` off) on 1080i and 480i: perhaps
+     a third of `k_me`, 10 % of such a tick, nothing at 720p; it costs most on the
+     interlaced motion it exists for.
+  3. The search range at quarter resolution (`range2` 8 → 4): a quarter of the coarse
+     level's candidates; the coarse level's share of `k_me` is not measured (a few
+     percent of a tick at most), and it loses fast motion, where the second pass loses a
+     little everywhere.
+  4. The half-sample refinement of `k_me`: its share is not measured either.
+  5. The correction passes of the quantization capped at one: nothing on average (0.02
+     passes a picture), a millisecond on the tick that has one.
+  The frame or field DCT choice and adaptive quantization are in `k_mbstat`, 2 % of a
+  tick: not worth a step. The transform, the reconstruction and the bit packer have no
+  effort to shed. Steps 1 and 2 need a per-tick field the kernels read (`SessPar`, which
+  is uploaded every tick: no layout changes either).
 
 **On the plant, 2026-12-02 [measured]** (64 programs on 704×480 inputs, every step free;
 STATUS §1.6m has the decision lines). The governor as it was made ten decisions and 43

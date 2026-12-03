@@ -1011,6 +1011,14 @@ labels. `audio_channels` is the layout on air: 1, 2, 6 or 8 (7.1). `audio_encode
 silent frame, so the sound has a gap but the stream does not.
 
 Every encoder series (`encoder_*`) has a `service` label (the program's id) and a `codec` label (`mpeg2`, `h264`). For
+MPEG-2 programs: `encoder_shed_total` counts the pictures the encoder gave up because a
+tick would not have ended by its deadline (each is one frozen frame on the channel), and
+`encoder_reduced_total` the pictures it coded with less effort for the same reason (no
+frozen frame: the picture is there, at about 3 % more bits or as much less quality);
+`video_ticks_reduced_total` counts the ticks coded so. The encoder sheds effort first and
+pictures only for what that does not cover. A steady gain of `video_ticks_reduced_total`
+(half of the ticks and more) means the card is at its limit; the overload governor then
+steps the programs whose step costs no picture (SPEC §12.1). For
 H.264 programs watch `encoder_shed_total` and `encoder_late_total` (the CPU does not keep
 up), `encoder_delay_ms` (from a picture to its coded picture; it must stay well under
 `delay_ms` − 600), `encoder_worker_restarts_total` and `encoder_circuit_open` (1: the worker
