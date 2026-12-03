@@ -71,7 +71,8 @@ fn res(mb: &Mb, x: usize, cbp: u8) -> MbRes {
 }
 
 /// Runs the five entropy kernels over one slice of `mbs` and compares everything with `want`.
-fn run_slice(mut g: Geo, pic_type: u8, mbs: &[Mb], want: &[Want]) {
+/// `f_code`: the picture's four f_codes (`SessPar::f_code`).
+fn run_slice(mut g: Geo, pic_type: u8, f_code: [[u8; 2]; 2], mbs: &[Mb], want: &[Want]) {
     let mbw = mbs.len();
     g.mbw = mbw as i32;
     g.mbh = 1;
@@ -137,6 +138,7 @@ fn run_slice(mut g: Geo, pic_type: u8, mbs: &[Mb], want: &[Want]) {
         },
         SessPar {
             pic_type,
+            f_code,
             ..SessPar::default()
         },
     ];
@@ -332,10 +334,11 @@ fn run_slice(mut g: Geo, pic_type: u8, mbs: &[Mb], want: &[Want]) {
 const SLICE1: &str = "00000000000000000000000100000001";
 
 fn g0() -> Geo {
-    let mut g = geo(N as i32, 1, 1);
-    g.f_code = 1;
-    g
+    geo(N as i32, 1, 1)
 }
+
+/// The smallest f_codes: every vector difference is a motion_code alone.
+const F1: [[u8; 2]; 2] = [[1; 2]; 2];
 
 /// An I picture: DC prediction along the row (7.2.1), a quantizer change, an escape.
 #[test]
@@ -449,7 +452,7 @@ fn intra_row() {
             ],
         },
     ];
-    run_slice(g0(), PIC_I, &mbs, &want);
+    run_slice(g0(), PIC_I, F1, &mbs, &want);
 }
 
 /// A P picture: a skipped macroblock (7.6.6.2) and the address increment over it, vector
@@ -526,7 +529,7 @@ fn predicted_row() {
             ],
         },
     ];
-    run_slice(g0(), PIC_P, &mbs, &want);
+    run_slice(g0(), PIC_P, F1, &mbs, &want);
 }
 
 /// A B picture: a skipped macroblock that repeats its left neighbor (7.6.6.4), vector
@@ -585,7 +588,55 @@ fn bidirectional_row() {
             ],
         },
     ];
-    run_slice(g0(), PIC_B, &mbs, &want);
+    run_slice(g0(), PIC_B, F1, &mbs, &want);
+}
+
+/// Each of the four f_codes of a picture codes its own component (6.3.10: f_code[s][t], s
+/// forward or backward, t horizontal or vertical): a B picture whose f_codes all differ.
+/// 7.6.3.1 with r_size = f_code - 1 and f = 2^r_size: a difference `delta` is motion_code
+/// `(|delta| - 1) / f + 1` with its sign (Table B.10) and motion_residual
+/// `(|delta| - 1) % f` in r_size bits; with f_code 1 there is no residual.
+#[test]
+fn a_component_is_coded_with_its_own_f_code() {
+    let mb = |f: [i16; 2], b: [i16; 2]| Mb {
+        mode: MODE_BI,
+        mv: [f, b],
+        mbq: 5,
+        ..Mb::default()
+    };
+    let mbs = [mb([5, -1], [0, 9]), mb([1, -1], [0, 3])];
+    let want = [
+        Want {
+            res: res(&mbs[0], 0, 0),
+            bits: vec![
+                hdr(SLICE1),
+                hdr("00101"),
+                hdr("0"),
+                hdr("1"),
+                hdr("10"),    // Interp, Not Coded (B.4)
+                hdr("00010"), // forward horizontal, f_code 2: +5 is motion_code +3 ('0001' s) ...
+                hdr("0"),     // ... and residual 0 in one bit
+                hdr("011"),   // forward vertical, f_code 1: -1
+                hdr("1"),     // backward horizontal, f_code 1: 0
+                hdr("00010"), // backward vertical, f_code 3: +9 is motion_code +3 ...
+                hdr("00"),    // ... and residual 0 in two bits
+            ],
+        },
+        Want {
+            res: res(&mbs[1], 1, 0),
+            bits: vec![
+                hdr("1"),
+                hdr("10"),
+                hdr("0011"), // 1 - 5 = -4 with f_code 2: motion_code -2 ('001' s) ...
+                hdr("1"),    // ... and residual 1
+                hdr("1"),    // -1 - -1 = 0
+                hdr("1"),    // 0
+                hdr("0011"), // 3 - 9 = -6 with f_code 3: motion_code -2 ...
+                hdr("01"),   // ... and residual 1
+            ],
+        },
+    ];
+    run_slice(g0(), PIC_B, [[2, 1], [1, 3]], &mbs, &want);
 }
 
 /// An interlaced P picture: field-based prediction with field selects and field DCT, then a
@@ -648,5 +699,5 @@ fn field_prediction_row() {
             ],
         },
     ];
-    run_slice(g, PIC_P, &mbs, &want);
+    run_slice(g, PIC_P, F1, &mbs, &want);
 }

@@ -167,7 +167,7 @@ fn fixedq_plans_and_phases() {
             ("launch", "k_pad_cols", 5, 256, 0),
             ("launch", "k_pad_cols", 2, 256, 0),
             ("launch", "k_pad_cols", 2, 256, 0),
-            ("upload", "", 0, 0, 20),
+            ("upload", "", 0, 0, 24),
             ("upload", "", 0, 0, 4),
             ("upload", "", 0, 0, 4),
             ("launch", "k_pyr", 2, 256, 0),
@@ -202,7 +202,7 @@ fn fixedq_trace_carries_the_golden_bytes() {
     assert_eq!(
         b.uploads,
         [
-            (h("h_par").slice(0, 20).unwrap(), par.clone()),
+            (h("h_par").slice(0, 24).unwrap(), par.clone()),
             (h("h_list[L_CODE]").slice(0, 4).unwrap(), vec![0; 4]),
             (h("h_list[L_ME]").slice(0, 4).unwrap(), vec![0; 4]),
         ]
@@ -214,12 +214,18 @@ fn fixedq_trace_carries_the_golden_bytes() {
             begin(3, "rowstat").bytes("rows").unwrap()
         )]
     );
-    // Quant: parameters again and the row quantizers; the picture size from `au`
-    // (no rate control, so no `pass` record).
+    // Quant: the parameters again, now with the picture's f_codes (the `qent` record), and
+    // the row quantizers; the picture size from `au` (no rate control, so no `pass` record).
+    let qpar = begin(3, "qent").bytes("par").unwrap();
+    assert_eq!(qpar[..20], par[..20]);
+    assert_eq!(
+        (&par[20..], &qpar[20..]),
+        (&[0u8; 4][..], &[3u8, 4, 1, 1][..])
+    );
     assert_eq!(
         q.uploads,
         [
-            (h("h_par").slice(0, 20).unwrap(), par),
+            (h("h_par").slice(0, 24).unwrap(), qpar),
             (h("h_rowq").slice(0, 9).unwrap(), vec![6; 9]),
         ]
     );
@@ -337,9 +343,9 @@ const HAND: &str = r#"{"k":"golden","version":1}
 {"k":"batch","b":0,"capacity":2,"cap_words":4,"geo":"__GEO__"}
 {"k":"op","tick":-1,"op":"wait","st":"main"}
 {"k":"tick","tick":0}
-{"k":"begin","tick":0,"s":5,"slot":1,"par":"0101010101010101010101010101010101010101"}
+{"k":"begin","tick":0,"s":5,"slot":1,"par":"010101010101010101010101010101010101010101010101"}
 {"k":"lists","tick":0,"b":0,"code":[1],"intra":[1],"me":[]}
-{"k":"op","tick":0,"op":"upload","dst":"d_par","src":"h_par","n":40,"st":"main"}
+{"k":"op","tick":0,"op":"upload","dst":"d_par","src":"h_par","n":48,"st":"main"}
 {"k":"op","tick":0,"op":"upload","dst":"d_list[L_CODE]","src":"h_list[L_CODE]","n":4,"st":"main"}
 {"k":"op","tick":0,"op":"record","st":"main"}
 {"k":"op","tick":0,"op":"waitfor","st":"upload"}
@@ -349,16 +355,16 @@ const HAND: &str = r#"{"k":"golden","version":1}
 {"k":"op","tick":0,"op":"wait","st":"main","which":0}
 {"k":"rowstat","tick":0,"s":5,"rows":"__ROWS__"}
 {"k":"rc_plan","tick":0,"s":5,"rowq":"0303"}
-{"k":"qent","tick":0,"b":0,"list":[1],"xf":[],"par":"0202020202020202020202020202020202020202"}
-{"k":"op","tick":0,"op":"upload","dst":"d_par","src":"h_par","n":40,"st":"main"}
+{"k":"qent","tick":0,"b":0,"list":[1],"xf":[],"par":"020202020202020202020202020202020202020202020202"}
+{"k":"op","tick":0,"op":"upload","dst":"d_par","src":"h_par","n":48,"st":"main"}
 {"k":"op","tick":0,"op":"upload","dst":"d_rowq","src":"h_rowq","n":4,"st":"main"}
 {"k":"op","tick":0,"op":"download","dst":"h_pic","src":"d_pic","n":48,"st":"main"}
 {"k":"op","tick":0,"op":"wait","st":"main","which":1}
 {"k":"pass","tick":0,"s":5,"bytes":30,"tex_bits":100}
 {"k":"pass_out","tick":0,"s":5,"action":"again","rowq":"0404"}
 {"k":"op","tick":0,"op":"upload","dst":"d_list[L_RETRY]","src":"h_list[L_RETRY]","n":4,"st":"main"}
-{"k":"qent","tick":0,"b":0,"list":[1],"xf":[1],"par":"0303030303030303030303030303030303030303"}
-{"k":"op","tick":0,"op":"upload","dst":"d_par","src":"h_par","n":40,"st":"main"}
+{"k":"qent","tick":0,"b":0,"list":[1],"xf":[1],"par":"030303030303030303030303030303030303030303030303"}
+{"k":"op","tick":0,"op":"upload","dst":"d_par","src":"h_par","n":48,"st":"main"}
 {"k":"op","tick":0,"op":"upload","dst":"d_list[L_XF]","src":"h_list[L_XF]","n":4,"st":"main"}
 {"k":"op","tick":0,"op":"upload","dst":"d_rowq","src":"h_rowq","n":4,"st":"main"}
 {"k":"op","tick":0,"op":"download","dst":"h_pic","src":"d_pic","n":48,"st":"main"}
@@ -446,7 +452,7 @@ fn hand_made_records_make_this_trace() {
     assert_eq!(
         r[1].uploads,
         [
-            (h("h_par", 20, 20), vec![1; 20]),
+            (h("h_par", 24, 24), vec![1; 24]),
             (h("h_list[L_CODE]", 0, 4), vec![1, 0, 0, 0])
         ]
     );
@@ -456,7 +462,7 @@ fn hand_made_records_make_this_trace() {
     assert_eq!(
         r[2].uploads,
         [
-            (h("h_par", 20, 20), vec![2; 20]),
+            (h("h_par", 24, 24), vec![2; 24]),
             (h("h_rowq", 2, 2), vec![3, 3])
         ]
     );
@@ -475,7 +481,7 @@ fn hand_made_records_make_this_trace() {
         r[3].uploads,
         [
             (h("h_list[L_RETRY]", 0, 4), vec![1, 0, 0, 0]),
-            (h("h_par", 20, 20), vec![3; 20]),
+            (h("h_par", 24, 24), vec![3; 24]),
             (h("h_list[L_XF]", 0, 4), vec![1, 0, 0, 0]),
             (h("h_rowq", 2, 2), vec![4, 4]),
         ]

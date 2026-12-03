@@ -39,8 +39,9 @@ pub struct PicInfo {
     /// Display index of the key frame that started the current GOP
     /// (temporal_reference = `disp - tref_base`, modulo 1024).
     pub tref_base: u64,
-    /// f_code for all four entries that the picture type uses (the others are 15).
-    pub f_code: u8,
+    /// `f_code[s][t]` (6.3.10): s = 0 forward, 1 backward; t = 0 horizontal, 1 vertical. The
+    /// entries the picture type does not use are written as 15 whatever is here.
+    pub f_code: [[u8; 2]; 2],
     /// top_field_first. Interlaced sequence: the first field output is the top field.
     /// Progressive sequence: with `rff`, the frame is output three times instead of twice;
     /// written as 0 without `rff` (6.3.10, p.49).
@@ -214,20 +215,19 @@ pub fn write_headers_afd(
     b.put(0, 1); // extra_bit_picture
     b.start(0xB5); // picture_coding_extension (6.2.3.1)
     b.put(8, 4);
-    let ff = if pic.pic_type != PicType::I {
-        u32::from(pic.f_code)
-    } else {
-        15
-    };
-    let fb = if pic.pic_type == PicType::B {
-        u32::from(pic.f_code)
-    } else {
-        15
-    };
-    b.put(ff, 4);
-    b.put(ff, 4);
-    b.put(fb, 4);
-    b.put(fb, 4);
+    let used = [pic.pic_type != PicType::I, pic.pic_type == PicType::B];
+    for (s, used) in used.into_iter().enumerate() {
+        for t in 0..2 {
+            b.put(
+                if used {
+                    u32::from(pic.f_code[s][t])
+                } else {
+                    15
+                },
+                4,
+            );
+        }
+    }
     b.put(0, 2); // intra_dc_precision: 8 bit
     b.put(3, 2); // picture_structure: frame picture
     // progressive_frame = 1 only with frame_pred_frame_dct = 1 (A/53 Part 4 6.1.6, p.11; SCTE 43
@@ -432,7 +432,10 @@ mod tests {
                 // records of pictures shown for other than one frame period say so
                 time: h.int("time").map_or(int(h, "disp") as u64, |t| t as u64),
                 tref_base: int(h, "tref_base") as u64,
-                f_code: g.f_code as u8,
+                f_code: {
+                    let f = h.ints("f_code").unwrap();
+                    [[f[0] as u8, f[1] as u8], [f[2] as u8, f[3] as u8]]
+                },
                 tff: h.flag("tff").unwrap_or(o.flag("tff").unwrap()),
                 rff: h.flag("rff").unwrap_or(false),
                 // a frame flagged progressive is coded without field tools, in the zigzag scan
@@ -556,7 +559,7 @@ mod tests {
             disp,
             time: disp,
             tref_base: 0,
-            f_code: 3,
+            f_code: [[3; 2]; 2],
             tff: false,
             rff: false,
             frame_pred_frame_dct: true,

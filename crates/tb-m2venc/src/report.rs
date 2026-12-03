@@ -211,7 +211,7 @@ impl Report {
             }
             let _ = writeln!(
                 s,
-                "group {gi}: {}x{}{ip} {:.2} fps, coded {}x{}, GOP {} M {}{}, f_code {}, search \
+                "group {gi}: {}x{}{ip} {:.2} fps, coded {}x{}, GOP {} M {}{}, f_code up to {}, search \
                  +-{} pel, field pred {}, aq {}, sessions {}, frames {}, mean {:.3} Mbit/s",
                 g.w,
                 g.h,

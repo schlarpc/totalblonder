@@ -154,7 +154,7 @@ fn stream(sp: &Spec, t0: u64, n: usize, spare: u64, r: &mut Rng) -> Vec<VideoAu>
                 disp,
                 time: disp,
                 tref_base: gop * 15,
-                f_code: 3,
+                f_code: [[3; 2]; 2],
                 tff: true,
                 rff: false,
                 frame_pred_frame_dct: true,

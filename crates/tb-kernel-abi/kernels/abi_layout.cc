@@ -19,12 +19,12 @@ int main() {
   REC(SessPar); FLD(SessPar, pic_type); FLD(SessPar, cur); FLD(SessPar, fwd); FLD(SessPar, bwd); FLD(SessPar, rec);
   FLD(SessPar, keep); FLD(SessPar, aq); FLD(SessPar, want_pred); FLD(SessPar, avg_act); FLD(SessPar, dist_f);
   FLD(SessPar, dist_b); FLD(SessPar, tff); FLD(SessPar, qfloor); FLD(SessPar, lam); FLD(SessPar, pdist_f);
-  FLD(SessPar, pdist_b); FLD(SessPar, frame_only); FLD(SessPar, zigzag);
+  FLD(SessPar, pdist_b); FLD(SessPar, frame_only); FLD(SessPar, zigzag); FLD(SessPar, f_code);
   REC(MbInfo); FLD(MbInfo, mv); FLD(MbInfo, mode); FLD(MbInfo, dct_type); FLD(MbInfo, field_pred); FLD(MbInfo, fsel);
   FLD(MbInfo, cost);
   REC(MbRes); FLD(MbRes, dc_diff); FLD(MbRes, skipped); FLD(MbRes, cbp); FLD(MbRes, mode); FLD(MbRes, nomc);
   FLD(MbRes, first); FLD(MbRes, row); FLD(MbRes, dct_type); FLD(MbRes, field_pred); FLD(MbRes, fsel); FLD(MbRes, pad);
-  REC(RowStat); FLD(RowStat, nz); FLD(RowStat, act_sum); FLD(RowStat, n_intra); FLD(RowStat, n_field); FLD(RowStat, pad);
+  REC(RowStat); FLD(RowStat, nz); FLD(RowStat, act_sum); FLD(RowStat, n_intra); FLD(RowStat, n_field); FLD(RowStat, mv_span);
   REC(PicStat); FLD(PicStat, bytes); FLD(PicStat, tex_bits); FLD(PicStat, big_rows);
   REC(Bufs); FLD(Bufs, ring_y); FLD(Bufs, ring_u); FLD(Bufs, ring_v); FLD(Bufs, ring_stride); FLD(Bufs, cur1);
   FLD(Bufs, cur2); FLD(Bufs, ref_y); FLD(Bufs, ref_u); FLD(Bufs, ref_v); FLD(Bufs, ref_y1); FLD(Bufs, ref_y2);

@@ -11,10 +11,45 @@ use common::{BS, Bench, Rng, geo, pods_of, row_bs};
 use tb_device::kernel::{EntPicSum, EntRowSum, EntScatter, Kernel, RowStat as RowStatK};
 use tb_kernel_abi::{
     MB_MAX_OVER, MB_SCRATCH_WORDS, MODE_INTRA, MbInfo, MbRes, NZ_BINS, PicStat, RowStat,
+    f_code_of_span,
 };
 
 const N: usize = 3;
 const LIST: [i32; 2] = [2, 0];
+
+/// `RowStat::mv_span` of one macroblock, from the text of H.262 7.6.3.1: a component `v` is in
+/// the range `[-16 f : 16 f - 1]` of an f_code, f = 2^(f_code - 1), and the vertical component
+/// of a field vector in a frame picture covers half that range (Table 7-8). The record holds,
+/// per f_code of the picture (byte `2 s + t`), a value that is below f exactly then.
+fn span_of(m: &MbInfo) -> u32 {
+    let mut span = 0;
+    for s in 0..2 {
+        if m.mode & (1 << s) == 0 {
+            continue;
+        }
+        for r in 0..=usize::from(m.field_pred) {
+            for t in 0..2 {
+                let v = i32::from(m.mv[r][s][t]);
+                let field_vertical = m.field_pred != 0 && t == 1;
+                let fits = |f: i32| {
+                    let (lo, hi) = (-16 * f, 16 * f - 1);
+                    if field_vertical {
+                        // half the range: twice the component is in the range
+                        (lo..=hi).contains(&(2 * v))
+                    } else {
+                        (lo..=hi).contains(&v)
+                    }
+                };
+                // below 2^k exactly when the component fits f = 2^k: all the bits below the
+                // first f that fits (f_code 9 holds what nothing smaller does)
+                let k = (0..=8).find(|k| fits(1 << k));
+                let bits = k.map_or(255, |k| (1u32 << k) - 1);
+                span |= bits << (8 * (2 * s + t));
+            }
+        }
+    }
+    span
+}
 
 fn rowstat_case(mbw: i32, mbh: i32) {
     let g = geo(N as i32, mbw, mbh);
@@ -28,11 +63,20 @@ fn rowstat_case(mbw: i32, mbh: i32) {
         .collect();
     let act: Vec<u16> = (0..nmbtot).map(|_| rng.next_u32() as u16).collect();
     let info: Vec<MbInfo> = (0..nmbtot)
-        .map(|_| MbInfo {
-            mode: rng.below(4) as u8,
-            field_pred: rng.below(2) as u8,
-            cost: rng.next_u32(),
-            ..MbInfo::default()
+        .map(|_| {
+            // vectors of every size the record holds, in the directions the mode does not use
+            // too (the kernel must not count those)
+            let mut mv = [[[0i16; 2]; 2]; 2];
+            for v in mv.iter_mut().flatten().flatten() {
+                *v = (rng.next_u32() as i16) >> rng.below(16);
+            }
+            MbInfo {
+                mv,
+                mode: rng.below(4) as u8,
+                field_pred: rng.below(2) as u8,
+                cost: rng.next_u32(),
+                ..MbInfo::default()
+            }
         })
         .collect();
     let out0 = rng.bytes(N * mbh as usize * size_of::<RowStat>());
@@ -73,11 +117,41 @@ fn rowstat_case(mbw: i32, mbh: i32) {
                 r.act_sum += u32::from(act[mbi]);
                 r.n_intra += u32::from(info[mbi].mode == MODE_INTRA);
                 r.n_field += u32::from(info[mbi].field_pred);
+                r.mv_span |= span_of(&info[mbi]);
             }
             want[s * mbh as usize + row] = r;
         }
     }
-    assert_eq!(got, want);
+    // The span says one thing: the f_code each of its bytes asks for. The kernel's value and
+    // the model's may differ in the bits below the highest.
+    let f_codes = |r: &RowStat| -> [u8; 4] {
+        core::array::from_fn(|i| f_code_of_span((r.mv_span >> (8 * i)) as u8))
+    };
+    for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+        let listed = LIST.contains(&((i / mbh as usize) as i32));
+        if !listed {
+            assert_eq!(g, w, "row record {i} of a session not listed was written");
+            continue;
+        }
+        assert_eq!(
+            f_codes(g),
+            f_codes(w),
+            "row record {i}: f_codes of the span"
+        );
+        let same = |r: &RowStat| RowStat { mv_span: 0, ..*r };
+        assert_eq!(same(g), same(w), "row record {i}");
+    }
+    assert_eq!(got.len(), want.len());
+    // every f_code from 1 to 9 was asked for somewhere (rows of one macroblock: a longer row
+    // asks for what its largest vector needs)
+    if mbw == 1 {
+        for f in 1..=9 {
+            assert!(
+                want.iter().any(|r| f_codes(r).contains(&f)),
+                "no row asks for f_code {f}"
+            );
+        }
+    }
     assert!(want.iter().any(|r| r.nz.iter().sum::<u32>() > 0));
     assert_eq!(NZ_BINS, 16);
 }
@@ -86,6 +160,13 @@ fn rowstat_case(mbw: i32, mbh: i32) {
 fn rowstat_one_warp() {
     assert_eq!(row_bs(11), 32);
     rowstat_case(11, 3);
+}
+
+/// Rows of one macroblock: the span of each row is that of one macroblock's vectors, of every
+/// size.
+#[test]
+fn rowstat_span_of_single_macroblocks() {
+    rowstat_case(1, 64);
 }
 
 #[test]

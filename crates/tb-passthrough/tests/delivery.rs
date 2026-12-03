@@ -471,7 +471,7 @@ mod replay {
             disp: base + j,
             time: base + j,
             tref_base: base,
-            f_code: 3,
+            f_code: [[3; 2]; 2],
             tff: true,
             rff: false,
             frame_pred_frame_dct: true,

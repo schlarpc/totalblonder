@@ -326,6 +326,8 @@ fn layout(c: &Clip, xb: usize) -> (Layout, Vec<Geo>) {
                 pdist_b: if tpred && s == 2 { dist_b } else { 0 },
                 frame_only: 0,
                 zigzag: 0,
+                // (no kernel of this test codes a vector)
+                f_code: [[0; 2]; 2],
             })
             .collect();
         let tick = format!("tick {k}");

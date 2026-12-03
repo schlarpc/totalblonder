@@ -98,11 +98,13 @@ HD inline void put_block_coefs(BitW &w, const Tables *T, const int16_t *lev, uin
 // the run/level bits the rate model scales with the non-zero levels: without End of Block for
 // intra blocks, with it for the others (measured: neither uniform rule does better, see log).
 // field_tools: frame_pred_frame_dct of the picture is 0 (pic_field_tools).
-HD inline int encode_mb(const Tables *T, const Geo &g, int pic_type, int field_tools, const MbCode &c, const MbInfo &mi,
+// sp: the picture's parameters; its f_code[s][t] are the ones of the picture coding extension.
+HD inline int encode_mb(const Tables *T, const Geo &g, const SessPar &sp, int field_tools, const MbCode &c, const MbInfo &mi,
                         const int16_t *lev, size_t mbi, const uint64_t *nzmask, size_t stride, uint32_t *scratch,
                         int *tex_bits) {
   *tex_bits = 0;
   if (c.skipped) return 0;
+  int pic_type = sp.pic_type;
   BitW w;
   bw_init(w, scratch);
   if (c.first) {
@@ -151,8 +153,8 @@ HD inline int encode_mb(const Tables *T, const Geo &g, int pic_type, int field_t
       int nv = c.field_pred ? 2 : 1;
       for (int r = 0; r < nv; r++) {
         if (c.field_pred) bw_put(w, (c.fsel >> (2 * s + r)) & 1, 1);
-        put_mv_comp(w, T, mi.mv[r][s][0], c.pmv[r][s][0], g.f_code);
-        put_mv_comp(w, T, mi.mv[r][s][1], c.pmv[r][s][1], g.f_code);
+        put_mv_comp(w, T, mi.mv[r][s][0], c.pmv[r][s][0], sp.f_code[s][0]);
+        put_mv_comp(w, T, mi.mv[r][s][1], c.pmv[r][s][1], sp.f_code[s][1]);
       }
     }
     if (pattern) put_vlc(w, T->cbp[c.cbp]);

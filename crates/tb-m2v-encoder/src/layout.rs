@@ -84,13 +84,14 @@ pub enum LayoutError {
 // accepts both stay inside the guard bytes of a device buffer, so no load leaves the buffer.
 const _: () = assert!(4 * (ME_MAX_RANGE2 as u64).div_ceil(4) + 7 <= GUARD);
 
-/// The f_code a search range needs: the frame search reaches `4 * range2 + 3` full samples plus
-/// half a sample; field vectors derived from it stay within half that range vertically, with
-/// two half-samples of margin. With field prediction the second seed scales the frame vector by
-/// up to 3/2 and searches +-1 around it. One value serves all four f_codes, so the limit of the
-/// vertical component of a frame picture binds (H.262 Table 8-8, p.112: at most 5): a range
-/// that needs more is refused, never clamped (a clamped code could not code the vectors the
-/// search finds).
+/// The largest f_code a search range can need: the frame search reaches `4 * range2 + 3` full
+/// samples plus half a sample; field vectors derived from it stay within half that range
+/// vertically, with two half-samples of margin. With field prediction the second seed scales
+/// the frame vector by up to 3/2 and searches +-1 around it. Each picture is coded with the
+/// smallest f_codes that hold its vectors (`tb_kernel_abi::f_codes_for`), none above this one.
+/// The search reaches as far up as sideways, so the limit of the vertical component of a frame
+/// picture binds (H.262 Table 8-8, p.112: at most 5): a range that needs more is refused, never
+/// clamped (a clamped code could not code the vectors the search finds).
 pub fn f_code_for(range2: i32, field_pred: bool) -> Result<i32, LayoutError> {
     let need = |range2: i32| {
         let mut reach = 4 * i64::from(range2) + 3;

@@ -174,7 +174,9 @@ pub struct Geo {
     pub mbh: i32,
     /// Macroblocks per picture.
     pub nmb: i32,
-    /// One value for all four f_codes.
+    /// The largest f_code a picture of the batch can need: what the search range reaches
+    /// (`tb_m2v_encoder::layout::f_code_for`). Each picture is coded with its own four f_codes
+    /// ([`SessPar::f_code`]), none above this one.
     pub f_code: i32,
     /// intra_vlc_format (6.3.10).
     pub intra_vlc_format: i32,
@@ -245,6 +247,12 @@ pub struct SessPar {
     /// 1: the picture is scanned in the zigzag order whatever [`Geo::alt_scan`] says
     /// (alternate_scan = 0 in its picture coding extension).
     pub zigzag: u8,
+    /// `f_code[s][t]` of the picture (6.3.10): s = 0 forward, 1 backward; t = 0 horizontal,
+    /// 1 vertical. What the bit packer codes the vectors with, and what the host wrote into
+    /// the picture coding extension: the smallest codes that hold the vectors the search chose
+    /// ([`RowStat::mv_span`], [`f_codes_for`]). Not read before the entropy kernels: the host
+    /// sets it after the row statistics are back (zero until then).
+    pub f_code: [[u8; 2]; 2],
 }
 
 /// Motion/mode decision for one macroblock (output of the motion search).
@@ -310,8 +318,37 @@ pub struct RowStat {
     pub n_intra: u32,
     /// Macroblocks with field-based prediction.
     pub n_field: u32,
-    /// Always zero.
-    pub pad: u32,
+    /// How far the motion vectors of the row reach, per f_code of the picture: byte `2 * s + t`
+    /// (s = 0 forward, 1 backward; t = 0 horizontal, 1 vertical) is the OR, over the vectors
+    /// the row's macroblocks use, of [`mv_span`] of that component. The vertical component of a
+    /// field vector counts double: it shall cover only half the range of its f_code (H.262
+    /// 7.6.3.1, Table 7-8), because the predictor it leaves is twice its value.
+    pub mv_span: u32,
+}
+
+/// What one vector component (half samples) asks of its f_code, as [`RowStat::mv_span`]
+/// collects it: the component is in the range `[-16 * f : 16 * f - 1]` of `f_code`
+/// (f = 2^(f_code - 1), H.262 7.6.3.1) exactly when this value is below f. Values OR together:
+/// the OR of several is below a power of two exactly when each of them is.
+pub const fn mv_span(v: i16) -> u8 {
+    // v for v >= 0, -v - 1 for v < 0: the range is not symmetric
+    let m = (v ^ (v >> 15)) as u16;
+    let m = m >> 4;
+    if m > 255 { 255 } else { m as u8 }
+}
+
+/// The f_code that holds every vector component whose [`mv_span`] went into `span`: the
+/// smallest f_code (1..=9) with `span < 2^(f_code - 1)`.
+pub const fn f_code_of_span(span: u8) -> u8 {
+    (9 - span.leading_zeros()) as u8
+}
+
+/// The four f_codes of a picture, `[s][t]` as in [`SessPar::f_code`], from the row statistics
+/// of the picture: the smallest that hold every vector of the picture.
+pub fn f_codes_for(rows: &[RowStat]) -> [[u8; 2]; 2] {
+    let span = rows.iter().fold(0, |a, r| a | r.mv_span);
+    let f = |i: u32| f_code_of_span((span >> (8 * i)) as u8);
+    [[f(0), f(1)], [f(2), f(3)]]
 }
 
 /// Size of one coded picture as the entropy kernels measured it.
@@ -581,7 +618,8 @@ mod tests {
             pdist_f,
             pdist_b,
             frame_only,
-            zigzag
+            zigzag,
+            f_code
         });
         rec!(MbInfo {
             mv,
@@ -609,7 +647,7 @@ mod tests {
             act_sum,
             n_intra,
             n_field,
-            pad
+            mv_span
         });
         rec!(PicStat {
             bytes,
@@ -688,7 +726,7 @@ mod tests {
         assert_eq!(size_of::<VlcCode>(), 4);
         assert_eq!(size_of::<Tables>(), 11_596);
         assert_eq!(size_of::<Geo>(), 68);
-        assert_eq!(size_of::<SessPar>(), 20);
+        assert_eq!(size_of::<SessPar>(), 24);
         assert_eq!(size_of::<MbInfo>(), 24);
         assert_eq!(size_of::<MbRes>(), 24);
         assert_eq!(size_of::<RowStat>(), 80);

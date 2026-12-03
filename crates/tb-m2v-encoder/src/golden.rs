@@ -488,6 +488,7 @@ pub(crate) fn hdr(
     tref_base: u64,
     cbr: bool,
     bytes: &[u8],
+    f_code: [[u8; 2]; 2],
     film: Option<FilmRec>,
 ) {
     g.put("hdr", |r| {
@@ -500,7 +501,8 @@ pub(crate) fn hdr(
             .b("prog", f.progressive)
             .b("cbr", cbr)
             .hex("cc", &f.cc)
-            .hex("bytes", bytes);
+            .hex("bytes", bytes)
+            .ia("f_code", f_code.iter().flatten().map(|x| i64::from(*x)));
         if let Some(x) = film {
             r.u("time", x.time).b("tff", x.tff).b("rff", x.rff);
         }

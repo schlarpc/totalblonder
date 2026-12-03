@@ -354,7 +354,7 @@ mod tests {
                 disp: 1,
                 time: 1,
                 tref_base: 0,
-                f_code: 3,
+                f_code: [[3; 2]; 2],
                 tff: false,
                 rff: false,
                 frame_pred_frame_dct: true,

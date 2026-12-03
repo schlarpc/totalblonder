@@ -207,7 +207,7 @@ mod tests {
             [
                 (0, "fill", selftest::ARENAS.device),
                 (0, "upload", 8),
-                (0, "upload", 40),
+                (0, "upload", 48),
                 (0, "record", 0),
                 (1, "waitfor", 0),
                 (1, "upload", 8192),

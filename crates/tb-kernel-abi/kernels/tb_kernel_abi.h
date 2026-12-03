@@ -149,7 +149,9 @@ struct Geo {
   int32_t mbh;
   /// Macroblocks per picture.
   int32_t nmb;
-  /// One value for all four f_codes.
+  /// The largest f_code a picture of the batch can need: what the search range reaches
+  /// (`tb_m2v_encoder::layout::f_code_for`). Each picture is coded with its own four f_codes
+  /// ([`SessPar::f_code`]), none above this one.
   int32_t f_code;
   /// intra_vlc_format (6.3.10).
   int32_t intra_vlc_format;
@@ -218,6 +220,12 @@ struct SessPar {
   /// 1: the picture is scanned in the zigzag order whatever [`Geo::alt_scan`] says
   /// (alternate_scan = 0 in its picture coding extension).
   uint8_t zigzag;
+  /// `f_code[s][t]` of the picture (6.3.10): s = 0 forward, 1 backward; t = 0 horizontal,
+  /// 1 vertical. What the bit packer codes the vectors with, and what the host wrote into
+  /// the picture coding extension: the smallest codes that hold the vectors the search chose
+  /// ([`RowStat::mv_span`], [`f_codes_for`]). Not read before the entropy kernels: the host
+  /// sets it after the row statistics are back (zero until then).
+  uint8_t f_code[2][2];
 };
 
 /// Motion/mode decision for one macroblock (output of the motion search).
@@ -277,8 +285,12 @@ struct RowStat {
   uint32_t n_intra;
   /// Macroblocks with field-based prediction.
   uint32_t n_field;
-  /// Always zero.
-  uint32_t pad;
+  /// How far the motion vectors of the row reach, per f_code of the picture: byte `2 * s + t`
+  /// (s = 0 forward, 1 backward; t = 0 horizontal, 1 vertical) is the OR, over the vectors
+  /// the row's macroblocks use, of [`mv_span`] of that component. The vertical component of a
+  /// field vector counts double: it shall cover only half the range of its f_code (H.262
+  /// 7.6.3.1, Table 7-8), because the predictor it leaves is twice its value.
+  uint32_t mv_span;
 };
 
 /// Size of one coded picture as the entropy kernels measured it.

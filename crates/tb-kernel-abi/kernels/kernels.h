@@ -1158,12 +1158,21 @@ XF_KERNEL(k_xf64, 64)
 // each thread adds up the histograms of its six blocks, the warps reduce with shuffles and the
 // first thread adds the warps. (One thread per row walking 120 macroblocks took as long for 4
 // sessions as for 16, and every batch of a mixed line-up paid it.)
+// It also says how far the vectors of the row reach (RowStat::mv_span), from which the host
+// takes the picture's f_codes before it writes the picture header: no vector is coded before.
 #define ROW_VALS (NZ_BINS + 3)
+// What a vector component (half samples) asks of its f_code: below 2^(f_code - 1) exactly when
+// the component is in [-16 * 2^(f_code - 1) : 16 * 2^(f_code - 1) - 1] (7.6.3.1). The values of
+// several components OR together (mv_span in crates/tb-kernel-abi/src/lib.rs, which this repeats).
+__device__ inline uint32_t mv_span(int v) {
+  uint32_t m = (uint32_t)(v < 0 ? -v - 1 : v) >> 4;
+  return m > 255u ? 255u : m;
+}
 __global__ void k_rowstat(Geo g, const int *list, int na, const uint64_t *hist, const uint16_t *act, const MbInfo *info,
                           RowStat *out) {
-  __shared__ uint32_t sh[8][ROW_VALS];
+  __shared__ uint32_t sh[8][ROW_VALS], shspan[8];
   int row = blockIdx.x % g.mbh, s = list[blockIdx.x / g.mbh], x = threadIdx.x;
-  uint32_t v[ROW_VALS];
+  uint32_t v[ROW_VALS], span = 0;
 #pragma unroll
   for (int i = 0; i < ROW_VALS; i++) v[i] = 0;
   if (x < g.mbw) {
@@ -1176,7 +1185,19 @@ __global__ void k_rowstat(Geo g, const int *list, int na, const uint64_t *hist, 
     }
     MbInfo mi = info[mbi];
     v[NZ_BINS] = act[mbi]; v[NZ_BINS + 1] = mi.mode == MODE_INTRA; v[NZ_BINS + 2] = mi.field_pred;
+#pragma unroll
+    for (int d = 0; d < 2; d++) {
+      if (!((mi.mode >> d) & 1)) continue;
+      // a field macroblock has two vectors per direction, and the vertical component of each
+      // may use half the range only (7.6.3.1, Table 7-8: its predictor is twice its value)
+      uint32_t hx = mv_span(mi.mv[0][d][0]), vy = mv_span(mi.field_pred ? 2 * mi.mv[0][d][1] : mi.mv[0][d][1]);
+      if (mi.field_pred) { hx |= mv_span(mi.mv[1][d][0]); vy |= mv_span(2 * mi.mv[1][d][1]); }
+      span |= (hx | (vy << 8)) << (16 * d);
+    }
   }
+#pragma unroll
+  for (int d = 16; d >= 1; d >>= 1) span |= __shfl_xor_sync(0xffffffffu, span, d);
+  if ((x & 31) == 0) shspan[x >> 5] = span;
 #pragma unroll
   for (int i = 0; i < ROW_VALS; i++) {
     uint32_t t = v[i];
@@ -1195,7 +1216,9 @@ __global__ void k_rowstat(Geo g, const int *list, int na, const uint64_t *hist, 
     for (int i = 0; i < NZ_BINS; i++) { uint32_t a = 0; for (int w = 0; w < nw; w++) a += sh[w][i]; r.nz[i] = a; }
     uint32_t as = 0, ni = 0, nf = 0;
     for (int w = 0; w < nw; w++) { as += sh[w][NZ_BINS]; ni += sh[w][NZ_BINS + 1]; nf += sh[w][NZ_BINS + 2]; }
-    r.act_sum = as; r.n_intra = ni; r.n_field = nf; r.pad = 0;
+    uint32_t sp = 0;
+    for (int w = 0; w < nw; w++) sp |= shspan[w];
+    r.act_sum = as; r.n_intra = ni; r.n_field = nf; r.mv_span = sp;
     out[(size_t)s * g.mbh + row] = r;
   }
 }
@@ -1468,7 +1491,7 @@ __global__ void k_ent_pack(Geo g, const Tables *T, const SessPar *par, const int
     c.addr_inc = (uint8_t)inc;
     c.quant = uses && mbq[mbi] != prev_q;
     c.qcode = (uint8_t)(uses ? mbq[mbi] : prev_q);
-    bits = encode_mb(T, g, pic_type, pic_field_tools(g, par[s]), c, mi, lev, mbi, nzmask + mbi, (size_t)g.n * g.nmb, scratch + mbi * MB_SCRATCH_WORDS, &tex);
+    bits = encode_mb(T, g, par[s], pic_field_tools(g, par[s]), c, mi, lev, mbi, nzmask + mbi, (size_t)g.n * g.nmb, scratch + mbi * MB_SCRATCH_WORDS, &tex);
   }
   // H.262 8.2 (Table 8-6, p.110): a 4:2:0 macroblock takes at most 4608 bits, counted from the
   // first bit of macroblock_address_increment (the slice header in front of the first macroblock

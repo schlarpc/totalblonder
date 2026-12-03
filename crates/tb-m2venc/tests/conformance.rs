@@ -249,3 +249,105 @@ fn a_progressive_picture_in_an_interlaced_session_has_no_field_tools() {
     );
     assert_clean(&findings(&dir, "alt.m2v"), "alternate scan kept");
 }
+
+/// The four f_codes of every picture, in coded order: (picture_coding_type, [f_code[0][0],
+/// f_code[0][1], f_code[1][0], f_code[1][1]]) (6.2.3.1).
+fn picture_f_codes(data: &[u8]) -> Vec<(u8, [u8; 4])> {
+    let mut out = Vec::new();
+    let mut ptype = 0;
+    for i in 0..data.len().saturating_sub(8) {
+        if data[i..i + 3] != [0, 0, 1] {
+            continue;
+        }
+        if data[i + 3] == 0x00 {
+            ptype = (data[i + 5] >> 3) & 7;
+        } else if data[i + 3] == 0xB5 && data[i + 4] >> 4 == 8 {
+            let (a, b, c) = (data[i + 4], data[i + 5], data[i + 6]);
+            out.push((ptype, [a & 15, b >> 4, b & 15, c >> 4]));
+        }
+    }
+    out
+}
+
+/// H.262 6.3.10 and 7.6.3.1: each picture carries its own f_codes, and every vector of the
+/// picture lies in the range of the f_code of its component; Table 7-8: the vertical component
+/// of a field vector in a frame picture covers half that range (its predictor is twice its
+/// value; a decoder that does not wrap a predictor it adds nothing to, as libavcodec's, shows
+/// a wrong picture otherwise). The encoder takes each picture's f_codes from the vectors the
+/// search chose; the verifier decodes every vector against them (MV-DELTA-RANGE,
+/// MV-FIELD-HALF-RANGE, MV-OUTSIDE).
+#[test]
+fn the_f_codes_of_a_picture_are_the_smallest_for_its_vectors() {
+    let dir = Scratch::new("f-code");
+    for (name, clip, args) in [
+        ("field", "qcif-i", "--interlaced --q 6"),
+        (
+            "field-wide",
+            "qcif-i",
+            "--interlaced --range 16 --bitrate 400000",
+        ),
+        ("frame", "qcif", "--q 6"),
+    ] {
+        let clip = dir.clip(clip);
+        let out = dir.path(name);
+        encode_args(&format!(
+            "--input {clip} --size 176x144 --gop 12 --bframes 2 {args} --output {out}"
+        ));
+        let data = dir.read(&format!("{name}.m2v"));
+        let r = findings(&dir, &format!("{name}.m2v"));
+        assert_clean(&r, name);
+        let feature = |f: &str| r.features.get(f).copied().unwrap_or(0);
+        if name != "frame" {
+            assert!(
+                feature("field prediction in frame pictures") > 0,
+                "{name}: no field vector was coded"
+            );
+        }
+        // The largest vector of the stream needs the largest f_code of the stream and no
+        // more, per component: f_code f holds the half-sample values -16 * 2^(f - 1) to
+        // 16 * 2^(f - 1) - 1. The verifier reports the largest magnitude, so a magnitude of
+        // exactly 16 * 2^(f - 1) may be the negative end of f; a field vector's vertical
+        // component needs one more than a frame vector of its size.
+        let codes = picture_f_codes(&data);
+        for (t, what) in [
+            (0, "max |vector| horizontal (half samples)"),
+            (1, "max |vector| vertical (half samples)"),
+        ] {
+            let top = codes
+                .iter()
+                .flat_map(|(ty, f)| match ty {
+                    2 => vec![f[t]],
+                    3 => vec![f[t], f[2 + t]],
+                    _ => vec![],
+                })
+                .max()
+                .unwrap();
+            let v = feature(what);
+            let n = (1..=9u8).find(|f| v < (16 << (f - 1))).unwrap();
+            let ok = top == n
+                || (v == (8 << (n - 1)) && top + 1 == n)
+                || (t == 1 && name != "frame" && top == n + 1);
+            assert!(
+                ok,
+                "{name}: {what} {v} needs f_code {n}, the stream's largest is {top}"
+            );
+        }
+        for (n, (ty, f)) in codes.iter().enumerate() {
+            match ty {
+                1 => assert_eq!(*f, [15; 4], "{name}: I picture {n}"),
+                2 => assert_eq!(f[2..], [15; 2], "{name}: P picture {n}"),
+                _ => {}
+            }
+        }
+        // the pictures differ: an f_code per picture, not one for the session
+        let distinct: std::collections::BTreeSet<_> = codes
+            .iter()
+            .filter(|(ty, _)| *ty != 1)
+            .map(|c| c.1)
+            .collect();
+        assert!(
+            distinct.len() > 1,
+            "{name}: one set of f_codes: {distinct:?}"
+        );
+    }
+}

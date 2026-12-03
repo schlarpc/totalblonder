@@ -299,11 +299,13 @@ impl Session {
     }
 
     /// Sequence, GOP and picture headers of one access unit into `out`, which is cleared first
-    /// (the C++ `Batch::headers`).
+    /// (the C++ `Batch::headers`). `f_code`: the picture's four f_codes (`SessPar::f_code`).
+    #[allow(clippy::too_many_arguments, reason = "what a picture header says")]
     pub fn headers(
         &self,
         geo: &Geo,
         f: &Frame,
+        f_code: [[u8; 2]; 2],
         pic_type: PicType,
         gop_hdr: bool,
         seq_hdr: bool,
@@ -317,7 +319,7 @@ impl Session {
             // the time code counts frame periods of display time (H.262 6.3.8)
             time: f.start / u64::from(self.upf.max(1)) + self.tc_offset,
             tref_base: self.tref_base,
-            f_code: u8::try_from(geo.f_code).unwrap_or(15),
+            f_code,
             tff,
             rff,
             frame_pred_frame_dct: geo.interlaced == 0 || self.frame_only(geo, f),
@@ -352,7 +354,9 @@ impl Session {
         // the buffer advances first, as in the C++ (the records come in that order)
         self.rc
             .repeat_advance(self.dec_units, &mut RcObs { g, s: self.id });
-        self.headers(geo, f, pic_type, false, false, scratch);
+        // every vector of a repeated picture is zero: the smallest f_codes
+        let f_code = [[1; 2]; 2];
+        self.headers(geo, f, f_code, pic_type, false, false, scratch);
         golden::hdr(
             g,
             self.id,
@@ -363,6 +367,7 @@ impl Session {
             self.tref_base,
             self.rc.cbr,
             scratch,
+            f_code,
             self.film(f),
         );
         write_skip_slices(

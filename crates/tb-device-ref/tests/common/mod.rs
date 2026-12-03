@@ -189,7 +189,7 @@ impl Rng {
 }
 
 /// The geometry of a batch of `n` sessions of `mbw x mbh` macroblocks, the C++ defaults
-/// otherwise (the C++ `Batch::init`; f_code 1 is enough for the vectors of these tests).
+/// otherwise (the C++ `Batch::init`).
 pub fn geo(n: i32, mbw: i32, mbh: i32) -> Geo {
     Geo {
         n,

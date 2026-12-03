@@ -5953,7 +5953,7 @@ mod experiment_tests {
                 disp,
                 time: 0,
                 tref_base: 0,
-                f_code: 3,
+                f_code: [[3; 2]; 2],
                 tff: true,
                 rff,
                 frame_pred_frame_dct: true,

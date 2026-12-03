@@ -13,7 +13,7 @@ use tb_device::kernel::{
 use tb_device::{DevBuf, HostBuf, Kernel, Launch, Op, Plan, StreamId};
 use tb_kernel_abi::{
     Geo, MODE_FWD, MODE_INTRA, PIC_B, PIC_I, PIC_P, PicStat, RowStat, SL_CUR, SL_REC, SL_ZERO,
-    SessPar,
+    SessPar, f_codes_for,
 };
 use tb_m2v_rate::control::{Pass, PicCtx};
 use tb_m2v_syntax::PicType;
@@ -642,6 +642,8 @@ impl Batch {
                 pdist_b: s.last_dist_b,
                 frame_only: u8::from(s.frame_only(&self.lay.geo, &wk.f)),
                 zigzag: u8::from(s.zigzag(&self.lay.geo, &wk.f)),
+                // known when the search is done (`quantize`); nothing reads it before
+                f_code: [[0; 2]; 2],
             };
             if g.on() {
                 let (tick, bid, par) = (g.tick(), self.id, self.par[wk.idx]);
@@ -1020,9 +1022,15 @@ impl Batch {
                 wk.intra = wk.intra.wrapping_add(r.n_intra);
                 wk.nfield = wk.nfield.wrapping_add(r.n_field);
             }
+            // The picture's f_codes: the smallest that hold the vectors the search chose
+            // (RowStat::mv_span). They go into the picture header here and to the bit packer
+            // with the parameters of the quantization pass, which codes the first vector.
+            let f_code = f_codes_for(rs);
+            self.par[wk.idx].f_code = f_code;
             s.headers(
                 &self.lay.geo,
                 &wk.f,
+                f_code,
                 pic_type_of(wk.ty),
                 wk.gop_hdr,
                 wk.seq_hdr,
@@ -1038,6 +1046,7 @@ impl Batch {
                 s.tref_base,
                 s.rc.cbr,
                 &wk.hdr,
+                f_code,
                 s.film(&wk.f),
             );
             wk.ctx.hdr_bits = 8.0 * wk.hdr.len() as f64;
@@ -1401,10 +1410,13 @@ impl Batch {
             let s = &mut sess[wk.si];
             let sidx = wk.idx;
             if wk.ty != wk.f.pic_type.code() {
-                // I replaced by P
+                // I replaced by P: every vector is zero, and the f_codes of the packer are
+                // the ones the I picture's statistics gave (the smallest)
+                let f_code = self.par[sidx].f_code;
                 s.headers(
                     &self.lay.geo,
                     &wk.f,
+                    f_code,
                     pic_type_of(wk.ty),
                     wk.gop_hdr,
                     wk.seq_hdr,
@@ -1420,6 +1432,7 @@ impl Batch {
                     s.tref_base,
                     s.rc.cbr,
                     &wk.hdr,
+                    f_code,
                     s.film(&wk.f),
                 );
             }
