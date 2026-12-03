@@ -743,29 +743,34 @@ __device__ inline int mv_comp_bits(int d, int f_code) {
 // a field select bit per field vector. A direction l does not use is taken to predict zero
 // (the real predictor is then the one an earlier macroblock left). ppic: a P picture, where a
 // zero frame vector is not coded (the macroblock has no motion compensation, 6.3.17.1).
-__device__ inline int mv_bits_after(const MbInfo &m, const MbInfo &l, bool have_l, int f_code, bool ppic) {
-  if (ppic && !m.field_pred && m.mv[0][0][0] == 0 && m.mv[0][0][1] == 0) return 0;
-  bool pl = have_l && l.mode != MODE_INTRA;
+// Both records are read as words where they lie (mbinfo_flags, mbinfo_mv).
+__device__ inline int mv_bits_after(const MbInfo *m, const MbInfo *l, bool have_l, int f_code, bool ppic) {
+  uint32_t mf = mbinfo_flags(m), lf = mbinfo_flags(l);
+  int mmode = (int)(mf & 255u), lmode = (int)(lf & 255u);
+  bool mfield = ((mf >> 16) & 255u) != 0, lfield = ((lf >> 16) & 255u) != 0;
+  if (ppic && !mfield && mbinfo_mv(m, 0, 0) == 0) return 0;
+  bool pl = have_l && lmode != MODE_INTRA;
   int bits = 0;
   for (int s = 0; s < 2; s++) {
-    if (!(m.mode & (s ? MODE_BWD : MODE_FWD))) continue;
-    for (int r = 0; r < (m.field_pred ? 2 : 1); r++) {
+    if (!(mmode & (s ? MODE_BWD : MODE_FWD))) continue;
+    for (int r = 0; r < (mfield ? 2 : 1); r++) {
       int px = 0, py = 0;
-      if (pl && (l.mode & (s ? MODE_BWD : MODE_FWD))) {
-        int lr = l.field_pred ? r : 0;
-        px = l.mv[lr][s][0]; py = l.field_pred ? 2 * l.mv[lr][s][1] : l.mv[lr][s][1];
+      if (pl && (lmode & (s ? MODE_BWD : MODE_FWD))) {
+        uint32_t lw = mbinfo_mv(l, lfield ? r : 0, s);
+        px = mvw_x(lw); py = lfield ? 2 * mvw_y(lw) : mvw_y(lw);
       }
-      if (m.field_pred) { py >>= 1; bits += 1; }
-      bits += mv_comp_bits(m.mv[r][s][0] - px, f_code) + mv_comp_bits(m.mv[r][s][1] - py, f_code);
+      if (mfield) { py >>= 1; bits += 1; }
+      uint32_t mw = mbinfo_mv(m, r, s);
+      bits += mv_comp_bits(mvw_x(mw) - px, f_code) + mv_comp_bits(mvw_y(mw) - py, f_code);
     }
   }
   return bits;
 }
-// Whether two decisions predict the same way: mode, kind of prediction, vectors, field selects.
-__device__ inline bool same_pred(const MbInfo &a, const MbInfo &b) {
-  bool same = a.mode == b.mode && a.field_pred == b.field_pred && a.fsel == b.fsel;
-  for (int i = 0; i < 8 && same; i++) same = a.mv[i >> 2][(i >> 1) & 1][i & 1] == b.mv[i >> 2][(i >> 1) & 1][i & 1];
-  return same;
+// Whether two decisions predict the same way: mode, kind of prediction and field selects
+// (dct_type is not compared) and the eight components of the vectors.
+__device__ inline bool same_pred(const MbInfo *a, const MbInfo *b) {
+  const uint32_t *aw = (const uint32_t *)a, *bw = (const uint32_t *)b;
+  return ((aw[4] ^ bw[4]) & 0xffff00ffu) == 0 && aw[0] == bw[0] && aw[1] == bw[1] && aw[2] == bw[2] && aw[3] == bw[3];
 }
 
 // Second pass of the motion decision: a macroblock takes the mode and vectors of a neighbor
@@ -780,18 +785,22 @@ __device__ inline bool same_pred(const MbInfo &a, const MbInfo &b) {
 // macroblock decides alone, and the left neighbor's final vectors may differ from the ones
 // the bits were counted against.
 // in: the search result; out: the final decision (out may not alias in).
-// The kernel keeps no array and no copy of a neighbor's record: on an AMD card a kernel with
-// a private stack next to kernels without one cost 13 % of a one-session tick (measured on an
-// RX 7900 XTX with the neighbors copied into an array).
+// The kernel keeps no copy of a neighbor's record and reads its own and theirs as words where
+// they lie: on an AMD card a kernel with a private stack next to kernels without one cost 13 %
+// of a one-session tick (measured on an RX 7900 XTX with the neighbors copied into an array),
+// and a record copied and indexed is local memory on CUDA and shared memory on HIP.
 template <int ACC>
 __device__ __forceinline__ void mvsmooth_body(Geo g, Bufs B, const SessPar *par, const int *list, int na, const MbInfo *in, MbInfo *out) {
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= na * g.nmb) return;
   int s = list[idx / g.nmb], mb = idx % g.nmb, mbx = mb % g.mbw, mby = mb / g.mbw;
   size_t mbi = (size_t)s * g.nmb + mb;
-  MbInfo o = in[mbi];
+  // The record as words (mbinfo_flags, mbinfo_mv): o[0..3] the vectors, o[4] the flags, o[5] the cost.
+  const MbInfo *self = in + mbi;
+  const uint32_t *ow = (const uint32_t *)self;
+  uint32_t o[6] = {ow[0], ow[1], ow[2], ow[3], ow[4], ow[5]};
   int nc = g.smooth < 0 ? 0 : g.smooth > 4 ? 4 : g.smooth;   // neighbors tried
-  if (nc > 0 && o.mode != MODE_INTRA) {
+  if (nc > 0 && (o[4] & 255u) != MODE_INTRA) {
     SessPar sp = par[s];
     size_t ysz = (size_t)g.w * g.h;
     const uint8_t *cury = B.ring_y + ((size_t)sp.cur * g.n + s) * B.ring_stride;
@@ -801,32 +810,36 @@ __device__ __forceinline__ void mvsmooth_body(Geo g, Bufs B, const SessPar *par,
     // on 13 clips at four rates (2026-12-02): 2/8 to 4/8 are within 0.15 % of bit rate of each
     // other, 0 (no bits) and 8/8 lose 1 % and 1.6 % against 3/8.
     int lam = (3 * sp.lam) >> 3;
-    const MbInfo *self = in + mbi, *lp = hl ? self - 1 : self;
+    const MbInfo *lp = hl ? self - 1 : self;
     // where the neighbors are: 0 left, 1 above, 2 right, 3 below; 0: there is none
     int at[4] = {hl ? -1 : 0, mby > 0 ? -g.mbw : 0, mbx < g.mbw - 1 ? 1 : 0, mby < g.mbh - 1 ? g.mbw : 0};
-    int bj = (int)o.cost + lam * mv_bits_after(*self, *lp, hl, g.f_code, ppic), bk = -1;
+    int bj = (int)o[5] + lam * mv_bits_after(self, lp, hl, g.f_code, ppic), bk = -1;
     unsigned bsad = 0;
     for (int k = 0; k < nc; k++) {
       if (!at[k]) continue;
       const MbInfo *cp = self + at[k];
-      if (cp->mode == MODE_INTRA || cp->field_pred || same_pred(*cp, *self)) continue;
+      uint32_t cf = mbinfo_flags(cp);
+      if ((cf & 255u) == MODE_INTRA || ((cf >> 16) & 255u) || same_pred(cp, self)) continue;
       bool dup = false;   // an earlier neighbor decided the same: already tried
-      for (int j = 0; j < k; j++) dup = dup || (at[j] && same_pred(*cp, self[at[j]]));
+      for (int j = 0; j < k; j++) dup = dup || (at[j] && same_pred(cp, self + at[j]));
       if (dup) continue;
-      unsigned sc = frame_pred_sad<ACC>(cury, rf, rb, g.w, g.h, mbx * 16, mby * 16, cp->mode, mbinfo_mv(cp, 0, 0), mbinfo_mv(cp, 0, 1));
+      unsigned sc = frame_pred_sad<ACC>(cury, rf, rb, g.w, g.h, mbx * 16, mby * 16, (int)(cf & 255u), mbinfo_mv(cp, 0, 0),
+                                        mbinfo_mv(cp, 0, 1));
       if (sc == 0xffffffffu) continue;
-      int jc = (int)sc + lam * mv_bits_after(*cp, *lp, hl, g.f_code, ppic);
+      int jc = (int)sc + lam * mv_bits_after(cp, lp, hl, g.f_code, ppic);
       // a tie goes to the left neighbor (a B macroblock that repeats it may be skipped), else to the earlier
       if (k == 0 ? jc <= bj : jc < bj) { bj = jc; bk = k; bsad = sc; }
     }
     if (bk >= 0) {
-      const MbInfo *cp = self + at[bk];
-      o.mode = cp->mode; o.field_pred = 0; o.fsel = 0;
-      for (int i = 0; i < 8; i++) o.mv[i >> 2][(i >> 1) & 1][i & 1] = cp->mv[i >> 2][(i >> 1) & 1][i & 1];
-      o.cost = bsad;
+      // the neighbor's mode and vectors, frame-based (field_pred = fsel = 0); dct_type stays
+      const uint32_t *cw = (const uint32_t *)(self + at[bk]);
+      o[4] = (o[4] & 0x0000ff00u) | (cw[4] & 255u);
+      o[0] = cw[0]; o[1] = cw[1]; o[2] = cw[2]; o[3] = cw[3];
+      o[5] = bsad;
     }
   }
-  out[mbi] = o;
+  uint32_t *dw = (uint32_t *)(out + mbi);
+  dw[0] = o[0]; dw[1] = o[1]; dw[2] = o[2]; dw[3] = o[3]; dw[4] = o[4]; dw[5] = o[5];
 }
 __global__ void k_mvsmooth(Geo g, Bufs B, const SessPar *par, const int *list, int na, const MbInfo *in, MbInfo *out) { mvsmooth_body<0>(g, B, par, list, na, in, out); }
 __global__ void k_mvsmooth_acc(Geo g, Bufs B, const SessPar *par, const int *list, int na, const MbInfo *in, MbInfo *out) { mvsmooth_body<1>(g, B, par, list, na, in, out); }
