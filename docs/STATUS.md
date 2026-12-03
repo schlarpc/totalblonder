@@ -1583,6 +1583,43 @@ After 120 s, over 760 s:
 - The switch tests on an AMD card with the grid origins: reload 15 passed
   (`TB_RELOAD_TEST_GPU=hip`).
 
+### 1.6o The hour at 64 programs after the fixes of the formalization (2026-12-03) **[measured: gate fails on two counters; one hole on RF at a step]**
+
+One hour of §1.6m's line-up on nixark in place of the service, every carrier sent to the
+modulator (`rf64w.toml`, `runs/r9`), on f795405: the grid origins, the timely threads off the
+card's CPU (§1.6n) and every fix of the statmux, the mux, the buffer model and the card's
+memory that the blind contracts found (2026-12-02), with the decoder worker of the same build.
+
+- **Gate** (after 120 s, over 3,460 s): eleven of thirteen counters did not move.
+  `encoder_shed_total` 54 and `video_ticks_late_total` 53 (of 208,000 ticks): **fails**.
+  §1.6m's hour had 1,035 and 96. No source switch, no late access unit, no sound lost, all
+  64 decoders on the card in every sample.
+- **The governor:** four decisions in the first 103 s, 23 steps (7, 6, 5 and 5), none after;
+  47 windows lost something and made no step. The mean tick 8.9 ms.
+- **The decoders' measurement** (§13.4 as corrected): three in the hour (at 2 s, 25 s and
+  30 min), 35.7 MiB a decoder, a margin of 132 kB; the state file's values did not change.
+- **RF** (HDHomeRun, `holes.py`, program 1 of a carrier, 1,500 s each): 63, 79, 85 and
+  201 MHz no PCR gap and no continuity error. 57, 69, 195 and 213 MHz none either but in
+  the seconds 01:39:42 to :44, 40 s into the run: gaps of 407 ms and more and one continuity
+  error on three of them, at the server's one write of the stream table (01:39:45, verified:
+  the test's slots from empty), which is the box's re-buffer.
+- **The box's "Timestamp Error Count"** moved once in the hour: carrier 13, between 01:40:19
+  and 01:44:48. In that time carrier 13 had two steps a second apart (s50 at 01:40:47 and s49
+  at 01:40:48, 720p to 480i); the server's own checks of its output said nothing. Carrier 14
+  had two steps a second apart a moment before and no count; §1.6m's hour had 24 steps and
+  no count. **Not explained.** A step now keeps the program's mux rate until the old
+  stream's last DTS and the tables' admission and the PCR's timing have changed (SPEC §8.5,
+  §6): a step on a carrier with the tuner on it and the carrier's datagrams captured is the
+  test.
+- **At the start** as before the fixes: 260 warnings of the self-check on the PCR's place in
+  the first two seconds on 13 carriers (340 in §1.6m's hour), 2,904 datagrams skipped.
+- After the run production's configuration was run once in apply mode with the test's slots
+  in `clear_slots` (one post, verified, 02:40:31): slots 1 and 9 as before, the others empty;
+  production back at 02:42.
+- **Not run:** the golden vectors on the card (`gate-golden`) since the buffer model is of
+  integers; the hour without the modulator's write inside the tuner's first round; HD
+  inputs (every step here cost nothing).
+
 ### 1.7 The modulator
 
 | Item | State |
