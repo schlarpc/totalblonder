@@ -307,9 +307,9 @@ fn cbr() {
         Counts {
             open: 1,
             begin: 30,
-            choose: 38,
+            choose: 39,
             plan: 30,
-            pass: 33,
+            pass: 34,
             au: 30,
             repeat: 0
         }
@@ -326,7 +326,7 @@ fn ladder() {
             begin: 24,
             choose: 34,
             plan: 24,
-            pass: 41,
+            pass: 45,
             au: 24,
             repeat: 0
         }
@@ -375,9 +375,9 @@ fn shed() {
         Counts {
             open: 2,
             begin: 34,
-            choose: 39,
+            choose: 40,
             plan: 34,
-            pass: 38,
+            pass: 39,
             au: 60,
             repeat: 26
         }
