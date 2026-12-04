@@ -63,10 +63,14 @@ pub enum Effect {
     /// has ended; the PCR interval and the null floor are every carrier's, so every carrier
     /// is made anew for them.
     Carrier,
-    /// The modulator supervisor's desired state, within every guard of the supervisor (SPEC
-    /// §10.2, §13.4): report mode writes nothing; apply mode writes only the slots the file
-    /// names, never a slot named by someone else, after the drift is confirmed and within
-    /// the write limits. `--reload --dry-run` lists the writes first.
+    /// The modulator's supervisor, beside the signal path (SPEC §10.2, §13.4): its desired
+    /// state and the program table's settings are taken in place; any other setting (its
+    /// address, mode, owner mark, RF plan, write settings; on and off) ends it and starts it
+    /// again as at a start of the server. Within every guard of the supervisor either way:
+    /// report mode writes nothing; apply mode writes only the slots the file names, never a
+    /// slot named by someone else, after the drift is confirmed and within the write
+    /// limits; the RF plan only with `write_rf_plan`. `--reload --dry-run` lists the writes
+    /// first. A reload makes no write a restart with the same file would not make.
     Modulator,
     /// Beside the signal path (SPEC §13.4): telemetry's exporters, the control API's
     /// listener, the state file. The part is made anew
@@ -118,10 +122,6 @@ use Effect::{
 const TIME_BASE: Effect = Restart("it moves the output time base (every program's Δ)");
 const SOCKETS: Effect = Restart("the output's sockets and pacers are made at start");
 const HARDWARE: Effect = Restart("the GPU and its arenas are set up at start");
-const MODULATOR: Effect = Restart(
-    "it changes how the modulator is reached or supervised, its owner mark or its RF plan \
-     (the supervisor is made with them at start)",
-);
 const STT: Effect = Restart("the STT's fields are in each mux's configuration, made at start");
 const STATMUX: Effect = Restart("turning the statmux on or off changes every carrier's rate model");
 const DECODE: Effect = Restart("the decoder pool and its placement are set up at start");
@@ -160,7 +160,10 @@ pub const KEYS: &[KeyRule] = &[
     r("modulator.program_table.patch", InPlace),
     r("modulator.program_table.check_interval_min", InPlace),
     r("modulator.program_table.alarm_after_h", InPlace),
-    r("modulator.*", MODULATOR),
+    // how the modulator is reached or supervised (its address, mode, owner mark, RF plan,
+    // write settings, credentials file; on and off): the supervisor is ended and started
+    // again with them, as at a start
+    r("modulator.*", Modulator),
     // [telemetry]
     r("telemetry.*", Beside),
     // what a program inherits
@@ -237,7 +240,7 @@ pub const KEYS: &[KeyRule] = &[
     r("tuning.guide.service_location", Tables),
     r("tuning.guide.placeholders", Tables),
     r("tuning.telemetry.*", Beside),
-    r("tuning.modulator.*", MODULATOR),
+    r("tuning.modulator.*", Modulator),
 ];
 
 /// [`KEYS`] as the Markdown table SPEC §13.4 carries (`totalblonder --reload-classes-md`; a

@@ -421,8 +421,9 @@ pub struct Targets {
     pub factory: Option<Box<dyn ProgramFactory>>,
     /// The services the summaries know (`telemetry::Summaries`).
     pub services: Option<Arc<Mutex<Vec<crate::telemetry::ServiceInfo>>>>,
-    /// The modulator supervisor's desired state (`None`: no supervisor).
-    pub device: Option<crate::device::DeviceDesired>,
+    /// The modulator's supervisor, to give the running one its desired state (`None`: this
+    /// run has no supervisor's thread, offline).
+    pub device: Option<crate::device::Supervision>,
     /// What makes a carrier a reload adds (`None`: carriers are made only at start).
     pub carrier_factory: Option<Box<dyn CarrierFactory>>,
     /// Where the table thread takes the carriers a reload adds.
@@ -601,6 +602,22 @@ struct Flight {
     modulator: Vec<String>,
     /// What the report notes.
     notes: Vec<String>,
+    /// The supervisor the reload ends with, when the running one must be replaced whole
+    /// for it (`Some(None)`: the modulator is turned off). It is made before the first step
+    /// is applied and started when the last one is ([`Reloader::advance`]).
+    supervisor: Option<Option<crate::config::DevicePlan>>,
+    /// That supervisor, made and not yet started. A flight that ends before its last step
+    /// (failed, or replaced by another reload) drops it unstarted.
+    supervisor_made: Option<Made_>,
+}
+
+/// A part beside the signal path that is made and not yet in use.
+struct Made_(beside::Commit);
+
+impl std::fmt::Debug for Made_ {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("made")
+    }
 }
 
 impl Flight {
@@ -692,6 +709,15 @@ pub struct Reloader {
     /// The desired state the modulator's supervisor was last given (`None`: no supervisor):
     /// a reload of several steps gives it the last step's only.
     device_given: Option<tb_eqam::plan::DesiredState>,
+    /// The plan the modulator's supervisor that runs was made from (`None`: none runs). The
+    /// running plan may be ahead of it while a reload of several steps is in flight, or
+    /// after one failed on its way: the supervisor is replaced at a reload's last step only.
+    /// What it takes in place (its desired state, the program table's settings) is not
+    /// followed here ([`plan::supervisor_differs`] does not look at it).
+    device_running: Option<crate::config::DevicePlan>,
+    /// The reload being applied replaces the supervisor at its last step: the running one
+    /// is given nothing of the steps' plans, which are for the new one's settings.
+    replacing: bool,
     /// The host plans are loaded for (`None`: this one, read at each reload).
     pub host: Option<Host>,
     /// The experiment's file (`--experiment FILE`, GUIDE §13), read again at each reload.
@@ -730,6 +756,8 @@ impl Reloader {
             hub_sent: 0,
             hub_progress: Arc::default(),
             device_given: plant.device.as_ref().map(|d| d.desired.clone()),
+            device_running: plant.device.clone(),
+            replacing: false,
             text,
             plant,
             limits,
@@ -938,8 +966,8 @@ impl Reloader {
         }
         if !p.beside.is_empty() && self.beside.is_none() {
             hard.push(
-                "telemetry, the control API, the state file: this run has none to replace (an \
-                 offline run)"
+                "telemetry, the control API, the state file, the modulator's supervisor: this \
+                 run has none to replace (an offline run)"
                     .into(),
             );
         }
@@ -1083,7 +1111,12 @@ impl Reloader {
             r.result = Outcome::Refused;
             return r;
         }
-        if total == 1 && plans.first().is_some_and(|(p, _)| p.is_empty()) {
+        // (the supervisor is replaced whole when the one that runs was not made for the last
+        // step's settings; the running plan may already name them, after a reload that
+        // stopped on its way)
+        let final_device = plans.last().and_then(|(_, n)| n.device.clone());
+        let replace = plan::supervisor_differs(&self.device_running, &final_device);
+        if total == 1 && !replace && plans.first().is_some_and(|(p, _)| p.is_empty()) {
             r.result = Outcome::Unchanged;
             if !dry {
                 self.text = text;
@@ -1118,8 +1151,15 @@ impl Reloader {
             waiting: first_waits,
             keys: r.keys.clone(),
             applied: Vec::new(),
-            modulator: modulator_lines(held.as_ref(), last_device.as_ref()),
+            modulator: if replace {
+                // (what the new supervisor may write, as at a start)
+                beside::supervisor_lines(final_device.as_ref())
+            } else {
+                modulator_lines(held.as_ref(), last_device.as_ref())
+            },
             notes: Vec::new(),
+            supervisor: replace.then_some(final_device),
+            supervisor_made: None,
         };
         if dry {
             r.result = Outcome::Planned;
@@ -1171,15 +1211,26 @@ impl Reloader {
                 r.error = Some(if f.done() == 0 {
                     format!("{}: nothing was applied", f.at(k, &why))
                 } else {
-                    // (the supervisor follows the plan that runs)
-                    let runs = this.plant.device.as_ref().map(|d| d.desired.clone());
-                    this.give_device(runs);
+                    // (the supervisor follows the plan that runs, unless that plan is for a
+                    // supervisor with other settings: the one that runs is then left as
+                    // it is, and the next reload replaces it)
+                    let behind = plan::supervisor_differs(&this.device_running, &this.plant.device);
+                    if !behind {
+                        let runs = this.plant.device.as_ref().map(|d| d.desired.clone());
+                        this.give_device(runs);
+                    }
                     format!(
                         "{}; steps 1 to {} are applied and stay: the server runs the plan \
-                         they left, which is a whole configuration. Reload again to go on \
+                         they left, which is a whole configuration{}. Reload again to go on \
                          from it",
                         f.at(k, &why),
-                        f.done()
+                        f.done(),
+                        if behind {
+                            ", but for the modulator's supervisor, which runs on with the \
+                             settings it had (it is replaced at a reload's last step)"
+                        } else {
+                            ""
+                        }
                     )
                 });
                 Some(r)
@@ -1224,17 +1275,44 @@ impl Reloader {
             self.ids = ids;
             let last = f.steps.len() == 1;
             let mut actions = p.describe();
+            // (the supervisor the reload ends with is made before its first step is applied:
+            // one that cannot be made fails the reload with nothing applied. It is started
+            // at the last step, below)
+            if let Some(d) = f.supervisor.clone()
+                && f.supervisor_made.is_none()
+            {
+                let change = beside::BesideChange {
+                    supervisor: Some(d),
+                    ..Default::default()
+                };
+                let made = match self.beside.as_mut() {
+                    Some(b) => b.prepare(&change, &self.plant, &new),
+                    None => Err("this run has no modulator's supervisor to replace".into()),
+                };
+                match made {
+                    Ok(commit) => f.supervisor_made = Some(Made_(commit)),
+                    Err(e) => return fail(self, &f, e),
+                }
+            }
             if !p.is_empty() {
-                // (beside the signal path: what can fail is made first, while the old parts
-                // serve; put in use once the rest is applied, ended unused if the rest fails)
-                let beside = match self.beside.as_mut().filter(|_| !p.beside.is_empty()) {
-                    Some(b) => match b.prepare(&p.beside, &self.plant, &new) {
+                // (beside the signal path, the step's own: what can fail is made first,
+                // while the old parts serve; put in use once the rest is applied, ended
+                // unused if the rest fails. The supervisor is the reload's, above)
+                let own = beside::BesideChange {
+                    supervisor: None,
+                    ..p.beside.clone()
+                };
+                let beside = match self.beside.as_mut().filter(|_| !own.is_empty()) {
+                    Some(b) => match b.prepare(&own, &self.plant, &new) {
                         Ok(commit) => Some(commit),
                         Err(e) => return fail(self, &f, e),
                     },
                     None => None,
                 };
-                if let Err(e) = self.apply(&p, &new, now, &mut actions, last) {
+                self.replacing = f.supervisor.is_some();
+                let applied = self.apply(&p, &new, now, &mut actions, last);
+                self.replacing = false;
+                if let Err(e) = applied {
                     return fail(self, &f, e);
                 }
                 if let Some(commit) = beside {
@@ -1263,6 +1341,13 @@ impl Reloader {
                 st.generation += 1;
                 st.loaded_unix = now;
                 self.stats.generation.set(st.generation);
+            }
+            // (the last step is applied: the supervisor made for it takes the running one's
+            // place, with the last step's desired state)
+            if last && let Some(Made_(start)) = f.supervisor_made.take() {
+                start();
+                self.device_running.clone_from(&self.plant.device);
+                self.device_given = self.plant.device.as_ref().map(|d| d.desired.clone());
             }
             if !step.why.is_empty() {
                 f.applied.push(f.at(k, &format!("({})", step.why)));
@@ -2047,10 +2132,14 @@ impl Reloader {
         }
         // (the supervisor's desired state: the last step's, never one in between, so a
         // carrier that leaves and comes back in one reload is no drift to write)
-        if last {
+        // (nothing of it to a supervisor that this reload replaces: the steps' plans are
+        // for the new one's settings, its owner mark among them)
+        if last && !self.replacing {
             self.give_device(new.device.as_ref().map(|d| d.desired.clone()));
         }
-        if let (Some(t), Some(h)) = (&p.program_table, &self.targets.device) {
+        if let (Some(t), Some(h)) = (&p.program_table, &self.targets.device)
+            && !self.replacing
+        {
             h.set_table(*t);
         }
         if let Some(t) = &p.tables {

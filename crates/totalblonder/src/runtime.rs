@@ -2305,11 +2305,25 @@ fn make_schedule(
 /// The control API's pause of the modulator's supervisor: `POST /api/modulator/pause
 /// ?minutes=N` (30 when not given, at most a day), `POST /api/modulator/resume`, a gauge
 /// `device_paused` and `/healthz` degraded while it is paused.
-fn register_device_pause(reg: &mut Registry, pause: &crate::device::DevicePause) {
-    let p = pause.clone();
+fn register_device_pause(
+    reg: &mut Registry,
+    pause: &crate::device::DevicePause,
+    supervision: &crate::device::Supervision,
+) {
+    /// The answer while no supervisor is configured (a reload may configure one).
+    fn off() -> (&'static str, String) {
+        (
+            "404 Not Found",
+            "the modulator's supervisor is off ([modulator] enabled = false)\n".to_owned(),
+        )
+    }
+    let (p, sup) = (pause.clone(), supervision.clone());
     reg.add_action(
         "/api/modulator/pause",
         Arc::new(move |query: &str| {
+            if !sup.is_on() {
+                return off();
+            }
             let minutes = query
                 .split('&')
                 .find_map(|kv| kv.strip_prefix("minutes="))
@@ -2327,24 +2341,21 @@ fn register_device_pause(reg: &mut Registry, pause: &crate::device::DevicePause)
             }
         }),
     );
-    let p = pause.clone();
+    let (p, sup) = (pause.clone(), supervision.clone());
     reg.add_action(
         "/api/modulator/resume",
         Arc::new(move |_: &str| {
+            if !sup.is_on() {
+                return off();
+            }
             p.resume();
             tracing::info!("control: the modulator's supervisor resumed");
             ("200 OK", "resumed\n".to_owned())
         }),
     );
-    let p = pause.clone();
-    reg.add(
-        "device_paused",
-        vec![],
-        Value::Probe(Arc::new(move || u64::from(p.until().is_some()))),
-    );
-    let p = pause.clone();
+    let (p, sup) = (pause.clone(), supervision.clone());
     reg.add_health(Arc::new(move || {
-        p.until().map(|u| {
+        p.until().filter(|_| sup.is_on()).map(|u| {
             format!(
                 "the modulator's supervisor is paused for {} more seconds (POST \
                  /api/modulator/resume)",
@@ -2775,30 +2786,11 @@ pub fn run_with(
             let hup = sighup();
             // A configured supervisor that cannot start stops the start: its credentials and
             // the modulator's address, before anything else is started.
-            let device = match plant.device.clone() {
-                Some(mut d) => {
-                    let report = d.supervisor.mode == tb_eqam::supervisor::ReconcileMode::Report;
-                    let logins = read_credentials(&d.credentials_file, report)
-                        .context("the modulator's supervisor ([modulator]) cannot start")?;
-                    if d.table_patch.enabled && logins.admin.is_none() {
-                        bail!(
-                            "the modulator's supervisor ([modulator]) cannot start: the \
-                             program-table patch ([modulator.program_table] patch = true) needs \
-                             the Administrator's user name and password on lines 1 and 2 of {}",
-                            d.credentials_file.display()
-                        );
-                    }
-                    crate::device::Http::new(&d.base_url).with_context(|| {
-                        format!(
-                            "the modulator's supervisor ([device]) cannot start: {}",
-                            d.base_url
-                        )
-                    })?;
-                    d.supervisor.admin_reads = logins.web_is_admin;
-                    Some((d, logins))
-                }
+            // (what the supervisor's thread runs; a reload replaces it whole, SPEC §13.4)
+            let supervision = crate::device::Supervision::new(match &plant.device {
+                Some(d) => Some(supervisor_job(d)?),
                 None => None,
-            };
+            });
             let stop = Arc::new(AtomicBool::new(false));
             // Every thread below is started through the crew: none ends unnoticed.
             let crew = Crew::default();
@@ -3022,12 +3014,6 @@ pub fn run_with(
             })?;
             // The reload transaction (SPEC §13.4): run by this thread, below.
             let services = Arc::new(std::sync::Mutex::new(service_infos(&plant)));
-            let device_desired = device.as_ref().map(|(d, _)| {
-                crate::device::DeviceDesired::new(
-                    d.desired.clone(),
-                    crate::device::TableSettings::of(d),
-                )
-            });
             // The muxes and pacers stop last, on their own flag: after the producers have
             // stopped and every access unit they queued has gone out (SPEC §3: "a mux and its
             // pacer are the last things to stop").
@@ -3066,7 +3052,7 @@ pub fn run_with(
                         book.clone(),
                     ))),
                     services: Some(services.clone()),
-                    device: device_desired.clone(),
+                    device: Some(supervision.clone()),
                     carrier_factory: Some(Box::new(RtCarriers {
                         crew: crew.clone(),
                         stop_out: stop_out.clone(),
@@ -3174,31 +3160,28 @@ pub fn run_with(
                     .zip(&flags)
                     .map(|((id, s), own)| (id, s, own.clone())),
             );
-            if let (Some((d, logins)), Some(want)) = (device, device_desired) {
-                let g = crate::device::DeviceGauges::register(&mut reg);
+            // The modulator's supervisor: its thread runs for the life of the server and
+            // waits while there is none, since a reload may turn the modulator on. Its series
+            // are in the registry only while a supervisor is configured.
+            let supervisor = {
                 let clock = RealClock::new(epoch, stop.clone());
                 // `POST /api/modulator/pause` and `/resume` (SPEC §13.1)
                 let pause = crate::device::DevicePause::default();
-                register_device_pause(&mut reg, &pause);
+                register_device_pause(&mut reg, &pause, &supervision);
+                let series = crate::device::DeviceSeries::new(reg.handle(), &pause);
+                series.show(supervision.is_on());
+                let (sup, g) = (supervision.clone(), series.gauges());
                 // The modulator's pages are read here: what one of them does to this thread
                 // must not reach the streams, so it is started again in place.
                 threads.push(crew.respawn("device".into(), &stop, move || {
                     let _ctx = tracing::info_span!("device").entered();
-                    crate::device::run(
-                        crate::device::Supervised {
-                            base: d.base_url.clone(),
-                            credentials: logins.web.clone(),
-                            admin: logins.admin.clone(),
-                            supervisor: d.supervisor.clone(),
-                            unit: None,
-                        },
-                        &want,
-                        g.clone(),
-                        &pause,
-                        &clock,
-                    )
+                    crate::device::supervise(&sup, &g, &pause, &clock)
                 })?);
-            }
+                crate::beside::Supervisor {
+                    supervision,
+                    series,
+                }
+            };
             crate::telemetry::register_process(&mut reg);
             // The kernels with a choice (transform blocks, motion sums): 1 when those that run
             // were timed on this card, 0 when none were and the usual ones run (with a
@@ -3241,6 +3224,7 @@ pub fn run_with(
                 exporters,
                 api,
                 state,
+                supervisor,
             }));
             *locked(&shared.pacers) = (0..groups.len()).map(|_| None).collect();
             for (i, g) in groups.into_iter().enumerate() {
@@ -3387,6 +3371,45 @@ pub fn run_with(
             }
         }
     }
+}
+
+/// The modulator's supervisor of a plan (`[modulator]`), as a start and a reload make it,
+/// the same way: the credentials read from their file (in report mode the read-only
+/// account, where there is one), the Administrator's required for the program-table patch,
+/// the address resolved. A supervisor that cannot be made stops the start, or fails the
+/// reload with the running one untouched. Nothing is sent to the modulator here.
+pub fn supervisor_job(
+    d: &crate::config::DevicePlan,
+) -> anyhow::Result<(crate::device::Supervised, crate::device::DeviceDesired)> {
+    let report = d.supervisor.mode == tb_eqam::supervisor::ReconcileMode::Report;
+    let logins = read_credentials(&d.credentials_file, report)
+        .context("the modulator's supervisor ([modulator]) cannot start")?;
+    if d.table_patch.enabled && logins.admin.is_none() {
+        bail!(
+            "the modulator's supervisor ([modulator]) cannot start: the program-table patch \
+             ([modulator.program_table] patch = true) needs the Administrator's user name and \
+             password on lines 1 and 2 of {}",
+            d.credentials_file.display()
+        );
+    }
+    crate::device::Http::new(&d.base_url).with_context(|| {
+        format!(
+            "the modulator's supervisor ([modulator]) cannot start: {}",
+            d.base_url
+        )
+    })?;
+    let mut supervisor = d.supervisor.clone();
+    supervisor.admin_reads = logins.web_is_admin;
+    Ok((
+        crate::device::Supervised {
+            base: d.base_url.clone(),
+            credentials: logins.web,
+            admin: logins.admin,
+            supervisor,
+            unit: None,
+        },
+        crate::device::DeviceDesired::new(d.desired.clone(), crate::device::TableSettings::of(d)),
+    ))
 }
 
 /// Reads `user\npassword` from a credentials file (SPEC §10.1: never from the TOML).

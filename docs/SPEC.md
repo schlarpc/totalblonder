@@ -3840,8 +3840,9 @@ session first, the old stream ended cleanly with repeats to the new one (MPEG-2)
 no other switch is in progress; a program whose switch is refused (no room) tries again a
 second later. *track*: a program's audio tracks change one track at a time, each at its
 frame (below). *input*, *gates*, *member*: below. *carrier*: a carrier added or taken off
-(below). *modulator*: the supervisor's desired state, written only as `--reload --dry-run`
-says (below). *beside*: a part beside the signal path is made anew and replaces the old one
+(below). *modulator*: the supervisor's desired state, taken in place, or the supervisor
+started again with its new settings; the box is written only as `--reload --dry-run` says
+(below). *beside*: a part beside the signal path is made anew and replaces the old one
 whole; no carrier, table or stream is touched (below). *restart*: refused.
 
 **What is live, and its limits.**
@@ -4745,9 +4746,10 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
   from them. A carrier with the id, tsid or destination of one still ending is added once
   that one has ended: the server waits (2026-12-03; refused before). **The modulator** (`Plan::modulator`): the supervisor's desired state
   follows (its slot managed or not, the programs Stream Info should list, the RF plan's
-  `carriers_on`, which the load derives from the carriers), and nothing else of
-  `[modulator]` may change but `clear_slots` and `[modulator.program_table]`, whose
-  settings the supervisor's thread takes in place (§10.4). Report mode writes nothing. Apply mode keeps
+  `carriers_on`, which the load derives from the carriers), as do `clear_slots` and
+  `[modulator.program_table]`, whose settings the supervisor's thread takes in place
+  (§10.4). Any other change of `[modulator]` starts the supervisor again ("Beside the
+  signal path", below). Report mode writes nothing. Apply mode keeps
   every guard: only the slots the file names are written, each only while the box names it
   nothing or the owner's mark, after `confirm_polls` polls of drift, within the write
   limits; `clear_slots` and `write_rf_plan` stay explicit. `--reload --dry-run` lists the
@@ -4855,10 +4857,36 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
     no state file gets one the same way (every version on air is saved at once); one
     that names none any more keeps nothing from then on (`state_persisted 0`). The hub's
     tick thread takes no lock for this: it hands its write to the memory thread as before.
+  - *The modulator's supervisor* (`[modulator]`, `[tuning.modulator]`: `url`, `mode`,
+    `owner`, `credentials_file`, `level_dbmv`, the RF modules, `write_rf_plan`,
+    `status_interval_s`, `enabled`; class *modulator*; `device::Supervision`). The
+    supervisor is beside the signal path: it reads the box's pages and, in apply mode,
+    posts two forms. A change of these settings replaces it whole. First the new one is
+    made as a start makes it (`runtime::supervisor_job`, the one function of both: the
+    credentials file read, the Administrator's account required where the patch needs it,
+    the address resolved; nothing is sent). Then its thread, which runs for the life of
+    the server, ends the running supervisor between two requests (its session logged out
+    of the old address) and starts the new one. With the modulator turned off the thread
+    waits, and the supervisor's series leave the registry.
+    **The rule: a reload makes no write to the box that a restart with the same file
+    would not make.** It holds by construction: the new supervisor is the supervisor of
+    a start (`device::run` with a new `tb_eqam::controller::Controller`). It has read
+    nothing and confirmed no drift, so every guard of §10.2 stands before any write as
+    at a start: report mode never writes; apply mode writes only the slots the file
+    names, each only while the box names it nothing or the owner's mark, after
+    `confirm_polls` polls have shown the drift, within the write limits; `clear_slots`
+    and `write_rf_plan` stay explicit. The write limits count from the new supervisor's
+    start, as they do at a restart. `--reload --dry-run` lists the writes first
+    (`reload::beside::supervisor_lines`): since the new supervisor compares the box with
+    everything the file asks of it, the lines name every slot the file names and the RF
+    plan, not a difference from the running plan; what the box already holds is not
+    written. `--check --device` reads the box and gives the values. A change of the RF
+    modules that changes a carrier's rate is still refused (the carrier's rate needs a
+    restart). A pause asked through the API (`POST /api/modulator/pause`) holds for the
+    new supervisor too.
 - Refused, needing a restart: the output's time base and its interfaces' sockets
-  (`output`, pacing, interfaces), the GPU, the decoder pool, the
-  modulator's settings but
-  `clear_slots`, turning the statmux on or off, `[input]
+  (`output`, pacing, interfaces), the GPU, the decoder pool,
+  turning the statmux on or off, `[input]
   decode`, the first HLS input of a plant with no schedule file. (An experiment is not configuration:
   its own file, `--experiment`, is read again at each reload and applied at once, but for a
   passing program's passthrough block; GUIDE §13.)
@@ -4867,7 +4895,8 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
   for it in 2026-12-01 were the work to do, a load without a lock in the event's path and
   the old exporters' shutdown on a thread of its own); the control API (2026-12-03, above:
   the old listener answers the request it has before it closes, and `--reload` finds the
-  server by the file's path); the state file (2026-12-03, above). Each that stays, and why:
+  server by the file's path); the state file and the modulator's settings (2026-12-03,
+  above). Each that stays, and why:
   - *`statmux.enabled`*: it is every carrier's rate model, not a setting of it. The
     configuration's budget counts each program at its `min_kbps` or at its `max_kbps`
     (`config::load`), each mux sends video at the controller's rates or at the program's
@@ -4895,7 +4924,9 @@ consistent (`tb-ts-verify` S1 to S3, the in-process self-check); versions step b
 (`tests/reload.rs` reads the CVCT's); source_ids are never reused (the state file's check, made for every
 step's file; a program given a new source_id keeps its old one claimed); the modulator is written only as `--reload --dry-run` says,
 in apply mode, under the supervisor's guards (the supervisor's test
-`a_reloaded_desired_state_writes_only_the_slots_it_names`); no input
+`a_reloaded_desired_state_writes_only_the_slots_it_names`; for a supervisor a reload
+starts again, `tests/reload_beside.rs`: the form posts of a reload to apply mode are those
+of a server started with the same file); no input
 is refused or slated for capacity (an input a reload adds, or gives another program or a
 new one, is placed as at start: on the card's decoder, in software, or at its key frames,
 never refused). Programs added and taken off (`tests/reload.rs`
@@ -4974,7 +5005,7 @@ inherited keys are named under `defaults`.
 | `modulator.program_table.patch` | in place |  |
 | `modulator.program_table.check_interval_min` | in place |  |
 | `modulator.program_table.alarm_after_h` | in place |  |
-| `modulator.*` | restart | it changes how the modulator is reached or supervised, its owner mark or its RF plan (the supervisor is made with them at start) |
+| `modulator.*` | modulator |  |
 | `telemetry.*` | beside |  |
 | `defaults.video.format` | switch |  |
 | `defaults.video.codec` | switch |  |
@@ -5044,7 +5075,7 @@ inherited keys are named under `defaults`.
 | `tuning.guide.service_location` | tables |  |
 | `tuning.guide.placeholders` | tables |  |
 | `tuning.telemetry.*` | beside |  |
-| `tuning.modulator.*` | restart | it changes how the modulator is reached or supervised, its owner mark or its RF plan (the supervisor is made with them at start) |
+| `tuning.modulator.*` | modulator |  |
 <!-- end generated -->
 
 ## 14. Capacity estimates

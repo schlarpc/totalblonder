@@ -131,6 +131,7 @@ thread's tracks, the PMT switches, the overload governor.
 | mux | 1 per carrier | nothing (1 ms sleep) | `Mux`, the carrier's queue, its gauges, the self-check (`tb-ts-verify` on every packet, SPEC §11.2) |
 | pacer | 1 per interface | the deadline of the next datagram | sockets |
 | ingest | 1 per input | the socket | the protocol session |
+| device | 1 | the modulator (30 s a request at most); 200 ms waits while the modulator is off | the supervisor's controller and its session; a reload replaces the supervisor whole |
 | control | 1 (2 for a moment at a reload of `[control]`; 0 when off) | the listener, 200 ms at a time | reads atomics only; a reload request waits for the main thread's report; retired by a reload, it answers the request it has and ends |
 | reload-socket | 1 | its Unix socket | `totalblonder --reload`'s way in: one word, the same report |
 | main | 1 | 100 ms sleeps | signals, the crew's watch, the reload transaction (`reload::Reloader`) |
@@ -176,7 +177,10 @@ address: it asks through the reload socket (`control::ReloadSocket`, an abstract
 socket named after the configuration file's path, for the server's user and root). The
 state file (`tables::StateSlot`): the new file is written with the old one's content, then
 the slot, which every writer asks for the file under its lock, names the new one, and the
-table thread saves its versions there.
+table thread saves its versions there. The modulator's supervisor (`device::Supervision`):
+the `device` thread runs for the life of the server (it waits while the modulator is off);
+a reload gives it a new supervisor, made as a start makes one, and it ends the one it runs
+(logged out) and runs the new one.
 
 **A program added or taken off by a reload** (SPEC §13.4) starts and ends no thread either:
 it is a session in the video hub, tracks in the audio thread, ends in the input set (whose

@@ -1,5 +1,6 @@
 //! Reloads of what is beside the signal path, on a running server (SPEC §13.4, class
-//! *beside*): telemetry's exporters, the control API's listener, the state file. Each test starts the server's own binary in real time,
+//! *beside*): telemetry's exporters, the control API's listener, the state file, the
+//! modulator's supervisor. Each test starts the server's own binary in real time,
 //! two carriers into files, reloads it with `totalblonder --reload` as an operator does, and
 //! shows two things: the new setting is in effect and the old one is not; and the carriers'
 //! streams across the reload have no fault (`tb-ts-verify` at S1 to S3 over each carrier's
@@ -521,6 +522,392 @@ fn the_state_file_moves() {
     // adds a program does the same with no state file moved; it is the add's, not the
     // move's, and is recorded in docs/STATUS.md §1.6r)
     server.stop_and_check(&["S4 SECT-VERSION-NOOP"]);
+}
+
+/// One request the stand-in for the modulator took.
+#[derive(Debug, Clone)]
+struct BoxRequest {
+    at: Instant,
+    /// `GET /cgi-bin/status.cgi`, without the query.
+    what: String,
+    /// The query and the body's fields, sorted, without the session id.
+    fields: Vec<String>,
+}
+
+impl BoxRequest {
+    /// A form post other than the login: a write to the box.
+    fn is_write(&self) -> bool {
+        self.what.starts_with("POST") && !self.what.contains("login.cgi")
+    }
+
+    fn field(&self, key: &str) -> Option<&str> {
+        self.fields
+            .iter()
+            .find_map(|f| f.strip_prefix(key)?.strip_prefix('='))
+    }
+}
+
+/// A stand-in for the modulator's web interface, as far as the supervisor's thread needs
+/// it (as `tests/table_patch.rs` has one): the saved pages of `crates/tb-eqam/tests/
+/// fixtures`, the status page that shows slot 1 as `TB1` and slot 9 as `TB9`, with the
+/// uptime of the moment. It keeps every request. A form post changes nothing on it: what
+/// the supervisor posts is what the test reads.
+#[derive(Clone)]
+struct BoxDouble {
+    base: String,
+    got: Arc<Mutex<Vec<BoxRequest>>>,
+}
+
+impl BoxDouble {
+    fn start() -> BoxDouble {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tb-eqam/tests/fixtures");
+        let page = move |name: &str| std::fs::read(fixtures.join(name)).unwrap();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let b = BoxDouble {
+            base: format!("http://{}", l.local_addr().unwrap()),
+            got: Arc::default(),
+        };
+        let got = b.got.clone();
+        let booted = Instant::now() - Duration::from_secs(6 * 86_400);
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let (head, body) = loop {
+                    if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..i]).into_owned();
+                        let len: usize = head
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse().ok())?
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= i + 4 + len {
+                            let body = String::from_utf8_lossy(&buf[i + 4..i + 4 + len]);
+                            break (head, body.into_owned());
+                        }
+                    }
+                    match s.read(&mut chunk) {
+                        Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+                        _ => break (String::from_utf8_lossy(&buf).into_owned(), String::new()),
+                    }
+                };
+                let line = head.lines().next().unwrap_or("");
+                let mut parts = line.split_whitespace();
+                let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                let (path, query) = target.split_once('?').unwrap_or((target, ""));
+                let mut fields: Vec<String> = query
+                    .split('&')
+                    .chain(body.split('&'))
+                    .filter(|f| !f.is_empty() && !f.starts_with("session_id="))
+                    .map(str::to_owned)
+                    .collect();
+                fields.sort();
+                let logout = fields.iter().any(|f| f == "logout=1");
+                got.lock().unwrap().push(BoxRequest {
+                    at: Instant::now(),
+                    what: format!("{method} {path}"),
+                    fields,
+                });
+                let name = if path.ends_with("/login.cgi") && method == "POST" {
+                    "login_post.html".to_owned()
+                } else if path.ends_with("/login.cgi") {
+                    "login.cgi.html".to_owned()
+                } else if path.ends_with("/statusedit.cgi") && method == "GET" {
+                    "statusedit.cgi.html".to_owned()
+                } else if path.ends_with("/status.cgi") || path.ends_with("/statusedit.cgi") {
+                    "status.cgi_slots1_9.html".to_owned()
+                } else if path.ends_with("/qamconfig.cgi") {
+                    let m = (1..=4)
+                        .find(|m| target.contains(&format!("slotNumber={m}")))
+                        .unwrap_or(1);
+                    format!("qamconfig.cgi_slot{m}.html")
+                } else {
+                    let n = path.rsplit('/').next().unwrap_or("");
+                    format!("{n}.html")
+                };
+                let body = if logout {
+                    b"<html><head><title>Logged Out</title></head><body></body></html>".to_vec()
+                } else {
+                    match std::fs::exists(
+                        Path::new(env!("CARGO_MANIFEST_DIR"))
+                            .join("../tb-eqam/tests/fixtures")
+                            .join(&name),
+                    ) {
+                        Ok(true) if name == "statusedit.cgi.html" => edit_form(&page(&name)),
+                        Ok(true) => with_uptime(&page(&name), booted.elapsed()),
+                        _ => Vec::new(),
+                    }
+                };
+                let _ = s.write_all(b"HTTP/1.0 200 OK\r\n\r\n");
+                let _ = s.write_all(&body);
+            }
+        });
+        b
+    }
+
+    fn since(&self, since: Instant) -> Vec<BoxRequest> {
+        let got = self.got.lock().unwrap();
+        got.iter().filter(|r| r.at >= since).cloned().collect()
+    }
+
+    /// The users that logged in since `since`, in order.
+    fn logins(&self, since: Instant) -> Vec<String> {
+        self.since(since)
+            .iter()
+            .filter(|r| r.what == "POST /cgi-bin/login.cgi")
+            .filter_map(|r| r.field("txtUserName").map(str::to_owned))
+            .collect()
+    }
+
+    fn logouts(&self, since: Instant) -> usize {
+        self.since(since)
+            .iter()
+            .filter(|r| r.fields.iter().any(|f| f == "logout=1"))
+            .count()
+    }
+
+    /// The writes since `since`: each form post but the logins, with its fields.
+    fn writes(&self, since: Instant) -> Vec<String> {
+        self.since(since)
+            .iter()
+            .filter(|r| r.is_write())
+            .map(|r| format!("{} {}", r.what, r.fields.join("&")))
+            .collect()
+    }
+}
+
+/// The stream table's edit form with the rows the status page shows (slot 1 `TB1`, slot 9
+/// `TB9`; the saved form is of a box with no stream), as `tb-eqam`'s own stand-in fills it.
+fn edit_form(page: &[u8]) -> Vec<u8> {
+    let mut s = String::from_utf8_lossy(page).into_owned();
+    for n in [1, 9] {
+        let was = format!("name=\"streamGroupAddress{n}\" maxlength=\"27\" size=\"30\" value=\"\"");
+        assert!(s.contains(&was), "the saved form has no empty row {n}");
+        s = s.replace(
+            &was,
+            &format!(
+                "name=\"streamGroupAddress{n}\" maxlength=\"27\" size=\"30\" \
+                 value=\"UDP://239.10.0.{n}:5000\""
+            ),
+        );
+        s = s.replace(
+            &format!("name=\"streamName{n}\" maxlength=\"10\" size=\"12\" value=\"\""),
+            &format!("name=\"streamName{n}\" maxlength=\"10\" size=\"12\" value=\"TB{n}\""),
+        );
+    }
+    s.into_bytes()
+}
+
+/// The page with its header's uptime (`Uptime: 6d 17h 50m 6s</td>`) replaced. The saved
+/// pages are ISO 8859-1, so this works on bytes.
+fn with_uptime(page: &[u8], up: Duration) -> Vec<u8> {
+    let s = up.as_secs();
+    let now = format!(
+        "Uptime: {}d {}h {}m {}s",
+        s / 86_400,
+        s / 3600 % 24,
+        s / 60 % 60,
+        s % 60
+    );
+    let find = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).position(|w| w == needle);
+    let Some(start) = find(page, b"Uptime: ") else {
+        return page.to_vec();
+    };
+    let Some(len) = find(&page[start..], b"</td>") else {
+        return page.to_vec();
+    };
+    [&page[..start], now.as_bytes(), &page[start + len..]].concat()
+}
+
+/// How long the test watches a supervisor in apply mode for its write: it polls every 10 s
+/// (the least the configuration takes) and writes after two polls have shown the drift.
+const WRITE_WINDOW: Duration = Duration::from_secs(45);
+
+/// SPEC §13.4, §10.2: `[modulator]` changes by a reload that replaces the supervisor whole,
+/// within every guard, and makes no write a restart with the same file would not make.
+/// The box is a stand-in that shows slot 1 named `TB1`; the file clears slot 1.
+///
+/// - Report mode at address A: the supervisor logs in as the read-only account, and
+///   writes nothing.
+/// - A reload names address B: it logs out of A, which hears nothing more, and logs in at
+///   B as the read-only account. Nothing is written.
+/// - `--reload --dry-run` of apply mode lists the write (slot 1 cleared) and that the RF
+///   plan is not written; nothing changes.
+/// - A reload to apply mode: it logs in at B as the Administrator, and after two polls
+///   posts the stream table's form, once. That is what a server started with the same file
+///   posts to a box of its own in the same time (shown at the end).
+/// - A reload to another owner mark, still in apply mode: slot 1 is `TB1`, not the new
+///   mark's, so nothing is written.
+/// - The modulator turned off: logged out, nothing more asked, its series gone.
+///
+/// The carriers are clean throughout.
+#[test]
+#[ignore = "a real-time server: run by hand, see the module documentation (about 3 minutes)"]
+fn the_modulators_supervisor_follows_its_settings() {
+    let (gpu, _card) = gpu();
+    let dir = tempfile::tempdir().unwrap();
+    let control = free_port();
+    let (a, b, c) = (BoxDouble::start(), BoxDouble::start(), BoxDouble::start());
+    let creds = dir.path().join("eqam");
+    std::fs::write(&creds, "Admin\npw\nGuest\npw\n").unwrap();
+    let modulator = |base: &str, more: &str| {
+        format!(
+            "[modulator]\nenabled = true\nurl = \"{base}\"\ncredentials_file = \"{}\"\n\
+             level_dbmv = 40\nclear_slots = [1]\n{more}\n\
+             [modulator.program_table]\npatch = false\n\
+             [[modulator.rf_module]]\nfirst_rf_channel = 2\n\
+             [[modulator.rf_module]]\nfirst_rf_channel = 10\n\
+             [[modulator.rf_module]]\nfirst_rf_channel = 6\n\
+             [[modulator.rf_module]]\nfirst_rf_channel = 140\n\
+             [tuning.modulator]\nstatus_interval_s = 10\n",
+            creds.display()
+        )
+    };
+    let text = |control: SocketAddr, dir: &Path, m: &str| {
+        plant(dir, &gpu, &format!("[control]\nbind = \"{control}\"\n{m}"))
+    };
+    let t0 = Instant::now();
+    let server = Server::start(
+        dir.path(),
+        &gpu,
+        &text(control, dir.path(), &modulator(&a.base, "")),
+        control,
+    );
+    assert!(wait_for(Duration::from_secs(20), || a.logins(t0) == ["Guest"]));
+    let (_, metrics) = http(control, "GET", "/api/metrics").unwrap();
+    assert!(metrics.contains("device_alarms_total"), "{metrics}");
+
+    // the address: out of A, in at B, the same account
+    let t1 = Instant::now();
+    let r = server.reload(&text(control, dir.path(), &modulator(&b.base, "")));
+    assert!(r.ok && r.text.contains("reload applied"), "{}", r.text);
+    assert!(
+        r.text
+            .contains(&format!("the supervisor at {} in report mode", b.base))
+            && r.text.contains("(report mode): no write"),
+        "{}",
+        r.text
+    );
+    assert!(wait_for(Duration::from_secs(40), || a.logouts(t1) == 1));
+    assert!(wait_for(Duration::from_secs(20), || b.logins(t1) == ["Guest"]));
+    let a_left = Instant::now();
+
+    // the dry run of apply mode: the write is listed, nothing changes
+    std::fs::write(
+        &server.config,
+        text(control, dir.path(), &modulator(&b.base, "mode = \"apply\"")),
+    )
+    .unwrap();
+    let r = server.ask(&["--dry-run"]);
+    assert!(r.ok && r.text.contains("reload planned"), "{}", r.text);
+    assert!(
+        r.text.contains(
+            "would apply: modulator (apply mode): stream table write, where the box differs: \
+             slot 1: cleared (clear_slots) (after 2 polls"
+        ) && r
+            .text
+            .contains("the RF plan is not written (write_rf_plan = false)"),
+        "{}",
+        r.text
+    );
+
+    // apply mode: the Administrator logs in at B, and the one write follows two polls
+    let t2 = Instant::now();
+    let r = server.ask(&[]);
+    assert!(r.ok && r.text.contains("reload applied"), "{}", r.text);
+    assert!(wait_for(Duration::from_secs(40), || b.logins(t2) == ["Admin"]));
+    assert_eq!(b.logins(t1), ["Guest", "Admin"], "no login but these two");
+    std::thread::sleep(WRITE_WINDOW.saturating_sub(t2.elapsed()));
+    let by_reload = b.writes(t0);
+    eprintln!("apply mode by reload wrote: {by_reload:#?}");
+    for l in server.log().lines().filter(|l| l.contains("device write")) {
+        eprintln!("  {l}");
+    }
+    // the one write: the stream table's form, slot 1 cleared, slot 9 (not named by the
+    // file) posted back as the box holds it
+    assert_eq!(by_reload.len(), 1, "{by_reload:?}");
+    assert!(
+        by_reload[0].starts_with("POST /cgi-bin/statusedit.cgi "),
+        "{by_reload:?}"
+    );
+    assert!(
+        by_reload[0].contains("streamName1=&") && by_reload[0].contains("streamName9=TB9"),
+        "{by_reload:?}"
+    );
+    assert!(
+        a.writes(t0).is_empty(),
+        "report mode wrote: {:?}",
+        a.writes(t0)
+    );
+    assert!(
+        b.since(t1)
+            .iter()
+            .filter(|r| r.at < t2)
+            .all(|r| !r.is_write()),
+        "report mode wrote at B"
+    );
+
+    // another owner mark: slot 1 is TB1, not LAB's: no write
+    let t3 = Instant::now();
+    let r = server.reload(&text(
+        control,
+        dir.path(),
+        &modulator(&b.base, "mode = \"apply\"\nowner = \"LAB\""),
+    ));
+    assert!(r.ok && r.text.contains("owner mark LAB"), "{}", r.text);
+    assert!(wait_for(Duration::from_secs(40), || b.logins(t3) == ["Admin"]));
+    std::thread::sleep(Duration::from_secs(35).saturating_sub(t3.elapsed()));
+    assert!(
+        b.writes(t3).is_empty(),
+        "a slot that is not ours was written: {:?}",
+        b.writes(t3)
+    );
+
+    // off: logged out, nothing more asked, its series and its pause gone
+    let t4 = Instant::now();
+    let r = server.reload(&text(control, dir.path(), ""));
+    assert!(
+        r.ok && r.text.contains("the supervisor stops; no write"),
+        "{}",
+        r.text
+    );
+    assert!(wait_for(Duration::from_secs(40), || b.logouts(t4) == 1));
+    let quiet = Instant::now();
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(b.since(quiet).is_empty() && a.since(a_left).is_empty());
+    let (_, metrics) = http(control, "GET", "/api/metrics").unwrap();
+    assert!(!metrics.contains("device_"), "{metrics}");
+    let (code, _) = http(control, "POST", "/api/modulator/pause").unwrap();
+    assert_eq!(code, 404);
+    server.stop_and_check(&[]);
+
+    // a restart with the file of apply mode, at a box of its own: the same writes
+    let dir2 = tempfile::tempdir().unwrap();
+    let control2 = free_port();
+    let t5 = Instant::now();
+    let server = Server::start(
+        dir2.path(),
+        &gpu,
+        &text(
+            control2,
+            dir2.path(),
+            &modulator(&c.base, "mode = \"apply\""),
+        ),
+        control2,
+    );
+    std::thread::sleep(WRITE_WINDOW.saturating_sub(t5.elapsed()));
+    let by_restart = c.writes(t5);
+    eprintln!("apply mode by restart wrote: {by_restart:#?}");
+    assert_eq!(c.logins(t5), ["Admin"]);
+    assert_eq!(
+        by_reload, by_restart,
+        "a reload wrote what a restart does not"
+    );
+    server.stop_and_check(&[]);
 }
 
 /// One request an OTLP collector took: when, its path, and its body (protobuf: the strings

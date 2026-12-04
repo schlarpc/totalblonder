@@ -17,6 +17,36 @@ pub struct Parts {
     pub api: crate::control::Api,
     /// The state file, as its users reach it.
     pub state: crate::tables::StateSlot,
+    /// The modulator's supervisor.
+    pub supervisor: Supervisor,
+}
+
+/// The modulator's supervisor as a reload replaces it whole (`[modulator]`,
+/// `[tuning.modulator]`; SPEC §13.4, §10.2): what its thread runs
+/// ([`crate::device::Supervision`]) and its series in the registry.
+pub struct Supervisor {
+    /// What the supervisor's thread runs.
+    pub supervision: crate::device::Supervision,
+    /// Its series, in the registry while a supervisor is configured.
+    pub series: crate::device::DeviceSeries,
+}
+
+impl Supervisor {
+    /// Makes the supervisor of `new` (`None`: the modulator is turned off) as a start makes
+    /// it (`runtime::supervisor_job`: its credentials read, its address resolved; nothing
+    /// is sent to the modulator); the commit has the thread end the running supervisor,
+    /// which logs out, and run this one.
+    pub fn prepare(&mut self, new: Option<&crate::config::DevicePlan>) -> Result<Commit, String> {
+        let job = match new {
+            Some(d) => Some(crate::runtime::supervisor_job(d).map_err(|e| format!("{e:#}"))?),
+            None => None,
+        };
+        let (supervision, series) = (self.supervision.clone(), self.series.clone());
+        Ok(Box::new(move || {
+            series.show(job.is_some());
+            supervision.replace(job);
+        }))
+    }
 }
 
 impl Beside for Parts {
@@ -49,6 +79,9 @@ impl Beside for Parts {
                     .prepare(path.clone(), &crate::runtime::source_ids(running))
                     .map_err(|e| format!("[state] file: {e}"))?,
             );
+        }
+        if let Some(d) = &change.supervisor {
+            commits.push(self.supervisor.prepare(d.as_ref())?);
         }
         Ok(Box::new(move || {
             for c in commits {

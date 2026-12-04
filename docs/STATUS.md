@@ -2062,10 +2062,13 @@ Verus contract (`tb-pool/src/ledger.rs`, `Decoders::start`).
 
 ### 1.6t Reloads beside the signal path (2026-12-03) **[built; measured on bagel, not on the plant]**
 
-SPEC §13.4 (class *beside*); GUIDE §15. Settings that carry none of a carrier's bits needed
-a restart, which takes every carrier off the air for seconds. They now change by a reload.
-Each part is made anew while the old one serves and then replaces it whole
-(`reload/beside.rs`, `beside.rs`).
+SPEC §13.4 (class *beside*, and *modulator*); GUIDE §15. Settings that carry none of a
+carrier's bits needed a restart, which takes every carrier off the air for seconds. They
+now change by a reload: telemetry, the control API, the state file, the modulator
+supervisor's settings. Each part is made anew while the old one serves and then replaces it
+whole (`reload/beside.rs`, `beside.rs`). The tests below start the server's own binary in
+real time and reload it with `totalblonder --reload`; the four together take about seven
+minutes on bagel with the card.
 
 - **Telemetry** (`[telemetry]`, `[tuning.telemetry]`). The layer of the process's one
   subscriber reads its sink and level through one lock-free load (`arc_swap`); a reload
@@ -2116,8 +2119,9 @@ Each part is made anew while the old one serves and then replaces it whole
   - Unit tests (`control.rs`): the same move with the main thread's part inside the
     request; a move made and not committed closes the new listener; the reload socket by
     path.
-  - Not run: the NixOS unit's `ExecReload` on a host (the module's evaluation is checked;
-    whether the unit's sandbox lets `ExecReload` reach the abstract socket is not).
+  - Not run: the NixOS unit's `ExecReload` on a host, and the flake's `module-eval` check
+    (the two Nix files parse). Whether the unit's sandbox lets `ExecReload` reach the
+    abstract socket is not known.
 - **The state file** (`[state] file`). Its users ask a slot for the file when they write;
   a move writes the new file with the old one's content, then names it.
   - **On a running server** (`tests/reload_beside.rs` `the_state_file_moves`, HIP on
@@ -2140,6 +2144,37 @@ Each part is made anew while the old one serves and then replaces it whole
     count S1 to S3 only.
   - Not run: a move on the plant; a move during `POST /api/gpu/calibrate` (the choice
     follows the file by the code; not tested).
+- **The modulator's supervisor** (`[modulator]`, `[tuning.modulator]`: the address, the
+  mode, the owner mark, the RF plan, the write settings, on and off). The supervisor's
+  thread ends the supervisor it runs (logged out) and starts one made as a start makes it.
+  A reload makes no write a restart with the same file would not make.
+  - **On a running server** (`tests/reload_beside.rs`
+    `the_modulators_supervisor_follows_its_settings`, HIP on bagel; the box is a stand-in
+    in the test that serves the saved pages, slot 1 named `TB1`, and keeps every request;
+    the file clears slot 1; `status_interval_s = 10`). Report mode at address A: one login,
+    as the read-only account, no form posted. A reload to address B: one logout at A, which
+    was asked nothing more; one login at B, read-only; no form posted. The dry run of apply
+    mode listed `stream table write, where the box differs: slot 1: cleared (clear_slots)`
+    and that the RF plan is not written; nothing changed. The reload to apply mode: one
+    login at B as the Administrator, and in 45 s one post of the stream table's form, slot
+    1 cleared and slot 9 (not named by the file) posted back as the box holds it. A server
+    started with the same file against a stand-in of its own posted the same form, field
+    for field, in the same time. A reload to owner mark `LAB`, still in apply mode: nothing
+    posted in 35 s (slot 1 is `TB1`, not `LAB`'s). The modulator turned off: one logout,
+    nothing asked after it, the `device_` series gone, the pause answering 404. Each
+    `--reload` took 40 to 100 ms. Both carriers over the run: `tb-ts-verify` S1 to S3 0,
+    no finding of the self-check, no access unit dropped, no pacer slot skipped or stale.
+  - An earlier run of the same test, made while this crate's whole test suite ran on the
+    machine, had the self-check's `PCR-ACCURACY` on carrier 2 for 0.3 s, 30 s into the
+    run and not at a reload. The run above was made with nothing else of ours running.
+    The real-time tests have no real-time scheduling here (`LimitRTPRIO` is not given to
+    a test), so load on the machine shows in them.
+  - Unit tests: the thread logs out of one address and in at another with another
+    account, waits with none, and posts nothing (`device.rs`); the plan and the lines of
+    each change (`reload/plan.rs`).
+  - Not run: the real modulator (nothing was sent to it); `write_rf_plan` against a
+    stand-in (the lines are tested, the write is `tb-eqam`'s own tests'); a reload while
+    the supervisor is paused; the program-table patch across a replaced supervisor.
 
 ### 1.7 The modulator
 

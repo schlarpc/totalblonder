@@ -250,6 +250,15 @@ impl DeviceGauges {
         }
     }
 
+    /// Every series back to nothing measured, the alarm count to 0: no supervisor runs, or a
+    /// new one starts.
+    fn clear(&self) {
+        for (g, _) in self.series.values() {
+            g.clear();
+        }
+        self.alarms.set(0);
+    }
+
     /// Copies the samples into the registered series: a carrier's only for the slots
     /// `assigned` (the desired state's), the other slots' cleared; others are ignored. A
     /// series of the program-table patch that has no sample has nothing again (the patch
@@ -271,6 +280,52 @@ impl DeviceGauges {
                 // Every device value is a count, a flag or a positive reading.
                 g.set(x.value.max(0.0) as u64);
             }
+        }
+    }
+}
+
+/// The supervisor's series as the registry has them: there while a supervisor is configured,
+/// and not while the modulator is off (a reload turns it on and off).
+#[derive(Debug, Clone)]
+pub struct DeviceSeries {
+    group: crate::control::SeriesGroup,
+    series: Vec<crate::control::Series>,
+    gauges: DeviceGauges,
+}
+
+impl DeviceSeries {
+    /// The supervisor's series ([`DeviceGauges`], and `device_paused` of `pause`), to be
+    /// shown in `group` (the registry's own series, [`Registry::handle`]).
+    pub fn new(group: crate::control::SeriesGroup, pause: &DevicePause) -> Self {
+        let mut own = Registry::default();
+        let gauges = DeviceGauges::register(&mut own);
+        let p = pause.clone();
+        own.add(
+            "device_paused",
+            vec![],
+            crate::control::Value::Probe(std::sync::Arc::new(move || {
+                u64::from(p.until().is_some())
+            })),
+        );
+        DeviceSeries {
+            group,
+            series: own.series(),
+            gauges,
+        }
+    }
+
+    /// The gauges the supervisor's thread sets.
+    pub fn gauges(&self) -> DeviceGauges {
+        self.gauges.clone()
+    }
+
+    /// Puts the series in the registry (`on`), or takes them out.
+    pub fn show(&self, on: bool) {
+        let values: Vec<crate::control::Value> =
+            self.series.iter().map(|s| s.value.clone()).collect();
+        self.group.retire_values(&values);
+        if on {
+            self.group.add(self.series.clone());
         }
     }
 }
@@ -386,6 +441,101 @@ impl DeviceDesired {
     }
 }
 
+/// What the supervisor's thread runs, as the running plan has it (`[modulator]`): a
+/// supervisor with its settings and desired state, or none (the modulator is off). A reload
+/// that changes how the modulator is reached or supervised (its address, mode, owner mark,
+/// RF plan, write settings, credentials file; on and off) replaces it whole (SPEC §13.4,
+/// §10.2): the thread ends the supervisor it runs, which logs its session out, and starts
+/// one with the new settings exactly as a start of the server does ([`supervise`]).
+///
+/// So a reload writes nothing to the box that a restart with the same file would not: the
+/// new supervisor begins as one begins at a start, with no drift confirmed and nothing
+/// read; every guard of `tb_eqam::supervisor` stands between it and a write (report mode
+/// writes nothing; apply mode writes only the slots the file names, only while the box
+/// names them nothing or this server's owner mark, after `confirm_polls` polls, within the
+/// write limits; the RF plan only with `write_rf_plan`).
+#[derive(Debug, Clone, Default)]
+pub struct Supervision(std::sync::Arc<std::sync::Mutex<(u64, Option<Job>)>>);
+
+/// A supervisor to run: what it is started with, and its desired state.
+type Job = (Supervised, DeviceDesired);
+
+impl Supervision {
+    /// The supervisor of the start (`None`: the modulator is off).
+    pub fn new(job: Option<Job>) -> Self {
+        Supervision(std::sync::Arc::new(std::sync::Mutex::new((0, job))))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, (u64, Option<Job>)> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Replaces the supervisor whole (a reload; `None`: it stops and none is started).
+    pub fn replace(&self, job: Option<Job>) {
+        let mut g = self.lock();
+        *g = (g.0 + 1, job);
+    }
+
+    /// Its generation (one more per [`Supervision::replace`]) and the supervisor to run.
+    pub fn get(&self) -> (u64, Option<Job>) {
+        self.lock().clone()
+    }
+
+    /// The generation alone.
+    pub fn generation(&self) -> u64 {
+        self.lock().0
+    }
+
+    /// Whether a supervisor is to run.
+    pub fn is_on(&self) -> bool {
+        self.lock().1.is_some()
+    }
+
+    /// Gives the running supervisor a new desired state ([`DeviceDesired::set`]); nothing
+    /// when there is none.
+    pub fn set(&self, d: DesiredState) {
+        if let Some((_, want)) = &self.lock().1 {
+            want.set(d);
+        }
+    }
+
+    /// Gives the running supervisor the program table's settings
+    /// ([`DeviceDesired::set_table`]); nothing when there is none.
+    pub fn set_table(&self, t: TableSettings) {
+        if let Some((_, want)) = &self.lock().1 {
+            want.set_table(t);
+        }
+    }
+}
+
+/// The supervisor's thread for the life of the server: runs the supervisor [`Supervision`]
+/// names, and when a reload replaces it, ends that one (its session logged out) and runs
+/// the new one; with none, waits. Returns when the clock stops, and when a supervisor
+/// ended by itself (it could not start): the caller starts this again after a wait
+/// (`Crew::respawn`).
+pub fn supervise(sup: &Supervision, gauges: &DeviceGauges, pause: &DevicePause, clock: &dyn Clock) {
+    while !clock.stopping() {
+        let (generation, job) = sup.get();
+        let replaced = || sup.generation() != generation;
+        match job {
+            Some((setup, want)) => {
+                run_until(setup, &want, gauges.clone(), pause, clock, &replaced);
+                // (what the old supervisor measured is not the new one's)
+                gauges.clear();
+                if !replaced() {
+                    return;
+                }
+                tracing::info!("device: the supervisor's settings follow a reload");
+            }
+            None => {
+                while !clock.stopping() && !replaced() {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }
+        }
+    }
+}
+
 /// What the supervisor's thread is started with.
 #[derive(Debug, Clone)]
 pub struct Supervised {
@@ -477,6 +627,19 @@ pub fn run(
     gauges: DeviceGauges,
     pause: &DevicePause,
     clock: &dyn Clock,
+) {
+    run_until(setup, want_desired, gauges, pause, clock, &|| false);
+}
+
+/// [`run`], which also ends (and logs out) once `replaced` says the supervisor's settings
+/// have been replaced: looked at between two requests, and every half second while it waits.
+fn run_until(
+    setup: Supervised,
+    want_desired: &DeviceDesired,
+    gauges: DeviceGauges,
+    pause: &DevicePause,
+    clock: &dyn Clock,
+    replaced: &dyn Fn() -> bool,
 ) {
     let Supervised {
         base,
@@ -603,7 +766,7 @@ pub fn run(
     };
     // the control API's pause, as the supervisor was last told it
     let mut paused: Option<Instant> = None;
-    while !clock.stopping() {
+    while !clock.stopping() && !replaced() {
         let now = t0.elapsed();
         // (a reload's desired state: the programs each stream carries, SPEC §13.4)
         if let Some((g, d)) = want_desired.newer(seen) {
@@ -686,7 +849,7 @@ pub fn run(
             && let Some(visit) = ctl.table_patch_run(t0.elapsed())
         {
             let began = Instant::now();
-            let report = link.visit(visit, &|| clock.stopping());
+            let report = link.visit(visit, &|| clock.stopping() || replaced());
             log_visit(&report, began.elapsed());
             let acts = ctl.table_patch_finished(t0.elapsed(), &report);
             gauges.alarms.set(log(acts));
@@ -1077,6 +1240,163 @@ mod tests {
             Some("GET /cgi-bin/status.cgi?logout=1&session_id=123456789 HTTP/1.0"),
             "{lines:?}"
         );
+    }
+
+    /// A stand-in for the box's web interface that logs every request line (and the login's
+    /// user): its address, the lines, and the flag that ends it.
+    fn box_stub() -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        const LOGIN: &str = "<html><head><title>Login</title></head><body><form>\
+            <input type=\"hidden\" name=\"session_id\" value=\"123456789\"></form></body></html>";
+        const WELCOME: &str = "<html><head><title>Welcome</title><meta http-equiv=\"refresh\" \
+            content=\"1;url=status.cgi?session_id=123456789\"></head><body></body></html>";
+        const OTHER: &str = "<html><head><title>Logged Out</title></head><body></body></html>";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let done = Arc::new(AtomicBool::new(false));
+        let (seen, over) = (lines.clone(), done.clone());
+        std::thread::spawn(move || {
+            while !over.load(Ordering::Relaxed) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                s.set_read_timeout(Some(Duration::from_millis(300)))
+                    .unwrap();
+                let mut head = Vec::new();
+                let mut buf = [0u8; 1024];
+                // (the whole request: a POST's body follows its head)
+                while let Ok(n) = s.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    head.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&head);
+                    if text.starts_with("GET") && text.contains("\r\n\r\n") {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&head).into_owned();
+                let mut line = text.lines().next().unwrap_or("").to_owned();
+                let page = if line.starts_with("GET /cgi-bin/login.cgi") {
+                    LOGIN
+                } else if line.starts_with("POST /cgi-bin/login.cgi") {
+                    let user = text
+                        .split(['&', '\n'])
+                        .find_map(|f| f.trim().strip_prefix("txtUserName="))
+                        .unwrap_or("?");
+                    line = format!("{line} user={user}");
+                    WELCOME
+                } else {
+                    OTHER
+                };
+                seen.lock().unwrap().push(line);
+                let _ = s.write_all(format!("HTTP/1.0 200 OK\r\n\r\n{page}").as_bytes());
+            }
+        });
+        (base, lines, done)
+    }
+
+    /// SPEC §13.4, §10.2: a reload replaces the supervisor whole. The thread ends the
+    /// supervisor it runs, which logs its session out of the old address, and starts one
+    /// with the new settings: it logs in at the new address with the new account, and the
+    /// old address hears nothing more. With none to run it waits, and starts one when it is
+    /// given one. No request but the logins is a POST: nothing is written.
+    #[test]
+    fn a_replaced_supervisor_logs_out_and_starts_again_elsewhere() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (base_a, lines_a, done_a) = box_stub();
+        let (base_b, lines_b, done_b) = box_stub();
+        let d = crate::config::load(&crate::config::tests::example_with_modulator())
+            .unwrap()
+            .device
+            .unwrap();
+        let job = |base: &str, user: &str| -> Job {
+            (
+                Supervised {
+                    base: base.to_owned(),
+                    credentials: Credentials::new(user, "pw").unwrap(),
+                    admin: None,
+                    supervisor: d.supervisor.clone(),
+                    unit: None,
+                },
+                DeviceDesired::new(d.desired.clone(), TableSettings::of(&d)),
+            )
+        };
+        let sup = Supervision::new(Some(job(&base_a, "Guest")));
+        let stop = Arc::new(AtomicBool::new(false));
+        let clock = crate::time::RealClock::new(Instant::now(), stop.clone());
+        let s2 = sup.clone();
+        let runner = std::thread::spawn(move || {
+            supervise(
+                &s2,
+                &DeviceGauges::default(),
+                &DevicePause::default(),
+                &clock,
+            )
+        });
+        let wait = |l: &std::sync::Mutex<Vec<String>>, what: &str| {
+            let until = Instant::now() + Duration::from_secs(20);
+            while Instant::now() < until {
+                if l.lock().unwrap().iter().any(|x| x.contains(what)) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            false
+        };
+        assert!(wait(
+            &lines_a,
+            "POST /cgi-bin/login.cgi HTTP/1.0 user=Guest"
+        ));
+        assert!(lines_b.lock().unwrap().is_empty());
+        // replaced: to the other address, with another account
+        sup.replace(Some(job(&base_b, "Admin")));
+        assert!(wait(&lines_a, "logout=1"), "{:?}", lines_a.lock().unwrap());
+        assert!(wait(
+            &lines_b,
+            "POST /cgi-bin/login.cgi HTTP/1.0 user=Admin"
+        ));
+        let heard = lines_a.lock().unwrap().len();
+        // none: logged out of B, and nobody is asked anything
+        sup.replace(None);
+        assert!(wait(&lines_b, "logout=1"), "{:?}", lines_b.lock().unwrap());
+        let quiet = lines_b.lock().unwrap().len();
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(
+            lines_a.lock().unwrap().len(),
+            heard,
+            "the old address hears nothing more"
+        );
+        assert_eq!(lines_b.lock().unwrap().len(), quiet);
+        // and one again
+        sup.replace(Some(job(&base_a, "Guest")));
+        let until = Instant::now() + Duration::from_secs(20);
+        while lines_a.lock().unwrap().len() == heard && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(lines_a.lock().unwrap().len() > heard);
+        stop.store(true, Ordering::Relaxed);
+        runner.join().unwrap();
+        for l in [&lines_a, &lines_b] {
+            let l = l.lock().unwrap();
+            assert!(
+                l.iter()
+                    .all(|x| !x.starts_with("POST") || x.starts_with("POST /cgi-bin/login.cgi")),
+                "{l:?}"
+            );
+        }
+        done_a.store(true, Ordering::Relaxed);
+        done_b.store(true, Ordering::Relaxed);
     }
 
     #[test]

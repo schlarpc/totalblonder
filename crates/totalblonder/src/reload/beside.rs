@@ -4,7 +4,8 @@
 //!
 //! The reload stays all or nothing through two steps. [`Beside::prepare`] makes everything
 //! of the change that can fail (new exporters are built, the control API's new address is
-//! bound, the new state file is written) while the old parts go on serving;
+//! bound, the new state file is written, the modulator's credentials are read) while the old
+//! parts go on serving;
 //! on an error the reload is *failed* and nothing has changed. The [`Commit`] it returns
 //! cannot fail: it is run once the rest of the reload has been applied, and dropped unrun
 //! (what was made for it is ended) when the rest fails.
@@ -14,7 +15,7 @@
 //! thread, and what they replace is read by those threads, if at all, without a lock
 //! (`tb_telemetry`'s layer: one lock-free load per event).
 
-use crate::config::{Plant, TelemetryPlan};
+use crate::config::{DevicePlan, Plant, TelemetryPlan};
 
 /// What a reload changes beside the signal path: each part whole, as the new plan has it.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -26,12 +27,21 @@ pub struct BesideChange {
     pub control: Option<Option<std::net::SocketAddr>>,
     /// `[state] file`: the state file's path (`Some(None)`: nothing is kept any more).
     pub state: Option<Option<std::path::PathBuf>>,
+    /// `[modulator]`, `[tuning.modulator]`, but what the running supervisor takes in place
+    /// (the desired state that follows the carriers and `clear_slots`,
+    /// `[modulator.program_table]`): the supervisor as the new plan has it (`Some(None)`:
+    /// the modulator is turned off). The running supervisor is ended and this one started
+    /// as at a start of the server.
+    pub supervisor: Option<Option<DevicePlan>>,
 }
 
 impl BesideChange {
     /// Nothing changes.
     pub fn is_empty(&self) -> bool {
-        self.telemetry.is_none() && self.control.is_none() && self.state.is_none()
+        self.telemetry.is_none()
+            && self.control.is_none()
+            && self.state.is_none()
+            && self.supervisor.is_none()
     }
 
     /// One line per action, for the reload's report.
@@ -80,8 +90,86 @@ impl BesideChange {
             ),
             None => {}
         }
+        if self.supervisor.is_some() {
+            v.push(
+                "the modulator's supervisor: its settings change: it is ended (its session \
+                 logged out) and started again with them, as at a start, when the reload's \
+                 last step is applied (what it may write: below); no carrier is touched"
+                    .to_owned(),
+            );
+        }
         v
     }
+}
+
+/// What the modulator's supervisor of `new` may write to the box once a reload has started
+/// it in place of the running one (`None`: the modulator is turned off), one line each, for
+/// the reload's report and `--reload --dry-run` (SPEC §10.2, §13.4).
+///
+/// The new supervisor starts as one starts with the server: nothing read, no drift
+/// confirmed. So the lines name everything the file asks of the box, not a difference from
+/// the running plan: what of it the box already holds is not written. `totalblonder
+/// --check --device` reads the box and says, value by value, what would be written now.
+pub fn supervisor_lines(new: Option<&DevicePlan>) -> Vec<String> {
+    use tb_eqam::plan::SlotConfig;
+    use tb_eqam::supervisor::ReconcileMode;
+    let Some(d) = new else {
+        return vec![
+            "modulator: the supervisor stops; no write; the box is left as it is".to_owned(),
+        ];
+    };
+    let owner = d.desired.streams.owner();
+    let apply = d.supervisor.mode == ReconcileMode::Apply;
+    let mut v = vec![format!(
+        "modulator: the supervisor at {} in {} mode, owner mark {owner}: it logs in, reads \
+         the box and compares, as at a start; Stream Info is compared, never written",
+        d.base_url,
+        if apply { "apply" } else { "report" },
+    )];
+    let slots: Vec<String> = d
+        .desired
+        .streams
+        .managed()
+        .map(|(s, c)| match c {
+            SlotConfig::Assigned { url } => {
+                format!("slot {}: stream {url}, name {}", s.get(), owner.name_for(s))
+            }
+            SlotConfig::Empty => format!("slot {}: cleared (clear_slots)", s.get()),
+        })
+        .collect();
+    if !apply {
+        v.push(format!(
+            "modulator (report mode): no write; what differs on the box is reported as drift \
+             ({} slots named, the RF plan)",
+            slots.len()
+        ));
+        return v;
+    }
+    for s in &slots {
+        v.push(format!(
+            "modulator (apply mode): stream table write, where the box differs: {s} (after {} \
+             polls show the drift, only while the box names the slot nothing or {owner}, \
+             within the write limits)",
+            d.supervisor.confirm_polls,
+        ));
+    }
+    if slots.is_empty() {
+        v.push("modulator (apply mode): no slot is named: no stream table write".to_owned());
+    }
+    v.push(if d.supervisor.write_rf_plan {
+        format!(
+            "modulator (apply mode): RF plan write (write_rf_plan), where the box differs: \
+             level {:?}, carriers_on {:?} and each module's channel, QAM mode and map (only \
+             while every slot is free or ours)",
+            d.desired.rf.level(),
+            d.desired.rf.modules().map(|m| m.carriers_on)
+        )
+    } else {
+        "modulator (apply mode): the RF plan is not written (write_rf_plan = false); a \
+         difference is reported as drift"
+            .to_owned()
+    });
+    v
 }
 
 /// The second step of a change beside the signal path: puts what [`Beside::prepare`] made in
