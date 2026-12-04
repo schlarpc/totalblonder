@@ -21,6 +21,8 @@ bytemuck.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 anyhow = "1"
+# the CUDA driver and NVDEC by name, for `ctxtime`
+libloading.workspace = true
 # The subscriber that prints the adapters' and the driver's tracing events on stderr.
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 

@@ -8,6 +8,7 @@
 //! tb-m2venc --device ref ...           # the kernels compiled for the host (small pictures)
 //! tb-m2venc plumb ref|cuda             # the plumbing proof: k_pyr through an adapter
 //! tb-m2venc memtime cuda|hip           # device-to-device copies and a fill, timed
+//! tb-m2venc ctxtime cuda [GAP_MS]      # a context's start step by step, with the time of each
 //! tb-m2venc --golden-tables f.jsonl    # the table record the kernels read
 //! tb-m2venc --make-clip 176 144 30 1 > qcif.yuv
 //! ```
@@ -199,6 +200,10 @@ fn real_main() -> anyhow::Result<ExitCode> {
         }
         ["memtime", "cuda"] => return memtime::<Cuda>(0),
         ["memtime", "hip"] => return memtime::<Hip>(0),
+        ["ctxtime", "cuda", rest @ ..] => {
+            tb_m2venc::ctxtime::run(rest)?;
+            return Ok(ExitCode::SUCCESS);
+        }
         ["--golden-tables", path] => {
             golden_tables(path)?;
             return Ok(ExitCode::SUCCESS);

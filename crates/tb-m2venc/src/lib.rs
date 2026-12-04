@@ -11,12 +11,14 @@
 //! | [`report`] | statistics, the text report, the `--json` record |
 //! | [`clip`] | the deterministic test clips of the golden vectors |
 //! | [`churn`] | `--driver-churn`, `memtime`: what device memory costs at run time on a card |
+//! | [`ctxtime`] | `ctxtime`: a CUDA context's start, step by step, beside a running server |
 //!
 //! The binary (`main.rs`) parses, makes the adapter and calls [`run::run`]; tests call the
 //! same function with the reference adapter.
 
 pub mod churn;
 pub mod clip;
+pub mod ctxtime;
 pub mod opts;
 pub mod report;
 pub mod run;

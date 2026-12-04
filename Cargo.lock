@@ -1996,6 +1996,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "bytemuck",
+ "libloading 0.9.1",
  "tb-captions",
  "tb-device",
  "tb-device-gpu",
