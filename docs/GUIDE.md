@@ -712,7 +712,12 @@ the last good version and logs why.
   made or first shown: `YYYY`, `YYYY-MM` or `YYYY-MM-DD`), `new` (`true`: a first showing,
   `false`: a repeat) and `image` (an `http` or `https` URL). All of them reach the XMLTV guide
   (§7.4). TVs show the season, the episode and the subtitle at the start of the description
-  (`S2 E5 · Pilot: …`); the TV guide's tables have no field for the others. A key of the
+  (`S2 E5 · Pilot: …`), and the categories as genres (A/65's list: `Movie`, `News`,
+  `Sports`, `Comedy`, `Drama`, `Sci-Fi`, `Children`, …, and `Animation`, `Kids`, `Science
+  Fiction`; a category not in the list reaches XMLTV only). When no category is one of the
+  general ones (Education, Entertainment, Movie, News, Religious, Sports, Other), the server
+  adds one for TVs: Sports for a sport, News for news, Entertainment otherwise. The TV guide's
+  tables have no field for the date, the first showing or the image. A key of the
   wrong kind (`"season": "2"`), a season or an episode of 0, a date that does not exist or an
   image that is not an `http` URL is an error in the file.
 - `rating` is a US TV or MPAA rating (`TV-G`, `TV-14-DLSV`, `MPAA-PG-13`, …).

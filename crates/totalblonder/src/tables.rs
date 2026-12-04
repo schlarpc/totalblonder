@@ -772,6 +772,7 @@ mod tests {
                 start_unix: unix - 60,
                 seconds: 1800,
                 title: "Fed & shown",
+                categories: vec!["Soccer"],
                 ..Default::default()
             },
             Some("TV-PG"),
@@ -794,6 +795,12 @@ mod tests {
         let tsid = c.lineup.tsid();
         let (s, _) = g.eit_schedules(tsid);
         assert_eq!(s[0].events()[0].title.as_str(), "Fed & shown");
+        // the genre descriptor (A/65 §6.9.13): the basic Sports, then Soccer
+        assert!(s[0].events()[0].descriptors.iter().any(|d| matches!(
+            d,
+            tb_psip::descriptor::Descriptor::Genre(g)
+                if g.genres().iter().map(|x| x.code()).collect::<Vec<_>>() == [0x25, 0xA9]
+        )));
         assert!(g.current_rating(tsid, &service, g.now).is_some());
         let doc = crate::xmltv::document(&g);
         assert!(

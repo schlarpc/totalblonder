@@ -2844,8 +2844,9 @@ ranges' details, the document (byte for byte, and valid against `xmltv.dtd` from
 project by `xmllint --dtdvalid`), the pages-only listener, the reload plan; a rebuild returns
 the guide its tables were built from; `reload_beside::the_guide_is_served_as_xmltv` (the real
 binary in real time: both listeners serve the schedule's program, an edit of the file reaches
-them, a reload moves the guide's listener and turns it off). Not yet: Plex reading it from the
-plant; the genre descriptor (SPEC §7.5).
+them, a reload moves the guide's listener and turns it off). The categories are the EIT's
+genre descriptor (A/65 §6.9.13 with Table 6.20, `tb_psip::genre`; `tb-ts-verify` DESC-GENRE),
+in the same run's EITs. Not yet: Plex reading it from the plant; a TV showing the genres.
 
 ### 1.7 The modulator
 

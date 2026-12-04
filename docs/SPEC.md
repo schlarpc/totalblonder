@@ -1228,8 +1228,14 @@ they keep incrementing across restarts (standards-digest §1.3).
   every event after its last window, the text whole. A channel's guide keeps programs in
   start order, none overlapping another, none starting in the minute another starts in (the
   event id); the rest is counted (`tables.cycle` `guide.programs_left_out`).
-- Not built: the genre descriptor (A/65 §6.9.13, tag 0xAB). Its codes are A/65 Table 6.20,
-  which `docs/notes` does not have; the categories reach XMLTV only.
+- **Genres [built 2026-12-04].** An event's categories become its genre descriptor (A/65
+  §6.9.13 Table 6.38, tag 0xAB), with the codes of Table 6.20 (§6.7.2, p.58–59;
+  `tb_psip::genre`): each category that is a name of the table (case ignored) or one of a
+  few aliases (`Animation` → Animated, `Kids` → Children, `Science Fiction` → Sci-Fi, …;
+  `guide::genre_of`). The descriptor "should" have a basic genre (p.78): when no category is
+  one, the server puts one first, Sports for a sport, News for news, Movie for Classic Film,
+  Entertainment otherwise (`guide::basic_for`). A program whose categories name no genre has
+  no descriptor. `tb-ts-verify` checks it (`DESC-GENRE`).
 - Text is one string, language `eng`, uncompressed Latin-1 (standards-digest §3.8).
 - `ETT_table_id_extension`: the standard requires unique values but warns that non-zero values
   break some receivers (standards-digest §3.6). It is a configuration switch, default unique,

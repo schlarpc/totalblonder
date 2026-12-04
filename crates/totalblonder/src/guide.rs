@@ -20,6 +20,7 @@ use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 
 use tb_psip::descriptor::Descriptor;
+use tb_psip::genre::{Genre, Genres};
 use tb_psip::gps::{GpsSeconds, LeapSeconds};
 use tb_psip::guide::{Event, Schedule, Trimmed, WINDOW, Window};
 use tb_psip::lineup::{ChannelNumber, Program as LineupProgram, SourceId};
@@ -452,8 +453,96 @@ impl Program {
                 .rating
                 .iter()
                 .map(|r| Descriptor::ContentAdvisory(r.clone()))
+                .chain(self.genres().map(Descriptor::Genre))
                 .collect(),
         }
+    }
+
+    /// Its genres for the EIT's genre descriptor (A/65 §6.9.13): each category that names a
+    /// genre of Table 6.20 ([`genre_of`]), and a basic genre first when none of them is one,
+    /// as the descriptor should have (p.78): [`basic_for`]. None when no category names one.
+    pub fn genres(&self) -> Option<Genres> {
+        let named: Vec<Genre> = self
+            .categories
+            .iter()
+            .filter_map(|c| genre_of(c.as_str()))
+            .collect();
+        if named.is_empty() {
+            return None;
+        }
+        let basic = (!named.iter().any(|g| g.is_basic())).then(|| basic_for(&named));
+        Genres::new(basic.into_iter().chain(named))
+    }
+}
+
+/// The genre of Table 6.20 a category names: by the table's own name (`Sci-Fi`, `Game/Quiz`),
+/// or by a few names listings services use for one (`Animation`, `Kids`, `Science Fiction`,
+/// `Game Show`, `Talk Show`, `Soap`, `Sport`, `Film`, …). Others (`Reality`) name none.
+pub fn genre_of(category: &str) -> Option<Genre> {
+    Genre::named(category).or_else(|| {
+        let c = category.trim().to_ascii_lowercase();
+        let name = match c.as_str() {
+            "animation" | "anime" => "Animated",
+            "kids" | "children's" | "childrens" => "Children",
+            "science fiction" | "sci fi" | "scifi" => "Sci-Fi",
+            "game show" | "quiz" => "Game/Quiz",
+            "talk show" => "Talk",
+            "soap" => "Soap Opera",
+            "sport" => "Sports",
+            "film" | "feature film" => "Movie",
+            "documentaries" => "Documentary",
+            "music video" => "Music",
+            _ => return None,
+        };
+        Genre::named(name)
+    })
+}
+
+/// The basic genre of a program whose genres are all of the detail group: Sports for a
+/// sport, News for news, Movie for a classic film, Entertainment for anything else.
+pub fn basic_for(details: &[Genre]) -> Genre {
+    const SPORTS: [&str; 22] = [
+        "Auto Racing",
+        "Baseball",
+        "Basketball",
+        "Bowling",
+        "Boxing",
+        "Extreme Sports",
+        "Football",
+        "Golf",
+        "Gymnastics",
+        "Hockey",
+        "Horse Racing",
+        "Motorcycle Racing",
+        "Olympics",
+        "Racing",
+        "Skating",
+        "Skiing",
+        "Soccer",
+        "Tennis",
+        "Track/Field",
+        "Volleyball",
+        "Wrestling",
+        "Combat",
+    ];
+    const NEWS: [&str; 7] = [
+        "Headlines",
+        "News-International",
+        "News-Local",
+        "News-National",
+        "News-Regional",
+        "Weather",
+        "Bulletin",
+    ];
+    let any = |names: &[&str]| details.iter().any(|g| names.contains(&g.name()));
+    if any(&SPORTS) {
+        Genre::SPORTS
+    } else if any(&NEWS) {
+        Genre::NEWS
+    } else if any(&["Classic Film"]) {
+        Genre::MOVIE
+    } else {
+        Genre::ENTERTAINMENT
     }
 }
 
@@ -827,6 +916,51 @@ mod tests {
         .unwrap();
         assert_eq!(only.eit_text().unwrap(), "E3");
         assert_eq!(Program::new(d(), LEAP).unwrap().eit_text(), None);
+    }
+
+    /// The EIT's genre descriptor from the categories: by Table 6.20's names and a few
+    /// aliases, a basic genre first when none is given, none when nothing names one.
+    #[test]
+    fn genres_from_categories() {
+        let g = |cats: Vec<&'static str>| {
+            Program::new(
+                Draft {
+                    start_unix: 1_795_000_000,
+                    seconds: 60,
+                    title: "x",
+                    categories: cats,
+                    ..Draft::default()
+                },
+                LEAP,
+            )
+            .unwrap()
+            .genres()
+            .map(|g| g.genres().iter().map(|x| x.name()).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            g(vec!["Series", "Animation", "Reality"]),
+            Some(vec!["Entertainment", "Series", "Animated"])
+        );
+        assert_eq!(g(vec!["Movie", "Western"]), Some(vec!["Movie", "Western"]));
+        assert_eq!(g(vec!["soccer"]), Some(vec!["Sports", "Soccer"]));
+        assert_eq!(g(vec!["Weather"]), Some(vec!["News", "Weather"]));
+        assert_eq!(g(vec!["Reality", "Unknown"]), None);
+        assert_eq!(g(vec![]), None);
+        let p = Program::new(
+            Draft {
+                start_unix: 1_795_000_000,
+                seconds: 60,
+                title: "x",
+                categories: vec!["News"],
+                ..Draft::default()
+            },
+            LEAP,
+        )
+        .unwrap();
+        assert!(matches!(
+            &p.eit_event().descriptors[..],
+            [Descriptor::Genre(g)] if g.genres() == [Genre::NEWS]
+        ));
     }
 
     #[test]
