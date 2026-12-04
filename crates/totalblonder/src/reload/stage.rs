@@ -30,6 +30,12 @@
 //!   and the type follows; or, where the old type does not allow the new tracks, the type
 //!   first. Where neither order is legal the program is held back whole (it leaves and
 //!   comes back).
+//! - **A change of a program that passes its input** ([`pass_off`]): its video's format,
+//!   rate or codec, or its audio tracks (`plan::passing_change`). Its gates and queues are
+//!   made for its format and its tracks, so the first file is the running one with the
+//!   program's passthrough off, the second the new one with it off (the change itself, on
+//!   a program that transcodes), and the last opts it in again. These are the three reloads
+//!   an operator made before, and each is a change the server already makes.
 
 use toml::{Table, Value};
 
@@ -262,6 +268,53 @@ fn copy_service_type(t: &mut Table, from: &Table, at: At<'_>) -> bool {
     true
 }
 
+/// Turns the passthrough of a program off in `t`: of the program, of its video, and of each
+/// of its tracks (the list it inherits written out for it, since a list is inherited
+/// whole). Whether the program was there.
+fn pass_off(t: &mut Table, at: At<'_>) -> bool {
+    let audio_above = carrier_mut(t, at.0)
+        .and_then(|c| c.get("audio").cloned())
+        .or_else(|| t.get("defaults").and_then(|d| d.get("audio")).cloned());
+    let Some(p) = program_mut(t, at) else {
+        return false;
+    };
+    p.insert("passthrough".into(), Value::Boolean(false));
+    if let Some(v) = p
+        .entry("video")
+        .or_insert_with(|| Value::Table(Table::new()))
+        .as_table_mut()
+    {
+        v.insert("passthrough".into(), Value::Boolean(false));
+    }
+    if let Some(Value::Array(mut list)) = p.get("audio").cloned().or(audio_above) {
+        for a in list.iter_mut().filter_map(Value::as_table_mut) {
+            a.insert("passthrough".into(), Value::Boolean(false));
+            // (a setting of a track that passes)
+            a.remove("trusted_dialnorm");
+        }
+        p.insert("audio".into(), Value::Array(list));
+    }
+    true
+}
+
+/// Whether program `at` of the file `t` opts anything into passthrough (an error: the file
+/// does not load, or has no such program).
+fn opts_in(
+    t: &Table,
+    (c, service, number): At<'_>,
+    load: &dyn Fn(&str) -> Result<Plant, String>,
+) -> Result<bool, String> {
+    let plant = load(&text(t)?)?;
+    plant
+        .carriers
+        .iter()
+        .filter(|x| x.id == c)
+        .flat_map(|x| &x.programs)
+        .find(|p| p.service == service && p.psip.number.get() == number)
+        .map(ProgramPlan::opted_in)
+        .ok_or_else(|| format!("service {service:?} is not in the step's file"))
+}
+
 fn text(t: &Table) -> Result<String, String> {
     toml::to_string(t).map_err(|e| format!("a step's file: {e}"))
 }
@@ -371,6 +424,43 @@ pub fn stages(
             holds.push(Hold::Program(c, service.clone(), number));
         }
     }
+    // a change of a program that passes its input: its passthrough off, the change, then on
+    for (c, op, np) in staying(old, new, &holds) {
+        let (service, number) = key_of(np);
+        if holds.contains(&Hold::Program(c, service.clone(), number))
+            || !super::plan::passing_change(op, np)
+        {
+            continue;
+        }
+        let at: At<'_> = (c, &service, number);
+        for (opted, file, notes, what) in [
+            (
+                op.opted_in(),
+                &mut first,
+                &mut first_why,
+                "its passthrough is turned off first (it goes down its fallback chain and \
+                 comes back transcoded); its video and tracks change in the next step",
+            ),
+            (
+                np.opted_in(),
+                &mut second,
+                &mut why,
+                "its video and tracks change with its passthrough off; it opts in again in \
+                 the last step (down its fallback chain and back once more)",
+            ),
+        ] {
+            if !opted {
+                continue;
+            }
+            if !pass_off(file, at) || opts_in(file, at, load)? {
+                return Err(format!(
+                    "service {service:?}: its passthrough could not be turned off in a \
+                     step's file"
+                ));
+            }
+            notes.push(format!("service {service:?}: {what}"));
+        }
+    }
     let mut out = Vec::new();
     if first != *old_t {
         out.push(Stage {
@@ -468,5 +558,57 @@ mod tests {
         // the type alone, or the tracks alone: one step
         let typed = ordinary.replace("source_id = 1\n", "source_id = 1\nservice_type = \"parameterized\"\n");
         assert_eq!(steps(&ordinary, &typed), Vec::new());
+    }
+
+    /// A passing program's video and tracks: passthrough off in the running file, then the
+    /// new file with it off, then the new file. One that only opts in or out has no step in
+    /// between; one that opts out while it changes has one.
+    #[test]
+    fn a_passing_program_changes_with_its_passthrough_off() {
+        let inputs = "[[input.udp]]\nid = \"in\"\nbind = \"127.0.0.1:5000\"\n";
+        let p = |video: &str, audio: &str, pass: &str| {
+            text(
+                "[defaults]\naudio = [ { rate_kbps = 192, trusted_dialnorm = [27, 27] } ]\n",
+                &[&format!(
+                    "live_input = \"in\"\n{pass}video = {{ format = \"480i\", {video} }}{audio}"
+                )],
+                inputs,
+            )
+        };
+        let of = |t: &str| {
+            let p = crate::config::load(t).unwrap();
+            let p = &p.carriers[0].programs[0];
+            (p.opted_in(), p.max_bps, p.audio.len())
+        };
+        let on = "passthrough = true\n";
+        let old = p("max_kbps = 4000", "", on);
+        assert_eq!(of(&old), (true, 4_000_000, 1));
+        let two = "\naudio = [ { rate_kbps = 192 }, { language = \"spa\", rate_kbps = 192 } ]";
+        let new = p("max_kbps = 3000", two, on);
+        let s = steps(&old, &new);
+        assert_eq!(s.len(), 2, "{s:?}");
+        assert_eq!(of(&s[0].text), (false, 4_000_000, 1), "{}", s[0].why);
+        assert_eq!(of(&s[1].text), (false, 3_000_000, 2), "{}", s[1].why);
+        // opting out with the change: off first, then the change
+        let s = steps(&old, &p("max_kbps = 3000", two, "passthrough = false\n"));
+        assert_eq!(s.len(), 1, "{s:?}");
+        assert_eq!(of(&s[0].text), (false, 4_000_000, 1));
+        // opting in with the change: the change first, then on
+        let off = p("max_kbps = 4000", two, "passthrough = false\n");
+        let s = steps(&off, &p("max_kbps = 3000", two, on));
+        assert_eq!(s.len(), 1, "{s:?}");
+        assert_eq!(of(&s[0].text), (false, 3_000_000, 2));
+        // opting in or out alone, or a name: one step
+        let out = p(
+            "max_kbps = 4000",
+            "\naudio = [ { rate_kbps = 192 } ]",
+            "passthrough = false\n",
+        );
+        assert_eq!(of(&out), (false, 4_000_000, 1));
+        assert_eq!(steps(&old, &out), Vec::new());
+        assert_eq!(
+            steps(&old, &old.replace("short_name = \"P1\"", "short_name = \"X\"")),
+            Vec::new()
+        );
     }
 }

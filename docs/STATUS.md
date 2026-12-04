@@ -1901,6 +1901,17 @@ carrier 2 byte-identical; the CVCT's version steps by one, and its last section 
 other; `tb-ts-verify` nothing at S1 to S3. Not run: a program with a live input (its
 picture is not the slate), and a TV.
 
+**A program that passes its input** changes its video and its tracks in one reload of three
+steps. Offline on bagel with synthetic inputs (`a_passing_program_changes_in_one_reload`,
+new; synthetic inputs have no gates, so nothing passes: the sequence and what is around it
+are tested, not a passing stream): the ceiling lowered and a track added with passthrough
+on. The plan names the three steps; `started` with step 1 of 3 applied, step 2 waiting for
+the hub and for the tracks to leave their old syncframes; `applied` at generation 4.
+Program a's PES, its PMT and the PAT identical to a run without the reload, carrier 2 packet
+for packet; carrier 1 nothing at S1 to S3; the program's video clean for `tb-m2v-verify`
+and ffmpeg, no hole in its pictures over 70 ms; the new track on air. **Not run: a stream
+that passes** (real time, a compliant input) through the three steps.
+
 The whole file: 16 tests, 15 passed and 1 failed at an assertion of the test itself (it
 asked for 4 s of silence on the PID; 3.79 s is what the guard gives, above); corrected, it
 passes. The crate's 252 unit tests pass.

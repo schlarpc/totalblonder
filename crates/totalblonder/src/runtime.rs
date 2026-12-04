@@ -1088,6 +1088,7 @@ fn audio_targets(
             .collect(),
         wiring,
         busy: std::collections::HashMap::new(),
+        pass_busy: std::collections::HashMap::new(),
         removed: Vec::new(),
     }
 }

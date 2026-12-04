@@ -2244,3 +2244,69 @@ fn a_channel_s_identity_changes_in_the_tables_alone() {
     );
     clean(&r.ts[0], "identity, carrier 1");
 }
+
+/// A program that passes its input changes its video and its tracks in one reload (SPEC
+/// §13.4; refused until 2026-12-03, with "turn its passthrough off in one reload and make
+/// the change in the next"). Offline with synthetic inputs (which have no gates: nothing
+/// passes; what is checked is the sequence and everything around it). Program b opts its
+/// video and its track in from the start; one reload lowers its ceiling and adds a track,
+/// passthrough still on.
+///
+/// - The plan names three steps: passthrough off, the change, passthrough on.
+/// - The reload is `started` with step 1 applied, and ends `applied` with all three, one
+///   generation a step.
+/// - What every input change keeps ([`input_change_kept`]): program a's PES, its PMT and
+///   the PAT, carrier 2 packet for packet, carrier 1 clean for `tb-ts-verify`, b's video
+///   clean for `tb-m2v-verify` and ffmpeg with no hole in its pictures.
+/// - b's new track is on air, and its PMT has a version for each step that changes it.
+#[test]
+#[ignore = "slow on the reference kernels (minutes): run by hand, see the module documentation"]
+fn a_passing_program_changes_in_one_reload() {
+    let (gpu, _card) = gpu();
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let udp = "127.0.0.1:45879";
+    let base = b_pass(
+        &plant_inputs(&gpu, d, Some("u"), Some("x"), None, udp),
+        true,
+        true,
+    );
+    let s = shift(&base);
+    let (secs, at) = (16.0 + s, 3.0 + s);
+    let none = run_inputs(d, "pc-none", &base, &[], secs);
+    clean(&none.ts[0], "passing, no reload");
+    let changed = base
+        .replace(
+            "max_kbps = 4000, passthrough = true }",
+            "max_kbps = 3000, passthrough = true }",
+        )
+        .replace(
+            "[ { rate_kbps = 192, passthrough = true } ]",
+            "[ { rate_kbps = 192, passthrough = true }, { language = \"spa\", rate_kbps = 192 } ]",
+        );
+    assert_ne!(changed, base);
+    let r = run_opt(d, "pc", &base, &[(at, changed)], secs, true, true);
+    let plan = &r.reports[0];
+    assert_eq!(plan.steps, (0, 3), "{plan:?}");
+    for (k, what) in [
+        (1, "its passthrough made anew"),
+        (2, "video (encoder switch)"),
+        (2, "audio tracks"),
+        (3, "its passthrough made anew"),
+    ] {
+        assert!(
+            plan.actions
+                .iter()
+                .any(|l| l.starts_with(&format!("step {k} of 3: b:")) && l.contains(what)),
+            "step {k}: {what}: {plan:?}"
+        );
+    }
+    let diff = input_change_kept(d, "pc", &none, &r, &["planned", "started", "applied"]);
+    assert!(diff.contains(&0x41), "b's video is the same");
+    assert_eq!(r.reports[1].steps, (1, 3), "{:?}", r.reports[1]);
+    assert_eq!(r.reports[2].steps, (3, 3), "{:?}", r.reports[2]);
+    assert_eq!(r.reports[2].generation, 4, "one generation per step");
+    assert!(!audio_es(&r.ts[0], 0x45).is_empty(), "b's new track");
+    let v = pmt_versions(&r.ts[0], 0x40);
+    assert!(v.len() >= 4, "b's PMT versions {v:?}");
+}

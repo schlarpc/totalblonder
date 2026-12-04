@@ -1209,6 +1209,10 @@ pub enum AudioMsg {
 pub struct AudioPass {
     /// The tracks, by id.
     pub tracks: Vec<(crate::ids::TrackId, Option<PassFrames>)>,
+    /// Set by the reload; cleared once every track has taken its new syncframes (the old
+    /// ones idle, the rate of one that opts in granted): until then a change of the
+    /// program's tracks waits.
+    pub busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// A program a reload adds, for the audio thread: its tracks are made at the first frame at
@@ -1281,6 +1285,11 @@ struct Changes {
     joins: Vec<AudioJoin>,
     /// Programs taken off whose tracks have not yet ended.
     leaves: Vec<AudioLeave>,
+    /// Passthrough made anew that some track has not yet taken ([`AudioPass::busy`]).
+    passes: Vec<(
+        Vec<crate::ids::TrackId>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    )>,
     /// Tracks whose end the mux has not yet been told of (its queue was full).
     done: Vec<(SyncSender<CarrierMsg>, crate::ids::TrackId)>,
     /// Rates to give back once the frames at the old rate have left the mux: (from the
@@ -1300,6 +1309,8 @@ impl Changes {
                 AudioMsg::Join(c) => self.joins.push(c),
                 AudioMsg::Leave(c) => self.leaves.push(c),
                 AudioMsg::Pass(c) => {
+                    self.passes
+                        .push((c.tracks.iter().map(|(id, _)| *id).collect(), c.busy));
                     for (id, frames) in c.tracks {
                         match tracks.iter_mut().find(|t| t.id == id) {
                             Some(t) => t.set_pass(frames),
@@ -1313,6 +1324,16 @@ impl Changes {
                 }
             }
         }
+        // (passthrough made anew is done once no track of it has a swap still to make)
+        self.passes.retain(|(ids, busy)| {
+            let waits = tracks
+                .iter()
+                .any(|t| ids.contains(&t.id) && t.pass_next.is_some());
+            if !waits {
+                busy.store(false, Relaxed);
+            }
+            waits
+        });
         // (a program's tracks end with its video: at the frame its last picture is shown)
         let mut i = 0;
         while i < self.leaves.len() {
@@ -1634,6 +1655,7 @@ pub fn run(
         on: Vec::new(),
         joins: Vec::new(),
         leaves: Vec::new(),
+        passes: Vec::new(),
         done: Vec::new(),
         release: Vec::new(),
         series,

@@ -526,6 +526,9 @@ pub struct AudioTargets {
     pub wiring: HashMap<crate::ids::ProgramId, crate::runtime::ProgramAudioWiring>,
     /// Per program, whether a change of its tracks is still on its way.
     pub busy: HashMap<crate::ids::ProgramId, Arc<std::sync::atomic::AtomicBool>>,
+    /// Per program, whether its passthrough made anew is still to be taken by a track
+    /// (`audio::AudioPass::busy`): a change of its tracks waits for it.
+    pub pass_busy: HashMap<crate::ids::ProgramId, Arc<std::sync::atomic::AtomicBool>>,
     /// The PIDs taken off, with the Unix time of the reload ([`PID_GUARD_S`]).
     pub removed: Vec<(crate::ids::ProgramId, u16, i64)>,
 }
@@ -1451,6 +1454,15 @@ impl Reloader {
                      track at a time)"
                 ));
             }
+            if t.pass_busy
+                .get(&c.plan.id)
+                .is_some_and(|b| b.load(std::sync::atomic::Ordering::Relaxed))
+            {
+                w.push(format!(
+                    "{what}: until the tracks have left the passthrough the last reload \
+                     made anew"
+                ));
+            }
             for st in a.steps.iter().filter(|s| s.old.is_none()) {
                 if let Some((_, _, at)) = t
                     .removed
@@ -1532,6 +1544,7 @@ impl Reloader {
                 .map_err(|_| "the audio thread is gone".to_owned())?;
             }
             a.busy.remove(&m.plan.id);
+            a.pass_busy.remove(&m.plan.id);
             a.removed.retain(|(id, _, _)| *id != m.plan.id);
             self.targets.priorities.remove(&m.plan.service);
             self.gone.push((m.carrier, m.plan.psip.number.get(), now));
@@ -1986,10 +1999,13 @@ impl Reloader {
                 let a = self
                     .targets
                     .audio
-                    .as_ref()
+                    .as_mut()
                     .ok_or("the audio thread takes no reloads")?;
+                let busy = a.pass_busy.entry(x.program).or_default().clone();
+                busy.store(true, std::sync::atomic::Ordering::Relaxed);
                 a.tx.send(crate::audio::AudioMsg::Pass(crate::audio::AudioPass {
                     tracks: x.tracks,
+                    busy,
                 }))
                 .map_err(|_| "the audio thread is gone".to_owned())?;
             }

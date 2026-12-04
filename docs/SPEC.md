@@ -3865,8 +3865,8 @@ says (below). *restart*: refused.
   number of the hub's tick (the shortest frame period at start: a plant with no 720p program
   cannot take one), the MPEG-2 programs' own formats must need fewer extents than the hub has
   (one is left to switch in; below), and an H.264 program's largest picture must fit the
-  picture memory it was given. Not for a
-  program that passes its input through (its gates were made for its format).
+  picture memory it was given. For a program that passes its input through (its gates are
+  made for its format): in three steps, below ("Passthrough").
 - **The PMT's video entry [built 2026-12-01]**: the codec (MPEG-2 to H.264 and back), an
   H.264 level, the captions (on, off, from the input, their language: the caption service
   descriptor). A switch as above, whose PMT changes at the new stream's first access unit
@@ -4372,8 +4372,9 @@ says (below). *restart*: refused.
   the program's inputs are added when the reload is applied (`live::AudioWiring`; its queue
   fills while it waits for its frame) and the old track's retired with it; the decoder
   thread announces the streams again. **Series**: a track's metric series are added and
-  retired with it (`control::SeriesGroup`). Refused: a program that passes anything through
-  (its gates and queues are made with its input). A change while the program's last one is
+  retired with it (`control::SeriesGroup`). A program that passes anything through (its gates
+  and queues are made with its tracks) changes its tracks in three steps, below
+  ("Passthrough"). A change while the program's last one is
   still on its way, and a new track on a PID inside its guard time, wait until they may go
   (2026-12-03, "A reload in several steps"; refused before). (Video and audio of one program in one reload were refused until
   2026-12-01; each step now holds its carrier's table slot, below.)
@@ -4445,10 +4446,34 @@ says (below). *restart*: refused.
   statmux's worst case (every program that may pass funded at its `max_kbps`, the others
   at their `min_kbps`) is checked for the new file by the load, as at start: a file that
   fails it is *invalid*, with the arithmetic (`tb_statmux::check_worst_case`). Still
-  refused: a passing program's format, ceiling, codec and other video changes (its gates
-  were made for its format), its tracks' changes but their passthrough settings, and a
-  change of a passing program's experiment block. A change while the program's last change
-  of tracks is on its way waits for it (2026-12-03).
+  refused: a change of a passing program's experiment block. A change while the program's
+  last change of tracks is on its way waits for it (2026-12-03).
+  **A passing program's video and tracks [built 2026-12-03]** (its format, ceiling, codec
+  and other video settings while its video passes before or after; its tracks while
+  anything of it passes: `reload::plan::passing_change`). Refused before, with "turn its
+  passthrough off in one reload and make the change in the next". The gates are made for
+  the program's format and its tracks, and the plan still refuses the change in one step.
+  One reload makes it in three (`reload::stage`), each a change described above:
+  1. The running file with the program's passthrough off (its video, each track, the
+     program: `stage::pass_off`). Its passthrough is made anew with nothing opted in: a
+     passing stream leaves through its switch, the program goes down its fallback chain
+     and comes back transcoded.
+  2. The new file with the program's passthrough off: the video's switch and the tracks'
+     steps, on a program that transcodes. This step waits until the hub has taken the first
+     step's end of passthrough and made its switch (`HubProgress`), and until every track
+     has left its old syncframes (`audio::AudioPass::busy`).
+  3. The new file: the program opts in again, its gates made for the new format and
+     tracks. This step waits for the hub's switch and for the tracks' steps of step 2.
+  A step is left out when the program does not opt in before (no step 1) or after (no step
+  3). **What a viewer sees**: what the three reloads showed. At step 1 a freeze of about a
+  second, then the standby input or the slate, then the input transcoded; inside or just
+  after it the encoder's switch of step 2 (a short freeze) and each track's step (a click on
+  that track); at step 3 down the chain and back up once more, 0.75 s later, and the
+  program passes again after `settle_ms`. **Not the minimum.** One trip down the chain
+  would do if the gates for the new format were made while the old ones leave. That is one
+  step in which the hub holds a passthrough end for a format its encoder has not switched
+  to yet. It is not built: passthrough cannot be exercised offline (synthetic inputs have
+  no gates), and the three steps use only paths that the real-time storms have run.
 - **Programs added, taken off and moved [built 2026-12-01]** (class *member*:
   `carrier[].program`, `carrier[].program[]`, its `id` and `number`). Programs are matched by
   their `ProgramId` (`ids::carry`: a program keeps its id while it stays on its carrier at its

@@ -460,6 +460,16 @@ pub(crate) fn tracks_differ(old: &ProgramPlan, new: &ProgramPlan) -> bool {
     tracks_passing_as(old, new) != new.audio || named(old) != named(new)
 }
 
+/// Whether the change from `old` to `new` is one a program that passes its input cannot
+/// make as it is (SPEC §13.4): its video's stream while its video passes before or after
+/// (its gates are made for its format), or its tracks while anything of it passes (its
+/// gates and queues are made with its tracks). A reload makes such a change in steps
+/// (`reload::stage`): passthrough off, the change, passthrough on.
+pub(crate) fn passing_change(old: &ProgramPlan, new: &ProgramPlan) -> bool {
+    ((old.passthrough.is_some() || new.passthrough.is_some()) && video_differs(old, new))
+        || ((old.opted_in() || new.opted_in()) && tracks_differ(old, new))
+}
+
 /// The program's part: its change and its plan as the change leaves it (the running plan with
 /// what the change applies), or why its video cannot change live.
 fn program(
