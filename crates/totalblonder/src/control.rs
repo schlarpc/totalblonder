@@ -328,6 +328,7 @@ impl Registry {
             Ok(rep) => (
                 match rep.result {
                     Outcome::Applied | Outcome::Unchanged | Outcome::Planned => "200 OK",
+                    Outcome::Started => "202 Accepted",
                     Outcome::Refused => "409 Conflict",
                     Outcome::Invalid => "422 Unprocessable Entity",
                     Outcome::Failed => "500 Internal Server Error",

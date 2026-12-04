@@ -3756,6 +3756,62 @@ action applies, and compares the copy with the new plan. Whatever still differs 
 not apply, a value derived from one, a host that changed) is a refusal. So a change is never
 half applied, and a key the actions do not cover cannot slip through.
 
+**A reload in several steps [built 2026-12-03]** (`reload::Flight`, `reload::stage`). Some
+changes cannot go on air at once: a guard time must pass first, or a change before it is
+still going on air, or one thing must have left before another may come. Until 2026-12-03
+such a reload was refused, and the operator reloaded again a few seconds later, or made the
+change in two files. Now the operator reloads once, and the server owns the sequence.
+
+- *The steps.* The reload is a list of steps, each a whole configuration: the last is the
+  operator's file, and each one before it is a file the server writes from it
+  (`reload::stage::stages`: the operator's file with what must come later left out). Every
+  step is the transaction above on its file: loaded and checked as a file is, diffed and
+  planned against the plan the step before leaves. All steps are loaded and planned before
+  anything is applied; if any step is refused or invalid, the reload is refused and nothing
+  is applied. A reload that needs no file in between has one step, and is the transaction
+  above.
+- *The waits.* Before a step is applied the server asks what holds it
+  (`Reloader::blockers`): a change of the program's tracks still going on air, a PID or a
+  program number inside its guard time (`PID_GUARD_S`: 5 s from the reload that took it
+  off, as before), a carrier with the same id,
+  tsid or destination whose stream has not ended, and for every step after the first, the
+  video hub not yet done with the step before (`reload::HubProgress`: the hub says which
+  reload it has taken, and counts its switches, joins, leaves and passthrough ends still to
+  carry out). While something holds the step, nothing of it is applied, and the main thread
+  asks again ten times a second (`Reloader::poll`). There is no sleep: each wait ends on the
+  state it waits for. A step that waits longer than `WAIT_LIMIT_S` (60 s) fails.
+- *Safe by construction, step by step.* Each step's plan is compared with its file as
+  every reload's is, so no step is half applied. The plan that runs between two steps is the
+  plan of a whole file, with a generation of its own (`config_generation` steps once per
+  step). The last step's file is the operator's, so when the reload has ended the running
+  plan is the operator's file, by the same comparison as before.
+- *The report.* `--reload` answers at once. A reload whose every step was applied in the
+  call is `applied`, as before. Otherwise it is `started` (HTTP 202): the report lists the
+  steps applied, the steps to do, and what the next step waits for. `GET /api/config`'s
+  `reload` member has `in_flight` and the report as it stands; when the reload ends, the
+  last report is its end: `applied`, or `failed`. The command `totalblonder --reload`
+  follows a started reload to its end, prints each step as it is applied, and exits 0 only
+  if the reload ended `applied`. `/healthz` is not degraded while a reload is in flight.
+- *The plan.* `--reload --dry-run` prints every step with its actions (`step 1 of 2: …`) and
+  what the first step waits for now. It changes nothing, also not a reload in flight.
+- *A second reload while one is in flight.* It is planned from the plan that runs now, which
+  is the plan the applied steps left. If it is refused or invalid, nothing changes and the
+  reload in flight goes on; the report says so. If it is accepted, it takes the place of the
+  reload in flight: the steps not yet applied are dropped, and the report says which steps
+  stay applied. The file on disk is the operator's last word. Reloading the same file again
+  mid-flight therefore plans the rest of the same change.
+- *A step that fails.* If the first step fails, nothing was applied. If a later step fails
+  (its wait ran out, or a thread did not take it), the steps before it stay applied: the
+  report is `failed`, names the step and the reason, and says that the server runs the plan
+  the applied steps left. That plan is a whole configuration, so the server is in a state a
+  file could have given, and `/healthz` is degraded because the file on disk is not what
+  runs. A new reload goes on from there.
+- *The modulator.* The supervisor is given the last step's desired state only, so a carrier
+  that leaves and comes back inside one reload is never a drift to write. If a reload fails
+  after a step, the supervisor is given the desired state of the plan that runs.
+- *Not proven.* That every wait ends: the limit is the guard. That the server's files in
+  between always load: when one does not, the reload is refused with the loader's error.
+
 **Classes.** *tables*: rebuilt into the PSI/PSIP at the table thread's next second; each table
 whose content changed takes its next version (`tb_psip::version`: by content, stored), so a
 version steps by exactly one per change, and the changed table goes out at once (the carousel
@@ -4293,8 +4349,9 @@ says (below). *restart*: refused.
   fills while it waits for its frame) and the old track's retired with it; the decoder
   thread announces the streams again. **Series**: a track's metric series are added and
   retired with it (`control::SeriesGroup`). Refused: a program that passes anything through
-  (its gates and queues are made with its input), a change while the program's last one is
-  still on its way. (Video and audio of one program in one reload were refused until
+  (its gates and queues are made with its input). A change while the program's last one is
+  still on its way, and a new track on a PID inside its guard time, wait until they may go
+  (2026-12-03, "A reload in several steps"; refused before). (Video and audio of one program in one reload were refused until
   2026-12-01; each step now holds its carrier's table slot, below.)
 - **Inputs [built 2026-12-01]** (class *input*): `[[input.*]]` added, removed or changed (any
   key but `[input] decode`), and a program's `live_input` and `standby_input`,
@@ -4365,9 +4422,9 @@ says (below). *restart*: refused.
   at their `min_kbps`) is checked for the new file by the load, as at start: a file that
   fails it is *invalid*, with the arithmetic (`tb_statmux::check_worst_case`). Still
   refused: a passing program's format, ceiling, codec and other video changes (its gates
-  were made for its format), its tracks' changes but their passthrough settings, a change
-  of a passing program's experiment block, and a change while the program's last change of
-  tracks is on its way.
+  were made for its format), its tracks' changes but their passthrough settings, and a
+  change of a passing program's experiment block. A change while the program's last change
+  of tracks is on its way waits for it (2026-12-03).
 - **Programs added, taken off and moved [built 2026-12-01]** (class *member*:
   `carrier[].program`, `carrier[].program[]`, its `id` and `number`). Programs are matched by
   their `ProgramId` (`ids::carry`: a program keeps its id while it stays on its carrier at its
@@ -4410,8 +4467,12 @@ says (below). *restart*: refused.
   ends (`runtime::pass_parts`), its tracks that may pass joining the flexible budget at
   their ceiling; one taken off that passes leaves passthrough through its gates' end first
   (its runner stops, §9.6), and the hub takes it off only once it is back on its encoder
-  (2026-12-01; refused before). Refused: a program's number on a carrier within
-  `PID_GUARD_S` of the reload that took the program there off (the PID guard, §7.1).
+  (2026-12-01; refused before). **The PID guard** (§7.1): a program's number on a carrier is
+  not given to another program within `PID_GUARD_S` of the reload that took the program
+  there off. The server waits the guard out (2026-12-03; refused before). A program
+  replaced by another service at its number in one file is two steps: the first file lacks
+  the new program (`reload::stage`), and the new program joins when the old one's PIDs have
+  rested.
   **What a viewer sees** (GUIDE §15): a new channel appears in the tables at once but most
   TVs list it after a scan; one taken off shows its last picture, then nothing; a moved one
   is lost where it was and found where it goes by a TV that re-reads the tables there.
@@ -4453,8 +4514,8 @@ says (below). *restart*: refused.
   retired, the table thread drops its target when its queue is closed, and the hub drops
   its statmux controller once none of its programs is left. Its table versions stay in the
   state file (`StateFile::save` keeps every tsid's), so a carrier that comes back goes on
-  from them. A carrier with the id, tsid or file of one still ending is refused until that
-  one has ended. **The modulator** (`Plan::modulator`): the supervisor's desired state
+  from them. A carrier with the id, tsid or destination of one still ending is added once
+  that one has ended: the server waits (2026-12-03; refused before). **The modulator** (`Plan::modulator`): the supervisor's desired state
   follows (its slot managed or not, the programs Stream Info should list, the RF plan's
   `carriers_on`, which the load derives from the carriers), and nothing else of
   `[modulator]` may change but `clear_slots` and `[modulator.program_table]`, whose
@@ -4541,11 +4602,13 @@ source on the virtual clock (`live::run_synthetic`, `runtime::Mode::Offline`
 routes, the hub, the mux) byte for byte, without the socket and the decoder, which a
 real-time storm covers (STATUS).
 
-**Reported** as one wide event, `config.reload` (`result`, `generation`, each `key.N`,
-`action.N`, `refused.N`, the error), in `/healthz` (degraded while the last reload was refused,
-invalid or failed: the file on disk is not what runs), in `GET /api/config`'s `reload` member
-(the generation, when it was loaded, the last report) and in the metrics
-`config_reload_total{result}` and `config_generation`.
+**Reported** as one wide event, `config.reload` (`result`, `generation`, the steps done and
+in all, each `key.N`, `action.N`, `pending.N`, `waiting.N`, `note.N`, `refused.N`, the
+error), in `/healthz` (degraded while the last reload was refused, invalid or failed: the
+file on disk is not what runs), in `GET /api/config`'s `reload` member (the generation, when
+it was loaded, whether a reload is in flight, the last report) and in the metrics
+`config_reload_total{result}` and `config_generation`. A started reload has two events: one
+when it starts and one when it ends, and it is counted once, by how it ended.
 
 **What a plant fixed at start assumed**, and how each assumption is now safe:
 

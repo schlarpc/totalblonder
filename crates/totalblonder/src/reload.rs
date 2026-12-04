@@ -10,12 +10,19 @@
 //!    fail, by its thread being gone, and then nothing has been applied), the programs'
 //!    importance for their decoder threads, the tables.
 //!
+//! A change that cannot go on air at once is a **sequence the server owns** ([`Flight`]): the
+//! files in between are the server's own ([`stage`]), each step is the transaction above on
+//! its file, and a step that must wait (a guard time, a change still going on air, a carrier
+//! still ending) is tried again by [`Reloader::poll`] until it may go. The operator reloads
+//! once.
+//!
 //! The outcome is one wide event (`config.reload`), `/healthz`, `/api/config` (the
 //! generation, when, and the last reload's result) and the metrics `config_reload_total
 //! {result}` and `config_generation`.
 
 pub mod keys;
 pub mod plan;
+pub mod stage;
 
 pub use keys::{Effect, KEYS, KeyChange, changed_keys};
 pub use plan::{Limits, Member, Plan, ProgramChange, Refusal, TablesChange};
@@ -42,6 +49,10 @@ pub enum Outcome {
     Failed,
     /// A dry run (`--reload --dry-run`): it would be applied as the report says; nothing is.
     Planned,
+    /// It is accepted and takes several steps or a wait: the server makes them in order
+    /// ([`Flight`]); the report says which are applied and what the next one waits for, and
+    /// the last report (`GET /api/config`) says how it ended.
+    Started,
 }
 
 impl Outcome {
@@ -63,6 +74,7 @@ impl Outcome {
             Outcome::Invalid => "invalid",
             Outcome::Failed => "failed",
             Outcome::Planned => "planned",
+            Outcome::Started => "started",
         }
     }
 }
@@ -78,8 +90,18 @@ pub struct Report {
     pub at_unix: i64,
     /// The keys the file changed, each `where (class)`.
     pub keys: Vec<String>,
-    /// What was applied.
+    /// What was applied (a dry run: what would be), each line of a reload of several steps
+    /// with its step.
     pub actions: Vec<String>,
+    /// What is still to do, in order (a reload of several steps that has started).
+    pub pending: Vec<String>,
+    /// What the next step waits for.
+    pub waiting: Vec<String>,
+    /// The steps applied and the steps in all (`(1, 1)` for an applied reload of one step).
+    pub steps: (usize, usize),
+    /// What else the operator should know (a reload in flight that this one replaced, or
+    /// that goes on).
+    pub notes: Vec<String>,
     /// What needs a restart, and why (refused).
     pub refused: Vec<String>,
     /// Why it is invalid or failed: the located configuration error, the failed host checks.
@@ -193,6 +215,10 @@ impl Report {
             at_unix: now,
             keys: Vec::new(),
             actions: Vec::new(),
+            pending: Vec::new(),
+            waiting: Vec::new(),
+            steps: (0, 1),
+            notes: Vec::new(),
             refused: Vec::new(),
             error: Some("the server was not started from a configuration file".into()),
         }
@@ -206,6 +232,10 @@ impl Report {
             "at_unix": self.at_unix,
             "keys": self.keys,
             "actions": self.actions,
+            "pending": self.pending,
+            "waiting": self.waiting,
+            "steps": { "done": self.steps.0, "of": self.steps.1 },
+            "notes": self.notes,
             "refused": self.refused,
             "error": self.error,
         })
@@ -218,8 +248,22 @@ impl Report {
             self.result.name(),
             self.generation
         );
+        let done = if self.result == Outcome::Planned {
+            "would apply"
+        } else {
+            "applied"
+        };
         for a in &self.actions {
-            s.push_str(&format!("\n  applied: {a}"));
+            s.push_str(&format!("\n  {done}: {a}"));
+        }
+        for a in &self.pending {
+            s.push_str(&format!("\n  to do: {a}"));
+        }
+        for a in &self.waiting {
+            s.push_str(&format!("\n  waits: {a}"));
+        }
+        for a in &self.notes {
+            s.push_str(&format!("\n  note: {a}"));
         }
         for r in &self.refused {
             s.push_str(&format!("\n  needs a restart: {r}"));
@@ -239,8 +283,11 @@ pub struct Status {
     pub generation: u64,
     /// When it was loaded, Unix seconds.
     pub loaded_unix: i64,
-    /// The last reload, if there was one.
+    /// The last reload, if there was one: while one is in flight, its report as it stands;
+    /// once it has ended, how it ended.
     pub last: Option<Report>,
+    /// Whether a reload is in flight (its steps not all applied yet).
+    pub in_flight: bool,
 }
 
 impl Status {
@@ -249,6 +296,7 @@ impl Status {
         serde_json::json!({
             "generation": self.generation,
             "loaded_at_unix": self.loaded_unix,
+            "in_flight": self.in_flight,
             "last": self.last.as_ref().map(Report::json),
         })
     }
@@ -258,7 +306,7 @@ impl Status {
     pub fn degraded(&self) -> Option<String> {
         let last = self.last.as_ref()?;
         match last.result {
-            Outcome::Applied | Outcome::Unchanged | Outcome::Planned => None,
+            Outcome::Applied | Outcome::Unchanged | Outcome::Planned | Outcome::Started => None,
             r => Some(format!(
                 "the configuration file's last reload was {} (the server runs generation {}){}",
                 r.name(),
@@ -494,6 +542,116 @@ pub struct AudioCarrier {
     pub flex: Option<Arc<crate::audio::CarrierFlex>>,
 }
 
+/// What the video hub says of the reloads it was sent: a later step of a reload waits until
+/// the hub has taken the step before and carried it out.
+#[derive(Debug, Default)]
+pub struct HubProgress {
+    /// The last message taken ([`crate::video::HubReload::seq`]).
+    pub taken: std::sync::atomic::AtomicU64,
+    /// What it has still to carry out of the reloads it took: encoder switches, programs
+    /// joining and leaving, passthrough ends not yet swapped.
+    pub pending: std::sync::atomic::AtomicUsize,
+}
+
+/// A step of a reload waits at most this long for what holds it (a guard time, a change
+/// going on air, a carrier ending); then the reload fails where it stands, and says so.
+pub const WAIT_LIMIT_S: i64 = 60;
+
+/// One step of a reload: a whole configuration, the server's own for one in between
+/// ([`stage`]), the operator's file for the last.
+#[derive(Debug, Clone)]
+struct Step {
+    /// The configuration after the step.
+    text: String,
+    /// What the step is for (empty for the last).
+    why: String,
+    /// Its actions as planned when the reload was asked for, for the reports.
+    planned: Vec<String>,
+}
+
+/// A reload on its way (SPEC §13.4): the steps still to make, in order. The server owns it:
+/// [`Reloader::poll`] makes the next step when nothing holds it. Every step is a whole
+/// transaction on a whole configuration, so the plan that runs between two steps is one a
+/// file could have given, and a second reload plans from it.
+#[derive(Debug)]
+struct Flight {
+    /// The steps to make; the first is the next.
+    steps: std::collections::VecDeque<Step>,
+    /// The steps in all.
+    total: usize,
+    /// When the reload was asked for, Unix seconds.
+    asked: i64,
+    /// Since when the next step waits, Unix seconds.
+    since: i64,
+    /// What it waits for.
+    waiting: Vec<String>,
+    /// The keys the file changed.
+    keys: Vec<String>,
+    /// What was applied so far.
+    applied: Vec<String>,
+    /// The modulator writes the whole reload implies.
+    modulator: Vec<String>,
+    /// What the report notes.
+    notes: Vec<String>,
+}
+
+impl Flight {
+    fn done(&self) -> usize {
+        self.total - self.steps.len()
+    }
+
+    /// `line` with its step, when the reload has several.
+    fn at(&self, k: usize, line: &str) -> String {
+        if self.total == 1 {
+            line.to_owned()
+        } else {
+            format!("step {k} of {}: {line}", self.total)
+        }
+    }
+
+    /// The steps still to make, one line per action.
+    fn pending(&self) -> Vec<String> {
+        let mut v = Vec::new();
+        for (i, s) in self.steps.iter().enumerate() {
+            let k = self.done() + 1 + i;
+            if !s.why.is_empty() {
+                v.push(self.at(k, &format!("({})", s.why)));
+            }
+            v.extend(s.planned.iter().map(|l| self.at(k, l)));
+        }
+        v
+    }
+
+    /// The report of the reload as it stands.
+    fn report(&self, result: Outcome) -> Report {
+        Report {
+            result,
+            generation: 0,
+            at_unix: self.asked,
+            keys: self.keys.clone(),
+            actions: self.applied.clone(),
+            pending: self.pending(),
+            waiting: self.waiting.clone(),
+            steps: (self.done(), self.total),
+            notes: self.notes.clone(),
+            refused: Vec::new(),
+            error: None,
+        }
+    }
+}
+
+/// What a file would do to a running plan ([`Reloader::study`]).
+struct Studied {
+    /// The file's plan, its ids carried.
+    new: Plant,
+    /// The keys it changes, each `where (class)`.
+    keys: Vec<String>,
+    /// What applying it takes (`None`: refused).
+    plan: Option<Plan>,
+    /// Why it is refused.
+    refused: Vec<String>,
+}
+
 /// The reload transaction's state: the file and plan that run, the hub's limits, where
 /// changes go and where outcomes are reported.
 pub struct Reloader {
@@ -513,11 +671,19 @@ pub struct Reloader {
     /// The programs taken off by it, for the video hub, each with the time its audio ends.
     leaves: Vec<(crate::ids::ProgramId, Arc<std::sync::atomic::AtomicU64>)>,
     /// Carriers taken off whose stream has not ended yet, each with its end flag: no carrier
-    /// with its id, its transport stream id or its file is added until it has.
+    /// with its id, its transport stream id or its destination is added until it has.
     ending: Vec<(
         crate::config::CarrierPlan,
         Arc<std::sync::atomic::AtomicBool>,
     )>,
+    /// The reload on its way, if one is.
+    flight: Option<Flight>,
+    /// The messages sent to the video hub, and what it says of them.
+    hub_sent: u64,
+    hub_progress: Arc<HubProgress>,
+    /// The desired state the modulator's supervisor was last given (`None`: no supervisor):
+    /// a reload of several steps gives it the last step's only.
+    device_given: Option<tb_eqam::plan::DesiredState>,
     /// The host plans are loaded for (`None`: this one, read at each reload).
     pub host: Option<Host>,
     /// The experiment's file (`--experiment FILE`, GUIDE §13), read again at each reload.
@@ -549,6 +715,10 @@ impl Reloader {
             joins: Vec::new(),
             leaves: Vec::new(),
             ending: Vec::new(),
+            flight: None,
+            hub_sent: 0,
+            hub_progress: Arc::default(),
+            device_given: plant.device.as_ref().map(|d| d.desired.clone()),
             text,
             plant,
             limits,
@@ -565,28 +735,67 @@ impl Reloader {
         &self.plant
     }
 
+    /// Whether a reload is on its way ([`Reloader::poll`] makes its next step).
+    pub fn in_flight(&self) -> bool {
+        self.flight.is_some()
+    }
+
     /// One reload from the file at `path`, at Unix time `now`: the whole transaction, its
-    /// outcome reported (log, status, metrics) and returned.
+    /// outcome reported (log, status, metrics) and returned. A reload of several steps, or
+    /// one that must wait, is `started`: [`Reloader::poll`] carries it on.
     pub fn reload(&mut self, path: &Path, now: i64) -> Report {
-        let ev = tb_telemetry::wide!("config.reload", config = path);
-        let mut report = self.transaction(path, now);
+        let report = self.transaction_opt(path, now, false);
+        self.publish(report, &path.display().to_string())
+    }
+
+    /// Carries the reload in flight on, at Unix time `now`: makes each next step that
+    /// nothing holds. The report when the reload ended at this call (applied, or failed at
+    /// a step), reported as a reload's is; `None` while it waits, or when none is in flight.
+    pub fn poll(&mut self, now: i64) -> Option<Report> {
+        self.flight.as_ref()?;
+        match self.advance(now) {
+            Some(r) => Some(self.publish(r, "(the reload in flight)")),
+            None => {
+                // (what it waits for, for `GET /api/config`)
+                let f = self.flight.as_ref()?;
+                let mut r = f.report(Outcome::Started);
+                r.pending.extend(f.modulator.clone());
+                r.generation = self.status_generation();
+                let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
+                st.last = Some(r);
+                None
+            }
+        }
+    }
+
+    /// Reports `report`: the wide event, the metric of its result, the status.
+    fn publish(&mut self, mut report: Report, config: &str) -> Report {
+        let ev = tb_telemetry::wide!("config.reload", config = config);
         let generation = self.status_generation();
         report.generation = generation;
         ev.set("result", report.result.name())
-            .set("generation", generation);
-        for (k, s) in report.keys.iter().enumerate() {
-            ev.set(format!("key.{k}"), s.clone());
-        }
-        for (k, s) in report.actions.iter().enumerate() {
-            ev.set(format!("action.{k}"), s.clone());
-        }
-        for (k, s) in report.refused.iter().enumerate() {
-            ev.set(format!("refused.{k}"), s.clone());
+            .set("generation", generation)
+            .set("steps.done", report.steps.0 as u64)
+            .set("steps", report.steps.1 as u64);
+        for (name, lines) in [
+            ("key", &report.keys),
+            ("action", &report.actions),
+            ("pending", &report.pending),
+            ("waiting", &report.waiting),
+            ("note", &report.notes),
+            ("refused", &report.refused),
+        ] {
+            for (k, s) in lines.iter().enumerate() {
+                ev.set(format!("{name}.{k}"), s.clone());
+            }
         }
         if let Some(e) = &report.error {
             ev.error(e);
         }
-        if !matches!(report.result, Outcome::Applied | Outcome::Unchanged) {
+        if !matches!(
+            report.result,
+            Outcome::Applied | Outcome::Unchanged | Outcome::Started
+        ) {
             ev.level(tracing::Level::WARN);
         }
         drop(ev);
@@ -598,18 +807,22 @@ impl Reloader {
             c.inc();
         }
         let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
-        st.last = Some(report.clone());
+        st.in_flight = self.flight.is_some();
+        // (a reload refused or invalid while another is in flight: that one goes on, and
+        // its report stays the status)
+        if !(st.in_flight && matches!(report.result, Outcome::Refused | Outcome::Invalid)) {
+            st.last = Some(report.clone());
+        }
         report
     }
 
     /// A dry run of a reload from the file at `path` (`--reload --dry-run`, `POST
     /// /api/reload?dry_run=1`): every check and the plan as a reload makes them, the report
-    /// of what would be applied (or why not) with the modulator writes it implies; nothing is
-    /// applied, and the status and the metrics of reloads do not change.
+    /// of what would be applied, step by step with what each step waits for (or why not),
+    /// with the modulator writes it implies; nothing is applied, a reload in flight goes on,
+    /// and the status and the metrics of reloads do not change.
     pub fn dry_run(&mut self, path: &Path, now: i64) -> Report {
-        let ids = self.ids.clone();
         let mut r = self.transaction_opt(path, now, true);
-        self.ids = ids;
         r.generation = self.status_generation();
         r
     }
@@ -621,10 +834,109 @@ impl Reloader {
             .generation
     }
 
-    fn transaction(&mut self, path: &Path, now: i64) -> Report {
-        self.transaction_opt(path, now, false)
+    /// What the file `text` would do to the plan `running` (loaded from `running_text`):
+    /// every check `--check` and `--check --env` make, the keys that change with their
+    /// classes, and the plan. `ids` gives new programs their ids. An error: the file is
+    /// invalid.
+    fn study(
+        &self,
+        (running_text, running): (&str, &Plant),
+        text: &str,
+        ids: &mut crate::ids::IdAlloc,
+    ) -> Result<Studied, String> {
+        let host = self.host.clone().unwrap_or_else(Host::from_env);
+        let mut new = crate::config::load_with(text, &host).map_err(|e| e.to_string())?;
+        {
+            // (offline, synthetic inputs need no decoder worker)
+            let synthetic = self
+                .targets
+                .inputs
+                .as_ref()
+                .is_some_and(|i| i.lock().unwrap_or_else(|e| e.into_inner()).is_synthetic());
+            let failed: Vec<String> = crate::check::environment_while_running(&new, running)
+                .into_iter()
+                .filter(|f| !f.ok && !(synthetic && f.what.starts_with("decoder worker")))
+                .map(|f| f.what)
+                .collect();
+            if !failed.is_empty() {
+                return Err(format!("host checks failed: {}", failed.join("; ")));
+            }
+        }
+        // the experiment's file, read again (never part of the configuration)
+        if let Some(path) = &self.experiment {
+            new.experiment = std::fs::read_to_string(path)
+                .map_err(|e| e.to_string())
+                .and_then(|t| crate::config::load_experiment(&t, &new).map_err(|e| e.to_string()))
+                .map_err(|e| format!("{} (--experiment): {e}", path.display()))?;
+        }
+        // (a program that stays where it is keeps its id; any other is a new program)
+        crate::ids::carry(running, &mut new, ids);
+        // what changed, and what applying it takes
+        let (Ok(old_t), Ok(new_t)) = (
+            toml::from_str::<toml::Table>(running_text),
+            toml::from_str::<toml::Table>(text),
+        ) else {
+            return Err("the file is not TOML".into());
+        };
+        let changed = changed_keys(&old_t, &new_t);
+        let keys = changed
+            .iter()
+            .map(|c| format!("{} ({})", c.at, c.effect.name()))
+            .collect();
+        let mut refused = Vec::new();
+        for c in &changed {
+            if let Effect::Restart(why) = c.effect {
+                refused.push(format!("{}: {why}", c.at));
+            }
+        }
+        let plan = match plan::plan(running, &new, &self.limits) {
+            Err(more) => {
+                for m in more {
+                    let s = m.to_string();
+                    if !refused.contains(&s) {
+                        refused.push(s);
+                    }
+                }
+                None
+            }
+            Ok(p) => Some(p),
+        };
+        Ok(Studied {
+            new,
+            keys,
+            plan: plan.filter(|_| refused.is_empty()),
+            refused,
+        })
     }
 
+    /// What holds the plan `p` (to the plan `new`) now: what it can never do on this server
+    /// (the reload is refused), and what it must wait for (the server waits, SPEC §13.4).
+    fn blockers(&mut self, p: &Plan, new: &Plant, now: i64) -> (Vec<String>, Vec<String>) {
+        let mut hard = Vec::new();
+        let mut waits = Vec::new();
+        for f in [
+            Self::audio_blockers,
+            Self::member_blockers,
+            Self::carrier_blockers,
+            Self::pass_blockers,
+        ] {
+            let (h, w) = f(self, p, new, now);
+            hard.extend(h);
+            waits.extend(w);
+        }
+        (hard, waits)
+    }
+
+    /// Whether the video hub has taken every reload sent to it and carried it out.
+    fn hub_quiet(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.hub_progress.taken.load(Relaxed) >= self.hub_sent
+            && self.hub_progress.pending.load(Relaxed) == 0
+    }
+
+    /// The transaction of the file at `path`: checked and planned whole, every step of it,
+    /// before anything is applied; then its first step, and each next one that nothing
+    /// holds.
     fn transaction_opt(&mut self, path: &Path, now: i64, dry: bool) -> Report {
         let mut r = Report {
             result: Outcome::Invalid,
@@ -632,9 +944,26 @@ impl Reloader {
             at_unix: now,
             keys: Vec::new(),
             actions: Vec::new(),
+            pending: Vec::new(),
+            waiting: Vec::new(),
+            steps: (0, 1),
+            notes: Vec::new(),
             refused: Vec::new(),
             error: None,
         };
+        if let Some(f) = &self.flight {
+            r.notes.push(format!(
+                "a reload is in flight (step {} of {} is next): {}",
+                f.done() + 1,
+                f.total,
+                if dry {
+                    "this plan is from the plan that runs now, and applying it would replace \
+                     that reload"
+                } else {
+                    "it goes on unless this one is accepted"
+                }
+            ));
+        }
         // 1. the file, and every check --check and --check --env make
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
@@ -643,144 +972,298 @@ impl Reloader {
                 return r;
             }
         };
-        let host = self.host.clone().unwrap_or_else(Host::from_env);
-        let mut new = match crate::config::load_with(&text, &host) {
-            Ok(p) => p,
+        // 2. what changed, and what applying it takes: in one step, or in several
+        let mut ids = self.ids.clone();
+        let direct = match self.study((&self.text, &self.plant), &text, &mut ids) {
+            Ok(s) => s,
             Err(e) => {
                 r.error = Some(format!("{}: {e}", path.display()));
                 return r;
             }
         };
-        {
-            // (offline, synthetic inputs need no decoder worker)
-            let synthetic = self
-                .targets
-                .inputs
-                .as_ref()
-                .is_some_and(|i| i.lock().unwrap_or_else(|e| e.into_inner()).is_synthetic());
-            let failed: Vec<String> = crate::check::environment_while_running(&new, &self.plant)
-                .into_iter()
-                .filter(|f| !f.ok && !(synthetic && f.what.starts_with("decoder worker")))
-                .map(|f| f.what)
-                .collect();
-            if !failed.is_empty() {
-                r.error = Some(format!("host checks failed: {}", failed.join("; ")));
+        r.keys.clone_from(&direct.keys);
+        let between = toml::from_str::<toml::Table>(&text)
+            .map_err(|e| e.to_string())
+            .and_then(|t| stage::stages(&self.plant, &t, &direct.new));
+        let between = match between {
+            Ok(b) => b,
+            Err(e) => {
+                r.result = Outcome::Refused;
+                r.refused = direct.refused;
+                r.refused.push(format!("the steps of this change: {e}"));
                 return r;
             }
-        }
-        // the experiment's file, read again (never part of the configuration)
-        if let Some(path) = &self.experiment {
-            let read = std::fs::read_to_string(path)
-                .map_err(|e| e.to_string())
-                .and_then(|t| crate::config::load_experiment(&t, &new).map_err(|e| e.to_string()));
-            match read {
-                Ok(e) => new.experiment = e,
-                Err(e) => {
-                    r.error = Some(format!("{} (--experiment): {e}", path.display()));
-                    return r;
-                }
-            }
-        }
-        // (a program that stays where it is keeps its id; any other is a new program)
-        crate::ids::carry(&self.plant, &mut new, &mut self.ids);
-        // 2. what changed, and what applying it takes
-        let (Ok(old_t), Ok(new_t)) = (
-            toml::from_str::<toml::Table>(&self.text),
-            toml::from_str::<toml::Table>(&text),
-        ) else {
-            r.error = Some("the file is not TOML".into());
-            return r;
         };
-        let changed = changed_keys(&old_t, &new_t);
-        r.keys = changed
-            .iter()
-            .map(|c| format!("{} ({})", c.at, c.effect.name()))
-            .collect();
-        for c in &changed {
-            if let Effect::Restart(why) = c.effect {
-                r.refused.push(format!("{}: {why}", c.at));
+        // every step studied on the plan the step before leaves, before anything is applied
+        let total = between.len() + 1;
+        let mut steps: Vec<Step> = Vec::new();
+        let mut plans: Vec<(Plan, Plant)> = Vec::new();
+        if between.is_empty() {
+            r.refused.clone_from(&direct.refused);
+            if let Some(p) = direct.plan {
+                steps.push(Step {
+                    text: text.clone(),
+                    why: String::new(),
+                    planned: p.describe(),
+                });
+                plans.push((p, direct.new));
             }
-        }
-        let planned = plan::plan(&self.plant, &new, &self.limits);
-        let p = match planned {
-            Err(more) => {
-                for m in more {
-                    let s = m.to_string();
-                    if !r.refused.contains(&s) {
-                        r.refused.push(s);
+        } else {
+            let mut ids = self.ids.clone();
+            let mut run = (self.text.clone(), self.plant.clone());
+            let last = stage::Stage {
+                text: text.clone(),
+                why: String::new(),
+            };
+            for (k, st) in between.into_iter().chain([last]).enumerate() {
+                let at = format!("step {} of {total}", k + 1);
+                match self.study((&run.0, &run.1), &st.text, &mut ids) {
+                    Err(e) => r.refused.push(format!("{at} ({}): {e}", st.why)),
+                    Ok(s) => {
+                        r.refused
+                            .extend(s.refused.iter().map(|x| format!("{at}: {x}")));
+                        if let Some(p) = s.plan {
+                            steps.push(Step {
+                                text: st.text.clone(),
+                                why: st.why,
+                                planned: p.describe(),
+                            });
+                            plans.push((p, s.new.clone()));
+                        }
+                        run = (st.text, s.new);
                     }
                 }
-                None
+                if !r.refused.is_empty() {
+                    break;
+                }
             }
-            Ok(p) => Some(p),
-        };
-        // (a program's audio: one change at a time; a PID taken off rests before it is used
-        // again)
-        if let Some(p) = &p {
-            r.refused.extend(self.audio_refusals(p, now));
-            r.refused.extend(self.member_refusals(p, now));
-            r.refused.extend(self.carrier_refusals(p));
-            r.refused.extend(self.pass_refusals(p, &new));
+            // (refused in steps: what the file itself is refused for says it best)
+            if !r.refused.is_empty() && !direct.refused.is_empty() {
+                r.refused = direct.refused;
+            }
+        }
+        // (what this server can never do: no factory, no thread that takes reloads)
+        let mut first_waits = Vec::new();
+        for (k, (p, new)) in plans.iter().enumerate() {
+            let (hard, waits) = self.blockers(p, new, now);
+            r.refused.extend(hard);
+            if k == 0 {
+                first_waits = waits;
+            }
         }
         // 3. anything that needs a restart: nothing is applied
-        let p = match p {
-            Some(p) if r.refused.is_empty() => p,
-            _ => {
-                r.result = Outcome::Refused;
-                return r;
-            }
-        };
-        if p.is_empty() {
+        if !r.refused.is_empty() || steps.len() != total {
+            r.result = Outcome::Refused;
+            return r;
+        }
+        if total == 1 && plans.first().is_some_and(|(p, _)| p.is_empty()) {
             r.result = Outcome::Unchanged;
             if !dry {
                 self.text = text;
+                if self.flight.take().is_some() {
+                    r.notes = vec![
+                        "the reload in flight is given up: the file gives the plan that \
+                         runs now"
+                            .into(),
+                    ];
+                }
             }
             return r;
         }
-        let modulator = modulator_lines(self.plant.device.as_ref(), p.modulator.as_ref());
+        // (the modulator's supervisor is given the last step's desired state only: the
+        // writes are those from what it holds now to that)
+        let held = self.plant.device.clone().map(|mut d| {
+            if let Some(g) = &self.device_given {
+                d.desired.clone_from(g);
+            }
+            d
+        });
+        let last_device = plans
+            .last()
+            .and_then(|(_, n)| n.device.as_ref())
+            .map(|d| d.desired.clone())
+            .filter(|d| Some(d) != self.device_given.as_ref());
+        let mut flight = Flight {
+            steps: steps.into(),
+            total,
+            asked: now,
+            since: now,
+            waiting: first_waits,
+            keys: r.keys.clone(),
+            applied: Vec::new(),
+            modulator: modulator_lines(held.as_ref(), last_device.as_ref()),
+            notes: Vec::new(),
+        };
         if dry {
             r.result = Outcome::Planned;
-            r.actions = p.describe();
-            r.actions.extend(modulator);
+            r.steps = (0, total);
+            r.actions = flight.pending();
+            r.waiting = flight
+                .waiting
+                .iter()
+                .map(|w| flight.at(1, w))
+                .collect();
+            r.actions.extend(flight.modulator.clone());
             return r;
         }
-        // 4. applied: what is made first (the steps that can fail), then the rest
-        r.actions = p.describe();
-        r.actions.extend(modulator);
-        if let Err(e) = self.apply(&p, &new, now, &mut r.actions) {
-            r.result = Outcome::Failed;
-            r.error = Some(e);
-            return r;
+        // 4. applied: the first step now if nothing holds it, and each next one so
+        if let Some(old) = self.flight.take() {
+            flight.notes.push(format!(
+                "this reload replaced one in flight, whose steps 1 to {} of {} stay applied \
+                 (this one was planned from the plan they left)",
+                old.done(),
+                old.total
+            ));
         }
-        // (a program added: its source_id is claimed in the state file; one taken off keeps
-        // its claim, so it is never given to another service, A/65 §6.3)
-        if !p.added.is_empty()
-            && let Some(path) = new.state.clone()
-            && let Err(e) = crate::tables::StateFile::new(path)
-                .claim_source_ids(&crate::runtime::source_ids(&new))
-        {
-            tracing::warn!("reload: the state file's source ids: {e}");
+        self.flight = Some(flight);
+        match self.advance(now) {
+            Some(done) => done,
+            None => match &self.flight {
+                Some(f) => {
+                    let mut rep = f.report(Outcome::Started);
+                    rep.pending.extend(f.modulator.clone());
+                    rep
+                }
+                None => r,
+            },
         }
-        self.text = text;
-        self.plant = new.clone();
-        *self
-            .targets
-            .running
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = new;
-        let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
-        st.generation += 1;
-        st.loaded_unix = now;
-        self.stats.generation.set(st.generation);
-        r.result = Outcome::Applied;
-        r
     }
 
-    /// Why `p`'s carriers added cannot be now: none is made while the server runs, or one
-    /// taken off with its id, its transport stream id or its file is still ending.
-    fn carrier_refusals(&mut self, p: &Plan) -> Vec<String> {
+    /// Makes each next step of the reload in flight that nothing holds. The reload's report
+    /// when it has ended (every step applied, or a step failed); `None` while it waits.
+    fn advance(&mut self, now: i64) -> Option<Report> {
+        loop {
+            let mut f = self.flight.take()?;
+            let k = f.done() + 1;
+            let Some(step) = f.steps.front().cloned() else {
+                // every step is applied
+                let mut r = f.report(Outcome::Applied);
+                r.actions.extend(f.modulator.clone());
+                return Some(r);
+            };
+            // what failing here means: nothing of this step is applied; the steps before
+            // it are, and the plan they left runs
+            let fail = |this: &mut Self, f: &Flight, why: String| {
+                let mut r = f.report(Outcome::Failed);
+                r.error = Some(if f.done() == 0 {
+                    format!("{}: nothing was applied", f.at(k, &why))
+                } else {
+                    // (the supervisor follows the plan that runs)
+                    let runs = this.plant.device.as_ref().map(|d| d.desired.clone());
+                    this.give_device(runs);
+                    format!(
+                        "{}; steps 1 to {} are applied and stay: the server runs the plan \
+                         they left, which is a whole configuration. Reload again to go on \
+                         from it",
+                        f.at(k, &why),
+                        f.done()
+                    )
+                });
+                Some(r)
+            };
+            let mut ids = self.ids.clone();
+            let studied = match self.study((&self.text, &self.plant), &step.text, &mut ids) {
+                Ok(s) => s,
+                Err(e) => return fail(self, &f, format!("its configuration is invalid: {e}")),
+            };
+            let Some(p) = studied.plan else {
+                return fail(
+                    self,
+                    &f,
+                    format!("refused: {}", studied.refused.join("; ")),
+                );
+            };
+            let new = studied.new;
+            let (hard, mut waits) = self.blockers(&p, &new, now);
+            if !hard.is_empty() {
+                return fail(self, &f, format!("refused: {}", hard.join("; ")));
+            }
+            if f.done() > 0 && !self.hub_quiet() {
+                waits.push(
+                    "the step before is still going on air (the video hub's switches, \
+                     programs joining and leaving)"
+                        .into(),
+                );
+            }
+            if !waits.is_empty() {
+                if now - f.since > WAIT_LIMIT_S {
+                    return fail(
+                        self,
+                        &f,
+                        format!(
+                            "gave up after waiting {WAIT_LIMIT_S} s for: {}",
+                            waits.join("; ")
+                        ),
+                    );
+                }
+                f.waiting = waits;
+                self.flight = Some(f);
+                return None;
+            }
+            // nothing holds it: applied (what is made first, the steps that can fail, then
+            // the rest)
+            self.ids = ids;
+            let last = f.steps.len() == 1;
+            let mut actions = p.describe();
+            if !p.is_empty() {
+                if let Err(e) = self.apply(&p, &new, now, &mut actions, last) {
+                    return fail(self, &f, e);
+                }
+                // (a program added, or given another source_id: it is claimed in the state
+                // file; one taken off keeps its claim, so it is never given to another
+                // service, A/65 §6.3)
+                if crate::runtime::source_ids(&new) != crate::runtime::source_ids(&self.plant)
+                    && let Some(path) = new.state.clone()
+                    && let Err(e) = crate::tables::StateFile::new(path)
+                        .claim_source_ids(&crate::runtime::source_ids(&new))
+                {
+                    tracing::warn!("reload: the state file's source ids: {e}");
+                }
+            }
+            self.text = step.text;
+            self.plant = new.clone();
+            *self
+                .targets
+                .running
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = new;
+            if !p.is_empty() {
+                let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
+                st.generation += 1;
+                st.loaded_unix = now;
+                self.stats.generation.set(st.generation);
+            }
+            if !step.why.is_empty() {
+                f.applied.push(f.at(k, &format!("({})", step.why)));
+            }
+            let lines: Vec<String> = actions.iter().map(|a| f.at(k, a)).collect();
+            f.applied.extend(lines);
+            f.steps.pop_front();
+            f.since = now;
+            f.waiting.clear();
+            if f.total > 1 {
+                tracing::info!(step = k, of = f.total, "reload: step applied");
+            }
+            self.flight = Some(f);
+        }
+    }
+
+    /// Gives the modulator's supervisor the desired state `want`, if it was given another.
+    fn give_device(&mut self, want: Option<tb_eqam::plan::DesiredState>) {
+        if let (Some(d), Some(h)) = (&want, &self.targets.device)
+            && self.device_given.as_ref() != Some(d)
+        {
+            h.set(d.clone());
+            self.device_given = want;
+        }
+    }
+
+    /// What holds `p`'s carriers added: none is made while the server runs (refused), or one
+    /// taken off with its id, its transport stream id or its destination is still ending
+    /// (the server waits).
+    fn carrier_blockers(&mut self, p: &Plan, _: &Plant, _: i64) -> (Vec<String>, Vec<String>) {
         use std::sync::atomic::Ordering::Relaxed;
-        let mut v = Vec::new();
+        let (mut v, mut w) = (Vec::new(), Vec::new());
         self.ending.retain(|(_, done)| !done.load(Relaxed));
         if !p.carriers_added.is_empty() && self.targets.carrier_factory.is_none() {
             v.push("carriers added: this server makes carriers only at start".into());
@@ -796,32 +1279,27 @@ impl Reloader {
         }
         for c in &p.carriers_added {
             for (e, _) in &self.ending {
-                let file = matches!(
-                    (&c.destination, &e.destination),
-                    (
-                        crate::config::Destination::File(a),
-                        crate::config::Destination::File(b)
-                    ) if a == b
-                );
-                if e.id == c.id || e.lineup.tsid() == c.lineup.tsid() || file {
-                    v.push(format!(
-                        "carrier {}: added while carrier {} (taken off before, with the same \
-                         id, transport stream id or file) is still ending: add it once that \
-                         one's stream has ended",
+                if e.id == c.id
+                    || e.lineup.tsid() == c.lineup.tsid()
+                    || e.destination == c.destination
+                {
+                    w.push(format!(
+                        "carrier {}: until the stream of carrier {} (taken off, with the \
+                         same id, transport stream id or destination) has ended",
                         c.id, e.id
                     ));
                 }
             }
         }
-        v
+        (v, w)
     }
 
-    /// Why `p`'s programs added and taken off cannot be now: the threads that would take
-    /// them, a program's change still on its way, a program's PIDs given again too soon.
-    fn member_refusals(&self, p: &Plan, now: i64) -> Vec<String> {
-        let mut v = Vec::new();
+    /// What holds `p`'s programs added and taken off: the threads that would take them
+    /// (refused); a program's PIDs given again within their guard time (the server waits).
+    fn member_blockers(&mut self, p: &Plan, _: &Plant, now: i64) -> (Vec<String>, Vec<String>) {
+        let (mut v, mut w) = (Vec::new(), Vec::new());
         if p.added.is_empty() && p.removed.is_empty() {
-            return v;
+            return (v, w);
         }
         let what = |m: &Member, how: &str| format!("service {:?}: {how}", m.plan.service);
         if self.targets.hub.is_none() || self.targets.audio.is_none() {
@@ -838,31 +1316,34 @@ impl Reloader {
         // audio thread gives the change up, `audio::AudioLeave`)
         for m in &p.added {
             let n = m.plan.psip.number.get();
-            let taken = p
-                .removed
+            // (the steps hold such a program back, `stage`: this is never reached)
+            if p.removed
                 .iter()
-                .any(|r| r.carrier == m.carrier && r.plan.psip.number.get() == n);
-            let recent = self
+                .any(|r| r.carrier == m.carrier && r.plan.psip.number.get() == n)
+            {
+                v.push(format!(
+                    "{}: program {n} on carrier {} is taken off in the same step",
+                    what(m, "added"),
+                    m.carrier
+                ));
+            }
+            if let Some((_, _, at)) = self
                 .gone
                 .iter()
                 .rev()
                 .find(|(c, x, _)| *c == m.carrier && *x == n)
-                .filter(|(_, _, at)| now < at + PID_GUARD_S);
-            if taken || recent.is_some() {
-                v.push(format!(
-                    "{}: program {n} on carrier {} was taken off {}; its PIDs are given to \
-                     another program {PID_GUARD_S} s after (receivers must have let the old \
-                     streams go)",
+                .filter(|(_, _, at)| now < at + PID_GUARD_S)
+            {
+                w.push(format!(
+                    "{}: until program {n} on carrier {}, taken off {} s ago, has rested \
+                     {PID_GUARD_S} s (receivers must have let its PIDs' old streams go)",
                     what(m, "added"),
                     m.carrier,
-                    match recent {
-                        Some((_, _, at)) => format!("{} s ago", now - at),
-                        None => "in the same reload".into(),
-                    }
+                    now - at
                 ));
             }
         }
-        v
+        (v, w)
     }
 
     /// The programs whose passthrough `p` makes anew (SPEC §13.4), as `new` has them, each
@@ -894,13 +1375,22 @@ impl Reloader {
         v
     }
 
-    /// Why `p`'s passthrough made anew cannot be now: the threads that would take it, a
-    /// change of the program's tracks still on its way.
-    fn pass_refusals(&self, p: &Plan, new: &Plant) -> Vec<String> {
+    /// Whether a change of program `id`'s tracks, or its tracks' start, is still on its way.
+    fn tracks_busy(&self, id: crate::ids::ProgramId) -> bool {
+        self.targets.audio.as_ref().is_some_and(|a| {
+            a.busy
+                .get(&id)
+                .is_some_and(|b| b.load(std::sync::atomic::Ordering::Relaxed))
+        })
+    }
+
+    /// What holds `p`'s passthrough made anew: the threads that would take it (refused); a
+    /// change of the program's tracks still on its way (the server waits).
+    fn pass_blockers(&mut self, p: &Plan, new: &Plant, _: i64) -> (Vec<String>, Vec<String>) {
         let progs = self.pass_programs(p, new);
-        let mut v = Vec::new();
+        let (mut v, mut w) = (Vec::new(), Vec::new());
         if progs.is_empty() {
-            return v;
+            return (v, w);
         }
         if self.targets.factory.is_none()
             || self.targets.hub.is_none()
@@ -913,24 +1403,22 @@ impl Reloader {
             );
         }
         for (_, q) in &progs {
-            if self.targets.audio.as_ref().is_some_and(|a| {
-                a.busy
-                    .get(&q.id)
-                    .is_some_and(|b| b.load(std::sync::atomic::Ordering::Relaxed))
-            }) {
-                v.push(format!(
-                    "service {:?}: passthrough made anew: the last change of the program's \
-                     tracks is still going on air; reload again in a few seconds",
+            if self.tracks_busy(q.id) {
+                w.push(format!(
+                    "service {:?}: passthrough made anew: until the last change of the \
+                     program's tracks is on air",
                     q.service
                 ));
             }
         }
-        v
+        (v, w)
     }
 
-    /// Why `p`'s changes of audio tracks cannot be made now.
-    fn audio_refusals(&self, p: &Plan, now: i64) -> Vec<String> {
-        let mut v = Vec::new();
+    /// What holds `p`'s changes of audio tracks: no audio thread (refused); the program's
+    /// last change still going on air, or a PID taken off within its guard time (the server
+    /// waits).
+    fn audio_blockers(&mut self, p: &Plan, _: &Plant, now: i64) -> (Vec<String>, Vec<String>) {
+        let (mut v, mut w) = (Vec::new(), Vec::new());
         for c in &p.programs {
             let Some(a) = &c.audio else { continue };
             let what = format!("service {:?}: audio tracks", c.service);
@@ -938,13 +1426,10 @@ impl Reloader {
                 v.push(format!("{what}: the audio thread takes no reloads"));
                 continue;
             };
-            if t.busy
-                .get(&c.plan.id)
-                .is_some_and(|b| b.load(std::sync::atomic::Ordering::Relaxed))
-            {
-                v.push(format!(
-                    "{what}: the last change of the program's tracks is still going on air \
-                     (one track at a time); reload again in a few seconds"
+            if self.tracks_busy(c.plan.id) {
+                w.push(format!(
+                    "{what}: until the last change of the program's tracks is on air (one \
+                     track at a time)"
                 ));
             }
             for st in a.steps.iter().filter(|s| s.old.is_none()) {
@@ -955,16 +1440,16 @@ impl Reloader {
                     .find(|(id, pid, _)| *id == c.plan.id && *pid == st.pid)
                     && now < at + PID_GUARD_S
                 {
-                    v.push(format!(
-                        "{what}: PID 0x{:04X} was taken off {} s ago; a new track takes it \
-                         {PID_GUARD_S} s after (receivers must have let the old stream go)",
+                    w.push(format!(
+                        "{what}: until PID 0x{:04X}, taken off {} s ago, has rested \
+                         {PID_GUARD_S} s (receivers must have let the old stream go)",
                         st.pid,
                         now - at
                     ));
                 }
             }
         }
-        v
+        (v, w)
     }
 
     /// The programs added and taken off (SPEC §13.4), after the inputs: the tables hold each
@@ -1350,6 +1835,7 @@ impl Reloader {
         new: &Plant,
         now: i64,
         actions: &mut Vec<String>,
+        last: bool,
     ) -> Result<(), String> {
         // the carriers and programs added are made first, and the inputs changed: on an
         // error nothing has been applied
@@ -1443,7 +1929,10 @@ impl Reloader {
             }
         }
         if hub_part {
+            self.hub_sent += 1;
             let msg = crate::video::HubReload {
+                seq: self.hub_sent,
+                progress: self.hub_progress.clone(),
                 add: std::mem::take(&mut self.joins),
                 remove: std::mem::take(&mut self.leaves),
                 programs: p
@@ -1498,8 +1987,10 @@ impl Reloader {
             }
             (x.register)();
         }
-        if let (Some(d), Some(h)) = (&p.modulator, &self.targets.device) {
-            h.set(d.clone());
+        // (the supervisor's desired state: the last step's, never one in between, so a
+        // carrier that leaves and comes back in one reload is no drift to write)
+        if last {
+            self.give_device(new.device.as_ref().map(|d| d.desired.clone()));
         }
         if let (Some(t), Some(h)) = (&p.program_table, &self.targets.device) {
             h.set_table(*t);

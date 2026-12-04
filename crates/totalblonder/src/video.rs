@@ -1125,6 +1125,12 @@ pub struct HubTiming {
 /// at once; a program whose stream changes is switched to its new plan through the
 /// step-down's machinery (SPEC §12.1) as soon as no other switch is in progress.
 pub struct HubReload {
+    /// Its number among the reloads sent to the hub, from 1, and where the hub says which
+    /// it has taken and what it has still to carry out (`reload::HubProgress`): a later step
+    /// of a reload waits for it.
+    pub seq: u64,
+    /// See `seq`.
+    pub progress: Arc<crate::reload::HubProgress>,
     /// The programs that change, each with its captions when its subtitle file changes (read
     /// before, off the hub's thread).
     pub programs: Vec<(crate::reload::ProgramChange, Option<Subtitles>)>,
@@ -2926,6 +2932,7 @@ pub fn run<D: SurfaceDevice>(
     // takes off, waiting for their turn; the programs whose plans the statmux's overhead
     // counts; and what the last tick decided to add or remove, carried out at the next.
     let mut joining: Vec<Join> = Vec::new();
+    let mut progress: Option<Arc<crate::reload::HubProgress>> = None;
     let mut to_remove: Vec<(crate::ids::ProgramId, Arc<std::sync::atomic::AtomicU64>)> = Vec::new();
     let mut sm_plans: Vec<ProgramPlan> = sessions.iter().map(|s| s.plan.clone()).collect();
     let mut adds: Vec<Joined<D>> = Vec::new();
@@ -3128,6 +3135,14 @@ pub fn run<D: SurfaceDevice>(
             .iter()
             .flat_map(|rx| rx.try_iter().collect::<Vec<_>>())
         {
+            // (counted as pending until this tick has looked at what it brings)
+            r.progress
+                .pending
+                .store(1, std::sync::atomic::Ordering::Relaxed);
+            r.progress
+                .taken
+                .store(r.seq, std::sync::atomic::Ordering::Relaxed);
+            progress = Some(r.progress.clone());
             let mut cx = Cx {
                 eng: &mut eng,
                 dc: dc.as_mut(),
@@ -4761,6 +4776,25 @@ pub fn run<D: SurfaceDevice>(
                 step = Some((i, want, r, "reload"));
                 break;
             }
+        }
+        // What the reloads taken so far have still to do (`reload::HubProgress`): a reload of
+        // several steps makes its next step once this is nothing.
+        if let Some(pr) = &progress {
+            let some = |v: usize| v;
+            let pending = some(reload_switch.iter().flatten().count())
+                + joining.len()
+                + to_remove.len()
+                + adds.len()
+                + drops.len()
+                + closing.len()
+                + leaving.iter().flatten().count()
+                + announce.iter().flatten().count()
+                + resume.iter().flatten().count()
+                + pmt_pending.iter().flatten().count()
+                + sessions.iter().filter(|s| s.pass_next.is_some()).count()
+                + usize::from(step.is_some());
+            pr.pending
+                .store(pending, std::sync::atomic::Ordering::Relaxed);
         }
         // the experiment's `switch_every_s` (GUIDE §13): a new session of the format the program is
         // on, when it is not switching already (else at the next tick).

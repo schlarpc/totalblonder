@@ -20,12 +20,63 @@ const USAGE: &str = "totalblonder --config FILE [--experiment FILE] \
                      [--duration SECONDS] [--reload [--dry-run]] \
                      [--calibrate [--if-missing]]";
 
+/// One request to the control API at `bind`: the status code and the body.
+fn control_request(bind: &str, request: &str) -> anyhow::Result<(String, String)> {
+    use std::io::{Read, Write};
+    let mut s =
+        std::net::TcpStream::connect(bind).with_context(|| format!("control API {bind}"))?;
+    s.set_read_timeout(Some(Duration::from_secs(90)))?;
+    write!(
+        s,
+        "{request} HTTP/1.1\r\nHost: {bind}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )?;
+    let mut out = String::new();
+    s.read_to_string(&mut out)?;
+    let status = out.split_whitespace().nth(1).unwrap_or("").to_owned();
+    let body = out.split("\r\n\r\n").nth(1).unwrap_or("").trim().to_owned();
+    Ok((status, body))
+}
+
+/// Prints a reload's report, leaving out the first `seen` lines of what was applied (printed
+/// before); the number of applied lines it has.
+fn print_report(report: &serde_json::Value, dry: bool, seen: usize) -> usize {
+    let lines = |key: &str| -> Vec<String> {
+        report[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|a| a.as_str().map(str::to_owned))
+            .collect()
+    };
+    let done = if dry { "would apply" } else { "applied" };
+    let applied = lines("actions");
+    for a in applied.iter().skip(seen) {
+        println!("  {done}: {a}");
+    }
+    for (what, key) in [
+        ("to do", "pending"),
+        ("waits", "waiting"),
+        ("note", "notes"),
+        ("needs a restart", "refused"),
+    ] {
+        for a in lines(key) {
+            println!("  {what}: {a}");
+        }
+    }
+    if let Some(e) = report["error"].as_str() {
+        println!("  {e}");
+    }
+    applied.len()
+}
+
 /// `--reload`: asks the server running this configuration to reload it (`POST /api/reload` on
 /// its control address, `[control] bind`), prints the report, and fails unless it was applied
-/// or nothing changed. The control address is read from the file as TOML, so a file that does
-/// not load still reaches the server, which reports why.
+/// or nothing changed. A reload the server makes in several steps, or one that must wait
+/// (`started`, SPEC §13.4), is followed to its end (`GET /api/config`): each step is printed
+/// as it is applied, and the command ends when the reload has, with its result. The control
+/// address is read from the file as TOML, so a file that does not load still reaches the
+/// server, which reports why.
 fn ask_reload(text: &str, dry: bool) -> anyhow::Result<()> {
-    use std::io::{Read, Write};
     // (a file that is not TOML still reaches the server, at the default address: the server
     // reports it invalid, and /healthz says so)
     let t: toml::Table = toml::from_str(text).unwrap_or_else(|e| {
@@ -44,29 +95,45 @@ fn ask_reload(text: &str, dry: bool) -> anyhow::Result<()> {
         .and_then(|c| c.get("bind"))
         .and_then(toml::Value::as_str)
         .unwrap_or("127.0.0.1:8090");
-    let mut s =
-        std::net::TcpStream::connect(bind).with_context(|| format!("control API {bind}"))?;
-    s.set_read_timeout(Some(Duration::from_secs(90)))?;
-    write!(
-        s,
-        "POST /api/reload{} HTTP/1.1\r\nHost: {bind}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        if dry { "?dry_run=1" } else { "" }
+    let (status, body) = control_request(
+        bind,
+        &format!("POST /api/reload{}", if dry { "?dry_run=1" } else { "" }),
     )?;
-    let mut out = String::new();
-    s.read_to_string(&mut out)?;
-    let status = out.split_whitespace().nth(1).unwrap_or("");
-    let body = out.split("\r\n\r\n").nth(1).unwrap_or("").trim();
-    let report: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
-    let result = report["result"].as_str().unwrap_or("?");
+    let mut report: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+    let mut result = report["result"].as_str().unwrap_or("?").to_owned();
     println!("reload {result} (generation {})", report["generation"]);
-    let done = if dry { "would apply" } else { "applied" };
-    for (what, key) in [(done, "actions"), ("needs a restart", "refused")] {
-        for a in report[key].as_array().into_iter().flatten() {
-            println!("  {what}: {}", a.as_str().unwrap_or(""));
+    let mut seen = print_report(&report, dry, 0);
+    if status == "202" {
+        // the server makes the steps, waiting where it must: followed to the end
+        let started = report["at_unix"].clone();
+        loop {
+            std::thread::sleep(Duration::from_millis(500));
+            let (_, body) = control_request(bind, "GET /api/config")?;
+            let doc: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            let now = &doc["reload"];
+            let ours = now["last"]["at_unix"] == started;
+            if ours && now["in_flight"] == true && now["last"]["result"] == "started" {
+                let applied = now["last"]["actions"].as_array();
+                for a in applied.into_iter().flatten().skip(seen) {
+                    println!("  applied: {}", a.as_str().unwrap_or(""));
+                }
+                seen = seen.max(applied.map_or(0, Vec::len));
+                continue;
+            }
+            if !ours {
+                println!("  another reload took this one's place; its report:");
+                seen = 0;
+            }
+            report = now["last"].clone();
+            result = report["result"].as_str().unwrap_or("?").to_owned();
+            print_report(&report, dry, seen);
+            println!("reload {result} (generation {})", report["generation"]);
+            break;
         }
-    }
-    if let Some(e) = report["error"].as_str() {
-        println!("  {e}");
+        if result != "applied" {
+            bail!("the server did not apply the reload ({result})");
+        }
+        return Ok(());
     }
     if status != "200" {
         bail!("the server did not apply the reload ({status} {result})");
@@ -255,6 +322,7 @@ fn real_main() -> anyhow::Result<()> {
         at: reload_at,
         host: None,
         reports: None,
+        dry_first: false,
         experiment,
     };
     let r = runtime::run_with(plant, mode, reloads, &tel);

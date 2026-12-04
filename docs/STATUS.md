@@ -1860,6 +1860,43 @@ the modulator, one neighbor in the second pass):**
   read late by the supervisor is the likely account, **not shown**.
 - The mean tick 10.3 ms, all 64 decoders on the card, the slots cleared and production back.
 
+### 1.6r One reload where two were needed (2026-12-03) **[built; measured offline on bagel, not on the plant]**
+
+SPEC §13.4 "A reload in several steps", GUIDE §15. A reload that cannot go on air at once is
+a sequence the server owns (`reload::Flight`): steps, each a whole configuration, and waits
+that end on the state they wait for. The operator reloads once; `--reload` follows it to
+its end.
+
+**The waits (the "reload again in a few seconds" refusals are gone).** Offline on bagel (RX
+7900 XTX, `TB_RELOAD_TEST_GPU=hip`, `tests/reload.rs`, 2026-12-03):
+
+- A track taken off and added again 0.5 s later (`a_wider_track_waits_for_the_statmux`):
+  `applied`, `applied`, `started`, then `applied` 5 s after the reload that took the track
+  off. PID 0x45 is silent for 3.79 s on air (from 6.35 s to 10.14 s of the stream: the guard
+  counts from the reload, and the old track's last frames leave the mux a delay later, as
+  with two reloads before). `tb-ts-verify` nothing at S1 to S3.
+- A program added at a number taken off 1 s before
+  (`programs_join_and_leave_running_carriers`): `applied`, `started`, `applied`; the
+  program's PIDs silent for more than 4 s, the PAT lists it at the end.
+- A carrier added again 0.1 s after it was taken off (`carriers_join_and_leave`):
+  `applied`, `started` (it waits for the old stream's end, then for its program's PIDs),
+  `applied`; the same file again is `unchanged`.
+- A program replaced by another service at its number in one file, and a second reload
+  mid-flight (`a_reload_in_steps_is_the_server_s`, new): the plan names two steps; the reload
+  is `started` with step 1 of 2 applied, then `applied`, one generation per step; PID 0x41
+  silent for more than 4 s, then the new program; carrier 2 byte-identical to a run without
+  the reload, program a's PES identical. A refused reload 1 s into the flight changes
+  nothing: the stream is byte-identical to the run without it. An accepted one takes the
+  flight's place and is planned from the plan without the old program: what airs is its
+  file's.
+
+The whole file: 16 tests, 15 passed and 1 failed at an assertion of the test itself (it
+asked for 4 s of silence on the PID; 3.79 s is what the guard gives, above); corrected, it
+passes. The crate's 252 unit tests pass.
+
+**Not run:** anything in real time (the control API's 202 and `--reload` following a
+started reload are built and not run against a server); the plant.
+
 ### 1.7 The modulator
 
 | Item | State |

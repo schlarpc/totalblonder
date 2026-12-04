@@ -1698,18 +1698,43 @@ make, and compares it with the plan it runs. Then one of these happens:
 
 | Result | What it means | Exit, HTTP |
 |---|---|---|
-| applied | Every change is live. `config_generation` goes up by one | 0, 200 |
+| applied | Every change is live. `config_generation` goes up by one for each step | 0, 200 |
+| started | The reload is accepted, and the server makes it in several steps or must wait before a step (below). `--reload` follows it to its end and prints each step | as it ends: 0 or 1; 202 |
 | unchanged | The file gives the plan that runs (a comment, a default written out) | 0, 200 |
 | refused | A change needs a restart. **Nothing** was applied; the report names each key and why | 1, 409 |
 | invalid | The file does not load, or the host lacks something it needs. Nothing was applied; the report has the error with its line | 1, 422 |
 | failed | The server could not apply it (its video thread is gone). Nothing was applied | 1, 500 |
 
-A reload is all or nothing. If one change of the file needs a restart, the others are not
-applied either: fix the file or restart. While the last reload was refused, invalid or
-failed, `/healthz` says `degraded` and why, because the file on disk is not what runs. The
-report is also in the log (event `config.reload`), in `GET /api/config` (member `reload`:
-the generation, when it was loaded, the last report) and in the metrics
-`config_reload_total{result}` and `config_generation`.
+A reload is checked whole before anything is applied. If one change of the file needs a
+restart, the others are not applied either: fix the file or restart. While the last reload
+was refused, invalid or failed, `/healthz` says `degraded` and why, because the file on disk
+is not what runs. The report is also in the log (event `config.reload`), in `GET
+/api/config` (member `reload`: the generation, when it was loaded, `in_flight`, the last
+report) and in the metrics `config_reload_total{result}` and `config_generation`.
+
+**A reload in several steps.** You reload once. When a change cannot go on air at once, the
+server makes it in steps and does the waiting:
+
+- A step waits while something holds it: a guard time (a PID or a program number rests 5
+  seconds after it was taken off), a change of the same program's tracks that is still
+  going on air, a carrier that is still ending. The server tries again ten times a second,
+  and makes the step when nothing holds it.
+- Some changes need a step in between, for example a program replaced by another at its
+  number: the old program is taken off first, and the new one joins 5 seconds later.
+- `--reload --dry-run` prints the steps (`step 1 of 2: …`) and what the first step waits
+  for. Read it to know what viewers will see, and in which order.
+- `--reload` prints `reload started`, then each step as the server applies it, then `reload
+  applied`. It exits 0 only when the last step is applied. `kill -HUP` gives the same in the
+  log. `GET /api/config` shows `in_flight`, the steps applied, the steps to do and what the
+  next step waits for.
+- If you reload again while a reload is in flight, the new file wins: the server plans it
+  from what runs now, and the steps of the old reload that were not applied are dropped. The
+  report says so. A second reload that is refused or invalid changes nothing, and the
+  reload in flight goes on.
+- If a step fails after earlier steps were applied (a wait of more than 60 seconds, for
+  example), the result is `failed`, and the report names the step. The steps before it stay
+  applied. The server then runs a whole, valid configuration that is between your old file
+  and your new one, and `/healthz` says `degraded`. Reload again to go on from there.
 
 **What each change does to viewers:**
 
@@ -1725,11 +1750,12 @@ the generation, when it was loaded, the last report) and in the metrics
 | A program's `live_input` or `standby_input`; an input's settings (`[[input.*]]`: its address, port, key, URL, path); an input added or removed | The programs whose input changes: a freeze of about a second, then their standby input (or the slate, with silence) at the next GOP, then the new input once it has run cleanly for 3 seconds (a cut at a GOP, picture and sound together). A standby input that changes while the program is on its live input shows nothing. Programs whose input does not change are not touched, also when another program is attached to or detached from the input they share. A listener that moves frees its old port first; a port that cannot be bound refuses the reload (as `--check --env` would). No rescan |
 | `passthrough` turned on or off (a program's video, a track, or the whole program); `[tuning.passthrough]`, `video.vbv_delay`, a track's `trusted_dialnorm` | That program (for `[tuning.passthrough]`, each program that passes its input before or after): a passing stream goes back to the encoder at once (a normal passthrough switch), then the program goes down its chain and back up as for a new input (a freeze of about a second, a few seconds of standby or slate, its input transcoded, 0.75 s later or earlier when it opts its first stream in or its last one out). An MPEG-2 program whose video opts in or out also changes its encoder (a short freeze, inside the fallback), and its PMT may name a new STD_descriptor from the new stream's first picture. It passes once the new gates have seen `settle_ms` of compliant input, a track with measured dialnorm after 3 minutes of its sound. A track that opts in waits for the statmux to give it its full rate first. Other programs are not touched |
 | A program added (`[[carrier.program]]`) | The other programs are not touched (with the statmux their rates first make room for the new program's floor, a second or two). The new program's tables (the PAT, its PMT, the channel in the CVCT, its guide) go out with its first picture, a key frame: a TV tuned to the carrier sees the new channel in its tables at once, but most TVs list it only after a **scan** (some find it when they re-tune). It shows its input, or the slate until its input has run cleanly |
-| A program taken off | Its picture holds its last frame and its sound ends (its last GOP is sent whole, with an end code); then its channel leaves the tables. A TV on it shows black or "no signal" and drops it at its next scan. The other programs are not touched (with the statmux they get its rate back once its last picture has left). Its PIDs rest 5 seconds: a program added in their place within that time is refused |
+| A program taken off | Its picture holds its last frame and its sound ends (its last GOP is sent whole, with an end code); then its channel leaves the tables. A TV on it shows black or "no signal" and drops it at its next scan. The other programs are not touched (with the statmux they get its rate back once its last picture has left). Its PIDs rest 5 seconds: a program added in their place joins after that time (the server waits) |
+| A program replaced by another service at its `number` (one file) | Two steps. The old program is taken off as above. Its PIDs rest 5 seconds, with nothing on them. Then the new program is added as above. The other programs are not touched |
 | A program moved: to another carrier, or to another `number` on its carrier (its `virtual_channel` and `source_id` the same) | It is taken off where it was and added where it goes, as above, its guide following it. A TV on it loses it; one that re-tunes by channel number finds it on the new carrier if it updates its list from the tables there (many do; others need a scan) |
 | A carrier added (`[[carrier]]` with its programs) | The other carriers are not touched. The new carrier's stream starts at once (null packets, then its tables, alone for
 `start_preamble_ms`, as at a start); each of its programs joins it as a program added (above): its tables go with its first picture, and TVs list it after a scan. With the statmux it has a pool of its own. Its modulator slot: see `--dry-run` (report mode writes nothing; the box shows the input once the slot is set) |
-| A carrier taken off | Each of its programs is taken off as above (the last picture, then its channel leaves the tables); then its PAT, with no program, goes out for half a second, and then its stream stops: the box sees its input go away, as at a stop of the server. The slot is no longer managed: it is left as the box holds it (list it in `[modulator] clear_slots` to have apply mode clear it). The other carriers are not touched. A carrier with the same id, transport stream id or file can be added again once its stream has ended (a few seconds) |
+| A carrier taken off | Each of its programs is taken off as above (the last picture, then its channel leaves the tables); then its PAT, with no program, goes out for half a second, and then its stream stops: the box sees its input go away, as at a stop of the server. The slot is no longer managed: it is left as the box holds it (list it in `[modulator] clear_slots` to have apply mode clear it). The other carriers are not touched. A carrier with the same id, transport stream id or destination is added again once its stream has ended: the server waits (a few seconds) |
 | `[input] clock` | Every program with an input: as for a new input (a freeze, a few seconds of standby or slate, its input back), all at once. Programs without an input are not touched |
 | `[modulator.program_table]` (`patch`, `check_interval_min`, `alarm_after_h`) | Nothing on air. The supervisor takes the new settings at once: turned on, it checks the patch now; turned off, it stops using telnet and FTP (§9.4) |
 | `[modulator] clear_slots` | Nothing on air. In `apply` mode the slot is cleared on the box (its URL and name) under the same guards as any write; in `report` mode it is reported as drift |
@@ -1750,17 +1776,8 @@ error on air, and names it:
 - a change of a program that passes its input through, other than its names, floor, weight,
   importance, inputs and passthrough settings (its video format, rate, codec and its audio
   tracks included): turn its passthrough off in one reload and make the change in the next;
-- a change of a program's tracks while its last change is still going on air (a few
-  seconds; reload again), and a new track on a PID taken off less than 5 seconds ago (the old
-  stream must be gone from every TV first; tracks have PIDs by their place, so removing the
-  last track and adding one at once is refused); likewise a program added on a carrier and
-  number whose program was taken off less than 5 seconds ago (a program's PIDs follow its
-  number). A program's video and its audio may change in one reload: they go on air one
-  after the other;
 - a running carrier's `destination`, `tsid` or interface, and the output's rate settings
-  (take the carrier off and add it again, in two reloads, or restart); a carrier added
-  while one with its id, its transport stream id or its file is still ending (reload again
-  a few seconds later); a carrier
+  (take the carrier off and add it again, in two reloads, or restart); a carrier
   added on an interface whose sender hands datagrams to the kernel ahead of time when the new
   carrier's socket cannot be (the result is `failed`, nothing applied; restart, or `[output]
   pacing = "thread"`);
@@ -1771,6 +1788,14 @@ error on air, and names it:
 - the output (`[output]`, `[tuning.output]`), the GPU, the decoders, the state file, the
   control API, telemetry, the modulator's settings but `clear_slots` (its address, mode,
   owner, RF plan), turning the statmux on or off.
+
+No longer refused (the server waits, above): a change of a program's tracks while its last
+change is still going on air; a new track on a PID taken off less than 5 seconds ago (the
+old stream must be gone from every TV first); a program added on a carrier and number whose
+program was taken off less than 5 seconds ago (a program's PIDs follow its number); a
+carrier added while one with its id, its transport stream id or its destination is still
+ending. A program's video and its audio may change in one reload: they go on air one after
+the other.
 
 `docs/SPEC.md` §13.4 has the class of every key. A refused reload needs a restart:
 `systemctl restart totalblonder`. TVs see the restart as all carriers going away for a few
@@ -1790,4 +1815,6 @@ seconds.
 | Add an input, move a program to another input, or feed a second program from an input | `[[input.*]]`, `live_input`, `standby_input`, reload (those programs fall back for a few seconds) |
 | Add a program to a carrier, take one off, or move one | `[[carrier.program]]`, reload (the new channel's tables go with its first picture; TVs need a scan to list a new channel; keep `virtual_channel` and `source_id` to move one) |
 | Add a carrier, or take one off | `[[carrier]]`, reload (check `--dry-run`'s modulator lines first in apply mode; a carrier taken off ends after its programs) |
-| Know what runs | `GET /api/config`: the plan, its generation, the last reload |
+| Replace a program by another at its number | change the `[[carrier.program]]`, reload once (the server takes the old one off, waits 5 seconds, adds the new one) |
+| Know what a reload will do, in which steps | `--reload --dry-run` |
+| Know what runs | `GET /api/config`: the plan, its generation, the last reload, whether one is in flight |

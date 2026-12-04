@@ -78,19 +78,27 @@ const B480: &str = "format = \"480i\", max_kbps = 4000";
 struct Run {
     ts: [Vec<u8>; 2],
     results: Vec<&'static str>,
+    /// Every report, in order: each reload's, and the end of each reload of several steps.
+    reports: Vec<totalblonder::reload::Report>,
     /// Every carrier's file, by id (carriers a reload added among them).
     files: BTreeMap<u8, Vec<u8>>,
 }
 
 /// Runs `text` offline for `seconds`, with reloads at stream times from the given texts.
 fn run(dir: &Path, name: &str, text: &str, reloads: &[(f64, String)], seconds: f64) -> Run {
-    run_opt(dir, name, text, reloads, seconds, false)
+    run_opt(dir, name, text, reloads, seconds, false, false)
+}
+
+/// [`run`] with every reload planned first (`--reload --dry-run`): its report comes before
+/// the reload's.
+fn run_planned(dir: &Path, name: &str, text: &str, reloads: &[(f64, String)], s: f64) -> Run {
+    run_opt(dir, name, text, reloads, s, false, true)
 }
 
 /// [`run`] with every input played as a synthetic source on the virtual clock
 /// (`live::run_synthetic`): what a reload does to inputs, on the program side, byte for byte.
 fn run_inputs(dir: &Path, name: &str, text: &str, reloads: &[(f64, String)], seconds: f64) -> Run {
-    run_opt(dir, name, text, reloads, seconds, true)
+    run_opt(dir, name, text, reloads, seconds, true, false)
 }
 
 fn run_opt(
@@ -100,6 +108,7 @@ fn run_opt(
     reloads: &[(f64, String)],
     seconds: f64,
     synthetic_inputs: bool,
+    dry_first: bool,
 ) -> Run {
     // (the encoder worker built if it is not: a reload may make a program H.264)
     let _ = worker();
@@ -129,6 +138,7 @@ fn run_opt(
             at,
             host: Some(totalblonder::config::Host::default()),
             reports: Some(log.clone()),
+            dry_first,
             experiment: None,
         },
         tel(),
@@ -148,6 +158,7 @@ fn run_opt(
     Run {
         ts: [1, 2].map(|c| files.get(&c).cloned().unwrap()),
         results: reports.iter().map(|r| r.result.name()).collect(),
+        reports,
         files,
     }
 }
@@ -912,16 +923,33 @@ fn a_wider_track_waits_for_the_statmux() {
     );
     clean(&r.ts[0], "statmux wide");
     assert!(!audio_es(&r.ts[0], 0x45).is_empty(), "the added track");
-    // and back, the PID's guard: taking the track off and adding it again at once is refused
+    // and back, the PID's guard: the track taken off and added again at once. The server
+    // waits the guard out (refused until 2026-12-03): the reload is started, and applied
+    // 5 s after the reload that took the track off (the guard counts from that reload; the
+    // old track's last frames leave the mux a delay later, so the PID is silent a little less)
     let back = run(
         d,
         "sm-back",
         &base,
         &[(2.0, wide.clone()), (4.0, base.clone()), (4.5, wide)],
-        7.0,
+        12.0,
     );
-    assert_eq!(back.results, vec!["applied", "applied", "refused"]);
+    assert_eq!(
+        back.results,
+        vec!["applied", "applied", "started", "applied"]
+    );
+    assert!(
+        back.reports[2].waiting.iter().any(|w| w.contains("0x0045")),
+        "{:?}",
+        back.reports[2]
+    );
     clean(&back.ts[0], "statmux back");
+    let (gap, from, to) = longest_silence_s(&back.ts[0], 0x45);
+    assert!(
+        gap > 3.5 && from > 4.0 && to >= 9.0,
+        "PID 0x45 rested {gap:.2} s, from {from:.2} to {to:.2}"
+    );
+    assert!(to < 11.5, "the track came back at {to:.2} s");
 }
 
 /// For each PES of `pid`: its DTS less the STC at its last packet, ms (how long before its
@@ -998,6 +1026,26 @@ fn first_packet_s(ts: &[u8], pid: u16) -> Option<f64> {
         }
     }
     None
+}
+
+/// The longest time without a packet on `pid` between its first packet and its last, s, with
+/// the stream times it began and ended at (by the packets' places at the carrier's rate).
+fn longest_silence_s(ts: &[u8], pid: u16) -> (f64, f64, f64) {
+    let at = |i: usize| i as f64 * 188.0 * 8.0 / RATE as f64;
+    let mut best = (0.0, 0.0, 0.0);
+    let mut last: Option<usize> = None;
+    for (i, p) in ts.as_chunks::<188>().0.iter().enumerate() {
+        if ((u16::from(p[1] & 0x1F) << 8) | u16::from(p[2])) != pid {
+            continue;
+        }
+        if let Some(l) = last
+            && at(i) - at(l) > best.0
+        {
+            best = (at(i) - at(l), at(l), at(i));
+        }
+        last = Some(i);
+    }
+    best
 }
 
 /// The PTS (s) of the first PES of `pid`.
@@ -1604,7 +1652,8 @@ fn programs_join_and_leave_running_carriers() {
     assert!(!demux(&r.ts[0], 0x51).is_empty(), "c on carrier 1");
     assert_eq!(pat(&r.ts[1]), vec![0, 1], "carrier 2's PAT drops c");
 
-    // its PIDs again within the guard: refused
+    // its PIDs again within the guard: the server waits the guard out (refused until
+    // 2026-12-03), then the program joins
     let back = plant_of(&gpu, false, &[(1, "a"), (2, "e")], &[(1, "c")]);
     let r = run(
         d,
@@ -1614,10 +1663,13 @@ fn programs_join_and_leave_running_carriers() {
             (2.0, plant_of(&gpu, false, &[(1, "a")], &[(1, "c")])),
             (3.0, back),
         ],
-        secs,
+        11.0,
     );
-    assert_eq!(r.results, vec!["applied", "refused"]);
+    assert_eq!(r.results, vec!["applied", "started", "applied"]);
     clean(&r.ts[0], "guard, carrier 1");
+    let (gap, _, to) = longest_silence_s(&r.ts[0], 0x41);
+    assert!(gap > 4.0 && to >= 7.0, "PID 0x41 rested {gap:.2} s, to {to:.2}");
+    assert_eq!(last_pat_programs(&r.ts[0]), [1, 2]);
 
     // with the statmux: added, then another taken off
     let sm_base = plant_of(&gpu, true, &[(1, "a"), (2, "b")], &[(1, "c")]);
@@ -1769,8 +1821,9 @@ fn carriers_join_and_leave() {
         eprintln!("statmux {statmux}: carrier 2 ends after {secs2:.2} s (whole run {all2:.2} s)");
         assert!(secs2 > 6.0 && secs2 < all2 - 1.0, "carrier 2: {secs2:.2} s");
     }
-    // a carrier added again while it is still ending: refused; added once it has ended and
-    // its program's PIDs have rested
+    // a carrier added again while it is still ending: the server waits (refused until
+    // 2026-12-03) until it has ended and its program's PIDs have rested, then adds it; the
+    // same file again is then unchanged
     let base = plant_of(&gpu, false, &[(1, "a")], &[(1, "c")]);
     let r = run(
         d,
@@ -1779,14 +1832,24 @@ fn carriers_join_and_leave() {
         &[
             (2.0, without2(&base)),
             (2.1, base.clone()),
-            (8.0, base.clone()),
+            (9.0, base.clone()),
         ],
         11.0,
     );
-    assert_eq!(r.results, ["applied", "refused", "applied"]);
-    // (the file of the carrier added again: from 8 s)
+    assert_eq!(r.results, ["applied", "started", "applied", "unchanged"]);
+    assert!(
+        r.reports[1]
+            .waiting
+            .iter()
+            .any(|w| w.contains("carrier 2") && w.contains("has ended")),
+        "{:?}",
+        r.reports[1]
+    );
+    // (the file of the carrier added again: from 7 s)
     clean(&r.ts[1], "carrier 2, added again");
     assert_eq!(last_pat_programs(&r.ts[1]), [1]);
+    let secs2 = r.ts[1].len() as f64 * 8.0 / RATE as f64;
+    assert!((2.0..4.5).contains(&secs2), "carrier 2 again: {secs2:.2} s");
 }
 
 /// `text` with program b's video (`video`) and its track (`audio`) opted into passthrough.
@@ -1972,4 +2035,95 @@ fn the_input_clock_changes_through_the_fallback_chain() {
             "clock: {pid:#x} the same"
         );
     }
+}
+
+/// A reload the server makes in steps, and what happens around it (SPEC §13.4 "A reload in
+/// several steps"). Program b is replaced by another service, e, at its number: one reload.
+///
+/// - The plan (`--reload --dry-run`) names both steps and changes nothing.
+/// - The reload is `started` with step 1 applied (b taken off); step 2 (e joins) waits the
+///   PID guard out, and the reload ends `applied`: PID 0x41 is silent for the guard time,
+///   then e's stream starts at a sequence header; the PAT lists both programs at the end;
+///   carrier 2 is byte-identical to a run without the reload; `tb-ts-verify` nothing at
+///   S1-S3.
+/// - A second reload mid-flight that is refused changes nothing: the first goes on.
+/// - A second reload mid-flight that is accepted takes its place: it is planned from the
+///   plan that runs (b gone), says so, and what airs at the end is its file's (f, not e).
+#[test]
+#[ignore = "slow on the reference kernels (minutes): run by hand, see the module documentation"]
+fn a_reload_in_steps_is_the_server_s() {
+    let (gpu, _card) = gpu();
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let base = plant_of(&gpu, false, &[(1, "a"), (2, "b")], &[(1, "c")]);
+    let with_e = plant_of(&gpu, false, &[(1, "a"), (2, "e")], &[(1, "c")]);
+    let with_f = plant_of(&gpu, false, &[(1, "a"), (2, "f")], &[(1, "c")]);
+    let none = run(d, "steps-none", &base, &[], 11.0);
+    let r = run_planned(d, "steps", &base, &[(2.0, with_e.clone())], 11.0);
+    assert_eq!(r.results, ["planned", "started", "applied"]);
+    let plan = &r.reports[0];
+    assert_eq!(plan.steps, (0, 2), "{plan:?}");
+    assert!(
+        plan.actions.iter().any(|l| l.starts_with("step 1 of 2: b: taken off"))
+            && plan.actions.iter().any(|l| l.starts_with("step 2 of 2: e: added")),
+        "{plan:?}"
+    );
+    let started = &r.reports[1];
+    assert_eq!(started.steps, (1, 2), "{started:?}");
+    assert!(
+        started.waiting.iter().any(|w| w.contains("has rested")),
+        "{started:?}"
+    );
+    assert_eq!(r.reports[2].steps, (2, 2));
+    assert_eq!(r.reports[2].generation, 3, "one generation per step");
+    assert_eq!(
+        differing(&pids(&none.ts[1]), &pids(&r.ts[1])),
+        Vec::<u16>::new(),
+        "carrier 2"
+    );
+    clean(&r.ts[0], "steps, carrier 1");
+    let (gap, from, to) = longest_silence_s(&r.ts[0], 0x41);
+    assert!(
+        gap > 4.0 && from > 2.0 && (7.0..9.0).contains(&to),
+        "PID 0x41 rested {gap:.2} s, from {from:.2} to {to:.2}"
+    );
+    assert_eq!(last_pat_programs(&r.ts[0]), [1, 2]);
+    for pid in [0x31, 0x34] {
+        assert!(same_es(&none.ts[0], &r.ts[0], pid), "PID {pid:#x} (a)");
+    }
+    // a refused reload mid-flight: the one in flight goes on
+    let bad = with_e.replace("[statmux]", "[output]\ndelay_ms = 1500\n[statmux]");
+    let r2 = run(d, "steps-refused", &base, &[(2.0, with_e.clone()), (3.0, bad)], 11.0);
+    assert_eq!(r2.results, ["started", "refused", "applied"]);
+    assert!(
+        r2.reports[1].notes.iter().any(|n| n.contains("in flight")),
+        "{:?}",
+        r2.reports[1]
+    );
+    assert!(r2.ts[0] == r.ts[0], "a refused reload mid-flight changed the stream");
+    // an accepted one takes its place, planned from the plan that runs
+    let r3 = run(
+        d,
+        "steps-replaced",
+        &base,
+        &[(2.0, with_e), (3.0, with_f)],
+        11.0,
+    );
+    assert_eq!(r3.results, ["started", "started", "applied"]);
+    let second = &r3.reports[1];
+    assert!(
+        second.notes.iter().any(|n| n.contains("replaced one in flight")),
+        "{second:?}"
+    );
+    assert_eq!(second.steps, (0, 1), "planned from the plan without b: {second:?}");
+    let end = &r3.reports[2];
+    assert!(
+        end.actions.iter().any(|l| l.starts_with("f: added"))
+            && !end.actions.iter().any(|l| l.contains("e: added")),
+        "{end:?}"
+    );
+    clean(&r3.ts[0], "replaced, carrier 1");
+    assert_eq!(last_pat_programs(&r3.ts[0]), [1, 2]);
+    let (gap, _, to) = longest_silence_s(&r3.ts[0], 0x41);
+    assert!(gap > 4.0 && to >= 7.0, "PID 0x41 rested {gap:.2} s, to {to:.2}");
 }

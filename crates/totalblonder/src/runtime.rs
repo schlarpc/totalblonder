@@ -2216,8 +2216,12 @@ pub struct Reloads {
     /// The host the plan was loaded for (`None`: this one, `config::Host::from_env`, read
     /// again at each reload, so a host that changed is a change of the plan).
     pub host: Option<crate::config::Host>,
-    /// Each reload's report is added here as well (tests).
+    /// Each reload's report is added here as well (tests): the report of the call, and for
+    /// a reload of several steps the report of its end.
     pub reports: Option<Arc<std::sync::Mutex<Vec<crate::reload::Report>>>>,
+    /// Offline: each reload is planned first (`Reloader::dry_run`), its report added to
+    /// `reports` before the reload's (tests).
+    pub dry_first: bool,
     /// The experiment's file (`--experiment FILE`, GUIDE §13): read again at each reload.
     pub experiment: Option<PathBuf>,
 }
@@ -2623,7 +2627,23 @@ pub fn run_with(
                 while due.last().is_some_and(|(at, _)| *at <= t) {
                     if let Some((_, path)) = due.pop() {
                         let unix = vclock.unix_nanos_at(t).div_euclid(1_000_000_000) as i64;
+                        if reloads.dry_first
+                            && let Some(v) = &reloads.reports
+                        {
+                            let r = reloader.dry_run(&path, unix);
+                            v.lock().unwrap_or_else(|e| e.into_inner()).push(r);
+                        }
                         let r = reloader.reload(&path, unix);
+                        tracing::info!(at_ms = t / 27_000, "{}", r.text());
+                        if let Some(v) = &reloads.reports {
+                            v.lock().unwrap_or_else(|e| e.into_inner()).push(r);
+                        }
+                    }
+                }
+                // (a reload of several steps, or one that waits: its next step when it may)
+                if reloader.in_flight() && t % (HZ / 10) < step {
+                    let unix = vclock.unix_nanos_at(t).div_euclid(1_000_000_000) as i64;
+                    if let Some(r) = reloader.poll(unix) {
                         tracing::info!(at_ms = t / 27_000, "{}", r.text());
                         if let Some(v) = &reloads.reports {
                             v.lock().unwrap_or_else(|e| e.into_inner()).push(r);
@@ -3221,6 +3241,9 @@ pub fn run_with(
                     }
                     continue;
                 }
+                // (a reload of several steps, or one that waits: its next step when it may;
+                // how it ends is in the log and in `GET /api/config`)
+                let _ = reloader.poll(unix_now());
                 std::thread::sleep(Duration::from_millis(100));
             }
             let why = if fallen.is_some() {
