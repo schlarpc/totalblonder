@@ -133,7 +133,7 @@ thread's tracks, the PMT switches, the overload governor.
 | ingest | 1 per input | the socket | the protocol session |
 | device | 1 | the modulator (30 s a request at most); 200 ms waits while the modulator is off | the supervisor's controller and its session; a reload replaces the supervisor whole |
 | control | 1 (2 for a moment at a reload of `[control]`; 0 when off) | the listener, 200 ms at a time | reads atomics only; a reload request waits for the main thread's report; retired by a reload, it answers the request it has and ends |
-| reload-socket | 1 | its Unix socket | `totalblonder --reload`'s way in: one word, the same report |
+| reload-socket | 1 | its Unix socket | `totalblonder --reload`'s way in: one word (`reload`, `dry-run`, or `config` to follow a reload in steps), the same answers as the API's |
 | main | 1 | 100 ms sleeps | signals, the crew's watch, the reload transaction (`reload::Reloader`) |
 | summaries | 1 | 100 ms sleeps | the interval events; waits while their interval is "never" |
 | telemetry-retire | 0, or 1 for a moment | the old collector | the exporters a reload replaced: flushes them and stops them, then ends |

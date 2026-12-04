@@ -1,6 +1,6 @@
 //! Reloads of what is beside the signal path, on a running server (SPEC §13.4, class
 //! *beside*): telemetry's exporters, the control API's listener, the state file, the
-//! modulator's supervisor. Each test starts the server's own binary in real time,
+//! modulator's supervisor; and a reload in several steps that carries such changes. Each test starts the server's own binary in real time,
 //! two carriers into files, reloads it with `totalblonder --reload` as an operator does, and
 //! shows two things: the new setting is in effect and the old one is not; and the carriers'
 //! streams across the reload have no fault (`tb-ts-verify` at S1 to S3 over each carrier's
@@ -264,7 +264,8 @@ impl Server {
             .lines()
             .filter(|l| l.contains("pacer lateness"))
             .collect();
-        assert_eq!(pacers.len(), 2, "{log}");
+        // (a carrier a reload made anew has a line for each of its streams)
+        assert!(pacers.len() >= 2, "{log}");
         for l in pacers {
             assert!(
                 l.contains("underruns=0 ") && l.contains("skipped=0 ") && l.contains("stale=0 "),
@@ -524,7 +525,7 @@ fn the_state_file_moves() {
     // (the program added: the self-check notes, below S3, that the EITs of the program that
     // stayed on its carrier step their version with the same content. A reload that only
     // adds a program does the same with no state file moved; it is the add's, not the
-    // move's, and is recorded in docs/STATUS.md §1.6r)
+    // move's, and is recorded in docs/STATUS.md §1.6t; its failing test is in tests/reload.rs)
     server.stop_and_check(&["S4 SECT-VERSION-NOOP"]);
 }
 
@@ -912,6 +913,213 @@ fn the_modulators_supervisor_follows_its_settings() {
         "a reload wrote what a restart does not"
     );
     server.stop_and_check(&[]);
+}
+
+/// SPEC §13.4 ("Beside the signal path", in several steps): one reload that the server
+/// makes in two steps (carrier 2's tsid: the carrier is taken off, then added) and that
+/// moves the control API and the state file and points the supervisor at another box.
+///
+/// - `--reload` follows it from `started` to `applied`, across the move of the control API.
+/// - The control API and the state file change at step 1: while step 2 waits, the new
+///   address answers and says a reload is in flight, the old one is closed, and the new
+///   state file holds what the old one held.
+/// - The supervisor is replaced at the last step, once: until then the new box hears
+///   nothing; then the old one gets its logout and the new one its login. No form is posted.
+/// - One generation per step; the table versions of the carrier made anew are in the new
+///   state file, and the old file took no write after step 1.
+/// - The same kind of file with an address that cannot be bound: invalid, with nothing
+///   applied (carrier 2 is not taken off).
+/// - A second reload while one is in flight, with changes beside the signal path of its
+///   own: it takes the flight's place. The box the first one named is never spoken to; the
+///   box, the control address and the state file of the second are in use at its end.
+///
+/// Carrier 1 is clean over the whole run, and each stream of carrier 2 as far as its file
+/// holds it (a carrier made anew writes its file anew).
+#[test]
+#[ignore = "a real-time server: run by hand, see the module documentation (about 1 minute)"]
+fn a_reload_in_steps_carries_what_is_beside() {
+    let (gpu, _card) = gpu();
+    let dir = tempfile::tempdir().unwrap();
+    let (ca, cb, cc) = (free_port(), free_port(), free_port());
+    let (sa, sb, sc) = (
+        dir.path().join("a.json"),
+        dir.path().join("b.json"),
+        dir.path().join("c.json"),
+    );
+    let (w1, w2, wx, w3) = (
+        BoxDouble::start(),
+        BoxDouble::start(),
+        BoxDouble::start(),
+        BoxDouble::start(),
+    );
+    let creds = dir.path().join("eqam");
+    std::fs::write(&creds, "Admin\npw\nGuest\npw\n").unwrap();
+    let text = |control: SocketAddr, state: &Path, boxd: &BoxDouble, tsid: &str| {
+        let head = format!(
+            "[control]\nbind = \"{control}\"\n[state]\nfile = \"{}\"\n\
+             [modulator]\nenabled = true\nurl = \"{}\"\ncredentials_file = \"{}\"\n\
+             level_dbmv = 40\n[modulator.program_table]\npatch = false\n\
+             [[modulator.rf_module]]\nfirst_rf_channel = 2\n\
+             [[modulator.rf_module]]\nfirst_rf_channel = 10\n\
+             [[modulator.rf_module]]\nfirst_rf_channel = 6\n\
+             [[modulator.rf_module]]\nfirst_rf_channel = 140\n\
+             [tuning.modulator]\nstatus_interval_s = 10\n",
+            state.display(),
+            boxd.base,
+            creds.display()
+        );
+        let t = plant(dir.path(), &gpu, &head);
+        let with = t.replace("id = 2\ndestination", &format!("id = 2\n{tsid}destination"));
+        assert!(tsid.is_empty() || with != t);
+        with
+    };
+    let reload_of = |addr: SocketAddr| -> serde_json::Value {
+        let (_, body) = http(addr, "GET", "/api/config").unwrap();
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["reload"].clone()
+    };
+    let t0 = Instant::now();
+    let server = Server::start(dir.path(), &gpu, &text(ca, &sa, &w1, ""), ca);
+    assert!(wait_for(Duration::from_secs(20), || w1.logins(t0) == ["Guest"]));
+    assert_eq!(reload_of(ca)["generation"], 1);
+
+    // an address that cannot be bound, in a file of two steps: nothing is applied
+    let held = TcpListener::bind("127.0.0.1:0").unwrap();
+    let r = server.reload(&text(
+        held.local_addr().unwrap(),
+        &sb,
+        &w2,
+        "tsid = 0x0999\n",
+    ));
+    assert!(!r.ok && r.text.contains("reload invalid"), "{}", r.text);
+    assert!(healthy_or_degraded(ca) && !sb.exists());
+    assert_eq!(reload_of(ca)["generation"], 1);
+    assert!(w2.since(t0).is_empty());
+    drop(held);
+
+    // the reload in two steps, with the control API, the state file and the box
+    let t1 = Instant::now();
+    std::fs::write(&server.config, text(cb, &sb, &w2, "tsid = 0x0999\n")).unwrap();
+    let r = server.ask(&["--dry-run"]);
+    assert!(r.ok && r.text.contains("reload planned"), "{}", r.text);
+    assert!(
+        r.text.contains("step 1 of 2") && r.text.contains("step 2 of 2"),
+        "{}",
+        r.text
+    );
+    let asked = std::thread::scope(|s| {
+        let following = s.spawn(|| server.ask(&[]));
+        // while step 2 waits: the control API and the state file have changed, the box not
+        assert!(
+            wait_for(Duration::from_secs(4), || {
+                http(cb, "GET", "/api/config").is_ok() && reload_of(cb)["in_flight"] == true
+            }),
+            "the new address did not answer during the flight"
+        );
+        assert!(
+            closed(ca),
+            "the old address still listens during the flight"
+        );
+        let now = reload_of(cb);
+        assert_eq!(now["generation"], 2, "{now}");
+        assert_eq!(json(&sb)["source_ids"], json(&sa)["source_ids"]);
+        assert!(
+            json(&sb)["versions"]
+                .as_object()
+                .is_some_and(|v| v.len() == 2)
+        );
+        assert!(
+            w2.since(t0).is_empty() && w1.logouts(t0) == 0,
+            "the supervisor was replaced before the last step"
+        );
+        following.join().unwrap()
+    });
+    assert!(asked.ok, "{}", asked.text);
+    assert!(
+        asked.text.contains("reload started")
+            && asked.text.contains("step 1 of 2")
+            && asked.text.contains("step 2 of 2")
+            && asked.text.contains("reload applied (generation 3)"),
+        "{}",
+        asked.text
+    );
+    assert!(
+        asked
+            .text
+            .contains(&format!("the supervisor at {} in report mode", w2.base)),
+        "{}",
+        asked.text
+    );
+    let a_bytes = std::fs::read(&sa).unwrap();
+    assert!(wait_for(Duration::from_secs(40), || w1.logouts(t1) == 1));
+    assert!(wait_for(Duration::from_secs(20), || w2.logins(t1) == ["Guest"]));
+    // (tsid 0x0999 = 2457: the carrier made anew has its versions in the new file)
+    let saved = wait_for(Duration::from_secs(15), || {
+        json(&sb)["versions"].get("2457").is_some()
+    });
+    assert!(
+        saved,
+        "in the new file: {:?}; in the old: {:?}",
+        json(&sb)["versions"]
+            .as_object()
+            .map(|v| v.keys().cloned().collect::<Vec<_>>()),
+        json(&sa)["versions"]
+            .as_object()
+            .map(|v| v.keys().cloned().collect::<Vec<_>>())
+    );
+    assert_eq!(
+        std::fs::read(&sa).unwrap(),
+        a_bytes,
+        "the old state file was written"
+    );
+    assert!(healthy(cb));
+    let r = server.ask(&[]);
+    assert!(r.ok && r.text.contains("reload unchanged"), "{}", r.text);
+
+    // a reload in flight (the tsid again, and a box it names: wx), and a second one that
+    // takes its place with the control API, the state file and a box of its own
+    let t2 = Instant::now();
+    std::fs::write(&server.config, text(cb, &sb, &wx, "tsid = 0x0888\n")).unwrap();
+    let (code, body) = http(cb, "POST", "/api/reload").unwrap();
+    assert!(code == 202 && body.contains("\"started\""), "{code} {body}");
+    let r = server.reload(&text(cc, &sc, &w3, "tsid = 0x0888\n"));
+    assert!(r.ok, "{}", r.text);
+    assert!(
+        r.text.contains("this reload replaced one in flight") && r.text.contains("reload applied"),
+        "{}",
+        r.text
+    );
+    assert!(closed(cb) && healthy(cc));
+    assert!(wait_for(Duration::from_secs(40), || w2.logouts(t2) == 1));
+    assert!(wait_for(Duration::from_secs(20), || w3.logins(t2) == ["Guest"]));
+    assert!(
+        wx.since(t0).is_empty(),
+        "the box of the reload that was replaced was spoken to"
+    );
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(json(&sc)["versions"].get("2184").is_some(), "{}", json(&sc));
+    assert_eq!(
+        json(&sc)["source_ids"],
+        serde_json::json!({"1": "a", "2": "b"})
+    );
+    for w in [&w1, &w2, &wx, &w3] {
+        assert!(
+            w.writes(t0).is_empty(),
+            "a form was posted: {:?}",
+            w.writes(t0)
+        );
+    }
+    let (_, metrics) = http(cc, "GET", "/api/metrics").unwrap();
+    assert!(
+        metrics.contains("config_reload_total{result=\"invalid\"} 1")
+            && metrics.contains("config_reload_total{result=\"failed\"} 0"),
+        "{metrics}"
+    );
+    server.stop_and_check(&[]);
+}
+
+/// Whether the control API answers its health at `addr`, healthy or not.
+fn healthy_or_degraded(addr: SocketAddr) -> bool {
+    http(addr, "GET", "/healthz").is_ok_and(|(c, _)| c == 200)
 }
 
 /// One request an OTLP collector took: when, its path, and its body (protobuf: the strings

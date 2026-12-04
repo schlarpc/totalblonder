@@ -197,8 +197,9 @@ overload governor's settings, a subtitle file (in place); a program's format, ce
 raster, aspect, ladder and x264 preset (an encoder switch, within the formats, tick and memory
 the hub was built for). Refused with the key and reason: everything else (at first codec, audio,
 inputs, programs and carriers added or removed, identities on air; each built since, below
-and §1.6r; still: output, GPU, the modulator's settings, telemetry,
-`[experiment]`). The NixOS module makes a configuration-only `nixos-rebuild switch` a
+and §1.6r; telemetry, the control API, the state file and the modulator's settings since
+§1.6t; still: the output's time base and interfaces, the GPU, the decoders, turning the
+statmux on or off). The NixOS module makes a configuration-only `nixos-rebuild switch` a
 reload. Evidence:
 
 - `tests/reload.rs` (offline, HIP on bagel, 5.4 s): refused, invalid and unchanged reloads,
@@ -2144,7 +2145,9 @@ this tree, as do the crate's 257 unit tests.
     that stayed (table_id 0xCB, EIT-0 to EIT-7, 8 notes) step their version from 0 to 1
     with identical content. Seen in real time on bagel (HIP) with a reload that changes
     nothing but the program, with this tree and with c82b9f7. The offline reload tests
-    count S1 to S3 only.
+    count S1 to S3 only. §1.6r has the same notes at a reload in steps. The failing test,
+    ignored: `tests/reload.rs` `a_program_added_steps_no_version_of_an_unchanged_table`
+    (offline on HIP: 8 sections).
   - Not run: a move on the plant; a move during `POST /api/gpu/calibrate` (the choice
     follows the file by the code; not tested).
 - **The modulator's supervisor** (`[modulator]`, `[tuning.modulator]`: the address, the
@@ -2178,6 +2181,38 @@ this tree, as do the crate's 257 unit tests.
   - Not run: the real modulator (nothing was sent to it); `write_rf_plan` against a
     stand-in (the lines are tested, the write is `tb-eqam`'s own tests'); a reload while
     the supervisor is paused; the program-table patch across a replaced supervisor.
+
+- **With a reload in several steps** (§1.6r; SPEC §13.4 "In a reload of several steps").
+  Every step's file carries telemetry, the control API and the state file as the new file
+  has them, so they change at step 1; the supervisor of the last step is made before step
+  1 and started at the last step.
+  - **On a running server** (`tests/reload_beside.rs`
+    `a_reload_in_steps_carries_what_is_beside`, HIP on bagel, 23 s). One file changed
+    carrier 2's tsid (two steps), the control address, the state file and the box's
+    address. `--reload --dry-run` named both steps. `--reload` printed `started` with step
+    1 applied, followed the reload across the move of the control API and ended with
+    `applied (generation 3)` after 4.6 s. While step 2 waited: the new control address
+    answered and said a reload was in flight (generation 2), the old address was closed,
+    the new state file held the old one's source ids and versions, and neither box had
+    been asked anything new. After the last step: one logout at the old box, one login at
+    the new one; the versions of the carrier with its new tsid in the new state file, the
+    old file not written since step 1. The same kind of file with a control address the
+    test held: invalid, generation 1, the new state file not made, the new box not asked.
+    Then a reload in flight (the tsid again, a box of its own) was replaced by a second
+    one (another control address, state file and box): `applied`, with the note that it
+    replaced one in flight; the first one's box was never asked anything; the second's
+    address, state file and box were in use. No form was posted to any box. Both carriers:
+    `tb-ts-verify` S1 to S3 0, no finding of the self-check, no access unit dropped.
+  - **Found with it, fixed in its own commit:** in real time a carrier made anew lost its
+    table target. The table thread dropped a carrier that had ended by its id, in the same
+    build that first served the carrier added under that id. On HIP, a tsid changed by
+    reload: no versions for the new tsid in the state file after 20 s (the carrier's PAT
+    did list its program: the announcement is the hub's). With the fix the versions are
+    saved. Unit test `tables.rs` `a_carrier_made_anew_keeps_its_table_target`.
+  - Not run: a step that fails after step 1 with a supervisor made (the report's sentence
+    and the next reload's replacement are by the code; no test stops a flight on its way);
+    a first file (`pass_off`, a service type first) with a change beside in real time (the
+    files are tested, `reload/stage.rs`); apply mode across a reload in steps.
 
 ### 1.7 The modulator
 

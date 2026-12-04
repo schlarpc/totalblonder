@@ -315,6 +315,52 @@ fn opts_in(
         .ok_or_else(|| format!("service {service:?} is not in the step's file"))
 }
 
+/// The sections of what a reload replaces at its first step, beside the signal path
+/// (`reload::beside`): telemetry's, the control API's, the state file's.
+const BESIDE: [&str; 3] = ["telemetry", "control", "state"];
+
+/// Sets what is beside the signal path in `t` as `from` has it: `[telemetry]`, `[control]`,
+/// `[state]` and `[tuning.telemetry]`.
+///
+/// Every file of a reload must say the same of these, and say what the new file says. They
+/// are replaced once, at the first step, where a part that cannot be made (an address that
+/// cannot be bound, a state file that cannot be written) fails the reload with nothing
+/// applied. A file in between that kept the running file's would put the change at a later
+/// step, after steps that stay applied. None of these sections bears on any other part of
+/// the plan, so a file is as legal with the new ones as with the old. `[modulator]` is not
+/// among them: it bears on the carriers (their rates, their slots), so each file keeps its
+/// own, and the reload starts the supervisor of its last step once, at that step
+/// (`Reloader::advance`).
+fn beside_as(t: &mut Table, from: &Table) {
+    for k in BESIDE {
+        match from.get(k) {
+            Some(v) => {
+                t.insert(k.to_owned(), v.clone());
+            }
+            None => {
+                t.remove(k);
+            }
+        }
+    }
+    let of = |x: &Table| x.get("tuning").and_then(|t| t.get("telemetry")).cloned();
+    match of(from) {
+        Some(v) => {
+            if let Some(tuning) = t
+                .entry("tuning")
+                .or_insert_with(|| Value::Table(Table::new()))
+                .as_table_mut()
+            {
+                tuning.insert("telemetry".to_owned(), v);
+            }
+        }
+        None => {
+            if let Some(tuning) = t.get_mut("tuning").and_then(Value::as_table_mut) {
+                tuning.remove("telemetry");
+            }
+        }
+    }
+}
+
 fn text(t: &Table) -> Result<String, String> {
     toml::to_string(t).map_err(|e| format!("a step's file: {e}"))
 }
@@ -462,6 +508,9 @@ pub fn stages(
     }
     let mut out = Vec::new();
     if first != *old_t {
+        // (the first file is the running one with something turned off; what is beside the
+        // signal path is in it as the new file has it, so every step's file agrees on it)
+        beside_as(&mut first, new_t);
         out.push(Stage {
             text: text(&first)?,
             why: first_why.join("; "),
@@ -527,6 +576,51 @@ mod tests {
         let s = steps(&old, &new);
         assert_eq!(s.len(), 1, "{s:?}");
         assert_eq!(services(&s[0].text), [(1, vec!["s".to_owned()])]);
+    }
+
+    /// SPEC §13.4 ("Beside the signal path", in several steps): every file of a reload says
+    /// of telemetry, the control API and the state file what the new file says, so they
+    /// change at the first step and at no other; and such a change makes no step of its
+    /// own. `[modulator]` is each file's own.
+    #[test]
+    fn every_step_s_file_carries_what_is_beside_as_the_new_file_has_it() {
+        let beside = "[control]\nbind = \"127.0.0.1:9000\"\n[state]\nfile = \"/s/new.json\"\n\
+                      [telemetry]\nenabled = true\nlogs_url = \"http://127.0.0.1:1/v1/logs\"\n\
+                      [tuning.telemetry]\nsummary_interval_s = 3\n";
+        let of = |t: &str| {
+            let p = crate::config::load(t).unwrap();
+            (p.control, p.state.clone(), p.telemetry.clone())
+        };
+        // a first file (the running one with the service type changed first)
+        let ordinary = text(
+            "",
+            &[&format!("{V}\naudio = [ {{ rate_kbps = 192 }} ]")],
+            "",
+        );
+        let parameterized = text(
+            beside,
+            &[&format!(
+                "{V}\nservice_type = \"parameterized\"\n\
+                 audio = [ {{ codec = \"eac3\", rate_kbps = 192 }} ]"
+            )],
+            "",
+        );
+        let s = steps(&ordinary, &parameterized);
+        assert_eq!(s.len(), 1, "{s:?}");
+        assert_eq!(of(&s[0].text), of(&parameterized));
+        assert_ne!(of(&s[0].text), of(&ordinary));
+        // and back: what the new file no longer names is not in the first file either
+        let s = steps(&parameterized, &ordinary);
+        assert_eq!(s.len(), 1, "{s:?}");
+        assert_eq!(of(&s[0].text), of(&ordinary));
+        // a second file (the new one with a program held back): it is the new file's
+        let old = text("", &[V, V], "");
+        let new = text(beside, &[V, V], "").replace("id = \"t\"", "id = \"other\"");
+        let s = steps(&old, &new);
+        assert_eq!(s.len(), 1, "{s:?}");
+        assert_eq!(of(&s[0].text), of(&new));
+        // alone, it is one step
+        assert_eq!(steps(&old, &text(beside, &[V, V], "")), Vec::new());
     }
 
     /// A service type that changes with the tracks: the order in which every state on air

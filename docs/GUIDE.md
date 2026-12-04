@@ -1843,5 +1843,6 @@ seconds.
 | Send logs and metrics somewhere else, or turn them on or off | `[telemetry]`, reload (nothing on air) |
 | Move the control API, or turn it on or off | `[control]`, reload (nothing on air) |
 | Move the state file | `[state] file`, reload (nothing on air; the old file's content goes with it) |
+| Do several of these with a change that takes steps (a carrier's tsid and the control address in one file) | reload once: the control API, the state file and telemetry change at the first step, the supervisor at the last; `--reload` follows it to the end |
 | Point the supervisor at another box, or change its mode | `[modulator]`, `--reload --dry-run`, read its modulator lines, reload |
 | Know what runs | `GET /api/config`: the plan, its generation, the last reload, whether one is in flight |

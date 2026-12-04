@@ -3738,8 +3738,10 @@ the file says: the server listens on a Unix socket in the abstract namespace who
 made from that path (`control::ReloadSocket`: `totalblonder/reload/` and a hash of the
 absolute path, links not resolved). So `--reload` works when the file names a control
 address the server does not have yet, and when it turns the control API off. The socket
-takes one word (`reload` or `dry-run`) from the server's own user or root, as `SIGHUP`
-would, and answers with the API's status and report. Where no server answers there (it was
+takes one word from the server's own user or root, as `SIGHUP` would: `reload` or
+`dry-run`, answered with the API's status and report, or `config`, answered as `GET
+/api/config` is (by it `--reload` follows a reload in steps to its end, also when one of
+the steps moves the control API). Where no server answers there (it was
 started with another path to the file, or by another user), `--reload` asks `POST
 /api/reload` on the control address the file names. A reload the server makes in several
 steps is followed to its end, by the same way it was asked ("A reload in several steps",
@@ -4889,6 +4891,55 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
     modules that changes a carrier's rate is still refused (the carrier's rate needs a
     restart). A pause asked through the API (`POST /api/modulator/pause`) holds for the
     new supervisor too.
+  - **In a reload of several steps** ("A reload in several steps", above). The promise is
+    the same: a part that cannot be made fails the reload before its first step is
+    applied. The rules that keep it:
+    - *Every step's file says of telemetry, the control API and the state file what the
+      new file says* (`reload::stage::beside_as`: the first file is the running one with
+      something turned off, and these sections are put in it as the new file has them; the
+      second is the new file already). So they are in the first step's plan and in no
+      other: they are replaced once, at step 1, and never flip back. Step 1 makes them
+      before anything of it is applied, and puts them in use when it is. An address that
+      cannot be bound or a state file that cannot be written is found by every step's
+      checks when the reload is planned (*invalid*), or at step 1 (*failed*, "nothing was
+      applied"). None of these sections bears on any other part of a plan, so each file is
+      as legal with the new ones as with the old. A change of them alone makes no step.
+    - *The state file moves at step 1, the steps after it write to the new one.* The
+      source ids a later step claims, the versions each step steps and the versions of a
+      carrier that comes back are saved there; the old file takes no write after step 1.
+      `config_generation` steps once per step applied, as for any reload of several steps.
+    - *The supervisor is the last step's, started at the last step, once.* `[modulator]`
+      bears on the carriers (their slots, their rates), so each step's file keeps its own,
+      and the steps' plans are not what the supervisor follows: the reload keeps the plan
+      the running supervisor was made from (`Reloader::device_running`). When that
+      supervisor cannot take the last step's plan in place (`plan::supervisor_differs`),
+      the last step's supervisor is made before step 1 is applied (its credentials read,
+      its address resolved: a failure there is *failed* with nothing applied) and started
+      when the last step is applied. Until then the old supervisor runs on with the
+      settings and the desired state it had, and is given nothing of the steps' plans: a
+      desired state of a file with another owner mark never reaches a supervisor made for
+      the old mark. So it agrees with "the last step's desired state only" (above), and the
+      rule stands: the only supervisor that may write for the new file is the one a restart
+      with that file would start, with that file's whole desired state. Between step 1 and
+      the last step `GET /api/config` shows the modulator's new settings while the old
+      supervisor still runs.
+    - *A reload that stops on its way* (a step failed, or waited too long): the steps
+      applied stay; telemetry, the control API and the state file are the new file's
+      (step 1 is applied) and the running plan says so. The supervisor made for the last
+      step is dropped unstarted and the old one runs on; the report says so. The next
+      reload compares its last step with the supervisor that runs, not with the running
+      plan, and replaces it then, also when its file gives the running plan (such a reload
+      is *applied*, not *unchanged*).
+    - *A second reload while one is in flight* is planned from the plan that runs, which
+      has what step 1 of the first put in use. Its own changes beside the signal path are
+      made and put in use at its first step, which may wait for what the first left
+      undone. The supervisor the first reload made is dropped unstarted (nobody spoke to
+      its box); the second's last step starts its own.
+    - *`--reload` across a move of the control API*: it asks and follows through the
+      reload socket, which does not move. Asked over the control address the file names
+      (no socket), it follows at that address, which is the new one from step 1 on.
+    Shown on a running server: `tests/reload_beside.rs`
+    `a_reload_in_steps_carries_what_is_beside` (STATUS §1.6t).
 - Refused, needing a restart: the output's time base and its interfaces' sockets
   (`output`, pacing, interfaces), the GPU, the decoder pool,
   turning the statmux on or off, `[input]
