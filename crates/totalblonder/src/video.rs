@@ -3251,8 +3251,7 @@ pub fn run<D: SurfaceDevice>(
                 }
                 if c.identity {
                     // (its channel number: on its slate, and in its events from now on)
-                    s.provider
-                        .retitle(&crate::slate::Slate::text_of(&c.plan));
+                    s.provider.retitle(&crate::slate::Slate::text_of(&c.plan));
                     s.ctx = crate::runtime::program_span(s.carrier, &c.plan);
                 }
                 if c.priority {
@@ -4799,8 +4798,7 @@ pub fn run<D: SurfaceDevice>(
         // What the reloads taken so far have still to do (`reload::HubProgress`): a reload of
         // several steps makes its next step once this is nothing.
         if let Some(pr) = &progress {
-            let some = |v: usize| v;
-            let pending = some(reload_switch.iter().flatten().count())
+            let pending = reload_switch.iter().flatten().count()
                 + joining.len()
                 + to_remove.len()
                 + adds.len()

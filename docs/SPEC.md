@@ -3730,7 +3730,8 @@ No media is written to disk except failed probe captures (§11.1).
 **Trigger.** `SIGHUP`, or `POST /api/reload` on the control API: the same transaction, run by
 the server's main thread, one at a time. `totalblonder --config FILE --reload` asks the server
 whose control address the file names and prints the report; it fails unless the reload was
-applied or changed nothing. The NixOS module runs the file from a stable path
+applied or changed nothing. A reload the server makes in several steps is followed to its
+end ("A reload in several steps", below). The NixOS module runs the file from a stable path
 (`/etc/totalblonder/config.toml`), lists it in `reloadTriggers` and makes `--reload` the unit's
 `ExecReload`, so `nixos-rebuild switch` with a change of the configuration alone reloads the
 server, and a refused reload fails the switch (GUIDE §15). Offline, `--reload-at SECONDS FILE`

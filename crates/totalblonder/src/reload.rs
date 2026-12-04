@@ -1113,11 +1113,7 @@ impl Reloader {
             r.result = Outcome::Planned;
             r.steps = (0, total);
             r.actions = flight.pending();
-            r.waiting = flight
-                .waiting
-                .iter()
-                .map(|w| flight.at(1, w))
-                .collect();
+            r.waiting = flight.waiting.iter().map(|w| flight.at(1, w)).collect();
             r.actions.extend(flight.modulator.clone());
             return r;
         }
@@ -1182,11 +1178,7 @@ impl Reloader {
                 Err(e) => return fail(self, &f, format!("its configuration is invalid: {e}")),
             };
             let Some(p) = studied.plan else {
-                return fail(
-                    self,
-                    &f,
-                    format!("refused: {}", studied.refused.join("; ")),
-                );
+                return fail(self, &f, format!("refused: {}", studied.refused.join("; ")));
             };
             let new = studied.new;
             let (hard, mut waits) = self.blockers(&p, &new, now);

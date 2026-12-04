@@ -1679,7 +1679,10 @@ fn programs_join_and_leave_running_carriers() {
     assert_eq!(r.results, vec!["applied", "started", "applied"]);
     clean(&r.ts[0], "guard, carrier 1");
     let (gap, _, to) = longest_silence_s(&r.ts[0], 0x41);
-    assert!(gap > 4.0 && to >= 7.0, "PID 0x41 rested {gap:.2} s, to {to:.2}");
+    assert!(
+        gap > 4.0 && to >= 7.0,
+        "PID 0x41 rested {gap:.2} s, to {to:.2}"
+    );
     assert_eq!(last_pat_programs(&r.ts[0]), [1, 2]);
 
     // with the statmux: added, then another taken off
@@ -2075,8 +2078,13 @@ fn a_reload_in_steps_is_the_server_s() {
     let plan = &r.reports[0];
     assert_eq!(plan.steps, (0, 2), "{plan:?}");
     assert!(
-        plan.actions.iter().any(|l| l.starts_with("step 1 of 2: b: taken off"))
-            && plan.actions.iter().any(|l| l.starts_with("step 2 of 2: e: added")),
+        plan.actions
+            .iter()
+            .any(|l| l.starts_with("step 1 of 2: b: taken off"))
+            && plan
+                .actions
+                .iter()
+                .any(|l| l.starts_with("step 2 of 2: e: added")),
         "{plan:?}"
     );
     let started = &r.reports[1];
@@ -2104,14 +2112,23 @@ fn a_reload_in_steps_is_the_server_s() {
     }
     // a refused reload mid-flight: the one in flight goes on
     let bad = with_e.replace("[statmux]", "[output]\ndelay_ms = 1500\n[statmux]");
-    let r2 = run(d, "steps-refused", &base, &[(2.0, with_e.clone()), (3.0, bad)], 11.0);
+    let r2 = run(
+        d,
+        "steps-refused",
+        &base,
+        &[(2.0, with_e.clone()), (3.0, bad)],
+        11.0,
+    );
     assert_eq!(r2.results, ["started", "refused", "applied"]);
     assert!(
         r2.reports[1].notes.iter().any(|n| n.contains("in flight")),
         "{:?}",
         r2.reports[1]
     );
-    assert!(r2.ts[0] == r.ts[0], "a refused reload mid-flight changed the stream");
+    assert!(
+        r2.ts[0] == r.ts[0],
+        "a refused reload mid-flight changed the stream"
+    );
     // an accepted one takes its place, planned from the plan that runs
     let r3 = run(
         d,
@@ -2123,10 +2140,17 @@ fn a_reload_in_steps_is_the_server_s() {
     assert_eq!(r3.results, ["started", "started", "applied"]);
     let second = &r3.reports[1];
     assert!(
-        second.notes.iter().any(|n| n.contains("replaced one in flight")),
+        second
+            .notes
+            .iter()
+            .any(|n| n.contains("replaced one in flight")),
         "{second:?}"
     );
-    assert_eq!(second.steps, (0, 1), "planned from the plan without b: {second:?}");
+    assert_eq!(
+        second.steps,
+        (0, 1),
+        "planned from the plan without b: {second:?}"
+    );
     let end = &r3.reports[2];
     assert!(
         end.actions.iter().any(|l| l.starts_with("f: added"))
@@ -2136,7 +2160,10 @@ fn a_reload_in_steps_is_the_server_s() {
     clean(&r3.ts[0], "replaced, carrier 1");
     assert_eq!(last_pat_programs(&r3.ts[0]), [1, 2]);
     let (gap, _, to) = longest_silence_s(&r3.ts[0], 0x41);
-    assert!(gap > 4.0 && to >= 7.0, "PID 0x41 rested {gap:.2} s, to {to:.2}");
+    assert!(
+        gap > 4.0 && to >= 7.0,
+        "PID 0x41 rested {gap:.2} s, to {to:.2}"
+    );
 }
 
 /// The channels of the last whole CVCT section of `ts`: each program number with its
@@ -2231,15 +2258,11 @@ fn a_channel_s_identity_changes_in_the_tables_alone() {
     // nothing else of its video: the same access units at the same times, no new sequence)
     let diff = differing(&pids(&none.ts[0]), &pids(&r.ts[0]));
     assert!(
-        diff.contains(&0x1FFB)
-            && diff
-                .iter()
-                .all(|p| psip(*p) || [0x41, 0x1FFF].contains(p)),
+        diff.contains(&0x1FFB) && diff.iter().all(|p| psip(*p) || [0x41, 0x1FFF].contains(p)),
         "identity: {diff:x?}"
     );
-    let times = |ts: &[u8]| -> Vec<(i64, i64)> {
-        demux(ts, 0x41).iter().map(|p| (p.pts, p.dts)).collect()
-    };
+    let times =
+        |ts: &[u8]| -> Vec<(i64, i64)> { demux(ts, 0x41).iter().map(|p| (p.pts, p.dts)).collect() };
     assert_eq!(times(&none.ts[0]), times(&r.ts[0]), "b's access units");
     m2v_clean(&r.ts[0], 0x41, 1);
     assert_eq!(
@@ -2248,7 +2271,11 @@ fn a_channel_s_identity_changes_in_the_tables_alone() {
         "carrier 2"
     );
     let (before, after) = (cvct_versions(&none.ts[0]), cvct_versions(&r.ts[0]));
-    assert_eq!(after, vec![before[0], (before[0] + 1) % 32], "CVCT versions");
+    assert_eq!(
+        after,
+        vec![before[0], (before[0] + 1) % 32],
+        "CVCT versions"
+    );
     assert_eq!(
         last_cvct_channels(&r.ts[0]),
         [(1, (20, 97), 97, 2), (2, (21, 5), 500, 7)]
@@ -2423,7 +2450,11 @@ fn a_carrier_is_made_anew_in_one_reload() {
             "statmux {statmux}: old stream {old_s:.2} s, new stream {new_s:.2} s of 12.1; \
              video packets end at {last_old:.2} s and begin again at {first_new:.2} s"
         );
-        assert!(first_new - last_old < 7.0, "off the air {:.2} s", first_new - last_old);
+        assert!(
+            first_new - last_old < 7.0,
+            "off the air {:.2} s",
+            first_new - last_old
+        );
     }
     // the PCR interval: every carrier made anew
     let base = plant_of(&gpu, true, &[(1, "a"), (2, "b")], &[(1, "c")]);

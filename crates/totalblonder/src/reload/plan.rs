@@ -543,8 +543,7 @@ fn program(
         if !same_else {
             continue;
         }
-        if a.passthrough != b.passthrough || (a.service != b.service && b.passthrough.is_some())
-        {
+        if a.passthrough != b.passthrough || (a.service != b.service && b.passthrough.is_some()) {
             c.gates = true;
         }
         a.passthrough = b.passthrough;

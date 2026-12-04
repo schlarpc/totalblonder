@@ -386,8 +386,7 @@ pub fn stages(
             let mut t = new_t.clone();
             program_mut(&mut t, at).and_then(|p| p.get("service_type").cloned())
         };
-        if copy_service_type(&mut tracks_first, old_t, at) && load(&text(&tracks_first)?).is_ok()
-        {
+        if copy_service_type(&mut tracks_first, old_t, at) && load(&text(&tracks_first)?).is_ok() {
             second = tracks_first;
             why.push(format!(
                 "service {service:?}: its tracks change under its old service type; the \
@@ -517,7 +516,10 @@ mod tests {
     fn a_program_in_a_vacated_place_is_held_back() {
         let old = text("", &[V, V], "");
         assert_eq!(
-            steps(&old, &old.replace("short_name = \"P2\"", "short_name = \"X\"")),
+            steps(
+                &old,
+                &old.replace("short_name = \"P2\"", "short_name = \"X\"")
+            ),
             Vec::new()
         );
         let new = old.replace("id = \"t\"", "id = \"other\"");
@@ -532,7 +534,11 @@ mod tests {
     /// ordinary service needs its AC-3 track); back, the tracks first.
     #[test]
     fn a_service_type_and_the_tracks_change_in_a_legal_order() {
-        let ordinary = text("", &[&format!("{V}\naudio = [ {{ rate_kbps = 192 }} ]")], "");
+        let ordinary = text(
+            "",
+            &[&format!("{V}\naudio = [ {{ rate_kbps = 192 }} ]")],
+            "",
+        );
         let parameterized = text(
             "",
             &[&format!(
@@ -556,7 +562,10 @@ mod tests {
         assert_eq!(s.len(), 1, "{s:?}");
         assert_eq!(st(&s[0].text), (0x07, false), "{}", s[0].why);
         // the type alone, or the tracks alone: one step
-        let typed = ordinary.replace("source_id = 1\n", "source_id = 1\nservice_type = \"parameterized\"\n");
+        let typed = ordinary.replace(
+            "source_id = 1\n",
+            "source_id = 1\nservice_type = \"parameterized\"\n",
+        );
         assert_eq!(steps(&ordinary, &typed), Vec::new());
     }
 
@@ -607,7 +616,10 @@ mod tests {
         assert_eq!(of(&out), (false, 4_000_000, 1));
         assert_eq!(steps(&old, &out), Vec::new());
         assert_eq!(
-            steps(&old, &old.replace("short_name = \"P1\"", "short_name = \"X\"")),
+            steps(
+                &old,
+                &old.replace("short_name = \"P1\"", "short_name = \"X\"")
+            ),
             Vec::new()
         );
     }
@@ -640,7 +652,10 @@ mod tests {
         assert_eq!(s.len(), 1, "{s:?}");
         assert_eq!(services(&s[0].text), only(2, "y"));
         // the PCR interval: every carrier, and the old interval until none runs
-        let s = steps(&old, &format!("[tuning.output]\npcr_interval_ms = 25\n{old}"));
+        let s = steps(
+            &old,
+            &format!("[tuning.output]\npcr_interval_ms = 25\n{old}"),
+        );
         assert_eq!(s.len(), 1, "{s:?}");
         let mid = crate::config::load(&s[0].text).unwrap();
         assert!(mid.carriers.is_empty(), "{}", s[0].text);
@@ -653,7 +668,16 @@ mod tests {
         assert_eq!(steps(&old, &one), Vec::new());
         assert_eq!(steps(&one, &old), Vec::new());
         assert_eq!(
-            steps(&old, &format!("{old}{}", c2(3, "239.1.1.3:5000").replace("\"y\"", "\"z\"").replace("20.9", "20.8").replace("source_id = 9", "source_id = 8"))),
+            steps(
+                &old,
+                &format!(
+                    "{old}{}",
+                    c2(3, "239.1.1.3:5000")
+                        .replace("\"y\"", "\"z\"")
+                        .replace("20.9", "20.8")
+                        .replace("source_id = 9", "source_id = 8")
+                )
+            ),
             Vec::new()
         );
     }

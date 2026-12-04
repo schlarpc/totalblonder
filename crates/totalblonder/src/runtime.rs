@@ -2665,7 +2665,10 @@ pub fn run_with(
                         let k = (1..)
                             .find(|k| !dir.join(format!("carrier-{}-before-{k}.ts", c.id)).exists())
                             .unwrap_or(1);
-                        std::fs::rename(&path, dir.join(format!("carrier-{}-before-{k}.ts", c.id)))?;
+                        std::fs::rename(
+                            &path,
+                            dir.join(format!("carrier-{}-before-{k}.ts", c.id)),
+                        )?;
                     }
                     let f = std::fs::File::create(path)?;
                     let n = c.mux.clock().slot_at_or_after(tb_ts::Stc(c.stc0 + t));

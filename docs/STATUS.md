@@ -1932,10 +1932,26 @@ failed at an assertion of the test itself (it asked for 4 s of silence on the PI
 is what the guard gives, above); corrected, it passes. With everything of this section: 19
 tests, 18 passed and 1 failed: the storm of `reloads_change_only_what_they_name` used a
 channel number as its refused change, which is now applied; with `[output] delay_ms` in
-its place it passes. The crate's 254 unit tests pass.
+its place it passes (run again with the carrier test: 2 passed). The crate's 255 unit tests
+pass.
 
-**Not run:** anything in real time (the control API's 202 and `--reload` following a
-started reload are built and not run against a server); the plant.
+**In real time on bagel** (HIP, two carriers to UDP on the loopback, the statmux on, the
+control API; one run, 2026-12-03). One file changed four things: carrier 2's `destination`
+and `tsid`, program b replaced by another service at its number, program a's channel
+number. `--reload --dry-run` printed the two steps and exited 0. `--reload` printed
+`reload started (generation 2)` with step 1 applied and what step 2 waited for (the two
+guard times, the old carrier's end, the hub), then step 2 as it was applied, then `reload
+applied (generation 3)`, and exited 0 after 5.2 s. A listener on the new address had its
+first datagram 5.0 s after the reload; `/healthz` said `ok`; the same file again was
+`unchanged`. The server's own self-check reported nothing at S1 to S3, and 16 notes at S4
+(`SECT-VERSION-NOOP`: the EITs of the program that stayed took a new version with the
+same content at each step). That is the membership change's, not new: offline, a program
+taken off alone gives 8 of them and a channel number changed alone gives none
+(`tb-ts-verify` on both files).
+
+**Not run:** a second reload mid-flight, a failed step and SIGHUP in real time; a stream
+that passes its input; a carrier's interface, the carrier rate and the null floor; a
+modulator (report or apply mode) beside a carrier made anew; a TV; NVIDIA; the plant.
 
 ### 1.7 The modulator
 

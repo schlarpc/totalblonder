@@ -9,8 +9,9 @@
 //!   secrets redacted (`config::explain`), and `reload`: its generation and the last
 //!   reload's report
 //! - `POST /api/reload` → reloads the configuration file, as `SIGHUP` does (SPEC §13.4), and
-//!   answers with the report: 200 applied or unchanged, 409 refused (a key needs a restart),
-//!   422 invalid, 500 failed; `POST /api/reload?dry_run=1` → the same checks and report
+//!   answers with the report: 200 applied or unchanged, 202 started (the server makes it in
+//!   several steps, or waits before one: `GET /api/config` says how it goes on and how it
+//!   ended), 409 refused (a key needs a restart), 422 invalid, 500 failed; `POST /api/reload?dry_run=1` → the same checks and report
 //!   (result `planned` when it would apply), the modulator writes it implies, nothing applied
 //! - `POST /api/modulator/pause?minutes=N` (30 when not given, at most a day) and
 //!   `POST /api/modulator/resume` → the modulator's supervisor stops polling and writing for
