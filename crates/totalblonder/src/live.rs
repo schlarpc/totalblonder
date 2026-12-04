@@ -1588,6 +1588,7 @@ pub fn run_decoder(
             match e {
                 Event::Exited { class, generation } => {
                     stats.worker_exits.inc();
+                    crate::memory::card_context_event();
                     tracing::warn!(input = name, "decoder worker exited: {class:?}");
                     for t in &mut taps {
                         let _ = t.t.video.try_send(LiveEvent::Closed);
@@ -1611,6 +1612,7 @@ pub fn run_decoder(
                     generation,
                     confinement,
                 } => {
+                    crate::memory::card_context_event();
                     tracing::info!(
                         input = name,
                         generation,

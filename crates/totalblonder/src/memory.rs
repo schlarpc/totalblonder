@@ -198,6 +198,52 @@ impl CardMemory {
 /// How often the memory thread reads the card's memory.
 const READ_EVERY: Duration = Duration::from_secs(1);
 
+/// When a decoder worker last started or ended, milliseconds since [`CALM_FROM`] (0: never).
+/// While a worker's process makes its context on the card, or the driver takes one down, a
+/// call of the driver for memory takes tens of milliseconds where it takes a fraction of
+/// one, and the hub's plans wait for it: on nixark (RTX 2000 Ada) the free of a 64 MiB
+/// region took 40 and 81 ms in the second in which three workers were killed (0.25 ms a
+/// second before), and the ticks beside it waited 26 and 78 ms to submit (STATUS §1.6w).
+static CONTEXT_EVENT_MS: AtomicU64 = AtomicU64::new(0);
+static CALM_FROM: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// How long after a worker's start or end the memory thread makes or frees no picture
+/// region.
+const CALM_AFTER: Duration = Duration::from_millis(1500);
+/// How long a region's making waits for that at most (its input's pictures come through
+/// host memory meanwhile), and a region's free (nothing waits for a free).
+const CALM_WAIT_MAKE: Duration = Duration::from_secs(3);
+const CALM_WAIT_FREE: Duration = Duration::from_secs(15);
+
+/// A decoder worker has started or ended (said by its decoder thread).
+pub fn card_context_event() {
+    let ms = CALM_FROM
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64;
+    CONTEXT_EVENT_MS.store(ms.max(1), Ordering::Relaxed);
+}
+
+/// Waits until no worker has started or ended for [`CALM_AFTER`], `most` at most. `false`:
+/// that time did not come.
+fn calm(most: Duration) -> bool {
+    let began = std::time::Instant::now();
+    loop {
+        let last = CONTEXT_EVENT_MS.load(Ordering::Relaxed);
+        let now = CALM_FROM
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_millis() as u64;
+        if last == 0 || now.saturating_sub(last) >= CALM_AFTER.as_millis() as u64 {
+            return true;
+        }
+        if began.elapsed() >= most {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 enum Rep {
     Made {
         k: usize,
@@ -314,6 +360,7 @@ fn serve(
             // read before the answer goes, so that whoever has the answer has a read that
             // shows the region.
             Req::Region { id, len } => {
+                calm(CALM_WAIT_MAKE);
                 let in_window = card.window(NEED_MAKE);
                 let began = std::time::Instant::now();
                 let rep = match src.make(len) {
@@ -347,6 +394,7 @@ fn serve(
                 }
             }
             Req::RegionBack { id, mem } => {
+                calm(CALM_WAIT_FREE);
                 let in_window = card.window(NEED_FREE);
                 let began = std::time::Instant::now();
                 src.unmake(mem);
@@ -1146,6 +1194,23 @@ mod tests {
     /// time in which the hub submits no plan and that holds the call; while a tick is at
     /// work it waits; a time too short for it is passed over; a hub that is not ticking
     /// holds nothing up; and when no such time comes the call is made all the same.
+    /// No picture region is made or freed while a decoder worker starts or ends: the
+    /// memory thread waits until none has for [`CALM_AFTER`], and not longer than it is
+    /// told to.
+    #[test]
+    fn a_region_s_call_waits_for_the_workers_to_settle() {
+        card_context_event();
+        let t = std::time::Instant::now();
+        assert!(!calm(Duration::from_millis(100)));
+        assert!(t.elapsed() >= Duration::from_millis(100));
+        assert!(calm(Duration::from_secs(5)));
+        assert!(t.elapsed() >= CALM_AFTER && t.elapsed() < Duration::from_secs(4));
+        // (calm now: at once)
+        let t = std::time::Instant::now();
+        assert!(calm(Duration::ZERO));
+        assert!(t.elapsed() < Duration::from_millis(50));
+    }
+
     #[test]
     fn a_driver_call_waits_for_the_time_between_two_ticks() {
         let card = Arc::new(CardMemory {
