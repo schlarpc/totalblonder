@@ -775,7 +775,10 @@ current event, and as far ahead as possible in later EITs (p.78). [Rec] never se
 
 **genre_descriptor (0xAB)** — A/65 §6.9.13 Table 6.38, p.78–79: tag, length, reserved `111`
 (3), attribute_count (5, 1–31), attribute bytes (0x01–0xFE) referencing the Categorical Genre
-Code Assignments Table (A/65 Table 6.20, in §6.7); include at least one "basic" attribute.
+Code Assignments Table (A/65 Table 6.20, in §6.7.2, p.58–59: basic group 0x20–0x26 Education,
+Entertainment, Movie, News, Religious, Sports, Other; detail group 0x27–0xAD; 0x01–0x1F and
+0xAE–0xFE only by a DCC Selection Code Table; 0x00 Not Available, 0xFF Null; the whole table is
+`tb_psip::genre`); include at least one "basic" attribute ("should", p.78).
 EIT event loop only. Optional.
 
 **AC-3 audio descriptor (0x81)**, **ISO_639_language_descriptor (0x0A)**, registration

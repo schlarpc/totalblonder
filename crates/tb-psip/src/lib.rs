@@ -8,6 +8,7 @@
 //!   STT, EIT, ETT;
 //! - [`guide`]: the program guide's three-hour windows, EIT-k / ETT-k PIDs, events split
 //!   across windows with stable ids;
+//! - [`genre`]: the genre codes of A/65 Table 6.20 and the set a genre descriptor carries;
 //! - [`gps`]: GPS time, the GPS–UTC offset and the daylight-saving field of the STT;
 //! - [`version`]: version numbers that change exactly when a table's content does;
 //! - [`build`]: the whole table set of a carrier with its MGT, ready for the mux's carousel.
@@ -17,6 +18,7 @@
 
 pub mod build;
 pub mod descriptor;
+pub mod genre;
 pub mod gps;
 pub mod guide;
 pub mod lineup;

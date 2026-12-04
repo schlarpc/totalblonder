@@ -478,6 +478,8 @@ pub struct Spec {
     pub eit1: bool,
     pub events0: Vec<Ev>,
     pub events1: Vec<Ev>,
+    /// The descriptor loop of every EIT event.
+    pub eit_desc: Vec<u8>,
     pub eit_skip_source: Option<u16>,
     pub rrt_once: bool,
     /// GPS seconds at the first byte.
@@ -524,6 +526,7 @@ impl Default for Spec {
                 etm: 1,
             }],
             events1: Vec::new(),
+            eit_desc: Vec::new(),
             eit_skip_source: None,
             rrt_once: false,
             gps0: utc + 18,
@@ -737,7 +740,8 @@ pub fn eit(spec: &Spec, p: &Prog, k: u32) -> Vec<u8> {
         let t = mss("News");
         b.push(t.len() as u8);
         b.extend_from_slice(&t);
-        b.extend_from_slice(&0xF000u16.to_be_bytes());
+        b.extend_from_slice(&(0xF000u16 | spec.eit_desc.len() as u16).to_be_bytes());
+        b.extend_from_slice(&spec.eit_desc);
     }
     section(spec, 0xCB, true, p.source_id, spec.version, 0, 0, &b)
 }

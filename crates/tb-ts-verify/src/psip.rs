@@ -707,6 +707,7 @@ pub(crate) fn parse_eit(
                             let _ = ac3_desc(b, pid, sink);
                         }
                         0x87 => advisories.extend(content_advisory(b, &what, pid, sink)),
+                        0xAB => genre_desc(b, &what, pid, sink),
                         _ => {}
                     }
                 }
@@ -732,6 +733,40 @@ pub(crate) fn parse_eit(
         v.push(ev);
     }
     Some(v)
+}
+
+/// Checks a genre_descriptor body (A/65 §6.9.13 Table 6.38, p.79). No stream this checker
+/// reads carries a DCC Selection Code Table, so an attribute is a code of Table 6.20 (p.58):
+/// 0x20 to 0xAD.
+fn genre_desc(b: &[u8], what: &str, pid: u16, sink: &mut Sink) {
+    let p = Some(pid);
+    let Some(&first) = b.first() else {
+        sink.emit(Rule::DescGenre, p, || {
+            format!("{what}: genre_descriptor is empty")
+        });
+        return;
+    };
+    if first & 0xE0 != 0xE0 {
+        sink.emit(Rule::DescGenre, p, || {
+            format!("{what}: genre_descriptor reserved bits are not '111'")
+        });
+    }
+    let n = usize::from(first & 0x1F);
+    if n == 0 || b.len() != 1 + n {
+        sink.emit(Rule::DescGenre, p, || {
+            format!(
+                "{what}: genre_descriptor attribute_count {n} with length {} (shall be 1 to 31, length 1 + count)",
+                b.len()
+            )
+        });
+    }
+    for &a in b.iter().skip(1) {
+        if !(0x20..=0xAD).contains(&a) {
+            sink.emit(Rule::DescGenre, p, || {
+                format!("{what}: genre attribute 0x{a:02X} is not a code of A/65 Table 6.20")
+            });
+        }
+    }
 }
 
 /// Parses an ETT: its ETM_id (the text is decoded for the syntax checks).

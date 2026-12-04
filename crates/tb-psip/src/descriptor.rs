@@ -34,6 +34,9 @@ pub enum Descriptor {
     /// `content_advisory_descriptor` (A/65 §6.9.3 Table 6.27, p.70), tag 0x87, for region 0x01
     /// with no description text (CTA-766-D §4.1, p.6).
     ContentAdvisory(Advisory),
+    /// `genre_descriptor` (A/65 §6.9.13 Table 6.38, p.79), tag 0xAB, in an EIT event's
+    /// descriptor loop.
+    Genre(crate::genre::Genres),
     /// `extended_channel_name_descriptor` (A/65 §6.9.4 Table 6.28, p.71), tag 0xA0.
     ExtendedChannelName(Mss),
     /// `service_location_descriptor` (A/65 §6.9.5 Table 6.29, p.72), tag 0xA1.
@@ -312,6 +315,7 @@ impl Descriptor {
             Descriptor::Eac3(_) => 0xCC,
             Descriptor::CaptionService(_) => 0x86,
             Descriptor::ContentAdvisory(_) => 0x87,
+            Descriptor::Genre(_) => 0xAB,
             Descriptor::ExtendedChannelName(_) => 0xA0,
             Descriptor::ServiceLocation { .. } => 0xA1,
             Descriptor::ComponentName(_) => 0xA3,
@@ -458,6 +462,7 @@ impl Descriptor {
                     }
                 }
             }
+            Descriptor::Genre(g) => b.extend_from_slice(&g.body()),
             Descriptor::ExtendedChannelName(m) | Descriptor::ComponentName(m) => m.write(&mut b)?,
             Descriptor::ServiceLocation { pcr_pid, elements } => {
                 b.extend_from_slice(&pid13(0b111, *pcr_pid));
@@ -521,6 +526,14 @@ mod tests {
         let mut v = Vec::new();
         d.write(&mut v).unwrap();
         v
+    }
+
+    /// A/65 Table 6.38: tag 0xAB, length, `111` and the count, the codes.
+    #[test]
+    fn genre() {
+        use crate::genre::{Genre, Genres};
+        let g = Genres::new([Genre::MOVIE, Genre::named("Western").unwrap()]).unwrap();
+        assert_eq!(bytes(Descriptor::Genre(g)), [0xAB, 0x03, 0xE2, 0x22, 0x7F]);
     }
 
     /// A/71 Table 6.1 with A/53-6 Table 7.1: H.264 with no details, E-AC-3 of at most 7.1.

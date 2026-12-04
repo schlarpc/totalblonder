@@ -130,14 +130,14 @@ elementary stream (the framing the buffer model depends on).
 | packet | 6 | 9 | 3 | 2 | 20 | 20 |
 | section | 5 | 7 | 1 | 1 | 14 | 14 |
 | PSI | 6 | 3 | 11 | 3 | 23 | 23 |
-| descriptor | 1 | 4 | 13 | 1 | 19 | 19 |
+| descriptor | 1 | 4 | 14 | 1 | 20 | 20 |
 | PES | 3 | 6 | 8 | 0 | 17 | 17 |
 | PCR and rate | 2 | 1 | 2 | 4 | 9 | 9 |
 | PSIP | 0 | 0 | 40 | 6 | 46 | 46 |
 | cross-check | 2 | 1 | 11 | 2 | 16 | 16 |
 | buffer model | 1 | 9 | 2 | 0 | 12 | 12 |
 | elementary stream | 0 | 3 | 4 | 3 | 10 | 10 |
-| **all** | 26 | 43 | 95 | 22 | 186 | 186 |
+| **all** | 26 | 43 | 96 | 22 | 187 | 187 |
 
 ## Scope: packet
 
@@ -232,6 +232,7 @@ elementary stream (the framing the buffer model depends on).
 | `DESC-EAC3-ATSC` | S3 | A/53-3 §5.8.1.3; A/53-6 §5.1, §5.3, §7.1, §7.1.5, §7.2, §7.2.8; A/52 §G3.5; SCTE 54 §7.9.3.3 | 16; 8-9, 11-13; 264-267; 20 | E-AC-3 descriptor on ATSC/cable: bsid, when sent, is 16; number_of_channels is not 1+1. On service_type 0x02 and 0x03 (or when no VCT gives it by the end) audio_service_type is CM, VI or HI, number_of_channels is not more than 5.1 and no substream1-3 is announced; on 0x07 audio_service_type is one of A/53-6 §7.2.1-7.2.7 (not E, 110) and the substream flags count the independent substreams besides 0. The service type comes from the VCT; channel counts and substream flags are judged with the stream's access units. | yes |
 | `DESC-EAC3-STREAM` | S3 | A/53-3 §5.8.1.3; A/52 §G3.5; H.222.0 §2.4.4 | 16; 264-266; 46 | The E-AC-3 descriptor matches independent substream 0: audio_service_type equals its bsmod, bsid (when sent) its bsid, and number_of_channels the main service of each access unit (mono, stereo, up to 3/2 + LFE, or 101 when its dependent substream takes it beyond 5.1). Each syncframe is judged by the PMT valid when its first packet arrives: a new version is valid once its last byte has left Bsys (with the buffer model and a known rate). | yes |
 | `DESC-AVC-STREAM` | S3 | H.222.0 §2.6.65; SCTE 128-2 §6.3.2.1 | 97; 9-10 | The AVC_video_descriptor holds for the stream: every SPS has a level_idc at most the descriptor's, a profile within the descriptor's (equal, or Main or constrained Baseline under High, constrained Baseline under Main) and the constraint flags the descriptor sets; AVC_still_present and AVC_24_hour_picture_flag are 0 (the stream has no still pictures here). | yes |
+| `DESC-GENRE` | S3 | A/65 §6.9.13, Table 6.38; §6.7.2, Table 6.20 | 78-79; 58-59 | genre_descriptor: reserved '111'; attribute_count 1 to 31 and descriptor_length 1 + attribute_count; each attribute 0x01 to 0xFE; with no DCC Selection Code Table on the stream, each attribute is a code Table 6.20 assigns (0x20 to 0xAD). | yes |
 | `DESC-CAPTION` | S3 | A/65 §6.9.2, Table 6.26 | 68-70 | caption_service_descriptor: length 1 + 6 x number_of_services; number_of_services 1 to 16; caption_service_number 1 to 63 when digital_cc is 1. | yes |
 | `DESC-GA94` | S4 | A/53-3 §5.2.1.1; SCTE 54 §7.2.2 | 11; 12 | The program loop has no registration descriptor "GA94" (optional; it marks the program as ATSC). | yes |
 

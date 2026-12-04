@@ -866,6 +866,24 @@ static CASES: &[Case] = &[
         },
     },
     Case {
+        name: "genre_descriptor with a code Table 6.20 does not assign",
+        rules: &["DESC-GENRE"],
+        make: || {
+            let mut spec = Spec::default();
+            spec.eit_desc = vec![0xAB, 0x03, 0xE2, 0x22, 0xAE];
+            std(&spec)
+        },
+    },
+    Case {
+        name: "genre_descriptor whose count is not its length",
+        rules: &["DESC-GENRE"],
+        make: || {
+            let mut spec = Spec::default();
+            spec.eit_desc = vec![0xAB, 0x02, 0xE2, 0x22];
+            std(&spec)
+        },
+    },
+    Case {
         name: "caption_service_descriptor of the wrong length",
         rules: &["DESC-CAPTION"],
         make: || {
@@ -2422,6 +2440,16 @@ static CASES: &[Case] = &[
         },
     },
 ];
+
+/// A genre_descriptor of Table 6.38 with codes of Table 6.20 (the basic Movie, the detail
+/// Western, the last code Wrestling) is no finding: DESC-GENRE accepts as well as refuses.
+#[test]
+fn a_valid_genre_is_clean() {
+    let mut spec = Spec::default();
+    spec.eit_desc = vec![0xAB, 0x04, 0xE3, 0x22, 0x7F, 0xAD];
+    let s = build(&spec);
+    expect(&run(&spec, &s), &[]);
+}
 
 #[test]
 fn clean_stream_is_clean() {
