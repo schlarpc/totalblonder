@@ -1488,6 +1488,9 @@ pub fn run_decoder(
             && reported.elapsed() >= Duration::from_secs(1)
         {
             reported = Instant::now();
+            // (host pictures' buffers that nobody will take again are freed here, on a
+            // decoder's thread: `surface::trim_host_bufs`)
+            crate::surface::trim_host_bufs();
             // (the kind of pictures that were decoded: until one is, the seat's kind is what
             // the stream announces or what is assumed of an input that says nothing, 1080
             // lines at 59.94 Hz, and neither is what its pictures need)

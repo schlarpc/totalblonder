@@ -44,6 +44,72 @@ enum Mem {
     Bytes(Vec<u8>),
 }
 
+/// The buffers of pictures in host memory that are no longer shown, kept for the next ones.
+///
+/// A picture in host memory is megabytes (6.2 MB at 1080 lines and 10 bits), which the
+/// allocator takes from the system and gives back to it with a system call each. The
+/// decoder threads make such pictures; the video hub's thread is where the last reference
+/// to one usually goes, in a tick. Until 2026-12-04 the buffer was freed there: the turn of
+/// a program whose input's pictures came through host memory took 13 ms of the tick thread
+/// when a run of them went at once, and a tick of programs that had nothing to do with it
+/// ended late (nixark, STATUS §1.6u). Now whoever drops a picture only puts its buffer
+/// here (a lock and a push), and the decoder threads take their buffers from here and
+/// free what is more than [`HOST_BUFS_KEPT`] ([`trim_host_bufs`]): no thread but a decoder's
+/// asks the system for a picture's memory or gives it back.
+static HOST_BUFS: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+/// Buffers kept for the next pictures at most (the rest is freed by a decoder thread).
+pub const HOST_BUFS_KEPT: usize = 48;
+
+/// A buffer smaller than this is not kept: the allocator has it without the system.
+const HOST_BUF_LEAST: usize = 64 << 10;
+
+/// An empty buffer that holds `len` bytes without growing: one a dropped picture left, if
+/// one fits (not more than twice the size), else a new one. For the thread that makes a
+/// picture in host memory (a decoder's).
+fn host_buf(len: usize) -> Vec<u8> {
+    let found = {
+        let mut kept = HOST_BUFS.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.iter()
+            .position(|b| b.capacity() >= len && b.capacity() / 2 <= len)
+            .map(|i| kept.swap_remove(i))
+    };
+    match found {
+        Some(mut b) => {
+            b.clear();
+            b
+        }
+        None => Vec::with_capacity(len),
+    }
+}
+
+/// Frees the kept buffers beyond [`HOST_BUFS_KEPT`], the oldest first. Called by the decoder
+/// threads (about once a second each, and whenever one makes a picture in host memory): the
+/// system calls of the frees are theirs. Returns how many were freed.
+pub fn trim_host_bufs() -> usize {
+    let extra: Vec<Vec<u8>> = {
+        let mut kept = HOST_BUFS.lock().unwrap_or_else(PoisonError::into_inner);
+        let n = kept.len().saturating_sub(HOST_BUFS_KEPT);
+        kept.drain(..n).collect()
+    };
+    extra.len()
+}
+
+impl Drop for DevicePicture {
+    /// The buffer of a picture in host memory is kept, not freed: see [`HOST_BUFS`].
+    fn drop(&mut self) {
+        if let Mem::Bytes(b) = &mut self.mem
+            && b.capacity() >= HOST_BUF_LEAST
+        {
+            let b = std::mem::take(b);
+            HOST_BUFS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(b);
+        }
+    }
+}
+
 /// One plane of a picture: where it starts in the picture's memory, the bytes from one row to
 /// the next, and its rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,7 +305,8 @@ impl DevicePicture {
         };
         let pitch = first.stride as usize;
         let (h, ch) = (d.height as usize, (d.height as usize).div_ceil(2));
-        let mut bytes = Vec::with_capacity(pitch * (h + ch));
+        trim_host_bufs();
+        let mut bytes = host_buf(pitch * (h + ch));
         if !frame.append_plane(0, &mut bytes) {
             return Err(Unusable::Format);
         }
