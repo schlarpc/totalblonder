@@ -71,7 +71,9 @@ pub fn slot_bytes() -> u64 {
 
 /// The bytes of the host arena's tail the store of `slots` slots takes.
 pub fn host_bytes(slots: usize) -> u64 {
-    slots as u64 * slot_bytes()
+    // (whole huge pages: what lies above the slots in the arena, the extents' slabs, begins
+    // at one)
+    (slots as u64 * slot_bytes()).div_ceil(crate::video::HUGE_PAGE) * crate::video::HUGE_PAGE
 }
 
 /// Whether a slot's host memory is locked.
@@ -227,7 +229,7 @@ impl PictureStore {
     ) -> Got {
         let place = match self.held.iter().find(|h| h.0 == id) {
             Some(h) => h.1,
-            None => match self.take(eng, mem.as_deref_mut(), id) {
+            None => match self.take(eng, mem.as_deref_mut(), id, wait) {
                 Ok(p) => p,
                 Err(e) => return Got::None(e),
             },
@@ -270,12 +272,15 @@ impl PictureStore {
     }
 
     /// A slot for `id`: in a group that has one free, else in the first group without
-    /// memory, which gets its extent first where pictures are converted on the card.
+    /// memory, which gets its extent first where pictures are converted on the card (with
+    /// `wait`, before the first tick, the extent is made now if none holds nothing: a plant
+    /// that starts with H.264 programs has no spare extent yet).
     fn take<D: SurfaceDevice>(
         &mut self,
         eng: &mut Engine<D>,
-        mem: Option<&mut Memory>,
+        mut mem: Option<&mut Memory>,
         id: u32,
+        wait: bool,
     ) -> Result<Place, String> {
         let place = match self.pool.take(KIND, self.per_group, id) {
             Some(p) => p,
@@ -287,6 +292,14 @@ impl PictureStore {
                     ));
                 };
                 if self.card {
+                    if wait
+                        && let Some(m) = mem.as_deref_mut()
+                        && let Err(e) = m.spare_now(eng)
+                    {
+                        return Err(format!(
+                            "no extent on the card for the H.264 programs' pictures: {e}"
+                        ));
+                    }
                     let Some(dev) = eng.enc_mut().reserve_extent() else {
                         if let Some(m) = mem {
                             m.want();
@@ -493,15 +506,32 @@ mod tests {
         // two slots to an extent of 8 MiB
         let mut st = PictureStore::new(host, EXT, true);
         assert_eq!((st.per_group, st.groups.len()), (2, 2));
-        // no extent is mapped: the program waits, and one was asked for
+        // no extent is mapped: on air the program waits, and one was asked for
         let Got::None(why) = st.get(&mut eng, Some(&mut mem), 1, false) else {
             panic!("a slot without its extent");
         };
         assert!(why.contains("extent"), "{why}");
         assert!(!st.holds(1));
-        mem.spare_now(&mut eng).unwrap();
         let spare = |eng: &Engine<RefDevice>| eng.enc().extent_stats().unwrap().spare;
-        assert_eq!(spare(&eng), 1);
+        // Before the first tick the extent is made there and then (a plant that starts with
+        // an H.264 program whose pictures are converted on the card; until 2026-12-04 it
+        // did not start: "no picture memory", found on the plant's host).
+        let Got::Ready(first) = st.get(&mut eng, Some(&mut mem), 9, true) else {
+            panic!("a program of the start has no slot");
+        };
+        assert!(first.dev.is_some());
+        assert!(st.give(9, 0));
+        st.poll(&mut eng, Some(&mut mem), GIVE_BACK_AFTER);
+        st.poll(&mut eng, Some(&mut mem), 2 * GIVE_BACK_AFTER);
+        assert_eq!((st.stats().groups, spare(&eng)), (0, 1));
+        seen.lock().unwrap().pins.clear();
+        for _ in 0..2000 {
+            if !seen.lock().unwrap().unpins.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        seen.lock().unwrap().unpins.clear();
         // the slot is taken (and the group's extent), its lock asked for: not yet, then ready
         let mut answers = Vec::new();
         let p = loop {
@@ -552,7 +582,7 @@ mod tests {
         }
         assert_eq!(spare(&eng), 1, "the group's extent did not go back");
         assert_eq!(st.stats().groups, 0);
-        assert_eq!((st.stats().unlocked, st.stats().groups_given), (2, 1));
+        assert_eq!((st.stats().unlocked, st.stats().groups_given), (3, 2));
     }
 
     /// A group that has held nothing for a while goes back (its slots first), and is there
