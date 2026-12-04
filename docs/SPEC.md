@@ -4489,6 +4489,39 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
   pool's and reaps it on a thread of its own; the encoder is there at once and takes
   pictures when its worker is ready, as after a worker's restart.
 
+  *A worker's start is not a copy of the server [fixed 2026-12-04]* (`tb-sandbox`,
+  `spawn.rs`). Every sandboxed worker (a decoder's, an H.264 encoder's; at a start, a
+  reload, a restart after a crash) was made by `clone3` without `CLONE_VM`, as `fork`
+  makes a child: the system copied the server's page tables with the address space
+  locked, and every thread of the server that took a page fault or mapped memory in that
+  time waited. On the plant's host the call took 5 to 10 ms for a child alone and 12 to
+  49 ms when a reload started sixteen decoders three at a time, and the tick thread stood
+  for as long (it woke up to 38 ms late; STATUS §1.6v). A child is now made with
+  `CLONE_VM` and `CLONE_VFORK` on a stack of its own, as `posix_spawn` makes one: it runs
+  in the server's memory until its `execve` (system calls only, on data prepared before;
+  every signal blocked until it has given each handled signal its default), the thread
+  that made it waits for that, and nothing is copied (0.1 ms in the call without
+  namespaces, 3 ms with the six). The sandbox's layers, the process tree and who reaps a
+  worker are as before. No tick of the server takes a page fault for a worker any more,
+  and none waits for the address space.
+
+  **What a decoder worker's start still costs, on an NVIDIA card [measured 2026-12-04,
+  not fixed].** A worker that decodes on the card makes a CUDA context of its own
+  (`tb-avworker`, `av::HwDevice::open`: libav's `av_hwdevice_ctx_create`). Near the end of
+  that call, 20 to 40 ms before the worker says it is ready, the card serves the server's
+  kernels late: the hub waits 9 to 35 ms for plans that take 2 to 4 ms. It is the card,
+  not the host (no page fault, no late wake, the thread waits in the plans). Whether a
+  tick is late for it depends on the tick's slack: with twelve programs fed by inputs
+  (ticks of 3 ms) 37 workers killed and started again made no tick late; with 28, three
+  of eight did; a reload that adds sixteen programs with inputs to twelve had 4, 5 and 15
+  late ticks in three runs where the same reload with the sixteen at the slate had none
+  (33 before the copy was gone), and one that takes a plant of 48 to 64 had 33 (52).
+  The start gate's width (three workers between start and ready, or one) does not change
+  it. What would end it is no context made while the plant is on air: workers made ahead
+  and kept ready (a context costs about 90 MiB of the card), or several inputs in one
+  worker (`[video] inputs_per_worker`, at the price of what a crash takes with it).
+  Neither is built.
+
   *The H.264 programs' pictures [changed 2026-12-03]* (`pictures`). An H.264 program has
   one picture in host memory (the slate is drawn into it, a converted picture is
   downloaded into it, the worker's copy is made from it) and, where live pictures are

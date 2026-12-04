@@ -8,11 +8,11 @@
 //!
 //! | Layer | Where | What it stops |
 //! |---|---|---|
-//! | user namespace | `clone3` | every other namespace without privileges; no capabilities after `execve` |
+//! | user namespace | `clone` | every other namespace without privileges; no capabilities after `execve` |
 //! | mount namespace, minimal root | child, before `execve` | the file system: the root is an empty read-only tmpfs with `/nix/store` (or a closure) read-only, the program at `/exe`, device nodes if asked |
-//! | PID namespace | `clone3`, init in [`child::enter`] | seeing or signaling any process outside; the namespace dies with its init |
-//! | network namespace | `clone3` | the network: no interface but a loopback that is down |
-//! | IPC, UTS namespaces | `clone3` | System V IPC, POSIX queues; the host name |
+//! | PID namespace | `clone`, init in [`child::enter`] | seeing or signaling any process outside; the namespace dies with its init |
+//! | network namespace | `clone` | the network: no interface but a loopback that is down |
+//! | IPC, UTS namespaces | `clone` | System V IPC, POSIX queues; the host name |
 //! | `PR_SET_NO_NEW_PRIVS` | child, before `execve` | gaining privileges by `execve`; required by seccomp and Landlock |
 //! | descriptors | child, before `execve` | everything the parent had open: only 0-2 (`/dev/null`, a stderr pipe), 3 (IPC), 4 (status), 5 (report) |
 //! | rlimits, scheduling | child, before `execve` | descriptors beyond `NOFILE`, core dumps, locked memory (`MEMLOCK` 0), memory beyond `AS`, CPU beyond `CPU`, tasks beyond `NPROC` (counted in the user namespace); preempting the parent's threads (`SCHED_BATCH`, nice); outliving the parent when memory runs out (`oom_score_adj` 1000) |
@@ -21,7 +21,7 @@
 //! | seccomp-bpf | [`child::Entered::lock_down`] | every system call outside an allow-list ([`seccomp`]) |
 //!
 //! Every layer reports whether it took effect ([`report::Confinement`]): the namespaces from
-//! `clone3`'s result, the rest from the child over a pipe, as each is put in place, before the
+//! `clone`'s result, the rest from the child over a pipe, as each is put in place, before the
 //! program has read anything untrusted. The parent logs it and refuses a child whose required
 //! layers are missing. Each layer is required, best effort or off ([`report::Requirement`]).
 //! A server uses [`StrictPolicy`]: every layer required, with no way to lower one, and
@@ -34,13 +34,14 @@
 //! signals through it never hit a reused pid), [`Child::kill`], [`Child::try_wait`] with the
 //! program's own status as its PID namespace's init reports it.
 //!
-//! `unsafe` here: `clone3`, `execve`, `fork`, `ptrace` (probe), the descriptor shuffling
+//! `unsafe` here: `clone`, `execve`, `fork`, `ptrace` (probe), the descriptor shuffling
 //! before `execve` and adopting the descriptors after it. Each block has its `SAFETY`
-//! comment; the child between `clone3` and `execve` makes system calls only, on data the
+//! comment; the child between `clone` and `execve` runs in the parent's memory (it is not a
+//! copy: [`spawn()`]'s module says why) and makes system calls only, on data the
 //! parent prepared.
 #![allow(
     unsafe_code,
-    reason = "process creation (clone3, execve, fork) and descriptor set-up that rustix does not wrap"
+    reason = "process creation (clone, execve, fork) and descriptor set-up that rustix does not wrap"
 )]
 
 pub mod child;

@@ -208,7 +208,10 @@ started by `tb-sandbox` in its own user, mount, PID, network, IPC and UTS namesp
 read-only minimal root, no network, rlimits, Landlock and a seccomp allow-list installed after
 libav has initialized. It receives `tb-media` events over a `SOCK_SEQPACKET` channel and returns
 frames in sealed `memfd` rings; the parent validates every descriptor before touching a byte and
-kills a worker that lies. A crash, hang or protocol violation becomes a typed event and a restart
+kills a worker that lies. The child is not a copy of the server: it is made with `CLONE_VM` and
+`CLONE_VFORK`, as `posix_spawn` makes one, and runs in the server's memory only until its
+`execve`, so a worker's start does not stop the server's threads for the time a copy of its page
+tables takes (SPEC §13.4). A crash, hang or protocol violation becomes a typed event and a restart
 with backoff; the program falls to its slate meanwhile. Containers and network protocols are
 parsed in Rust, so the worker only ever sees elementary stream packets.
 

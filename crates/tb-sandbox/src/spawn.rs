@@ -1,17 +1,43 @@
-//! The parent's side: `clone3` into new namespaces, set up the child's world, `execve`.
+//! The parent's side: `clone` into new namespaces, set up the child's world, `execve`.
 //!
-//! Everything the child needs between `clone3` and `execve` is prepared here first, in the
+//! Everything the child needs between `clone` and `execve` is prepared here first, in the
 //! parent ([`Plan`]): paths as `CString`s, the id maps as bytes, the mount steps, argv and envp
-//! as null-terminated pointer arrays. The child, a copy of a possibly multi-threaded process,
-//! then only makes system calls on that data: no allocation, no locks, no panics (rustix's raw
-//! system calls with `&CStr` arguments allocate nothing; the few calls rustix lacks are made
-//! through `libc`). Each layer it puts in place is reported on the report pipe as it goes; a
-//! failure of a required step is reported on the status pipe and ends the child with
-//! [`EXIT_SETUP`].
+//! as null-terminated pointer arrays. The child then only makes system calls on that data: no
+//! allocation, no locks, no panics (rustix's raw system calls with `&CStr` arguments allocate
+//! nothing; the few calls rustix lacks are made through `libc`). Each layer it puts in place
+//! is reported on the report pipe as it goes; a failure of a required step is reported on the
+//! status pipe and ends the child with [`EXIT_SETUP`].
+//!
+//! # The child is not a copy of the parent
+//!
+//! The child is made with `CLONE_VM` and `CLONE_VFORK` ([`clone_child`]), as `posix_spawn`
+//! makes one: until its `execve` it runs in the parent's memory, on a stack of its own, and
+//! the thread that made it waits. A child made as `fork` makes one (no `CLONE_VM`) is a copy:
+//! the kernel copies the parent's page tables with the address space locked and
+//! write-protects every private page, so the call takes time in proportion to what the parent
+//! has mapped, every other thread of the parent that takes a page fault or maps memory in
+//! that time waits for it, and afterwards each thread takes a fault at its first write to
+//! each page. In a server whose threads keep a stream's time that is a late tick for each
+//! child made (measured: STATUS §1.6v). Nothing of the parent is copied here, so a child's
+//! start costs the parent's other threads nothing, whatever the parent has mapped
+//! (`tests/confine.rs`, `a_child_s_start_costs_the_parent_s_threads_no_page_fault`).
+//!
+//! What sharing the memory asks of the child, beyond what a copy of a multi-threaded process
+//! already asked (system calls only, on prepared data):
+//!
+//! - It never returns and frees nothing: it ends in `execve` or `_exit`.
+//! - No signal handler of the parent runs in it. The parent blocks every signal around the
+//!   `clone`, the child inherits that mask, sets every signal that has a handler to its
+//!   default (what `execve` would do) and only then empties the mask.
+//! - What it changes is its own, not the parent's: the descriptor table, the root and the
+//!   working directory, the signal dispositions and the resource limits are copies (no
+//!   `CLONE_FILES`, `CLONE_FS`, `CLONE_SIGHAND`, `CLONE_THREAD`); `oom_score_adj` of a
+//!   `CLONE_VFORK` child is its own in the kernel; "not dumpable" is set after `execve`, on
+//!   the program's own memory. The test above asserts the parent's values after children.
 //!
 //! # Order in the child
 //!
-//! 1. (`clone3` made it PID 1 of new user, mount, PID, network, IPC and UTS namespaces, and
+//! 1. (`clone` made it PID 1 of new user, mount, PID, network, IPC and UTS namespaces, and
 //!    gave the parent a pidfd.)
 //! 2. `setgroups` deny, `uid_map` and `gid_map`: our own uid and gid, mapped to themselves.
 //!    The child has every capability in its user namespace until `execve`, which drops them
@@ -25,15 +51,17 @@
 //!    namespace. `oom_score_adj` 1000 is written before the root changes.
 //! 5. File descriptors: the IPC descriptor to 3, the status pipe to 4, the report pipe to 5,
 //!    `/dev/null` (opened by the parent) to 0 and 1, stderr to 2; everything else closed
-//!    (`close_range`). Signal mask emptied, `SIGPIPE` to default.
+//!    (`close_range`). Handled signals to default, `SIGPIPE` to default, the signal mask
+//!    emptied.
 //! 6. `execve` with an environment built from nothing.
 //!
 //! The death signal, `PR_SET_DUMPABLE`, Landlock and seccomp come after `execve`, in the
 //! program ([`crate::child`]): `execve` clears the death signal when it drops capabilities,
 //! and Landlock's ruleset is built more easily (and as safely) in a normal process.
 //!
-//! Without user namespaces (the kernel or a container forbids them), the child is a plain
-//! fork: the namespace layers are reported unavailable and the rest still applies.
+//! Without user namespaces (the kernel or a container forbids them), the child is made the
+//! same way without them: the namespace layers are reported unavailable and the rest still
+//! applies.
 
 use std::ffi::{CString, OsStr, OsString, c_char, c_int};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
@@ -289,45 +317,31 @@ impl Default for StrictPolicy {
 }
 
 /// Whether this system offers what a [`StrictPolicy`] requires, found out without starting
-/// the program: the namespaces by making them once (`clone3` of a child that exits at once),
+/// the program: the namespaces by making them once (a child that exits at once, made as
+/// [`spawn()`] makes one: a pool may be made, and this called, while the server is on air),
 /// Landlock by asking the kernel for its ABI. A server calls this at start-up, so that a
 /// system without user namespaces (a kernel setting, a container, a unit with
 /// `RestrictNamespaces=`) fails the start instead of failing each decoder later. It does not
 /// replace the report of each child: the mount set-up and the filter are checked there.
 pub fn preflight(policy: &StrictPolicy) -> Result<(), SpawnError> {
-    let mut flags = libc::CLONE_PIDFD as u64;
+    let mut flags = 0u64;
     for (_, _, f) in policy.policy().namespaces() {
         flags |= f;
     }
-    let mut pidfd: c_int = -1;
-    let args = CloneArgs {
-        flags,
-        pidfd: (&raw mut pidfd) as u64,
-        exit_signal: libc::SIGCHLD as u64,
-        ..CloneArgs::default()
-    };
-    // SAFETY: clone3 with a valid clone_args of the size given, without CLONE_VM: the child
-    // is a copy of this process (as with fork) that makes one system call, `_exit`.
-    let r = unsafe {
-        libc::syscall(
-            libc::SYS_clone3,
-            &raw const args,
-            std::mem::size_of::<CloneArgs>(),
-        )
-    };
-    if r == 0 {
-        // SAFETY: ends the child at once, without running anything of the parent's copy.
+    extern "C" fn exit_at_once(_: *mut libc::c_void) -> c_int {
+        // SAFETY: ends the child at once, without running anything else in the parent's
+        // memory.
         unsafe { libc::_exit(0) }
     }
-    if r < 0 {
-        return Err(SpawnError::Unavailable {
-            layer: Layer::UserNs.name(),
-            errno: last_errno(),
-        });
-    }
-    // SAFETY: clone3 succeeded with CLONE_PIDFD, so `pidfd` is a new descriptor this process
-    // owns.
-    let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd) };
+    let pidfd = match clone_child(flags, exit_at_once, std::ptr::null_mut()) {
+        Ok((_, pidfd)) => pidfd,
+        Err(errno) => {
+            return Err(SpawnError::Unavailable {
+                layer: Layer::UserNs.name(),
+                errno,
+            });
+        }
+    };
     loop {
         match rustix::process::waitid(
             rustix::process::WaitId::PidFd(pidfd.as_fd()),
@@ -548,7 +562,7 @@ fn mount_steps(policy: &Policy, program: &Path, base: &Path) -> Result<Vec<Step>
     Ok(steps)
 }
 
-/// Everything the child uses between `clone3` and `execve`, prepared by the parent.
+/// Everything the child uses between `clone` and `execve`, prepared by the parent.
 struct Plan {
     uid_map: Vec<u8>,
     gid_map: Vec<u8>,
@@ -577,18 +591,126 @@ struct Plan {
     empty_sigset: libc::sigset_t,
 }
 
-/// `struct clone_args` up to `tls` (`CLONE_ARGS_SIZE_VER0`).
-#[repr(C)]
-#[derive(Default)]
-struct CloneArgs {
-    flags: u64,
-    pidfd: u64,
-    child_tid: u64,
-    parent_tid: u64,
-    exit_signal: u64,
-    stack: u64,
-    stack_size: u64,
-    tls: u64,
+/// The stack of a child until its `execve`: memory of its own in the parent's address space,
+/// with a page that cannot be touched below it.
+struct ChildStack {
+    base: *mut libc::c_void,
+}
+
+impl ChildStack {
+    /// What the child may use. Its frames are a few arrays of descriptors and one record.
+    const BYTES: usize = 256 << 10;
+    const GUARD: usize = 4096;
+
+    fn new() -> Result<Self, Errno> {
+        // SAFETY: a new anonymous mapping at an address the kernel chooses; nothing else
+        // refers to it.
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                Self::GUARD + Self::BYTES,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_STACK,
+                -1,
+                0,
+            )
+        };
+        if base == libc::MAP_FAILED {
+            return Err(last_errno());
+        }
+        let stack = Self { base };
+        // SAFETY: the lowest page of the mapping just made.
+        if unsafe { libc::mprotect(base, Self::GUARD, libc::PROT_NONE) } < 0 {
+            return Err(last_errno());
+        }
+        Ok(stack)
+    }
+
+    /// The address above the stack's last byte (a multiple of 16: the mapping is whole
+    /// pages), which is where a stack starts.
+    fn top(&self) -> *mut libc::c_void {
+        // SAFETY: one past the end of the mapping, the same allocation.
+        unsafe { self.base.add(Self::GUARD + Self::BYTES) }
+    }
+}
+
+impl Drop for ChildStack {
+    fn drop(&mut self) {
+        // SAFETY: the mapping `new` made, of this size; the child that ran on it has called
+        // `execve` or ended (the parent's thread waited for that).
+        unsafe { libc::munmap(self.base, Self::GUARD + Self::BYTES) };
+    }
+}
+
+/// Makes a child process that runs `entry(arg)` in this process's memory, on a stack of its
+/// own, while the calling thread waits until the child has called `execve` or ended
+/// (`CLONE_VM`, `CLONE_VFORK`; the module's documentation says why, and what `entry` may
+/// do). `namespaces`: the `CLONE_NEW*` flags. Returns the child's pid and its pidfd.
+///
+/// Every signal is blocked in the calling thread for the call, and so in the child when it
+/// starts: a handler of this process must not run in the child, in this process's memory.
+fn clone_child(
+    namespaces: u64,
+    entry: extern "C" fn(*mut libc::c_void) -> c_int,
+    arg: *mut libc::c_void,
+) -> Result<(i32, OwnedFd), Errno> {
+    let stack = ChildStack::new()?;
+    let flags = namespaces as c_int
+        | libc::CLONE_VM
+        | libc::CLONE_VFORK
+        | libc::CLONE_PIDFD
+        | libc::SIGCHLD;
+    let mut pidfd: c_int = -1;
+    // SAFETY: an all-zero sigset_t is a valid value for sigfillset to set, and for
+    // pthread_sigmask to write the old mask to; both are on this stack.
+    let (mut all, mut old): (libc::sigset_t, libc::sigset_t) =
+        unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
+    // SAFETY: as above; the calls change this thread's signal mask only.
+    unsafe {
+        libc::sigfillset(&raw mut all);
+        libc::pthread_sigmask(libc::SIG_SETMASK, &raw const all, &raw mut old);
+    }
+    // SAFETY: `clone` with CLONE_VM and CLONE_VFORK: the child runs `entry` on `stack`, which
+    // is its alone, and this thread does not run again until the child has called `execve` or
+    // ended, so what `arg` points to (on this thread's stack and heap) is not changed under
+    // the child and outlives it. `entry` never returns and only makes system calls (the
+    // callers' contract). With CLONE_PIDFD the pidfd is stored through the parent-tid
+    // argument. The child gets the calling thread's thread pointer, which it uses for
+    // `errno` only; this thread reads `errno` after the call only when the call failed.
+    let r = unsafe {
+        libc::clone(
+            entry,
+            stack.top(),
+            flags,
+            arg,
+            &raw mut pidfd,
+            std::ptr::null_mut::<libc::c_void>(),
+            std::ptr::null_mut::<libc::c_void>(),
+        )
+    };
+    let failed = (r < 0).then(last_errno);
+    // SAFETY: restores the mask read above.
+    unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &raw const old, std::ptr::null_mut()) };
+    if let Some(errno) = failed {
+        return Err(errno);
+    }
+    // SAFETY: clone succeeded with CLONE_PIDFD, so `pidfd` is a new descriptor this process
+    // owns.
+    Ok((r, unsafe { OwnedFd::from_raw_fd(pidfd) }))
+}
+
+/// What [`child_entry`] is given.
+struct Entry<'a> {
+    plan: &'a Plan,
+    in_ns: bool,
+}
+
+/// The child's first function: [`child_main`] on the parent's plan.
+extern "C" fn child_entry(arg: *mut libc::c_void) -> c_int {
+    // SAFETY: `spawn` passes a pointer to an `Entry` on its stack, and waits (CLONE_VFORK)
+    // for as long as this child uses it.
+    let e = unsafe { &*arg.cast::<Entry<'_>>() };
+    child_main(e.plan, e.in_ns)
 }
 
 /// A sandboxed child process.
@@ -880,42 +1002,24 @@ pub fn spawn(cmd: &Command, ipc: OwnedFd, policy: &Policy) -> Result<Child, Spaw
             empty_sigset,
         };
         let pivot_planned = !plan.steps.is_empty();
-        let mut pidfd: c_int = -1;
-        let args = CloneArgs {
-            flags: f | libc::CLONE_PIDFD as u64,
-            pidfd: (&raw mut pidfd) as u64,
-            exit_signal: libc::SIGCHLD as u64,
-            ..CloneArgs::default()
-        };
-        // SAFETY: clone3 with a valid clone_args of the size given, without CLONE_VM: the
-        // child gets a copy of the address space (as with fork) and runs `child_main`, which
-        // only makes system calls on `plan` and never returns.
-        let r = unsafe {
-            libc::syscall(
-                libc::SYS_clone3,
-                &raw const args,
-                std::mem::size_of::<CloneArgs>(),
-            )
-        };
-        if r == 0 {
-            child_main(&plan, in_ns);
-        }
-        if r < 0 {
-            last_err = Errno::from_raw_os_error(
-                std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
-            );
-            if f == 0 {
-                return Err(SpawnError::Sys {
-                    what: "clone3",
-                    errno: last_err,
-                });
+        let entry = Entry { plan: &plan, in_ns };
+        // The child runs `child_main`, which only makes system calls on `plan` and never
+        // returns; this thread waits in the call until the child's `execve` (or its end).
+        let made = clone_child(f, child_entry, (&raw const entry).cast_mut().cast());
+        let (pid, pidfd) = match made {
+            Ok(c) => c,
+            Err(e) => {
+                last_err = e;
+                if f == 0 {
+                    return Err(SpawnError::Sys {
+                        what: "clone",
+                        errno: last_err,
+                    });
+                }
+                continue;
             }
-            continue;
-        }
+        };
         drop(plan);
-        // SAFETY: clone3 succeeded with CLONE_PIDFD, so `pidfd` is a new descriptor this
-        // process owns.
-        let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd) };
         for (l, req, bit) in policy.namespaces() {
             let st = if req == Requirement::Off || !use_ns {
                 LayerReport::new(l, LayerState::Off, 0, 0)
@@ -945,7 +1049,7 @@ pub fn spawn(cmd: &Command, ipc: OwnedFd, policy: &Policy) -> Result<Child, Spaw
             rustix::io::ioctl_fionbio(e, true).map_err(sys("fionbio"))?;
         }
         return Ok(Child {
-            pid: r as i32,
+            pid,
             pidfd,
             status: status_r,
             report: Some(report_r),
@@ -958,13 +1062,14 @@ pub fn spawn(cmd: &Command, ipc: OwnedFd, policy: &Policy) -> Result<Child, Spaw
         });
     }
     Err(SpawnError::Sys {
-        what: "clone3",
+        what: "clone",
         errno: last_err,
     })
 }
 
 // ---------------------------------------------------------------------------------------------
-// The child, between clone3 and execve. No allocation, no panics, system calls only.
+// The child, between clone and execve, in the parent's memory. No allocation, no panics,
+// system calls only; it never returns.
 
 fn report(fd: RawFd, r: LayerReport) {
     // SAFETY: `fd` is a descriptor of this process (the report pipe) for the duration.
@@ -989,7 +1094,7 @@ fn fail(status: RawFd, stage: Stage, e: Errno) -> ! {
         }
         .encode(),
     );
-    // SAFETY: ends the child at once, without running anything of the parent's copy.
+    // SAFETY: ends the child at once, without running anything else in the parent's memory.
     unsafe { libc::_exit(EXIT_SETUP) }
 }
 
@@ -1078,6 +1183,68 @@ const fn mount_failure(required: bool, pivoted: bool) -> (LayerState, bool) {
         LayerState::Failed
     };
     (state, required)
+}
+
+/// The kernel's `struct sigaction` (not the C library's, whose layout differs).
+#[repr(C)]
+struct KernelSigaction {
+    handler: usize,
+    flags: libc::c_ulong,
+    #[cfg(target_arch = "x86_64")]
+    restorer: usize,
+    mask: u64,
+}
+
+impl KernelSigaction {
+    /// The default action: no handler, no flags, and no restorer to point anywhere.
+    const DEFAULT: Self = Self {
+        handler: 0,
+        flags: 0,
+        #[cfg(target_arch = "x86_64")]
+        restorer: 0,
+        mask: 0,
+    };
+    /// `SIG_IGN` as a handler.
+    const IGNORE: usize = 1;
+}
+
+/// Gives every signal that has a handler its default action (what `execve` does), by the
+/// system call itself: the C library's `sigaction` refuses the signals it keeps for itself,
+/// and those have handlers too. The table of dispositions is the child's own copy (no
+/// `CLONE_SIGHAND`). A signal that is ignored stays ignored, as across `execve`.
+fn default_handled_signals() {
+    for sig in 1..=64 as c_int {
+        let mut old = KernelSigaction::DEFAULT;
+        // SAFETY: rt_sigaction with no new action writes the current one to `old`, a
+        // kernel sigaction on this stack, for a mask of 8 bytes.
+        let r = unsafe {
+            libc::syscall(
+                libc::SYS_rt_sigaction,
+                sig,
+                std::ptr::null::<KernelSigaction>(),
+                &raw mut old,
+                size_of::<u64>(),
+            )
+        };
+        if r < 0
+            || old.handler == KernelSigaction::DEFAULT.handler
+            || old.handler == KernelSigaction::IGNORE
+        {
+            continue;
+        }
+        let default = KernelSigaction::DEFAULT;
+        // SAFETY: rt_sigaction reads the kernel sigaction on this stack, which has no
+        // handler.
+        unsafe {
+            libc::syscall(
+                libc::SYS_rt_sigaction,
+                sig,
+                &raw const default,
+                std::ptr::null_mut::<KernelSigaction>(),
+                size_of::<u64>(),
+            );
+        }
+    }
 }
 
 fn child_main(p: &Plan, in_ns: bool) -> ! {
@@ -1203,18 +1370,23 @@ fn child_main(p: &Plan, in_ns: bool) -> ! {
         fail(FD_STATUS, Stage::Rlimits, e);
     }
     report(FD_REPORT, LayerReport::applied(Layer::Rlimits, 0));
+    // The parent's handlers must not run here, in the parent's memory: every signal is
+    // still blocked (the mask `clone_child` set), each one that has a handler gets its
+    // default, as `execve` would give it, and only then is the mask emptied for the program.
+    default_handled_signals();
     // SAFETY: plain signal-state calls on a valid empty set; no handlers are installed.
     unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
         libc::sigprocmask(
             libc::SIG_SETMASK,
             &raw const p.empty_sigset,
             std::ptr::null_mut(),
         );
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
     let path = if pivoted { &p.exec_ns } else { &p.exec_plain };
     // SAFETY: path, argv and envp are NUL-terminated strings and null-terminated arrays the
-    // parent built and that live in this copy of its memory until execve replaces it.
+    // parent built; they live in its memory, where its thread waits until this call has
+    // given the child a memory of its own.
     unsafe { libc::execve(path.as_ptr(), p.argv_ptrs.as_ptr(), p.envp_ptrs.as_ptr()) };
     let e = Errno::from_raw_os_error(
         // SAFETY: reads this thread's errno.

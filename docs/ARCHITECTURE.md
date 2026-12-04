@@ -552,6 +552,11 @@ by `tb-sandbox` and takes decoded frames back from shared memory.
   initialization, kill on anything else. Each layer reports whether it took effect; the
   client logs it and refuses a worker missing a required layer. Without user namespaces the
   namespace layers are off and loudly reported; the rest holds.
+  The child is made with `CLONE_VM` and `CLONE_VFORK` on a stack of its own and sets its
+  world up with system calls only until `execve`: no page table of the server is copied
+  for a worker, and no thread of the server waits or faults for one (`spawn.rs`; the test
+  `a_child_s_start_costs_the_parent_s_threads_no_page_fault`). The process tree is as
+  before: every worker is a child of the server, which reaps it.
 - **Protocol** (`tb-decoder-proto`, pure): every message length- and range-checked; every
   frame descriptor validated against the slot it names (planes in bounds and disjoint,
   strides, sizes, captions, timestamps near the packets sent, converted output matching its

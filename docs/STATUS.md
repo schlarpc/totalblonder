@@ -2081,9 +2081,10 @@ After these, the same reloads:
 | 32 programs at the slate, sixteen added | 1 of 3,600 (22 s after the last program had joined, nothing of the reload near it); before the fixes 2 at the reload, one with an extent's lock (16.2 ms) | not counted |
 | 48 programs at the slate, sixteen taken off (the extents given back 40 s later) | 0 | not counted |
 | 12 programs fed by inputs (six looping files, decoded on the card), sixteen programs without inputs added | 0 of 3,605; again with the tree as committed: 0 | 27,000 pictures coded, none given up, none repeated, none at reduced effort, none decoded late; `tb-ts-verify` nothing at any of S1 to S3 on their three carriers (one S4 on one; in the run of the committed tree nothing at S4 either); the same plant run without the reload: the same counts. (A first run of this had 2 late ticks, one 5.7 s after the reload with nothing of the reload near it, and 4 pictures given up) |
-| 12 programs fed by inputs, sixteen programs **with inputs of their own** added | **45** of 3,613: **not fixed** | 195 pictures given up, 330 repeated, 75 at reduced effort; `tb-ts-verify` 11 to 25 at S1 on their carriers |
+| 12 programs fed by inputs, sixteen programs **with inputs of their own** added | **45** of 3,613: **not fixed** (31 after §1.6v) | 195 pictures given up, 330 repeated, 75 at reduced effort; `tb-ts-verify` 11 to 25 at S1 on their carriers |
 
-**Not fixed: a reload that adds programs with inputs.** Each input's decoder worker is a
+**Not fixed here: a reload that adds programs with inputs** (traced in §1.6v: the copy
+below is one cause and is gone; the other is the workers' contexts on the card). Each input's decoder worker is a
 process the server makes from itself (`tb-sandbox/src/spawn.rs`, `clone3` without
 `CLONE_VM`: the system copies the server's page tables and write-protects its memory, and
 every thread of the server then takes a page fault at its first write to each page).
@@ -2431,6 +2432,130 @@ again by the run's own trap: 04:23:27 to 04:24:19, 04:27:05 to 04:27:26, 04:33:1
 28 minutes in all. The disk had 17.0 GB free at the end (13.4 GB at the least); the
 carrier was checked through a pipe because a capture would have gone below the 12 GB that
 stay free.
+
+### 1.6v A worker's start and the running programs' ticks (2026-12-04) **[one cause fixed and measured on the plant's card; a second measured, not fixed]**
+
+§1.6s left a reload that adds programs with inputs at 45 late ticks, with the cause
+inferred. It was traced here to two causes. The first is fixed. The second is not, and
+with it the goal (no tick late for a worker made) is **not reached** above a small plant.
+
+**Cause 1: each worker was a copy of the server [fixed].** `tb-sandbox` made a child by
+`clone3` without `CLONE_VM`. The system then copies the server's page tables with the
+address space locked. A child that does nothing, made inside the running server every
+200 ms or 400 ms (a build with that loop, not in the tree):
+
+| Machine, plant | Child made as | Time in the call | Late ticks |
+|---|---|---|---|
+| bagel (RX 7900 XTX, HIP), 12 programs fed by files, 100 children in 24 s | `fork` makes one | 5.1 to 10.3 ms (median 6.4) | 153 of 1,439 |
+| | the same, in six new namespaces | 7.0 to 10.6 ms | 122 of 1,440 |
+| | `CLONE_VM`, `CLONE_VFORK` | 0.10 to 0.18 ms | 8 and 12 (the machine's floor: a desktop) |
+| | the same, in six new namespaces | 0.8 to 1.0 ms | 13 |
+| nixark (RTX 2000 Ada, CUDA), the same 12 programs, 16 children in 30 s | `fork` makes one | 4.9 to 7.7 ms | 0 of 1,800 |
+| | the same, in six new namespaces | 8.4 to 10.0 ms | 0 |
+| | `CLONE_VM`, `CLONE_VFORK` | 0.12 to 0.27 ms | 0 |
+| | the same, in six new namespaces | 3.1 to 3.5 ms | 0 |
+
+On nixark one copy alone fits in a tick's slack. In the reload of §1.6s it does not: the
+start gate lets three workers start at once, their calls wait for one another on the
+address space, and each took 12 to 49 ms (median 29; the nineteen calls of the reload, timed in the server). The
+late ticks sat at the ends of those calls: a call of 26 ms ended at 12.257 s and the tick
+at 12.257 s woke 8.4 ms late; calls of 40, 27 and 34 ms ended at 12.698 to 12.709 s and
+the ticks there woke 4.8 and 17.1 ms late; a call of 49 ms, a tick 37 ms late. The tick
+thread woke up to 38 ms late in that run.
+
+The change: a child is made with `CLONE_VM` and `CLONE_VFORK` on a stack of its own
+(`spawn.rs`, `clone_child`), the preflight's child too. SPEC §13.4 and the module say what
+that asks of the child. The sandbox is the same: every layer, in the same order, and the
+worker is the server's child as before (no helper process). Test
+`a_child_s_start_costs_the_parent_s_threads_no_page_fault` (`tests/confine.rs`): a thread
+that writes to 16,384 pages round after round takes 16,386 faults after one `fork` (the
+control) and none while the preflight and eight sandboxed children are made; with the old
+`spawn.rs` it takes 38,992 and the test fails.
+
+After it, in every late tick of every run below, the tick thread took no page fault and
+woke on time (or late only behind a tick that was long).
+
+**Cause 2: a decoder worker's CUDA context [measured, not fixed].** With the copy gone the
+late ticks that remain are all of one kind: the hub waits for the card (13 to 35 ms in
+the plans of a tick whose plans take 2 to 4 ms). Each is 20 to 70 ms before a worker
+says it is ready. A build whose worker names its steps on stderr puts it inside libav's
+`av_hwdevice_ctx_create` (150 ms in all), near its end; the decoder's and the region's
+opening take 1 ms each and are not near a late tick. An H.264 encoder's worker (no card)
+makes none. So the card serves the server's kernels late while another process makes a
+context on it. Whether a tick is late for it is a matter of its slack, and of how many
+contexts are made at once.
+
+All on nixark, production stopped, real-time scheduling, the three carriers of the twelve
+fed programs to files and the others to `/dev/null`, 40 s then a window of 60 s:
+
+| Run (the tree with the change) | Late ticks | The programs that were there | `tb-ts-verify` S1, S2, S3 on their carriers |
+|---|---|---|---|
+| 12 programs fed by six files, nothing done (control) | 0 of 3,598 | 27,000 pictures, none given up, repeated, at reduced effort or decoded late | 0, 0, 0 |
+| the same, a decoder worker killed every 5 s (ten restarts) | 0 of 3,598 | the same counts | 0, 0, 0 |
+| the same, three workers killed at once every 6 s (27 restarts) | 0 of 3,598 | the same counts | 0, 0, 0 |
+| the 28 programs of §1.6s from the start (control of the end state) | 0 of 3,598 | 66,600 pictures, none lost | 0, 8, 0 (the eight are in the files' last packets, in every run of more than twelve programs) |
+| **the reload of §1.6s: 12 fed, sixteen with inputs added** | **31** of 3,603 (39 of 3,610 before the change, in the same harness) | 67 given up, 110 repeated, 98 at reduced effort, none decoded late (before: 197, 316, 272) | 0, 8, 0 (before: S1 8 on one carrier, continuity errors) |
+| 28 fed from the start, a worker killed every 5 s (eight decoder and two encoder restarts) | 6 of 3,598 | 19 given up, 19 repeated, 47 reduced | 0, 8, 0 |
+| 12 fed, sixteen 480i programs **at the slate** added | 0, twice | none lost | 0, 0, 0 |
+| 12 fed, sixteen 480i programs **with inputs** added | 4, 15 (and 5 with the gate at one worker); 33 before the change | none, and 33 given up and 51 repeated in the run of 15 (before: 117 given up, 196 repeated) | 0, 8, 0 (before: S1 2, 11 and 4) |
+| 64 programs (12 fed, 36 at the slate, sixteen 480i fed) from the start (control) | 2 of 3,598 | 136,800 pictures, none lost | 0, 8, 0 |
+| **48 of them, the sixteen with inputs added by reload** | **33** of 3,606 (52 of 3,607 before the change) | 579 given up, 769 repeated, 623 reduced, none decoded late (before: 683, 1,181, 168) | 0, 8, 0 (before: S1 12, 4 and 8) |
+| the 64, a worker killed every 5 s (ten restarts) | 5 of 3,598 | 3 given up, 3 repeated, 38 reduced | 0, 8, 0 |
+
+In the reload at 64 programs, 33 of the 37 lines of a late tick are in the 3.3 s in
+which the sixteen workers start, and 21 of them wait 10 ms or more for the card; the
+others are the ticks behind those.
+
+A plant of 64 with 28 programs fed by the six files of §1.6s (1080p, 1080i, 720p60, HEVC)
+does not run clean on this card without a reload (12 late ticks and 268 pictures given
+up in 60 s), so the proof at 64 uses 480i inputs for the sixteen.
+
+**What would end cause 2**, none of it built: no context made while the plant is on air.
+Workers made ahead and kept ready move the context's making to another time and do not
+end it (the plant is always on air); several inputs in one worker (`[video]
+inputs_per_worker`) make one context for all of them, and a crash then takes all of them
+to the slate; the card's time slices are a setting of the host. The start gate
+(`tb-decoder-client`, `StartGate::MAX`, three) is not it: with one worker at a time the
+same reload had 20 late ticks where it had 31, and 5 where it had 4.
+
+**Tests with the change.** bagel: `tb-sandbox` 12 unit and 13 of 13 in `confine` (12 of
+12 before), the layers' test among them; `tb-avworker` (faults 11 of 11), `tb-encworker`
+(faults 6 of 6), the two clients; the server's tests with all ignored ones on HIP: 273
+unit, reload 23 of 24 (the one fails by design), `reload_beside` 5 of 5 alone (4 of 5
+beside the others: PCR accuracy, as before), `table_patch` and `h264 verify_dir` want
+their files. nixark, from the Nix test apps: `tb-sandbox` `confine` 12 of 12 with the
+tree before and 13 of 13 after, with every layer; the workers' fault tests 11 of 11 and
+6 of 6; the worker's NVDEC tests 6 of 6; the reload tests 23 of 24 (the one fails by
+design).
+
+**On the tree with §1.6u's regions (c51f21a1), the same harness, with and without the
+change, one after the other.** All the runs above are of the tree before §1.6u.
+
+| Run | Without the change | With it |
+|---|---|---|
+| 12 fed, three workers killed at once every 6 s (27 restarts) | 9 late; 53 given up, 77 repeated | 1 and 4 late (two runs); 8 and 12 given up |
+| 12 fed, sixteen with inputs added (§1.6s) | 53 late; 225 given up, 427 repeated; S1 21, 18, 12 | 20 and 43 late; 52 and 78 given up; S1 0 in one run and 28 in the other (continuity errors, 38 access units late) |
+| 12 fed, sixteen 480i programs with inputs added | 33 late; 69 given up | 18 and 16 late; 54 and 40 given up; S1 0 |
+| 48 to 64 programs | 58 late; 794 given up, 1,582 repeated; S1 14, 19, 18 | 31 late; 398 given up, 735 repeated; S1 19, 21, 18 |
+
+The control of twelve fed programs: 0 late, nothing lost, S1 to S3 0. So the change still
+takes about half of the late ticks, and a worker's restart costs more on this tree than
+on the one before it (27 restarts made no tick late there, twice; 1 and 4 here), and the
+added programs' pictures are decoded late (70 to 117 in a run; none before). Neither was
+looked into: both are in what §1.6u changed. Tests on this tree: bagel `tb-sandbox` 12
+and 13 of 13, the workers and clients all pass, the server's 274 unit tests, reload 23 of
+24; `reload_beside` `the_modulators_supervisor_follows_its_settings` fails there four
+times of four, alone too, and with this tree's `spawn.rs` replaced by the one before the
+change as well (datagrams missing in real time; it passed alone on the tree before
+§1.6u). nixark: `confine` 13 of 13, the fault tests 11 of 11 and 6 of 6, the NVDEC tests
+7 of 7, the reload tests 22 of 24 (`inputs_change_through_the_fallback_chain`: two runs
+of synthetic inputs differed; it passed run by itself, with and without the change).
+
+**Not run.** An hour of the gate. A reload on the modulator's carriers (all carriers
+were files). VA-API workers under load on bagel beyond the tests (bagel carries twelve
+fed programs with 8 to 13 late ticks in 24 s by itself, and the reload of §1.6s not at
+all: 288 and 307 late ticks before the change, 264 and 173 after). Which call inside
+`av_hwdevice_ctx_create` it is.
 
 ### 1.7 The modulator
 

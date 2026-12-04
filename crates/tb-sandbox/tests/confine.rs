@@ -449,3 +449,124 @@ fn a_parent_with_many_descriptors_still_starts_a_child() {
     assert_eq!(r.exit.status, ExitStatus::Exited(7));
     drop(held);
 }
+
+/// A child's start takes nothing from the parent's other threads: the child is not a copy
+/// of the parent (`CLONE_VM`, `CLONE_VFORK`), so no page of the parent is write-protected
+/// and no thread of it takes a page fault for a child made, whatever the parent has mapped.
+/// A thread here writes to every page of 64 MiB, round after round, and counts its own page
+/// faults. After a child made as `fork` makes one (the control: it shows that the count
+/// sees a copy) it takes one for each page. After the preflight and eight sandboxed children
+/// it takes none. The parent also keeps what a child that shares its memory could have
+/// changed: its `oom_score_adj` and that it may be dumped.
+///
+/// What this pins is what made ticks late in the server: each worker start copied the
+/// server's address space, with every thread that faulted or mapped memory waiting for it
+/// (STATUS §1.6v).
+#[test]
+#[allow(
+    unsafe_code,
+    reason = "a mapping of small pages written by address, and the fork of the control"
+)]
+fn a_child_s_start_costs_the_parent_s_threads_no_page_fault() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+    const PAGE: usize = 4096;
+    const PAGES: usize = 16384;
+    // SAFETY: a new anonymous mapping, small pages (a huge page would be one fault for 512).
+    let mem = unsafe {
+        let m = libc::mmap(
+            std::ptr::null_mut(),
+            PAGE * PAGES,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        assert_ne!(m, libc::MAP_FAILED);
+        libc::madvise(m, PAGE * PAGES, libc::MADV_NOHUGEPAGE);
+        m as usize
+    };
+    let (stop, rounds, faults) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+    );
+    let toucher = {
+        let (stop, rounds, faults) = (stop.clone(), rounds.clone(), faults.clone());
+        std::thread::spawn(move || {
+            let mut n = 0u8;
+            while !stop.load(SeqCst) {
+                n = n.wrapping_add(1);
+                for p in 0..PAGES {
+                    // SAFETY: a byte inside the mapping, which outlives this thread; no
+                    // other thread reads or writes it.
+                    unsafe { ((mem + p * PAGE) as *mut u8).write_volatile(n) };
+                }
+                // (published after the round: a count read with a round number is of
+                // rounds that ended)
+                faults.store(tb_sandbox::sched::ThreadUse::now().minor_faults, SeqCst);
+                rounds.fetch_add(1, SeqCst);
+            }
+        })
+    };
+    // the thread's faults so far, read after two more whole rounds
+    let settled = || {
+        let at = rounds.load(SeqCst);
+        while rounds.load(SeqCst) < at + 2 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        faults.load(SeqCst)
+    };
+    let dumpable = || {
+        // SAFETY: PR_GET_DUMPABLE has no memory arguments.
+        unsafe { libc::prctl(libc::PR_GET_DUMPABLE) }
+    };
+    let oom = || std::fs::read_to_string("/proc/self/oom_score_adj").unwrap();
+    let (dumpable_before, oom_before) = (dumpable(), oom());
+
+    // the control: a copy of this process, which ends at once
+    let before = settled();
+    // SAFETY: the child calls `_exit` and nothing else.
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        // SAFETY: ends the child.
+        unsafe { libc::_exit(0) }
+    }
+    assert!(pid > 0);
+    // SAFETY: waits for the child just made.
+    unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+    let copied = settled() - before;
+    assert!(
+        copied >= PAGES as u64 / 2,
+        "the control saw {copied} faults for {PAGES} pages after a fork: the count does not see a copy"
+    );
+
+    // the sandbox's children
+    let before = settled();
+    let mut strict = StrictPolicy::new();
+    strict.set_stderr(Stderr::Inherit);
+    let _ = tb_sandbox::preflight(&strict);
+    for _ in 0..8 {
+        let r = run(&policy(), &[]);
+        assert!(r.done, "probe did not finish: {:?}", r.exit);
+    }
+    let shared = settled() - before;
+    stop.store(true, SeqCst);
+    toucher.join().unwrap();
+    assert!(
+        shared < PAGES as u64 / 64,
+        "a thread took {shared} page faults while nine children were made ({copied} after one fork): a child is a copy of its parent"
+    );
+    assert_eq!(
+        dumpable(),
+        dumpable_before,
+        "a child changed the parent's dumpable flag"
+    );
+    assert_eq!(
+        oom(),
+        oom_before,
+        "a child changed the parent's oom_score_adj"
+    );
+    // SAFETY: the mapping made above; the thread that wrote to it has ended.
+    unsafe { libc::munmap(mem as *mut libc::c_void, PAGE * PAGES) };
+}
