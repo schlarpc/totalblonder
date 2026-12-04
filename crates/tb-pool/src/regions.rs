@@ -891,6 +891,33 @@ impl Regions {
         Bytes(self.promised)
     }
 
+    /// Everything promised on the card's account: to decoders (`decoders`, the budget of
+    /// the decoders' ledger) and to regions (SPEC §13.4, "Picture regions on air", 2:
+    /// "everything promised on the card's account (to decoders and to regions)";
+    /// `blind_regions::account_promised`). What an extent the server takes is granted
+    /// beside. A sum past 64 bits is the most 64 bits hold (no card has it; nothing is
+    /// granted beside it).
+    pub fn account_promised(&self, decoders: &Budget) -> (r: Bytes)
+        ensures
+            r.0 as nat == B::min(
+                B::u64_max(),
+                B::account_promised(account(*decoders), self.view()),
+            ),
+    {
+        Bytes(decoders.promised.saturating_add(self.promised))
+    }
+
+    /// What decoders are held back by: what a session's extent waits for and what is
+    /// promised to regions (SPEC §13.4, "Picture regions on air", 2 and 3: the granted
+    /// bytes are the input's "in the same account as the decoders' promises (an extent and
+    /// a decoder are granted beside them)"). A sum past 64 bits is the most 64 bits hold.
+    pub fn held_back(&self, waited: Bytes) -> (r: Bytes)
+        ensures
+            r.0 as nat == B::min(B::u64_max(), waited.0 as nat + self.view().promised.0),
+    {
+        Bytes(waited.0.saturating_add(self.promised))
+    }
+
     /// What the held and the leaving regions sum to: what the server counts as its regions.
     pub fn held(&self) -> (r: Bytes)
         ensures

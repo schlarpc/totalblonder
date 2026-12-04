@@ -509,6 +509,23 @@ impl Air {
         self.table.promised().0
     }
 
+    /// Everything promised on the card's account, to decoders and to regions (SPEC §13.4,
+    /// "Picture regions on air", 2 and 3): what an extent the server takes is granted
+    /// beside (`memory::Memory::set_promised`). The sum is the table's
+    /// (`tb_pool::regions::Regions::account_promised`, checked by Verus).
+    pub fn account_promised(&self, l: &Decoders) -> u64 {
+        self.table.account_promised(&l.ledger.budget).0
+    }
+
+    /// Holds the decoders back by what a session's extent waits for (`waited`) and by what
+    /// is promised to regions that are being made: no decoder is let on with those bytes
+    /// (the card's one account). The sum is the table's (`Regions::held_back`, checked by
+    /// Verus).
+    pub fn hold_decoders(&self, l: &mut Decoders, waited: u64) {
+        let hold = self.table.held_back(tb_pool::regions::Bytes(waited)).0;
+        l.set_hold(hold);
+    }
+
     /// What the server counts as its regions, bytes: the held and the leaving ones.
     pub fn held(&self) -> u64 {
         self.table.held().0
@@ -1457,5 +1474,54 @@ mod tests {
                 len: 256 * MIB
             }]
         );
+    }
+    /// The card's one account (SPEC §13.4, "Picture regions on air", 2 and 3): what is
+    /// promised to a region that is being made is not given to a decoder, and an extent is
+    /// granted beside the decoders' and the regions' promises together. The hub makes
+    /// neither sum itself: `Air::hold_decoders` and `Air::account_promised` do, with the
+    /// table's verified sums. A decoder that waits is let on at the byte at which the free
+    /// memory holds its promise beside the region's, and not one byte before; with the
+    /// decoders not held back (the fault this pins) it is let on out of the region's bytes.
+    #[test]
+    fn no_decoder_is_let_on_with_what_is_promised_to_a_region() {
+        let s = 27_000_000u64;
+        let hd = InputKind::new(Codec::H264, 1920, 1080, 29.97);
+        let hd_mib = region_need(&hd).div_ceil(MIB) * MIB;
+        // an input on the card that is promised a region, and one a reload added that waits
+        let state = || {
+            let mut d = Decoders::new(512 * MIB, 144 * MIB, &Saved::default());
+            let (on, len) = d.start(300 * MIB, 4000 * MIB, 1, 64 * MIB, Ticks(0));
+            assert_eq!(on, vec![true]);
+            let mut air = Air::new(256 * MIB);
+            assert_eq!(air.adopt(0, len), Some(0));
+            d.report(0, kind_key(&hd), true, region_need(&hd), 0);
+            let acts = air.second(&d, |_| false, 0, 4000 * MIB, Ticks(s));
+            assert_eq!(acts, vec![RegionAct::Make { id: 1, len: hd_mib }]);
+            assert_eq!(d.join(), 1);
+            (d, air)
+        };
+        let (mut d, air) = state();
+        assert_eq!(air.account_promised(&d), d.promised() + hd_mib);
+        // What the waiting decoder needs beside the region's promise and the floor (the first
+        // input's own promise ends in the sample: its decoder has been on the card for 2 s).
+        let need = d.promise(UNKNOWN) + 512 * MIB + hd_mib;
+        air.hold_decoders(&mut d, 0);
+        assert_eq!(
+            d.sample(Ticks(5 * s), 300 * MIB, need - 1),
+            Vec::<usize>::new()
+        );
+        assert_eq!(d.sample(Ticks(6 * s), 300 * MIB, need), vec![1]);
+        // with a session's extent waited for as well: that much later
+        let (mut d, air) = state();
+        air.hold_decoders(&mut d, 256 * MIB);
+        assert_eq!(
+            d.sample(Ticks(5 * s), 300 * MIB, need + 256 * MIB - 1),
+            Vec::<usize>::new()
+        );
+        assert_eq!(d.sample(Ticks(6 * s), 300 * MIB, need + 256 * MIB), vec![1]);
+        // not held back: let on out of the region's bytes (what the hub must not do)
+        let (mut d, _air) = state();
+        d.set_hold(0);
+        assert_eq!(d.sample(Ticks(5 * s), 300 * MIB, need - 1), vec![1]);
     }
 }

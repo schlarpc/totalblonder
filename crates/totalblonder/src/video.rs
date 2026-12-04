@@ -3239,13 +3239,24 @@ pub fn run<D: SurfaceDevice>(
             // let on meanwhile. Nor is a decoder let on with what is promised to a region
             // that is being made (the card's one account).
             let waited = if m.starved() { m.extent_bytes() } else { 0 };
-            l.set_hold(waited.saturating_add(air.as_ref().map_or(0, |a| a.promised())));
+            match air.as_ref() {
+                Some(a) => a.hold_decoders(l, waited),
+                None => l.set_hold(waited),
+            }
             if m.starved() {
                 for i in l.evict(m.extent_bytes(), free) {
                     regions.allow(i, false);
                 }
             }
-            for i in l.sample(crate::admit::Ticks(wake), not_ours, free) {
+            let let_on = l.sample(crate::admit::Ticks(wake), not_ours, free);
+            // (an added place that the card has no memory for now: in software, and let on
+            // by a later sample as any input that waits)
+            for i in listed..l.inputs() {
+                if !let_on.contains(&i) {
+                    regions.allow(i, false);
+                }
+            }
+            for i in let_on {
                 regions.allow(i, true);
             }
             // The regions, after the decoders: who is not let on gives its region up, and
@@ -3275,10 +3286,7 @@ pub fn run<D: SurfaceDevice>(
                     }
                 }
             }
-            m.set_promised(
-                l.promised()
-                    .saturating_add(air.as_ref().map_or(0, |a| a.promised())),
-            );
+            m.set_promised(air.as_ref().map_or(l.promised(), |a| a.account_promised(l)));
             if let (Some(s), state) = (l.take_saved(), state.clone()) {
                 let (on, all) = l.counts();
                 tracing::info!(
