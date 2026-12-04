@@ -4282,7 +4282,15 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
   thread holds it. Until a region is there, and for what does not fit one, pictures come
   through host memory as before. On a device that does not export (HIP) none of this is
   switched on, and its pictures stay in the workers' surfaces as before. What ran on the
-  plant's card: STATUS §1.6u.
+  plant's card: STATUS §1.6u. Settled since (STATUS §1.6w): no region is freed on the
+  tick thread, the start's among them (the device hands every region back to the memory
+  thread); the memory thread makes and frees none for 1.5 s after a decoder worker has
+  started or ended (the driver's calls take tens of milliseconds then); an input a
+  reload adds waits for the hub's word, given at the next tick, and starts on the card
+  or in software by it; no picture is queued for a program the hub does not ask yet;
+  the buffer of a picture in host memory is kept for the next and never freed in a tick;
+  and the account's two sums (what decoders are held back by, what an extent is granted
+  beside) are the table's, verified.
 
   *The fault of 2026-12-03, and the rule above.* The first build with this reported each
   input's need from the kind its thread held before any picture was decoded: what the

@@ -2557,6 +2557,92 @@ fed programs with 8 to 13 late ticks in 24 s by itself, and the reload of §1.6s
 all: 288 and 307 late ticks before the change, 264 and 173 after). Which call inside
 `av_hwdevice_ctx_create` it is.
 
+### 1.6w What the regions' work made worse, and the tick thread (2026-12-04) **[four causes fixed and measured on the plant's card; one difference left, small and said]**
+
+Measured against the tree before the regions' commits (36b6bdd's crates with the sandbox
+change of §1.6v: "base") on nixark (RTX 2000 Ada), the trees in turn in one session,
+production stopped, with the harness of §1.6v (twelve programs fed by six files; 60 s
+counted). Only one of the eight regions' commits changes what the server does (9fd8f7bc,
+the mechanics); the causes are in it, by file.
+
+| What was worse | Cause | Fix | Base | Before the fix | After |
+|---|---|---|---|---|---|
+| The pictures of programs a reload adds with inputs were decoded late (sixteen added to twelve) | Two. A place a reload added answered "software" at once and was let onto the card a second later (`surface.rs`, `Regions::get`), so the first pictures were decoded in software and the placement governor took minutes to move the decoding up. And a program joins the hub seconds after its input has started (8 s for the last of sixteen): the 256 pictures queued for it meanwhile each held a slot of the decoder's device pool, the decoder waited for slots and fell behind (`live.rs`, the send to a tap) | The decoder thread waits for the hub's word, which comes at the next tick, and starts where it says (e511adea). No picture is queued for a program the hub has not asked yet (`SourceStats::polled`, 9ac3536b) | 0 in 7 runs | 136, 111 (and 0, 0, 10, 130 with the first fix alone) | **0 in 5 runs** |
+| Worker restarts made ticks late (three decoder workers killed at once every 6 s, 27 kills a run) | Two, both a driver call for a region that met the driver taking the killed workers' contexts down. A region of the start, given up when its input moved to one of its own size 60 s after the start, was freed by the hub's device on the tick thread (`surface.rs`, `Shares::give_up` to `GpuDevice::share_release`): 34 to 53 ms there, three ticks late in a row. With that free handed to the memory thread, the free itself still took 40 and 81 ms and the hub's plans waited for it (`convert_submit` 26 and 78 ms) | Every region is handed back and freed by the memory thread (dcd26c0c); the memory thread makes and frees no region for 1.5 s after a worker has started or ended (65d0649e) | 3 late ticks and 15 pictures given up in 5 runs (8 and 27 in the 7 runs before) | 2, 2 late, 21 and 24 given up; with the first fix 11 late and 61 given up in 4 runs | **7 late ticks and 23 given up in 5 runs** (0, 1, 0, 5, 1) |
+
+*What is left of the second.* Four of those seven late ticks are one event: a free that
+began 0.13 s after three workers were killed, before their decoder threads had seen it
+(83.9 ms in the call). The other three are of the kind the base has (the hub waits for
+the card while a worker makes its context, §1.6v). So: at the base's level except when a
+worker dies within a tenth of a second before a region's free begins. A region is freed
+when an input leaves, moves or has needed less for 60 s: in this harness that is the
+eight start regions of 64 MiB, 60 s after the start, in the middle of the kills.
+
+**`reload_beside` `the_modulators_supervisor_follows_its_settings` on bagel (HIP): not a
+regression; it fails when bagel is busy.** The plant of that test has no input, and on
+HIP no line of the regions' work runs for it. Alone, in turn on one evening: the final
+tree 1 of 4 passed while builds had just ended (load 2.8 over 15 minutes), the base 4 of
+4, the final tree again 4 of 4 (both at a load under 1); with eight threads spinning
+beside it on purpose, the final tree 0 of 2 and the base 1 of 2. The failures are the
+carriers' PCR accuracy and continuity at a reload, in the server's own check and in
+`tb-ts-verify`: a real-time server starved of the processor. In the server's whole suite
+on a quiet bagel it passes (below).
+
+**`reload` `inputs_change_through_the_fallback_chain` on nixark ("two runs of synthetic
+inputs differ", once in a suite): not reproduced.** Its inputs are synthetic and its
+backend has no card, and none of the regions' code runs for them. Base and final tree in
+turn: the whole ignored list once each (23 of 24 each; the one is the test that fails by
+design), then the test alone eight times each: 9 of 9 on both. One failure in the other
+agent's suite stands against 18 passes here: a rare difference between two runs that is
+in the base as well, or was of that session; not found.
+
+**The tick thread and pictures through host memory (§1.6u, (e)).** The 13 ms were the
+frees. A picture in host memory is a buffer of megabytes that the allocator gives back
+to the system with a call each, and the last reference to it went in a tick, in the turn
+of the program that showed it (13 to 24 ms when a run of them went at once). The buffers
+are now kept and taken again by the decoder threads, which also free what is too many
+(ca27755b, `surface.rs` `HOST_BUFS`); the copy of a host picture into the staging area
+stays in the tick, bounded by that area. The run of §1.6u again with the final fixes but
+the last (467 s, the same ten programs, format changes, a reload-added input, the card
+made full, an input leaving): **the four programs nothing is done to, from 100 s to the
+end: 0 late ticks of 21,582, 54,000 pictures, none given up, repeated or at reduced
+effort**; their carrier through the pipe into `tb-ts-verify`: nothing at S1 to S3 (S4 6).
+The input added by reload was decoded on the card from its first picture (0 in
+software; 78 pictures through host memory until its region was there, 2 s).
+
+**The two sums of the account's promises** are no longer the hub's arithmetic:
+`Regions::held_back` and `Regions::account_promised` in `tb-pool`, with postconditions
+over the blind contract's `account_promised` (Verus: 193 verified, 0 errors; the flake
+check passes), reached through `admit::Air`. Pinned by
+`admit::tests::no_decoder_is_let_on_with_what_is_promised_to_a_region`; four faults
+seeded (two in `admit`, two in the table): all refused. What stays outside is the two
+calls in `video.rs`.
+
+**The reload that adds sixteen programs with inputs**, for the record of §1.6v's
+measure: late ticks 44, 22, 37 on the base and 13, 21, 41, then 16, 11 with the fixes
+(pictures of the twelve given up: 146, 93, 101 against 20, 47, 99, then 35, 9). In one
+of these sessions both trees had continuity errors on the captured carriers (S1 5 to
+18): another agent's run was on the machine's processors then; not in the others.
+
+**Tests on the final tree.** nixark (CUDA): the card's tests 16 of 16, the worker's NVDEC
+tests 7 of 7, the reload tests 23 of 24 (the one fails by design). bagel (HIP), after the
+rebase: the server's suite with the ignored tests 316 run, 313 passed (the three:
+`table_patch` twice for want of `EQAM_WORK`, and the reload test that fails by design; the
+modulator's test passes in it); the card's and the decoder crates' tests one at a time,
+142 run, 117 passed: the 25 are the sixteen `cuda::` and seven `nvdec_` tests (no NVIDIA
+card), `hip::timing_events_report_device_time` (§1.6s: fails on bagel without this work
+too) and `hip::a_lazy_host_arena_is_locked_by_range`, which failed once in the list and
+passed three times of three alone (its resident-memory figures move with what ran before
+it). In a run of every crate's tests at once `hls_input`
+`a_jump_in_the_time_stamps_ends_the_session` failed once and passed alone. The Verus
+flake check passes. Not run: the golden vectors' gate on CUDA.
+
+**Production on nixark** was off, each time inside one script under the card's lock with
+a trap that starts it again: 08:22:27 to 08:42:44, 08:54:28 to 09:11:03, 09:24:01 to
+09:47:22, 09:47:24 to 10:16:47, 10:16:47 to 10:24:46, 10:26:50 to 10:45:43 and 10:50:04
+to 10:58:24 UTC on 2026-12-04, about 2 h 15 min in all. Disk: 16.7 GB free at the end,
+14.9 GB at the least.
+
 ### 1.7 The modulator
 
 | Item | State |
