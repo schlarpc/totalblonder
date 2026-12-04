@@ -28,6 +28,7 @@
 use vstd::prelude::*;
 
 pub mod blind;
+pub mod blind_regions;
 pub mod budget;
 pub mod extents;
 pub mod ledger;
