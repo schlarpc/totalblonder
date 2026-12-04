@@ -748,6 +748,10 @@ pub fn session_configs(plans: &[&ProgramPlan]) -> Vec<SessionConfig> {
 /// extent's size: the card's memory bounds what is mapped, not a number set at start.
 pub const EXTENTS_SPAN: u64 = 64 << 30;
 
+/// The system's huge page, bytes: the extents' slabs are whole numbers of it and begin at
+/// one (`tb_device_gpu::HUGE`).
+pub const HUGE_PAGE: u64 = tb_device_gpu::HUGE as u64;
+
 /// The device memory the extents of the reference device may cover at least: 4 GiB (16
 /// extents of the usual size). Its memory is the process's own, zero pages that come when
 /// they are written, but the address space is asked of the system in one piece: what a
@@ -845,7 +849,8 @@ pub fn extent_setup(
         cap: cap
             .max(plan.at_start as usize)
             .max(need + plan.spare as usize),
-        slab_len: slab_len.div_ceil(4096) * 4096,
+        // (whole huge pages: a slab's lock then handles thirteen pages, not 6,400)
+        slab_len: slab_len.div_ceil(HUGE_PAGE) * HUGE_PAGE,
         floor: crate::memory::FREE_FLOOR,
     })
 }
@@ -915,8 +920,8 @@ pub fn hub_arena_sizes(
             devconv::SCRATCH + stage_bytes + (1 << 20),
         ),
     };
-    // (whole pages, so that the tail begins at one)
-    let host_head = (conv_host + (1 << 20)).div_ceil(4096) * 4096;
+    // (whole huge pages, so that the tail and every slab in it begin at one)
+    let host_head = (conv_host + (1 << 20)).div_ceil(HUGE_PAGE) * HUGE_PAGE;
     HubArenas {
         sizes: ArenaSizes {
             device: conv_dev + (1 << 20),
@@ -3051,6 +3056,7 @@ pub fn run<D: SurfaceDevice>(
     // the ticks run, those that ran over their budget, and the time they ran over by
     let mut tick_counts = Ticks::default();
     let shed_safety = encoder_options().shed_safety.max(1.0);
+    let mut marks: Vec<(&'static str, Instant)> = Vec::with_capacity(16);
     loop {
         let t = timing.p0 + k * tick;
         // A tick that is not of the stride and at which no program is due: nothing to do,
@@ -3066,9 +3072,27 @@ pub fn run<D: SurfaceDevice>(
             continue;
         }
         let wake = t.saturating_sub(timing.delay);
+        // (where the time between two ticks went, when a part of it was long: every part of
+        // the loop but the tick itself is the hub's own, and none of it may hold a tick up)
+        marks.push(("rest", Instant::now()));
+        let mut slow = String::new();
+        for w in marks.windows(2) {
+            let us = w[1].1.duration_since(w[0].1).as_micros();
+            if us >= 2000 && w[1].0 != "tick" {
+                slow.push_str(&format!("{}={us} ", w[1].0));
+            }
+        }
+        if !slow.is_empty() {
+            tracing::info!(
+                parts_us = slow.trim_end(),
+                "video hub: a long part between ticks"
+            );
+        }
+        marks.clear();
         if !clock.sleep_until(wake) || timing.end.is_some_and(|e| t >= e) {
             return finish(&mut eng, &mut sessions, &mut encs);
         }
+        marks.push(("sleep", Instant::now()));
         // The extents the memory thread has ready; one asked for, or given back (never a
         // wait: SPEC §13.4).
         if let Some(m) = mem.as_mut() {
@@ -3135,6 +3159,7 @@ pub fn run<D: SurfaceDevice>(
                 });
             }
         }
+        marks.push(("memory", Instant::now()));
         // Membership decided at the last tick (SPEC §13.4): a program whose tables have gone
         // leaves every vector at once (its encoder released, its pictures back in the pool,
         // its series retired); a new one, its encoder open, joins them.
@@ -3247,6 +3272,13 @@ pub fn run<D: SurfaceDevice>(
             }
         }
         let woke = Instant::now();
+        marks.push(("membership", Instant::now()));
+        // (a tick is at work from here: the memory thread calls the driver between ticks)
+        if timing.epoch.is_some()
+            && let Some(m) = mem.as_ref()
+        {
+            m.quiet(None);
+        }
         // For a tick that takes too long: what the thread used, and where the hub's own work
         // before the encoder went (the programs' pictures chosen, their conversions queued,
         // the program whose turn was the longest).
@@ -4431,6 +4463,25 @@ pub fn run<D: SurfaceDevice>(
             eng: &mut eng,
             dc: dc.as_mut(),
         };
+        marks.push(("tick", Instant::now()));
+        // The tick's plans are done, and none is submitted before the next tick the hub
+        // works at wakes: until then the memory thread may call the driver (`Memory::quiet`).
+        if let (Some(e), Some(m)) = (timing.epoch, mem.as_ref()) {
+            let next = (k + 1..k + 5)
+                .find(|n| {
+                    works_at(
+                        *n,
+                        timing.p0 + n * tick,
+                        tick,
+                        sessions.iter().map(|s| s.p0).zip(every.iter().copied()),
+                    )
+                })
+                .unwrap_or(k + 1);
+            let wake_next = (timing.p0 + next * tick).saturating_sub(timing.delay);
+            m.quiet(Some(
+                e + Duration::from_nanos((u128::from(wake_next) * 1000 / 27) as u64),
+            ));
+        }
         // Passthrough's claims: a passing program's need is the largest claim of what it has
         // released and not yet delivered (the claim rises as soon as a group is released,
         // well before its access units may enter the mux).
@@ -4469,6 +4520,7 @@ pub fn run<D: SurfaceDevice>(
             };
             hp.stats.granted_bps.set(granted);
         }
+        marks.push(("claims", Instant::now()));
         // The statmux: lowerings complete as the mux reaches them; allocation once per 0.5 s.
         if let Some(m) = sm.as_mut() {
             // (a mux rate a carrier's queue had no room for, before anything new)
@@ -4544,6 +4596,7 @@ pub fn run<D: SurfaceDevice>(
                 }
             }
         }
+        marks.push(("statmux", Instant::now()));
         // The encoder's counters, once a second.
         if wake >= next_stats {
             next_stats = wake + HZ;
@@ -4637,6 +4690,7 @@ pub fn run<D: SurfaceDevice>(
                 }
             }
         }
+        marks.push(("governor", Instant::now()));
         // A carrier a reload took off: its controller goes once its programs have (none in
         // the hub, none waiting to join or to leave).
         if let Some(m) = sm.as_mut()
@@ -4662,6 +4716,7 @@ pub fn run<D: SurfaceDevice>(
                 );
             }
         }
+        marks.push(("carriers", Instant::now()));
         // A reload's programs taken off and added (SPEC §13.4), one at a time, when no switch
         // is in progress (the arenas keep room for one session more of a format, for a
         // switch): first every program taken off, so a new program on its carrier finds its
@@ -4828,7 +4883,8 @@ pub fn run<D: SurfaceDevice>(
                 && let Some(tag) = tables.reserve()
             {
                 let cfg = session_config(&plan, 0, capacity_of(plan.format));
-                match open_encoder(
+                let opening = Instant::now();
+                let opened = open_encoder(
                     cx.eng,
                     &jn.session,
                     &plan,
@@ -4837,7 +4893,15 @@ pub fn run<D: SurfaceDevice>(
                     pic,
                     offline,
                     None,
-                ) {
+                );
+                // (on the tick thread, between two ticks: what it took is said)
+                tracing::debug!(
+                    parent: &jn.session.ctx,
+                    open_us = opening.elapsed().as_micros() as u64,
+                    ok = opened.is_ok(),
+                    "the new program's encoder opened"
+                );
+                match opened {
                     Ok(mut enc) => {
                         let mut mux = jn.mux.clone();
                         if let Some(m) = sm.as_mut() {
@@ -4882,6 +4946,7 @@ pub fn run<D: SurfaceDevice>(
                 }
             }
         }
+        marks.push(("joins", Instant::now()));
         // A reload that changed a program's stream (SPEC §13.4): a switch to its new plan at
         // its rung (the last of a shorter ladder), in the input's frame, when no switch of
         // any program is in progress (the arenas keep room for one more session of each
@@ -4964,6 +5029,7 @@ pub fn run<D: SurfaceDevice>(
                 break;
             }
         }
+        marks.push(("switches", Instant::now()));
         // What the reloads taken so far have still to do (`reload::HubProgress`): a reload of
         // several steps makes its next step once this is nothing.
         if let Some(pr) = &progress {
@@ -5009,6 +5075,7 @@ pub fn run<D: SurfaceDevice>(
                 }
             }
         }
+        marks.push(("progress", Instant::now()));
         // The frame of a program that follows its live input's raster or display aspect (SPEC
         // §9.4.3): when the input's pictures have called for another format for half a second
         // (another legal raster, none any more, or the other display aspect), a switch to a
@@ -6478,7 +6545,9 @@ mod extent_tests {
         }
         // the slab holds the largest batch's host memory, and is far below the extent
         assert!(
-            setup.slab_len > 24 << 20 && setup.slab_len < 26 << 20,
+            setup.slab_len > 24 << 20
+                && setup.slab_len <= 26 << 20
+                && setup.slab_len.is_multiple_of(HUGE_PAGE),
             "{}",
             setup.slab_len
         );

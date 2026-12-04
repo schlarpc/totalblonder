@@ -921,6 +921,89 @@ fn a_lazy_host_arena_is_locked_by_range<R: Card + Send>() {
     assert!(dev.host_range(at(1 << 20, 4096)).is_none());
 }
 
+/// What a copy between host memory and the card costs by how its host range is locked: in
+/// one locked range, across the end of one locked range into the next (two locks side by
+/// side), and in a range that is not locked. The bytes are checked wherever the runtime
+/// takes the copy; a refusal is printed (HIP refuses a copy across two locks).
+fn copies_by_how_their_host_range_is_locked<R: Card + Send>() {
+    let _card = card();
+    const HEAD: u64 = 1 << 20;
+    const RANGE: u64 = 16 << 20;
+    const LEN: u64 = 4 << 20;
+    let arenas = ArenaSizes {
+        device: 80 << 20,
+        host: 256 << 20,
+    };
+    let mut dev = GpuDevice::<R>::new_lazy(0, arenas, &R::IMAGE, HEAD).unwrap();
+    let at = |off: u64, len: u64| HostBuf::new(off, len);
+    let (a, b, c) = (
+        at(HEAD, RANGE),
+        at(HEAD + RANGE, RANGE),
+        at(HEAD + 2 * RANGE, 2 * RANGE),
+    );
+    let mut maker = dev.extent_maker().unwrap();
+    for r in [a, b] {
+        maker.pin(&dev.host_range(r).unwrap()).unwrap();
+    }
+    let d = DevBuf::new(1 << 20, LEN);
+    let cases = [
+        (
+            "in one locked range",
+            at(a.off + (1 << 20), LEN),
+            at(a.off + (8 << 20), LEN),
+        ),
+        (
+            "across two locked ranges",
+            at(b.off - LEN / 2, LEN),
+            at(b.off + (8 << 20), LEN),
+        ),
+        (
+            "in a range that is not locked",
+            at(c.off + (1 << 20), LEN),
+            at(c.off + (16 << 20), LEN),
+        ),
+    ];
+    for (name, h, back) in cases {
+        for (i, x) in h.of_mut(dev.host_mut()).unwrap().iter_mut().enumerate() {
+            *x = (i as u8).wrapping_mul(29).wrapping_add(3);
+        }
+        let mut p = Plan::new();
+        p.main(Op::Upload { dst: d, src: h });
+        p.main(Op::Download { dst: back, src: d });
+        let mut times = Vec::new();
+        let mut status = Ok(());
+        for _ in 0..40 {
+            let t = std::time::Instant::now();
+            match dev.submit(&p) {
+                Ok(ticket) => {
+                    let submit = t.elapsed();
+                    status = dev.wait(ticket, None).status;
+                    times.push((submit.as_secs_f64() * 1e3, t.elapsed().as_secs_f64() * 1e3));
+                }
+                Err(e) => status = Err(e),
+            }
+            if status.is_err() {
+                break;
+            }
+        }
+        match status {
+            Ok(()) => {
+                assert!(
+                    h.of(dev.host()).unwrap() == back.of(dev.host()).unwrap(),
+                    "{name}"
+                );
+                times.sort_by(|x, y| x.1.total_cmp(&y.1));
+                let m = times[times.len() / 2];
+                println!(
+                    "4 MiB up and down {name}: submit {:.3} ms, done {:.3} ms (median of 40)",
+                    m.0, m.1
+                );
+            }
+            Err(e) => println!("4 MiB up and down {name}: refused: {e:?}"),
+        }
+    }
+}
+
 /// Every test above, on one runtime.
 macro_rules! tests_on {
     ($m:ident, $rt:ty, $why:literal) => {
@@ -1004,6 +1087,12 @@ macro_rules! tests_on {
             #[ignore = $why]
             fn a_lazy_host_arena_is_locked_by_range() {
                 super::a_lazy_host_arena_is_locked_by_range::<$rt>();
+            }
+
+            #[test]
+            #[ignore = $why]
+            fn copies_by_how_their_host_range_is_locked() {
+                super::copies_by_how_their_host_range_is_locked::<$rt>();
             }
 
             #[test]

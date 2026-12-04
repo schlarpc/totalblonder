@@ -50,6 +50,13 @@ pub(crate) fn call(call: &'static str, status: Status) -> Result<(), Call> {
 pub trait Runtime: sys::Api + 'static {
     /// The runtime's name for messages ("CUDA", "HIP").
     const NAME: &'static str;
+    /// Whether a host range is given huge pages before its lock
+    /// ([`crate::HostRange::populate`]). Measured beside sixteen 1080i sessions paced, a
+    /// range of 26 MiB locked and given back every 200 ms (2026-12-04): on CUDA (RTX 2000
+    /// Ada) the lock of huge pages that are there takes 0.8 ms against 8 to 11 ms and no
+    /// tick is over 14 ms where 33 of 572 were; on HIP (RX 7900 XTX) every tick was over
+    /// 14 ms with huge pages (median 28 to 32 ms against 7 to 8 ms with small ones).
+    const HOST_HUGE: bool;
     /// The device image this crate was built with for this runtime.
     const IMAGE: KernelImage;
     /// 8x8 blocks per thread block of the transform kernel that were fastest on the one card

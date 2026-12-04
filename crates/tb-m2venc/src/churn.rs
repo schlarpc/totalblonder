@@ -72,6 +72,17 @@ pub struct ChurnReport {
     pub first_alloc_ms: f64,
     /// `free`.
     pub free: Times,
+    /// MiB of host memory page-locked in each cycle (0: none), and whether pages were put
+    /// under them first.
+    pub lock_mib: u64,
+    /// See `lock_mib`.
+    pub touched: bool,
+    /// Putting the pages under the range, where asked.
+    pub touch: Times,
+    /// The lock (`cuMemHostRegister`, `hipHostRegister`).
+    pub lock: Times,
+    /// Ending the lock and giving the pages back.
+    pub unlock: Times,
     /// The call that ended the churn early, if one failed.
     pub error: Option<String>,
 }
@@ -87,7 +98,19 @@ impl ChurnReport {
             self.alloc,
             self.first_alloc_ms,
             self.free,
-            self.error
+            if self.lock_mib > 0 {
+                format!(
+                    "; host lock of {} MiB{} ms: {}; touch ms: {}; unlock ms: {}",
+                    self.lock_mib,
+                    if self.touched { " (touched first)" } else { "" },
+                    self.lock,
+                    self.touch,
+                    self.unlock
+                )
+            } else {
+                String::new()
+            } + &self
+                .error
                 .as_ref()
                 .map(|e| format!("; stopped by: {e}"))
                 .unwrap_or_default()
@@ -105,17 +128,33 @@ pub struct DriverChurn {
 
 impl DriverChurn {
     /// Start it.
-    pub fn start<R: Runtime + Send>(mut maker: ExtentMaker<R>, mib: u64, hold_ms: u64) -> Self {
+    pub fn start<R: Runtime + Send>(
+        mut maker: ExtentMaker<R>,
+        mib: u64,
+        hold_ms: u64,
+        lock: Option<(u64, bool)>,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
         let thread = std::thread::spawn(move || {
             let (mut allocs, mut frees) = (Vec::new(), Vec::new());
+            let (mut touches, mut locks, mut unlocks) = (Vec::new(), Vec::new(), Vec::new());
+            let (lock_mib, touched) = lock.unwrap_or((0, false));
+            let range = (lock_mib > 0)
+                .then(|| tb_device_gpu::HostRange::detached(lock_mib << 20))
+                .flatten();
             let mut error = None;
             let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
             let fail = |e: GpuError| Some(e.to_string());
             while !stopped.load(Ordering::Relaxed) {
                 let t = Instant::now();
-                let mem = match maker.alloc(mib << 20) {
+                // (`TB_CHURN_RAW`: the allocation without its clear, to tell the two apart)
+                let made = if std::env::var_os("TB_CHURN_RAW").is_some() {
+                    maker.alloc_uncleared(mib << 20)
+                } else {
+                    maker.alloc(mib << 20)
+                };
+                let mem = match made {
                     Ok(m) => m,
                     Err(e) => {
                         error = fail(e);
@@ -123,7 +162,28 @@ impl DriverChurn {
                     }
                 };
                 allocs.push(ms(t));
+                let mut locked = false;
+                if let Some(r) = range.as_ref() {
+                    if touched {
+                        let t = Instant::now();
+                        r.populate();
+                        touches.push(ms(t));
+                    }
+                    let t = Instant::now();
+                    match maker.pin(r) {
+                        Ok(()) => locked = true,
+                        Err(e) => error = fail(e),
+                    }
+                    locks.push(ms(t));
+                }
                 std::thread::sleep(Duration::from_millis(hold_ms));
+                if let Some(r) = range.as_ref() {
+                    let t = Instant::now();
+                    if let Err(e) = maker.unpin(r, locked) {
+                        error = fail(e);
+                    }
+                    unlocks.push(ms(t));
+                }
                 let t = Instant::now();
                 if let Err(e) = maker.free(mem) {
                     error = fail(e);
@@ -137,6 +197,11 @@ impl DriverChurn {
                 first_alloc_ms: allocs.first().copied().unwrap_or(0.0),
                 alloc: Times::of(&mut allocs),
                 free: Times::of(&mut frees),
+                lock_mib,
+                touched,
+                touch: Times::of(&mut touches),
+                lock: Times::of(&mut locks),
+                unlock: Times::of(&mut unlocks),
                 error,
             }
         });

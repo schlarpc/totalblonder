@@ -129,7 +129,7 @@ fn run_gpu<R: Runtime + Send>(
     let churn = match o.driver_churn {
         Some((mib, hold_ms)) => {
             let maker = d.extent_maker().context("--driver-churn")?;
-            Some(DriverChurn::start(maker, mib, hold_ms))
+            Some(DriverChurn::start(maker, mib, hold_ms, o.lock_churn))
         }
         None => None,
     };

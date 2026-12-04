@@ -377,6 +377,11 @@ impl<R: Runtime + Send> ExtentSource for CardExtents<R> {
         self.0.mem_info()
     }
     fn pin(&mut self, r: &HostRange) -> Result<(), String> {
+        // Pages first, huge ones where the range is whole huge pages (a slab is): the
+        // runtime's lock holds up the encoder's plans while it runs, and on the plant's
+        // card it took 8 to 11 ms for a slab of small pages it had to bring in itself,
+        // 0.6 to 2.3 ms for one of huge pages that were there (SPEC §13.4).
+        r.populate();
         self.0.pin(r).map_err(|e| e.to_string())
     }
     fn unpin(&mut self, r: &HostRange, locked: bool) {

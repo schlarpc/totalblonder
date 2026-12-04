@@ -4307,7 +4307,13 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
     extent (`cuMemHostRegister`, `hipHostRegister`: `ExtentMaker::pin`) and, when the
     extent goes back to the driver, ends the lock and gives the slab's pages back to the
     system (`ExtentMaker::unpin`, `MADV_DONTNEED`). The tick thread makes none of these
-    calls. A slab is a holding of its extent: locked once, held while the extent is
+    calls. On CUDA a slab is whole huge pages (2 MiB; the arena begins at one; on HIP,
+    where huge pages made every tick late, small ones: `Runtime::HOST_HUGE`), and the memory
+    thread puts its pages under it before the lock (`HostRange::populate`:
+    `MADV_HUGEPAGE`, `MADV_POPULATE_WRITE`): the runtime's lock holds up the hub's plans
+    while it runs, and it took 8 to 11 ms for a slab of small pages that it brought in
+    itself, 0.8 ms for one of huge pages that were there (nixark, 2026-12-04). A slab is
+    a holding of its extent: locked once, held while the extent is
     mapped, given back once, with the word whether the lock was taken
     (`memory::tests::a_slab_is_locked_with_its_extent_and_given_back_with_it`). A lock the
     runtime refuses is said once in the log, and the slab is used all the same: copies
@@ -4324,6 +4330,25 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
     cures). A session that finds no room waits for an extent and says so, and decoders
     leave the card for it ("Who gives", below): that was so for a switch, and is now so
     for every program a reload adds.
+
+  *The driver between ticks [built 2026-12-04]* (`memory::CardMemory::window`,
+  `Memory::quiet`). "The tick thread never calls the driver for memory" was not enough:
+  a call of the driver for memory on another thread holds up the plans the hub submits
+  while it runs. Beside sixteen 1080i sessions on the plant's card (ticks of 10.0 ms,
+  10.7 ms at most) an allocation of 256 MiB made a tick of up to 16.4 ms and a lock of
+  26 MiB of small pages one of up to 20.2 ms (STATUS §1.6s). So the hub says when a tick's
+  plans are done and when the next tick it works at wakes, and the memory thread makes
+  each call (an extent's allocation, its slab's lock, a picture slot's lock, a free, an
+  unlock) in such a time, one call that fits at a time: 4.5 ms are asked for an
+  allocation, 2 ms for a lock or a free. A call that finds no such time in 400 ms (ticks
+  that leave none) is made all the same. Before the first tick and in an offline run
+  nothing waits.
+
+  *What else a reload did on the tick thread [fixed 2026-12-04].* An H.264 program's
+  encoder worker was started (8 to 28 ms: the sandbox) and reaped (31 ms) on the thread
+  that called, the hub's. `tb-encoder-client` now starts a worker on a thread of the
+  pool's and reaps it on a thread of its own; the encoder is there at once and takes
+  pictures when its worker is ready, as after a worker's restart.
 
   *The H.264 programs' pictures [changed 2026-12-03]* (`pictures`). An H.264 program has
   one picture in host memory (the slate is drawn into it, a converted picture is
@@ -4386,7 +4411,9 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
   extents of 64 MiB (two extents in use; it had eight) takes two carriers with five
   1080i and four 720p programs by reload, nine extents; every new program is on air and
   `tb-m2v-verify` clean, and the two carriers that were there are byte for byte those of
-  a run without the reload. **Not run on NVIDIA:** `cuMemHostRegister` beside the encoder,
+  a run without the reload. On the plant's card since 2026-12-04 (STATUS §1.6s): the lazy
+  arena's test, the reload tests and a large reload in real time. (Written on 2026-12-03:)
+  **Not run on NVIDIA:** `cuMemHostRegister` beside the encoder,
   what a lock of 25 MiB takes there, and whether a copy from a slab whose lock was refused
   holds up a launch.
 

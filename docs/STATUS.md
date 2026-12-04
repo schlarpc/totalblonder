@@ -1955,7 +1955,7 @@ taken off alone gives 8 of them and a channel number changed alone gives none
 that passes its input; a carrier's interface, the carrier rate and the null floor; a
 modulator (report or apply mode) beside a carrier made anew; a TV; NVIDIA; the plant.
 
-### 1.6s A reload is not held to what the plant started with (2026-12-03) **[built; measured on an RX 7900 XTX, not on the plant's card]**
+### 1.6s A reload is not held to what the plant started with (2026-12-03) **[built; measured on an RX 7900 XTX, and on the plant's card on 2026-12-04 (below)]**
 
 A reload could switch a program's format or codec and add programs only "within what the
 hub was built for at start" (`reload::Limits`); past that it was refused, and the plant
@@ -2013,7 +2013,7 @@ extents is set"). `max_extents` is gone from the configuration.
 | The server's tests on the card (`TB_RELOAD_TEST_GPU=hip`, `TB_FILM_TEST_GPU=hip`, ignored ones included); the card's own (`tb-device-gpu` `plumbing`, `hip::`) | 278 of 280 passed (`verify_dir` without running; the two that failed need `EQAM_WORK`); 14 of 14 |
 | The ticks with the host arena locked by range, against the arena pinned whole (the commit before against this one; programs at the slate, 60 s from 20 s in, one run each) | Sixteen 1080i and sixteen 480i programs: the ticks' work 83.2 ms a second pinned whole, 82.8 ms locked by range; the hub's thread 28.0 and 30.0 ms of CPU a second. Eight 1080i, sixteen 720p and eight 480i: 137.4 and 141.9 ms; 44.8 and 47.5 ms. (These runs had the card to themselves more than those of the tick above, whose times are twice these with both builds: only the runs of one row compare) |
 
-*Not run:* anything on NVIDIA. `cuMemHostRegister` was never called by this code on a
+*Not run (2026-12-03; run on nixark since, "On the plant's card" below):* anything on NVIDIA. `cuMemHostRegister` was never called by this code on a
 card: what a lock of a slab (24.8 MiB) takes there, and beside the encoder, is not known.
 A lock the runtime refuses leaves the slab in use without it (said once in the log), and
 what the copies from such a slab cost on CUDA is not measured either.
@@ -2040,13 +2040,90 @@ the configuration, and `reload::Limits` holds only the extent's size.
 | The server's tests on the card, ignored ones included | 284 of 286 passed (`verify_dir` without running; the two that failed need `EQAM_WORK`) |
 | The proofs (`proofs/x86_64-unknown-linux-gnu/variant-verus/check`) and the golden vectors | The check builds; no verified crate was changed (`tb-pool`, `tb-statmux`, `tb-m2v-rate`, `tb-mux`). 26 files, no difference |
 
-*Not run:* anything on NVIDIA; a slot's picture on the card converted from a decoder's
+*Not run (2026-12-03; the reload tests ran on nixark since, below):* anything on NVIDIA; a slot's picture on the card converted from a decoder's
 region or surface (the tests' live pictures are synthetic: host memory, uploaded and
 converted on the card); H.264 programs in numbers that fill a group (86) or the store;
 a long real-time run. *Not explained:* the long ticks at a large reload's arrival above
 (nine MPEG-2 sessions of 1080i and 720p and seven extents asked for within seconds, on a
 machine that other work shared, without real-time scheduling): whether the extents made
 beside the encoder, the locks of their slabs or the machine made them was not separated.
+
+**On the plant's card (nixark, RTX 2000 Ada, CUDA; 2026-12-04).** What is above was built
+on the AMD card. Run on nixark with the production server stopped for each run:
+
+| Check | Result |
+|---|---|
+| The card's own tests (`tb-device-gpu` `plumbing`, `cuda::`) | 14 of 14 at the commits of 2026-12-03, 15 of 15 with the test added here. `cuMemHostRegister` is called and succeeds: a range of 32 MiB locked, written and given back twenty times is exactly in the process while locked (137,760 KiB against 104,992 to 104,996 KiB after), reads as zeros after, and nothing grows; a second lock of a locked range is refused with 712 (`CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED`) |
+| The server's reload tests with `TB_RELOAD_TEST_GPU=cuda` (ignored ones only) | 23 of 23 at 528dc0d (410 s) |
+| A host range used without its lock (`cuda::copies_by_how_their_host_range_is_locked`: 4 MiB to the card and back, median of 40) | In a locked range the submit returns in 0.010 ms and the copy is done in 0.651 ms. In a range that is not locked the submit itself takes 1.087 ms (the runtime copies in the call) and the copy is done in 1.216 ms. So a slab whose lock was refused costs the tick thread about a quarter of a millisecond for each megabyte it moves, and the copy takes twice as long. A copy across the end of one lock into the next is refused (status 1), as on HIP (there: 0.003 ms and 0.322 ms locked, 0.319 ms and 0.331 ms not locked) |
+| A plant that starts with H.264 programs | **Did not start** until this commit where pictures are converted on the card: the picture slots' group asked for an extent before any was mapped ("no picture memory"). Found here by the first run that started with H.264 programs on a card with the converter; fixed (the group's extent is made before the first tick), `pictures::tests` |
+
+**A large reload and the running programs' ticks (nixark, 2026-12-04).** The run of
+2026-12-03 on bagel had ticks of 165, 418 and 189 ms when sixteen programs joined. On
+nixark, production stopped, real-time scheduling, the carriers to files: a plant of 48
+programs at the slate (twelve carriers of 1080i, 720p, 480i, 480i; ticks of 4.0 ms), and
+a reload that adds four carriers with sixteen programs (two H.264 1080i, one H.264 720p,
+five MPEG-2 1080i, five 720p, three 480i). Late ticks clustered at the reload. The
+causes, each measured by itself:
+
+| Cause | Measured | Now |
+|---|---|---|
+| An H.264 encoder's worker was started on the tick thread (the sandbox: namespaces, mounts, the exec) | 8 to 28 ms for each H.264 program that joined, between two ticks: the next tick woke 11 ms late | Started on a thread of the pool's (`tb-encoder-client`, `Spawner`): 0.1 ms on the tick thread. One thread for the pool's life: a sandboxed child is killed when the thread that made it ends |
+| The worker of an H.264 encoder that goes was reaped on the tick thread | A tick woke 31 ms late when a reload took an H.264 program off | Killed at once, reaped on a thread of its own |
+| An extent's slab was locked with small pages the runtime had to bring in (`cuMemHostRegister` of 25 MiB) | 7.6 to 14 ms in the call, and the hub's plans wait for it: beside sixteen 1080i sessions paced (`tb-m2venc --driver-churn 1:200 --lock-churn 26`, ticks of 10.0 ms, 10.7 ms at most) a tick took up to 20.2 ms, 33 of 572 over 14 ms | The slab is whole huge pages, and its pages are there before the lock (`MADV_HUGEPAGE`, `MADV_POPULATE_WRITE`, on the memory thread, outside the driver): 0.8 ms in the call (2.3 ms at most), a tick 12.8 ms at most, none over 14 ms. **On CUDA only** (`Runtime::HOST_HUGE`): the same run on bagel (RX 7900 XTX, HIP; ticks of 5.9 ms, 8 to 12 ms at most) had 58 and 80 of 572 ticks over 14 ms with the lock of small pages, 34 and 69 with the pages brought in first as small pages, and 571 and 572 with huge pages (median tick 28 to 32 ms). On HIP the pages are brought in first, as small pages. A lock every 200 ms is not what the server does (one for each extent made); on HIP it is not harmless either way |
+| An extent's allocation (`cuMemAlloc` of 256 MiB and its clear) beside a tick | 3.7 ms in the call; a tick up to 16.4 ms, 17 of 572 over 14 ms (64 MiB: 1.5 ms, 13.7 ms at most). Without the clear 2.1 ms and the same ticks: it is the allocation | The memory thread makes each call of the driver between two ticks: the hub says when a tick has ended and when the next one wakes (`Memory::quiet`), and a call waits for such a time that holds it (`memory::CardMemory::window`; 400 ms at most, then it is made all the same) |
+
+After these, the same reloads:
+
+| Run (nixark, 40 s, the reload, 60 s) | Late ticks from the reload on | The programs that were there |
+|---|---|---|
+| 32 programs at the slate, sixteen added | 1 of 3,600 (22 s after the last program had joined, nothing of the reload near it); before the fixes 2 at the reload, one with an extent's lock (16.2 ms) | not counted |
+| 48 programs at the slate, sixteen taken off (the extents given back 40 s later) | 0 | not counted |
+| 12 programs fed by inputs (six looping files, decoded on the card), sixteen programs without inputs added | 0 of 3,605 | 27,000 pictures coded, none given up, none repeated, none at reduced effort, none decoded late; `tb-ts-verify` nothing at any of S1 to S3 on their three carriers (one S4 on one); the same plant run without the reload: the same counts |
+| 12 programs fed by inputs, sixteen programs **with inputs of their own** added | **45** of 3,613: **not fixed** | 195 pictures given up, 330 repeated, 75 at reduced effort; `tb-ts-verify` 11 to 25 at S1 on their carriers |
+
+**Not fixed: a reload that adds programs with inputs.** Each input's decoder worker is a
+process the server makes from itself (`tb-sandbox/src/spawn.rs`, `clone3` without
+`CLONE_VM`: the system copies the server's page tables and write-protects its memory, and
+every thread of the server then takes a page fault at its first write to each page).
+What was measured in that run and in one with the sixteen inputs started 400 ms apart
+(tried, 35 late ticks instead of 45, not kept): a tick's page faults are 0 in the steady
+state (median of 2,097 sampled ticks) and over 100 in 23 of the 47 ticks sampled in the
+eight seconds of the starts, 18 of them within 0.1 s after a worker's start; 21 of the 35
+late ticks are within 30 ms before to 80 ms after a decoder thread's start, the others
+near a worker's first picture; the tick thread stood still for up to 13 ms in a part of
+its loop that runs no code of the reload; and the encoder's plans waited up to 46 ms
+while the card made sixteen decoders at once. **The cause is inferred from these, not
+shown by a trace** (nixark has no `perf` or `bpftrace`). The three H.264 encoder workers
+of the runs above are made the same way and cost no tick there (three starts, and a
+plant at the slate takes no page faults in a tick). What would end it: the workers made
+by a small process started before the server has its memory (it sends back the
+descriptors), or `CLONE_VM` with the child's set-up moved behind an `execve`; both change
+`tb-sandbox` and who reaps a worker, and neither is begun. A plant of 32 and of 48
+programs fed by these six files (1080p, 1080i, 720p60, 10-bit HEVC) did not run without
+late ticks on this card at all (the converter and the decoders: not the reload), so the
+proof above is at 12.
+
+*HIP on bagel with this tree (2026-12-04):* the server's tests, all ignored ones
+included (`TB_RELOAD_TEST_GPU=hip TB_FILM_TEST_GPU=hip`): 309 run, 305 passed. The four:
+`table_patch` twice (they want `EQAM_WORK`, the firmware's files), the reload test that
+fails by design (`a_program_added_steps_no_version_of_an_unchanged_table`), and
+`reload_beside` `a_reload_in_steps_carries_what_is_beside` (real time; PCR accuracy in
+the server's own check with 300 tests beside it; passed alone). `tb-device-gpu`,
+`tb-encoder-client`, `tb-encworker`, `tb-m2venc`: all `hip::` and reference tests but one
+pass. **A finding, not of this work:** `plumbing`
+`hip::timing_events_report_device_time` fails on bagel four times of four, and with this
+tree's changes to the crate taken out as well: the device time of a plan reads 260 ms
+where the host saw 2.5 ms from submit to finish. Not looked into.
+
+**Production on nixark** was stopped for each run and started after it: 24 times between
+01:51 and 02:54 UTC on 2026-12-04, 25 to 415 s each (the reload suite 415 s, the runs of
+the large reload about 110 s each). **Once it did not come back by itself**: at 02:49:27
+its start failed five times ("/var/lib/totalblonder/state.json: No space left on device")
+because the carriers these runs captured had filled the disk (17 GB of 246 GB had been
+free), and systemd gave up. The captures were deleted and the service started at
+02:49:49, 22 s later; the runs now delete their captures and do not start under 12 GB
+free.
 
 **Picture regions (NVIDIA): not done.** An input decoded on an NVIDIA card has a region of
 device memory that the server exports to its decoder worker when the hub starts, one size

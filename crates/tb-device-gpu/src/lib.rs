@@ -214,9 +214,19 @@ const PAGE: usize = 4096;
 /// something else.
 #[derive(Debug)]
 struct HostMap {
+    /// The arena's first byte: a multiple of [`HUGE`], so that a range of whole huge pages
+    /// in the arena is one in the system's eyes.
     base: *mut u8,
     len: usize,
+    /// The mapping itself, which begins up to a huge page before `base`.
+    mapped: (*mut u8, usize),
+    /// Huge pages are asked for under a range of whole ones (`Runtime::HOST_HUGE`).
+    huge: bool,
 }
+
+/// The system's huge page: a range that is whole multiples of it can be backed by huge
+/// pages (`MADV_HUGEPAGE`), of which a lock handles 512 times fewer.
+pub const HUGE: usize = 2 << 20;
 
 // SAFETY: the value is an address and a length of a mapping that lives as long as the value;
 // it has no interior state. What is done to the memory through it is each caller's to justify.
@@ -225,13 +235,15 @@ unsafe impl Send for HostMap {}
 unsafe impl Sync for HostMap {}
 
 impl HostMap {
-    fn new(len: usize) -> Option<Self> {
+    fn new(len: usize, huge: bool) -> Option<Self> {
+        // (a huge page more than asked: the arena begins at the first whole one)
+        let whole = len.checked_add(HUGE)?;
         // SAFETY: a new private anonymous mapping at an address the system picks; no existing
         // mapping is touched. `MAP_NORESERVE`: no swap is set aside for pages nobody writes.
         let p = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
-                len,
+                whole,
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
                 -1,
@@ -241,17 +253,21 @@ impl HostMap {
         if p == libc::MAP_FAILED || p.is_null() {
             return None;
         }
+        let skip = (HUGE - p.addr() % HUGE) % HUGE;
         // A child process does not get the mapping (the server starts worker processes):
         // page-locked pages are not copied for it, and it could not use them. As the
         // runtime's own pinned allocations are. (Advice: a kernel that refuses it changes
         // nothing here.)
         // SAFETY: the range is the mapping just made.
         unsafe {
-            libc::madvise(p, len, libc::MADV_DONTFORK);
+            libc::madvise(p, whole, libc::MADV_DONTFORK);
         }
         Some(Self {
-            base: p.cast(),
+            // SAFETY: `skip < HUGE`, and the mapping has `len + HUGE` bytes.
+            base: unsafe { p.cast::<u8>().add(skip) },
             len,
+            mapped: (p.cast(), whole),
+            huge,
         })
     }
 
@@ -270,7 +286,7 @@ impl Drop for HostMap {
     fn drop(&mut self) {
         // SAFETY: the mapping `new` made, unmapped once, when the last holder has gone.
         unsafe {
-            libc::munmap(self.base.cast(), self.len);
+            libc::munmap(self.mapped.0.cast(), self.mapped.1);
         }
     }
 }
@@ -296,11 +312,31 @@ impl HostRange {
             return None;
         }
         Some(Self {
-            map: std::sync::Arc::new(HostMap::new(len)?),
+            map: std::sync::Arc::new(HostMap::new(len, true)?),
             off: 0,
             len,
         })
     }
+    /// Has the system put pages under the whole range now (zeros where nothing was written;
+    /// what is there stays). Before [`ExtentMaker::pin`], so that the lock finds its pages
+    /// and the runtime's call is the shorter for it. `false`: the system refused (an older
+    /// kernel): the lock brings the pages in itself.
+    pub fn populate(&self) -> bool {
+        // SAFETY: whole pages of a private anonymous mapping that the range keeps alive.
+        // `MADV_HUGEPAGE` (for a range of whole huge pages, on a runtime that is the better
+        // for them) asks for huge pages where the system has them; `MADV_POPULATE_WRITE` (Linux 5.14) faults the pages in as if
+        // each were written. Neither changes a byte.
+        unsafe {
+            if self.map.huge
+                && self.ptr().addr().is_multiple_of(HUGE)
+                && self.len.is_multiple_of(HUGE)
+            {
+                libc::madvise(self.ptr(), self.len, libc::MADV_HUGEPAGE);
+            }
+            libc::madvise(self.ptr(), self.len, libc::MADV_POPULATE_WRITE) == 0
+        }
+    }
+
     /// The address of the first byte: what names the range (two ranges of one arena that
     /// are alive at once and start at one address are the same pages).
     pub fn addr(&self) -> usize {
@@ -528,7 +564,7 @@ impl<R: Runtime> GpuDevice<R> {
                     .ok()
                     .and_then(|n| n.checked_next_multiple_of(PAGE))
                     .ok_or(GpuError::HostArena("its length"))?;
-                let map = HostMap::new(len).ok_or(GpuError::HostArena(
+                let map = HostMap::new(len, R::HOST_HUGE).ok_or(GpuError::HostArena(
                     "the system gave no address space for it",
                 ))?;
                 let head = pinned
@@ -1849,17 +1885,34 @@ impl<R: Runtime> ExtentMaker<R> {
     /// allocation is returned nothing is queued on the memory. Milliseconds: on a thread that
     /// may wait.
     pub fn alloc(&mut self, len: u64) -> Result<Extent, GpuError> {
+        let mem = self.alloc_uncleared(len)?;
+        self.clear(mem)
+    }
+
+    /// Allocate `len` bytes of device memory and do not clear them: for memory whose user
+    /// writes every byte before reading it, or clears it itself ([`ExtentMaker::clear`]).
+    pub fn alloc_uncleared(&mut self, len: u64) -> Result<Extent, GpuError> {
         self.ready()?;
         let n = usize::try_from(len.max(1)).map_err(|_| GpuError::Extents("length"))?;
         let mut base = 0u64;
+        // SAFETY: the context is current on this thread (`ready`); the out-pointer is to a
+        // local.
+        let s = unsafe { self.api.mem_alloc(&mut base, n) };
+        if s != SUCCESS {
+            return Err(self.error("device alloc", s));
+        }
+        Ok(Extent { addr: base, len })
+    }
+
+    /// Clear an allocation nothing uses yet, waiting for the clear; on a failure it is freed.
+    pub fn clear(&mut self, mem: Extent) -> Result<Extent, GpuError> {
+        self.ready()?;
+        let (base, n) = (mem.addr, mem.len.max(1) as usize);
         // SAFETY: the context is current on this thread and the stream is this value's
-        // (`ready`); the out-pointer is to a local; `base .. base + n` is the allocation just
-        // made when it is cleared and, on a failure, freed (after the stream has drained).
+        // (`ready`); `base .. base + n` is an allocation of this maker that nothing else
+        // names yet (it is held by value) when it is cleared and, on a failure, freed (after
+        // the stream has drained).
         unsafe {
-            let s = self.api.mem_alloc(&mut base, n);
-            if s != SUCCESS {
-                return Err(self.error("device alloc", s));
-            }
             let mut s = self.api.memset_d8(base, 0, n, self.stream);
             let call = if s == SUCCESS {
                 s = self.api.stream_sync(self.stream);
@@ -1873,7 +1926,7 @@ impl<R: Runtime> ExtentMaker<R> {
                 return Err(self.error(call, s));
             }
         }
-        Ok(Extent { addr: base, len })
+        Ok(mem)
     }
 
     /// Free an allocation: one never adopted, or handed back by

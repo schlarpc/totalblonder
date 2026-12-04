@@ -28,6 +28,8 @@ tb-m2venc [group options] [--group [group options]]... [global options]
          [--oplog f.txt] [--arena MB]
          [--driver-churn MIB[:PERIOD_MS]]  (cuda|hip: a second thread allocates, holds for
          the period (200 ms) and frees MIB of device memory throughout; its times are reported)
+         [--lock-churn MIB[:touch]]  (with --driver-churn: the thread also page-locks MIB of
+         host memory in each cycle and gives them back; touch: pages put under them first)
          [--output prefix] [--write N] [--recon f.yuv] [--stats f.jsonl] [--json f.json] [--log]
          [--ticklog f.txt] [--golden f.jsonl]
          [--paced] [--budget SHARE] [--warmup ticks] [--profile] [--profile-kernels] [--overlap]
@@ -274,6 +276,10 @@ pub struct Opts {
     /// `--driver-churn MIB[:PERIOD_MS]`: MiB a second thread keeps allocating and freeing
     /// through the driver during the run, and the milliseconds it holds them.
     pub driver_churn: Option<(u64, u64)>,
+    /// `--lock-churn MIB[:touch]`: with `--driver-churn`, the churn thread also page-locks
+    /// MIB of host memory in each cycle and gives them back (`touch`: pages put under them
+    /// first).
+    pub lock_churn: Option<(u64, bool)>,
     /// The adapter.
     pub device: DeviceKind,
     /// CUDA device ordinal.
@@ -330,6 +336,7 @@ impl Default for Opts {
             reap_after: 120,
             arena_mb: 0,
             driver_churn: None,
+            lock_churn: None,
             device: DeviceKind::Cuda,
             gpu: 0,
             check_arena: cfg!(debug_assertions),
@@ -526,6 +533,14 @@ pub fn parse(args: &[String]) -> Result<Opts, OptError> {
                 o.driver_churn = Some(match v.split_once(':') {
                     Some((mib, ms)) => (num(a, mib)?, num(a, ms)?),
                     None => (num(a, v)?, 200),
+                });
+            }
+            "--lock-churn" => {
+                let v = val()?;
+                o.lock_churn = Some(match v.split_once(':') {
+                    Some((mib, "touch")) => (num(a, mib)?, true),
+                    Some(_) => return Err(OptError::Value(a.to_owned(), v.to_owned())),
+                    None => (num(a, v)?, false),
                 });
             }
             "--golden" => o.golden = Some(PathBuf::from(val()?)),

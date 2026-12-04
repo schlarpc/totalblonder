@@ -247,6 +247,7 @@ pub struct Hip(Lib);
 
 impl Runtime for Hip {
     const NAME: &'static str = "HIP";
+    const HOST_HUGE: bool = false;
     const IMAGE: KernelImage = KernelImage {
         image: include_bytes!(env!("TB_KERNEL_IMAGE_HIP")),
         symbols: include_str!(env!("TB_KERNEL_SYMBOLS_HIP")),

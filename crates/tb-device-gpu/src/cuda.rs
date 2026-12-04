@@ -266,6 +266,7 @@ pub struct Cuda(Lib);
 
 impl Runtime for Cuda {
     const NAME: &'static str = "CUDA";
+    const HOST_HUGE: bool = true;
     const IMAGE: KernelImage = KernelImage {
         image: include_bytes!(env!("TB_KERNEL_IMAGE_CUDA")),
         symbols: include_str!(env!("TB_KERNEL_SYMBOLS_CUDA")),

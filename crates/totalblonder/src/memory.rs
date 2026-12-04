@@ -108,6 +108,52 @@ struct CardMemory {
     free: AtomicU64,
     total: AtomicU64,
     promised: AtomicU64,
+    /// Until when the hub submits no plan, nanoseconds since `since`: the time between a
+    /// tick's end and the next tick's wake, which the hub publishes ([`Memory::quiet`]).
+    /// [`BUSY`]: a tick is at work. [`IDLE`]: the hub is not ticking (before its first tick,
+    /// an offline run).
+    quiet_until: AtomicU64,
+    since: std::time::Instant,
+}
+
+/// [`CardMemory::quiet_until`]: a tick is at work.
+const BUSY: u64 = 0;
+/// [`CardMemory::quiet_until`]: no tick is due.
+const IDLE: u64 = u64::MAX;
+
+/// What a call of the driver for memory needs of the time between two ticks, when nothing
+/// was measured yet: an extent's allocation with its clear (3.7 ms beside the encoder on the
+/// plant's card, 4.7 ms at most), a lock of host memory that has its pages (0.8 ms, 2.3 ms
+/// at most), a free (1.3 ms).
+const NEED_MAKE: Duration = Duration::from_micros(4500);
+const NEED_LOCK: Duration = Duration::from_micros(2000);
+const NEED_FREE: Duration = Duration::from_micros(2000);
+/// How long the memory thread waits for a time between ticks that holds its call before it
+/// makes the call all the same (a hub whose ticks leave no such time).
+const PATIENCE: Duration = Duration::from_millis(400);
+
+impl CardMemory {
+    /// Waits for a time between two ticks that holds a call of `need`, and returns `true`;
+    /// `false` when none came within [`PATIENCE`] (the call is made beside a tick).
+    ///
+    /// Why: a call of the driver for memory holds up the plans the hub submits while it
+    /// runs (an allocation of 256 MiB made a tick of 10.0 ms one of up to 16.4 ms, a lock of
+    /// 26 MiB one of up to 20.2 ms: nixark, RTX 2000 Ada, 2026-12-04). Made when no plan is
+    /// submitted, it holds up nothing.
+    fn window(&self, need: Duration) -> bool {
+        let began = std::time::Instant::now();
+        loop {
+            let q = self.quiet_until.load(Ordering::Acquire);
+            let now = self.since.elapsed().as_nanos() as u64;
+            if q == IDLE || (q != BUSY && now.saturating_add(need.as_nanos() as u64) <= q) {
+                return true;
+            }
+            if began.elapsed() >= PATIENCE {
+                return false;
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    }
 }
 
 /// How often the memory thread reads the card's memory.
@@ -221,6 +267,8 @@ fn serve(
         match req {
             Req::Job(f) => f(),
             Req::Pin { tag, r } => {
+                card.window(NEED_LOCK);
+                let began = std::time::Instant::now();
                 let locked = match src.pin(&r) {
                     Ok(()) => true,
                     Err(e) => {
@@ -228,12 +276,21 @@ fn serve(
                         false
                     }
                 };
+                tracing::debug!(
+                    bytes = r.len(),
+                    locked,
+                    lock_us = began.elapsed().as_micros() as u64,
+                    "host memory locked for a picture slot"
+                );
                 if tx.send(Rep::Pinned { tag, r, locked }).is_err() {
                     return;
                 }
             }
             // (the hub hands a range over when nothing of its own uses it any more)
-            Req::Unpin { r, locked } => src.unpin(&r, locked),
+            Req::Unpin { r, locked } => {
+                card.window(NEED_FREE);
+                src.unpin(&r, locked);
+            }
             Req::Make { k, slab } => {
                 // The card's one account, as it is now: the floor, and what the decoders'
                 // ledger has promised. (Nothing here is a promise: the extent is taken at
@@ -253,12 +310,16 @@ fn serve(
                     )),
                     _ => Ok(()),
                 };
-                let rep = match granted.and_then(|()| src.make(len)) {
-                    Ok(mem) => Rep::Made {
-                        k,
-                        mem,
+                let in_window = card.window(NEED_MAKE);
+                let began = std::time::Instant::now();
+                let made = granted.and_then(|()| src.make(len));
+                let make_us = began.elapsed().as_micros() as u64;
+                let lock_window = slab.is_none() || made.is_err() || card.window(NEED_LOCK);
+                let began = std::time::Instant::now();
+                let rep = match made {
+                    Ok(mem) => {
                         // (its host slab with it: locked for the copies of its sessions)
-                        slab: slab.map(|r| {
+                        let slab = slab.map(|r| {
                             let locked = match src.pin(&r) {
                                 Ok(()) => true,
                                 Err(e) => {
@@ -267,8 +328,18 @@ fn serve(
                                 }
                             };
                             (r, locked)
-                        }),
-                    },
+                        });
+                        // (what the driver took for it, beside the encoder: SPEC §13.4)
+                        tracing::info!(
+                            extent = k,
+                            make_us,
+                            lock_us = began.elapsed().as_micros() as u64,
+                            slab_locked = slab.as_ref().map(|s| s.1),
+                            between_ticks = in_window && lock_window,
+                            "extent made"
+                        );
+                        Rep::Made { k, mem, slab }
+                    }
                     Err(e) => Rep::Refused(e),
                 };
                 if tx.send(rep).is_err() {
@@ -277,12 +348,23 @@ fn serve(
                 read(&mut src);
             }
             Req::Unmake { mem, slab } => {
+                card.window(NEED_FREE);
+                let began = std::time::Instant::now();
                 src.unmake(mem);
+                let free_us = began.elapsed().as_micros() as u64;
+                if slab.is_some() {
+                    card.window(NEED_FREE);
+                }
                 // (the hub unmapped the extent when no plan was in flight, and lays nothing
                 // out in its slab until the extent is made again, after this)
                 if let Some((r, locked)) = slab {
                     src.unpin(&r, locked);
                 }
+                tracing::info!(
+                    free_us,
+                    unlock_us = began.elapsed().as_micros() as u64 - free_us,
+                    "extent given back"
+                );
                 read(&mut src);
             }
         }
@@ -336,6 +418,8 @@ impl Memory {
             free: AtomicU64::new(u64::MAX),
             total: AtomicU64::new(u64::MAX),
             promised: AtomicU64::new(0),
+            quiet_until: AtomicU64::new(IDLE),
+            since: std::time::Instant::now(),
         });
         let seen = card.clone();
         std::thread::Builder::new()
@@ -374,6 +458,19 @@ impl Memory {
             self.card.total.load(Ordering::Relaxed),
         );
         (free != u64::MAX && total != u64::MAX).then_some((free, total))
+    }
+
+    /// The hub submits no plan until `until` (a tick has ended and the next one wakes
+    /// then): the memory thread makes its calls of the driver in such times, one that fits
+    /// at a time. `None`: a tick is at work from now on.
+    pub fn quiet(&self, until: Option<std::time::Instant>) {
+        let v = match until {
+            None => BUSY,
+            Some(t) => {
+                (t.saturating_duration_since(self.card.since).as_nanos() as u64).clamp(1, IDLE - 1)
+            }
+        };
+        self.card.quiet_until.store(v, Ordering::Release);
     }
 
     /// What the decoders' ledger counts as promised now (`admit::Decoders::promised`): an
@@ -884,6 +981,8 @@ mod tests {
             free: AtomicU64::new(u64::MAX),
             total: AtomicU64::new(u64::MAX),
             promised: AtomicU64::new(to_decoders),
+            quiet_until: AtomicU64::new(IDLE),
+            since: std::time::Instant::now(),
         });
         let seen = card.clone();
         let t = std::thread::spawn(move || {
@@ -925,6 +1024,53 @@ mod tests {
     }
 
     use super::testing::{Pinning, Seen};
+
+    /// The memory thread calls the driver between ticks (SPEC §13.4): a call waits for a
+    /// time in which the hub submits no plan and that holds the call; while a tick is at
+    /// work it waits; a time too short for it is passed over; a hub that is not ticking
+    /// holds nothing up; and when no such time comes the call is made all the same.
+    #[test]
+    fn a_driver_call_waits_for_the_time_between_two_ticks() {
+        let card = Arc::new(CardMemory {
+            free: AtomicU64::new(u64::MAX),
+            total: AtomicU64::new(u64::MAX),
+            promised: AtomicU64::new(0),
+            quiet_until: AtomicU64::new(IDLE),
+            since: std::time::Instant::now(),
+        });
+        let ns = |c: &CardMemory, d: Duration| (c.since.elapsed() + d).as_nanos() as u64;
+        // not ticking: at once
+        let t = std::time::Instant::now();
+        assert!(card.window(Duration::from_millis(4)));
+        assert!(t.elapsed() < Duration::from_millis(50));
+        // a time that holds the call: at once; one too short: waited out (none comes)
+        card.quiet_until
+            .store(ns(&card, Duration::from_millis(200)), Ordering::Release);
+        let t = std::time::Instant::now();
+        assert!(card.window(Duration::from_millis(4)));
+        assert!(t.elapsed() < Duration::from_millis(50));
+        card.quiet_until
+            .store(ns(&card, Duration::from_millis(2)), Ordering::Release);
+        let t = std::time::Instant::now();
+        assert!(!card.window(Duration::from_millis(4)));
+        assert!(t.elapsed() >= PATIENCE);
+        // a tick at work: the call waits for its end, and is made in the time after it
+        card.quiet_until.store(BUSY, Ordering::Release);
+        let hub = card.clone();
+        let tick = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            let until = (hub.since.elapsed() + Duration::from_millis(100)).as_nanos() as u64;
+            hub.quiet_until.store(until, Ordering::Release);
+        });
+        let t = std::time::Instant::now();
+        assert!(card.window(Duration::from_millis(4)));
+        let waited = t.elapsed();
+        tick.join().unwrap();
+        assert!(
+            waited >= Duration::from_millis(55) && waited < Duration::from_millis(150),
+            "{waited:?}"
+        );
+    }
 
     /// A range of host memory is locked on request, by the memory thread, and the answer
     /// names it: taken once, by who asked. A range handed back is given back by the thread
