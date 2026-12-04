@@ -20,7 +20,7 @@ use tb_media::{
 /// First four bytes of every message.
 pub const MAGIC: [u8; 4] = *b"TBAV";
 /// Protocol version. Both sides refuse any other.
-pub const VERSION: u16 = 5;
+pub const VERSION: u16 = 6;
 /// Bytes of the header.
 pub const HEADER_LEN: usize = 12;
 /// Largest message, header included.
@@ -122,6 +122,8 @@ pub enum Fault {
     /// each outcome in a `Probe` message; with [`SeccompMode::Kill`], also try `socket(2)`
     /// once more after reporting (and die of it).
     Probe,
+    /// Answer every `CardCheck` as a worker whose device has been lost would: `ok` false.
+    CardLost,
 }
 
 /// The first message to the worker: what it needs to start.
@@ -423,6 +425,14 @@ pub enum ToWorker {
     /// or a first one, or none): the worker asks for the device pool of every stream anew
     /// with its next picture, whatever it was granted or denied before.
     Repool,
+    /// Is the worker's hardware device usable now? The worker makes one cheap call on the
+    /// device it opened at `Configure` (not a decode) and answers `CardChecked` with the
+    /// same number. Asked of a worker made ahead when it is handed to an input: a worker
+    /// that has idled since its start answers for its device as it is now.
+    CardCheck {
+        /// Sequence number.
+        seq: u64,
+    },
 }
 
 /// Why the worker does not decode a stream.
@@ -593,6 +603,14 @@ pub enum FromWorker {
         seq: u64,
         /// Counters.
         stats: WorkerStats,
+    },
+    /// Answer to `CardCheck`.
+    CardChecked {
+        /// The check's number.
+        seq: u64,
+        /// The device answered (true also for a worker that opened none: it has nothing
+        /// to lose).
+        ok: bool,
     },
     /// The session's `End` was processed: every frame has been sent.
     Ended,
@@ -1012,6 +1030,7 @@ fn fault_code(f: Fault) -> (u8, u32) {
         Fault::Probe => (6, 0),
         Fault::FrameFloodAfter(n) => (7, n),
         Fault::StatusFloodAfter(n) => (8, n),
+        Fault::CardLost => (9, 0),
     }
 }
 
@@ -1026,6 +1045,7 @@ fn fault_from(k: u8, n: u32) -> Result<Fault, WireError> {
         6 => Fault::Probe,
         7 => Fault::FrameFloodAfter(n),
         8 => Fault::StatusFloodAfter(n),
+        9 => Fault::CardLost,
         _ => return Err(bad("fault", k)),
     })
 }
@@ -1306,6 +1326,7 @@ mod kind {
     pub const POOL_GONE: u16 = 10;
     pub const ATTACH: u16 = 11;
     pub const REPOOL: u16 = 12;
+    pub const CARD_CHECK: u16 = 13;
 
     pub const HELLO: u16 = 64;
     pub const READY: u16 = 65;
@@ -1320,6 +1341,7 @@ mod kind {
     pub const ERROR: u16 = 74;
     pub const PROBE: u16 = 75;
     pub const SURFACE_BIND: u16 = 76;
+    pub const CARD_CHECKED: u16 = 77;
 }
 
 impl ToWorker {
@@ -1411,6 +1433,10 @@ impl ToWorker {
             }),
             Self::Attach => frame(out, kind::ATTACH, |_| Ok(())),
             Self::Repool => frame(out, kind::REPOOL, |_| Ok(())),
+            Self::CardCheck { seq } => frame(out, kind::CARD_CHECK, |w| {
+                w.u64(*seq);
+                Ok(())
+            }),
         }
     }
 
@@ -1513,6 +1539,7 @@ impl ToWorker {
             kind::POOL_GONE => Self::PoolGone { pool: r.u32()? },
             kind::ATTACH => Self::Attach,
             kind::REPOOL => Self::Repool,
+            kind::CARD_CHECK => Self::CardCheck { seq: r.u64()? },
             k => return Err(WireError::Kind(k)),
         };
         r.finish()?;
@@ -1583,6 +1610,11 @@ impl FromWorker {
             }),
             Self::Consumed { upto } => frame(out, kind::CONSUMED, |w| {
                 w.u64(*upto);
+                Ok(())
+            }),
+            Self::CardChecked { seq, ok } => frame(out, kind::CARD_CHECKED, |w| {
+                w.u64(*seq);
+                w.bool(*ok);
                 Ok(())
             }),
             Self::Pong { seq, stats } => frame(out, kind::PONG, |w| {
@@ -1678,6 +1710,10 @@ impl FromWorker {
                     cpu_us: r.u64()?,
                 },
             },
+            kind::CARD_CHECKED => Self::CardChecked {
+                seq: r.u64()?,
+                ok: r.bool("card check")?,
+            },
             kind::ENDED => Self::Ended,
             kind::ERROR => {
                 let code = r.u16()?;
@@ -1727,6 +1763,7 @@ impl FromWorker {
             Self::Audio(_) => "Audio",
             Self::Consumed { .. } => "Consumed",
             Self::Pong { .. } => "Pong",
+            Self::CardChecked { .. } => "CardChecked",
             Self::Ended => "Ended",
             Self::Error { .. } => "Error",
             Self::Probe { .. } => "Probe",
@@ -1910,6 +1947,7 @@ mod tests {
             ToWorker::PoolGone { pool: 9 },
             ToWorker::Attach,
             ToWorker::Repool,
+            ToWorker::CardCheck { seq: 7 },
         ]
     }
 
@@ -1963,6 +2001,7 @@ mod tests {
                 },
             }),
             FromWorker::Consumed { upto: 12345 },
+            FromWorker::CardChecked { seq: 7, ok: false },
             FromWorker::Pong {
                 seq: 9,
                 stats: WorkerStats {

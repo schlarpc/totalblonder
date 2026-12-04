@@ -171,6 +171,42 @@ impl HwDevice {
     }
 }
 
+impl HwDevice {
+    /// Whether the device answers now, by a little work on it (not a decode): on CUDA 4 KiB
+    /// of the context's memory are allocated, set and freed; with VA-API one surface of 64
+    /// by 64 is made and destroyed. What a worker made ahead is asked when it is handed to
+    /// an input (`ToWorker::CardCheck`): its device was opened when it started, perhaps
+    /// hours ago.
+    pub fn answers(&self) -> bool {
+        match self.kind {
+            HwKind::Cuda => self.cuda_context().is_some_and(|ctx| {
+                // SAFETY: `ctx` is this device's context, alive as long as `self`.
+                unsafe { tb_device_gpu::cuda::context_answers(ctx) }.is_ok()
+            }),
+            HwKind::Vaapi => {
+                // SAFETY: `buf` is a live device reference; the frames context made on it is
+                // owned here, filled in as `hwcontext.h` asks before `av_hwframe_ctx_init`
+                // (which makes the pool's one surface on the device), and released.
+                unsafe {
+                    let mut frames = ffi::av_hwframe_ctx_alloc(self.buf);
+                    if frames.is_null() {
+                        return false;
+                    }
+                    let fc = (*frames).data.cast::<ffi::AVHWFramesContext>();
+                    (*fc).format = ffi::AVPixelFormat::VAAPI;
+                    (*fc).sw_format = ffi::AVPixelFormat::NV12;
+                    (*fc).width = 64;
+                    (*fc).height = 64;
+                    (*fc).initial_pool_size = 1;
+                    let ok = ffi::av_hwframe_ctx_init(frames) >= 0;
+                    ffi::av_buffer_unref(&raw mut frames);
+                    ok
+                }
+            }
+        }
+    }
+}
+
 impl Clone for HwDevice {
     /// One more reference to the same device (and, for CUDA, the same context).
     fn clone(&self) -> Self {

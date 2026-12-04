@@ -48,6 +48,7 @@
 //! This crate does not link libav; the worker binary (`tb-avworker`) does.
 
 mod frames;
+mod warm;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
@@ -78,6 +79,7 @@ use tb_sandbox::{Confinement, Layer};
 pub use frames::{AudioFrame, Decoded, DeviceFrame, Place, Surface, VideoFrame};
 /// The protocol crate: specs, exit classes, limits and policies used in this API.
 pub use tb_decoder_proto as proto;
+pub use warm::{AlwaysFree, CHECK_MS, Discard, MAX_READY, ReadyStats, RefillGate};
 
 /// A sandbox that may be less than whole: **tests and development only**.
 #[derive(Debug, Clone)]
@@ -279,6 +281,8 @@ pub struct DecoderPool {
     gate: Arc<StartGate>,
     /// The shared workers and how many decoders each was given ([`PoolConfig::shared`]).
     groups: Arc<std::sync::Mutex<Groups>>,
+    /// The workers made ahead ([`DecoderPool::set_ready_workers`]).
+    warm: Arc<warm::Warm>,
 }
 
 /// The shared workers of a pool and the decoders given to each.
@@ -334,11 +338,50 @@ impl DecoderPool {
         if cfg.input_ring_bytes < 64 << 10 || cfg.video_slots == 0 || cfg.audio_slots == 0 {
             return Err(DecoderError::Config("ring or slot counts too small".into()));
         }
+        let cfg = Arc::new(cfg);
         Ok(Self {
-            cfg: Arc::new(cfg),
+            warm: Arc::new(warm::Warm::new(Arc::clone(&cfg))),
+            cfg,
             gate: Arc::default(),
             groups: Default::default(),
         })
+    }
+
+    /// How many workers the pool keeps ready ahead of the inputs that will need them (at
+    /// most [`MAX_READY`]; 0, as a new pool has it: none). A ready worker is started,
+    /// confined and configured, has its hardware device open and has said `Ready`; a decoder
+    /// that needs a worker takes one and has it at once, and the pool makes another, one at
+    /// a time, when its gate lets it ([`DecoderPool::set_refill_gate`]). A lower number lets
+    /// the newest go. A worker that has served a decoder never comes back.
+    ///
+    /// Not for a pool whose decoders share workers ([`PoolConfig::shared`] above 1: a
+    /// decoder joins a worker that runs, and no device is opened for it): the number is
+    /// taken as 0 there.
+    pub fn set_ready_workers(&self, wanted: usize) {
+        self.warm
+            .set_wanted(if self.cfg.shared > 1 { 0 } else { wanted });
+    }
+
+    /// The gate asked before a worker made ahead opens its hardware device. Without one a
+    /// device is opened whenever the pool is short of a worker.
+    pub fn set_refill_gate(&self, gate: Arc<dyn RefillGate>) {
+        self.warm.set_gate(gate);
+    }
+
+    /// The pool's ready workers: how many, how many wanted, and what became of the others.
+    pub fn ready_stats(&self) -> ReadyStats {
+        self.warm.stats()
+    }
+
+    /// The ready workers' process ids, oldest first (the next decoder takes the first): for
+    /// tests and for an operator's tools.
+    pub fn ready_pids(&self) -> Vec<i32> {
+        self.warm.pids()
+    }
+
+    /// The configuration the pool was made with.
+    pub fn config(&self) -> &PoolConfig {
+        &self.cfg
     }
 
     /// A decoder; its first worker starts now (it is ready a few milliseconds later; packets
@@ -400,6 +443,7 @@ impl DecoderPool {
             group,
             name,
             DevRegions::new(region, card),
+            Arc::clone(&self.warm),
         )
     }
 }
@@ -1123,6 +1167,8 @@ pub struct Decoder {
     in_gate: bool,
     /// The shared worker this decoder's sessions run in, if workers are shared.
     group: Option<Arc<Group>>,
+    /// The pool's workers made ahead: a worker of the decoder's own is taken from them.
+    warm: Arc<warm::Warm>,
     name: String,
     epoch: Instant,
     sup: Supervisor,
@@ -1170,6 +1216,7 @@ impl Decoder {
         group: Option<Arc<Group>>,
         name: &str,
         region: DevRegions,
+        warm: Arc<warm::Warm>,
     ) -> Result<Self, DecoderError> {
         let ep = epoll::create(epoll::CreateFlags::CLOEXEC).map_err(sys("epoll_create"))?;
         let timer = rustix::time::timerfd_create(
@@ -1210,6 +1257,7 @@ impl Decoder {
             gate,
             in_gate: false,
             group,
+            warm,
             video_spec: None,
             audio_spec: None,
             out: VecDeque::new(),
@@ -1301,6 +1349,15 @@ impl Decoder {
                 .is_err()
         {
             return Err(SendError::BadStreams);
+        }
+        // A decoder on an NVIDIA card that has no device memory, and is not to get any, asks
+        // for no device frames: its worker may be one made ahead, which was told the pool's
+        // device slots and would ask for a pool to be denied it.
+        let mut opens = opens;
+        if self.cfg.hw == HwDecode::Cuda && !self.region.card {
+            for o in &mut opens {
+                o.device_frames = false;
+            }
         }
         self.session = Some(opens.clone());
         if let Some(run) = self.run.as_mut() {
@@ -1625,8 +1682,15 @@ impl Decoder {
         self.check_exit(now);
         match self.sup.poll(now) {
             Some(Action::Spawn) if !self.stopped => {
-                // (no place in the gate: asked again at the next poll)
-                if self.in_gate || self.gate.try_enter() {
+                // A worker made ahead, if the pool has one: it is ready now, and nothing is
+                // started. Else a worker is started, through the gate (no place in it:
+                // asked again at the next poll).
+                if !self.in_gate
+                    && let Some(run) = self.adopt(now)
+                {
+                    self.begin(run, now);
+                    self.ready(now);
+                } else if self.in_gate || self.gate.try_enter() {
                     self.in_gate = true;
                     self.start(now);
                     if self.run.is_none() {
@@ -1672,25 +1736,75 @@ impl Decoder {
         );
     }
 
-    fn start(&mut self, now: Millis) {
-        match self.try_start(now) {
-            Ok(run) => {
-                self.sup.started(now);
-                self.run = Some(run);
-                if let Some(opens) = self.session.clone()
-                    && let Some(run) = self.run.as_mut()
-                {
-                    // the session goes on: video resumes at a key frame
-                    run.streams.replace(&opens);
-                    run.budget.set_streams(run.streams.len(), now);
-                    run.wait_key = opens
-                        .iter()
-                        .filter(|o| o.info.codec.kind() == MediaKind::Video)
-                        .map(|o| o.info.index)
-                        .collect();
-                    self.ctrl(&ToWorker::Streams(opens), None);
+    /// A worker has been started (or taken ready): it is this decoder's, and is told the
+    /// session's streams if there is a session.
+    fn begin(&mut self, run: Running, now: Millis) {
+        self.sup.started(now);
+        self.run = Some(run);
+        if let Some(opens) = self.session.clone()
+            && let Some(run) = self.run.as_mut()
+        {
+            // the session goes on: video resumes at a key frame
+            run.streams.replace(&opens);
+            run.budget.set_streams(run.streams.len(), now);
+            run.wait_key = opens
+                .iter()
+                .filter(|o| o.info.codec.kind() == MediaKind::Video)
+                .map(|o| o.info.index)
+                .collect();
+            self.ctrl(&ToWorker::Streams(opens), None);
+        }
+    }
+
+    /// The worker has said `Ready` and its confinement holds: the decoder says so.
+    fn ready(&mut self, now: Millis) {
+        let Some(run) = self.run.as_mut() else { return };
+        let conf = run.child.confinement().clone();
+        run.wd.ready(now);
+        self.sup.ready(now);
+        self.events.push(Event::Started {
+            generation: run.generation,
+            confinement: conf,
+        });
+    }
+
+    /// A worker made ahead, as this decoder's running worker: the oldest of the pool that
+    /// has not ended and whose device answers ([`warm::check`]). The others are discarded
+    /// on the way. `None`: the pool has none (or the decoder shares its worker), and a
+    /// worker is started.
+    fn adopt(&mut self, now: Millis) -> Option<Running> {
+        if self.group.is_some() {
+            return None;
+        }
+        loop {
+            let mut r = self.warm.take()?;
+            if let Err(why) = warm::check(&mut r) {
+                tracing::warn!(decoder = %self.name, worker = %r.name, ?why, waited_s = r.since.elapsed().as_secs(), "a ready worker is not fit for an input: discarded");
+                self.warm.discarded(why);
+                // (dropped here: killed and reaped)
+                continue;
+            }
+            let waited = r.since.elapsed();
+            let (worker, conf) = (r.name.clone(), r.confinement.clone());
+            match self.running(Proc::Own(r.child), r.sock, r.ring_map, None, now) {
+                Ok(mut run) => {
+                    run.hello = true;
+                    run.ready = true;
+                    self.warm.handed_out();
+                    tracing::info!(decoder = %self.name, generation = run.generation, worker = %worker, waited_s = waited.as_secs(), confinement = %conf, "worker ready (made ahead)");
+                    return Some(run);
+                }
+                Err(e) => {
+                    tracing::error!(decoder = %self.name, worker = %worker, error = %e, "a ready worker could not be taken");
+                    self.warm.discarded(Discard::NoAnswer);
                 }
             }
+        }
+    }
+
+    fn start(&mut self, now: Millis) {
+        match self.try_start(now) {
+            Ok(run) => self.begin(run, now),
             Err(e) => {
                 tracing::error!(decoder = %self.name, error = %e, "worker could not be started");
                 self.sup.started(now);
@@ -1726,6 +1840,30 @@ impl Decoder {
                 Proc::Own(tb_sandbox::spawn(&cmd, theirs, &policy).map_err(spawn_error)?)
             }
         };
+        let configure = ToWorker::Configure(Configure {
+            // only what this decoder can grant: a worker told 0 asks for no device pool
+            device_slots: match cfg.hw {
+                HwDecode::Vaapi => cfg.device_slots,
+                HwDecode::Cuda if self.region.card => cfg.device_slots,
+                HwDecode::Cuda | HwDecode::Off => 0,
+            },
+            ..warm::ready_configure(cfg)
+        });
+        self.running(child, ours, ring_map, Some((configure, ring_fd)), now)
+    }
+
+    /// The state of a worker that is this decoder's from now: its socket, its ring, its
+    /// descriptors in the decoder's poll set. `configure`: the first message and the ring's
+    /// memfd, for a worker that has yet to be told (one made ahead has been).
+    fn running(
+        &mut self,
+        child: Proc,
+        ours: OwnedFd,
+        ring_map: Mapping,
+        configure: Option<(ToWorker, OwnedFd)>,
+        now: Millis,
+    ) -> Result<Running, StartError> {
+        let cfg = &*self.cfg;
         tb_sandbox::ipc::set_nonblocking(&ours).map_err(StartError::Sys)?;
         self.generation += 1;
         let mut run = Running {
@@ -1754,28 +1892,13 @@ impl Decoder {
             log: LogLimiter::new(&cfg.flood, now),
             probes: 0,
         };
-        let configure = ToWorker::Configure(Configure {
-            input_ring_len: cfg.input_ring_bytes,
-            threads: cfg.threads,
-            hw: cfg.hw,
-            seccomp: cfg.sandbox.seccomp(),
-            video_slots: cfg.video_slots,
-            audio_slots: cfg.audio_slots,
-            // only what this decoder can grant: a worker told 0 asks for no device pool
-            device_slots: match cfg.hw {
-                HwDecode::Vaapi => cfg.device_slots,
-                HwDecode::Cuda if self.region.card => cfg.device_slots,
-                HwDecode::Cuda | HwDecode::Off => 0,
-            },
-            slot_wait_ms: cfg.slot_wait_ms,
-            max_frame_bytes: cfg.limits.max_frame_bytes,
-            fault: cfg.fault,
-        });
-        configure
-            .encode(&mut self.msg)
-            .map_err(|_| StartError::Sys(Errno::INVAL))?;
-        run.pending.push_back((self.msg.clone(), Some(ring_fd)));
-        flush(&mut run);
+        if let Some((configure, ring_fd)) = configure {
+            configure
+                .encode(&mut self.msg)
+                .map_err(|_| StartError::Sys(Errno::INVAL))?;
+            run.pending.push_back((self.msg.clone(), Some(ring_fd)));
+            flush(&mut run);
+        }
         for (key, fd) in [
             (KEY_SOCK, Some(run.sock.as_fd())),
             (KEY_PIDFD, Some(run.child.pidfd())),
@@ -1875,6 +1998,7 @@ impl Decoder {
             | FromWorker::StreamStatus { .. }
             | FromWorker::Consumed { .. }
             | FromWorker::Pong { .. }
+            | FromWorker::CardChecked { .. }
             | FromWorker::Ended
             | FromWorker::Probe { .. } => None,
         };
@@ -1915,12 +2039,12 @@ impl Decoder {
                 } else {
                     tracing::info!(decoder = %self.name, generation = run.generation, confinement = %conf, "worker ready");
                 }
-                run.wd.ready(now);
-                self.sup.ready(now);
-                self.events.push(Event::Started {
-                    generation: run.generation,
-                    confinement: conf,
-                });
+                self.ready(now);
+            }
+            // (asked only of a worker made ahead, before it is a decoder's: here nothing
+            // asked)
+            FromWorker::CardChecked { .. } => {
+                return Err(Violation::Unexpected("CardChecked nobody asked for"));
             }
             FromWorker::StreamStatus { stream, state } => {
                 // owed by an announcement, or a violation: at most one refusal per announced

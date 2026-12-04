@@ -769,6 +769,51 @@ impl IpcImport {
     }
 }
 
+/// Whether the card answers in context `ctx`, by work done on it: 4 KiB of its memory are
+/// allocated, set and given back, and the set is waited for. For a context that has idled
+/// (a decoder worker made ahead, SPEC §13.4): a context the driver has lost fails one of
+/// the calls. About half a millisecond.
+///
+/// # Safety
+/// `ctx` is a CUDA context of this process, alive for the call.
+pub unsafe fn context_answers(ctx: *mut c_void) -> Result<(), String> {
+    let lib = Lib::load()?;
+    // SAFETY: `ctx` is a live context (the caller's contract); the out-pointers are to
+    // locals; the memory set is the allocation just made, of the size it was made with, on
+    // the context's default stream (null), which is waited for before it is freed.
+    unsafe {
+        let s = (lib.cuCtxPushCurrent_v2)(ctx);
+        if s != CUDA_SUCCESS {
+            return Err(format!("cuCtxPushCurrent: {s}"));
+        }
+        let mut mem: CUdeviceptr = 0;
+        let mut step = ("cuMemAlloc", (lib.cuMemAlloc_v2)(&mut mem, 4096));
+        if step.1 == CUDA_SUCCESS {
+            step = (
+                "cuMemsetD8Async",
+                (lib.cuMemsetD8Async)(mem, 0x5a, 4096, std::ptr::null_mut()),
+            );
+            if step.1 == CUDA_SUCCESS {
+                step = (
+                    "cuStreamSynchronize",
+                    (lib.cuStreamSynchronize)(std::ptr::null_mut()),
+                );
+            }
+            let freed = (lib.cuMemFree_v2)(mem);
+            if step.1 == CUDA_SUCCESS {
+                step = ("cuMemFree", freed);
+            }
+        }
+        let mut popped = std::ptr::null_mut();
+        let _ = (lib.cuCtxPopCurrent_v2)(&mut popped);
+        if step.1 == CUDA_SUCCESS {
+            Ok(())
+        } else {
+            Err(format!("{}: {}", step.0, step.1))
+        }
+    }
+}
+
 impl Drop for IpcImport {
     fn drop(&mut self) {
         // SAFETY: the context is alive (the contract of `open`); `base` is what

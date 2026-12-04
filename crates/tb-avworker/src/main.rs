@@ -500,6 +500,10 @@ impl Worker {
                     let stats = self.stats();
                     self.send(&FromWorker::Pong { seq, stats });
                 }
+                ToWorker::CardCheck { seq } => {
+                    let ok = card_answers(self.hw.as_ref(), self.cfg.fault);
+                    self.send(&FromWorker::CardChecked { seq, ok });
+                }
                 ToWorker::Release { pool, slots } => {
                     self.release(pool, &slots);
                     return Some((
@@ -716,7 +720,13 @@ impl Worker {
             },
             hw: if gpu { self.hw.as_ref() } else { None },
             device_frames: gpu && s.device_frames && self.cfg.device_slots > 0,
-            held_frames: self.cfg.device_slots,
+            // (for the pictures the parent holds: a stream without device frames has none
+            // held on the card)
+            held_frames: if s.device_frames {
+                self.cfg.device_slots
+            } else {
+                0
+            },
             no_drc: matches!(s.info.codec, CodecId::Ac3 | CodecId::Eac3),
         };
         let dec = av::Decoder::open(codec, &p).map_err(|e| {
@@ -2252,6 +2262,13 @@ fn probe_ops(ops: &[tb_sandbox::probe::Op]) -> Vec<ProbeResult> {
         .collect()
 }
 
+/// The answer to `ToWorker::CardCheck`: the hardware device, if the worker opened one,
+/// does a little work now ([`av::HwDevice::answers`]). A worker without one has nothing to
+/// lose and says yes. [`Fault::CardLost`] says no (the tests' lost device).
+fn card_answers(hw: Option<&av::HwDevice>, fault: Fault) -> bool {
+    fault != Fault::CardLost && hw.is_none_or(av::HwDevice::answers)
+}
+
 /// libav's hardware device for `hw`: everything that needs files happens here, before the
 /// system-call filter.
 fn open_hw(hw: HwDecode) -> Option<av::HwDevice> {
@@ -2334,6 +2351,10 @@ fn serve(chan: Chan, cfg: Configure, ring: Mapping, ring_len: usize, hw: Option<
             ToWorker::Shutdown => return,
             ToWorker::PoolGone { pool } => w.pool_gone(pool),
             ToWorker::Repool => w.repool(),
+            ToWorker::CardCheck { seq } => {
+                let ok = card_answers(w.hw.as_ref(), w.cfg.fault);
+                w.send(&FromWorker::CardChecked { seq, ok });
+            }
             ToWorker::Configure(_)
             | ToWorker::PoolGrant(_)
             | ToWorker::PoolDenied { .. }
