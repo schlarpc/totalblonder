@@ -174,7 +174,7 @@ that does not answer delays neither the reload's answer nor anything else. The c
 one's flag is set; the old thread answers the request it has (the reload's own, when it was
 asked there), closes its listener and ends. `totalblonder --reload` does not depend on that
 address: it asks through the reload socket (`control::ReloadSocket`, an abstract Unix
-socket named after the configuration file's path, for the server's user and root). The
+socket named after the configuration file's path; who is answered: SPEC §13.1). The
 state file (`tables::StateSlot`): the new file is written with the old one's content, then
 the slot, which every writer asks for the file under its lock, names the new one, and the
 table thread saves its versions there. The modulator's supervisor (`device::Supervision`):

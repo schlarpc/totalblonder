@@ -76,8 +76,8 @@ enum Way {
     /// turns it on or off, is asked, followed and answered like any other.
     Socket(PathBuf),
     /// The control address the file names (`[control] bind`): where no server answers on
-    /// the socket for this user (it was started with another path to the file, or by
-    /// another user).
+    /// the socket at all (it was started with another path to the file). Not after a
+    /// refusal: a server that refuses this user on its socket has its control API off.
     Control(String),
 }
 
@@ -87,10 +87,15 @@ impl Way {
     fn ask(&self, word: &str) -> anyhow::Result<(String, String)> {
         match self {
             Way::Socket(path) => {
-                let (status, body) = totalblonder::control::ReloadSocket::ask(path, word)
-                    .context("the server's reload socket no longer answers")?;
-                let code = status.split_whitespace().next().unwrap_or("").to_owned();
-                Ok((code, body.trim().to_owned()))
+                use totalblonder::control::Asked;
+                match totalblonder::control::ReloadSocket::ask(path, word) {
+                    Asked::Answer(status, body) => {
+                        let code = status.split_whitespace().next().unwrap_or("").to_owned();
+                        Ok((code, body.trim().to_owned()))
+                    }
+                    Asked::Refused(why) => bail!("{}", refused(&why)),
+                    Asked::NoServer => bail!("the server's reload socket no longer answers"),
+                }
             }
             Way::Control(bind) => control_request(
                 bind,
@@ -102,6 +107,14 @@ impl Way {
             ),
         }
     }
+}
+
+/// What `--reload` says when the server that runs the file refused this user.
+fn refused(why: &str) -> String {
+    format!(
+        "the server that runs this file refused this user on its reload socket: {why} \
+         (nothing was asked elsewhere, and nothing was applied by this request)"
+    )
 }
 
 /// The control address the file names, for a server that does not answer on its reload
@@ -143,10 +156,18 @@ fn control_of(text: &str) -> anyhow::Result<String> {
 /// the file names ([`Way::Control`]).
 fn ask_reload(path: &std::path::Path, text: &str, dry: bool) -> anyhow::Result<()> {
     let word = if dry { "dry-run" } else { "reload" };
-    let socket = Way::Socket(path.to_owned());
-    let (way, (status, body)) = match socket.ask(word) {
-        Ok(answer) => (socket, answer),
-        Err(_) => {
+    // A server that runs this file and refuses this user is not "no server": nothing is
+    // asked anywhere else then (the address the file names may not be the server's, and
+    // the server has said no). Only where no server answers on the socket at all (it was
+    // started with another path to the file) is the control address of the file asked.
+    use totalblonder::control::Asked;
+    let (way, (status, body)) = match totalblonder::control::ReloadSocket::ask(path, word) {
+        Asked::Answer(status, body) => {
+            let code = status.split_whitespace().next().unwrap_or("").to_owned();
+            (Way::Socket(path.to_owned()), (code, body.trim().to_owned()))
+        }
+        Asked::Refused(why) => bail!("{}", refused(&why)),
+        Asked::NoServer => {
             let way = Way::Control(control_of(text)?);
             let answer = way.ask(word)?;
             (way, answer)

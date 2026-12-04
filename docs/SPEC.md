@@ -3621,7 +3621,32 @@ capacity: the lowest-priority program stepped to 480i after 7 s, then one progra
 
 Plain HTTP/1.1 on `[control] bind`, default `127.0.0.1:8090`. No authentication; the bind
 address is the access control. The address, and whether the API is on, change by a reload
-(§13.4). **Built:** `GET /healthz`, `GET /api/metrics`, `GET /api/state`
+(§13.4).
+
+**Who may reload.** A reload has three doors: the API's `POST /api/reload`, `SIGHUP`, and
+the reload socket `totalblonder --reload` asks through (§13.4). The rule is one, and the
+socket is made to agree with the other two (`control::may_ask`):
+
+| Who | The control API served | The control API off (`[control] enabled = false`) |
+|---|---|---|
+| The server's own user | yes: socket, API, `SIGHUP` | yes: socket, `SIGHUP` |
+| root | yes: socket, API, `SIGHUP` | yes: socket, `SIGHUP` |
+| Any other local user | yes: API, and so the socket | **no** |
+| Another host | only if `bind` is an address it reaches | no |
+
+Why. The API takes no credential, and a local user can reach any address this host listens
+on, so while the API is served every local user can reload already. Refusing them on the
+socket would protect nothing, and it would break `--reload` exactly when it is needed: when
+the file on disk names an address the server does not have yet. With the API off the
+operator has closed that door, and the socket does not open it again: then only those who
+could send `SIGHUP` are answered. The socket decides at each request, by the credentials
+the kernel gives for the other end (`SO_PEERCRED`) and by whether the API is served at
+that moment, so a reload that turns the API on or off changes who is answered next. A user
+who is refused is told so and why; `--reload` then asks nowhere else (a server that
+refuses has its API off, so there is no address to try) and fails. A user whose reload
+turns the API off is answered for that reload and refused when it asks how the reload
+went on: the outcome is in the log. `sudo totalblonder --config FILE --reload` works in
+every case. **Built:** `GET /healthz`, `GET /api/metrics`, `GET /api/state`
 and `GET /api/config` (the plan the server runs, as `--check --explain` prints it, §13.2, with
 its reload generation and the last reload's report), `POST /api/reload` (§13.4),
 `POST /api/program/<id>/source?force=standby|slate|auto` (§9.5),
@@ -3738,12 +3763,17 @@ the file says: the server listens on a Unix socket in the abstract namespace who
 made from that path (`control::ReloadSocket`: `totalblonder/reload/` and a hash of the
 absolute path, links not resolved). So `--reload` works when the file names a control
 address the server does not have yet, and when it turns the control API off. The socket
-takes one word from the server's own user or root, as `SIGHUP` would: `reload` or
-`dry-run`, answered with the API's status and report, or `config`, answered as `GET
-/api/config` is (by it `--reload` follows a reload in steps to its end, also when one of
-the steps moves the control API). Where no server answers there (it was
-started with another path to the file, or by another user), `--reload` asks `POST
-/api/reload` on the control address the file names. A reload the server makes in several
+takes one word: `reload` or `dry-run`, answered with the API's status and report, or
+`config`, answered as `GET /api/config` is (by it `--reload` follows a reload in steps to
+its end, also when one of the steps moves the control API). Who is answered is §13.1's
+table: the server's own user and root always, any other local user while the control API
+is served, nobody else while it is off. `--reload` tells three outcomes apart
+(`control::Asked`): an answer; a refusal by the server that runs the file, which it
+reports and after which it asks nowhere else; and no server on the socket at all (it was
+started with another path to the file), the one case in which it asks `POST /api/reload`
+on the control address the file names. (Until 2026-12-03 the socket refused every other
+user and `--reload` took the refusal for "no server": it then asked the address in the
+file, which a reload that moves the control API does not hold yet. Seen on nixark.) A reload the server makes in several
 steps is followed to its end, by the same way it was asked ("A reload in several steps",
 below). The NixOS module runs the file from a stable path
 (`/etc/totalblonder/config.toml`), lists it in `reloadTriggers` and makes `--reload` the unit's

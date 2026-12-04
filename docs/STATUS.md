@@ -2257,6 +2257,18 @@ this tree, as do the crate's 257 unit tests.
     path.
   - The flake's checks `module-eval` (the unit's `ExecReload` with and without the
     control API) and `reload-classes` (SPEC's table against the binary) pass on bagel.
+  - **Who may ask the socket** (2026-12-04; SPEC §13.1). On nixark another user's
+    `--reload` was refused by the socket (it answered the server's user and root only),
+    took the refusal for "no server" and asked the address in the file, which a reload
+    that moves the control API does not hold: "Connection refused", nothing applied. Now
+    any local user is answered while the control API is served, only the server's user
+    and root while it is off, and a refusal is reported as one, with no other address
+    tried. Unit tests on bagel (`control.rs`): every case of the table by the decision
+    (`who_may_ask_the_reload_socket`); through the socket with the kernel's credentials,
+    this user against a server served as another user's: refused with the API off,
+    answered with it served, refused again when it goes off
+    (`another_user_is_refused_only_while_the_api_is_off`). Not run: a second real user
+    (a test cannot become one), `sudo`, and nixark.
   - Not run: the NixOS unit's `ExecReload` on a host. Whether the unit's sandbox lets
     `ExecReload` reach the abstract socket is not known.
 - **The state file** (`[state] file`). Its users ask a slot for the file when they write;

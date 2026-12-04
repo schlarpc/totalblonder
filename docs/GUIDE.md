@@ -1707,9 +1707,13 @@ box differs: slot 3: …`) and one for the RF plan. What the box already holds i
 
 `--reload` asks the server that runs FILE. It finds it by the file's path (a Unix socket
 the server names after the path it was started with), not by what the file says, so it also
-works when your edit moves the control API or turns it off. It must be run by the server's
-user or by root, with the path the server was started with. Otherwise it sends `POST
-/api/reload` to the control address the file names (`[control] bind`). The server reads the
+works when your edit moves the control API or turns it off. Give it the path the server was
+started with. Who may run it: while the control API is on, any user of the machine (the
+API takes no password, so they could ask it anyway); with `[control] enabled = false`,
+only root and the server's own user, so use `sudo`. Another user is then told `the server
+that runs this file refused this user` and nothing is applied. `sudo totalblonder --config
+FILE --reload` always works. If no server answers for that path at all, `--reload` sends
+`POST /api/reload` to the control address the file names (`[control] bind`). The server reads the
 file again, makes every check `--check` and `--check --env`
 make, and compares it with the plan it runs. Then one of these happens:
 
