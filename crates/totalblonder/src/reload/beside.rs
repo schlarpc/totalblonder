@@ -3,7 +3,8 @@
 //! carrier goes on untouched.
 //!
 //! The reload stays all or nothing through two steps. [`Beside::prepare`] makes everything
-//! of the change that can fail (new exporters are built) while the old parts go on serving;
+//! of the change that can fail (new exporters are built, the control API's new address is
+//! bound) while the old parts go on serving;
 //! on an error the reload is *failed* and nothing has changed. The [`Commit`] it returns
 //! cannot fail: it is run once the rest of the reload has been applied, and dropped unrun
 //! (what was made for it is ended) when the rest fails.
@@ -21,12 +22,14 @@ pub struct BesideChange {
     /// `[telemetry]`, `[tuning.telemetry]`: new exporters (or none) and the summaries'
     /// interval.
     pub telemetry: Option<TelemetryPlan>,
+    /// `[control]`: the control API's address (`Some(None)`: turned off).
+    pub control: Option<Option<std::net::SocketAddr>>,
 }
 
 impl BesideChange {
     /// Nothing changes.
     pub fn is_empty(&self) -> bool {
-        self.telemetry.is_none()
+        self.telemetry.is_none() && self.control.is_none()
     }
 
     /// One line per action, for the reload's report.
@@ -46,6 +49,19 @@ impl BesideChange {
                     None => "off".to_owned(),
                 }
             ));
+        }
+        match self.control {
+            Some(Some(a)) => v.push(format!(
+                "control API: a listener on {a} is made and served, then the old one is \
+                 closed (a request it is answering is answered first); no carrier is touched"
+            )),
+            Some(None) => v.push(
+                "control API: turned off: its listener is closed (a request it is answering \
+                 is answered first); `totalblonder --reload` and SIGHUP still reload; no \
+                 carrier is touched"
+                    .to_owned(),
+            ),
+            None => {}
         }
         v
     }

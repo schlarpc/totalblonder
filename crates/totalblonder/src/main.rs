@@ -69,14 +69,45 @@ fn print_report(report: &serde_json::Value, dry: bool, seen: usize) -> usize {
     applied.len()
 }
 
-/// `--reload`: asks the server running this configuration to reload it (`POST /api/reload` on
-/// its control address, `[control] bind`), prints the report, and fails unless it was applied
-/// or nothing changed. A reload the server makes in several steps, or one that must wait
-/// (`started`, SPEC §13.4), is followed to its end (`GET /api/config`): each step is printed
-/// as it is applied, and the command ends when the reload has, with its result. The control
-/// address is read from the file as TOML, so a file that does not load still reaches the
-/// server, which reports why.
-fn ask_reload(text: &str, dry: bool) -> anyhow::Result<()> {
+/// How `--reload` reaches the server that runs the file.
+enum Way {
+    /// Its reload socket, found by the file's path (`control::ReloadSocket`): what the file
+    /// says of `[control]` does not matter, so a reload that moves the control API, or
+    /// turns it on or off, is asked, followed and answered like any other.
+    Socket(PathBuf),
+    /// The control address the file names (`[control] bind`): where no server answers on
+    /// the socket for this user (it was started with another path to the file, or by
+    /// another user).
+    Control(String),
+}
+
+impl Way {
+    /// One request, `reload`, `dry-run` or `config` (the plan and the reload's status):
+    /// the status code and the body.
+    fn ask(&self, word: &str) -> anyhow::Result<(String, String)> {
+        match self {
+            Way::Socket(path) => {
+                let (status, body) = totalblonder::control::ReloadSocket::ask(path, word)
+                    .context("the server's reload socket no longer answers")?;
+                let code = status.split_whitespace().next().unwrap_or("").to_owned();
+                Ok((code, body.trim().to_owned()))
+            }
+            Way::Control(bind) => control_request(
+                bind,
+                match word {
+                    "reload" => "POST /api/reload",
+                    "dry-run" => "POST /api/reload?dry_run=1",
+                    _ => "GET /api/config",
+                },
+            ),
+        }
+    }
+}
+
+/// The control address the file names, for a server that does not answer on its reload
+/// socket. The address is read from the file as TOML, so a file that does not load still
+/// reaches the server, which reports why.
+fn control_of(text: &str) -> anyhow::Result<String> {
     // (a file that is not TOML still reaches the server, at the default address: the server
     // reports it invalid, and /healthz says so)
     let t: toml::Table = toml::from_str(text).unwrap_or_else(|e| {
@@ -89,16 +120,38 @@ fn ask_reload(text: &str, dry: bool) -> anyhow::Result<()> {
         .and_then(toml::Value::as_bool)
         == Some(false)
     {
-        bail!("[control] is off: send the server SIGHUP to reload instead");
+        bail!(
+            "no server answers on this file's reload socket, and [control] is off in the \
+             file: send the server SIGHUP to reload instead"
+        );
     }
-    let bind = control
+    Ok(control
         .and_then(|c| c.get("bind"))
         .and_then(toml::Value::as_str)
-        .unwrap_or("127.0.0.1:8090");
-    let (status, body) = control_request(
-        bind,
-        &format!("POST /api/reload{}", if dry { "?dry_run=1" } else { "" }),
-    )?;
+        .unwrap_or("127.0.0.1:8090")
+        .to_owned())
+}
+
+/// `--reload`: asks the server running this configuration to reload it, prints the report,
+/// and fails unless it was applied or nothing changed. A reload the server makes in several
+/// steps, or one that must wait (`started`, SPEC §13.4), is followed to its end: each step
+/// is printed as it is applied, and the command ends when the reload has, with its result.
+///
+/// The server is reached through its reload socket ([`Way::Socket`]), and followed there
+/// too: a reload in steps that moves the control API is followed across the move. Where no
+/// server answers on the socket, the request and the following go to the control address
+/// the file names ([`Way::Control`]).
+fn ask_reload(path: &std::path::Path, text: &str, dry: bool) -> anyhow::Result<()> {
+    let word = if dry { "dry-run" } else { "reload" };
+    let socket = Way::Socket(path.to_owned());
+    let (way, (status, body)) = match socket.ask(word) {
+        Ok(answer) => (socket, answer),
+        Err(_) => {
+            let way = Way::Control(control_of(text)?);
+            let answer = way.ask(word)?;
+            (way, answer)
+        }
+    };
     let mut report: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
     let mut result = report["result"].as_str().unwrap_or("?").to_owned();
     println!("reload {result} (generation {})", report["generation"]);
@@ -108,7 +161,7 @@ fn ask_reload(text: &str, dry: bool) -> anyhow::Result<()> {
         let started = report["at_unix"].clone();
         loop {
             std::thread::sleep(Duration::from_millis(500));
-            let (_, body) = control_request(bind, "GET /api/config")?;
+            let (_, body) = way.ask("config")?;
             let doc: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
             let now = &doc["reload"];
             let ours = now["last"]["at_unix"] == started;
@@ -206,7 +259,7 @@ fn real_main() -> anyhow::Result<()> {
     let path = cfg.with_context(|| format!("no configuration\n{USAGE}"))?;
     let text = std::fs::read_to_string(&path).with_context(|| path.display().to_string())?;
     if reload {
-        return ask_reload(&text, dry_run);
+        return ask_reload(&path, &text, dry_run);
     }
     if !reload_at.is_empty() && offline.is_none() {
         bail!("--reload-at goes with --offline (in real time: SIGHUP, or --reload)\n{USAGE}");

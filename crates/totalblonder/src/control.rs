@@ -29,10 +29,29 @@
 //! Deliberately small: one thread, one request per connection, a 2 s read timeout, requests
 //! over 8 KiB refused. Nothing it reads can affect the stream: it only reads atomics. A reload
 //! is carried out by the server's main thread; this thread waits for its report.
+//!
+//! The listener itself changes by a reload (`[control]`, SPEC §13.4, class *beside*;
+//! [`Api`]): a new listener is bound and served first, then the old one is retired. The old
+//! one's thread finishes the request it has (the reload's own, when it came through the
+//! API) before it looks at the flag, so the reload that moves the API gets its answer on the
+//! connection it was asked on.
+//!
+//! `totalblonder --reload` must reach the server whatever `[control]` says in the file on
+//! disk, which may name an address the server does not have yet, or turn the API off. It
+//! asks through the **reload socket** ([`ReloadSocket`]): a Unix socket in the abstract
+//! namespace whose name is made from the configuration file's path, which the server and
+//! `--reload` both know. It takes one word from the server's own user or root: `reload` or
+//! `dry-run`, answered with the status and the report `POST /api/reload` gives, or `config`,
+//! answered as `GET /api/config` is (`--reload` follows a reload in steps by it, also across
+//! a move of the control API).
 
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::metrics::{Counter, Gauge, Reading};
@@ -320,7 +339,7 @@ impl Registry {
     }
 
     /// `POST /api/reload`: status, and the report as JSON.
-    fn reload(&self, dry: bool) -> (&'static str, String) {
+    pub(crate) fn reload(&self, dry: bool) -> (&'static str, String) {
         use crate::reload::Outcome;
         let Some(r) = &self.reload else {
             return ("404 Not Found", "no reload\n".to_owned());
@@ -463,17 +482,228 @@ fn respond(mut s: TcpStream, reg: &Registry) {
     );
 }
 
-/// Serves the registry on `addr` from a thread of its own until the process ends.
-pub fn serve(addr: SocketAddr, reg: Arc<Registry>) -> std::io::Result<std::thread::JoinHandle<()>> {
+/// How often a listener's thread looks at its flag while nobody connects.
+const RETIRE_POLL: Duration = Duration::from_millis(200);
+
+/// Waits until `l` has a connection to accept, at most [`RETIRE_POLL`].
+fn readable(l: &impl std::os::fd::AsFd) -> bool {
+    let mut fds = [rustix::event::PollFd::new(l, rustix::event::PollFlags::IN)];
+    let t = rustix::event::Timespec {
+        tv_sec: 0,
+        tv_nsec: RETIRE_POLL.as_nanos() as _,
+    };
+    matches!(rustix::event::poll(&mut fds, Some(&t)), Ok(n) if n > 0)
+}
+
+/// A listener of the control API that is being served: its address, and the flag that
+/// retires it.
+#[derive(Debug)]
+pub struct Serving {
+    addr: SocketAddr,
+    retire: Arc<AtomicBool>,
+}
+
+impl Serving {
+    /// The address it listens on.
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Retires it: its thread finishes the request it has, accepts no other, closes the
+    /// listener (within [`RETIRE_POLL`]) and ends.
+    pub fn retire(&self) {
+        self.retire.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Serves the registry on `addr` from a thread of its own, until it is retired or the
+/// process ends. The address is bound when this returns.
+pub fn serve(addr: SocketAddr, reg: Arc<Registry>) -> std::io::Result<Serving> {
     let l = TcpListener::bind(addr)?;
-    tracing::info!(%addr, "control API");
+    l.set_nonblocking(true)?;
+    let retire = Arc::new(AtomicBool::new(false));
+    let flag = retire.clone();
     std::thread::Builder::new()
         .name("control".into())
         .spawn(move || {
-            for s in l.incoming().flatten() {
-                respond(s, &reg);
+            while !flag.load(Ordering::Relaxed) {
+                if !readable(&l) {
+                    continue;
+                }
+                let Ok((s, _)) = l.accept() else { continue };
+                if s.set_nonblocking(false).is_ok() {
+                    // (a reload that retires this listener sets the flag while its own
+                    // request is answered here: the answer goes out, then the loop ends)
+                    respond(s, &reg);
+                }
             }
-        })
+            tracing::info!(%addr, "control API: this listener is closed");
+        })?;
+    tracing::info!(%addr, "control API");
+    Ok(Serving { addr, retire })
+}
+
+/// A listener served for a reload and not yet the server's: retired again unless the reload
+/// takes it.
+struct Fresh(Option<Serving>);
+
+impl Drop for Fresh {
+    fn drop(&mut self) {
+        if let Some(s) = self.0.take() {
+            s.retire();
+        }
+    }
+}
+
+/// The control API of a running server (`[control]`), as a reload moves it, turns it on or
+/// turns it off (SPEC §13.4, class *beside*).
+pub struct Api {
+    reg: Arc<Registry>,
+    serving: Arc<std::sync::Mutex<Option<Serving>>>,
+}
+
+impl Api {
+    /// Serves `reg` on `addr` (`None`: the API is off). An address that cannot be bound at
+    /// start is a warning, and the server runs without the API.
+    pub fn start(reg: Arc<Registry>, addr: Option<SocketAddr>) -> Api {
+        let serving = addr.and_then(|a| match serve(a, reg.clone()) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                tracing::warn!(addr = %a, "control API not started: {e}");
+                None
+            }
+        });
+        Api {
+            reg,
+            serving: Arc::new(std::sync::Mutex::new(serving)),
+        }
+    }
+
+    /// The address served now.
+    pub fn addr(&self) -> Option<SocketAddr> {
+        self.serving
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(Serving::addr)
+    }
+
+    /// Binds and serves `new` beside the listener in use (`None`: the API is turned off);
+    /// the commit retires the old listener. `Err`: the address cannot be bound; the old
+    /// listener serves on. Both listeners answer between the two steps. Dropped unrun, the
+    /// commit retires the new listener instead.
+    pub fn prepare(
+        &mut self,
+        new: Option<SocketAddr>,
+    ) -> Result<crate::reload::beside::Commit, String> {
+        let fresh = match new {
+            Some(a) => Some(serve(a, self.reg.clone()).map_err(|e| {
+                format!(
+                    "the control API cannot listen on {a}: {e} (the old listener serves on; \
+                     an address on the port it has now is not free while it serves: move to \
+                     another port, or restart)"
+                )
+            })?),
+            None => None,
+        };
+        let mut fresh = Fresh(fresh);
+        let serving = self.serving.clone();
+        Ok(Box::new(move || {
+            let new = fresh.0.take();
+            match &new {
+                Some(s) => tracing::info!(addr = %s.addr(), "control API: moved here by a reload"),
+                None => tracing::info!("control API: turned off by a reload"),
+            }
+            let old =
+                std::mem::replace(&mut *serving.lock().unwrap_or_else(|e| e.into_inner()), new);
+            if let Some(old) = old {
+                old.retire();
+            }
+        }))
+    }
+}
+
+/// The reload socket's name for the server that runs the configuration file at `config`:
+/// `totalblonder/reload/` and a hash of the path, made absolute and not resolved (the NixOS
+/// unit's file is a link whose target changes with every configuration; its path does not).
+fn reload_socket_name(config: &Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::path::absolute(config).unwrap_or_else(|_| config.to_owned());
+    // FNV-1a, 64 bits: the name must be the same in every build of the server
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in path.as_os_str().as_bytes() {
+        h = (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("totalblonder/reload/{h:016x}").into_bytes()
+}
+
+fn reload_socket_addr(config: &Path) -> std::io::Result<std::os::unix::net::SocketAddr> {
+    std::os::unix::net::SocketAddr::from_abstract_name(reload_socket_name(config))
+}
+
+/// The reload socket of a running server (the module documentation has why): `--reload`
+/// reaches the server that runs a configuration file by the file's path alone.
+#[derive(Debug)]
+pub struct ReloadSocket;
+
+impl ReloadSocket {
+    /// Serves reloads of the server that runs `config` (`reg`'s reload, [`Registry::
+    /// set_reload`]) from a thread of its own until the process ends. `Err`: the name is
+    /// taken (another server runs this very file).
+    pub fn serve(config: &Path, reg: Arc<Registry>) -> std::io::Result<ReloadSocket> {
+        let l = UnixListener::bind_addr(&reload_socket_addr(config)?)?;
+        std::thread::Builder::new()
+            .name("reload-socket".into())
+            .spawn(move || {
+                for s in l.incoming().flatten() {
+                    Self::answer(s, &reg);
+                }
+            })?;
+        tracing::info!(config = %config.display(), "reload socket (totalblonder --reload)");
+        Ok(ReloadSocket)
+    }
+
+    /// One request: a line `reload` or `dry-run`; the answer is the status line of `POST
+    /// /api/reload` and the report. Only the server's own user and root are answered (as
+    /// for `SIGHUP`, which this stands in for).
+    fn answer(s: UnixStream, reg: &Registry) {
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+        let allowed = rustix::net::sockopt::socket_peercred(&s)
+            .is_ok_and(|c| c.uid == rustix::process::geteuid() || c.uid.is_root());
+        let mut line = String::new();
+        let _ = std::io::BufReader::new(&s).take(64).read_line(&mut line);
+        let (status, body) = match (allowed, line.trim()) {
+            (false, _) => (
+                "403 Forbidden",
+                "the reload socket answers the server's own user and root\n".to_owned(),
+            ),
+            (true, "reload") => reg.reload(false),
+            (true, "dry-run") => reg.reload(true),
+            // (what `GET /api/config` answers: `--reload` follows a reload in steps by it)
+            (true, "config") => match &reg.config {
+                Some(d) => ("200 OK", d().to_string()),
+                None => ("404 Not Found", "not found\n".to_owned()),
+            },
+            (true, _) => ("400 Bad Request", "reload, dry-run or config\n".to_owned()),
+        };
+        let _ = (&s).write_all(format!("{status}\n{body}").as_bytes());
+    }
+
+    /// Asks the server that runs `config` through its reload socket: `word` is `reload`,
+    /// `dry-run`, or `config` (the plan and the reload's status, as `GET /api/config`
+    /// gives them: a reload in steps is followed by it). The status (`200 OK`, …) and the
+    /// body. `None`: no server answers there for this user (none runs this file by this
+    /// path, or it is another user's).
+    pub fn ask(config: &Path, word: &str) -> Option<(String, String)> {
+        let mut s = UnixStream::connect_addr(&reload_socket_addr(config).ok()?).ok()?;
+        s.set_read_timeout(Some(Duration::from_secs(90))).ok()?;
+        s.write_all(format!("{word}\n").as_bytes()).ok()?;
+        let mut out = String::new();
+        s.read_to_string(&mut out).ok()?;
+        let (status, body) = out.split_once('\n')?;
+        (!status.starts_with("403")).then(|| (status.to_owned(), body.to_owned()))
+    }
 }
 
 #[cfg(test)]
@@ -592,6 +822,139 @@ mod tests {
         assert_eq!(reg.health(), "degraded: paused\n");
         assert!(ask("POST /api/reload").starts_with("HTTP/1.1 404"));
         assert!(ask("POST /api/nothing").starts_with("HTTP/1.1 404"));
+    }
+
+    fn get(addr: SocketAddr, req: &str) -> std::io::Result<String> {
+        let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(1))?;
+        write!(s, "{req} HTTP/1.1\r\nHost: x\r\n\r\n")?;
+        let mut out = String::new();
+        s.read_to_string(&mut out)?;
+        Ok(out)
+    }
+
+    fn closed(addr: SocketAddr) -> bool {
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < until {
+            if TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    fn free_addr() -> SocketAddr {
+        TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+    }
+
+    /// SPEC §13.4, class *beside*: the control API moves by a reload. The reload that moves
+    /// it, asked through the API itself, is answered on the connection it came on; then the
+    /// old address is closed and the new one serves. An address that cannot be bound fails
+    /// with the old listener still serving; a move that is not committed leaves the old
+    /// listener alone and closes the new one; turned off, nothing listens.
+    #[test]
+    fn the_listener_moves_and_answers_the_reload_that_moves_it() {
+        let (a, b) = (free_addr(), free_addr());
+        let api: Arc<std::sync::Mutex<Option<Api>>> = Arc::default();
+        let mut r = Registry::default();
+        let moved = api.clone();
+        r.set_reload(Arc::new(move |_| {
+            // (the main thread's part: the new listener, then the old one retired)
+            let mut g = moved.lock().unwrap();
+            let commit = g.as_mut().unwrap().prepare(Some(b))?;
+            commit();
+            let mut rep = crate::reload::Report::no_file(0);
+            rep.result = crate::reload::Outcome::Applied;
+            Ok(rep)
+        }));
+        let reg = Arc::new(r);
+        *api.lock().unwrap() = Some(Api::start(reg.clone(), Some(a)));
+        assert!(get(a, "GET /healthz").unwrap().ends_with("ok\n"));
+        assert!(get(b, "GET /healthz").is_err());
+        let out = get(a, "POST /api/reload").unwrap();
+        assert!(
+            out.starts_with("HTTP/1.1 200") && out.contains("\"result\":\"applied\""),
+            "the reload that moves the API is answered: {out}"
+        );
+        assert!(closed(a), "the old address is closed");
+        assert!(get(b, "GET /healthz").unwrap().ends_with("ok\n"));
+        assert_eq!(api.lock().unwrap().as_ref().unwrap().addr(), Some(b));
+
+        // an address that is taken: nothing changes
+        let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+        let t = taken.local_addr().unwrap();
+        let e = api.lock().unwrap().as_mut().unwrap().prepare(Some(t));
+        assert!(e.is_err_and(|e| e.contains("cannot listen")));
+        assert!(get(b, "GET /healthz").unwrap().ends_with("ok\n"));
+
+        // made and not committed (the rest of the reload failed): the new one is closed
+        let c = free_addr();
+        let commit = api
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .prepare(Some(c))
+            .unwrap();
+        assert!(get(c, "GET /healthz").unwrap().ends_with("ok\n"));
+        drop(commit);
+        assert!(closed(c));
+        assert!(get(b, "GET /healthz").unwrap().ends_with("ok\n"));
+
+        // off, and on again
+        let commit = api.lock().unwrap().as_mut().unwrap().prepare(None).unwrap();
+        commit();
+        assert!(closed(b));
+        assert_eq!(api.lock().unwrap().as_ref().unwrap().addr(), None);
+        let commit = api
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .prepare(Some(a))
+            .unwrap();
+        commit();
+        assert!(get(a, "GET /healthz").unwrap().ends_with("ok\n"));
+    }
+
+    /// The reload socket is found by the configuration file's path, whatever the file
+    /// says: a reload and a dry run are answered with the API's status and report; another
+    /// path finds no server; a name that is taken is an error.
+    #[test]
+    fn the_reload_socket_is_found_by_the_files_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut r = Registry::default();
+        r.set_reload(Arc::new(|dry| {
+            let mut rep = crate::reload::Report::no_file(0);
+            rep.result = if dry {
+                crate::reload::Outcome::Planned
+            } else {
+                crate::reload::Outcome::Refused
+            };
+            Ok(rep)
+        }));
+        let reg = Arc::new(r);
+        assert!(ReloadSocket::ask(&path, "reload").is_none());
+        ReloadSocket::serve(&path, reg.clone()).unwrap();
+        let (status, body) = ReloadSocket::ask(&path, "dry-run").unwrap();
+        assert!(
+            status.starts_with("200") && body.contains("\"planned\""),
+            "{status} {body}"
+        );
+        let (status, body) = ReloadSocket::ask(&path, "reload").unwrap();
+        assert!(
+            status.starts_with("409") && body.contains("\"refused\""),
+            "{status} {body}"
+        );
+        // (the plan and the reload's status, when the server has them)
+        let (status, _) = ReloadSocket::ask(&path, "config").unwrap();
+        assert!(status.starts_with("404"), "{status}");
+        assert!(ReloadSocket::ask(&dir.path().join("other.toml"), "reload").is_none());
+        assert!(ReloadSocket::serve(&path, reg).is_err());
     }
 
     /// `/healthz` says why the server is degraded (an experiment is set).

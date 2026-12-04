@@ -131,7 +131,8 @@ thread's tracks, the PMT switches, the overload governor.
 | mux | 1 per carrier | nothing (1 ms sleep) | `Mux`, the carrier's queue, its gauges, the self-check (`tb-ts-verify` on every packet, SPEC §11.2) |
 | pacer | 1 per interface | the deadline of the next datagram | sockets |
 | ingest | 1 per input | the socket | the protocol session |
-| control | 1 | the listener | reads atomics only; a reload request waits for the main thread's report |
+| control | 1 (2 for a moment at a reload of `[control]`; 0 when off) | the listener, 200 ms at a time | reads atomics only; a reload request waits for the main thread's report; retired by a reload, it answers the request it has and ends |
+| reload-socket | 1 | its Unix socket | `totalblonder --reload`'s way in: one word, the same report |
 | main | 1 | 100 ms sleeps | signals, the crew's watch, the reload transaction (`reload::Reloader`) |
 | summaries | 1 | 100 ms sleeps | the interval events; waits while their interval is "never" |
 | telemetry-retire | 0, or 1 for a moment | the old collector | the exporters a reload replaced: flushes them and stops them, then ends |
@@ -167,7 +168,12 @@ SDK starts their batch and reader threads), the layer of the process's one subsc
 pointed at them (`tb_telemetry::Telemetry::replace`: every event reads the pointer with one
 lock-free load, `arc_swap`), every series is registered on the new meter, and the old
 exporters are flushed and stopped by `telemetry-retire`, not by the main thread: a collector
-that does not answer delays neither the reload's answer nor anything else.
+that does not answer delays neither the reload's answer nor anything else. The control API
+(`control::Api`): a second `control` thread is started on the new address, then the old
+one's flag is set; the old thread answers the request it has (the reload's own, when it was
+asked there), closes its listener and ends. `totalblonder --reload` does not depend on that
+address: it asks through the reload socket (`control::ReloadSocket`, an abstract Unix
+socket named after the configuration file's path, for the server's user and root).
 
 **A program added or taken off by a reload** (SPEC §13.4) starts and ends no thread either:
 it is a session in the video hub, tracks in the audio thread, ends in the input set (whose

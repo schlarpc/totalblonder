@@ -190,7 +190,7 @@ pub struct Plan {
     /// The experiment (`--experiment FILE`, GUIDE §13), when its file changed: the new one, or
     /// none. The hub and the muxes take it at once.
     pub experiment: Option<Option<crate::config::ExperimentPlan>>,
-    /// What changes beside the signal path (telemetry): made anew and replaced whole, no
+    /// What changes beside the signal path (telemetry, the control API): made anew and replaced whole, no
     /// carrier touched ([`crate::reload::beside`]).
     pub beside: crate::reload::beside::BesideChange,
 }
@@ -984,6 +984,10 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
         m.telemetry = new.telemetry.clone();
         out.beside.telemetry = Some(new.telemetry.clone());
     }
+    if old.control != new.control {
+        m.control = new.control;
+        out.beside.control = Some(new.control);
+    }
     // the experiment (its own file): the hub's settings and the muxes' guard, at once; its
     // passthrough block is in the gates, which are made with it
     if old.experiment != new.experiment {
@@ -1103,11 +1107,6 @@ pub fn differences(a: &Plant, b: &Plant) -> Vec<Refusal> {
         spare_cpu_cores,
         "spare CPU cores",
         "the decoder placement is set up at start"
-    );
-    field!(
-        control,
-        "[control]",
-        "the control API's listener is made at start"
     );
     field!(
         state,
@@ -1625,6 +1624,20 @@ mod tests {
         assert_eq!(
             p.beside.telemetry.unwrap().summaries,
             Some(std::time::Duration::from_secs(3))
+        );
+        // the control API: moved, turned off, turned on
+        let moved = a.replace(
+            "[statmux]",
+            "[control]\nbind = \"127.0.0.1:9000\"\n[statmux]",
+        );
+        let off = a.replace("[statmux]", "[control]\nenabled = false\n[statmux]");
+        let p = run(&a, &moved).unwrap();
+        assert_eq!(p.beside.control, Some("127.0.0.1:9000".parse().ok()));
+        assert!(p.describe().iter().any(|l| l.contains("127.0.0.1:9000")));
+        assert_eq!(run(&moved, &off).unwrap().beside.control, Some(None));
+        assert_eq!(
+            run(&off, &a).unwrap().beside.control,
+            Some("127.0.0.1:8090".parse().ok())
         );
     }
 

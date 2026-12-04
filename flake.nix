@@ -216,7 +216,7 @@
             echo ${lib.escapeShellArg "${conf plain}"} | grep -q -- '^/nix/store/.*totalblonder.toml$'
             ${check (plain.systemd.services.totalblonder.reloadTriggers == [ (conf plain) ]) "a new configuration reloads"}
             echo ${lib.escapeShellArg (svc plain).ExecReload} | grep -q -- '--config /etc/totalblonder/config.toml --reload$'
-            echo ${lib.escapeShellArg (svc noControl).ExecReload} | grep -q -- 'kill -HUP \$MAINPID$'
+            echo ${lib.escapeShellArg (svc noControl).ExecReload} | grep -q -- '--config /etc/totalblonder/config.toml --reload$'
             grep -q 'credentials_file = "/run/credentials/totalblonder.service/eqam"' ${conf creds}
             grep -q 'credentials_file = "/etc/eqam"' ${conf own}
             ! grep -q credentials_file ${conf plain}

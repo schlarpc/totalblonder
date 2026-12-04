@@ -68,7 +68,8 @@ pub enum Effect {
     /// names, never a slot named by someone else, after the drift is confirmed and within
     /// the write limits. `--reload --dry-run` lists the writes first.
     Modulator,
-    /// Beside the signal path (SPEC §13.4): telemetry's exporters. The part is made anew
+    /// Beside the signal path (SPEC §13.4): telemetry's exporters, the control API's
+    /// listener. The part is made anew
     /// while the old one serves, then replaces it whole; what cannot be made fails the reload
     /// with nothing changed. No carrier, table or stream is touched, and no thread that
     /// keeps the stream's time waits for it.
@@ -144,14 +145,8 @@ pub const KEYS: &[KeyRule] = &[
     r("guide.daylight_saving", STT),
     // [gpu], [control], [state]
     r("gpu.index", HARDWARE),
-    r(
-        "control.enabled",
-        Restart("the control API's listener is made at start"),
-    ),
-    r(
-        "control.bind",
-        Restart("the control API's listener is made at start"),
-    ),
+    r("control.enabled", Beside),
+    r("control.bind", Beside),
     r(
         "state.file",
         Restart("table versions and source ids are kept in the state file the server started with"),

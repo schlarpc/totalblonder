@@ -937,7 +937,9 @@ impl Reloader {
             waits.extend(w);
         }
         if !p.beside.is_empty() && self.beside.is_none() {
-            hard.push("telemetry: this run has no exporters to replace (an offline run)".into());
+            hard.push(
+                "telemetry, the control API: this run has none to replace (an offline run)".into(),
+            );
         }
         (hard, waits)
     }

@@ -1,5 +1,5 @@
 //! Reloads of what is beside the signal path, on a running server (SPEC §13.4, class
-//! *beside*): telemetry's exporters. Each test starts the server's own binary in real time,
+//! *beside*): telemetry's exporters, the control API's listener. Each test starts the server's own binary in real time,
 //! two carriers into files, reloads it with `totalblonder --reload` as an operator does, and
 //! shows two things: the new setting is in effect and the old one is not; and the carriers'
 //! streams across the reload have no fault (`tb-ts-verify` at S1 to S3 over each carrier's
@@ -275,6 +275,124 @@ impl Drop for Server {
             let _ = c.wait();
         }
     }
+}
+
+/// Whether nothing listens on `addr` any more (within a few seconds).
+fn closed(addr: SocketAddr) -> bool {
+    wait_for(Duration::from_secs(3), || {
+        TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err()
+    })
+}
+
+fn healthy(addr: SocketAddr) -> bool {
+    http(addr, "GET", "/healthz").is_ok_and(|(c, b)| c == 200 && b == "ok\n")
+}
+
+/// SPEC §13.4, class *beside*: `[control]` changes by a reload, and `totalblonder --reload`
+/// works before, during and after.
+///
+/// - The reload that moves the API from A to B is asked through the API itself (`POST
+///   /api/reload` on A) and is answered there; then A is closed and B serves.
+/// - `--reload` with a file that names an address the server does not have yet (C, while
+///   it listens on B) reaches the server by its reload socket and is applied.
+/// - The API turned off: nothing listens; `--reload` still works, and turns it on again.
+/// - An address that cannot be bound (the test holds it): the reload is invalid, nothing is
+///   applied, the old listener serves on, and `/healthz` says the file is not what runs.
+/// - Without the reload socket (the file under another path), `--reload` asks the control
+///   address the file names, as before.
+///
+/// The carriers are clean throughout.
+#[test]
+#[ignore = "a real-time server: run by hand, see the module documentation"]
+fn the_control_api_moves() {
+    let (gpu, _card) = gpu();
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b, c) = (free_port(), free_port(), free_port());
+    let text = |control: &str| plant(dir.path(), &gpu, &format!("[control]\n{control}\n"));
+    let at = |addr: SocketAddr| text(&format!("bind = \"{addr}\""));
+    let server = Server::start(dir.path(), &gpu, &at(a), a);
+
+    // before: the file as it runs
+    let r = server.ask(&[]);
+    assert!(r.ok && r.text.contains("reload unchanged"), "{}", r.text);
+    let r = server.ask(&["--dry-run"]);
+    assert!(r.ok && r.text.contains("reload unchanged"), "{}", r.text);
+
+    // A to B, asked through the API on A: answered on A, then A is closed
+    std::fs::write(&server.config, at(b)).unwrap();
+    let (code, body) = http(a, "POST", "/api/reload?dry_run=1").unwrap();
+    assert!(code == 200 && body.contains("\"planned\""), "{code} {body}");
+    assert!(body.contains(&format!("a listener on {b}")), "{body}");
+    assert!(healthy(a) && http(b, "GET", "/healthz").is_err());
+    let (code, body) = http(a, "POST", "/api/reload").unwrap();
+    assert!(
+        code == 200 && body.contains("\"result\":\"applied\""),
+        "the reload that moves the API was not answered: {code} {body}"
+    );
+    assert!(closed(a), "the old address still listens");
+    assert!(healthy(b));
+    // after: --reload with the file that names B
+    let r = server.ask(&[]);
+    assert!(r.ok && r.text.contains("reload unchanged"), "{}", r.text);
+
+    // during: the file names C, the server listens on B
+    let r = server.reload(&at(c));
+    assert!(r.ok && r.text.contains("reload applied"), "{}", r.text);
+    assert!(closed(b) && healthy(c));
+
+    // off: nothing listens; --reload still reaches the server
+    let r = server.reload(&text("enabled = false"));
+    assert!(
+        r.ok && r.text.contains("control API: turned off"),
+        "{}",
+        r.text
+    );
+    assert!(closed(c));
+    let r = server.ask(&[]);
+    assert!(r.ok && r.text.contains("reload unchanged"), "{}", r.text);
+    // and on again, at A
+    let r = server.reload(&at(a));
+    assert!(r.ok && r.text.contains("reload applied"), "{}", r.text);
+    assert!(healthy(a));
+
+    // an address that cannot be bound: nothing applied, A serves on
+    let held = TcpListener::bind("127.0.0.1:0").unwrap();
+    let r = server.reload(&at(held.local_addr().unwrap()));
+    assert!(!r.ok && r.text.contains("reload invalid"), "{}", r.text);
+    let (_, health) = http(a, "GET", "/healthz").unwrap();
+    assert!(
+        health.starts_with("degraded") && health.contains("invalid"),
+        "{health}"
+    );
+    let (_, config) = http(a, "GET", "/api/config").unwrap();
+    assert!(config.contains(&a.to_string()), "the running plan names A");
+    drop(held);
+    let r = server.reload(&at(a));
+    assert!(r.ok && r.text.contains("reload unchanged"), "{}", r.text);
+    assert!(healthy(a));
+
+    // without the reload socket: the file under another path, asked over the API it names
+    let other = dir.path().join("other.toml");
+    std::fs::write(&other, at(a)).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_totalblonder"))
+        .arg("--config")
+        .arg(&other)
+        .arg("--reload")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && said.contains("reload unchanged"),
+        "{said}"
+    );
+
+    let (_, metrics) = http(a, "GET", "/api/metrics").unwrap();
+    assert!(
+        metrics.contains("config_reload_total{result=\"applied\"} 4")
+            && metrics.contains("config_reload_total{result=\"invalid\"} 1"),
+        "{metrics}"
+    );
+    server.stop_and_check();
 }
 
 /// One request an OTLP collector took: when, its path, and its body (protobuf: the strings

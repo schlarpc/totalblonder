@@ -3201,13 +3201,19 @@ pub fn run_with(
                 let stop = stop_out.clone();
                 threads.push(crew.spawn("summaries".into(), &stop_out, move || s.run(&stop))?);
             }
-            reloader.beside = Some(Box::new(crate::beside::Parts { exporters }));
-            if let Some(addr) = plant.control {
-                match crate::control::serve(addr, reg.clone()) {
-                    Ok(_) => {}
-                    Err(e) => tracing::warn!(%addr, "control API not started: {e}"),
-                }
+            // The control API, and the reload socket `totalblonder --reload` asks through:
+            // found by the file's path, so it is there whatever `[control]` says.
+            let api = crate::control::Api::start(reg.clone(), plant.control);
+            if let Some(path) = &reloads.path
+                && let Err(e) = crate::control::ReloadSocket::serve(path, reg.clone())
+            {
+                tracing::warn!(
+                    config = %path.display(),
+                    "no reload socket ({e}): `totalblonder --reload` asks the control API \
+                     the file names instead (is another server running this file?)"
+                );
             }
+            reloader.beside = Some(Box::new(crate::beside::Parts { exporters, api }));
             *locked(&shared.pacers) = (0..groups.len()).map(|_| None).collect();
             for (i, g) in groups.into_iter().enumerate() {
                 if g.is_empty() {

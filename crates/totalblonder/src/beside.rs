@@ -13,6 +13,8 @@ use crate::reload::beside::{Beside, BesideChange, Commit};
 pub struct Parts {
     /// Telemetry's exporters, the metrics on their meter, the summaries' interval.
     pub exporters: crate::telemetry::Exporters,
+    /// The control API's listener.
+    pub api: crate::control::Api,
 }
 
 impl Beside for Parts {
@@ -23,6 +25,13 @@ impl Beside for Parts {
                 self.exporters
                     .prepare(t)
                     .map_err(|e| format!("[telemetry]: {e}"))?,
+            );
+        }
+        if let Some(addr) = change.control {
+            commits.push(
+                self.api
+                    .prepare(addr)
+                    .map_err(|e| format!("[control]: {e}"))?,
             );
         }
         Ok(Box::new(move || {

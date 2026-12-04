@@ -3620,7 +3620,8 @@ capacity: the lowest-priority program stepped to 480i after 7 s, then one progra
 ### 13.1 Control API
 
 Plain HTTP/1.1 on `[control] bind`, default `127.0.0.1:8090`. No authentication; the bind
-address is the access control. **Built:** `GET /healthz`, `GET /api/metrics`, `GET /api/state`
+address is the access control. The address, and whether the API is on, change by a reload
+(§13.4). **Built:** `GET /healthz`, `GET /api/metrics`, `GET /api/state`
 and `GET /api/config` (the plan the server runs, as `--check --explain` prints it, §13.2, with
 its reload generation and the last reload's report), `POST /api/reload` (§13.4),
 `POST /api/program/<id>/source?force=standby|slate|auto` (§9.5),
@@ -3727,13 +3728,22 @@ No media is written to disk except failed probe captures (§11.1).
 
 ### 13.4 Reloading the configuration **[built 2026-12-01]**
 
-**Trigger.** `SIGHUP`, or `POST /api/reload` on the control API: the same transaction, run by
-the server's main thread, one at a time. `totalblonder --config FILE --reload` asks the server
-whose control address the file names and prints the report; it fails unless the reload was
-applied or changed nothing. A reload the server makes in several steps is followed to its
-end ("A reload in several steps", below). The NixOS module runs the file from a stable path
+**Trigger.** `SIGHUP`, `POST /api/reload` on the control API, or the reload socket: the
+same transaction, run by the server's main thread, one at a time. `totalblonder --config
+FILE --reload` asks the server that runs FILE and prints the report; it fails unless the
+reload was applied or changed nothing. It finds the server by the file's path, not by what
+the file says: the server listens on a Unix socket in the abstract namespace whose name is
+made from that path (`control::ReloadSocket`: `totalblonder/reload/` and a hash of the
+absolute path, links not resolved). So `--reload` works when the file names a control
+address the server does not have yet, and when it turns the control API off. The socket
+takes one word (`reload` or `dry-run`) from the server's own user or root, as `SIGHUP`
+would, and answers with the API's status and report. Where no server answers there (it was
+started with another path to the file, or by another user), `--reload` asks `POST
+/api/reload` on the control address the file names. A reload the server makes in several
+steps is followed to its end, by the same way it was asked ("A reload in several steps",
+below). The NixOS module runs the file from a stable path
 (`/etc/totalblonder/config.toml`), lists it in `reloadTriggers` and makes `--reload` the unit's
-`ExecReload`, so `nixos-rebuild switch` with a change of the configuration alone reloads the
+`ExecReload` (whatever `[control]` says), so `nixos-rebuild switch` with a change of the configuration alone reloads the
 server, and a refused reload fails the switch (GUIDE §15). Offline, `--reload-at SECONDS FILE`
 reloads at a stream time, for tests.
 
@@ -4814,9 +4824,20 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
     thread that logs. A record made at the moment of the swap goes to the old or the new
     exporters; the old ones are kept 100 ms before their flush for it. The reload's own
     `config.reload` event goes to the new ones. Cost of the load: STATUS §1.6t.
+  - *The control API* (`[control]`: `bind`, `enabled`; `control::Api`). The new address is
+    bound and served first (`Api::prepare`): for a moment both addresses answer. Then the
+    old listener is retired: its thread finishes the request it has, accepts no other, and
+    closes the socket within 200 ms. A reload asked through the API is such a request, so
+    the reload that moves the API is answered on the connection it came on. An address that
+    cannot be bound is found by the host checks (*invalid*) or, if it was taken since, by
+    the bind (*failed*); nothing is applied and the old listener serves on. One limit: the
+    new address is bound while the old one is, so another address on the port in use
+    (`0.0.0.0:8090` for `127.0.0.1:8090`) is not free. Move to another port, or restart.
+    Turned off, nothing listens; `--reload` (the reload socket) and `SIGHUP` still reload,
+    and can turn it on again.
 - Refused, needing a restart: the output's time base and its interfaces' sockets
   (`output`, pacing, interfaces), the GPU, the decoder pool, the
-  state file, the control API, the modulator's settings but
+  state file, the modulator's settings but
   `clear_slots`, turning the statmux on or off, `[input]
   decode`, the first HLS input of a plant with no schedule file. (An experiment is not configuration:
   its own file, `--experiment`, is read again at each reload and applied at once, but for a
@@ -4824,7 +4845,9 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
 - **The restart-only keys, reviewed (2026-12-01; again 2026-12-03).** Moved: `[input]
   clock` (above); telemetry (2026-12-03, "Beside the signal path" above: the reasons given
   for it in 2026-12-01 were the work to do, a load without a lock in the event's path and
-  the old exporters' shutdown on a thread of its own). Each that stays, and why:
+  the old exporters' shutdown on a thread of its own); the control API (2026-12-03, above:
+  the old listener answers the request it has before it closes, and `--reload` finds the
+  server by the file's path). Each that stays, and why:
   - *`statmux.enabled`*: it is every carrier's rate model, not a setting of it. The
     configuration's budget counts each program at its `min_kbps` or at its `max_kbps`
     (`config::load`), each mux sends video at the controller's rates or at the program's
@@ -4836,10 +4859,6 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
     one taken off and one added in one transaction would be two carriers with one
     `CarrierId`. Since 2026-12-03 one reload makes the two steps, with the server's wait
     between them (above, "A running carrier made anew").
-  - *The control API* (`[control]`): its listener answers the reload itself (`POST
-    /api/reload`, `--reload`); moving it from inside that request would end the answer's
-    connection and leave `--reload` and the NixOS unit's `ExecReload` talking to an address
-    the file no longer names until the change is done. A restart is the clean point.
   - *`[input] decode`* and `[tuning.decode]`: the decoder placement (`decode::Admission`) is
     made with the policy and holds every running decoder's seat and the governor's moves;
     the decoder pool is made with its configuration. A new policy means every seat
@@ -4924,8 +4943,8 @@ inherited keys are named under `defaults`.
 | `guide.length_h` | tables |  |
 | `guide.daylight_saving` | restart | the STT's fields are in each mux's configuration, made at start |
 | `gpu.index` | restart | the GPU and its arenas are set up at start |
-| `control.enabled` | restart | the control API's listener is made at start |
-| `control.bind` | restart | the control API's listener is made at start |
+| `control.enabled` | beside |  |
+| `control.bind` | beside |  |
 | `state.file` | restart | table versions and source ids are kept in the state file the server started with |
 | `statmux.enabled` | restart | turning the statmux on or off changes every carrier's rate model |
 | `overload.enabled` | in place |  |

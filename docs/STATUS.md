@@ -2097,6 +2097,27 @@ Each part is made anew while the old one serves and then replaces it whole
     self-check, no access unit dropped, no pacer slot skipped or stale.
   - Not measured: the plant; a collector over TLS; the event's cost inside the server
     (with the stderr formatter beside the layer, whose write is much more than the load).
+- **The control API** (`[control]`). A new listener is served first, then the old one is
+  retired and answers the request it has. `totalblonder --reload` finds the server by the
+  file's path (the reload socket), so it does not depend on the address in the file. The
+  NixOS unit's `ExecReload` is `--reload` whatever `[control]` says (it was `kill -HUP`
+  with the API off, with the outcome only in the log).
+  - **On a running server** (`tests/reload_beside.rs` `the_control_api_moves`, HIP on
+    bagel): the reload that moves the API from A to B, asked by `POST /api/reload` on A,
+    was answered on A (200, applied); A then refused connections and B answered. `--reload`
+    before the move, after it, and with a file naming an address the server did not have
+    yet (C while it listened on B): unchanged, unchanged, applied. The API turned off:
+    nothing listened, `--reload` still answered, and turned it on again. An address the
+    test held: invalid, nothing applied, the old address served on and `/healthz` said
+    degraded. The file under another path (no reload socket for it): asked over the API it
+    names. 4 reloads applied, 1 invalid; each `--reload` took 50 to 100 ms. Both carriers
+    over the whole run: `tb-ts-verify` S1 to S3 0, no finding of the self-check, no access
+    unit dropped, no pacer slot skipped or stale.
+  - Unit tests (`control.rs`): the same move with the main thread's part inside the
+    request; a move made and not committed closes the new listener; the reload socket by
+    path.
+  - Not run: the NixOS unit's `ExecReload` on a host (the module's evaluation is checked;
+    whether the unit's sandbox lets `ExecReload` reach the abstract socket is not).
 
 ### 1.7 The modulator
 

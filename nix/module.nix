@@ -66,8 +66,6 @@ let
   # Where the unit reads it: a stable path (environment.etc), so that the unit's own text does
   # not change with the configuration.
   configPath = "/etc/totalblonder/config.toml";
-  # The control API serves `POST /api/reload` unless the file turns it off.
-  controlEnabled = (settings.control.enabled or true) != false;
   # TasksMax: the server's threads (docs/SERVER.md §4: four, one per carrier, one per interface,
   # two per input a program uses), a decoder worker's limit (64 tasks decoding on the GPU, 8 in
   # software) for each group of inputs_per_worker inputs, an H.264 encoder worker per H.264
@@ -313,16 +311,13 @@ in
         # The configuration at a path that stays the same (below), so a change of it alone is
         # a reload (reloadTriggers), not a restart.
         ExecStart = "${lib.getExe' cfg.package "totalblonder"} --config ${configPath}";
-        # A reload asks the server through its control API and waits for its report: one the
-        # server refuses (a key that needs a restart) or finds invalid fails the reload, so
-        # `nixos-rebuild switch` says so, and the server goes on with the plan it had
-        # (docs/GUIDE.md, "Reloading the configuration"). Without the control API, SIGHUP,
-        # whose outcome is only in the log.
-        ExecReload =
-          if controlEnabled then
-            "${lib.getExe' cfg.package "totalblonder"} --config ${configPath} --reload"
-          else
-            "${pkgs.coreutils}/bin/kill -HUP $MAINPID";
+        # A reload asks the server and waits for its report: one the server refuses (a key
+        # that needs a restart) or finds invalid fails the reload, so `nixos-rebuild switch`
+        # says so, and the server goes on with the plan it had (docs/GUIDE.md, "Reloading
+        # the configuration"). `--reload` finds the server by the file's path (its reload
+        # socket), not by `[control]` in the file: it is the same command when the control
+        # API moves or is off, so such a change is a reload too, not a new unit.
+        ExecReload = "${lib.getExe' cfg.package "totalblonder"} --config ${configPath} --reload";
         Restart = "always";
         RestartSec = 1;
         DynamicUser = true;
