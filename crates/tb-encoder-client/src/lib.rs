@@ -222,11 +222,46 @@ impl StartGate {
     }
 }
 
+/// The thread a pool's workers are started on, one after another. One thread for the pool's
+/// life, not one a start: a sandboxed child is killed when the thread that made it ends
+/// (its parent-death signal is the thread's), so the thread lives as long as the pool or
+/// any encoder of it.
+#[derive(Debug)]
+struct Spawner {
+    tx: std::sync::Mutex<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Spawner {
+    fn new() -> std::io::Result<Self> {
+        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        std::thread::Builder::new()
+            .name("encoder-spawn".into())
+            .spawn(move || {
+                for job in rx {
+                    job();
+                }
+            })?;
+        Ok(Self {
+            tx: std::sync::Mutex::new(tx),
+        })
+    }
+
+    /// Has the thread do `job`. `false`: the thread is gone.
+    fn run(&self, job: Box<dyn FnOnce() + Send>) -> bool {
+        self.tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .send(job)
+            .is_ok()
+    }
+}
+
 /// Makes encoders that share a configuration.
 #[derive(Debug, Clone)]
 pub struct EncoderPool {
     cfg: Arc<EncoderConfig>,
     gate: Arc<StartGate>,
+    spawner: Arc<Spawner>,
 }
 
 impl EncoderPool {
@@ -248,6 +283,10 @@ impl EncoderPool {
         Ok(Self {
             cfg: Arc::new(cfg),
             gate: Arc::default(),
+            spawner: Arc::new(
+                Spawner::new()
+                    .map_err(|e| EncoderError::Sandbox(format!("the spawning thread: {e}")))?,
+            ),
         })
     }
 
@@ -270,7 +309,12 @@ impl EncoderPool {
         if let Some(f) = start_fill {
             program.set_start_fill(f);
         }
-        Encoder::new(Arc::clone(&self.cfg), Arc::clone(&self.gate), name, program)
+        Encoder::new(
+            Arc::clone(&self.cfg),
+            (Arc::clone(&self.gate), Arc::clone(&self.spawner)),
+            name,
+            program,
+        )
     }
 }
 
@@ -405,6 +449,7 @@ const KEY_SOCK: u64 = 1;
 const KEY_PIDFD: u64 = 2;
 const KEY_STDERR: u64 = 3;
 const KEY_TIMER: u64 = 4;
+const KEY_SPAWNED: u64 = 5;
 
 /// Messages read per call at most.
 const BATCH: usize = 256;
@@ -436,15 +481,34 @@ struct Running {
     log: LogLimiter,
 }
 
+/// A worker that is being started: the sandbox is made on a thread of its own (namespaces,
+/// mounts, the exec: 13 to 28 ms measured on the plant's host), because the caller's thread
+/// may be one that keeps a stream's time, and a worker is started for one program while the
+/// others are on air. What was made before the spawn waits here for the child.
+struct Starting {
+    rx: std::sync::mpsc::Receiver<Result<tb_sandbox::Child, tb_sandbox::SpawnError>>,
+    sock: OwnedFd,
+    pool: Mapping,
+    pool_fd: OwnedFd,
+    slot_bytes: u64,
+    slots: u16,
+    ring: Mapping,
+    ring_fd: OwnedFd,
+    ring_len: u64,
+}
+
 /// An encoder: one program's supervised sandboxed worker and the state to feed it.
 pub struct Encoder {
     cfg: Arc<EncoderConfig>,
     gate: Arc<StartGate>,
+    spawner: Arc<Spawner>,
     in_gate: bool,
     name: String,
     epoch: Instant,
     sup: Supervisor,
     run: Option<Running>,
+    /// The worker being started, until its child is there.
+    starting: Option<Starting>,
     program: Program,
     latency: Option<Latency>,
     out: VecDeque<AccessUnit>,
@@ -452,6 +516,8 @@ pub struct Encoder {
     events_pushed: u64,
     epoll: OwnedFd,
     timer: OwnedFd,
+    /// Written by the spawning thread when the child is there (wakes [`Encoder::wait`]).
+    spawned: OwnedFd,
     stats: Stats,
     stopped: bool,
     draining: bool,
@@ -604,7 +670,7 @@ pub struct Picture<'a> {
 impl Encoder {
     fn new(
         cfg: Arc<EncoderConfig>,
-        gate: Arc<StartGate>,
+        (gate, spawner): (Arc<StartGate>, Arc<Spawner>),
         name: &str,
         program: Program,
     ) -> Result<Self, EncoderError> {
@@ -621,15 +687,29 @@ impl Encoder {
             epoll::EventFlags::IN,
         )
         .map_err(sys("epoll_ctl"))?;
+        let spawned = rustix::event::eventfd(
+            0,
+            rustix::event::EventfdFlags::CLOEXEC | rustix::event::EventfdFlags::NONBLOCK,
+        )
+        .map_err(sys("eventfd"))?;
+        epoll::add(
+            &ep,
+            &spawned,
+            epoll::EventData::new_u64(KEY_SPAWNED),
+            epoll::EventFlags::IN,
+        )
+        .map_err(sys("epoll_ctl"))?;
         let seed = u64::from(std::process::id()) ^ ((name.len() as u64) << 32) ^ 0x9e37_79b9;
         let mut e = Self {
             sup: Supervisor::new(cfg.restart.clone(), seed),
             cfg,
             gate,
+            spawner,
             in_gate: false,
             name: name.to_owned(),
             epoch: Instant::now(),
             run: None,
+            starting: None,
             program,
             latency: None,
             out: VecDeque::new(),
@@ -637,6 +717,7 @@ impl Encoder {
             events_pushed: 0,
             epoll: ep,
             timer,
+            spawned,
             stats: Stats::default(),
             stopped: false,
             draining: false,
@@ -938,6 +1019,7 @@ impl Encoder {
     /// Everything that is due now.
     fn service(&mut self) {
         let now = self.now();
+        self.take_spawned(now);
         self.read_messages(now);
         if let Err(v) = self.drain_stderr(now) {
             self.violation(v.into());
@@ -963,11 +1045,11 @@ impl Encoder {
         }
         self.check_exit(now);
         match self.sup.poll(now) {
-            Some(Action::Spawn) if !self.stopped && !self.draining => {
+            Some(Action::Spawn) if !self.stopped && !self.draining && self.starting.is_none() => {
                 if self.in_gate || self.gate.try_enter() {
                     self.in_gate = true;
                     self.start(now);
-                    if self.run.is_none() {
+                    if self.run.is_none() && self.starting.is_none() {
                         self.leave_gate();
                     }
                 }
@@ -1008,24 +1090,60 @@ impl Encoder {
         );
     }
 
+    /// Begins a worker's start: what the parent makes itself, then the sandbox and the exec
+    /// on a thread of their own ([`Starting`]); [`Encoder::take_spawned`] goes on from there.
     fn start(&mut self, now: Millis) {
-        match self.try_start(now) {
-            Ok(run) => {
-                self.sup.started(now);
-                self.run = Some(run);
+        self.sup.started(now);
+        match self.begin_start() {
+            Ok(st) => self.starting = Some(st),
+            Err(e) => self.start_failed(now, &e),
+        }
+    }
+
+    fn start_failed(&mut self, now: Millis, e: &StartError) {
+        tracing::error!(encoder = %self.name, error = %e, "worker could not be started");
+        if matches!(e, StartError::Fatal(_)) {
+            self.sup.stop();
+            self.stopped = true;
+            self.push(Event::Fatal {
+                reason: e.to_string(),
+            });
+        }
+        let o = self.sup.exited(now, ExitClass::SetupFailed);
+        self.outcome(now, o);
+    }
+
+    /// The child of the start in progress, if the spawning thread has it: the worker runs
+    /// from here (its first messages are sent), or the start failed.
+    fn take_spawned(&mut self, now: Millis) {
+        let Some(st) = self.starting.take() else {
+            return;
+        };
+        let mut b = [0u8; 8];
+        let _ = rustix::io::read(&self.spawned, &mut b);
+        let child = match st.rx.try_recv() {
+            Ok(c) => c,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.starting = Some(st);
+                return;
             }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                let e = StartError::Spawn("the spawning thread ended".to_owned());
+                self.start_failed(now, &e);
+                self.leave_gate();
+                return;
+            }
+        };
+        let run = child
+            .map_err(spawn_error)
+            .and_then(|child| self.finish_start(st, child, now));
+        match run {
+            Ok(run) => self.run = Some(run),
             Err(e) => {
-                tracing::error!(encoder = %self.name, error = %e, "worker could not be started");
-                self.sup.started(now);
-                if matches!(e, StartError::Fatal(_)) {
-                    self.sup.stop();
-                    self.stopped = true;
-                    self.push(Event::Fatal {
-                        reason: e.to_string(),
-                    });
+                self.start_failed(now, &e);
+                if self.run.is_none() {
+                    self.leave_gate();
                 }
-                let o = self.sup.exited(now, ExitClass::SetupFailed);
-                self.outcome(now, o);
             }
         }
     }
@@ -1039,7 +1157,7 @@ impl Encoder {
         policy
     }
 
-    fn try_start(&mut self, now: Millis) -> Result<Running, StartError> {
+    fn begin_start(&mut self) -> Result<Starting, StartError> {
         let cfg = Arc::clone(&self.cfg);
         let (ours, theirs) = tb_sandbox::ipc::pair().map_err(StartError::Sys)?;
         // the frame pool: written here only (sealed against writes beyond this mapping)
@@ -1062,7 +1180,47 @@ impl Encoder {
         let policy = self.policy();
         let mut cmd = tb_sandbox::Command::new(&cfg.worker);
         cmd.arg(&self.name);
-        let child = tb_sandbox::spawn(&cmd, theirs, &policy).map_err(spawn_error)?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wake = rustix::io::dup(&self.spawned).map_err(StartError::Sys)?;
+        let asked = self.spawner.run(Box::new(move || {
+            // (a start nobody waits for any more: the child ends with its handle)
+            let _ = tx.send(tb_sandbox::spawn(&cmd, theirs, &policy));
+            let _ = rustix::io::write(&wake, &1u64.to_ne_bytes());
+        }));
+        if !asked {
+            return Err(StartError::Spawn("the spawning thread is gone".to_owned()));
+        }
+        Ok(Starting {
+            rx,
+            sock: ours,
+            pool,
+            pool_fd,
+            slot_bytes,
+            slots,
+            ring,
+            ring_fd,
+            ring_len,
+        })
+    }
+
+    fn finish_start(
+        &mut self,
+        st: Starting,
+        child: tb_sandbox::Child,
+        now: Millis,
+    ) -> Result<Running, StartError> {
+        let cfg = Arc::clone(&self.cfg);
+        let Starting {
+            sock: ours,
+            pool,
+            pool_fd,
+            slot_bytes,
+            slots,
+            ring,
+            ring_fd,
+            ring_len,
+            ..
+        } = st;
         tb_sandbox::ipc::set_nonblocking(&ours).map_err(StartError::Sys)?;
         self.program
             .begin_generation()
@@ -1412,8 +1570,18 @@ impl Encoder {
 
 impl Drop for Encoder {
     fn drop(&mut self) {
-        // the Child's own drop kills and reaps the worker
-        self.run = None;
+        // The worker is killed here; it is reaped (the Child's own drop waits for it:
+        // tens of milliseconds, measured) on a thread of its own, for the same reason it
+        // was started on one. (A start in progress ends with its channel.)
+        if let Some(run) = self.run.take() {
+            let _ = run.child.kill();
+            if let Err(e) = std::thread::Builder::new()
+                .name("encoder-reap".into())
+                .spawn(move || drop(run))
+            {
+                tracing::warn!(encoder = %self.name, "no thread to reap the worker on: {e}");
+            }
+        }
         self.leave_gate();
     }
 }
