@@ -10,6 +10,8 @@
 //!   the estimate of what a decoder takes.
 //! - [`ledger`]: the decoders on the card: who is let on, what is promised to each, who was
 //!   told to leave (the server's `admit::Decoders` calls it).
+//! - [`regions`]: the picture regions on air: who holds which, promised, held or leaving,
+//!   and what they sum to in the card's account.
 //! - [`blind`]: the contracts written from SPEC alone, as predicates over ghost views.
 //!
 //! What is here is what the server calls. A layout of regions one after another (`place`,
@@ -29,6 +31,7 @@ pub mod blind;
 pub mod budget;
 pub mod extents;
 pub mod ledger;
+pub mod regions;
 pub mod select;
 
 verus! {

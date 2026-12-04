@@ -4226,7 +4226,8 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
      read of the free memory taken after that is in (from then the region is the server's,
      counted with what it holds: its arena, its extents, its regions), or when the driver
      refuses to make it (nothing is held; the input asks again).
-  4. **The move.** A region that is made is handed to the input's decoder. The decoder's
+  4. **The move.** A region whose promise has ended as made (3) is held, and is handed to
+     the input's decoder. The decoder's
      worker takes its next pool of pictures from it (it asks within two seconds); pictures
      decoded until then come as before. The region the input had is **leaving** from that
      moment.

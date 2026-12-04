@@ -1324,4 +1324,14 @@ pub proof fn lemma_zero(s: Seq<Input>, n: nat)
     }
 }
 
+impl Ledger {
+    /// A reload added an input (SPEC §13.4, "Picture regions on air", 7: "an input like any
+    /// other"): it is listed after the others and its index is returned. It is not let onto
+    /// the card and holds no promise: the next sample lets it on if the budget grants it.
+    /// Nothing else of the ledger changes.
+    pub fn join(&mut self) -> usize {
+        self.inputs.len()
+    }
+}
+
 } // verus!
