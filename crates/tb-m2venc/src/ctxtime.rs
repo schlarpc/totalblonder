@@ -97,15 +97,28 @@ fn step(name: &str, f: impl FnOnce() -> CuResult) -> CuResult {
     r
 }
 
+/// A kernel that does nothing, as PTX: what the ping runs with `BYTES` 0.
+const NOP_PTX: &[u8] = b"\
+.version 6.0\n\
+.target sm_50\n\
+.address_size 64\n\
+.visible .entry nop()\n\
+{\n\
+  ret;\n\
+}\n\0";
+
 /// `ctxtime cuda ping SECONDS [OVER_US=2000] [EVERY_US=500] [FLAGS=1] [BYTES=4096]`: a
-/// context of this process's own sets `BYTES` of the card's memory again and again and prints every time that took
-/// longer than `OVER_US`: when the card did not serve this process, to the millisecond.
+/// context of this process's own uses the card again and again and prints every time that
+/// took longer than `OVER_US`: when the card did not serve this process, to the
+/// millisecond. With `BYTES` above 0 it sets that many bytes of the card's memory (the
+/// card's copy engine); with 0 it runs a kernel that does nothing and waits for it (the
+/// compute engine, which is what a server's kernels wait for).
 fn ping(args: &[&str]) -> anyhow::Result<()> {
     let secs: u64 = args.first().map_or(Ok(30), |s| s.parse())?;
     let over = Duration::from_micros(args.get(1).map_or(Ok(2000), |s| s.parse())?);
     let every = Duration::from_micros(args.get(2).map_or(Ok(500), |s| s.parse())?);
     // the context's scheduling flags (1: it spins; 4: it sleeps until the card interrupts,
-    // as the server's does) and the bytes set each time
+    // as the server's does) and the bytes set each time (0: a kernel is run)
     let flags: c_uint = args.get(3).map_or(Ok(1), |s| s.parse())?;
     let bytes: usize = args.get(4).map_or(Ok(4096), |s| s.parse())?;
     // SAFETY: loads the driver's library, whose initializers are the driver's own.
@@ -128,13 +141,51 @@ fn ping(args: &[&str]) -> anyhow::Result<()> {
         > = cuda.get(b"cuMemAlloc_v2")?;
         let cu_memset: libloading::Symbol<'_, unsafe extern "C" fn(u64, u8, usize) -> CuResult> =
             cuda.get(b"cuMemsetD8_v2")?;
+        let cu_module_load: libloading::Symbol<
+            '_,
+            unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> CuResult,
+        > = cuda.get(b"cuModuleLoadData")?;
+        let cu_module_function: libloading::Symbol<
+            '_,
+            unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *const u8) -> CuResult,
+        > = cuda.get(b"cuModuleGetFunction")?;
+        #[allow(
+            clippy::type_complexity,
+            reason = "cuLaunchKernel as cuda.h declares it"
+        )]
+        let cu_launch: libloading::Symbol<
+            '_,
+            unsafe extern "C" fn(
+                *mut c_void,
+                c_uint,
+                c_uint,
+                c_uint,
+                c_uint,
+                c_uint,
+                c_uint,
+                c_uint,
+                *mut c_void,
+                *mut *mut c_void,
+                *mut *mut c_void,
+            ) -> CuResult,
+        > = cuda.get(b"cuLaunchKernel")?;
+        let cu_sync: libloading::Symbol<'_, unsafe extern "C" fn() -> CuResult> =
+            cuda.get(b"cuCtxSynchronize")?;
         let mut ctx: *mut c_void = std::ptr::null_mut();
         let mut mem: u64 = 0;
         if cu_init(0) != 0
             || cu_ctx_create(&raw mut ctx, flags, 0) != 0
-            || cu_mem_alloc(&raw mut mem, bytes) != 0
+            || cu_mem_alloc(&raw mut mem, bytes.max(4096)) != 0
         {
             bail!("no context for the ping");
+        }
+        let (mut module, mut nop): (*mut c_void, *mut c_void) =
+            (std::ptr::null_mut(), std::ptr::null_mut());
+        if bytes == 0
+            && (cu_module_load(&raw mut module, NOP_PTX.as_ptr().cast()) != 0
+                || cu_module_function(&raw mut nop, module, c"nop".as_ptr().cast()) != 0)
+        {
+            bail!("the ping's kernel could not be loaded");
         }
         println!(
             "{} ping begins: over {} us, every {} us",
@@ -146,7 +197,24 @@ fn ping(args: &[&str]) -> anyhow::Result<()> {
         let (mut n, mut worst) = (0u64, Duration::ZERO);
         while Instant::now() < end {
             let (at, t) = (stamp(), Instant::now());
-            let r = cu_memset(mem, n as u8, bytes);
+            let r = if bytes == 0 {
+                let r = cu_launch(
+                    nop,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
+                if r == 0 { cu_sync() } else { r }
+            } else {
+                cu_memset(mem, n as u8, bytes)
+            };
             let d = t.elapsed();
             n += 1;
             worst = worst.max(d);
