@@ -2644,6 +2644,7 @@ pub fn run_with(
                 ),
                 reload: Some(mailbox.clone()),
                 joins: Some(table_joins.clone()),
+                published: None,
             };
             let tables = std::thread::spawn(move || tables::run(targets, setup, &tworker));
             // Each carrier's end flag (a reload takes it off), and the carriers a reload adds.
@@ -2894,6 +2895,23 @@ pub fn run_with(
             });
             let reload_stats = crate::reload::ReloadStats::default();
             reload_stats.register(&mut reg);
+            // The guide the tables were last built from, as XMLTV (`GET /guide.xml`).
+            // The control API serves it, and so does the guide's own listener
+            // (`[control] guide_bind`), which serves nothing else.
+            let guide_slot = crate::guide::GuideSlot::default();
+            let guide_page: crate::control::Page = {
+                let slot = guide_slot.clone();
+                Arc::new(move || {
+                    let g = slot.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+                    Some(crate::xmltv::document(&g))
+                })
+            };
+            reg.add_page("/guide.xml", crate::xmltv::CONTENT_TYPE, guide_page.clone());
+            let guide_reg = {
+                let mut r = Registry::pages_only();
+                r.add_page("/guide.xml", crate::xmltv::CONTENT_TYPE, guide_page);
+                Arc::new(r)
+            };
             let status = crate::reload::SharedStatus::default();
             reg.set_config({
                 let (p, st) = (running.clone(), status.clone());
@@ -3062,6 +3080,7 @@ pub fn run_with(
                 ),
                 reload: Some(mailbox.clone()),
                 joins: Some(table_joins.clone()),
+                published: Some(guide_slot.clone()),
             };
             let tclock = RealClock::new(epoch, stop.clone());
             let tables = crew.spawn("tables".into(), &stop, move || {
@@ -3267,6 +3286,7 @@ pub fn run_with(
             // The control API, and the reload socket `totalblonder --reload` asks through:
             // found by the file's path, so it is there whatever `[control]` says.
             let api = crate::control::Api::start(reg.clone(), plant.control);
+            let guide_api = crate::control::Api::start(guide_reg, plant.guide_api);
             if let Some(path) = &reloads.path
                 && let Err(e) = crate::control::ReloadSocket::serve(path, reg.clone(), api.served())
             {
@@ -3279,6 +3299,7 @@ pub fn run_with(
             reloader.beside = Some(Box::new(crate::beside::Parts {
                 exporters,
                 api,
+                guide_api,
                 state,
                 supervisor,
             }));

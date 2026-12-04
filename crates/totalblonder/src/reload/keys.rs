@@ -147,6 +147,7 @@ pub const KEYS: &[KeyRule] = &[
     r("gpu.index", HARDWARE),
     r("control.enabled", Beside),
     r("control.bind", Beside),
+    r("control.guide_bind", Beside),
     r("state.file", Beside),
     // [statmux], [overload]
     r("statmux.enabled", STATMUX),

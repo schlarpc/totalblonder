@@ -403,6 +403,119 @@ fn the_control_api_moves() {
     server.stop_and_check(&[]);
 }
 
+/// The guide as XMLTV (`GET /guide.xml`, `crate::xmltv`), on a running server: the control
+/// API serves it, and so does the guide's own listener (`[control] guide_bind`), which serves
+/// nothing else. The schedule file's program is in it with its details; an edit of the file
+/// reaches it at a rebuild; a reload moves the guide's listener (the old one is closed, the
+/// new one serves) and turns it off, the control API serving the guide throughout. The
+/// carriers are clean throughout.
+#[test]
+#[ignore = "a real-time server: run by hand, see the module documentation"]
+fn the_guide_is_served_as_xmltv() {
+    let (gpu, _card) = gpu();
+    let dir = tempfile::tempdir().unwrap();
+    let (control, g1, g2) = (free_port(), free_port(), free_port());
+    let schedule = dir.path().join("schedule.json");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let write_schedule = |title: &str| {
+        let start = now - now % 60 - 600;
+        let t = |s: u64| {
+            // RFC 3339 of Unix seconds `s` (UTC)
+            let days = (s / 86_400) as i64;
+            let z = days + 719_468;
+            let era = z.div_euclid(146_097);
+            let doe = z - era * 146_097;
+            let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+            let mp = (5 * doy + 2) / 153;
+            let d = doy - (153 * mp + 2) / 5 + 1;
+            let m = if mp < 10 { mp + 3 } else { mp - 9 };
+            let y = yoe + era * 400 + i64::from(m <= 2);
+            let r = s % 86_400;
+            format!(
+                "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+                r / 3600,
+                r % 3600 / 60,
+                r % 60
+            )
+        };
+        std::fs::write(
+            &schedule,
+            format!(
+                r#"{{"a":[{{"start":"{}","minutes":60,"title":"{title}","subtitle":"Pilot",
+                   "season":2,"episode":5,"categories":["Series"],"rating":"TV-PG",
+                   "description":"Fish & chips"}}]}}"#,
+                t(start)
+            ),
+        )
+        .unwrap();
+    };
+    write_schedule("Morning Show");
+    let text = |guide_bind: Option<SocketAddr>| {
+        plant(
+            dir.path(),
+            &gpu,
+            &format!(
+                "[guide]\nschedule_file = \"{}\"\n[control]\nbind = \"{control}\"\n{}",
+                schedule.display(),
+                guide_bind.map_or(String::new(), |g| format!("guide_bind = \"{g}\"\n"))
+            ),
+        )
+    };
+    let server = Server::start(dir.path(), &gpu, &text(Some(g1)), control);
+    let has = |addr: SocketAddr, want: &str| {
+        wait_for(Duration::from_secs(30), || {
+            http(addr, "GET", "/guide.xml").is_ok_and(|(c, b)| c == 200 && b.contains(want))
+        })
+    };
+
+    // both listeners serve it: the channels, the program with its details
+    let (c, doc) = http(control, "GET", "/guide.xml").unwrap();
+    assert_eq!(c, 200, "{doc}");
+    for want in [
+        "<channel id=\"a\">",
+        "<display-name>20.1 A</display-name>",
+        "<channel id=\"b\">",
+        "<title lang=\"en\">Morning Show</title>",
+        "<sub-title lang=\"en\">Pilot</sub-title>",
+        "<desc lang=\"en\">Fish &amp; chips</desc>",
+        "<episode-num system=\"xmltv_ns\">1.4.</episode-num>",
+        "<value>TV-PG</value>",
+        // b has no schedule: its windows have placeholders, titled with its name
+        "channel=\"b\">\n    <title lang=\"en\">B</title>",
+    ] {
+        assert!(doc.contains(want), "{want}: {doc}");
+    }
+    assert!(has(g1, "Morning Show"));
+    // the guide's listener serves nothing else
+    assert_eq!(http(g1, "GET", "/healthz").unwrap().0, 404);
+    assert_eq!(http(g1, "GET", "/api/state").unwrap().0, 404);
+    assert_eq!(http(g1, "POST", "/api/reload").unwrap().0, 404);
+
+    // an edit of the schedule file reaches it at a rebuild (every 10 s)
+    write_schedule("Evening Show");
+    assert!(has(control, "Evening Show"), "{}", server.log_tail());
+    assert!(has(g1, "Evening Show"));
+
+    // moved by a reload: the old listener closed, the new one serving
+    let r = server.reload(&text(Some(g2)));
+    assert!(r.ok && r.text.contains("guide listener"), "{}", r.text);
+    assert!(closed(g1), "the old guide listener still listens");
+    assert!(has(g2, "Evening Show"));
+    assert!(healthy(control));
+
+    // turned off: nothing listens there; the control API still serves the guide
+    let r = server.reload(&text(None));
+    assert!(r.ok && r.text.contains("guide listener"), "{}", r.text);
+    assert!(closed(g2), "the guide listener still listens");
+    assert!(has(control, "Evening Show"));
+
+    server.stop_and_check(&[]);
+}
+
 fn json(path: &Path) -> serde_json::Value {
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }

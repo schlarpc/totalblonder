@@ -82,6 +82,7 @@ pub(super) struct GpuKeys {
 pub(super) struct ControlKeys {
     pub enabled: O<bool>,
     pub bind: O<String>,
+    pub guide_bind: O<String>,
 }
 
 /// `[state]`.

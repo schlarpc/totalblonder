@@ -140,6 +140,10 @@ pub struct Registry {
     reload: Option<Reload>,
     /// Other `POST` requests, by path ([`Registry::add_action`]).
     actions: Vec<(&'static str, Action)>,
+    /// Other `GET` requests, by path, with their content type ([`Registry::add_page`]).
+    pages: Vec<(&'static str, &'static str, Page)>,
+    /// Serves its pages and nothing else ([`Registry::pages_only`]).
+    pages_only: bool,
 }
 
 /// Series added and retired while the server runs (an audio track a reload adds or takes
@@ -210,6 +214,10 @@ pub type Health = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 /// A reload, carried out when `POST /api/reload` asks: its report, or why none came.
 /// The argument is true for a dry run (`?dry_run=1`): nothing is applied.
 pub type Reload = Arc<dyn Fn(bool) -> Result<crate::reload::Report, String> + Send + Sync>;
+
+/// A page served by `GET` at a path of its own, made when it is asked for: its body, or
+/// `None` while there is nothing to serve yet (answered 503).
+pub type Page = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
 /// A document of the state API made when it is asked for (`/api/state` field `name`).
 pub type Doc = Arc<dyn Fn() -> serde_json::Value + Send + Sync>;
@@ -369,6 +377,29 @@ impl Registry {
         self.docs.push((name, doc));
     }
 
+    /// A registry whose listener serves its pages ([`Registry::add_page`]) and answers 404 to
+    /// everything else: no health, no metrics, no state, no reload, no action.
+    pub fn pages_only() -> Registry {
+        Registry {
+            pages_only: true,
+            ..Registry::default()
+        }
+    }
+
+    /// What its listener is called in the log.
+    fn label(&self) -> &'static str {
+        if self.pages_only {
+            "guide listener"
+        } else {
+            "control API"
+        }
+    }
+
+    /// Serves `page` at `GET path` (a query is not part of the path) as `content_type`.
+    pub fn add_page(&mut self, path: &'static str, content_type: &'static str, page: Page) {
+        self.pages.push((path, content_type, page));
+    }
+
     /// Sets what `GET /api/config` answers: the plan, explained.
     pub fn set_config(&mut self, doc: Doc) {
         self.config = Some(doc);
@@ -444,7 +475,12 @@ fn respond(mut s: TcpStream, reg: &Registry) {
     let req = String::from_utf8_lossy(&buf[..n]);
     let mut parts = req.split_whitespace();
     let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+    let not_found = || ("404 Not Found", "text/plain", "not found\n".to_owned());
     let (status, ctype, body) = match (method, path) {
+        _ if reg.pages_only && method != "GET" => not_found(),
+        ("GET", "/healthz" | "/api/metrics" | "/api/state" | "/api/config") if reg.pages_only => {
+            not_found()
+        }
         ("GET", "/healthz") => ("200 OK", "text/plain", reg.health()),
         ("GET", "/api/metrics") => ("200 OK", "text/plain; version=0.0.4", reg.prometheus()),
         ("GET", "/api/state") => ("200 OK", "application/json", reg.json()),
@@ -452,7 +488,20 @@ fn respond(mut s: TcpStream, reg: &Registry) {
             Some(d) => ("200 OK", "application/json", d().to_string()),
             None => ("404 Not Found", "text/plain", "not found\n".to_owned()),
         },
-        ("GET", _) => ("404 Not Found", "text/plain", "not found\n".to_owned()),
+        ("GET", p) => {
+            let p = p.split_once('?').map_or(p, |(p, _)| p);
+            match reg.pages.iter().find(|(a, _, _)| *a == p) {
+                Some((_, ctype, page)) => match page() {
+                    Some(body) => ("200 OK", *ctype, body),
+                    None => (
+                        "503 Service Unavailable",
+                        "text/plain",
+                        "not ready yet\n".to_owned(),
+                    ),
+                },
+                None => ("404 Not Found", "text/plain", "not found\n".to_owned()),
+            }
+        }
         ("POST", "/api/reload") => {
             let (status, body) = reg.reload(false);
             (status, "application/json", body)
@@ -521,6 +570,7 @@ impl Serving {
 /// Serves the registry on `addr` from a thread of its own, until it is retired or the
 /// process ends. The address is bound when this returns.
 pub fn serve(addr: SocketAddr, reg: Arc<Registry>) -> std::io::Result<Serving> {
+    let label = reg.label();
     let l = TcpListener::bind(addr)?;
     l.set_nonblocking(true)?;
     let retire = Arc::new(AtomicBool::new(false));
@@ -543,9 +593,9 @@ pub fn serve(addr: SocketAddr, reg: Arc<Registry>) -> std::io::Result<Serving> {
                     respond(s, &reg);
                 }
             }
-            tracing::info!(%addr, "control API: this listener is closed");
+            tracing::info!(%addr, "{label}: this listener is closed");
         })?;
-    tracing::info!(%addr, "control API");
+    tracing::info!(%addr, "{label}");
     Ok(Serving { addr, retire })
 }
 
@@ -575,7 +625,7 @@ impl Api {
         let serving = addr.and_then(|a| match serve(a, reg.clone()) {
             Ok(s) => Some(s),
             Err(e) => {
-                tracing::warn!(addr = %a, "control API not started: {e}");
+                tracing::warn!(addr = %a, "{} not started: {e}", reg.label());
                 None
             }
         });
@@ -621,11 +671,14 @@ impl Api {
         };
         let mut fresh = Fresh(fresh);
         let serving = self.serving.clone();
+        let label = self.reg.label();
         Ok(Box::new(move || {
             let new = fresh.0.take();
             match &new {
-                Some(s) => tracing::info!(addr = %s.addr(), "control API: moved here by a reload"),
-                None => tracing::info!("control API: turned off by a reload"),
+                Some(s) => {
+                    tracing::info!(addr = %s.addr(), "{label}: moved here by a reload");
+                }
+                None => tracing::info!("{label}: turned off by a reload"),
             }
             let old =
                 std::mem::replace(&mut *serving.lock().unwrap_or_else(|e| e.into_inner()), new);
@@ -802,26 +855,72 @@ mod tests {
             "# TYPE ts_packets_total counter\nts_packets_total{carrier=\"1\",class=\"null\"} 5\n"
         ));
         assert!(text.contains("program_source{carrier=\"1\",program=\"2\"} 3"));
+        r.add_page(
+            "/guide.xml",
+            "application/xml",
+            Arc::new(|| Some("<tv/>".into())),
+        );
+        r.add_page("/later", "text/plain", Arc::new(|| None));
         let reg = Arc::new(r);
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         let r2 = reg.clone();
         std::thread::spawn(move || {
-            for s in l.incoming().flatten().take(3) {
+            for s in l.incoming().flatten().take(6) {
                 respond(s, &r2);
             }
         });
-        for (path, want) in [
-            ("/healthz", "ok"),
-            ("/api/state", "\"value\":5"),
-            ("/api/config", "\"carriers\""),
+        for (path, status, want) in [
+            ("/healthz", 200, "ok"),
+            ("/api/state", 200, "\"value\":5"),
+            ("/api/config", 200, "\"carriers\""),
+            ("/guide.xml?x=1", 200, "application/xml\r\n"),
+            ("/later", 503, "not ready"),
+            ("/nothing", 404, "not found"),
         ] {
             let mut s = TcpStream::connect(addr).unwrap();
             write!(s, "GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
             let mut out = String::new();
             s.read_to_string(&mut out).unwrap();
-            assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+            assert!(out.starts_with(&format!("HTTP/1.1 {status}")), "{out}");
             assert!(out.contains(want), "{out}");
+        }
+    }
+
+    /// A registry of pages only answers its pages and nothing else.
+    #[test]
+    fn pages_only() {
+        let mut r = Registry::pages_only();
+        r.add_page(
+            "/guide.xml",
+            "application/xml",
+            Arc::new(|| Some("<tv/>".into())),
+        );
+        r.set_reload(Arc::new(|_| Err("never".into())));
+        let reg = Arc::new(r);
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let r2 = reg.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten().take(5) {
+                respond(s, &r2);
+            }
+        });
+        for (req, status) in [
+            ("GET /guide.xml", 200),
+            ("GET /healthz", 404),
+            ("GET /api/state", 404),
+            ("POST /api/reload", 404),
+            ("POST /api/modulator/pause", 404),
+        ] {
+            let mut s = TcpStream::connect(addr).unwrap();
+            write!(s, "{req} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            assert!(
+                out.starts_with(&format!("HTTP/1.1 {status}")),
+                "{req}: {out}"
+            );
         }
     }
 

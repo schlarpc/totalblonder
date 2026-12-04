@@ -999,6 +999,10 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
         m.control = new.control;
         out.beside.control = Some(new.control);
     }
+    if old.guide_api != new.guide_api {
+        m.guide_api = new.guide_api;
+        out.beside.guide_api = Some(new.guide_api);
+    }
     if old.state != new.state {
         m.state.clone_from(&new.state);
         out.beside.state = Some(new.state.clone());
@@ -1706,6 +1710,22 @@ mod tests {
             run(&off, &a).unwrap().beside.control,
             Some("127.0.0.1:8090".parse().ok())
         );
+        // the guide's own listener: on, and off; the control API untouched
+        let guide = a.replace(
+            "[statmux]",
+            "[control]\nguide_bind = \"127.0.0.1:9001\"\n[statmux]",
+        );
+        let p = run(&a, &guide).unwrap();
+        assert_eq!(p.beside.guide_api, Some("127.0.0.1:9001".parse().ok()));
+        assert_eq!(p.beside.control, None);
+        assert!(p.describe().iter().any(|l| l.contains("guide listener")));
+        assert_eq!(run(&guide, &a).unwrap().beside.guide_api, Some(None));
+        // the same address as the control API's is refused
+        let same = a.replace(
+            "[statmux]",
+            "[control]\nguide_bind = \"127.0.0.1:8090\"\n[statmux]",
+        );
+        assert!(crate::config::load(&same).is_err());
         // the state file: named, moved, no longer named
         let s1 = a.replace("[statmux]", "[state]\nfile = \"/s/1.json\"\n[statmux]");
         let s2 = a.replace("[statmux]", "[state]\nfile = \"/s/2.json\"\n[statmux]");

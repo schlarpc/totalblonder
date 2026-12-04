@@ -1654,6 +1654,8 @@ pub struct Plant {
     pub input_clock_locked: bool,
     /// Control API address.
     pub control: Option<std::net::SocketAddr>,
+    /// The guide's own listener (`[control] guide_bind`): `GET /guide.xml` only.
+    pub guide_api: Option<std::net::SocketAddr>,
     /// The state file: table versions and the source ids given out (`[state] file`, by
     /// default in the state directory); `None`: nothing is kept across restarts.
     pub state: Option<PathBuf>,

@@ -73,3 +73,4 @@ pub mod tables;
 pub mod telemetry;
 pub mod time;
 pub mod video;
+pub mod xmltv;

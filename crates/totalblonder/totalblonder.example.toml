@@ -182,7 +182,10 @@ ladder_1440 = false           # true: a 1080-line program's default ladder has 1
 
 [control]
 enabled = true
-bind = "127.0.0.1:8090"       # /healthz, /api/metrics, /api/state, /api/config (no authentication)
+bind = "127.0.0.1:8090"       # /healthz, /api/metrics, /api/state, /api/config, /guide.xml
+                              # (no authentication: whoever reaches it can reload)
+# guide_bind = "0.0.0.0:8091" # a listener of its own that serves GET /guide.xml (the guide as
+                              # XMLTV, for a DVR such as Plex) and nothing else
 
 [state]
 # file = "/var/lib/totalblonder/state.json"   # table versions and the source ids given out

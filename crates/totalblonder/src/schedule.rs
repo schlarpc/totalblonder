@@ -634,6 +634,7 @@ mod tests {
             now,
             leap,
             &GuideConfig::default(),
+            &[],
             [("fed", &p[0]), ("file", &p[1])]
                 .into_iter()
                 .map(|(id, p)| (Channel::of(id, tsid, p), f.programs(id))),

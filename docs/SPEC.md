@@ -1213,8 +1213,23 @@ they keep incrementing across restarts (standards-digest §1.3).
   spans windows appears in each with the same `event_id`. Events are sorted and do not overlap
   (standards-digest §3.5).
 - Event source: the control plane holds a schedule per service (§13.1). A service with no
-  schedule gets one generated event per window titled with the service name, so the guide is
-  never blank **[proposed]**.
+  schedule gets one generated event per window titled with the channel's short name, so the
+  guide is never blank **[built]**.
+- **One model, several views [built 2026-12-04].** The guide is one model in the server
+  (`guide.rs`): a program is what its source said (the schedule file, an HLS input's date
+  ranges), checked and bounded once, its text kept whole (400 characters of title, 8,000 of
+  description) with its details (the episode's title, season and episode, categories, date,
+  first showing or repeat, image). At each table rebuild the table thread makes the guide of
+  every channel of the plant, and from that one value come each carrier's EIT and ETT
+  (cut to what the tables carry: 96 code units of title, 1,000 of description, the 20-bit
+  length, the event id from the start minute; the season, episode and episode title at the
+  head of the ETT text, since A/65 has no field for them), each PMT's rating of the event on
+  air, and the XMLTV document (§13.1 `GET /guide.xml`): the EIT's events and placeholders,
+  every event after its last window, the text whole. A channel's guide keeps programs in
+  start order, none overlapping another, none starting in the minute another starts in (the
+  event id); the rest is counted (`tables.cycle` `guide.programs_left_out`).
+- Not built: the genre descriptor (A/65 §6.9.13, tag 0xAB). Its codes are A/65 Table 6.20,
+  which `docs/notes` does not have; the categories reach XMLTV only.
 - Text is one string, language `eng`, uncompressed Latin-1 (standards-digest §3.8).
 - `ETT_table_id_extension`: the standard requires unique values but warns that non-zero values
   break some receivers (standards-digest §3.6). It is a configuration switch, default unique,
@@ -3650,8 +3665,12 @@ every case. **Built:** `GET /healthz`, `GET /api/metrics`, `GET /api/state`
 and `GET /api/config` (the plan the server runs, as `--check --explain` prints it, §13.2, with
 its reload generation and the last reload's report), `POST /api/reload` (§13.4),
 `POST /api/program/<id>/source?force=standby|slate|auto` (§9.5),
-`POST /api/modulator/pause` and `/resume` (§10.1), and `POST /api/gpu/calibrate` (§5.6)
-(`control.rs`). **Proposed:** the rest of the list below, among them
+`POST /api/modulator/pause` and `/resume` (§10.1), `POST /api/gpu/calibrate` (§5.6), and
+`GET /guide.xml` (the guide as XMLTV, §7.5; `xmltv.rs`) (`control.rs`). `[control]
+guide_bind` is a second listener that serves `GET /guide.xml` and answers 404 to everything
+else, so a DVR on the network can read the guide while the control API stays on loopback; a
+reload moves it or turns it off as it does the control API's (§13.4, class *beside*), and
+it may not be the control API's own address. **Proposed:** the rest of the list below, among them
 the other control endpoints.
 
 ```
@@ -3660,6 +3679,7 @@ GET   /api/carriers                      per carrier: rate, null share, programs
 GET   /api/carriers/{c}/programs/{p}     source in use, encoder, rate cap, queue depths
 POST  /api/carriers/{c}/programs/{p}/source   { "force": "live" | "standby" | "slate" | null }
 GET   /api/services                      lineup: name, channel, source_id, placement
+GET   /guide.xml                         the guide as XMLTV [built]
 GET   /api/services/{id}/events          guide schedule for one service
 PUT   /api/services/{id}/events          replace the schedule (title, start, length, text, rating)
 POST  /api/services/{id}/now             "now/next" update from a live producer

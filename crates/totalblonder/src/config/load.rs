@@ -455,6 +455,22 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
     );
     let bind = socket(&l, &bind)?;
     let control = control_on.then_some(bind);
+    // The guide's own listener: `GET /guide.xml` and nothing else, so a DVR on the network
+    // can read the guide without the control API being served to it.
+    let guide_api = match &f.control.guide_bind {
+        Some(s) => {
+            let l = lc.key("guide_bind").at(s.span());
+            let a = socket(&l, s.get_ref())?;
+            if control == Some(a) {
+                return Err(l.err(format!(
+                    "{a} is the control API's own address: the guide is served there already \
+                     (GET /guide.xml); guide_bind is for an address of its own"
+                )));
+            }
+            Some(a)
+        }
+        None => None,
+    };
     let state = match &f.state.file {
         Some(s) => Some(PathBuf::from(s.get_ref())),
         None => {
@@ -934,6 +950,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
         spare_cpu_cores,
         input_clock_locked,
         control,
+        guide_api,
         state,
         device,
         schedule,

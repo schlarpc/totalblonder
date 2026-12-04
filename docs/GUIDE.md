@@ -674,7 +674,8 @@ input) counts such tracks. Streams without a language label fill the tracks in o
 
 ## 7. The program guide
 
-TVs show a guide of up to 16 days. Each program's events come from one of two places. If the
+TVs show a guide of up to 16 days, and the server serves the same guide as XMLTV for Plex
+and other DVRs (§7.4). Each program's events come from one of two places. If the
 program's input publishes events (an HLS input, §7.2), those win; otherwise the schedule file
 is used. Without either, the guide shows the channel name in each three-hour window
 (`[tuning.guide] placeholders`).
@@ -764,6 +765,42 @@ your own comes near it. The longest US rating takes 16 bytes. Each rating system
 75 bytes plus 2 for each dimension. An audio track takes 29 bytes, and 10 more plus its
 `label` if it has one; captions take 9 bytes for the first caption service. If the server
 refuses a lineup, use fewer audio tracks, shorter labels or fewer rating systems.
+
+### 7.4 The guide for Plex and other DVRs (XMLTV)
+
+A DVR that tunes the carriers with an HDHomeRun (Plex, Jellyfin, Emby, Channels) cannot read
+the guide in the signal. It looks for listings on the Internet, which do not know these
+channels. Give it the server's guide as an XMLTV document instead:
+
+```
+GET http://<control API>/guide.xml
+```
+
+The document is the guide the TVs have, made from the same events at the same moment: the
+schedule file's and the HLS inputs' events, the placeholders where a window has none, and the
+details the TVs cannot show (the episode's title, season and episode, categories, date,
+first showing or repeat, image). The text is whole: a title up to 400 characters, a
+description up to 8,000. It also has every event after the TVs' last window (`length_h`).
+The server makes it again on each request from the guide of the last table rebuild (every
+10 s). Channels that are hidden from the guide are left out.
+
+Each channel's `id` is its program id; its names are `20.1 NEWS`, `20.1`, `NEWS` and the
+long name. Plex matches them to the HDHomeRun's channels by number.
+
+The control API listens on `127.0.0.1:8090` by default, and anyone who reaches it can
+reload the server. To serve the guide to another machine without opening the control API,
+give the guide a listener of its own. It serves `GET /guide.xml` and nothing else:
+
+```toml
+[control]
+guide_bind = "0.0.0.0:8091"
+```
+
+In Plex: **Settings → Live TV & DVR → Set up Plex DVR**. Choose the HDHomeRun. When Plex asks
+for a guide, choose **Have an XMLTV guide on your server? Click here to use that instead**,
+enter `http://<server>:8091/guide.xml`, and check that each channel is matched to itself.
+Plex reads the guide again on its own schedule; **Refresh Guide** in the DVR's settings
+reads it at once.
 
 ## 8. Bit rate: the statmux
 

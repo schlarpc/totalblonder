@@ -590,6 +590,8 @@ pub struct Guide {
     /// Programs the sources gave that a channel's guide left out (overlapping one before, or
     /// starting in its minute).
     pub left_out: u32,
+    /// The rating systems of our own, for their names.
+    pub ratings: Vec<tb_psip::rating::RatingSystem>,
 }
 
 /// The guide the tables were last built from, for its readers (the XMLTV document).
@@ -601,6 +603,7 @@ impl Guide {
         now: GpsSeconds,
         leap: LeapSeconds,
         guide: &tb_psip::build::GuideConfig,
+        ratings: &[tb_psip::rating::RatingSystem],
         channels: impl IntoIterator<Item = (Channel, Vec<Program>)>,
     ) -> Guide {
         let mut left_out = 0;
@@ -619,6 +622,7 @@ impl Guide {
             placeholders: guide.placeholders,
             channels,
             left_out,
+            ratings: ratings.to_vec(),
         }
     }
 
@@ -874,6 +878,7 @@ mod tests {
             now,
             LEAP,
             &cfg,
+            &[],
             [(
                 ch,
                 vec![

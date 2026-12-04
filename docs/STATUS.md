@@ -167,7 +167,7 @@ thread, table builder with version persistence, the guide from a schedule file o
 date ranges, slate, live and standby sources through mapper, frame clock and fallback (live →
 standby → slate), film mode per program, statmux and step-down under overload, the modulator
 supervisor, the continuous self-check (`tb-ts-verify` on every carrier, findings in the
-metrics), control API (`/healthz`, `/api/metrics`, `/api/state`, `/api/config`),
+metrics), control API (`/healthz`, `/api/metrics`, `/api/state`, `/api/config`, `/guide.xml`),
 OpenTelemetry export, offline mode on a virtual clock, a clean stop on SIGTERM (the last GOP
 whole, every queued access unit sent), and a NixOS module. Measured: [`SERVER.md`](SERVER.md)
 §7.
@@ -2828,6 +2828,24 @@ a trap that starts it again, on 2026-12-04 UTC: 08:16:11 to 08:16:21, 08:17:10 t
 12:27:05 and 12:36:22 to 12:59:11, about 1 h 45 min in all; active and ticking after
 each. The hour's idle test ran beside production (two idle contexts, 186 MiB of the
 card). Disk: 18 GB free at the end, 15 GB at the least.
+
+### 1.6y The guide as one model, and as XMLTV (2026-12-04) **[built; run in a real-time server on bagel; not yet read by Plex]**
+
+The guide is one model (`guide.rs`, SPEC §7.5): the schedule file and the HLS inputs give
+programs checked and bounded once, with their details (episode title, season and episode,
+categories, date, first showing or repeat, image); each table rebuild makes the plant's guide
+from them, and the EITs, the PMTs' ratings and the XMLTV document (`GET /guide.xml` on the
+control API and on `[control] guide_bind`, a listener that serves nothing else) are views of
+that one value. Placeholders are titled with the channel's short name in every case (before,
+with a schedule file or an HLS feed they had the program id in capitals). The EIT is as
+before except: the episode heads the ETT text (`S2 E5 · Pilot: …`); an event whose title has
+no text is refused. Verified: unit tests of the model, the schedule file's and the HLS date
+ranges' details, the document (byte for byte, and valid against `xmltv.dtd` from the XMLTV
+project by `xmllint --dtdvalid`), the pages-only listener, the reload plan; a rebuild returns
+the guide its tables were built from; `reload_beside::the_guide_is_served_as_xmltv` (the real
+binary in real time: both listeners serve the schedule's program, an edit of the file reaches
+them, a reload moves the guide's listener and turns it off). Not yet: Plex reading it from the
+plant; the genre descriptor (SPEC §7.5).
 
 ### 1.7 The modulator
 

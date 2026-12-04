@@ -128,6 +128,7 @@ pub fn json(plant: &Plant) -> Value {
         "guide": format!("{:?}", plant.guide),
         "state_file": plant.state.as_ref().map(|s| s.display().to_string()),
         "control": plant.control.map(|a| a.to_string()),
+        "guide_api": plant.guide_api.map(|a| a.to_string()),
         "modulator": plant.device.as_ref().map(|d| json!({
             "url": d.base_url,
             "mode": format!("{:?}", d.supervisor.mode),

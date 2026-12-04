@@ -446,6 +446,8 @@ pub struct TablesSetup {
     pub reload: Option<TablesMailbox>,
     /// Carriers a reload adds, if the server takes reloads.
     pub joins: Option<TableJoins>,
+    /// Where each rebuild's guide is published, for its readers (`GET /guide.xml`).
+    pub published: Option<crate::guide::GuideSlot>,
 }
 
 /// Rebuilds every `period` of process time until the clock stops, saving versions to the
@@ -465,6 +467,7 @@ pub fn run(mut targets: Vec<TableTarget>, setup: TablesSetup, clock: &dyn Clock)
         make_schedule,
         reload,
         joins,
+        published,
     } = setup;
     let mut schedule = make_schedule(schedule_path.clone(), &ratings);
     let mut t = clock.now();
@@ -516,7 +519,7 @@ pub fn run(mut targets: Vec<TableTarget>, setup: TablesSetup, clock: &dyn Clock)
         if t >= due {
             let unix = clock.unix_nanos_at(t).div_euclid(1_000_000_000) as i64;
             // (the file does not change during the build and its save)
-            file.with(|f| {
+            let built = file.with(|f| {
                 rebuild(
                     &mut targets,
                     &guide,
@@ -525,8 +528,11 @@ pub fn run(mut targets: Vec<TableTarget>, setup: TablesSetup, clock: &dyn Clock)
                     unix,
                     f,
                     schedule.as_mut(),
-                );
+                )
             });
+            if let (Some(slot), Some(g)) = (&published, built) {
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::new(g));
+            }
             due = t + period.max(HZ);
         }
         t = (t + HZ / 20).min(due);
@@ -567,6 +573,7 @@ pub fn rebuild(
             now,
             leap,
             guide,
+            ratings,
             targets.iter().flat_map(|c| {
                 let tsid = c.lineup.tsid();
                 c.services
@@ -741,6 +748,59 @@ mod tests {
         assert_eq!(targets.len(), 1, "the carrier that ended is dropped, alone");
         assert!(std::sync::Arc::ptr_eq(&targets[0].tables, &kept));
         assert!(matches!(new_rx.try_recv(), Ok(CarrierMsg::Tables(_))));
+    }
+
+    /// One rebuild makes one guide: the carrier's EIT and the XMLTV document are made from
+    /// it, and list the same program the sources gave.
+    #[test]
+    fn a_rebuild_returns_the_guide_its_tables_were_built_from() {
+        let plant = crate::config::load(crate::config::tests::EXAMPLE).unwrap();
+        let c = &plant.carriers[0];
+        let (tx, rx) = std::sync::mpsc::sync_channel(4);
+        let mut targets = vec![TableTarget {
+            id: c.id,
+            lineup: c.lineup.clone(),
+            tx,
+            tables: crate::on_air::CarrierTables::new(c, Versions::new()),
+            services: c.programs.iter().map(|p| p.service.clone()).collect(),
+        }];
+        let unix = 1_800_000_000;
+        let service = c.programs[0].service.clone();
+        let feeds = crate::schedule::Feeds::default();
+        let program = crate::schedule::entry(
+            crate::guide::Draft {
+                start_unix: unix - 60,
+                seconds: 1800,
+                title: "Fed & shown",
+                ..Default::default()
+            },
+            Some("TV-PG"),
+            plant.leap,
+        )
+        .unwrap();
+        feeds.lock().unwrap().insert(service.clone(), vec![program]);
+        let mut schedule = crate::schedule::ScheduleFile::feeds_only(feeds);
+        let g = rebuild(
+            &mut targets,
+            &plant.guide,
+            &plant.ratings,
+            plant.leap,
+            unix,
+            None,
+            Some(&mut schedule),
+        )
+        .unwrap();
+        assert!(matches!(rx.try_recv(), Ok(CarrierMsg::Tables(_))));
+        let tsid = c.lineup.tsid();
+        let (s, _) = g.eit_schedules(tsid);
+        assert_eq!(s[0].events()[0].title.as_str(), "Fed & shown");
+        assert!(g.current_rating(tsid, &service, g.now).is_some());
+        let doc = crate::xmltv::document(&g);
+        assert!(
+            doc.contains("<title lang=\"en\">Fed &amp; shown</title>"),
+            "{doc}"
+        );
+        assert!(doc.contains("<value>TV-PG</value>"), "{doc}");
     }
 
     #[test]
