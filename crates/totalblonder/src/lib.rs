@@ -46,6 +46,7 @@ pub mod decode;
 pub mod devconv;
 pub mod device;
 pub mod encode;
+pub mod guide;
 pub mod hls_input;
 pub mod ids;
 pub mod ingest;

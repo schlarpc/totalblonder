@@ -8,7 +8,7 @@ use std::sync::mpsc::SyncSender;
 
 use tb_psip::build::{GuideConfig, build_on_air};
 use tb_psip::gps::{GpsSeconds, LeapSeconds};
-use tb_psip::guide::{Schedule, Trimmed};
+use tb_psip::guide::Trimmed;
 use tb_psip::lineup::Carrier;
 use tb_psip::version::{Key, Stored, Versions};
 use tb_ts::section::Version;
@@ -546,7 +546,7 @@ pub fn rebuild(
     unix: i64,
     file: Option<&StateFile>,
     mut schedule: Option<&mut crate::schedule::ScheduleFile>,
-) {
+) -> Option<crate::guide::Guide> {
     // One wide event per rebuild: what was read, built and handed over, and how long it took.
     let cycle = tb_telemetry::wide!("tables.cycle", carriers = targets.len());
     if let Some(s) = schedule.as_mut() {
@@ -559,39 +559,48 @@ pub fn rebuild(
         }
     }
     let mut gone = Vec::new();
-    if let Some(now) = GpsSeconds::from_unix(unix, leap) {
+    // The guide of every carrier's channels, from what the sources give now: the one model
+    // the EITs, the PMTs' ratings and the XMLTV document are made from (`crate::guide`).
+    let model = GpsSeconds::from_unix(unix, leap).map(|now| {
+        let schedule = schedule.as_deref();
+        crate::guide::Guide::new(
+            now,
+            leap,
+            guide,
+            targets.iter().flat_map(|c| {
+                let tsid = c.lineup.tsid();
+                c.services
+                    .iter()
+                    .zip(c.lineup.programs())
+                    .map(move |(id, p)| {
+                        let programs = schedule.map(|s| s.programs(id)).unwrap_or_default();
+                        (crate::guide::Channel::of(id, tsid, p), programs)
+                    })
+            }),
+        )
+    });
+    if let Some(model) = &model {
+        let now = model.now;
+        if model.left_out > 0 {
+            cycle.add("guide.programs_left_out", u64::from(model.left_out));
+        }
         for c in targets.iter_mut() {
-            let (lineup, (schedules, trimmed)) = match &schedule {
-                Some(s) => {
-                    let svc: Vec<(String, tb_psip::lineup::SourceId, String)> = c
-                        .services
-                        .iter()
-                        .zip(c.lineup.programs())
-                        .map(|(id, p)| {
-                            (id.clone(), p.channel.source_id, p.channel.short_name.text())
-                        })
-                        .collect();
-                    // The PMT carries the current event's rating (SCTE 54 §7.9.3.11).
-                    let programs: Vec<_> = c
-                        .lineup
-                        .programs()
-                        .iter()
-                        .zip(&c.services)
-                        .map(|(p, id)| {
-                            let mut p = p.clone();
-                            p.rating = s.current_rating(id, now);
-                            p
-                        })
-                        .collect();
-                    let lineup = tb_psip::lineup::Carrier::new(c.lineup.tsid(), programs)
-                        .unwrap_or_else(|_| c.lineup.clone());
-                    (lineup, s.schedules(&svc, leap))
-                }
-                None => (
-                    c.lineup.clone(),
-                    (Vec::<Schedule>::new(), Trimmed::default()),
-                ),
-            };
+            let tsid = c.lineup.tsid();
+            // The PMT carries the current event's rating (SCTE 54 §7.9.3.11).
+            let programs: Vec<_> = c
+                .lineup
+                .programs()
+                .iter()
+                .zip(&c.services)
+                .map(|(p, id)| {
+                    let mut p = p.clone();
+                    p.rating = model.current_rating(tsid, id, now);
+                    p
+                })
+                .collect();
+            let lineup =
+                tb_psip::lineup::Carrier::new(tsid, programs).unwrap_or_else(|_| c.lineup.clone());
+            let (schedules, trimmed) = model.eit_schedules(tsid);
             if trimmed != Trimmed::default() {
                 cycle
                     .add("guide.events_trimmed", u64::from(trimmed.events))
@@ -691,6 +700,7 @@ pub fn rebuild(
         }
     }
     drop(cycle);
+    model
 }
 
 #[cfg(test)]

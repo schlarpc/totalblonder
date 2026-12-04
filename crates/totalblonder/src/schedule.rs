@@ -23,20 +23,18 @@
 //!
 //! A malformed file is reported and the last good one is kept.
 //!
-//! Every event, from the file or from an input, is made by [`event`], whose result holds only
-//! what the tables can carry (`tb_psip::guide`): no text or length from outside can make a
-//! table that does not build.
+//! Every event, from the file or from an input, is a [`crate::guide::Program`], checked and
+//! bounded when it is made; each view of the guide cuts it to what that view carries (the
+//! EIT: `Program::eit_event`), so no text or length from outside can make a table that does
+//! not build.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use tb_psip::descriptor::Descriptor;
-use tb_psip::gps::{GpsSeconds, LeapSeconds};
-use tb_psip::guide::{Event, Schedule, Trimmed};
-use tb_psip::lineup::SourceId;
+use tb_psip::gps::LeapSeconds;
 use tb_psip::rating::{Advisory, Dlsv, Lsv, Mpaa, RatingSystem, RegionRating, UsRating};
-use tb_psip::tables::{EventId, EventLength};
-use tb_psip::text::{Description, Title};
+
+use crate::guide::{Draft, Program};
 
 /// Parses a US rating label into a permitted message (CTA-766-D Table 3).
 pub fn parse_rating(s: &str) -> Option<UsRating> {
@@ -91,24 +89,15 @@ pub fn parse_rating(s: &str) -> Option<UsRating> {
     })
 }
 
-/// One parsed event with its rating (for the PMT of the current event).
-#[derive(Debug, Clone)]
-pub struct Entry {
-    /// The event.
-    pub event: Event,
-    /// Its rating, if rated.
-    pub rating: Option<Advisory>,
-}
-
 /// Guide events that inputs publish for the services they feed (an HLS input's
 /// `EXT-X-DATERANGE`s): by service id. A service with events here takes them instead of the
 /// schedule file's.
-pub type Feeds = std::sync::Arc<std::sync::Mutex<HashMap<String, Vec<Entry>>>>;
+pub type Feeds = std::sync::Arc<std::sync::Mutex<HashMap<String, Vec<Program>>>>;
 
 /// Reads and keeps the schedule file, and consults the inputs' [`Feeds`].
 pub struct ScheduleFile {
     path: Option<PathBuf>,
-    last: HashMap<String, Vec<Entry>>,
+    last: HashMap<String, Vec<Program>>,
     ratings: Vec<RatingSystem>,
     feeds: Feeds,
     /// The configured services (`None`: not given, nothing is checked).
@@ -126,53 +115,26 @@ pub fn entry(
     description: Option<&str>,
     rating: Option<&str>,
     leap: LeapSeconds,
-) -> Result<Entry, String> {
-    let gps = GpsSeconds::from_unix(start_unix, leap).ok_or("start out of range")?;
+) -> Result<Program, String> {
     let us = match rating {
         Some(r) => Some(
             parse_rating(r).ok_or_else(|| format!("rating {r:?} is not a permitted US rating"))?,
         ),
         None => None,
     };
-    let advisory = Advisory {
-        us,
-        regions: Vec::new(),
-    };
-    event(gps, u64::from(seconds), title, description, advisory)
-}
-
-/// The one place a guide event is made, for the file and for the inputs. The title and the
-/// description are cut to what a guide carries, and a length past the EIT's 20-bit field to
-/// that field's largest value (`tb_psip`'s `Title`, `Description`, `EventLength`); a length of
-/// zero and an advisory that cannot be written are refused.
-fn event(
-    start: GpsSeconds,
-    seconds: u64,
-    title: &str,
-    description: Option<&str>,
-    advisory: Advisory,
-) -> Result<Entry, String> {
-    if seconds == 0 {
-        return Err("length must be at least 1 s".into());
-    }
-    let length = EventLength::clamped(u32::try_from(seconds).unwrap_or(u32::MAX));
-    advisory.check().map_err(|e| e.to_string())?;
-    let rating = (!advisory.is_empty()).then_some(advisory);
-    let mut descriptors = Vec::new();
-    if let Some(r) = &rating {
-        descriptors.push(Descriptor::ContentAdvisory(r.clone()));
-    }
-    Ok(Entry {
-        event: Event {
-            id: EventId::wrapping(start.0 / 60),
-            start,
-            length,
-            title: Title::new(title),
-            description: description.map(Description::new),
-            descriptors,
+    Program::new(
+        Draft {
+            start_unix,
+            seconds: u64::from(seconds),
+            title,
+            description,
+            rating: Advisory {
+                us,
+                regions: Vec::new(),
+            },
         },
-        rating,
-    })
+        leap,
+    )
 }
 
 fn parse_time(s: &str) -> Option<i64> {
@@ -251,8 +213,8 @@ impl ScheduleFile {
         self
     }
 
-    /// The events of `service`: the inputs' if they have any, else the file's.
-    fn events(&self, service: &str) -> Vec<Entry> {
+    /// The programs of `service`: the inputs' if they have any, else the file's.
+    pub fn programs(&self, service: &str) -> Vec<Program> {
         let fed = self
             .feeds
             .lock()
@@ -302,42 +264,11 @@ impl ScheduleFile {
         });
         self.last.len() + fed
     }
-
-    /// The schedules of `services` (service id, source id, name), and what they left out of
-    /// the events (`tb_psip::guide::Schedule::new`). `leap` places the guide's windows.
-    pub fn schedules(
-        &self,
-        services: &[(String, SourceId, String)],
-        leap: LeapSeconds,
-    ) -> (Vec<Schedule>, Trimmed) {
-        let mut all = Trimmed::default();
-        let schedules = services
-            .iter()
-            .map(|(id, src, name)| {
-                let events = self.events(id).into_iter().map(|e| e.event).collect();
-                let (s, t) = Schedule::new(*src, name, events, leap);
-                all.events += t.events;
-                all.descriptions += t.descriptions;
-                s
-            })
-            .collect();
-        (schedules, all)
-    }
-
-    /// The rating of the event of `service` airing at `now`, if any.
-    pub fn current_rating(&self, service: &str, now: GpsSeconds) -> Option<Advisory> {
-        self.events(service).iter().find_map(|e| {
-            let s = e.event.start.0;
-            (s <= now.0 && u64::from(now.0) < e.event.end())
-                .then(|| e.rating.clone())
-                .flatten()
-        })
-    }
 }
 
 /// The services of a parsed schedule that are not among `known`, sorted.
 pub fn unknown_services(
-    m: &HashMap<String, Vec<Entry>>,
+    m: &HashMap<String, Vec<Program>>,
     known: Option<&std::collections::HashSet<String>>,
 ) -> Vec<String> {
     let Some(known) = known else {
@@ -349,7 +280,7 @@ pub fn unknown_services(
 }
 
 /// Parses the JSON text of a schedule file whose events use no rating system of our own.
-pub fn parse(text: &str, leap: LeapSeconds) -> Result<HashMap<String, Vec<Entry>>, String> {
+pub fn parse(text: &str, leap: LeapSeconds) -> Result<HashMap<String, Vec<Program>>, String> {
     parse_with(text, leap, &[])
 }
 
@@ -413,7 +344,7 @@ pub fn parse_with(
     text: &str,
     leap: LeapSeconds,
     systems: &[RatingSystem],
-) -> Result<HashMap<String, Vec<Entry>>, String> {
+) -> Result<HashMap<String, Vec<Program>>, String> {
     let v: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
     let obj = v
         .as_object()
@@ -431,7 +362,6 @@ pub fn parse_with(
                 .and_then(|x| x.as_str())
                 .ok_or_else(|| at("start"))?;
             let unix = parse_time(start).ok_or_else(|| at("start is not RFC 3339"))?;
-            let gps = GpsSeconds::from_unix(unix, leap).ok_or_else(|| at("start out of range"))?;
             let secs = e
                 .get("seconds")
                 .and_then(serde_json::Value::as_u64)
@@ -457,16 +387,19 @@ pub fn parse_with(
                 None => Vec::new(),
             };
             let description = e.get("description").and_then(|x| x.as_str());
-            let advisory = Advisory { us, regions };
-            list.push(event(gps, secs, title, description, advisory).map_err(|m| at(&m))?);
+            let draft = Draft {
+                start_unix: unix,
+                seconds: secs,
+                title,
+                description,
+                rating: Advisory { us, regions },
+            };
+            list.push(Program::new(draft, leap).map_err(|m| at(&m))?);
         }
-        list.sort_by_key(|e| e.event.start);
+        list.sort_by_key(Program::start);
         for w in list.windows(2) {
-            if u64::from(w[1].event.start.0) < w[0].event.end() {
-                return Err(format!(
-                    "{service}: events overlap at {}",
-                    w[1].event.start.0
-                ));
+            if u64::from(w[1].start().0) < w[0].end() {
+                return Err(format!("{service}: events overlap at {}", w[1].start().0));
             }
         }
         out.insert(service.clone(), list);
@@ -477,6 +410,8 @@ pub fn parse_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tb_psip::descriptor::Descriptor;
+    use tb_psip::gps::GpsSeconds;
 
     /// Events of a service the configuration does not have are named (and warned about once
     /// on reload), instead of going nowhere quietly.
@@ -538,15 +473,18 @@ mod tests {
         .unwrap();
         let w = &m["wall"];
         assert_eq!(w.len(), 2);
-        assert_eq!(w[0].event.title, Title::new("A"));
-        assert_ne!(w[0].event.id, w[1].event.id);
+        assert_eq!(w[0].title().as_str(), "A");
+        assert_ne!(w[0].eit_event().id, w[1].eit_event().id);
         assert!(parse(r#"{"x":[{"start":"2026-11-26T20:00:00Z","minutes":90,"title":"A"},{"start":"2026-11-26T21:00:00Z","minutes":60,"title":"B"}]}"#, leap).is_err());
         assert!(parse(r#"{"x":[{"start":"2026-11-26T20:00:00Z","minutes":9,"title":"A","rating":"TV-MA-D"}]}"#, leap).is_err());
         let mut f = ScheduleFile::new(PathBuf::from("/nonexistent"));
         f.last = m;
         let now = GpsSeconds::from_unix(parse_time("2026-11-26T21:30:00Z").unwrap(), leap).unwrap();
         assert_eq!(
-            f.current_rating("wall", now),
+            f.programs("wall")
+                .iter()
+                .find(|p| p.airs_at(now))
+                .and_then(|p| p.rating().cloned()),
             Some(
                 UsRating::TvMa(Lsv {
                     l: true,
@@ -564,7 +502,10 @@ mod tests {
     /// carry, and the carrier's whole table set builds from them with nothing left out.
     #[test]
     fn hostile_text_and_lengths_are_cut_and_the_tables_build() {
+        use crate::guide::{Channel, Guide};
         use tb_psip::build::{GuideConfig, Skipped, TableKind, build};
+        use tb_psip::guide::Trimmed;
+        use tb_psip::tables::EventLength;
         use tb_psip::text::{DESCRIPTION_UNITS, TITLE_UNITS};
         let leap = LeapSeconds(18);
         let t0 = parse_time("2026-11-26T20:00:00Z").unwrap();
@@ -587,11 +528,14 @@ mod tests {
         )
         .unwrap();
         for list in [&fed, &file["file"]] {
-            assert_eq!(list[0].event.title.as_str(), "x".repeat(TITLE_UNITS));
-            assert_eq!(list[1].event.title.as_str(), "\u{65e5}".repeat(TITLE_UNITS));
-            assert_eq!(list[2].event.length, EventLength::MAX);
+            assert_eq!(list[0].eit_event().title.as_str(), "x".repeat(TITLE_UNITS));
+            assert_eq!(
+                list[1].eit_event().title.as_str(),
+                "\u{65e5}".repeat(TITLE_UNITS)
+            );
+            assert_eq!(list[2].eit_event().length, EventLength::MAX);
         }
-        let d = fed[0].event.description.as_ref().unwrap();
+        let d = fed[0].eit_event().description.unwrap();
         assert_eq!(d.units(), DESCRIPTION_UNITS);
 
         let feeds = Feeds::default();
@@ -601,13 +545,19 @@ mod tests {
         let plant = crate::config::load(crate::config::tests::EXAMPLE).unwrap();
         let lineup = plant.carriers[0].lineup.clone();
         let p = lineup.programs();
-        let services = [
-            ("fed".to_owned(), p[0].channel.source_id, "FED".to_owned()),
-            ("file".to_owned(), p[1].channel.source_id, "FILE".to_owned()),
-        ];
-        let (schedules, trimmed) = f.schedules(&services, leap);
-        assert_eq!(trimmed, Trimmed::default());
         let now = GpsSeconds::from_unix(t0 + 60, leap).unwrap();
+        let tsid = lineup.tsid();
+        let guide = Guide::new(
+            now,
+            leap,
+            &GuideConfig::default(),
+            [("fed", &p[0]), ("file", &p[1])]
+                .into_iter()
+                .map(|(id, p)| (Channel::of(id, tsid, p), f.programs(id))),
+        );
+        assert_eq!(guide.left_out, 0);
+        let (schedules, trimmed) = guide.eit_schedules(tsid);
+        assert_eq!(trimmed, Trimmed::default());
         let mut v = tb_psip::version::Versions::new();
         let set = build(
             &lineup,
@@ -678,7 +628,7 @@ mod tests {
             &sys,
         )
         .unwrap();
-        let a = m["anime"][0].rating.clone().unwrap();
+        let a = m["anime"][0].rating().cloned().unwrap();
         assert_eq!(a.us, Some(UsRating::Tv14(Dlsv::default())));
         assert_eq!(
             a.regions,
@@ -696,10 +646,10 @@ mod tests {
             ]
         );
         assert!(matches!(
-            &m["anime"][0].event.descriptors[..],
+            &m["anime"][0].eit_event().descriptors[..],
             [Descriptor::ContentAdvisory(x)] if *x == a
         ));
-        let b = m["anime"][1].rating.clone().unwrap();
+        let b = m["anime"][1].rating().cloned().unwrap();
         assert_eq!(b.us, None);
         assert_eq!(b.regions[0].description, "just a vibe");
         let bad = |ratings: &str| {

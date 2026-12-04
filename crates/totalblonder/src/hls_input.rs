@@ -718,30 +718,31 @@ impl GuideTarget {
                 Err(e) => tracing::warn!(id = r.id, "HLS input: date range not in the guide: {e}"),
             }
         }
-        entries.sort_by_key(|e| e.event.start.0);
+        entries.sort_by_key(crate::guide::Program::start);
         // Overlaps are not allowed in a guide: a later event starts after the earlier ends.
-        entries.dedup_by(|b, a| u64::from(b.event.start.0) < a.event.end());
-        // Event ids come from the start minute (`schedule`), so two events may not start in
-        // the same minute (a bumper next to an episode): the longer one stays.
-        let mut kept: Vec<crate::schedule::Entry> = Vec::with_capacity(entries.len());
+        entries.dedup_by(|b, a| u64::from(b.start().0) < a.end());
+        // Event ids come from the start minute (`guide::Program::eit_event`), so two events
+        // may not start in the same minute (a bumper next to an episode): the longer one
+        // stays.
+        let mut kept: Vec<crate::guide::Program> = Vec::with_capacity(entries.len());
         for e in entries {
             match kept.last_mut() {
-                Some(last) if last.event.start.0 / 60 == e.event.start.0 / 60 => {
-                    if e.event.length > last.event.length {
+                Some(last) if last.start().0 / 60 == e.start().0 / 60 => {
+                    if e.seconds() > last.seconds() {
                         *last = e;
                     }
                 }
                 _ => kept.push(e),
             }
         }
-        // Bridge short gaps (what was skipped): the event before runs on to the next.
+        // Bridge short gaps (what was skipped): the event before runs on to the next. (The
+        // EIT cuts a length past its 20-bit field: `guide::Program::eit_event`.)
         for i in 1..kept.len() {
-            let next = kept[i].event.start.0;
-            let prev = &mut kept[i - 1].event;
+            let next = kept[i].start().0;
+            let prev = &mut kept[i - 1];
             let end = prev.end();
             if end < u64::from(next) && (u64::from(next) - end) as f64 <= GUIDE_BRIDGE {
-                // Through the bounded type: a stretched event cannot leave the EIT's field.
-                prev.length = tb_psip::tables::EventLength::clamped(next - prev.start.0);
+                prev.set_end(next);
             }
         }
         let entries = kept;
@@ -1118,7 +1119,7 @@ mod tests {
         let f = g.feeds.lock().unwrap();
         let titles: Vec<String> = f["toonami"]
             .iter()
-            .map(|e| format!("{:?}", e.event.title))
+            .map(|e| e.title().as_str().to_owned())
             .collect();
         assert_eq!(titles.len(), 5, "{titles:?}");
         for (t, want) in titles.iter().zip([
@@ -1131,21 +1132,22 @@ mod tests {
             assert!(t.contains(want), "{titles:?}");
         }
         let ev = &f["toonami"];
-        assert!(ev[0].rating.is_some());
-        assert_eq!(ev[0].event.length.get(), 1320);
+        assert!(ev[0].rating().is_some());
+        assert_eq!(ev[0].seconds(), 1320);
         // the bumper's 20 s and the promo's 90 s are bridged by the episode before them
-        assert_eq!(ev[1].event.length.get(), 1340);
-        assert_eq!(ev[2].event.length.get(), 1410);
+        assert_eq!(ev[1].seconds(), 1340);
+        assert_eq!(ev[2].seconds(), 1410);
         // the ten-minute hole is left
-        assert_eq!(ev[3].event.length.get(), 1320);
+        assert_eq!(ev[3].seconds(), 1320);
         assert_eq!(f["toonami-hd"].len(), 5);
-        let mut minutes: Vec<u32> = ev.iter().map(|e| e.event.start.0 / 60).collect();
+        let mut minutes: Vec<u32> = ev.iter().map(|e| e.start().0 / 60).collect();
         minutes.dedup();
         assert_eq!(minutes.len(), 5, "one event per start minute");
     }
 
     /// An event almost as long as the EIT's 20-bit length field holds, with a short gap
-    /// after it: bridging the gap would take it past the field. It stops at the field's end.
+    /// after it: bridging the gap takes it past the field. The program is bridged; its EIT
+    /// event stops at the field's end.
     #[test]
     fn a_bridged_event_stays_in_the_length_field() {
         use tb_hls::playlist::DateRange;
@@ -1170,8 +1172,10 @@ mod tests {
         ]);
         let f = g.feeds.lock().unwrap();
         assert_eq!(f["s"].len(), 2);
-        assert_eq!(f["s"][0].event.length, EventLength::MAX);
-        assert!(f["s"][0].event.end() < u64::from(f["s"][1].event.start.0));
+        assert_eq!(f["s"][0].end(), u64::from(f["s"][1].start().0));
+        let e = f["s"][0].eit_event();
+        assert_eq!(e.length, EventLength::MAX);
+        assert!(e.end() < u64::from(f["s"][1].start().0));
     }
 
     /// A multivariant playlist with hundreds of audio renditions (a thread each, and
