@@ -705,13 +705,24 @@ the last good version and logs why.
 ```
 
 - Keys are program ids (`id` in `[[carrier.program]]`). `start` is RFC 3339; `minutes` or `seconds` gives the length.
+- Optional details: `subtitle` (the episode's own title), `season` and `episode` (whole
+  numbers from 1), `categories` (a list such as `["Series", "Animation"]`, the main one
+  first; Plex treats `Movie`, `Series`, `News` and `Sports` specially), `date` (when it was
+  made or first shown: `YYYY`, `YYYY-MM` or `YYYY-MM-DD`), `new` (`true`: a first showing,
+  `false`: a repeat) and `image` (an `http` or `https` URL). All of them reach the XMLTV guide
+  (§7.4). TVs show the season, the episode and the subtitle at the start of the description
+  (`S2 E5 · Pilot: …`); the TV guide's tables have no field for the others. A key of the
+  wrong kind (`"season": "2"`), a season or an episode of 0, a date that does not exist or an
+  image that is not an `http` URL is an error in the file.
 - `rating` is a US TV or MPAA rating (`TV-G`, `TV-14-DLSV`, `MPAA-PG-13`, …).
 - `ratings` rates the event in a rating system of your own (`[[rating_system]]`); see the
   comments in `src/schedule.rs`.
 - Events must not overlap, and two events may not start in the same minute.
-- The server cuts a title to 96 characters, a description to 1,000 characters and an event to
-  a little over 12 days. These are limits of the guide's tables. They apply to the events of
-  an HLS playlist (§7.2) too.
+- On TVs, the server cuts a title to 96 characters, a description to 1,000 characters and an
+  event to a little over 12 days. These are limits of the guide's tables. They apply to the
+  events of an HLS playlist (§7.2) too. The XMLTV guide (§7.4) keeps up to 400 characters of
+  a title and 8,000 of a description, and the whole length.
+- A title must have text.
 - A program's guide has at most 36 events in a three-hour window, and at most 4,000 characters
   of descriptions in a window. The server leaves out the events after the 36th, and the
   descriptions that do not fit. It counts both in the `tables.cycle` event
@@ -730,10 +741,14 @@ An HLS input's `EXT-X-DATERANGE` spans become the guide of every program that ai
 | `X-TITLE` | The title (required) |
 | `X-DESCRIPTION` | A description |
 | `X-RATING` | A US rating, as in the schedule file |
+| `X-SUBTITLE`, `X-SEASON`, `X-EPISODE`, `X-DATE`, `X-IMAGE` | As `subtitle`, `season`, `episode`, `date`, `image` in the schedule file |
+| `X-CATEGORY` | Categories separated by commas (`"Series,Animation"`) |
+| `X-NEW` | `YES` for a first showing, `NO` for a repeat |
 | `X-GUIDE="NO"` | Keeps the span out of the guide |
 
 Spans shorter than a minute (bumpers, promos) are left out, and so are spans marked
-`X-GUIDE="NO"`. The program before such a gap is stretched to the next one across gaps of up
+`X-GUIDE="NO"`. A span with a bad `X-RATING`, number, `X-NEW`, `X-DATE` or `X-IMAGE` is left
+out, with a warning in the log. The program before such a gap is stretched to the next one across gaps of up
 to five minutes, so the guide has no holes.
 
 ### 7.3 Ratings

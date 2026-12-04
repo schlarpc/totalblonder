@@ -106,16 +106,9 @@ pub struct ScheduleFile {
     warned: std::collections::HashSet<String>,
 }
 
-/// One event from an input (the schedule file's US ratings only): `start` and `seconds` on
-/// the Unix clock, a title, perhaps a description and a rating such as `TV-14-LV`.
-pub fn entry(
-    start_unix: i64,
-    seconds: u32,
-    title: &str,
-    description: Option<&str>,
-    rating: Option<&str>,
-    leap: LeapSeconds,
-) -> Result<Program, String> {
+/// One event from an input (the schedule file's US ratings only): `draft` with the US rating
+/// `rating` (such as `TV-14-LV`), if any.
+pub fn entry(draft: Draft<'_>, rating: Option<&str>, leap: LeapSeconds) -> Result<Program, String> {
     let us = match rating {
         Some(r) => Some(
             parse_rating(r).ok_or_else(|| format!("rating {r:?} is not a permitted US rating"))?,
@@ -124,14 +117,11 @@ pub fn entry(
     };
     Program::new(
         Draft {
-            start_unix,
-            seconds: u64::from(seconds),
-            title,
-            description,
             rating: Advisory {
                 us,
                 regions: Vec::new(),
             },
+            ..draft
         },
         leap,
     )
@@ -368,13 +358,40 @@ pub fn parse_with(
                 .or_else(|| {
                     e.get("minutes")
                         .and_then(serde_json::Value::as_u64)
-                        .map(|m| m * 60)
+                        .map(|m| m.saturating_mul(60))
                 })
                 .ok_or_else(|| at("minutes or seconds"))?;
             let title = e
                 .get("title")
                 .and_then(|x| x.as_str())
                 .ok_or_else(|| at("title"))?;
+            // The other keys are optional, and refused when they are of the wrong kind.
+            let text = |k: &str| match e.get(k) {
+                None | Some(serde_json::Value::Null) => Ok(None),
+                Some(serde_json::Value::String(s)) => Ok(Some(s.as_str())),
+                Some(_) => Err(at(&format!("{k} must be a string"))),
+            };
+            let number = |k: &str| match e.get(k) {
+                None | Some(serde_json::Value::Null) => Ok(None),
+                Some(v) => v
+                    .as_u64()
+                    .map(Some)
+                    .ok_or_else(|| at(&format!("{k} must be a whole number"))),
+            };
+            let categories = match e.get("categories") {
+                None | Some(serde_json::Value::Null) => Vec::new(),
+                Some(serde_json::Value::String(s)) => vec![s.as_str()],
+                Some(serde_json::Value::Array(a)) => a
+                    .iter()
+                    .map(|c| c.as_str().ok_or_else(|| at("categories must be strings")))
+                    .collect::<Result<_, _>>()?,
+                Some(_) => return Err(at("categories must be a list of strings")),
+            };
+            let new = match e.get("new") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::Bool(b)) => Some(*b),
+                Some(_) => return Err(at("new must be true or false")),
+            };
             let us = match e.get("rating").and_then(|x| x.as_str()) {
                 Some(r) => Some(
                     parse_rating(r)
@@ -386,12 +403,18 @@ pub fn parse_with(
                 Some(v) => region_ratings(v, systems).map_err(|m| at(&m))?,
                 None => Vec::new(),
             };
-            let description = e.get("description").and_then(|x| x.as_str());
             let draft = Draft {
                 start_unix: unix,
                 seconds: secs,
                 title,
-                description,
+                subtitle: text("subtitle")?,
+                description: text("description")?,
+                season: number("season")?,
+                episode: number("episode")?,
+                categories,
+                date: text("date")?,
+                new,
+                image: text("image")?,
                 rating: Advisory { us, regions },
             };
             list.push(Program::new(draft, leap).map_err(|m| at(&m))?);
@@ -496,6 +519,43 @@ mod tests {
         );
     }
 
+    /// The details of a program: read, and a key of the wrong kind refused with the file.
+    #[test]
+    fn details() {
+        let leap = LeapSeconds(18);
+        let m = parse(
+            r#"{"s":[{"start":"2026-11-26T20:00:00Z","minutes":30,"title":"Show",
+                      "subtitle":"Pilot","season":1,"episode":2,"categories":["Series","Drama"],
+                      "date":"2019-05-03","new":false,"image":"https://example.com/i.png"},
+                     {"start":"2026-11-26T20:30:00Z","minutes":90,"title":"Film","categories":"Movie","date":"1999"}]}"#,
+            leap,
+        )
+        .unwrap();
+        let p = &m["s"][0];
+        assert_eq!(p.subtitle().unwrap().as_str(), "Pilot");
+        assert_eq!(p.episode().unwrap().label(), "S1 E2");
+        assert_eq!(p.categories().len(), 2);
+        assert_eq!(p.date().unwrap().digits(), "20190503");
+        assert_eq!(p.new_showing(), Some(false));
+        assert_eq!(p.image().unwrap().as_str(), "https://example.com/i.png");
+        assert_eq!(m["s"][1].categories()[0].as_str(), "Movie");
+        let bad = |extra: &str| {
+            parse(
+                &format!(r#"{{"s":[{{"start":"2026-11-26T20:00:00Z","minutes":30,"title":"A",{extra}}}]}}"#),
+                leap,
+            )
+            .is_err()
+        };
+        assert!(bad(r#""season":"2""#));
+        assert!(bad(r#""season":0"#));
+        assert!(bad(r#""subtitle":3"#));
+        assert!(bad(r#""new":"yes""#));
+        assert!(bad(r#""categories":[1]"#));
+        assert!(bad(r#""date":"May 2019""#));
+        assert!(bad(r#""image":"ftp://x/y""#));
+        assert!(!bad(r#""subtitle":null"#));
+    }
+
     /// The events of the audit through both ways in, an input's [`entry`] and the file: a
     /// title of 248 Latin-1 characters, one of 124 others, a description of 5,000 bytes and a
     /// length past the EIT's 20-bit field. Each becomes an event, cut to what the tables
@@ -512,12 +572,35 @@ mod tests {
         let latin = "x".repeat(248);
         let wide = "\u{65e5}".repeat(124);
         let long = "d".repeat(5000);
+        let d = |start_unix, seconds, title| Draft {
+            start_unix,
+            seconds,
+            title,
+            ..Draft::default()
+        };
+        let wides = wide.repeat(40);
         let fed = vec![
-            entry(t0, 600, &latin, Some(&long), Some("TV-14-DLSV"), leap).unwrap(),
-            entry(t0 + 600, 600, &wide, Some(&wide.repeat(40)), None, leap).unwrap(),
-            entry(t0 + 1200, u32::MAX, "forever", None, None, leap).unwrap(),
+            entry(
+                Draft {
+                    description: Some(&long),
+                    ..d(t0, 600, &latin)
+                },
+                Some("TV-14-DLSV"),
+                leap,
+            )
+            .unwrap(),
+            entry(
+                Draft {
+                    description: Some(&wides),
+                    ..d(t0 + 600, 600, &wide)
+                },
+                None,
+                leap,
+            )
+            .unwrap(),
+            entry(d(t0 + 1200, u64::from(u32::MAX), "forever"), None, leap).unwrap(),
         ];
-        assert!(entry(t0, 0, "nothing", None, None, leap).is_err());
+        assert!(entry(d(t0, 0, "nothing"), None, leap).is_err());
         let file = parse(
             &format!(
                 r#"{{"file":[{{"start":"2026-11-26T20:00:00Z","minutes":10,"title":"{latin}","description":"{long}"}},

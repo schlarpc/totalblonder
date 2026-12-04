@@ -671,6 +671,53 @@ const GUIDE_MIN: f64 = 60.0;
 /// A gap between guide events up to this long, seconds, is closed by the event before it.
 const GUIDE_BRIDGE: f64 = 300.0;
 
+/// A guide date range's program (its title and duration already read): `X-SUBTITLE`,
+/// `X-DESCRIPTION`, `X-SEASON` and `X-EPISODE` (whole numbers from 1), `X-CATEGORY` (a list
+/// separated by commas, the main one first), `X-DATE` (`YYYY`, `YYYY-MM`, `YYYY-MM-DD`),
+/// `X-NEW` (`YES`: a first showing, `NO`: a repeat), `X-IMAGE` (an http URL). A number or a
+/// `X-NEW` that is not one refuses the range.
+fn guide_draft<'a>(
+    r: &'a tb_hls::playlist::DateRange,
+    title: &'a str,
+    seconds: f64,
+) -> Result<crate::guide::Draft<'a>, String> {
+    let number = |k: &str| -> Result<Option<u64>, String> {
+        match r.attr(k) {
+            None => Ok(None),
+            Some(v) => v
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(n))
+                .map(|n| Some(n as u64))
+                .ok_or_else(|| format!("{k} {v:?} is not a whole number")),
+        }
+    };
+    let new = match r.attr("X-NEW") {
+        None => None,
+        Some(v) if v.eq_ignore_ascii_case("yes") => Some(true),
+        Some(v) if v.eq_ignore_ascii_case("no") => Some(false),
+        Some(v) => return Err(format!("X-NEW {v:?} is not YES or NO")),
+    };
+    Ok(crate::guide::Draft {
+        start_unix: r.start.floor() as i64,
+        seconds: seconds.round().max(1.0) as u64,
+        title,
+        subtitle: r.attr("X-SUBTITLE"),
+        description: r.attr("X-DESCRIPTION"),
+        season: number("X-SEASON")?,
+        episode: number("X-EPISODE")?,
+        categories: r
+            .attr("X-CATEGORY")
+            .map(|c| c.split(',').collect())
+            .unwrap_or_default(),
+        date: r.attr("X-DATE"),
+        new,
+        image: r.attr("X-IMAGE"),
+        rating: tb_psip::rating::Advisory::default(),
+    })
+}
+
 /// Where an HLS input's date ranges go: the guide of the services it feeds.
 #[derive(Clone)]
 pub struct GuideTarget {
@@ -706,14 +753,9 @@ impl GuideTarget {
             if r.start + d < now - 6.0 * 3600.0 || r.start > now + 16.0 * 86_400.0 {
                 continue;
             }
-            match crate::schedule::entry(
-                r.start.floor() as i64,
-                d.round().max(1.0) as u32,
-                title,
-                r.attr("X-DESCRIPTION"),
-                r.attr("X-RATING"),
-                self.leap,
-            ) {
+            match guide_draft(r, title, d)
+                .and_then(|draft| crate::schedule::entry(draft, r.attr("X-RATING"), self.leap))
+            {
                 Ok(e) => entries.push(e),
                 Err(e) => tracing::warn!(id = r.id, "HLS input: date range not in the guide: {e}"),
             }
@@ -1143,6 +1185,62 @@ mod tests {
         let mut minutes: Vec<u32> = ev.iter().map(|e| e.start().0 / 60).collect();
         minutes.dedup();
         assert_eq!(minutes.len(), 5, "one event per start minute");
+    }
+
+    /// A guide date range's details reach the program; a number that is not one refuses the
+    /// range alone.
+    #[test]
+    fn guide_details_from_date_ranges() {
+        use tb_hls::playlist::DateRange;
+        let now = unix_now().floor();
+        let r = |id: &str, start: f64, attrs: &[(&str, &str)]| DateRange {
+            id: id.into(),
+            class: Some(GUIDE_CLASS.into()),
+            start,
+            duration: Some(1800.0),
+            attributes: attrs
+                .iter()
+                .map(|(k, v)| ((*k).into(), (*v).into()))
+                .collect(),
+        };
+        let g = GuideTarget {
+            feeds: crate::schedule::Feeds::default(),
+            services: Arc::new(std::sync::Mutex::new(vec!["s".into()])),
+            leap: tb_psip::gps::LeapSeconds(18),
+        };
+        g.publish(&[
+            r(
+                "a",
+                now,
+                &[
+                    ("X-TITLE", "Show"),
+                    ("X-SUBTITLE", "Pilot"),
+                    ("X-SEASON", "3"),
+                    ("X-EPISODE", "1"),
+                    ("X-CATEGORY", "Series, Animation"),
+                    ("X-DATE", "1998-04-03"),
+                    ("X-NEW", "NO"),
+                    ("X-IMAGE", "https://example.com/a.jpg"),
+                ],
+            ),
+            r(
+                "b",
+                now + 1800.0,
+                &[("X-TITLE", "Bad"), ("X-SEASON", "two")],
+            ),
+            r("c", now + 3600.0, &[("X-TITLE", "Next")]),
+        ]);
+        let f = g.feeds.lock().unwrap();
+        let titles: Vec<&str> = f["s"].iter().map(|p| p.title().as_str()).collect();
+        assert_eq!(titles, ["Show", "Next"]);
+        let p = &f["s"][0];
+        assert_eq!(p.subtitle().unwrap().as_str(), "Pilot");
+        assert_eq!(p.episode().unwrap().label(), "S3 E1");
+        let cats: Vec<&str> = p.categories().iter().map(|c| c.as_str()).collect();
+        assert_eq!(cats, ["Series", "Animation"]);
+        assert_eq!(p.date().unwrap().digits(), "19980403");
+        assert_eq!(p.new_showing(), Some(false));
+        assert!(p.image().is_some());
     }
 
     /// An event almost as long as the EIT's 20-bit length field holds, with a short gap
