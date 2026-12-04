@@ -530,7 +530,11 @@ pub fn serve(addr: SocketAddr, reg: Arc<Registry>) -> std::io::Result<Serving> {
                 if !readable(&l) {
                     continue;
                 }
-                let Ok((s, _)) = l.accept() else { continue };
+                let Ok((s, _)) = l.accept() else {
+                    // (no connection after all, or none can be taken now: not a busy loop)
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
                 if s.set_nonblocking(false).is_ok() {
                     // (a reload that retires this listener sets the flag while its own
                     // request is answered here: the answer goes out, then the loop ends)

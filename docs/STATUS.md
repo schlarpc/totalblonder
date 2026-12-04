@@ -2068,7 +2068,9 @@ now change by a reload: telemetry, the control API, the state file, the modulato
 supervisor's settings. Each part is made anew while the old one serves and then replaces it
 whole (`reload/beside.rs`, `beside.rs`). The tests below start the server's own binary in
 real time and reload it with `totalblonder --reload`; the four together took 611 s
-on bagel, one after the other (their waits for the card among them).
+on bagel, one after the other (their waits for the card among them). The offline reload
+suite (`tests/reload.rs`, 15 tests, HIP on bagel, one after the other in 664 s) passes with
+this tree, as do the crate's 257 unit tests.
 
 - **Telemetry** (`[telemetry]`, `[tuning.telemetry]`). The layer of the process's one
   subscriber reads its sink and level through one lock-free load (`arc_swap`); a reload
@@ -2119,9 +2121,10 @@ on bagel, one after the other (their waits for the card among them).
   - Unit tests (`control.rs`): the same move with the main thread's part inside the
     request; a move made and not committed closes the new listener; the reload socket by
     path.
-  - Not run: the NixOS unit's `ExecReload` on a host, and the flake's `module-eval` check
-    (the two Nix files parse). Whether the unit's sandbox lets `ExecReload` reach the
-    abstract socket is not known.
+  - The flake's checks `module-eval` (the unit's `ExecReload` with and without the
+    control API) and `reload-classes` (SPEC's table against the binary) pass on bagel.
+  - Not run: the NixOS unit's `ExecReload` on a host. Whether the unit's sandbox lets
+    `ExecReload` reach the abstract socket is not known.
 - **The state file** (`[state] file`). Its users ask a slot for the file when they write;
   a move writes the new file with the old one's content, then names it.
   - **On a running server** (`tests/reload_beside.rs` `the_state_file_moves`, HIP on
