@@ -656,7 +656,7 @@ pub fn rebuild(
                         }
                         // (a carrier a reload took off has ended: it is dropped below)
                         Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-                            gone.push(c.id);
+                            gone.push((c.id, c.tables.clone()));
                         }
                     }
                 }
@@ -668,10 +668,16 @@ pub fn rebuild(
         }
     }
     if !gone.is_empty() {
-        for g in &gone {
-            tracing::info!(carrier = g.get(), "tables: a carrier has ended");
+        for (id, _) in &gone {
+            tracing::info!(carrier = id.get(), "tables: a carrier has ended");
         }
-        targets.retain(|c| !gone.contains(&c.id));
+        // (that carrier, not its id: a carrier a reload made anew has the id of the one
+        // that ended, and may be served for the first time by this very build)
+        targets.retain(|c| {
+            !gone
+                .iter()
+                .any(|(_, t)| std::sync::Arc::ptr_eq(t, &c.tables))
+        });
     }
     if let Some(f) = file
         && targets.iter().any(|c| c.tables.lock().versions.dirty > 0)
@@ -688,6 +694,42 @@ pub fn rebuild(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SPEC §13.4 ("A running carrier made anew"): a carrier taken off and one added with
+    /// its id are two carriers to the table thread. When the build that first serves the
+    /// new one is also the one that finds the old one's queue closed, only the old one is
+    /// dropped: the new carrier keeps its tables (its programs are announced, its versions
+    /// saved). In real time that is the usual order: the old stream ends between two
+    /// builds, and the carrier added is what asks for the next.
+    #[test]
+    fn a_carrier_made_anew_keeps_its_table_target() {
+        let plant = crate::config::load(crate::config::tests::EXAMPLE).unwrap();
+        let c = &plant.carriers[0];
+        let target = |tx| TableTarget {
+            id: c.id,
+            lineup: c.lineup.clone(),
+            tx,
+            tables: crate::on_air::CarrierTables::new(c, Versions::new()),
+            services: c.programs.iter().map(|p| p.service.clone()).collect(),
+        };
+        let (old_tx, old_rx) = std::sync::mpsc::sync_channel(4);
+        let (new_tx, new_rx) = std::sync::mpsc::sync_channel(4);
+        drop(old_rx);
+        let mut targets = vec![target(old_tx), target(new_tx)];
+        let kept = targets[1].tables.clone();
+        rebuild(
+            &mut targets,
+            &plant.guide,
+            &plant.ratings,
+            plant.leap,
+            1_800_000_000,
+            None,
+            None,
+        );
+        assert_eq!(targets.len(), 1, "the carrier that ended is dropped, alone");
+        assert!(std::sync::Arc::ptr_eq(&targets[0].tables, &kept));
+        assert!(matches!(new_rx.try_recv(), Ok(CarrierMsg::Tables(_))));
+    }
 
     #[test]
     fn versions_survive_a_restart() {
