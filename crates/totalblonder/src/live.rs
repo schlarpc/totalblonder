@@ -171,6 +171,13 @@ pub struct TapTarget {
     pub service: String,
     /// The program's video queue of the role.
     pub video: SyncSender<LiveEvent>,
+    /// The hub takes pictures from that queue (`source::SourceStats::polled`). A program a
+    /// reload adds joins the hub seconds after its input has started (8 s for the last of
+    /// sixteen on nixark): until it has, a picture queued for it is shown to nobody, and a
+    /// queue of 256 such pictures held every slot of the decoder's device pool, so that the
+    /// decoder waited for slots, fell behind, and the program's first pictures came late
+    /// (130 decoded late in one run, STATUS §1.6w). So none is queued until the hub asks.
+    pub polled: Arc<std::sync::atomic::AtomicBool>,
     /// Each audio track's queue and what it asks of the input, which a reload changes.
     pub wiring: AudioWiring,
     /// Δ.
@@ -1397,6 +1404,9 @@ pub fn run_decoder(
                     let mut sent = false;
                     for (t, at) in taps.iter().zip(&ats) {
                         let Some(at) = *at else { continue };
+                        if !t.t.polled.load(Ordering::Relaxed) {
+                            continue;
+                        }
                         if t.t
                             .video
                             .try_send(LiveEvent::Frame {

@@ -76,6 +76,10 @@ pub struct SourceStats {
     /// for `promote_after`. Set by the reload, cleared by the provider once the program is
     /// off the role.
     pub rewired: [Arc<std::sync::atomic::AtomicBool>; 2],
+    /// The hub asks this program for pictures (it has joined the hub's programs): set at
+    /// its first choice, never cleared. Until then its inputs' decoder threads queue no
+    /// picture for it ([`crate::live::TapTarget::polled`]).
+    pub polled: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// What the operator forces a program's source to (`POST /api/program/<id>/source`, SPEC
@@ -427,6 +431,9 @@ impl LiveProvider {
     /// The source and frame to show at display time `t` (`None` frame: the slate).
     fn choose(&mut self, t: u64) -> (Source, Option<FrameId>) {
         let tt = Ticks27(t as i64);
+        if !self.stats.polled.load(Ordering::Relaxed) {
+            self.stats.polled.store(true, Ordering::Relaxed);
+        }
         if std::mem::take(&mut self.stepped) {
             self.fallback.resume(tt);
         }
@@ -672,6 +679,11 @@ mod tests {
                 FallbackTimes::default(),
                 stats.clone(),
             );
+            // (a program the hub has not asked yet takes no pictures: its inputs' decoder
+            // threads queue none for it, `SourceStats::polled`; the first choice says so)
+            assert!(!stats.polled.load(Ordering::Relaxed));
+            let _ = p.scene(0);
+            assert!(stats.polled.load(Ordering::Relaxed));
             let step = 300u64;
             for k in 0..600u64 {
                 let t = k * P;

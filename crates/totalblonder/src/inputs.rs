@@ -379,6 +379,7 @@ impl InputSet {
             role,
             service: ends.service.clone(),
             video: ends.video[role].clone(),
+            polled: ends.stats.polled.clone(),
             wiring: ends.wiring[role].clone(),
             delay: self.delay,
             // 30000/1001 Hz: the frame of every program format, two of a 720p program's
