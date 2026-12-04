@@ -459,6 +459,13 @@ impl Format {
         }
     }
 
+    /// Every format the server codes: the rasters of each class ([`Format::rasters`]).
+    pub fn all() -> impl Iterator<Item = Format> {
+        [Format::F1080i, Format::F1080p, Format::F720p, Format::F480i]
+            .into_iter()
+            .flat_map(|c| c.rasters().iter().copied())
+    }
+
     /// Every format of this format's class, the class's own (its A/53 raster) first: the rows
     /// of SCTE 43 Table 3 at the class's lines, scan and frame rate (SPEC §9.4.1), then the
     /// 480-line rasters that have a 16:9 form in that form (SPEC §9.4.3).

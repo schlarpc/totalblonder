@@ -8,17 +8,14 @@
 //! refused whole.
 
 use crate::config::{
-    AudioPlan, CarrierPlan, CodecPlan, Format, OverloadPlan, Plant, ProgramPlan, StatmuxPlan,
+    AudioPlan, CarrierPlan, CodecPlan, OverloadPlan, Plant, ProgramPlan, StatmuxPlan,
 };
-use crate::time::HZ;
 
-/// What the hub was built for at start, which a reload must fit in: its tick, the MPEG-2
-/// sessions its arenas have room for, the H.264 picture memory it took.
+/// What the hub was built for at start, which a reload must fit in: the MPEG-2 sessions its
+/// arenas have room for, the H.264 picture memory it took. (Not its tick: that is the same
+/// for every line-up, `video::HUB_TICK`, and every format is a whole number of it.)
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Limits {
-    /// The hub's tick, 27 MHz ticks: the shortest frame period of every format at start
-    /// (`video::hub_tick`). A format must be a whole number of ticks.
-    pub tick: u64,
     /// The extents the hub's encoder has, mapped or not (`video::extent_setup`), and the
     /// bytes of one: the MPEG-2 sessions' memory (SPEC §13.4).
     pub extents: usize,
@@ -49,7 +46,6 @@ impl Limits {
             .collect();
         h264_slots.sort_unstable_by(|a, b| b.cmp(a));
         Limits {
-            tick: crate::video::hub_tick(&plans),
             extents: crate::video::extent_setup(&plans, plant.extents).map_or(0, |e| e.cap),
             extent_bytes: plant.extents.bytes,
             h264_slots,
@@ -414,12 +410,6 @@ fn refuse(what: impl Into<String>, why: impl Into<String>) -> Refusal {
     }
 }
 
-/// The period of a format, 27 MHz ticks.
-fn period(f: Format) -> u64 {
-    let (n, d) = f.fps();
-    HZ * u64::from(d) / u64::from(n)
-}
-
 /// Whether `new`'s video is another stream than `old`'s (an encoder switch): its format,
 /// ceiling, buffer, film mode, ladder, raster, aspect, codec, its PMT entry (but for the
 /// STD_descriptor that follows passthrough) or whether it carries captions.
@@ -487,7 +477,6 @@ pub(crate) fn passing_change(old: &ProgramPlan, new: &ProgramPlan) -> bool {
 fn program(
     old: &ProgramPlan,
     new: &ProgramPlan,
-    limits: &Limits,
     tsid_lineup: &tb_psip::lineup::Carrier,
 ) -> Result<(Option<ProgramChange>, ProgramPlan), Refusal> {
     let mut m = old.clone();
@@ -567,22 +556,6 @@ fn program(
                 what,
                 "the program passes its input through: its gates were made for its format at \
                  start",
-            ));
-        }
-        if let Some(f) = new
-            .ladder
-            .iter()
-            .chain(&[new.format])
-            .find(|f| !period(**f).is_multiple_of(limits.tick.max(1)))
-        {
-            return Err(refuse(
-                what,
-                format!(
-                    "the video hub's tick was set at start from the formats then ({:.2} Hz); \
-                     {} needs a shorter one",
-                    HZ as f64 / limits.tick.max(1) as f64,
-                    f.name()
-                ),
             ));
         }
         m.format = new.format;
@@ -802,27 +775,6 @@ fn permute(v: &mut Vec<usize>, k: usize, out: &mut Vec<Vec<usize>>) {
     }
 }
 
-/// Why the hub cannot code `p`'s formats (its tick was set at start), if it cannot.
-fn formats_fit(p: &ProgramPlan, limits: &Limits) -> Result<(), Refusal> {
-    match p
-        .ladder
-        .iter()
-        .chain(&[p.format])
-        .find(|f| !period(**f).is_multiple_of(limits.tick.max(1)))
-    {
-        Some(f) => Err(refuse(
-            format!("service {:?}: added", p.service),
-            format!(
-                "the video hub's tick was set at start from the formats then ({:.2} Hz); {} \
-                 needs a shorter one",
-                HZ as f64 / limits.tick.max(1) as f64,
-                f.name()
-            ),
-        )),
-        None => Ok(()),
-    }
-}
-
 /// What a reload from `old` to `new` applies, or every reason it is refused. `limits` are
 /// those of the hub as it was built ([`Limits::of`] the plan at start).
 pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refusal>> {
@@ -876,13 +828,10 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
         .filter(|n| old.carriers.iter().all(|c| c.id != n.id))
     {
         for p in &nc.programs {
-            match formats_fit(p, limits) {
-                Ok(()) => out.added.push(Member {
-                    carrier: nc.id,
-                    plan: p.clone(),
-                }),
-                Err(r) => refused.push(r),
-            }
+            out.added.push(Member {
+                carrier: nc.id,
+                plan: p.clone(),
+            });
         }
         out.carriers_added.push(nc.clone());
     }
@@ -922,13 +871,10 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
             match before.iter().find(|mp| mp.id == np.id) {
                 Some(mp) => mc.programs.push(mp.clone()),
                 None => {
-                    match formats_fit(np, limits) {
-                        Ok(()) => out.added.push(Member {
-                            carrier: mc.id,
-                            plan: np.clone(),
-                        }),
-                        Err(r) => refused.push(r),
-                    }
+                    out.added.push(Member {
+                        carrier: mc.id,
+                        plan: np.clone(),
+                    });
                     mc.programs.push(np.clone());
                     members = true;
                 }
@@ -941,7 +887,7 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
             if out.added.iter().any(|a| a.plan.id == mp.id) {
                 continue;
             }
-            match program(mp, np, limits, &nc.lineup) {
+            match program(mp, np, &nc.lineup) {
                 Ok((c, p)) => {
                     // (the video pool at start stays the hub's: a track's change moves the
                     // statmux's pool through the flexible audio budget, `audio::CarrierFlex`)
@@ -1703,11 +1649,15 @@ mod tests {
             p.programs[0].video && p.programs[0].audio.is_some(),
             "{p:?}"
         );
-        let r = refused(
+        // (a format of a shorter frame period than any at start is a switch too: the hub's
+        // tick is the same for every line-up, `video::HUB_TICK`. Until 2026-12-03 this was
+        // refused: "the video hub's tick was set at start")
+        let p = run(
             &a,
             &base("", ", format = \"720p\", max_kbps = 8000, ladder = []"),
-        );
-        assert!(r.contains("tick"), "{r}");
+        )
+        .unwrap();
+        assert!(p.programs[0].video, "{p:?}");
         // (a format no program had at start is a switch like any other: its sessions take
         // an extent of their own, SPEC §13.4)
         let p = run(

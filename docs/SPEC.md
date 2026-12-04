@@ -3268,7 +3268,7 @@ format helps.
 macroblocks per second (`Format::work`). From the program's own format down, the next rung
 is the candidate of the most work that the codec may code on cable, that is narrower than
 the rung above, that has no shorter frame period than the program's own format (so the
-hub's tick and the captions' field rate stay as they are), and that sheds at least a fifth
+captions' field rate stays as it is), and that sheds at least a fifth
 of the work of the rung above (`LADDER_MIN_SHED`). A fifth, because a step is a switch a
 viewer sees (about a second of freeze, below): a rung that sheds less is not worth one. The
 candidates are the A/53 formats (1080i, 1080p, 720p, 480i), and 1440×1080 of the program's
@@ -3862,11 +3862,11 @@ says (below). *restart*: refused.
   (the MPEG-2 session's shed priority, the governor, the decoder placement through a shared
   `decode::Priority`) and its subtitle file: in place.
 - A program's format, ceiling, film mode, raster, ladder and x264 preset and threads: a switch,
-  within what the hub was built for at start (`reload::Limits`): every format must be a whole
-  number of the hub's tick (the shortest frame period at start: a plant with no 720p program
-  cannot take one), the MPEG-2 programs' own formats must need fewer extents than the hub has
+  within what the hub was built for at start (`reload::Limits`): the MPEG-2 programs' own
+  formats must need fewer extents than the hub has
   (one is left to switch in; below), and an H.264 program's largest picture must fit the
-  picture memory it was given. For a program that passes its input through (its gates are
+  picture memory it was given. A format of any frame period will do ("The hub's tick",
+  below). For a program that passes its input through (its gates are
   made for its format): in three steps, below ("Passthrough").
 - **The PMT's video entry [built 2026-12-01]**: the codec (MPEG-2 to H.264 and back), an
   H.264 level, the captions (on, off, from the input, their language: the caption service
@@ -3908,6 +3908,57 @@ says (below). *restart*: refused.
   the CVCT's service location and what a receiver cached for the channel. A program made H.264
   takes picture memory from the spare slots; one made MPEG-2 takes a slot of an extent
   (below).
+- **The hub's tick [changed 2026-12-03]** (`video::HUB_TICK`). The tick was the shortest
+  frame period of the formats at start. A plant that started without a 59.94 Hz program had
+  a tick of 1/29.97 s, and a reload that brought 720p was refused: the plant had to be
+  started again. The tick is now 1001/60000 s for every line-up. Every format the server
+  codes is at 59.94 or 29.97 Hz, so a frame period is one tick or two
+  (`video::extent_tests::every_format_is_a_whole_number_of_ticks`).
+
+  *The hub does not work at every tick.* It works at the ticks of its **stride**, the
+  shortest frame period of the programs it codes now, in ticks (`video::stride`), and at
+  any tick a program is due at (`video::works_at`). At the other ticks it does not wake,
+  and a reload is taken at the next tick it works at. The programs' grids are laid out as
+  before, by the line-up's shortest frame period (`video::grid_period`, `grid_origin`): the
+  29.97 Hz programs of a plant without a 59.94 Hz program are all due at the same ticks,
+  and those of a plant with one take the two ticks in turn. A tick's work has the time to
+  the next tick a program is due at, and at most a stride (`video::span`): the deadline is
+  85 % of that after the wake, the governor's budget is counted from it, and the hub may be
+  three strides behind its clock before it makes the periods up (`MAX_BEHIND`).
+
+  *So a plant changes nothing until a 59.94 Hz program is there.* A plant of 29.97 Hz
+  programs works at every other tick, with the deadlines of 1/29.97 s, as it did. Run
+  offline with the build before and with this one, a plant of two 1080i and three 480i
+  programs and a plant of two 1080i, two 720p and two 480i programs (two carriers each,
+  the statmux on, 8 s) gave the same carriers byte for byte (bagel, RX 7900 XTX, HIP).
+
+  *A 59.94 Hz program by reload.* The stride is one from the tick that adds the program
+  (or switches a program to 720p). The programs that were there keep their grids: no
+  picture of theirs moves, and their streams are those of a run without the reload
+  (`tests/reload.rs`, `a_720p_program_joins_a_plant_that_had_none`: a 720p program added
+  to a plant of 480i and 1080i programs; `reloads_change_only_what_they_name`: a 480i
+  program switched to 720p).
+
+  *Not done.* After such a reload the programs that were there are all due at the even
+  ticks, where a plant that started with a 59.94 Hz program has them in turn over both
+  (`grid_origin`: 11.8 ms against 6 ms a tick at 64 programs on the plant, 2026-12-02). The
+  even ticks then carry more work than the odd ones until the server is started again. A
+  29.97 Hz program added later takes its turn. A program's grid could be moved at a switch
+  of its own. That is not built.
+
+  *What was not chosen:* a hub that works at every tick, with the 29.97 Hz programs of
+  every plant in turn over both. A plant without a 59.94 Hz program then launches every
+  batch's kernels twice a frame period, each time for half of its sessions, and a tick has
+  half the time. Measured on bagel (RX 7900 XTX, HIP,
+  2026-12-03; programs at the slate, the carriers over UDP to the host itself, 60 s from
+  20 s in, two runs of each build in turn, while other builds and GPU tests used the
+  machine): with sixteen 1080i and sixteen 480i programs the ticks' work was 237 and
+  254 ms a second where the build before had 158 and 166, and the hub's thread used 61
+  and 63 ms of CPU a second where it had 40; with 32 of each, 347 and 392 ms against 245
+  and 256, and 135 and 160 ms of CPU against 71 and 102. Ticks that ended late: 14 and 15
+  against 1 and 4, and 115 and 45 against 59 and 12. Not measured on the plant's card,
+  whose launches cost less.
+
 - **The card's memory [built 2026-12-02: the encoder's sessions, the decoders' admission]** (`tb-pool`,
   `tb_m2v_encoder` `tick/extents.rs`, `memory`, `video`). The pool of 2026-12-02 laid every batch out
   at start with a slot of its own for every program in every format of its ladder. On the
@@ -4699,7 +4750,7 @@ when it starts and one when it ends, and it is counted once, by how it ended.
 | Assumption | Now |
 |---|---|
 | Programs and carriers are vectors indexed by place, in threads and metric labels (the hub's sessions, the statmux's programs, the mux's programs, the audio tracks, the table thread's lineups) | **Keyed by id** (`crate::ids`, 2026-12-01): a program is a `ProgramId` (given once per process; kept by a reload for a program that stays on its carrier at its number, `ids::carry`), a carrier its `CarrierId`, a track its `TrackId` (program and PID). Every `CarrierMsg`, every call into `tb-mux` (`ProgramKey`, audio by PID) and `tb-statmux` (`ProgramKey`), the audio tracks, the PMT switches (by program number and PID), the hub's statmux (per carrier id), the overload governor and the live wiring use them. Metric labels say the program number. Programs join and leave by reload (below) |
-| The hub's tick is the shortest period of the formats at start | `Limits::tick`: a format that is not a whole number of ticks is refused |
+| The hub's tick is the shortest period of the formats at start | **Fixed** (2026-12-03): 1001/60000 s for every line-up, of which every format's frame period is a whole number; the hub works at the ticks of its stride and at those a program is due at ("The hub's tick", above). No format is refused for its frame period |
 | The hub's extents and its H.264 picture slots are counted at start | **Counted** (2026-12-01; extents since 2026-12-02, above): `Limits::fit` counts the extents the new plan's MPEG-2 programs need in their own formats against those the hub has, one left to switch in, and its H.264 pictures against the slots (`[tuning.gpu] spare_sessions` more than the programs at start), and refuses with the numbers; whether the card has the memory is asked of the driver when a session opens. A reload's switch is serialized, and a program is not switched again until its last switch's stream has been on air half a second |
 | A program's PMT video entry (stream_type, AVC level, caption service descriptor) is fixed | **Dynamic** (2026-12-01): held in the tables, switched at the new stream's first access unit |
 | The statmux controller's program list, floors and weights | Limits through `set_limits` (floors checked against the pool), tuning through `set_tuning`; membership through `add_program` (funded as a need, others lowered first) and `remove_program` (the share back at the last access unit's DTS), 2026-12-01 |

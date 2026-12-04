@@ -880,10 +880,24 @@ pub fn h264_picture_bytes(plans: &[&ProgramPlan], card: bool, spare: u32) -> (u6
     (if card { host } else { 0 }, host)
 }
 
-/// The hub's tick, 27 MHz ticks: the shortest frame period over every format a program of
-/// `plans` may code (its ladder; SPEC §12.1). Every program's period must be a whole number
-/// of ticks, so a reload may not bring a shorter one (`crate::reload::Limits`).
-pub fn hub_tick(plans: &[&ProgramPlan]) -> u64 {
+/// The hub's tick, 27 MHz ticks: 1001/60000 s, the frame period of 59.94 Hz. Every format
+/// the server codes has a frame period that is a whole number of it ([`Format::fps`]: 59.94
+/// or 29.97 Hz; `extent_tests::every_format_is_a_whole_number_of_ticks`), so the tick does not
+/// depend on the line-up and a reload may bring any format (SPEC §12.1, §13.4). Until
+/// 2026-12-03 it was the shortest frame period of the formats at start, and a plant that
+/// started without a 59.94 Hz program could not take one without a restart.
+///
+/// The hub does not wake at every tick: only at the ticks of its [`stride`] and at those a
+/// program is due at ([`works_at`]). So a plant of 29.97 Hz programs works at every other
+/// tick, exactly as it did when its tick was their period, its deadlines are those of that
+/// period ([`span`]), and nothing of it changes until a 59.94 Hz program is there.
+pub const HUB_TICK: u64 = HZ * 1001 / 60_000;
+
+/// The shortest frame period over every format a program of `plans` may code (its ladder),
+/// 27 MHz ticks: what the programs' grids are laid out by ([`grid_origin`]). It was the
+/// hub's tick until 2026-12-03; the grids are still laid out by it, so a plant's programs
+/// have their pictures where they had them.
+pub fn grid_period(plans: &[&ProgramPlan]) -> u64 {
     plans
         .iter()
         .flat_map(|p| p.ladder.iter().copied().chain([p.format]))
@@ -893,6 +907,49 @@ pub fn hub_tick(plans: &[&ProgramPlan]) -> u64 {
         })
         .min()
         .unwrap_or(HZ / 30)
+}
+
+/// The ticks of the shortest frame period any program codes now: `every` is each program's
+/// frame period in ticks. Without a program: two (29.97 Hz, the tick a plant without
+/// programs had). The hub's work comes at most once in so many ticks; what was counted in
+/// ticks when the tick was that period (how far behind the hub may be, [`MAX_BEHIND`]) is
+/// counted in strides.
+pub fn stride(every: &[u64]) -> u64 {
+    every.iter().copied().min().unwrap_or(2).max(1)
+}
+
+/// Whether the hub works at tick `k` (at time `t`, the hub's ticks counted from its `p0`):
+/// at the ticks of its [`stride`], and at any tick a program is due at (`grids`: each
+/// program's grid, its origin and its frame period in ticks). At the others nothing would
+/// be done, and the hub does not wake: a reload is taken at the next tick it works at.
+pub fn works_at(
+    k: u64,
+    t: u64,
+    tick: u64,
+    grids: impl Iterator<Item = (u64, u64)> + Clone,
+) -> bool {
+    let tick = tick.max(1);
+    let stride = grids.clone().map(|g| g.1.max(1)).min().unwrap_or(2);
+    k.is_multiple_of(stride)
+        || grids
+            .clone()
+            .any(|(p0, every)| t >= p0 && ((t - p0) / tick).is_multiple_of(every.max(1)))
+}
+
+/// The ticks a tick's work has: up to the next tick at which a program is due, and not more
+/// than a [`stride`]. `grids` is each program's grid: its origin, and its frame period in
+/// ticks. A plant of 29.97 Hz programs whose grids are all the same has two ticks (its frame
+/// period, as before the tick was fixed); as soon as a program is due at the next tick, one.
+pub fn span(t: u64, tick: u64, grids: impl Iterator<Item = (u64, u64)> + Clone) -> u64 {
+    let tick = tick.max(1);
+    let stride = grids.clone().map(|g| g.1.max(1)).min().unwrap_or(2);
+    // (as the hub finds a program due: whole frame periods from its grid's origin)
+    let due_at = |at: u64| {
+        grids
+            .clone()
+            .any(|(p0, every)| at >= p0 && ((at - p0) / tick).is_multiple_of(every.max(1)))
+    };
+    (1..stride).find(|n| due_at(t + n * tick)).unwrap_or(stride)
 }
 
 /// Where the grid of the `n`th program of its format starts, the hub's at `p0` with a tick
@@ -1010,7 +1067,8 @@ pub struct HubStats {
     pub skipped: Counter,
     /// The longest tick of the last second, microseconds.
     pub max_us: Gauge,
-    /// The tick period, microseconds (the shortest frame period of the line-up).
+    /// The period the hub's work comes at, microseconds: the shortest frame period of the
+    /// programs coded now (one or two of the hub's ticks, [`stride`]).
     pub period_us: Gauge,
     /// Per carrier: the statmux's pool and the sum of its programs' mux rates (elementary
     /// bit/s; the second never above the first, SPEC §8.4).
@@ -2874,14 +2932,13 @@ pub fn run<D: SurfaceDevice>(
     }
     // An offline run's time waits for the encoders that work outside this thread.
     let offline = timing.epoch.is_none();
-    // The tick is the shortest frame period; slower programs are due every `every` ticks.
+    // The tick is the frame period of 59.94 Hz; slower programs are due every `every` ticks.
     let period = |f: Format| {
         let (n, d) = f.fps();
         HZ * u64::from(d) / u64::from(n)
     };
-    // (over every format a program may step to: the tick must divide them all; a reload may
-    // bring no shorter one, `crate::reload::Limits`)
-    let tick = hub_tick(&sessions.iter().map(|s| &s.plan).collect::<Vec<_>>());
+    // (the same for every line-up, [`HUB_TICK`]: every format is a whole number of it)
+    let tick = HUB_TICK;
     // Per program: everything but its session and encoder (`Per`), from its configuration.
     let mut per = Per::empty();
     for (s, c) in sessions.iter().zip(&cfgs) {
@@ -2942,7 +2999,6 @@ pub fn run<D: SurfaceDevice>(
     let mut sm_plans: Vec<ProgramPlan> = sessions.iter().map(|s| s.plan.clone()).collect();
     let mut adds: Vec<Joined<D>> = Vec::new();
     let mut drops: Vec<crate::ids::ProgramId> = Vec::new();
-    timing.stats.period_us.set(tick / 27);
     let mut tick_max_us = 0u64;
     let mut k: u64 = 0;
     // The hub is making up frame periods it missed ([`MAX_BEHIND`]).
@@ -2954,6 +3010,18 @@ pub fn run<D: SurfaceDevice>(
     let shed_safety = encoder_options().shed_safety.max(1.0);
     loop {
         let t = timing.p0 + k * tick;
+        // A tick that is not of the stride and at which no program is due: nothing to do,
+        // and no wake ([`works_at`]). (A plant of 29.97 Hz programs: every other tick.)
+        if !works_at(
+            k,
+            t,
+            tick,
+            sessions.iter().map(|s| s.p0).zip(per.every.iter().copied()),
+        ) && !timing.end.is_some_and(|e| t >= e)
+        {
+            k += 1;
+            continue;
+        }
         let wake = t.saturating_sub(timing.delay);
         if !clock.sleep_until(wake) || timing.end.is_some_and(|e| t >= e) {
             return finish(&mut eng, &mut sessions, &mut encs);
@@ -3096,14 +3164,18 @@ pub fn run<D: SurfaceDevice>(
             announce,
         } = &mut per;
         // (in real time only: an offline run's clock waits for the hub)
+        // (the ticks of the shortest frame period coded now)
+        let strd = stride(every);
+        timing.stats.period_us.set(tick * strd / 27);
         if timing.epoch.is_some() {
-            let behind = clock.now().saturating_sub(wake) / tick;
+            // (in frame periods of the fastest program, as when the tick was that period)
+            let behind = clock.now().saturating_sub(wake) / (tick * strd);
             if !catching && behind > MAX_BEHIND {
                 catching = true;
                 timing.stats.skipped.add(behind);
                 tracing::warn!(
                     frame_periods = behind,
-                    behind_ms = behind * tick / 27_000,
+                    behind_ms = behind * tick * strd / 27_000,
                     "the video hub was behind its clock: the frame periods it missed are repeats"
                 );
                 let mut cx = Cx {
@@ -3949,10 +4021,18 @@ pub fn run<D: SurfaceDevice>(
             }
         }
         if any {
-            // The deadline: 85 % of a tick after the wake (SPEC §14.x "typical" budget).
+            // The time this tick's work has: to the next tick at which a program is due (a
+            // plant of 29.97 Hz programs on one grid: its frame period, two ticks).
+            let work_period = tick
+                * span(
+                    t,
+                    tick,
+                    sessions.iter().map(|s| s.p0).zip(every.iter().copied()),
+                );
+            // The deadline: 85 % of that after the wake (SPEC §14.x "typical" budget).
             let deadline = timing.epoch.map(|e| {
                 e + Duration::from_nanos(
-                    ((u128::from(wake) + u128::from(tick) * 85 / 100) * 1000 / 27) as u64,
+                    ((u128::from(wake) + u128::from(work_period) * 85 / 100) * 1000 / 27) as u64,
                 )
             });
             let began = Instant::now();
@@ -4002,7 +4082,7 @@ pub fn run<D: SurfaceDevice>(
             // late only because the thread was woken late did not run over: no step of a
             // program cures that).
             if deadline.is_some() {
-                let budget = tick * crate::overload::BUDGET.0 / crate::overload::BUDGET.1;
+                let budget = work_period * crate::overload::BUDGET.0 / crate::overload::BUDGET.1;
                 let took = ended.duration_since(woke).as_nanos() as u64 * 27 / 1000;
                 tick_counts.ticks += 1;
                 if took > budget {
@@ -4030,7 +4110,7 @@ pub fn run<D: SurfaceDevice>(
                     convert_submit_us = submitted.duration_since(began).as_micros() as u64,
                     encode_us = encoded.duration_since(submitted).as_micros() as u64,
                     convert_finish_us = ended.duration_since(encoded).as_micros() as u64,
-                    period_us = tick / 27,
+                    period_us = work_period / 27,
                     // (what the thread used in it is in the line below; STATUS §1.6n has what
                     // the late ticks at 64 programs were, and what is left)
                     "video tick ended after its deadline"
@@ -4041,7 +4121,7 @@ pub fn run<D: SurfaceDevice>(
             // run, and what it was at.
             let prepare = began.duration_since(woke);
             if deadline.is_some_and(|d| ended > d)
-                || prepare > Duration::from_nanos(tick * 1000 / 27 / 8)
+                || prepare > Duration::from_nanos(work_period * 1000 / 27 / 8)
             {
                 let used_ended = tb_sandbox::sched::ThreadUse::now();
                 let (a, b, c) = (used_woke, used_began, used_ended);
@@ -6120,6 +6200,89 @@ mod experiment_tests {
 #[cfg(test)]
 mod extent_tests {
     use super::*;
+
+    /// The hub's tick does not depend on the line-up: every format's frame period is a
+    /// whole number of [`HUB_TICK`], and the shortest of them is one tick (a tick no
+    /// program could be due at would be a tick too many).
+    #[test]
+    fn every_format_is_a_whole_number_of_ticks() {
+        let period = |f: Format| {
+            let (n, d) = f.fps();
+            HZ * u64::from(d) / u64::from(n)
+        };
+        assert_eq!(HUB_TICK, 450_450);
+        assert_eq!(Format::all().count(), 13);
+        for f in Format::all() {
+            // (the period itself is exact: no rounding in the division)
+            let (n, d) = f.fps();
+            assert_eq!(HZ * u64::from(d) % u64::from(n), 0, "{}", f.name());
+            assert_eq!(period(f) % HUB_TICK, 0, "{}", f.name());
+        }
+        assert_eq!(Format::all().map(period).min(), Some(HUB_TICK));
+    }
+
+    /// The time a tick's work has is what it had when the tick was the line-up's shortest
+    /// frame period: a plant of 29.97 Hz programs on one grid has two ticks at every tick it
+    /// works at; with a 59.94 Hz program one; and a program due at the next tick (a grid
+    /// that starts a tick later) leaves one.
+    #[test]
+    fn a_tick_s_work_has_the_time_to_the_next_due_tick() {
+        const T: u64 = HUB_TICK;
+        let p0 = 1_000 * T;
+        let at = |grids: &[(u64, u64)], k: u64| span(p0 + k * T, T, grids.iter().copied());
+        // 29.97 Hz programs on one grid: two ticks; the stride is two
+        let slow = [(p0, 2), (p0, 2)];
+        assert_eq!(stride(&[2, 2]), 2);
+        assert_eq!((at(&slow, 0), at(&slow, 2), at(&slow, 40)), (2, 2, 2));
+        // with a 59.94 Hz program: one
+        let mixed = [(p0, 2), (p0, 1)];
+        assert_eq!(stride(&[2, 1]), 1);
+        assert_eq!((at(&mixed, 0), at(&mixed, 1)), (1, 1));
+        // 29.97 Hz programs on both grids (as a plant with a 59.94 Hz program lays them
+        // out, when that program has gone): each tick has work, and one tick
+        let turns = [(p0, 2), (p0 + T, 2)];
+        assert_eq!((at(&turns, 0), at(&turns, 1), at(&turns, 2)), (1, 1, 1));
+        // a program whose grid has not begun is not due before it
+        let later = [(p0, 2), (p0 + 5 * T, 2)];
+        assert_eq!((at(&later, 0), at(&later, 2), at(&later, 4)), (2, 2, 1));
+        // no program: two ticks, as a plant without programs had
+        assert_eq!((stride(&[]), at(&[], 0)), (2, 2));
+        // The hub works at the ticks of its stride and at those a program is due at: every
+        // other tick for programs of 29.97 Hz on one grid, every tick with a 59.94 Hz
+        // program or with grids a tick apart, and a program whose grid is a tick off the
+        // stride's has its ticks.
+        let works =
+            |grids: &[(u64, u64)], k: u64| works_at(k, p0 + k * T, T, grids.iter().copied());
+        assert_eq!(
+            [0, 1, 2, 3].map(|k| works(&slow, k)),
+            [true, false, true, false]
+        );
+        assert_eq!([0, 1, 2, 3].map(|k| works(&mixed, k)), [true; 4]);
+        assert_eq!([0, 1, 2, 3].map(|k| works(&turns, k)), [true; 4]);
+        assert_eq!([0, 1, 2, 3].map(|k| works(&[(p0 + T, 2)], k)), [true; 4]);
+        assert_eq!(
+            [0, 1, 2, 3].map(|k| works(&[], k)),
+            [true, false, true, false]
+        );
+        assert_eq!(
+            [0, 1, 2, 3, 4, 5, 6].map(|k| works(&later, k)),
+            [true, false, true, false, true, true, true]
+        );
+        // the grids of a plant are laid out by its shortest frame period, as they were
+        let plant = lineup(&[(3, "1080i"), (2, "480i")]);
+        let slow = plans(&plant);
+        assert_eq!(grid_period(&slow), 2 * T);
+        assert!(slow.iter().enumerate().all(|(n, p)| grid_origin(
+            p0,
+            grid_period(&slow),
+            p,
+            n as u64
+        ) == p0));
+        let plant = lineup(&[(3, "1080i"), (1, "720p")]);
+        let mixed = plans(&plant);
+        assert_eq!(grid_period(&mixed), T);
+        assert_eq!(grid_origin(p0, T, mixed[1], 1), p0 + T);
+    }
 
     /// A plant of `v` programs (how many, their format), four to a carrier.
     fn lineup(v: &[(usize, &str)]) -> crate::config::Plant {

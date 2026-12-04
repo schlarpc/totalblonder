@@ -457,7 +457,9 @@ fn reloads_change_only_what_they_name() {
         gap < 70.0,
         "720p to 480i: a hole of {gap:.1} ms in b's pictures"
     );
-    // … and a format it has no room for, refused
+    // … and to a format of a shorter frame period than any the plant started with, 480i to
+    // 720p: a switch like any other (the hub's tick is the same for every line-up; until
+    // 2026-12-03 this was refused, and the plant had to be restarted for it)
     let up = plant(
         &gpu,
         false,
@@ -465,9 +467,22 @@ fn reloads_change_only_what_they_name() {
         "A",
         "format = \"720p\", max_kbps = 8000, ladder = []",
     );
-    let r = run(d, "format-refused", &base, &[(at, up)], secs);
-    assert_eq!(r.results, vec!["refused"]);
-    assert!(r.ts == none.ts, "a refused format: the stream differs");
+    let r = run(d, "format-up-720", &base, &[(at, up)], secs);
+    assert_eq!(r.results, vec!["applied"]);
+    let diff = differing(&n1, &pids(&r.ts[0]));
+    assert!(
+        diff.iter().all(|p| [0x41, 0x1FFF].contains(p)),
+        "480i to 720p: {diff:x?}"
+    );
+    assert_eq!(differing(&n2, &pids(&r.ts[1])), Vec::<u16>::new());
+    clean(&r.ts[0], "480i to 720p, carrier 1");
+    m2v_clean(&r.ts[0], 0x41, 2);
+    let gap = pts_gap_ms(&r.ts[0], 0x41);
+    assert!(
+        gap < 70.0,
+        "480i to 720p: a hole of {gap:.1} ms in b's pictures"
+    );
+    assert_eq!(m2v_sizes(&r.ts[0], 0x41).last(), Some(&(1280, 720, 7)));
 
     // With the statmux: a floor and weight on carrier 1 leave carrier 2 alone; a storm of
     // reloads (applied, refused, invalid, alternating) too, and carrier 1 stays clean.
@@ -1468,16 +1483,31 @@ fn a_shared_input_attaches_and_detaches_programs() {
 /// stereo AC-3 track, its channel `20.<the id's first byte>` and its source_id the same
 /// number wherever it is (a program moved keeps its service: SPEC §13.4).
 fn plant_of(gpu: &str, statmux: bool, c1: &[(u16, &str)], c2: &[(u16, &str)]) -> String {
-    let program = |(n, id): &(u16, &str)| {
+    let with = |v: &[(u16, &str)]| -> Vec<(u16, String, String)> {
+        v.iter()
+            .map(|(n, id)| (*n, (*id).to_owned(), B480.to_owned()))
+            .collect()
+    };
+    plant_videos(gpu, statmux, &with(c1), &with(c2))
+}
+
+/// [`plant_of`] with each program's video table (number, id, video).
+fn plant_videos(
+    gpu: &str,
+    statmux: bool,
+    c1: &[(u16, String, String)],
+    c2: &[(u16, String, String)],
+) -> String {
+    let program = |(n, id, video): &(u16, String, String)| {
         format!(
             "[[carrier.program]]\nnumber = {n}\nid = \"{id}\"\nshort_name = \"{u}\"\n\
-             virtual_channel = \"20.{s}\"\nsource_id = {s}\nvideo = {{ {B480} }}\n\
+             virtual_channel = \"20.{s}\"\nsource_id = {s}\nvideo = {{ {video} }}\n\
              audio = [ {{ rate_kbps = 192 }} ]\n",
             s = u16::from(id.as_bytes()[0]),
             u = id.to_uppercase(),
         )
     };
-    let all = |v: &[(u16, &str)]| v.iter().map(program).collect::<String>();
+    let all = |v: &[(u16, String, String)]| v.iter().map(program).collect::<String>();
     format!(
         "[tuning.gpu]\nkind = \"{gpu}\"\nspare_sessions = 2\n[statmux]\nenabled = {statmux}\n\
          [[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n{}\
@@ -1697,6 +1727,91 @@ fn programs_join_and_leave_running_carriers() {
         !demux(&r.ts[0], 0x51).is_empty(),
         "d on air with the statmux"
     );
+}
+
+/// The size and frame_rate_code of each sequence header of the MPEG-2 video on `pid`, in
+/// order, a run of equal ones as one.
+fn m2v_sizes(ts: &[u8], pid: u16) -> Vec<(u32, u32, u8)> {
+    let es: Vec<u8> = demux(ts, pid).into_iter().flat_map(|p| p.data).collect();
+    let mut v = Vec::new();
+    for i in 0..es.len().saturating_sub(8) {
+        if es[i..i + 4] == [0, 0, 1, 0xB3] {
+            let w = (u32::from(es[i + 4]) << 4) | u32::from(es[i + 5] >> 4);
+            let h = (u32::from(es[i + 5] & 0xF) << 8) | u32::from(es[i + 6]);
+            let x = (w, h, es[i + 7] & 0xF);
+            if v.last() != Some(&x) {
+                v.push(x);
+            }
+        }
+    }
+    v
+}
+
+/// A plant that started without a 59.94 Hz program takes one by reload (SPEC §13.4; until
+/// 2026-12-03 refused, "the video hub's tick was set at start"): a 720p program is added to
+/// carrier 1 of a plant of 480i and 1080i programs.
+///
+/// - The reload is applied. The new program's video is 1280×720 at 59.94 Hz
+///   (frame_rate_code 7), starts at a sequence header, passes `tb-m2v-verify` and decodes;
+///   its pictures are 1/59.94 s apart.
+/// - The programs that did not change show nothing: carrier 2 is byte-identical to the run
+///   without the reload, and on carrier 1 the elementary streams of a (480i) and b (1080i)
+///   are the same, with the same time stamps.
+/// - `tb-ts-verify` finds nothing at S1 to S3 on either carrier.
+#[test]
+#[ignore = "slow on the reference kernels (minutes): run by hand, see the module documentation"]
+fn a_720p_program_joins_a_plant_that_had_none() {
+    let (gpu, _card) = gpu();
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let secs = 7.0;
+    let p = |n: u16, id: &str, video: &str| (n, id.to_owned(), video.to_owned());
+    let hd = "format = \"1080i\", max_kbps = 12000";
+    let c1 = vec![p(1, "a", B480), p(2, "b", hd)];
+    let c2 = vec![p(1, "c", B480)];
+    let base = plant_videos(&gpu, false, &c1, &c2);
+    let none = run(d, "t-none", &base, &[], secs);
+    for (k, ts) in none.ts.iter().enumerate() {
+        clean(ts, &format!("no reload, carrier {}", k + 1));
+    }
+    let mut c1_new = c1.clone();
+    c1_new.push(p(3, "d", "format = \"720p\", max_kbps = 8000, ladder = []"));
+    let added = plant_videos(&gpu, false, &c1_new, &c2);
+    let r = run(d, "t-add", &base, &[(2.0, added)], secs);
+    assert_eq!(r.results, vec!["applied"]);
+    assert!(r.ts[1] == none.ts[1], "carrier 2 differs");
+    clean(&r.ts[0], "720p added, carrier 1");
+    for pid in [0x31, 0x34, 0x41, 0x44] {
+        assert!(
+            same_es(&none.ts[0], &r.ts[0], pid),
+            "PID {pid:#x}: its PES differ"
+        );
+    }
+    let [_, vid_d, aud_d] = pids_of(3);
+    m2v_clean(&r.ts[0], vid_d, 1);
+    assert_eq!(m2v_sizes(&r.ts[0], vid_d), vec![(1280, 720, 7)]);
+    let es: Vec<u8> = demux(&r.ts[0], vid_d)
+        .into_iter()
+        .flat_map(|p| p.data)
+        .collect();
+    assert!(
+        es.starts_with(&[0, 0, 1, 0xB3]),
+        "the new video starts at a sequence header"
+    );
+    assert!(
+        ffmpeg_clean(d, "t-added.m2v", &es, "mpegvideo"),
+        "the new video decodes"
+    );
+    // every picture of d one 59.94 Hz period after the one before (1501.5 ticks of 90 kHz)
+    let mut pts: Vec<i64> = demux(&r.ts[0], vid_d).iter().map(|p| p.pts).collect();
+    pts.sort_unstable();
+    assert!(pts.len() > 120, "{} pictures of d", pts.len());
+    assert!(
+        pts.windows(2)
+            .all(|w| (1501..=1502).contains(&(w[1] - w[0]))),
+        "d's pictures are not 1/59.94 s apart"
+    );
+    assert!(!audio_es(&r.ts[0], aud_d).is_empty(), "d's audio is on air");
 }
 
 /// Membership changes in quick succession, as a storm makes them (found by one, SPEC §13.4):

@@ -1768,8 +1768,7 @@ server makes it in steps and does the waiting:
 **What is refused, and why.** The server refuses a change it cannot make without a gap or an
 error on air, and names it:
 
-- a format the server was not built for: one with a shorter frame period than every format
-  at start (720p in a plant that had none), or more H.264 pictures than the picture memory
+- a format the server was not built for: more H.264 pictures than the picture memory
   taken at start (`[tuning.gpu] spare_sessions` more than the H.264 programs at start: 1 by
   default), or MPEG-2 programs that need more extents of GPU memory than the server has
   (`[tuning.gpu] max_extents`; by default twice what the programs at start needed, and

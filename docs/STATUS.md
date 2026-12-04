@@ -1953,6 +1953,39 @@ taken off alone gives 8 of them and a channel number changed alone gives none
 that passes its input; a carrier's interface, the carrier rate and the null floor; a
 modulator (report or apply mode) beside a carrier made anew; a TV; NVIDIA; the plant.
 
+### 1.6s A reload is not held to what the plant started with (2026-12-03) **[built; measured on an RX 7900 XTX, not on the plant's card]**
+
+A reload could switch a program's format or codec and add programs only "within what the
+hub was built for at start" (`reload::Limits`); past that it was refused, and the plant
+had to be started again, which takes every carrier off the air for seconds. The limits
+are being taken away one by one (SPEC §13.4). Everything below was run on bagel (RX 7900
+XTX, HIP), beside other builds and GPU tests on the same machine. **Nothing of it was run
+on the plant's card** (nixark, RTX 2000 Ada).
+
+**The hub's tick.** It was the shortest frame period of the formats at start, so a plant
+without a 59.94 Hz program could not take a 720p program. It is now 1001/60000 s for
+every line-up, and the hub works only at the ticks of its stride (the shortest frame
+period coded now) and at those a program is due at (SPEC §13.4, "The hub's tick").
+
+| Check | Result |
+|---|---|
+| A plant that does not use it is not changed | Offline, the build before and this one, same plant: two 1080i and three 480i programs (two carriers, the statmux on, 8 s), and two 1080i, two 720p and two 480i: all four carriers byte for byte the same |
+| A 720p program added to a plant of 480i and 1080i programs (`tests/reload.rs` `a_720p_program_joins_a_plant_that_had_none`) | Applied. The new program: 1280×720 at 59.94 Hz from a sequence header, its pictures 1/59.94 s apart, `tb-m2v-verify` and `ffmpeg -xerror` clean. The other carrier byte for byte that of a run without the reload; on its own carrier the 480i and the 1080i program's elementary streams and time stamps the same; `tb-ts-verify` nothing at S1 to S3 |
+| A 480i program switched to 720p (`reloads_change_only_what_they_name`; it asserted the refusal until now) | Applied. Only the program's video PID and the null packets differ from a run without the reload; `tb-m2v-verify` clean over both sequences; no gap of 70 ms between its pictures |
+| The server's tests on the card (`TB_RELOAD_TEST_GPU=hip`, `TB_FILM_TEST_GPU=hip`, ignored ones included) | 276 of 278 passed, one of them (`verify_dir`) without running for lack of its directory (`TB_H264_VERIFY_DIR`); the two that failed need the modulator's firmware files (`EQAM_WORK`) |
+
+*What it costs a plant of 29.97 Hz programs* (sixteen 1080i and sixteen 480i programs at
+the slate, the carriers over UDP to the host, 60 s from 20 s in, three runs of each build
+in turn): the hub ran 1,798 or 1,799 ticks in the 60 s with both builds (it does not wake
+at the ticks between); the ticks' work was 157, 161 and 169 ms a second with the build
+before and 167, 162 and 157 ms with this one; the hub's thread used 40.8, 40.5 and 40.8 ms
+of CPU a second before and 40.7, 39.8 and 41.2 ms now. Ticks that ended late: 0, 7 and 14
+before, 14, 2 and 2 now, on a machine that was building and running other GPU tests
+between and during the runs: no difference can be read from them.
+
+*Not measured:* a plant after a 59.94 Hz program has joined it, whose 29.97 Hz programs
+are all due at the even ticks (SPEC §13.4, "Not done"); anything on the RTX 2000 Ada.
+
 ### 1.7 The modulator
 
 | Item | State |

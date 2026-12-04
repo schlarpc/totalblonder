@@ -1106,7 +1106,7 @@ fn hub_sessions(
         .flat_map(|c| c.programs.iter())
         .collect();
     let cfgs = video::session_configs(&plans);
-    let tick = video::hub_tick(&plans);
+    let tick = video::grid_period(&plans);
     // (the programs of a format take the ticks in turn, `video::grid_origin`)
     let mut of_format: std::collections::HashMap<crate::config::Format, u64> =
         std::collections::HashMap::new();
@@ -1356,7 +1356,12 @@ impl crate::reload::ProgramFactory for Factory {
             .iter()
             .flat_map(|c| c.programs.iter())
             .collect();
-        let origin = video::grid_origin(self.p0, video::hub_tick(&plans), p, u64::from(p.id.get()));
+        let origin = video::grid_origin(
+            self.p0,
+            video::grid_period(&plans),
+            p,
+            u64::from(p.id.get()),
+        );
         let mut session = hub_session(
             carrier,
             p,
