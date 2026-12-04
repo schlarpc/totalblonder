@@ -225,6 +225,11 @@ pub struct Plan {
     /// `[modulator.program_table]`, when it changes: the supervisor's thread takes the new
     /// settings of the program-table patch and of the table's alarm (SPEC §10.4).
     pub program_table: Option<crate::device::TableSettings>,
+    /// The PCR interval, ms, when the muxes' own settings change (the PCR interval, the
+    /// null floor): only while no carrier runs (every carrier's mux is made with them; a
+    /// reload takes every carrier off first, `reload::stage`). The carriers added are made
+    /// with the new plan's; the hub and the programs' factory take the interval.
+    pub output: Option<u64>,
     /// Carriers added (the new plan's; their programs are in [`Plan::added`]): a mux, its
     /// thread, its socket on its interface's pacer, its self-check, its tables, its statmux
     /// controller, made before anything is applied.
@@ -253,6 +258,7 @@ impl Plan {
             && self.carriers_added.is_empty()
             && self.carriers_removed.is_empty()
             && self.experiment.is_none()
+            && self.output.is_none()
     }
 
     /// One line per action, for the reload's report.
@@ -265,6 +271,12 @@ impl Plan {
             )),
             Some(None) => v.push("experiment: ended".to_owned()),
             None => {}
+        }
+        if let Some(ms) = self.output {
+            v.push(format!(
+                "the muxes' settings (no carrier runs): a PCR interval of {ms} ms and the \
+                 null floor, for the carriers added"
+            ));
         }
         for c in &self.carriers_removed {
             v.push(format!(
@@ -828,6 +840,16 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
     if old.overload != new.overload {
         m.overload = new.overload;
         out.overload = Some(new.overload);
+    }
+    // the muxes' own settings: every carrier's mux is made with them, so they change only
+    // while no carrier runs
+    if old.carriers.is_empty()
+        && (old.output.pcr_interval_ms != new.output.pcr_interval_ms
+            || old.output.null_floor.to_bits() != new.output.null_floor.to_bits())
+    {
+        m.output.pcr_interval_ms = new.output.pcr_interval_ms;
+        m.output.null_floor = new.output.null_floor;
+        out.output = Some(new.output.pcr_interval_ms);
     }
     // carriers taken off and added (matched by id): every program of one taken off is taken
     // off, every program of one added is added; the carrier itself is made or ended around
@@ -1637,11 +1659,21 @@ mod tests {
             lines.iter().any(|l| l.contains("slot 2: cleared")),
             "{lines:?}"
         );
-        // still refused: a running carrier's socket, its tsid; the owner mark
+        // not in one step: a running carrier's socket, its tsid (a reload makes the carrier
+        // anew in two, `reload::stage`); the muxes' settings while a carrier runs. Refused:
+        // the owner mark
         let moved = two("").replace("239.1.1.2:5000", "239.1.1.9:5000");
         assert!(refused(&two(""), &moved).contains("carrier 2: destination"));
         let tsid = two("").replace("id = 2\ndestination", "id = 2\ntsid = 0x0999\ndestination");
         assert!(refused(&two(""), &tsid).contains("carrier 2: tsid"));
+        let pcr = format!("[tuning.output]\npcr_interval_ms = 25\n{}", two(""));
+        assert!(refused(&two(""), &pcr).contains("[output]"));
+        // (with no carrier running they are taken, for the carriers added)
+        let none = "[statmux]\nenabled = true\n";
+        let load = |t: &str| crate::config::load(t).unwrap();
+        let p = plan(&load(none), &load(&pcr), &Limits::of(&load(&two("")))).unwrap();
+        assert_eq!(p.output, Some(25), "{p:?}");
+        assert_eq!(p.carriers_added.len(), 2, "{p:?}");
         let owner = m("owner = \"LAB\"");
         assert!(refused(&two(&m("")), &two(&owner)).contains("[modulator]"));
         // a carrier added with a program that passes its input: live, and taken off again

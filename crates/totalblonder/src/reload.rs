@@ -505,6 +505,10 @@ pub trait ProgramFactory: Send {
     /// A carrier a reload adds: its programs are made on it from now on.
     fn add_carrier(&mut self, link: CarrierLink);
 
+    /// The PCR interval changes (no carrier runs, [`Plan::output`]): programs are made with
+    /// `ms` from now on.
+    fn set_pcr_interval(&mut self, ms: u64);
+
     /// A carrier taken off (or one whose reload was not applied): no program is made on it.
     fn forget_carrier(&mut self, id: crate::ids::CarrierId);
 }
@@ -1288,6 +1292,14 @@ impl Reloader {
                     .into(),
             );
         }
+        // (the muxes' settings are every carrier's: not while one taken off is still ending)
+        if p.output.is_some() && (!self.ending.is_empty() || !self.hub_quiet()) {
+            w.push(
+                "the muxes' settings: until every carrier taken off has ended (its programs \
+                 gone from the video hub, its stream stopped)"
+                    .into(),
+            );
+        }
         for c in &p.carriers_added {
             for (e, _) in &self.ending {
                 if e.id == c.id
@@ -1858,6 +1870,10 @@ impl Reloader {
         actions: &mut Vec<String>,
         last: bool,
     ) -> Result<(), String> {
+        // (the muxes' settings, while no carrier runs: what is made below is made with them)
+        if let (Some(ms), Some(f)) = (p.output, self.targets.factory.as_mut()) {
+            f.set_pcr_interval(ms);
+        }
         // the carriers and programs added are made first, and the inputs changed: on an
         // error nothing has been applied
         let (carriers, made, mut pass) = self.make(p, new, actions)?;
@@ -1928,7 +1944,8 @@ impl Reloader {
             || !p.removed.is_empty()
             || !hub_carriers.is_empty()
             || !p.carriers_removed.is_empty()
-            || p.experiment.is_some();
+            || p.experiment.is_some()
+            || p.output.is_some();
         let hub = self
             .targets
             .hub
@@ -1954,6 +1971,7 @@ impl Reloader {
             let msg = crate::video::HubReload {
                 seq: self.hub_sent,
                 progress: self.hub_progress.clone(),
+                pcr_ms: p.output,
                 add: std::mem::take(&mut self.joins),
                 remove: std::mem::take(&mut self.leaves),
                 programs: p

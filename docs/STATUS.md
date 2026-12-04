@@ -1912,9 +1912,27 @@ for packet; carrier 1 nothing at S1 to S3; the program's video clean for `tb-m2v
 and ffmpeg, no hole in its pictures over 70 ms; the new track on air. **Not run: a stream
 that passes** (real time, a compliant input) through the three steps.
 
-The whole file: 16 tests, 15 passed and 1 failed at an assertion of the test itself (it
-asked for 4 s of silence on the PID; 3.79 s is what the guard gives, above); corrected, it
-passes. The crate's 252 unit tests pass.
+**A running carrier made anew** in one reload of two steps
+(`a_carrier_is_made_anew_in_one_reload`, new; offline on bagel, with and without the
+statmux). Carrier 2's `destination` and `tsid` changed at 2.0 s of a 12 s run: the plan
+names the two steps; `started`, then `applied`. The old stream ends at 3.58 s (its
+program's video to its end code, its last PAT with no program), the new one starts at 7.0 s
+(the guard: 5 s from the reload) with the new tsid in its PAT and its program from a
+sequence header; the program's video packets end at 3.06 s and begin again at 7.15 s (4.1 s
+off the air); both streams nothing at S1 to S3; carrier 1 byte-identical to a run
+without the reload. `pcr_interval_ms` 30 to 20 with the statmux: both carriers leave, no
+carrier runs, both come back; the longest PCR interval on a video PID is 29.8 ms in the
+streams before and 19.9 ms in the streams after; all four streams nothing at S1 to S3.
+The offline runner keeps the stream before as `carrier-N-before-K.ts`. Not run: in real
+time (the socket closed and bound again, the pacer), a change of the interface, the carrier
+rate, the null floor; the modulator.
+
+The whole file, run twice on bagel (HIP). With the waits alone: 16 tests, 15 passed and 1
+failed at an assertion of the test itself (it asked for 4 s of silence on the PID; 3.79 s
+is what the guard gives, above); corrected, it passes. With everything of this section: 19
+tests, 18 passed and 1 failed: the storm of `reloads_change_only_what_they_name` used a
+channel number as its refused change, which is now applied; with `[output] delay_ms` in
+its place it passes. The crate's 254 unit tests pass.
 
 **Not run:** anything in real time (the control API's 202 and `--reload` following a
 started reload are built and not run against a server); the plant.

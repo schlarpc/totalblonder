@@ -1284,6 +1284,10 @@ struct Factory {
 }
 
 impl crate::reload::ProgramFactory for Factory {
+    fn set_pcr_interval(&mut self, ms: u64) {
+        self.pcr_ms = ms;
+    }
+
     fn pass(
         &mut self,
         carrier: crate::ids::CarrierId,
@@ -2654,7 +2658,16 @@ pub fn run_with(
                 }
                 // (carriers a reload added: from now, into their own files)
                 for (mut c, done) in std::mem::take(&mut *locked(&arrivals)) {
-                    let f = std::fs::File::create(dir.join(format!("carrier-{}.ts", c.id)))?;
+                    // (a carrier that comes back: the file of its stream before is kept,
+                    // as `carrier-N-before-K.ts`)
+                    let path = dir.join(format!("carrier-{}.ts", c.id));
+                    if path.exists() {
+                        let k = (1..)
+                            .find(|k| !dir.join(format!("carrier-{}-before-{k}.ts", c.id)).exists())
+                            .unwrap_or(1);
+                        std::fs::rename(&path, dir.join(format!("carrier-{}-before-{k}.ts", c.id)))?;
+                    }
+                    let f = std::fs::File::create(path)?;
                     let n = c.mux.clock().slot_at_or_after(tb_ts::Stc(c.stc0 + t));
                     c.mux.start_at(n);
                     live.push((c, FileSink::new(f, 0), done, true));

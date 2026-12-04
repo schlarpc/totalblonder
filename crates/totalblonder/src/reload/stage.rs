@@ -611,4 +611,50 @@ mod tests {
             Vec::new()
         );
     }
+
+    /// A carrier made anew is left out of the file in between, and comes back in the last:
+    /// one whose destination or tsid changes; every carrier when the PCR interval changes
+    /// (the file in between keeps the old interval: no carrier runs when it changes); a
+    /// carrier added on the destination of one that goes.
+    #[test]
+    fn a_carrier_made_anew_is_held_back() {
+        let c2 = |id: u8, dest: &str| {
+            format!(
+                "[[carrier]]\nid = {id}\ndestination = \"udp://{dest}\"\n\
+                 [[carrier.program]]\nnumber = 1\nid = \"y\"\nshort_name = \"Y\"\n\
+                 virtual_channel = \"20.9\"\nsource_id = 9\n{V}\n"
+            )
+        };
+        let one = text("", &[V], "");
+        let old = format!("{one}{}", c2(2, "239.1.1.2:5000"));
+        let only = |c: u8, s: &str| vec![(c, vec![s.to_owned()])];
+        // its destination
+        let s = steps(&old, &format!("{one}{}", c2(2, "239.1.1.9:5000")));
+        assert_eq!(s.len(), 1, "{s:?}");
+        assert_eq!(services(&s[0].text), only(1, "s"));
+        // the other one's tsid
+        let s = steps(
+            &old,
+            &old.replace("id = 1\ndestination", "id = 1\ntsid = 0x0999\ndestination"),
+        );
+        assert_eq!(s.len(), 1, "{s:?}");
+        assert_eq!(services(&s[0].text), only(2, "y"));
+        // the PCR interval: every carrier, and the old interval until none runs
+        let s = steps(&old, &format!("[tuning.output]\npcr_interval_ms = 25\n{old}"));
+        assert_eq!(s.len(), 1, "{s:?}");
+        let mid = crate::config::load(&s[0].text).unwrap();
+        assert!(mid.carriers.is_empty(), "{}", s[0].text);
+        assert_eq!(mid.output.pcr_interval_ms, 30);
+        // a carrier added on the destination of one that goes
+        let s = steps(&old, &format!("{one}{}", c2(3, "239.1.1.2:5000")));
+        assert_eq!(s.len(), 1, "{s:?}");
+        assert_eq!(services(&s[0].text), only(1, "s"));
+        // one added elsewhere, one taken off: one step
+        assert_eq!(steps(&old, &one), Vec::new());
+        assert_eq!(steps(&one, &old), Vec::new());
+        assert_eq!(
+            steps(&old, &format!("{old}{}", c2(3, "239.1.1.3:5000").replace("\"y\"", "\"z\"").replace("20.9", "20.8").replace("source_id = 9", "source_id = 8"))),
+            Vec::new()
+        );
+    }
 }

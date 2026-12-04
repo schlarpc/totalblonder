@@ -57,7 +57,11 @@ pub enum Effect {
     /// carrier taken off has its programs taken off first (each ends its streams cleanly),
     /// then its last tables go, then its stream stops and its socket is closed. Other
     /// carriers are not touched. The modulator's supervisor follows (report mode writes
-    /// nothing; `--reload --dry-run` lists the writes of apply mode).
+    /// nothing; `--reload --dry-run` lists the writes of apply mode). A running carrier
+    /// whose `destination`, `tsid`, interface or rate changes is made anew in one reload
+    /// of two steps: it is taken off, and comes back as a carrier added once its old stream
+    /// has ended; the PCR interval and the null floor are every carrier's, so every carrier
+    /// is made anew for them.
     Carrier,
     /// The modulator supervisor's desired state, within every guard of the supervisor (SPEC
     /// §10.2, §13.4): report mode writes nothing; apply mode writes only the slots the file
@@ -110,10 +114,6 @@ const MODULATOR: Effect = Restart(
      (the supervisor is made with them at start)",
 );
 const TELEMETRY: Effect = Restart("the exporters are set up at start");
-const CARRIERS: Effect = Restart(
-    "a running carrier's socket, transport stream id or rate is made with it: take the \
-     carrier off and add it again (two reloads)",
-);
 const STT: Effect = Restart("the STT's fields are in each mux's configuration, made at start");
 const STATMUX: Effect = Restart("turning the statmux on or off changes every carrier's rate model");
 const DECODE: Effect = Restart("the decoder pool and its placement are set up at start");
@@ -198,9 +198,9 @@ pub const KEYS: &[KeyRule] = &[
     r("carrier", Carrier),
     r("carrier[]", Carrier),
     r("carrier[].id", Carrier),
-    r("carrier[].destination", CARRIERS),
-    r("carrier[].tsid", CARRIERS),
-    r("carrier[].interface_address", CARRIERS),
+    r("carrier[].destination", Carrier),
+    r("carrier[].tsid", Carrier),
+    r("carrier[].interface_address", Carrier),
     // [[carrier.program]]
     r("carrier[].program", Member),
     r("carrier[].program[]", Member),
@@ -223,9 +223,9 @@ pub const KEYS: &[KeyRule] = &[
     r("rating_system[].*", Tables),
     // [tuning]
     r("tuning.output.*", SOCKETS),
-    r("tuning.output.carrier_rate_bps", CARRIERS),
-    r("tuning.output.null_floor_share", CARRIERS),
-    r("tuning.output.pcr_interval_ms", CARRIERS),
+    r("tuning.output.carrier_rate_bps", Carrier),
+    r("tuning.output.null_floor_share", Carrier),
+    r("tuning.output.pcr_interval_ms", Carrier),
     r("tuning.output.mux_lead_ms", TIME_BASE),
     r("tuning.output.start_preamble_ms", TIME_BASE),
     r("tuning.gpu.*", HARDWARE),

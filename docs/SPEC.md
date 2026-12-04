@@ -4580,13 +4580,53 @@ says (below). *restart*: refused.
   clears; the RF carrier stays on unless the RF plan is written (`write_rf_plan`), else the
   `carriers_on` difference is reported as drift. Clearing a slot, or turning a carrier off,
   is left to the operator because the slot may be reused soon and the box takes a carrier
-  off its RF only by an RF plan write, which moves every carrier. **Stays restart-only**: a
-  running carrier's destination, tsid and interface, the carrier rate, the PCR interval and
-  the null floor (its socket, its mux's clock and rate are made with it; take it off and add
-  it in two reloads), and `[output]`'s interfaces and pacing (every pacer and socket of an
-  interface is made with them). Evidence: STATUS §1.6.
-- Refused, needing a restart: a running carrier's socket, tsid and rate, the output's time base
-  and sockets (`output`, carrier rate, pacing, interfaces), the GPU, the decoder pool, the
+  off its RF only by an RF plan write, which moves every carrier. **Stays restart-only**:
+  `[output]`'s interfaces and pacing (every pacer and socket of an interface is made with
+  them). Evidence: STATUS §1.6.
+- **A running carrier made anew [built 2026-12-03]** (class *carrier*: a carrier's
+  `destination`, `tsid` and `interface_address`; `[tuning.output]` `carrier_rate_bps`,
+  `pcr_interval_ms` and `null_floor_share`). Refused before, with "take the carrier off and
+  add it in two reloads". A carrier's socket, its place on a pacer, its mux's clock and rate
+  and its tables' transport stream id are made with it, and the plan still refuses to
+  change them on a running carrier. The obstacle to one transaction was that everything of
+  a carrier is keyed by its `CarrierId`, and the carrier taken off lives until its programs
+  have ended and its last tables have gone: both at once would be two carriers with one id
+  (and, for a rate change, two streams to one address). So the two are never at once. One
+  reload makes two steps (`reload::stage`):
+  1. The new file without the carrier: it is taken off as any carrier is (its programs end
+     cleanly, its PAT with no program for half a second, its stream stops).
+  2. The new file: the carrier is added as any carrier is. This step waits until the old
+     stream has ended (its end flag), until the hub has let its programs go, and until its
+     programs' PIDs have rested (`PID_GUARD_S` from the reload: the guard is kept, since
+     with a new tsid alone the stream is on the same RF channel).
+  A carrier the new file adds with the tsid or the destination of one that goes, or of one
+  made anew, is held back with it (before, two such carriers could be on air together for
+  a moment). **The PCR interval and the null floor** are every carrier's (`Plant::output`),
+  and the hub and the programs' factory count transport rates with the interval. So every
+  carrier is made anew: step 1 is the new file with no carrier and with the old interval
+  and floor; step 2 changes them while no carrier runs (`Plan::output`: the hub's statmux
+  and step machinery and the factory take the interval) and adds every carrier. The step
+  waits until every carrier taken off has ended. **The carrier rate** is each carrier's
+  own (`CarrierPlan::rate`), so with `carrier_rate_bps` every carrier is made anew too, and
+  a carrier the file adds besides starts in step 1 at the new rate. **The modulator**: the
+  supervisor is given the last step's desired state only, so the slot is never seen
+  unmanaged in between; a new `destination` is a new URL for the slot, written in apply
+  mode as `--reload --dry-run` says. **What a viewer sees**: what the two reloads showed,
+  without the operator's time between them. Every channel of the carrier ends with its
+  last picture; the stream stops; 5 s after the reload the new stream starts and its
+  channels join it, each with its first picture (offline, a 480i program: no video packet
+  for 4.1 s). A TV must tune again, and after a new
+  tsid or on a new RF place it needs a scan. The other carriers are not touched (offline:
+  byte-identical), except for the PCR interval, the null floor and the carrier rate, where
+  every carrier leaves and comes back: that is all channels off for those seconds, with the
+  inputs, the decoders and the GPU kept, where a restart takes them down too. **Not the
+  minimum for `destination` and `interface_address`**: the stream itself need not change,
+  only where it is sent, and a socket swapped under a running mux would lose nothing in
+  the stream. It is not built: the carrier's place on its interface's pacer and its timed
+  socket are made with the carrier (`tb_output::pacer`), and the modulator takes a new
+  input for the new address in any case.
+- Refused, needing a restart: the output's time base and its interfaces' sockets
+  (`output`, pacing, interfaces), the GPU, the decoder pool, the
   state file, the control API, telemetry's exporters, the modulator's settings but
   `clear_slots`, turning the statmux on or off, `[input]
   decode`, the first HLS input of a plant with no schedule file. (An experiment is not configuration:
@@ -4608,15 +4648,10 @@ says (below). *restart*: refused.
     passthrough worst case exist only with it. Changing all of that on running muxes means
     every program's rate and every carrier's pool changing at once, which no step order
     keeps within the pool (`Σ mux rates ≤ pool`) without a gap.
-  - *A running carrier's `destination`, `tsid` and interface*, as one taken off and one added
-    in one transaction: everything of a carrier is keyed by its `CarrierId` (its tables,
-    its statmux controller, the audio thread's and the programs' factory's targets, the
-    table thread's target, the state file's versions by tsid), and the carrier taken off
-    lives until its programs have ended and its last tables have gone (§13.4 "Carriers").
-    Both at once would be two carriers with one id. It stays two reloads (take it off, add
-    it a few seconds later). Viewers would see the same either way: every channel of the
-    carrier lost, its PAT empty for half a second, then nothing until the new stream starts
-    and its programs join it (a TV must re-tune; a new tsid or RF place needs a rescan).
+  - *A running carrier's `destination`, `tsid` and interface* stayed, on 2026-12-01, because
+    one taken off and one added in one transaction would be two carriers with one
+    `CarrierId`. Since 2026-12-03 one reload makes the two steps, with the server's wait
+    between them (above, "A running carrier made anew").
   - *The control API* (`[control]`): its listener answers the reload itself (`POST
     /api/reload`, `--reload`); moving it from inside that request would end the answer's
     connection and leave `--reload` and the NixOS unit's `ExecReload` talking to an address
@@ -4750,9 +4785,9 @@ inherited keys are named under `defaults`.
 | `carrier` | carrier |  |
 | `carrier[]` | carrier |  |
 | `carrier[].id` | carrier |  |
-| `carrier[].destination` | restart | a running carrier's socket, transport stream id or rate is made with it: take the carrier off and add it again (two reloads) |
-| `carrier[].tsid` | restart | a running carrier's socket, transport stream id or rate is made with it: take the carrier off and add it again (two reloads) |
-| `carrier[].interface_address` | restart | a running carrier's socket, transport stream id or rate is made with it: take the carrier off and add it again (two reloads) |
+| `carrier[].destination` | carrier |  |
+| `carrier[].tsid` | carrier |  |
+| `carrier[].interface_address` | carrier |  |
 | `carrier[].program` | member |  |
 | `carrier[].program[]` | member |  |
 | `carrier[].program[].number` | member |  |
@@ -4771,9 +4806,9 @@ inherited keys are named under `defaults`.
 | `rating_system[]` | tables |  |
 | `rating_system[].*` | tables |  |
 | `tuning.output.*` | restart | the output's sockets and pacers are made at start |
-| `tuning.output.carrier_rate_bps` | restart | a running carrier's socket, transport stream id or rate is made with it: take the carrier off and add it again (two reloads) |
-| `tuning.output.null_floor_share` | restart | a running carrier's socket, transport stream id or rate is made with it: take the carrier off and add it again (two reloads) |
-| `tuning.output.pcr_interval_ms` | restart | a running carrier's socket, transport stream id or rate is made with it: take the carrier off and add it again (two reloads) |
+| `tuning.output.carrier_rate_bps` | carrier |  |
+| `tuning.output.null_floor_share` | carrier |  |
+| `tuning.output.pcr_interval_ms` | carrier |  |
 | `tuning.output.mux_lead_ms` | restart | it moves the output time base (every program's Δ) |
 | `tuning.output.start_preamble_ms` | restart | it moves the output time base (every program's Δ) |
 | `tuning.gpu.*` | restart | the GPU and its arenas are set up at start |

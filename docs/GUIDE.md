@@ -1758,6 +1758,8 @@ server makes it in steps and does the waiting:
 | A carrier added (`[[carrier]]` with its programs) | The other carriers are not touched. The new carrier's stream starts at once (null packets, then its tables, alone for
 `start_preamble_ms`, as at a start); each of its programs joins it as a program added (above): its tables go with its first picture, and TVs list it after a scan. With the statmux it has a pool of its own. Its modulator slot: see `--dry-run` (report mode writes nothing; the box shows the input once the slot is set) |
 | A carrier taken off | Each of its programs is taken off as above (the last picture, then its channel leaves the tables); then its PAT, with no program, goes out for half a second, and then its stream stops: the box sees its input go away, as at a stop of the server. The slot is no longer managed: it is left as the box holds it (list it in `[modulator] clear_slots` to have apply mode clear it). The other carriers are not touched. A carrier with the same id, transport stream id or destination is added again once its stream has ended: the server waits (a few seconds) |
+| A running carrier's `destination`, `tsid` or `interface_address` | Two steps. The carrier is taken off as above: each of its channels ends with its last picture, then the stream stops. About 5 seconds after the reload (its programs' PIDs rest that long) the carrier is added as above, and each channel comes back with its first picture. A TV on one of its channels must tune again; after a new `tsid`, or on a new RF place, it needs a scan. The other carriers are not touched. The modulator's slot gets the new address only at the end (see `--dry-run`) |
+| `[tuning.output]` `carrier_rate_bps`, `pcr_interval_ms`, `null_floor_share` | These are every carrier's: every carrier is taken off, and all come back 5 seconds after the reload, as above. All channels are off for that time (about 4 seconds without a picture's packets, measured offline). The inputs, the decoders and the GPU keep running (a restart stops them too) |
 | `[input] clock` | Every program with an input: as for a new input (a freeze, a few seconds of standby or slate, its input back), all at once. Programs without an input are not touched |
 | `[modulator.program_table]` (`patch`, `check_interval_min`, `alarm_after_h`) | Nothing on air. The supervisor takes the new settings at once: turned on, it checks the patch now; turned off, it stops using telnet and FTP (§9.4) |
 | `[modulator] clear_slots` | Nothing on air. In `apply` mode the slot is cleared on the box (its URL and name) under the same guards as any write; in `report` mode it is reported as drift |
@@ -1775,14 +1777,14 @@ error on air, and names it:
   anew. Whether the card has the memory itself is not known at a reload: it is taken from
   the driver when a session opens, and a switch that finds none waits and says so in the
   log;
-- a running carrier's `destination`, `tsid` or interface, and the output's rate settings
-  (take the carrier off and add it again, in two reloads, or restart); a carrier
+- a carrier
   added on an interface whose sender hands datagrams to the kernel ahead of time when the new
   carrier's socket cannot be (the result is `failed`, nothing applied; restart, or `[output]
   pacing = "thread"`);
 - `[input] decode`; the first HLS input of a plant with no schedule file (its
   guide reader is made at start);
-- the output (`[output]`, `[tuning.output]`), the GPU, the decoders, the state file, the
+- the output (`[output]`, and `[tuning.output]` but the carrier rate, the PCR interval and
+  the null floor), the GPU, the decoders, the state file, the
   control API, telemetry, the modulator's settings but `clear_slots` (its address, mode,
   owner, RF plan), turning the statmux on or off.
 
@@ -1791,7 +1793,9 @@ change is still going on air; a new track on a PID taken off less than 5 seconds
 old stream must be gone from every TV first); a program added on a carrier and number whose
 program was taken off less than 5 seconds ago (a program's PIDs follow its number); a
 carrier added while one with its id, its transport stream id or its destination is still
-ending. A program's video and its audio may change in one reload: they go on air one after
+ending; a running carrier's `destination`, `tsid` or interface, and the carrier rate, the
+PCR interval and the null floor (the server takes the carrier off and adds it again). A
+program's video and its audio may change in one reload: they go on air one after
 the other.
 
 `docs/SPEC.md` §13.4 has the class of every key. A refused reload needs a restart:
@@ -1813,6 +1817,7 @@ seconds.
 | Change the guide | the schedule file (read every 10 s, no reload), or `[guide]`, reload |
 | Add an input, move a program to another input, or feed a second program from an input | `[[input.*]]`, `live_input`, `standby_input`, reload (those programs fall back for a few seconds) |
 | Add a program to a carrier, take one off, or move one | `[[carrier.program]]`, reload (the new channel's tables go with its first picture; TVs need a scan to list a new channel; keep `virtual_channel` and `source_id` to move one) |
+| Move a carrier to another address or interface, or give it another `tsid` | change the `[[carrier]]`, reload once (its channels are off for about 5 seconds; TVs tune again, and scan after a new `tsid`) |
 | Add a carrier, or take one off | `[[carrier]]`, reload (check `--dry-run`'s modulator lines first in apply mode; a carrier taken off ends after its programs) |
 | Replace a program by another at its number | change the `[[carrier.program]]`, reload once (the server takes the old one off, waits 5 seconds, adds the new one) |
 | Know what a reload will do, in which steps | `--reload --dry-run` |

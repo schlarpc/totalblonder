@@ -82,6 +82,8 @@ struct Run {
     reports: Vec<totalblonder::reload::Report>,
     /// Every carrier's file, by id (carriers a reload added among them).
     files: BTreeMap<u8, Vec<u8>>,
+    /// The file of a carrier's stream before a reload made the carrier anew, by id.
+    before: BTreeMap<u8, Vec<u8>>,
 }
 
 /// Runs `text` offline for `seconds`, with reloads at stream times from the given texts.
@@ -160,6 +162,13 @@ fn run_opt(
         results: reports.iter().map(|r| r.result.name()).collect(),
         reports,
         files,
+        before: (1..=16u8)
+            .filter_map(|c| {
+                std::fs::read(out.join(format!("carrier-{c}-before-1.ts")))
+                    .ok()
+                    .map(|b| (c, b))
+            })
+            .collect(),
     }
 }
 
@@ -485,7 +494,9 @@ fn reloads_change_only_what_they_name() {
                 0 => sm(", weight = 2.0"),
                 1 => sm(", min_kbps = 3000"),
                 2 => format!("{}\n[[carrier]]\nid = ", sm("")),
-                _ => sm("").replace("\"20.98\"", "\"20.90\""),
+                // (refused: until 2026-12-03 this was a channel number, which is now the
+                // tables' and applied)
+                _ => sm("").replace("[statmux]", "[output]\ndelay_ms = 1500\n[statmux]"),
             };
             (t, body)
         })
@@ -2309,4 +2320,127 @@ fn a_passing_program_changes_in_one_reload() {
     assert!(!audio_es(&r.ts[0], 0x45).is_empty(), "b's new track");
     let v = pmt_versions(&r.ts[0], 0x40);
     assert!(v.len() >= 4, "b's PMT versions {v:?}");
+}
+
+/// The longest time between two PCRs on `pid`, ms (by the packets' places at the carrier's
+/// rate).
+fn longest_pcr_gap_ms(ts: &[u8], pid: u16) -> f64 {
+    let mut last: Option<usize> = None;
+    let mut most = 0usize;
+    for (i, p) in ts.as_chunks::<188>().0.iter().enumerate() {
+        let af = (p[3] >> 4) & 3;
+        if ((u16::from(p[1] & 0x1F) << 8) | u16::from(p[2])) != pid
+            || af & 2 == 0
+            || p[4] < 7
+            || p[5] & 0x10 == 0
+        {
+            continue;
+        }
+        if let Some(l) = last {
+            most = most.max(i - l);
+        }
+        last = Some(i);
+    }
+    most as f64 * 188.0 * 8.0 * 1000.0 / RATE as f64
+}
+
+/// A running carrier made anew by one reload (SPEC §13.4; refused until 2026-12-03, with
+/// "take the carrier off and add it again, in two reloads").
+///
+/// - Carrier 2's `destination` and `tsid` change. The plan names two steps. The reload is
+///   `started` with step 1 applied (the carrier taken off: its program ends cleanly, its PAT
+///   with no program, its stream stops) and ends `applied` (the carrier added again once
+///   its old stream has ended and its program's PIDs have rested): the new stream's PAT
+///   names the new tsid and its program, whose video starts at a sequence header. Carrier
+///   1 is byte-identical to a run without the reload. Both of carrier 2's streams: nothing
+///   at S1-S3 for `tb-ts-verify`.
+/// - The PCR interval (`[tuning.output] pcr_interval_ms`) is every carrier's: both carriers
+///   leave, no carrier runs, and both come back with the new interval, in one reload.
+#[test]
+#[ignore = "slow on the reference kernels (minutes): run by hand, see the module documentation"]
+fn a_carrier_is_made_anew_in_one_reload() {
+    let (gpu, _card) = gpu();
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let [_, v, a] = pids_of(1);
+    let tsid = |ts: &[u8]| -> Option<u16> {
+        ts.as_chunks::<188>().0.iter().rev().find_map(|p| {
+            (((u16::from(p[1] & 0x1F) << 8) | u16::from(p[2])) == 0 && p[1] & 0x40 != 0)
+                .then(|| u16::from_be_bytes([p[8], p[9]]))
+        })
+    };
+    for statmux in [false, true] {
+        let base = plant_of(&gpu, statmux, &[(1, "a"), (2, "b")], &[(1, "c")]);
+        let moved = base.replace(
+            "id = 2\ndestination = \"udp://239.1.1.2:5000\"\n",
+            "id = 2\ntsid = 0x0777\ndestination = \"udp://239.1.1.9:5000\"\n",
+        );
+        assert_ne!(moved, base);
+        let name = |n: &str| format!("{n}-{statmux}");
+        let none = run(d, &name("anew-none"), &base, &[], 12.0);
+        let r = run_planned(d, &name("anew"), &base, &[(2.0, moved)], 12.0);
+        assert_eq!(r.results, ["planned", "started", "applied"], "{statmux}");
+        let plan = &r.reports[0];
+        assert_eq!(plan.steps, (0, 2), "{plan:?}");
+        assert!(
+            plan.actions
+                .iter()
+                .any(|l| l.starts_with("step 1 of 2: carrier 2: taken off"))
+                && plan
+                    .actions
+                    .iter()
+                    .any(|l| l.starts_with("step 2 of 2: carrier 2 (tsid 1911): added")),
+            "{plan:?}"
+        );
+        assert!(
+            r.ts[0] == none.ts[0],
+            "statmux {statmux}: carrier 1 differs: PIDs {:?}",
+            differing(&pids(&r.ts[0]), &pids(&none.ts[0]))
+        );
+        // the old stream: its program ended, its PAT with no program, then its end
+        let old = r.before.get(&2).expect("carrier 2's stream before");
+        clean(old, "carrier 2 before");
+        assert_eq!(last_pat_programs(old), Vec::<u16>::new());
+        m2v_clean(old, v, 1);
+        let old_s = old.len() as f64 * 8.0 / RATE as f64;
+        assert!((2.0..5.0).contains(&old_s), "the old stream: {old_s:.2} s");
+        // the new one: from the guard's end, its tsid, its program
+        let new = &r.ts[1];
+        clean(new, "carrier 2 made anew");
+        assert_eq!(last_pat_programs(new), [1]);
+        assert_eq!(tsid(new), Some(0x0777));
+        assert_ne!(tsid(old), Some(0x0777));
+        m2v_clean(new, v, 1);
+        assert!(!demux(new, a).is_empty(), "the new stream's audio");
+        let new_s = new.len() as f64 * 8.0 / RATE as f64;
+        assert!((3.0..5.2).contains(&new_s), "the new stream: {new_s:.2} s");
+        // (the channel is off the air from its last picture's packets to its first's)
+        let at = |i: usize| i as f64 * 188.0 * 8.0 / RATE as f64;
+        let is_v = |p: &[u8; 188]| ((u16::from(p[1] & 0x1F) << 8) | u16::from(p[2])) == v;
+        let last_old = at(old.as_chunks::<188>().0.iter().rposition(is_v).unwrap());
+        let first_new = 12.1 - new_s + at(new.as_chunks::<188>().0.iter().position(is_v).unwrap());
+        eprintln!(
+            "statmux {statmux}: old stream {old_s:.2} s, new stream {new_s:.2} s of 12.1; \
+             video packets end at {last_old:.2} s and begin again at {first_new:.2} s"
+        );
+        assert!(first_new - last_old < 7.0, "off the air {:.2} s", first_new - last_old);
+    }
+    // the PCR interval: every carrier made anew
+    let base = plant_of(&gpu, true, &[(1, "a"), (2, "b")], &[(1, "c")]);
+    let faster = format!("[tuning.output]\npcr_interval_ms = 20\n{base}");
+    let r = run_planned(d, "anew-pcr", &base, &[(2.0, faster)], 12.0);
+    assert_eq!(r.results, ["planned", "started", "applied"]);
+    assert_eq!(r.reports[0].steps, (0, 2), "{:?}", r.reports[0]);
+    for c in [1u8, 2] {
+        let (old, new) = (r.before.get(&c).expect("the stream before"), &r.files[&c]);
+        clean(old, &format!("carrier {c} before"));
+        clean(new, &format!("carrier {c} made anew"));
+        assert_eq!(last_pat_programs(old), Vec::<u16>::new());
+        assert_eq!(last_pat_programs(new).first(), Some(&1));
+        m2v_clean(new, v, 1);
+        let (was, is) = (longest_pcr_gap_ms(old, v), longest_pcr_gap_ms(new, v));
+        eprintln!("carrier {c}: the longest PCR interval {was:.1} ms before, {is:.1} ms after");
+        assert!(was > 21.0 && was <= 30.5, "carrier {c} before: {was:.1} ms");
+        assert!(is <= 20.5, "carrier {c} after: {is:.1} ms");
+    }
 }

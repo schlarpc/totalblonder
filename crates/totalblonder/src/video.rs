@@ -1133,6 +1133,9 @@ pub struct HubReload {
     pub seq: u64,
     /// See `seq`.
     pub progress: Arc<crate::reload::HubProgress>,
+    /// The PCR interval, ms, when it changes (no carrier runs then, `reload::Plan::output`):
+    /// the transport rates of the programs added from now on are counted with it.
+    pub pcr_ms: Option<u64>,
     /// The programs that change, each with its captions when its subtitle file changes (read
     /// before, off the hub's thread).
     pub programs: Vec<(crate::reload::ProgramChange, Option<Subtitles>)>,
@@ -2639,7 +2642,7 @@ pub fn run<D: SurfaceDevice>(
     mut sessions: Vec<HubSession>,
     mut timing: HubTiming,
     statmux: Option<StatmuxSetup>,
-    overload: Option<OverloadSetup>,
+    mut overload: Option<OverloadSetup>,
     card: Option<CardSetup>,
     h264: Option<H264Setup>,
     reload: Option<std::sync::mpsc::Receiver<HubReload>>,
@@ -3145,6 +3148,14 @@ pub fn run<D: SurfaceDevice>(
                 .taken
                 .store(r.seq, std::sync::atomic::Ordering::Relaxed);
             progress = Some(r.progress.clone());
+            if let Some(ms) = r.pcr_ms {
+                if let Some(m) = sm.as_mut() {
+                    m.pcr_ms = ms;
+                }
+                if let Some(o) = overload.as_mut() {
+                    o.pcr_ms = ms;
+                }
+            }
             let mut cx = Cx {
                 eng: &mut eng,
                 dc: dc.as_mut(),
