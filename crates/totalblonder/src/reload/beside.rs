@@ -1,0 +1,63 @@
+//! What a reload changes beside the signal path (SPEC §13.4, class *beside*): parts of the
+//! server that no carrier's bits depend on, so a reload replaces them whole while every
+//! carrier goes on untouched.
+//!
+//! The reload stays all or nothing through two steps. [`Beside::prepare`] makes everything
+//! of the change that can fail (new exporters are built) while the old parts go on serving;
+//! on an error the reload is *failed* and nothing has changed. The [`Commit`] it returns
+//! cannot fail: it is run once the rest of the reload has been applied, and dropped unrun
+//! (what was made for it is ended) when the rest fails.
+//!
+//! Nothing here is in the path of a thread that keeps the stream's time (the video hub's
+//! tick, the muxes, the pacers, the audio thread): both steps run on the server's main
+//! thread, and what they replace is read by those threads, if at all, without a lock
+//! (`tb_telemetry`'s layer: one lock-free load per event).
+
+use crate::config::{Plant, TelemetryPlan};
+
+/// What a reload changes beside the signal path: each part whole, as the new plan has it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct BesideChange {
+    /// `[telemetry]`, `[tuning.telemetry]`: new exporters (or none) and the summaries'
+    /// interval.
+    pub telemetry: Option<TelemetryPlan>,
+}
+
+impl BesideChange {
+    /// Nothing changes.
+    pub fn is_empty(&self) -> bool {
+        self.telemetry.is_none()
+    }
+
+    /// One line per action, for the reload's report.
+    pub fn describe(&self) -> Vec<String> {
+        let mut v = Vec::new();
+        if let Some(t) = &self.telemetry {
+            let x = t.exporter();
+            let to = |u: &Option<String>| u.clone().unwrap_or_else(|| "off".to_owned());
+            v.push(format!(
+                "telemetry: new exporters (logs: {}; metrics: {}, every {} s; summaries: {}); \
+                 the old ones are flushed and stopped beside the server; no carrier is touched",
+                to(&x.logs),
+                to(&x.metrics),
+                x.metrics_interval.as_secs(),
+                match t.summaries {
+                    Some(d) => format!("every {} s", d.as_secs()),
+                    None => "off".to_owned(),
+                }
+            ));
+        }
+        v
+    }
+}
+
+/// The second step of a change beside the signal path: puts what [`Beside::prepare`] made in
+/// use. It cannot fail. Dropped without being run, it ends what was made.
+pub type Commit = Box<dyn FnOnce() + Send>;
+
+/// The parts of the server beside the signal path, as a reload reaches them.
+pub trait Beside: Send {
+    /// Makes everything of `change` that can fail, for the plan `new`, while what runs goes
+    /// on unchanged. `Err`: why not; nothing has changed.
+    fn prepare(&mut self, change: &BesideChange, new: &Plant) -> Result<Commit, String>;
+}

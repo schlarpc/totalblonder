@@ -34,7 +34,7 @@ mod value;
 
 use std::borrow::Cow;
 
-pub use config::{Config, Error, Telemetry, init};
+pub use config::{Config, Error, Prepared, Retired, Telemetry, init};
 pub use value::Val;
 
 /// The OpenTelemetry API this crate exports through (for registering metrics on

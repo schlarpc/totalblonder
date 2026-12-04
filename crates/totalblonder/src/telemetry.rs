@@ -140,6 +140,126 @@ pub fn export_metrics(meter: &Meter, reg: &Arc<Registry>) -> Vec<Box<dyn std::an
     keep
 }
 
+/// The instruments of the metrics export, kept while they are to be exported.
+type Instruments = Vec<Box<dyn std::any::Any + Send>>;
+
+/// How often the summaries are reported, as their thread reads it: milliseconds, 0 for
+/// never. A reload sets it ([`Exporters`]).
+#[derive(Debug, Clone, Default)]
+pub struct SummaryInterval(Arc<std::sync::atomic::AtomicU64>);
+
+impl SummaryInterval {
+    /// The interval of a plan.
+    pub fn new(every: Option<Duration>) -> Self {
+        let s = SummaryInterval::default();
+        s.set(every);
+        s
+    }
+
+    /// Replaces it (`None`: never).
+    pub fn set(&self, every: Option<Duration>) {
+        let ms = every.map_or(0, |d| (d.as_millis() as u64).max(1));
+        self.0.store(ms, Ordering::Relaxed);
+    }
+
+    /// The interval now (`None`: never).
+    pub fn get(&self) -> Option<Duration> {
+        match self.0.load(Ordering::Relaxed) {
+            0 => None,
+            ms => Some(Duration::from_millis(ms)),
+        }
+    }
+}
+
+/// The exporters of a running server (`[telemetry]`, `[tuning.telemetry]`), as a reload
+/// replaces them (SPEC §13.4, class *beside*): the OTLP exporters behind the process's one
+/// subscriber, the metrics' instruments on their meter, and the summaries' interval.
+///
+/// A change is made in two steps. [`Exporters::prepare`] builds the new exporters beside
+/// the old ones, which go on exporting; it fails with nothing changed. The commit it returns
+/// puts them in use (`tb_telemetry::Telemetry::replace`: one pointer swap that every event
+/// reads without a lock), registers every series on the new meter, sets the summaries'
+/// interval, and hands the old exporters to a thread of their own, which flushes what they
+/// had queued to the old endpoint and stops them. Neither the reload's answer nor any other
+/// thread waits for that flush.
+pub struct Exporters {
+    tel: tb_telemetry::Telemetry,
+    registry: Arc<Registry>,
+    instruments: Arc<std::sync::Mutex<Instruments>>,
+    summaries: SummaryInterval,
+    /// The exporters' configuration in use.
+    running: Arc<std::sync::Mutex<tb_telemetry::Config>>,
+}
+
+impl Exporters {
+    /// The exporters `tel` was installed with (`plan`'s): every series of `registry` is
+    /// registered on their meter.
+    pub fn start(
+        tel: &tb_telemetry::Telemetry,
+        registry: Arc<Registry>,
+        plan: &crate::config::TelemetryPlan,
+    ) -> Self {
+        let instruments = tel
+            .meter()
+            .map(|m| export_metrics(&m, &registry))
+            .unwrap_or_default();
+        Exporters {
+            tel: tel.clone(),
+            registry,
+            instruments: Arc::new(std::sync::Mutex::new(instruments)),
+            summaries: SummaryInterval::new(plan.summaries),
+            running: Arc::new(std::sync::Mutex::new(plan.exporter())),
+        }
+    }
+
+    /// The summaries' interval, for their thread.
+    pub fn summaries(&self) -> SummaryInterval {
+        self.summaries.clone()
+    }
+
+    /// Makes the exporters of `new` beside those in use; the commit puts them in use. With
+    /// the same exporters (only the summaries' interval differs) none is made.
+    pub fn prepare(
+        &mut self,
+        new: &crate::config::TelemetryPlan,
+    ) -> Result<crate::reload::beside::Commit, String> {
+        let cfg = new.exporter();
+        let same = *self.running.lock().unwrap_or_else(|e| e.into_inner()) == cfg;
+        let prepared = if same {
+            None
+        } else {
+            Some(self.tel.prepare(&cfg).map_err(|e| e.to_string())?)
+        };
+        let (tel, registry, instruments, summaries, running, every) = (
+            self.tel.clone(),
+            self.registry.clone(),
+            self.instruments.clone(),
+            self.summaries.clone(),
+            self.running.clone(),
+            new.summaries,
+        );
+        Ok(Box::new(move || {
+            if let Some(p) = prepared {
+                let old = tel.replace(p);
+                // (the old meter's instruments go with it; every series on the new one)
+                let new = tel
+                    .meter()
+                    .map(|m| export_metrics(&m, &registry))
+                    .unwrap_or_default();
+                *instruments.lock().unwrap_or_else(|e| e.into_inner()) = new;
+                tracing::info!(
+                    logs = cfg.logs.as_deref().unwrap_or("off"),
+                    metrics = cfg.metrics.as_deref().unwrap_or("off"),
+                    "telemetry: new exporters in use; the old ones are flushed and stopped"
+                );
+                *running.lock().unwrap_or_else(|e| e.into_inner()) = cfg;
+                old.stop_in_background();
+            }
+            summaries.set(every);
+        }))
+    }
+}
+
 /// What a summary event is about.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum Entity {
@@ -198,8 +318,8 @@ impl ServiceInfo {
 pub struct Summaries {
     /// Every series.
     pub registry: Arc<Registry>,
-    /// How often.
-    pub every: Duration,
+    /// How often (a reload changes it; never: the thread waits for an interval).
+    pub every: SummaryInterval,
     /// The services (a reload adds and takes off programs).
     pub services: Arc<std::sync::Mutex<Vec<ServiceInfo>>>,
 }
@@ -264,13 +384,36 @@ impl Summaries {
             .collect();
         let mut prev_threads = thread_ticks();
         let mut last = Instant::now();
+        let mut idle = false;
         loop {
-            let due = last + self.every;
-            while Instant::now() < due {
+            // (the interval is read again every 100 ms: a reload changes it, or turns the
+            // summaries off and on; turned on, the first interval begins then)
+            loop {
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
-                std::thread::sleep(Duration::from_millis(100).min(due - Instant::now()));
+                let Some(every) = self.every.get() else {
+                    idle = true;
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                };
+                if idle {
+                    idle = false;
+                    prev = self
+                        .registry
+                        .samples()
+                        .into_iter()
+                        .map(|(s, v)| ((s.name, s.labels), v))
+                        .collect();
+                    prev_threads = thread_ticks();
+                    last = Instant::now();
+                }
+                let due = last + every;
+                let now = Instant::now();
+                if now >= due {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100).min(due - now));
             }
             let interval = last.elapsed();
             last = Instant::now();
@@ -433,7 +576,7 @@ mod tests {
     fn series_fall_to_their_entities() {
         let s = Summaries {
             registry: Arc::new(Registry::default()),
-            every: Duration::from_secs(10),
+            every: SummaryInterval::new(Some(Duration::from_secs(10))),
             services: Arc::new(std::sync::Mutex::new(vec![ServiceInfo {
                 service: "bars".into(),
                 carrier: 1,

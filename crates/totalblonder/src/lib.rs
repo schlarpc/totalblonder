@@ -25,6 +25,7 @@
 //! | [`devconv`] | The hub's conversion of pictures on the card into the encoder's planes |
 //! | [`encode`] | A program's video encoder as the hub drives it: one trait, a kind per codec and place, and passthrough |
 //! | [`pass`] | Verified passthrough: the gates in a live input's decoder thread, the hold, one map, the log and state |
+//! | [`beside`] | The parts beside the signal path that a reload replaces whole: telemetry's exporters |
 //! | [`reload`] | Live reload of the configuration: the keys, the plan diff, the transaction |
 //! | [`runtime`] | Threads, queues and clocks from a plant, real-time or offline |
 //! | [`telemetry`] | Metrics over OpenTelemetry, interval summaries, process statistics |
@@ -33,6 +34,7 @@
 pub mod admit;
 pub mod audio;
 pub mod audio_routes;
+pub mod beside;
 pub mod calibration;
 pub mod carrier;
 pub mod check;

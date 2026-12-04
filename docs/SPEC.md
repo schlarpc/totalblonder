@@ -3750,7 +3750,10 @@ reloads at a stream time, for tests.
 4. Else apply, in this order: the video hub (programs, statmux, overload governor), the
    programs' importance for their decoder threads, the tables. Only the first can fail (its
    thread gone): then nothing has been applied, *failed*. A file that gives the running plan
-   is *unchanged*.
+   is *unchanged*. A change beside the signal path (class *beside*, below) has two steps
+   around this one: what it needs is made first, while the old part serves, and a failure
+   there is *failed* with nothing applied; it is put in use last, by a step that cannot
+   fail.
 
 The plan diff is safe by construction: it copies into a copy of the running plan only what an
 action applies, and compares the copy with the new plan. Whatever still differs (a key it does
@@ -3826,7 +3829,8 @@ no other switch is in progress; a program whose switch is refused (no room) trie
 second later. *track*: a program's audio tracks change one track at a time, each at its
 frame (below). *input*, *gates*, *member*: below. *carrier*: a carrier added or taken off
 (below). *modulator*: the supervisor's desired state, written only as `--reload --dry-run`
-says (below). *restart*: refused.
+says (below). *beside*: a part beside the signal path is made anew and replaces the old one
+whole; no carrier, table or stream is touched (below). *restart*: refused.
 
 **What is live, and its limits.**
 
@@ -4788,22 +4792,39 @@ says (below). *restart*: refused.
   the stream. It is not built: the carrier's place on its interface's pacer and its timed
   socket are made with the carrier (`tb_output::pacer`), and the modulator takes a new
   input for the new address in any case.
+- **Beside the signal path [built 2026-12-03]** (class *beside*, `reload::beside`,
+  `crate::beside`). Some parts of the server carry none of a carrier's bits. A reload
+  replaces such a part whole, and no carrier may notice. The rule for each: the new part
+  is made while the old one serves (`Beside::prepare`: the one step that can fail, and then
+  the reload is *failed* with nothing changed); it is put in use by a swap that cannot fail
+  (`Commit`), after the rest of the reload is applied; the old part is ended beside the
+  server. Both steps run on the main thread. No thread that keeps the stream's time (the
+  video hub's tick, the muxes, the pacers, the audio thread) takes a lock or waits for
+  either.
+  - *Telemetry* (`[telemetry]`, `[tuning.telemetry]`: the endpoints, on and off, the level,
+    the intervals, the resource, the headers). The process has one tracing subscriber,
+    installed once (`tb_telemetry::init`); it cannot be replaced, and it is not. Its layer
+    reads where records go (the sink and the level) through one lock-free load per event
+    (`tb_telemetry::layer::WideLayer`, `arc_swap`). A reload builds the new OpenTelemetry
+    exporters beside the old ones (`Telemetry::prepare`; no network is used), swaps the
+    pointer (`Telemetry::replace`), registers every series on the new meter, and sets the
+    summaries' interval, which their thread reads. The old exporters go to a thread of their
+    own (`telemetry-retire`), which flushes what they had queued to the old endpoint and
+    stops them. The reload's answer does not wait for that flush, and neither does any
+    thread that logs. A record made at the moment of the swap goes to the old or the new
+    exporters; the old ones are kept 100 ms before their flush for it. The reload's own
+    `config.reload` event goes to the new ones. Cost of the load: STATUS §1.6t.
 - Refused, needing a restart: the output's time base and its interfaces' sockets
   (`output`, pacing, interfaces), the GPU, the decoder pool, the
-  state file, the control API, telemetry's exporters, the modulator's settings but
+  state file, the control API, the modulator's settings but
   `clear_slots`, turning the statmux on or off, `[input]
   decode`, the first HLS input of a plant with no schedule file. (An experiment is not configuration:
   its own file, `--experiment`, is read again at each reload and applied at once, but for a
   passing program's passthrough block; GUIDE §13.)
-- **The restart-only keys, reviewed (2026-12-01).** Moved: `[input] clock` (above). Each
-  that stays, and why:
-  - *Telemetry's endpoints and intervals* (`[telemetry]`, `[tuning.telemetry]`): the
-    exporters are layers of the process's one tracing subscriber, installed once as the
-    global default (`tb_telemetry::init`, `tracing::subscriber::set_global_default`, which
-    cannot be replaced); every thread's events go through it. Making its layers swappable
-    would put a lock or a swap in every event's path, and an old exporter's shutdown blocks
-    on its network. Nothing on air depends on it; a restart costs the carriers about a
-    second.
+- **The restart-only keys, reviewed (2026-12-01; again 2026-12-03).** Moved: `[input]
+  clock` (above); telemetry (2026-12-03, "Beside the signal path" above: the reasons given
+  for it in 2026-12-01 were the work to do, a load without a lock in the event's path and
+  the old exporters' shutdown on a thread of its own). Each that stays, and why:
   - *`statmux.enabled`*: it is every carrier's rate model, not a setting of it. The
     configuration's budget counts each program at its `min_kbps` or at its `max_kbps`
     (`config::load`), each mux sends video at the controller's rates or at the program's
@@ -4882,7 +4903,7 @@ when it starts and one when it ends, and it is counted once, by how it ended.
 | Carriers: the muxes, their threads and sockets, the pacers' carriers, the self-checks, the table thread's targets, the statmux's controllers, the state file's versions, the supervisor's desired slots | **Change with a reload** (2026-12-01): `reload::CarrierFactory` (the runtime's `RtCarriers`, offline `OffCarriers`), `tb_output::pacer::Joiner` and a carrier that leaves its pacer when its feeder is finished, `tables::TableJoins` (a target dropped when its queue closes), `video::sm_carrier`, `StateFile::save` keeping every tsid's versions, the supervisor's `set_desired`; each mux thread has its own flag, set by itself when it ends, so a carrier taken off is no fall (`crew`) |
 | A track added by a reload has no ceiling in the flexible budget, and the pool was the base plus what each track left of its ceiling (saturating): an added track's rate was not taken from video | The pool is the base plus every ceiling less every holding (`FlexState::pool_ts`): an added track's whole rate comes from video, which a new carrier's pool (its video pool with its tracks' ceilings) relies on. Without a reload every track holds no more than its ceiling, so nothing changes |
 | A program's passthrough is made at start: its queues to the hub and the audio thread, its gates' setup in its input's ends, its decoder's hold, its MPEG-2 encoder's reserved margin, its tracks outside the flexible audio budget, its link on the state board and its series registered once; the factory of programs a reload adds has no board | **Made anew by a reload** (2026-12-01): `ProgramFactory::pass` makes new queues and gates; `InputSet::set_pass` (a generation in the runner's key: the runner starts again with the new gates and hold); `HubSession::pass_next` (taken once the old end is idle); `Track::set_pass` (taken once idle and granted); every track in `CarrierFlex` (a track that may pass at its ceiling); `PassBook` (one link and one set of series per program, put and forgotten); a carrier a reload adds counts every track's ceiling in its pool |
-| passthrough's program map, the offline virtual clock's workers, the stop order | Unchanged by a reload by construction: a program's map lives in its runner's gates, made anew with them; telemetry is refused; the offline clock's workers come and go with synthetic inputs (each registers when it starts and lets time go when it ends); the stop waits for every mux thread and pacer, those a reload started among them |
+| passthrough's program map, the offline virtual clock's workers, the stop order | Unchanged by a reload by construction: a program's map lives in its runner's gates, made anew with them; telemetry's exporters are replaced beside it (class *beside*); the offline clock's workers come and go with synthetic inputs (each registers when it starts and lets time go when it ends); the stop waits for every mux thread and pacer, those a reload started among them |
 
 **The classes of every key.** `totalblonder --reload-classes-md` prints the table; the check
 `reload-classes` holds this copy to it, and a test (`config::tests::every_key_has_a_reload_class`)
@@ -4915,7 +4936,7 @@ inherited keys are named under `defaults`.
 | `modulator.program_table.check_interval_min` | in place |  |
 | `modulator.program_table.alarm_after_h` | in place |  |
 | `modulator.*` | restart | it changes how the modulator is reached or supervised, its owner mark or its RF plan (the supervisor is made with them at start) |
-| `telemetry.*` | restart | the exporters are set up at start |
+| `telemetry.*` | beside |  |
 | `defaults.video.format` | switch |  |
 | `defaults.video.codec` | switch |  |
 | `defaults.video.max_kbps` | switch |  |
@@ -4983,7 +5004,7 @@ inherited keys are named under `defaults`.
 | `tuning.guide.ett_unique_extension` | tables |  |
 | `tuning.guide.service_location` | tables |  |
 | `tuning.guide.placeholders` | tables |  |
-| `tuning.telemetry.*` | restart | the exporters are set up at start |
+| `tuning.telemetry.*` | beside |  |
 | `tuning.modulator.*` | restart | it changes how the modulator is reached or supervised, its owner mark or its RF plan (the supervisor is made with them at start) |
 <!-- end generated -->
 

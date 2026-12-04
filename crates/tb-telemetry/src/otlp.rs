@@ -139,6 +139,11 @@ impl Otlp {
         self.logs.is_some()
     }
 
+    /// Whether anything leaves the process through it.
+    pub(crate) fn exports(&self) -> bool {
+        self.logs.is_some() || self.metrics.is_some()
+    }
+
     pub(crate) fn meter(&self) -> Option<opentelemetry::metrics::Meter> {
         self.metrics.as_ref().map(|p| p.meter("totalblonder"))
     }

@@ -3188,19 +3188,20 @@ pub fn run_with(
                 register_calibrate(&mut reg, &plant, &Arc::new(AtomicBool::new(false)));
             }
             let reg = Arc::new(reg);
-            let _instruments = tel
-                .meter()
-                .map(|m| crate::telemetry::export_metrics(&m, &reg))
-                .unwrap_or_default();
-            if let Some(every) = plant.telemetry.summaries {
+            // Beside the signal path (SPEC §13.4): what a reload replaces whole while the
+            // carriers run. Telemetry: the exporters, the metrics on their meter, and the
+            // summaries, whose thread waits while their interval is "never".
+            let exporters = crate::telemetry::Exporters::start(tel, reg.clone(), &plant.telemetry);
+            {
                 let s = crate::telemetry::Summaries {
                     registry: reg.clone(),
-                    every,
+                    every: exporters.summaries(),
                     services: services.clone(),
                 };
                 let stop = stop_out.clone();
                 threads.push(crew.spawn("summaries".into(), &stop_out, move || s.run(&stop))?);
             }
+            reloader.beside = Some(Box::new(crate::beside::Parts { exporters }));
             if let Some(addr) = plant.control {
                 match crate::control::serve(addr, reg.clone()) {
                     Ok(_) => {}

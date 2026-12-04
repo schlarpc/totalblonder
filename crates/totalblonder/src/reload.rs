@@ -20,6 +20,7 @@
 //! generation, when, and the last reload's result) and the metrics `config_reload_total
 //! {result}` and `config_generation`.
 
+pub mod beside;
 pub mod keys;
 pub mod plan;
 pub mod stage;
@@ -695,6 +696,9 @@ pub struct Reloader {
     pub host: Option<Host>,
     /// The experiment's file (`--experiment FILE`, GUIDE §13), read again at each reload.
     pub experiment: Option<std::path::PathBuf>,
+    /// The parts beside the signal path, as a reload replaces them ([`beside`]; `None`: this
+    /// run has none, offline, and a change of one is refused).
+    pub beside: Option<Box<dyn beside::Beside>>,
 }
 
 impl Reloader {
@@ -734,6 +738,7 @@ impl Reloader {
             stats,
             host: None,
             experiment: None,
+            beside: None,
         }
     }
 
@@ -930,6 +935,9 @@ impl Reloader {
             let (h, w) = f(self, p, new, now);
             hard.extend(h);
             waits.extend(w);
+        }
+        if !p.beside.is_empty() && self.beside.is_none() {
+            hard.push("telemetry: this run has no exporters to replace (an offline run)".into());
         }
         (hard, waits)
     }
@@ -1213,8 +1221,20 @@ impl Reloader {
             let last = f.steps.len() == 1;
             let mut actions = p.describe();
             if !p.is_empty() {
+                // (beside the signal path: what can fail is made first, while the old parts
+                // serve; put in use once the rest is applied, ended unused if the rest fails)
+                let beside = match self.beside.as_mut().filter(|_| !p.beside.is_empty()) {
+                    Some(b) => match b.prepare(&p.beside, &new) {
+                        Ok(commit) => Some(commit),
+                        Err(e) => return fail(self, &f, e),
+                    },
+                    None => None,
+                };
                 if let Err(e) = self.apply(&p, &new, now, &mut actions, last) {
                     return fail(self, &f, e);
+                }
+                if let Some(commit) = beside {
+                    commit();
                 }
                 // (a program added, or given another source_id: it is claimed in the state
                 // file; one taken off keeps its claim, so it is never given to another

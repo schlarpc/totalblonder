@@ -68,6 +68,11 @@ pub enum Effect {
     /// names, never a slot named by someone else, after the drift is confirmed and within
     /// the write limits. `--reload --dry-run` lists the writes first.
     Modulator,
+    /// Beside the signal path (SPEC §13.4): telemetry's exporters. The part is made anew
+    /// while the old one serves, then replaces it whole; what cannot be made fails the reload
+    /// with nothing changed. No carrier, table or stream is touched, and no thread that
+    /// keeps the stream's time waits for it.
+    Beside,
     /// Not applied while running: the reload is refused, nothing changes, and the key is
     /// named with this reason. A restart applies it.
     Restart(&'static str),
@@ -86,6 +91,7 @@ impl Effect {
             Effect::Member => "member",
             Effect::Carrier => "carrier",
             Effect::Modulator => "modulator",
+            Effect::Beside => "beside",
             Effect::Restart(_) => "restart",
         }
     }
@@ -104,7 +110,9 @@ const fn r(key: &'static str, effect: Effect) -> KeyRule {
     KeyRule { key, effect }
 }
 
-use Effect::{Carrier, Gates, InPlace, Input, Member, Modulator, Restart, Switch, Tables, Track};
+use Effect::{
+    Beside, Carrier, Gates, InPlace, Input, Member, Modulator, Restart, Switch, Tables, Track,
+};
 
 const TIME_BASE: Effect = Restart("it moves the output time base (every program's Δ)");
 const SOCKETS: Effect = Restart("the output's sockets and pacers are made at start");
@@ -113,7 +121,6 @@ const MODULATOR: Effect = Restart(
     "it changes how the modulator is reached or supervised, its owner mark or its RF plan \
      (the supervisor is made with them at start)",
 );
-const TELEMETRY: Effect = Restart("the exporters are set up at start");
 const STT: Effect = Restart("the STT's fields are in each mux's configuration, made at start");
 const STATMUX: Effect = Restart("turning the statmux on or off changes every carrier's rate model");
 const DECODE: Effect = Restart("the decoder pool and its placement are set up at start");
@@ -163,7 +170,7 @@ pub const KEYS: &[KeyRule] = &[
     r("modulator.program_table.alarm_after_h", InPlace),
     r("modulator.*", MODULATOR),
     // [telemetry]
-    r("telemetry.*", TELEMETRY),
+    r("telemetry.*", Beside),
     // what a program inherits
     r("defaults.video.format", Switch),
     r("defaults.video.codec", Switch),
@@ -237,7 +244,7 @@ pub const KEYS: &[KeyRule] = &[
     r("tuning.guide.ett_unique_extension", Tables),
     r("tuning.guide.service_location", Tables),
     r("tuning.guide.placeholders", Tables),
-    r("tuning.telemetry.*", TELEMETRY),
+    r("tuning.telemetry.*", Beside),
     r("tuning.modulator.*", MODULATOR),
 ];
 
@@ -517,7 +524,7 @@ mod tests {
         );
         assert_eq!(effect_of("tuning.statmux.alpha"), InPlace);
         assert_eq!(effect_of("tuning.output.mux_lead_ms"), TIME_BASE);
-        assert_eq!(effect_of("telemetry.resource.x"), TELEMETRY);
+        assert_eq!(effect_of("telemetry.resource.x"), Beside);
         assert_eq!(
             effect_of("rating_system[].dimension[].values[].abbrev"),
             Tables

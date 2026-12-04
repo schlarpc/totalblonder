@@ -133,12 +133,16 @@ thread's tracks, the PMT switches, the overload governor.
 | ingest | 1 per input | the socket | the protocol session |
 | control | 1 | the listener | reads atomics only; a reload request waits for the main thread's report |
 | main | 1 | 100 ms sleeps | signals, the crew's watch, the reload transaction (`reload::Reloader`) |
+| summaries | 1 | 100 ms sleeps | the interval events; waits while their interval is "never" |
+| telemetry-retire | 0, or 1 for a moment | the old collector | the exporters a reload replaced: flushes them and stops them, then ends |
 
 Queues are bounded and never block a producer: a full queue drops and counts. The pacer never
 waits for the mux: a datagram whose block has not arrived is sent as nulls, and the mux skips
 the slots it missed (SPEC §4.3).
 
-**A reload** (SPEC §13.4) starts no thread and ends none. `SIGHUP` sets a flag, and `POST
+**A reload** (SPEC §13.4) starts no thread and ends none of those that make the streams
+(a change beside the signal path starts and ends threads of its own part: below). `SIGHUP`
+sets a flag, and `POST
 /api/reload` queues a request with a reply channel; the main thread carries either out between
 its 100 ms sleeps: it reads and checks the file, diffs it, and applies it through two queues
 made at start: the video hub's (`video::HubReload`, at most 8 waiting, taken at the hub's next
@@ -153,6 +157,17 @@ mux sends right after the PMT. A program a reload makes H.264 takes a picture sl
 worker is started by the same pool as any H.264 program's and ends with its encoder. A program's importance is a shared value its decoder threads read
 (`decode::Priority`). The plan `/api/config` explains, and the reload status `/healthz` and
 `/api/config` report, are shared with the control thread.
+
+**A part beside the signal path** (SPEC §13.4, class *beside*; `beside.rs`,
+`reload/beside.rs`) is replaced whole by a reload, in two steps on the main thread: the new
+part is made while the old one serves (the step that can fail: then the reload is failed
+and nothing has changed), and a swap that cannot fail puts it in use after the rest of the
+reload. Telemetry (`telemetry::Exporters`): the new OpenTelemetry exporters are built (the
+SDK starts their batch and reader threads), the layer of the process's one subscriber is
+pointed at them (`tb_telemetry::Telemetry::replace`: every event reads the pointer with one
+lock-free load, `arc_swap`), every series is registered on the new meter, and the old
+exporters are flushed and stopped by `telemetry-retire`, not by the main thread: a collector
+that does not answer delays neither the reload's answer nor anything else.
 
 **A program added or taken off by a reload** (SPEC §13.4) starts and ends no thread either:
 it is a session in the video hub, tracks in the audio thread, ends in the input set (whose
@@ -257,6 +272,10 @@ reports an instant one.
 | `config.reload` | each reload (SPEC §13.4) | `result` (applied, unchanged, refused, invalid, failed), `generation`, `key.N` (each changed key and its class), `action.N`, `refused.N` (each key that needs a restart, and why), the error; WARN unless applied or unchanged |
 | `tables.cycle` | each table rebuild (10 s) | schedule reloaded, sets delivered, queue full, failed, versions saved |
 | `carrier.interval`, `service.interval`, `input.interval`, `process.interval` | every `summary_interval_s` | every series of that entity: a counter's gain over the interval (name without `_total`), a gauge's value; `service.interval` adds its `format`, `codec`, `source` and each audio track's `audio_codec.<track>` (`ac3` or `eac3`), `process.interval` the CPU share of each thread (not the H.264 workers': they are processes of their own) |
+
+`[telemetry]` and `[tuning.telemetry]` change by a reload (SPEC §13.4, class *beside*): new
+exporters are made and put in use, the old ones flushed to their collector in the
+background. Nothing on air changes.
 
 The interval events are on by default only when logs are exported. Without a logs URL, wide
 events are written to stderr as one line each; with one, only those at WARN or worse are.

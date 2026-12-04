@@ -2060,6 +2060,44 @@ means a new decoder, made before the old one is broken, at a key frame, or a cha
 the worker's protocol; and the ledger's `start` grants one region size for all under a
 Verus contract (`tb-pool/src/ledger.rs`, `Decoders::start`).
 
+### 1.6t Reloads beside the signal path (2026-12-03) **[built; measured on bagel, not on the plant]**
+
+SPEC §13.4 (class *beside*); GUIDE §15. Settings that carry none of a carrier's bits needed
+a restart, which takes every carrier off the air for seconds. They now change by a reload.
+Each part is made anew while the old one serves and then replaces it whole
+(`reload/beside.rs`, `beside.rs`).
+
+- **Telemetry** (`[telemetry]`, `[tuning.telemetry]`). The layer of the process's one
+  subscriber reads its sink and level through one lock-free load (`arc_swap`); a reload
+  builds new exporters, swaps, and leaves the old ones to a thread that flushes and stops
+  them.
+  - **The cost of the load, per event** (`cargo run --release -p tb-telemetry --example
+    event_cost`, bagel, the layer alone with a sink that counts; the least of 12 runs, each
+    the best of 5 rounds of a million, the two builds run in turn; the machine was busy
+    with other builds):
+
+    | Case | Before (c82b9f7) | After |
+    |---|---|---|
+    | a log line to the sink | 107.9 ns | 112.5 ns |
+    | a log line below the level | 0.2 ns | 0.2 ns |
+    | a wide event | 326.3 ns | 338.0 ns |
+    | a log line, no sink | 8.1 ns | 11.6 ns |
+    | a log line, four threads at once | 135.0 ns each | 143.8 ns each |
+
+    About 4 ns a log line and 12 ns a wide event (medians: 5, 12, 4 and 10 ns more). Four
+    threads at once pay what one pays: there is no lock in the path.
+  - **On a running server** (`tests/reload_beside.rs` `telemetry_moves_to_new_exporters`,
+    the server's binary in real time, HIP on bagel, two carriers into files, two OTLP
+    collectors in the test): after the reload the summaries, the reload's own event and
+    the metrics arrive at the new collector, and the old one gets nothing more. The old
+    collector answered nothing at the moment of the reload: `--reload` had its answer in
+    97 ms (the old exporters' flush then waited for it on its own thread). A reload of the
+    same file: unchanged. A reload with telemetry off: the new collector gets nothing more.
+    Both carriers over the whole run: `tb-ts-verify` S1 to S3 0, no finding of the
+    self-check, no access unit dropped, no pacer slot skipped or stale.
+  - Not measured: the plant; a collector over TLS; the event's cost inside the server
+    (with the stderr formatter beside the layer, whose write is much more than the load).
+
 ### 1.7 The modulator
 
 | Item | State |

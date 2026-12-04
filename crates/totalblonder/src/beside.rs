@@ -1,0 +1,34 @@
+//! The parts of a running server beside the signal path, as a reload replaces them (SPEC
+//! §13.4, class *beside*; [`crate::reload::beside`] has the two steps and why).
+//!
+//! Each part keeps its own two steps: what can fail is made while the old part serves, and
+//! the commit only swaps. Here they are put together, so that a reload which changes several
+//! parts makes all of them before it puts any in use: when one cannot be made, those made
+//! before it are dropped unused and nothing has changed.
+
+use crate::config::Plant;
+use crate::reload::beside::{Beside, BesideChange, Commit};
+
+/// The parts of the real-time server.
+pub struct Parts {
+    /// Telemetry's exporters, the metrics on their meter, the summaries' interval.
+    pub exporters: crate::telemetry::Exporters,
+}
+
+impl Beside for Parts {
+    fn prepare(&mut self, change: &BesideChange, _new: &Plant) -> Result<Commit, String> {
+        let mut commits: Vec<Commit> = Vec::new();
+        if let Some(t) = &change.telemetry {
+            commits.push(
+                self.exporters
+                    .prepare(t)
+                    .map_err(|e| format!("[telemetry]: {e}"))?,
+            );
+        }
+        Ok(Box::new(move || {
+            for c in commits {
+                c();
+            }
+        }))
+    }
+}

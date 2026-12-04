@@ -19,6 +19,8 @@ otlp = [
 ]
 
 [dependencies]
+# The layer's sink and level, read by every event and replaced by a reload: a lock-free load.
+arc-swap = "1"
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "registry", "std"] }

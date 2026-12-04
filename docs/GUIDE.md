@@ -1761,6 +1761,7 @@ server makes it in steps and does the waiting:
 | A running carrier's `destination`, `tsid` or `interface_address` | Two steps. The carrier is taken off as above: each of its channels ends with its last picture, then the stream stops. About 5 seconds after the reload (its programs' PIDs rest that long) the carrier is added as above, and each channel comes back with its first picture. A TV on one of its channels must tune again; after a new `tsid`, or on a new RF place, it needs a scan. The other carriers are not touched. The modulator's slot gets the new address only at the end (see `--dry-run`) |
 | `[tuning.output]` `carrier_rate_bps`, `pcr_interval_ms`, `null_floor_share` | These are every carrier's: every carrier is taken off, and all come back 5 seconds after the reload, as above. All channels are off for that time (about 4 seconds without a picture's packets, measured offline). The inputs, the decoders and the GPU keep running (a restart stops them too) |
 | `[input] clock` | Every program with an input: as for a new input (a freeze, a few seconds of standby or slate, its input back), all at once. Programs without an input are not touched |
+| `[telemetry]`, `[tuning.telemetry]` (the URLs, `enabled`, `log_level`, the intervals, the resource, the headers) | Nothing on air. Logs, events and metrics go to the new collector from the reload on (the reload's own event among them). What the old exporters still held is sent to the old collector in the background; the reload does not wait for it |
 | `[modulator.program_table]` (`patch`, `check_interval_min`, `alarm_after_h`) | Nothing on air. The supervisor takes the new settings at once: turned on, it checks the patch now; turned off, it stops using telnet and FTP (§9.4) |
 | `[modulator] clear_slots` | Nothing on air. In `apply` mode the slot is cleared on the box (its URL and name) under the same guards as any write; in `report` mode it is reported as drift |
 | `audio` (a track added or taken off; a track's `codec`, `layout`, `rate_kbps`, `language`, `input_track`) | The picture and the other tracks are not touched. Each changed track changes at one audio frame (32 ms), one track at a time: the PMT (and the channel's entry in the guide's table of channels) names the new track from its first frame, or drops a removed one after its last. A TV playing that track restarts its sound decoder there: expect a short gap or click, and some sets switch to the main track or need the viewer to pick the language again. A track added appears in the TV's audio menu; one taken off disappears (a TV on it falls back to the main track). With the statmux, a wider or added track starts only once video has given up its rate (a fraction of a second); a narrower or removed one gives it back a second after its last frame. No rescan |
@@ -1785,7 +1786,7 @@ error on air, and names it:
   guide reader is made at start);
 - the output (`[output]`, and `[tuning.output]` but the carrier rate, the PCR interval and
   the null floor), the GPU, the decoders, the state file, the
-  control API, telemetry, the modulator's settings but `clear_slots` (its address, mode,
+  control API, the modulator's settings but `clear_slots` (its address, mode,
   owner, RF plan), turning the statmux on or off.
 
 No longer refused (the server waits, above): a change of a program's tracks while its last
@@ -1821,4 +1822,5 @@ seconds.
 | Add a carrier, or take one off | `[[carrier]]`, reload (check `--dry-run`'s modulator lines first in apply mode; a carrier taken off ends after its programs) |
 | Replace a program by another at its number | change the `[[carrier.program]]`, reload once (the server takes the old one off, waits 5 seconds, adds the new one) |
 | Know what a reload will do, in which steps | `--reload --dry-run` |
+| Send logs and metrics somewhere else, or turn them on or off | `[telemetry]`, reload (nothing on air) |
 | Know what runs | `GET /api/config`: the plan, its generation, the last reload, whether one is in flight |

@@ -190,6 +190,9 @@ pub struct Plan {
     /// The experiment (`--experiment FILE`, GUIDE §13), when its file changed: the new one, or
     /// none. The hub and the muxes take it at once.
     pub experiment: Option<Option<crate::config::ExperimentPlan>>,
+    /// What changes beside the signal path (telemetry): made anew and replaced whole, no
+    /// carrier touched ([`crate::reload::beside`]).
+    pub beside: crate::reload::beside::BesideChange,
 }
 
 impl Plan {
@@ -209,6 +212,7 @@ impl Plan {
             && self.carriers_removed.is_empty()
             && self.experiment.is_none()
             && self.output.is_none()
+            && self.beside.is_empty()
     }
 
     /// One line per action, for the reload's report.
@@ -338,6 +342,7 @@ impl Plan {
                 }
             ));
         }
+        v.extend(self.beside.describe());
         v
     }
 }
@@ -974,6 +979,11 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
             }
         }
     }
+    // beside the signal path, each part replaced whole (`crate::reload::beside`): telemetry
+    if old.telemetry != new.telemetry {
+        m.telemetry = new.telemetry.clone();
+        out.beside.telemetry = Some(new.telemetry.clone());
+    }
     // the experiment (its own file): the hub's settings and the muxes' guard, at once; its
     // passthrough block is in the gates, which are made with it
     if old.experiment != new.experiment {
@@ -1118,11 +1128,6 @@ pub fn differences(a: &Plant, b: &Plant) -> Vec<Refusal> {
     field!(inputs, "inputs", "inputs are made at start");
     field!(ratings, "rating systems", "the guide's settings");
     field!(overload, "[overload]", "the governor's settings");
-    field!(
-        telemetry,
-        "[telemetry]",
-        "the exporters are set up at start"
-    );
     field!(
         passthrough,
         "[passthrough]",
@@ -1585,6 +1590,42 @@ mod tests {
         assert!(p.added.iter().any(|m| m.plan.opted_in()), "{p:?}");
         let p = run(&pass, &one("")).unwrap();
         assert!(p.removed.iter().any(|m| m.plan.opted_in()), "{p:?}");
+    }
+
+    /// SPEC §13.4, class *beside*: telemetry changes by one action that replaces it whole,
+    /// on, off and in its tuning; nothing else of the plan moves with it.
+    #[test]
+    fn what_is_beside_the_signal_path() {
+        let a = base("", "");
+        let on = a.replace(
+            "[statmux]",
+            "[telemetry]\nenabled = true\nlogs_url = \"http://127.0.0.1:1/v1/logs\"\n[statmux]",
+        );
+        let p = run(&a, &on).unwrap();
+        assert!(p.beside.telemetry.is_some(), "{p:?}");
+        let rest = Plan {
+            beside: Default::default(),
+            ..p.clone()
+        };
+        assert!(rest.is_empty() && !p.is_empty(), "{p:?}");
+        assert!(
+            p.describe()
+                .iter()
+                .any(|l| l.starts_with("telemetry: new exporters (logs: http://127.0.0.1:1/")),
+            "{:?}",
+            p.describe()
+        );
+        let p = run(&on, &a).unwrap();
+        assert!(p.beside.telemetry.is_some(), "{p:?}");
+        let tuned = on.replace(
+            "[statmux]",
+            "[tuning.telemetry]\nsummary_interval_s = 3\n[statmux]",
+        );
+        let p = run(&on, &tuned).unwrap();
+        assert_eq!(
+            p.beside.telemetry.unwrap().summaries,
+            Some(std::time::Duration::from_secs(3))
+        );
     }
 
     /// What needs a restart is refused whole, each part with its reason.

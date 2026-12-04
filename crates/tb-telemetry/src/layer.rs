@@ -10,6 +10,7 @@ use std::io::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
+use arc_swap::ArcSwap;
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record as SpanRecord};
 use tracing::{Event, Level, Subscriber};
@@ -121,19 +122,67 @@ pub trait Sink: Send + Sync + 'static {
     fn emit(&self, record: &Record<'_>);
 }
 
-/// The layer. See the module documentation.
-pub struct WideLayer {
+/// Where the layer's records go now: the sink, the least severe log line it takes, and
+/// whether every wide event is echoed to stderr (when there is no sink).
+struct Route {
     sink: Option<Arc<dyn Sink>>,
     log_level: Level,
     echo_all: bool,
 }
 
+impl Route {
+    fn new(sink: Option<Arc<dyn Sink>>, log_level: Level) -> Route {
+        Route {
+            echo_all: sink.is_none(),
+            sink,
+            log_level,
+        }
+    }
+}
+
+/// The layer. See the module documentation.
+///
+/// Its sink and level can be replaced while it runs ([`WideLayer::switch`]): the process has
+/// one subscriber, installed once, and a reload of the configuration gives it new exporters
+/// (docs/SPEC.md §13.4). An event reads the route with one lock-free load (`arc_swap`): no
+/// thread that logs ever waits for the thread that replaces it.
+pub struct WideLayer {
+    route: Arc<ArcSwap<Route>>,
+}
+
 impl std::fmt::Debug for WideLayer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let r = self.route.load();
         f.debug_struct("WideLayer")
-            .field("sink", &self.sink.is_some())
-            .field("log_level", &self.log_level)
+            .field("sink", &r.sink.is_some())
+            .field("log_level", &r.log_level)
             .finish()
+    }
+}
+
+/// Replaces a running [`WideLayer`]'s sink and level.
+#[derive(Clone)]
+pub struct Switch(Arc<ArcSwap<Route>>);
+
+impl std::fmt::Debug for Switch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Switch").finish_non_exhaustive()
+    }
+}
+
+impl Switch {
+    /// From now on records go to `sink` (`None`: nowhere but stderr), log lines at
+    /// `log_level` or more severe. An event that read the old route a moment ago may still
+    /// go to the old sink; the caller keeps that one alive a little longer before it shuts
+    /// it down. Returns the old sink.
+    pub fn set(&self, sink: Option<Arc<dyn Sink>>, log_level: Level) -> Option<Arc<dyn Sink>> {
+        let old = self.0.swap(Arc::new(Route::new(sink, log_level)));
+        if old.log_level != log_level {
+            // (the level is the layer's hint to `tracing`, which keeps each call site's
+            // interest: asked again now. Call sites are atomics; no event waits for this)
+            tracing::callsite::rebuild_interest_cache();
+        }
+        old.sink.clone()
     }
 }
 
@@ -159,19 +208,22 @@ impl WideLayer {
     /// lines reach stderr through the formatter beside this layer).
     pub fn new(sink: Option<Arc<dyn Sink>>, log_level: Level) -> WideLayer {
         WideLayer {
-            echo_all: sink.is_none(),
-            sink,
-            log_level,
+            route: Arc::new(ArcSwap::from_pointee(Route::new(sink, log_level))),
         }
     }
 
-    fn report(&self, r: &Record<'_>) {
-        if let Some(s) = &self.sink {
-            s.emit(r);
-        }
-        if r.kind == Kind::Wide && (self.echo_all || r.level <= Level::WARN) {
-            echo(r);
-        }
+    /// What replaces this layer's sink and level later, once the layer is in a subscriber.
+    pub fn switch(&self) -> Switch {
+        Switch(self.route.clone())
+    }
+}
+
+fn report(route: &Route, r: &Record<'_>) {
+    if let Some(s) = &route.sink {
+        s.emit(r);
+    }
+    if r.kind == Kind::Wide && (route.echo_all || r.level <= Level::WARN) {
+        echo(r);
     }
 }
 
@@ -237,7 +289,7 @@ where
         // Context spans and wide events are INFO; log lines below that are wanted only when
         // they are exported.
         Some(tracing_subscriber::filter::LevelFilter::from_level(
-            self.log_level.max(Level::INFO),
+            self.route.load().log_level.max(Level::INFO),
         ))
     }
 
@@ -269,7 +321,8 @@ where
 
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
         let meta = event.metadata();
-        if self.sink.is_none() || *meta.level() > self.log_level || internal(meta.target()) {
+        let route = self.route.load();
+        if route.sink.is_none() || *meta.level() > route.log_level || internal(meta.target()) {
             return;
         }
         let mut fields = Vec::new();
@@ -285,15 +338,18 @@ where
         let mut v = Visitor::default();
         event.record(&mut v);
         merge(&mut fields, &v.fields.vals);
-        self.report(&Record {
-            time: SystemTime::now(),
-            level: *meta.level(),
-            kind: Kind::Log,
-            body: v.message.as_deref().unwrap_or(""),
-            target: meta.target(),
-            fields: &fields,
-            duration: None,
-        });
+        report(
+            &route,
+            &Record {
+                time: SystemTime::now(),
+                level: *meta.level(),
+                kind: Kind::Log,
+                body: v.message.as_deref().unwrap_or(""),
+                target: meta.target(),
+                fields: &fields,
+                duration: None,
+            },
+        );
     }
 
     fn on_close(&self, id: Id, ctx: Context<'_, S>) {
@@ -327,15 +383,18 @@ where
             },
             None => "wide".to_owned(),
         };
-        self.report(&Record {
-            time: wall,
-            level,
-            kind: Kind::Wide,
-            body: &name,
-            target: TARGET,
-            fields: &fields,
-            duration: (!instant).then_some(elapsed),
-        });
+        report(
+            &self.route.load(),
+            &Record {
+                time: wall,
+                level,
+                kind: Kind::Wide,
+                body: &name,
+                target: TARGET,
+                fields: &fields,
+                duration: (!instant).then_some(elapsed),
+            },
+        );
     }
 }
 
@@ -476,6 +535,33 @@ mod tests {
         assert_eq!(get(f, "outcome"), Some("error"));
         assert_eq!(get(f, "event.name"), None);
         assert!(dur);
+    }
+
+    /// The sink and the level are replaced while the layer runs (a reload, SPEC §13.4):
+    /// records made after the switch go to the new sink and to no other, at the new level;
+    /// with no sink nothing is taken.
+    #[test]
+    fn the_sink_and_level_are_replaced_while_it_runs() {
+        let (a, b) = (Arc::new(Capture::default()), Arc::new(Capture::default()));
+        let layer = WideLayer::new(Some(a.clone() as Arc<dyn Sink>), Level::INFO);
+        let switch = layer.switch();
+        let sub = tracing_subscriber::registry().with(layer);
+        tracing::subscriber::with_default(sub, || {
+            tracing::info!("one");
+            tracing::debug!("below the level");
+            let old = switch.set(Some(b.clone() as Arc<dyn Sink>), Level::DEBUG);
+            assert!(old.is_some());
+            tracing::info!("two");
+            tracing::debug!("now taken");
+            wide!("x.y").emit();
+            switch.set(None, Level::INFO);
+            tracing::info!("to nobody");
+        });
+        let bodies = |c: &Capture| -> Vec<String> {
+            c.0.lock().unwrap().iter().map(|r| r.2.clone()).collect()
+        };
+        assert_eq!(bodies(&a), ["one"]);
+        assert_eq!(bodies(&b), ["two", "now taken", "x.y"]);
     }
 
     #[test]
