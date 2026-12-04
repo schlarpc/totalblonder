@@ -890,6 +890,23 @@ impl<R: Runtime> GpuDevice<R> {
         Ok(id)
     }
 
+    /// Gives up shared memory that is this adapter's allocation (an export of
+    /// [`GpuDevice::share_export`], or adopted) **without freeing it here**: its foreign
+    /// slots are unbound now, and the allocation comes back from
+    /// [`GpuDevice::share_surrendered`] when nothing queued reads it any more, for
+    /// [`ExtentMaker::free`] on a thread that may wait. (A free is a call of the driver:
+    /// 53 ms on the plant's card while decoder workers were making their contexts, which
+    /// was the hub's tick thread's until 2026-12-04.) An import is released as by
+    /// [`GpuDevice::share_release`]: unmapping it is this adapter's.
+    pub fn share_hand_back(&mut self, id: ShareId) {
+        if let Some(s) = self.shares.iter_mut().find(|s| s.id == id.0)
+            && s.object.is_null()
+        {
+            s.adopted = true;
+        }
+        self.share_release(id);
+    }
+
     /// An adopted share that was released and that nothing queued reads any more, if there is
     /// one: which share it was, and the allocation, for [`ExtentMaker::free`].
     pub fn share_surrendered(&mut self) -> Option<(ShareId, Extent)> {

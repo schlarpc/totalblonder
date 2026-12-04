@@ -327,6 +327,13 @@ pub trait SurfaceDevice: TickDevice {
     fn surrendered(&mut self) -> Option<(ShareId, ExtentMem)> {
         None
     }
+    /// Gives up shared memory that is this device's own allocation (exported or taken with
+    /// [`SurfaceDevice::adopt_share`]) without a call of the driver: it comes back from
+    /// [`SurfaceDevice::surrendered`] for the memory thread to free. A device that hands
+    /// nothing back releases it as [`SurfaceDevice::release`] does.
+    fn hand_back(&mut self, share: ShareId) {
+        self.release(share);
+    }
     /// Maps a surface of a decoder worker.
     fn import(&mut self, _surface: &Surface) -> Result<ShareId, String> {
         Err("this device maps no surfaces".to_owned())
@@ -466,6 +473,9 @@ impl<R: Runtime + Send> SurfaceDevice for GpuDevice<R> {
         self.share_surrendered()
             .map(|(id, m)| (id, Box::new(m) as ExtentMem))
     }
+    fn hand_back(&mut self, share: ShareId) {
+        self.share_hand_back(share);
+    }
     fn export(&mut self, len: u64) -> Option<Result<(ShareId, [u8; IPC_HANDLE_BYTES]), String>> {
         match self.share_export(len) {
             Ok(x) => Some(Ok(x)),
@@ -531,6 +541,9 @@ impl<D: SurfaceDevice> SurfaceDevice for Guarded<D> {
     }
     fn surrendered(&mut self) -> Option<(ShareId, ExtentMem)> {
         self.inner_mut().surrendered()
+    }
+    fn hand_back(&mut self, share: ShareId) {
+        self.inner_mut().hand_back(share);
     }
     fn import(&mut self, surface: &Surface) -> Result<ShareId, String> {
         self.inner_mut().import(surface)
@@ -663,19 +676,18 @@ impl Shares {
         self.regions.iter().any(|r| r.0 == id && !r.2.in_use())
     }
 
-    /// Gives region `id` up on the device: no picture binds it from now on. One the memory
-    /// thread made comes back with [`Shares::surrendered`]; one the device made itself (at
-    /// start) is freed by the device, and `true` is returned: it is gone.
-    pub fn give_up<D: SurfaceDevice>(&mut self, dev: &mut D, id: u32) -> bool {
+    /// Gives region `id` up on the device: no picture binds it from now on, and its memory
+    /// comes back with [`Shares::surrendered`], for the memory thread to free. So also a
+    /// region the device exported itself at start: the device frees nothing here (a free
+    /// is a call of the driver, and this is the tick thread; until 2026-12-04 a region of
+    /// the start was freed here, 53 ms once on the plant's card, STATUS §1.6w).
+    pub fn give_up<D: SurfaceDevice>(&mut self, dev: &mut D, id: u32) {
         let Some(i) = self.regions.iter().position(|r| r.0 == id) else {
-            return false;
+            return;
         };
-        let (_, share, _, made) = self.regions.swap_remove(i);
-        dev.release(share);
-        if made {
-            self.going.push((id, share));
-        }
-        !made
+        let (_, share, _, _) = self.regions.swap_remove(i);
+        dev.hand_back(share);
+        self.going.push((id, share));
     }
 
     /// The regions given up that the device has handed back: their names and their memory.

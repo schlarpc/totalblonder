@@ -654,6 +654,23 @@ fn a_share_is_made_and_freed_by_the_maker<R: Card + Send>() {
     let free2 = dev.mem_info().unwrap().0;
     println!("free: {free0} before, {free1} with the share, {free2} after");
     assert!(free2 >= free1 + LEN, "{free1} {free2}");
+    // Memory the adapter exported itself (a region of the start) is handed back the same
+    // way: not freed by the adapter, freed by the maker.
+    if exported.is_some() {
+        let mut maker = dev.extent_maker().unwrap();
+        let (own, _) = dev.share_export(LEN).unwrap();
+        let free3 = dev.mem_info().unwrap().0;
+        dev.share_hand_back(own);
+        assert!(dev.bind_shared(0, own, 0, LEN).is_err());
+        // (still allocated: the adapter did not free it)
+        assert!(dev.mem_info().unwrap().0 < free3 + LEN / 2);
+        let (was, mem) = dev.share_surrendered().unwrap();
+        assert_eq!((was, mem.size()), (own, LEN));
+        std::thread::spawn(move || maker.free(mem).unwrap())
+            .join()
+            .unwrap();
+        assert!(dev.mem_info().unwrap().0 >= free3 + LEN);
+    }
 }
 
 fn extents_come_and_go_from_a_second_thread<R: Card + Send>() {

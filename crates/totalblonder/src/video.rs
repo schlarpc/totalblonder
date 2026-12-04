@@ -2792,9 +2792,6 @@ pub fn run<D: SurfaceDevice>(
     let mut regions_bytes = 0u64;
     // The picture regions on air (SPEC §13.4): on a device that exports, with the ledger.
     let mut air: Option<crate::admit::Air> = None;
-    // (regions of the start that the device freed itself: no longer the server's two reads
-    // of the free memory later)
-    let mut regions_freed: Vec<(u32, u64)> = Vec::new();
     let card_live = card.as_ref().map(|c| (c.regions.clone(), c.state.clone()));
     let extents_bytes = |eng: &Engine<D>, mem: &Option<crate::memory::Memory>| {
         eng.dev().arenas().device
@@ -3206,30 +3203,29 @@ pub fn run<D: SurfaceDevice>(
                 for id in a.leaving() {
                     if d.shares_mut().idle(id) {
                         a.sent(id);
-                        if d.shares_mut().give_up(eng.dev_mut(), id) {
-                            regions_freed.push((id, wake));
-                        }
+                        d.shares_mut().give_up(eng.dev_mut(), id);
                     }
                 }
                 for (id, back) in d.shares_mut().surrendered(eng.dev_mut()) {
                     m.region_back(id, back);
                 }
             }
-            regions_freed.retain(|(id, at)| {
-                let done = wake >= at + 2 * HZ;
-                if done && a.gone(*id) {
-                    tracing::info!(region = *id, "picture region given back");
-                }
-                !done
-            });
         }
-        if wake >= next_admit
+        // (a place a reload added is answered now, not at the next second: its decoder
+        // thread waits for the word to start its worker)
+        let joined = air.is_some()
+            && ledger
+                .as_ref()
+                .zip(card_live.as_ref())
+                .is_some_and(|(l, (g, _))| l.inputs() < g.places());
+        if (wake >= next_admit || joined)
             && let (Some(l), Some(m), Some((regions, state))) =
                 (ledger.as_mut(), mem.as_ref(), card_live.as_ref())
             && let Some((free, total)) = m.card()
         {
             next_admit = wake + HZ;
             // (the places a reload added since: listed, not let on until a sample grants)
+            let listed = l.inputs();
             if air.is_some() {
                 while l.inputs() < regions.places() {
                     l.join();
