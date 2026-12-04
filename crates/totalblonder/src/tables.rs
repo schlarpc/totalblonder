@@ -567,7 +567,9 @@ pub fn rebuild(
                         .services
                         .iter()
                         .zip(c.lineup.programs())
-                        .map(|(id, p)| (id.clone(), p.channel.source_id, id.to_uppercase()))
+                        .map(|(id, p)| {
+                            (id.clone(), p.channel.source_id, p.channel.short_name.text())
+                        })
                         .collect();
                     // The PMT carries the current event's rating (SCTE 54 §7.9.3.11).
                     let programs: Vec<_> = c

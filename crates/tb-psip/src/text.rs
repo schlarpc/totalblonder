@@ -47,6 +47,11 @@ impl ShortName {
         Ok(ShortName(u))
     }
 
+    /// The text.
+    pub fn text(&self) -> String {
+        String::from_utf16_lossy(&self.0)
+    }
+
     /// The 14 bytes of the field: big-endian code units, padded with 0x0000.
     pub fn field(&self) -> [u8; 14] {
         let mut b = [0u8; 14];

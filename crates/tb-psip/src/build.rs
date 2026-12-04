@@ -352,7 +352,7 @@ pub fn build_on_air(
             let sched = match schedules.iter().find(|s| s.source() == src) {
                 Some(s) => s,
                 None => {
-                    empty = Schedule::empty(src, &short_name_text(p));
+                    empty = Schedule::empty(src, &p.channel.short_name.text());
                     &empty
                 }
             };
@@ -501,16 +501,6 @@ pub fn build_on_air(
         tables: out,
         skipped,
     })
-}
-
-fn short_name_text(p: &Program) -> String {
-    let f = p.channel.short_name.field();
-    let units: Vec<u16> = f
-        .chunks(2)
-        .map(|c| u16::from_be_bytes([c[0], c[1]]))
-        .take_while(|&u| u != 0)
-        .collect();
-    String::from_utf16_lossy(&units)
 }
 
 #[cfg(test)]
