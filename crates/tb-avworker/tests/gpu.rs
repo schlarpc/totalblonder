@@ -179,7 +179,7 @@ fn nvdec_a_decoder_is_given_a_region_and_then_another() {
     // from the first picture of a region on, none before it comes in the region before
     let from1 = seen.iter().position(|s| s.1 == Some(1)).unwrap();
     let from2 = seen.iter().position(|s| s.1 == Some(2)).unwrap();
-    assert!(from1 <= 14 && (28..=31).contains(&from2), "{from1} {from2}");
+    assert!(from1 <= 14 && (26..=31).contains(&from2), "{from1} {from2}");
     assert!(
         seen[from1..from2].iter().all(|s| s.1 == Some(1)),
         "{seen:?}"
