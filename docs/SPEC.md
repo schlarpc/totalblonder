@@ -4827,7 +4827,10 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
     stops them. The reload's answer does not wait for that flush, and neither does any
     thread that logs. A record made at the moment of the swap goes to the old or the new
     exporters; the old ones are kept 100 ms before their flush for it. The reload's own
-    `config.reload` event goes to the new ones. Cost of the load: STATUS §1.6t.
+    `config.reload` event goes to the new ones. When the level changes, `tracing` is told
+    to ask each call site again (`rebuild_interest_cache`): a call site keeps its interest
+    in an atomic, so an event at a call site that has run before waits for nothing. Cost
+    of the load: STATUS §1.6t.
   - *The control API* (`[control]`: `bind`, `enabled`; `control::Api`). The new address is
     bound and served first (`Api::prepare`): for a moment both addresses answer. Then the
     old listener is retired: its thread finishes the request it has, accepts no other, and
@@ -4849,6 +4852,8 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
     What the new file already held and the old one does not is kept. A source id that the
     two files give to different services is refused. This step shows that the new file
     can be written; on an error nothing has changed, and a file the step made is removed.
+    (It is the last thing a reload makes: only the video hub's thread being gone can fail
+    the reload after it, and then a file that was already there keeps what the step wrote.)
     Then, under the slot's lock, the old file's content is taken in once more (a save
     between the steps) and the slot names the new file. No write goes to the old file
     after that, and the table thread saves every version it holds to the new file at once

@@ -2067,8 +2067,8 @@ carrier's bits needed a restart, which takes every carrier off the air for secon
 now change by a reload: telemetry, the control API, the state file, the modulator
 supervisor's settings. Each part is made anew while the old one serves and then replaces it
 whole (`reload/beside.rs`, `beside.rs`). The tests below start the server's own binary in
-real time and reload it with `totalblonder --reload`; the four together take about seven
-minutes on bagel with the card.
+real time and reload it with `totalblonder --reload`; the four together took 611 s
+on bagel, one after the other (their waits for the card among them).
 
 - **Telemetry** (`[telemetry]`, `[tuning.telemetry]`). The layer of the process's one
   subscriber reads its sink and level through one lock-free load (`arc_swap`); a reload

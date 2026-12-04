@@ -13,6 +13,10 @@
 //! clean with or without a reload, so there the carriers' part is not asserted and the test
 //! says so. Not run by default: `cargo nextest run --release -p totalblonder --test
 //! reload_beside --run-ignored ignored-only`.
+//!
+//! The server has no real-time scheduling in a test, so a machine that is busy shows in the
+//! carriers' part: run these with nothing heavy beside them (a run made while the crate's
+//! whole test suite ran had `PCR-ACCURACY` findings half a minute in, away from any reload).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

@@ -71,6 +71,11 @@ impl Beside for Parts {
                     .map_err(|e| format!("[control]: {e}"))?,
             );
         }
+        if let Some(d) = &change.supervisor {
+            commits.push(self.supervisor.prepare(d.as_ref())?);
+        }
+        // (the state file last: its step writes a file, so nothing of this change may fail
+        // after it)
         if let Some(path) = &change.state {
             // (the source ids in use are the running plan's; those of programs this reload
             // adds are recorded once it is applied, `crate::reload`)
@@ -79,9 +84,6 @@ impl Beside for Parts {
                     .prepare(path.clone(), &crate::runtime::source_ids(running))
                     .map_err(|e| format!("[state] file: {e}"))?,
             );
-        }
-        if let Some(d) = &change.supervisor {
-            commits.push(self.supervisor.prepare(d.as_ref())?);
         }
         Ok(Box::new(move || {
             for c in commits {
