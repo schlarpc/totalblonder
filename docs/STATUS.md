@@ -237,9 +237,10 @@ reload. Evidence:
   clean on each codec's part; the largest gap between pictures 100.1 ms into H.264 (its
   reordering) and 33.4 ms back; no mux repeat; the dry margin never under 338 ms. Real time on
   bagel (HIP): MPEG-2 → H.264 → MPEG-2 by `--reload`, both carriers' files nothing at any
-  severity. `[tuning.gpu] spare_sessions` (default 1) sizes the arenas for one more H.264 picture;
-  MPEG-2 sessions take extents as they open (SPEC §13.4); a reload that does not fit is
-  refused with the numbers. **Storm** (bagel, HIP,
+  severity. Until 2026-12-03 `[tuning.gpu] spare_sessions` (default 1) sized the arenas for
+  one more H.264 picture and a reload that did not fit was refused with the numbers; now a
+  program takes a picture slot when it becomes H.264, and MPEG-2 sessions take extents as
+  they open, in any number (§1.6s, SPEC §13.4). **Storm** (bagel, HIP,
   real time, `--reload` every 0.35 s for 110 s, cycling codec to H.264 and back, captions on
   and off with and without H.264, a ceiling with a name, a weight, a refused audio layout and
   an invalid file: 240 reloads, 180 applied, 30 refused, 30 invalid; 79 switches, 62 of
@@ -2009,11 +2010,55 @@ extents is set"). `max_extents` is gone from the configuration.
 | The bindings against the vendors' headers (`kernels/cuda-api`, `kernels/hip-api`) | `cuMemHostRegister_v2`, `cuMemHostUnregister`, `hipHostRegister`, `hipHostUnregister` compile against `cuda.h` and `hip_runtime_api.h` as declared |
 | The encoder's golden vectors (`crates/tb-golden/vectors/generate.sh --check`) | 26 files, no difference |
 | The server's tests on the card (`TB_RELOAD_TEST_GPU=hip`, `TB_FILM_TEST_GPU=hip`, ignored ones included); the card's own (`tb-device-gpu` `plumbing`, `hip::`) | 278 of 280 passed (`verify_dir` without running; the two that failed need `EQAM_WORK`); 14 of 14 |
+| The ticks with the host arena locked by range, against the arena pinned whole (the commit before against this one; programs at the slate, 60 s from 20 s in, one run each) | Sixteen 1080i and sixteen 480i programs: the ticks' work 83.2 ms a second pinned whole, 82.8 ms locked by range; the hub's thread 28.0 and 30.0 ms of CPU a second. Eight 1080i, sixteen 720p and eight 480i: 137.4 and 141.9 ms; 44.8 and 47.5 ms. (These runs had the card to themselves more than those of the tick above, whose times are twice these with both builds: only the runs of one row compare) |
 
 *Not run:* anything on NVIDIA. `cuMemHostRegister` was never called by this code on a
 card: what a lock of a slab (24.8 MiB) takes there, and beside the encoder, is not known.
 A lock the runtime refuses leaves the slab in use without it (said once in the log), and
 what the copies from such a slab cost on CUDA is not measured either.
+
+**The H.264 programs' pictures.** The arenas held one picture for each H.264 program of
+the start and `[tuning.gpu] spare_sessions` more (1), each of the plant's largest format
+then; a reload that made more programs H.264, or one with a larger picture, was refused.
+Now a program holds a picture slot (room for the largest format) from when it becomes
+H.264 until its H.264 encoder has gone; who holds which slot is kept by
+`tb_pool::extents::Pool`; a slot's host memory is locked by the memory thread when it is
+taken and given back 30 s after nobody holds it; where pictures are converted on the
+card, a group of 86 slots has one extent of the encoder's, given back the same way
+(`pictures`, SPEC §13.4 "The H.264 programs' pictures"). `spare_sessions` is gone from
+the configuration, and `reload::Limits` holds only the extent's size.
+
+| Check | Result |
+|---|---|
+| H.264 programs past the pictures of the start (`tests/reload.rs` `h264_programs_join_past_the_pictures_of_the_start`) | A plant of three MPEG-2 programs of 480 lines (it had one spare picture of 480 lines): one program made H.264 and a carrier added with H.264 programs of 1080i, 720p and 480i. Applied. The switched program is MPEG-2 to its end code, then H.264; the new programs are H.264 in their formats; all pass the cable verifier (`tb_h264`) with their time stamps and `ffmpeg -xerror`; `tb-ts-verify` nothing at S1 to S3 on the three carriers; the other carrier byte for byte that of a run without the reload, and the unchanged program's elementary streams the same. Taken back and made again with another carrier (three reloads in one run): applied each time, clean, the other carrier again byte for byte |
+| A slot is a holding (`pictures::tests`, reference device) | One holder a slot and one slot a holder; given back once, by its holder; the slots apart and inside the store; every slot held is an answer, not a wait. With a memory thread: a slot is not handed out before its lock is answered; a group takes an extent with its first slot and the picture on the card lies in it; each lock taken is given back once, as held, and the extent with the group |
+| The memory thread locks on request (`memory::tests::a_range_is_locked_on_request_and_its_answer_taken_once`) | An answer is taken once, by who asked; a refused lock is said in the answer; an extent's answer that comes while a lock's is waited for is taken by the next poll |
+| An extent taken for the caller is given back (`tb-m2v-encoder` `tick_model` `a_reserved_extent_is_nobody_s`) | Once, by its range; only a reserved extent; sessions take what came back |
+| An H.264 program made by reload shows its input (`an_h264_program_made_by_reload_shows_its_input`; synthetic inputs: pictures in host memory, converted on the card into the slot's picture in its group's extent, downloaded into the slot) | A program fed by an input switched from MPEG-2 to H.264, once with each of two inputs: applied; the H.264 part passes the cable verifier; 37 of 128 pictures and 7 of 11 IDR pictures differ between the inputs (one moving gradient in two tints); the program on the other input and the other carrier unchanged. The same plant and reload run with the build before the slots (c82b9f7) and with this one: both carriers byte for byte the same (43.9 MB each) |
+| Real time, by `--reload` (three MPEG-2 programs of 480 lines in extents of 64 MiB, the statmux on, the carriers over UDP; at 10 s one program made H.264 and three carriers added with H.264 programs of 1080i, 720p and 480i, five 1080i and four 720p MPEG-2 programs; at 25 s all taken back; at 40 s made again with other carriers) | Applied each time. An MPEG-2 program waited a second for its extent once ("tried again in a second"), and in a smaller run the switch to H.264 waited a second for its group's extent. The ticks at a reload's arrival were long (165, 418 and 189 ms of the encoder's wait, the hub once 24 frame periods behind); on a smaller reload that the build before accepts too (one program to H.264, three 1080i programs added) both builds had ticks of 30 to 105 ms there. The server's self-check: only `SECT-VERSION-NOOP` at S4 (an EIT section's version stepped with the same content when a carrier is added with several programs), which the build before shows as well |
+| The server's tests on the card, ignored ones included | 284 of 286 passed (`verify_dir` without running; the two that failed need `EQAM_WORK`) |
+| The proofs (`proofs/x86_64-unknown-linux-gnu/variant-verus/check`) and the golden vectors | The check builds; no verified crate was changed (`tb-pool`, `tb-statmux`, `tb-m2v-rate`, `tb-mux`). 26 files, no difference |
+
+*Not run:* anything on NVIDIA; a slot's picture on the card converted from a decoder's
+region or surface (the tests' live pictures are synthetic: host memory, uploaded and
+converted on the card); H.264 programs in numbers that fill a group (86) or the store;
+a long real-time run. *Not explained:* the long ticks at a large reload's arrival above
+(nine MPEG-2 sessions of 1080i and 720p and seven extents asked for within seconds, on a
+machine that other work shared, without real-time scheduling): whether the extents made
+beside the encoder, the locks of their slabs or the machine made them was not separated.
+
+**Picture regions (NVIDIA): not done.** An input decoded on an NVIDIA card has a region of
+device memory that the server exports to its decoder worker when the hub starts, one size
+for all, and an input whose pictures outgrow it gets the pictures that find no slot
+through host memory until the server is started again (SPEC §13.4, "Decoders"). This
+stays as it was. What stops it here: the path exists only where the device exports
+(`surface.rs`, `SurfaceDevice::export`: CUDA; HIP answers 801 and the hub maps the
+workers' own surfaces, where an input's format may change freely), so none of it runs on
+bagel; a region belongs to its decoder for the decoder's whole life in the client
+(`tb-decoder-client/src/lib.rs`, `DeviceRegion` and `Decoder::new`), so a new region
+means a new decoder, made before the old one is broken, at a key frame, or a change of
+the worker's protocol; and the ledger's `start` grants one region size for all under a
+Verus contract (`tb-pool/src/ledger.rs`, `Decoders::start`).
 
 ### 1.7 The modulator
 

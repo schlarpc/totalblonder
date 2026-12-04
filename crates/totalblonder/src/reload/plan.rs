@@ -11,76 +11,41 @@ use crate::config::{
     AudioPlan, CarrierPlan, CodecPlan, OverloadPlan, Plant, ProgramPlan, StatmuxPlan,
 };
 
-/// What the hub was built for at start, which a reload must fit in: the size of its extents
-/// (one session of a format must fit one), the H.264 picture memory it took. (Not its tick:
-/// that is the same for every line-up, `video::HUB_TICK`, and every format is a whole number
-/// of it. Not a number of extents: there are as many as the card has memory for, and a
-/// session that finds none waits for one, SPEC §13.4.)
+/// What the hub was built with at start, which a reload must fit: the size of its extents
+/// (one session of a format must fit one). Nothing else of the start bounds a reload (SPEC
+/// §13.4). Not the hub's tick: it is the same for every line-up, `video::HUB_TICK`, and
+/// every format is a whole number of it. Not a number of extents: there are as many as the
+/// card has memory for, and a session that finds none waits for one. Not the H.264
+/// programs' picture memory: a program takes a slot when it becomes H.264 and gives it
+/// back (`crate::pictures`).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Limits {
     /// Bytes of one extent (`[tuning.gpu] extent_mib`, which needs a restart).
     pub extent_bytes: u64,
-    /// The H.264 picture slots the hub took at start, bytes each, largest first: one for each
-    /// H.264 program's largest format (`video::h264_picture_bytes_of`), and the spare ones of
-    /// the plant's largest picture.
-    pub h264_slots: Vec<u64>,
-    /// `[tuning.gpu] spare_sessions` at start (for the reports).
-    pub spare: u32,
 }
 
 impl Limits {
     /// The limits of the hub made for `plant`.
     pub fn of(plant: &Plant) -> Limits {
-        let plans: Vec<&ProgramPlan> = plant.carriers.iter().flat_map(|c| &c.programs).collect();
-        let largest = plans
-            .iter()
-            .map(|p| crate::video::h264_picture_bytes_of(p))
-            .max()
-            .unwrap_or(0);
-        let mut h264_slots: Vec<u64> = plans
-            .iter()
-            .filter(|p| p.codec != CodecPlan::Mpeg2)
-            .map(|p| crate::video::h264_picture_bytes_of(p))
-            .chain((0..plant.spare_sessions).map(|_| largest))
-            .collect();
-        h264_slots.sort_unstable_by(|a, b| b.cmp(a));
         Limits {
             extent_bytes: plant.extents.bytes,
-            h264_slots,
-            spare: plant.spare_sessions,
         }
     }
 
     /// Why the hub cannot hold `plant`'s programs, if it cannot: a format one session of
-    /// which does not fit an extent (no card's memory cures that); and its H.264 programs'
-    /// pictures against the slots taken at start. How many extents the MPEG-2 programs
-    /// need is not counted: whether the card has the memory is asked of the driver when a
-    /// session opens, and a session that finds none waits, while the decoders that can leave
-    /// the card do (SPEC §13.4). (Until 2026-12-03 the extents were counted against a number
-    /// set at start, `[tuning.gpu] max_extents`, and a plan past it was refused.)
+    /// which does not fit an extent (no card's memory cures that). How many extents the
+    /// MPEG-2 programs need, and how many programs are H.264, is not counted: whether the
+    /// card has the memory is asked of the driver when a session opens, and a program that
+    /// finds none waits, while the decoders that can leave the card do (SPEC §13.4). (Until
+    /// 2026-12-03 the extents were counted against a number set at start, `[tuning.gpu]
+    /// max_extents`, and the H.264 programs' pictures against those the arenas were laid
+    /// out with, `spare_sessions` more than the programs at start; a plan past either was
+    /// refused.)
     pub fn fit(&self, plant: &Plant) -> Vec<Refusal> {
         let plans: Vec<&ProgramPlan> = plant.carriers.iter().flat_map(|c| &c.programs).collect();
         let mut v = Vec::new();
         if let Err(e) = crate::video::formats_fit_extents(&plans, self.extent_bytes) {
             v.push(refuse("MPEG-2 sessions", e));
-        }
-        let mut need: Vec<u64> = plans
-            .iter()
-            .filter(|p| p.codec != CodecPlan::Mpeg2)
-            .map(|p| crate::video::h264_picture_bytes_of(p))
-            .collect();
-        need.sort_unstable_by(|a, b| b.cmp(a));
-        let fits = need.len() <= self.h264_slots.len()
-            && need.iter().zip(&self.h264_slots).all(|(n, h)| n <= h);
-        if !fits {
-            v.push(refuse(
-                "H.264 picture memory",
-                format!(
-                    "the new plan's H.264 programs need pictures of {need:?} bytes; the GPU's \
-                     arenas were sized at start for {:?} (with [tuning.gpu] spare_sessions = {})",
-                    self.h264_slots, self.spare
-                ),
-            ));
         }
         v
     }
@@ -1796,7 +1761,6 @@ mod tests {
         // with extents one session of a format does not fit
         let l = Limits {
             extent_bytes: 1 << 20,
-            ..Limits::of(&a)
         };
         let s = with("services = [\"s\", \"t\"]\nswitch_every_s = 5\n");
         let r: Vec<String> = plan(&a, &s, &l)
@@ -1870,7 +1834,7 @@ mod tests {
     }
 
     /// A change of the PMT's video entry is a switch whose PMT changes at the new stream's
-    /// first access unit: the codec (in the spare H.264 picture memory), captions off.
+    /// first access unit: the codec (the program takes a picture slot), captions off.
     #[test]
     fn the_video_entry_switches() {
         let a = base("", "");
@@ -1882,10 +1846,20 @@ mod tests {
         let p = run(&a, &off).unwrap();
         let c = &p.programs[0];
         assert!(c.video && c.captions && c.pmt_video, "{p:?}");
-        // without the spare picture memory, the codec change is refused with the arithmetic
-        let none = |t: &str| t.replace("[statmux]", "[tuning.gpu]\nspare_sessions = 0\n[statmux]");
-        let r = refused(&none(&a), &none(&base("", ", codec = \"h264\"")));
-        assert!(r.contains("H.264 picture memory"), "{r}");
+        // H.264 programs are not counted against picture memory of the start (until
+        // 2026-12-03: `[tuning.gpu] spare_sessions` more than the H.264 programs then, and
+        // a reload past it was refused, "H.264 picture memory"): both programs made H.264,
+        // one of them 1080i, is a plan
+        let p = run(
+            &a,
+            &base(
+                ", codec = \"h264\"",
+                ", codec = \"h264\", format = \"1080i\", max_kbps = 8000, ladder = []",
+            ),
+        )
+        .unwrap();
+        assert!(p.programs.iter().all(|c| c.video && c.pmt_video), "{p:?}");
+        assert_eq!(p.programs.len(), 2, "{p:?}");
     }
 
     /// A program may go to a format of the ladder it was built with (the arenas have room for
@@ -1913,7 +1887,6 @@ mod tests {
         assert!(l.fit(&plant).is_empty());
         let small = Limits {
             extent_bytes: 32 << 20,
-            ..l
         };
         let r: Vec<String> = small.fit(&plant).iter().map(ToString::to_string).collect();
         assert!(

@@ -356,16 +356,6 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
             tb_m2v_encoder::MAX_SMOOTH
         )));
     }
-    let (spare_sessions, l) = cx.or(
-        &tgpu.key("spare_sessions"),
-        &f.tuning.gpu.spare_sessions,
-        DEFAULT_SPARE_SESSIONS,
-    );
-    if spare_sessions > 8 {
-        return Err(l.err(format!(
-            "{spare_sessions}: at most 8 (each costs GPU memory for every format the plant uses)"
-        )));
-    }
     let (time_kernels_at_start, _) = cx.or(
         &tgpu.key("time_at_start"),
         &f.tuning.gpu.time_at_start,
@@ -929,7 +919,6 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
         transform_blocks,
         motion_sums,
         time_kernels_at_start,
-        spare_sessions,
         extents: ExtentPlan {
             bytes: extent_mib << 20,
             spare: spare_extents,

@@ -352,7 +352,6 @@ pub(super) struct TuneGpu {
     pub motion_sums: O<String>,
     pub motion_neighbors: O<u8>,
     pub time_at_start: O<bool>,
-    pub spare_sessions: O<u32>,
     pub extent_mib: O<u64>,
     pub spare_extents: O<u32>,
     pub extents_at_start: O<u32>,

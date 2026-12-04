@@ -2,7 +2,8 @@
 //! `tb-encoder-client`): one worker per program and stream. libx264 is never in the server.
 //!
 //! **Pictures.** The worker takes planar 8-bit 4:2:0 in host memory. Each program has one
-//! picture of its largest format in the host arena of the hub's device ([`Pictures`]): the
+//! picture in the host arena of the hub's device ([`Pictures`]: a slot that holds the
+//! largest format, taken when the program becomes H.264, `crate::pictures`): the
 //! slate is drawn there, black is written there, and a picture of a live input is converted
 //! on the card by the same kernels as for MPEG-2 (`crate::devconv`: size, aspect with bars,
 //! fields, color) into the program's planes on the card, then downloaded into it with the
@@ -64,8 +65,9 @@ const END_OF_SEQ: [u8; 1] = [0x0A];
 /// SEI payloadType 4: user_data_registered_itu_t_t35 (H.264 §D.1.6).
 const SEI_T35: u8 = 4;
 
-/// A program's picture memory for its H.264 encoder: one picture of its largest format,
-/// planar 4:2:0 without padding, in the host arena, and where it is converted on the card.
+/// A program's picture memory for its H.264 encoder: room for one picture of the largest
+/// format, planar 4:2:0 without padding, in the host arena, and where it is converted on the
+/// card (its slot of `crate::pictures::PictureStore`).
 #[derive(Debug, Clone, Copy)]
 pub struct Pictures {
     /// In the host arena.

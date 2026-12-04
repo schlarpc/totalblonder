@@ -31,6 +31,7 @@ use crate::ids::CarrierId;
 use crate::metrics::{Counter, Gauge};
 use crate::overload::{Candidate, Governor, Rung, Step, Ticks};
 use crate::pass::{PassLink, PassStats, PassVideo};
+use crate::pictures::{Got, PictureStore};
 use crate::surface::{CardMode, DevicePicture, Regions, SurfaceDevice};
 use crate::time::{Clock, HZ};
 
@@ -474,9 +475,10 @@ pub struct H264Setup {
     /// The workers' pool; `None` when it could not be made at start (the encoders make it
     /// when they try again: `encode::x264::Retry`).
     pub pool: Option<tb_encoder_client::EncoderPool>,
-    /// Picture slots of the plant's largest picture kept for programs a reload makes H.264
-    /// (`[tuning.gpu] spare_sessions`, SPEC §13.4).
-    pub spare: u32,
+    /// The picture slots the host arena's tail has room for (`crate::pictures`): how many
+    /// programs may be H.264 at once. Address space, not memory: a slot takes memory while a
+    /// program holds it (SPEC §13.4).
+    pub slots: usize,
 }
 
 /// Step-down settings and what the hub needs to carry a switch out.
@@ -884,22 +886,24 @@ pub struct HubArenas {
     /// The arenas' sizes.
     pub sizes: ArenaSizes,
     /// Bytes at the head of the host arena that are in use from the start (page-locked when
-    /// the device is made): the tables, the conversion's scratch and staging area, the H.264
-    /// programs' pictures. The rest, the tail, is the extents' slabs: locked slab by slab.
+    /// the device is made): the tables, the conversion's scratch and staging area. The
+    /// rest, the tail, is locked piece by piece as it comes into use: the H.264 programs'
+    /// picture slots, and above them the extents' slabs.
     pub host_head: u64,
 }
 
 /// The hub's base arenas (what is sized at start; the sessions' device memory is in extents
-/// beyond the device arena): for the conversion of live inputs' pictures, if any,
-/// `conv_bytes` of the device arena, the scratch that goes with them, and `stage_bytes` of
-/// both arenas; `pictures` (device, host) for the H.264 programs' pictures
-/// ([`h264_picture_bytes`]); and in the host arena the tables and, as its tail, the extents'
-/// slabs (address space for every extent there may be; memory for those that are mapped).
+/// beyond the device arena, and the H.264 programs' pictures on the card too,
+/// `crate::pictures`): for the conversion of live inputs' pictures, if any, `conv_bytes` of
+/// the device arena, the scratch that goes with them, and `stage_bytes` of both arenas; and
+/// in the host arena the tables and, as its tail, `picture_slots` picture slots of the
+/// H.264 programs and the extents' slabs (address space for every slot and every extent
+/// there may be; memory for the slots that are held and the extents that are mapped).
 pub fn hub_arena_sizes(
     ext: &crate::memory::ExtentSetup,
     conv_bytes: u64,
     stage_bytes: u64,
-    pictures: (u64, u64),
+    picture_slots: usize,
 ) -> HubArenas {
     // (the converter's classes are in an extent, `DevConv::new`: only its staging area is
     // in the device arena)
@@ -911,11 +915,13 @@ pub fn hub_arena_sizes(
         ),
     };
     // (whole pages, so that the tail begins at one)
-    let host_head = (conv_host + pictures.1 + (1 << 20)).div_ceil(4096) * 4096;
+    let host_head = (conv_host + (1 << 20)).div_ceil(4096) * 4096;
     HubArenas {
         sizes: ArenaSizes {
-            device: conv_dev + pictures.0 + (1 << 20),
-            host: host_head + ext.cap as u64 * ext.slab_len,
+            device: conv_dev + (1 << 20),
+            host: host_head
+                + crate::pictures::host_bytes(picture_slots)
+                + ext.cap as u64 * ext.slab_len,
         },
         host_head,
     }
@@ -930,25 +936,6 @@ pub fn mpeg2_configs(plans: &[&ProgramPlan]) -> Vec<SessionConfig> {
         .filter(|(_, p)| p.codec == CodecPlan::Mpeg2)
         .map(|(c, _)| c)
         .collect()
-}
-
-/// The picture memory of the H.264 programs among `plans` (`crate::encode::x264::Pictures`):
-/// bytes of the host arena, and of the device arena when live pictures are converted on the
-/// card (`card`). One picture of each program's largest format, and `spare` of the largest
-/// of all (for programs a reload makes H.264, SPEC §13.4).
-pub fn h264_picture_bytes(plans: &[&ProgramPlan], card: bool, spare: u32) -> (u64, u64) {
-    let largest = plans
-        .iter()
-        .map(|p| h264_picture_bytes_of(p))
-        .max()
-        .unwrap_or(0);
-    let host: u64 = plans
-        .iter()
-        .filter(|p| p.codec != CodecPlan::Mpeg2)
-        .map(|p| h264_picture_bytes_of(p) + 4096)
-        .sum::<u64>()
-        + u64::from(spare) * (largest + 4096);
-    (if card { host } else { 0 }, host)
 }
 
 /// The hub's tick, 27 MHz ticks: 1001/60000 s, the frame period of 59.94 Hz. Every format
@@ -1048,26 +1035,11 @@ pub fn grid_origin(p0: u64, tick: u64, p: &ProgramPlan, n: u64) -> u64 {
     p0 + n % turns * tick
 }
 
-/// Bytes of one picture of `p`'s largest format: over its ladder, and the rasters of each
-/// rung's class it may follow its input to (SPEC §9.4.3).
-pub fn h264_picture_bytes_of(p: &ProgramPlan) -> u64 {
-    p.ladder
-        .iter()
-        .flat_map(|&f| {
-            let more: &[Format] = if p.follows_raster() { f.rasters() } else { &[] };
-            std::iter::once(f).chain(more.iter().copied())
-        })
-        .map(Pictures::bytes)
-        .max()
-        .unwrap_or(0)
-}
-
 /// The arenas of an encoder without a pool (a timing of the kernels, a test; the hub's are
 /// [`hub_arena_sizes`]): what a set of sessions needs, measured by opening them in a probe
 /// encoder, with a quarter more for batches made at run time, and for the conversion of live inputs'
 /// pictures, if any, `conv_bytes` of the device arena, the scratch that goes with them, and
-/// `stage_bytes` of both arenas; and `pictures` (device, host) for the H.264 programs'
-/// pictures ([`h264_picture_bytes`]).
+/// `stage_bytes` of both arenas; and `pictures` (device, host) for pictures of the caller's.
 pub fn arena_sizes(
     cfgs: &[SessionConfig],
     conv_bytes: u64,
@@ -2932,43 +2904,43 @@ pub fn run<D: SurfaceDevice>(
         );
         c.regions.publish(mode);
     }
-    // The H.264 programs' picture memory (the arenas were sized for it), then their encoders.
-    let mut pics: Vec<Option<Pictures>> = sessions
-        .iter()
-        .map(|s| {
-            if s.plan.codec == CodecPlan::Mpeg2 {
-                return None;
+    // The H.264 programs' picture memory (`crate::pictures`, SPEC §13.4): a slot for each
+    // program that is H.264, taken when it becomes H.264 and given back when it is not (a
+    // reload makes any program H.264, or adds one). The slots are in the host arena's tail,
+    // below the extents' slabs; on the card, where pictures are converted there, in an
+    // extent. Those of the programs at start are taken here, with a wait for the memory
+    // thread: before the first tick. Then their encoders.
+    let slots = h264.as_ref().map_or(0, |h| h.slots);
+    let mut store = PictureStore::new(
+        eng.enc_mut()
+            .reserve_host_tail(crate::pictures::host_bytes(slots))
+            .unwrap_or(tb_device::HostBuf::new(0, 0)),
+        mem.as_ref()
+            .map_or(crate::config::DEFAULT_EXTENT_MIB << 20, |m| {
+                m.extent_bytes()
+            }),
+        dc.is_some(),
+    );
+    let mut pics: Vec<Option<Pictures>> = Vec::with_capacity(sessions.len());
+    for s in &sessions {
+        pics.push(if s.plan.codec == CodecPlan::Mpeg2 {
+            None
+        } else {
+            match store.get(&mut eng, mem.as_mut(), s.plan.id.get(), true) {
+                Got::Ready(p) => Some(p),
+                Got::NotYet => {
+                    tracing::error!(
+                        parent: &s.ctx,
+                        "no answer from the memory thread: no picture memory"
+                    );
+                    None
+                }
+                Got::None(e) => {
+                    tracing::error!(parent: &s.ctx, "no picture memory: {e}");
+                    None
+                }
             }
-            let bytes = Some(h264_picture_bytes_of(&s.plan)).filter(|b| *b > 0)?;
-            let host = eng.enc_mut().reserve_host(bytes)?;
-            let dev = if dc.is_some() {
-                eng.enc_mut().reserve_device(bytes)
-            } else {
-                None
-            };
-            Some(Pictures { host, dev })
-        })
-        .collect();
-    // Picture slots for programs a reload makes H.264 (SPEC §13.4): of the plant's largest
-    // picture, given back when such a program's H.264 encoder is gone.
-    let mut pic_pool: Vec<(u64, Pictures)> = Vec::new();
-    if let Some(h) = h264.as_ref() {
-        let largest = sessions
-            .iter()
-            .map(|s| h264_picture_bytes_of(&s.plan))
-            .max()
-            .unwrap_or(0);
-        for _ in 0..h.spare {
-            let Some(host) = eng.enc_mut().reserve_host(largest) else {
-                break;
-            };
-            let dev = if dc.is_some() {
-                eng.enc_mut().reserve_device(largest)
-            } else {
-                None
-            };
-            pic_pool.push((largest, Pictures { host, dev }));
-        }
+        });
     }
     let mut encs: Vec<Box<dyn ProgramEncoder<D>>> = Vec::new();
     for (i, e) in opened.into_iter().enumerate() {
@@ -3102,6 +3074,8 @@ pub fn run<D: SurfaceDevice>(
         if let Some(m) = mem.as_mut() {
             m.poll(&mut eng, wake);
         }
+        // (and the picture slots nobody has held for a while go back)
+        store.poll(&mut eng, mem.as_mut(), wake);
         // (what says that sessions were moved: one line for the moves of a tick)
         if let Some(st) = eng.enc().extent_stats()
             && st.moves > moves_seen
@@ -3170,8 +3144,8 @@ pub fn run<D: SurfaceDevice>(
             let mut s = sessions.remove(i);
             let e = encs.remove(i);
             e.release(&mut cx);
-            if let Some(p) = pics.remove(i) {
-                pic_pool.push((p.host.len, p));
+            if pics.remove(i).is_some() {
+                store.give(id.get(), wake);
             }
             per.remove(i);
             for (o, _) in closing.iter_mut() {
@@ -4398,9 +4372,9 @@ pub fn run<D: SurfaceDevice>(
                     // (an H.264 encoder whose program is MPEG-2 now gives its pictures back)
                     if let Some(s) = sessions.get(o)
                         && s.plan.codec == CodecPlan::Mpeg2
-                        && let Some(p) = pics.get_mut(o).and_then(Option::take)
+                        && pics.get_mut(o).and_then(Option::take).is_some()
                     {
-                        pic_pool.push((p.host.len, p));
+                        store.give(s.plan.id.get(), wake);
                     }
                 } else {
                     still.push((o, enc));
@@ -4705,6 +4679,8 @@ pub fn run<D: SurfaceDevice>(
             // (its tracks end at once: nothing of it is on air)
             until.store(1, std::sync::atomic::Ordering::Relaxed);
             let mut j = joining.remove(jx);
+            // (a picture slot it took while it waited goes back)
+            store.give(id.get(), wake);
             if j.asked
                 && let Some(ctl) = sm.as_mut().and_then(|m| m.ctl_mut(j.session.carrier))
                 && let Err(e) = ctl.remove_program(id.statmux(), wake)
@@ -4822,17 +4798,31 @@ pub fn run<D: SurfaceDevice>(
             };
             let tables = jn.session.tables.clone();
             let number = plan.psip.number;
+            // An H.264 program takes a picture slot (`crate::pictures`): its memory is there
+            // at a later tick (the memory thread locks it; an offline run waits), and when
+            // there is none the program waits and says so, as for a session's extent.
+            let (pic, pic_ready) = if plan.codec == CodecPlan::Mpeg2 || !funded {
+                (None, true)
+            } else {
+                match store.get(cx.eng, mem.as_mut(), plan.id.get(), offline) {
+                    Got::Ready(p) => (Some(p), true),
+                    Got::NotYet => (None, false),
+                    Got::None(e) => {
+                        tracing::warn!(
+                            parent: &jn.session.ctx,
+                            "the new program has no picture memory (tried again in a second): {e}"
+                        );
+                        jn.next_try = wake + HZ;
+                        (None, false)
+                    }
+                }
+            };
             if funded
+                && pic_ready
                 && tables.can_announce(number, None)
                 && let Some(tag) = tables.reserve()
             {
                 let cfg = session_config(&plan, 0, capacity_of(plan.format));
-                // (an H.264 program takes picture memory from the spare slots)
-                let need = h264_picture_bytes_of(&plan);
-                let pic = (plan.codec != CodecPlan::Mpeg2)
-                    .then(|| pic_pool.iter().position(|(b, _)| *b >= need))
-                    .flatten()
-                    .map(|k| pic_pool.remove(k).1);
                 match open_encoder(
                     cx.eng,
                     &jn.session,
@@ -4872,8 +4862,8 @@ pub fn run<D: SurfaceDevice>(
                     }
                     Err(e) => {
                         tables.release(tag);
-                        if let Some(p) = pic {
-                            pic_pool.push((p.host.len, p));
+                        if pic.is_some() {
+                            store.give(plan.id.get(), wake);
                         }
                         if let Some(m) = mem.as_mut() {
                             m.want();
@@ -4923,6 +4913,29 @@ pub fn run<D: SurfaceDevice>(
                     || !film_at_frame(film[i].as_ref())
                 {
                     continue;
+                }
+                // A program the reload makes H.264 takes a picture slot first
+                // (`crate::pictures`): its memory is there at a later tick, and when there
+                // is none the switch waits a second and says so.
+                {
+                    let s = &sessions[i];
+                    let r = s.plan.rung.get().min(s.ladder.len().saturating_sub(1));
+                    let h264_next = s.ladder.get(r).is_some_and(|p| p.codec != CodecPlan::Mpeg2);
+                    if h264_next && pics[i].is_none() {
+                        match store.get(cx.eng, mem.as_mut(), s.plan.id.get(), offline) {
+                            Got::Ready(p) => pics[i] = Some(p),
+                            Got::NotYet => continue,
+                            Got::None(e) => {
+                                tracing::warn!(
+                                    parent: &s.ctx,
+                                    "the switch to H.264 has no picture memory (tried again \
+                                     in a second): {e}"
+                                );
+                                reload_switch[i] = Some(wake + HZ);
+                                continue;
+                            }
+                        }
+                    }
                 }
                 reload_switch[i] = None;
                 let s = &mut sessions[i];
@@ -5173,19 +5186,9 @@ pub fn run<D: SurfaceDevice>(
                     }
                     _ => None,
                 };
-                // A program a reload makes H.264 takes picture memory from the spare slots.
-                let took = if new_plan.codec != CodecPlan::Mpeg2
-                    && pics[i].is_none_or(|p| p.host.len < h264_picture_bytes_of(&new_plan))
-                {
-                    let need = h264_picture_bytes_of(&new_plan);
-                    pic_pool
-                        .iter()
-                        .position(|(b, _)| *b >= need)
-                        .map(|k| pic_pool.remove(k))
-                        .map(|(_, p)| pics[i].replace(p))
-                } else {
-                    None
-                };
+                // (a program a reload makes H.264 has its picture slot by now, taken where
+                // the switch was decided; one that is H.264 keeps its slot through every
+                // format: a slot holds the largest picture)
                 // A session the program must have (a step down, a reload's switch) is opened
                 // whenever it can be placed; a step up, a raster followed or the experiment's
                 // switch only when that leaves the spare extents (SPEC §13.4).
@@ -5214,11 +5217,14 @@ pub fn run<D: SurfaceDevice>(
                 {
                     m.want();
                 }
+                // (a switch to H.264 that was not carried out: the program is MPEG-2 still,
+                // and its slot goes back)
                 if opened.is_err()
-                    && let Some(before) = took
-                    && let Some(p) = std::mem::replace(&mut pics[i], before)
+                    && sessions[i].plan.codec == CodecPlan::Mpeg2
+                    && new_plan.codec != CodecPlan::Mpeg2
+                    && pics[i].take().is_some()
                 {
-                    pic_pool.push((p.host.len, p));
+                    store.give(sessions[i].plan.id.get(), wake);
                 }
                 match opened {
                     Err(e) => {
@@ -6435,7 +6441,7 @@ mod extent_tests {
         );
         // the base arena has no part that grows with the programs any more: with the
         // converter, its staging area and a megabyte (it was 64 MiB and 32 MiB a program)
-        let arenas = hub_arena_sizes(&setup, crate::devconv::device_bytes(64), 32 << 20, (0, 0));
+        let arenas = hub_arena_sizes(&setup, crate::devconv::device_bytes(64), 32 << 20, 0);
         assert_eq!(arenas.sizes.device, 34 << 20);
         // the host arena: a head in use from the start, whole pages, and as its tail a slab
         // for every extent there may be (address space until the extent is made)
@@ -6479,7 +6485,7 @@ mod extent_tests {
         // In an encoder with these extents: nine are taken by the sixty-four sessions, and
         // every program can hold a second session at any rung of its ladder at once (more
         // than any sequence of switches asks: the hub makes one at a time).
-        let base = hub_arena_sizes(&setup, 0, 0, (0, 0));
+        let base = hub_arena_sizes(&setup, 0, 0, 0);
         let mut enc = Encoder::new(opt, base.sizes);
         enc.set_extents(tb_m2v_encoder::ExtentSpec {
             device: tb_device::DevBuf::new(base.sizes.device, setup.cap as u64 * ext.bytes),
@@ -6524,7 +6530,6 @@ mod extent_tests {
         }
         let limits = crate::reload::Limits {
             extent_bytes: 32 << 20,
-            ..crate::reload::Limits::of(&plant)
         };
         let r: Vec<String> = limits.fit(&plant).iter().map(ToString::to_string).collect();
         assert!(

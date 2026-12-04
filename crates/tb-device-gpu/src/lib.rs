@@ -241,7 +241,7 @@ impl HostMap {
         if p == libc::MAP_FAILED || p.is_null() {
             return None;
         }
-        // A child process does not get the mapping (the server starts its workers by fork):
+        // A child process does not get the mapping (the server starts worker processes):
         // page-locked pages are not copied for it, and it could not use them. As the
         // runtime's own pinned allocations are. (Advice: a kernel that refuses it changes
         // nothing here.)

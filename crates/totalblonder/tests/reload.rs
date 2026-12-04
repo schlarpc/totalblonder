@@ -1509,7 +1509,7 @@ fn plant_videos(
     };
     let all = |v: &[(u16, String, String)]| v.iter().map(program).collect::<String>();
     format!(
-        "[tuning.gpu]\nkind = \"{gpu}\"\nspare_sessions = 2\n[statmux]\nenabled = {statmux}\n\
+        "[tuning.gpu]\nkind = \"{gpu}\"\n[statmux]\nenabled = {statmux}\n\
          [[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n{}\
          [[carrier]]\nid = 2\ndestination = \"udp://239.1.1.2:5000\"\n{}",
         all(c1),
@@ -1919,6 +1919,287 @@ fn programs_join_past_the_extents_of_the_start() {
             );
         }
     }
+}
+
+/// H.264 programs past the picture memory the hub took at start (SPEC §13.4). Until
+/// 2026-12-03 the hub's arenas held one picture for each H.264 program of the start and
+/// `[tuning.gpu] spare_sessions` more (1 by default), each of the largest format the plant
+/// had at start; a reload that made more programs H.264, or one with a larger picture, was
+/// refused ("H.264 picture memory"), and the plant had to be restarted.
+///
+/// A plant of three MPEG-2 programs of 480 lines (no H.264 program: one spare picture of
+/// 480 lines, as it was) is reloaded: program b becomes H.264, and a carrier is added with
+/// three H.264 programs, one of them 1080i: four H.264 programs where there was memory for
+/// one, and a picture six times the size the plant had.
+///
+/// - The reload is applied. b's video is MPEG-2 to an end code, then H.264; each new
+///   program's video is H.264 from an IDR picture in its format; all of it passes the cable
+///   verifier (`tb_h264`), the time stamps included, and ffmpeg decodes it.
+/// - The programs that did not change show nothing: carrier 2 is byte-identical to the run
+///   without the reload; on carrier 1, a's elementary streams and time stamps are the same.
+/// - `tb-ts-verify` finds nothing at S1 to S3 on any carrier.
+/// - Taken back by a second reload (b MPEG-2 again, the carrier off), and made again by a
+///   third: applied each time, clean each time (the slots are given back and taken again).
+#[test]
+#[ignore = "slow on the reference kernels (minutes): run by hand, see the module documentation"]
+fn h264_programs_join_past_the_pictures_of_the_start() {
+    let (gpu, _card) = gpu();
+    if worker().is_none() {
+        {
+            let why = String::from("skipped: no tb-encworker (set TB_ENCWORKER)");
+            assert!(
+                std::env::var_os("TB_ALLOW_SKIP").is_some(),
+                "this test cannot run here: {why} (TB_ALLOW_SKIP=1 lets it skip)"
+            );
+            eprintln!("SKIPPED, NOT A PASS: {why}")
+        };
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let p = |n: u16, id: &str, video: &str| (n, id.to_owned(), video.to_owned());
+    let avc = "format = \"480i\", max_kbps = 4000, codec = \"h264\"";
+    let avc_hd = "format = \"1080i\", max_kbps = 8000, codec = \"h264\", ladder = []";
+    let avc_720 = "format = \"720p\", max_kbps = 6000, codec = \"h264\", ladder = []";
+    let base = plant_videos(
+        &gpu,
+        false,
+        &[p(1, "a", B480), p(2, "b", B480)],
+        &[p(1, "c", B480)],
+    );
+    let c3 = carrier_of(3, &[("d", avc_hd), ("e", avc_720), ("f", avc)]);
+    let more = format!(
+        "{}{c3}",
+        plant_videos(
+            &gpu,
+            false,
+            &[p(1, "a", B480), p(2, "b", avc)],
+            &[p(1, "c", B480)],
+        )
+    );
+    let none = run(d, "p-none", &base, &[], 9.0);
+    let r = run(d, "p-more", &base, &[(2.0, more.clone())], 9.0);
+    assert_eq!(r.results, vec!["applied"]);
+    assert!(r.ts[1] == none.ts[1], "carrier 2 differs");
+    for (k, ts) in r.ts.iter().enumerate() {
+        clean(ts, &format!("carrier {}", k + 1));
+    }
+    for pid in [0x31, 0x34] {
+        assert!(
+            same_es(&none.ts[0], &r.ts[0], pid),
+            "PID {pid:#x}: its PES differ"
+        );
+    }
+    // b: MPEG-2 to its end code, then H.264
+    let (m2v, b_avc) = split_codecs(&r.ts[0], 0x41);
+    assert!(
+        !m2v.is_empty() && !b_avc.is_empty(),
+        "b: both codecs on air"
+    );
+    let m2v_es: Vec<u8> = m2v.iter().flat_map(|p| p.data.clone()).collect();
+    assert!(
+        m2v_es.ends_with(&[0, 0, 1, 0xB7]),
+        "b's MPEG-2 ends with its end code"
+    );
+    let report = check_h264(&b_avc);
+    assert!(
+        report.bad.is_empty() && report.times_ok,
+        "b: H.264: {:?}",
+        report.bad
+    );
+    // the new carrier's programs: H.264 in their formats
+    let f3 = r.files.get(&3).expect("carrier 3's file");
+    clean(f3, "carrier 3");
+    for (n, name) in [(1u16, "d (1080i)"), (2, "e (720p)"), (3, "f (480i)")] {
+        let [_, vid, aud] = pids_of(n);
+        let pes = demux(f3, vid);
+        eprintln!("carrier 3 program {name}: {} pictures", pes.len());
+        assert!(pes.len() >= 60, "{name}: {} pictures", pes.len());
+        let report = check_h264(&pes);
+        assert!(
+            report.bad.is_empty() && report.times_ok,
+            "{name}: H.264: {:?}",
+            report.bad
+        );
+        let es: Vec<u8> = pes.into_iter().flat_map(|p| p.data).collect();
+        assert!(
+            ffmpeg_clean(d, &format!("p-{n}.h264"), &es, "h264"),
+            "{name}: ffmpeg"
+        );
+        assert!(!demux(f3, aud).is_empty(), "{name}: no sound");
+    }
+    // back, and again (another carrier, other programs: a carrier's id and a program's PIDs
+    // rest for seconds after they are taken off): the slots are given back and taken again
+    let c4 = carrier_of(4, &[("g", avc_hd), ("h", avc_720), ("i", avc)]);
+    let again = format!(
+        "{}{c4}",
+        plant_videos(
+            &gpu,
+            false,
+            &[p(1, "a", B480), p(2, "b", avc)],
+            &[p(1, "c", B480)],
+        )
+    );
+    let r = run(
+        d,
+        "p-again",
+        &base,
+        &[(2.0, more), (5.0, base.clone()), (8.0, again)],
+        13.0,
+    );
+    assert_eq!(r.results, vec!["applied", "applied", "applied"]);
+    let none = run(d, "p-none-13", &base, &[], 13.0);
+    assert!(r.ts[1] == none.ts[1], "again: carrier 2 differs");
+    for (k, ts) in r.ts.iter().enumerate() {
+        clean(ts, &format!("again, carrier {}", k + 1));
+    }
+    for pid in [0x31, 0x34] {
+        let (x, y) = (demux(&none.ts[0], pid), demux(&r.ts[0], pid));
+        assert!(
+            x.iter()
+                .zip(&y)
+                .all(|(p, q)| p.data == q.data && p.pts == q.pts),
+            "again: PID {pid:#x}: its PES differ"
+        );
+    }
+    let f4 = r.files.get(&4).expect("carrier 4's file");
+    clean(f4, "carrier 4");
+    for n in 1..=3u16 {
+        let [_, vid, _] = pids_of(n);
+        let pes = demux(f4, vid);
+        assert!(
+            pes.len() >= 30,
+            "carrier 4 program {n}: {} pictures",
+            pes.len()
+        );
+        let report = check_h264(&pes);
+        assert!(
+            report.bad.is_empty(),
+            "carrier 4 program {n}: {:?}",
+            report.bad
+        );
+    }
+}
+
+/// A program a reload makes H.264 shows its input: its pictures are converted on the card
+/// into its picture slot (taken at the reload, `pictures`; where pictures are converted on
+/// the card the slot's picture lies in an extent of the encoder's) and downloaded from
+/// there. Program b, fed by an input, is switched from MPEG-2 to H.264; once with input
+/// `x` and once with input `y`, whose pictures differ.
+///
+/// - Applied; b's H.264 part passes the cable verifier, the time stamps included.
+/// - The pictures coded are the input's: most IDR pictures of the H.264 stream with `x`
+///   differ from those with `y` at the same times (the inputs are one moving gradient in
+///   two tints; a slot the conversion did not reach would hold the same in both runs).
+///   (Run by hand on 2026-12-03 with the build before the slots and with this one: the
+///   same carriers byte for byte, STATUS §1.6r.)
+/// - Nothing else changes: program a, fed by another input, has the elementary streams of
+///   the run without the reload, and carrier 2 is byte-identical.
+#[test]
+#[ignore = "slow on the reference kernels (minutes): run by hand, see the module documentation"]
+fn an_h264_program_made_by_reload_shows_its_input() {
+    let (gpu, _card) = gpu();
+    if worker().is_none() {
+        {
+            let why = String::from("skipped: no tb-encworker (set TB_ENCWORKER)");
+            assert!(
+                std::env::var_os("TB_ALLOW_SKIP").is_some(),
+                "this test cannot run here: {why} (TB_ALLOW_SKIP=1 lets it skip)"
+            );
+            eprintln!("SKIPPED, NOT A PASS: {why}")
+        };
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let udp = "127.0.0.1:45873";
+    // (b's video table is the second of the three)
+    let to_h264 = |text: &str| {
+        let v = format!("video = {{ {B480} }}");
+        let at = text.match_indices(&v).nth(1).expect("b's video").0;
+        format!(
+            "{}video = {{ {B480}, codec = \"h264\" }}{}",
+            &text[..at],
+            &text[at + v.len()..]
+        )
+    };
+    let mut streams = Vec::new();
+    for input in ["x", "y"] {
+        let base = plant_inputs(&gpu, d, Some("u"), Some(input), None, udp);
+        let s = shift(&base);
+        let (secs, at) = (9.0 + s, 3.0 + s);
+        let none = run_inputs(d, &format!("hi-none-{input}"), &base, &[], secs);
+        let r = run_inputs(
+            d,
+            &format!("hi-{input}"),
+            &base,
+            &[(at, to_h264(&base))],
+            secs,
+        );
+        assert_eq!(r.results, vec!["applied"], "input {input}");
+        assert!(r.ts[1] == none.ts[1], "input {input}: carrier 2 differs");
+        clean(&r.ts[0], &format!("input {input}, carrier 1"));
+        for pid in [0x31, 0x34] {
+            assert!(
+                same_pes(&none.ts[0], &r.ts[0], pid),
+                "input {input}: program a's PID {pid:#x} changed"
+            );
+        }
+        let (m2v, avc) = split_codecs(&r.ts[0], 0x41);
+        assert!(
+            !m2v.is_empty(),
+            "input {input}: no MPEG-2 before the switch"
+        );
+        assert!(
+            avc.len() >= 60,
+            "input {input}: {} H.264 pictures",
+            avc.len()
+        );
+        let report = check_h264(&avc);
+        assert!(
+            report.bad.is_empty() && report.times_ok,
+            "input {input}: H.264: {:?}",
+            report.bad
+        );
+        let bytes: usize = avc.iter().map(|p| p.data.len()).sum();
+        eprintln!(
+            "input {input}: {} H.264 pictures, {} bytes each on average",
+            avc.len(),
+            bytes / avc.len()
+        );
+        streams.push(avc);
+    }
+    // the pictures are the input's: the two runs differ in what they code, at the same times
+    let (x, y) = (&streams[0], &streams[1]);
+    assert_eq!(x.len(), y.len());
+    assert!(x.iter().zip(y).all(|(p, q)| p.pts == q.pts));
+    let differ = x.iter().zip(y).filter(|(p, q)| p.data != q.data).count();
+    // (the inputs' pictures are the same moving gradient in two tints: what differs is what
+    // codes the tint, every IDR picture and the pictures with a residue in chroma)
+    let idr = |p: &common::Pes| {
+        p.data
+            .windows(4)
+            .any(|w| w[..3] == [0, 0, 1] && w[3] & 0x1F == 5)
+    };
+    let idrs = x.iter().filter(|p| idr(p)).count();
+    let idrs_differ = x
+        .iter()
+        .zip(y)
+        .filter(|(p, q)| idr(p) && p.data != q.data)
+        .count();
+    eprintln!(
+        "{differ} of {} H.264 pictures differ between the inputs, {idrs_differ} of {idrs} IDR \
+         pictures",
+        x.len()
+    );
+    // (not every one: the first IDR pictures after the switch are the same with either
+    // input, as they were before the slots; 7 of 11 differ here)
+    assert!(idrs >= 8, "{idrs} IDR pictures");
+    assert!(
+        idrs_differ * 2 >= idrs,
+        "the H.264 program's key frames are the same whatever its input: {idrs_differ} of \
+         {idrs} differ"
+    );
 }
 
 /// Membership changes in quick succession, as a storm makes them (found by one, SPEC §13.4):

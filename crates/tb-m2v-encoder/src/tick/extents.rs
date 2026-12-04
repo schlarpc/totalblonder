@@ -426,8 +426,9 @@ impl Encoder {
     }
 
     /// Takes a whole mapped extent that holds nothing out of the sessions' hands, for the
-    /// caller's own use (the picture converter's tables and planes): its device range. No
-    /// batch is laid out there, no session is moved into it, and it is not given back.
+    /// caller's own use (the picture converter's tables and planes, the H.264 programs'
+    /// pictures on the card): its device range. No batch is laid out there and no session
+    /// is moved into it, until it is given back ([`Encoder::release_extent`]).
     /// `None`: no extents, or no mapped extent holds nothing.
     pub fn reserve_extent(&mut self) -> Option<DevBuf> {
         if self.state != State::Idle {
@@ -449,6 +450,40 @@ impl Encoder {
             self.gold.drop_batch(b.dev_block);
         }
         self.extent_range(place.ext)
+    }
+
+    /// Gives back an extent taken with [`Encoder::reserve_extent`] (named by its device
+    /// range): it holds nothing again, for the next session of any kind or for the driver.
+    /// The caller uses none of it any more. `false`: not such an extent, or not between
+    /// ticks; nothing changes.
+    pub fn release_extent(&mut self, range: DevBuf) -> bool {
+        if self.state != State::Idle {
+            return false;
+        }
+        let Some(x) = self.ext.as_mut() else {
+            return false;
+        };
+        let Some(k) = (0..x.spec.cap).find(|&k| {
+            tb_pool::extents::extent_range(x.spec.device.off, x.spec.ext_len, k as u64)
+                .is_some_and(|r| r.0 == range.off)
+        }) else {
+            return false;
+        };
+        // (a reserved extent: one slot, whose kind and holder are the same number, one of
+        // those `reserve_extent` counted down from `RESERVED_KIND`)
+        let Some((kind, sess)) = x
+            .pool
+            .ext
+            .get(k)
+            .filter(|e| e.mapped && e.slots.len() == 1)
+            .map(|e| (e.kind, e.slots[0].sess))
+        else {
+            return false;
+        };
+        if kind != sess || kind >= RESERVED_KIND || kind < RESERVED_KIND - x.reserved {
+            return false;
+        }
+        x.pool.give(Place { ext: k, slot: 0 }, sess)
     }
 
     /// The slots a batch of the kind of `c` has in one extent of this encoder (0: one session

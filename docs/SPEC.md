@@ -3861,11 +3861,13 @@ says (below). *restart*: refused.
   statmux's tuning (`set_tuning`), the overload governor's settings, a program's importance
   (the MPEG-2 session's shed priority, the governor, the decoder placement through a shared
   `decode::Priority`) and its subtitle file: in place.
-- A program's format, ceiling, film mode, raster, ladder and x264 preset and threads: a switch,
-  within what the hub was built for at start (`reload::Limits`): an H.264 program's largest
-  picture must fit the picture memory it was given. A format of any frame period will do
-  ("The hub's tick", below), and the MPEG-2 programs take as many extents as the card has
-  memory for ("The card's memory", below: no number of them is set at start). For a program that passes its input through (its gates are
+- A program's format, ceiling, film mode, raster, ladder and x264 preset and threads: a switch.
+  Nothing of the start bounds it **[changed 2026-12-03]**: a format of any frame period will
+  do ("The hub's tick", below), the MPEG-2 programs take as many extents as the card has
+  memory for, and an H.264 program takes a picture slot when it becomes one ("The card's
+  memory", below: no number of extents and no picture memory is set at start). What a
+  reload still refuses of a program's video is a format one session of which fits no
+  extent (`reload::Limits`: `extent_mib` too small). For a program that passes its input through (its gates are
   made for its format): in three steps, below ("Passthrough").
 - **The PMT's video entry [built 2026-12-01]**: the codec (MPEG-2 to H.264 and back), an
   H.264 level, the captions (on, off, from the input, their language: the caption service
@@ -3905,7 +3907,7 @@ says (below). *restart*: refused.
   stream_type at a byte (§2.4.4), the receiver re-initializes its video decoder there (it
   re-acquires at the new stream's key frame), and keeping the PID keeps the channel's PCR PID,
   the CVCT's service location and what a receiver cached for the channel. A program made H.264
-  takes picture memory from the spare slots; one made MPEG-2 takes a slot of an extent
+  takes a picture slot ("The H.264 programs' pictures", below); one made MPEG-2 takes a slot of an extent
   (below).
 - **The hub's tick [changed 2026-12-03]** (`video::HUB_TICK`). The tick was the shortest
   frame period of the formats at start. A plant that started without a 59.94 Hz program had
@@ -3972,7 +3974,8 @@ says (below). *restart*: refused.
 
   | Memory | Whose | Sized by | When |
   |---|---|---|---|
-  | The base arena | the server | the picture converter's staging area (32 MiB), the H.264 programs' pictures | at start |
+  | The base arena | the server | the picture converter's staging area (32 MiB) | at start |
+  | The H.264 programs' **picture slots**: one picture of the largest format in host memory (3.0 MiB), and one on the card where pictures are converted there (an extent of 256 MiB holds 86) | the server | the programs that are H.264 now | a slot is taken when a program becomes H.264 and given back when it is not; its host memory is locked by the memory thread, and unlocked 30 s after nobody holds it **[2026-12-03]** |
   | **Extents**: blocks of `[tuning.gpu] extent_mib` (256), each a driver allocation of its own | the server | the sessions that are open; one for the picture converter's classes | mapped and unmapped at run time, by the memory thread (the converter's at start) |
   | An extent's **host slab**: page-locked host memory for its batch (24.8 MiB at 256 MiB) | the server | the largest batch of any format the server codes | locked when its extent is made and given back with it, by the memory thread **[2026-12-03]** |
   | Picture regions: one per input decoded on the card (CUDA) | the server, written by the worker | the inputs: what their pictures needed in the last run (size, bit depth, the pictures the pipeline holds), one size for all | at start (not yet: on air, when an input's format changes) |
@@ -4139,7 +4142,13 @@ says (below). *restart*: refused.
   file as it was). Not built: a region of its own size for each input, and a region made
   or resized on air: the region is exported when the hub starts and handed to the decoder
   when its thread starts, and an input whose pictures outgrow it gets the ones that find
-  no slot through host memory, as before (it costs CPU time, never pictures).
+  no slot through host memory, as before (it costs CPU time, never pictures). (2026-12-03:
+  still so, where the hub's tick, the extents and the H.264 pictures are no longer held to
+  the start. A region belongs to its decoder for the decoder's life
+  (`tb_decoder_client::DeviceRegion`), so a larger one means a second decoder made before
+  the first is broken, at a key frame, or a change of the worker's protocol; the regions
+  are granted at one size by the ledger's `start`; and the path is CUDA's alone, so nothing
+  of it runs on the AMD card the rest was built on. STATUS §1.6s.)
 
   With the plant's numbers (`admit::tests::the_plant_s_inputs_all_come_onto_the_card`: a
   16,380 MiB card, 4,450 MiB of the server's, 300 MiB of the driver's, 64 inputs of
@@ -4297,6 +4306,55 @@ says (below). *restart*: refused.
     leave the card for it ("Who gives", below): that was so for a switch, and is now so
     for every program a reload adds.
 
+  *The H.264 programs' pictures [changed 2026-12-03]* (`pictures`). An H.264 program has
+  one picture in host memory (the slate is drawn into it, a converted picture is
+  downloaded into it, the worker's copy is made from it) and, where live pictures are
+  converted on the card, one on the card. Both were parts of the arenas laid out at
+  start: one for each H.264 program of the start and `[tuning.gpu] spare_sessions` more
+  (1), each of the plant's largest format then. A reload that made more programs H.264,
+  or one with a larger picture, was refused. Now:
+
+  - *A program holds a slot*: room for one picture of the largest format the server
+    codes (1920×1080, 3.0 MiB in whole pages), the same for every program. So a slot
+    serves any format, and a program keeps its slot through every switch of its format.
+    It takes the slot when it becomes H.264 (at start, when a reload adds it, when a
+    reload switches it from MPEG-2) and gives it back when its H.264 encoder has gone (a
+    switch to MPEG-2, the program taken off).
+  - *Who holds which slot* is `tb_pool::extents::Pool`, the state machine of the
+    encoder's extents, used a second time: a slot has one holder, a program is in one
+    slot, and a slot is given back by its holder, once (proven there; its `requires` is
+    the pool's own invariant, which `Pool::new` gives and every call keeps). Its
+    "extents" are here groups of slots.
+  - *Host memory.* The slots lie in the host arena's tail, below the extents' slabs:
+    address space for 946 programs on a card (`pictures::SLOTS_CARD`: eleven groups of
+    86 at the usual extent; more than a host's cores code), for 64 on the reference
+    device. A slot is
+    page-locked by the memory thread when a program takes it (`Memory::pin`), and the
+    slot is not handed out before the thread has answered: the program's encoder is
+    opened at a later tick (an offline run, and the start, wait for the answer). A slot
+    nobody has held for 30 s is unlocked and its pages go back to the system.
+  - *Device memory*, where pictures are converted on the card: a group's pictures lie in
+    one extent of the encoder's (`Encoder::reserve_extent`), taken when the group's
+    first slot is taken and given back (`Encoder::release_extent`) when the group has
+    held nothing for 30 s, to be another kind's or the driver's. The first H.264 program
+    with a live input on a card so costs one extent (256 MiB) where it cost its picture;
+    the next 85 cost nothing more.
+  - *When there is no memory*: no extent for the group, or every slot held. The program
+    waits and says so, and is tried again a second later, as a session that waits for an
+    extent is. `spare_sessions` is gone from the configuration.
+
+  Run on bagel (RX 7900 XTX, HIP, 2026-12-03): `tests/reload.rs`
+  `h264_programs_join_past_the_pictures_of_the_start` (a plant of three MPEG-2 programs
+  of 480 lines: one of them made H.264, and a carrier added with H.264 programs of
+  1080i, 720p and 480i, four where there was memory for one and a picture six times the
+  plant's; taken back, and made again); `an_h264_program_made_by_reload_shows_its_input`
+  (a program fed by an input switched to H.264: its pictures are converted on the card
+  into its slot's picture, in the group's extent, and downloaded into the slot; the
+  carriers are byte for byte those of the build before the slots); `pictures::tests`.
+  **Not run on NVIDIA**, and not with a decoder's region or surface as the conversion's
+  source: the tests' inputs are synthetic (pictures in host memory, uploaded and
+  converted on the card).
+
   Run on bagel (RX 7900 XTX, HIP, 2026-12-03). `tb-device-gpu` `tests/plumbing.rs`
   `hip::a_lazy_host_arena_is_locked_by_range`: copies to the card and back are right from
   the head, from a locked range and from a range that is not locked; a host arena of
@@ -4367,7 +4425,7 @@ says (below). *restart*: refused.
     giving back tested on the reference device, `memory::tests`; `video::extent_setup`,
     `reload::Limits` by extents (until 2026-12-03); `[tuning.gpu] extent_mib`, `spare_extents`,
     `extents_at_start`, `move_mib`). The pool of 2026-12-02 is gone (`tb_pool::Class`,
-    `tb_m2v_encoder::pool`, `[tuning.gpu] raster_sessions`; `spare_sessions` is the H.264
+    `tb_m2v_encoder::pool`, `[tuning.gpu] raster_sessions`; `spare_sessions` was the H.264
     pictures' alone). The server's reload and film tests on the AMD card with it: 16 passed (`TB_RELOAD_TEST_GPU=hip`, `TB_FILM_TEST_GPU=hip`, 2026-12-02).
   - Built: the decoders' admission (`admit::Decoders`, driven by the hub once a second;
     `Regions::report`, `allow`; `Governor::set_top`; the state file's `decoders`). Tested as
@@ -4613,8 +4671,8 @@ says (below). *restart*: refused.
   lowered first, so `Σ mux rates ≤ pool` holds throughout (`tb-statmux` property test
   `the_pool_holds_across_random_membership_changes`). Once its floor is granted and the table
   thread has built with it, the hub takes the carrier's slot, opens its session (a slot
-  of an extent of its kind; a plan whose programs need more extents than the hub has is
-  refused with the numbers, `Limits::fit`),
+  of an extent of its kind, or for an H.264 program a picture slot; a program that finds
+  no memory for either waits and is tried again a second later, and says so),
   and with its first access unit, a key frame, announces it (`CarrierTables::announce`, the
   mux's `add_program`): the PAT, its PMT and the tables that change are valid before its
   first packet. A program added that passes its input has its passthrough made with its
@@ -4804,7 +4862,7 @@ when it starts and one when it ends, and it is counted once, by how it ended.
 |---|---|
 | Programs and carriers are vectors indexed by place, in threads and metric labels (the hub's sessions, the statmux's programs, the mux's programs, the audio tracks, the table thread's lineups) | **Keyed by id** (`crate::ids`, 2026-12-01): a program is a `ProgramId` (given once per process; kept by a reload for a program that stays on its carrier at its number, `ids::carry`), a carrier its `CarrierId`, a track its `TrackId` (program and PID). Every `CarrierMsg`, every call into `tb-mux` (`ProgramKey`, audio by PID) and `tb-statmux` (`ProgramKey`), the audio tracks, the PMT switches (by program number and PID), the hub's statmux (per carrier id), the overload governor and the live wiring use them. Metric labels say the program number. Programs join and leave by reload (below) |
 | The hub's tick is the shortest period of the formats at start | **Fixed** (2026-12-03): 1001/60000 s for every line-up, of which every format's frame period is a whole number; the hub works at the ticks of its stride and at those a program is due at ("The hub's tick", above). No format is refused for its frame period |
-| The hub's extents and its H.264 picture slots are counted at start | **The extents are not counted** (2026-12-03): there are as many as the card has memory for, each with its host slab locked when it is made; whether the card has the memory is asked of the driver when a session opens, and a session that finds none waits ("No number of extents is set", above). `Limits::fit` refuses a format one session of which fits no extent, and counts the new plan's H.264 pictures against the slots (`[tuning.gpu] spare_sessions` more than the programs at start), and refuses with the numbers. A reload's switch is serialized, and a program is not switched again until its last switch's stream has been on air half a second |
+| The hub's extents and its H.264 picture slots are counted at start | **Neither is counted** (2026-12-03): there are as many extents as the card has memory for, each with its host slab locked when it is made, and an H.264 program takes a picture slot when it becomes one and gives it back; whether the card has the memory is asked of the driver when a session opens, and a program that finds none waits ("No number of extents is set", "The H.264 programs' pictures", above). `Limits::fit` refuses only a format one session of which fits no extent. A reload's switch is serialized, and a program is not switched again until its last switch's stream has been on air half a second |
 | A program's PMT video entry (stream_type, AVC level, caption service descriptor) is fixed | **Dynamic** (2026-12-01): held in the tables, switched at the new stream's first access unit |
 | The statmux controller's program list, floors and weights | Limits through `set_limits` (floors checked against the pool), tuning through `set_tuning`; membership through `add_program` (funded as a need, others lowered first) and `remove_program` (the share back at the last access unit's DTS), 2026-12-01 |
 | The overload governor exists only with a ladder and `enabled` | It is always made (off, or with nothing to step, it decides nothing), and takes new settings (`set_plan`) |

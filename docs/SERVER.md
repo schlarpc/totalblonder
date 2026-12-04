@@ -148,8 +148,8 @@ are rebuilt). A change of a program's PMT video entry (its codec, level or capti
 in the carrier's `on_air::CarrierTables` by the main thread before either queue hears of it;
 the hub's switch stamps the new PMT under that lock and queues it just before the new stream's
 first access unit, with the MGT and CVCT the table thread made for the new entry, which the
-mux sends right after the PMT. A program a reload makes H.264 takes a spare picture slot of the hub's
-(`[tuning.gpu] spare_sessions`), given back when its H.264 encoder is gone; its encoder
+mux sends right after the PMT. A program a reload makes H.264 takes a picture slot of the hub's
+(`pictures::PictureStore`, SPEC §13.4), given back when its H.264 encoder is gone; its encoder
 worker is started by the same pool as any H.264 program's and ends with its encoder. A program's importance is a shared value its decoder threads read
 (`decode::Priority`). The plan `/api/config` explains, and the reload status `/healthz` and
 `/api/config` report, are shared with the control thread.

@@ -479,10 +479,8 @@ fn h264_setup(plant: &Plant) -> Option<video::H264Setup> {
         .iter()
         .flat_map(|c| &c.programs)
         .any(|p| p.codec != crate::config::CodecPlan::Mpeg2);
-    // (a reload may make a program H.264: spare picture slots and the pool for it)
-    if !any && plant.spare_sessions == 0 {
-        return None;
-    }
+    // (made whether or not a program is H.264 now: a reload may make any program H.264,
+    // and add H.264 programs; their pictures take slots as they come, `crate::pictures`)
     let pool = match h264_pool() {
         Ok(p) => {
             tracing::info!("H.264 programs: x264 in sandboxed workers");
@@ -502,7 +500,7 @@ fn h264_setup(plant: &Plant) -> Option<video::H264Setup> {
     };
     Some(video::H264Setup {
         pool,
-        spare: plant.spare_sessions,
+        slots: picture_slots(plant),
     })
 }
 
@@ -1547,6 +1545,17 @@ struct VideoStart {
     card: CardOf,
 }
 
+/// The picture slots of the hub of `plant`: how many programs may be H.264 at once
+/// (`crate::pictures`: address space on a card; the process's memory on the reference
+/// device, so fewer there).
+fn picture_slots(plant: &Plant) -> usize {
+    if plant.video == VideoDevice::Ref {
+        crate::pictures::SLOTS_REF
+    } else {
+        crate::pictures::SLOTS_CARD
+    }
+}
+
 /// The extents of the hub of `plant` (SPEC §13.4): how many there may be and the host
 /// memory each has (`video::extent_setup`).
 fn hub_extents(plant: &Plant) -> anyhow::Result<crate::memory::ExtentSetup> {
@@ -1563,15 +1572,9 @@ fn hub_extents(plant: &Plant) -> anyhow::Result<crate::memory::ExtentSetup> {
 /// staging bytes) when live pictures are converted on the card, the H.264 programs' pictures,
 /// and the host slabs of its extents ([`hub_extents`]).
 fn hub_arenas(plant: &Plant, conv: Option<(u64, u64)>) -> anyhow::Result<video::HubArenas> {
-    let plans: Vec<&crate::config::ProgramPlan> = plant
-        .carriers
-        .iter()
-        .flat_map(|c| c.programs.iter())
-        .collect();
     let ext = hub_extents(plant)?;
     let (conv_bytes, stage_bytes) = conv.unwrap_or((0, 0));
-    let pictures = video::h264_picture_bytes(&plans, conv.is_some(), plant.spare_sessions);
-    let arenas = video::hub_arena_sizes(&ext, conv_bytes, stage_bytes, pictures);
+    let arenas = video::hub_arena_sizes(&ext, conv_bytes, stage_bytes, picture_slots(plant));
     tracing::info!(
         device = arenas.sizes.device,
         host = arenas.sizes.host,

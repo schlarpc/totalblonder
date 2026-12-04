@@ -55,6 +55,7 @@ pub mod metrics;
 pub mod on_air;
 pub mod overload;
 pub mod pass;
+pub mod pictures;
 pub mod placement;
 pub mod reload;
 pub mod runtime;

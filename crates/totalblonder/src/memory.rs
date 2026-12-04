@@ -92,6 +92,10 @@ enum Req {
     Make { k: usize, slab: Option<HostRange> },
     /// An extent's device memory is freed and its host slab given back.
     Unmake { mem: ExtentMem, slab: Pinned },
+    /// A range of host memory comes into use (an H.264 program's picture): locked.
+    Pin { tag: u64, r: HostRange },
+    /// A range of host memory has gone out of use: unlocked, its pages back to the system.
+    Unpin { r: HostRange, locked: bool },
     /// Something to do off the tick thread (a write of the state file).
     Job(Box<dyn FnOnce() + Send>),
 }
@@ -116,6 +120,12 @@ enum Rep {
         slab: Pinned,
     },
     Refused(String),
+    /// The answer to [`Req::Pin`]: the range, and whether its lock was taken.
+    Pinned {
+        tag: u64,
+        r: HostRange,
+        locked: bool,
+    },
 }
 
 /// Bytes of the card that stay free whatever is granted: the floor of the card's one
@@ -167,6 +177,11 @@ pub struct Memory {
     slabs: Vec<Pinned>,
     /// A slab that could not be locked was said so.
     unlocked_said: bool,
+    /// The answers to [`Memory::pin`] nobody has taken yet: the tag, the range, whether its
+    /// lock was taken.
+    pins: Vec<(u64, HostRange, bool)>,
+    /// An extent's answer that came while a lock's was waited for: taken by the next poll.
+    held: Vec<Rep>,
     stats: MemoryStats,
 }
 
@@ -205,6 +220,20 @@ fn serve(
         };
         match req {
             Req::Job(f) => f(),
+            Req::Pin { tag, r } => {
+                let locked = match src.pin(&r) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tracing::debug!(tag, "host memory not locked: {e}");
+                        false
+                    }
+                };
+                if tx.send(Rep::Pinned { tag, r, locked }).is_err() {
+                    return;
+                }
+            }
+            // (the hub hands a range over when nothing of its own uses it any more)
+            Req::Unpin { r, locked } => src.unpin(&r, locked),
             Req::Make { k, slab } => {
                 // The card's one account, as it is now: the floor, and what the decoders'
                 // ledger has promised. (Nothing here is a promise: the extent is taken at
@@ -274,7 +303,7 @@ impl Memory {
     }
 
     /// [`Memory::start`] with `src` as what makes the extents.
-    fn start_with<D: SurfaceDevice>(
+    pub(crate) fn start_with<D: SurfaceDevice>(
         eng: &mut Engine<D>,
         setup: ExtentSetup,
         src: Box<dyn ExtentSource>,
@@ -326,6 +355,8 @@ impl Memory {
             wanted: false,
             slabs: (0..setup.cap).map(|_| None).collect(),
             unlocked_said: false,
+            pins: Vec::new(),
+            held: Vec::new(),
             stats: MemoryStats::default(),
         }))
     }
@@ -452,16 +483,71 @@ impl Memory {
             return Err("the memory thread is gone".to_owned());
         }
         self.pending = false;
-        match self.rx.recv_timeout(START_WAIT) {
-            Ok(Rep::Made { k, mem, slab }) => {
-                if self.adopt(eng, k, mem, slab) {
-                    Ok(())
-                } else {
-                    Err("the device did not take an extent".to_owned())
+        loop {
+            match self.rx.recv_timeout(START_WAIT) {
+                Ok(Rep::Made { k, mem, slab }) => {
+                    return if self.adopt(eng, k, mem, slab) {
+                        Ok(())
+                    } else {
+                        Err("the device did not take an extent".to_owned())
+                    };
                 }
+                Ok(Rep::Refused(e)) => return Err(e),
+                // (an answer to a lock asked for meanwhile: kept for who asked)
+                Ok(Rep::Pinned { tag, r, locked }) => self.pins.push((tag, r, locked)),
+                Err(_) => return Err("no answer from the memory thread".to_owned()),
             }
-            Ok(Rep::Refused(e)) => Err(e),
-            Err(_) => Err("no answer from the memory thread".to_owned()),
+        }
+    }
+
+    /// Asks the memory thread to lock `r`, a range of the host arena that comes into use
+    /// (`SurfaceDevice::host_range`); `tag` names the answer ([`Memory::pinned`]). The range
+    /// is not to be used before the answer. `false`: the thread is gone.
+    pub fn pin(&mut self, tag: u64, r: HostRange) -> bool {
+        self.tx.send(Req::Pin { tag, r }).is_ok()
+    }
+
+    /// The answer to [`Memory::pin`] of `tag`, if it has come: the range, to be handed
+    /// back with [`Memory::unpin`], and whether its lock was taken (the range is used
+    /// either way). Never waits.
+    pub fn pinned(&mut self, tag: u64) -> Option<(HostRange, bool)> {
+        while let Ok(rep) = self.rx.try_recv() {
+            self.keep(rep);
+        }
+        let k = self.pins.iter().position(|p| p.0 == tag)?;
+        let (_, r, locked) = self.pins.swap_remove(k);
+        Some((r, locked))
+    }
+
+    /// [`Memory::pinned`], waiting for the memory thread: before the first tick, and in an
+    /// offline run (whose time does not pass meanwhile). `None`: no answer.
+    pub fn pinned_now(&mut self, tag: u64) -> Option<(HostRange, bool)> {
+        let until = std::time::Instant::now() + START_WAIT;
+        loop {
+            if let Some(a) = self.pinned(tag) {
+                return Some(a);
+            }
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            match self.rx.recv_timeout(left) {
+                Ok(rep) => self.keep(rep),
+                Err(_) => return None,
+            }
+        }
+    }
+
+    /// A range goes out of use: the memory thread ends its lock (`locked`: it was taken) and
+    /// gives its pages back to the system. Nothing of the hub's reads or writes the range
+    /// from here until it is locked again, and no plan in flight names it.
+    pub fn unpin(&mut self, r: HostRange, locked: bool) {
+        let _ = self.tx.send(Req::Unpin { r, locked });
+    }
+
+    /// An answer of the memory thread taken outside [`Memory::poll`]: a lock's is kept for
+    /// who asked; an extent's is kept for the next poll.
+    fn keep(&mut self, rep: Rep) {
+        match rep {
+            Rep::Pinned { tag, r, locked } => self.pins.push((tag, r, locked)),
+            other => self.held.push(other),
         }
     }
 
@@ -469,24 +555,33 @@ impl Memory {
     /// extent when fewer than wanted hold nothing, gives one back when more have for a while.
     /// Never waits.
     pub fn poll<D: SurfaceDevice>(&mut self, eng: &mut Engine<D>, now: u64) {
-        match self.rx.try_recv() {
-            Ok(Rep::Made { k, mem, slab }) => {
-                self.pending = false;
-                self.starved = false;
-                self.adopt(eng, k, mem, slab);
-            }
-            Ok(Rep::Refused(e)) => {
-                self.pending = false;
-                self.starved = true;
-                self.stats.refused += 1;
-                self.ask_at = now + ASK_AGAIN_AFTER;
-                // (said once in a while: it is asked again every second)
-                if self.wanted && now >= self.warn_at {
-                    self.warn_at = now + GIVE_BACK_AFTER;
-                    tracing::warn!("no extent for the session that waits for one: {e}");
+        loop {
+            let rep = match self.held.pop() {
+                Some(r) => r,
+                None => match self.rx.try_recv() {
+                    Ok(r) => r,
+                    Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+                },
+            };
+            match rep {
+                Rep::Made { k, mem, slab } => {
+                    self.pending = false;
+                    self.starved = false;
+                    self.adopt(eng, k, mem, slab);
                 }
+                Rep::Refused(e) => {
+                    self.pending = false;
+                    self.starved = true;
+                    self.stats.refused += 1;
+                    self.ask_at = now + ASK_AGAIN_AFTER;
+                    // (said once in a while: it is asked again every second)
+                    if self.wanted && now >= self.warn_at {
+                        self.warn_at = now + GIVE_BACK_AFTER;
+                        tracing::warn!("no extent for the session that waits for one: {e}");
+                    }
+                }
+                Rep::Pinned { tag, r, locked } => self.pins.push((tag, r, locked)),
             }
-            Err(TryRecvError::Empty | TryRecvError::Disconnected) => {}
         }
         let Some(st) = eng.enc().extent_stats() else {
             return;
@@ -563,6 +658,50 @@ impl Memory {
             self.wanted = true;
         }
         ok
+    }
+}
+
+/// For the tests of what locks ranges: a source of extents that records every lock taken
+/// and every range given back.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::{ExtentMem, ExtentSource, HostRange};
+    use std::sync::{Arc, Mutex};
+
+    /// What the source saw: each lock taken (the range's address and bytes) and each range
+    /// given back (and whether it was said to be locked).
+    #[derive(Debug, Default)]
+    pub(crate) struct Seen {
+        pub(crate) pins: Vec<(usize, u64)>,
+        pub(crate) unpins: Vec<(usize, u64, bool)>,
+        /// The lock asked for as the so-manieth (from 1) is refused.
+        pub(crate) refuse: Option<usize>,
+    }
+
+    pub(crate) struct Pinning(pub(crate) Arc<Mutex<Seen>>);
+    impl ExtentSource for Pinning {
+        fn make(&mut self, _len: u64) -> Result<ExtentMem, String> {
+            Ok(Box::new(()))
+        }
+        fn unmake(&mut self, _mem: ExtentMem) {}
+        fn mem_bytes(&mut self) -> Option<(u64, u64)> {
+            None
+        }
+        fn pin(&mut self, r: &HostRange) -> Result<(), String> {
+            let mut s = self.0.lock().unwrap();
+            s.pins.push((r.addr(), r.len()));
+            if s.refuse == Some(s.pins.len()) {
+                return Err("refused".to_owned());
+            }
+            Ok(())
+        }
+        fn unpin(&mut self, r: &HostRange, locked: bool) {
+            self.0
+                .lock()
+                .unwrap()
+                .unpins
+                .push((r.addr(), r.len(), locked));
+        }
     }
 }
 
@@ -785,40 +924,79 @@ mod tests {
         assert!(matches!(rep, Rep::Made { k: 0, .. }));
     }
 
-    /// What the source of [`pinning`] saw: each lock taken (the range's address and bytes)
-    /// and each range given back (and whether it was said to be locked).
-    #[derive(Debug, Default)]
-    struct Seen {
-        pins: Vec<(usize, u64)>,
-        unpins: Vec<(usize, u64, bool)>,
-        /// The lock of the range at this address is refused.
-        refuse: Option<usize>,
-    }
+    use super::testing::{Pinning, Seen};
 
-    struct Pinning(Arc<std::sync::Mutex<Seen>>);
-    impl ExtentSource for Pinning {
-        fn make(&mut self, _len: u64) -> Result<ExtentMem, String> {
-            Ok(Box::new(()))
-        }
-        fn unmake(&mut self, _mem: ExtentMem) {}
-        fn mem_bytes(&mut self) -> Option<(u64, u64)> {
-            None
-        }
-        fn pin(&mut self, r: &HostRange) -> Result<(), String> {
-            let mut s = self.0.lock().unwrap();
-            s.pins.push((r.addr(), r.len()));
-            if s.refuse == Some(s.pins.len()) {
-                return Err("refused".to_owned());
+    /// A range of host memory is locked on request, by the memory thread, and the answer
+    /// names it: taken once, by who asked. A range handed back is given back by the thread
+    /// with the word whether its lock was taken. An extent's answer that comes while a
+    /// lock's is waited for is not lost: the next poll takes it.
+    #[test]
+    fn a_range_is_locked_on_request_and_its_answer_taken_once() {
+        let opt = EncoderOptions::default();
+        let lay = |n| BatchLayout::new(&format(), n, false).unwrap();
+        let bytes = ((lay(3).dev_bytes + lay(4).dev_bytes) / 2).div_ceil(4096) * 4096;
+        let slab_len = (4 * lay(4).host_bytes).div_ceil(4096) * 4096;
+        let dev = RefDevice::new(ArenaSizes {
+            device: 1 << 20,
+            host: (1 << 20) + CAP as u64 * slab_len,
+        })
+        .unwrap();
+        let mut eng = Engine::new(dev, opt, 5.0);
+        let setup = ExtentSetup {
+            plan: ExtentPlan {
+                bytes,
+                spare: 0,
+                at_start: 0,
+                move_bytes: 1 << 30,
+            },
+            cap: CAP,
+            slab_len,
+            floor: FREE_FLOOR,
+        };
+        let seen = Arc::new(std::sync::Mutex::new(Seen {
+            // (the locks as the thread is asked: the first range, the extent's slab, the
+            // second range, which is refused)
+            refuse: Some(3),
+            ..Seen::default()
+        }));
+        let mut mem = Memory::start_with(&mut eng, setup, Box::new(Pinning(seen.clone())))
+            .unwrap()
+            .unwrap();
+        let (a, b) = (
+            HostRange::detached(8192).unwrap(),
+            HostRange::detached(4096).unwrap(),
+        );
+        let (addr_a, addr_b) = (a.addr(), b.addr());
+        assert!(mem.pinned(7).is_none());
+        assert!(mem.pin(7, a));
+        // an extent is asked for meanwhile; then the second lock is waited for
+        mem.want();
+        mem.poll(&mut eng, 0);
+        assert!(mem.pending);
+        assert!(mem.pin(9, b));
+        let (rb, locked_b) = mem.pinned_now(9).unwrap();
+        assert_eq!((rb.addr(), rb.len(), locked_b), (addr_b, 4096, false));
+        let (ra, locked_a) = mem.pinned_now(7).unwrap();
+        assert_eq!((ra.addr(), ra.len(), locked_a), (addr_a, 8192, true));
+        // taken once
+        assert!(mem.pinned(7).is_none() && mem.pinned(9).is_none());
+        // the extent's answer was kept: the next poll takes it
+        assert_eq!(eng.enc().extent_stats().unwrap().mapped, 0);
+        settle(&mut mem, &mut eng, 0);
+        assert_eq!(eng.enc().extent_stats().unwrap().mapped, 1);
+        // handed back: given back by the thread as they were held
+        mem.unpin(ra, true);
+        mem.unpin(rb, false);
+        for _ in 0..2000 {
+            if seen.lock().unwrap().unpins.len() == 2 {
+                break;
             }
-            Ok(())
+            std::thread::sleep(Duration::from_millis(1));
         }
-        fn unpin(&mut self, r: &HostRange, locked: bool) {
-            self.0
-                .lock()
-                .unwrap()
-                .unpins
-                .push((r.addr(), r.len(), locked));
-        }
+        let s = seen.lock().unwrap();
+        assert_eq!(s.unpins, vec![(addr_a, 8192, true), (addr_b, 4096, false)]);
+        // (the extent's slab and the two ranges: three locks asked for)
+        assert_eq!(s.pins.len(), 3, "{s:?}");
     }
 
     /// An extent's host slab is a holding: locked once when the extent is made, by the

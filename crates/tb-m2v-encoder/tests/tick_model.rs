@@ -2349,7 +2349,7 @@ fn a_moved_session_s_frames_keep_their_ticks() {
 }
 
 /// A whole extent taken for the caller's own use: no session gets it, none is moved into
-/// it, it is not unmapped.
+/// it, it is not unmapped; until the caller gives it back.
 #[test]
 fn a_reserved_extent_is_nobody_s() {
     let mut r = extents_rig(EncoderOptions::default(), &f1(), 3, 3, 1 << 30);
@@ -2382,6 +2382,39 @@ fn a_reserved_extent_is_nobody_s() {
     assert_eq!((st.moves, st.spare, st.sessions), (1, 1, 2));
     assert!(!r.enc.extent_unmap(0));
     assert_ne!(r.enc.spare_extent(), Some(0));
+    // Given back by its range, once: it holds nothing again, sessions may take it, and it
+    // may be unmapped. What is not a reserved extent is not given back: an extent of
+    // sessions, an extent that holds nothing, a range that is no extent's.
+    let sessions_ext = r.enc.extent_range(1).unwrap();
+    assert!(!r.enc.release_extent(sessions_ext));
+    assert!(
+        !r.enc
+            .release_extent(tb_device::DevBuf::new(own.off + 64, own.len))
+    );
+    assert!(r.enc.release_extent(own));
+    assert!(!r.enc.release_extent(own));
+    let st = r.enc.extent_stats().unwrap();
+    assert_eq!((st.spare, st.sessions), (2, 2));
+    // a second one reserved and given back, and the first again: each its own
+    let a = r.enc.reserve_extent().unwrap();
+    let b = r.enc.reserve_extent().unwrap();
+    assert_ne!(a, b);
+    assert_eq!(r.enc.extent_stats().unwrap().spare, 0);
+    assert!(r.enc.release_extent(b) && r.enc.release_extent(a));
+    assert_eq!(r.enc.extent_stats().unwrap().spare, 2);
+    // sessions take what came back, and the encoder goes on
+    let more: Vec<SessionId> = (0..4).map(|_| r.open(&f1())).collect();
+    assert_eq!(more.len(), 4);
+    // (six sessions, three to an extent: two of the three extents)
+    assert_eq!(r.enc.extent_stats().unwrap().spare, 1);
+    assert!(r.enc.has_room(&f1()));
+    r.settle();
+    for _ in 0..3 {
+        for s in r.sessions.clone() {
+            r.feed(s, 1);
+        }
+        r.tick();
+    }
 }
 
 /// An encoder with extents whose device was lost is not restored in place: the new

@@ -1768,14 +1768,15 @@ server makes it in steps and does the waiting:
 **What is refused, and why.** The server refuses a change it cannot make without a gap or an
 error on air, and names it:
 
-- more H.264 programs than the server was built for: more H.264 pictures than the picture
-  memory taken at start (`[tuning.gpu] spare_sessions` more than the H.264 programs at
-  start: 1 by default). The report gives the numbers; a restart with the new configuration
-  sizes it anew. MPEG-2 programs are not counted: they take GPU memory as they start, as
-  much as the card has. Whether the card has the memory is not known at a reload: it is
-  taken from the driver when a session opens, and a program that finds none waits and
-  says so in the log (`no extent for the session that waits for one`), while inputs'
-  decoders leave the card to make room;
+- a format that does not fit the server's unit of GPU memory: one session of it in one
+  extent (`[tuning.gpu] extent_mib`, 256 by default, holds four sessions of 1080 lines; a
+  restart with a larger one). Nothing else of a program's video is held to what the
+  server started with: a format of any frame rate, MPEG-2 programs and H.264 programs in
+  any number are taken, and take their memory as they start. Whether the card has the
+  memory is not known at a reload: it is taken from the driver when a session opens, and
+  a program that finds none waits and says so in the log (`no extent for the session that
+  waits for one`, `no picture memory`), while inputs' decoders leave the card to make
+  room;
 - a carrier
   added on an interface whose sender hands datagrams to the kernel ahead of time when the new
   carrier's socket cannot be (the result is `failed`, nothing applied; restart, or `[output]

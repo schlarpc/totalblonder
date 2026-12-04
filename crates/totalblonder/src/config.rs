@@ -239,10 +239,6 @@ fn yes() -> bool {
 /// default leaves more than twice that.
 pub const DEFAULT_TS_RATE: u64 = 38_600_000;
 
-/// `[tuning.gpu] spare_sessions` when not given: picture memory for one program a reload
-/// makes H.264 (SPEC §13.4).
-pub const DEFAULT_SPARE_SESSIONS: u32 = 1;
-
 /// `[tuning.gpu] extent_mib` when not given: four sessions of 1080 lines, nine of 720p or
 /// twenty-five of 480 lines to an extent (SPEC §13.4).
 pub const DEFAULT_EXTENT_MIB: u64 = 256;
@@ -1636,9 +1632,6 @@ pub struct Plant {
     /// A start that finds no timing of the kernels kept for its card, driver, kernels and
     /// formats times them before the carriers begin (`[tuning.gpu] time_at_start`).
     pub time_kernels_at_start: bool,
-    /// Room the arenas keep for the H.264 programs a reload adds (`[tuning.gpu]
-    /// spare_sessions`, SPEC §13.4): this many more pictures of the plant's largest format.
-    pub spare_sessions: u32,
     /// The extents of the encoder's memory.
     pub extents: ExtentPlan,
     /// Where live inputs' video is decoded.

@@ -283,8 +283,6 @@ motion_neighbors = 1          # 0 to 4: after its own motion search a macroblock
 time_at_start = true          # a start that finds no timing kept for its card, driver and kernels
                               # (a new build, driver or card) times them before the carriers
                               # begin and keeps the choice: that start is 2 to 5 s longer. Needs [state]
-spare_sessions = 1            # picture memory the arenas keep for programs a reload makes H.264: this many
-                              # more pictures of the largest format (SPEC §13.4; 0 to 8)
 extent_mib = 256              # the encoder's memory on the card is taken from the driver in extents of this
                               # size, as sessions need them, and given back (SPEC §13.4): four sessions of
                               # 1080 lines, nine of 720p or twenty-five of 480 lines to an extent (64 to 1024).
