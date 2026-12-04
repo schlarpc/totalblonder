@@ -134,7 +134,7 @@ frame clock and fallback selector are used by the server (`source.rs`).
 | `tb-output` | UDP and RTP framing, UDP (multicast with interface and TTL) and file sinks, the pacer that owns time and covers a late mux with nulls | real time on nixark: 99.8 % of datagrams within 50 µs |
 | `tb-ts-verify` | Independent checker (148 rules, one of them this plant's modulator's: `EQAM-VIDEO-DRY`): TR 101 290, cable table rules, PSIP cross-checks, T-STD; library and CLI | agrees with TSDuck; finds nothing in our streams, offline or real time |
 | `tb-statmux` | A carrier's video pool by complexity, lower before raise, never overcommitted; the pool moves for `auto` audio tracks (a smaller pool only once the mux fits it) | simulation tests; nixark, three live programs, 2026-11-28 |
-| The card's memory (`tb-pool`, `tb_m2v_encoder` extents, `memory`; SPEC §13.4) | The encoder's sessions lie in extents of 256 MiB, each a driver allocation taken and given back at run time by a memory thread, never by the tick thread; an extent is the batch of one kind of session, and sessions are moved between batches of their kind (device copies at the head of a tick, at most 64 MiB a tick) so that scattered free slots come free as extents. A program holds memory for the format it codes, and for a second during a switch. The decoders are admitted to the card by what decoders are measured to take (the card's memory in use less the server's own), kept in the state file from start to start, with picture regions the size the inputs' pictures needed; inputs that did not fit are let on when a measurement or a departure makes room. When the driver has no room for an extent a session waits for, decoders leave the card for it, the least important programs' first. The picture converter's classes are in one extent (it had 64 MiB and 32 MiB a program). **Not built: regions made on air** | The state machine, the rule of selections under a shortage and the budget are proven with Verus on the source the server compiles (flake check `proofs/x86_64-unknown-linux-gnu/variant-verus/check`, 79 verified, 0 errors; nine seeded faults rejected); streams with and without moves are equal on the model device; allocation beside a running encoder measured on an AMD card (about a millisecond off the tick thread, the ticks' median unchanged). Computed for 16 × 1080i + 32 × 720p + 16 × 480i: 2,304 MiB in nine extents (2,816 with the converter's and the spare) against the pool's 3,628 MiB and the converter's 2,112 MiB. The reload and film tests on an AMD card: 16 passed (`TB_RELOAD_TEST_GPU=hip`, `TB_FILM_TEST_GPU=hip`, 2026-12-02); not run on NVIDIA. **On the plant (RTX 2000 Ada, 64 inputs of 704×480, 2026-12-02, §1.6m):** all 64 decoders on the card at each of five starts (with the fault's 226 MiB kept: regions cut to 159 MiB, 15,307 MiB of 16,380 in use; with nothing kept: 55 MiB, 8,649 MiB; with 23 MiB kept: 6,601 MiB, then 6,345), no input in software in any sample; a step up that found no slot asked for an extent and was made with it 17 s later. Not seen on the plant: decoders leaving the card for an extent (the driver never refused one) |
+| The card's memory (`tb-pool`, `tb_m2v_encoder` extents, `memory`; SPEC §13.4) | The encoder's sessions lie in extents of 256 MiB, each a driver allocation taken and given back at run time by a memory thread, never by the tick thread; an extent is the batch of one kind of session, and sessions are moved between batches of their kind (device copies at the head of a tick, at most 64 MiB a tick) so that scattered free slots come free as extents. A program holds memory for the format it codes, and for a second during a switch. The decoders are admitted to the card by what decoders are measured to take (the card's memory in use less the server's own), kept in the state file from start to start, with picture regions the size the inputs' pictures needed; inputs that did not fit are let on when a measurement or a departure makes room. When the driver has no room for an extent a session waits for, decoders leave the card for it, the least important programs' first. The picture converter's classes are in one extent (it had 64 MiB and 32 MiB a program). **Regions made on air: built 2026-12-04 (§1.6u)** | The state machine, the rule of selections under a shortage and the budget are proven with Verus on the source the server compiles (flake check `proofs/x86_64-unknown-linux-gnu/variant-verus/check`, 79 verified, 0 errors; nine seeded faults rejected); streams with and without moves are equal on the model device; allocation beside a running encoder measured on an AMD card (about a millisecond off the tick thread, the ticks' median unchanged). Computed for 16 × 1080i + 32 × 720p + 16 × 480i: 2,304 MiB in nine extents (2,816 with the converter's and the spare) against the pool's 3,628 MiB and the converter's 2,112 MiB. The reload and film tests on an AMD card: 16 passed (`TB_RELOAD_TEST_GPU=hip`, `TB_FILM_TEST_GPU=hip`, 2026-12-02); not run on NVIDIA. **On the plant (RTX 2000 Ada, 64 inputs of 704×480, 2026-12-02, §1.6m):** all 64 decoders on the card at each of five starts (with the fault's 226 MiB kept: regions cut to 159 MiB, 15,307 MiB of 16,380 in use; with nothing kept: 55 MiB, 8,649 MiB; with 23 MiB kept: 6,601 MiB, then 6,345), no input in software in any sample; a step up that found no slot asked for an extent and was made with it 17 s later. Not seen on the plant: decoders leaving the card for an extent (the driver never refused one) |
 | Step-down: which programs (`overload.rs`; SPEC §12.1) | Since 2026-12-02 a decision estimates the work that did not fit (pictures given up, by their macroblocks; ticks that ran over), adds headroom (`[tuning.overload] headroom_share`), and chooses the steps that shed it for the least loss of the inputs' own detail, lowest importance first; a program fed by a 480-line input steps before one fed in HD. The steps go back to back, then a whole window is measured. A step that costs picture needs the threshold's share lost; a step that costs none needs a steady loss, something lost in at least half of the window's seconds (until 2026-12-02: any loss). Steps back up undo the costly steps first, and are made only into room the ticks have shown for all of `recover` (the hub gives the governor each second's longest tick); a step up the hub cannot place yet is decided again a window later | Tests of the governor alone, on a model of the plant test of 2026-12-02 (one decision, the sixteen upscaled programs first, nineteen switches in a row, no loss after) and on models of the plant runs of §1.6m (a single late tick steps nothing; steps up stop where the room ends, wait for room that lasts, and are decided again soon when refused). **On the plant (§1.6m, an hour, 64 programs on 480-line inputs):** four decisions in the first 68 s (24 steps), none in the 59 minutes after, no source switch; 1,035 pictures given up and 96 ticks late remain in the 58 minutes the gate counts, at single ticks. **Open:** a start takes several decisions (the first estimate is about half of what is needed); no step up was due in the hour; the costly path (HD inputs) was not run on the plant. **Reduced effort (2026-12-03, §1.6q):** ticks the deadline policy coded without the second motion pass are no deficit and never make a step that costs picture; half of a window's ticks and more make the steps that cost nothing and hold steps up back (tests only: not run on the plant) |
 | Default ladders (`config::default_ladder`; SPEC §12.1) | A program's default ladder is made from the formats' work (macroblocks per second): each rung sheds at least a fifth of the work of the rung above. 1080i, 1080p and 720p step to 480i as before; with `[overload] ladder_1440 = true` (default false) a 1080-line program has 1440×1080 between. A rung is a ceiling for a program that follows its input's raster | Unit tests of the ladders and of the raster each rung codes. 1440×1080 MPEG-2 has not been shown on a real TV, which is why it is off |
 | Step-down: the switch (`video.rs`) | Under sustained overload programs step down their ladders (default to 480i): new session opened first, the old one ended with `sequence_end_code`, a gap of the new buffer delay, the mux and statmux reconfigured with the new stream, the decoder worker re-specced; back up after 5 min without loss (SPEC §12.1) | 96 × 1080i on nixark: steps every window, the switched stream conformant at the switch |
@@ -2148,8 +2148,9 @@ ticks and pictures given up, in runs that differ among themselves as much. It is
 "nothing", and SPEC §13.4 says what a move of a grid that a decoder does not see would
 take (a picture of three fields); that is not begun.
 
-**Picture regions (NVIDIA): still not done (2026-12-04).** Nothing of it was built in
-this round; what was established by reading, for whoever builds it:
+**Picture regions (NVIDIA): built since, §1.6u.** What follows was written before, when
+nothing of it was built: what was established by reading, each point of which §1.6u
+answers:
 
 - The worker's protocol can carry a new region already: every device pool's grant names
   the region's handle and length (`tb-decoder-proto/src/wire.rs`, `PoolMemory::Cuda`),
@@ -2358,6 +2359,78 @@ this tree, as do the crate's 257 unit tests.
     and the next reload's replacement are by the code; no test stops a flight on its way);
     a first file (`pass_off`, a service type first) with a change beside in real time (the
     files are tested, `reload/stage.rs`); apply mode across a reload in steps.
+
+### 1.6u Picture regions on air (2026-12-04) **[built; run on the plant's card (nixark, RTX 2000 Ada), not on the plant's inputs]**
+
+The rule is SPEC §13.4, "Picture regions on air"; how it is built is said there. This is
+what ran.
+
+**The ledger.** `tb_pool::regions` (the table) and `Ledger::join` carry the contract a
+fresh reader wrote from SPEC and the public surface alone (`blind_regions`; what it was
+given: `blind/extract_regions.sh`). Verus: 191 verified, 0 errors for the crate; the flake
+check `proofs/x86_64-unknown-linux-gnu/variant-verus/check` passes; no `assume`, `admit`
+or `external_body`. *Proven:* every step of the table does what its `post_*` says in both
+directions (a grant exactly when the free memory holds the region beside the decoders'
+and the regions' promises, what is waited for and the floor, in 128 bits; a second promise
+to one input, a region of zero bytes, a name or a sum past what the table counts: refused
+with nothing changed; a promise ends once, as held or as refused; a region is given back
+once and only from leaving), and that the table stays a ledger (each name once, an input
+at most one promised and one held region, both sums exact). No function has a
+precondition: the fields are private and the ledger is the type's invariant. `join` keeps
+the decoders' ledger's `counted`, `tight` and `left`, which `sample` and `evict` ask of
+their callers. *Not proven:* that the hub calls the steps when the rule says (after the
+decoders, once a second, `settle` only with a read taken after the make: the memory
+thread sends its answer after that read, by construction, not by proof); the two sums of
+the account's promises that the hub makes (`video.rs`: `set_hold`, `set_promised`);
+liveness (that an ask is ever granted). Faults seeded: 14 in the table's bodies and 4 in
+the contract, all refused by Verus (`blind/mutate_regions.sh`); 7 in the caller
+(`admit::Air`), of which two survived the first test and none the test as it is now
+(`blind/mutate_callers.sh`). The contract's reader listed eleven places SPEC did not
+decide; SPEC now decides them.
+
+**The run** (`/tmp/tb-agent-limits/nx-regions.sh`, twice; production stopped, real-time
+scheduling; eight file inputs decoded on the card and two more added, ten programs;
+`[tuning.decode] decode_pool_mib = 512`; no state file, so the start gives every input
+64 MiB). Carrier 1, with four programs nothing is done to, went through a pipe into
+`tb-ts-verify` whole in the second run (466 s): **nothing at S1 to S4**.
+
+| | What was done | What happened |
+|---|---|---|
+| The start | eight inputs, each with 64 MiB | 1.3 s in, the four whose pictures need more are promised their own (137 MiB at 1080i, 101 MiB at 720p60, 273 MiB at 1080 lines 10-bit), made in 0.7 to 1.6 ms each between two ticks, handed over at 2.2 s; the four regions before are given back 3 s later. After 60 s the three 480-line inputs move to 21 to 23 MiB |
+| (a) A format grows mid-stream | an HEVC input goes from 704x480 8-bit to 1920x1080 10-bit at 30.6 s | its region of 273 MiB is promised at 31.3 s, made in 1.7 ms, the decoder has it at 32.3 s (1.7 s after the first picture of the new format; 1.1 to 2.9 s over the nine such moves of the run), the 64 MiB go back at 35.3 s. In those 1.7 s 10 pictures came through host memory (the old region held the others in fewer slots); none was decoded in software and none was missing (2,938 handed over in 100 s) |
+| An input needs less | the other HEVC input goes from 1080 lines 10-bit to 480 lines at 20.6 s | 60 s later (81.4 s) it asks for 23 MiB, moves, and its 273 MiB go back at 83.4 s; when its file starts over at 1080 lines it is back in 273 MiB within 2.9 s |
+| (b) An input added by reload | a program with an input of its own at 100 s | let onto the card by the decoders' ledger at 101.1 s, a region of 137 MiB promised at 101.4 s and with its decoder at 102.1 s: 47 pictures through host memory, then every picture in the region (3,837 of 3,884 in 130 s). Its pictures were decoded in software and written into the region by the worker until the placement governor moved the decoding onto the card's decoder, 324 s after the reload (§10.7: that governor is slow by design, and is not of this work) |
+| (d) The card made full | another process takes 11.4 GB (546 MiB left free), then a program with a new 10-bit input is added | the input is on air in software with no region, 1,337 of 1,337 pictures through host memory in 45 s, and is not let on; the input whose file went to 1080 lines 10-bit meanwhile kept its 23 MiB (88 pictures through host memory) and asked each second. 0.6 s after the other process ended the new input was let on and promised 273 MiB; one second later its pictures were in the region |
+| (c) An input leaves | the reload takes a program and its input off at 415.6 s | its region (273 MiB) is given back 4.2 s later (free in 7.5 ms, between two ticks); the card's memory in use fell from 4,758 to 4,619 MiB while another input of that carrier, started anew by the reload, took 137 MiB again (first run; in the second the input that left had been moved to software by the placement governor a minute before, and its region had gone then) |
+| (e) The other programs | o1 to o4, from 100 s to the end (53,990 pictures) | **not clean**: 2 late ticks of 21,615 and 6 pictures given up, 10 repeated, in the second run (in the first, where the other process cleared its 11.4 GB as it took them: 6 late ticks, 4 of them in that second, and 7 given up). Both late ticks are of one kind: the turn of the program whose input had just gone to 1080 lines 10-bit took 13 ms of the tick thread (123.5 s: the second after its move; 243.6 s: with the card full, its pictures through host memory). A 10-bit picture of 1080 lines that comes through host memory costs the tick thread that; a region move shortens the time such pictures come to one to three seconds, and does not take the cost away. Not fixed here |
+
+*What was found on the way:* `inputs.rs` looked at copies of the places' leases when it
+gave a stopped runner's place back, so no place was ever given back and an input started
+by a reload had its pictures through host memory for good (in the runs of §1.6s the
+programs added with inputs show it: none of their pictures was handed over on the card).
+Fixed with this. *Seen and not of this work:* a raster step refused once at every start
+("no room on the card for the new session now: an extent was asked for"), in the runs
+before this work as well.
+
+**Tests.** nixark (CUDA), the tree as committed: the card's tests 16 of 16
+(`cuda::a_share_is_made_and_freed_by_the_maker` new), the worker's NVDEC tests 7 of 7
+(`nvdec_a_decoder_is_given_a_region_and_then_another` new: 11 pictures through host
+memory without a region, 16 in the first, 16 in the second, every picture once and in
+order, the frames kept from the first intact), the reload tests 23 of 24 (the one fails
+by design), the film test. bagel (HIP), the tree before the rebase onto 36b6bdd: 411 run,
+401 passed; the ten are the seven NVDEC tests (no NVIDIA card), `table_patch` twice (no
+`EQAM_WORK`) and the reload test that fails by design. On HIP the device does not export
+and nothing of this is switched on: the VA-API worker tests and the server's suite are as
+before. Not run: the golden vectors' gate on CUDA (the encoder is not touched), and a
+plant of the size of the real one.
+
+**Production on nixark** was stopped for each run under `/tmp/tb-nixark.lock` and started
+again by the run's own trap: 04:23:27 to 04:24:19, 04:27:05 to 04:27:26, 04:33:11 to
+04:34:11 (three runs), 04:40:05 to 04:40:37, 04:46:19 to 04:46:51, 04:47:16 to 04:48:16,
+04:50:18 to 04:58:11, 05:05:13 to 05:13:26, 05:31:11 to 05:39:03 UTC on 2026-12-04, about
+28 minutes in all. The disk had 17.0 GB free at the end (13.4 GB at the least); the
+carrier was checked through a pipe because a capture would have gone below the 12 GB that
+stay free.
 
 ### 1.7 The modulator
 

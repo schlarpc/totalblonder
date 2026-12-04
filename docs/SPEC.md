@@ -4199,7 +4199,7 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
   So what a run keeps never lets fewer inputs onto the card at the next start than a start
   with nothing kept would (`what_is_kept_never_admits_fewer`, over random states).
 
-  *Picture regions on air [rule settled 2026-12-04]* (`tb_pool::regions`). Until
+  *Picture regions on air [rule settled and built 2026-12-04]* (`tb_pool::regions`). Until
   2026-12-04 this section said only "at start (not yet: on air, when an input's format
   changes)" and "until the next start gives it one": what an input that outgrows its
   region, or one a reload adds, gets on a running server was not decided. It is decided by
@@ -4251,6 +4251,39 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
      from then. An input a reload adds is an input like any other: it is let onto the
      card by the decoders' ledger when its promise fits, and then asks.
 
+  *What the contract's reader found the rule not to decide, and what is decided* (the
+  list is in `tb_pool::blind_regions`, "VAGUE"; each was settled as the reader took it):
+  the account's promises are the decoders' (`Budget::promised`) and the regions'
+  (`Regions::promised`) added by whoever grants (the table's grant adds them itself; the
+  hub adds the regions' to what a decoder is held back by, `Decoders::set_hold`, and to
+  what an extent is granted beside, `Memory::set_promised`); a region of zero bytes is no
+  region; the 16 MiB least is the start's alone; a region taken over for an input that
+  holds one makes the one it held leaving; the sums are exact (a region that would take
+  what the table counts past 64 bits, or the names past 32, is not taken); a promise whose
+  input leaves stays a promise until it is made, is held for a moment and leaves at the
+  next second; an input asks for nothing when the region it would get is no better than
+  the one it has (its need above the configuration's largest, with that largest held);
+  and an input not let on that holds a region keeps it until the hub says it leaves,
+  which it does every second.
+
+  *How it is built [2026-12-04]* (`tb_pool::regions`, `admit::Air`, `memory`,
+  `surface::Shares`, `tb-decoder-client`, `tb-avworker`). The table is verified against the
+  contract written from the rule (`blind_regions`; Verus, no precondition on any
+  function: its being a ledger is the type's invariant). The hub drives it once a second
+  after the decoders' sample and does no arithmetic on bytes of its own. A region is made,
+  cleared, exported and freed by the memory thread between two ticks (0.3 to 1.9 ms each
+  on the plant's card), and each answer comes with a read of the free memory taken after
+  the driver's call; the hub's device only takes a made region and hands one back, with
+  no driver call on the tick thread. A decoder is given its region while it runs
+  (`Decoder::set_region`): its worker is told to ask for its pools anew
+  (`ToWorker::Repool`), keeps a region open for each pool that is in it, and a frame names
+  the region it is in (`Place::Region`), so pictures of the region before are shown from
+  where they are; the hub gives that region back when no picture, no pool and no decoder
+  thread holds it. Until a region is there, and for what does not fit one, pictures come
+  through host memory as before. On a device that does not export (HIP) none of this is
+  switched on, and its pictures stay in the workers' surfaces as before. What ran on the
+  plant's card: STATUS §1.6u.
+
   *The fault of 2026-12-03, and the rule above.* The first build with this reported each
   input's need from the kind its thread held before any picture was decoded: what the
   stream announces, or what is assumed of an input that says nothing, 1080 lines at 59.94
@@ -4262,8 +4295,9 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
   taken at a decoder's cost. Tests: `the_plant_s_inputs_all_come_onto_the_card` (nothing is
   kept before a picture is decoded; the kept need of that line-up is 23 MiB; the second
   start admits all 64), `a_region_kept_too_large_costs_no_decoder` (the plant's state
-  file as it was). Not built: a region of its own size for each input, and a region made
-  or resized on air: the region is exported when the hub starts and handed to the decoder
+  file as it was). (Built since, 2026-12-04, "Picture regions on air" above; what follows
+  is how it was until then.) Not built: a region of its own size for each input, and a
+  region made or resized on air: the region is exported when the hub starts and handed to the decoder
   when its thread starts, and an input whose pictures outgrow it gets the ones that find
   no slot through host memory, as before (it costs CPU time, never pictures). (2026-12-03:
   still so (and on 2026-12-04: what was established since is in STATUS §1.6s, "Picture
@@ -4599,8 +4633,9 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
     by another process's memory lasts until the next start. (d) `lemma_source_again` and
     `lemma_one_place` are lemmas of `extents` that no step's contract uses: the first is
     the step of an induction over moves that only the test runs.
-  - Not built: a picture region made or resized on air, or of a size of its own per input
-    (above); the measurement per worker process (the driver's per-process figures: NVML),
+  - Built 2026-12-04: a picture region made, moved and given back on air, of a size of
+    its own per input ("Picture regions on air", above).
+  - Not built: the measurement per worker process (the driver's per-process figures: NVML),
     which would tell kinds apart when several are on the card at once.
   - Built: the moves against the real kernels (`tb-engine` test `moves`): seven sessions,
     interlaced with field prediction, B pictures and the temporal candidate, one of them
