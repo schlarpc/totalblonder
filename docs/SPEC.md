@@ -3831,6 +3831,30 @@ says (below). *restart*: refused.
 
 - Names and labels (`short_name`, `long_name`, an audio track's `label`), the guide's settings,
   the schedule file and the rating systems: tables.
+- **A staying program's identity on air [built 2026-12-03]**: its channel number
+  (`virtual_channel`), its `source_id` and its `service_type`: tables (refused before, with
+  "take it off and add it in two reloads"). All three are fields of the channel's entry in
+  the CVCT (A/65 §6.3.2), and the `source_id` keys the EITs and ETTs. A/65 lets the entry
+  change with a new version of the table. No stream of the program carries any of them, so
+  the program does not leave: its PIDs, its PMT and its streams are not touched, and the
+  tables are rebuilt at the table thread's next second (`ProgramChange::identity`). Beside
+  the tables: the hub writes the new number on the program's slate and in its events
+  (`FrameProvider::retitle`); the summaries take the new number; a new `source_id` is
+  claimed in the state file, and the old one stays claimed, so it is never given to another
+  service (the reload's checks refuse a `source_id` that another service had, as at start).
+  A track's plan names the service type only for what a passed access unit may be, so a
+  program whose track passes has its passthrough made anew when the type changes. **With a
+  change of the tracks** the lineup's rules tie the type to the tracks (an AC-3 main track
+  on an ordinary service), and the tables and the tracks change at different instants. So
+  the reload has two steps (`reload::stage`): the tracks first under the old type, then the
+  type; or the type first where the old type does not allow the new tracks; and where
+  neither order is legal the program is taken off and joins again. A change of the type
+  waits while a change of the program's tracks is going on air. **What a viewer sees**: the
+  picture and the sound go on. A TV learns the new number from the CVCT: some at once, most
+  at the next tune or scan. A new `source_id` starts the channel's guide anew in the TV. A
+  TV that does not know service type 0x07 stops listing the channel. Not updated: the
+  channel number in the log context of the program's other threads (it is the number at
+  the program's start).
 - A program's statmux floor and weight (`Controller::set_limits`: a raised floor is funded as an
   inelastic need is, others lowered first, so `Σ mux rates ≤ pool` holds at every command), the
   statmux's tuning (`set_tuning`), the overload governor's settings, a program's importance
@@ -4536,8 +4560,7 @@ says (below). *restart*: refused.
   the null floor (its socket, its mux's clock and rate are made with it; take it off and add
   it in two reloads), and `[output]`'s interfaces and pacing (every pacer and socket of an
   interface is made with them). Evidence: STATUS §1.6.
-- Refused, needing a restart: identities on air of a program that stays (channel number,
-  source_id, service_type), a running carrier's socket, tsid and rate, the output's time base
+- Refused, needing a restart: a running carrier's socket, tsid and rate, the output's time base
   and sockets (`output`, carrier rate, pacing, interfaces), the GPU, the decoder pool, the
   state file, the control API, telemetry's exporters, the modulator's settings but
   `clear_slots`, turning the statmux on or off, `[input]
@@ -4586,8 +4609,8 @@ the reload: `tests/reload.rs`, also for carriers added and taken off,
 machinery, §6.6, and `tb-ts-verify`'s `EQAM-VIDEO-DRY` on every reload test); the statmux
 never overcommits (`set_limits`' test checks the sum after every command); PSI/PSIP stay
 consistent (`tb-ts-verify` S1 to S3, the in-process self-check); versions step by one
-(`tests/reload.rs` reads the CVCT's); source_ids are never reused (the state file's check, and
-source_id changes are refused); the modulator is written only as `--reload --dry-run` says,
+(`tests/reload.rs` reads the CVCT's); source_ids are never reused (the state file's check, made for every
+step's file; a program given a new source_id keeps its old one claimed); the modulator is written only as `--reload --dry-run` says,
 in apply mode, under the supervisor's guards (the supervisor's test
 `a_reloaded_desired_state_writes_only_the_slots_it_names`); no input
 is refused or slated for capacity (an input a reload adds, or gives another program or a
@@ -4711,9 +4734,9 @@ inherited keys are named under `defaults`.
 | `carrier[].program[].id` | member |  |
 | `carrier[].program[].short_name` | tables |  |
 | `carrier[].program[].long_name` | tables |  |
-| `carrier[].program[].virtual_channel` | restart | it is part of the program's identity on air (the VCT, the slate's text, the summaries) |
-| `carrier[].program[].source_id` | restart | it is part of the program's identity on air (PIDs, channel number, source_id, service_type) |
-| `carrier[].program[].service_type` | restart | it is part of the program's identity on air (PIDs, channel number, source_id, service_type) |
+| `carrier[].program[].virtual_channel` | tables |  |
+| `carrier[].program[].source_id` | tables |  |
+| `carrier[].program[].service_type` | tables |  |
 | `carrier[].program[].live_input` | input |  |
 | `input.decode` | restart | the decoder pool and its placement are set up at start |
 | `input.clock` | input |  |

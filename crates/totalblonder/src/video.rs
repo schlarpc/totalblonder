@@ -80,6 +80,8 @@ pub trait FrameProvider: Send {
     }
     /// The program moves to another format: pictures of `w`×`h` from now on, at `cadence`.
     fn reformat(&mut self, _w: u32, _h: u32, _cadence: crate::source::Cadence) {}
+    /// The slate says `text` from now on (a reload gave the program another channel number).
+    fn retitle(&mut self, _text: &str) {}
 }
 
 /// What one display unit of a film-mode program shows: a picture of a live input and the
@@ -3235,6 +3237,12 @@ pub fn run<D: SurfaceDevice>(
                     reload_switch[i] = Some(wake);
                 } else {
                     s.plan = at(s.plan.format);
+                }
+                if c.identity {
+                    // (its channel number: on its slate, and in its events from now on)
+                    s.provider
+                        .retitle(&crate::slate::Slate::text_of(&c.plan));
+                    s.ctx = crate::runtime::program_span(s.carrier, &c.plan);
                 }
                 if c.priority {
                     encs[i].set_priority(&mut cx, c.plan.priority);

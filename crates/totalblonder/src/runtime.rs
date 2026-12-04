@@ -1153,9 +1153,7 @@ fn hub_session(
     (p0, delay): (u64, u64),
 ) -> HubSession {
     let (w, h) = p.format.size();
-    let short: String = p.service.to_uppercase();
-    let text = format!("{} {}", p.psip.channel.number, short);
-    let slate = Slate::new(w, h, &text).stepping_as(p.id.get());
+    let slate = Slate::new(w, h, &Slate::text_of(p)).stepping_as(p.id.get());
     let ctx = program_span(carrier, p);
     let provider: Box<dyn video::FrameProvider> = match live.as_deref_mut() {
         Some(l) => match (l.video[0].take(), l.video[1].take()) {
@@ -1431,7 +1429,10 @@ impl crate::reload::ProgramFactory for Factory {
 
 /// A program's context: its events/// A program's context: its events and wide events carry these fields. Made without a parent,
 /// so it does not keep the span it was made in open.
-fn program_span(carrier: crate::ids::CarrierId, p: &crate::config::ProgramPlan) -> tracing::Span {
+pub(crate) fn program_span(
+    carrier: crate::ids::CarrierId,
+    p: &crate::config::ProgramPlan,
+) -> tracing::Span {
     tracing::info_span!(
         parent: None,
         "program",

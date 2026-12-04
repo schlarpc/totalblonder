@@ -133,6 +133,11 @@ pub struct ProgramChange {
     pub limits: bool,
     /// Its importance changes.
     pub priority: bool,
+    /// Its identity on air changes: its channel number, its `source_id` or its service
+    /// type. They are in the tables alone (the CVCT, and what is keyed by the `source_id`:
+    /// the EITs and ETTs), which are rebuilt; its streams, its PIDs and its PMT are not
+    /// touched. The hub takes the channel number for the program's slate and its events.
+    pub identity: bool,
     /// Its subtitle file changes, or its captions are turned on or off: the hub takes the
     /// new captioner with the switch when `video`, else at once.
     pub captions: bool,
@@ -305,6 +310,12 @@ impl Plan {
             if p.priority {
                 what.push("importance");
             }
+            if p.identity {
+                what.push(
+                    "its channel number, source_id or service type (in the tables; its \
+                     streams are not touched)",
+                );
+            }
             if p.captions {
                 what.push("captions");
             }
@@ -397,6 +408,58 @@ fn period(f: Format) -> u64 {
     HZ * u64::from(d) / u64::from(n)
 }
 
+/// Whether `new`'s video is another stream than `old`'s (an encoder switch): its format,
+/// ceiling, buffer, film mode, ladder, raster, aspect, codec, its PMT entry (but for the
+/// STD_descriptor that follows passthrough) or whether it carries captions.
+pub(crate) fn video_differs(old: &ProgramPlan, new: &ProgramPlan) -> bool {
+    let captions_on = |p: &ProgramPlan| (p.subtitles.is_some(), p.source_captions);
+    let mut entry = old.psip.video.clone();
+    entry.leak_valid = new.psip.video.leak_valid;
+    old.format != new.format
+        || old.max_bps != new.max_bps
+        || old.vbv_bits != new.vbv_bits
+        || old.film != new.film
+        || old.ladder != new.ladder
+        || old.raster_source != new.raster_source
+        || old.aspect != new.aspect
+        || old.codec != new.codec
+        || entry != new.psip.video
+        || captions_on(old) != captions_on(new)
+}
+
+/// `old`'s tracks with the passthrough settings and the channel's service type of `new`'s,
+/// where that is all a track differs in: a change of the gates or of the tables, not of
+/// the track (the service type decides what a passed access unit may be, `pass`, and
+/// nothing of what the track's encoder makes).
+fn tracks_passing_as(old: &ProgramPlan, new: &ProgramPlan) -> Vec<AudioPlan> {
+    let mut v = old.audio.clone();
+    for (a, b) in v.iter_mut().zip(&new.audio) {
+        let same_else = AudioPlan {
+            passthrough: b.passthrough,
+            service: b.service,
+            ..a.clone()
+        } == *b;
+        if same_else {
+            a.passthrough = b.passthrough;
+            a.service = b.service;
+        }
+    }
+    v
+}
+
+/// Whether `new`'s audio tracks differ from `old`'s in more than their labels and their
+/// passthrough settings (a change of tracks, each at its frame).
+pub(crate) fn tracks_differ(old: &ProgramPlan, new: &ProgramPlan) -> bool {
+    let named = |p: &ProgramPlan| {
+        let mut a = p.psip.audio.clone();
+        for x in a.iter_mut() {
+            x.component_name = None;
+        }
+        a
+    };
+    tracks_passing_as(old, new) != new.audio || named(old) != named(new)
+}
+
 /// The program's part: its change and its plan as the change leaves it (the running plan with
 /// what the change applies), or why its video cannot change live.
 fn program(
@@ -412,15 +475,27 @@ fn program(
         video: false,
         limits: false,
         priority: false,
+        identity: false,
         captions: false,
         pmt_video: false,
         audio: None,
         inputs: false,
         gates: false,
     };
-    // names: only in the tables (the CVCT, the EIT, a PMT's component names)
-    m.psip.channel.short_name = new.psip.channel.short_name.clone();
-    m.psip.channel.long_name = new.psip.channel.long_name.clone();
+    // names, and the identity on air (the channel number, the source_id, the service
+    // type): only in the tables (the CVCT, the EIT and ETT, a PMT's component names). A/65
+    // §6.3.2 lets a virtual channel's entry change with a new version of the table; no
+    // stream of the program carries any of it
+    c.identity = (
+        old.psip.channel.number,
+        old.psip.channel.source_id,
+        old.psip.channel.service_type,
+    ) != (
+        new.psip.channel.number,
+        new.psip.channel.source_id,
+        new.psip.channel.service_type,
+    );
+    m.psip.channel = new.psip.channel.clone();
     if m.psip.audio.len() == new.psip.audio.len() {
         for (a, b) in m.psip.audio.iter_mut().zip(&new.psip.audio) {
             a.component_name = b.component_name.clone();
@@ -435,15 +510,23 @@ fn program(
         m.passthrough = new.passthrough;
         c.gates = true;
     }
+    // (a passing track's gate checks its access units against the channel's service type:
+    // made anew when that changes)
     for (a, b) in m.audio.iter_mut().zip(&new.audio) {
         let same_else = AudioPlan {
             passthrough: b.passthrough,
+            service: b.service,
             ..a.clone()
         } == *b;
-        if a.passthrough != b.passthrough && same_else {
-            a.passthrough = b.passthrough;
+        if !same_else {
+            continue;
+        }
+        if a.passthrough != b.passthrough || (a.service != b.service && b.passthrough.is_some())
+        {
             c.gates = true;
         }
+        a.passthrough = b.passthrough;
+        a.service = b.service;
     }
     // (an MPEG-2 encoder keeps the dry margin free while its video may pass,
     // `video::session_config`; the PMT's STD_descriptor says a passed coded vbv_delay may
@@ -456,18 +539,7 @@ fn program(
     // the video
     // (captions turned on or off, or from the input: a new stream, whose PMT entry and
     // pictures change together at its first access unit)
-    let captions_on = |p: &ProgramPlan| (p.subtitles.is_some(), p.source_captions);
-    let video = old.format != new.format
-        || old.max_bps != new.max_bps
-        || old.vbv_bits != new.vbv_bits
-        || old.film != new.film
-        || old.ladder != new.ladder
-        || old.raster_source != new.raster_source
-        || old.aspect != new.aspect
-        || old.codec != new.codec
-        || m.psip.video != new.psip.video
-        || captions_on(old) != captions_on(new);
-    if video {
+    if video_differs(old, new) {
         let what = format!("service {:?}: video", old.service);
         if old.passthrough.is_some() || new.passthrough.is_some() {
             return Err(refuse(
@@ -509,14 +581,7 @@ fn program(
         c.video = true;
     }
     // the audio tracks (their labels are the tables' above)
-    let named = |p: &ProgramPlan| {
-        let mut a = p.psip.audio.clone();
-        for x in a.iter_mut() {
-            x.component_name = None;
-        }
-        a
-    };
-    if m.audio != new.audio || named(old) != named(new) {
+    if tracks_differ(old, new) {
         let what = format!("service {:?}: audio tracks", old.service);
         let passes = |p: &ProgramPlan| {
             p.passthrough.is_some() || p.audio.iter().any(|a| a.passthrough.is_some())
@@ -1620,11 +1685,30 @@ mod tests {
             &a.replace("[statmux]\nenabled = true", "[statmux]\nenabled = false"),
         );
         assert!(r.contains("[statmux]"), "{r}");
-        let r = refused(
-            &a,
-            &a.replace("virtual_channel = \"20.2\"", "virtual_channel = \"20.9\""),
+        // (a channel number, a source_id and a service type are the tables' alone, SPEC
+        // §13.4: no stream of the program is touched; refused until 2026-12-03)
+        let renumbered = a
+            .replace("virtual_channel = \"20.2\"", "virtual_channel = \"20.9\"")
+            .replace(
+                "source_id = 2\n",
+                "source_id = 9\nservice_type = \"parameterized\"\n",
+            );
+        assert_ne!(renumbered, a);
+        let p = run(&a, &renumbered).unwrap();
+        assert_eq!(p.programs.len(), 1, "{p:?}");
+        let c = &p.programs[0];
+        assert!(
+            c.identity && !c.video && c.audio.is_none() && !c.gates && !c.inputs,
+            "{c:?}"
         );
-        assert!(r.contains("channel"), "{r}");
+        assert!(
+            p.tables.is_some() && p.added.is_empty() && p.removed.is_empty(),
+            "{p:?}"
+        );
+        assert!(
+            p.describe().iter().any(|l| l.contains("channel number")),
+            "{p:?}"
+        );
         let more = a.replace(
             "[[input.udp]]\nid = \"in\"",
             "[[carrier.program]]\nnumber = 3\nid = \"u\"\nshort_name = \"P3\"\n\

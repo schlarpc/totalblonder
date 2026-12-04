@@ -982,9 +982,17 @@ impl Reloader {
             }
         };
         r.keys.clone_from(&direct.keys);
-        let between = toml::from_str::<toml::Table>(&text)
-            .map_err(|e| e.to_string())
-            .and_then(|t| stage::stages(&self.plant, &t, &direct.new));
+        let host = self.host.clone().unwrap_or_else(Host::from_env);
+        let load = |t: &str| crate::config::load_with(t, &host).map_err(|e| e.to_string());
+        let between = match (
+            toml::from_str::<toml::Table>(&self.text),
+            toml::from_str::<toml::Table>(&text),
+        ) {
+            (Ok(old_t), Ok(new_t)) => {
+                stage::stages((&old_t, &self.plant), (&new_t, &direct.new), &load)
+            }
+            _ => Err("the file is not TOML".into()),
+        };
         let between = match between {
             Ok(b) => b,
             Err(e) => {
@@ -1419,6 +1427,17 @@ impl Reloader {
     /// waits).
     fn audio_blockers(&mut self, p: &Plan, _: &Plant, now: i64) -> (Vec<String>, Vec<String>) {
         let (mut v, mut w) = (Vec::new(), Vec::new());
+        // (a service type goes into the tables at once, and the lineup's rules tie it to the
+        // tracks on air: not while a change of them is on its way)
+        for c in p.programs.iter().filter(|c| c.identity) {
+            if self.tracks_busy(c.plan.id) {
+                w.push(format!(
+                    "service {:?}: its channel's entry: until the last change of the \
+                     program's tracks is on air",
+                    c.service
+                ));
+            }
+        }
         for c in &p.programs {
             let Some(a) = &c.audio else { continue };
             let what = format!("service {:?}: audio tracks", c.service);
@@ -1546,17 +1565,6 @@ impl Reloader {
         }
         // (a program's PIDs rest for the guard time; older records go)
         self.gone.retain(|(_, _, at)| now < at + 2 * PID_GUARD_S);
-        if let Some(s) = &self.targets.services {
-            let mut s = s.lock().unwrap_or_else(|e| e.into_inner());
-            s.retain(|x| {
-                !p.removed
-                    .iter()
-                    .any(|m| m.plan.service == x.service && m.carrier.get() == x.carrier)
-            });
-            for m in &p.added {
-                s.push(crate::telemetry::ServiceInfo::of(m.carrier, &m.plan));
-            }
-        }
         Ok(())
     }
 
@@ -2001,6 +2009,19 @@ impl Reloader {
                 .tables
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = Some(t.clone());
+        }
+        // (the summaries' services: as the new plan has them, a channel number, a codec and
+        // the inputs among them)
+        if let Some(s) = &self.targets.services {
+            *s.lock().unwrap_or_else(|e| e.into_inner()) = new
+                .carriers
+                .iter()
+                .flat_map(|c| {
+                    c.programs
+                        .iter()
+                        .map(|q| crate::telemetry::ServiceInfo::of(c.id, q))
+                })
+                .collect();
         }
         Ok(())
     }

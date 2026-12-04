@@ -2127,3 +2127,120 @@ fn a_reload_in_steps_is_the_server_s() {
     let (gap, _, to) = longest_silence_s(&r3.ts[0], 0x41);
     assert!(gap > 4.0 && to >= 7.0, "PID 0x41 rested {gap:.2} s, to {to:.2}");
 }
+
+/// The channels of the last whole CVCT section of `ts`: each program number with its
+/// channel number (major, minor), its source_id and its service_type (A/65 §6.3.2).
+fn last_cvct_channels(ts: &[u8]) -> Vec<(u16, (u16, u16), u16, u8)> {
+    let mut last = Vec::new();
+    let mut sec: Vec<u8> = Vec::new();
+    for p in ts.as_chunks::<188>().0 {
+        if ((u16::from(p[1] & 0x1F) << 8) | u16::from(p[2])) != 0x1FFB {
+            continue;
+        }
+        let af = (p[3] >> 4) & 3;
+        if af & 1 == 0 {
+            continue;
+        }
+        let mut i = 4;
+        if af & 2 != 0 {
+            i += 1 + usize::from(p[4]);
+        }
+        if p[1] & 0x40 != 0 {
+            let Some(&ptr) = p.get(i) else { continue };
+            sec.clear();
+            i += 1 + usize::from(ptr);
+        } else if sec.is_empty() {
+            continue;
+        }
+        sec.extend_from_slice(p.get(i..).unwrap_or(&[]));
+        if sec.len() < 3 {
+            continue;
+        }
+        let len = 3 + ((usize::from(sec[1] & 0x0F) << 8) | usize::from(sec[2]));
+        if sec.len() < len {
+            continue;
+        }
+        if sec[0] == 0xC9 {
+            let mut v = Vec::new();
+            let mut at = 10;
+            for _ in 0..sec[9] {
+                let c = &sec[at..at + 32];
+                let major = (u16::from(c[14] & 0x0F) << 6) | u16::from(c[15] >> 2);
+                let minor = (u16::from(c[15] & 3) << 8) | u16::from(c[16]);
+                let number = u16::from_be_bytes([c[24], c[25]]);
+                let source = u16::from_be_bytes([c[28], c[29]]);
+                let dlen = (usize::from(c[30] & 3) << 8) | usize::from(c[31]);
+                v.push((number, (major, minor), source, c[27] & 0x3F));
+                at += 32 + dlen;
+            }
+            last = v;
+        }
+        sec.clear();
+    }
+    last
+}
+
+/// A program's identity on air by reload (SPEC §13.4; refused until 2026-12-03): program b's
+/// channel number, its source_id and its service type change in one reload. They are in
+/// the tables alone: only the PSIP's PIDs differ from a run without the reload (every PMT,
+/// the PAT, program a and b's audio are the same, packet for packet; b's video has the same
+/// access units with other pictures, since its slate shows the number), the CVCT's version steps
+/// by exactly one and its last section names the new number, source_id and service type for
+/// b and the old ones for a; carrier 2 is byte-identical; `tb-ts-verify` nothing at S1-S3.
+#[test]
+#[ignore = "slow on the reference kernels (minutes): run by hand, see the module documentation"]
+fn a_channel_s_identity_changes_in_the_tables_alone() {
+    let (gpu, _card) = gpu();
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let base = plant(&gpu, false, "", "A", B480);
+    let none = run(d, "id-none", &base, &[], 6.0);
+    assert_eq!(
+        last_cvct_channels(&none.ts[0]),
+        [(1, (20, 97), 97, 2), (2, (20, 98), 98, 2)]
+    );
+    let moved = base
+        .replace("virtual_channel = \"20.98\"", "virtual_channel = \"21.5\"")
+        .replace(
+            "source_id = 98\n",
+            "source_id = 500\nservice_type = \"parameterized\"\n",
+        );
+    assert_ne!(moved, base);
+    let r = run_planned(d, "id", &base, &[(2.0, moved)], 6.0);
+    assert_eq!(r.results, ["planned", "applied"]);
+    assert!(
+        r.reports[0]
+            .actions
+            .iter()
+            .any(|l| l.starts_with("b: its channel number")),
+        "{:?}",
+        r.reports[0]
+    );
+    // (b has no input: its slate shows its channel number, so its pictures change, and
+    // nothing else of its video: the same access units at the same times, no new sequence)
+    let diff = differing(&pids(&none.ts[0]), &pids(&r.ts[0]));
+    assert!(
+        diff.contains(&0x1FFB)
+            && diff
+                .iter()
+                .all(|p| psip(*p) || [0x41, 0x1FFF].contains(p)),
+        "identity: {diff:x?}"
+    );
+    let times = |ts: &[u8]| -> Vec<(i64, i64)> {
+        demux(ts, 0x41).iter().map(|p| (p.pts, p.dts)).collect()
+    };
+    assert_eq!(times(&none.ts[0]), times(&r.ts[0]), "b's access units");
+    m2v_clean(&r.ts[0], 0x41, 1);
+    assert_eq!(
+        differing(&pids(&none.ts[1]), &pids(&r.ts[1])),
+        Vec::<u16>::new(),
+        "carrier 2"
+    );
+    let (before, after) = (cvct_versions(&none.ts[0]), cvct_versions(&r.ts[0]));
+    assert_eq!(after, vec![before[0], (before[0] + 1) % 32], "CVCT versions");
+    assert_eq!(
+        last_cvct_channels(&r.ts[0]),
+        [(1, (20, 97), 97, 2), (2, (21, 5), 500, 7)]
+    );
+    clean(&r.ts[0], "identity, carrier 1");
+}

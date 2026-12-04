@@ -570,6 +570,10 @@ impl FrameProvider for LiveProvider {
         self.stats.source.get() == 3
     }
 
+    fn retitle(&mut self, text: &str) {
+        self.slate = self.slate.retitled(text);
+    }
+
     fn reformat(&mut self, w: u32, h: u32, cadence: Cadence) {
         // The frame clock starts over on the new format's unit, with the frames it had still
         // to show: the new session starts after a gap that may be shorter than they cover.

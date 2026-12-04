@@ -161,6 +161,19 @@ impl Slate {
         }
     }
 
+    /// The same slate with another text (a reload gave the program another channel number).
+    pub fn retitled(&self, text: &str) -> Slate {
+        Slate {
+            step_early: self.step_early,
+            ..Slate::new(self.w as u32, self.h as u32, text)
+        }
+    }
+
+    /// The text of program `p`'s slate: its channel number and its service id.
+    pub fn text_of(p: &crate::config::ProgramPlan) -> String {
+        format!("{} {}", p.psip.channel.number, p.service.to_uppercase())
+    }
+
     /// Forgets what was last written, so the next [`Slate::render`] writes the whole picture
     /// (the encoder's buffer held something else in between).
     pub fn invalidate(&mut self) {
@@ -202,6 +215,10 @@ impl crate::video::FrameProvider for SlateProvider {
 
     fn reformat(&mut self, w: u32, h: u32, _cadence: crate::source::Cadence) {
         self.0 = self.0.resized(w, h);
+    }
+
+    fn retitle(&mut self, text: &str) {
+        self.0 = self.0.retitled(text);
     }
 
     fn slate(&mut self, t: u64, out: &mut [u8], whole: bool) -> bool {

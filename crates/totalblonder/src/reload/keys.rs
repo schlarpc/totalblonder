@@ -114,10 +114,6 @@ const CARRIERS: Effect = Restart(
     "a running carrier's socket, transport stream id or rate is made with it: take the \
      carrier off and add it again (two reloads)",
 );
-const IDENTITY: Effect = Restart(
-    "it is part of the program's identity on air (PIDs, channel number, source_id, \
-     service_type)",
-);
 const STT: Effect = Restart("the STT's fields are in each mux's configuration, made at start");
 const STATMUX: Effect = Restart("turning the statmux on or off changes every carrier's rate model");
 const DECODE: Effect = Restart("the decoder pool and its placement are set up at start");
@@ -212,15 +208,9 @@ pub const KEYS: &[KeyRule] = &[
     r("carrier[].program[].id", Member),
     r("carrier[].program[].short_name", Tables),
     r("carrier[].program[].long_name", Tables),
-    r(
-        "carrier[].program[].virtual_channel",
-        Restart(
-            "it is part of the program's identity on air (the VCT, the slate's text, the \
-             summaries)",
-        ),
-    ),
-    r("carrier[].program[].source_id", IDENTITY),
-    r("carrier[].program[].service_type", IDENTITY),
+    r("carrier[].program[].virtual_channel", Tables),
+    r("carrier[].program[].source_id", Tables),
+    r("carrier[].program[].service_type", Tables),
     r("carrier[].program[].live_input", Input),
     // [input]
     r("input.decode", DECODE),

@@ -2,24 +2,38 @@
 //! the new one to the configurations in between, each a whole file of the server's own
 //! making.
 //!
-//! A change the plan cannot make at once is made as a sequence the operator would have typed
-//! in two or three reloads: the part that must leave first is left out of the file (or turned
-//! off in it), the server waits until that is on air, and the next file follows; the last is
-//! the operator's file itself. Each file in between is loaded and planned as any file is
-//! (`config::load_with`, [`super::plan::plan`]), so every check of a reload holds for every
-//! step, the running plan after any step is a configuration, and the last step's plan is
-//! compared with the operator's file as every reload's is. Nothing here applies anything: it
-//! only writes files.
+//! A change the plan cannot make at once is made as the sequence the operator would have
+//! typed in two or three reloads: the part that must leave first is left out of the file (or
+//! turned off in it), the server waits until that is on air, and the next file follows; the
+//! last is the operator's file itself. Each file in between is loaded and planned as any
+//! file is (`config::load_with`, [`super::plan::plan`]), so every check of a reload holds for
+//! every step, the running plan after any step is a configuration, and the last step's plan
+//! is compared with the operator's file as every reload's is. Nothing here applies anything:
+//! it only writes files.
 //!
-//! The rules, each with what is held back:
+//! There are at most two files in between. The first is the running file with something
+//! turned off; the second is the new file with something held back:
 //!
+//! - **A carrier made anew** ([`Hold::Carrier`]): a running carrier whose `destination`,
+//!   `tsid`, interface or rate changes, and every carrier when the PCR interval or the null
+//!   floor changes (a carrier's socket, its mux's clock and its rate are made with it). It
+//!   is left out of the second file: it is taken off, with its programs, and comes back as
+//!   a carrier added once its old stream has ended. A carrier the new file adds with the
+//!   tsid or the destination of one that goes or is made anew is held back with it.
 //! - **A program in a place just vacated** ([`Hold::Program`]): a program added on a carrier
-//!   at the number of a program the same reload takes off. The new one is left out of the
-//!   first file; it joins once the old one's PIDs have rested (`reload::PID_GUARD_S`).
+//!   at the number of a program the same reload takes off. It is left out of the second
+//!   file, and joins once the old one's PIDs have rested (`reload::PID_GUARD_S`).
+//! - **A service type with the tracks** ([`Hold::ServiceType`]): a program that stays whose
+//!   `service_type` and audio tracks both change. The lineup's rules tie the two (an AC-3
+//!   main track on an ordinary service, A/53-3 §5.1.3.1), and the tables and the tracks
+//!   change at different instants. So the tracks change first, under the old service type,
+//!   and the type follows; or, where the old type does not allow the new tracks, the type
+//!   first. Where neither order is legal the program is held back whole (it leaves and
+//!   comes back).
 
 use toml::{Table, Value};
 
-use crate::config::Plant;
+use crate::config::{CarrierPlan, Plant, ProgramPlan};
 use crate::ids::CarrierId;
 
 /// A file between the running one and the new one.
@@ -34,9 +48,16 @@ pub struct Stage {
 /// What a step holds back from the new file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Hold {
+    /// A carrier of the new file: left out.
+    Carrier(CarrierId),
     /// A program of the new file, by carrier, service and number: left out.
     Program(CarrierId, String, u16),
+    /// A program's `service_type`: kept as the running file has it.
+    ServiceType(CarrierId, String, u16),
 }
+
+/// A program of a file, by its carrier, service and number.
+type At<'a> = (CarrierId, &'a str, u16);
 
 /// The carrier `id` of a file.
 fn carrier_mut(t: &mut Table, id: CarrierId) -> Option<&mut Table> {
@@ -47,8 +68,24 @@ fn carrier_mut(t: &mut Table, id: CarrierId) -> Option<&mut Table> {
         .find(|c| c.get("id").and_then(Value::as_integer) == Some(i64::from(id.get())))
 }
 
-/// Takes program `service` at `number` out of carrier `id`; whether it was there.
-fn remove_program(t: &mut Table, id: CarrierId, service: &str, number: u16) -> bool {
+fn is_program(p: &Value, service: &str, number: u16) -> bool {
+    let key = |k: &str| p.as_table().and_then(|p| p.get(k));
+    key("id").and_then(Value::as_str) == Some(service)
+        && key("number").and_then(Value::as_integer) == Some(i64::from(number))
+}
+
+/// A program's table in a file.
+fn program_mut<'a>(t: &'a mut Table, (id, service, number): At<'_>) -> Option<&'a mut Table> {
+    carrier_mut(t, id)?
+        .get_mut("program")?
+        .as_array_mut()?
+        .iter_mut()
+        .find(|p| is_program(p, service, number))?
+        .as_table_mut()
+}
+
+/// Takes a program out of its carrier; whether it was there.
+fn remove_program(t: &mut Table, (id, service, number): At<'_>) -> bool {
     let Some(list) = carrier_mut(t, id)
         .and_then(|c| c.get_mut("program"))
         .and_then(Value::as_array_mut)
@@ -56,21 +93,110 @@ fn remove_program(t: &mut Table, id: CarrierId, service: &str, number: u16) -> b
         return false;
     };
     let before = list.len();
-    list.retain(|p| {
-        let p = p.as_table();
-        let is = |k: &str| p.and_then(|p| p.get(k));
-        !(is("id").and_then(Value::as_str) == Some(service)
-            && is("number").and_then(Value::as_integer) == Some(i64::from(number)))
-    });
+    list.retain(|p| !is_program(p, service, number));
     list.len() != before
+}
+
+/// Takes carrier `id` out of a file; whether it was there.
+fn remove_carrier(t: &mut Table, id: CarrierId) -> bool {
+    let Some(list) = t.get_mut("carrier").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let before = list.len();
+    list.retain(|c| {
+        c.as_table()
+            .and_then(|c| c.get("id"))
+            .and_then(Value::as_integer)
+            != Some(i64::from(id.get()))
+    });
+    let (now, empty) = (list.len(), list.is_empty());
+    if empty {
+        t.remove("carrier");
+    }
+    now != before
+}
+
+/// Sets key `k` of `[tuning.output]` in `t` as `from` has it (or takes it out).
+fn copy_output_tuning(t: &mut Table, from: &Table, k: &str) {
+    let of = |x: &Table| {
+        x.get("tuning")
+            .and_then(|t| t.get("output"))
+            .and_then(|o| o.get(k))
+            .cloned()
+    };
+    match of(from) {
+        Some(v) => {
+            let tuning = t
+                .entry("tuning")
+                .or_insert_with(|| Value::Table(Table::new()));
+            if let Some(o) = tuning.as_table_mut().map(|x| {
+                x.entry("output")
+                    .or_insert_with(|| Value::Table(Table::new()))
+            }) && let Some(o) = o.as_table_mut()
+            {
+                o.insert(k.to_owned(), v);
+            }
+        }
+        None => {
+            if let Some(o) = t
+                .get_mut("tuning")
+                .and_then(|t| t.get_mut("output"))
+                .and_then(Value::as_table_mut)
+            {
+                o.remove(k);
+            }
+        }
+    }
+}
+
+/// Whether what a carrier is made with differs: its socket (destination, interface), its
+/// transport stream id, its rate.
+fn made_anew(o: &CarrierPlan, n: &CarrierPlan) -> bool {
+    o.destination != n.destination
+        || o.interface != n.interface
+        || o.rate != n.rate
+        || o.lineup.tsid() != n.lineup.tsid()
+}
+
+/// Whether what every carrier's mux is made with differs: the PCR interval, the null floor.
+fn output_differs(old: &Plant, new: &Plant) -> bool {
+    old.output.pcr_interval_ms != new.output.pcr_interval_ms
+        || old.output.null_floor.to_bits() != new.output.null_floor.to_bits()
+}
+
+/// The carriers of `new` that must come after a carrier of `old` has ended.
+fn carriers_held(old: &Plant, new: &Plant) -> Vec<Hold> {
+    let all = output_differs(old, new);
+    // (a running carrier that stays as it is)
+    let stays = |o: &CarrierPlan| {
+        !all && new
+            .carriers
+            .iter()
+            .any(|n| n.id == o.id && !made_anew(o, n))
+    };
+    new.carriers
+        .iter()
+        .filter(|n| {
+            old.carriers.iter().any(|o| {
+                !stays(o)
+                    && (o.id == n.id
+                        || o.lineup.tsid() == n.lineup.tsid()
+                        || o.destination == n.destination)
+            }) || (all && !old.carriers.is_empty())
+        })
+        .map(|n| Hold::Carrier(n.id))
+        .collect()
 }
 
 /// The programs `new` adds at a number of their carrier that `old` has another program at
 /// (their PIDs follow the number, SPEC §7.1): each is held back until the old one's PIDs
 /// have rested. `new`'s ids are carried from `old` (`ids::carry`).
-fn vacated(old: &Plant, new: &Plant) -> Vec<Hold> {
+fn vacated(old: &Plant, new: &Plant, held: &[Hold]) -> Vec<Hold> {
     let mut v = Vec::new();
     for nc in &new.carriers {
+        if held.contains(&Hold::Carrier(nc.id)) {
+            continue;
+        }
         let Some(oc) = old.carriers.iter().find(|c| c.id == nc.id) else {
             continue;
         };
@@ -91,35 +217,171 @@ fn vacated(old: &Plant, new: &Plant) -> Vec<Hold> {
     v
 }
 
-/// The files between the running plan `old` and the new file `new_t` (which loads to `new`,
-/// its ids carried from `old`), in order; none when the change is one step. An error when a
-/// file in between cannot be written.
-pub fn stages(old: &Plant, new_t: &Table, new: &Plant) -> Result<Vec<Stage>, String> {
-    let mut out = Vec::new();
-    let holds = vacated(old, new);
-    if !holds.is_empty() {
-        let mut t = new_t.clone();
-        let mut what = Vec::new();
-        for h in &holds {
-            match h {
-                Hold::Program(c, service, number) => {
-                    if !remove_program(&mut t, *c, service, *number) {
-                        return Err(format!(
-                            "service {service:?} (program {number} on carrier {c}) is not in \
-                             the file's tables"
-                        ));
-                    }
-                    what.push(format!(
-                        "service {service:?} joins carrier {c} at program {number} in a later \
-                         step, once the program taken off there has ended and its PIDs have \
-                         rested"
-                    ));
-                }
+/// The programs that stay (on carriers not held back), as `old` and `new` have them.
+fn staying<'a>(
+    old: &'a Plant,
+    new: &'a Plant,
+    held: &[Hold],
+) -> Vec<(CarrierId, &'a ProgramPlan, &'a ProgramPlan)> {
+    let mut v = Vec::new();
+    for nc in &new.carriers {
+        if held.contains(&Hold::Carrier(nc.id)) {
+            continue;
+        }
+        let Some(oc) = old.carriers.iter().find(|c| c.id == nc.id) else {
+            continue;
+        };
+        for np in &nc.programs {
+            if let Some(op) = oc.programs.iter().find(|op| op.id == np.id) {
+                v.push((nc.id, op, np));
             }
         }
+    }
+    v
+}
+
+fn key_of(p: &ProgramPlan) -> (String, u16) {
+    (p.service.clone(), p.psip.number.get())
+}
+
+/// Sets `service_type` of a program in `t` as `from` has it (or takes it out).
+fn copy_service_type(t: &mut Table, from: &Table, at: At<'_>) -> bool {
+    let mut from = from.clone();
+    let v = program_mut(&mut from, at).and_then(|p| p.get("service_type").cloned());
+    let Some(p) = program_mut(t, at) else {
+        return false;
+    };
+    match v {
+        Some(v) => {
+            p.insert("service_type".into(), v);
+        }
+        None => {
+            p.remove("service_type");
+        }
+    }
+    true
+}
+
+fn text(t: &Table) -> Result<String, String> {
+    toml::to_string(t).map_err(|e| format!("a step's file: {e}"))
+}
+
+/// The files between the running file `old_t` (its plan `old`) and the new file `new_t`
+/// (which loads to `new`, its ids carried from `old`), in order; none when the change is one
+/// step. `load` loads a file as a reload does (for the choices that depend on whether a
+/// file is legal). An error when a file in between cannot be written.
+pub fn stages(
+    (old_t, old): (&Table, &Plant),
+    (new_t, new): (&Table, &Plant),
+    load: &dyn Fn(&str) -> Result<Plant, String>,
+) -> Result<Vec<Stage>, String> {
+    // what the first file turns off in the running one, what the second holds back of the
+    // new one
+    let mut first = old_t.clone();
+    let mut first_why: Vec<String> = Vec::new();
+    let mut second = new_t.clone();
+    let mut why: Vec<String> = Vec::new();
+    let mut holds = carriers_held(old, new);
+    if !holds.is_empty() {
+        for h in &holds {
+            if let Hold::Carrier(c) = h {
+                if !remove_carrier(&mut second, *c) {
+                    return Err(format!("carrier {c} is not in the file's tables"));
+                }
+                why.push(format!(
+                    "carrier {c} is made anew: it comes back in a later step, once the \
+                     carrier taken off has ended"
+                ));
+            }
+        }
+        // (the muxes' own settings change when no carrier runs: until then, the old ones)
+        if output_differs(old, new) {
+            for k in ["pcr_interval_ms", "null_floor_share"] {
+                copy_output_tuning(&mut second, old_t, k);
+            }
+        }
+    }
+    let vac = vacated(old, new, &holds);
+    for h in &vac {
+        if let Hold::Program(c, service, number) = h {
+            if !remove_program(&mut second, (*c, service, *number)) {
+                return Err(format!(
+                    "service {service:?} (program {number} on carrier {c}) is not in the \
+                     file's tables"
+                ));
+            }
+            why.push(format!(
+                "service {service:?} joins carrier {c} at program {number} in a later step, \
+                 once the program taken off there has ended and its PIDs have rested"
+            ));
+        }
+    }
+    holds.extend(vac);
+    // a service type with the tracks: the tracks first, else the type first, else the
+    // program leaves and comes back
+    for (c, op, np) in staying(old, new, &holds) {
+        if op.psip.channel.service_type == np.psip.channel.service_type
+            || !super::plan::tracks_differ(op, np)
+        {
+            continue;
+        }
+        let (service, number) = key_of(np);
+        let at: At<'_> = (c, &service, number);
+        let mut tracks_first = second.clone();
+        let mut type_first = first.clone();
+        let type_of_new = {
+            let mut t = new_t.clone();
+            program_mut(&mut t, at).and_then(|p| p.get("service_type").cloned())
+        };
+        if copy_service_type(&mut tracks_first, old_t, at) && load(&text(&tracks_first)?).is_ok()
+        {
+            second = tracks_first;
+            why.push(format!(
+                "service {service:?}: its tracks change under its old service type; the \
+                 type follows in a later step, once they are on air"
+            ));
+            holds.push(Hold::ServiceType(c, service.clone(), number));
+        } else if let Some(p) = program_mut(&mut type_first, at)
+            && {
+                match &type_of_new {
+                    Some(v) => {
+                        p.insert("service_type".into(), v.clone());
+                    }
+                    None => {
+                        p.remove("service_type");
+                    }
+                }
+                load(&text(&type_first)?).is_ok()
+            }
+        {
+            first = type_first;
+            first_why.push(format!(
+                "service {service:?}: its service type changes first; its tracks follow in \
+                 a later step"
+            ));
+        } else {
+            if !remove_program(&mut second, at) {
+                return Err(format!("service {service:?} is not in the file's tables"));
+            }
+            why.push(format!(
+                "service {service:?}: its service type and its tracks cannot change one \
+                 after the other (neither order is a legal lineup): it is taken off and \
+                 joins again in a later step"
+            ));
+            holds.push(Hold::Program(c, service.clone(), number));
+        }
+    }
+    let mut out = Vec::new();
+    if first != *old_t {
         out.push(Stage {
-            text: toml::to_string(&t).map_err(|e| format!("a step's file: {e}"))?,
-            why: what.join("; "),
+            text: text(&first)?,
+            why: first_why.join("; "),
+        });
+    }
+    if second != *new_t {
+        out.push(Stage {
+            text: text(&second)?,
+            why: why.join("; "),
         });
     }
     Ok(out)
@@ -131,33 +393,80 @@ mod tests {
     use super::*;
     use crate::config::tests::plant as text;
 
-    fn load(old: &str, new: &str) -> (Plant, Table, Plant) {
+    fn steps(old: &str, new: &str) -> Vec<Stage> {
         let a = crate::config::load(old).unwrap();
         let mut b = crate::config::load(new).unwrap();
         crate::ids::carry(&a, &mut b, &mut crate::ids::IdAlloc::after(&a));
-        (a, toml::from_str(new).unwrap(), b)
+        let (ot, nt): (Table, Table) = (toml::from_str(old).unwrap(), toml::from_str(new).unwrap());
+        stages((&ot, &a), (&nt, &b), &|t| {
+            crate::config::load(t).map_err(|e| e.to_string())
+        })
+        .unwrap()
+    }
+
+    /// The services of each carrier of a file.
+    fn services(t: &str) -> Vec<(u8, Vec<String>)> {
+        crate::config::load(t)
+            .unwrap()
+            .carriers
+            .iter()
+            .map(|c| {
+                (
+                    c.id.get(),
+                    c.programs.iter().map(|p| p.service.clone()).collect(),
+                )
+            })
+            .collect()
     }
 
     const V: &str = "video = { format = \"480i\", max_kbps = 4000 }";
 
-    /// A program replaced at its number: the first file has neither, the second is the
+    /// A program replaced at its number: the file in between has neither, the last is the
     /// operator's. A file that changes nothing of the kind has no step in between.
     #[test]
     fn a_program_in_a_vacated_place_is_held_back() {
         let old = text("", &[V, V], "");
-        let (a, t, b) = load(&old, &old.replace("short_name = \"P2\"", "short_name = \"X\""));
-        assert_eq!(stages(&a, &t, &b).unwrap(), Vec::new());
+        assert_eq!(
+            steps(&old, &old.replace("short_name = \"P2\"", "short_name = \"X\"")),
+            Vec::new()
+        );
         let new = old.replace("id = \"t\"", "id = \"other\"");
         assert_ne!(new, old);
-        let (a, t, b) = load(&old, &new);
-        let s = stages(&a, &t, &b).unwrap();
+        let s = steps(&old, &new);
         assert_eq!(s.len(), 1, "{s:?}");
-        let mid = crate::config::load(&s[0].text).unwrap();
-        let services: Vec<&str> = mid.carriers[0]
-            .programs
-            .iter()
-            .map(|p| p.service.as_str())
-            .collect();
-        assert_eq!(services, [a.carriers[0].programs[0].service.as_str()]);
+        assert_eq!(services(&s[0].text), [(1, vec!["s".to_owned()])]);
+    }
+
+    /// A service type that changes with the tracks: the order in which every state on air
+    /// is a legal lineup. To a parameterized service with E-AC-3 alone, the type first (an
+    /// ordinary service needs its AC-3 track); back, the tracks first.
+    #[test]
+    fn a_service_type_and_the_tracks_change_in_a_legal_order() {
+        let ordinary = text("", &[&format!("{V}\naudio = [ {{ rate_kbps = 192 }} ]")], "");
+        let parameterized = text(
+            "",
+            &[&format!(
+                "{V}\nservice_type = \"parameterized\"\n\
+                 audio = [ {{ codec = \"eac3\", rate_kbps = 192 }} ]"
+            )],
+            "",
+        );
+        let st = |t: &str| {
+            let p = crate::config::load(t).unwrap();
+            let p = &p.carriers[0].programs[0];
+            (
+                p.psip.channel.service_type.code(),
+                p.psip.audio[0].codec.eac3().is_some(),
+            )
+        };
+        let s = steps(&ordinary, &parameterized);
+        assert_eq!(s.len(), 1, "{s:?}");
+        assert_eq!(st(&s[0].text), (0x07, false), "{}", s[0].why);
+        let s = steps(&parameterized, &ordinary);
+        assert_eq!(s.len(), 1, "{s:?}");
+        assert_eq!(st(&s[0].text), (0x07, false), "{}", s[0].why);
+        // the type alone, or the tracks alone: one step
+        let typed = ordinary.replace("source_id = 1\n", "source_id = 1\nservice_type = \"parameterized\"\n");
+        assert_eq!(steps(&ordinary, &typed), Vec::new());
     }
 }

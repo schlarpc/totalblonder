@@ -196,8 +196,8 @@ schedule file and ratings (tables); statmux floors, weights and tuning, importan
 overload governor's settings, a subtitle file (in place); a program's format, ceiling, film,
 raster, aspect, ladder and x264 preset (an encoder switch, within the formats, tick and memory
 the hub was built for). Refused with the key and reason: everything else (at first codec, audio,
-inputs, programs and carriers added or removed; each built since, below; still: identities
-on air, output, GPU, the modulator's settings, telemetry,
+inputs, programs and carriers added or removed, identities on air; each built since, below
+and §1.6r; still: output, GPU, the modulator's settings, telemetry,
 `[experiment]`). The NixOS module makes a configuration-only `nixos-rebuild switch` a
 reload. Evidence:
 
@@ -1889,6 +1889,17 @@ its end.
   nothing: the stream is byte-identical to the run without it. An accepted one takes the
   flight's place and is planned from the plan without the old program: what airs is its
   file's.
+
+**A program's identity on air** (channel number, `source_id`, `service_type`) is the
+tables' alone. Offline on bagel (`a_channel_s_identity_changes_in_the_tables_alone`, new):
+all three changed in one reload, `applied` in one step. Against a run without the reload
+only the PSIP's PIDs and the program's video differ; the video has the same access units at
+the same times (the program is on its slate, which shows the number), `tb-m2v-verify`
+clean; the PAT, both PMTs, the other program and the audio are the same packet for packet;
+carrier 2 byte-identical; the CVCT's version steps by one, and its last section names
+21.5, source_id 500 and service type 0x07 for the program and the old values for the
+other; `tb-ts-verify` nothing at S1 to S3. Not run: a program with a live input (its
+picture is not the slate), and a TV.
 
 The whole file: 16 tests, 15 passed and 1 failed at an assertion of the test itself (it
 asked for 4 s of silence on the PID; 3.79 s is what the guard gives, above); corrected, it

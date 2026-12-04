@@ -1741,6 +1741,7 @@ server makes it in steps and does the waiting:
 | Change | Viewers see |
 |---|---|
 | `short_name`, `long_name`, an audio track's `label`; `[guide]` `schedule_file`, `length_h`; `[[rating_system]]`; `[tuning.guide]` but the leap seconds | Nothing. The tables change at the next second (their versions step by one) and TVs pick them up |
+| A program's `virtual_channel`, `source_id` or `service_type` (the program stays on its carrier at its `number`) | Picture and sound go on: only the tables change (the channel's entry in the table of channels, and with a new `source_id` its guide). The TV shows the new number once it reads the table: some at once, most when the viewer tunes again or after a scan. A program on its slate shows the new number on it. A new `source_id` starts the channel's guide anew in the TV, and the old `source_id` is never given to another service. If the tracks change in the same reload and the service type with them, the server makes two steps: the tracks, then the type (or the other way where the rules need it) |
 | `video.min_kbps`, `video.weight`, `[tuning.statmux]` | Nothing. The statmux takes them at its next allocation; a higher floor is given only once the other programs have been lowered |
 | `importance`, `[overload]`, `[tuning.overload]` | Nothing. They count from the next decision of the overload governor and the decoders' placement |
 | `captions.file` (a new subtitle file, captions already from a file) | Captions from the new file |
@@ -1781,9 +1782,7 @@ error on air, and names it:
   added on an interface whose sender hands datagrams to the kernel ahead of time when the new
   carrier's socket cannot be (the result is `failed`, nothing applied; restart, or `[output]
   pacing = "thread"`);
-- a program's channel, source_id or service type (as a change of a program that stays:
-  take it off and add it in two reloads, or restart);
-  `[input] decode`; the first HLS input of a plant with no schedule file (its
+- `[input] decode`; the first HLS input of a plant with no schedule file (its
   guide reader is made at start);
 - the output (`[output]`, `[tuning.output]`), the GPU, the decoders, the state file, the
   control API, telemetry, the modulator's settings but `clear_slots` (its address, mode,
@@ -1806,6 +1805,7 @@ seconds.
 | You want to | Do |
 |---|---|
 | Rename a channel | `short_name`, reload |
+| Give a channel another number | `virtual_channel`, reload (nothing on air changes but the tables; TVs show the new number after a tune or a scan) |
 | Give a program more bit rate | `min_kbps` or `weight` (statmux), reload; `max_kbps` reloads too, with a short freeze |
 | Change a program's format | `video.format` within its ladder, reload (a short freeze); otherwise restart |
 | Change a program's codec, or its captions | `video.codec`, `captions`, reload (the TV re-acquires the picture; no rescan) |
