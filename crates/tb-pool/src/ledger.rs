@@ -1324,13 +1324,87 @@ pub proof fn lemma_zero(s: Seq<Input>, n: nat)
     }
 }
 
+/// An input as the regions' contract sees it (`blind_regions::InputV`).
+pub open spec fn input_v(x: Input) -> crate::blind_regions::InputV {
+    crate::blind_regions::InputV {
+        kind: crate::blind_regions::Kind(x.kind as nat),
+        on_card: x.on_card,
+        allowed: x.allowed,
+        promised: crate::blind_regions::Bytes(x.promised as nat),
+        since: crate::blind_regions::Ticks(x.since as nat),
+        need: crate::blind_regions::Bytes(x.need as nat),
+        prio: x.prio as int,
+        leaving: x.leaving,
+    }
+}
+
+/// The ledger as the regions' contract sees it (`blind_regions::LedgerV`): the inputs, the
+/// budget, and the rest as the values of its other fields (the estimates by their number;
+/// `join` says of them, beside this, that the list is the same).
+pub open spec fn ledger_v(l: Ledger) -> crate::blind_regions::LedgerV {
+    crate::blind_regions::LedgerV {
+        budget: crate::blind_regions::AccountV {
+            floor: crate::blind_regions::Bytes(l.budget.floor as nat),
+            promised: crate::blind_regions::Bytes(l.budget.promised as nat),
+        },
+        inputs: Seq::new(l.inputs@.len(), |i: int| input_v(l.inputs@[i])),
+        rest: seq![
+            l.prior as int,
+            l.other as int,
+            l.hold as int,
+            if l.moved { 1int } else { 0int },
+            l.quiet as int,
+            l.low as int,
+            l.est@.len() as int,
+        ],
+    }
+}
+
 impl Ledger {
     /// A reload added an input (SPEC §13.4, "Picture regions on air", 7: "an input like any
     /// other"): it is listed after the others and its index is returned. It is not let onto
     /// the card and holds no promise: the next sample lets it on if the budget grants it.
     /// Nothing else of the ledger changes.
-    pub fn join(&mut self) -> usize {
-        self.inputs.len()
+    ///
+    /// Proven: the contract written from SPEC (`blind_regions::post_join`), and that the
+    /// ledger's own invariants, which `sample` and `evict` ask of their callers, are kept.
+    pub fn join(&mut self) -> (r: usize)
+        ensures
+            crate::blind_regions::post_join(
+                ledger_v(*old(self)),
+                crate::blind_regions::Kind(UNKNOWN as nat),
+                ledger_v(*final(self)),
+                r as nat,
+            ),
+            final(self).est@ == old(self).est@,
+            final(self).budget == old(self).budget,
+            counted(*old(self)) ==> counted(*final(self)),
+            tight(*old(self)) ==> tight(*final(self)),
+            left(old(self).inputs@) ==> left(final(self).inputs@),
+    {
+        let r = self.inputs.len();
+        let ghost before = self.inputs@;
+        self.inputs.push(
+            Input {
+                kind: UNKNOWN,
+                on_card: false,
+                allowed: false,
+                promised: 0,
+                since: 0,
+                need: 0,
+                prio: 0,
+                leaving: false,
+            },
+        );
+        proof {
+            let after = self.inputs@;
+            assert(after.drop_last() =~= before);
+            lemma_held_same(after, before, before.len());
+            assert(held(after, after.len()) == held(before, before.len()));
+            assert(ledger_v(*self).inputs.drop_last() =~= ledger_v(*old(self)).inputs);
+            assert(ledger_v(*self).rest =~= ledger_v(*old(self)).rest);
+        }
+        r
     }
 }
 
