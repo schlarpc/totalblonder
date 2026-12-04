@@ -1404,19 +1404,22 @@ mod tests {
         assert_eq!((air.held(), air.counts()), (64 * MIB + hd_mib, (0, 2, 0)));
         // input 0 needs less than half of its 64 MiB (seen first at 2 s): no ask before it
         // has for 60 s without a break
-        for t in 5..62 {
+        // (and a second in which it needed more than half starts the 60 s anew: at 30 s)
+        for t in 5..91 {
+            let need = if t == 30 { 40 * MIB } else { need_sd };
+            d.report(0, kind_key(&sd()), true, need, 0);
             assert_eq!(
                 air.second(&d, nobody, 0, 3000 * MIB, Ticks(t * s)),
                 vec![],
                 "{t}"
             );
         }
-        let acts = air.second(&d, nobody, 0, 3000 * MIB, Ticks(62 * s));
+        let acts = air.second(&d, nobody, 0, 3000 * MIB, Ticks(91 * s));
         assert_eq!(acts, vec![RegionAct::Make { id: 3, len: sd_mib }]);
         // the driver refuses: nothing held, and it asks again
         assert_eq!(air.made(3, false), None);
         assert_eq!((air.held(), air.promised()), (64 * MIB + hd_mib, 0));
-        let acts = air.second(&d, nobody, 0, 3000 * MIB, Ticks(65 * s));
+        let acts = air.second(&d, nobody, 0, 3000 * MIB, Ticks(92 * s));
         assert_eq!(acts, vec![RegionAct::Make { id: 4, len: sd_mib }]);
         assert_eq!(air.made(4, true), Some((0, sd_mib, Some(0))));
         air.sent(0);
@@ -1425,22 +1428,34 @@ mod tests {
         // an input a reload adds: listed, not let on, asks for nothing until it is
         assert_eq!((d.join(), d.inputs()), (2, 3));
         d.report(2, UNKNOWN, false, 0, 0);
-        assert_eq!(air.second(&d, nobody, 0, 3000 * MIB, Ticks(66 * s)), vec![]);
-        assert_eq!(d.sample(Ticks(67 * s), 300 * MIB, 3000 * MIB), vec![2]);
-        assert_eq!(air.second(&d, nobody, 0, 3000 * MIB, Ticks(67 * s)), vec![]);
+        assert_eq!(air.second(&d, nobody, 0, 3000 * MIB, Ticks(93 * s)), vec![]);
+        assert_eq!(d.sample(Ticks(94 * s), 300 * MIB, 3000 * MIB), vec![2]);
+        assert_eq!(air.second(&d, nobody, 0, 3000 * MIB, Ticks(94 * s)), vec![]);
         d.report(2, kind_key(&hd), true, need_hd, 0);
-        let acts = air.second(&d, nobody, 0, 3000 * MIB, Ticks(68 * s));
+        let acts = air.second(&d, nobody, 0, 3000 * MIB, Ticks(95 * s));
         assert_eq!(acts, vec![RegionAct::Make { id: 5, len: hd_mib }]);
         // input 1 is gone meanwhile: its region is leaving, and it is told so once
         let gone = |i: usize| i == 1;
-        let acts = air.second(&d, gone, 0, 3000 * MIB, Ticks(69 * s));
+        let acts = air.second(&d, gone, 0, 3000 * MIB, Ticks(96 * s));
         assert_eq!(acts, vec![RegionAct::Unhand { holder: 1 }]);
-        assert_eq!(air.second(&d, gone, 0, 3000 * MIB, Ticks(70 * s)), vec![]);
+        assert_eq!(air.second(&d, gone, 0, 3000 * MIB, Ticks(97 * s)), vec![]);
         assert_eq!(air.leaving(), vec![2]);
         assert_eq!(air.made(5, true), Some((2, hd_mib, None)));
         air.sent(2);
         assert!(air.gone(2));
         assert_eq!((air.held(), air.promised()), (sd_mib + hd_mib, 0));
         assert_eq!(air.counts(), (0, 2, 0));
+        // an input that needs more than the configuration's largest region asks for that
+        let hd10 = InputKind::new(Codec::Hevc, 1920, 1080, 59.94).ten_bit();
+        assert!(region_need(&hd10) > 256 * MIB);
+        d.report(2, kind_key(&hd10), true, region_need(&hd10), 0);
+        let acts = air.second(&d, gone, 0, 3000 * MIB, Ticks(98 * s));
+        assert_eq!(
+            acts,
+            vec![RegionAct::Make {
+                id: 6,
+                len: 256 * MIB
+            }]
+        );
     }
 }
