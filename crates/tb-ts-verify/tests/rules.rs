@@ -869,8 +869,10 @@ static CASES: &[Case] = &[
         name: "genre_descriptor with a code Table 6.20 does not assign",
         rules: &["DESC-GENRE"],
         make: || {
-            let mut spec = Spec::default();
-            spec.eit_desc = vec![0xAB, 0x03, 0xE2, 0x22, 0xAE];
+            let spec = Spec {
+                eit_desc: vec![0xAB, 0x03, 0xE2, 0x22, 0xAE],
+                ..Spec::default()
+            };
             std(&spec)
         },
     },
@@ -878,8 +880,10 @@ static CASES: &[Case] = &[
         name: "genre_descriptor whose count is not its length",
         rules: &["DESC-GENRE"],
         make: || {
-            let mut spec = Spec::default();
-            spec.eit_desc = vec![0xAB, 0x02, 0xE2, 0x22];
+            let spec = Spec {
+                eit_desc: vec![0xAB, 0x02, 0xE2, 0x22],
+                ..Spec::default()
+            };
             std(&spec)
         },
     },
@@ -2445,8 +2449,10 @@ static CASES: &[Case] = &[
 /// Western, the last code Wrestling) is no finding: DESC-GENRE accepts as well as refuses.
 #[test]
 fn a_valid_genre_is_clean() {
-    let mut spec = Spec::default();
-    spec.eit_desc = vec![0xAB, 0x04, 0xE3, 0x22, 0x7F, 0xAD];
+    let spec = Spec {
+        eit_desc: vec![0xAB, 0x04, 0xE3, 0x22, 0x7F, 0xAD],
+        ..Spec::default()
+    };
     let s = build(&spec);
     expect(&run(&spec, &s), &[]);
 }
